@@ -9,17 +9,33 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+# One source tree, two packages. This manifest and ../gitea/Cargo.toml both compile
+# ../src and ../tests; what differs between the two builds is the feature below, and through it
+# `forge_core::identity` and every `#[cfg(feature = "...")]` in the source.
+#
+# The sources are outside this directory, so Cargo discovers no target on its own:
+# every one is named here. A new file in ../tests needs a [[test]] entry in BOTH
+# manifests or it is never compiled (`every_test_file_is_a_declared_target` in
+# ../src/lib.rs fails until it has one).
+autobins = false
+autotests = false
+autoexamples = false
+autobenches = false
+
+[lib]
+path = "../src/lib.rs"
+
 [features]
 # Exactly one forge per package. Both names are declared in both packages of a pair so
 # `cfg(feature = "...")` is a known cfg in the shared source; this package turns on
-# `forgejo` and src/lib.rs refuses to build with both or neither.
+# `forgejo` and ../src/lib.rs refuses to build with both or neither.
 default = ["forgejo"]
 forgejo = []
 gitea = []
 
 [[bin]]
 name = "fjo"
-path = "src/main.rs"
+path = "../src/main.rs"
 
 [dependencies]
 forge_core = { package = "forgejo-core", version = "0.1.0", path = "../../forge-core/forgejo" }
@@ -57,3 +73,31 @@ insta.workspace = true
 assert_cmd.workspace = true
 predicates.workspace = true
 tempfile.workspace = true
+
+[[test]]
+name = "cli"
+path = "../tests/cli.rs"
+
+[[test]]
+name = "output_contract"
+path = "../tests/output_contract.rs"
+
+[[test]]
+name = "porcelain_cli"
+path = "../tests/porcelain_cli.rs"
+
+[[test]]
+name = "porcelain_inventory"
+path = "../tests/porcelain_inventory.rs"
+
+[[test]]
+name = "porcelain_issue_group"
+path = "../tests/porcelain_issue_group.rs"
+
+[[test]]
+name = "raw_contract"
+path = "../tests/raw_contract.rs"
+
+[[test]]
+name = "setup"
+path = "../tests/setup.rs"

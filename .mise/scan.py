@@ -89,11 +89,11 @@ def walk():
 
 
 def owned(*parts: str):
-    """Where `crates/cli/.../<parts>` can live for this forge: private, or shared."""
-    return (
-        os.path.join(CRATES, "cli", FORGE, *parts),
-        os.path.join(CRATES, "cli", *parts),
-    )
+    """`crates/cli/<parts>`, as the one-element tuple the checks test membership against.
+
+    The CLI's source is shared (crates/cli/src); crates/cli/<forge>/ holds only a manifest.
+    """
+    return (os.path.join(CRATES, "cli", *parts),)
 
 
 # --- scrubbing -------------------------------------------------------------
