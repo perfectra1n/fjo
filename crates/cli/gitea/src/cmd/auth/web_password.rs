@@ -1,15 +1,15 @@
-//! `gea auth login --with-password` — the sign-in that yields a web session.
+//! `fjo auth login --with-password` — the sign-in that yields a web session.
 //!
 //! # Why a password at all, when everything else here takes a token
 //!
-//! Gitea's web routes accept no token. The only credential they take is a session cookie, and
+//! Forgejo's web routes accept no token. The only credential they take is a session cookie, and
 //! the only way to get the first one is to sign in the way a browser does. This is the single
-//! place in `gea` that handles a password, and it does not keep it: what is stored is the
-//! *remember token* Gitea issues, which is revocable from the web UI and lapses on its own.
+//! place in `fjo` that handles a password, and it does not keep it: what is stored is the
+//! *remember token* Forgejo issues, which is revocable from the web UI and lapses on its own.
 //!
 //! # Secrecy
 //!
-//! `secrecy` is deliberately not a dependency of the `gea` crate — see `auth/common.rs` — so a
+//! `secrecy` is deliberately not a dependency of the `fjo` crate — see `auth/common.rs` — so a
 //! plaintext credential must never be bound to a named `String` here. The password travels from
 //! the prompt (or stdin) straight into [`forge_core::web::password`] and is dropped. Nothing
 //! in this file should ever read `let password = ...`.
@@ -19,6 +19,7 @@ use forge_core::error::{Error, ErrorKind, Result};
 use forge_core::web::{LoginStep, WebClient, WebCredential, login, session};
 
 use crate::cmd::auth::common::{Setup, warn};
+use forge_core::identity::TOOL;
 
 pub struct Ctx<'a> {
     pub key: HostKey,
@@ -47,11 +48,11 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
 
     let when = cred.remember_expires_at.strftime("%Y-%m-%d");
     println!("✓ web session for {} on {} stored; it lapses on {when}", cred.user, ctx.key);
-    println!("  renew it with `gea auth login --host {} --with-password`", ctx.key);
+    println!("  renew it with `{TOOL} auth login --host {} --with-password`", ctx.key);
     Ok(())
 }
 
-/// The two legs of a sign-in, with the second only when Gitea asks for it.
+/// The two legs of a sign-in, with the second only when Forgejo asks for it.
 async fn sign_in(client: &WebClient, user: &str, ctx: &Ctx<'_>) -> Result<WebCredential> {
     let now = jiff::Timestamp::now();
     // The password is read inline and moved straight in; see the module comment on secrecy.
@@ -93,10 +94,16 @@ fn ask_user(ctx: &Ctx<'_>) -> Result<String> {
     }
     if !ctx.interactive {
         return Err(Error::new(ErrorKind::Usage(
-            "no username to sign in as: pass --login <USER>, or run this on a terminal. In CI, \
-             prefer setting GEA_WEB_SESSION from a session exported with \
-             `gea auth export --web`."
-                .to_owned(),
+            concat!(
+                "no username to sign in as: pass --login <USER>, or run this on a terminal. In CI, \
+             prefer setting ",
+                forge_core::tool_upper!(),
+                "_WEB_SESSION from a session exported with \
+             `",
+                forge_core::tool!(),
+                " auth export --web`."
+            )
+            .to_owned(),
         )));
     }
     inquire::Text::new("Username:")

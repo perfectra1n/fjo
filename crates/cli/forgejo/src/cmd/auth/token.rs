@@ -20,13 +20,17 @@ use crate::output::Term;
 #[command(after_long_help = LONG_HELP)]
 pub struct Args {}
 
-const LONG_HELP: &str = "\
+const LONG_HELP: &str = concat!(
+    "\
 Print the token for a host. Treat this output as a secret.
 
 On a terminal, a warning is printed first because the token may remain in scrollback
 or recordings. Piped output has no trailing newline.
 
-  curl -H \"Authorization: token $(fjo auth token --host git.example.org)\" ...";
+  curl -H \"Authorization: token $(",
+    forge_core::tool!(),
+    " auth token --host git.example.org)\" ..."
+);
 
 pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let mut setup = Setup::load()?;
@@ -54,8 +58,12 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let term = Term::detect();
     support::note(
         &term,
-        "warning: this token is now in your terminal's scrollback; `fjo auth token | pbcopy` \
-         or a pipe keeps it out of your history",
+        concat!(
+            "warning: this token is now in your terminal's scrollback; `",
+            forge_core::tool!(),
+            " auth token | pbcopy` \
+         or a pipe keeps it out of your history"
+        ),
     );
     if credential.session().is_some() {
         support::note(

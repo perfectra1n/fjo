@@ -37,7 +37,7 @@ pub fn env() -> &'static dyn Env {
 /// `config.toml` plus `hosts.toml`, with `hosts.toml`'s load-time warnings already reported.
 ///
 /// Deliberately *not* [`crate::runtime::Runtime`]: `Runtime::new` resolves a host and fails with
-/// `no Gitea host is set up yet`, which is exactly the state `auth login` exists to leave.
+/// `no Forgejo host is set up yet`, which is exactly the state `auth login` exists to leave.
 pub struct Setup {
     pub config: Config,
     pub hosts: Hosts,
@@ -71,7 +71,7 @@ pub fn warn(kind: &ErrorKind) {
 ///
 /// `source` is threaded through so a 401 can name *where* the rejected token came from — the
 /// whole difference between "your token was rejected" and "the token in your keyring under
-/// `gea:me@git.example.org` was rejected".
+/// `fjo:me@git.example.org` was rejected".
 pub fn client_for(entry: &HostEntry, token: &str, source: TokenSource) -> Result<Client> {
     Client::builder(&entry.url, HttpCredentials::new(Auth::token(token)))
         .user_agent(crate::runtime::user_agent())
@@ -81,7 +81,7 @@ pub fn client_for(entry: &HostEntry, token: &str, source: TokenSource) -> Result
 
 /// A client for a resolved [`Credential`], sending the scheme that credential actually is.
 ///
-/// The bug this prevents: checking an OAuth session with `Authorization: token <jwt>`. Gitea
+/// The bug this prevents: checking an OAuth session with `Authorization: token <jwt>`. Forgejo
 /// happens to accept that today because its parser tries a JWT parse first, so the mistake would
 /// not show up until the day it stopped being true.
 pub fn client_for_kind(
@@ -214,12 +214,14 @@ mod tests {
     #[test]
     fn a_source_label_names_the_place_not_the_secret() {
         assert_eq!(
-            source_label(&TokenSource::Env { var: "GITEA_TOKEN".to_owned() }),
-            "$GITEA_TOKEN"
+            source_label(&TokenSource::Env {
+                var: concat!(forge_core::forge_upper!(), "_TOKEN").to_owned()
+            }),
+            concat!("$", forge_core::forge_upper!(), "_TOKEN")
         );
         assert_eq!(
-            source_label(&TokenSource::Keyring { entry: "gea:me@h".to_owned() }),
-            "keyring entry gea:me@h"
+            source_label(&TokenSource::Keyring { entry: "fjo:me@h".to_owned() }),
+            "keyring entry fjo:me@h"
         );
     }
 }

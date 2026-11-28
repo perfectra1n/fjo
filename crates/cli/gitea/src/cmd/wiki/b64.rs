@@ -2,7 +2,7 @@
 //!
 //! # Why this is hand-rolled
 //!
-//! `gea` has no base64 dependency, and `gitea-core` keeps its own fourteen-line encoder
+//! `fjo` has no base64 dependency, and `forgejo-core` keeps its own fourteen-line encoder
 //! private for HTTP Basic. Adding a crate to the tree — and to `deny.toml` — for the forty lines
 //! below is a worse trade than writing them: the alphabet is fixed by RFC 4648 and cannot drift,
 //! and the round-trip test below is the whole specification.
@@ -11,9 +11,9 @@
 //!
 //! [`decode`] returns the input unchanged when it is not valid base64, and that is deliberate.
 //! The specification marks `WikiPage.content_base64` as encoded, but says **nothing** about
-//! `sidebar` and `footer`, which Gitea also encodes — the field names carry no hint. A
+//! `sidebar` and `footer`, which Forgejo also encodes — the field names carry no hint. A
 //! future or patched instance that sends one of them as plain text must not make
-//! `gea wiki view` fail; showing the text is strictly better than showing an error, and a page
+//! `fjo wiki view` fail; showing the text is strictly better than showing an error, and a page
 //! whose body genuinely looks like base64 is decoded either way.
 
 /// RFC 4648 standard alphabet.
@@ -133,8 +133,8 @@ mod tests {
     }
 
     /// Bug this prevents — and the reason the decoder is lenient: the specification says
-    /// `content_base64` is encoded but says nothing about `sidebar` and `footer`, which Gitea
-    /// also encodes. If an instance ever sends one of those as plain text, `gea wiki view` must
+    /// `content_base64` is encoded but says nothing about `sidebar` and `footer`, which Forgejo
+    /// also encodes. If an instance ever sends one of those as plain text, `fjo wiki view` must
     /// print the text rather than fail.
     #[test]
     fn text_that_is_not_base64_is_passed_through_unchanged() {

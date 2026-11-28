@@ -46,7 +46,10 @@ pub fn parse_seconds(input: &str) -> Result<i64> {
     if secs == 0 {
         return Err(bad(
             input,
-            "Forgejo records tracked time in whole seconds, and this rounds to zero",
+            concat!(
+                forge_core::forge!(),
+                " records tracked time in whole seconds, and this rounds to zero"
+            ),
         ));
     }
     i64::try_from(secs).map_err(|_| bad(input, "that is longer than the API can represent"))
@@ -64,8 +67,14 @@ pub fn parse_nanos(input: &str) -> Result<i128> {
     if text.starts_with('-') {
         return Err(bad(
             input,
-            "tracked time cannot be negative; to remove an entry use `fjo times delete`, or \
-             `fjo times reset` to clear an issue",
+            concat!(
+                "tracked time cannot be negative; to remove an entry use `",
+                forge_core::tool!(),
+                " times delete`, or \
+             `",
+                forge_core::tool!(),
+                " times reset` to clear an issue"
+            ),
         ));
     }
     // `0` alone is legal in Go and means zero; keep that so a script that computes a duration

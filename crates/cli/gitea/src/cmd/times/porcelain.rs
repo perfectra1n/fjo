@@ -1,5 +1,5 @@
-//! Shared plumbing for the Gitea-native groups (`times`, `stopwatch`, `wiki`, `mirror`,
-//! `package`, `nodeinfo`).
+//! Shared plumbing for the Forgejo-native groups (`times`, `stopwatch`, `wiki`, `mirror`,
+//! `package`, `nodeinfo`, and on Forgejo `quota`).
 //!
 //! It lives under `times` for a mechanical reason that has since expired: `cmd/mod.rs` was frozen
 //! while several waves of work ran in parallel, so a neutral `cmd/support.rs` could not be
@@ -14,7 +14,7 @@
 //! Three decisions that every layer-3 command has to make identically, or the tool stops
 //! feeling like one tool:
 //!
-//! 1. **Bare `--json` is answered before any request.** `gea wiki list --json` prints the
+//! 1. **Bare `--json` is answered before any request.** `fjo wiki list --json` prints the
 //!    selectable field names and exits 0 — see `docs/output.md`, divergence 2 — and that has to
 //!    work with no token, no network, and no configured host. So [`discovery`] is called from a
 //!    group's synchronous `run`, *outside* `runtime::block_on`.
@@ -42,6 +42,7 @@ use crate::runtime::Runtime;
 pub use crate::cmd::support::{
     banner, item_cap as item_limit, note, to_value as json_of, usage, writer,
 };
+use forge_core::identity::TOOL;
 
 // -------------------------------------------------------------------------------- field tables
 
@@ -54,7 +55,7 @@ pub fn specs(fields: &'static [ClientFieldSpec]) -> Vec<project::FieldSpec> {
     crate::cmd::support::fields::for_table(fields)
 }
 
-/// A field table for a document `gea` computes rather than fetches — `times list --total`.
+/// A field table for a document `fjo` computes rather than fetches — `times list --total`.
 ///
 /// `docs/porcelain-conventions.md` says never to invent field names, and this is the one
 /// exception the rule allows for: the object is not the API's, so there are no API names to be
@@ -107,7 +108,7 @@ impl Fields {
 ///
 /// Returns `true` when the field listing was printed and the command is done. Call this from
 /// the group's synchronous `run`, before [`crate::runtime::block_on`]: field discovery needs
-/// neither a credential nor a network, and answering it with "no Gitea host is set up yet"
+/// neither a credential nor a network, and answering it with "no Forgejo host is set up yet"
 /// would send a user to fix the wrong thing.
 pub fn discovery(globals: &GlobalOpts, fields: Fields) -> Result<bool> {
     let Some(raw) = globals.json.as_deref() else { return Ok(false) };
@@ -196,6 +197,21 @@ pub fn table(term: &Term) -> Table {
     Table::new(term)
 }
 
+/// Write a table, plus the terminal-only `Showing N of M` banner.
+///
+/// `total` is `Option` because the API does not always send `x-total-count`, and a
+/// banner that guessed would be worse than one that only counts what it printed.
+#[cfg(feature = "forgejo")]
+pub fn write_table(
+    globals: &GlobalOpts,
+    term: &Term,
+    t: Table,
+    noun: &str,
+    total: Option<u64>,
+) -> Result<()> {
+    print(globals, &rendered_table(term, t, noun, total))
+}
+
 /// A table plus its banner, as a `String`, so it can be snapshotted.
 pub fn rendered_table(term: &Term, mut t: Table, noun: &str, total: Option<u64>) -> String {
     if term.tty && !t.is_empty() {
@@ -214,7 +230,7 @@ pub fn print(globals: &GlobalOpts, text: &str) -> Result<()> {
 
 /// The empty-list contract: exit 0, an empty table (or `[]`), and a note on a terminal.
 ///
-/// Emptiness is not an error. `if gea mirror list; then` must test reachability, not whether
+/// Emptiness is not an error. `if fjo mirror list; then` must test reachability, not whether
 /// any mirror happens to exist.
 pub fn empty(
     globals: &GlobalOpts,
@@ -234,7 +250,7 @@ pub fn dash(s: &str) -> String {
     if s.trim().is_empty() { "-".to_owned() } else { s.to_owned() }
 }
 
-/// A timestamp as `2026-09-12 14:03` in the reader's own zone, or `-` for Gitea's "unset"
+/// A timestamp as `2026-09-12 14:03` in the reader's own zone, or `-` for Forgejo's "unset"
 /// sentinel.
 ///
 /// Local rather than UTC because the reader is a person deciding whether something happened this
@@ -269,7 +285,7 @@ pub fn when_in(t: Option<forge_core::types::Timestamp>, tz: &jiff::tz::TimeZone)
 
 /// True when prompting is allowed: **both** streams are terminals and nothing disabled it.
 ///
-/// stdin as well as stdout, deliberately. `gea wiki delete x < /dev/null` on a terminal has
+/// stdin as well as stdout, deliberately. `fjo wiki delete x < /dev/null` on a terminal has
 /// nobody to answer the question, and a prompt there hangs until the user works out why.
 pub fn may_prompt(config: &Config, host: Option<&str>) -> bool {
     crate::cmd::support::interact::may_prompt_for(config, host)
@@ -357,7 +373,7 @@ pub fn read_file(path: &str) -> Result<String> {
 pub fn edit(rt: &Runtime, initial: &str, ext: &str) -> Result<String> {
     let argv = editor_argv(rt)?;
     let dir = std::env::temp_dir();
-    let path = dir.join(format!("gea-{}-{}.{ext}", std::process::id(), nonce()));
+    let path = dir.join(format!("{TOOL}-{}-{}.{ext}", std::process::id(), nonce()));
     std::fs::write(&path, initial)?;
 
     let status = std::process::Command::new(&argv[0])
@@ -385,23 +401,25 @@ pub fn edit(rt: &Runtime, initial: &str, ext: &str) -> Result<String> {
     Ok(out?)
 }
 
-/// `GEA_EDITOR` → `gea config get editor` → `VISUAL` → `EDITOR` → `vi`.
+/// `FJO_EDITOR` → `fjo config get editor` → `VISUAL` → `EDITOR` → `vi`.
 ///
 /// Same precedence as `gh`, and the same fallback: an unset `$EDITOR` is the normal state on a
 /// fresh machine, and refusing there would make `-e` unusable for exactly the people most
 /// likely to reach for it.
 fn editor_argv(rt: &Runtime) -> Result<Vec<String>> {
     let from_env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    let spec = from_env("GEA_EDITOR")
+    let spec = from_env(concat!(forge_core::tool_upper!(), "_EDITOR"))
         .or_else(|| rt.config().editor(Some(rt.host().as_str())))
         .or_else(|| from_env("VISUAL"))
         .or_else(|| from_env("EDITOR"))
         .unwrap_or_else(|| default_editor().to_owned());
     let argv = output::pager::split_command(&spec);
     if argv.is_empty() {
-        return Err(usage(
-            "the configured editor is empty; set $EDITOR or `gea config set editor`",
-        ));
+        return Err(usage(concat!(
+            "the configured editor is empty; set $EDITOR or `",
+            forge_core::tool!(),
+            " config set editor`"
+        )));
     }
     Ok(argv)
 }
@@ -437,8 +455,8 @@ pub async fn resolve_user(rt: &Runtime, name: &str) -> Result<String> {
 
 /// The authenticated user's login, by asking the server.
 ///
-/// One `GET /user` every time, on purpose. The login recorded in `hosts.toml` is *gea's name for
-/// a credential*, not a verified identity: a rotated token, or a `$GITEA_TOKEN` exported against
+/// One `GET /user` every time, on purpose. The login recorded in `hosts.toml` is *fjo's name for
+/// a credential*, not a verified identity: a rotated token, or a `$FORGEJO_TOKEN` exported against
 /// a host whose entry names somebody else, and `@me` would quietly resolve to the wrong person.
 /// `times add --user @me` writes a timesheet entry, so that is a wrong row under a real name
 /// rather than a cosmetic slip. The request is also the only thing that proves the token still
@@ -513,13 +531,13 @@ mod tests {
         assert_eq!(dash("main"), "main");
     }
 
-    /// Bug this prevents: rendering Gitea's "unset" sentinel — Go's zero time, or the unix
+    /// Bug this prevents: rendering Forgejo's "unset" sentinel — Go's zero time, or the unix
     /// epoch — as `0001-01-01` or `1970-01-01` in a column.
     #[test]
     fn an_unset_timestamp_renders_as_a_dash() {
         assert_eq!(when(None), "-");
         assert_eq!(when(Some(forge_core::types::Timestamp::default())), "-");
-        // Go's zero time, which is what Gitea actually sends for an unset field.
+        // Go's zero time, which is what Forgejo actually sends for an unset field.
         let go_zero = forge_core::types::Timestamp::from_jiff(
             "0001-01-01T00:00:00Z".parse().expect("a valid instant"),
         );

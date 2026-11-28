@@ -33,6 +33,7 @@ use super::common::{self, Setup};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
+use forge_core::identity::TOOL;
 
 /// Everything `login::run` has already worked out.
 pub struct Ctx<'a> {
@@ -182,7 +183,7 @@ fn open_and_wait(setup: &Setup, ctx: &Ctx<'_>, callback: &Callback, url: &str) -
     // The URL goes out first, and to stderr, whatever happens next. It is the one thing that
     // unblocks a user in every failure mode this function has.
     let mut err = std::io::stderr().lock();
-    let _ = writeln!(err, "Open this URL to authorize fjo:\n\n  {url}\n");
+    let _ = writeln!(err, "Open this URL to authorize {TOOL}:\n\n  {url}\n");
     drop(err);
 
     let browser = setup.config.resolved_browser(Some(ctx.key.as_str()), &SystemEnv);
@@ -209,7 +210,7 @@ fn paste_back(ctx: &Ctx<'_>, url: &str) -> Result<Params> {
     }
 
     let mut err = std::io::stderr().lock();
-    let _ = writeln!(err, "Open this URL to authorize fjo:\n\n  {url}\n");
+    let _ = writeln!(err, "Open this URL to authorize {TOOL}:\n\n  {url}\n");
     let _ = writeln!(
         err,
         "Your browser will then fail to reach 127.0.0.1, which is expected.\n\

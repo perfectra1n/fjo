@@ -34,22 +34,35 @@ use crate::cmd::times::porcelain::{self, BodyOpts, Fields, Machine};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::runtime::Runtime;
+use forge_core::identity::TOOL;
 
 const PAGE_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_WIKI_PAGE);
 const META_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_WIKI_PAGE_META_DATA);
 const COMMIT_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_WIKI_COMMIT);
 
-const LONG_ABOUT: &str = "\
+const LONG_ABOUT: &str = concat!(
+    "\
 Manage wiki pages and revisions.
 
 Pages use Markdown. In a terminal, page content is formatted; piped output
 preserves the original bytes. Select pages by title; spaces and dashes are accepted.
 
-  fjo wiki list
-  fjo wiki view Home
-  fjo wiki create 'Release Process' -F notes.md
-  fjo wiki edit Home -e
-  fjo wiki revisions Home";
+  ",
+    forge_core::tool!(),
+    " wiki list
+  ",
+    forge_core::tool!(),
+    " wiki view Home
+  ",
+    forge_core::tool!(),
+    " wiki create 'Release Process' -F notes.md
+  ",
+    forge_core::tool!(),
+    " wiki edit Home -e
+  ",
+    forge_core::tool!(),
+    " wiki revisions Home"
+);
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -75,15 +88,15 @@ pub enum Cmd {
 }
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Show a wiki page.
 
 Terminal output is formatted and paged. Piped output is the original Markdown
 without a header or added newline.
 
-  fjo wiki view Home
-  fjo wiki view Home > Home.md
-  fjo wiki view Home --sidebar")]
+  ", forge_core::tool!(), " wiki view Home
+  ", forge_core::tool!(), " wiki view Home > Home.md
+  ", forge_core::tool!(), " wiki view Home --sidebar"))]
 pub struct ViewArgs {
     /// Page title, or its dashed form
     #[arg(value_name = "PAGE")]
@@ -103,15 +116,15 @@ pub struct ViewArgs {
 }
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Create a wiki page.
 
 Supply the body with -b, -F (file or - for stdin), or -e ($EDITOR).
 With -e and no title argument, the editor's first line becomes the title.
 
-  fjo wiki create Home -b 'Welcome.'
-  fjo wiki create 'Release Process' -F release.md
-  cat notes.md | fjo wiki create Notes -F -")]
+  ", forge_core::tool!(), " wiki create Home -b 'Welcome.'
+  ", forge_core::tool!(), " wiki create 'Release Process' -F release.md
+  cat notes.md | ", forge_core::tool!(), " wiki create Notes -F -"))]
 pub struct CreateArgs {
     /// Page title
     #[arg(value_name = "TITLE")]
@@ -126,14 +139,14 @@ pub struct CreateArgs {
 }
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Edit a wiki page's content or title.
 
 Renaming without a body option preserves the existing content.
 
-  fjo wiki edit Home -b 'Rewritten.'
-  fjo wiki edit Home -e
-  fjo wiki edit Home --title 'Start Here'")]
+  ", forge_core::tool!(), " wiki edit Home -b 'Rewritten.'
+  ", forge_core::tool!(), " wiki edit Home -e
+  ", forge_core::tool!(), " wiki edit Home --title 'Start Here'"))]
 pub struct EditArgs {
     /// Page to change
     #[arg(value_name = "PAGE")]
@@ -234,7 +247,7 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, slug: &RepoSlug) ->
             rt.term(),
             machine.as_ref(),
             &format!(
-                "{slug} has no wiki pages. `fjo wiki create <title> -b <text>` makes the first \
+                "{slug} has no wiki pages. `{TOOL} wiki create <title> -b <text>` makes the first \
                  one; if the wiki is switched off entirely, enable it in Settings ▸ Units."
             ),
         );
@@ -346,7 +359,7 @@ pub(crate) fn render_page(
     body.push_str(&markdown::render(content, term));
     if commit_count > 0 {
         body.push_str(&format!(
-            "\n{commit_count} revision{} — `fjo wiki revisions {}`\n",
+            "\n{commit_count} revision{} — `{TOOL} wiki revisions {}`\n",
             if commit_count == 1 { "" } else { "s" },
             shell_word(title)
         ));
@@ -407,10 +420,12 @@ async fn create(
             (t.clone(), content)
         }
         (None, false) => {
-            return Err(porcelain::usage(
-                "name the page: `fjo wiki create <TITLE>`, or use -e and make the first line of \
-                 the buffer the title",
-            ));
+            return Err(porcelain::usage(concat!(
+                "name the page: `",
+                forge_core::tool!(),
+                " wiki create <TITLE>`, or use -e and make the first line of \
+                 the buffer the title"
+            )));
         }
     };
 
@@ -451,9 +466,15 @@ async fn edit(
         message: Some(args.message.clone().unwrap_or_else(|| {
             format!("Update {}", args.title.as_deref().unwrap_or(&current.title))
         })),
-        // Omitted means "keep unchanged": the field is only a rename, and sending an empty
-        // string for it says the same thing the long way round.
+        // Forgejo: omitted means "keep unchanged". The field is only a rename, and sending an
+        // empty string for it says the same thing the long way round.
+        #[cfg(feature = "forgejo")]
         title: args.title.clone(),
+        // Gitea: never omitted, though the spec marks it optional. An absent title renamed the
+        // page to `unnamed` on Gitea 1.27, and Gitea 28 rejects it with `422 [Title]: Required`.
+        // Not renaming means resending the title the page already has.
+        #[cfg(feature = "gitea")]
+        title: Some(args.title.clone().unwrap_or_else(|| current.title.clone())),
     };
     let page = api
         .repo()
@@ -632,13 +653,13 @@ fn explain(e: Error, slug: &RepoSlug, page: Option<&str>) -> Error {
         ErrorKind::ResourceNotFound { .. } | ErrorKind::RouteNotFound { .. } => {
             Error::new(ErrorKind::Usage(match page {
                 Some(p) => format!(
-                    "{slug} has no wiki page {p:?} — check `fjo wiki list`. If the list is also \
+                    "{slug} has no wiki page {p:?} — check `{TOOL} wiki list`. If the list is also \
                      empty, the repository's wiki may be switched off (Settings ▸ Units ▸ Wiki), \
                      or this may be a mirror whose wiki was never cloned."
                 ),
                 None => format!(
                     "{slug} has no wiki. Enable it in Settings ▸ Units ▸ Wiki, or check \
-                     `fjo repo view --json has_wiki`."
+                     `{TOOL} repo view --json has_wiki`."
                 ),
             }))
         }

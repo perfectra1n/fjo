@@ -1,5 +1,5 @@
 //! Shared plumbing for the Forgejo-native groups (`times`, `stopwatch`, `wiki`, `mirror`,
-//! `quota`, `package`, `nodeinfo`).
+//! `package`, `nodeinfo`, and on Forgejo `quota`).
 //!
 //! It lives under `times` for a mechanical reason that has since expired: `cmd/mod.rs` was frozen
 //! while several waves of work ran in parallel, so a neutral `cmd/support.rs` could not be
@@ -42,6 +42,7 @@ use crate::runtime::Runtime;
 pub use crate::cmd::support::{
     banner, item_cap as item_limit, note, to_value as json_of, usage, writer,
 };
+use forge_core::identity::TOOL;
 
 // -------------------------------------------------------------------------------- field tables
 
@@ -198,8 +199,9 @@ pub fn table(term: &Term) -> Table {
 
 /// Write a table, plus the terminal-only `Showing N of M` banner.
 ///
-/// `total` is `Option` because the Forgejo API does not always send `x-total-count`, and a
+/// `total` is `Option` because the API does not always send `x-total-count`, and a
 /// banner that guessed would be worse than one that only counts what it printed.
+#[cfg(feature = "forgejo")]
 pub fn write_table(
     globals: &GlobalOpts,
     term: &Term,
@@ -371,7 +373,7 @@ pub fn read_file(path: &str) -> Result<String> {
 pub fn edit(rt: &Runtime, initial: &str, ext: &str) -> Result<String> {
     let argv = editor_argv(rt)?;
     let dir = std::env::temp_dir();
-    let path = dir.join(format!("fjo-{}-{}.{ext}", std::process::id(), nonce()));
+    let path = dir.join(format!("{TOOL}-{}-{}.{ext}", std::process::id(), nonce()));
     std::fs::write(&path, initial)?;
 
     let status = std::process::Command::new(&argv[0])
@@ -406,16 +408,18 @@ pub fn edit(rt: &Runtime, initial: &str, ext: &str) -> Result<String> {
 /// likely to reach for it.
 fn editor_argv(rt: &Runtime) -> Result<Vec<String>> {
     let from_env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    let spec = from_env("FJO_EDITOR")
+    let spec = from_env(concat!(forge_core::tool_upper!(), "_EDITOR"))
         .or_else(|| rt.config().editor(Some(rt.host().as_str())))
         .or_else(|| from_env("VISUAL"))
         .or_else(|| from_env("EDITOR"))
         .unwrap_or_else(|| default_editor().to_owned());
     let argv = output::pager::split_command(&spec);
     if argv.is_empty() {
-        return Err(usage(
-            "the configured editor is empty; set $EDITOR or `fjo config set editor`",
-        ));
+        return Err(usage(concat!(
+            "the configured editor is empty; set $EDITOR or `",
+            forge_core::tool!(),
+            " config set editor`"
+        )));
     }
     Ok(argv)
 }
