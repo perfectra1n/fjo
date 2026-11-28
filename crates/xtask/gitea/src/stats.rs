@@ -33,7 +33,7 @@ use crate::Result;
 use crate::swagger::{ParamIn, Spec};
 
 /// The version these expectations were verified against.
-pub const EXPECTED_VERSION: &str = "28.3.0";
+pub const EXPECTED_VERSION: &str = "28.4.0";
 
 pub struct Stats {
     pub paths: usize,
@@ -55,7 +55,7 @@ pub struct Stats {
     pub tag_counts: BTreeMap<String, usize>,
 }
 
-/// The independently verified counts for Gitea v28.3.0 (unchanged since v28.1.0).
+/// The independently verified counts for Gitea v28.4.0.
 struct Expected {
     paths: usize,
     operations: usize,
@@ -87,7 +87,7 @@ const EXPECTED: Expected = Expected {
     date_time_props: 105,
     int64_props: 179,
     uint64_props: 2,
-    defs_with_required: 43,
+    defs_with_required: 44,
     polymorphism: 0,
     tag_counts: &[
         ("admin", 33),
@@ -295,7 +295,7 @@ paths                342      operations         537      definitions        225
 tags                   9      path params       1091      query params       443
 body params          140      formData params      3      enum properties     42
 date-time props      105      int64 props        179      uint64 props         2
-defs with required    43      allOf/oneOf/anyOf/not/discriminator   0
+defs with required    44      allOf/oneOf/anyOf/not/discriminator   0
 ";
 
     fn known_good() -> Stats {

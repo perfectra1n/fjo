@@ -198,7 +198,7 @@ async fn inline_comments(
             // The other side is left out rather than sent as 0, which is what the API reads an
             // absent position as.
             Ok(CreatePullReviewComment {
-                path: Some(c.path.clone()),
+                path: c.path.clone(),
                 body: Some(c.body.clone()),
                 new_position: new_side.then_some(c.line),
                 old_position: (!new_side).then_some(c.line),
