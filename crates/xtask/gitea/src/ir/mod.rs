@@ -31,7 +31,7 @@ use types::{Mime, Presence, RustType};
 
 #[derive(Debug, Serialize)]
 pub struct Ir {
-    /// Gitea version the spec came from, e.g. `1.27.2`.
+    /// Forgejo version the spec came from, e.g. `16.0.4`.
     pub spec_version: String,
     /// sha256 of the canonical spec JSON. Stamped into every generated file header so that
     /// "which spec produced this line" is answerable from the tree — a timestamp or a hostname
@@ -47,7 +47,7 @@ pub struct Ir {
     pub cyclic_models: BTreeSet<String>,
 }
 
-/// A layer-2 command group: `gea raw <name> <command>`.
+/// A layer-2 command group: `fjo raw <name> <command>`.
 #[derive(Debug, Serialize)]
 pub struct Group {
     pub name: String,
@@ -80,7 +80,7 @@ pub enum ModelKind {
     /// A `type: object` with no properties: `ForgeLike`, `ForgeOutbox`. There is nothing to
     /// type, so `serde_json::Value` is the honest answer.
     FreeForm,
-    /// A definition that is a named string type — Gitea's Go `type StateType string`. The
+    /// A definition that is a named string type — Forgejo's Go `type StateType string`. The
     /// spec carries no variants, so they come from `overrides.toml [enum_values]`.
     OpenEnum(String),
     /// An untagged `One(T) / Many(Vec<T>)` enum, synthesized from `overrides.toml
@@ -153,7 +153,7 @@ pub struct Operation {
     pub pagination: Pagination,
     /// The token scope this operation needs, e.g. `write:repository`. Feeds the
     /// `InsufficientScope` error message, which has to name a scope the user can actually
-    /// create — Gitea scopes are fixed at token creation time.
+    /// create — Forgejo scopes are fixed at token creation time.
     pub scope: Option<String>,
     pub doc: Doc,
     /// `Some(note)` when the spec marks the operation deprecated.
@@ -170,7 +170,7 @@ pub enum PathEncoding {
     /// from an owner literally named `a/b`.
     Segment,
     /// `/` is preserved. For parameters that legitimately contain a path — get this wrong and
-    /// `gea raw repo get-contents o r src/main.rs` 404s with no hint why.
+    /// `fjo raw repo get-contents o r src/main.rs` 404s with no hint why.
     PathLike,
 }
 

@@ -33,11 +33,11 @@
 //!
 //! ```text
 //! EditIssueOption { title: String, body: String, ... }   // DefaultPlain, no skip_serializing_if
-//! gea issue edit 42 --title "new title"
+//! fjo issue edit 42 --title "new title"
 //!   => PATCH {"title":"new title","body":"","ref":"","milestone":0, ...}
 //! ```
 //!
-//! Gitea applies a PATCH field-by-field, so every field the user did not mention is
+//! Forgejo applies a PATCH field-by-field, so every field the user did not mention is
 //! overwritten with its zero value: the issue body is erased, the milestone is cleared. The
 //! request never looked wrong and nothing errored.
 //!
@@ -48,7 +48,7 @@
 //!
 //! ## `uint64` is a Go-ism
 //!
-//! `format: uint64` is not valid Swagger 2.0; Gitea emits it for two `PullReviewComment`
+//! `format: uint64` is not valid Swagger 2.0; Forgejo emits it for two `PullReviewComment`
 //! fields because Go's type is `uint64`. Mapping it to `u64` with a lenient deserializer is
 //! more honest than pretending it is an `i64`.
 
@@ -235,7 +235,7 @@ impl Mime {
 
 /// Maps a non-body parameter's `type`/`format` pair to a Rust type.
 ///
-/// Parameters never become models: Swagger 2.0 forbids `$ref` outside `body`, and Gitea's
+/// Parameters never become models: Swagger 2.0 forbids `$ref` outside `body`, and Forgejo's
 /// query parameters are all scalars or arrays of scalars.
 pub fn scalar(ty: Option<&str>, format: Option<&str>) -> RustType {
     match (ty, format) {
@@ -308,7 +308,7 @@ mod tests {
     #[test]
     fn a_request_body_field_is_optional_so_an_unset_field_is_omitted() {
         // The PATCH-overwrite bug. Under the response policy these are all `DefaultPlain`, and
-        // a `String` field the caller never touched serializes as `""` — which Gitea applies,
+        // a `String` field the caller never touched serializes as `""` — which Forgejo applies,
         // blanking the issue body nobody asked to change.
         for ty in [
             RustType::String,

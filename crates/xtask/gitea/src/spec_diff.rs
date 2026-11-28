@@ -1,17 +1,18 @@
-//! `cargo xtask spec-diff --tag v1.27.3` / `--branch main` / `--file path.json`.
+//! `cargo xtask spec-diff --tag v16.0.5` / `--branch forgejo` / `--file path.json`
+//! (the examples are Forgejo's; Gitea's development branch is `main`).
 //!
 //! A *semantic* diff between the vendored spec and an upstream one, rendered as Markdown.
 //!
 //! The left-hand side defaults to the vendored spec and can be moved with `--baseline-tag`,
 //! `--baseline-branch` or `--baseline-file`. That is what answers the question the vendored
-//! comparison cannot: `--baseline-tag v1.27.3 --branch main` reports what is on upstream's
+//! comparison cannot: `--baseline-tag v16.0.5 --branch forgejo` reports what is on upstream's
 //! development branch **and in no release yet**. A change in that report is a preview; a
-//! change in `--tag v1.27.3` is already shipped and a bump will bring it in. Same report,
+//! change in `--tag v16.0.5` is already shipped and a bump will bring it in. Same report,
 //! opposite meanings, and the spec-drift workflow labels the issue with both.
 //! `git diff` on two 850 KB JSON files answers "did anything change"; this answers the
 //! question a maintainer actually has — *which operations changed, and did a response shape
 //! move* — because a changed response is what turns into a deserialization failure or a
-//! silently-dropped field in `gitea-model`.
+//! silently-dropped field in the model crate.
 //!
 //! The upstream document goes through exactly the same [`crate::update_spec::canonicalize`]
 //! step as the vendored one, with the vendored version substituted, so `info.version` and
@@ -41,11 +42,11 @@ pub const DRIFT_EXIT_CODE: u8 = 3;
 /// Where the upstream document comes from.
 #[derive(Debug, Clone)]
 pub enum Source {
-    /// A Gitea release tag, e.g. `v1.27.3`.
+    /// A release tag, e.g. `v16.0.5`.
     Tag(String),
-    /// A Gitea branch, e.g. `main` (the development branch) or `release/v1.27`.
+    /// A branch, e.g. Forgejo's `forgejo` or Gitea's `main` (the development branches).
     Branch(String),
-    /// An already-fetched upstream document (either layout) or canonical JSON on disk.
+    /// An already-fetched upstream document, or canonical JSON, on disk.
     File(PathBuf),
 }
 
@@ -88,7 +89,7 @@ impl Report {
 
     /// The Markdown document. `old` and `new` name the two sides in the header.
     pub fn render(&self, old: &Side, new: &Side) -> String {
-        let mut md = String::from("# Gitea API spec drift\n\n");
+        let mut md = String::from(concat!("# ", forge!(), " API spec drift\n\n"));
         md.push_str("| side | source | sha256 (canonical) |\n|---|---|---|\n");
         md.push_str(&format!("| {} | {} | `{}` |\n", old.role, old.label, old.sha256));
         md.push_str(&format!("| {} | {} | `{}` |\n\n", new.role, new.label, new.sha256));
@@ -619,9 +620,9 @@ fn fetch_side(source: &Source, role: &str, version: &str) -> Result<(String, Sid
         (_, None) => bail!("{source:?} has neither a URL nor a path"),
     };
 
-    // An upstream document in either layout, or an already-canonical JSON document, is
-    // accepted, so a report can be reproduced offline from a saved file. Only an upstream
-    // document carries placeholders or sentinels, and only then does that layout's guard apply.
+    // Either an upstream document or an already-canonical JSON document is accepted, so a
+    // report can be reproduced offline from a saved file. Only an upstream document carries
+    // placeholders (or, from Gitea 28, sentinels), and only then does its guard apply.
     if crate::update_spec::is_upstream(&text) {
         crate::update_spec::check_upstream(&text)?;
     }
@@ -633,7 +634,7 @@ fn fetch_side(source: &Source, role: &str, version: &str) -> Result<(String, Sid
 /// Diffs `source` against `baseline`, or against the vendored spec when `baseline` is `None`.
 ///
 /// A baseline is what makes the three-way question answerable: `--baseline-tag <latest>
-/// --branch main` reports exactly what exists on the development branch and in no release
+/// --branch <development branch>` reports exactly what exists on the development branch and in no release
 /// yet, which is the difference between "wait" and "there is a bump to take".
 pub fn run(
     root: &Path,
@@ -696,7 +697,7 @@ mod tests {
     fn base() -> Value {
         json!({
             "swagger": "2.0",
-            "info": {"title": "t", "version": "1.27.2"},
+            "info": {"title": "t", "version": "16.0.4"},
             "basePath": "/api/v1",
             "paths": {
                 "/repos/{owner}/{repo}": {
@@ -738,10 +739,10 @@ mod tests {
         let r = diff(&base(), &base());
         assert!(!r.has_drift());
         assert_eq!(r, Report::default());
-        let md = r.render(&side("vendored v1.27.2"), &side("gitea@abc"));
+        let md = r.render(&side("vendored v16.0.4"), &side("forgejo@abc"));
         assert!(md.contains("No differences"), "{md}");
-        assert!(md.contains("vendored v1.27.2"), "{md}");
-        assert!(md.contains("gitea@abc"), "{md}");
+        assert!(md.contains("vendored v16.0.4"), "{md}");
+        assert!(md.contains("forgejo@abc"), "{md}");
     }
 
     #[test]
@@ -922,14 +923,28 @@ mod tests {
 
     #[test]
     fn source_urls_point_at_tag_or_branch() {
-        assert_eq!(
-            Source::Tag("v1.27.3".into()).url().unwrap(),
-            "https://raw.githubusercontent.com/go-gitea/gitea/refs/tags/v1.27.3/templates/swagger/v1_json.tmpl"
-        );
-        assert_eq!(
-            Source::Branch("main".into()).url().unwrap(),
-            "https://raw.githubusercontent.com/go-gitea/gitea/refs/heads/main/templates/swagger/v1-swagger.generated.json"
-        );
+        #[cfg(feature = "forgejo")]
+        {
+            assert_eq!(
+                Source::Tag("v16.0.5".into()).url().unwrap(),
+                "https://codeberg.org/forgejo/forgejo/raw/tag/v16.0.5/templates/swagger/v1_json.tmpl"
+            );
+            assert_eq!(
+                Source::Branch("forgejo".into()).url().unwrap(),
+                "https://codeberg.org/forgejo/forgejo/raw/branch/forgejo/templates/swagger/v1_json.tmpl"
+            );
+        }
+        #[cfg(feature = "gitea")]
+        {
+            assert_eq!(
+                Source::Tag("v1.27.3".into()).url().unwrap(),
+                "https://raw.githubusercontent.com/go-gitea/gitea/refs/tags/v1.27.3/templates/swagger/v1_json.tmpl"
+            );
+            assert_eq!(
+                Source::Branch("main".into()).url().unwrap(),
+                "https://raw.githubusercontent.com/go-gitea/gitea/refs/heads/main/templates/swagger/v1-swagger.generated.json"
+            );
+        }
         assert!(Source::File("x".into()).url().is_none());
     }
 
@@ -937,13 +952,13 @@ mod tests {
     fn the_header_table_labels_each_side_by_its_role() {
         // Without this the release-vs-branch report would announce a release tag as the
         // "vendored" spec, which is the exact confusion the baseline exists to remove.
-        let mut old = side("tag `v1.27.3`");
+        let mut old = side("tag `v16.0.5`");
         old.role = "baseline".to_owned();
-        let mut new = side("branch `gitea`");
+        let mut new = side("branch `forgejo`");
         new.role = "upstream".to_owned();
         let md = Report::default().render(&old, &new);
-        assert!(md.contains("| baseline | tag `v1.27.3` |"), "{md}");
-        assert!(md.contains("| upstream | branch `gitea` |"), "{md}");
+        assert!(md.contains("| baseline | tag `v16.0.5` |"), "{md}");
+        assert!(md.contains("| upstream | branch `forgejo` |"), "{md}");
         assert!(!md.contains("| vendored |"), "{md}");
     }
 
@@ -966,7 +981,7 @@ mod tests {
 
     #[test]
     fn run_against_the_vendored_template_itself_reports_no_drift() {
-        // The vendored `spec/gitea/v1_json.tmpl` is exactly what `update-spec` fetched, so feeding
+        // The vendored upstream document is exactly what `update-spec` fetched, so feeding
         // it back through `--file` must canonicalize to the committed JSON byte-for-byte.
         let root = crate::workspace_root();
         let dir = tempfile::tempdir().unwrap();

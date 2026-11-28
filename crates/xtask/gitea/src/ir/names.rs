@@ -1,7 +1,7 @@
 //! Name mangling. **The single source of truth for every generated name.**
 //!
 //! Everything downstream reads names from here: the clap command in layer 2, the SDK function
-//! it dispatches to, the module both live in, and the `spec/gitea/name-lock.toml` entry that makes
+//! it dispatches to, the module both live in, and the `spec/<forge>/name-lock.toml` entry that makes
 //! the pair a versioned contract. Nothing else is allowed to do string casing — if two places
 //! independently kebab-cased an `operationId`, they would agree today and disagree after the
 //! first spec bump, and the symptom would be a layer-2 flag that no longer matches the
@@ -11,16 +11,16 @@
 //!
 //! 1. Normalize the `operationId` to a word list ([`words`]). This is what makes
 //!    `repoCreatePullRequest` and `ListActionRuns` normalize identically — the spec mixes 490
-//!    camelCase ids with 11 PascalCase ones, and downstream must not be able to tell.
+//!    camelCase ids with a few PascalCase ones, and downstream must not be able to tell.
 //! 2. An `overrides.toml [op."<id>"]` entry wins outright.
 //! 3. Else, if word 0 is a known group prefix, it is the group and the rest is the command.
-//!    Gitea's ids are overwhelmingly `<group><Verb><Noun>`, so this covers most of the 482.
+//!    The ids are overwhelmingly `<group><Verb><Noun>`, so this covers nearly all of them.
 //! 4. Else the group comes from `tags[0]` through a fixed map.
 //! 5. `command = kebab(rest)`, `fn_name = snake(rest)`, `module = snake(group)`.
 //!
 //! ## Collisions are fatal
 //!
-//! [`check_unique`] asserts 482 unique `(module, fn_name)` and 482 unique `(group, command)`.
+//! [`check_unique`] asserts every `(module, fn_name)` and every `(group, command)` is unique.
 //! A collision is a hard error naming both `operationId`s and the exact `overrides.toml` entry
 //! to add. It is never auto-disambiguated: a generator that quietly appends a `_2` produces a
 //! public command name nobody chose, and the next spec bump can move the `_2` to the other
@@ -32,12 +32,13 @@ use std::fmt;
 use serde::Serialize;
 
 use crate::Result;
+use crate::forge::{FORGE, OVERRIDES_PATH, TOOL};
 use crate::overrides::Overrides;
 
 /// A word 0 that identifies the group directly.
 ///
 /// Kept as a fixed list rather than "any word that matches a tag" because it must be stable:
-/// if a future Gitea added an `issue` tag, "derive prefixes from tags" would silently start
+/// if a future Forgejo added an `issue` tag, "derive prefixes from tags" would silently start
 /// grouping operations differently.
 pub const GROUP_PREFIXES: [&str; 12] = [
     "activitypub",
@@ -56,7 +57,7 @@ pub const GROUP_PREFIXES: [&str; 12] = [
 
 /// `tags[0]` → group, for the operations whose id carries no group prefix.
 ///
-/// Gitea's tag vocabulary is the long form (`repository`, `organization`); the CLI's is the
+/// Forgejo's tag vocabulary is the long form (`repository`, `organization`); the CLI's is the
 /// short one, because that is what people type.
 pub const TAG_GROUPS: [(&str, &str); 10] = [
     ("activitypub", "activitypub"),
@@ -129,7 +130,7 @@ fn is_valid_ident(s: &str) -> bool {
         && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
-/// Keywords that `r#` can escape. Gitea has fields named `type` and `ref`, so this is not
+/// Keywords that `r#` can escape. Forgejo has fields named `type` and `ref`, so this is not
 /// hypothetical.
 const RAW_ESCAPABLE_KEYWORDS: [&str; 47] = [
     "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "do", "dyn",
@@ -257,7 +258,7 @@ fn sanitize(s: &str) -> Ident {
 /// The four names one operation contributes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OpName {
-    /// Layer-2 group, as typed: `gea raw <group> <command>`.
+    /// Layer-2 group, as typed: `fjo raw <group> <command>`.
     pub group: String,
     /// Layer-2 command, kebab-case.
     pub command: String,
@@ -299,7 +300,7 @@ pub fn op_name(op_id: &str, tags: &[String], overrides: &Overrides) -> Result<Op
             let Some((_, group)) = TAG_GROUPS.iter().find(|(t, _)| *t == tag) else {
                 bail!(
                     "operationId {op_id:?} has no group prefix and its tag {tag:?} is not in \
-                 names::TAG_GROUPS.\n  Either add the tag to TAG_GROUPS (if Gitea grew a new \
+                 names::TAG_GROUPS.\n  Either add the tag to TAG_GROUPS (if {FORGE} grew a new \
                  route group) or pin the operation explicitly:\n\n    \
                  [op.{op_id}]\n    group = \"...\"\n    command = \"...\"\n"
                 );
@@ -351,7 +352,7 @@ pub fn check_unique(names: &[(String, OpName)]) -> Result<()> {
     for ((group, command), ids) in &by_command {
         if ids.len() > 1 {
             report.push_str(&collision_note(
-                &format!("command `gea raw {group} {command}`"),
+                &format!("command `{TOOL} raw {group} {command}`"),
                 ids,
                 names,
             ));
@@ -377,7 +378,7 @@ fn collision_note(what: &str, ids: &[&str], names: &[(String, OpName)]) -> Strin
             None => s.push_str(&format!("    {id}\n")),
         }
     }
-    s.push_str("  resolve by pinning all but one in crates/xtask/src/overrides.toml:\n");
+    s.push_str(&format!("  resolve by pinning all but one in {OVERRIDES_PATH}:\n"));
     for id in ids {
         s.push_str(&format!("\n    [op.{id}]\n    group = \"...\"\n    command = \"...\"\n"));
     }
@@ -399,7 +400,7 @@ mod tests {
     #[test]
     fn pascal_and_camel_normalize_identically() {
         // The whole reason `words` lowercases a leading capital. If Pascal and camel ids
-        // produced different word lists, the 11 PascalCase operations would need bespoke
+        // produced different word lists, the PascalCase operations would need bespoke
         // handling everywhere downstream instead of in one override table.
         assert_eq!(words("listActionRuns"), words("ListActionRuns"));
         assert_eq!(words("repoCreatePullRequest"), ["repo", "create", "pull", "request"]);
@@ -426,10 +427,31 @@ mod tests {
         assert_eq!(words("status_types"), ["status", "types"]);
     }
 
-    /// Goldens for all 11 PascalCase operationIds. These are public command names; if one
-    /// changes, `spec/gitea/name-lock.toml` must change too, and that is a reviewed breaking change.
+    /// Goldens for the PascalCase operationIds (Forgejo: all 16 as of v16; Gitea: all 11). These
+    /// are public command names; if one changes, `spec/<forge>/name-lock.toml` must change too,
+    /// and that is a reviewed breaking change.
     #[test]
-    fn all_eleven_pascal_case_ids_land_where_intended() {
+    fn all_pascal_case_ids_land_where_intended() {
+        #[cfg(feature = "forgejo")]
+        let expected: [(&str, &str, &str, &str); 16] = [
+            ("ListActionRuns", "run", "list", "list"),
+            ("ActionRun", "run", "view", "view"),
+            ("CancelActionRun", "run", "cancel", "cancel"),
+            ("DeleteActionRun", "run", "delete", "delete"),
+            ("ListActionRunJobs", "run", "jobs", "jobs"),
+            ("ListActionRunArtifacts", "run", "artifacts", "artifacts"),
+            ("ListActionArtifacts", "artifact", "list", "list"),
+            ("GetActionArtifact", "artifact", "view", "view"),
+            ("DeleteActionArtifact", "artifact", "delete", "delete"),
+            ("DownloadActionArtifact", "artifact", "download", "download"),
+            ("ListActionTasks", "task", "list", "list"),
+            ("DispatchWorkflow", "workflow", "dispatch", "dispatch"),
+            ("GetBlob", "git", "blob", "blob"),
+            ("GetBlobs", "git", "blobs", "blobs"),
+            ("GetTree", "git", "tree", "tree"),
+            ("GetAnnotatedTag", "git", "annotated-tag", "annotated_tag"),
+        ];
+        #[cfg(feature = "gitea")]
         let expected: [(&str, &str, &str, &str); 11] = [
             ("GetWorkflowRun", "run", "view", "view"),
             ("ListActionTasks", "task", "list", "list"),
@@ -488,7 +510,7 @@ mod tests {
 
     #[test]
     fn keywords_become_raw_identifiers() {
-        // Gitea has fields named `type` and `ref`. Without `r#`, the models emitter produces
+        // Forgejo has fields named `type` and `ref`. Without `r#`, the models emitter produces
         // 42k lines that do not compile, and the first error points at a struct field.
         assert_eq!(ident_snake("type").to_string(), "r#type");
         assert_eq!(ident_snake("ref").to_string(), "r#ref");
@@ -517,7 +539,7 @@ mod tests {
 
     #[test]
     fn collision_detector_names_both_operations_and_the_fix() {
-        // Fed a synthetic collision: two operations that both want `gea raw repo get`. The
+        // Fed a synthetic collision: two operations that both want `fjo raw repo get`. The
         // real spec has none, which is exactly why this has to be tested synthetically —
         // otherwise the detector is dead code that nobody has ever seen run.
         let dup = OpName {
@@ -533,7 +555,10 @@ mod tests {
         assert!(err.contains("repoGet"), "must name the first offender: {err}");
         assert!(err.contains("repoFetch"), "must name the second offender: {err}");
         assert!(err.contains("[op.repoGet]"), "must paste the fix: {err}");
-        assert!(err.contains("gea raw repo get"), "must name the colliding command: {err}");
+        assert!(
+            err.contains(concat!(tool!(), " raw repo get")),
+            "must name the colliding command: {err}"
+        );
         assert!(err.contains("repo::get"), "must name the colliding function: {err}");
     }
 

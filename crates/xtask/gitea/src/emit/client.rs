@@ -1,15 +1,15 @@
-//! The `client` emitter: [`Ir::operations`] → `crates/gitea-client/src/generated/{ops,query}/**`.
+//! The `client` emitter: [`Ir::operations`] → `crates/<forge>-client/src/generated/{ops,query}/**`.
 //!
 //! # Every generated `fn` is concrete. No generics, anywhere, ever.
 //!
 //! This is the rule the whole emitter is organised around, and it is a compile-time budget
-//! decision rather than a style preference. There are 482 operations. A single generic parameter
+//! decision rather than a style preference. There are over 500 operations. A single generic parameter
 //! — `body: &impl Serialize`, or a `T: DeserializeOwned` return — monomorphises per operation
 //! *and* per call site, so the cost of 42k generated lines stops being linear in the line count
-//! and starts being linear in how much code uses it. `gea` alone would instantiate the same
+//! and starts being linear in how much code uses it. `fjo` alone would instantiate the same
 //! machinery hundreds of times.
 //!
-//! So every polymorphic thing lives in hand-written `gitea-core`: `Client::json` is generic,
+//! So every polymorphic thing lives in hand-written `forge_core`: `Client::json` is generic,
 //! `create_pull_request` is not. Concretely, that means:
 //!
 //! - Request bodies are `&forge_model::CreatePullRequestOption`, never `impl Serialize`.
@@ -56,6 +56,7 @@ use quote::quote;
 
 use super::{GeneratedFile, MAX_LINES, render};
 use crate::Result;
+use crate::forge::{FORGE, FORGE_LOWER, OVERRIDES_PATH, XTASK_SRC};
 use crate::ir::doc::Doc;
 use crate::ir::names::{Ident as IrIdent, ident_pascal};
 use crate::ir::paths::Chunk;
@@ -63,10 +64,10 @@ use crate::ir::types::{Mime, RustType};
 use crate::ir::{Group, Ir, Operation, Pagination, Param, PathEncoding};
 use crate::swagger::HttpMethod;
 
-const OPS_ROOT: &str = "crates/gitea-client/src/generated/ops";
-const QUERY_ROOT: &str = "crates/gitea-client/src/generated/query";
+const OPS_ROOT: &str = concat!("crates/", forge_lower!(), "-client/src/generated/ops");
+const QUERY_ROOT: &str = concat!("crates/", forge_lower!(), "-client/src/generated/query");
 /// The one-constant module naming the spec this tree was generated from.
-const SPEC_FILE: &str = "crates/gitea-client/src/generated/spec.rs";
+const SPEC_FILE: &str = concat!("crates/", forge_lower!(), "-client/src/generated/spec.rs");
 
 /// Line budget one file aims for, deliberately under [`MAX_LINES`].
 ///
@@ -115,7 +116,7 @@ pub fn emit(ir: &Ir) -> Result<Vec<GeneratedFile>> {
 
 struct Ctx<'a> {
     ir: &'a Ir,
-    /// Definition name → the Rust type name `gitea-model` exports it under.
+    /// Definition name → the Rust type name the model crate exports it under.
     models: BTreeMap<&'a str, &'a IrIdent>,
     /// Open-enum type names, so a response referring to one can be spelled.
     enums: BTreeSet<&'a str>,
@@ -134,7 +135,7 @@ impl<'a> Ctx<'a> {
                     bail!(
                         "{}: path parameter {:?} mangles to `{}`, which is the name the generated \
                          signature gives one of its own arguments ({}). Rename it in \
-                         crates/xtask/src/overrides.toml; otherwise the generated body would read \
+                         {OVERRIDES_PATH}; otherwise the generated body would read \
                          the wrong value.",
                         op.op_id,
                         p.wire,
@@ -175,22 +176,31 @@ impl<'a> Ctx<'a> {
     ///
     /// Generated rather than hand-written for the reason every constant that restates a fact
     /// should be: the value comes from the same `Ir` that stamps every banner in this tree, so
-    /// it cannot drift from `spec/lock.toml` the way a hand-maintained `const` would.
+    /// it cannot drift from the spec's `lock.toml` the way a hand-maintained `const` would.
     ///
-    /// It lives here and not in `gitea-core` because core is deliberately spec-agnostic, and
+    /// It lives here and not in `forge_core` because core is deliberately spec-agnostic, and
     /// because the only drift-proof spelling available there — `include_str!` of
-    /// `spec/lock.toml` — reads a file outside the package root, which `cargo package` drops.
-    /// That would break publishing; `gea` gets away with the same trick only because it is
+    /// that `lock.toml` — reads a file outside the package root, which `cargo package` drops.
+    /// That would break publishing; `fjo` gets away with the same trick only because it is
     /// `publish = false`.
     fn spec_module(&self) -> TokenStream {
         let version = &self.ir.spec_version;
         let sha = &self.ir.spec_sha256;
+        // The forge's name is spliced into the docs as a literal, so the output reads exactly
+        // as if it had been written out for this forge.
+        let about = concat!(" The ", forge!(), " API description this crate was generated from.");
+        let release = format!(
+            " The {FORGE} release the vendored API description came from, e.g. `{}`.",
+            crate::spec::EXAMPLE_TAG.trim_start_matches('v')
+        );
+        let tracks =
+            concat!(" This crate tracks exactly one ", forge!(), " version. Reporting it — in a");
         quote! {
-            #![doc = " The Gitea API description this crate was generated from."]
+            #![doc = #about]
 
-            #[doc = " The Gitea release the vendored API description came from, e.g. `1.27.2`."]
+            #[doc = #release]
             #[doc = ""]
-            #[doc = " This crate tracks exactly one Gitea version. Reporting it — in a"]
+            #[doc = #tracks]
             #[doc = " `User-Agent`, in `--version`, in a bug report — is the difference between"]
             #[doc = " \"the server rejected this\" and \"the server is newer than this client\"."]
             pub const SPEC_VERSION: &str = #version;
@@ -287,7 +297,7 @@ impl<'a> Ctx<'a> {
             let Some(c) = op.command.chars().next().filter(char::is_ascii_alphabetic) else {
                 bail!(
                     "command {:?} does not start with an ASCII letter, so it cannot be keyed to a \
-                     letter file. Pin the operation's name in crates/xtask/src/overrides.toml.",
+                     letter file. Pin the operation's name in {OVERRIDES_PATH}.",
                     op.command
                 );
             };
@@ -308,7 +318,7 @@ impl<'a> Ctx<'a> {
             bail!(
                 "{stem}.rs would be {lines} lines, over the {MAX_LINES}-line review cap, even \
                  after splitting the {:?} group by the command's first letter. Add a `sub_bucket` \
-                 rule for it in crates/xtask/src/ir/lower.rs rather than raising the cap: the \
+                 rule for it in {XTASK_SRC}/ir/lower.rs rather than raising the cap: the \
                  point of committing generated code is that its diff is reviewable.",
                 g.name
             );
@@ -355,11 +365,21 @@ impl<'a> Ctx<'a> {
             });
         }
 
+        let grouped = concat!(
+            " One typed method per API operation, grouped the way `",
+            tool!(),
+            "` groups commands."
+        );
+        let polymorphism = concat!(
+            " All polymorphism lives in hand-written `",
+            forge_lower!(),
+            "_core::http`. See the emitter"
+        );
         Ok(quote! {
-            #![doc = " One typed method per API operation, grouped the way `gea` groups commands."]
+            #![doc = #grouped]
             #![doc = ""]
             #![doc = " Every method here is concrete: no type parameters, no `impl Trait` arguments."]
-            #![doc = " All polymorphism lives in hand-written `gitea_core::http`. See the emitter"]
+            #![doc = #polymorphism]
             #![doc = " docs in `crates/xtask/src/emit/client.rs` for why that is load-bearing."]
 
             #mods
@@ -481,7 +501,11 @@ impl<'a> Ctx<'a> {
                 &[
                     " Every item, as a stream that follows the collection to its end.",
                     " The runtime resolves the page size from `/settings/api` and terminates on the",
-                    " `Link` header rather than on a short page, because Gitea silently clamps",
+                    concat!(
+                        " `Link` header rather than on a short page, because ",
+                        forge!(),
+                        " silently clamps"
+                    ),
                     " `limit` to `max_response_items`.",
                     " Any page number set on the query struct is ignored here — the walk starts at",
                     " the beginning. Use the `_page` method for one specific page, and",
@@ -559,7 +583,7 @@ impl<'a> Ctx<'a> {
     /// The method's doc comment: the spec's own prose, then the endpoint, then the scope.
     ///
     /// The endpoint line earns its place in a generated SDK — it is the one fact that lets a
-    /// reader match a method against Gitea's own API documentation — and the scope line answers
+    /// reader match a method against the forge's own API documentation — and the scope line answers
     /// the question every 403 raises, at the place where it can be acted on.
     fn doc(&self, op: &Operation, extra: &[&str]) -> TokenStream {
         let mut ts = doc_lines(&op.doc);
@@ -656,7 +680,7 @@ impl<'a> Ctx<'a> {
             // `Request` has no constructor for these, and inventing one here would mean the
             // generated crate depending on `http::Method` directly.
             HttpMethod::Head | HttpMethod::Options => bail!(
-                "method {} has no `Request` constructor. Add one to gitea-core::http::Request \
+                "method {} has no `Request` constructor. Add one to {FORGE_LOWER}-core::http::Request \
                  before the spec starts using it.",
                 op.method.as_str()
             ),
@@ -726,7 +750,7 @@ impl<'a> Ctx<'a> {
                 let wire = p.wire.as_str();
                 let build = if p.ty == RustType::File {
                     // The form field name comes from the specification, never from the caller's
-                    // `Part`: Gitea matches on it, and a mismatch is a 422 that names no field.
+                    // `Part`: the forge matches on it, and a mismatch is a 422 that names no field.
                     quote! { Part { name: #wire.to_owned(), ..#ident } }
                 } else {
                     quote! { Part::bytes(#wire, #ident.as_bytes().to_vec()) }
@@ -1357,6 +1381,9 @@ mod tests {
         let async_fns: usize =
             ops_files().map(|f| f.contents.matches("pub async fn ").count()).sum();
         assert_eq!(async_fns, ir().operations.len(), "one async method per operation");
+        #[cfg(feature = "forgejo")]
+        assert_eq!(async_fns, 512, "the spec has 512 operations");
+        #[cfg(feature = "gitea")]
         assert_eq!(async_fns, 537, "the spec has 537 operations");
     }
 
@@ -1376,6 +1403,9 @@ mod tests {
             })
             .count();
         let groups = ir().groups.len();
+        #[cfg(feature = "forgejo")]
+        assert_eq!(paged_arrays, 96, "paginated array-returning operations");
+        #[cfg(feature = "gitea")]
         assert_eq!(paged_arrays, 94, "paginated array-returning operations");
         // one `new` and one `Api` accessor per group, plus one stream per paginated array.
         assert_eq!(plain, paged_arrays + 2 * groups);
@@ -1408,7 +1438,7 @@ mod tests {
         // Go marshals a nil slice as `null`, so an endpoint with nothing to report answers
         // `null` rather than `[]` — and `Vec<T>` rejects that with "invalid type: null,
         // expected a sequence". `repo get-assignees` on a repository with no assignable users
-        // is the ordinary case.
+        // is the ordinary case (and, on Forgejo, `repo list-flags` on one with no flags).
         //
         // This is the response-body twin of `crate::de::null_as_empty_vec`, which handles the
         // same Go behaviour on a *field*. Both must exist; the field rule never sees a body.
@@ -1420,6 +1450,9 @@ mod tests {
                     && matches!(op.success.ty, RustType::Vec(_))
             })
             .collect();
+        #[cfg(feature = "forgejo")]
+        assert!(unpaginated_arrays.len() > 40, "expected ~45, got {}", unpaginated_arrays.len());
+        #[cfg(feature = "gitea")]
         assert!(unpaginated_arrays.len() > 30, "expected ~37, got {}", unpaginated_arrays.len());
 
         for op in &unpaginated_arrays {
@@ -1465,7 +1498,7 @@ mod tests {
         assert!(src.contains("encode::seg(sha), encode::seg(diff_type)"), "{src}");
     }
 
-    /// `gea raw repo get-contents o r src/main.rs` 404s if `filepath` is encoded as a segment,
+    /// `fjo raw repo get-contents o r src/main.rs` 404s if `filepath` is encoded as a segment,
     /// because it asks for a file literally named `src/main.rs` in the root.
     #[test]
     fn a_path_like_parameter_keeps_its_slashes() {
@@ -1513,10 +1546,16 @@ mod tests {
 
     /// Cheap heuristic for the assertion above: does the line contain a string literal at all.
     ///
-    /// Comments are excluded: a doc comment is never a request path, and Gitea 28 quotes a path
-    /// template in `repoGetSingleCommit`'s description.
+    /// For Gitea, comments are excluded: a doc comment is never a request path, and Gitea 28
+    /// quotes a path template in `repoGetSingleCommit`'s description.
     fn in_a_str_literal(line: &str) -> bool {
-        !line.trim_start().starts_with("//") && line.contains('"')
+        #[cfg(feature = "gitea")]
+        {
+            if line.trim_start().starts_with("//") {
+                return false;
+            }
+        }
+        line.contains('"')
     }
 
     #[test]
@@ -1580,7 +1619,7 @@ mod tests {
         ] {
             let src = method_src(file, name);
             assert!(src.contains("Body::Multipart(parts)"), "{name}: {src}");
-            // The form field name is the spec's, not the caller's: Gitea matches on it.
+            // The form field name is the spec's, not the caller's: the forge matches on it.
             assert!(src.contains(r#"name: "attachment".to_owned()"#), "{name}: {src}");
             assert!(src.contains(".progress(progress)"), "{name}: {src}");
         }
@@ -1593,16 +1632,29 @@ mod tests {
         assert!(archive.contains("Accept::Any"), "{archive}");
         assert!(archive.contains("self.client.bytes("), "{archive}");
 
-        // Declared untyped by the spec and typed as bytes by `overrides.toml [response_type]`.
-        let logs = method_src("ops/job/mod.rs", "logs");
-        assert!(logs.contains("-> Result<(Mime, ByteStream)>"), "{logs}");
-        assert!(logs.contains("self.client.bytes("), "{logs}");
+        #[cfg(feature = "forgejo")]
+        {
+            let logs = method_src("ops/repo/actions.rs", "get_action_job_logs");
+            assert!(logs.contains("-> Result<String>"), "{logs}");
+            assert!(logs.contains("Accept::Text"), "{logs}");
 
-        let key = method_src("ops/misc/mod.rs", "get_signing_key");
-        assert!(key.contains("-> Result<String>"), "{key}");
-        assert!(key.contains("Accept::Text"), "{key}");
-        // No Gitea operation produces `application/ld+json` (Forgejo's ActivityPub routes did),
-        // so the `Value` exit has no vendored example to pin here.
+            let outbox = method_src("ops/activitypub/mod.rs", "repository_outbox");
+            assert!(outbox.contains("-> Result<::serde_json::Value>"), "{outbox}");
+            assert!(outbox.contains("application/ld+json"), "{outbox}");
+        }
+        #[cfg(feature = "gitea")]
+        {
+            // Declared untyped by the spec and typed as bytes by `overrides.toml [response_type]`.
+            let logs = method_src("ops/job/mod.rs", "logs");
+            assert!(logs.contains("-> Result<(Mime, ByteStream)>"), "{logs}");
+            assert!(logs.contains("self.client.bytes("), "{logs}");
+
+            let key = method_src("ops/misc/mod.rs", "get_signing_key");
+            assert!(key.contains("-> Result<String>"), "{key}");
+            assert!(key.contains("Accept::Text"), "{key}");
+            // No Gitea operation produces `application/ld+json` (Forgejo's ActivityPub routes did),
+            // so the `Value` exit has no vendored example to pin here.
+        }
     }
 
     #[test]

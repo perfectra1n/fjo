@@ -1,14 +1,14 @@
 //! `cargo xtask spec-stats` — a self-test of the spec loader.
 //!
 //! This is not a report. Every number below was established by independent inspection of
-//! `spec/forgejo/forgejo-v16.0.4.json` before any loader existed, and [`Stats::verify`] asserts the
-//! loader reproduces them. For v17.0.1 they were re-derived by a separate counter that first
-//! reproduced every v16.0.5 figure exactly. **If the numbers disagree, the loader is wrong**, not the
-//! expectations.
+//! the vendored spec (Forgejo's at v16.0.4, Gitea's at v1.27.2) before any loader existed, and
+//! [`Stats::verify`] asserts the loader reproduces them. For Forgejo v17.0.1 they were
+//! re-derived by a separate counter that first reproduced every v16.0.5 figure exactly. **If
+//! the numbers disagree, the loader is wrong**, not the expectations.
 //!
 //! The reason to spend a milestone on this: 42k lines of generated code inherit whatever the
 //! traversal does. A traversal that misses array `items` undercounts `int64` by six, which
-//! sounds harmless until six fields deserialize as `i32` and silently truncate a Forgejo
+//! sounds harmless until six fields deserialize as `i32` and silently truncate a
 //! database id. Miscounts are cheap to find here and expensive to find anywhere later.
 //!
 //! ## Counting rules
@@ -24,17 +24,22 @@
 //! - **enum / date-time / int64 / uint64** — schema nodes anywhere inside `definitions`,
 //!   found by [`crate::swagger::Schema::walk`]. This includes array `items`, map values, and
 //!   definitions that are themselves a scalar alias (`Duration`, `TimeStamp`). Counting only
-//!   top-level properties undercounts int64 against the 172 this reports.
+//!   top-level properties undercounts int64 against the figure this reports.
 //! - **defs with required** — definitions declaring a non-empty `required` list, top level
-//!   only. Only 38 of 248 do, which is why nearly every generated field is `#[serde(default)]`.
+//!   only. Fewer than one in five do, which is why nearly every generated field is `#[serde(default)]`.
 
 use std::collections::BTreeMap;
 
 use crate::Result;
+use crate::forge::{FORGE, XTASK_SRC};
 use crate::swagger::{ParamIn, Spec};
 
 /// The version these expectations were verified against.
+#[cfg(feature = "forgejo")]
 pub const EXPECTED_VERSION: &str = "17.0.2";
+/// The version these expectations were verified against.
+#[cfg(feature = "gitea")]
+pub const EXPECTED_VERSION: &str = "28.4.0";
 
 pub struct Stats {
     pub paths: usize,
@@ -56,7 +61,7 @@ pub struct Stats {
     pub tag_counts: BTreeMap<String, usize>,
 }
 
-/// The independently verified counts for Forgejo v17.0.1.
+/// The independently verified counts for one version of the forge's spec.
 struct Expected {
     paths: usize,
     operations: usize,
@@ -75,6 +80,8 @@ struct Expected {
     tag_counts: &'static [(&'static str, usize)],
 }
 
+/// Forgejo, [`EXPECTED_VERSION`].
+#[cfg(feature = "forgejo")]
 const EXPECTED: Expected = Expected {
     paths: 331,
     operations: 512,
@@ -101,6 +108,36 @@ const EXPECTED: Expected = Expected {
         ("repository", 201),
         ("settings", 4),
         ("user", 81),
+    ],
+};
+
+/// Gitea, [`EXPECTED_VERSION`].
+#[cfg(feature = "gitea")]
+const EXPECTED: Expected = Expected {
+    paths: 342,
+    operations: 537,
+    definitions: 225,
+    tags: 9,
+    path_params: 1091,
+    query_params: 443,
+    body_params: 140,
+    form_data_params: 3,
+    enum_properties: 42,
+    date_time_props: 105,
+    int64_props: 179,
+    uint64_props: 2,
+    defs_with_required: 44,
+    polymorphism: 0,
+    tag_counts: &[
+        ("admin", 33),
+        ("issue", 72),
+        ("miscellaneous", 14),
+        ("notification", 7),
+        ("organization", 83),
+        ("package", 9),
+        ("repository", 222),
+        ("settings", 4),
+        ("user", 93),
     ],
 };
 
@@ -220,10 +257,10 @@ impl Stats {
     pub fn verify(&self, version: &str) -> Result<()> {
         if version != EXPECTED_VERSION {
             bail!(
-                "the verified counts in xtask/src/stats.rs are for Forgejo {EXPECTED_VERSION}, \
-                 but the vendored spec is {version}.\n  \
-                 Inspect the new specification and update the expected counts in \
-                 crates/xtask/src/stats.rs before continuing."
+                "the verified counts in {XTASK_SRC}/stats.rs are for {FORGE} \
+                 {EXPECTED_VERSION}, but the vendored spec is {version}.\n  \
+                 Inspect the new specification and update the expected counts there before \
+                 continuing."
             );
         }
 
@@ -292,12 +329,22 @@ mod tests {
 
     /// The layout the milestone specifies, verbatim. A test rather than a comment because the
     /// column widths are the sort of thing a well-meaning cleanup silently reflows.
+    #[cfg(feature = "forgejo")]
     const GOLDEN: &str = "\
 paths                331      operations         512      definitions        248
 tags                  10      path params        960      query params       386
 body params          126      formData params      4      enum properties     17
 date-time props       96      int64 props        172      uint64 props         2
 defs with required    38      allOf/oneOf/anyOf/not/discriminator   0
+";
+
+    #[cfg(feature = "gitea")]
+    const GOLDEN: &str = "\
+paths                342      operations         537      definitions        225
+tags                   9      path params       1091      query params       443
+body params          140      formData params      3      enum properties     42
+date-time props      105      int64 props        179      uint64 props         2
+defs with required    44      allOf/oneOf/anyOf/not/discriminator   0
 ";
 
     fn known_good() -> Stats {
@@ -337,10 +384,10 @@ defs with required    38      allOf/oneOf/anyOf/not/discriminator   0
         // The bug this prevents: a loader that undercounts int64 by six (the array-items
         // traversal bug) shipping because nothing compared it to a known-good value.
         let mut s = known_good();
-        s.int64_props = 166;
+        s.int64_props = EXPECTED.int64_props - 6;
         let err = s.verify(EXPECTED_VERSION).unwrap_err().to_string();
         assert!(err.contains("int64 props"), "{err}");
-        assert!(err.contains("172"), "{err}");
+        assert!(err.contains(&EXPECTED.int64_props.to_string()), "{err}");
     }
 
     #[test]

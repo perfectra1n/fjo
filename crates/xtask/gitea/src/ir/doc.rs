@@ -1,6 +1,6 @@
 //! Documentation cleanup.
 //!
-//! Gitea's descriptions are written for the Swagger UI, so they arrive HTML-escaped and
+//! Forgejo's descriptions are written for the Swagger UI, so they arrive HTML-escaped and
 //! sprinkled with `<code>`, `<br>` and `<a href=…>`. Emitting them unchanged produces doc
 //! comments that render as literal `&lt;` in `cargo doc` and clap help that shows raw markup.
 //!
@@ -31,7 +31,7 @@ pub const WRAP: usize = 96;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Doc {
     /// First sentence, plain text. clap `about`, and the summary column of
-    /// `gea raw search`.
+    /// `fjo raw search`.
     pub short: String,
     /// Full text, plain, wrapped. clap `long_about`.
     pub long: Vec<String>,
@@ -46,7 +46,7 @@ impl Doc {
 
     /// Builds a `Doc` from a summary and a longer description, either of which may be absent.
     ///
-    /// Gitea puts the useful one-liner in `summary` and only 13 of 506 operations have a
+    /// Forgejo puts the useful one-liner in `summary` and only 13 of 506 operations have a
     /// `description` at all, so `summary` is the primary source and `description` extends it.
     pub fn from_parts(summary: Option<&str>, description: Option<&str>) -> Doc {
         let summary = clean(summary.unwrap_or_default());
@@ -73,20 +73,20 @@ impl Doc {
     }
 }
 
-/// Unescapes entities, strips the handful of HTML tags Gitea uses, and collapses whitespace.
+/// Unescapes entities, strips the handful of HTML tags Forgejo uses, and collapses whitespace.
 pub fn clean(raw: &str) -> String {
     let mut s = strip_tags(raw);
     s = unescape_entities(&s);
     collapse_whitespace(&s)
 }
 
-/// The named entities Gitea's descriptions actually contain, plus a numeric decoder.
+/// The named entities Forgejo's descriptions actually contain, plus a numeric decoder.
 ///
 /// Deliberately not a general HTML decoder: an unknown `&word;` is far more likely to be
 /// literal prose ("Q&A") than an entity we failed to handle, and mangling prose is worse than
 /// leaving an entity intact. Numeric entities are different — `&#x7b;` is never prose — so
-/// those are decoded generically. Gitea needs that: the Actions token description contains
-/// `&#x7b;&#x7b; gitea.token &#x7d;&#x7d;`, its own template braces escaped.
+/// those are decoded generically. Forgejo needs that: the Actions token description contains
+/// `&#x7b;&#x7b; forgejo.token &#x7d;&#x7d;`, its own template braces escaped.
 fn unescape_entities(s: &str) -> String {
     const ENTITIES: [(&str, &str); 6] = [
         ("&lt;", "<"),
@@ -137,7 +137,7 @@ fn numeric_entities(s: &str) -> String {
     out
 }
 
-/// Removes the tags Gitea emits, keeping their content.
+/// Removes the tags Forgejo emits, keeping their content.
 ///
 /// `<br>` becomes a space rather than a newline: the long form is re-wrapped anyway, and a
 /// hard newline in the middle of a clap `about` breaks its layout.
@@ -196,7 +196,7 @@ fn escape_brackets(s: &str) -> String {
 ///
 /// A sentence ends at `. `, `! ` or `? `, or at the end of the string. The `. ` (rather than
 /// bare `.`) requirement is what keeps `e.g.`, `v1.2` and `main.rs` from cutting a summary in
-/// half — Gitea descriptions are full of all three.
+/// half — Forgejo descriptions are full of all three.
 pub fn first_sentence(s: &str) -> String {
     let bytes = s.as_bytes();
     for (i, &b) in bytes.iter().enumerate() {
@@ -256,11 +256,11 @@ mod tests {
 
     #[test]
     fn numeric_entities_are_decoded() {
-        // Gitea's Actions token description escapes its own template braces this way, and
+        // Forgejo's Actions token description escapes its own template braces this way, and
         // leaving `&#x7b;` in a doc comment is both ugly and confusing.
         assert_eq!(
-            clean("Bearer $&#x7b;&#x7b; gitea.token &#x7d;&#x7d;"),
-            "Bearer ${{ gitea.token }}"
+            clean("Bearer $&#x7b;&#x7b; forgejo.token &#x7d;&#x7d;"),
+            "Bearer ${{ forgejo.token }}"
         );
         assert_eq!(clean("it&#39;s &#34;quoted&#34;"), "it's \"quoted\"");
     }
