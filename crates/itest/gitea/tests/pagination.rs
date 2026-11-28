@@ -1,16 +1,23 @@
 //! Pagination against a real server.
 //!
-//! Every termination rule in `gitea-core::http::paginate` keys off response headers that the
-//! Gitea specification **does not declare** — so a unit test can only confirm that we agree
+//! Every termination rule in `forgejo-core::http::paginate` keys off response headers that the
+//! Forgejo specification **does not declare** — so a unit test can only confirm that we agree
 //! with our own guess about them. These tests confirm the guess.
 //!
 //! The rule under the most pressure is (c): "a short page ends the walk" is wrong, because
-//! Gitea silently clamps `limit` to `max_response_items`. Ask for 100, receive 50, conclude
+//! Forgejo silently clamps `limit` to `max_response_items`. Ask for 100, receive 50, conclude
 //! "done", and lose everything past item 50 — with exit 0 and no warning. That is the highest
 //! consequence silent bug available in this tool, so it gets a test against the real clamp
 //! rather than a simulated one.
 
-use gea_itest::{TestRepo, cover, instance_or_skip};
+#[cfg(feature = "forgejo")]
+use fjo_itest as itest;
+use forge_core::identity::{FORGE, TOOL};
+use forge_core::{tool, tool_upper};
+#[cfg(feature = "gitea")]
+use gea_itest as itest;
+
+use itest::{TestRepo, cover, instance_or_skip};
 
 /// Comfortably more than one page at both the default page size (30) and the clamp (50), so the
 /// walk has to cross a boundary no matter which the server picks.
@@ -24,12 +31,23 @@ fn seed_issues(repo: &TestRepo<'_>, n: usize) {
     }
 }
 
-/// Does Gitea send the headers the whole design rests on?
+/// Does Forgejo send the headers the whole design rests on?
 ///
-/// Asserted rather than merely observed: if a future Gitea stops sending `Link`, the walk
+/// Asserted rather than merely observed: if a future Forgejo stops sending `Link`, the walk
 /// falls back to the far weaker heuristic in rule (c), and we want to be told.
+#[cfg(feature = "forgejo")]
+#[test]
+fn forgejo_sends_link_and_total_count() {
+    the_forge_sends_link_and_total_count();
+}
+
+#[cfg(feature = "gitea")]
 #[test]
 fn gitea_sends_link_and_total_count() {
+    the_forge_sends_link_and_total_count();
+}
+
+fn the_forge_sends_link_and_total_count() {
     let inst = instance_or_skip!();
     let repo = TestRepo::create(inst, "paging-headers");
     seed_issues(&repo, ISSUES);
@@ -73,7 +91,7 @@ fn server_clamps_limit_below_what_was_requested() {
 
     assert!(
         (items.len() as u64) <= max && (items.len() as u64) < 100,
-        "expected the server to clamp 100 down to {max}, but it returned {}. If Gitea has \
+        "expected the server to clamp 100 down to {max}, but it returned {}. If {FORGE} has \
          stopped clamping, termination rule (c) is no longer load-bearing and its comment is \
          now misleading.",
         items.len()
@@ -92,7 +110,7 @@ fn paginate_loses_nothing() {
 
     for query in ["", "?limit=100"] {
         // `--debug` so the walk reports how many pages it took; see `pages_walked` below.
-        let run = inst.gea([
+        let run = inst.cli([
             "api",
             &format!("repos/{}/issues{query}", repo.slug()),
             "--paginate",
@@ -100,7 +118,7 @@ fn paginate_loses_nothing() {
             "--jq",
             ".[].number",
         ]);
-        run.assert_ok(&format!("gea api --paginate '{query}'"));
+        run.assert_ok(&format!("{TOOL} api --paginate '{query}'"));
 
         let mut got: Vec<u64> = run.stdout.lines().filter_map(|l| l.trim().parse().ok()).collect();
         let total = got.len();
@@ -137,7 +155,7 @@ fn paginate_loses_nothing() {
 /// Read out of the debug summary rather than by counting requests, because there is nowhere to
 /// count requests from outside the process — and the summary is the same line a user would be
 /// shown when diagnosing this by hand.
-fn pages_walked(run: &gea_itest::Run) -> Option<usize> {
+fn pages_walked(run: &itest::Run) -> Option<usize> {
     let line = run.stderr.lines().find(|l| l.contains("paginate:"))?;
     let (_, rest) = line.split_once("over ")?;
     let (n, _) = rest.split_once(" page")?;
@@ -149,7 +167,7 @@ fn pages_walked(run: &gea_itest::Run) -> Option<usize> {
 /// `max_response_items` is asked for rather than assumed: it is configurable, the clamp test
 /// above exists precisely because it bites, and a hard-coded 50 here would turn a differently
 /// configured instance into a mystery failure in an unrelated assertion.
-fn expected_pages(inst: &gea_itest::Instance, query: &str) -> usize {
+fn expected_pages(inst: &itest::Instance, query: &str) -> usize {
     let (_, body) = inst.api("GET", "settings/api", None);
     let caps: serde_json::Value = serde_json::from_str(&body).expect("settings/api is JSON");
     let max = caps["max_response_items"].as_u64().expect("max_response_items") as usize;
@@ -179,15 +197,15 @@ fn a_limit_typed_into_the_endpoint_governs_the_page_size() {
 
     // Without `--paginate` first: one page, of exactly the size that was asked for.
     let run =
-        inst.gea(["api", &format!("repos/{}/issues?limit=5", repo.slug()), "--jq", ".[].number"]);
-    run.assert_ok("gea api with an endpoint query");
+        inst.cli(["api", &format!("repos/{}/issues?limit=5", repo.slug()), "--jq", ".[].number"]);
+    run.assert_ok(concat!(tool!(), " api with an endpoint query"));
     assert_eq!(
         run.stdout.lines().filter(|l| !l.trim().is_empty()).count(),
         5,
         "a `?limit=5` the user typed must reach the server"
     );
 
-    let run = inst.gea([
+    let run = inst.cli([
         "api",
         &format!("repos/{}/issues?limit=5", repo.slug()),
         "--paginate",
@@ -195,7 +213,7 @@ fn a_limit_typed_into_the_endpoint_governs_the_page_size() {
         "--jq",
         ".[].number",
     ]);
-    run.assert_ok("gea api --paginate with an endpoint query");
+    run.assert_ok(concat!(tool!(), " api --paginate with an endpoint query"));
 
     let mut got: Vec<u64> = run.stdout.lines().filter_map(|l| l.trim().parse().ok()).collect();
     let total = got.len();
@@ -229,6 +247,82 @@ fn a_limit_typed_into_the_endpoint_governs_the_page_size() {
 ///
 /// The control is the double-escaped spelling, which must find nothing: without it the
 /// assertion would pass on a server that simply ignores `q`.
+///
+/// The escape is of a *letter* (`%73` is `s`), not of the space between words. Measured against
+/// 17.0.1: the issue search needs every word to match, `hay` no longer finds `haystack` (on 16 it
+/// did), and a long word tolerates a couple of typos, so the *literal* text `needle%20haystack`
+/// still matches "needle haystack" — `20haystack` is two edits from `haystack`. An escaped space
+/// therefore matches whether it arrives once- or twice-encoded, and cannot tell the two apart. An escaped letter can. `hay%73tack` reaches the server as `haystack` only if it was
+/// decoded exactly once; twice-encoded it is `hay%73tack`, which is no word in the title.
+#[cfg(feature = "forgejo")]
+#[test]
+fn a_percent_escape_in_an_endpoint_query_is_not_encoded_twice() {
+    let inst = instance_or_skip!();
+    let repo = TestRepo::create(inst, "paging-escape");
+    let (code, body) = repo.api("POST", "issues", Some(r#"{"title":"needle haystack marker"}"#));
+    assert!((200..300).contains(&code), "seeding the issue failed: HTTP {code}: {body}");
+    repo.api("POST", "issues", Some(r#"{"title":"unrelated"}"#));
+
+    // Forgejo indexes issue titles asynchronously — a search a second after the POST finds
+    // nothing — so the ground truth is established out of band first, by polling. Without this
+    // the assertions below would be testing the indexer's latency rather than our encoding, and
+    // would fail roughly whenever the container was busy.
+    let direct = || -> usize {
+        let (_, body) = repo.api("GET", "issues?q=needle%20hay%73tack", None);
+        serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.as_array().map(Vec::len))
+            .unwrap_or(0)
+    };
+    let mut waited = 0;
+    while direct() != 1 && waited < 60 {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        waited += 1;
+    }
+    assert_eq!(
+        direct(),
+        1,
+        "the server itself never matched `q=needle%20hay%73tack`, so this test cannot say \
+         anything about how fjo spells it"
+    );
+
+    let hits = |query: &str| -> usize {
+        let run =
+            inst.cli(["api", &format!("repos/{}/issues?{query}", repo.slug()), "--jq", "length"]);
+        run.assert_ok(&format!("fjo api with '{query}'"));
+        run.stdout
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("expected a count from --jq length, got {:?}", run.stdout))
+    };
+
+    assert_eq!(
+        hits("q=needle%20hay%73tack"),
+        1,
+        "`%73` must reach the server as `s`, so the search matches `haystack` — the same match \
+         the server just made for the same spelling. No match means fjo encoded the escape a \
+         second time"
+    );
+    assert_eq!(
+        hits("q=needle%20hay%2573tack"),
+        0,
+        "`%2573` is the escaped form of `%73` and must stay escaped — a match here would mean \
+         the decode step is collapsing an escape the user wrote deliberately"
+    );
+}
+
+/// A `%`-escape the user typed has to reach the server as the bytes they escaped, and no more.
+///
+/// This guards the *fix*, not the original bug: folding the endpoint's query into the structured
+/// list means it is now decoded on the way in and re-encoded on the way out, and a round trip
+/// that is not exactly balanced turns `?q=a%20b` — a search for `a b` — into `?q=a%2520b`, a
+/// search for the six characters the user typed to avoid the space. The old code passed the raw
+/// string through untouched and so could not get this wrong; the new code can, which is why it
+/// is pinned here against a real server rather than only in a URL-shape unit test.
+///
+/// The control is the double-escaped spelling, which must find nothing: without it the
+/// assertion would pass on a server that simply ignores `q`.
+#[cfg(feature = "gitea")]
 #[test]
 fn a_percent_escape_in_an_endpoint_query_is_not_encoded_twice() {
     let inst = instance_or_skip!();
@@ -262,7 +356,7 @@ fn a_percent_escape_in_an_endpoint_query_is_not_encoded_twice() {
 
     let hits = |query: &str| -> usize {
         let run =
-            inst.gea(["api", &format!("repos/{}/issues?{query}", repo.slug()), "--jq", "length"]);
+            inst.cli(["api", &format!("repos/{}/issues?{query}", repo.slug()), "--jq", "length"]);
         run.assert_ok(&format!("gea api with '{query}'"));
         run.stdout
             .trim()
@@ -292,8 +386,8 @@ fn user_limit_caps_the_walk() {
     let repo = TestRepo::create(inst, "paging-userlimit");
     seed_issues(&repo, ISSUES);
 
-    let run = inst.gea(["issue", "list", "-R", &repo.slug(), "--limit", "35", "--json", "number"]);
-    run.assert_ok("gea issue list --limit 35");
+    let run = inst.cli(["issue", "list", "-R", &repo.slug(), "--limit", "35", "--json", "number"]);
+    run.assert_ok(concat!(tool!(), " issue list --limit 35"));
     let items = run.json();
     assert_eq!(
         items.as_array().map(Vec::len),
@@ -303,6 +397,15 @@ fn user_limit_caps_the_walk() {
 }
 
 /// Not every list endpoint paginates the same way, and the differences are invisible to a mock.
+///
+/// On Forgejo:
+///
+/// `issues` honours `limit`, clamps it to `max_response_items`, and sends both `Link` and
+/// `X-Total-Count`. `labels` sends **no `Link` at all**, and ignores a bare `limit` entirely —
+/// it only takes effect when `page` is also present. Termination rule (a), the authoritative
+/// one, is therefore unavailable on `labels` and the walk falls back to the weaker rule (c).
+///
+/// On Gitea:
 ///
 /// `issues` honours `limit`, clamps it to `max_response_items`, and sends both `Link` and
 /// `X-Total-Count`. `labels` sends **no `Link` at all**. Termination rule (a), the authoritative
@@ -327,9 +430,27 @@ fn pagination_headers_differ_between_endpoints() {
          there and this note is out of date:\n{headers}"
     );
 
+    #[cfg(feature = "forgejo")]
+    let (_, body) = inst.api("GET", &format!("repos/{}/labels?limit=5", repo.slug()), None);
+    #[cfg(feature = "forgejo")]
+    let bare: Vec<serde_json::Value> = serde_json::from_str(&body).expect("an array");
+    #[cfg(feature = "forgejo")]
+    let (_, body) = inst.api("GET", &format!("repos/{}/labels?page=1&limit=5", repo.slug()), None);
+    #[cfg(feature = "forgejo")]
+    let paged: Vec<serde_json::Value> = serde_json::from_str(&body).expect("an array");
+    #[cfg(feature = "forgejo")]
+    assert!(
+        bare.len() > paged.len(),
+        "a bare `limit` is ignored on labels ({} returned) while `page=1&limit=5` is honoured \
+         ({} returned). Name resolution in `issue create` relies on the first behaviour.",
+        bare.len(),
+        paged.len()
+    );
+
     // Gitea honours a bare `limit` on labels (Forgejo ignores it unless `page` is also sent),
     // so both spellings return one page of five. What the walk below relies on is only that the
     // listing terminates without a `Link` header.
+    #[cfg(feature = "gitea")]
     for query in ["limit=5", "page=1&limit=5"] {
         let (_, body) = inst.api("GET", &format!("repos/{}/labels?{query}", repo.slug()), None);
         let page: Vec<serde_json::Value> = serde_json::from_str(&body).expect("an array");
@@ -337,14 +458,14 @@ fn pagination_headers_differ_between_endpoints() {
     }
 
     // Whatever the endpoint's shape, the generic walk must still collect everything.
-    let run = inst.gea([
+    let run = inst.cli([
         "api",
         &format!("repos/{}/labels", repo.slug()),
         "--paginate",
         "--jq",
         ".[].name",
     ]);
-    run.assert_ok("gea api --paginate over an endpoint with no Link header");
+    run.assert_ok(concat!(tool!(), " api --paginate over an endpoint with no Link header"));
     assert_eq!(
         run.stdout.lines().filter(|l| !l.trim().is_empty()).count(),
         60,
@@ -359,10 +480,10 @@ fn pagination_headers_differ_between_endpoints() {
 /// looking at a repository with 60 labels was shown 30 and not told that the other 30 existed.
 /// That half is fixed; this pins it.
 ///
-/// `GEA_FORCE_TTY` is not a workaround for the banner being hard to see. The banner is
+/// `FJO_FORCE_TTY` is not a workaround for the banner being hard to see. The banner is
 /// terminal-only *by design*: `docs/porcelain-conventions.md` makes padded columns plus a banner
 /// the TTY rendering and headerless TSV with no banner the piped rendering, precisely so
-/// `gea label list | cut -f2` works. A test that captured stdout and then complained about the
+/// `fjo label list | cut -f2` works. A test that captured stdout and then complained about the
 /// missing banner would be asserting against the contract other tests in this file depend on,
 /// so it asks for terminal rendering instead. (The variable takes a width, an `N%`, or any
 /// non-empty value.)
@@ -375,17 +496,17 @@ fn truncated_list_reports_the_total() {
         repo.api("POST", "labels", Some(&format!(r#"{{"name":"lbl-{i}","color":"00ff00"}}"#)));
     }
 
-    let run = inst.gea(["label", "list", "-R", &repo.slug(), "--json", "name"]);
-    run.assert_ok("gea label list");
+    let run = inst.cli(["label", "list", "-R", &repo.slug(), "--json", "name"]);
+    run.assert_ok(concat!(tool!(), " label list"));
     let shown = run.json().as_array().map(Vec::len).unwrap_or(0);
     assert!(shown < 60, "this test assumes the default view truncates; it showed {shown}");
 
-    let banner = inst.gea_env(
+    let banner = inst.cli_env(
         std::path::Path::new("."),
-        &[("GEA_FORCE_TTY", "80")],
+        &[(concat!(tool_upper!(), "_FORCE_TTY"), "80")],
         ["label", "list", "-R", &repo.slug()],
     );
-    banner.assert_ok("gea label list (table)");
+    banner.assert_ok(concat!(tool!(), " label list (table)"));
     assert!(
         banner.stdout.contains(" of 60") || banner.stdout.contains("of 60 "),
         "the banner must say how many were withheld, but it reads:\n{}",
@@ -393,7 +514,7 @@ fn truncated_list_reports_the_total() {
     );
 }
 
-/// `gea … | head -1` must not panic or print a broken-pipe backtrace.
+/// `fjo … | head -1` must not panic or print a broken-pipe backtrace.
 ///
 /// Rust sets `SIGPIPE` to `SIG_IGN` before `main`, which turns a closed pipe into an `Err` that
 /// surfaces as a panic, exit 101 and a backtrace note. `main` restores the default disposition,
@@ -414,15 +535,15 @@ fn sigpipe_is_not_a_panic() {
     //
     // The Command is hand-rolled because the pipe has to stay under this test's control, but the
     // environment comes from `child_env()`. Spelling it out here is how this test ended up
-    // handing gea a scheme-stripped host and exiting 6 under docker-out-of-docker, long after
+    // handing fjo a scheme-stripped host and exiting 6 under docker-out-of-docker, long after
     // the harness itself had been fixed.
-    let mut child = std::process::Command::new(gea_itest::gea_bin())
+    let mut child = std::process::Command::new(itest::cli_bin())
         .args(["api", &format!("repos/{}/issues?limit=50", repo.slug()), "--paginate"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .envs(inst.child_env())
         .spawn()
-        .expect("gea should start");
+        .expect(concat!(tool!(), " should start"));
 
     // Read a little, then drop the read end. The next write past the pipe buffer gets EPIPE.
     let mut stdout = child.stdout.take().expect("piped stdout");
@@ -433,7 +554,7 @@ fn sigpipe_is_not_a_panic() {
     let mut stderr_pipe = child.stderr.take().expect("piped stderr");
     let mut stderr = String::new();
     let _ = std::io::Read::read_to_string(&mut stderr_pipe, &mut stderr);
-    let status = child.wait().expect("gea should exit");
+    let status = child.wait().expect(concat!(tool!(), " should exit"));
 
     let code = status.code();
     #[cfg(unix)]

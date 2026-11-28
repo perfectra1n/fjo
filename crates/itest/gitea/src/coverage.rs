@@ -5,11 +5,11 @@
 //! The obvious way to answer "is every operation covered?" is to scan the test files for
 //! mentions, the way `.mise/scan.py` scans for `unwrap()`. That is the wrong instrument here,
 //! for a reason specific to this crate: [`crate::instance_or_skip`] makes a test **`return`
-//! early** when no Gitea is reachable, printing `SKIPPED` and passing. A source scan cannot
+//! early** when no Forgejo is reachable, printing `SKIPPED` and passing. A source scan cannot
 //! tell that apart from a test that ran, so on a machine without Docker — or in a CI job where
 //! the daemon died — the gate would report full coverage over a suite that executed nothing.
 //! That is the exact failure `cargo xtask itest` already exists to prevent (it sets
-//! `GEA_ITEST_REQUIRE` so a skip becomes an error), and a coverage gate that reintroduces it
+//! `FJO_ITEST_REQUIRE` so a skip becomes an error), and a coverage gate that reintroduces it
 //! would be worse than no gate.
 //!
 //! So [`record`] is called *inside* the test body, after the instance has been acquired. A
@@ -28,10 +28,12 @@
 //! # Why writing is opt-in
 //!
 //! Recording happens only when [`DIR_ENV`] is set, which `cargo xtask itest` does after
-//! clearing the directory. A bare `cargo test -p gea-itest` therefore leaves no journal rather
+//! clearing the directory. A bare `cargo test -p fjo-itest` therefore leaves no journal rather
 //! than leaving a *partial* one, which matters because a partial journal read by the ratchet
 //! would understate coverage and demand budgets be raised — the one direction a ratchet must
 //! never be pushed.
+
+use forge_core::tool_upper;
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -40,10 +42,10 @@ use std::sync::{Mutex, OnceLock};
 
 /// Directory for coverage journals. Set by `cargo xtask itest`; unset means record nothing.
 ///
-/// Shared with the hermetic plane: `crates/cli/gitea/tests/porcelain_inventory.rs` writes the
+/// Shared with the hermetic plane: `crates/cli/forgejo/tests/porcelain_inventory.rs` writes the
 /// porcelain command inventory into the same directory, so `cargo xtask coverage-check` has one
 /// place to look for both halves of the picture.
-pub const DIR_ENV: &str = "GEA_COVERAGE_DIR";
+pub const DIR_ENV: &str = concat!(tool_upper!(), "_COVERAGE_DIR");
 
 /// Which surface an entry names.
 ///
@@ -131,7 +133,7 @@ fn render(kind: Kind, ids: &[&str], site: &str) -> String {
 /// ```
 ///
 /// `hits:` is what lets a porcelain test pay for the endpoints underneath it. Those ids are
-/// validated against `spec/gitea/name-lock.toml` by `cargo xtask coverage-check`, so a typo or an
+/// validated against `spec/forgejo/name-lock.toml` by `cargo xtask coverage-check`, so a typo or an
 /// operation renamed by a spec bump fails the gate instead of quietly crediting nothing.
 ///
 /// Lists are bracketed rather than bare-comma-separated on purpose: `macro_rules!` does not
@@ -218,7 +220,7 @@ mod tests {
     /// rather than at the call. `macro_rules!` does not backtrack, so arm order and the
     /// bracketed lists are load-bearing; this is the test that exercises all three shapes.
     ///
-    /// With `GEA_COVERAGE_DIR` unset these are no-ops, so this is a compile-time assertion
+    /// With `FJO_COVERAGE_DIR` unset these are no-ops, so this is a compile-time assertion
     /// wearing a test's clothes — which is exactly what is needed, since a macro that does not
     /// match is a build failure in every file that uses it.
     #[test]

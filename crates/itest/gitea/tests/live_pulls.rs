@@ -1,4 +1,4 @@
-//! Pull requests, against a real Gitea.
+//! Pull requests, against a real Forgejo.
 //!
 //! The pull request group is the one where a `FakeTransport` test proves the least. Almost
 //! everything here is a *relationship between two server-side facts* that a mock decides for
@@ -14,9 +14,22 @@
 //! requested reviewers, files and diffs, the edit/close/reopen lifecycle, branch updates, and the
 //! merge pre-checks.
 
+#[cfg(feature = "forgejo")]
+use fjo_itest as itest;
+use forge_core::identity::{FORGE, TOOL};
+use forge_core::tool;
+#[cfg(feature = "gitea")]
+use gea_itest as itest;
+
 use std::path::{Path, PathBuf};
 
-use gea_itest::{Instance, ScopedUser, TestRepo, commit_and_push, cover, git, instance_or_skip};
+#[cfg(feature = "forgejo")]
+use itest::{
+    Instance, ScopedUser, TestRepo, cli_bin, commit_and_push, cover, git, instance_or_skip,
+};
+
+#[cfg(feature = "gitea")]
+use itest::{Instance, ScopedUser, TestRepo, commit_and_push, cover, git, instance_or_skip};
 
 // ---------------------------------------------------------------------------------- the fixtures
 
@@ -28,7 +41,8 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let d = std::env::temp_dir().join(format!("gea-itest-pulls-{}-{tag}", std::process::id()));
+        let d =
+            std::env::temp_dir().join(format!("{TOOL}-itest-pulls-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         Self(d)
     }
@@ -58,7 +72,7 @@ fn commit_on(dir: &Path, branch: &str, file: &str, contents: &str, message: &str
 
 /// Clone `repo`, put `file` on a new `branch` off `main`, push it, and open a pull request.
 ///
-/// The pull request is opened over the API rather than with `gea pr create`, on purpose: a test of
+/// The pull request is opened over the API rather than with `fjo pr create`, on purpose: a test of
 /// reviews must fail when reviews break, not when creation does. The one test that *is* about
 /// creation drives the command instead.
 fn open_pull_request(
@@ -82,7 +96,7 @@ fn open_pull_request(
 
 /// A second account with write access to `repo`.
 ///
-/// Both halves are needed and neither is optional. Gitea refuses a review of your own pull
+/// Both halves are needed and neither is optional. Forgejo refuses a review of your own pull
 /// request with a 422, so there has to be somebody else; and it refuses a review *request* naming
 /// an account that cannot see the repository, which every test repository here is (private), so
 /// that somebody has to be a collaborator. A mock has no opinion about either.
@@ -102,7 +116,7 @@ fn collaborator(inst: &Instance, repo: &TestRepo<'_>, prefix: &str) -> ScopedUse
 
 /// Poll `f` until it answers `Some`, for at most twenty seconds.
 ///
-/// Not every write Gitea acknowledges is visible in every projection of it immediately: a pull
+/// Not every write Forgejo acknowledges is visible in every projection of it immediately: a pull
 /// request's `head.sha` moves synchronously while the commit list served for it is recomputed by a
 /// background job. Polling is the honest way to wait for that — a fixed sleep is flaky on a loaded
 /// runner and wasted on an idle one, and dropping the assertion would leave the operation untested.
@@ -160,11 +174,11 @@ fn requested_reviewers(repo: &TestRepo<'_>, index: i64) -> Vec<String> {
 /// to ids, and then a *separate* `POST …/requested_reviewers`, because `CreatePullRequestOption`
 /// has no reviewers field at all.
 ///
-/// The reviewer half is the one only a server can judge. Gitea answers 422 when the account named
+/// The reviewer half is the one only a server can judge. Forgejo answers 422 when the account named
 /// cannot see the repository, so a fixture that returns 201 for any login would hide the single
 /// most likely way for this to be wrong in the field.
 ///
-/// `--draft` is checked for the same reason: Gitea has no draft column, so the flag is
+/// `--draft` is checked for the same reason: Forgejo has no draft column, so the flag is
 /// implemented as a `WIP:` title prefix and `draft` comes back *derived by the server* from the
 /// title it stored. Asserting both together is what proves the prefix we chose is one the server
 /// actually recognises.
@@ -183,7 +197,7 @@ fn creating_a_pull_request_attaches_the_label_and_the_reviewer_it_was_given() {
         repo.api("POST", "labels", Some(r#"{"name":"needs-eyes","color":"00ff00"}"#));
     assert_eq!(code, 201, "creating the label: {body}");
 
-    inst.gea_in(
+    inst.cli_in(
         scratch.path(),
         [
             "pr",
@@ -205,7 +219,7 @@ fn creating_a_pull_request_attaches_the_label_and_the_reviewer_it_was_given() {
             &repo.slug(),
         ],
     )
-    .assert_ok("gea pr create with a label, a reviewer and --draft");
+    .assert_ok(concat!(tool!(), " pr create with a label, a reviewer and --draft"));
 
     // Out of band: the command printing a URL is not evidence that anything was attached.
     let pr = pull(&repo, 1);
@@ -228,9 +242,9 @@ fn creating_a_pull_request_attaches_the_label_and_the_reviewer_it_was_given() {
 
 /// The whole write side of a pull request's life, each step read back from the server.
 ///
-/// Two things here are only observable against a real instance. `gea pr edit` builds its patch body
+/// Two things here are only observable against a real instance. `fjo pr edit` builds its patch body
 /// by hand because [`forge_model::EditPullRequestOption`] cannot express an absent field — its
-/// `labels: Vec<i64>` serialises to `[]`, which Gitea reads as *remove every label* — so an edit
+/// `labels: Vec<i64>` serialises to `[]`, which Forgejo reads as *remove every label* — so an edit
 /// of the title alone must leave the labels alone, and only the server can say whether it did.
 /// And `pr close -c` posts the comment *before* the close, so that a failed close never loses the
 /// explanation; the comment must therefore exist even though the two are separate calls.
@@ -252,7 +266,7 @@ fn editing_closing_and_reopening_a_pull_request_leaves_everything_else_alone() {
 
     // Created through the generated operation, so the raw layer is exercised on the same object
     // the porcelain then edits.
-    let created = inst.gea([
+    let created = inst.cli([
         "raw",
         "repo",
         "create-pull-request",
@@ -267,13 +281,13 @@ fn editing_closing_and_reopening_a_pull_request_leaves_everything_else_alone() {
         "--body",
         "original body",
     ]);
-    created.assert_ok("gea raw repo create-pull-request");
+    created.assert_ok(concat!(tool!(), " raw repo create-pull-request"));
     let index = created.json()["number"].as_i64().expect("a pull request number");
 
-    inst.gea(["pr", "edit", &index.to_string(), "--add-label", "keep-me", "-R", &repo.slug()])
-        .assert_ok("gea pr edit --add-label");
-    inst.gea(["pr", "edit", &index.to_string(), "--title", "a better title", "-R", &repo.slug()])
-        .assert_ok("gea pr edit --title");
+    inst.cli(["pr", "edit", &index.to_string(), "--add-label", "keep-me", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " pr edit --add-label"));
+    inst.cli(["pr", "edit", &index.to_string(), "--title", "a better title", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " pr edit --title"));
 
     let pr = pull(&repo, index);
     assert_eq!(pr["title"], "a better title", "the title edit did not land: {pr}");
@@ -284,7 +298,7 @@ fn editing_closing_and_reopening_a_pull_request_leaves_everything_else_alone() {
     assert_eq!(
         labels,
         ["keep-me"],
-        "editing only the title must not send an empty label list, which Gitea reads as \
+        "editing only the title must not send an empty label list, which {FORGE} reads as \
          'remove every label': {pr}"
     );
     assert_eq!(
@@ -292,7 +306,7 @@ fn editing_closing_and_reopening_a_pull_request_leaves_everything_else_alone() {
         "the body was not touched and must have survived: {pr}"
     );
 
-    inst.gea([
+    inst.cli([
         "pr",
         "comment",
         &index.to_string(),
@@ -301,10 +315,10 @@ fn editing_closing_and_reopening_a_pull_request_leaves_everything_else_alone() {
         "-R",
         &repo.slug(),
     ])
-    .assert_ok("gea pr comment");
+    .assert_ok(concat!(tool!(), " pr comment"));
 
-    inst.gea(["pr", "close", &index.to_string(), "-c", "superseded, closing", "-R", &repo.slug()])
-        .assert_ok("gea pr close -c");
+    inst.cli(["pr", "close", &index.to_string(), "-c", "superseded, closing", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " pr close -c"));
 
     let closed = pull(&repo, index);
     assert_eq!(closed["state"], "closed", "the close did not land: {closed}");
@@ -316,7 +330,7 @@ fn editing_closing_and_reopening_a_pull_request_leaves_everything_else_alone() {
     let bodies: Vec<&str> = comments.iter().filter_map(|c| c["body"].as_str()).collect();
     assert!(
         bodies.contains(&"a standalone remark"),
-        "gea pr comment did not reach the server: {bodies:?}"
+        "{TOOL} pr comment did not reach the server: {bodies:?}"
     );
     assert!(
         bodies.contains(&"superseded, closing"),
@@ -326,16 +340,17 @@ fn editing_closing_and_reopening_a_pull_request_leaves_everything_else_alone() {
 
     // The human path, which `porcelain.rs` deliberately does not exercise (it asserts the machine
     // one). `-c` is the display flag that decides whether the comments are fetched at all.
-    let viewed = inst.gea(["pr", "view", &index.to_string(), "-c", "-R", &repo.slug()]);
-    viewed.assert_ok("gea pr view -c");
+    let viewed = inst.cli(["pr", "view", &index.to_string(), "-c", "-R", &repo.slug()]);
+    viewed.assert_ok(concat!(tool!(), " pr view -c"));
     viewed.assert_says("a better title");
     viewed.assert_says("a standalone remark");
 
-    inst.gea(["pr", "reopen", &index.to_string(), "-R", &repo.slug()]).assert_ok("gea pr reopen");
+    inst.cli(["pr", "reopen", &index.to_string(), "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " pr reopen"));
     assert_eq!(pull(&repo, index)["state"], "open", "the reopen did not land");
 }
 
-/// `gea pr ready` is a title edit and nothing else, because Gitea has no draft field and no
+/// `fjo pr ready` is a title edit and nothing else, because Forgejo has no draft field and no
 /// `ready` endpoint — a pull request is a draft when its title carries a work-in-progress prefix.
 ///
 /// That makes the round trip the only real test: `--undo` writes `WIP:` and the server must answer
@@ -351,8 +366,8 @@ fn the_work_in_progress_prefix_is_the_only_thing_that_makes_a_pull_request_a_dra
 
     assert_eq!(pull(&repo, index)["draft"], false, "a plain title is not a draft");
 
-    inst.gea(["pr", "ready", &index.to_string(), "--undo", "-R", &repo.slug()])
-        .assert_ok("gea pr ready --undo");
+    inst.cli(["pr", "ready", &index.to_string(), "--undo", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " pr ready --undo"));
     let drafted = pull(&repo, index);
     assert_eq!(drafted["title"], "WIP: ready or not", "--undo must write the prefix: {drafted}");
     assert_eq!(
@@ -361,20 +376,21 @@ fn the_work_in_progress_prefix_is_the_only_thing_that_makes_a_pull_request_a_dra
          {drafted}"
     );
 
-    inst.gea(["pr", "ready", &index.to_string(), "-R", &repo.slug()]).assert_ok("gea pr ready");
+    inst.cli(["pr", "ready", &index.to_string(), "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " pr ready"));
     let ready = pull(&repo, index);
     assert_eq!(ready["title"], "ready or not", "the prefix was not stripped: {ready}");
     assert_eq!(ready["draft"], false, "stripping the prefix must clear the flag: {ready}");
 
     // Idempotent: a second `ready` has nothing to do and must not fail or mangle the title.
-    inst.gea(["pr", "ready", &index.to_string(), "-R", &repo.slug()])
-        .assert_ok("gea pr ready on a pull request that is already ready");
+    inst.cli(["pr", "ready", &index.to_string(), "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " pr ready on a pull request that is already ready"));
     assert_eq!(pull(&repo, index)["title"], "ready or not", "a no-op edit changed the title");
 }
 
 // --------------------------------------------------------------------------------- list and merge
 
-/// `-s merged` and `-s closed` are filtered **client-side**, because Gitea's `state` is only
+/// `-s merged` and `-s closed` are filtered **client-side**, because Forgejo's `state` is only
 /// `open`/`closed`/`all`: a merged pull request is a closed one with `merged: true`. Passing
 /// `merged` through to the API would return an empty list with no error at all.
 ///
@@ -406,7 +422,7 @@ fn listing_pull_requests_separates_merged_from_merely_closed() {
 
     // Before the merge the merge probe is a 404, which the taxonomy maps to exit 5. That is the
     // control for the assertion after it: exit 0 afterwards would otherwise prove nothing.
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "pull-request-is-merged",
@@ -415,9 +431,9 @@ fn listing_pull_requests_separates_merged_from_merely_closed() {
         "--index",
         &merged.to_string(),
     ])
-    .assert_code(5, "gea raw repo pull-request-is-merged on an open pull request");
+    .assert_code(5, concat!(tool!(), " raw repo pull-request-is-merged on an open pull request"));
 
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "merge-pull-request",
@@ -428,9 +444,9 @@ fn listing_pull_requests_separates_merged_from_merely_closed() {
         "--do",
         "squash",
     ])
-    .assert_ok("gea raw repo merge-pull-request --do squash");
+    .assert_ok(concat!(tool!(), " raw repo merge-pull-request --do squash"));
 
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "pull-request-is-merged",
@@ -439,7 +455,7 @@ fn listing_pull_requests_separates_merged_from_merely_closed() {
         "--index",
         &merged.to_string(),
     ])
-    .assert_ok("gea raw repo pull-request-is-merged after merging");
+    .assert_ok(concat!(tool!(), " raw repo pull-request-is-merged after merging"));
 
     let (_, body) = repo.api("PATCH", &format!("pulls/{closed}"), Some(r#"{"state":"closed"}"#));
     assert_eq!(
@@ -451,8 +467,8 @@ fn listing_pull_requests_separates_merged_from_merely_closed() {
     // The server's own view: `closed` covers both, which is precisely why `-s merged` cannot be
     // passed through.
     let raw_closed =
-        inst.gea(["raw", "repo", "list-pull-requests", "-R", &repo.slug(), "--state", "closed"]);
-    raw_closed.assert_ok("gea raw repo list-pull-requests --state closed");
+        inst.cli(["raw", "repo", "list-pull-requests", "-R", &repo.slug(), "--state", "closed"]);
+    raw_closed.assert_ok(concat!(tool!(), " raw repo list-pull-requests --state closed"));
     let mut server_side: Vec<i64> = raw_closed
         .json()
         .as_array()
@@ -470,8 +486,8 @@ fn listing_pull_requests_separates_merged_from_merely_closed() {
     );
 
     let merged_rows =
-        inst.gea(["pr", "list", "-s", "merged", "-R", &repo.slug(), "--json", "number,title"]);
-    merged_rows.assert_ok("gea pr list -s merged");
+        inst.cli(["pr", "list", "-s", "merged", "-R", &repo.slug(), "--json", "number,title"]);
+    merged_rows.assert_ok(concat!(tool!(), " pr list -s merged"));
     assert_eq!(
         numbers(&merged_rows.json()),
         [merged],
@@ -480,8 +496,8 @@ fn listing_pull_requests_separates_merged_from_merely_closed() {
     );
 
     let closed_rows =
-        inst.gea(["pr", "list", "-s", "closed", "-R", &repo.slug(), "--json", "number,title"]);
-    closed_rows.assert_ok("gea pr list -s closed");
+        inst.cli(["pr", "list", "-s", "closed", "-R", &repo.slug(), "--json", "number,title"]);
+    closed_rows.assert_ok(concat!(tool!(), " pr list -s closed"));
     assert_eq!(
         numbers(&closed_rows.json()),
         [closed],
@@ -489,8 +505,8 @@ fn listing_pull_requests_separates_merged_from_merely_closed() {
         closed_rows.stdout
     );
 
-    let all_rows = inst.gea(["pr", "list", "-s", "all", "-R", &repo.slug(), "--json", "number"]);
-    all_rows.assert_ok("gea pr list -s all");
+    let all_rows = inst.cli(["pr", "list", "-s", "all", "-R", &repo.slug(), "--json", "number"]);
+    all_rows.assert_ok(concat!(tool!(), " pr list -s all"));
     let mut seen = numbers(&all_rows.json());
     seen.sort_unstable();
     assert_eq!(seen, both, "-s all must show both: {}", all_rows.stdout);
@@ -518,24 +534,32 @@ fn an_auto_merge_leaves_the_pull_request_open_until_the_schedule_is_cancelled() 
     // Something to wait for. Gitea's schedule re-checks straight away and merges a pull request
     // with nothing blocking it (measured: roughly half the runs had merged before the next read),
     // so a required status check that never reports is what keeps the schedule pending.
+    #[cfg(feature = "gitea")]
     let (code, body) = repo.api(
         "POST",
         "branch_protections",
         Some(r#"{"rule_name":"main","enable_status_check":true,"status_check_contexts":["ci"]}"#),
     );
+    #[cfg(feature = "gitea")]
     assert!((200..300).contains(&code), "could not require a status check: {code}: {body}");
     let index = open_pull_request(&repo, scratch.path(), "feature", "f.txt", "merge me later");
 
-    inst.gea(["pr", "merge", &index.to_string(), "--auto", "--squash", "-R", &repo.slug()])
-        .assert_ok("gea pr merge --auto --squash");
+    inst.cli(["pr", "merge", &index.to_string(), "--auto", "--squash", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " pr merge --auto --squash"));
 
     let pr = pull(&repo, index);
+    #[cfg(feature = "forgejo")]
+    assert_eq!(
+        pr["merged"], false,
+        "--auto must schedule rather than merge, even with nothing to wait for: {pr}"
+    );
+    #[cfg(feature = "gitea")]
     assert_eq!(
         pr["merged"], false,
         "--auto must schedule rather than merge while a required check is missing: {pr}"
     );
     assert_eq!(pr["state"], "open", "a scheduled merge leaves the pull request open: {pr}");
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "pull-request-is-merged",
@@ -546,7 +570,7 @@ fn an_auto_merge_leaves_the_pull_request_open_until_the_schedule_is_cancelled() 
     ])
     .assert_code(5, "the merge probe on a pull request that is only scheduled");
 
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "cancel-scheduled-auto-merge",
@@ -555,9 +579,9 @@ fn an_auto_merge_leaves_the_pull_request_open_until_the_schedule_is_cancelled() 
         "--index",
         &index.to_string(),
     ])
-    .assert_ok("gea raw repo cancel-scheduled-auto-merge");
+    .assert_ok(concat!(tool!(), " raw repo cancel-scheduled-auto-merge"));
 
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "cancel-scheduled-auto-merge",
@@ -577,7 +601,7 @@ fn an_auto_merge_leaves_the_pull_request_open_until_the_schedule_is_cancelled() 
 /// A review has to come from somebody else, and once it exists it can be taken out of the reckoning
 /// and put back without being destroyed.
 ///
-/// Gitea answers `approve your own pull is not allowed` with a 422, so the self-review arm is a
+/// Forgejo answers `approve your own pull is not allowed` with a 422, so the self-review arm is a
 /// genuine server rule that no `FakeTransport` test would ever discover — and the second account
 /// with write access is the only way to reach the code path at all.
 ///
@@ -601,10 +625,10 @@ fn a_review_from_a_second_user_can_be_dismissed_and_restored_without_being_delet
     let reviewer = collaborator(inst, &repo, "prreviewer");
 
     // The author cannot review their own work, and the message is the server's.
-    let refused = inst.gea(["pr", "review", &index.to_string(), "--approve", "-R", &repo.slug()]);
+    let refused = inst.cli(["pr", "review", &index.to_string(), "--approve", "-R", &repo.slug()]);
     assert!(
         !refused.ok(),
-        "Gitea refuses a self-review; accepting one here means the refusal was swallowed:\n{}\n{}",
+        "{FORGE} refuses a self-review; accepting one here means the refusal was swallowed:\n{}\n{}",
         refused.stdout,
         refused.stderr
     );
@@ -614,13 +638,13 @@ fn a_review_from_a_second_user_can_be_dismissed_and_restored_without_being_delet
         reviews(&repo, index)
     );
 
-    inst.gea_as(
+    inst.cli_as(
         &reviewer.token,
         ["pr", "review", &index.to_string(), "--approve", "-b", "ship it", "-R", &repo.slug()],
     )
-    .assert_ok("gea pr review --approve as the second account");
+    .assert_ok(concat!(tool!(), " pr review --approve as the second account"));
 
-    let listed = inst.gea([
+    let listed = inst.cli([
         "raw",
         "repo",
         "list-pull-reviews",
@@ -629,7 +653,7 @@ fn a_review_from_a_second_user_can_be_dismissed_and_restored_without_being_delet
         "--index",
         &index.to_string(),
     ]);
-    listed.assert_ok("gea raw repo list-pull-reviews");
+    listed.assert_ok(concat!(tool!(), " raw repo list-pull-reviews"));
     let rows = listed.json();
     let rows = rows.as_array().expect("an array of reviews");
     assert_eq!(rows.len(), 1, "exactly one review should exist: {}", listed.stdout);
@@ -637,7 +661,7 @@ fn a_review_from_a_second_user_can_be_dismissed_and_restored_without_being_delet
     assert_eq!(rows[0]["state"], "APPROVED", "{}", listed.stdout);
     assert_eq!(rows[0]["user"]["login"], reviewer.name.as_str(), "{}", listed.stdout);
 
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "dismiss-pull-review",
@@ -650,14 +674,14 @@ fn a_review_from_a_second_user_can_be_dismissed_and_restored_without_being_delet
         "--message",
         "the branch moved under it",
     ])
-    .assert_ok("gea raw repo dismiss-pull-review");
+    .assert_ok(concat!(tool!(), " raw repo dismiss-pull-review"));
     assert_eq!(
         reviews(&repo, index),
         [(review_id, "APPROVED".to_owned(), true)],
         "a dismissal sets `dismissed` and must NOT rewrite `state` — the approval still happened"
     );
 
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "un-dismiss-pull-review",
@@ -668,14 +692,14 @@ fn a_review_from_a_second_user_can_be_dismissed_and_restored_without_being_delet
         "--id",
         &review_id.to_string(),
     ])
-    .assert_ok("gea raw repo un-dismiss-pull-review");
+    .assert_ok(concat!(tool!(), " raw repo un-dismiss-pull-review"));
     assert_eq!(
         reviews(&repo, index),
         [(review_id, "APPROVED".to_owned(), false)],
         "un-dismissing must restore the review rather than file a new one"
     );
 
-    let fetched = inst.gea([
+    let fetched = inst.cli([
         "raw",
         "repo",
         "get-pull-review",
@@ -686,10 +710,10 @@ fn a_review_from_a_second_user_can_be_dismissed_and_restored_without_being_delet
         "--id",
         &review_id.to_string(),
     ]);
-    fetched.assert_ok("gea raw repo get-pull-review");
+    fetched.assert_ok(concat!(tool!(), " raw repo get-pull-review"));
     assert_eq!(fetched.json()["body"], "ship it", "{}", fetched.stdout);
 
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "delete-pull-review",
@@ -700,8 +724,203 @@ fn a_review_from_a_second_user_can_be_dismissed_and_restored_without_being_delet
         "--id",
         &review_id.to_string(),
     ])
-    .assert_ok("gea raw repo delete-pull-review");
+    .assert_ok(concat!(tool!(), " raw repo delete-pull-review"));
     assert!(reviews(&repo, index).is_empty(), "the review survived its own deletion");
+}
+
+/// A `PENDING` review is a draft: the line comments attached to it are held back until it is
+/// submitted, and submitting is a *different* endpoint from creating.
+///
+/// This is the sequence with the most moving parts in the group and the least mock value. The
+/// comment must name a path and a line that exist in the diff Forgejo computed — a fixture accepts
+/// any path — and `comments_count` on the submitted review is the server's own count, which is the
+/// only thing that proves the comment was attached to this review rather than filed loose.
+#[cfg(feature = "forgejo")]
+#[test]
+fn a_pending_review_holds_its_line_comments_until_it_is_submitted() {
+    let inst = instance_or_skip!();
+    cover!(raw: [
+        "repoCreatePullReview",
+        "repoCreatePullReviewComment",
+        "repoGetPullReviewComments",
+        "repoGetPullReviewComment",
+        "repoSubmitPullReview",
+        "repoDeletePullReviewComment"
+    ]);
+    let repo = TestRepo::create_initialized(inst, "pr-pending");
+    let scratch = Scratch::new("pending");
+    let index = open_pull_request(&repo, scratch.path(), "feature", "f.txt", "line notes");
+    let reviewer = collaborator(inst, &repo, "prpendrev");
+    let idx = index.to_string();
+
+    let pending = inst.cli_as(
+        &reviewer.token,
+        [
+            "raw",
+            "repo",
+            "create-pull-review",
+            "-R",
+            &repo.slug(),
+            "--index",
+            &idx,
+            "--event",
+            "PENDING",
+            "--body",
+            "still reading",
+        ],
+    );
+    pending.assert_ok("fjo raw repo create-pull-review --event PENDING");
+    let review_id = pending.json()["id"].as_i64().expect("a review id");
+    assert_eq!(pending.json()["state"], "PENDING", "{}", pending.stdout);
+
+    let comment = inst.cli_as(
+        &reviewer.token,
+        [
+            "raw",
+            "repo",
+            "create-pull-review-comment",
+            "-R",
+            &repo.slug(),
+            "--index",
+            &idx,
+            "--id",
+            &review_id.to_string(),
+            "--body",
+            "this line worries me",
+            "--path",
+            "f.txt",
+            "--new-position",
+            "1",
+            "--old-position",
+            "0",
+        ],
+    );
+    comment.assert_ok("fjo raw repo create-pull-review-comment");
+    let comment_json = comment.json();
+    let comment_id = comment_json["id"].as_i64().expect("a comment id");
+    assert_eq!(
+        comment_json["pull_request_review_id"], review_id,
+        "the comment must belong to the pending review, not to the pull request at large: {}",
+        comment.stdout
+    );
+    assert!(
+        comment_json["diff_hunk"].as_str().is_some_and(|h| h.contains("first line")),
+        "the server anchors the comment in the diff it computed; an empty hunk means the path or \
+         the position was not understood: {}",
+        comment.stdout
+    );
+
+    let listed = inst.cli_as(
+        &reviewer.token,
+        [
+            "raw",
+            "repo",
+            "get-pull-review-comments",
+            "-R",
+            &repo.slug(),
+            "--index",
+            &idx,
+            "--id",
+            &review_id.to_string(),
+        ],
+    );
+    listed.assert_ok("fjo raw repo get-pull-review-comments");
+    let rows = listed.json();
+    let rows = rows.as_array().expect("an array of comments");
+    assert_eq!(rows.len(), 1, "the pending review should hold one comment: {}", listed.stdout);
+
+    let one = inst.cli_as(
+        &reviewer.token,
+        [
+            "raw",
+            "repo",
+            "get-pull-review-comment",
+            "-R",
+            &repo.slug(),
+            "--index",
+            &idx,
+            "--id",
+            &review_id.to_string(),
+            "--comment",
+            &comment_id.to_string(),
+        ],
+    );
+    one.assert_ok("fjo raw repo get-pull-review-comment");
+    assert_eq!(one.json()["body"], "this line worries me", "{}", one.stdout);
+    assert_eq!(one.json()["path"], "f.txt", "{}", one.stdout);
+
+    let submitted = inst.cli_as(
+        &reviewer.token,
+        [
+            "raw",
+            "repo",
+            "submit-pull-review",
+            "-R",
+            &repo.slug(),
+            "--index",
+            &idx,
+            "--id",
+            &review_id.to_string(),
+            "--event",
+            "COMMENT",
+            "--body",
+            "finished reading",
+        ],
+    );
+    submitted.assert_ok("fjo raw repo submit-pull-review");
+    assert_eq!(
+        submitted.json()["state"],
+        "COMMENT",
+        "submitting must move the review out of PENDING: {}",
+        submitted.stdout
+    );
+    assert_eq!(
+        submitted.json()["comments_count"],
+        1,
+        "the server's own count is what proves the line comment was carried into the submission: \
+         {}",
+        submitted.stdout
+    );
+
+    inst.cli_as(
+        &reviewer.token,
+        [
+            "raw",
+            "repo",
+            "delete-pull-review-comment",
+            "-R",
+            &repo.slug(),
+            "--index",
+            &idx,
+            "--id",
+            &review_id.to_string(),
+            "--comment",
+            &comment_id.to_string(),
+        ],
+    )
+    .assert_ok("fjo raw repo delete-pull-review-comment");
+
+    let after = inst.cli_as(
+        &reviewer.token,
+        [
+            "raw",
+            "repo",
+            "get-pull-review-comments",
+            "-R",
+            &repo.slug(),
+            "--index",
+            &idx,
+            "--id",
+            &review_id.to_string(),
+        ],
+    );
+    after.assert_ok("fjo raw repo get-pull-review-comments after the delete");
+    assert_eq!(
+        after.json().as_array().map(Vec::len),
+        Some(0),
+        "the comment survived its own deletion: {}",
+        after.stdout
+    );
 }
 
 /// A `PENDING` review is a draft: the line comments attached to it are held back until it is
@@ -715,6 +934,7 @@ fn a_review_from_a_second_user_can_be_dismissed_and_restored_without_being_delet
 /// server's own count, the only thing that proves it was attached to this review rather than filed
 /// loose. Once submitted, the comment's thread can be replied to, resolved and reopened — three
 /// more routes keyed by the *comment's* id, not the review's.
+#[cfg(feature = "gitea")]
 #[test]
 fn a_pending_review_holds_its_line_comments_until_it_is_submitted() {
     let inst = instance_or_skip!();
@@ -739,7 +959,7 @@ fn a_pending_review_holds_its_line_comments_until_it_is_submitted() {
             {"path":"f.txt","body":"this line worries me","new_position":1,"old_position":0}]}"#,
     )
     .expect("write the review body");
-    let pending = inst.gea_as(
+    let pending = inst.cli_as(
         &reviewer.token,
         [
             "raw",
@@ -757,7 +977,7 @@ fn a_pending_review_holds_its_line_comments_until_it_is_submitted() {
     let review_id = pending.json()["id"].as_i64().expect("a review id");
     assert_eq!(pending.json()["state"], "PENDING", "{}", pending.stdout);
 
-    let listed = inst.gea_as(
+    let listed = inst.cli_as(
         &reviewer.token,
         [
             "raw",
@@ -789,7 +1009,7 @@ fn a_pending_review_holds_its_line_comments_until_it_is_submitted() {
         listed.stdout
     );
 
-    let submitted = inst.gea_as(
+    let submitted = inst.cli_as(
         &reviewer.token,
         [
             "raw",
@@ -822,7 +1042,7 @@ fn a_pending_review_holds_its_line_comments_until_it_is_submitted() {
         submitted.stdout
     );
 
-    let reply = inst.gea_as(
+    let reply = inst.cli_as(
         &reviewer.token,
         [
             "raw",
@@ -843,7 +1063,7 @@ fn a_pending_review_holds_its_line_comments_until_it_is_submitted() {
     assert_eq!(reply.json()["path"], "f.txt", "a reply lives on the same line: {}", reply.stdout);
 
     let resolved_state = |verb: &str| {
-        inst.gea_as(
+        inst.cli_as(
             &reviewer.token,
             [
                 "raw",
@@ -869,8 +1089,62 @@ fn a_pending_review_holds_its_line_comments_until_it_is_submitted() {
     assert!(!resolved_state("unresolve"), "unresolving must clear the resolver");
 }
 
+/// A configuration directory in which the harness's admin is signed in to the web, or `None`
+/// when attached to an instance whose password we do not have.
+///
+/// Signs in the way a user would — `auth login --with-token` and then `--with-password`, file
+/// store — so an invocation pointed at the directory has a token and a web session for the same
+/// login. Copied in spirit from `live_projects.rs`,
+/// which owns the tests of the session layer itself; this needs only the signed-in state.
+#[cfg(feature = "forgejo")]
+fn signed_in_config(inst: &Instance, tag: &str) -> Option<Scratch> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let pass = inst.web_password()?;
+    let dir = Scratch::new(&format!("web-{tag}"));
+    std::fs::create_dir_all(dir.path()).expect("a scratch configuration directory");
+    let host = inst.base_url.as_str();
+    // Both halves, the way a user who runs `fjo project` has them: a token for the API, and a
+    // web session (`--with-password` stores nothing else) for the routes the API lacks.
+    let sign_in = |how: &str, secret: &str| {
+        let mut child = Command::new(cli_bin())
+            .args(["auth", "login", "--host", host, "--login", &inst.user, how])
+            .env("FJO_CONFIG_DIR", dir.path())
+            .env("FJO_CREDENTIAL_STORE", "file")
+            .env("FJO_PROMPT_DISABLED", "1")
+            .env_remove("FJO_TOKEN")
+            .env_remove("FORGEJO_TOKEN")
+            .env_remove("FJO_WEB_SESSION")
+            .env_remove("FJO_HOST")
+            .env_remove("FORGEJO_HOST")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the fjo binary should be executable");
+        child.stdin.as_mut().expect("a piped stdin").write_all(secret.as_bytes()).expect("stdin");
+        let out = child.wait_with_output().expect("the sign-in should finish");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "fjo auth login {how} failed:\n{err}");
+    };
+    sign_in("--with-token", &inst.token);
+    sign_in("--with-password", pass);
+    Some(dir)
+}
+
 /// The inline-review loop the porcelain exists for: a reviewer leaves a line comment, the author
-/// replies and resolves, and either side can reopen it — all by the ids `gea pr threads` prints.
+/// replies and resolves, and either side can reopen it — all by the ids `fjo pr threads` prints.
+///
+/// On Forgejo:
+///
+/// Forgejo 16 has no reply or resolve route in its API, so this is also the proof that the two
+/// substitutes work: a reply is a comment added to the reviewer's review on the same line, and
+/// resolving is the web UI's own `resolve_conversation` route through a signed-in web session. The mapping
+/// to the thread's first comment is checked the same way as on Gitea — reopened through the
+/// reply's id, resolved through the reply's URL, and read back from the *first* comment.
+///
+/// On Gitea:
 ///
 /// The live part that matters is the mapping to the thread's first comment. Gitea accepts a
 /// resolve on a *reply* and records it on the reply alone, leaving the conversation open, so this
@@ -880,6 +1154,23 @@ fn a_pending_review_holds_its_line_comments_until_it_is_submitted() {
 #[test]
 fn a_line_comment_is_answered_resolved_and_reopened_through_any_comment_in_its_thread() {
     let inst = instance_or_skip!();
+    #[cfg(feature = "forgejo")]
+    cover!(
+        porcelain: ["pr review", "pr threads", "pr reply", "pr resolve", "pr unresolve"],
+        hits: [
+            "repoCreatePullReview",
+            "repoGetPullRequestFiles",
+            "repoListPullReviews",
+            "repoGetPullReviewComments",
+            "repoCreatePullReviewComment"
+        ]
+    );
+    #[cfg(feature = "forgejo")]
+    let Some(config) = signed_in_config(inst, "threads") else {
+        eprintln!("SKIPPED: attached to a pre-existing instance, so there is no web password");
+        return;
+    };
+    #[cfg(feature = "gitea")]
     cover!(
         porcelain: ["pr review", "pr threads", "pr reply", "pr resolve", "pr unresolve"],
         hits: [
@@ -898,19 +1189,27 @@ fn a_line_comment_is_answered_resolved_and_reopened_through_any_comment_in_its_t
     let reviewer = collaborator(inst, &repo, "prthreadrev");
     let idx = index.to_string();
     let slug = repo.slug();
+    #[cfg(feature = "forgejo")]
+    let here = std::env::temp_dir();
+    #[cfg(feature = "forgejo")]
+    let config_dir = config.path().to_string_lossy().into_owned();
+    #[cfg(feature = "forgejo")]
+    let env = [("FJO_CONFIG_DIR", config_dir.as_str()), ("FJO_CREDENTIAL_STORE", "file")];
+    #[cfg(feature = "forgejo")]
+    let signed_in = |args: &[&str]| inst.cli_env(&here, &env, args);
 
-    let typo = inst.gea_as(
+    let typo = inst.cli_as(
         &reviewer.token,
         ["pr", "review", &idx, "--line", "g.txt:1=nobody would see this", "-R", &slug],
     );
     assert_eq!(typo.code, Some(2), "a path outside the diff must be refused:\n{}", typo.stderr);
     assert!(reviews(&repo, index).is_empty(), "the refused review was sent anyway");
 
-    inst.gea_as(
+    inst.cli_as(
         &reviewer.token,
         ["pr", "review", &idx, "--line", "f.txt:1=this line worries me", "-R", &slug],
     )
-    .assert_ok("gea pr review --line with no verdict");
+    .assert_ok(concat!(tool!(), " pr review --line with no verdict"));
     let filed = reviews(&repo, index);
     assert_eq!(filed.len(), 1, "{filed:?}");
     assert_eq!(filed[0].1, "COMMENT", "inline comments alone make a comment review: {filed:?}");
@@ -918,8 +1217,8 @@ fn a_line_comment_is_answered_resolved_and_reopened_through_any_comment_in_its_t
     let threads = |extra: &[&str]| {
         let mut words = vec!["pr", "threads", &idx, "-R", &slug, "--json", "id,body,resolver"];
         words.extend_from_slice(extra);
-        let run = inst.gea(words);
-        run.assert_ok("gea pr threads --json");
+        let run = inst.cli(words);
+        run.assert_ok(concat!(tool!(), " pr threads --json"));
         run.json().as_array().expect("an array of comments").clone()
     };
     let rows = threads(&[]);
@@ -927,8 +1226,21 @@ fn a_line_comment_is_answered_resolved_and_reopened_through_any_comment_in_its_t
     let root = rows[0]["id"].as_i64().expect("a comment id");
     assert_eq!(rows[0]["body"], "this line worries me");
 
+    // Resolving is a web route, so a token alone must fail with the remedy, not a bare status.
+    #[cfg(feature = "forgejo")]
+    let no_session = inst.cli(["pr", "resolve", &idx, "--comment", &root.to_string(), "-R", &slug]);
+    #[cfg(feature = "forgejo")]
+    assert!(!no_session.ok(), "resolving without a web session cannot succeed");
+    #[cfg(feature = "forgejo")]
+    assert!(
+        no_session.stderr.contains("auth login"),
+        "the error must say how to get a session:\n{}",
+        no_session.stderr
+    );
+
     // The author answers and resolves in one step, naming the thread by its first comment.
-    let reply = inst.gea([
+    #[cfg(feature = "forgejo")]
+    let reply = signed_in(&[
         "pr",
         "reply",
         &idx,
@@ -940,7 +1252,22 @@ fn a_line_comment_is_answered_resolved_and_reopened_through_any_comment_in_its_t
         "-R",
         &slug,
     ]);
-    reply.assert_ok("gea pr reply --resolve");
+
+    // The author answers and resolves in one step, naming the thread by its first comment.
+    #[cfg(feature = "gitea")]
+    let reply = inst.cli([
+        "pr",
+        "reply",
+        &idx,
+        "--to",
+        &root.to_string(),
+        "-b",
+        "fixed, thanks",
+        "--resolve",
+        "-R",
+        &slug,
+    ]);
+    reply.assert_ok(concat!(tool!(), " pr reply --resolve"));
     let reply_url = reply.stdout.trim().to_owned();
     assert!(reply_url.contains("#issuecomment-"), "the reply's URL is printed: {reply_url}");
 
@@ -951,23 +1278,49 @@ fn a_line_comment_is_answered_resolved_and_reopened_through_any_comment_in_its_t
     assert!(resolved(&rows), "--resolve must resolve the first comment: {rows:?}");
     assert!(threads(&["--unresolved"]).is_empty(), "a resolved thread is filtered out");
 
+    // The reply sits inside the reviewer's conversation on the page, not in one of its own.
+    #[cfg(feature = "forgejo")]
+    let page = signed_in(&["web", &format!("{slug}/pulls/{idx}/files")]);
+    #[cfg(feature = "forgejo")]
+    page.assert_ok("fjo web the files page");
+    #[cfg(feature = "forgejo")]
+    assert_eq!(
+        page.stdout.matches(r#"class="conversation-holder""#).count(),
+        1,
+        "the reply must render inside the existing conversation"
+    );
+
     // Reopened through the *reply's* id: the thread, not the reply, is what changes.
-    inst.gea(["pr", "unresolve", &idx, "--comment", &reply_id.to_string(), "-R", &slug])
+    #[cfg(feature = "forgejo")]
+    signed_in(&["pr", "unresolve", &idx, "--comment", &reply_id.to_string(), "-R", &slug])
+        .assert_ok("fjo pr unresolve through a reply");
+
+    // Reopened through the *reply's* id: the thread, not the reply, is what changes.
+    #[cfg(feature = "gitea")]
+    inst.cli(["pr", "unresolve", &idx, "--comment", &reply_id.to_string(), "-R", &slug])
         .assert_ok("gea pr unresolve through a reply");
     assert!(!resolved(&threads(&[])), "unresolving through a reply must reopen the thread");
 
     // And resolved again from a comment URL in the pull request's slot, which names both.
-    inst.gea_as(&reviewer.token, ["pr", "resolve", &reply_url, "-R", &slug])
+    #[cfg(feature = "forgejo")]
+    signed_in(&["pr", "resolve", &reply_url, "-R", &slug]).assert_ok("fjo pr resolve by URL");
+
+    // And resolved again from a comment URL in the pull request's slot, which names both.
+    #[cfg(feature = "gitea")]
+    inst.cli_as(&reviewer.token, ["pr", "resolve", &reply_url, "-R", &slug])
         .assert_ok("gea pr resolve by comment URL");
     assert!(resolved(&threads(&[])), "resolving through the reply's URL must resolve the thread");
 
-    let human = inst.gea(["pr", "threads", &idx, "-R", &slug]);
-    human.assert_ok("gea pr threads");
+    let human = inst.cli(["pr", "threads", &idx, "-R", &slug]);
+    human.assert_ok(concat!(tool!(), " pr threads"));
     assert!(human.stdout.contains("f.txt:1"), "{}", human.stdout);
     assert!(human.stdout.contains("resolved by"), "{}", human.stdout);
     assert!(human.stdout.contains("fixed, thanks"), "{}", human.stdout);
 
-    let unknown = inst.gea(["pr", "resolve", &idx, "--comment", "999999", "-R", &slug]);
+    let unknown = inst.cli(["pr", "resolve", &idx, "--comment", "999999", "-R", &slug]);
+    #[cfg(feature = "forgejo")]
+    assert_eq!(unknown.code, Some(5), "an id outside the pull request:\n{}", unknown.stderr);
+    #[cfg(feature = "gitea")]
     assert_eq!(
         unknown.code,
         Some(5),
@@ -976,7 +1329,7 @@ fn a_line_comment_is_answered_resolved_and_reopened_through_any_comment_in_its_t
     );
 }
 
-/// Review requests are a set on the pull request, and Gitea refuses to add anyone who cannot see
+/// Review requests are a set on the pull request, and Forgejo refuses to add anyone who cannot see
 /// the repository — 422, with nothing written.
 ///
 /// The refusal arm is the reason this is a live test. Every test repository here is private, so an
@@ -996,7 +1349,7 @@ fn a_review_request_is_refused_for_somebody_who_cannot_see_the_repository() {
         .scoped_user("prreqout", &["read:user"])
         .expect("a second account that is deliberately not a collaborator");
 
-    let refused = inst.gea([
+    let refused = inst.cli([
         "raw",
         "repo",
         "create-pull-review-requests",
@@ -1019,7 +1372,7 @@ fn a_review_request_is_refused_for_somebody_who_cannot_see_the_repository() {
         requested_reviewers(&repo, index)
     );
 
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "create-pull-review-requests",
@@ -1030,14 +1383,14 @@ fn a_review_request_is_refused_for_somebody_who_cannot_see_the_repository() {
         "--reviewers",
         &member.name,
     ])
-    .assert_ok("gea raw repo create-pull-review-requests for a collaborator");
+    .assert_ok(concat!(tool!(), " raw repo create-pull-review-requests for a collaborator"));
     assert_eq!(
         requested_reviewers(&repo, index),
         std::slice::from_ref(&member.name),
         "the request did not reach the pull request's own record"
     );
 
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "delete-pull-review-requests",
@@ -1048,7 +1401,7 @@ fn a_review_request_is_refused_for_somebody_who_cannot_see_the_repository() {
         "--reviewers",
         &member.name,
     ])
-    .assert_ok("gea raw repo delete-pull-review-requests");
+    .assert_ok(concat!(tool!(), " raw repo delete-pull-review-requests"));
     assert!(
         requested_reviewers(&repo, index).is_empty(),
         "withdrawing the request left it in place: {:?}",
@@ -1092,7 +1445,7 @@ fn the_file_table_the_diff_and_the_commit_list_describe_the_same_change() {
         .expect("a number");
     let idx = index.to_string();
 
-    let files = inst.gea([
+    let files = inst.cli([
         "pr",
         "files",
         &idx,
@@ -1101,7 +1454,7 @@ fn the_file_table_the_diff_and_the_commit_list_describe_the_same_change() {
         "--json",
         "filename,status,additions,deletions",
     ]);
-    files.assert_ok("gea pr files --json");
+    files.assert_ok(concat!(tool!(), " pr files --json"));
     let table = files.json();
     let mut rows: Vec<(String, String, i64, i64)> = table
         .as_array()
@@ -1129,8 +1482,8 @@ fn the_file_table_the_diff_and_the_commit_list_describe_the_same_change() {
 
     // The generated operation must see exactly what the porcelain saw.
     let raw_files =
-        inst.gea(["raw", "repo", "get-pull-request-files", "-R", &repo.slug(), "--index", &idx]);
-    raw_files.assert_ok("gea raw repo get-pull-request-files");
+        inst.cli(["raw", "repo", "get-pull-request-files", "-R", &repo.slug(), "--index", &idx]);
+    raw_files.assert_ok(concat!(tool!(), " raw repo get-pull-request-files"));
     let mut raw_names: Vec<String> = raw_files
         .json()
         .as_array()
@@ -1141,8 +1494,8 @@ fn the_file_table_the_diff_and_the_commit_list_describe_the_same_change() {
     raw_names.sort();
     assert_eq!(raw_names, ["one.txt", "two.txt"], "{}", raw_files.stdout);
 
-    let names = inst.gea(["pr", "diff", &idx, "--name-only", "-R", &repo.slug()]);
-    names.assert_ok("gea pr diff --name-only");
+    let names = inst.cli(["pr", "diff", &idx, "--name-only", "-R", &repo.slug()]);
+    names.assert_ok(concat!(tool!(), " pr diff --name-only"));
     let mut listed: Vec<&str> = names.stdout.lines().filter(|l| !l.is_empty()).collect();
     listed.sort_unstable();
     assert_eq!(
@@ -1152,15 +1505,15 @@ fn the_file_table_the_diff_and_the_commit_list_describe_the_same_change() {
         names.stdout
     );
 
-    let diff = inst.gea(["pr", "diff", &idx, "-R", &repo.slug()]);
-    diff.assert_ok("gea pr diff");
+    let diff = inst.cli(["pr", "diff", &idx, "-R", &repo.slug()]);
+    diff.assert_ok(concat!(tool!(), " pr diff"));
     for needle in ["diff --git a/one.txt b/one.txt", "@@ -0,0 +1,2 @@", "+alpha", "+gamma"] {
         assert!(diff.stdout.contains(needle), "the diff is missing {needle:?}: {}", diff.stdout);
     }
 
     // `.patch` is a different representation from the same endpoint, and the distinguishing
     // feature is the `git am` envelope a plain diff does not have.
-    let patch = inst.gea([
+    let patch = inst.cli([
         "raw",
         "repo",
         "download-pull-diff-or-patch",
@@ -1171,7 +1524,7 @@ fn the_file_table_the_diff_and_the_commit_list_describe_the_same_change() {
         "--diff-type",
         "patch",
     ]);
-    patch.assert_ok("gea raw repo download-pull-diff-or-patch patch");
+    patch.assert_ok(concat!(tool!(), " raw repo download-pull-diff-or-patch patch"));
     assert!(
         patch.stdout.starts_with("From "),
         "a patch must carry the `git am` envelope a diff does not: {}",
@@ -1188,8 +1541,8 @@ fn the_file_table_the_diff_and_the_commit_list_describe_the_same_change() {
     }
 
     let commits =
-        inst.gea(["raw", "repo", "get-pull-request-commits", "-R", &repo.slug(), "--index", &idx]);
-    commits.assert_ok("gea raw repo get-pull-request-commits");
+        inst.cli(["raw", "repo", "get-pull-request-commits", "-R", &repo.slug(), "--index", &idx]);
+    commits.assert_ok(concat!(tool!(), " raw repo get-pull-request-commits"));
     let messages: Vec<String> = commits
         .json()
         .as_array()
@@ -1209,7 +1562,7 @@ fn the_file_table_the_diff_and_the_commit_list_describe_the_same_change() {
 /// and a terminal interprets what is written to it. An ESC sequence in a hunk can retitle the
 /// window, hide output, or switch the character set.
 ///
-/// Only a live test can prove this: the bytes have to survive a real `git push`, Gitea's own diff
+/// Only a live test can prove this: the bytes have to survive a real `git push`, Forgejo's own diff
 /// generation, and the HTTP round trip before they reach the sanitiser. A fixture containing an ESC
 /// proves the sanitiser works on a string we chose, not on what a server hands back.
 #[test]
@@ -1236,8 +1589,8 @@ fn an_escape_sequence_in_a_diff_is_neutralised_unless_it_is_asked_for() {
         .as_i64()
         .expect("a number");
 
-    let safe = inst.gea(["pr", "diff", &index.to_string(), "-R", &repo.slug()]);
-    safe.assert_ok("gea pr diff");
+    let safe = inst.cli(["pr", "diff", &index.to_string(), "-R", &repo.slug()]);
+    safe.assert_ok(concat!(tool!(), " pr diff"));
     assert!(
         safe.stdout.contains("harmless"),
         "this test is pointless unless the diff really arrived: {}",
@@ -1255,7 +1608,7 @@ fn an_escape_sequence_in_a_diff_is_neutralised_unless_it_is_asked_for() {
         safe.stdout
     );
 
-    let raw = inst.gea([
+    let raw = inst.cli([
         "pr",
         "diff",
         &index.to_string(),
@@ -1263,7 +1616,7 @@ fn an_escape_sequence_in_a_diff_is_neutralised_unless_it_is_asked_for() {
         "-R",
         &repo.slug(),
     ]);
-    raw.assert_ok("gea pr diff --allow-escape-sequences");
+    raw.assert_ok(concat!(tool!(), " pr diff --allow-escape-sequences"));
     assert!(
         raw.stdout.contains('\u{1b}'),
         "--allow-escape-sequences must actually turn the protection off, or the flag is a lie: {}",
@@ -1295,7 +1648,7 @@ fn updating_a_pull_request_brings_the_base_branchs_commits_into_its_head() {
     // because the latter would reset `main` onto the feature branch's tip.
     commit_on(scratch.path(), "main", "base.txt", "the base moved\n", "main moves on");
 
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "update-pull-request",
@@ -1306,7 +1659,7 @@ fn updating_a_pull_request_brings_the_base_branchs_commits_into_its_head() {
         "--style",
         "merge",
     ])
-    .assert_ok("gea raw repo update-pull-request --style merge");
+    .assert_ok(concat!(tool!(), " raw repo update-pull-request --style merge"));
 
     let after = pull(&repo, index);
     let after_sha = after["head"]["sha"].as_str().expect("a head sha").to_owned();
@@ -1316,12 +1669,12 @@ fn updating_a_pull_request_brings_the_base_branchs_commits_into_its_head() {
          an unchanged sha means nothing happened: {after}"
     );
 
-    // Polled rather than read once. Gitea moves `head.sha` synchronously and recomputes the
+    // Polled rather than read once. Forgejo moves `head.sha` synchronously and recomputes the
     // commit list it serves from a background job, so the listing fetched in the same millisecond
     // as the update still describes the *old* head — a one-shot assertion here fails about half
     // the time, and a fixed sleep is either flaky on a loaded runner or wasted on an idle one.
     let listed = eventually("the commit list to catch up with the updated head", || {
-        let run = inst.gea([
+        let run = inst.cli([
             "raw",
             "repo",
             "get-pull-request-commits",
@@ -1330,7 +1683,7 @@ fn updating_a_pull_request_brings_the_base_branchs_commits_into_its_head() {
             "--index",
             &idx,
         ]);
-        run.assert_ok("gea raw repo get-pull-request-commits after the update");
+        run.assert_ok(concat!(tool!(), " raw repo get-pull-request-commits after the update"));
         let rows = run.json().as_array().cloned().unwrap_or_default();
         (rows.len() == 2).then_some(rows)
     });
@@ -1362,7 +1715,7 @@ fn a_pull_request_is_findable_by_base_and_head_when_the_head_name_contains_a_sla
     let scratch = Scratch::new("basehead");
     let index = open_pull_request(&repo, scratch.path(), "topic/slashy", "s.txt", "slashy head");
 
-    let found = inst.gea([
+    let found = inst.cli([
         "raw",
         "repo",
         "get-pull-request-by-base-head",
@@ -1373,7 +1726,10 @@ fn a_pull_request_is_findable_by_base_and_head_when_the_head_name_contains_a_sla
         "--head",
         "topic/slashy",
     ]);
-    found.assert_ok("gea raw repo get-pull-request-by-base-head with a slash in the head name");
+    found.assert_ok(concat!(
+        tool!(),
+        " raw repo get-pull-request-by-base-head with a slash in the head name"
+    ));
     assert_eq!(
         found.json()["number"].as_i64(),
         Some(index),
@@ -1383,7 +1739,7 @@ fn a_pull_request_is_findable_by_base_and_head_when_the_head_name_contains_a_sla
     assert_eq!(found.json()["head"]["ref"], "topic/slashy", "{}", found.stdout);
 
     // The control: a head that does not exist must be a clean 404 rather than a match on a prefix.
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "get-pull-request-by-base-head",
@@ -1409,8 +1765,11 @@ fn only_a_pinned_pull_request_appears_in_the_pinned_listing() {
     let scratch = Scratch::new("pinned");
     let index = open_pull_request(&repo, scratch.path(), "feature", "f.txt", "pin me");
 
-    let empty = inst.gea(["raw", "repo", "list-pinned-pull-requests", "-R", &repo.slug()]);
-    empty.assert_ok("gea raw repo list-pinned-pull-requests before anything is pinned");
+    let empty = inst.cli(["raw", "repo", "list-pinned-pull-requests", "-R", &repo.slug()]);
+    empty.assert_ok(concat!(
+        tool!(),
+        " raw repo list-pinned-pull-requests before anything is pinned"
+    ));
     assert_eq!(
         empty.json().as_array().map(Vec::len),
         Some(0),
@@ -1423,8 +1782,8 @@ fn only_a_pinned_pull_request_appears_in_the_pinned_listing() {
     let (code, body) = repo.api("POST", &format!("issues/{index}/pin"), None);
     assert!((200..300).contains(&code), "could not pin #{index}: HTTP {code}: {body}");
 
-    let pinned = inst.gea(["raw", "repo", "list-pinned-pull-requests", "-R", &repo.slug()]);
-    pinned.assert_ok("gea raw repo list-pinned-pull-requests");
+    let pinned = inst.cli(["raw", "repo", "list-pinned-pull-requests", "-R", &repo.slug()]);
+    pinned.assert_ok(concat!(tool!(), " raw repo list-pinned-pull-requests"));
     assert_eq!(
         numbers(&pinned.json()),
         [index],
@@ -1434,8 +1793,8 @@ fn only_a_pinned_pull_request_appears_in_the_pinned_listing() {
 
     let (code, body) = repo.api("DELETE", &format!("issues/{index}/pin"), None);
     assert!((200..300).contains(&code), "could not unpin #{index}: HTTP {code}: {body}");
-    let after = inst.gea(["raw", "repo", "list-pinned-pull-requests", "-R", &repo.slug()]);
-    after.assert_ok("gea raw repo list-pinned-pull-requests after unpinning");
+    let after = inst.cli(["raw", "repo", "list-pinned-pull-requests", "-R", &repo.slug()]);
+    after.assert_ok(concat!(tool!(), " raw repo list-pinned-pull-requests after unpinning"));
     assert_eq!(
         after.json().as_array().map(Vec::len),
         Some(0),
@@ -1444,10 +1803,10 @@ fn only_a_pinned_pull_request_appears_in_the_pinned_listing() {
     );
 }
 
-/// A repository with no CI has not failed anything, and `gea pr checks` must exit **0** for it.
+/// A repository with no CI has not failed anything, and `fjo pr checks` must exit **0** for it.
 ///
 /// This is the standing complaint the command was written against, and it is only reproducible
-/// live because the shape Gitea actually sends is one nobody would invent:
+/// live because the shape Forgejo actually sends is one nobody would invent:
 ///
 /// ```json
 /// {"state":"","sha":"","total_count":0,"statuses":null}
@@ -1471,10 +1830,10 @@ fn a_repository_with_no_ci_reports_no_checks_rather_than_a_failure() {
     let index = open_pull_request(&repo, scratch.path(), "feature", "f.txt", "no ci here");
     let idx = index.to_string();
 
-    inst.gea(["pr", "checks", &idx, "-R", &repo.slug()])
-        .assert_code(0, "gea pr checks on a repository that runs no CI");
+    inst.cli(["pr", "checks", &idx, "-R", &repo.slug()])
+        .assert_code(0, concat!(tool!(), " pr checks on a repository that runs no CI"));
 
-    let machine = inst.gea([
+    let machine = inst.cli([
         "pr",
         "checks",
         &idx,
@@ -1483,7 +1842,7 @@ fn a_repository_with_no_ci_reports_no_checks_rather_than_a_failure() {
         "--json",
         "state,statuses,total_count",
     ]);
-    machine.assert_ok("gea pr checks --json");
+    machine.assert_ok(concat!(tool!(), " pr checks --json"));
     let status = machine.json();
     assert_eq!(
         status["statuses"].as_array().map(Vec::len),
@@ -1491,9 +1850,17 @@ fn a_repository_with_no_ci_reports_no_checks_rather_than_a_failure() {
         "a null `statuses` must decode to an empty list rather than failing: {}",
         machine.stdout
     );
+    #[cfg(feature = "forgejo")]
+    assert_eq!(
+        status["state"], "",
+        "Forgejo sends an empty `state` for a commit with no statuses, and a value outside the \
+         specification's enum must survive as itself: {}",
+        machine.stdout
+    );
     // Gitea rolls a commit with no statuses up to `pending` (Forgejo sends an empty string), so
     // `state` alone cannot tell "waiting for CI" from "no CI"; the empty `statuses` is what `pr
     // checks` keys on, and the human output below is where that distinction is asserted.
+    #[cfg(feature = "gitea")]
     assert_eq!(
         status["state"], "pending",
         "Gitea rolls up a commit with no statuses as `pending`: {}",
@@ -1501,8 +1868,8 @@ fn a_repository_with_no_ci_reports_no_checks_rather_than_a_failure() {
     );
     assert_eq!(status["total_count"], 0, "{}", machine.stdout);
 
-    let human = inst.gea(["pr", "status", &idx, "-R", &repo.slug()]);
-    human.assert_ok("gea pr status");
+    let human = inst.cli(["pr", "status", &idx, "-R", &repo.slug()]);
+    human.assert_ok(concat!(tool!(), " pr status"));
     human.assert_says("none configured");
     human.assert_says("mergeable");
 }
@@ -1528,11 +1895,11 @@ fn checking_out_a_pull_request_fetches_the_servers_pull_ref() {
     // that is already checked out.
     git(scratch.path(), &["checkout", "--quiet", "main"]);
 
-    inst.gea_in(
+    inst.cli_in(
         scratch.path(),
         ["pr", "checkout", &index.to_string(), "-b", "under-review", "-R", &repo.slug()],
     )
-    .assert_ok("gea pr checkout -b");
+    .assert_ok(concat!(tool!(), " pr checkout -b"));
 
     assert_eq!(
         git(scratch.path(), &["rev-parse", "HEAD"]).trim(),
@@ -1553,11 +1920,11 @@ fn checking_out_a_pull_request_fetches_the_servers_pull_ref() {
 
     // `--detach` is the read-only shape: it must leave no branch behind to clean up.
     git(scratch.path(), &["checkout", "--quiet", "main"]);
-    inst.gea_in(
+    inst.cli_in(
         scratch.path(),
         ["pr", "checkout", &index.to_string(), "--detach", "-R", &repo.slug()],
     )
-    .assert_ok("gea pr checkout --detach");
+    .assert_ok(concat!(tool!(), " pr checkout --detach"));
     assert_eq!(
         git(scratch.path(), &["rev-parse", "HEAD"]).trim(),
         head_sha,

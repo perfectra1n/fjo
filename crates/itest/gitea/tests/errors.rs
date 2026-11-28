@@ -1,7 +1,7 @@
 //! Error classification against real server responses.
 //!
 //! The renderings are snapshot-tested elsewhere against hand-written `ServerBody` values. What
-//! that cannot establish is whether Gitea actually *produces* those bodies — whether a 403
+//! that cannot establish is whether Forgejo actually *produces* those bodies — whether a 403
 //! really names a scope, whether a 422 on topics really carries `invalidTopics`, whether the
 //! extra probe on a 404 really fires. Each test here provokes the status from the real server.
 //!
@@ -9,7 +9,13 @@
 //! reporting "failed to merge PR, is it still open?" for every refusal while discarding the
 //! reason the server gave.
 
-use gea_itest::{TestRepo, cover, instance_or_skip};
+#[cfg(feature = "forgejo")]
+use fjo_itest as itest;
+use forge_core::identity::TOOL;
+#[cfg(feature = "gitea")]
+use gea_itest as itest;
+
+use itest::{TestRepo, cover, instance_or_skip};
 
 /// A 404 on the repository itself is genuinely ambiguous, and the message has to say so rather
 /// than picking one of the three causes and sounding confident.
@@ -17,7 +23,7 @@ use gea_itest::{TestRepo, cover, instance_or_skip};
 fn missing_repository_names_all_three_causes() {
     let inst = instance_or_skip!();
     cover!(raw: ["repoGet"]);
-    let run = inst.gea(["raw", "repo", "get", &inst.user, "definitely-not-a-real-repo"]);
+    let run = inst.cli(["raw", "repo", "get", &inst.user, "definitely-not-a-real-repo"]);
     run.assert_code(5, "a missing repository");
     run.assert_says("renamed, transferred, or deleted");
     run.assert_says("private");
@@ -36,7 +42,7 @@ fn missing_resource_probes_the_repository_first() {
     cover!(porcelain: ["issue view"], hits: ["issueGetIssue", "repoGet"]);
     let repo = TestRepo::create(inst, "probe-404");
 
-    let run = inst.gea(["issue", "view", "99999", "-R", &repo.slug()]);
+    let run = inst.cli(["issue", "view", "99999", "-R", &repo.slug()]);
     run.assert_code(5, "a missing issue in a repository that exists");
     run.assert_says("(found)");
     assert!(
@@ -62,7 +68,7 @@ fn insufficient_scope_names_the_scope() {
     let repo = TestRepo::create(inst, "scope-403");
     repo.api("PATCH", "", Some(r#"{"private":false}"#));
 
-    let run = inst.gea_as(
+    let run = inst.cli_as(
         &user.token,
         ["issue", "create", "--title", "t", "--body", "b", "-R", &repo.slug()],
     );
@@ -70,15 +76,15 @@ fn insufficient_scope_names_the_scope() {
     run.assert_says("403");
     run.assert_says("write:issue");
     // The remedy has to say scopes cannot be added to an existing token, because trying to do
-    // that is the obvious next move and it is impossible in Gitea.
+    // that is the obvious next move and it is impossible in Forgejo.
     run.assert_says("existing token scopes cannot be");
     run.assert_says("changed.");
 }
 
 /// A 409 must carry the server's explanation.
 ///
-/// Creating a repository that already exists is the cheapest real 409 Gitea offers. (Creating
-/// a duplicate *label* is not: Gitea permits two labels with the same name, which is itself
+/// Creating a repository that already exists is the cheapest real 409 Forgejo offers. (Creating
+/// a duplicate *label* is not: Forgejo permits two labels with the same name, which is itself
 /// worth knowing — it is the sort of assumption a mock would happily have confirmed.)
 #[test]
 fn conflict_repeats_what_the_server_said() {
@@ -86,7 +92,7 @@ fn conflict_repeats_what_the_server_said() {
     cover!(porcelain: ["repo create"], hits: ["createCurrentUserRepo"]);
     let repo = TestRepo::create(inst, "conflict-409");
 
-    let run = inst.gea(["repo", "create", &repo.name, "--private"]);
+    let run = inst.cli(["repo", "create", &repo.name, "--private"]);
     assert!(!run.ok(), "creating a repository that exists should fail:\n{}", run.stdout);
     assert!(
         run.stderr.contains("already exists"),
@@ -98,7 +104,7 @@ fn conflict_repeats_what_the_server_said() {
 /// A 422 on `PUT /repos/{o}/{r}/topics` answers with an `invalidTopics` array, and the message
 /// has to name the offending topics rather than saying "validation failed".
 ///
-/// Driven through `gea api` on purpose: `gea topic set` validates topic names locally and
+/// Driven through `fjo api` on purpose: `fjo topic set` validates topic names locally and
 /// never sends the request, so it cannot exercise the classifier. (That local validation is
 /// itself worth knowing about — it reports "HTTP 422" and "the request reached the server" for
 /// a request that was never made.)
@@ -108,10 +114,10 @@ fn invalid_topics_are_named() {
     let repo = TestRepo::create(inst, "topics-422");
 
     let scratch =
-        std::env::temp_dir().join(format!("gea-itest-topics-{}.json", std::process::id()));
+        std::env::temp_dir().join(format!("{TOOL}-itest-topics-{}.json", std::process::id()));
     std::fs::write(&scratch, r#"{"topics":["good-one","bad topic with spaces"]}"#).expect("write");
 
-    let run = inst.gea([
+    let run = inst.cli([
         "api",
         "-X",
         "PUT",
@@ -136,10 +142,11 @@ fn validation_survives_a_null_invalid_topics() {
     let repo = TestRepo::create(inst, "topics-null");
 
     let topics: Vec<String> = (0..30).map(|i| format!("\"topic-{i}\"")).collect();
-    let scratch = std::env::temp_dir().join(format!("gea-itest-many-{}.json", std::process::id()));
+    let scratch =
+        std::env::temp_dir().join(format!("{TOOL}-itest-many-{}.json", std::process::id()));
     std::fs::write(&scratch, format!(r#"{{"topics":[{}]}}"#, topics.join(","))).expect("write");
 
-    let run = inst.gea([
+    let run = inst.cli([
         "api",
         "-X",
         "PUT",
@@ -159,6 +166,16 @@ fn validation_survives_a_null_invalid_topics() {
 ///
 /// # This test used to assert something the server never says
 ///
+/// On Forgejo:
+///
+/// It was written asserting that the rendering contains `no-such-branch`, on the stated premise
+/// that Forgejo answers with
+/// `{"errors":["could not find 'no-such-branch' to be a commit, branch or tag …"]}`. It does not.
+/// Forgejo 16.0.4 answers **every** shape of this request — bad head, bad base, owner-qualified
+/// head, even head equal to base — with exactly:
+///
+/// On Gitea:
+///
 /// It was written asserting that the rendering contains `no-such-branch`, on the stated premise
 /// that Gitea answers with
 /// `{"errors":["could not find 'no-such-branch' to be a commit, branch or tag …"]}`. It does not.
@@ -172,7 +189,7 @@ fn validation_survives_a_null_invalid_topics() {
 /// captured directly from the server rather than inferred. The branch name is never in it.
 ///
 /// That false premise travelled: into this comment, into the `#[ignore]` reason, into the task
-/// tracker, and into a synthetic snapshot in `gitea-core` that passes precisely because it
+/// tracker, and into a synthetic snapshot in `forgejo-core` that passes precisely because it
 /// feeds itself the sentence the server withholds. Two separate agents then reasoned from it,
 /// one "fixing" it and one reporting it still broken. Both were describing a message that does
 /// not exist.
@@ -182,8 +199,8 @@ fn validation_survives_a_null_invalid_topics() {
 /// what it is. `server_message` remains worth carrying for the 404s that *do* say something —
 /// it simply has nothing to carry on this route.
 ///
-/// So what is asserted is what gea can actually know: that it does not invent a missing object,
-/// and that it points at the request body, which is where the wrong name really is. gea is
+/// So what is asserted is what fjo can actually know: that it does not invent a missing object,
+/// and that it points at the request body, which is where the wrong name really is. fjo is
 /// more useful than the server here, not less.
 #[test]
 fn post_to_a_collection_reports_the_real_reason() {
@@ -191,7 +208,7 @@ fn post_to_a_collection_reports_the_real_reason() {
     cover!(porcelain: ["pr create"], hits: ["repoCreatePullRequest"]);
     let repo = TestRepo::create_initialized(inst, "post-404");
 
-    let run = inst.gea([
+    let run = inst.cli([
         "pr",
         "create",
         "--title",

@@ -22,6 +22,9 @@
 // genuinely broken for the only audience that sees it.
 #![allow(rustdoc::private_intra_doc_links)]
 
+use forge_core::identity::{FORGE, TOOL, TOOL_UPPER};
+use forge_core::{forge_lower, forge_upper, tool, tool_upper};
+
 // One source, two packages: this code is compiled once as the Forgejo package and once as
 // the Gitea package, and exactly one of the two features says which (each package's
 // Cargo.toml turns its own on by default).
@@ -32,6 +35,10 @@ compile_error!("enable exactly one of the `forgejo` and `gitea` features");
 
 pub mod coverage;
 pub mod runner;
+
+/// The tool and forge names, for the macros below, which are expanded in the test crates.
+#[doc(hidden)]
+pub use forge_core::identity;
 
 pub use runner::{RunnerGuard, shared_runner};
 
@@ -49,7 +56,12 @@ use testcontainers::runners::SyncRunner;
 use testcontainers::{Container, GenericImage, ImageExt};
 
 /// The Forgejo release these tests — and the vendored specification — target.
-pub const FORGEJO_IMAGE: &str = "codeberg.org/forgejo/forgejo:17.0.2";
+#[cfg(feature = "forgejo")]
+pub const FORGE_IMAGE: &str = "codeberg.org/forgejo/forgejo:17.0.2";
+
+/// The Gitea release these tests — and the vendored specification — target.
+#[cfg(feature = "gitea")]
+pub const FORGE_IMAGE: &str = "docker.io/gitea/gitea:28.4.0";
 
 /// How long to wait for Forgejo to answer before giving up and explaining why.
 ///
@@ -63,14 +75,14 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// The port Forgejo listens on *inside* the container. The port it is reachable on from here is
 /// whatever the daemon published it as, which is a different question — see [`Instance::boot`].
-const FORGEJO_PORT: u16 = 3000;
+const FORGE_PORT: u16 = 3000;
 
 /// The image to boot, honouring `FJO_ITEST_IMAGE` (set by `cargo xtask itest --image`).
 ///
 /// Overriding it is how you find out whether a newer Forgejo has diverged from the spec we
 /// generated against — which is a question worth being able to ask cheaply.
 fn image() -> String {
-    std::env::var("FJO_ITEST_IMAGE").unwrap_or_else(|_| FORGEJO_IMAGE.to_owned())
+    std::env::var(concat!(tool_upper!(), "_ITEST_IMAGE")).unwrap_or_else(|_| FORGE_IMAGE.to_owned())
 }
 
 /// Split `repo:tag` the way a registry does: on the last colon, but only if no `/` follows it,
@@ -84,21 +96,21 @@ fn split_image(spec: &str) -> (String, String) {
 
 /// Applied as a docker label so [`reap_stale`] can find our leftovers without touching anything
 /// else on the machine.
-const LABEL: &str = "fjo-itest";
+const LABEL: &str = concat!(tool!(), "-itest");
 
 /// The pid of the process that started the container, so [`reap_stale`] can tell a corpse from
 /// a container a *live* sibling run is still using.
-const PID_LABEL: &str = "fjo-itest.pid";
+const PID_LABEL: &str = concat!(tool!(), "-itest.pid");
 
 /// Set when `FJO_ITEST_KEEP` asked for the container to survive, so [`reap_stale`] leaves it
 /// alone. Without this the flag would be nearly meaningless: the shared instance lives in a
 /// `OnceLock` and never drops, so *every* container outlives its run — and the next run's reap
 /// would then delete the one you kept before you had looked at it.
-const KEEP_LABEL: &str = "fjo-itest.keep";
+const KEEP_LABEL: &str = concat!(tool!(), "-itest.keep");
 
-const ADMIN_USER: &str = "fjotest";
-const ADMIN_PASS: &str = "fjo-test-password-1";
-const ADMIN_MAIL: &str = "fjotest@example.invalid";
+const ADMIN_USER: &str = concat!(tool!(), "test");
+const ADMIN_PASS: &str = concat!(tool!(), "-test-password-1");
+const ADMIN_MAIL: &str = concat!(tool!(), "test@example.invalid");
 
 /// Why no instance could be obtained, recorded by [`Instance::boot`] so the skip message can
 /// quote the real reason rather than re-deriving a plausible one.
@@ -133,11 +145,13 @@ impl Instance {
     /// Attach to `FJO_TEST_HOST` if configured, else boot a container. `Ok(None)` means
     /// neither is available and the caller should skip.
     pub fn acquire(extra_env: &[(&str, &str)]) -> Result<Option<Self>, String> {
-        if let (Ok(host), Ok(token)) =
-            (std::env::var("FJO_TEST_HOST"), std::env::var("FJO_TEST_TOKEN"))
-        {
+        if let (Ok(host), Ok(token)) = (
+            std::env::var(concat!(tool_upper!(), "_TEST_HOST")),
+            std::env::var(concat!(tool_upper!(), "_TEST_TOKEN")),
+        ) {
             let base_url = if host.starts_with("http") { host } else { format!("https://{host}") };
-            let user = std::env::var("FJO_TEST_USER").unwrap_or_else(|_| ADMIN_USER.to_owned());
+            let user = std::env::var(concat!(tool_upper!(), "_TEST_USER"))
+                .unwrap_or_else(|_| ADMIN_USER.to_owned());
             return Ok(Some(Self { base_url, token, user, container: None, keep: true }));
         }
         Self::boot(extra_env)
@@ -203,7 +217,7 @@ impl Instance {
                     let _ = UNAVAILABLE.set(why);
                     return Ok(None);
                 }
-                return Err(format!("could not start the Forgejo container: {e}"));
+                return Err(format!("could not start the {FORGE} container: {e}"));
             }
         };
 
@@ -214,12 +228,12 @@ impl Instance {
             // the replacement asks for it again.
             drop(container);
             container = Self::start_container(port, &root_url, extra_env)
-                .map_err(|e| format!("could not restart Forgejo at {root_url}: {e}"))?;
+                .map_err(|e| format!("could not restart {FORGE} at {root_url}: {e}"))?;
             base_url = reachable_url(&container)?;
             if format!("{base_url}/") != root_url {
                 return Err(format!(
                     "the container moved: ROOT_URL was set from {root_url}, and after \
-                     restarting it is reachable at {base_url}/ instead. Forgejo's idea of its \
+                     restarting it is reachable at {base_url}/ instead. {FORGE}'s idea of its \
                      own URL cannot be made to agree with ours, so every clone URL it hands \
                      back would name somewhere unreachable."
                 ));
@@ -234,7 +248,7 @@ impl Instance {
             token: String::new(),
             user: ADMIN_USER.to_owned(),
             container: Some(container),
-            keep: std::env::var_os("FJO_ITEST_KEEP").is_some(),
+            keep: std::env::var_os(concat!(tool_upper!(), "_ITEST_KEEP")).is_some(),
         };
 
         inst.wait_healthy(HEALTH_TIMEOUT)?;
@@ -263,68 +277,74 @@ impl Instance {
         root_url: &str,
         extra_env: &[(&str, &str)],
     ) -> Result<Container<GenericImage>, testcontainers::TestcontainersError> {
-        let keep = std::env::var_os("FJO_ITEST_KEEP").is_some();
+        let keep = std::env::var_os(concat!(tool_upper!(), "_ITEST_KEEP")).is_some();
         let (name, tag) = split_image(&image());
         // The port is already unique among live containers — nothing else can be bound to it —
         // which makes it a better discriminator here than a counter would be. Not just the pid:
         // pids are recycled, and a leftover holding the name would make the next run fail to
         // create rather than fail to reap.
         let container_name = format!("{LABEL}-{}-{port}", std::process::id());
-        let mut request = GenericImage::new(name, tag)
-            .with_exposed_port(ContainerPort::Tcp(FORGEJO_PORT))
-            .with_mapped_port(port, ContainerPort::Tcp(FORGEJO_PORT))
+        let request = GenericImage::new(name, tag)
+            .with_exposed_port(ContainerPort::Tcp(FORGE_PORT))
+            .with_mapped_port(port, ContainerPort::Tcp(FORGE_PORT))
             .with_container_name(container_name)
             .with_label(LABEL, "1")
             .with_label(PID_LABEL, std::process::id().to_string())
             .with_label(KEEP_LABEL, if keep { "1" } else { "" })
-            .with_env_var("FORGEJO__security__INSTALL_LOCK", "true")
-            .with_env_var("FORGEJO__database__DB_TYPE", "sqlite3")
-            .with_env_var("FORGEJO__server__ROOT_URL", root_url)
-            .with_env_var("FORGEJO__server__OFFLINE_MODE", "true")
-            .with_env_var("FORGEJO__service__DISABLE_REGISTRATION", "true")
-            // Actions ON. No runner attaches unless a test asks for one (see below).
+            .with_env_var(concat!(forge_upper!(), "__security__INSTALL_LOCK"), "true")
+            .with_env_var(concat!(forge_upper!(), "__database__DB_TYPE"), "sqlite3")
+            .with_env_var(concat!(forge_upper!(), "__server__ROOT_URL"), root_url)
+            .with_env_var(concat!(forge_upper!(), "__server__OFFLINE_MODE"), "true")
+            .with_env_var(concat!(forge_upper!(), "__service__DISABLE_REGISTRATION"), "true")
+            // Actions ON. No runner attaches unless a test asks for one through
+            // `Instance::attach_runner` / `runner_or_skip!` (see `runner.rs`).
             //
             // This used to be `false`, with the note "nothing here needs a runner, and it
             // shortens startup". The first half stopped being true: with the unit disabled
-            // Forgejo does not merely refuse to *run* anything, it stops routing — every path
+            // the forge does not merely refuse to *run* anything, it stops routing — every path
             // under `/repos/{owner}/{repo}/actions/` answers 404, and `PATCH` with
             // `has_actions: true` returns 200 while leaving the field `false`. So four
             // operations were unreachable for a reason that had nothing to do with runners.
             //
             // Enabling it costs nothing here: `POST .../dispatches` returns 201 and the run is
-            // born `waiting` and stays there forever with no runner, which is exactly the
-            // fixture the run lifecycle needs. A runner attaches only when a test asks for one
-            // through `Instance::attach_runner` / `runner_or_skip!` (see `runner.rs`).
-            .with_env_var("FORGEJO__actions__ENABLED", "true")
-            // Quotas ON, for the same shape of reason.
-            //
-            // Forgejo registers the `/admin/quota*`, `/orgs/{org}/quota*` and `/user/quota*`
-            // routes only when an operator sets this. Without it, twenty-one operations and the
-            // whole `fjo quota` command group answer a plain-text `404 page not found` from the
-            // ROUTER -- not from a handler -- so a test against them learns nothing about
-            // whether the server agrees with the specification, which is the only thing this
-            // suite exists to find out.
+            // born `waiting` (Forgejo) or `queued` (Gitea) and stays there forever with no
+            // runner, which is exactly the fixture the run lifecycle needs.
+            .with_env_var(concat!(forge_upper!(), "__actions__ENABLED"), "true");
+        // Quotas ON, for the same shape of reason.
+        //
+        // Forgejo registers the `/admin/quota*`, `/orgs/{org}/quota*` and `/user/quota*`
+        // routes only when an operator sets this. Without it, twenty-one operations and the
+        // whole `fjo quota` command group answer a plain-text `404 page not found` from the
+        // ROUTER -- not from a handler -- so a test against them learns nothing about
+        // whether the server agrees with the specification, which is the only thing this
+        // suite exists to find out.
+        //
+        // Repository flags ON, same story again: `[repository] ENABLE_FLAGS` gates whether
+        // the six `/repos/{owner}/{repo}/flags*` routes are registered at all.
+        #[cfg(feature = "forgejo")]
+        let request = request
             .with_env_var("FORGEJO__quota__ENABLED", "true")
-            // Repository flags ON, same story again: `[repository] ENABLE_FLAGS` gates whether
-            // the six `/repos/{owner}/{repo}/flags*` routes are registered at all.
-            .with_env_var("FORGEJO__repository__ENABLE_FLAGS", "true")
-            // Let a migration name this instance as its source.
-            //
-            // `[migrations] ALLOW_LOCALNETWORKS` defaults to false, which refuses a clone URL
-            // pointing at the container itself ("You can not import from disallowed hosts").
-            // That made `repoMigrate` untestable without reaching the real internet — and with
-            // it, `repoConvert` and `repoMirrorSync`, which both need a pull mirror that only a
-            // migration can create. Migrating a repository on this instance to itself needs no
-            // network at all, which is the cheapest of the available answers.
-            .with_env_var("FORGEJO__migrations__ALLOW_LOCALNETWORKS", "true")
-            // ...over plain HTTP, which is the only scheme this instance serves. Forgejo 17 added
-            // `[migrations] ALLOW_UNENCRYPTED`, default false, and refuses an `http://` source
-            // for a migration ("unencrypted transfer protocols are disabled", a 500) and for a
-            // push mirror (a bare 422 "Unknown error") alike. Real deployments should leave it
-            // off; a throwaway container talking to itself has no remote to authenticate.
-            .with_env_var("FORGEJO__migrations__ALLOW_UNENCRYPTED", "true");
+            .with_env_var("FORGEJO__repository__ENABLE_FLAGS", "true");
+        // Let a migration name this instance as its source.
+        //
+        // `[migrations] ALLOW_LOCALNETWORKS` defaults to false, which refuses a clone URL
+        // pointing at the container itself ("You can not import from disallowed hosts").
+        // That made `repoMigrate` untestable without reaching the real internet — and with
+        // it `repoMirrorSync` (and, on Forgejo, `repoConvert`), which need a pull mirror that
+        // only a migration can create. Migrating a repository on this instance to itself needs
+        // no network at all, which is the cheapest of the available answers.
+        let request = request
+            .with_env_var(concat!(forge_upper!(), "__migrations__ALLOW_LOCALNETWORKS"), "true");
+        // ...over plain HTTP, which is the only scheme this instance serves. Forgejo 17 added
+        // `[migrations] ALLOW_UNENCRYPTED`, default false, and refuses an `http://` source
+        // for a migration ("unencrypted transfer protocols are disabled", a 500) and for a
+        // push mirror (a bare 422 "Unknown error") alike. Real deployments should leave it
+        // off; a throwaway container talking to itself has no remote to authenticate.
+        #[cfg(feature = "forgejo")]
+        let request = request.with_env_var("FORGEJO__migrations__ALLOW_UNENCRYPTED", "true");
 
         // Settings only one caller wants, folded in last so they can also override the above.
+        let mut request = request;
         for (key, value) in extra_env {
             request = request.with_env_var(*key, *value);
         }
@@ -381,7 +401,7 @@ impl Instance {
             // name the actual cause.
             if !self.is_running() {
                 return Err(format!(
-                    "the Forgejo container exited during startup after {:?}. Logs:\n{}",
+                    "the {FORGE} container exited during startup after {:?}. Logs:\n{}",
                     start.elapsed(),
                     self.logs()
                 ));
@@ -397,15 +417,15 @@ impl Instance {
         // Second question: is it Forgejo, or is it the route to Forgejo?
         let direct = self
             .container_ip()
-            .map(|ip| (ip.clone(), probe(&format!("http://{ip}:{FORGEJO_PORT}/api/healthz"))));
+            .map(|ip| (ip.clone(), probe(&format!("http://{ip}:{FORGE_PORT}/api/healthz"))));
         let mut msg = format!(
-            "Forgejo did not become healthy within {timeout:?}.\n\
+            "{FORGE} did not become healthy within {timeout:?}.\n\
              \n  probed {published}\n    -> {last}\n"
         );
         match &direct {
             Some((ip, Probe::Ok)) => msg.push_str(&format!(
-                "  probed http://{ip}:{FORGEJO_PORT}/api/healthz (the container's own address)\n    ->                  answered\n\
-                 \nForgejo is UP. What failed is the route to it: {} is not reachable from this \n\
+                "  probed http://{ip}:{FORGE_PORT}/api/healthz (the container's own address)\n    ->                  answered\n\
+                 \n{FORGE} is UP. What failed is the route to it: {} is not reachable from this \n\
                  process, even though testcontainers resolved it as where the published port \n\
                  landed. That resolution reads /.dockerenv and the `bridge` network's gateway, \n\
                  so it comes out wrong under podman (no /.dockerenv) or when this process sits \n\
@@ -413,20 +433,20 @@ impl Instance {
                  \nwhat to do:\n\
                  1. set DOCKER_HOST to a tcp:// address the daemon answers on, which \n\
                     testcontainers will then use verbatim, or\n\
-                 2. put this process and the Forgejo container on the same Docker network, or\n\
+                 2. put this process and the {FORGE} container on the same Docker network, or\n\
                  3. point the suite at an instance you already have:\n\
-                    FJO_TEST_HOST=git.example.org FJO_TEST_TOKEN=... cargo xtask itest\n",
+                    {TOOL_UPPER}_TEST_HOST=git.example.org {TOOL_UPPER}_TEST_TOKEN=... cargo xtask itest\n",
                 self.base_url
             )),
             Some((ip, p)) => msg.push_str(&format!(
-                "  probed http://{ip}:{FORGEJO_PORT}/api/healthz (the container's own address)\n    -> {p}\n\
-                 \nNeither address answered, so this is Forgejo rather than the route. Its logs \n\
+                "  probed http://{ip}:{FORGE_PORT}/api/healthz (the container's own address)\n    -> {p}\n\
+                 \nNeither address answered, so this is {FORGE} rather than the route. Its logs \n\
                  follow.\n\nlogs:\n{}",
                 self.logs()
             )),
             None => msg.push_str(&format!(
                 "  the container's own address could not be read, so it is not known whether \n\
-                 Forgejo is up or merely unreachable. Its logs follow.\n\nlogs:\n{}",
+                 {FORGE} is up or merely unreachable. Its logs follow.\n\nlogs:\n{}",
                 self.logs()
             )),
         }
@@ -447,7 +467,7 @@ impl Instance {
     /// which is the only time Forgejo will ever show it.
     fn bootstrap_admin(&self) -> Result<String, String> {
         self.exec(&[
-            "forgejo",
+            forge_lower!(),
             "admin",
             "user",
             "create",
@@ -462,7 +482,7 @@ impl Instance {
         ])?;
 
         let raw = self.exec(&[
-            "forgejo",
+            forge_lower!(),
             "admin",
             "user",
             "generate-access-token",
@@ -532,7 +552,119 @@ impl Instance {
     /// clone the address, so the URL has to make sense where Forgejo is standing. Measured:
     /// with `base_url` the migration is a 422, and with this it is a 201.
     pub fn internal_url(&self) -> String {
-        format!("http://localhost:{FORGEJO_PORT}")
+        format!("http://localhost:{FORGE_PORT}")
+    }
+
+    /// Register a runner the way `act_runner register` does, without running one.
+    ///
+    /// Gitea has no REST route that creates a runner: the REST API only mints a *registration token*
+    /// (`POST {scope}/actions/runners/registration-token`), and the runner itself redeems it over the
+    /// Connect-RPC service at `/api/actions`. Connect speaks JSON as well as protobuf, so the redeeming
+    /// half is one `curl` too — and nothing has to stay connected, which is what makes the listing
+    /// testable. The runner is then registered but has never reported in, so it lists as `offline`.
+    ///
+    /// `scope` is the REST prefix the token is minted under, e.g. `repos/o/r` or `admin`. Returns the
+    /// runner's id.
+    #[cfg(feature = "gitea")]
+    pub fn register_runner(&self, scope: &str, name: &str, labels: &[&str]) -> i64 {
+        let (code, body) =
+            self.api("POST", &format!("{scope}/actions/runners/registration-token"), None);
+        assert!(
+            (200..300).contains(&code),
+            "could not mint a registration token: HTTP {code}: {body}"
+        );
+        let token =
+            serde_json::from_str::<serde_json::Value>(&body).expect("a token object")["token"]
+                .as_str()
+                .expect("the registration token")
+                .to_owned();
+        self.redeem_runner_token(&token, name, labels)
+    }
+
+    /// The second half of [`Instance::register_runner`], for a caller that minted the token
+    /// itself — through `gea`, say, which is how the per-scope tests cover the minting route.
+    #[cfg(feature = "gitea")]
+    pub fn redeem_runner_token(&self, token: &str, name: &str, labels: &[&str]) -> i64 {
+        let request =
+            serde_json::json!({"name": name, "token": token, "labels": labels}).to_string();
+        let root = self.api_base();
+        let root = root.trim_end_matches("/api/v1");
+        let out = std::process::Command::new("curl")
+            .args(["-sS", "--fail-with-body", "--max-time", "30", "-X", "POST"])
+            .args(["-H", "Content-Type: application/json", "-H", "Connect-Protocol-Version: 1"])
+            .args(["-d", &request])
+            .arg(format!("{root}/api/actions/runner.v1.RunnerService/Register"))
+            .output()
+            .expect("curl should run");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "the runner service refused the registration: {text}");
+        let reply: serde_json::Value = serde_json::from_str(&text).expect("a Connect JSON reply");
+        // protojson renders an int64 as a string.
+        let id = &reply["runner"]["id"];
+        id.as_i64()
+            .or_else(|| id.as_str().and_then(|s| s.parse().ok()))
+            .unwrap_or_else(|| panic!("the registration reply names no runner id: {reply}"))
+    }
+
+    /// A whole runner lifecycle at one scope, through `gea raw` only: mint a registration token,
+    /// redeem it, find the runner in the listing and by id, disable it and find it through the
+    /// server's own `disabled` filter, then delete it.
+    ///
+    /// Gitea gives the repository, organization and user scopes the same five routes under
+    /// different names — `get-repo-runner`, `get-org-runner`, `get-user-runner` — so the three
+    /// tests that drive them share this rather than three copies drifting apart. `group` is the
+    /// `gea raw` group, `noun` the scope word in the command names, and `target` the positional
+    /// arguments that name the scope (`[owner, repo]`, `[org]`, or nothing for the user).
+    #[cfg(feature = "gitea")]
+    pub fn drive_runner_lifecycle(&self, group: &str, noun: &str, target: &[&str]) {
+        let raw = |cmd: &str, extra: &[&str]| {
+            let mut argv: Vec<String> = vec!["raw".into(), group.into(), cmd.into()];
+            argv.extend(target.iter().map(|s| (*s).to_owned()));
+            argv.extend(extra.iter().map(|s| (*s).to_owned()));
+            self.cli(&argv)
+        };
+
+        let minted = raw("create-runner-registration-token", &[]);
+        minted.assert_ok(&format!("gea raw {group} create-runner-registration-token"));
+        // Deliberately not echoed into a failure message, even for a throwaway container: a test
+        // that prints credentials teaches the habit of printing credentials.
+        let token = minted.json()["token"].as_str().unwrap_or_default().to_owned();
+        assert!(!token.is_empty(), "the registration token came back empty");
+
+        let name = self.unique_repo_name(&format!("{noun}-runner"));
+        let id = self.redeem_runner_token(&token, &name, &["docker"]).to_string();
+
+        let listed = raw(&format!("get-{noun}-runners"), &[]);
+        listed.assert_ok(&format!("gea raw {group} get-{noun}-runners"));
+        let listed = listed.json();
+        let names: Vec<&str> = listed["runners"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|r| r["name"].as_str()).collect())
+            .unwrap_or_default();
+        assert!(names.contains(&name.as_str()), "{name} is not listed at its own scope: {listed}");
+
+        let got = raw(&format!("get-{noun}-runner"), &[&id]);
+        got.assert_ok(&format!("gea raw {group} get-{noun}-runner"));
+        let got = got.json();
+        assert_eq!(got["name"], name.as_str(), "the id addressed another runner: {got}");
+        assert_eq!(got["status"], "offline", "a runner that never checked in: {got}");
+        assert_eq!(got["disabled"], false, "a new runner starts enabled: {got}");
+
+        let edited = raw(&format!("update-{noun}-runner"), &[&id, "--disabled=true"]);
+        edited.assert_ok(&format!("gea raw {group} update-{noun}-runner --disabled true"));
+        assert_eq!(edited.json()["disabled"], true, "the edit did not stick: {}", edited.stdout);
+        let disabled = raw(&format!("get-{noun}-runners"), &["--disabled=true"]);
+        disabled.assert_ok(&format!("gea raw {group} get-{noun}-runners --disabled true"));
+        assert!(
+            disabled.stdout.contains(&name),
+            "the server's `disabled` filter lost a disabled runner: {}",
+            disabled.stdout
+        );
+
+        raw(&format!("delete-{noun}-runner"), &[&id])
+            .assert_ok(&format!("gea raw {group} delete-{noun}-runner"));
+        let gone = raw(&format!("get-{noun}-runner"), &[&id]);
+        assert!(!gone.ok(), "the runner survived its delete:\n{}\n{}", gone.stdout, gone.stderr);
     }
 
     pub fn api_base(&self) -> String {
@@ -564,7 +696,7 @@ impl Drop for Instance {
         let Some(container) = self.container.take() else { return };
         if self.keep {
             eprintln!(
-                "FJO_ITEST_KEEP set: leaving {} running at {}",
+                "{TOOL_UPPER}_ITEST_KEEP set: leaving {} running at {}",
                 container.id(),
                 self.base_url
             );
@@ -722,6 +854,7 @@ pub fn shared() -> Result<Option<&'static Instance>, String> {
 /// So enabling it everywhere would trade a handful of ActivityPub routes for the ability to
 /// star a repository at all — and silently, in whichever unrelated test happened to star one.
 /// A second container is the honest price.
+#[cfg(feature = "forgejo")]
 const FEDERATION_ENV: &[(&str, &str)] = &[("FORGEJO__federation__ENABLED", "true")];
 
 /// A second instance, with federation on, for the ActivityPub tests alone.
@@ -731,6 +864,7 @@ const FEDERATION_ENV: &[(&str, &str)] = &[("FORGEJO__federation__ENABLED", "true
 ///
 /// When `FJO_TEST_HOST` names an instance, this returns that one: whether somebody else's
 /// server federates is a fact to be discovered by the tests, not something this can arrange.
+#[cfg(feature = "forgejo")]
 pub fn federated() -> Result<Option<&'static Instance>, String> {
     if std::env::var_os("FJO_TEST_HOST").is_some() {
         return shared();
@@ -807,9 +941,9 @@ fn reachable_url(container: &Container<GenericImage>) -> Result<String, String> 
         .get_host()
         .map_err(|e| format!("could not work out where the container is reachable: {e}"))?
         .to_string();
-    let port = container.get_host_port_ipv4(ContainerPort::Tcp(FORGEJO_PORT)).map_err(|e| {
-        format!("could not work out which port {FORGEJO_PORT} was published on: {e}")
-    })?;
+    let port = container
+        .get_host_port_ipv4(ContainerPort::Tcp(FORGE_PORT))
+        .map_err(|e| format!("could not work out which port {FORGE_PORT} was published on: {e}"))?;
     // A bare IPv6 address needs brackets before it is a URL authority.
     if host.contains(':') {
         Ok(format!("http://[{host}]:{port}"))
@@ -853,19 +987,22 @@ macro_rules! instance_or_skip {
             Ok(Some(i)) => i,
             Ok(None) => {
                 let reason = $crate::unavailable_reason();
+                // Bound here because a format string in a macro resolves the names it captures
+                // where the macro is used, and a test file need not have imported these.
+                let (forge, tool_upper) = ($crate::identity::FORGE, $crate::identity::TOOL_UPPER);
                 let msg = format!(
-                    "no Forgejo instance available: {reason}.\n\
-                     Set FJO_TEST_HOST + FJO_TEST_TOKEN to use an existing instance, or make \
-                     Docker usable so a throwaway one can be started."
+                    "no {forge} instance available: {reason}.\n\
+                     Set {tool_upper}_TEST_HOST + {tool_upper}_TEST_TOKEN to use an existing \
+                     instance, or make Docker usable so a throwaway one can be started."
                 );
-                if ::std::env::var_os("FJO_ITEST_REQUIRE").is_some() {
-                    panic!("FJO_ITEST_REQUIRE is set but {msg}");
+                if ::std::env::var_os(format!("{tool_upper}_ITEST_REQUIRE")).is_some() {
+                    panic!("{tool_upper}_ITEST_REQUIRE is set but {msg}");
                 }
                 println!("SKIPPED ({}): {msg}", ::std::stringify!($crate));
                 eprintln!("SKIPPED: {msg}");
                 return;
             }
-            Err(e) => panic!("could not obtain a Forgejo instance: {e}"),
+            Err(e) => panic!("could not obtain a {} instance: {e}", $crate::identity::FORGE),
         }
     };
 }
@@ -883,17 +1020,17 @@ use std::path::{Path, PathBuf};
 /// `fjo-itest` is deliberately a separate package, so the path is derived from the test
 /// executable instead: integration-test binaries live in `target/<profile>/deps/`, which puts
 /// `fjo` two directories up.
-pub fn fjo_bin() -> PathBuf {
+pub fn cli_bin() -> PathBuf {
     let exe = std::env::current_exe().expect("a test binary has a path");
     let mut dir = exe.parent().expect("…/deps/<test>").to_path_buf();
     if dir.ends_with("deps") {
         dir.pop();
     }
-    let bin = dir.join(if cfg!(windows) { "fjo.exe" } else { "fjo" });
+    let bin = dir.join(if cfg!(windows) { concat!(tool!(), ".exe") } else { tool!() });
     assert!(
         bin.exists(),
-        "the fjo binary is missing at {}. Run `cargo xtask itest`, which builds it first, \
-         or `cargo build -p fjo`.",
+        "the {TOOL} binary is missing at {}. Run `cargo xtask itest`, which builds it first, \
+         or `cargo build -p {TOOL}`.",
         bin.display()
     );
     bin
@@ -907,7 +1044,7 @@ pub fn fjo_bin() -> PathBuf {
 fn scratch_config() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        let d = std::env::temp_dir().join(format!("fjo-itest-cfg-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("{TOOL}-itest-cfg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).expect("a scratch config directory");
         d
@@ -984,21 +1121,21 @@ impl Instance {
     /// Credentials arrive through `FJO_HOST`/`FJO_TOKEN` rather than `fjo auth login`, so a
     /// test exercising some other command does not also depend on the login flow, and nothing is
     /// written to disk that a later test could inherit.
-    pub fn fjo<I, S>(&self, args: I) -> Run
+    pub fn cli<I, S>(&self, args: I) -> Run
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        self.fjo_in(Path::new("."), args)
+        self.cli_in(Path::new("."), args)
     }
 
-    /// As [`Instance::fjo`], but with a working directory — for the commands that read git.
-    pub fn fjo_in<I, S>(&self, cwd: &Path, args: I) -> Run
+    /// As [`Instance::cli`], but with a working directory — for the commands that read git.
+    pub fn cli_in<I, S>(&self, cwd: &Path, args: I) -> Run
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        self.fjo_env(cwd, &[], args)
+        self.cli_env(cwd, &[], args)
     }
 
     /// The environment every `fjo` child gets: where to point, who to be, and enough
@@ -1017,27 +1154,31 @@ impl Instance {
         vec![
             ("XDG_CONFIG_HOME", scratch_config().to_string_lossy().into_owned()),
             // WITH the scheme. See above.
-            ("FJO_HOST", self.base_url.clone()),
-            ("FJO_TOKEN", self.token.clone()),
-            ("FJO_CREDENTIAL_STORE", "env".to_owned()),
+            (concat!(tool_upper!(), "_HOST"), self.base_url.clone()),
+            (concat!(tool_upper!(), "_TOKEN"), self.token.clone()),
+            (concat!(tool_upper!(), "_CREDENTIAL_STORE"), "env".to_owned()),
             // Deterministic output: no colour, no pager, no terminal-width guessing.
             ("NO_COLOR", "1".to_owned()),
-            ("FJO_PAGER", "cat".to_owned()),
+            (concat!(tool_upper!(), "_PAGER"), "cat".to_owned()),
         ]
     }
 
     /// The variables that must NOT reach a child, so a developer's real login cannot be used.
-    pub const HOSTILE_ENV: &'static [&'static str] =
-        &["FORGEJO_HOST", "FORGEJO_TOKEN", "FJO_REPO", "FORGEJO_REPO"];
+    pub const HOSTILE_ENV: &'static [&'static str] = &[
+        concat!(forge_upper!(), "_HOST"),
+        concat!(forge_upper!(), "_TOKEN"),
+        concat!(tool_upper!(), "_REPO"),
+        concat!(forge_upper!(), "_REPO"),
+    ];
 
-    /// As [`Instance::fjo_in`], but with extra environment for this one invocation.
+    /// As [`Instance::cli_in`], but with extra environment for this one invocation.
     ///
     /// Per-invocation rather than per-process because the alternative — `std::env::set_var` —
     /// is `unsafe` under the 2024 edition and, worse, would leak into every other test sharing
     /// this process. `FJO_FORCE_TTY` is the reason it exists: some output is deliberately
     /// terminal-only (padded columns, the truncation banner), so a test that asserts on it has
     /// to ask for terminal rendering rather than read piped output and call the difference a bug.
-    pub fn fjo_env<I, S>(&self, cwd: &Path, env: &[(&str, &str)], args: I) -> Run
+    pub fn cli_env<I, S>(&self, cwd: &Path, env: &[(&str, &str)], args: I) -> Run
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
@@ -1051,20 +1192,20 @@ impl Instance {
         // The harness knows the scheme for a fact. Throwing that away to re-derive it from a
         // heuristic is how a test suite ends up depending on where it happens to be running.
         let host = self.base_url.as_str();
-        let mut cmd = Command::new(fjo_bin());
+        let mut cmd = Command::new(cli_bin());
         cmd.current_dir(cwd)
             .args(args)
             .env("XDG_CONFIG_HOME", scratch_config())
-            .env("FJO_HOST", host)
-            .env("FJO_TOKEN", &self.token)
-            .env("FJO_CREDENTIAL_STORE", "env")
+            .env(concat!(tool_upper!(), "_HOST"), host)
+            .env(concat!(tool_upper!(), "_TOKEN"), &self.token)
+            .env(concat!(tool_upper!(), "_CREDENTIAL_STORE"), "env")
             // Deterministic output: no colour, no pager, no terminal-width guessing.
             .env("NO_COLOR", "1")
-            .env("FJO_PAGER", "cat")
-            .env_remove("FORGEJO_HOST")
-            .env_remove("FORGEJO_TOKEN")
-            .env_remove("FJO_REPO")
-            .env_remove("FORGEJO_REPO");
+            .env(concat!(tool_upper!(), "_PAGER"), "cat")
+            .env_remove(concat!(forge_upper!(), "_HOST"))
+            .env_remove(concat!(forge_upper!(), "_TOKEN"))
+            .env_remove(concat!(tool_upper!(), "_REPO"))
+            .env_remove(concat!(forge_upper!(), "_REPO"));
         // The caller's environment is applied LAST, so it can override any of the above.
         // It used to be applied first, which made this silently a no-op for exactly the
         // variables a test would most want to vary — `FJO_HOST` and `FJO_TOKEN` — since the
@@ -1073,7 +1214,7 @@ impl Instance {
         for (k, v) in env {
             cmd.env(k, v);
         }
-        let out = cmd.output().expect("the fjo binary should be executable");
+        let out = cmd.output().expect(concat!("the ", tool!(), " binary should be executable"));
         Run {
             code: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -1188,6 +1329,27 @@ impl<'a> TestRepo<'a> {
         )
     }
 
+    /// Merge a pull request out of band, waiting out Gitea's mergeability check.
+    ///
+    /// A pull request's mergeability is computed asynchronously after it is opened, and a merge
+    /// asked for before that finishes answers `405 Please try again later` — on a busy container
+    /// often enough to make any test that merges straight after opening flaky. So a 405 is
+    /// retried for a bounded while; any other answer is returned as it came.
+    #[cfg(feature = "gitea")]
+    pub fn merge_pull(&self, number: u64, style: &str) -> (i32, String) {
+        let body = format!(r#"{{"do":"{style}"}}"#);
+        let path = format!("pulls/{number}/merge");
+        let mut answer = self.api("POST", &path, Some(&body));
+        for _ in 0..40 {
+            if answer.0 != 405 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            answer = self.api("POST", &path, Some(&body));
+        }
+        answer
+    }
+
     /// Clone the repository into `dir` with credentials in the remote URL, and configure an
     /// identity, so `git commit` and `git push` work unattended.
     pub fn clone_to(&self, dir: &Path) {
@@ -1196,8 +1358,8 @@ impl<'a> TestRepo<'a> {
             dir.parent().unwrap_or(Path::new(".")),
             &["clone", "--quiet", &url, &dir.to_string_lossy()],
         );
-        git(dir, &["config", "user.email", "fjotest@example.invalid"]);
-        git(dir, &["config", "user.name", "fjo integration test"]);
+        git(dir, &["config", "user.email", concat!(tool!(), "test@example.invalid")]);
+        git(dir, &["config", "user.name", concat!(tool!(), " integration test")]);
     }
 
     /// The HTTP remote with the token embedded. Test-only: a token in a remote URL is fine for a
@@ -1259,7 +1421,7 @@ impl Instance {
     /// Create a user and mint a token carrying exactly `scopes`.
     pub fn scoped_user(&self, prefix: &str, scopes: &[&str]) -> Result<ScopedUser, String> {
         let name = format!("{prefix}{}", std::process::id());
-        let pass = "fjo-itest-scoped-1";
+        let pass = concat!(tool!(), "-itest-scoped-1");
         let (code, body) = self.api(
             "POST",
             "admin/users",
@@ -1294,25 +1456,25 @@ impl Instance {
     }
 
     /// Run `fjo` as somebody other than the admin.
-    pub fn fjo_as<I, S>(&self, token: &str, args: I) -> Run
+    pub fn cli_as<I, S>(&self, token: &str, args: I) -> Run
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        // Scheme included, for the reason spelled out in `fjo_env`.
+        // Scheme included, for the reason spelled out in `cli_env`.
         let host = self.base_url.as_str();
-        let out = Command::new(fjo_bin())
+        let out = Command::new(cli_bin())
             .args(args)
             .env("XDG_CONFIG_HOME", scratch_config())
-            .env("FJO_HOST", host)
-            .env("FJO_TOKEN", token)
-            .env("FJO_CREDENTIAL_STORE", "env")
+            .env(concat!(tool_upper!(), "_HOST"), host)
+            .env(concat!(tool_upper!(), "_TOKEN"), token)
+            .env(concat!(tool_upper!(), "_CREDENTIAL_STORE"), "env")
             .env("NO_COLOR", "1")
-            .env("FJO_PAGER", "cat")
-            .env_remove("FORGEJO_HOST")
-            .env_remove("FORGEJO_TOKEN")
+            .env(concat!(tool_upper!(), "_PAGER"), "cat")
+            .env_remove(concat!(forge_upper!(), "_HOST"))
+            .env_remove(concat!(forge_upper!(), "_TOKEN"))
             .output()
-            .expect("the fjo binary should be executable");
+            .expect(concat!("the ", tool!(), " binary should be executable"));
         Run {
             code: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -1335,8 +1497,19 @@ mod env_tests {
     /// against a plain-HTTP server.
     ///
     /// Asserting the scheme is present catches it here, on any machine, with no Docker.
+    #[cfg(feature = "forgejo")]
     #[test]
     fn the_child_environment_tells_fjo_the_scheme_instead_of_making_it_guess() {
+        the_child_environment_tells_the_cli_the_scheme_instead_of_making_it_guess();
+    }
+
+    #[cfg(feature = "gitea")]
+    #[test]
+    fn the_child_environment_tells_gea_the_scheme_instead_of_making_it_guess() {
+        the_child_environment_tells_the_cli_the_scheme_instead_of_making_it_guess();
+    }
+
+    fn the_child_environment_tells_the_cli_the_scheme_instead_of_making_it_guess() {
         let inst = Instance {
             base_url: "http://172.17.0.1:39683".to_owned(),
             token: "t".to_owned(),
@@ -1347,12 +1520,12 @@ mod env_tests {
         let env = inst.child_env();
         let host = env
             .iter()
-            .find(|(k, _)| *k == "FJO_HOST")
+            .find(|(k, _)| *k == concat!(tool_upper!(), "_HOST"))
             .map(|(_, v)| v.clone())
-            .expect("FJO_HOST must be set");
+            .expect(concat!(tool_upper!(), "_HOST must be set"));
         assert!(
             host.starts_with("http://") || host.starts_with("https://"),
-            "FJO_HOST must carry its scheme, or fjo guesses https for any non-loopback \
+            "{TOOL_UPPER}_HOST must carry its scheme, or {TOOL} guesses https for any non-loopback \
              host and speaks TLS at a plain-HTTP server: {host}"
         );
         assert_eq!(host, inst.base_url, "the host must be base_url verbatim");
@@ -1362,9 +1535,13 @@ mod env_tests {
     #[test]
     fn the_hostile_variables_are_all_named() {
         for k in Instance::HOSTILE_ENV {
-            assert!(k.starts_with("FJO_") || k.starts_with("FORGEJO_"), "unexpected: {k}");
+            assert!(
+                k.starts_with(concat!(tool_upper!(), "_"))
+                    || k.starts_with(concat!(forge_upper!(), "_")),
+                "unexpected: {k}"
+            );
         }
-        assert!(Instance::HOSTILE_ENV.contains(&"FORGEJO_TOKEN"));
+        assert!(Instance::HOSTILE_ENV.contains(&concat!(forge_upper!(), "_TOKEN")));
     }
 }
 
@@ -1376,6 +1553,7 @@ mod probe_tests {
     /// first — or the last — colon without checking what follows. `FJO_ITEST_IMAGE` is how
     /// somebody points these tests at a mirror, and a local mirror is the most likely place to
     /// see `host:5000/...`, so getting this wrong would break the one override that exists.
+    #[cfg(feature = "forgejo")]
     #[test]
     fn an_image_from_a_registry_with_a_port_is_not_mistaken_for_a_tag() {
         assert_eq!(
@@ -1391,6 +1569,28 @@ mod probe_tests {
             ("localhost:5000/forgejo/forgejo".to_owned(), "16.0.4".to_owned())
         );
         assert_eq!(split_image("forgejo"), ("forgejo".to_owned(), "latest".to_owned()));
+    }
+
+    /// A registry that carries a port looks exactly like a tag to anything that splits on the
+    /// first — or the last — colon without checking what follows. `GEA_ITEST_IMAGE` is how
+    /// somebody points these tests at a mirror, and a local mirror is the most likely place to
+    /// see `host:5000/...`, so getting this wrong would break the one override that exists.
+    #[cfg(feature = "gitea")]
+    #[test]
+    fn an_image_from_a_registry_with_a_port_is_not_mistaken_for_a_tag() {
+        assert_eq!(
+            split_image("docker.io/gitea/gitea:1.27.3"),
+            ("docker.io/gitea/gitea".to_owned(), "1.27.3".to_owned())
+        );
+        assert_eq!(
+            split_image("localhost:5000/gitea/gitea"),
+            ("localhost:5000/gitea/gitea".to_owned(), "latest".to_owned())
+        );
+        assert_eq!(
+            split_image("localhost:5000/gitea/gitea:1.27.3"),
+            ("localhost:5000/gitea/gitea".to_owned(), "1.27.3".to_owned())
+        );
+        assert_eq!(split_image("gitea"), ("gitea".to_owned(), "latest".to_owned()));
     }
 
     /// The distinction the harness lost: a port nothing listens on must report *refused*, not a

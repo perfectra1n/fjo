@@ -6,16 +6,23 @@
 //! resolution, conflict adoption, and "create then upload" sequences are all only really tested
 //! here.
 
+#[cfg(feature = "forgejo")]
+use fjo_itest as itest;
+use forge_core::identity::TOOL;
+use forge_core::{tool, tool_upper};
+#[cfg(feature = "gitea")]
+use gea_itest as itest;
+
 use std::path::PathBuf;
 
-use fjo_itest::{TestRepo, commit_and_push, cover, instance_or_skip};
+use itest::{TestRepo, commit_and_push, cover, instance_or_skip};
 
 /// A scratch directory that cleans up after itself, for the tests that need a git checkout.
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let d = std::env::temp_dir().join(format!("fjo-itest-{}-{tag}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("{TOOL}-itest-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         Self(d)
     }
@@ -48,11 +55,12 @@ fn issue_create_resolves_label_and_milestone_names() {
     );
     let repo = TestRepo::create(inst, "issue-resolve");
 
-    inst.fjo(["label", "create", "bug", "-c", "FF0000", "-R", &repo.slug()])
-        .assert_ok("fjo label create");
-    inst.fjo(["milestone", "create", "v1", "-R", &repo.slug()]).assert_ok("fjo milestone create");
+    inst.cli(["label", "create", "bug", "-c", "FF0000", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " label create"));
+    inst.cli(["milestone", "create", "v1", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " milestone create"));
 
-    inst.fjo([
+    inst.cli([
         "issue",
         "create",
         "--title",
@@ -66,7 +74,7 @@ fn issue_create_resolves_label_and_milestone_names() {
         "-R",
         &repo.slug(),
     ])
-    .assert_ok("fjo issue create with a label and a milestone");
+    .assert_ok(concat!(tool!(), " issue create with a label and a milestone"));
 
     // Checked out of band: the command reporting success is not evidence that the server
     // attached anything.
@@ -85,7 +93,7 @@ fn issue_create_rejects_an_unknown_label() {
     cover!(porcelain: ["issue create"], hits: ["issueListLabels"]);
     let repo = TestRepo::create(inst, "issue-badlabel");
 
-    let run = inst.fjo([
+    let run = inst.cli([
         "issue",
         "create",
         "--title",
@@ -129,7 +137,7 @@ fn release_create_uploads_assets_intact() {
     let small = scratch.path().join("notes.txt");
     std::fs::write(&small, b"release notes payload").expect("write the asset");
 
-    inst.fjo([
+    inst.cli([
         "release",
         "create",
         "v0.1.0",
@@ -142,7 +150,7 @@ fn release_create_uploads_assets_intact() {
         &big.to_string_lossy(),
         &small.to_string_lossy(),
     ])
-    .assert_ok("fjo release create with assets");
+    .assert_ok(concat!(tool!(), " release create with assets"));
 
     let (code, body) = repo.api("GET", "releases/tags/v0.1.0", None);
     assert_eq!(code, 200, "{body}");
@@ -175,8 +183,8 @@ fn repo_fork_with_an_explicit_name() {
     assert!((200..300).contains(&code) || code == 422, "could not create an org: {code} {body}");
 
     let fork_name = format!("{}-forked", repo.name);
-    let run = inst.fjo(["repo", "fork", &repo.slug(), "--org", &org, "--fork-name", &fork_name]);
-    run.assert_ok("fjo repo fork --fork-name");
+    let run = inst.cli(["repo", "fork", &repo.slug(), "--org", &org, "--fork-name", &fork_name]);
+    run.assert_ok(concat!(tool!(), " repo fork --fork-name"));
 
     let (code, _) = inst.api("GET", &format!("repos/{org}/{fork_name}"), None);
     assert_eq!(code, 200, "the fork was reported but does not exist");
@@ -209,11 +217,11 @@ fn repo_fork_without_a_name() {
     let org = format!("forkplain{}", std::process::id());
     inst.api("POST", "orgs", Some(&format!(r#"{{"username":"{org}"}}"#)));
 
-    let run = inst.fjo(["repo", "fork", &repo.slug(), "--org", &org]);
+    let run = inst.cli(["repo", "fork", &repo.slug(), "--org", &org]);
     let (code, body) = inst.api("GET", &format!("repos/{org}/{}", repo.name), None);
     let _ = inst.api("DELETE", &format!("repos/{org}/{}", repo.name), None);
     let _ = inst.api("DELETE", &format!("orgs/{org}"), None);
-    run.assert_ok("fjo repo fork with no --fork-name");
+    run.assert_ok(concat!(tool!(), " repo fork with no --fork-name"));
 
     assert_eq!(code, 200, "the fork was reported but does not exist: {body}");
     let fork: serde_json::Value = serde_json::from_str(&body).expect("a repository");
@@ -251,8 +259,8 @@ fn pr_create_fill_reads_git() {
         "Add f.txt\n\nThe body comes from this commit message.",
     );
 
-    let run = inst.fjo_in(scratch.path(), ["pr", "create", "--fill", "-R", &repo.slug()]);
-    run.assert_ok("fjo pr create --fill");
+    let run = inst.cli_in(scratch.path(), ["pr", "create", "--fill", "-R", &repo.slug()]);
+    run.assert_ok(concat!(tool!(), " pr create --fill"));
 
     let (_, body) = repo.api("GET", "pulls/1", None);
     let pr: serde_json::Value = serde_json::from_str(&body).expect("a pull request");
@@ -280,8 +288,8 @@ fn pr_merge_squash_and_delete_branch() {
         repo.api("POST", "pulls", Some(r#"{"title":"merge me","head":"feature","base":"main"}"#));
     assert!((200..300).contains(&code), "{body}");
 
-    inst.fjo(["pr", "merge", "1", "--squash", "--delete-branch", "-R", &repo.slug()])
-        .assert_ok("fjo pr merge --squash --delete-branch");
+    inst.cli(["pr", "merge", "1", "--squash", "--delete-branch", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " pr merge --squash --delete-branch"));
 
     let (_, body) = repo.api("GET", "pulls/1", None);
     let pr: serde_json::Value = serde_json::from_str(&body).expect("a pull request");
@@ -320,8 +328,8 @@ fn issue_pin_refuses_position_zero_without_pinning_anything() {
     let (code, body) = repo.api("POST", "issues", Some(r#"{"title":"pin me"}"#));
     assert!((200..300).contains(&code), "seeding the issue failed: HTTP {code}: {body}");
 
-    let run = inst.fjo(["issue", "pin", "1", "--position", "0", "-R", &repo.slug()]);
-    run.assert_code(2, "fjo issue pin --position 0");
+    let run = inst.cli(["issue", "pin", "1", "--position", "0", "-R", &repo.slug()]);
+    run.assert_code(2, concat!(tool!(), " issue pin --position 0"));
     run.assert_says("--position counts from 1");
 
     let (code, body) = repo.api("GET", "issues/1", None);
@@ -396,7 +404,7 @@ fn notification_mark_read_marks_every_thread_it_listed() {
          nothing about marking them"
     );
 
-    let run = inst.fjo([
+    let run = inst.cli([
         "notification",
         "list",
         "-R",
@@ -407,7 +415,7 @@ fn notification_mark_read_marks_every_thread_it_listed() {
         "--json",
         "id",
     ]);
-    run.assert_ok("fjo notification list --mark-read");
+    run.assert_ok(concat!(tool!(), " notification list --mark-read"));
     assert_eq!(
         run.json().as_array().map(Vec::len),
         Some(THREADS),
@@ -437,6 +445,7 @@ fn notification_mark_read_marks_every_thread_it_listed() {
 ///
 /// Hence eight files, spread across all three directories and with a distinct `name:` in each:
 /// more files than the concurrency bound, and a body that can be traced back to its path.
+#[cfg(feature = "forgejo")]
 #[test]
 fn workflow_list_reads_all_three_directories_and_keeps_bodies_with_their_paths() {
     let inst = instance_or_skip!();
@@ -467,7 +476,7 @@ fn workflow_list_reads_all_three_directories_and_keeps_bodies_with_their_paths()
         assert!((200..300).contains(&code), "could not add {path}: HTTP {code}: {reply}");
     }
 
-    let run = inst.fjo(["workflow", "list", "-R", &repo.slug(), "--json", "path,workflow_name"]);
+    let run = inst.cli(["workflow", "list", "-R", &repo.slug(), "--json", "path,workflow_name"]);
     run.assert_ok("fjo workflow list");
     let rows = run.json();
     let got: Vec<(String, String)> = rows
@@ -502,6 +511,7 @@ fn workflow_list_reads_all_three_directories_and_keeps_bodies_with_their_paths()
 ///
 /// Written as its own repository rather than folded into the test above precisely because that
 /// one has files in all three directories and so never produces the 404 this depends on.
+#[cfg(feature = "forgejo")]
 #[test]
 fn workflow_list_tolerates_the_two_directories_that_are_not_there() {
     let inst = instance_or_skip!();
@@ -524,12 +534,126 @@ fn workflow_list_tolerates_the_two_directories_that_are_not_there() {
         assert_eq!(code, 404, "{dir} was expected to be missing, so this proves nothing");
     }
 
-    let run = inst.fjo(["workflow", "list", "-R", &repo.slug(), "--json", "path,workflow_name"]);
+    let run = inst.cli(["workflow", "list", "-R", &repo.slug(), "--json", "path,workflow_name"]);
     run.assert_ok("fjo workflow list where two of the three directories do not exist");
     let rows = run.json();
     let rows = rows.as_array().expect("an array of workflows");
     assert_eq!(rows.len(), 1, "exactly the one workflow that exists: {}", run.stdout);
     assert_eq!(rows[0]["path"].as_str(), Some(".gitea/workflows/only.yml"));
+    assert_eq!(
+        rows[0]["workflow_name"].as_str(),
+        Some("only"),
+        "the file's body must have been read, not just its directory entry"
+    );
+}
+
+/// `workflow list` now reads both workflow directories at once and then reads each file it
+/// found six at a time. Two things can go wrong under that, and neither is reachable with a
+/// `FakeTransport`:
+///
+/// * `try_join!` over the directories would let the first 404 — and one of the two *is*
+///   normally a 404 — cancel the directory that actually exists.
+/// * `buffer_unordered` instead of `buffered` would pair each row with whichever file's body
+///   came back first, producing a table where every path is right and every other column
+///   belongs to a different workflow. Against a real server the responses genuinely race, so
+///   this is the run where that shows.
+///
+/// Hence eight files, spread across both directories and with a distinct `name:` in each:
+/// more files than the concurrency bound, and a body that can be traced back to its path.
+#[cfg(feature = "gitea")]
+#[test]
+fn workflow_list_reads_both_directories_and_keeps_bodies_with_their_paths() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["workflow list"], hits: ["repoGetContents", "repoGetRawFile"]);
+    let repo = TestRepo::create_initialized(inst, "workflow-dirs");
+
+    // Path -> the workflow's `name:`. Deliberately not in path order, and deliberately spanning
+    // `.yml` and `.yaml`.
+    let files = [
+        (".github/workflows/f.yml", "FFF"),
+        (".gitea/workflows/b.yml", "BBB"),
+        (".gitea/workflows/d.yml", "DDD"),
+        (".github/workflows/h.yml", "HHH"),
+        (".gitea/workflows/a.yml", "AAA"),
+        (".gitea/workflows/e.yml", "EEE"),
+        (".github/workflows/g.yml", "GGG"),
+        (".gitea/workflows/c.yaml", "CCC"),
+    ];
+    for (path, name) in files {
+        let body = forge_core::http::base64::encode(format!(
+            "name: {name}\non: [push]\njobs:\n  j:\n    runs-on: ubuntu-latest\n"
+        ));
+        let (code, reply) = repo.api(
+            "POST",
+            &format!("contents/{path}"),
+            Some(&format!(r#"{{"content":"{body}","message":"add {path}"}}"#)),
+        );
+        assert!((200..300).contains(&code), "could not add {path}: HTTP {code}: {reply}");
+    }
+
+    let run = inst.cli(["workflow", "list", "-R", &repo.slug(), "--json", "path,workflow_name"]);
+    run.assert_ok("gea workflow list");
+    let rows = run.json();
+    let got: Vec<(String, String)> = rows
+        .as_array()
+        .expect("an array of workflows")
+        .iter()
+        .map(|r| {
+            (
+                r["path"].as_str().unwrap_or_default().to_owned(),
+                r["workflow_name"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+
+    // Path order, which is what `discover` sorts by, with each file's own `name:` beside it.
+    let mut want: Vec<(String, String)> =
+        files.iter().map(|(p, n)| ((*p).to_owned(), (*n).to_owned())).collect();
+    want.sort();
+
+    assert_eq!(
+        got, want,
+        "every workflow file must appear exactly once, in path order, carrying its own \
+         `name:`. A mismatched pairing here means the concurrent reads were collected out of \
+         order; a missing directory means one arm was cancelled by another's 404."
+    );
+}
+
+/// The normal repository has **one** of the two workflow directories Gitea reads, so one of
+/// `discover`'s two concurrent listings answers 404 — and that 404 is the expected case, not a
+/// failure.
+/// `try_join!` there would cancel the directory that exists the moment a missing one answered,
+/// reporting "no workflows" (or an error) for a repository whose Actions work.
+///
+/// Written as its own repository rather than folded into the test above precisely because that
+/// one has files in both directories and so never produces the 404 this depends on.
+#[cfg(feature = "gitea")]
+#[test]
+fn workflow_list_tolerates_the_directory_that_is_not_there() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["workflow list"], hits: ["repoGetContents", "repoGetRawFile"]);
+    let repo = TestRepo::create_initialized(inst, "workflow-onedir");
+
+    let body = forge_core::http::base64::encode(
+        "name: only\non: [push]\njobs:\n  j:\n    runs-on: ubuntu-latest\n",
+    );
+    let (code, reply) = repo.api(
+        "POST",
+        "contents/.github/workflows/only.yml",
+        Some(&format!(r#"{{"content":"{body}","message":"add the only workflow"}}"#)),
+    );
+    assert!((200..300).contains(&code), "could not add the workflow: HTTP {code}: {reply}");
+
+    // The 404 this test exists for, confirmed rather than assumed.
+    let (code, _) = repo.api("GET", "contents/.gitea/workflows", None);
+    assert_eq!(code, 404, ".gitea/workflows was expected to be missing, so this proves nothing");
+
+    let run = inst.cli(["workflow", "list", "-R", &repo.slug(), "--json", "path,workflow_name"]);
+    run.assert_ok("gea workflow list where one of the two directories does not exist");
+    let rows = run.json();
+    let rows = rows.as_array().expect("an array of workflows");
+    assert_eq!(rows.len(), 1, "exactly the one workflow that exists: {}", run.stdout);
+    assert_eq!(rows[0]["path"].as_str(), Some(".github/workflows/only.yml"));
     assert_eq!(
         rows[0]["workflow_name"].as_str(),
         Some("only"),
@@ -567,8 +691,8 @@ fn label_list_include_org_survives_an_owner_that_is_not_an_organization() {
         repo.owner
     );
 
-    let run = inst.fjo(["label", "list", "-R", &repo.slug(), "--include-org", "--json", "name"]);
-    run.assert_ok("fjo label list --include-org on a user-owned repository");
+    let run = inst.cli(["label", "list", "-R", &repo.slug(), "--include-org", "--json", "name"]);
+    run.assert_ok(concat!(tool!(), " label list --include-org on a user-owned repository"));
     let mut names: Vec<String> = run
         .json()
         .as_array()
@@ -607,8 +731,8 @@ fn issue_view_with_comments_prints_all_of_them_in_order() {
         assert!((200..300).contains(&code), "seeding comment {i} failed: HTTP {code}: {body}");
     }
 
-    let run = inst.fjo(["issue", "view", "1", "-c", "-R", &repo.slug()]);
-    run.assert_ok("fjo issue view -c");
+    let run = inst.cli(["issue", "view", "1", "-c", "-R", &repo.slug()]);
+    run.assert_ok(concat!(tool!(), " issue view -c"));
 
     let positions: Vec<usize> = (1..=8)
         .map(|i| {
@@ -657,16 +781,16 @@ fn repo_view_prints_the_readme_it_fetched_concurrently() {
 
     // Terminal rendering, because the README is deliberately TTY-only output — the same reason
     // `pagination.rs`'s banner test asks for it.
-    let run = inst.fjo_env(
+    let run = inst.cli_env(
         std::path::Path::new("."),
-        &[("FJO_FORCE_TTY", "100")],
+        &[(concat!(tool_upper!(), "_FORCE_TTY"), "100")],
         ["repo", "view", &repo.slug()],
     );
-    run.assert_ok("fjo repo view");
+    run.assert_ok(concat!(tool!(), " repo view"));
     run.assert_says("README_MARKER_FOR_CONCURRENT_VIEW");
 
-    let run = inst.fjo(["repo", "view", &repo.slug(), "--json", "full_name,private"]);
-    run.assert_ok("fjo repo view --json");
+    let run = inst.cli(["repo", "view", &repo.slug(), "--json", "full_name,private"]);
+    run.assert_ok(concat!(tool!(), " repo view --json"));
     assert_eq!(
         run.json()["full_name"].as_str(),
         Some(repo.slug().as_str()),
@@ -695,13 +819,13 @@ fn issue_depends_list_shows_both_directions() {
         assert!((200..300).contains(&code), "seeding {title} failed: HTTP {code}: {body}");
     }
 
-    inst.fjo(["issue", "depends", "add", "1", "--blocked-by", "2", "-R", &repo.slug()])
-        .assert_ok("fjo issue depends add --blocked-by");
-    inst.fjo(["issue", "depends", "add", "1", "--blocks", "3", "-R", &repo.slug()])
-        .assert_ok("fjo issue depends add --blocks");
+    inst.cli(["issue", "depends", "add", "1", "--blocked-by", "2", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " issue depends add --blocked-by"));
+    inst.cli(["issue", "depends", "add", "1", "--blocks", "3", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " issue depends add --blocks"));
 
-    let run = inst.fjo(["issue", "depends", "list", "1", "-R", &repo.slug()]);
-    run.assert_ok("fjo issue depends list");
+    let run = inst.cli(["issue", "depends", "list", "1", "-R", &repo.slug()]);
+    run.assert_ok(concat!(tool!(), " issue depends list"));
     let blocked_by = run
         .stdout
         .lines()
@@ -750,15 +874,15 @@ fn pr_machine_output_is_complete_without_the_calls_it_stopped_making() {
     let (code, body) = repo.api("POST", "issues/1/comments", Some(r#"{"body":"a comment"}"#));
     assert!((200..300).contains(&code), "seeding the comment failed: HTTP {code}: {body}");
 
-    let run = inst.fjo(["pr", "view", "1", "-c", "-R", &repo.slug(), "--json", "number,title"]);
-    run.assert_ok("fjo pr view -c --json");
+    let run = inst.cli(["pr", "view", "1", "-c", "-R", &repo.slug(), "--json", "number,title"]);
+    run.assert_ok(concat!(tool!(), " pr view -c --json"));
     let pr = run.json();
     assert_eq!(pr["number"].as_u64(), Some(1), "{}", run.stdout);
     assert_eq!(pr["title"].as_str(), Some("machine readable"), "{}", run.stdout);
 
     let run =
-        inst.fjo(["pr", "status", "1", "-R", &repo.slug(), "--json", "number,title,mergeable"]);
-    run.assert_ok("fjo pr status --json");
+        inst.cli(["pr", "status", "1", "-R", &repo.slug(), "--json", "number,title,mergeable"]);
+    run.assert_ok(concat!(tool!(), " pr status --json"));
     let status = run.json();
     assert_eq!(status["number"].as_u64(), Some(1), "{}", run.stdout);
     assert_eq!(status["title"].as_str(), Some("machine readable"), "{}", run.stdout);
@@ -771,8 +895,8 @@ fn pr_machine_output_is_complete_without_the_calls_it_stopped_making() {
 
     // The human path still shows the comments, which is the control for the assertions above:
     // `-c --json` dropping them is a deliberate choice about machine output, not a lost fetch.
-    let run = inst.fjo(["pr", "view", "1", "-c", "-R", &repo.slug()]);
-    run.assert_ok("fjo pr view -c");
+    let run = inst.cli(["pr", "view", "1", "-c", "-R", &repo.slug()]);
+    run.assert_ok(concat!(tool!(), " pr view -c"));
     run.assert_says("a comment");
 }
 
@@ -784,6 +908,7 @@ fn pr_machine_output_is_complete_without_the_calls_it_stopped_making() {
 /// Ten accounts, more than the concurrency bound, with logins chosen so that alphabetical order,
 /// id order and listing order are three different things — otherwise a reshuffle could pass by
 /// coincidence.
+#[cfg(feature = "forgejo")]
 #[test]
 fn block_list_rows_follow_the_api_listing_order() {
     let inst = instance_or_skip!();
@@ -811,7 +936,7 @@ fn block_list_rows_follow_the_api_listing_order() {
             (200..300).contains(&code) || code == 422,
             "could not create {login}: HTTP {code}: {body}"
         );
-        inst.fjo(["block", "add", login]).assert_ok("fjo block add");
+        inst.cli(["block", "add", login]).assert_ok("fjo block add");
     }
 
     // What the server lists, read out of band, in the order it lists it — and resolved to logins
@@ -839,7 +964,7 @@ fn block_list_rows_follow_the_api_listing_order() {
          below would be comparing the wrong set"
     );
 
-    let run = inst.fjo(["block", "list", "--limit", "100"]);
+    let run = inst.cli(["block", "list", "--limit", "100"]);
     run.assert_ok("fjo block list");
     let rendered: Vec<String> = run
         .stdout
@@ -859,7 +984,75 @@ fn block_list_rows_follow_the_api_listing_order() {
     );
 
     for login in &logins {
-        let _ = inst.fjo(["block", "remove", login]);
+        let _ = inst.cli(["block", "remove", login]);
+    }
+}
+
+/// `block list` renders the rows in the order the server lists them. Ten accounts, with logins
+/// chosen so that alphabetical order and creation order differ — otherwise a client-side sort
+/// could pass by coincidence.
+#[cfg(feature = "gitea")]
+#[test]
+fn block_list_rows_follow_the_api_listing_order() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["block add", "block list", "block remove"],
+        hits: ["userBlockUser", "userUnblockUser", "userListBlocks"],
+    );
+    // Names unique to this process: blocking is an account-level act, not a repository one, so
+    // there is no `TestRepo` to scope it to.
+    let tag = std::process::id();
+    let mine = |login: &str| login.starts_with("blocked") && login.ends_with(&tag.to_string());
+    let logins: Vec<String> =
+        [7, 2, 9, 4, 1, 8, 3, 10, 5, 6].iter().map(|n| format!("blocked{n}x{tag}")).collect();
+    for login in &logins {
+        let (code, body) = inst.api(
+            "POST",
+            "admin/users",
+            Some(&format!(
+                r#"{{"username":"{login}","email":"{login}@example.invalid","password":"gea-itest-blocked-1","must_change_password":false}}"#
+            )),
+        );
+        assert!(
+            (200..300).contains(&code) || code == 422,
+            "could not create {login}: HTTP {code}: {body}"
+        );
+        inst.cli(["block", "add", login]).assert_ok("gea block add");
+    }
+
+    // What the server lists, read out of band, in the order it lists it.
+    let (code, body) = inst.api("GET", "user/blocks?limit=100", None);
+    assert_eq!(code, 200, "{body}");
+    let listed: serde_json::Value = serde_json::from_str(&body).expect("an array");
+    let expected: Vec<String> = listed
+        .as_array()
+        .expect("an array")
+        .iter()
+        .filter_map(|u| u["login"].as_str().map(str::to_owned))
+        .filter(|l| mine(l))
+        .collect();
+    assert_eq!(
+        expected.len(),
+        logins.len(),
+        "the server did not list every account this test blocked, so the ordering assertion \
+         below would be comparing the wrong set"
+    );
+
+    let run = inst.cli(["block", "list", "--limit", "100"]);
+    run.assert_ok("gea block list");
+    let rendered: Vec<String> = run
+        .stdout
+        .lines()
+        // Piped output is headerless TSV: `USER<TAB>NAME`. Rows belonging to another test's
+        // accounts are dropped, but the ones that remain stay in the order they were printed.
+        .filter_map(|l| l.split('\t').next())
+        .filter(|l| mine(l))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(rendered, expected, "the rows were not rendered in listing order:\n{}", run.stdout);
+
+    for login in &logins {
+        let _ = inst.cli(["block", "remove", login]);
     }
 }
 
@@ -883,8 +1076,8 @@ fn times_list_all_still_filters_by_the_login_it_resolved() {
     // `--mine` is the branch that has to resolve a login before it can filter, and `/user/times`
     // is inherently the caller's, so every entry here is the caller's: the filter must keep them.
     let run =
-        inst.fjo(["times", "list", "--all", "--mine", "--limit", "100", "--json", "id,user_name"]);
-    run.assert_ok("fjo times list --all --mine");
+        inst.cli(["times", "list", "--all", "--mine", "--limit", "100", "--json", "id,user_name"]);
+    run.assert_ok(concat!(tool!(), " times list --all --mine"));
     let rows = run.json();
     let rows = rows.as_array().expect("an array of tracked time");
     assert!(
@@ -900,15 +1093,27 @@ fn times_list_all_still_filters_by_the_login_it_resolved() {
     );
 }
 
+/// On Forgejo:
+///
 /// `fjo nodeinfo --jq <broken>` must fail on the expression before it sends anything. The
 /// expression used to be compiled *after* the `/nodeinfo` read, so a typo cost a round trip and,
 /// on an instance that does not serve `/nodeinfo` at all, was reported as the server's 404 —
 /// sending the user to look at their URL rather than at their jq.
 ///
+/// On Forgejo:
+///
 /// That second case is what this asserts, and it is why this test works against a bare
 /// container: the throwaway Forgejo here does **not** serve `/api/v1/nodeinfo` (it 404s), so the
 /// message the user gets is the whole difference between compiling the expression first and
 /// compiling it last.
+///
+/// On Gitea:
+///
+/// `gea nodeinfo --jq <broken>` must fail on the expression before it sends anything. Compiling
+/// it *after* the `/version` read would cost a round trip, and on an unreachable or wrong URL
+/// would report the server's failure instead — sending the user to look at their URL rather than
+/// at their jq. The exit code and message are the whole difference between compiling the
+/// expression first and compiling it last.
 #[test]
 fn a_broken_jq_expression_beats_the_request_it_would_have_filtered() {
     let inst = instance_or_skip!();
@@ -916,8 +1121,8 @@ fn a_broken_jq_expression_beats_the_request_it_would_have_filtered() {
     // so the bare form this drives is not in the porcelain inventory — and no operation was
     // exercised either, since the whole assertion is that the request never went out.
 
-    let run = inst.fjo(["nodeinfo", "--jq", ".bad["]);
-    run.assert_code(2, "fjo nodeinfo --jq with a broken expression");
+    let run = inst.cli(["nodeinfo", "--jq", ".bad["]);
+    run.assert_code(2, concat!(tool!(), " nodeinfo --jq with a broken expression"));
     run.assert_says("invalid --jq expression");
     assert!(
         !run.stderr.contains("was not found"),

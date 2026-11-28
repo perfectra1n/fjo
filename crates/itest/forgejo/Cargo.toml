@@ -18,6 +18,9 @@ forgejo = []
 gitea = []
 
 [dependencies]
+# The tool and forge names (`fjo`/`gea`, `FJO_*`/`GEA_*`, Forgejo/Gitea) the harness spells in
+# environment variables, labels and messages. Also used by the tests.
+forge_core = { package = "forgejo-core", version = "0.1.0", path = "../../forge-core/forgejo" }
 # Used by the harness itself (src/lib.rs), not only by the tests: `Run::json` parses
 # command output, so it cannot live in dev-dependencies.
 serde_json.workspace = true
@@ -29,7 +32,6 @@ testcontainers.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-forge_core = { package = "forgejo-core", version = "0.1.0", path = "../../forge-core/forgejo" }
 forge_model = { package = "forgejo-model", version = "0.1.0", path = "../../forgejo-model" }
 forge_client = { package = "forgejo-client", version = "0.1.0", path = "../../forgejo-client" }
 serde_json.workspace = true

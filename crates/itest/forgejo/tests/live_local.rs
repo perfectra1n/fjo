@@ -36,11 +36,18 @@
 //! one either, and a test that dumps the token while proving the command did not would be
 //! absurd. Hence [`no_token_anywhere`] and the length-only comparisons below.
 
+#[cfg(feature = "forgejo")]
+use fjo_itest as itest;
+use forge_core::identity::TOOL;
+use forge_core::{tool, tool_upper};
+#[cfg(feature = "gitea")]
+use gea_itest as itest;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use fjo_itest::{Run, TestRepo, cover, instance_or_skip};
+use itest::{Run, TestRepo, cover, instance_or_skip};
 
 // ---------------------------------------------------------------------------------- fixtures
 
@@ -51,7 +58,7 @@ use fjo_itest::{Run, TestRepo, cover, instance_or_skip};
 /// `XDG_CONFIG_HOME` for `git`'s benefit.
 struct Config {
     dir: PathBuf,
-    /// The same path as a `String`, because `fjo_env` takes `&[(&str, &str)]` and a
+    /// The same path as a `String`, because `cli_env` takes `&[(&str, &str)]` and a
     /// `to_string_lossy()` temporary would not outlive the call.
     path: String,
 }
@@ -59,7 +66,7 @@ struct Config {
 impl Config {
     fn new(tag: &str) -> Self {
         let dir =
-            std::env::temp_dir().join(format!("fjo-itest-local-{}-{tag}", std::process::id()));
+            std::env::temp_dir().join(format!("{TOOL}-itest-local-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a scratch configuration directory");
         let path = dir.to_string_lossy().into_owned();
@@ -69,9 +76,9 @@ impl Config {
     /// The environment every `fjo` invocation in this test gets, on top of the harness's.
     fn env(&self) -> Vec<(&str, &str)> {
         vec![
-            ("FJO_CONFIG_DIR", &self.path),
-            ("FJO_CREDENTIAL_STORE", "file"),
-            ("FJO_PROMPT_DISABLED", "1"),
+            (concat!(tool_upper!(), "_CONFIG_DIR"), &self.path),
+            (concat!(tool_upper!(), "_CREDENTIAL_STORE"), "file"),
+            (concat!(tool_upper!(), "_PROMPT_DISABLED"), "1"),
         ]
     }
 
@@ -96,8 +103,8 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let d =
-            std::env::temp_dir().join(format!("fjo-itest-localdir-{}-{tag}", std::process::id()));
+        let d = std::env::temp_dir()
+            .join(format!("{TOOL}-itest-localdir-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).expect("a scratch directory");
         Self(d)
@@ -138,13 +145,13 @@ fn authority(base_url: &str) -> &str {
 /// Every `auth` test needs a stored credential before it can test anything else, and doing it
 /// through the real command rather than by writing `hosts.toml` is the point: the file's shape
 /// is `fjo`'s business, and a fixture that hand-rolled it would stop noticing when that changed.
-fn login(inst: &fjo_itest::Instance, cfg: &Config, token: &str) -> Run {
-    let run = inst.fjo_env(
+fn login(inst: &itest::Instance, cfg: &Config, token: &str) -> Run {
+    let run = inst.cli_env(
         Path::new("."),
         &cfg.env(),
         ["auth", "login", "--host", &inst.base_url, "--token", token],
     );
-    run.assert_ok("fjo auth login");
+    run.assert_ok(concat!(tool!(), " auth login"));
     run
 }
 
@@ -216,7 +223,7 @@ fn a_login_files_the_token_under_the_account_the_server_names() {
     cover!(porcelain: ["auth login", "auth status"], hits: ["userGetCurrent"]);
 
     let cfg = Config::new("login");
-    let run = inst.fjo_env(
+    let run = inst.cli_env(
         Path::new("."),
         &cfg.env(),
         [
@@ -232,8 +239,8 @@ fn a_login_files_the_token_under_the_account_the_server_names() {
             "read:user,write:repository",
         ],
     );
-    run.assert_ok("fjo auth login");
-    no_token_anywhere(&run, &inst.token, "fjo auth login");
+    run.assert_ok(concat!(tool!(), " auth login"));
+    no_token_anywhere(&run, &inst.token, concat!(tool!(), " auth login"));
     run.assert_says(&format!("as {}", inst.user));
     // Not fatal, but it must not be silent either: a user who asked for one account and got
     // another needs to be told which one they have.
@@ -262,13 +269,13 @@ fn a_login_files_the_token_under_the_account_the_server_names() {
     }
 
     // The other half of the round trip: read that file back, and ask the server.
-    let status = inst.fjo_env(
+    let status = inst.cli_env(
         Path::new("."),
         &cfg.env(),
         ["auth", "status", "--json", "host,url,login,authenticated,is_admin,scopes"],
     );
-    status.assert_ok("fjo auth status after a login");
-    no_token_anywhere(&status, &inst.token, "fjo auth status");
+    status.assert_ok(concat!(tool!(), " auth status after a login"));
+    no_token_anywhere(&status, &inst.token, concat!(tool!(), " auth status"));
     let rows = status.json();
     let rows = rows.as_array().expect("an array of hosts");
     assert_eq!(rows.len(), 1, "exactly the host just logged in to: {}", status.stdout);
@@ -294,9 +301,9 @@ fn a_login_files_the_token_under_the_account_the_server_names() {
     );
 
     // The human rendering says where the token is, and never what it is.
-    let human = inst.fjo_env(Path::new("."), &cfg.env(), ["auth", "status"]);
-    human.assert_ok("fjo auth status (human)");
-    no_token_anywhere(&human, &inst.token, "fjo auth status (human)");
+    let human = inst.cli_env(Path::new("."), &cfg.env(), ["auth", "status"]);
+    human.assert_ok(concat!(tool!(), " auth status (human)"));
+    no_token_anywhere(&human, &inst.token, concat!(tool!(), " auth status (human)"));
     human.assert_says("Token: hidden");
     human.assert_says("hosts.toml");
 }
@@ -316,8 +323,8 @@ fn the_token_auth_token_prints_is_the_one_the_server_still_accepts() {
     let cfg = Config::new("token");
     login(inst, &cfg, &inst.token);
 
-    let run = inst.fjo_env(Path::new("."), &cfg.env(), ["auth", "token"]);
-    run.assert_ok("fjo auth token");
+    let run = inst.cli_env(Path::new("."), &cfg.env(), ["auth", "token"]);
+    run.assert_ok(concat!(tool!(), " auth token"));
     assert!(
         run.stdout == inst.token,
         "auth token printed {} byte(s); the token stored for this host is {} byte(s)",
@@ -365,40 +372,40 @@ fn auth_switch_changes_which_credential_every_later_command_picks_up() {
     run.assert_says(&format!("as {}", second.name));
 
     let token_now = |what: &str| -> String {
-        let run = inst.fjo_env(Path::new("."), &cfg.env(), ["auth", "token"]);
+        let run = inst.cli_env(Path::new("."), &cfg.env(), ["auth", "token"]);
         run.assert_ok(what);
         run.stdout.trim().to_owned()
     };
     assert!(
-        token_now("fjo auth token before the switch") == second.token,
+        token_now(concat!(tool!(), " auth token before the switch")) == second.token,
         "the most recent login should be the active one, but auth token handed back a \
          different {} byte(s)-long value",
-        token_now("fjo auth token before the switch").len()
+        token_now(concat!(tool!(), " auth token before the switch")).len()
     );
 
-    let switch = inst.fjo_env(
+    let switch = inst.cli_env(
         Path::new("."),
         &cfg.env(),
         ["auth", "switch", "--host", authority(&inst.base_url), "--login", &inst.user],
     );
-    switch.assert_ok("fjo auth switch");
-    no_token_anywhere(&switch, &inst.token, "fjo auth switch");
+    switch.assert_ok(concat!(tool!(), " auth switch"));
+    no_token_anywhere(&switch, &inst.token, concat!(tool!(), " auth switch"));
     switch.assert_says(&format!("Active account is now {}", inst.user));
 
     assert!(
-        token_now("fjo auth token after the switch") == inst.token,
+        token_now(concat!(tool!(), " auth token after the switch")) == inst.token,
         "auth switch reported success but the credential every later command would use did not \
          change, so the switch was cosmetic"
     );
 
     // Both logins are still recorded, and exactly one of them is active.
-    let status = inst.fjo_env(
+    let status = inst.cli_env(
         Path::new("."),
         &cfg.env(),
         ["auth", "status", "--json", "login,active,active_host,authenticated"],
     );
-    status.assert_ok("fjo auth status with two logins");
-    no_token_anywhere(&status, &inst.token, "fjo auth status with two logins");
+    status.assert_ok(concat!(tool!(), " auth status with two logins"));
+    no_token_anywhere(&status, &inst.token, concat!(tool!(), " auth status with two logins"));
     let rows = status.json();
     let rows = rows.as_array().expect("an array of logins").clone();
     let names: BTreeSet<String> =
@@ -437,9 +444,9 @@ fn logout_removes_the_token_from_disk_and_says_the_environment_still_has_one() {
         "the file store is supposed to hold the token, so this test would prove nothing"
     );
 
-    let out = inst.fjo_env(Path::new("."), &cfg.env(), ["auth", "logout", "--yes"]);
-    out.assert_ok("fjo auth logout --yes");
-    no_token_anywhere(&out, &inst.token, "fjo auth logout");
+    let out = inst.cli_env(Path::new("."), &cfg.env(), ["auth", "logout", "--yes"]);
+    out.assert_ok(concat!(tool!(), " auth logout --yes"));
+    no_token_anywhere(&out, &inst.token, concat!(tool!(), " auth logout"));
     out.assert_says(&format!("Logged {} out of", inst.user));
     out.assert_says("had no other logins and was removed");
     out.assert_says("still exported in your environment");
@@ -452,13 +459,13 @@ fn logout_removes_the_token_from_disk_and_says_the_environment_still_has_one() {
     );
 
     // And the host is gone, so nothing can still report an account there.
-    let status = inst.fjo_env(Path::new("."), &cfg.env(), ["auth", "status"]);
+    let status = inst.cli_env(Path::new("."), &cfg.env(), ["auth", "status"]);
     assert!(
         !status.ok(),
         "auth status should not report a logged-in account after logout:\n{}",
         status.stdout
     );
-    no_token_anywhere(&status, &inst.token, "fjo auth status after logout");
+    no_token_anywhere(&status, &inst.token, concat!(tool!(), " auth status after logout"));
 }
 
 /// The end-to-end claim `auth setup-git` makes: after it, `git` clones a **private** repository
@@ -495,20 +502,20 @@ fn git_clones_a_private_repository_with_the_credential_helper_setup_git_wrote() 
     let git_env: Vec<(&str, &str)> = vec![
         ("HOME", &home_path),
         ("XDG_CONFIG_HOME", &home_path),
-        ("FJO_CONFIG_DIR", &cfg.path),
-        ("FJO_CREDENTIAL_STORE", "file"),
+        (concat!(tool_upper!(), "_CONFIG_DIR"), &cfg.path),
+        (concat!(tool_upper!(), "_CREDENTIAL_STORE"), "file"),
     ];
 
-    let run = inst.fjo_env(
+    let run = inst.cli_env(
         Path::new("."),
         &env,
         ["auth", "login", "--host", &inst.base_url, "--token", &inst.token],
     );
-    run.assert_ok("fjo auth login");
+    run.assert_ok(concat!(tool!(), " auth login"));
 
-    let dry = inst.fjo_env(Path::new("."), &env, ["auth", "setup-git", "--dry-run"]);
-    dry.assert_ok("fjo auth setup-git --dry-run");
-    no_token_anywhere(&dry, &inst.token, "fjo auth setup-git --dry-run");
+    let dry = inst.cli_env(Path::new("."), &env, ["auth", "setup-git", "--dry-run"]);
+    dry.assert_ok(concat!(tool!(), " auth setup-git --dry-run"));
+    no_token_anywhere(&dry, &inst.token, concat!(tool!(), " auth setup-git --dry-run"));
     dry.assert_says(&format!("credential.{}.helper", inst.base_url.trim_end_matches('/')));
     dry.assert_says("auth git-credential");
     assert!(
@@ -527,9 +534,9 @@ fn git_clones_a_private_repository_with_the_credential_helper_setup_git_wrote() 
          prove nothing about the credential helper:\n{text}"
     );
 
-    let real = inst.fjo_env(Path::new("."), &env, ["auth", "setup-git"]);
-    real.assert_ok("fjo auth setup-git");
-    no_token_anywhere(&real, &inst.token, "fjo auth setup-git");
+    let real = inst.cli_env(Path::new("."), &env, ["auth", "setup-git"]);
+    real.assert_ok(concat!(tool!(), " auth setup-git"));
+    no_token_anywhere(&real, &inst.token, concat!(tool!(), " auth setup-git"));
     real.assert_says("git will now authenticate");
 
     let gitconfig = std::fs::read_to_string(home.path().join(".gitconfig"))
@@ -548,7 +555,7 @@ fn git_clones_a_private_repository_with_the_credential_helper_setup_git_wrote() 
     assert!(
         ok,
         "git could not clone {} with the helper setup-git configured. The helper is the only \
-         credential in play — the URL carries none — so this is `fjo auth git-credential` \
+         credential in play — the URL carries none — so this is `{TOOL} auth git-credential` \
          failing to answer:\n{text}",
         repo.slug()
     );
@@ -582,15 +589,15 @@ fn a_stored_configuration_value_survives_the_file_and_reaches_a_live_command() {
     let env = cfg.env();
     let host = authority(&inst.base_url);
     let value = |args: &[&str]| -> String {
-        let run = inst.fjo_env(Path::new("."), &env, args);
-        run.assert_ok(&format!("fjo {}", args.join(" ")));
+        let run = inst.cli_env(Path::new("."), &env, args);
+        run.assert_ok(&format!("{TOOL} {}", args.join(" ")));
         run.stdout.trim().to_owned()
     };
 
-    inst.fjo_env(Path::new("."), &env, ["config", "set", "editor", "hx"])
-        .assert_ok("fjo config set editor");
-    inst.fjo_env(Path::new("."), &env, ["config", "set", "pager", "cat", "--host", host])
-        .assert_ok("fjo config set pager --host");
+    inst.cli_env(Path::new("."), &env, ["config", "set", "editor", "hx"])
+        .assert_ok(concat!(tool!(), " config set editor"));
+    inst.cli_env(Path::new("."), &env, ["config", "set", "pager", "cat", "--host", host])
+        .assert_ok(concat!(tool!(), " config set pager --host"));
 
     assert_eq!(value(&["config", "get", "editor"]), "hx");
     // `get` prints the *stored* value, so an unset key is empty rather than its default — which
@@ -612,8 +619,8 @@ fn a_stored_configuration_value_survives_the_file_and_reaches_a_live_command() {
     // config.toml is safe to paste into a bug report; tokens live in hosts.toml.
     assert!(!cfg.read("config.toml").contains("token"), "config.toml must never hold a secret");
 
-    inst.fjo_env(Path::new("."), &env, ["config", "unset", "editor"])
-        .assert_ok("fjo config unset editor");
+    inst.cli_env(Path::new("."), &env, ["config", "unset", "editor"])
+        .assert_ok(concat!(tool!(), " config unset editor"));
     assert_eq!(value(&["config", "get", "editor"]), "", "unset should remove the stored value");
     assert!(
         value(&["config", "list"]).lines().any(|l| l.starts_with("editor\t")),
@@ -621,17 +628,21 @@ fn a_stored_configuration_value_survives_the_file_and_reaches_a_live_command() {
     );
 
     // A mistyped key must say what the real ones are rather than just refusing.
-    let bad = inst.fjo_env(Path::new("."), &env, ["config", "get", "credentials_store"]);
-    bad.assert_code(2, "fjo config get with an unknown key");
+    let bad = inst.cli_env(Path::new("."), &env, ["config", "get", "credentials_store"]);
+    bad.assert_code(2, concat!(tool!(), " config get with an unknown key"));
     bad.assert_says("credential_store");
 
     // The live consequence: `browse` reads `browser` out of the file just written.
     let repo = TestRepo::create(inst, "config-browser");
     let elsewhere = Scratch::new("config-browse");
-    inst.fjo_env(Path::new("."), &env, ["config", "set", "browser", "fjo-itest-no-such-browser"])
-        .assert_ok("fjo config set browser");
+    inst.cli_env(
+        Path::new("."),
+        &env,
+        ["config", "set", "browser", concat!(tool!(), "-itest-no-such-browser")],
+    )
+    .assert_ok(concat!(tool!(), " config set browser"));
 
-    let opened = inst.fjo_env(elsewhere.path(), &env, ["browse", "-R", &repo.slug()]);
+    let opened = inst.cli_env(elsewhere.path(), &env, ["browse", "-R", &repo.slug()]);
     assert!(
         !opened.ok(),
         "the configured browser does not exist, so opening it must fail rather than silently \
@@ -672,13 +683,13 @@ fn an_alias_expands_into_a_command_that_really_runs_against_the_instance() {
     let list_expansion = format!("issue list -R {} --json number,title", repo.slug());
     let view_expansion = format!("issue view $1 -R {} --json number,title", repo.slug());
 
-    inst.fjo_env(Path::new("."), &env, ["alias", "set", "mine", &list_expansion])
-        .assert_ok("fjo alias set mine");
-    inst.fjo_env(Path::new("."), &env, ["alias", "set", "one", &view_expansion])
-        .assert_ok("fjo alias set one");
+    inst.cli_env(Path::new("."), &env, ["alias", "set", "mine", &list_expansion])
+        .assert_ok(concat!(tool!(), " alias set mine"));
+    inst.cli_env(Path::new("."), &env, ["alias", "set", "one", &view_expansion])
+        .assert_ok(concat!(tool!(), " alias set one"));
 
-    let listed = inst.fjo_env(Path::new("."), &env, ["alias", "list", "--json", "name,expansion"]);
-    listed.assert_ok("fjo alias list");
+    let listed = inst.cli_env(Path::new("."), &env, ["alias", "list", "--json", "name,expansion"]);
+    listed.assert_ok(concat!(tool!(), " alias list"));
     let names: BTreeSet<String> = listed
         .json()
         .as_array()
@@ -694,8 +705,8 @@ fn an_alias_expands_into_a_command_that_really_runs_against_the_instance() {
     );
 
     // The point: the alias runs, and what comes back is the server's answer.
-    let run = inst.fjo_env(Path::new("."), &env, ["mine"]);
-    run.assert_ok("fjo mine (an alias for issue list)");
+    let run = inst.cli_env(Path::new("."), &env, ["mine"]);
+    run.assert_ok(concat!(tool!(), " mine (an alias for issue list)"));
     let rows = run.json();
     let titles: BTreeSet<String> = rows
         .as_array()
@@ -711,8 +722,8 @@ fn an_alias_expands_into_a_command_that_really_runs_against_the_instance() {
     );
 
     // `$1` is positional, and what it substitutes has to survive into the request.
-    let run = inst.fjo_env(Path::new("."), &env, ["one", "2"]);
-    run.assert_ok("fjo one 2 (an alias with a placeholder)");
+    let run = inst.cli_env(Path::new("."), &env, ["one", "2"]);
+    run.assert_ok(concat!(tool!(), " one 2 (an alias with a placeholder)"));
     assert_eq!(run.json()["number"].as_u64(), Some(2), "{}", run.stdout);
     assert_eq!(run.json()["title"].as_str(), Some("second issue"), "{}", run.stdout);
 
@@ -728,13 +739,13 @@ fn an_alias_expands_into_a_command_that_really_runs_against_the_instance() {
     )
     .expect("write the alias file");
 
-    let imported = inst.fjo_env(Path::new("."), &env, ["alias", "import", &file.to_string_lossy()]);
-    imported.assert_ok("fjo alias import");
+    let imported = inst.cli_env(Path::new("."), &env, ["alias", "import", &file.to_string_lossy()]);
+    imported.assert_ok(concat!(tool!(), " alias import"));
     imported.assert_says("skipped pr");
     // Without --clobber an existing alias is left alone, which is the difference the flag buys.
     let expansion_of = |name: &str| -> String {
-        let run = inst.fjo_env(Path::new("."), &env, ["alias", "list", "--json", "name,expansion"]);
-        run.assert_ok("fjo alias list");
+        let run = inst.cli_env(Path::new("."), &env, ["alias", "list", "--json", "name,expansion"]);
+        run.assert_ok(concat!(tool!(), " alias list"));
         run.json()
             .as_array()
             .expect("an array")
@@ -750,16 +761,17 @@ fn an_alias_expands_into_a_command_that_really_runs_against_the_instance() {
         "an alias shadowing a real command must never be installed"
     );
 
-    let clobbered = inst.fjo_env(
+    let clobbered = inst.cli_env(
         Path::new("."),
         &env,
         ["alias", "import", &file.to_string_lossy(), "--clobber"],
     );
-    clobbered.assert_ok("fjo alias import --clobber");
+    clobbered.assert_ok(concat!(tool!(), " alias import --clobber"));
     assert_ne!(expansion_of("mine"), list_expansion, "--clobber must replace what is there");
 
-    inst.fjo_env(Path::new("."), &env, ["alias", "delete", "one"]).assert_ok("fjo alias delete");
-    let gone = inst.fjo_env(Path::new("."), &env, ["one", "2"]);
+    inst.cli_env(Path::new("."), &env, ["alias", "delete", "one"])
+        .assert_ok(concat!(tool!(), " alias delete"));
+    let gone = inst.cli_env(Path::new("."), &env, ["one", "2"]);
     assert!(!gone.ok(), "a deleted alias must not still expand:\n{}", gone.stdout);
 }
 
@@ -801,8 +813,8 @@ fn status_reports_what_was_assigned_and_exclusion_removes_exactly_it() {
 
     // The index is written from a queue, so the search does not see either item immediately.
     let titles = |args: &[&str]| -> BTreeSet<String> {
-        let run = inst.fjo(args);
-        run.assert_ok(&format!("fjo {}", args.join(" ")));
+        let run = inst.cli(args);
+        run.assert_ok(&format!("{TOOL} {}", args.join(" ")));
         let board = run.json();
         ["assigned_issues", "assigned_pull_requests"]
             .iter()
@@ -837,13 +849,13 @@ fn status_reports_what_was_assigned_and_exclusion_removes_exactly_it() {
     );
 
     // A malformed `--exclude` is a usage error, decided before anything is fetched.
-    let bad = inst.fjo(["status", "-e", "not-a-slug"]);
-    bad.assert_code(2, "fjo status -e with no owner");
+    let bad = inst.cli(["status", "-e", "not-a-slug"]);
+    bad.assert_code(2, concat!(tool!(), " status -e with no owner"));
     bad.assert_says("owner/name");
 
     // The fourth section is notifications, and the whole board renders on the human path too.
-    let human = inst.fjo(["status", "--limit", "100"]);
-    human.assert_ok("fjo status (human)");
+    let human = inst.cli(["status", "--limit", "100"]);
+    human.assert_ok(concat!(tool!(), " status (human)"));
     assert!(
         human.stdout.contains(&issue_title),
         "the human report omits the issue it was given:\n{}",
@@ -872,8 +884,8 @@ fn browse_composes_every_route_and_asks_the_server_only_when_it_must() {
     let url = |args: &[&str]| -> String {
         let mut full: Vec<&str> = vec!["browse", "-n", "-R", &slug];
         full.extend_from_slice(args);
-        let run = inst.fjo_in(outside.path(), &full);
-        run.assert_ok(&format!("fjo {}", full.join(" ")));
+        let run = inst.cli_in(outside.path(), &full);
+        run.assert_ok(&format!("{TOOL} {}", full.join(" ")));
         run.stdout.trim().to_owned()
     };
 
@@ -903,8 +915,8 @@ fn browse_composes_every_route_and_asks_the_server_only_when_it_must() {
     );
 
     // Two destinations at once is a usage error rather than a silent preference for one.
-    let clash = inst.fjo_in(outside.path(), ["browse", "-n", "-R", &repo.slug(), "42", "--issues"]);
-    clash.assert_code(2, "fjo browse with a target and a target flag");
+    let clash = inst.cli_in(outside.path(), ["browse", "-n", "-R", &repo.slug(), "42", "--issues"]);
+    clash.assert_code(2, concat!(tool!(), " browse with a target and a target flag"));
 }
 
 // -------------------------------------------------------------------------------- completion
@@ -924,10 +936,10 @@ fn every_supported_shell_gets_its_own_non_empty_completion_script() {
     let env = cfg.env();
     let mut scripts: BTreeSet<String> = BTreeSet::new();
     for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
-        let run = inst.fjo_env(Path::new("."), &env, ["completion", shell]);
-        run.assert_ok(&format!("fjo completion {shell}"));
+        let run = inst.cli_env(Path::new("."), &env, ["completion", shell]);
+        run.assert_ok(&format!("{TOOL} completion {shell}"));
         assert!(!run.stdout.trim().is_empty(), "the {shell} script is empty");
-        assert!(run.stdout.contains("fjo"), "the {shell} script does not name the binary");
+        assert!(run.stdout.contains(tool!()), "the {shell} script does not name the binary");
         assert!(
             scripts.insert(run.stdout.clone()),
             "the {shell} script is byte-identical to another shell's, so <SHELL> was ignored"
@@ -940,7 +952,14 @@ fn every_supported_shell_gets_its_own_non_empty_completion_script() {
 
 // ------------------------------------------------------------------------------------ search
 
+/// On Forgejo:
+///
 /// Forgejo 16.0.4 has **no code-search endpoint**: `/explore/code` is web UI only. So
+/// `search code` cannot search, and what it owes the user is to say why and name what does work.
+///
+/// On Gitea:
+///
+/// Forgejo 16.0.4 (measured for fjo, which gea was ported from) has **no code-search endpoint**: `/explore/code` is web UI only. So
 /// `search code` cannot search, and what it owes the user is to say why and name what does work.
 ///
 /// This is asserted against the live instance rather than only as a unit test because the claim
@@ -955,15 +974,15 @@ fn search_code_refuses_and_the_alternative_it_names_really_works() {
 
     let repo = TestRepo::create(inst, "searchcode");
 
-    let run = inst.fjo(["search", "code", &repo.name]);
-    run.assert_code(2, "fjo search code");
+    let run = inst.cli(["search", "code", &repo.name]);
+    run.assert_code(2, concat!(tool!(), " search code"));
     run.assert_says("code search is only available in the web interface");
     run.assert_says("--web");
-    run.assert_says("fjo search repos");
+    run.assert_says(concat!(tool!(), " search repos"));
 
     // The recommended alternative, against the same instance.
-    let found = inst.fjo(["search", "repos", &repo.name, "--json", "full_name", "--limit", "50"]);
-    found.assert_ok("fjo search repos");
+    let found = inst.cli(["search", "repos", &repo.name, "--json", "full_name", "--limit", "50"]);
+    found.assert_ok(concat!(tool!(), " search repos"));
     let names: BTreeSet<String> = found
         .json()
         .as_array()
@@ -973,7 +992,7 @@ fn search_code_refuses_and_the_alternative_it_names_really_works() {
         .collect();
     assert!(
         names.contains(&repo.slug()),
-        "`fjo search repos` is what the refusal recommends, and it did not find {}: {names:?}",
+        "`{TOOL} search repos` is what the refusal recommends, and it did not find {}: {names:?}",
         repo.slug()
     );
 }
@@ -1026,8 +1045,8 @@ fn search_prs_is_scoped_by_the_owner_and_state_it_was_given() {
     assert!((200..300).contains(&code), "could not open the pull request: HTTP {code}: {body}");
 
     let titles = |args: &[&str]| -> BTreeSet<String> {
-        let run = inst.fjo(args);
-        run.assert_ok(&format!("fjo {}", args.join(" ")));
+        let run = inst.cli(args);
+        run.assert_ok(&format!("{TOOL} {}", args.join(" ")));
         run.json()
             .as_array()
             .expect("an array of pull requests")
@@ -1079,6 +1098,7 @@ fn search_prs_is_scoped_by_the_owner_and_state_it_was_given() {
 /// The empty case matters as much as the populated one. With no runner visible, every job this
 /// repository starts waits forever, and a listing that merely printed nothing would leave a user
 /// staring at a `waiting` status with no explanation — so the note is asserted too.
+#[cfg(feature = "forgejo")]
 #[test]
 fn a_registered_runner_is_visible_to_the_repository_until_it_is_deleted() {
     let inst = instance_or_skip!();
@@ -1087,7 +1107,7 @@ fn a_registered_runner_is_visible_to_the_repository_until_it_is_deleted() {
     let repo = TestRepo::create(inst, "runners");
 
     // Empty first: this is the state a user hits before they have set anything up.
-    let empty = inst.fjo_env(
+    let empty = inst.cli_env(
         Path::new("."),
         &[("FJO_FORCE_TTY", "100")],
         ["run", "runners", "-R", &repo.slug()],
@@ -1103,7 +1123,7 @@ fn a_registered_runner_is_visible_to_the_repository_until_it_is_deleted() {
     let registered: serde_json::Value = serde_json::from_str(&body).expect("a runner");
     let id = registered["id"].as_i64().expect("the new runner's id");
 
-    let listed = inst.fjo(["run", "runners", "-R", &repo.slug(), "--json", "id,name,status"]);
+    let listed = inst.cli(["run", "runners", "-R", &repo.slug(), "--json", "id,name,status"]);
     listed.assert_ok("fjo run runners");
     let rows = listed.json();
     let mine = rows
@@ -1116,7 +1136,7 @@ fn a_registered_runner_is_visible_to_the_repository_until_it_is_deleted() {
 
     // `--owned-only` drops the inherited ones; this runner is registered directly against the
     // repository, so it must survive that narrowing — and the note must not fire.
-    let owned = inst.fjo_env(
+    let owned = inst.cli_env(
         Path::new("."),
         &[("FJO_FORCE_TTY", "100")],
         ["run", "runners", "-R", &repo.slug(), "--owned-only"],
@@ -1136,8 +1156,75 @@ fn a_registered_runner_is_visible_to_the_repository_until_it_is_deleted() {
 
     let (code, body) = repo.api("DELETE", &format!("actions/runners/{id}"), None);
     assert!((200..300).contains(&code), "could not delete runner {id}: HTTP {code}: {body}");
-    let gone = inst.fjo(["run", "runners", "-R", &repo.slug(), "--json", "id"]);
+    let gone = inst.cli(["run", "runners", "-R", &repo.slug(), "--json", "id"]);
     gone.assert_ok("fjo run runners after the runner was deleted");
+    assert!(
+        !gone.json().as_array().expect("an array").iter().any(|r| r["id"].as_i64() == Some(id)),
+        "a deleted runner is still listed: {}",
+        gone.stdout
+    );
+}
+
+// ------------------------------------------------------------------------------- run runners
+
+/// `run runners` answers "which runners are registered for this repository", with their labels.
+///
+/// The empty case matters as much as the populated one. With no runner anywhere, every job this
+/// repository starts waits forever, and a listing that merely printed nothing would leave a user
+/// staring at a `queued` status with no explanation — so the note is asserted too, including its
+/// pointer at the org and instance scopes Gitea lists separately.
+#[cfg(feature = "gitea")]
+#[test]
+fn a_registered_runner_is_visible_to_the_repository_until_it_is_deleted() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["run runners"],
+        hits: ["repoCreateRunnerRegistrationToken", "getRepoRunners", "deleteRepoRunner"],
+    );
+
+    let repo = TestRepo::create(inst, "runners");
+
+    // Empty first: this is the state a user hits before they have set anything up.
+    let empty = inst.cli_env(
+        Path::new("."),
+        &[("GEA_FORCE_TTY", "100")],
+        ["run", "runners", "-R", &repo.slug()],
+    );
+    empty.assert_ok("gea run runners with no runners");
+    empty.assert_says("no runner is registered against this repository");
+    empty.assert_says("act_runner register");
+
+    let name = inst.unique_repo_name("repo-runner");
+    let id = inst.register_runner(&format!("repos/{}", repo.slug()), &name, &["docker"]);
+
+    let listed =
+        inst.cli(["run", "runners", "-R", &repo.slug(), "--json", "id,name,status,labels"]);
+    listed.assert_ok("gea run runners");
+    let rows = listed.json();
+    let mine = rows
+        .as_array()
+        .expect("an array of runners")
+        .iter()
+        .find(|r| r["id"].as_i64() == Some(id))
+        .unwrap_or_else(|| panic!("runner {id} is missing from the listing: {}", listed.stdout));
+    assert_eq!(mine["name"].as_str(), Some(name.as_str()), "the id names a different runner");
+    // Never connected, so never online.
+    assert_eq!(mine["status"], "offline", "{mine}");
+
+    // The human table renders labels as names, not as the `{id,name,type}` objects Gitea sends.
+    let human = inst.cli_env(
+        Path::new("."),
+        &[("GEA_FORCE_TTY", "100")],
+        ["run", "runners", "-R", &repo.slug()],
+    );
+    human.assert_ok("gea run runners (table)");
+    let row = human.stdout.lines().find(|l| l.contains(&name)).expect("the runner's row");
+    assert!(row.contains("docker") && !row.contains('{'), "{row}");
+
+    let (code, body) = repo.api("DELETE", &format!("actions/runners/{id}"), None);
+    assert!((200..300).contains(&code), "could not delete runner {id}: HTTP {code}: {body}");
+    let gone = inst.cli(["run", "runners", "-R", &repo.slug(), "--json", "id"]);
+    gone.assert_ok("gea run runners after the runner was deleted");
     assert!(
         !gone.json().as_array().expect("an array").iter().any(|r| r["id"].as_i64() == Some(id)),
         "a deleted runner is still listed: {}",

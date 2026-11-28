@@ -9,7 +9,13 @@
 //! reporting "failed to merge PR, is it still open?" for every refusal while discarding the
 //! reason the server gave.
 
-use fjo_itest::{TestRepo, cover, instance_or_skip};
+#[cfg(feature = "forgejo")]
+use fjo_itest as itest;
+use forge_core::identity::TOOL;
+#[cfg(feature = "gitea")]
+use gea_itest as itest;
+
+use itest::{TestRepo, cover, instance_or_skip};
 
 /// A 404 on the repository itself is genuinely ambiguous, and the message has to say so rather
 /// than picking one of the three causes and sounding confident.
@@ -17,7 +23,7 @@ use fjo_itest::{TestRepo, cover, instance_or_skip};
 fn missing_repository_names_all_three_causes() {
     let inst = instance_or_skip!();
     cover!(raw: ["repoGet"]);
-    let run = inst.fjo(["raw", "repo", "get", &inst.user, "definitely-not-a-real-repo"]);
+    let run = inst.cli(["raw", "repo", "get", &inst.user, "definitely-not-a-real-repo"]);
     run.assert_code(5, "a missing repository");
     run.assert_says("renamed, transferred, or deleted");
     run.assert_says("private");
@@ -36,7 +42,7 @@ fn missing_resource_probes_the_repository_first() {
     cover!(porcelain: ["issue view"], hits: ["issueGetIssue", "repoGet"]);
     let repo = TestRepo::create(inst, "probe-404");
 
-    let run = inst.fjo(["issue", "view", "99999", "-R", &repo.slug()]);
+    let run = inst.cli(["issue", "view", "99999", "-R", &repo.slug()]);
     run.assert_code(5, "a missing issue in a repository that exists");
     run.assert_says("(found)");
     assert!(
@@ -62,7 +68,7 @@ fn insufficient_scope_names_the_scope() {
     let repo = TestRepo::create(inst, "scope-403");
     repo.api("PATCH", "", Some(r#"{"private":false}"#));
 
-    let run = inst.fjo_as(
+    let run = inst.cli_as(
         &user.token,
         ["issue", "create", "--title", "t", "--body", "b", "-R", &repo.slug()],
     );
@@ -86,7 +92,7 @@ fn conflict_repeats_what_the_server_said() {
     cover!(porcelain: ["repo create"], hits: ["createCurrentUserRepo"]);
     let repo = TestRepo::create(inst, "conflict-409");
 
-    let run = inst.fjo(["repo", "create", &repo.name, "--private"]);
+    let run = inst.cli(["repo", "create", &repo.name, "--private"]);
     assert!(!run.ok(), "creating a repository that exists should fail:\n{}", run.stdout);
     assert!(
         run.stderr.contains("already exists"),
@@ -108,10 +114,10 @@ fn invalid_topics_are_named() {
     let repo = TestRepo::create(inst, "topics-422");
 
     let scratch =
-        std::env::temp_dir().join(format!("fjo-itest-topics-{}.json", std::process::id()));
+        std::env::temp_dir().join(format!("{TOOL}-itest-topics-{}.json", std::process::id()));
     std::fs::write(&scratch, r#"{"topics":["good-one","bad topic with spaces"]}"#).expect("write");
 
-    let run = inst.fjo([
+    let run = inst.cli([
         "api",
         "-X",
         "PUT",
@@ -136,10 +142,11 @@ fn validation_survives_a_null_invalid_topics() {
     let repo = TestRepo::create(inst, "topics-null");
 
     let topics: Vec<String> = (0..30).map(|i| format!("\"topic-{i}\"")).collect();
-    let scratch = std::env::temp_dir().join(format!("fjo-itest-many-{}.json", std::process::id()));
+    let scratch =
+        std::env::temp_dir().join(format!("{TOOL}-itest-many-{}.json", std::process::id()));
     std::fs::write(&scratch, format!(r#"{{"topics":[{}]}}"#, topics.join(","))).expect("write");
 
-    let run = inst.fjo([
+    let run = inst.cli([
         "api",
         "-X",
         "PUT",
@@ -159,10 +166,20 @@ fn validation_survives_a_null_invalid_topics() {
 ///
 /// # This test used to assert something the server never says
 ///
+/// On Forgejo:
+///
 /// It was written asserting that the rendering contains `no-such-branch`, on the stated premise
 /// that Forgejo answers with
 /// `{"errors":["could not find 'no-such-branch' to be a commit, branch or tag …"]}`. It does not.
 /// Forgejo 16.0.4 answers **every** shape of this request — bad head, bad base, owner-qualified
+/// head, even head equal to base — with exactly:
+///
+/// On Gitea:
+///
+/// It was written asserting that the rendering contains `no-such-branch`, on the stated premise
+/// that Gitea answers with
+/// `{"errors":["could not find 'no-such-branch' to be a commit, branch or tag …"]}`. It does not.
+/// Forgejo 16.0.4 (measured for fjo, which gea was ported from) answers **every** shape of this request — bad head, bad base, owner-qualified
 /// head, even head equal to base — with exactly:
 ///
 /// ```json
@@ -191,7 +208,7 @@ fn post_to_a_collection_reports_the_real_reason() {
     cover!(porcelain: ["pr create"], hits: ["repoCreatePullRequest"]);
     let repo = TestRepo::create_initialized(inst, "post-404");
 
-    let run = inst.fjo([
+    let run = inst.cli([
         "pr",
         "create",
         "--title",

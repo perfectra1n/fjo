@@ -1,5 +1,16 @@
-//! Repository lifecycles against a real Gitea: create, settings, collaborators, topics,
+//! Repository lifecycles against a real Forgejo: create, settings, collaborators, topics,
 //! transfer, forks and the protection rules.
+//!
+//! On Forgejo:
+//!
+//! This is the group where a mock is least useful, because almost every command here is a
+//! *state machine on the server*. `FakeTransport` can prove that `repo archive` sends
+//! `{"archived": true}`; only a real Forgejo can say whether the repository is afterwards
+//! read-only. Same for a fork that has to fall behind its parent before `sync_fork` will do
+//! anything, for a transfer that is an offer rather than a move, and for `repo rename`, whose
+//! whole point is that the old path stops resolving.
+//!
+//! On Gitea:
 //!
 //! This is the group where a mock is least useful, because almost every command here is a
 //! *state machine on the server*. `FakeTransport` can prove that `repo archive` sends
@@ -13,14 +24,21 @@
 //!
 //! * `POST /user/repos` really requires the `write:user` scope, not the `write:repository` the
 //!   vendored specification advertises — see [`a_repository_is_reachable_by_its_numeric_id_and_by_a_search_for_its_name`].
-//! * `gea transfer start` cannot offer a repository to a *user*, only to an organization, because
-//!   it always sends `team_ids` and Gitea refuses a non-nil `team_ids` for a user recipient.
+//! * `fjo transfer start` cannot offer a repository to a *user*, only to an organization, because
+//!   it always sends `team_ids` and Forgejo refuses a non-nil `team_ids` for a user recipient.
 //!   See [`offering_a_repository_to_an_organization_the_offerer_owns_transfers_it_immediately`].
+
+#[cfg(feature = "forgejo")]
+use fjo_itest as itest;
+use forge_core::identity::{FORGE, TOOL};
+use forge_core::{forge_lower, tool};
+#[cfg(feature = "gitea")]
+use gea_itest as itest;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use gea_itest::{Instance, TestRepo, commit_and_push, cover, git, instance_or_skip};
+use itest::{Instance, TestRepo, commit_and_push, cover, git, instance_or_skip};
 
 // --------------------------------------------------------------------------------- fixtures
 
@@ -32,8 +50,8 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let d =
-            std::env::temp_dir().join(format!("gea-itest-repocore-{}-{tag}", std::process::id()));
+        let d = std::env::temp_dir()
+            .join(format!("{TOOL}-itest-repocore-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).expect("a scratch directory for the checkout");
         Self(d)
@@ -52,7 +70,7 @@ impl Drop for Scratch {
 /// An organization that deletes itself, and the repositories it owns along with it.
 ///
 /// A fork of your own repository needs a different owner, and so does a transfer that has to be
-/// accepted; an organization is the cheapest second owner on one instance. Gitea refuses to
+/// accepted; an organization is the cheapest second owner on one instance. Forgejo refuses to
 /// delete an organization that still owns a repository, so `Drop` empties it first.
 struct TestOrg<'a> {
     inst: &'a Instance,
@@ -147,8 +165,8 @@ fn creating_a_repository_through_the_porcelain_lands_with_the_options_it_was_giv
     let name = inst.unique_repo_name("rc-create");
     let slug = format!("{}/{name}", inst.user);
 
-    inst.gea(["repo", "create", &name, "--private", "--description", "made by the porcelain"])
-        .assert_ok("gea repo create");
+    inst.cli(["repo", "create", &name, "--private", "--description", "made by the porcelain"])
+        .assert_ok(concat!(tool!(), " repo create"));
 
     let repo = repo_json(inst, &slug);
     assert_eq!(
@@ -159,13 +177,17 @@ fn creating_a_repository_through_the_porcelain_lands_with_the_options_it_was_giv
     assert_eq!(repo["description"], serde_json::json!("made by the porcelain"), "{repo}");
     assert_eq!(repo["empty"], serde_json::json!(true), "no seeding was asked for: {repo}");
 
-    inst.gea(["repo", "view", &slug, "--no-readme"]).assert_ok("gea repo view").assert_says(&slug);
+    inst.cli(["repo", "view", &slug, "--no-readme"])
+        .assert_ok(concat!(tool!(), " repo view"))
+        .assert_says(&slug);
     // -L rather than the global --limit: `repo list` shadows it, and the default page could
     // otherwise be filled by repositories the other tests in this binary create in parallel.
-    inst.gea(["repo", "list", "-L", "100"]).assert_ok("gea repo list").assert_says(&slug);
+    inst.cli(["repo", "list", "-L", "100"])
+        .assert_ok(concat!(tool!(), " repo list"))
+        .assert_says(&slug);
 
-    inst.gea(["repo", "delete", &slug, "--yes"]).assert_ok("gea repo delete");
-    assert!(!exists(inst, &slug), "{slug} still exists after `gea repo delete`");
+    inst.cli(["repo", "delete", &slug, "--yes"]).assert_ok(concat!(tool!(), " repo delete"));
+    assert!(!exists(inst, &slug), "{slug} still exists after `{TOOL} repo delete`");
 }
 
 /// `--add-readme`, `--license` and `--default-branch` are three separate fields of one
@@ -180,7 +202,7 @@ fn seeding_a_new_repository_gives_it_the_default_branch_that_was_asked_for() {
     let name = inst.unique_repo_name("rc-seed");
     let slug = format!("{}/{name}", inst.user);
 
-    inst.gea([
+    inst.cli([
         "repo",
         "create",
         &name,
@@ -191,7 +213,7 @@ fn seeding_a_new_repository_gives_it_the_default_branch_that_was_asked_for() {
         "--default-branch",
         "trunk",
     ])
-    .assert_ok("gea repo create with seeding");
+    .assert_ok(concat!(tool!(), " repo create with seeding"));
 
     let repo = repo_json(inst, &slug);
     assert_eq!(repo["default_branch"], serde_json::json!("trunk"), "{repo}");
@@ -220,8 +242,8 @@ fn generating_from_a_template_copies_the_template_content_into_the_new_repositor
     let template = TestRepo::create_initialized(inst, "rc-tmpl");
     cover!(porcelain: ["repo create", "repo edit"], hits: ["generateRepo", "repoEdit"]);
 
-    inst.gea(["repo", "edit", &template.slug(), "--as-template"])
-        .assert_ok("gea repo edit --as-template");
+    inst.cli(["repo", "edit", &template.slug(), "--as-template"])
+        .assert_ok(concat!(tool!(), " repo edit --as-template"));
     let marked = repo_json(inst, &template.slug());
     assert_eq!(
         marked["template"],
@@ -231,7 +253,7 @@ fn generating_from_a_template_copies_the_template_content_into_the_new_repositor
 
     let name = inst.unique_repo_name("rc-gen");
     let slug = format!("{}/{name}", inst.user);
-    inst.gea([
+    inst.cli([
         "repo",
         "create",
         &name,
@@ -241,7 +263,7 @@ fn generating_from_a_template_copies_the_template_content_into_the_new_repositor
         "--description",
         "from a template",
     ])
-    .assert_ok("gea repo create --from-template");
+    .assert_ok(concat!(tool!(), " repo create --from-template"));
 
     let generated = repo_json(inst, &slug);
     assert_eq!(generated["description"], serde_json::json!("from a template"), "{generated}");
@@ -269,7 +291,7 @@ fn editing_a_repository_changes_only_the_settings_that_were_named() {
 
     let before = repo_json(inst, &repo.slug());
 
-    inst.gea([
+    inst.cli([
         "repo",
         "edit",
         &repo.slug(),
@@ -284,7 +306,7 @@ fn editing_a_repository_changes_only_the_settings_that_were_named() {
         "--default-merge-style",
         "squash",
     ])
-    .assert_ok("gea repo edit");
+    .assert_ok(concat!(tool!(), " repo edit"));
 
     let after = repo_json(inst, &repo.slug());
     assert_eq!(after["description"], serde_json::json!("edited by the porcelain"), "{after}");
@@ -320,7 +342,8 @@ fn archiving_a_repository_makes_it_refuse_writes_and_unarchiving_lets_them_throu
     let repo = TestRepo::create_initialized(inst, "rc-arch");
     cover!(porcelain: ["repo archive", "repo unarchive"], hits: ["repoEdit"]);
 
-    inst.gea(["repo", "archive", &repo.slug(), "--yes"]).assert_ok("gea repo archive");
+    inst.cli(["repo", "archive", &repo.slug(), "--yes"])
+        .assert_ok(concat!(tool!(), " repo archive"));
     let archived = repo_json(inst, &repo.slug());
     assert_eq!(archived["archived"], serde_json::json!(true), "{archived}");
 
@@ -329,7 +352,8 @@ fn archiving_a_repository_makes_it_refuse_writes_and_unarchiving_lets_them_throu
     let (code, body) = repo.api("POST", "issues", Some(r#"{"title":"while archived"}"#));
     assert_eq!(code, 423, "an archived repository must refuse a write: HTTP {code}: {body}");
 
-    inst.gea(["repo", "unarchive", &repo.slug(), "--yes"]).assert_ok("gea repo unarchive");
+    inst.cli(["repo", "unarchive", &repo.slug(), "--yes"])
+        .assert_ok(concat!(tool!(), " repo unarchive"));
     let restored = repo_json(inst, &repo.slug());
     assert_eq!(restored["archived"], serde_json::json!(false), "{restored}");
     let (code, body) = repo.api("POST", "issues", Some(r#"{"title":"after unarchiving"}"#));
@@ -349,13 +373,13 @@ fn renaming_a_repository_moves_it_and_leaves_nothing_at_the_old_path() {
     let renamed = inst.unique_repo_name("rc-renamed");
     let new = format!("{}/{renamed}", repo.owner);
 
-    inst.gea(["repo", "rename", &old, &renamed]).assert_ok("gea repo rename");
+    inst.cli(["repo", "rename", &old, &renamed]).assert_ok(concat!(tool!(), " repo rename"));
     assert!(exists(inst, &new), "the repository is not at its new path {new}");
     assert!(!exists(inst, &old), "the old path {old} still resolves after a rename");
 
     // Renamed back so `TestRepo`'s own `Drop` still finds it. Leaving it renamed would leak a
     // repository into a container the rest of the suite is still using.
-    inst.gea(["repo", "rename", &new, &repo.name]).assert_ok("gea repo rename back");
+    inst.cli(["repo", "rename", &new, &repo.name]).assert_ok(concat!(tool!(), " repo rename back"));
     assert!(exists(inst, &old), "the repository did not come back to {old}");
 }
 
@@ -364,6 +388,16 @@ fn renaming_a_repository_moves_it_and_leaves_nothing_at_the_old_path() {
 /// `repoGetByID` is the one worth having live: `GET /repositories/{id}` is a different route from
 /// `GET /repos/{owner}/{repo}` and the only thing that proves the id in a repository record is
 /// usable as a path parameter is asking the server for it.
+///
+/// On Forgejo:
+///
+/// Note for anyone driving these endpoints with a scoped token: the vendored specification says
+/// `POST /user/repos` needs `write:repository`, and Forgejo 16.0.4 actually rejects such a token
+/// with "token does not have at least one of required scope(s): [write:user]". That is a genuine
+/// spec-versus-server divergence, and it is why the tests here create repositories with the
+/// admin token rather than with `Instance::scoped_user`.
+///
+/// On Gitea:
 ///
 /// Note for anyone driving these endpoints with a scoped token: the vendored specification says
 /// `POST /user/repos` needs `write:repository`, and Forgejo 16.0.4 (measured for fjo, which gea was ported from) actually rejects such a token
@@ -377,22 +411,22 @@ fn a_repository_is_reachable_by_its_numeric_id_and_by_a_search_for_its_name() {
     cover!(raw: ["repoGet", "repoGetByID", "repoSearch"]);
 
     let by_path =
-        inst.gea(["raw", "repo", "get", &repo.owner, &repo.name, "--json", "id,full_name"]);
-    by_path.assert_ok("gea raw repo get");
+        inst.cli(["raw", "repo", "get", &repo.owner, &repo.name, "--json", "id,full_name"]);
+    by_path.assert_ok(concat!(tool!(), " raw repo get"));
     let got = by_path.json();
     assert_eq!(got["full_name"], serde_json::json!(repo.slug()), "{got}");
     let id = got["id"].as_i64().unwrap_or_else(|| panic!("no numeric id in {got}")).to_string();
 
-    let by_id = inst.gea(["raw", "repo", "get-by-id", &id, "--json", "full_name"]);
-    by_id.assert_ok("gea raw repo get-by-id");
+    let by_id = inst.cli(["raw", "repo", "get-by-id", &id, "--json", "full_name"]);
+    by_id.assert_ok(concat!(tool!(), " raw repo get-by-id"));
     assert_eq!(
         by_id.json()["full_name"],
         serde_json::json!(repo.slug()),
         "the id from a repository record did not address the same repository"
     );
 
-    let found = inst.gea(["raw", "repo", "search", "--q", &repo.name, "--json", "data"]);
-    found.assert_ok("gea raw repo search");
+    let found = inst.cli(["raw", "repo", "search", "--q", &repo.name, "--json", "data"]);
+    found.assert_ok(concat!(tool!(), " raw repo search"));
     let names: BTreeSet<String> = found.json()["data"]
         .as_array()
         .map(|a| a.iter().filter_map(|r| r["full_name"].as_str().map(str::to_owned)).collect())
@@ -421,7 +455,7 @@ fn adding_a_collaborator_grants_the_permission_asked_for_and_removing_takes_it_a
         "repoGetRepoPermissions", "repoGetAssignees", "repoGetReviewers", "repoDeleteCollaborator"
     ]);
 
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "add-collaborator",
@@ -431,14 +465,14 @@ fn adding_a_collaborator_grants_the_permission_asked_for_and_removing_takes_it_a
         "--permission",
         "write",
     ])
-    .assert_ok("gea raw repo add-collaborator");
+    .assert_ok(concat!(tool!(), " raw repo add-collaborator"));
 
-    inst.gea(["raw", "repo", "check-collaborator", &repo.owner, &repo.name, &other.name])
-        .assert_ok("gea raw repo check-collaborator after adding");
+    inst.cli(["raw", "repo", "check-collaborator", &repo.owner, &repo.name, &other.name])
+        .assert_ok(concat!(tool!(), " raw repo check-collaborator after adding"));
 
     let listed =
-        inst.gea(["raw", "repo", "list-collaborators", &repo.owner, &repo.name, "--json", "login"]);
-    listed.assert_ok("gea raw repo list-collaborators");
+        inst.cli(["raw", "repo", "list-collaborators", &repo.owner, &repo.name, "--json", "login"]);
+    listed.assert_ok(concat!(tool!(), " raw repo list-collaborators"));
     assert!(
         logins(&listed.json()).contains(&other.name),
         "{} is not a collaborator: {}",
@@ -446,7 +480,7 @@ fn adding_a_collaborator_grants_the_permission_asked_for_and_removing_takes_it_a
         listed.stdout
     );
 
-    let perm = inst.gea([
+    let perm = inst.cli([
         "raw",
         "repo",
         "get-repo-permissions",
@@ -456,7 +490,7 @@ fn adding_a_collaborator_grants_the_permission_asked_for_and_removing_takes_it_a
         "--json",
         "permission",
     ]);
-    perm.assert_ok("gea raw repo get-repo-permissions");
+    perm.assert_ok(concat!(tool!(), " raw repo get-repo-permissions"));
     assert_eq!(
         perm.json()["permission"],
         serde_json::json!("write"),
@@ -467,26 +501,26 @@ fn adding_a_collaborator_grants_the_permission_asked_for_and_removing_takes_it_a
     // A write collaborator becomes assignable and reviewable. Both lists are derived state, so
     // they are the server agreeing with itself about what the `PUT` meant.
     let assignees =
-        inst.gea(["raw", "repo", "get-assignees", &repo.owner, &repo.name, "--json", "login"]);
-    assignees.assert_ok("gea raw repo get-assignees");
+        inst.cli(["raw", "repo", "get-assignees", &repo.owner, &repo.name, "--json", "login"]);
+    assignees.assert_ok(concat!(tool!(), " raw repo get-assignees"));
     assert!(
         logins(&assignees.json()).contains(&other.name),
         "a write collaborator must be assignable: {}",
         assignees.stdout
     );
     let reviewers =
-        inst.gea(["raw", "repo", "get-reviewers", &repo.owner, &repo.name, "--json", "login"]);
-    reviewers.assert_ok("gea raw repo get-reviewers");
+        inst.cli(["raw", "repo", "get-reviewers", &repo.owner, &repo.name, "--json", "login"]);
+    reviewers.assert_ok(concat!(tool!(), " raw repo get-reviewers"));
     assert!(
         logins(&reviewers.json()).contains(&other.name),
         "a write collaborator must be a possible reviewer: {}",
         reviewers.stdout
     );
 
-    inst.gea(["raw", "repo", "delete-collaborator", &repo.owner, &repo.name, &other.name])
-        .assert_ok("gea raw repo delete-collaborator");
+    inst.cli(["raw", "repo", "delete-collaborator", &repo.owner, &repo.name, &other.name])
+        .assert_ok(concat!(tool!(), " raw repo delete-collaborator"));
     let gone =
-        inst.gea(["raw", "repo", "check-collaborator", &repo.owner, &repo.name, &other.name]);
+        inst.cli(["raw", "repo", "check-collaborator", &repo.owner, &repo.name, &other.name]);
     assert!(
         !gone.ok(),
         "the collaborator is still recognised after being removed:\n{}\n{}",
@@ -507,17 +541,18 @@ fn adding_a_topic_makes_it_visible_to_a_fresh_list_and_setting_replaces_the_whol
     cover!(porcelain: ["topic add", "topic list", "topic remove", "topic set"],
            hits: ["repoAddTopic", "repoListTopics", "repoDeleteTopic", "repoUpdateTopics"]);
 
-    // Mixed case on purpose: Gitea lowercases topics, and the command does too, so a round trip
+    // Mixed case on purpose: Forgejo lowercases topics, and the command does too, so a round trip
     // is the only way to see that the two agree.
-    inst.gea(["topic", "add", "Rust", "cli", "-R", &repo.slug()]).assert_ok("gea topic add");
+    inst.cli(["topic", "add", "Rust", "cli", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " topic add"));
     assert_eq!(
         topics_on_server(&repo),
         set(["cli", "rust"]),
         "`topic add` did not add both topics"
     );
 
-    let listed = inst.gea(["topic", "list", "-R", &repo.slug()]);
-    listed.assert_ok("gea topic list");
+    let listed = inst.cli(["topic", "list", "-R", &repo.slug()]);
+    listed.assert_ok(concat!(tool!(), " topic list"));
     for want in ["rust", "cli"] {
         assert!(
             listed.stdout.contains(want),
@@ -526,13 +561,15 @@ fn adding_a_topic_makes_it_visible_to_a_fresh_list_and_setting_replaces_the_whol
         );
     }
 
-    inst.gea(["topic", "remove", "cli", "-R", &repo.slug()]).assert_ok("gea topic remove");
+    inst.cli(["topic", "remove", "cli", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " topic remove"));
     assert_eq!(topics_on_server(&repo), set(["rust"]), "`topic remove` removed the wrong thing");
 
-    inst.gea(["topic", "set", "gitea", "testing", "-R", &repo.slug()]).assert_ok("gea topic set");
+    inst.cli(["topic", "set", forge_lower!(), "testing", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " topic set"));
     assert_eq!(
         topics_on_server(&repo),
-        set(["gitea", "testing"]),
+        set([forge_lower!(), "testing"]),
         "`topic set` must replace the list, not extend it"
     );
 }
@@ -557,8 +594,8 @@ fn set<const N: usize>(items: [&str; N]) -> BTreeSet<String> {
 /// the pending state lives on the server, between two accounts, and only the recipient's own token
 /// can settle it.
 ///
-/// The offer is made with `gea raw repo transfer` rather than `gea transfer start` because of a
-/// live defect this test found: `transfer start` always sends `team_ids`, and Gitea answers a
+/// The offer is made with `fjo raw repo transfer` rather than `fjo transfer start` because of a
+/// live defect this test found: `transfer start` always sends `team_ids`, and Forgejo answers a
 /// non-nil `team_ids` for a *user* recipient with 422 "Teams can only be added to
 /// organization-owned repositories". The porcelain's `start` is therefore covered against an
 /// organization, in the test below, and the accept/reject halves are covered here.
@@ -575,7 +612,7 @@ fn an_offered_repository_moves_only_when_the_recipient_accepts_it() {
 
     // Hand it over first. An admin transferring to a user it administers applies immediately, with
     // no offer to accept — which is itself the behaviour the `start` command has to distinguish.
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "transfer",
@@ -595,7 +632,7 @@ fn an_offered_repository_moves_only_when_the_recipient_accepts_it() {
 
     // Offered back by somebody with no authority over the recipient: now it has to be accepted.
     let offer = || {
-        inst.gea_as(
+        inst.cli_as(
             &other.token,
             [
                 "raw",
@@ -613,14 +650,15 @@ fn an_offered_repository_moves_only_when_the_recipient_accepts_it() {
     };
     offer();
 
-    let status = inst.gea(["transfer", "status", "-R", &theirs]);
-    status.assert_ok("gea transfer status");
+    let status = inst.cli(["transfer", "status", "-R", &theirs]);
+    status.assert_ok(concat!(tool!(), " transfer status"));
     status.assert_says("pending");
     // Both sides, because the person reading the status is usually not the person who must act.
     status.assert_says(&other.name);
     status.assert_says(&repo.owner);
 
-    inst.gea(["transfer", "reject", "--yes", "-R", &theirs]).assert_ok("gea transfer reject");
+    inst.cli(["transfer", "reject", "--yes", "-R", &theirs])
+        .assert_ok(concat!(tool!(), " transfer reject"));
     let after_reject = repo_json(inst, &theirs);
     assert_eq!(
         after_reject["repo_transfer"],
@@ -634,7 +672,8 @@ fn an_offered_repository_moves_only_when_the_recipient_accepts_it() {
     );
 
     offer();
-    inst.gea(["transfer", "accept", "--yes", "-R", &theirs]).assert_ok("gea transfer accept");
+    inst.cli(["transfer", "accept", "--yes", "-R", &theirs])
+        .assert_ok(concat!(tool!(), " transfer accept"));
     assert!(
         exists(inst, &repo.slug()),
         "accepting the offer did not move the repository to {}",
@@ -647,7 +686,17 @@ fn an_offered_repository_moves_only_when_the_recipient_accepts_it() {
     // It is back where `TestRepo`'s `Drop` expects it, which is why the accept runs last.
 }
 
-/// `transfer start` against an owner the offerer administers, which Gitea applies immediately.
+/// `transfer start` against an owner the offerer administers, which Forgejo applies immediately.
+///
+/// On Forgejo:
+///
+/// An organization is the recipient on purpose, and not only because it is a convenient second
+/// owner: `transfer start` always serialises `team_ids`, and Forgejo 16.0.4 rejects a non-nil
+/// `team_ids` unless the new owner is an organization. So today `fjo transfer start <user>` fails
+/// with 422 for every user recipient — a defect no `FakeTransport` test can see, because the
+/// existing unit test supplies `--team` and therefore never sends the empty list.
+///
+/// On Gitea:
 ///
 /// An organization is the recipient on purpose, and not only because it is a convenient second
 /// owner: `transfer start` always serialises `team_ids`, and Forgejo 16.0.4 (measured for fjo, which gea was ported from) rejects a non-nil
@@ -661,8 +710,8 @@ fn offering_a_repository_to_an_organization_the_offerer_owns_transfers_it_immedi
     let mut org = TestOrg::create(inst, "rcxferorg");
     cover!(porcelain: ["transfer start"], hits: ["repoTransfer"]);
 
-    inst.gea(["transfer", "start", &org.name, "--yes", "-R", &repo.slug()])
-        .assert_ok("gea transfer start");
+    inst.cli(["transfer", "start", &org.name, "--yes", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " transfer start"));
 
     let moved = format!("{}/{}", org.name, repo.name);
     org.owns(&repo.name);
@@ -680,7 +729,22 @@ fn offering_a_repository_to_an_organization_the_offerer_owns_transfers_it_immedi
 
 // -------------------------------------------------------------------------------- forks
 
+/// On Forgejo:
+///
+/// A fork, the fork list, and both shapes of server-side sync.
+///
+/// On Gitea:
+///
 /// A fork, the fork list, and server-side sync through `merge-upstream`.
+///
+/// On Forgejo:
+///
+/// The sync half has a precondition nothing but a real server can create: the fork must actually
+/// be behind. So this pushes a commit to the parent, asks Forgejo how far behind the fork is, and
+/// only then syncs — then checks the fork's branch points at the parent's commit. A mock would
+/// decide for itself what `commits_behind` was and prove nothing.
+///
+/// On Gitea:
 ///
 /// The sync half has a precondition nothing but a real server can create: the fork must actually
 /// be behind. So this pushes a commit to the parent, syncs, and checks the fork's branch points at
@@ -695,10 +759,16 @@ fn forking_into_an_organization_records_the_parent_and_the_fork_syncs_from_it() 
     source.api("PATCH", "", Some(r#"{"private":false}"#));
     let mut org = TestOrg::create(inst, "rcforkorg");
     let scratch = Scratch::new("fork");
+    #[cfg(feature = "forgejo")]
+    cover!(porcelain: ["repo fork", "repo sync"],
+           hits: ["createFork", "listForks", "repoSyncForkDefaultInfo", "repoSyncForkDefault",
+                  "repoSyncForkBranchInfo", "repoSyncForkBranch"]);
+    #[cfg(feature = "gitea")]
     cover!(porcelain: ["repo fork", "repo sync"],
            hits: ["createFork", "listForks", "repoGet", "repoMergeUpstream"]);
 
-    inst.gea(["repo", "fork", &source.slug(), "--org", &org.name]).assert_ok("gea repo fork --org");
+    inst.cli(["repo", "fork", &source.slug(), "--org", &org.name])
+        .assert_ok(concat!(tool!(), " repo fork --org"));
     org.owns(&source.name);
     let fork = format!("{}/{}", org.name, source.name);
 
@@ -711,8 +781,8 @@ fn forking_into_an_organization_records_the_parent_and_the_fork_syncs_from_it() 
     );
 
     let listed =
-        inst.gea(["raw", "repo", "list-forks", &source.owner, &source.name, "--json", "full_name"]);
-    listed.assert_ok("gea raw repo list-forks");
+        inst.cli(["raw", "repo", "list-forks", &source.owner, &source.name, "--json", "full_name"]);
+    listed.assert_ok(concat!(tool!(), " raw repo list-forks"));
     let names: BTreeSet<String> = listed
         .json()
         .as_array()
@@ -720,13 +790,51 @@ fn forking_into_an_organization_records_the_parent_and_the_fork_syncs_from_it() 
         .unwrap_or_default();
     assert!(names.contains(&fork), "the fork is missing from the parent's fork list: {names:?}");
 
+    // On Forgejo:
+    //
+    // Put the fork behind, which is the precondition sync_fork checks.
+    //
+    // On Gitea:
+    //
     // Put the fork behind, which is what gives `merge-upstream` something to do.
     let checkout = scratch.path().join("source");
     source.clone_to(&checkout);
     commit_and_push(&checkout, "main", "ahead.txt", "one\n", "a commit the fork does not have");
 
+    #[cfg(feature = "forgejo")]
+    let info = inst.cli([
+        "raw",
+        "repo",
+        "sync-fork-default-info",
+        &org.name,
+        &source.name,
+        "--json",
+        "allowed,commits_behind",
+    ]);
+    #[cfg(feature = "forgejo")]
+    info.assert_ok("fjo raw repo sync-fork-default-info");
+    #[cfg(feature = "forgejo")]
+    let info = info.json();
+    #[cfg(feature = "forgejo")]
+    assert_eq!(
+        info["allowed"],
+        serde_json::json!(true),
+        "Forgejo will not sync a fork it should be able to: {info}"
+    );
+    #[cfg(feature = "forgejo")]
+    assert_eq!(
+        info["commits_behind"],
+        serde_json::json!(1),
+        "the fork should be exactly one commit behind: {info}"
+    );
+
+    #[cfg(feature = "forgejo")]
+    inst.cli(["repo", "sync", &fork]).assert_ok("fjo repo sync (default branch)");
+
     // No `-b`: the fork's default branch is looked up, because the endpoint has no default.
-    let synced = inst.gea(["repo", "sync", &fork]);
+    #[cfg(feature = "gitea")]
+    let synced = inst.cli(["repo", "sync", &fork]);
+    #[cfg(feature = "gitea")]
     synced.assert_ok("gea repo sync (default branch)");
     assert_eq!(
         branch_head(inst, &fork, "main"),
@@ -734,6 +842,12 @@ fn forking_into_an_organization_records_the_parent_and_the_fork_syncs_from_it() 
         "the fork's default branch did not fast-forward to the parent's"
     );
 
+    // On Forgejo:
+    //
+    // And again through the per-branch routes, which are a different pair of endpoints.
+    //
+    // On Gitea:
+    //
     // Again with the branch named.
     commit_and_push(
         &checkout,
@@ -742,7 +856,24 @@ fn forking_into_an_organization_records_the_parent_and_the_fork_syncs_from_it() 
         "one\ntwo\n",
         "a second commit the fork does not have",
     );
-    inst.gea(["repo", "sync", &fork, "-b", "main"]).assert_ok("gea repo sync -b main");
+    #[cfg(feature = "forgejo")]
+    let info = inst.cli([
+        "raw",
+        "repo",
+        "sync-fork-branch-info",
+        &org.name,
+        &source.name,
+        "main",
+        "--json",
+        "allowed,commits_behind",
+    ]);
+    #[cfg(feature = "forgejo")]
+    info.assert_ok("fjo raw repo sync-fork-branch-info");
+    #[cfg(feature = "forgejo")]
+    assert_eq!(info.json()["commits_behind"], serde_json::json!(1), "{}", info.stdout);
+
+    inst.cli(["repo", "sync", &fork, "-b", "main"])
+        .assert_ok(concat!(tool!(), " repo sync -b main"));
     assert_eq!(
         branch_head(inst, &fork, "main"),
         branch_head(inst, &source.slug(), "main"),
@@ -750,8 +881,18 @@ fn forking_into_an_organization_records_the_parent_and_the_fork_syncs_from_it() 
     );
 
     // An up-to-date fork is a no-op with exit 0, not an error.
-    let again = inst.gea(["repo", "sync", &fork, "-b", "main"]);
+    #[cfg(feature = "gitea")]
+    let again = inst.cli(["repo", "sync", &fork, "-b", "main"]);
+    #[cfg(feature = "gitea")]
     again.assert_ok("gea repo sync, already up to date");
+
+    // On Forgejo:
+    //
+    // Note for whoever drains this file next: running `fjo repo sync` once more here exits 2
+    // rather than reporting "already up to date". Forgejo answers an up-to-date fork with
+    // `allowed: false`, and `repo sync` checks `allowed` before it checks `commits_behind`, so
+    // the no-op path the code documents is unreachable. Not asserted, because asserting it would
+    // freeze the defect in place.
 }
 
 /// `repo clone` of a fork has to add a second remote for the project it was forked from, which is
@@ -766,12 +907,13 @@ fn cloning_a_fork_adds_a_remote_for_the_repository_it_was_forked_from() {
     let scratch = Scratch::new("clone");
     cover!(porcelain: ["repo clone"], hits: ["createFork", "repoGet"]);
 
-    inst.gea(["repo", "fork", &source.slug(), "--org", &org.name])
+    inst.cli(["repo", "fork", &source.slug(), "--org", &org.name])
         .assert_ok("forking, so there is a parent to wire up");
     org.owns(&source.name);
     let fork = format!("{}/{}", org.name, source.name);
 
-    inst.gea_in(scratch.path(), ["repo", "clone", &fork]).assert_ok("gea repo clone");
+    inst.cli_in(scratch.path(), ["repo", "clone", &fork])
+        .assert_ok(concat!(tool!(), " repo clone"));
 
     let checkout = scratch.path().join(&source.name);
     assert!(checkout.join(".git").is_dir(), "no checkout at {}", checkout.display());
@@ -786,7 +928,7 @@ fn cloning_a_fork_adds_a_remote_for_the_repository_it_was_forked_from() {
     );
 }
 
-/// `repo set-default` writes `remote.<name>.gea-resolved` into git config, and the only thing that
+/// `repo set-default` writes `remote.<name>.fjo-resolved` into git config, and the only thing that
 /// proves it is *useful* is a later command resolving the repository with no `-R`. That is a
 /// three-way agreement between git, the resolver and the server which no unit test spans.
 #[test]
@@ -799,32 +941,36 @@ fn recording_a_default_repository_lets_a_later_command_resolve_it_with_no_repo_f
     let checkout = scratch.path().join("checkout");
     repo.clone_to(&checkout);
 
-    let viewed = inst.gea_in(&checkout, ["repo", "set-default", "--view"]);
-    viewed.assert_ok("gea repo set-default --view");
+    let viewed = inst.cli_in(&checkout, ["repo", "set-default", "--view"]);
+    viewed.assert_ok(concat!(tool!(), " repo set-default --view"));
     viewed.assert_says(&repo.slug());
 
-    inst.gea_in(&checkout, ["repo", "set-default", &repo.slug()]).assert_ok("gea repo set-default");
+    inst.cli_in(&checkout, ["repo", "set-default", &repo.slug()])
+        .assert_ok(concat!(tool!(), " repo set-default"));
     let config = git(&checkout, &["config", "--list"]);
     assert!(
-        config.contains("gea-resolved"),
+        config.contains(concat!(tool!(), "-resolved")),
         "set-default must record the choice in git config, namespaced per remote: {config}"
     );
 
     // The point of the recorded choice: this has no -R and still has to find the repository.
-    inst.gea_in(&checkout, ["topic", "add", "resolved", "-R", &repo.slug()])
+    inst.cli_in(&checkout, ["topic", "add", "resolved", "-R", &repo.slug()])
         .assert_ok("seeding a topic to look for");
-    let listed = inst.gea_in(&checkout, ["topic", "list"]);
-    listed.assert_ok("gea topic list with no -R, resolved from the checkout");
+    let listed = inst.cli_in(&checkout, ["topic", "list"]);
+    listed.assert_ok(concat!(tool!(), " topic list with no -R, resolved from the checkout"));
     assert!(
         listed.stdout.contains("resolved"),
         "the recorded default did not resolve: {}",
         listed.stdout
     );
 
-    inst.gea_in(&checkout, ["repo", "set-default", "--unset"])
-        .assert_ok("gea repo set-default --unset");
+    inst.cli_in(&checkout, ["repo", "set-default", "--unset"])
+        .assert_ok(concat!(tool!(), " repo set-default --unset"));
     let config = git(&checkout, &["config", "--list"]);
-    assert!(!config.contains("gea-resolved"), "--unset left the recorded choice behind: {config}");
+    assert!(
+        !config.contains(concat!(tool!(), "-resolved")),
+        "--unset left the recorded choice behind: {config}"
+    );
 }
 
 // -------------------------------------------------------------- repository settings
@@ -843,7 +989,7 @@ fn a_branch_protection_rule_keeps_the_settings_it_was_created_with_until_it_is_e
         "repoEditBranchProtection", "repoDeleteBranchProtection"
     ]);
 
-    let created = inst.gea([
+    let created = inst.cli([
         "raw",
         "repo",
         "create-branch-protection",
@@ -856,12 +1002,12 @@ fn a_branch_protection_rule_keeps_the_settings_it_was_created_with_until_it_is_e
         "--json",
         "rule_name,enable_push,block_on_rejected_reviews",
     ]);
-    created.assert_ok("gea raw repo create-branch-protection");
+    created.assert_ok(concat!(tool!(), " raw repo create-branch-protection"));
     let created = created.json();
     assert_eq!(created["rule_name"], serde_json::json!("main"), "{created}");
     assert_eq!(created["enable_push"], serde_json::json!(false), "{created}");
 
-    let listed = inst.gea([
+    let listed = inst.cli([
         "raw",
         "repo",
         "list-branch-protection",
@@ -870,7 +1016,7 @@ fn a_branch_protection_rule_keeps_the_settings_it_was_created_with_until_it_is_e
         "--json",
         "rule_name",
     ]);
-    listed.assert_ok("gea raw repo list-branch-protection");
+    listed.assert_ok(concat!(tool!(), " raw repo list-branch-protection"));
     let rules: BTreeSet<String> = listed
         .json()
         .as_array()
@@ -878,7 +1024,7 @@ fn a_branch_protection_rule_keeps_the_settings_it_was_created_with_until_it_is_e
         .unwrap_or_default();
     assert_eq!(rules, set(["main"]), "the rule is not in the repository's rule list");
 
-    let got = inst.gea([
+    let got = inst.cli([
         "raw",
         "repo",
         "get-branch-protection",
@@ -888,10 +1034,10 @@ fn a_branch_protection_rule_keeps_the_settings_it_was_created_with_until_it_is_e
         "--json",
         "block_on_rejected_reviews",
     ]);
-    got.assert_ok("gea raw repo get-branch-protection");
+    got.assert_ok(concat!(tool!(), " raw repo get-branch-protection"));
     assert_eq!(got.json()["block_on_rejected_reviews"], serde_json::json!(true), "{}", got.stdout);
 
-    let edited = inst.gea([
+    let edited = inst.cli([
         "raw",
         "repo",
         "edit-branch-protection",
@@ -902,7 +1048,7 @@ fn a_branch_protection_rule_keeps_the_settings_it_was_created_with_until_it_is_e
         "--json",
         "rule_name,block_on_rejected_reviews,enable_push",
     ]);
-    edited.assert_ok("gea raw repo edit-branch-protection");
+    edited.assert_ok(concat!(tool!(), " raw repo edit-branch-protection"));
     let edited = edited.json();
     assert_eq!(edited["block_on_rejected_reviews"], serde_json::json!(false), "{edited}");
     assert_eq!(
@@ -911,9 +1057,9 @@ fn a_branch_protection_rule_keeps_the_settings_it_was_created_with_until_it_is_e
         "a PATCH rewrote a field it was not given: {edited}"
     );
 
-    inst.gea(["raw", "repo", "delete-branch-protection", &repo.owner, &repo.name, "main"])
-        .assert_ok("gea raw repo delete-branch-protection");
-    let gone = inst.gea(["raw", "repo", "get-branch-protection", &repo.owner, &repo.name, "main"]);
+    inst.cli(["raw", "repo", "delete-branch-protection", &repo.owner, &repo.name, "main"])
+        .assert_ok(concat!(tool!(), " raw repo delete-branch-protection"));
+    let gone = inst.cli(["raw", "repo", "get-branch-protection", &repo.owner, &repo.name, "main"]);
     assert!(!gone.ok(), "the rule survived its delete:\n{}\n{}", gone.stdout, gone.stderr);
 }
 
@@ -921,7 +1067,7 @@ fn a_branch_protection_rule_keeps_the_settings_it_was_created_with_until_it_is_e
 /// by — so a lifecycle here is the only way to prove the id in the create response is the one the
 /// `GET`, `PATCH` and `DELETE` routes accept.
 ///
-/// `--whitelist-usernames` is not optional in practice: Gitea refuses a rule whose two
+/// `--whitelist-usernames` is not optional in practice: Forgejo refuses a rule whose two
 /// whitelists are both empty, which the specification does not say.
 #[test]
 fn a_tag_protection_rule_is_addressable_by_the_id_the_server_assigned_it() {
@@ -932,7 +1078,7 @@ fn a_tag_protection_rule_is_addressable_by_the_id_the_server_assigned_it() {
         "repoEditTagProtection", "repoDeleteTagProtection"
     ]);
 
-    let created = inst.gea([
+    let created = inst.cli([
         "raw",
         "repo",
         "create-tag-protection",
@@ -945,12 +1091,12 @@ fn a_tag_protection_rule_is_addressable_by_the_id_the_server_assigned_it() {
         "--json",
         "id,name_pattern",
     ]);
-    created.assert_ok("gea raw repo create-tag-protection");
+    created.assert_ok(concat!(tool!(), " raw repo create-tag-protection"));
     let created = created.json();
     assert_eq!(created["name_pattern"], serde_json::json!("v*"), "{created}");
     let id = created["id"].as_i64().unwrap_or_else(|| panic!("no id in {created}")).to_string();
 
-    let listed = inst.gea([
+    let listed = inst.cli([
         "raw",
         "repo",
         "list-tag-protection",
@@ -959,10 +1105,10 @@ fn a_tag_protection_rule_is_addressable_by_the_id_the_server_assigned_it() {
         "--json",
         "id,name_pattern",
     ]);
-    listed.assert_ok("gea raw repo list-tag-protection");
+    listed.assert_ok(concat!(tool!(), " raw repo list-tag-protection"));
     assert!(listed.stdout.contains("v*"), "the rule is missing from the list: {}", listed.stdout);
 
-    let got = inst.gea([
+    let got = inst.cli([
         "raw",
         "repo",
         "get-tag-protection",
@@ -972,14 +1118,14 @@ fn a_tag_protection_rule_is_addressable_by_the_id_the_server_assigned_it() {
         "--json",
         "name_pattern",
     ]);
-    got.assert_ok("gea raw repo get-tag-protection");
+    got.assert_ok(concat!(tool!(), " raw repo get-tag-protection"));
     assert_eq!(
         got.json()["name_pattern"],
         serde_json::json!("v*"),
         "the id from the create reply addressed something else"
     );
 
-    let edited = inst.gea([
+    let edited = inst.cli([
         "raw",
         "repo",
         "edit-tag-protection",
@@ -993,12 +1139,12 @@ fn a_tag_protection_rule_is_addressable_by_the_id_the_server_assigned_it() {
         "--json",
         "name_pattern",
     ]);
-    edited.assert_ok("gea raw repo edit-tag-protection");
+    edited.assert_ok(concat!(tool!(), " raw repo edit-tag-protection"));
     assert_eq!(edited.json()["name_pattern"], serde_json::json!("rel-*"), "{}", edited.stdout);
 
-    inst.gea(["raw", "repo", "delete-tag-protection", &repo.owner, &repo.name, &id])
-        .assert_ok("gea raw repo delete-tag-protection");
-    let gone = inst.gea(["raw", "repo", "get-tag-protection", &repo.owner, &repo.name, &id]);
+    inst.cli(["raw", "repo", "delete-tag-protection", &repo.owner, &repo.name, &id])
+        .assert_ok(concat!(tool!(), " raw repo delete-tag-protection"));
+    let gone = inst.cli(["raw", "repo", "get-tag-protection", &repo.owner, &repo.name, &id]);
     assert!(!gone.ok(), "the rule survived its delete:\n{}\n{}", gone.stdout, gone.stderr);
 }
 
@@ -1030,14 +1176,14 @@ fn granting_a_team_access_to_an_organization_repository_shows_up_in_its_team_lis
     );
     org.owns(&name);
 
-    inst.gea(["raw", "repo", "add-team", &org.name, &name, team])
-        .assert_ok("gea raw repo add-team");
-    let checked = inst.gea(["raw", "repo", "check-team", &org.name, &name, team, "--json", "name"]);
-    checked.assert_ok("gea raw repo check-team");
+    inst.cli(["raw", "repo", "add-team", &org.name, &name, team])
+        .assert_ok(concat!(tool!(), " raw repo add-team"));
+    let checked = inst.cli(["raw", "repo", "check-team", &org.name, &name, team, "--json", "name"]);
+    checked.assert_ok(concat!(tool!(), " raw repo check-team"));
     assert_eq!(checked.json()["name"], serde_json::json!(team), "{}", checked.stdout);
 
-    let listed = inst.gea(["raw", "repo", "list-teams", &org.name, &name, "--json", "name"]);
-    listed.assert_ok("gea raw repo list-teams");
+    let listed = inst.cli(["raw", "repo", "list-teams", &org.name, &name, "--json", "name"]);
+    listed.assert_ok(concat!(tool!(), " raw repo list-teams"));
     let teams: BTreeSet<String> = listed
         .json()
         .as_array()
@@ -1048,9 +1194,9 @@ fn granting_a_team_access_to_an_organization_repository_shows_up_in_its_team_lis
         "the granted team is not in the repository's team list: {teams:?}"
     );
 
-    inst.gea(["raw", "repo", "delete-team", &org.name, &name, team])
-        .assert_ok("gea raw repo delete-team");
-    let gone = inst.gea(["raw", "repo", "check-team", &org.name, &name, team]);
+    inst.cli(["raw", "repo", "delete-team", &org.name, &name, team])
+        .assert_ok(concat!(tool!(), " raw repo delete-team"));
+    let gone = inst.cli(["raw", "repo", "check-team", &org.name, &name, team]);
     assert!(
         !gone.ok(),
         "the team still has access after being removed:\n{}\n{}",
@@ -1060,8 +1206,19 @@ fn granting_a_team_access_to_an_organization_repository_shows_up_in_its_team_lis
 }
 
 /// Stargazers and subscribers, seeded by a *second* account so neither list is trivially the
-/// owner. Gitea subscribes an owner to their own repository automatically, which would make a
+/// owner. Forgejo subscribes an owner to their own repository automatically, which would make a
 /// single-account version of this pass without either endpoint working.
+///
+/// On Forgejo:
+///
+/// The star half briefly could not be written at all: while `[federation] ENABLED` was set on the
+/// shared instance, Forgejo 16.0.4 answered `PUT /user/starred/{owner}/{repo}` with HTTP 500
+/// (`StarRepo: client: invalid host for HostMatcher: nil client host(s)`), unaffected by
+/// `OFFLINE_MODE` or `ALLOWED_HOST_LIST`. Federation now lives on its own instance, so this is a
+/// 204 again — and the strong assertion is back rather than a count cross-check standing in for
+/// it. Worth knowing if federation is ever enabled here again.
+///
+/// On Gitea:
 ///
 /// The star half briefly could not be written at all: while `[federation] ENABLED` was set on the
 /// shared instance, Forgejo 16.0.4 (measured for fjo, which gea was ported from) answered `PUT /user/starred/{owner}/{repo}` with HTTP 500
@@ -1094,8 +1251,8 @@ fn a_second_account_starring_and_watching_a_repository_appears_in_both_of_its_li
     );
 
     let stars =
-        inst.gea(["raw", "repo", "list-stargazers", &repo.owner, &repo.name, "--json", "login"]);
-    stars.assert_ok("gea raw repo list-stargazers");
+        inst.cli(["raw", "repo", "list-stargazers", &repo.owner, &repo.name, "--json", "login"]);
+    stars.assert_ok(concat!(tool!(), " raw repo list-stargazers"));
     assert!(
         logins(&stars.json()).contains(&fan.name),
         "the stargazer list does not name who starred it: {}",
@@ -1103,8 +1260,8 @@ fn a_second_account_starring_and_watching_a_repository_appears_in_both_of_its_li
     );
 
     let watchers =
-        inst.gea(["raw", "repo", "list-subscribers", &repo.owner, &repo.name, "--json", "login"]);
-    watchers.assert_ok("gea raw repo list-subscribers");
+        inst.cli(["raw", "repo", "list-subscribers", &repo.owner, &repo.name, "--json", "login"]);
+    watchers.assert_ok(concat!(tool!(), " raw repo list-subscribers"));
     assert!(
         logins(&watchers.json()).contains(&fan.name),
         "the subscriber list does not name the watcher: {}",
@@ -1122,7 +1279,7 @@ fn a_commit_status_written_through_raw_comes_back_in_the_list_for_that_commit() 
     cover!(raw: ["repoCreateStatus", "repoListStatuses", "repoCompareDiff"]);
 
     let sha = head_sha(inst, &repo.slug());
-    let created = inst.gea([
+    let created = inst.cli([
         "raw",
         "repo",
         "create-status",
@@ -1140,7 +1297,7 @@ fn a_commit_status_written_through_raw_comes_back_in_the_list_for_that_commit() 
         "--json",
         "context,status,target_url",
     ]);
-    created.assert_ok("gea raw repo create-status");
+    created.assert_ok(concat!(tool!(), " raw repo create-status"));
     let created = created.json();
     assert_eq!(created["context"], serde_json::json!("ci/live"), "{created}");
     assert_eq!(
@@ -1149,7 +1306,7 @@ fn a_commit_status_written_through_raw_comes_back_in_the_list_for_that_commit() 
         "the request field is `state` and the reply field is `status`: {created}"
     );
 
-    let listed = inst.gea([
+    let listed = inst.cli([
         "raw",
         "repo",
         "list-statuses",
@@ -1159,7 +1316,7 @@ fn a_commit_status_written_through_raw_comes_back_in_the_list_for_that_commit() 
         "--json",
         "context,status",
     ]);
-    listed.assert_ok("gea raw repo list-statuses");
+    listed.assert_ok(concat!(tool!(), " raw repo list-statuses"));
     assert!(
         listed.stdout.contains("ci/live"),
         "the status is missing from the list for its own commit: {}",
@@ -1168,7 +1325,7 @@ fn a_commit_status_written_through_raw_comes_back_in_the_list_for_that_commit() 
 
     // `basehead` is one path parameter holding two refs separated by `...`, which is the sort of
     // thing that silently gets percent-encoded into something the server does not route.
-    let compared = inst.gea([
+    let compared = inst.cli([
         "raw",
         "repo",
         "compare-diff",
@@ -1178,7 +1335,7 @@ fn a_commit_status_written_through_raw_comes_back_in_the_list_for_that_commit() 
         "--json",
         "total_commits",
     ]);
-    compared.assert_ok("gea raw repo compare-diff");
+    compared.assert_ok(concat!(tool!(), " raw repo compare-diff"));
     assert_eq!(
         compared.json()["total_commits"],
         serde_json::json!(0),
@@ -1188,6 +1345,15 @@ fn a_commit_status_written_through_raw_comes_back_in_the_list_for_that_commit() 
 }
 
 /// Applying a diff patch, and reading back the `.editorconfig` it wrote.
+///
+/// On Forgejo:
+///
+/// Two things here can only be learned from a server. The patch body must end with a newline or
+/// `git apply` inside Forgejo answers "corrupt patch"; and `sha` is required even for a patch that
+/// only adds files, despite the field being described as "the SHA for the file that already
+/// exists".
+///
+/// On Gitea:
 ///
 /// One thing here can only be learned from a server: the patch body must end with a newline or
 /// `git apply` inside Gitea answers "corrupt patch". Gitea's options carry no `sha` at all,
@@ -1209,7 +1375,27 @@ fn applying_a_diff_patch_creates_the_files_the_patch_describes() {
         "+[*.md]\n",
         "+indent_size = 4\n",
     );
-    inst.gea([
+    #[cfg(feature = "forgejo")]
+    let sha = head_sha(inst, &repo.slug());
+    #[cfg(feature = "forgejo")]
+    inst.cli([
+        "raw",
+        "repo",
+        "apply-diff-patch",
+        &repo.owner,
+        &repo.name,
+        "--sha",
+        &sha,
+        "--branch",
+        "main",
+        "--message",
+        "add an editorconfig by patch",
+        "--content",
+        patch,
+    ])
+    .assert_ok("fjo raw repo apply-diff-patch");
+    #[cfg(feature = "gitea")]
+    inst.cli([
         "raw",
         "repo",
         "apply-diff-patch",
@@ -1227,15 +1413,24 @@ fn applying_a_diff_patch_creates_the_files_the_patch_describes() {
     let (code, body) = repo.api("GET", "contents/.editorconfig", None);
     assert_eq!(code, 200, "the patch reported success but wrote no file: {body}");
 
-    // The file is not merely present: Gitea parses it, which is a stronger statement about what
+    // The file is not merely present: Forgejo parses it, which is a stronger statement about what
     // the patch produced than reading the bytes back would be.
+    //
+    // On Forgejo:
+    //
+    // No `--json` here, and that is not an oversight: this operation is declared as returning an
+    // untyped value, so `fjo` refuses a field selection on it with exit 2. The response is still
+    // a JSON object, which is exactly the sort of thing the generated field metadata can be wrong
+    // about and only a live call can settle.
+    //
+    // On Gitea:
     //
     // No `--json` here, and that is not an oversight: Gitea's spec declares no response body at
     // all, so the operation is typed as an untyped value (`overrides.toml [response_type]`) and
     // `gea` refuses a field selection on it with exit 2. The response is a JSON object, which is
     // exactly the sort of thing the spec can be wrong about and only a live call can settle.
-    let ec = inst.gea(["raw", "repo", "get-editor-config", &repo.owner, &repo.name, "README.md"]);
-    ec.assert_ok("gea raw repo get-editor-config");
+    let ec = inst.cli(["raw", "repo", "get-editor-config", &repo.owner, &repo.name, "README.md"]);
+    ec.assert_ok(concat!(tool!(), " raw repo get-editor-config"));
     assert_eq!(
         ec.json()["indent_size"],
         serde_json::json!("4"),
@@ -1243,8 +1438,8 @@ fn applying_a_diff_patch_creates_the_files_the_patch_describes() {
         ec.stdout
     );
 
-    inst.gea(["raw", "repo", "get-languages", &repo.owner, &repo.name])
-        .assert_ok("gea raw repo get-languages");
+    inst.cli(["raw", "repo", "get-languages", &repo.owner, &repo.name])
+        .assert_ok(concat!(tool!(), " raw repo get-languages"));
 }
 
 /// The read-only repository endpoints that have no lifecycle of their own, checked against a
@@ -1253,6 +1448,79 @@ fn applying_a_diff_patch_creates_the_files_the_patch_describes() {
 ///
 /// `signing-key.gpg` is here because it is the one operation in this group that does not return
 /// JSON, so a decoder that assumed it did would only fail against a server.
+#[cfg(feature = "forgejo")]
+#[test]
+fn the_metadata_endpoints_answer_for_a_repository_that_has_only_just_been_created() {
+    let inst = instance_or_skip!();
+    let repo = TestRepo::create_initialized(inst, "rc-meta");
+    cover!(raw: [
+        "repoGetIssueConfig", "repoValidateIssueConfig", "repoGetIssueTemplates", "repoNewPinAllowed",
+        "repoListPinnedIssues", "repoListActivityFeeds", "repoTrackedTimes", "repoSigningKey"
+    ]);
+
+    for op in [
+        "get-issue-templates",
+        "list-pinned-issues",
+        "list-activity-feeds",
+        "tracked-times",
+        "signing-key",
+    ] {
+        inst.cli(["raw", "repo", op, &repo.owner, &repo.name])
+            .assert_ok(&format!("fjo raw repo {op}"));
+    }
+
+    let config = inst.cli([
+        "raw",
+        "repo",
+        "get-issue-config",
+        &repo.owner,
+        &repo.name,
+        "--json",
+        "blank_issues_enabled",
+    ]);
+    config.assert_ok("fjo raw repo get-issue-config");
+    assert_eq!(
+        config.json()["blank_issues_enabled"],
+        serde_json::json!(true),
+        "a repository with no issue templates must still accept a blank issue: {}",
+        config.stdout
+    );
+
+    let valid = inst.cli([
+        "raw",
+        "repo",
+        "validate-issue-config",
+        &repo.owner,
+        &repo.name,
+        "--json",
+        "valid",
+    ]);
+    valid.assert_ok("fjo raw repo validate-issue-config");
+    assert_eq!(
+        valid.json()["valid"],
+        serde_json::json!(true),
+        "an absent issue config is a valid one: {}",
+        valid.stdout
+    );
+
+    let pin =
+        inst.cli(["raw", "repo", "new-pin-allowed", &repo.owner, &repo.name, "--json", "issues"]);
+    pin.assert_ok("fjo raw repo new-pin-allowed");
+    assert_eq!(
+        pin.json()["issues"],
+        serde_json::json!(true),
+        "nothing is pinned yet, so another pin must be allowed: {}",
+        pin.stdout
+    );
+}
+
+/// The read-only repository endpoints that have no lifecycle of their own, checked against a
+/// freshly created repository so "it answered" is a real claim rather than an accident of whatever
+/// state a shared instance happened to be in.
+///
+/// `signing-key.gpg` is here because it is the one operation in this group that does not return
+/// JSON, so a decoder that assumed it did would only fail against a server.
+#[cfg(feature = "gitea")]
 #[test]
 fn the_metadata_endpoints_answer_for_a_repository_that_has_only_just_been_created() {
     let inst = instance_or_skip!();
@@ -1265,18 +1533,18 @@ fn the_metadata_endpoints_answer_for_a_repository_that_has_only_just_been_create
 
     for op in ["get-issue-templates", "list-pinned-issues", "list-activity-feeds", "tracked-times"]
     {
-        inst.gea(["raw", "repo", op, &repo.owner, &repo.name])
+        inst.cli(["raw", "repo", op, &repo.owner, &repo.name])
             .assert_ok(&format!("gea raw repo {op}"));
     }
     // With no signing key configured Gitea answers 404 "no signing key" from the handler, where
     // Forgejo answers 200 with an empty body; the path in the error proves the route was reached.
     for (op, path) in [("signing-key", "signing-key.gpg"), ("signing-key-ssh", "signing-key.pub")] {
-        let key = inst.gea(["raw", "repo", op, &repo.owner, &repo.name]);
+        let key = inst.cli(["raw", "repo", op, &repo.owner, &repo.name]);
         key.assert_code(5, &format!("gea raw repo {op} with no key configured"));
         key.assert_says(path);
     }
 
-    let config = inst.gea([
+    let config = inst.cli([
         "raw",
         "repo",
         "get-issue-config",
@@ -1293,7 +1561,7 @@ fn the_metadata_endpoints_answer_for_a_repository_that_has_only_just_been_create
         config.stdout
     );
 
-    let valid = inst.gea([
+    let valid = inst.cli([
         "raw",
         "repo",
         "validate-issue-config",
@@ -1311,7 +1579,7 @@ fn the_metadata_endpoints_answer_for_a_repository_that_has_only_just_been_create
     );
 
     let pin =
-        inst.gea(["raw", "repo", "new-pin-allowed", &repo.owner, &repo.name, "--json", "issues"]);
+        inst.cli(["raw", "repo", "new-pin-allowed", &repo.owner, &repo.name, "--json", "issues"]);
     pin.assert_ok("gea raw repo new-pin-allowed");
     assert_eq!(
         pin.json()["issues"],
@@ -1330,10 +1598,10 @@ fn setting_a_repository_avatar_publishes_a_url_and_deleting_it_takes_the_url_awa
     let repo = TestRepo::create(inst, "rc-avatar");
     cover!(raw: ["repoUpdateAvatar", "repoDeleteAvatar"]);
 
-    // A 1x1 PNG. Small, but a real image: Gitea decodes it before storing.
+    // A 1x1 PNG. Small, but a real image: Forgejo decodes it before storing.
     const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-    inst.gea(["raw", "repo", "update-avatar", &repo.owner, &repo.name, "--image", PIXEL])
-        .assert_ok("gea raw repo update-avatar");
+    inst.cli(["raw", "repo", "update-avatar", &repo.owner, &repo.name, "--image", PIXEL])
+        .assert_ok(concat!(tool!(), " raw repo update-avatar"));
 
     let with_avatar = repo_json(inst, &repo.slug());
     let url = with_avatar["avatar_url"].as_str().unwrap_or_default();
@@ -1342,8 +1610,8 @@ fn setting_a_repository_avatar_publishes_a_url_and_deleting_it_takes_the_url_awa
         "the repository has no avatar URL after one was uploaded: {with_avatar}"
     );
 
-    inst.gea(["raw", "repo", "delete-avatar", &repo.owner, &repo.name])
-        .assert_ok("gea raw repo delete-avatar");
+    inst.cli(["raw", "repo", "delete-avatar", &repo.owner, &repo.name])
+        .assert_ok(concat!(tool!(), " raw repo delete-avatar"));
     let without = repo_json(inst, &repo.slug());
     assert_eq!(
         without["avatar_url"].as_str().unwrap_or_default(),
@@ -1360,7 +1628,7 @@ fn setting_a_repository_avatar_publishes_a_url_and_deleting_it_takes_the_url_awa
 /// routes accept.
 ///
 /// The mirror targets a second repository on this same instance, at [`Instance::internal_url`]:
-/// Gitea is the one that opens the connection, so the address has to make sense inside the
+/// Forgejo is the one that opens the connection, so the address has to make sense inside the
 /// container. That is what turns `push_mirrors-sync` from an endpoint that answers into a claim
 /// worth making — the destination is checked to end up on the source's commit. Pointed anywhere
 /// unreachable the sync is a 500, which is a test of nothing.
@@ -1375,7 +1643,7 @@ fn a_push_mirror_is_addressable_by_its_server_assigned_name_and_delivers_what_it
     ]);
 
     let target = format!("{}/{}.git", inst.internal_url(), destination.slug());
-    let created = inst.gea([
+    let created = inst.cli([
         "raw",
         "repo",
         "add-push-mirror",
@@ -1393,7 +1661,7 @@ fn a_push_mirror_is_addressable_by_its_server_assigned_name_and_delivers_what_it
         "--json",
         "remote_name,remote_address,sync_on_commit",
     ]);
-    created.assert_ok("gea raw repo add-push-mirror");
+    created.assert_ok(concat!(tool!(), " raw repo add-push-mirror"));
     let created = created.json();
     assert_eq!(created["remote_address"], serde_json::json!(target), "{created}");
     assert_eq!(created["sync_on_commit"], serde_json::json!(true), "{created}");
@@ -1402,7 +1670,7 @@ fn a_push_mirror_is_addressable_by_its_server_assigned_name_and_delivers_what_it
         .unwrap_or_else(|| panic!("no remote_name in {created}"))
         .to_owned();
 
-    let listed = inst.gea([
+    let listed = inst.cli([
         "raw",
         "repo",
         "list-push-mirrors",
@@ -1411,14 +1679,14 @@ fn a_push_mirror_is_addressable_by_its_server_assigned_name_and_delivers_what_it
         "--json",
         "remote_name",
     ]);
-    listed.assert_ok("gea raw repo list-push-mirrors");
+    listed.assert_ok(concat!(tool!(), " raw repo list-push-mirrors"));
     assert!(
         listed.stdout.contains(&remote),
         "the mirror is missing from the repository's list: {}",
         listed.stdout
     );
 
-    let got = inst.gea([
+    let got = inst.cli([
         "raw",
         "repo",
         "get-push-mirror-by-remote-name",
@@ -1428,15 +1696,15 @@ fn a_push_mirror_is_addressable_by_its_server_assigned_name_and_delivers_what_it
         "--json",
         "remote_address",
     ]);
-    got.assert_ok("gea raw repo get-push-mirror-by-remote-name");
+    got.assert_ok(concat!(tool!(), " raw repo get-push-mirror-by-remote-name"));
     assert_eq!(
         got.json()["remote_address"],
         serde_json::json!(target),
         "the server-assigned name addressed a different mirror"
     );
 
-    inst.gea(["raw", "repo", "push-mirror-sync", &source.owner, &source.name])
-        .assert_ok("gea raw repo push-mirror-sync");
+    inst.cli(["raw", "repo", "push-mirror-sync", &source.owner, &source.name])
+        .assert_ok(concat!(tool!(), " raw repo push-mirror-sync"));
 
     // The sync is queued, so the destination is polled rather than read once. The assertion is
     // about the commit, not about the branch existing: a mirror that pushed an empty branch would
@@ -1452,9 +1720,9 @@ fn a_push_mirror_is_addressable_by_its_server_assigned_name_and_delivers_what_it
         "the mirror's destination is not on the commit the source is on"
     );
 
-    inst.gea(["raw", "repo", "delete-push-mirror", &source.owner, &source.name, &remote])
-        .assert_ok("gea raw repo delete-push-mirror");
-    let gone = inst.gea([
+    inst.cli(["raw", "repo", "delete-push-mirror", &source.owner, &source.name, &remote])
+        .assert_ok(concat!(tool!(), " raw repo delete-push-mirror"));
+    let gone = inst.cli([
         "raw",
         "repo",
         "get-push-mirror-by-remote-name",
@@ -1480,6 +1748,208 @@ fn wait_for_branch(inst: &Instance, slug: &str, branch: &str) -> bool {
 
 // -------------------------------------------------------------------- migration and mirrors
 
+/// Migrate into a pull mirror, sync it, and convert it back into an ordinary repository.
+///
+/// One lifecycle rather than three tests because the last two operations have no other fixture:
+/// `convert` and `mirror-sync` both need a repository that *is* a mirror, and the only thing that
+/// can produce one is a migration — `PATCH /repos/{owner}/{repo}` cannot turn an ordinary
+/// repository into one.
+///
+/// Two things here are structurally beyond a mock. The clone is done **by Forgejo**, so the source
+/// address has to make sense inside the container: [`Instance::internal_url`] rather than
+/// `base_url`, which is the published port on the host and gives a 422 with `Clone: exit status
+/// 128`. And "the migration worked" is a claim about content, not about a 201 — a migration that
+/// produced an empty repository at the right name would satisfy any assertion made on the reply.
+/// So the source is a repository with a real commit, and the mirror is checked to be on exactly
+/// that commit.
+#[cfg(feature = "forgejo")]
+#[test]
+fn migrating_produces_a_mirror_that_syncs_and_can_be_converted_into_an_ordinary_repository() {
+    let inst = instance_or_skip!();
+    let source = TestRepo::create_initialized(inst, "rc-migrate");
+    source.api("PATCH", "", Some(r#"{"private":false}"#));
+    cover!(raw: ["repoMigrate", "repoMirrorSync", "repoConvert"]);
+
+    // Forgejo does the cloning, so this is the address *it* can reach, not the one this process
+    // uses. With `base_url` the migration is a 422 naming a git exit status 128.
+    let clone_addr = format!("{}/{}.git", inst.internal_url(), source.slug());
+    let name = inst.unique_repo_name("rc-mirror");
+    let slug = format!("{}/{name}", inst.user);
+
+    let migrated = inst.cli([
+        "raw",
+        "repo",
+        "migrate",
+        "--clone-addr",
+        &clone_addr,
+        "--repo-name",
+        &name,
+        "--mirror=true",
+        "--service",
+        "git",
+        "--auth-token",
+        &inst.token,
+        "--private=true",
+        "--json",
+        "full_name,mirror,empty",
+    ]);
+    migrated.assert_ok("fjo raw repo migrate");
+    let migrated = migrated.json();
+    assert_eq!(migrated["full_name"], serde_json::json!(slug), "{migrated}");
+    assert_eq!(
+        migrated["mirror"],
+        serde_json::json!(true),
+        "--mirror=true did not produce a mirror: {migrated}"
+    );
+
+    // The content, not the name. A migration that made an empty repository would pass every
+    // assertion above this line.
+    assert_eq!(
+        branch_head(inst, &slug, "main"),
+        branch_head(inst, &source.slug(), "main"),
+        "the mirror is not on the commit its source is on, so the clone brought nothing across"
+    );
+
+    inst.cli(["raw", "repo", "mirror-sync", &inst.user, &name])
+        .assert_ok("fjo raw repo mirror-sync");
+
+    let converted = inst.cli([
+        "raw",
+        "repo",
+        "convert",
+        &inst.user,
+        &name,
+        "--json",
+        "mirror,original_url,empty",
+    ]);
+    converted.assert_ok("fjo raw repo convert");
+    let converted = converted.json();
+    assert_eq!(
+        converted["mirror"],
+        serde_json::json!(false),
+        "convert left it a mirror: {converted}"
+    );
+    assert_eq!(
+        converted["original_url"],
+        serde_json::json!(clone_addr),
+        "a converted repository keeps a record of where it was migrated from: {converted}"
+    );
+
+    // Converting must not cost the content it was mirroring.
+    assert_eq!(
+        branch_head(inst, &slug, "main"),
+        branch_head(inst, &source.slug(), "main"),
+        "converting the mirror lost the history it had pulled"
+    );
+    let after = repo_json(inst, &slug);
+    assert_eq!(after["mirror"], serde_json::json!(false), "the mirror flag came back: {after}");
+
+    // And the operation is not idempotent: a repository that is no longer a mirror has nothing to
+    // sync and nothing to convert. Asserted by exit status rather than by message, so a reworded
+    // server error does not fail this.
+    for op in ["mirror-sync", "convert"] {
+        let again = inst.cli(["raw", "repo", op, &inst.user, &name]);
+        assert!(
+            !again.ok(),
+            "`{op}` should refuse a repository that is not a mirror:\n{}\n{}",
+            again.stdout,
+            again.stderr
+        );
+    }
+
+    let _ = inst.api("DELETE", &format!("repos/{slug}"), None);
+}
+
+// ------------------------------------------------------------------------ repository flags
+
+/// Repository flags, end to end.
+///
+/// Flags are an instance-level feature gated behind `[repository] ENABLE_FLAGS`, and with it off
+/// Forgejo does not register the routes at all — every one of these six answers a bare 404 that
+/// says nothing about why. That is precisely why they need a live test rather than a mock: a
+/// `FakeTransport` would have kept agreeing that the requests were well-formed while the whole
+/// feature was unreachable.
+///
+/// No `--json` anywhere here: `list-flags` answers with a bare array of strings rather than a
+/// typed object, so `fjo` refuses a field selection on it. The response shape *is* the assertion.
+#[cfg(feature = "forgejo")]
+#[test]
+fn a_repository_flag_lifecycle_adds_checks_replaces_and_then_clears_the_whole_set() {
+    let inst = instance_or_skip!();
+    let repo = TestRepo::create_initialized(inst, "rc-flags");
+    cover!(raw: [
+        "repoAddFlag", "repoCheckFlag", "repoListFlags", "repoReplaceAllFlags",
+        "repoDeleteFlag", "repoDeleteAllFlags"
+    ]);
+
+    inst.cli(["raw", "repo", "add-flag", &repo.owner, &repo.name, "featured"])
+        .assert_ok("fjo raw repo add-flag");
+    inst.cli(["raw", "repo", "check-flag", &repo.owner, &repo.name, "featured"])
+        .assert_ok("fjo raw repo check-flag for a flag that was just added");
+    assert_eq!(flags_on(inst, &repo), set(["featured"]), "the flag is not on the repository");
+
+    // A flag that was never set must be distinguishable from one that was, and `check-flag` has
+    // no body in either direction — the exit status is the entire answer.
+    let absent = inst.cli(["raw", "repo", "check-flag", &repo.owner, &repo.name, "never-set"]);
+    assert!(
+        !absent.ok(),
+        "check-flag must not claim a flag nobody set:\n{}\n{}",
+        absent.stdout,
+        absent.stderr
+    );
+
+    // `replace-all-flags` is the PUT: it replaces, so `featured` has to disappear. A test that
+    // only added flags could not tell replace from append.
+    inst.cli([
+        "raw",
+        "repo",
+        "replace-all-flags",
+        &repo.owner,
+        &repo.name,
+        "--flags",
+        "alpha",
+        "--flags",
+        "beta",
+    ])
+    .assert_ok("fjo raw repo replace-all-flags");
+    assert_eq!(
+        flags_on(inst, &repo),
+        set(["alpha", "beta"]),
+        "replace-all-flags must replace the set, not extend it"
+    );
+
+    inst.cli(["raw", "repo", "delete-flag", &repo.owner, &repo.name, "alpha"])
+        .assert_ok("fjo raw repo delete-flag");
+    assert_eq!(
+        flags_on(inst, &repo),
+        set(["beta"]),
+        "delete-flag removed the wrong flag, or more than one"
+    );
+
+    inst.cli(["raw", "repo", "delete-all-flags", &repo.owner, &repo.name])
+        .assert_ok("fjo raw repo delete-all-flags");
+    assert!(flags_on(inst, &repo).is_empty(), "delete-all-flags left flags behind");
+}
+
+/// The repository's flags, read through `list-flags` itself.
+///
+/// Read through the command rather than out of band on purpose, unlike everywhere else in this
+/// file: `GET /flags` is the only way to observe a flag at all — the repository record does not
+/// carry them — so there is no second channel to check against, and the honest thing is to say so
+/// here rather than to imply an independent confirmation that does not exist.
+#[cfg(feature = "forgejo")]
+fn flags_on(inst: &Instance, repo: &TestRepo<'_>) -> BTreeSet<String> {
+    let listed = inst.cli(["raw", "repo", "list-flags", &repo.owner, &repo.name]);
+    listed.assert_ok("fjo raw repo list-flags");
+    listed
+        .json()
+        .as_array()
+        .map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default()
+}
+
+// -------------------------------------------------------------------- migration and mirrors
+
 /// Migrate into a pull mirror and sync it.
 ///
 /// One lifecycle rather than two tests because `mirror-sync` has no other fixture: it needs a
@@ -1493,6 +1963,7 @@ fn wait_for_branch(inst: &Instance, slug: &str, branch: &str) -> bool {
 /// produced an empty repository at the right name would satisfy any assertion made on the reply.
 /// So the source is a repository with a real commit, and the mirror is checked to be on exactly
 /// that commit.
+#[cfg(feature = "gitea")]
 #[test]
 fn migrating_produces_a_mirror_that_syncs() {
     let inst = instance_or_skip!();
@@ -1506,7 +1977,7 @@ fn migrating_produces_a_mirror_that_syncs() {
     let name = inst.unique_repo_name("rc-mirror");
     let slug = format!("{}/{name}", inst.user);
 
-    let migrated = inst.gea([
+    let migrated = inst.cli([
         "raw",
         "repo",
         "migrate",
@@ -1540,12 +2011,12 @@ fn migrating_produces_a_mirror_that_syncs() {
         "the mirror is not on the commit its source is on, so the clone brought nothing across"
     );
 
-    inst.gea(["raw", "repo", "mirror-sync", &inst.user, &name])
+    inst.cli(["raw", "repo", "mirror-sync", &inst.user, &name])
         .assert_ok("gea raw repo mirror-sync");
 
     // And the operation needs a mirror: an ordinary repository has nothing to sync. Asserted by
     // exit status rather than by message, so a reworded server error does not fail this.
-    let again = inst.gea(["raw", "repo", "mirror-sync", &source.owner, &source.name]);
+    let again = inst.cli(["raw", "repo", "mirror-sync", &source.owner, &source.name]);
     assert!(
         !again.ok(),
         "`mirror-sync` should refuse a repository that is not a mirror:\n{}\n{}",
@@ -1558,6 +2029,114 @@ fn migrating_produces_a_mirror_that_syncs() {
 
 // ---------------------------------------------------------------- repository Actions
 
+/// The repository runner lifecycle, which needs no runner process at all.
+///
+/// `register-repo-runner` is an ordinary `POST` that mints a runner row and hands back its token;
+/// a real `forgejo-runner` would then use that token to come online. Everything up to that point
+/// is drivable here, and it is the part with wire format in it — the registration token, the
+/// runner id, and the `status` the server reports for a runner that has never checked in.
+///
+/// `repoSearchRunJobs` rides along because "no jobs" is an answer rather than an error, and a
+/// client that treated the server's `null` as a failure would only find out against a server.
+#[cfg(feature = "forgejo")]
+#[test]
+fn registering_a_runner_makes_it_visible_to_the_repository_until_it_is_deleted() {
+    let inst = instance_or_skip!();
+    let repo = TestRepo::create_initialized(inst, "rc-runner");
+    cover!(raw: [
+        "repoGetRunnerRegistrationToken", "registerRepoRunner", "getRepoRunners",
+        "getRepoRunner", "deleteRepoRunner", "repoSearchRunJobs"
+    ]);
+
+    let token = inst.cli([
+        "raw",
+        "repo",
+        "get-runner-registration-token",
+        &repo.owner,
+        &repo.name,
+        "--json",
+        "token",
+    ]);
+    token.assert_ok("fjo raw repo get-runner-registration-token");
+    // Deliberately not echoed into the failure message, even for a throwaway container: a test
+    // that prints credentials teaches the habit of printing credentials.
+    assert!(
+        !token.json()["token"].as_str().unwrap_or_default().is_empty(),
+        "the registration token came back empty, so no runner could ever enrol"
+    );
+
+    let registered = inst.cli([
+        "raw",
+        "repo",
+        "register-repo-runner",
+        &repo.owner,
+        &repo.name,
+        "--name",
+        "live-runner",
+        "--description",
+        "registered by the integration suite",
+        "--json",
+        "id,uuid",
+    ]);
+    registered.assert_ok("fjo raw repo register-repo-runner");
+    let registered = registered.json();
+    let id = registered["id"].as_i64().unwrap_or_else(|| panic!("no runner id in {registered}"));
+    assert!(
+        !registered["uuid"].as_str().unwrap_or_default().is_empty(),
+        "a registered runner must get a uuid: {registered}"
+    );
+    let id = id.to_string();
+
+    let listed =
+        inst.cli(["raw", "repo", "get-repo-runners", &repo.owner, &repo.name, "--json", "id,name"]);
+    listed.assert_ok("fjo raw repo get-repo-runners");
+    let names: BTreeSet<String> = listed
+        .json()
+        .as_array()
+        .map(|a| a.iter().filter_map(|r| r["name"].as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    assert!(names.contains("live-runner"), "the runner is not on its own repository: {names:?}");
+
+    let got = inst.cli([
+        "raw",
+        "repo",
+        "get-repo-runner",
+        &repo.owner,
+        &repo.name,
+        &id,
+        "--json",
+        "name,status,ephemeral",
+    ]);
+    got.assert_ok("fjo raw repo get-repo-runner");
+    let got = got.json();
+    assert_eq!(
+        got["name"],
+        serde_json::json!("live-runner"),
+        "the id addressed another runner: {got}"
+    );
+    assert_eq!(
+        got["status"],
+        serde_json::json!("offline"),
+        "a runner that has never checked in must report offline, not an empty status: {got}"
+    );
+
+    // Nothing has ever run here, and the server says so with a null body rather than a 404.
+    let jobs = inst.cli(["raw", "repo", "search-run-jobs", &repo.owner, &repo.name]);
+    jobs.assert_ok("fjo raw repo search-run-jobs");
+    assert!(
+        jobs.json().as_array().is_none_or(|a| a.is_empty()),
+        "a repository with no workflow runs should have no jobs: {}",
+        jobs.stdout
+    );
+
+    inst.cli(["raw", "repo", "delete-repo-runner", &repo.owner, &repo.name, &id])
+        .assert_ok("fjo raw repo delete-repo-runner");
+    let gone = inst.cli(["raw", "repo", "get-repo-runner", &repo.owner, &repo.name, &id]);
+    assert!(!gone.ok(), "the runner survived its delete:\n{}\n{}", gone.stdout, gone.stderr);
+}
+
+// ---------------------------------------------------------------- repository Actions
+
 /// The repository runner lifecycle, which needs no runner process: the registration token is minted
 /// through `gea raw`, redeemed the way `act_runner register` would, and the runner is then read,
 /// disabled, filtered for and deleted — see [`gea_itest::Instance::drive_runner_lifecycle`].
@@ -1565,6 +2144,7 @@ fn migrating_produces_a_mirror_that_syncs() {
 /// Bug this prevents: a `{runner_id}` rendered into the wrong slot, which against a real server
 /// is a 404 and against a mock is whatever the fixture says. The job listings ride along
 /// because an empty answer is a wrapper object with a zero count, not `null` and not a 404.
+#[cfg(feature = "gitea")]
 #[test]
 fn registering_a_runner_makes_it_visible_to_the_repository_until_it_is_deleted() {
     let inst = instance_or_skip!();
@@ -1576,7 +2156,7 @@ fn registering_a_runner_makes_it_visible_to_the_repository_until_it_is_deleted()
 
     inst.drive_runner_lifecycle("repo", "repo", &[&repo.owner, &repo.name]);
 
-    let jobs = inst.gea(["raw", "job", "list", &repo.owner, &repo.name]);
+    let jobs = inst.cli(["raw", "job", "list", &repo.owner, &repo.name]);
     jobs.assert_ok("gea raw job list");
     assert_eq!(jobs.json()["total_count"], 0, "nothing has run here: {}", jobs.stdout);
 }
@@ -1594,7 +2174,7 @@ fn a_repository_action_secret_is_listed_by_name_and_never_hands_its_value_back()
     cover!(raw: ["updateRepoSecret", "repoListActionsSecrets", "deleteRepoSecret"]);
 
     const VALUE: &str = "the-value-that-must-not-come-back";
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "update-repo-secret",
@@ -1604,9 +2184,9 @@ fn a_repository_action_secret_is_listed_by_name_and_never_hands_its_value_back()
         "--data",
         VALUE,
     ])
-    .assert_ok("gea raw repo update-repo-secret");
+    .assert_ok(concat!(tool!(), " raw repo update-repo-secret"));
 
-    let listed = inst.gea([
+    let listed = inst.cli([
         "raw",
         "repo",
         "list-actions-secrets",
@@ -1615,7 +2195,7 @@ fn a_repository_action_secret_is_listed_by_name_and_never_hands_its_value_back()
         "--json",
         "name",
     ]);
-    listed.assert_ok("gea raw repo list-actions-secrets");
+    listed.assert_ok(concat!(tool!(), " raw repo list-actions-secrets"));
     let names: BTreeSet<String> = listed
         .json()
         .as_array()
@@ -1625,8 +2205,8 @@ fn a_repository_action_secret_is_listed_by_name_and_never_hands_its_value_back()
 
     // The whole listing, unfiltered, so the check is over everything the server is willing to say
     // about the secret rather than over the one field this test asked for.
-    let whole = inst.gea(["raw", "repo", "list-actions-secrets", &repo.owner, &repo.name]);
-    whole.assert_ok("gea raw repo list-actions-secrets, unfiltered");
+    let whole = inst.cli(["raw", "repo", "list-actions-secrets", &repo.owner, &repo.name]);
+    whole.assert_ok(concat!(tool!(), " raw repo list-actions-secrets, unfiltered"));
     assert!(
         !whole.stdout.contains(VALUE),
         "the secret's value came back from the server, which defeats the point of a secret"
@@ -1634,7 +2214,7 @@ fn a_repository_action_secret_is_listed_by_name_and_never_hands_its_value_back()
 
     // The same route is create and update, which is worth exercising: a PUT that 409'd on an
     // existing name would make rotating a secret impossible.
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "update-repo-secret",
@@ -1644,11 +2224,11 @@ fn a_repository_action_secret_is_listed_by_name_and_never_hands_its_value_back()
         "--data",
         "rotated",
     ])
-    .assert_ok("gea raw repo update-repo-secret over an existing secret");
+    .assert_ok(concat!(tool!(), " raw repo update-repo-secret over an existing secret"));
 
-    inst.gea(["raw", "repo", "delete-repo-secret", &repo.owner, &repo.name, "DEPLOY_KEY"])
-        .assert_ok("gea raw repo delete-repo-secret");
-    let after = inst.gea([
+    inst.cli(["raw", "repo", "delete-repo-secret", &repo.owner, &repo.name, "DEPLOY_KEY"])
+        .assert_ok(concat!(tool!(), " raw repo delete-repo-secret"));
+    let after = inst.cli([
         "raw",
         "repo",
         "list-actions-secrets",
@@ -1657,7 +2237,7 @@ fn a_repository_action_secret_is_listed_by_name_and_never_hands_its_value_back()
         "--json",
         "name",
     ]);
-    after.assert_ok("gea raw repo list-actions-secrets after the delete");
+    after.assert_ok(concat!(tool!(), " raw repo list-actions-secrets after the delete"));
     assert!(
         after.json().as_array().is_none_or(|a| a.is_empty()),
         "the secret survived its delete: {}",
@@ -1669,7 +2249,7 @@ fn a_repository_action_secret_is_listed_by_name_and_never_hands_its_value_back()
 ///
 /// Three things here are only observable live, and all three would bite a caller:
 ///
-/// * Gitea upper-cases a variable name, so `build_target` is stored as `BUILD_TARGET` — a
+/// * Forgejo upper-cases a variable name, so `build_target` is stored as `BUILD_TARGET` — a
 ///   caller that compared the name it sent with the name it got back would decide the write had
 ///   failed.
 /// * The path parameter still resolves the name as it was typed, so both spellings address the
@@ -1686,7 +2266,7 @@ fn a_repository_action_variable_is_upper_cased_by_the_server_and_still_resolves_
         "updateRepoVariable", "deleteRepoVariable"
     ]);
 
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "create-repo-variable",
@@ -1696,9 +2276,9 @@ fn a_repository_action_variable_is_upper_cased_by_the_server_and_still_resolves_
         "--value",
         "x86_64",
     ])
-    .assert_ok("gea raw repo create-repo-variable");
+    .assert_ok(concat!(tool!(), " raw repo create-repo-variable"));
 
-    let listed = inst.gea([
+    let listed = inst.cli([
         "raw",
         "repo",
         "get-repo-variables-list",
@@ -1707,12 +2287,12 @@ fn a_repository_action_variable_is_upper_cased_by_the_server_and_still_resolves_
         "--json",
         "name,data",
     ]);
-    listed.assert_ok("gea raw repo get-repo-variables-list");
+    listed.assert_ok(concat!(tool!(), " raw repo get-repo-variables-list"));
     let listed = listed.json();
     assert_eq!(
         listed[0]["name"],
         serde_json::json!("BUILD_TARGET"),
-        "Gitea upper-cases a variable name, and a caller that did not expect it would read this \
+        "{FORGE} upper-cases a variable name, and a caller that did not expect it would read this \
          as a failed write: {listed}"
     );
     assert_eq!(
@@ -1724,7 +2304,7 @@ fn a_repository_action_variable_is_upper_cased_by_the_server_and_still_resolves_
     // Both spellings must address the same variable, or the name the server rewrote would be the
     // only usable one.
     for spelling in ["build_target", "BUILD_TARGET"] {
-        let got = inst.gea([
+        let got = inst.cli([
             "raw",
             "repo",
             "get-repo-variable",
@@ -1734,7 +2314,7 @@ fn a_repository_action_variable_is_upper_cased_by_the_server_and_still_resolves_
             "--json",
             "name,data",
         ]);
-        got.assert_ok(&format!("gea raw repo get-repo-variable {spelling}"));
+        got.assert_ok(&format!("{TOOL} raw repo get-repo-variable {spelling}"));
         assert_eq!(
             got.json()["data"],
             serde_json::json!("x86_64"),
@@ -1745,7 +2325,7 @@ fn a_repository_action_variable_is_upper_cased_by_the_server_and_still_resolves_
 
     // `update` carries both a new value and an optional new name, and a rename goes through the
     // same upper-casing.
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "update-repo-variable",
@@ -1757,8 +2337,8 @@ fn a_repository_action_variable_is_upper_cased_by_the_server_and_still_resolves_
         "--value",
         "aarch64",
     ])
-    .assert_ok("gea raw repo update-repo-variable");
-    let renamed = inst.gea([
+    .assert_ok(concat!(tool!(), " raw repo update-repo-variable"));
+    let renamed = inst.cli([
         "raw",
         "repo",
         "get-repo-variable",
@@ -1768,7 +2348,7 @@ fn a_repository_action_variable_is_upper_cased_by_the_server_and_still_resolves_
         "--json",
         "name,data",
     ]);
-    renamed.assert_ok("gea raw repo get-repo-variable after a rename");
+    renamed.assert_ok(concat!(tool!(), " raw repo get-repo-variable after a rename"));
     let renamed = renamed.json();
     assert_eq!(renamed["name"], serde_json::json!("TARGET_ARCH"), "{renamed}");
     assert_eq!(
@@ -1777,9 +2357,9 @@ fn a_repository_action_variable_is_upper_cased_by_the_server_and_still_resolves_
         "the update did not change the value: {renamed}"
     );
 
-    inst.gea(["raw", "repo", "delete-repo-variable", &repo.owner, &repo.name, "target_arch"])
-        .assert_ok("gea raw repo delete-repo-variable");
-    let after = inst.gea([
+    inst.cli(["raw", "repo", "delete-repo-variable", &repo.owner, &repo.name, "target_arch"])
+        .assert_ok(concat!(tool!(), " raw repo delete-repo-variable"));
+    let after = inst.cli([
         "raw",
         "repo",
         "get-repo-variables-list",
@@ -1788,7 +2368,7 @@ fn a_repository_action_variable_is_upper_cased_by_the_server_and_still_resolves_
         "--json",
         "name",
     ]);
-    after.assert_ok("gea raw repo get-repo-variables-list after the delete");
+    after.assert_ok(concat!(tool!(), " raw repo get-repo-variables-list after the delete"));
     assert!(
         after.json().as_array().is_none_or(|a| a.is_empty()),
         "the variable survived its delete: {}",
