@@ -10,7 +10,7 @@
 //!
 //! Everything polymorphic lives here. Generated code is concrete: `async fn
 //! create_pull_request(&self, owner: &str, repo: &str, body: &CreatePullRequestOption) ->
-//! Result<PullRequest>` and nothing more. With 506 operations, an `impl Serialize` parameter or a
+//! Result<PullRequest>` and nothing more. With hundreds of operations, an `impl Serialize` parameter or a
 //! `T: DeserializeOwned` return would monomorphise per operation *and* per call site, making
 //! compile time superlinear in generated volume.
 //!
@@ -215,7 +215,7 @@ pub struct Request {
     /// The token scope this operation is documented to need, e.g. `write:repository`.
     ///
     /// This is the *authoritative* value: codegen derives it from the specification's `tags[0]`
-    /// and the HTTP method, and `crates/xtask/forgejo/src/overrides.toml` corrects the routes where that
+    /// and the HTTP method, and the generator's `overrides.toml` corrects the routes where that
     /// rule is wrong. It is the one piece of operation identity the runtime needs, so it is
     /// carried here rather than reconstructed from the path — `error::classify::infer_scope`
     /// re-derives the same rule from the method and path, and disagrees with codegen on 37 of
@@ -334,7 +334,7 @@ impl Request {
     ///
     /// Takes a plain `&'static str` rather than an `Option` because the only caller that has an
     /// `Option` is layer 2, which holds `OpMeta::scope` and can assign the field directly; making
-    /// every one of the 506 generated call sites write `.scope(Some("write:issue"))` to serve
+    /// every one of the generated call sites write `.scope(Some("write:issue"))` to serve
     /// that one caller is the wrong trade.
     #[must_use]
     pub fn scope(mut self, scope: &'static str) -> Self {

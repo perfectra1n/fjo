@@ -4,12 +4,14 @@
 
 ```
 gea <noun> <verb>        layer 3   hand-written porcelain   35 groups, 238 commands
-gea raw <group> <op>     layer 2   generated                482 operations, all of them
+gea raw <group> <op>     layer 2   generated                537 operations, all of them
 gea api <path>           layer 1   generated from nothing   any path under /api/v1
 gea web <path>           layer 0   web-root, cookie-authenticated     any route under /
 ```
 
 Layers 1 and 2 are complete by construction, over the surface the vendored spec describes. Layer 3 is deliberately partial and always will be. Layer 0 is neither: there is no spec for it to be complete or partial against — see below.
+
+> gea is built from the same source as `fjo`, compiled for Gitea. [Where each layer lives](../../docs/layers.md#where-each-layer-lives) maps the layers to crates and packages.
 
 ## Why coverage is a property of the build
 

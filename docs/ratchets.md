@@ -9,7 +9,7 @@ mise run support-check     # non-admin modules reaching into cmd/admin/support
 mise run zero-check        # zero values written into omittable request-body fields
 mise run complexity-check  # functions over the cognitive-complexity threshold
 mise run budget-check      # startup latency and release binary size
-mise run coverage-check    # commands never driven against a real Forgejo (needs Docker)
+mise run coverage-check    # commands never driven against a real forge (needs Docker)
 ```
 
 `coverage-check` is the one ratchet that is not a text scan, and deliberately so — see [the design note](superpowers/specs/2026-09-16-command-coverage-design.md). The integration suite *skips and passes* when Docker is missing, so a scan of the test sources would report full coverage over a suite that executed nothing. It therefore counts journals the tests write **as they run**, and it is excluded from `mise run ratchets` (which must stay fast and Docker-free) and runs in CI's integration job instead.
@@ -21,20 +21,27 @@ This workspace builds two tools, `fjo` and `gea`, and every ratchet measures the
 What a forge's count is taken over is **the source that forge's tool is compiled from**:
 
 ```
-crates/<forge>-model, crates/<forge>-client    that forge only
-crates/<crate>/<forge>/                        that forge only
+crates/<forge>-model, crates/<forge>-client    that forge only (generated)
+crates/itest/<forge>/                          that forge only
 crates/<crate>/src, crates/<crate>/tests       shared: compiled into both tools
+crates/<crate>/<forge>/Cargo.toml              the package manifest; no source
 ```
+
+`forge-core`, `forge-raw`, `cli` and `xtask` are shared, which is nearly all of the hand-written code.
 
 So a shared file counts once *per tool*: an `unwrap()` in `crates/forge-core/src` is one in fjo's panic budget and one in gea's. That is a decision, and the alternative — one combined budget in which a shared file counts once — was rejected for three reasons.
 
-- **The number keeps its meaning.** "Panicking constructs in the code fjo is built from" is the thing the gate protects, and it is the same number whether a file is duplicated or shared. A combined total would be a count of *files* as much as of panics: it would fall by 8 the day `forge-core` stopped being two copies, with no panic removed.
-- **Sharing a file changes no budget.** Moving a file from the two per-forge trees into the shared one leaves both counts exactly where they were, so that work never has to edit `BUDGET`, and several people doing it at once never collide on one line of `.mise/config.toml`. Under a combined budget every such move would have to lower the number in the same commit.
-- **A regression is attributed to a tool.** A new `unwrap()` in `crates/cli/gitea` fails gea's line and leaves fjo's alone.
+- **The number keeps its meaning.** "Panicking constructs in the code fjo is built from" is the thing the gate protects, and it is the same number whether a file is duplicated or shared. A combined total would be a count of *files* as much as of panics: sharing a file that used to exist once per forge would lower it with no panic removed.
+- **Where a file lives changes no budget.** Moving code between a per-forge tree and the shared one leaves both counts exactly where they were, so that work never has to edit `BUDGET`.
+- **A regression is attributed to a tool.** A new `unwrap()` inside a `#[cfg(feature = "gitea")]` function fails gea's line and leaves fjo's alone; one in code both tools compile fails both.
 
 The cost is that the two budgets are not additive: 43 and 43 do not mean 86 distinct call sites. Nothing reads them that way.
 
 A shared file is not always shared code. An item under `#[cfg(feature = "gitea")]` (or `#[cfg(not(feature = "forgejo"))]`) is compiled only into gea, so `.mise/scan.py` strips it from fjo's scan the same way it strips `#[cfg(test)]`, and a file behind `#[cfg(feature = "gitea")] mod only_gitea;` is skipped for fjo entirely. The limit is the same as for `#[cfg(test)]`: it works on brace-delimited items. A forge-gated *statement* with no braces of its own is left standing and counts for both tools, which is the one place this scan errs high; give the statement a block and it is attributed correctly.
+
+The same holds for a gated function parameter, struct-literal field, list element or match arm without a block. The attribute is ignored, the item counts for both tools, and the code after it is scanned as usual. The scan decides this by looking between the attribute and the next `{`: a comma outside any bracket, or the closing of a bracket that was opened earlier, means the gated item ended there and the brace belongs to something else, such as the body of a function both tools ship. The selftest pins both directions.
+
+Only the two exact spellings above are recognised. `#[cfg(all(feature = "gitea", unix))]`, `#[cfg(any(...))]` and `cfg!(feature = "gitea")` are left standing and count for both tools.
 
 `complexity-check` follows the same rule by running clippy over each forge's packages (`.mise/forge.sh` lists them) rather than over the workspace, where a function in a shared file would be reported once by path and counted for nobody in particular.
 
@@ -74,7 +81,7 @@ A count budget does not have that shape. Nothing here is a permanent, defensible
 
 ### `panic-check` — panicking constructs in shipping code
 
-Counts `unwrap()`, `expect(`, `panic!`, `todo!` and `unimplemented!` outside `generated/`, outside `tests/`, outside `#[cfg(test)]`, and outside the `fjo-itest` crate — which is `publish = false` and is, by its own doc comment, "Harness for tests that run against a real Forgejo". An unwrap there fails a test loudly, which is the behaviour you want. That carve-out is named explicitly in `.mise/scan.py` (`TEST_CRATES`) rather than being a silent skip, and only this check honours it.
+Counts `unwrap()`, `expect(`, `panic!`, `todo!` and `unimplemented!` outside `generated/`, outside `tests/`, outside `#[cfg(test)]`, and outside `crates/itest` (`fjo-itest` and `gea-itest`) — which is `publish = false` and is, by its own doc comment, "Harness for tests that run against a real Forgejo". An unwrap there fails a test loudly, which is the behaviour you want. That carve-out is named explicitly in `.mise/scan.py` (`TEST_CRATES`) rather than being a silent skip, and only this check honours it.
 
 `forgejo-core`'s `FakeTransport` is *not* carved out, even though it is also a test double: it lives in a published crate and is compiled into shipping builds, so its seven `expect(`s really are in the artifact. Feature-gating it is a real drain for this ratchet.
 
@@ -82,25 +89,25 @@ Counts `unwrap()`, `expect(`, `panic!`, `todo!` and `unimplemented!` outside `ge
 
 This is not a hypothetical. Commit `0c2fcc7` shipped three clap panics, because clap answers a duplicate long name with a panic rather than an error: a one-word typo in layer 2's command table turns into a backtrace on *every* invocation of the binary, including `--help`.
 
-To drain: `python3 .mise/scan.py panic --list`, then return an `ErrorKind`. If the invariant really is unreachable, make it unrepresentable rather than asserting it at runtime.
+To drain: `python3 .mise/scan.py panic --forge forgejo --list` (or `--forge gitea`), then return an `ErrorKind`. If the invariant really is unreachable, make it unrepresentable rather than asserting it at runtime.
 
 ### `exit-check` — `std::process::exit` outside `main.rs`
 
-Counts calls anywhere but `crates/cli/forgejo/src/main.rs`. **Currently at zero**, so this is a "stays drained" gate.
+Counts calls anywhere but `crates/cli/src/main.rs`. **Currently at zero**, so this is a "stays drained" gate.
 
 `main.rs` owns the process exit code because the `ErrorKind` exit-code table is a public contract that scripts are invited to depend on: `0`/`1`/`2`/`4` matching `gh`, plus `5` not-found, `6` network, `7` server, `8` rate-limited, `130` SIGINT. A `process::exit` somewhere else hard-codes a number *beside* that table, so the code a calling script observes stops being the one the taxonomy documents. It also never unwinds, so it skips the pager flush and the grouped unknown-field note on the way out.
 
-It reached zero the hard way. `crates/cli/forgejo/src/cmd/pr/checks.rs` (`Verdict::Failed`) was the last such call — its own doc comment flagged it as the one thing not yet on the taxonomy — and it is now an `ErrorKind`, so the exit code for a failed check run is decided in the same table as every other exit code.
+It reached zero the hard way. `crates/cli/src/cmd/pr/checks.rs` (`Verdict::Failed`) was the last such call — its own doc comment flagged it as the one thing not yet on the taxonomy — and it is now an `ErrorKind`, so the exit code for a failed check run is decided in the same table as every other exit code.
 
 ### `support-check` — non-admin modules reaching into `cmd/admin/support`
 
-Counts files outside `crates/cli/forgejo/src/cmd/admin/` that import `crate::cmd::admin::support`. **Currently at zero**, so this is a "stays drained" gate.
+Counts files outside `crates/cli/src/cmd/admin/` that import `crate::cmd::admin::support`. **Currently at zero**, so this is a "stays drained" gate.
 
 `support` is general-purpose output plumbing (`Emit`/`Json` and the test helpers) that happens to live inside the admin command group. Every module that reaches into it writes an edge into the dependency graph asserting that *topics depend on administration*, that *webhooks depend on administration*, that *reactions depend on administration* — none of which is true, and all of which a reader of the module tree has to un-learn.
 
 The cause was mechanical rather than a design choice: `cmd/mod.rs` was frozen while six agents worked in parallel, so nobody could add a shared module without colliding, and the nearest already-existing home won. Eleven modules ended up reaching in — `topic`, `block`, `transfer`, `webhook`, `deploy_key`, `reaction` among them.
 
-The plumbing now lives at `crates/cli/forgejo/src/cmd/support/` where it belongs, and the count is zero. The gate stays because the cause will recur: the next time a shared file is contended, the nearest already-existing home will look attractive again, and this is what says no.
+The plumbing now lives at `crates/cli/src/cmd/support/` where it belongs, and the count is zero. The gate stays because the cause will recur: the next time a shared file is contended, the nearest already-existing home will look attractive again, and this is what says no.
 
 ### `zero-check` — zero values written into omittable request-body fields
 
@@ -129,10 +136,10 @@ So the check reads the field's inner type out of the model and lets that decide:
 
 #### What the scan actually looks at
 
-The set of fields that can be wrong is **derived, not listed**: any struct in the workspace with `skip_serializing_if = "Option::is_none"` on an `Option<T>`, because that attribute *is* the contract being protected. 127 types qualify. Three consequences:
+The set of fields that can be wrong is **derived, not listed**: any struct in the workspace with `skip_serializing_if = "Option::is_none"` on an `Option<T>`, because that attribute *is* the contract being protected. Over a hundred types qualify for each forge (the selftest prints the number and fails below 50). Three consequences:
 
 * Query structs carry no such attribute, so the entire `unwrap_or(i32::MAX)` clamp family drops out before a single expression is examined.
-* The **hand-written** patch bodies qualify too — `IssuePatch`, `LabelPatch`, `MilestonePatch`, `ReleasePatch` in `cmd/issue/shared.rs` are sparse PATCH bodies with the identical contract, and they are where an overwrite would hurt most. Scoping to `forgejo-model/src/generated/` would have missed them.
+* The **hand-written** patch bodies qualify too — `IssuePatch`, `LabelPatch`, `MilestonePatch`, `ReleasePatch` in `cmd/issue/shared.rs` are sparse PATCH bodies with the identical contract, and they are where an overwrite would hurt most. Scoping to the generated models would have missed them.
 * When the spec moves, the set follows codegen instead of rotting in a literal.
 
 Only a value in **result position** counts, so `Some(xs.map(|x| x.unwrap_or_default()).collect())` is not a hit: the zero is per-element, not the field. Both construction idioms are covered — the struct literal, and `patch.title = Some(...)` on a local whose type *resolves* to a body model, which is how the sparse patches are really built. The receiver's type is resolved rather than guessed, because matching on field name alone would flag `out.title`, `ctx.path` and `self.branch`.
@@ -141,7 +148,7 @@ Left alone, correctly: `unwrap_or_else(|| current.x.clone())` read-modify-write 
 
 #### The self-test is part of the gate
 
-`zero-check` runs `python3 .mise/scan.py selftest` before it counts anything, and fails if it fails. This is the only check here whose correctness is not obvious from reading it — the other three are a regex over scrubbed text, this one classifies Rust expressions — and a classifier nobody has seen fail is not known to work. The fixtures pin 28 expressions (every spelling the real bug was found in, and every look-alike in this tree that must not count), the assignment form with its two negatives, and two scrubbing proofs: a file whose only mention of the pattern is a `///` example, a `//` explanation and a `#[cfg(test)]` fixture must count **zero**, and *the same file with a real defect planted in it* must count one. Without the second half the first is just proof of a dead scan.
+`zero-check` runs `python3 .mise/scan.py selftest` for each forge before it counts anything, and fails if it fails. This is the only check here whose correctness is not obvious from reading it — the other three are a regex over scrubbed text, this one classifies Rust expressions — and a classifier nobody has seen fail is not known to work. The fixtures pin 28 expressions (every spelling the real bug was found in, and every look-alike in this tree that must not count), the assignment form with its two negatives, and two scrubbing proofs: a file whose only mention of the pattern is a `///` example, a `//` explanation and a `#[cfg(test)]` fixture must count **zero**, and *the same file with a real defect planted in it* must count one. Without the second half the first is just proof of a dead scan. One more fixture pins the forge stripping: a function gated to the other forge disappears, and the body of a shared function that merely has a gated parameter stays.
 
 That pairing is not theoretical either. Three times in one session a text search in this repo matched prose *about* a defect and reported it as the defect: a doc comment mentioning `cmd::admin::support`, a comment containing `#[ignore]`, and a server message that existed only inside a comment.
 
@@ -159,7 +166,7 @@ The threshold is pinned rather than left implicit so the ratchet is stable acros
 
 Three numbers, all measuring the same design decision.
 
-Layer 2 binds ~506 operations through clap's **builder** API over a `const` table, constructing each subtree lazily, precisely because clap's derive path would build all ~3,000 args on every invocation — including `fjo --version`, which needs none of them. That decision is invisible in the source: nothing stops someone reintroducing an eager build, and nothing would fail except the clock.
+Layer 2 binds every API operation through clap's **builder** API over a `const` table, constructing each subtree lazily, precisely because clap's derive path would build all ~3,000 args on every invocation — including `fjo --version`, which needs none of them. That decision is invisible in the source: nothing stops someone reintroducing an eager build, and nothing would fail except the clock.
 
 * `fjo --version` — the no-subtree case.
 * `fjo raw repo create-pull-request --help` — the one-subtree case. Comparing the two separates "startup got slower" from "subtree construction got slower".
@@ -193,20 +200,22 @@ That lands at **12,199,256 bytes**, so the 15 MB aspiration is met with ~2.8 MB 
 
 Both startup budgets were re-measured after every one of those changes, because an opt-level that trades startup for size would quietly undo the lazy-subtree design this gate exists to protect. Neither regressed: `--version` went 1.09 → 1.21 ms against 25 ms, and `raw ... --help` 0.56 → 0.58 ms against 40 ms.
 
+Those figures were measured on fjo when it had 506 operations; they are a record of where the bytes were, not numbers a test keeps current. One `SIZE_BUDGET` covers both tools, because they are the same program over two specs.
+
 The lesson for the next person draining this one: the gate's error message says to check what the change "pulled into `forgejo-client`", and that advice was pointed at the wrong half of the codebase. If the binary grows again, attribute `.text` by symbol before believing any story about the cause.
 
 ---
 
 ## Implementation notes
 
-`.mise/scan.py` is the scanner behind `panic-check`, `exit-check`, `support-check` and `zero-check`. It is the `fjo` analogue of kopiur's `crates/xtask/src/scan.rs` and makes the same trade deliberately: it reads `.rs` files as **text** and never parses Rust. A parser is a dependency, a build-time cost, and a new way for a gate to fail on valid source. Text scanning can only be conservative, which is the property a ratchet needs — over-removal makes a count too low, never too high, so the gate can nag but cannot cry wolf.
+`.mise/scan.py` is the scanner behind `panic-check`, `exit-check`, `support-check` and `zero-check`. It is this repository's analogue of kopiur's `crates/xtask/src/scan.rs` and makes the same trade deliberately: it reads `.rs` files as **text** and never parses Rust. A parser is a dependency, a build-time cost, and a new way for a gate to fail on valid source. Text scanning can only be conservative, which is the property a ratchet needs — over-removal makes a count too low, never too high, so the gate can nag but cannot cry wolf.
 
-It does three passes, matching `scan.rs`:
+Its passes:
 
 * **scrub** — strip comments and string/char literals, so a name appearing only in a doc comment or an error message is not mistaken for code. (`checks.rs` mentions `std::process::exit` twice in prose for every one time it calls it.)
-* **strip `#[cfg(test)]`** — by brace matching, so fixtures do not count. It also resolves `#[cfg(test)] mod tests;` to the *file* it names: without that, `forgejo-core/src/context/git/tests.rs` contributes 54 perfectly good test unwraps to the panic count.
+* **strip `#[cfg(test)]`** — by brace matching, so fixtures do not count. It also resolves `#[cfg(test)] mod tests;` to the *file* it names: without that, `crates/forge-core/src/context/git/tests.rs` contributes 54 perfectly good test unwraps to the panic count.
 * **walk** — `.rs` in the selected forge's tree under `crates/` (see [above](#two-tools-one-budget-each)), skipping `generated/` (machine-written; the `codegen-check` drift guard owns that tree) and `tests/`.
-* **strip the other forge** — items under `#[cfg(feature = "<the other forge>")]`, by the same brace matching. The feature name is a string literal, which the first pass blanks, so the attribute is found in the raw text and accepted only if its `#[` survived scrubbing; that is what keeps a `cfg` quoted in a comment from hiding code.
+* **strip the other forge** — items under `#[cfg(feature = "<the other forge>")]`, by the same brace matching, and files behind a gated `mod name;`. The feature name is a string literal, which the first pass blanks, so the attribute is found in the raw text and accepted only if its `#[` survived scrubbing; that is what keeps a `cfg` quoted in a comment from hiding code.
 
 `zero-check` adds one bit to the first pass. `scrub(keep_quotes=True)` blanks a string literal's *interior* but leaves its delimiters standing, so `"main"` becomes `"    "` while `""` stays `""` — the check has to tell `unwrap_or("")` from `unwrap_or("main")`, and this exposes exactly that one bit and nothing else. Prose inside a literal still cannot match anything, offsets and line numbers are unchanged, and the three older checks do not ask for it. It also runs its own walk for the field derivation, because that one must include `generated/` — the models are most of what defines the contract.
 

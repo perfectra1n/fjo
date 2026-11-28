@@ -21,11 +21,11 @@ Three scrubbing passes, matching scan.rs:
 One workspace, two tools. Every check answers its question about ONE forge's
 tree -- the source that tool is compiled from -- selected with `--forge
 forgejo|gitea` (or the FORGE environment variable; default forgejo). That tree is
-the forge's private directories plus every shared one (see `walk`), and a
+every shared directory plus the forge's own (see `walk`), and a
 `#[cfg(feature = "<the other forge>")]` item inside a shared file is stripped the
 way `#[cfg(test)]` is. So a shared file counts once PER TOOL, each tool keeps its
-own budget, and moving a file from the two private trees into the shared one
-changes neither number. docs/ratchets.md has the reasoning.
+own budget, and where a file lives changes neither number. docs/ratchets.md has
+the reasoning.
 
 Run any check with `--list` to print the offending file:line rows instead of just
 the count; that is how you drain one.
@@ -69,11 +69,11 @@ def walk():
     The layout this encodes:
 
         crates/<forge>-model, crates/<forge>-client   one forge only
-        crates/<crate>/<forge>/                       one forge's package (its
-                                                      manifest, and its private
-                                                      source until the crate is
-                                                      shared)
         crates/<crate>/src, crates/<crate>/tests      shared by both forges
+        crates/<crate>/<forge>/                       one forge's package: its
+                                                      manifest, and for a crate
+                                                      that is not shared its
+                                                      source too
 
     Only the OTHER forge's private directories are pruned, so a shared
     directory is walked for both forges. Callers may still edit `dirs` in place.
@@ -89,11 +89,11 @@ def walk():
 
 
 def owned(*parts: str):
-    """Where `crates/cli/.../<parts>` can live for this forge: private, or shared."""
-    return (
-        os.path.join(CRATES, "cli", FORGE, *parts),
-        os.path.join(CRATES, "cli", *parts),
-    )
+    """`crates/cli/<parts>`, as the one-element tuple the checks test membership against.
+
+    The CLI's source is shared (crates/cli/src); crates/cli/<forge>/ holds only a manifest.
+    """
+    return (os.path.join(CRATES, "cli", *parts),)
 
 
 # --- scrubbing -------------------------------------------------------------
@@ -184,6 +184,37 @@ def scrub(src: str, keep_quotes: bool = False) -> str:
     return "".join(out)
 
 
+def _item_ended(header: str) -> bool:
+    """Did the attributed item finish before the brace that follows it?
+
+    An attribute can sit on something that has no braces of its own and ends with a
+    comma or with its enclosing bracket: a function parameter, a struct-literal field,
+    a list element, a match arm without a block.
+
+        fn resolve(
+            #[cfg(feature = "gitea")] api: &Api,
+            thread: &Thread,
+        ) -> Result<()> { ... }
+
+    The next `{` there opens the function body, which both forges compile. Blanking it
+    would hide that body from every check, so such an attribute is left alone: a comma
+    outside any bracket, or a bracket closing that was never opened, means the item is
+    over. Angle brackets are tracked so the commas in `impl<A, B> Foo<A, B> {` stay
+    inside the header; the `>` of `->` and `=>` is not a bracket.
+    """
+    depth = 0
+    for k, ch in enumerate(header):
+        if ch in "([<":
+            depth += 1
+        elif ch in ")]" or (ch == ">" and header[k - 1 : k] not in ("-", "=")):
+            depth -= 1
+            if depth < 0:
+                return True
+        elif ch == "," and depth == 0:
+            return True
+    return False
+
+
 def _blank_items(src: str, spans) -> str:
     """Blank the brace-delimited item following each `(start, end)` attribute span."""
     out = list(src)
@@ -192,7 +223,7 @@ def _blank_items(src: str, spans) -> str:
         if i < 0:
             continue
         # Nothing but an item header may sit between the attribute and the brace.
-        if "}" in src[end:i] or ";" in src[end:i]:
+        if "}" in src[end:i] or ";" in src[end:i] or _item_ended(src[end:i]):
             continue
         depth, j = 0, i
         while j < len(src):
@@ -250,6 +281,8 @@ def strip_cfg_other_forge(raw: str, scrubbed: str) -> str:
     counts for BOTH tools -- the one place this scan errs high rather than low.
     That is the right side to err on for code that was deliberately forked by
     forge: it stays visible in both budgets until it is given braces or removed.
+    The same goes for a gated parameter, field, list element or block-less match
+    arm (see `_item_ended`): it is left standing, and so is whatever follows it.
     """
     return _blank_items(scrubbed, _other_forge_attrs(raw, scrubbed))
 
@@ -922,8 +955,54 @@ fn f(args: &Args, source: &Repo) -> CreateForkOption {
 """
 
 
+# What other-forge stripping may and may not remove, scanned as Forgejo. The first
+# function is Gitea's alone and goes. The second is shared: only one PARAMETER is
+# Gitea's, and its body must stay visible -- blanking "the next brace group" there
+# would hide a function both tools ship. Likewise the block after a gated list element
+# and after a gated match arm that has no block of its own.
+_CFG_FIXTURE = r"""
+#[cfg(feature = "gitea")]
+fn only_gitea() { gone.unwrap(); }
+fn shared(
+    #[cfg(feature = "gitea")] api: &Api,
+    thread: &Thread,
+) -> Result<()> { kept_param.unwrap(); }
+fn list() {
+    for op in [
+        A,
+        #[cfg(feature = "gitea")]
+        B,
+    ] { kept_list.unwrap(); }
+    match x {
+        #[cfg(feature = "gitea")]
+        X::Gitea(a) => run(a),
+        X::Both(a) => { kept_arm.unwrap(); }
+    }
+}
+#[cfg(feature = "gitea")]
+impl<A, B> Pair<A, B> for Thing { fn f() -> (A, B) { gone_impl.unwrap(); } }
+"""
+
+
 def selftest() -> int:
+    global FORGE
     bad = []
+
+    saved, FORGE = FORGE, "forgejo"
+    left = strip_cfg_other_forge(_CFG_FIXTURE, scrub(_CFG_FIXTURE))
+    FORGE = saved
+    for name, want in (
+        ("gone", False),
+        ("gone_impl", False),
+        ("kept_param", True),
+        ("kept_list", True),
+        ("kept_arm", True),
+    ):
+        if ((name + ".unwrap") in left) != want:
+            bad.append(
+                "cfg fixture: `%s` was %s by other-forge stripping"
+                % (name, "removed" if want else "left standing")
+            )
     for want, cat, expr, why in _ZERO_FIXTURES:
         kind = zero_kind(expr)
         got = kind == "fallback" or (kind == "literal" and cat in ("string", "other"))
@@ -981,10 +1060,10 @@ def selftest() -> int:
     for line in bad:
         sys.stderr.write("selftest: %s\n" % line)
     if bad:
-        sys.stderr.write("selftest: %d failure(s); the zero-value scan is not trustworthy\n" % len(bad))
+        sys.stderr.write("selftest: %d failure(s); the scan is not trustworthy\n" % len(bad))
         return 1
     print(
-        "selftest: ok (%d expression fixtures, prose/cfg(test)/assignment fixtures, "
+        "selftest: ok (%d expression fixtures, prose/cfg(test)/cfg(forge)/assignment fixtures, "
         "%d request-body types)"
         % (len(_ZERO_FIXTURES), len(omit_real))
     )

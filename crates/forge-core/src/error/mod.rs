@@ -22,7 +22,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// An error, plus the request context needed to explain it.
 ///
 /// **Both** fields are boxed, and that matters more than it looks. `Result<T, Error>` is the
-/// return type of all 506 generated client functions, so `Error`'s size is paid on every one
+/// return type of every generated client function, so `Error`'s size is paid on every one
 /// of them. `ErrorKind` is large because it carries owned diagnostics, but so is `RequestCtx`
 /// — seven `Option<String>`s. Boxing only the enum left `Error` at 168 bytes, over Clippy's
 /// `result_large_err` threshold, and the lint then fired on every fallible function in the
@@ -884,7 +884,7 @@ mod tests {
 
     /// The boxing invariant, asserted rather than commented.
     ///
-    /// `Error` is the error half of every one of the 506 generated client functions, so its size
+    /// `Error` is the error half of every one of the generated client functions, so its size
     /// is paid on all of them. Boxing only `ErrorKind` left it at 168 bytes and Clippy's
     /// `result_large_err` then fired crate-wide. Adding a variant may grow `ErrorKind` freely —
     /// it is behind a `Box` — but un-boxing either field would reintroduce the lint everywhere at

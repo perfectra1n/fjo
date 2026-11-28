@@ -1,4 +1,4 @@
-//! Layer 2: all 506 operations as clap commands, built at runtime from metadata.
+//! Layer 2: every operation as a clap command, built at runtime from metadata.
 //!
 //! The engine is four small modules and no generated code:
 //!
@@ -7,7 +7,7 @@
 //! * [`mod@bind`] — [`clap::ArgMatches`] to a [`PlannedRequest`]: method, rendered path, ordered
 //!   query pairs, body JSON. No I/O; the binary sends it.
 //! * [`bodyfile`] — `--body-file` supplies the base body, flags override it by JSON pointer.
-//! * [`search`] — `fjo raw search <words>`, so 506 commands are discoverable.
+//! * [`search`] — `fjo raw search <words>`, so hundreds of commands are discoverable.
 //!
 //! Every entry point takes the metadata tables as parameters (`ops: &'static [OpMeta]`,
 //! `groups: &'static [GroupMeta]`) rather than reading the generated statics directly. That is
