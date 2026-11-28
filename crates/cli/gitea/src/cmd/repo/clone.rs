@@ -1,11 +1,11 @@
-//! `gea repo clone` — clone, then wire up the remotes a contributor actually needs.
+//! `fjo repo clone` — clone, then wire up the remotes a contributor actually needs.
 //!
 //! `git clone` on its own is one command and needs no wrapper. What earns this its place is the
 //! part everybody does by hand afterwards, and half of them get wrong: when the thing you cloned
 //! is a **fork**, add an `upstream` remote pointing at the parent and record that `upstream` — not
-//! `origin` — is the repository `gea` commands are about.
+//! `origin` — is the repository `fjo` commands are about.
 //!
-//! That last step is the one that matters. Without it `gea pr create` in a fresh fork clone
+//! That last step is the one that matters. Without it `fjo pr create` in a fresh fork clone
 //! targets the fork, opening a pull request from a branch to itself; the resolver's remote-name
 //! scoring (`upstream` 3, `origin` 1, see `forge_core::context`) is what fixes it, and this
 //! command is what puts the `upstream` remote there for it to score.
@@ -22,18 +22,19 @@ use forge_model::Repository;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
+use forge_core::identity::TOOL;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Clone a repository.
 
 Accepts owner/name, a name in your account, or a URL. For forks, adds the parent
 as `upstream` and uses it as the default base for pull requests.
 Arguments after -- are passed to git clone.
 
-  gea repo clone gitea/gitea
-  gea repo clone my-thing ~/src/my-thing
-  gea repo clone gitea/gitea -- --depth 1 --filter=blob:none")]
+  ", forge_core::tool!(), " repo clone ", forge_core::forge_lower!(), "/", forge_core::forge_lower!(), "
+  ", forge_core::tool!(), " repo clone my-thing ~/src/my-thing
+  ", forge_core::tool!(), " repo clone ", forge_core::forge_lower!(), "/", forge_core::forge_lower!(), " -- --depth 1 --filter=blob:none"))]
 pub struct Args {
     /// `owner/name`, a bare name in your own account, or a URL
     #[arg(value_name = "REPOSITORY")]
@@ -109,7 +110,7 @@ fn clone(rt: &Runtime, args: &Args, slug: &RepoSlug, repo: &Repository) -> Resul
     support::note(
         rt.term(),
         &format!(
-            "{} added as {upstream}, and set as the base repository for gea commands",
+            "{} added as {upstream}, and set as the base repository for {TOOL} commands",
             parent.full_name
         ),
     );
@@ -149,7 +150,7 @@ mod tests {
         assert_eq!(clone_url(&no_ssh, true), "https://git.example.org/them/proj.git");
     }
 
-    /// Bug this prevents: `gea repo clone o/r -- --depth 1` treating `--depth` as one of our own
+    /// Bug this prevents: `fjo repo clone o/r -- --depth 1` treating `--depth` as one of our own
     /// flags and failing with "unexpected argument".
     #[test]
     fn git_arguments_after_a_double_dash_are_passed_through() {
@@ -159,7 +160,7 @@ mod tests {
             args: Args,
         }
         let h = <Harness as clap::Parser>::try_parse_from([
-            "gea",
+            "fjo",
             "o/r",
             "dir",
             "--",

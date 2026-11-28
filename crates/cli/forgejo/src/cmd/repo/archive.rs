@@ -17,13 +17,13 @@ use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Archive or unarchive a repository.
 
 Archived repositories are read-only.
 
-  fjo repo archive
-  fjo repo archive them/proj --yes")]
+  ", forge_core::tool!(), " repo archive
+  ", forge_core::tool!(), " repo archive them/proj --yes"))]
 pub struct Args {
     /// `owner/name`, a bare name in your own account, or a URL
     #[arg(value_name = "REPOSITORY")]
@@ -35,12 +35,12 @@ pub struct Args {
 }
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Delete a repository. This cannot be undone.
 
 You will be asked to confirm. Without a terminal, --yes is required.
 
-  fjo repo delete old-experiment --yes")]
+  ", forge_core::tool!(), " repo delete old-experiment --yes"))]
 pub struct DeleteArgs {
     /// `owner/name`, a bare name in your own account, or a URL
     #[arg(value_name = "REPOSITORY")]

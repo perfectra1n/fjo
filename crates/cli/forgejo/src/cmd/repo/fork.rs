@@ -29,7 +29,7 @@ use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Fork a repository.
 
 --clone clones the fork and adds its parent as `upstream`. Pull requests target
@@ -38,9 +38,9 @@ the parent by default.
 Inside an existing clone, --remote renames `origin` to `upstream` and sets `origin`
 to the new fork.
 
-  fjo repo fork forgejo/forgejo --clone
-  fjo repo fork --remote            # inside a clone of the project
-  fjo repo fork o/r --org my-team --fork-name r-experiment")]
+  ", forge_core::tool!(), " repo fork ", forge_core::forge_lower!(), "/", forge_core::forge_lower!(), " --clone
+  ", forge_core::tool!(), " repo fork --remote            # inside a clone of the project
+  ", forge_core::tool!(), " repo fork o/r --org my-team --fork-name r-experiment"))]
 pub struct Args {
     /// Repository to fork. Defaults to the resolved repository
     #[arg(value_name = "REPOSITORY")]

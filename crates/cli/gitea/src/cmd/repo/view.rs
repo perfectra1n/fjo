@@ -1,8 +1,8 @@
-//! `gea repo view` — the repository, and its README when a human is reading.
+//! `fjo repo view` — the repository, and its README when a human is reading.
 //!
 //! Two calls that nobody wants to make by hand: the repository, then its README (found by listing
-//! the root, because Gitea has no `/readme` endpoint the way GitHub does). The README is shown
-//! **only on a terminal**: `gea repo view | …` is a data pipeline, and forty kilobytes of prose in
+//! the root, because Forgejo has no `/readme` endpoint the way GitHub does). The README is shown
+//! **only on a terminal**: `fjo repo view | …` is a data pipeline, and forty kilobytes of prose in
 //! front of it is not a feature.
 
 use std::io::Write;
@@ -21,16 +21,16 @@ use crate::output::{Term, table::Table};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Show repository details.
 
 In a terminal, includes the README. Piped output omits it.
 Use --json to select repository fields.
 
-  gea repo view
-  gea repo view gitea/gitea
-  gea repo view -w
-  gea repo view --json full_name,stars_count,default_branch")]
+  ", forge_core::tool!(), " repo view
+  ", forge_core::tool!(), " repo view ", forge_core::forge_lower!(), "/", forge_core::forge_lower!(), "
+  ", forge_core::tool!(), " repo view -w
+  ", forge_core::tool!(), " repo view --json full_name,stars_count,default_branch"))]
 pub struct Args {
     /// `owner/name`, a bare name in your own account, or a URL
     #[arg(value_name = "REPOSITORY")]
@@ -122,7 +122,7 @@ async fn fetch(
 ///
 /// Every failure here is swallowed on purpose. A repository with no README, a repository whose
 /// default branch is empty, a `--ref` that does not exist, a README that is a symlink — none of
-/// those is a reason for `gea repo view` to fail, because the repository *was* found and its
+/// those is a reason for `fjo repo view` to fail, because the repository *was* found and its
 /// details are the answer to the question that was asked.
 async fn readme(api: &Api, slug: &RepoSlug, r#ref: Option<&str>) -> Option<String> {
     let mut query = forge_client::query::RepoGetContentsListQuery::default();
@@ -131,7 +131,7 @@ async fn readme(api: &Api, slug: &RepoSlug, r#ref: Option<&str>) -> Option<Strin
     }
     let entries = api.repo().get_contents_list(&slug.owner, &slug.name, &query).await.ok()?;
     // Case-insensitive and extension-agnostic, because `README`, `readme.md`, `README.rst` and
-    // `Readme.markdown` are all in the wild and Gitea itself accepts any of them.
+    // `Readme.markdown` are all in the wild and Forgejo itself accepts any of them.
     let entry = entries
         .iter()
         .find(|e| e.r#type == "file" && e.name.to_ascii_lowercase().starts_with("readme"))?;
@@ -175,7 +175,7 @@ pub(crate) fn render(repo: &Repository, readme: Option<&str>, term: &Term) -> St
         out.push('\n');
     }
 
-    // A small table rather than hand-aligned text, so it lines up with every other `gea` view
+    // A small table rather than hand-aligned text, so it lines up with every other `fjo` view
     // and uses the one width algorithm.
     let mut facts = Table::new(term);
     facts.row(["default branch", &repo.default_branch]);
@@ -204,7 +204,7 @@ pub(crate) fn render(repo: &Repository, readme: Option<&str>, term: &Term) -> St
             out.push('\n');
             out.push_str(&markdown(text, term));
         }
-        // Saying so is better than an unexplained gap: "is the README missing, or did gea not
+        // Saying so is better than an unexplained gap: "is the README missing, or did fjo not
         // look?" is a question the output should not leave open.
         Some(_) | None => {
             out.push_str(&paint(term, dim, "\nThis repository has no README.\n"));
@@ -251,7 +251,7 @@ fn tags(repo: &Repository) -> Vec<String> {
 /// nothing is truncated, and no line is dropped. They are still transformations, though —
 /// indentation is added and paired markers are removed, and markdown is whitespace-sensitive — so
 /// they run **only on a terminal**. Piped, the text is returned byte-identical, because piped
-/// output is this tool's machine channel: `gea repo view > README.md` must write the README the
+/// output is this tool's machine channel: `fjo repo view > README.md` must write the README the
 /// server holds, not a two-space-indented copy of it with the fences filed off.
 fn markdown(text: &str, term: &Term) -> String {
     if !term.tty {
@@ -305,7 +305,7 @@ mod tests {
     use std::sync::Arc;
     use support::testing;
 
-    /// Bug this prevents: `gea repo view --json …` paying for the README it is never going to
+    /// Bug this prevents: `fjo repo view --json …` paying for the README it is never going to
     /// print. The README now *overlaps* the repository read, so "decide, then fetch" has to stay
     /// decided before either request leaves — a speculative fetch that is discarded is worse than
     /// the serial one it replaced, and the module header's rule is that forty kilobytes of prose
@@ -360,7 +360,7 @@ mod tests {
             open_issues_count: 4,
             has_pull_requests: true,
             open_pr_counter: 1,
-            topics: vec!["cli".to_owned(), "gitea".to_owned()],
+            topics: vec!["cli".to_owned(), forge_core::forge_lower!().to_owned()],
             html_url: "https://git.example.org/them/proj".to_owned(),
             ..Repository::default()
         }
@@ -386,7 +386,7 @@ mod tests {
     }
 
     /// Bug this prevents: an unexplained blank space where a README would be, so the reader
-    /// cannot tell "there is no README" from "gea failed to fetch it".
+    /// cannot tell "there is no README" from "fjo failed to fetch it".
     #[test]
     fn a_missing_readme_is_stated_rather_than_left_blank() {
         let out = render(&repo(), None, &Term::tty(80));
@@ -413,16 +413,16 @@ mod tests {
         assert!(out.contains("  after"), "{out}");
     }
 
-    /// Bug this prevents: `gea repo view > README.md` writing a corrupted README, and
-    /// `gea repo view | grep '^## Install'` matching nothing. Piped output is the machine
-    /// channel everywhere else in this tool (`gea pr list | cut -f2` is real TSV), and the
+    /// Bug this prevents: `fjo repo view > README.md` writing a corrupted README, and
+    /// `fjo repo view | grep '^## Install'` matching nothing. Piped output is the machine
+    /// channel everywhere else in this tool (`fjo pr list | cut -f2` is real TSV), and the
     /// renderer's transformations — two leading spaces on every line, six on fenced code,
     /// dropped fence markers, stripped paired `**`/`__`/backticks — are all information loss in
     /// a whitespace-sensitive format. The property is byte-identity, not "close enough".
     #[test]
     fn piped_markdown_is_byte_identical_to_its_input() {
         let src = "# Title\n\nDoes **things** with `--json` and 2 * 3 * 4.\n\n\
-                   ## Install\n\n```sh\n  cargo install gea\n```\n\n\
+                   ## Install\n\n```sh\n  cargo install fjo\n```\n\n\
                    - a list\n  - nested, indentation-sensitive\n\n    four-space code\n";
         assert_eq!(markdown(src, &Term::piped()), src);
     }

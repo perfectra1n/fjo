@@ -29,16 +29,16 @@ use crate::runtime::Runtime;
 const VISIBILITY: &[&str] = &["Public", "Private"];
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Create a repository.
 
 Choose --public or --private, or answer the visibility prompt.
 --mirror-from, --object-format, and --trust-model can only be set at creation.
 
-  fjo repo create my-thing --private --add-readme --license MIT
-  fjo repo create acme/service --public --clone
-  fjo repo create --source . --push --private
-  fjo repo create backup --private --mirror-from https://github.com/o/r")]
+  ", forge_core::tool!(), " repo create my-thing --private --add-readme --license MIT
+  ", forge_core::tool!(), " repo create acme/service --public --clone
+  ", forge_core::tool!(), " repo create --source . --push --private
+  ", forge_core::tool!(), " repo create backup --private --mirror-from https://github.com/o/r"))]
 pub struct Args {
     /// `owner/name`, or a bare name in your own account
     #[arg(value_name = "OWNER/NAME")]
@@ -76,12 +76,10 @@ pub struct Args {
     #[arg(long, conflicts_with_all = ["source", "mirror_from"])]
     pub add_readme: bool,
 
-    /// Gitignore template(s) to seed, comma-separated (`fjo raw misc list-gitignores-templates`)
-    #[arg(long, value_name = "NAME", conflicts_with_all = ["source", "mirror_from"])]
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["source", "mirror_from"], help = concat!("Gitignore template(s) to seed, comma-separated (`", forge_core::tool!(), " raw misc list-gitignores-templates`)"))]
     pub gitignore: Option<String>,
 
-    /// Licence template to seed (`fjo raw misc list-license-templates`)
-    #[arg(long, value_name = "NAME", conflicts_with_all = ["source", "mirror_from"])]
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["source", "mirror_from"], help = concat!("Licence template to seed (`", forge_core::tool!(), " raw misc list-license-templates`)"))]
     pub license: Option<String>,
 
     /// Create from a template repository. Spelled `--from-template` because `--template` is the
@@ -89,17 +87,13 @@ pub struct Args {
     #[arg(long = "from-template", value_name = "OWNER/NAME", conflicts_with = "mirror_from")]
     pub from_template: Option<String>,
 
-    /// Create as a pull mirror of this URL. Only possible at creation time — Forgejo cannot
-    /// convert an existing repository into a pull mirror
-    #[arg(long, value_name = "URL")]
+    #[arg(long, value_name = "URL", help = concat!("Create as a pull mirror of this URL. Only possible at creation time — ", forge_core::forge!(), " cannot convert an existing repository into a pull mirror"))]
     pub mirror_from: Option<String>,
 
-    /// Git object format. Forgejo-only, and permanent
-    #[arg(long, value_name = "FORMAT", value_parser = ObjectFormatName::KNOWN.to_vec())]
+    #[arg(long, value_name = "FORMAT", value_parser = ObjectFormatName::KNOWN.to_vec(), help = concat!("Git object format. ", forge_core::forge!(), "-only, and permanent"))]
     pub object_format: Option<String>,
 
-    /// Signature trust model. Forgejo-only, and permanent
-    #[arg(long, value_name = "MODEL", value_parser = CreateRepoOptionTrustModel::KNOWN.to_vec())]
+    #[arg(long, value_name = "MODEL", value_parser = CreateRepoOptionTrustModel::KNOWN.to_vec(), help = concat!("Signature trust model. ", forge_core::forge!(), "-only, and permanent"))]
     pub trust_model: Option<String>,
 
     /// Name of the initial branch

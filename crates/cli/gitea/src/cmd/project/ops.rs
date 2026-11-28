@@ -1,37 +1,326 @@
-//! The REST operations behind `gea project`, and the title→id resolution they all need.
+//! The operations behind `fjo project`, and the title→id resolution they all need.
 //!
 //! # Why every verb resolves a title
 //!
-//! Gitea's project routes are `/projects/{id}` and `/projects/{id}/columns/{column_id}`. Nobody
-//! knows that `Roadmap` is 3 or that its `Done` column is 12, and a command that demanded those
-//! numbers would be `gea raw` with extra steps. So each verb reads the listing (or the board) and
+//! The project routes are `/projects/{id}` and, below that, a column id. Nobody knows that
+//! `Roadmap` is 3 or that its `Done` column is 12, and a command that demanded those numbers
+//! would be the raw routes with extra steps. So each verb reads the listing (or the board) and
 //! maps the name the user typed onto the id the route wants.
 //!
-//! An **ambiguous** name is refused with the matches listed, never guessed. Gitea is perfectly
-//! willing to hold two boards called `Roadmap`, exactly as it holds two milestones called `1.0`
-//! — which real testing found, and which is why `gea milestone` established this rule first.
+//! An **ambiguous** name is refused with the matches listed, never guessed. The forge is
+//! perfectly willing to hold two boards called `Roadmap`, exactly as it holds two milestones
+//! called `1.0` — which real testing found, and which is why `fjo milestone` established this
+//! rule first.
 //!
-//! # History
+//! # Two transports
 //!
-//! Gitea had no REST API for projects before 28, so this module used to drive the web routes
-//! behind the board UI with a session cookie and scrape the board's HTML. Gitea 28 added the API
-//! and this moved onto it, as `docs/layers.md` planned: the commands now need only a token, and
-//! the markup parser and its captured fixtures are gone.
+//! Forgejo has no REST API for projects, so its operations drive the web routes behind the
+//! board UI with a session cookie and scrape the board's HTML (`super::parse`). Gitea had none
+//! before 28 either and this module did the same there; Gitea 28 added the API and its
+//! operations moved onto it, as `docs/layers.md` planned: they need only a token, and build
+//! what they print from the REST types (`super::model`).
+//!
+//! The operations of the two are separate functions with the same names. What they share —
+//! finding a column by title, and computing a new column order — is at the end.
 
+#[cfg(feature = "gitea")]
 use forge_client::Api;
 use forge_core::error::{Error, ErrorKind, Result};
+#[cfg(feature = "forgejo")]
+use forge_core::http::Method;
+#[cfg(feature = "forgejo")]
+use forge_core::web::WebBody;
+#[cfg(feature = "gitea")]
 use forge_model::{
     CreateProjectColumnOption, CreateProjectOption, EditProjectColumnOption, EditProjectOption,
     EditProjectOptionState, MoveProjectColumnsOption, MoveProjectIssueOption,
 };
+#[cfg(feature = "gitea")]
 use futures::{StreamExt, TryStreamExt};
 
-use super::model::{Board, Card, Column, ProjectRef};
+#[cfg(feature = "gitea")]
+use super::Card;
+use super::{Board, Column, ProjectRef};
+#[cfg(feature = "forgejo")]
+use super::{parse_board, parse_index};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
+// ------------------------------------------------------------------ Forgejo: the web routes
+
+/// Which board tree to talk to: a repository's, or an owner's.
+///
+/// Forgejo exposes the same verbs under both `/{owner}/{repo}/projects` and
+/// `/{owner}/-/projects`, so this is the only thing that differs between them.
+#[cfg(feature = "forgejo")]
+pub struct Scope {
+    base: String,
+}
+
+#[cfg(feature = "forgejo")]
+impl Scope {
+    pub fn resolve(rt: &Runtime, globals: &GlobalOpts, owner: Option<&str>) -> Result<Self> {
+        match owner {
+            // The `-` is Forgejo's own placeholder for "this owner, not a repository".
+            Some(o) => Ok(Self { base: format!("{o}/-/projects") }),
+            None => {
+                let repo = rt.repo(globals)?;
+                Ok(Self { base: format!("{}/{}/projects", repo.slug.owner, repo.slug.name) })
+            }
+        }
+    }
+
+    pub fn index(&self) -> &str {
+        &self.base
+    }
+
+    pub fn board(&self, id: i64) -> String {
+        format!("{}/{id}", self.base)
+    }
+
+    pub fn column(&self, project: i64, column: i64) -> String {
+        format!("{}/{project}/{column}", self.base)
+    }
+}
+
+/// Every board on the index, for one state.
+#[cfg(feature = "forgejo")]
+pub async fn list(rt: &mut Runtime, scope: &Scope, state: &str) -> Result<Vec<ProjectRef>> {
+    // `all` is two requests rather than a `state=all` guess: the template offers only open and
+    // closed, and a query value Forgejo does not understand would silently return one of them.
+    let states: &[&str] = if state == "all" { &["open", "closed"] } else { &[state] };
+    let mut out = Vec::new();
+    for s in states {
+        let path = format!("{}?state={s}", scope.index());
+        let resp = crate::web::request(rt, Method::GET, &path, WebBody::None).await?;
+        out.extend(parse_index(&resp.text())?);
+    }
+    Ok(out)
+}
+
+/// The board a user named, by title or by `--id`.
+#[cfg(feature = "forgejo")]
+pub async fn find(
+    rt: &mut Runtime,
+    scope: &Scope,
+    name: &str,
+    id: Option<i64>,
+) -> Result<ProjectRef> {
+    if let Some(id) = id {
+        let all = list(rt, scope, "all").await?;
+        return all
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| not_found(&format!("no board with id {id}")));
+    }
+
+    // Closed boards are searched too: closing one must not make it unreachable, which is the
+    // rule `fjo milestone list -s all` already follows.
+    let all = list(rt, scope, "all").await?;
+    let mut hits: Vec<ProjectRef> = all.into_iter().filter(|p| p.title == name).collect();
+    match hits.len() {
+        1 => Ok(hits.remove(0)),
+        0 => Err(not_found(&format!("no board called {name:?}"))),
+        _ => {
+            let ids: Vec<String> = hits.iter().map(|p| p.id.to_string()).collect();
+            Err(Error::new(ErrorKind::Usage(format!(
+                "{} boards are called {name:?} (ids {}). Name one with --id <ID>.",
+                hits.len(),
+                ids.join(", ")
+            ))))
+        }
+    }
+}
+
+/// A board's full contents.
+#[cfg(feature = "forgejo")]
+pub async fn view(rt: &mut Runtime, scope: &Scope, id: i64) -> Result<Board> {
+    let resp = crate::web::request(rt, Method::GET, &scope.board(id), WebBody::None).await?;
+    parse_board(&resp.text())
+}
+
+#[cfg(feature = "forgejo")]
+pub async fn create(
+    rt: &mut Runtime,
+    scope: &Scope,
+    title: &str,
+    description: &str,
+    template: &str,
+) -> Result<()> {
+    // Lowercase field names, and `card_type` "images_and_text" to match what the web UI creates
+    // -- the names established by driving a real instance, not by reading the Go structs, whose
+    // field names are NOT what the form binding reads. Since Forgejo 17 both types are strings
+    // the project service validates (`text_only`/`images_and_text`, and the template names in
+    // `Template::wire`); an absent or numeric card type fails that validation as a 500.
+    let form = vec![
+        ("title".to_owned(), title.to_owned()),
+        ("content".to_owned(), description.to_owned()),
+        ("template_type".to_owned(), template.to_owned()),
+        ("card_type".to_owned(), "images_and_text".to_owned()),
+    ];
+    let path = format!("{}/new", scope.index());
+    expect_ok(rt, Method::POST, &path, WebBody::Form(form)).await
+}
+
+#[cfg(feature = "forgejo")]
+pub async fn set_state(rt: &mut Runtime, scope: &Scope, id: i64, action: &str) -> Result<()> {
+    let path = format!("{}/{action}", scope.board(id));
+    expect_ok(rt, Method::POST, &path, WebBody::None).await
+}
+
+#[cfg(feature = "forgejo")]
+pub async fn add_column(
+    rt: &mut Runtime,
+    scope: &Scope,
+    id: i64,
+    title: &str,
+    color: &str,
+) -> Result<()> {
+    let form = vec![
+        ("title".to_owned(), title.to_owned()),
+        ("sorting".to_owned(), "0".to_owned()),
+        ("color".to_owned(), color.to_owned()),
+    ];
+    expect_ok(rt, Method::POST, &scope.board(id), WebBody::Form(form)).await
+}
+
+#[cfg(feature = "forgejo")]
+pub async fn edit_column(
+    rt: &mut Runtime,
+    scope: &Scope,
+    id: i64,
+    column: &Column,
+    title: &str,
+    color: &str,
+) -> Result<()> {
+    // `sorting` is sent back as it was. The form takes all three fields, so omitting it would
+    // renumber the column to 0 and silently move it to the front -- an edit of the title
+    // quietly reordering the board is the kind of surprise that erodes trust in a tool.
+    let form = vec![
+        ("title".to_owned(), title.to_owned()),
+        ("sorting".to_owned(), column.sorting.to_string()),
+        ("color".to_owned(), color.to_owned()),
+    ];
+    expect_ok(rt, Method::PUT, &scope.column(id, column.id), WebBody::Form(form)).await
+}
+
+/// Write a new column order for a whole board.
+#[cfg(feature = "forgejo")]
+pub async fn reorder_columns(
+    rt: &mut Runtime,
+    scope: &Scope,
+    id: i64,
+    ordered: &[i64],
+) -> Result<()> {
+    let columns: Vec<serde_json::Value> = ordered
+        .iter()
+        .enumerate()
+        .map(|(i, cid)| serde_json::json!({ "columnID": cid, "sorting": i }))
+        .collect();
+    let body = serde_json::to_vec(&serde_json::json!({ "columns": columns }))
+        .map_err(|e| Error::new(ErrorKind::Usage(format!("could not build the reorder: {e}"))))?;
+    let path = format!("{}/move", scope.board(id));
+    expect_ok(rt, Method::POST, &path, WebBody::Json(body)).await
+}
+
+#[cfg(feature = "forgejo")]
+pub async fn delete_column(
+    rt: &mut Runtime,
+    scope: &Scope,
+    id: i64,
+    column: &Column,
+) -> Result<()> {
+    // Checked here rather than left to the server. Forgejo refuses this with a bare
+    // `errors.New`, which `ctx.ServerError` renders as a 500 with no message -- so a user who
+    // tried it got "500 Internal Server Error" for a mistake they could have fixed instantly.
+    if column.default {
+        return Err(Error::new(ErrorKind::Usage(format!(
+            "{:?} is the board's default column, where issues land when no column is given, and \
+             Forgejo will not delete it. Make another column the default first.",
+            column.title
+        ))));
+    }
+    let sent = expect_ok(rt, Method::DELETE, &scope.column(id, column.id), WebBody::None).await;
+    // Forgejo answers this refusal with a 500 carrying no message, so if one arrives anyway --
+    // the `default` flag above is read from an absence in the template and may not survive every
+    // layout -- say what it almost certainly means rather than relaying "500".
+    sent.map_err(|e| {
+        if e.to_string().contains("500") {
+            return Error::new(ErrorKind::Usage(format!(
+                "Forgejo refused to delete {:?} and gave no reason (it answers a 500 here). The \
+                 usual cause is that this is the board's default column, which it will not \
+                 delete; make another column the default first.",
+                column.title
+            )));
+        }
+        e
+    })
+}
+
+/// Put issues on a board. They land in its default column.
+#[cfg(feature = "forgejo")]
+pub async fn add_cards(
+    rt: &mut Runtime,
+    scope: &Scope,
+    project: i64,
+    issues: &[i64],
+) -> Result<()> {
+    // A single comma-joined field, not repeated parameters -- verified against a real instance.
+    let joined = issues.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+    let base = scope.index().trim_end_matches("/projects");
+    let path = format!("{base}/issues/projects?id={project}");
+    expect_ok(rt, Method::POST, &path, WebBody::Form(vec![("issue_ids".to_owned(), joined)])).await
+}
+
+/// Move issues into a column.
+///
+/// `ids` are **internal database ids**, not per-repo issue numbers. They are equal in a
+/// repository whose issues were all created in it and diverge as soon as one is transferred, and
+/// a move posted with the wrong one silently targets a different issue.
+#[cfg(feature = "forgejo")]
+pub async fn move_cards(
+    rt: &mut Runtime,
+    scope: &Scope,
+    project: i64,
+    column: i64,
+    ids: &[i64],
+) -> Result<()> {
+    let issues: Vec<serde_json::Value> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| serde_json::json!({ "issueID": id, "sorting": i }))
+        .collect();
+    let body = serde_json::to_vec(&serde_json::json!({ "issues": issues }))
+        .map_err(|e| Error::new(ErrorKind::Usage(format!("could not build the move: {e}"))))?;
+    let path = format!("{}/move", scope.column(project, column));
+    expect_ok(rt, Method::POST, &path, WebBody::Json(body)).await
+}
+
+/// Send, and turn anything that is not a success into an error.
+///
+/// Web routes answer a refused write with a JSON `{"message": …}` and a 4xx, or with a redirect
+/// back to the page. Neither is an `Err` from the transport's point of view, so without this a
+/// failed write would look exactly like a successful one.
+#[cfg(feature = "forgejo")]
+async fn expect_ok(rt: &mut Runtime, method: Method, path: &str, body: WebBody) -> Result<()> {
+    let resp = crate::web::request(rt, method, path, body).await?;
+    if resp.status.is_success() || resp.status.is_redirection() {
+        return Ok(());
+    }
+    let said = serde_json::from_slice::<serde_json::Value>(&resp.body)
+        .ok()
+        .and_then(|v| v["message"].as_str().map(str::to_owned));
+    Err(Error::new(ErrorKind::Usage(match said {
+        Some(m) => format!("Forgejo refused that: {m}"),
+        None => format!("Forgejo answered {} to {path}", resp.status),
+    })))
+}
+
+// --------------------------------------------------------------------- Gitea: the REST API
+
 /// The most boards, columns or cards one listing is drained to. A board with more than this is
 /// not something a terminal table serves, and an unbounded walk is a hang waiting to happen.
+#[cfg(feature = "gitea")]
 const RESOLVE_CAP: usize = 1000;
 
 /// Whose boards: a repository's, an organization's, the signed-in user's, or — read-only —
@@ -40,6 +329,7 @@ const RESOLVE_CAP: usize = 1000;
 /// Gitea serves the same API under `/repos/{o}/{r}/projects`, `/orgs/{org}/projects` and
 /// `/user/projects`. A user's boards can be *managed* only by that user, through `/user`;
 /// anyone else gets the public listing at `/users/{u}/projects` and nothing more.
+#[cfg(feature = "gitea")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
     Repo { owner: String, repo: String },
@@ -48,6 +338,7 @@ pub enum Scope {
     User(String),
 }
 
+#[cfg(feature = "gitea")]
 impl Scope {
     /// `--owner` names an organization or a user, and the API addresses the two differently,
     /// so which one it is gets asked rather than assumed.
@@ -80,6 +371,7 @@ impl Scope {
 /// The three route families take the same arguments after their owner prefix, and the
 /// generated user methods are the repository ones with a `current_` prefix, so one macro keeps
 /// each operation written once rather than three times.
+#[cfg(feature = "gitea")]
 macro_rules! at {
     ($api:expr, $scope:expr, $repo_fn:ident / $user_fn:ident ( $($arg:expr),* $(,)? )) => {
         match $scope {
@@ -92,6 +384,7 @@ macro_rules! at {
 }
 
 /// The same, for the streaming listings, which are collected rather than awaited.
+#[cfg(feature = "gitea")]
 macro_rules! all {
     ($api:expr, $scope:expr, $repo_fn:ident / $user_fn:ident ( $($arg:expr),* $(,)? )) => {
         match $scope {
@@ -113,6 +406,7 @@ macro_rules! all {
 }
 
 /// Every board in one state.
+#[cfg(feature = "gitea")]
 pub async fn list(api: &Api, scope: &Scope, state: &str) -> Result<Vec<ProjectRef>> {
     let state = Some(state.to_owned());
     let boards: Vec<forge_model::Project> = match scope {
@@ -138,6 +432,7 @@ pub async fn list(api: &Api, scope: &Scope, state: &str) -> Result<Vec<ProjectRe
 }
 
 /// The board a user named, by title or by `--id`.
+#[cfg(feature = "gitea")]
 pub async fn find(api: &Api, scope: &Scope, name: &str, id: Option<i64>) -> Result<ProjectRef> {
     // Closed boards are searched too: closing one must not make it unreachable, which is the
     // rule `gea milestone list -s all` already follows.
@@ -164,6 +459,7 @@ pub async fn find(api: &Api, scope: &Scope, name: &str, id: Option<i64>) -> Resu
 }
 
 /// A board's full contents: its columns in order, and each column's cards.
+#[cfg(feature = "gitea")]
 pub async fn view(api: &Api, scope: &Scope, board: &ProjectRef) -> Result<Board> {
     let mut columns: Vec<forge_model::ProjectColumn> =
         all!(api, scope, list_project_columns / current_list_project_columns(board.id))?;
@@ -180,27 +476,7 @@ pub async fn view(api: &Api, scope: &Scope, board: &ProjectRef) -> Result<Board>
     Ok(Board { id: board.id, title: board.title.clone(), columns: out })
 }
 
-/// A column on a board, by title.
-pub fn column_of(board: &Board, name: &str) -> Result<i64> {
-    let hits: Vec<&Column> = board.columns.iter().filter(|c| c.title == name).collect();
-    match hits.len() {
-        1 => Ok(hits[0].id),
-        0 => {
-            let have: Vec<&str> = board.columns.iter().map(|c| c.title.as_str()).collect();
-            Err(not_found(&format!(
-                "no column called {name:?} on {:?}. It has: {}",
-                board.title,
-                have.join(", ")
-            )))
-        }
-        _ => Err(Error::new(ErrorKind::Usage(format!(
-            "{} columns on {:?} are called {name:?}; rename one",
-            hits.len(),
-            board.title
-        )))),
-    }
-}
-
+#[cfg(feature = "gitea")]
 pub async fn create(
     api: &Api,
     scope: &Scope,
@@ -221,6 +497,7 @@ pub async fn create(
     Ok(made.into())
 }
 
+#[cfg(feature = "gitea")]
 pub async fn set_state(api: &Api, scope: &Scope, id: i64, closed: bool) -> Result<()> {
     let state = if closed { EditProjectOptionState::Closed } else { EditProjectOptionState::Open };
     let body = EditProjectOption { state: Some(state), ..Default::default() };
@@ -228,10 +505,12 @@ pub async fn set_state(api: &Api, scope: &Scope, id: i64, closed: bool) -> Resul
     Ok(())
 }
 
+#[cfg(feature = "gitea")]
 pub async fn delete(api: &Api, scope: &Scope, id: i64) -> Result<()> {
     at!(api, scope, delete_project / current_delete_project(id))
 }
 
+#[cfg(feature = "gitea")]
 pub async fn add_column(api: &Api, scope: &Scope, id: i64, title: &str, color: &str) -> Result<()> {
     let body = CreateProjectColumnOption {
         title: title.to_owned(),
@@ -244,6 +523,7 @@ pub async fn add_column(api: &Api, scope: &Scope, id: i64, title: &str, color: &
 
 /// Rename or recolour a column. The body is a partial update, so only what changes is sent and
 /// the column's position is left alone.
+#[cfg(feature = "gitea")]
 pub async fn edit_column(
     api: &Api,
     scope: &Scope,
@@ -263,11 +543,13 @@ pub async fn edit_column(
 }
 
 /// Write a new column order for a whole board.
+#[cfg(feature = "gitea")]
 pub async fn reorder_columns(api: &Api, scope: &Scope, id: i64, ordered: &[i64]) -> Result<()> {
     let body = MoveProjectColumnsOption { column_ids: ordered.to_vec() };
     at!(api, scope, move_project_columns / current_move_project_columns(id, &body))
 }
 
+#[cfg(feature = "gitea")]
 pub async fn delete_column(api: &Api, scope: &Scope, id: i64, column: &Column) -> Result<()> {
     // Checked here rather than left to the server, so the refusal says what to do about it.
     if column.default {
@@ -285,6 +567,7 @@ pub async fn delete_column(api: &Api, scope: &Scope, id: i64, column: &Column) -
 /// Unlike the web route this replaced, which *set* an issue's whole collection of boards and so
 /// had to be sent the ones it was already on, the API adds one placement and leaves the issue's
 /// other boards alone.
+#[cfg(feature = "gitea")]
 pub async fn add_card(api: &Api, scope: &Scope, id: i64, column: i64, issue: i64) -> Result<()> {
     at!(
         api,
@@ -294,12 +577,14 @@ pub async fn add_card(api: &Api, scope: &Scope, id: i64, column: i64, issue: i64
 }
 
 /// Move an issue that is already on a board into another of its columns.
+#[cfg(feature = "gitea")]
 pub async fn move_card(api: &Api, scope: &Scope, id: i64, column: i64, issue: i64) -> Result<()> {
     let body = MoveProjectIssueOption { column_id: column, sorting: None };
     at!(api, scope, move_project_issue / current_move_project_issue(id, issue, &body))
 }
 
 /// The column an issue lands in when none is named: the board's default, as in the web UI.
+#[cfg(feature = "gitea")]
 pub fn default_column(board: &Board) -> Result<i64> {
     board
         .columns
@@ -315,6 +600,7 @@ pub fn default_column(board: &Board) -> Result<i64> {
         })
 }
 
+#[cfg(feature = "gitea")]
 fn read_only(user: &str) -> Error {
     Error::new(ErrorKind::Usage(format!(
         "{user} is another user, and Gitea lets only a user manage their own boards. Their boards \
@@ -322,8 +608,32 @@ fn read_only(user: &str) -> Error {
     )))
 }
 
+#[cfg(feature = "gitea")]
 fn is_not_found(e: &Error) -> bool {
     matches!(e.kind(), ErrorKind::ResourceNotFound { .. } | ErrorKind::RouteNotFound { .. })
+}
+
+// ----------------------------------------------------------------------------------- shared
+
+/// A column on a board, by title.
+pub fn column_of(board: &Board, name: &str) -> Result<i64> {
+    let hits: Vec<&Column> = board.columns.iter().filter(|c| c.title == name).collect();
+    match hits.len() {
+        1 => Ok(hits[0].id),
+        0 => {
+            let have: Vec<&str> = board.columns.iter().map(|c| c.title.as_str()).collect();
+            Err(not_found(&format!(
+                "no column called {name:?} on {:?}. It has: {}",
+                board.title,
+                have.join(", ")
+            )))
+        }
+        _ => Err(Error::new(ErrorKind::Usage(format!(
+            "{} columns on {:?} are called {name:?}; rename one",
+            hits.len(),
+            board.title
+        )))),
+    }
 }
 
 /// Where a column should end up.
@@ -382,7 +692,7 @@ fn not_found(msg: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::project::model::Column;
+    use crate::cmd::project::Column;
 
     fn board() -> Vec<Column> {
         ["Backlog", "To Do", "Doing", "Done"]

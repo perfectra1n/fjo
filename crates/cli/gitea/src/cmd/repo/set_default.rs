@@ -1,18 +1,18 @@
-//! `gea repo set-default` — write down which remote is *the* repository.
+//! `fjo repo set-default` — write down which remote is *the* repository.
 //!
-//! Repository resolution scores remote names (`upstream` 3, `gitea`/`codeberg` 2, `origin` 1) and
+//! Repository resolution scores remote names (`upstream` 3, `forgejo`/`codeberg` 2, `origin` 1) and
 //! a tie at the top is [`ErrorKind::AmbiguousRemote`], which names the candidates and stops. This
 //! command is the answer to that error, and to its opposite: a checkout where the *highest*-scoring
 //! remote is not the one you mean.
 //!
-//! What it writes is git config `remote.<name>.gea-resolved`, namespaced per remote exactly as
+//! What it writes is git config `remote.<name>.fjo-resolved`, namespaced per remote exactly as
 //! `gh` namespaces `gh-resolved`, so both tools live in one clone without fighting. Three values:
 //!
 //! | value | meaning |
 //! | --- | --- |
 //! | `base` | this remote's URL *is* the repository |
 //! | `owner/name` or `host/owner/name` | the repository, named directly — no URL parsing at all |
-//! | `NONE` | stop asking: this checkout has no Gitea repository |
+//! | `NONE` | stop asking: this checkout has no Forgejo repository |
 //!
 //! The middle form is the escape hatch that matters. A remote written through an SSH alias
 //! (`git@work-forge:whatever/thing.git`) cannot be parsed into a host and a slug by anything, and
@@ -29,24 +29,24 @@ use forge_core::{Error, ErrorKind, Result};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
+use forge_core::identity::TOOL;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Set the default repository for this checkout.
 
 Overrides automatic remote selection. Without an argument, prompts for a
 repository. The picker also lets you disable automatic selection for this checkout.
 
-  gea repo set-default --view
-  gea repo set-default gitea/gitea
-  gea repo set-default --unset")]
+  ", forge_core::tool!(), " repo set-default --view
+  ", forge_core::tool!(), " repo set-default ", forge_core::forge_lower!(), "/", forge_core::forge_lower!(), "
+  ", forge_core::tool!(), " repo set-default --unset"))]
 pub struct Args {
     /// The repository to record. It should be one this checkout has a remote for
     #[arg(value_name = "REPOSITORY")]
     pub repo: Option<String>,
 
-    /// Print what gea currently resolves, and why
-    #[arg(long, conflicts_with_all = ["unset", "repo"])]
+    #[arg(long, conflicts_with_all = ["unset", "repo"], help = concat!("Print what ", forge_core::tool!(), " currently resolves, and why"))]
     pub view: bool,
 
     /// Forget every recorded choice in this checkout
@@ -100,7 +100,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 /// `--view`: what is resolved, and which rule produced it.
 ///
-/// The `source` line is the point. "gea is talking to them/proj" invites the question "why?", and
+/// The `source` line is the point. "fjo is talking to them/proj" invites the question "why?", and
 /// `RepoSource` already knows the answer — `-R`, an environment variable, this very config key, or
 /// remote-name scoring with the score it won by.
 fn view(rt: &Runtime, globals: &GlobalOpts) -> Result<()> {
@@ -179,16 +179,20 @@ pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) ->
 
 /// The picker. The last entry is `NONE`, which is not padding.
 ///
-/// Without it, a user in a checkout with no Gitea remote is asked the same unanswerable question
+/// Without it, a user in a checkout with no Forgejo remote is asked the same unanswerable question
 /// on every command. `NONE` is a real answer, the resolver honours it by stopping rather than
 /// falling through to scoring, and its error then says "you opted out for this remote" instead of
 /// re-listing the same candidates.
 fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
     if !support::can_prompt(rt) {
         return Err(Error::new(ErrorKind::Usage(
-            "there is no terminal to show a picker on; name the repository \
-             (`gea repo set-default owner/name`), or use --view / --unset"
-                .to_owned(),
+            concat!(
+                "there is no terminal to show a picker on; name the repository \
+             (`",
+                forge_core::tool!(),
+                " repo set-default owner/name`), or use --view / --unset"
+            )
+            .to_owned(),
         )));
     }
     if candidates.is_empty() {
@@ -198,8 +202,10 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
     let mut labels: Vec<String> = candidates.iter().map(Candidate::label).collect();
     labels.push("none (disable automatic repository selection)".to_owned());
 
-    let chosen =
-        support::interact::select("Which repository should gea commands act on?", &labels)?;
+    let chosen = support::interact::select(
+        concat!("Which repository should ", forge_core::tool!(), " commands act on?"),
+        &labels,
+    )?;
     if chosen == candidates.len() {
         // On the best-scoring remote, because that is the first one the resolver looks at, and an
         // opt-out the resolver reaches only after scoring would not stop anything.
@@ -207,7 +213,7 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
         support::note(
             rt.term(),
             &format!(
-                "recorded {RESOLVED_NONE} on remote {}; gea will stop guessing here",
+                "recorded {RESOLVED_NONE} on remote {}; {TOOL} will stop guessing here",
                 candidates[0].remote
             ),
         );
@@ -216,7 +222,7 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
     match &candidates[chosen].slug {
         Some(slug) => record(rt, candidates, slug),
         None => Err(Error::new(ErrorKind::Usage(format!(
-            "remote {} ({}) does not identify a repository on {}. Run `gea repo set-default owner/name`.",
+            "remote {} ({}) does not identify a repository on {}. Run `{TOOL} repo set-default owner/name`.",
             candidates[chosen].remote,
             candidates[chosen].url,
             rt.host()
@@ -276,9 +282,9 @@ mod tests {
             args: Args,
         }
         for words in [
-            &["gea", "--view", "--unset"][..],
-            &["gea", "--view", "o/r"][..],
-            &["gea", "--unset", "o/r"][..],
+            &["fjo", "--view", "--unset"][..],
+            &["fjo", "--view", "o/r"][..],
+            &["fjo", "--unset", "o/r"][..],
         ] {
             assert!(<Harness as clap::Parser>::try_parse_from(words).is_err(), "{words:?}");
         }

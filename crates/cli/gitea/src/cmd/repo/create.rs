@@ -1,4 +1,4 @@
-//! `gea repo create` — the only place three irreversible Gitea choices can be made.
+//! `fjo repo create` — the only place three irreversible Forgejo choices can be made.
 //!
 //! `--mirror-from`, `--object-format` and `--trust-model` are all **creation-time only**:
 //! `PATCH /repos/{owner}/{repo}` cannot turn an ordinary repository into a pull mirror, cannot
@@ -29,16 +29,16 @@ use crate::runtime::Runtime;
 const VISIBILITY: &[&str] = &["Public", "Private"];
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Create a repository.
 
 Choose --public or --private, or answer the visibility prompt.
 --mirror-from, --object-format, and --trust-model can only be set at creation.
 
-  gea repo create my-thing --private --add-readme --license MIT
-  gea repo create acme/service --public --clone
-  gea repo create --source . --push --private
-  gea repo create backup --private --mirror-from https://github.com/o/r")]
+  ", forge_core::tool!(), " repo create my-thing --private --add-readme --license MIT
+  ", forge_core::tool!(), " repo create acme/service --public --clone
+  ", forge_core::tool!(), " repo create --source . --push --private
+  ", forge_core::tool!(), " repo create backup --private --mirror-from https://github.com/o/r"))]
 pub struct Args {
     /// `owner/name`, or a bare name in your own account
     #[arg(value_name = "OWNER/NAME")]
@@ -76,12 +76,10 @@ pub struct Args {
     #[arg(long, conflicts_with_all = ["source", "mirror_from"])]
     pub add_readme: bool,
 
-    /// Gitignore template(s) to seed, comma-separated (`gea raw misc list-gitignores-templates`)
-    #[arg(long, value_name = "NAME", conflicts_with_all = ["source", "mirror_from"])]
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["source", "mirror_from"], help = concat!("Gitignore template(s) to seed, comma-separated (`", forge_core::tool!(), " raw misc list-gitignores-templates`)"))]
     pub gitignore: Option<String>,
 
-    /// Licence template to seed (`gea raw misc list-license-templates`)
-    #[arg(long, value_name = "NAME", conflicts_with_all = ["source", "mirror_from"])]
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["source", "mirror_from"], help = concat!("Licence template to seed (`", forge_core::tool!(), " raw misc list-license-templates`)"))]
     pub license: Option<String>,
 
     /// Create from a template repository. Spelled `--from-template` because `--template` is the
@@ -89,17 +87,13 @@ pub struct Args {
     #[arg(long = "from-template", value_name = "OWNER/NAME", conflicts_with = "mirror_from")]
     pub from_template: Option<String>,
 
-    /// Create as a pull mirror of this URL. Only possible at creation time — Gitea cannot
-    /// convert an existing repository into a pull mirror
-    #[arg(long, value_name = "URL")]
+    #[arg(long, value_name = "URL", help = concat!("Create as a pull mirror of this URL. Only possible at creation time — ", forge_core::forge!(), " cannot convert an existing repository into a pull mirror"))]
     pub mirror_from: Option<String>,
 
-    /// Git object format. Gitea-only, and permanent
-    #[arg(long, value_name = "FORMAT", value_parser = ObjectFormatName::KNOWN.to_vec())]
+    #[arg(long, value_name = "FORMAT", value_parser = ObjectFormatName::KNOWN.to_vec(), help = concat!("Git object format. ", forge_core::forge!(), "-only, and permanent"))]
     pub object_format: Option<String>,
 
-    /// Signature trust model. Gitea-only, and permanent
-    #[arg(long, value_name = "MODEL", value_parser = CreateRepoOptionTrustModel::KNOWN.to_vec())]
+    #[arg(long, value_name = "MODEL", value_parser = CreateRepoOptionTrustModel::KNOWN.to_vec(), help = concat!("Signature trust model. ", forge_core::forge!(), "-only, and permanent"))]
     pub trust_model: Option<String>,
 
     /// Name of the initial branch
@@ -169,7 +163,7 @@ async fn create(rt: &Runtime, api: &Api, args: &Args) -> Result<Repository> {
     let body = repo_option(args, &slug.name, private);
     // The owner decides the endpoint: `POST /user/repos` for your own account, `POST /orgs/{org}/
     // repos` for anyone else's. Asking who we are costs one request and is only paid when an
-    // owner was actually named — `gea repo create thing` never reaches this branch.
+    // owner was actually named — `fjo repo create thing` never reaches this branch.
     let named_owner = args.name.as_deref().and_then(super::split_owner).map(|(owner, _)| owner);
     if let Some(owner) = named_owner
         && owner != support::me(api).await?
@@ -185,7 +179,7 @@ async fn create(rt: &Runtime, api: &Api, args: &Args) -> Result<Repository> {
 /// thing that is easy to get wrong and impossible to notice, because the repository is created
 /// either way — just empty.
 pub(crate) fn repo_option(args: &Args, name: &str, private: bool) -> CreateRepoOption {
-    // Gitea only writes a README, a .gitignore or a LICENSE when `auto_init` is set, and it
+    // Forgejo only writes a README, a .gitignore or a LICENSE when `auto_init` is set, and it
     // ignores those three fields entirely without it. So asking for any of them implies it;
     // otherwise `--license MIT` would be accepted and produce a repository with no licence.
     let seeded = args.add_readme || args.gitignore.is_some() || args.license.is_some();
@@ -194,7 +188,7 @@ pub(crate) fn repo_option(args: &Args, name: &str, private: bool) -> CreateRepoO
         description: args.description.clone(),
         private: Some(private),
         auto_init: Some(seeded),
-        // The name of the README *template*, not a filename. Gitea rejects `auto_init` with an
+        // The name of the README *template*, not a filename. Forgejo rejects `auto_init` with an
         // empty one.
         readme: seeded.then(|| "Default".to_owned()),
         gitignores: args.gitignore.clone(),
@@ -334,16 +328,16 @@ mod tests {
     }
 
     /// Bug this prevents: `--license MIT` being accepted and producing a repository with no
-    /// LICENSE file, because Gitea ignores `license` unless `auto_init` is also set. The
+    /// LICENSE file, because Forgejo ignores `license` unless `auto_init` is also set. The
     /// repository is created either way, so nothing fails — the licence is just missing.
     #[test]
     fn asking_for_a_licence_turns_on_auto_init() {
-        let args = parse(&["gea", "thing", "--private", "--license", "MIT"]);
+        let args = parse(&["fjo", "thing", "--private", "--license", "MIT"]);
         let body = repo_option(&args, "thing", true);
         assert_eq!(
             body.auto_init,
             Some(true),
-            "license without auto_init is silently dropped by Gitea"
+            "license without auto_init is silently dropped by Forgejo"
         );
         assert_eq!(body.license.as_deref(), Some("MIT"));
         assert_eq!(
@@ -356,7 +350,7 @@ mod tests {
         // *omitted* rather than sent as `""`: an unset flag is not a value, and every
         // `Some(String::new())` in a request body is one more way to overwrite something by
         // accident — the whole point of the `skip_serializing_if` the model already carries.
-        let args = parse(&["gea", "thing", "--private"]);
+        let args = parse(&["fjo", "thing", "--private"]);
         let body = repo_option(&args, "thing", true);
         assert_eq!(body.auto_init, Some(false));
         assert_eq!(body.readme, None);
@@ -365,18 +359,18 @@ mod tests {
     #[test]
     fn a_gitignore_or_readme_also_turns_on_auto_init() {
         for words in [
-            &["gea", "t", "--public", "--add-readme"][..],
-            &["gea", "t", "--public", "--gitignore", "Rust"][..],
+            &["fjo", "t", "--public", "--add-readme"][..],
+            &["fjo", "t", "--public", "--gitignore", "Rust"][..],
         ] {
             assert_eq!(repo_option(&parse(words), "t", false).auto_init, Some(true), "{words:?}");
         }
     }
 
-    /// The two Gitea-only permanent choices must reach the wire as the API's own strings.
+    /// The two Forgejo-only permanent choices must reach the wire as the API's own strings.
     #[test]
     fn object_format_and_trust_model_round_trip() {
         let args = parse(&[
-            "gea",
+            "fjo",
             "t",
             "--public",
             "--object-format",
@@ -395,9 +389,9 @@ mod tests {
     #[test]
     fn mirror_from_refuses_the_flags_it_cannot_honour() {
         for words in [
-            &["gea", "t", "--public", "--mirror-from", "https://x/y", "--license", "MIT"][..],
-            &["gea", "t", "--public", "--mirror-from", "https://x/y", "--add-readme"][..],
-            &["gea", "t", "--public", "--mirror-from", "https://x/y", "--from-template", "a/b"][..],
+            &["fjo", "t", "--public", "--mirror-from", "https://x/y", "--license", "MIT"][..],
+            &["fjo", "t", "--public", "--mirror-from", "https://x/y", "--add-readme"][..],
+            &["fjo", "t", "--public", "--mirror-from", "https://x/y", "--from-template", "a/b"][..],
         ] {
             assert!(Harness::try_parse_from(words).is_err(), "{words:?} should be refused");
         }
@@ -406,11 +400,11 @@ mod tests {
     /// `--push` without `--source` has nothing to push, and accepting it would do nothing.
     #[test]
     fn push_requires_a_source() {
-        assert!(Harness::try_parse_from(["gea", "t", "--public", "--push"]).is_err());
+        assert!(Harness::try_parse_from(["fjo", "t", "--public", "--push"]).is_err());
     }
 
     #[test]
     fn public_and_private_are_mutually_exclusive() {
-        assert!(Harness::try_parse_from(["gea", "t", "--public", "--private"]).is_err());
+        assert!(Harness::try_parse_from(["fjo", "t", "--public", "--private"]).is_err());
     }
 }

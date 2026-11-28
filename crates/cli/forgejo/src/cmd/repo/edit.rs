@@ -31,17 +31,18 @@ use forge_model::{EditRepoOption, Repository};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
+use forge_core::identity::{FORGE, TOOL};
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Change repository settings.
 
 Only specified settings are changed. Use paired flags such as --enable-issues
 and --disable-issues to turn features on or off.
 
-  fjo repo edit --description 'A thing that does things'
-  fjo repo edit --default-branch main --delete-branch-on-merge
-  fjo repo edit them/proj --visibility private --disable-wiki")]
+  ", forge_core::tool!(), " repo edit --description 'A thing that does things'
+  ", forge_core::tool!(), " repo edit --default-branch main --delete-branch-on-merge
+  ", forge_core::tool!(), " repo edit them/proj --visibility private --disable-wiki"))]
 pub struct Args {
     /// `owner/name`, a bare name in your own account, or a URL
     #[arg(value_name = "REPOSITORY")]
@@ -63,8 +64,7 @@ pub struct Args {
     #[arg(long, value_name = "WHEN", value_parser = ["public", "private"])]
     pub visibility: Option<String>,
 
-    /// Merge style Forgejo offers first
-    #[arg(long, value_name = "STYLE", value_parser = MERGE_STYLES.to_vec())]
+    #[arg(long, value_name = "STYLE", value_parser = MERGE_STYLES.to_vec(), help = concat!("Merge style ", forge_core::forge!(), " offers first"))]
     pub default_merge_style: Option<String>,
 
     /// Delete the head branch after a merge, by default
@@ -96,11 +96,9 @@ pub struct Args {
     #[arg(long)]
     pub disable_pull_requests: bool,
 
-    /// Turn Forgejo Actions on
-    #[arg(long, conflicts_with = "disable_actions")]
+    #[arg(long, conflicts_with = "disable_actions", help = concat!("Turn ", forge_core::forge!(), " Actions on"))]
     pub enable_actions: bool,
-    /// Turn Forgejo Actions off
-    #[arg(long)]
+    #[arg(long, help = concat!("Turn ", forge_core::forge!(), " Actions off"))]
     pub disable_actions: bool,
 
     /// Turn releases on
@@ -136,13 +134,13 @@ const MERGE_STYLES: &[&str] = &[
 ];
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Rename a repository.
 
-Git remotes are not updated. Forgejo redirects the old repository path.
+Git remotes are not updated. ", forge_core::forge!(), " redirects the old repository path.
 
-  fjo repo rename better-name
-  fjo repo rename them/proj new-name")]
+  ", forge_core::tool!(), " repo rename better-name
+  ", forge_core::tool!(), " repo rename them/proj new-name"))]
 pub struct RenameArgs {
     /// The new name. With two arguments, the first is the repository to rename
     #[arg(value_name = "NEW-NAME")]
@@ -183,7 +181,7 @@ pub fn run_rename(globals: &GlobalOpts, args: &RenameArgs) -> Result<()> {
     };
     if name.contains('/') {
         return Err(Error::new(ErrorKind::Usage(format!(
-            "repository name {name:?} cannot contain '/'. To change owners, use `fjo transfer`."
+            "repository name {name:?} cannot contain '/'. To change owners, use `{TOOL} transfer`."
         ))));
     }
     crate::runtime::block_on(async move {
@@ -195,7 +193,7 @@ pub fn run_rename(globals: &GlobalOpts, args: &RenameArgs) -> Result<()> {
         support::note(
             rt.term(),
             &format!(
-                "Renamed {slug} to {}; Forgejo redirects the old path, so existing clones keep \
+                "Renamed {slug} to {}; {FORGE} redirects the old path, so existing clones keep \
                  working",
                 updated.full_name
             ),
@@ -240,7 +238,12 @@ pub(crate) fn build(args: &Args) -> Result<EditRepoOption> {
 
     if body == EditRepoOption::default() {
         return Err(Error::new(ErrorKind::Usage(
-            "no changes specified; see `fjo repo edit --help` for settings".to_owned(),
+            concat!(
+                "no changes specified; see `",
+                forge_core::tool!(),
+                " repo edit --help` for settings"
+            )
+            .to_owned(),
         )));
     }
     Ok(body)
@@ -376,7 +379,7 @@ mod tests {
     fn a_new_name_with_a_slash_is_refused_with_the_right_advice() {
         let args = RenameArgs { first: "other/thing".to_owned(), second: None };
         let e = run_rename(&GlobalOpts::default(), &args).unwrap_err();
-        assert!(e.to_string().contains("fjo transfer"), "{e}");
+        assert!(e.to_string().contains(concat!(forge_core::tool!(), " transfer")), "{e}");
         assert_eq!(e.exit_code(), 2);
     }
 }
