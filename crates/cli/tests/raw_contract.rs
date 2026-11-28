@@ -3,7 +3,7 @@
 //!
 //! # What this is for
 //!
-//! `cli.rs` proves all 506 operations *build* a clap tree and render help. That catches the
+//! `cli.rs` proves every operation *builds* a clap tree and renders help. That catches the
 //! crash-shaped failures (a duplicate long name is a clap `panic!`) and nothing else: a command
 //! can build perfectly, parse perfectly, and still send `?per-page=50` instead of `?limit=50`,
 //! or `contents/src%2Fmain.rs` instead of `contents/src/main.rs`. Those are silent wrong-request
@@ -15,7 +15,7 @@
 //! the composed request is the one the metadata describes — method, rendered path, per-parameter
 //! encoding, query keys, body JSON types, content type.
 //!
-//! # Why it can afford to do that 506 times
+//! # Why it can afford to do that for every operation
 //!
 //! [`forge_raw::bind`] is pure: `ArgMatches` in, `PlannedRequest` out, no socket, no filesystem,
 //! no subprocess. The whole loop is string work, which is what makes exhaustive coverage cost

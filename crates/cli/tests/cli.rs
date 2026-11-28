@@ -72,7 +72,7 @@ fn help_names_all_three_layers() {
         .success()
         .stdout(contains("api"))
         // `raw` is only *built* when `peek` sees it, so it has to be listed by the derive tree
-        // as well or 506 operations are invisible to anyone reading `--help`.
+        // as well or hundreds of operations are invisible to anyone reading `--help`.
         .stdout(contains("raw"));
 }
 
@@ -258,7 +258,7 @@ fn a_broken_jq_expression_is_a_usage_error_before_any_request() {
     cmd(dir.path()).args(["api", "user", "--jq", ".["]).assert().code(2);
 }
 
-/// `fjo raw search` is the only answer to "506 commands are undiscoverable", so it has to work
+/// `fjo raw search` is the only answer to "hundreds of commands are undiscoverable", so it has to work
 /// with no configuration at all.
 #[test]
 fn search_finds_an_operation_and_prints_a_copyable_invocation() {
@@ -274,7 +274,7 @@ fn search_finds_an_operation_and_prints_a_copyable_invocation() {
         .stdout(contains("POST /repos/{owner}/{repo}/pulls"));
 }
 
-/// Every one of the 506 operations must build a root, render help, and parse — the failure mode
+/// Every one of the operations must build a root, render help, and parse — the failure mode
 /// being guarded against is a clap **panic** from a generated flag colliding with a global one,
 /// which would be a crash arriving with a specification bump rather than with a code change.
 #[test]
@@ -307,7 +307,7 @@ fn every_operation_builds_a_root_with_the_global_flags_attached() {
     }
 }
 
-/// Bug this prevents: `fjo raw --help` quietly building all 506 commands and their ~3,000
+/// Bug this prevents: `fjo raw --help` quietly building every command and their ~3,000
 /// arguments, which is the cost the two-phase parse exists to avoid.
 #[test]
 fn the_bare_raw_root_holds_only_group_stubs() {

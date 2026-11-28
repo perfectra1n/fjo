@@ -3,7 +3,7 @@
 //!
 //! `fjo-raw` deliberately does no I/O — it turns [`clap::ArgMatches`] into a described request
 //! and stops. Everything that touches the network, the filesystem, or stdout is here, which is
-//! what makes 506 operations testable without a transport and `--dry-run` a `return` rather than
+//! what makes every operation testable without a transport and `--dry-run` a `return` rather than
 //! a flag threaded through the client.
 //!
 //! The interesting decisions:
@@ -36,7 +36,7 @@ use forge_core::identity::TOOL;
 
 /// The layer-2 root: `fjo` with the global flags and **only** the named subtree.
 ///
-/// Lives here rather than in `main` so that the 506-operation smoke test can build the exact
+/// Lives here rather than in `main` so that the every-operation smoke test can build the exact
 /// command tree the binary builds. That test is not decoration: clap answers a duplicate long
 /// name with a *panic*, so a generated flag colliding with a global would be a crash reachable
 /// from an ordinary command line, and the collision would arrive with a spec bump rather than

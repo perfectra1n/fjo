@@ -1,6 +1,6 @@
 //! Layer 3: the hand-written, `gh`-shaped commands.
 //!
-//! Layer 2 (`fjo raw`) already reaches all 506 operations, so a command belongs here only if
+//! Layer 2 (`fjo raw`) already reaches every operation, so a command belongs here only if
 //! it is *nicer* than layer 2 — by inferring the repository, orchestrating several calls,
 //! prompting when something is missing, or rendering better than pretty-printed JSON. See
 //! `docs/porcelain-conventions.md`, which is binding.

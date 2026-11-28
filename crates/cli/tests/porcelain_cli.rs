@@ -1,6 +1,6 @@
 //! The layer-3 command tree, checked as clap sees it.
 //!
-//! `crate::raw` already has a smoke test that builds the 506-operation layer-2 tree, and its
+//! `crate::raw` already has a smoke test that builds the whole layer-2 tree, and its
 //! comment explains why: **clap answers a duplicate flag name with a `panic!`**, so a collision is
 //! a crash reachable from an ordinary command line rather than a compile error. Layer 3 had no
 //! equivalent test, and it has exactly the same exposure — every global flag is

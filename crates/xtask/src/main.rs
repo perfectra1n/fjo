@@ -161,14 +161,7 @@ enum Cmd {
         /// which is the whole reason 42k lines of generated code can be trusted.
         #[arg(long, action = ArgAction::SetTrue)]
         check: bool,
-        #[cfg_attr(
-            feature = "forgejo",
-            doc = " Assert the naming invariants: 512 unique `(module, fn)` and `(group, command)`."
-        )]
-        #[cfg_attr(
-            feature = "gitea",
-            doc = " Assert the naming invariants: 506 unique `(module, fn)` and `(group, command)`."
-        )]
+        /// Assert the naming invariants: every `(module, fn)` and `(group, command)` is unique.
         #[arg(long, action = ArgAction::SetTrue)]
         check_names: bool,
         /// Pretty-print the whole IR to stdout.

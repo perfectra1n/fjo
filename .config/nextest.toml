@@ -108,7 +108,7 @@ test-group = 'forge-container'
 forge-container = { max-threads = 4 }
 
 [profile.ci]
-# Selected by `NEXTEST_PROFILE=ci` in .gitea/workflows/ci.yml, so CI keeps
+# Selected by `NEXTEST_PROFILE=ci` in .github/workflows/ci.yaml, so CI keeps
 # invoking the same `mise run test` task rather than a second command line.
 # Inherits everything above — the default-filter and the itest override
 # included (verified with `cargo nextest show-config test-groups --profile ci`).

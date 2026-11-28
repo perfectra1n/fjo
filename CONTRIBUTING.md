@@ -1,32 +1,100 @@
-# Contributing to fjo
+# Contributing to fjo and gea
 
-## Two tools, one repository
+## Two tools, one source
 
-This repository holds two tools: `fjo`, for Forgejo, and `gea`, for Gitea. They are separate binaries with separate versions, releases, installers and images, built from **one Cargo workspace** with one `Cargo.lock`, one `.mise/config.toml` and one CI pipeline. `gea/` holds what is gea's alone and not code: its README, changelog, installers, Dockerfile and docs.
+This repository holds two tools: `fjo`, for Forgejo, and `gea`, for Gitea. They are separate binaries with separate versions, releases, installers and images. They are built from **one Cargo workspace** (one `Cargo.lock`, one `.mise/config.toml`, one CI pipeline) and from **one copy of the hand-written code**: a fix is made once and both tools get it. `gea/` holds what is gea's alone and is not code: its README, changelog, installers, Dockerfile and user docs.
 
 ```
-crates/forge-core/      runtime          src/ is shared; forgejo/ and gitea/ hold one Cargo.toml each
-crates/forge-raw/       layer 2          src/ is shared; forgejo/ and gitea/ hold one Cargo.toml each
-crates/cli/             the binaries     forgejo/ (fjo) and gitea/ (gea), a full tree each for now
-crates/itest/           live tests       forgejo/ and gitea/, a full tree each for now
-crates/xtask/           the generator    forgejo/ (`cargo xtask`) and gitea/ (`cargo xtask-gea`)
+crates/forge-core/      runtime          src/                 forgejo-core, gitea-core
+crates/forge-raw/       layer 2          src/                 fjo-raw, gea-raw
+crates/cli/             the binaries     src/, tests/         fjo, gea
+crates/xtask/           the generator    src/                 xtask (`cargo xtask`), xtask-gea (`cargo xtask-gea`)
+crates/itest/           live tests       forgejo/, gitea/     fjo-itest, gea-itest (a source tree each)
 crates/forgejo-model/   crates/forgejo-client/    generated from spec/forgejo/
 crates/gitea-model/     crates/gitea-client/      generated from spec/gitea/
 ```
 
-A shared crate is one source directory compiled twice, by two small packages that both point at it (`[lib] path = "../src/lib.rs"`): `crates/forge-core/src` builds as `forgejo-core` and as `gitea-core`. Three rules keep one source correct for both:
+### One source directory, two packages
 
-- **Where the forges differ, the code says so with a feature.** `#[cfg(feature = "forgejo")]` / `#[cfg(feature = "gitea")]`, on the smallest unit that differs. Each package turns on exactly one of the two, and `lib.rs` refuses to build with both or neither.
-- **Sibling crates have neutral names in code.** Every member depends on its siblings under a rename (`forge_core = { package = "gitea-core", ... }`), so shared source says `forge_core::`, `forge_model::`, `forge_client::`, `forge_raw::` and means the right package in each build.
-- **Names a user reads come from `forge_core::identity`.** `tool!()` is `"fjo"` or `"gea"`, `forge!()` is `"Forgejo"` or `"Gitea"`, and so on, with constants (`TOOL`, `FORGE`, ...) for format strings. Do not write `fjo` or `Forgejo` in a string in shared code; a comment may.
+A shared crate is one source directory compiled twice. Next to `src/` sit two directories that hold a `Cargo.toml` and nothing else:
 
-Not every crate is shared yet. `crates/cli`, `crates/itest` and `crates/xtask` still keep a full source tree per forge, and until one of them is merged:
+```
+crates/cli/src/                 the source
+crates/cli/tests/               the integration tests
+crates/cli/forgejo/Cargo.toml   package fjo:  [lib] path = "../src/lib.rs", default = ["forgejo"]
+crates/cli/gitea/Cargo.toml     package gea:  [lib] path = "../src/lib.rs", default = ["gitea"]
+```
 
-- **A fix that applies to both tools has to be made in both trees.** In a shared crate it is made once.
-- **`mise run ci` gates both tools.** Most tasks run workspace-wide. The ones that name a binary, a generator or a spec take the forge from the environment, `forgejo` by default: `FORGE=gitea mise run codegen-check`. `mise tasks` says which.
-- **They are released separately**, each by its own release-please configuration. A commit that touches only gea's directories (`gea/`, `crates/cli/gitea`, `crates/gitea-*`, ...) releases only gea (tags `gea-vX.Y.Z`); one that touches only fjo's releases only fjo (tags `vX.Y.Z`); a shared crate or a dependency bump releases both.
+Both manifests declare both features and turn on exactly one; `lib.rs` (`main.rs` in xtask) refuses to build with both or neither. Because the sources are outside the package directory, Cargo discovers no targets: each manifest names its `[lib]`, its `[[bin]]` and one `[[test]]` per file in `tests/`. **A new file in `crates/cli/tests/` needs a `[[test]]` entry in both manifests**, and a unit test in `crates/cli/src/lib.rs` fails until it has one.
 
-The rest of this file is written about fjo. It holds for gea with the names swapped: `cargo xtask` is `cargo xtask-gea`, `spec/forgejo/` is `spec/gitea/`, and a per-forge `mise run` task takes `FORGE=gitea`.
+`env!("CARGO_MANIFEST_DIR")` is the package directory (`crates/cli/forgejo`), one level below the sources and three below the repository root.
+
+Three rules keep one source correct for both tools.
+
+- **Where the forges differ, the code says so with a feature.** `#[cfg(feature = "forgejo")]` / `#[cfg(feature = "gitea")]`, on the smallest unit that differs: an item, a statement, a match arm, a struct field.
+- **Sibling crates have neutral names in code.** Every member depends on its siblings under a rename (`forge_core = { package = "gitea-core", ... }`), so the source says `forge_core::`, `forge_model::`, `forge_client::`, `forge_raw::` and means the right package in each build. A binary or integration test that needs its own package's library aliases it once at the top: `#[cfg(feature = "forgejo")] use fjo as cli;` / `#[cfg(feature = "gitea")] use gea as cli;`.
+- **Names a user reads come from `forge_core::identity`.** Never write `fjo`, `gea`, `Forgejo` or `Gitea` in a string; a comment may.
+
+| Macro | Constant | Forgejo build | Gitea build |
+| --- | --- | --- | --- |
+| `tool!()` | `TOOL` | `fjo` | `gea` |
+| `tool_upper!()` | `TOOL_UPPER` | `FJO` | `GEA` |
+| `forge!()` | `FORGE` | `Forgejo` | `Gitea` |
+| `forge_lower!()` | `FORGE_LOWER` | `forgejo` | `gitea` |
+
+The macros expand to string literals, so they work inside `concat!`, attributes and `const` contexts; the constants are for `format!("{TOOL} ...")`. Two places need the macro form:
+
+```rust
+// clap reads only literal doc comments, so help that names the tool is an attribute.
+#[command(about = concat!("List the pull requests ", forge_core::tool!(), " can see"))]
+
+// thiserror: pass the name as an extra argument, or build the message with concat!.
+#[error("{} refused the token", forge_core::forge!())]
+```
+
+Use `long_about` / `long_help` when the doc comment had more than one paragraph. The generator has the same set, plus `xtask!()` (`cargo xtask` or `cargo xtask-gea`), in `crates/xtask/src/forge.rs`.
+
+### Adding something for one forge only
+
+A command, module or file that exists for one forge is a cfg-gated `mod`, and its entry in the command enum and in the dispatch `match` carries the same attribute. `fjo quota` is the example in the tree (`crates/cli/src/cmd/mod.rs`):
+
+```rust
+#[cfg(feature = "forgejo")]
+pub mod quota;
+
+pub enum Porcelain {
+    // ...
+    #[cfg(feature = "forgejo")]
+    #[command(name = "quota")]
+    Quota(quota::Args),
+}
+
+// ...and in the dispatch:
+            #[cfg(feature = "forgejo")]
+            Self::Quota(a) => quota::run(globals, a),
+```
+
+The other tool's build never sees the module, so `gea quota` does not exist and nothing about gea's help, completions or binary changes.
+
+Its snapshots land in the shared `snapshots/` directory beside the other tool's. Snapshot names are prefixed with the crate name (`fjo__...`, `gea__...`), so the two never collide; in `crates/cli/tests/`, where the prefix is the test file's name, give a snapshot that differs between the tools a per-tool name.
+
+Per-forge data that is not Rust lives under a directory named for the forge: `spec/forgejo/`, `spec/gitea/`, and the generator's `crates/xtask/src/forgejo/overrides.toml` and `crates/xtask/src/gitea/overrides.toml`.
+
+### Running things for one tool or both
+
+- **`mise run ci` gates both tools.** Most tasks run workspace-wide: `build`, `test`, `test-doc`, `clippy`, `fmt`, `docs`, `deny` and the text-scan ratchets.
+- **Tasks that name a binary, a generator or a spec take the forge from the environment**, `forgejo` by default: `codegen`, `codegen-check`, `update-spec`, `spec-diff`, `itest`, `coverage-check`, `build-release`, `budget-check` and the `dist-*` tasks.
+
+  ```bash
+  mise run codegen-check                # Forgejo
+  FORGE=gitea mise run codegen-check    # Gitea
+  ```
+
+- **Each forge has its own generator command**: `cargo xtask` for Forgejo and `cargo xtask-gea` for Gitea (aliases in `.cargo/config.toml`). They are the same source built twice.
+- **With bare Cargo, name the package**: `cargo test -p fjo`, `cargo test -p gea`. A change to shared source is not done until both pass.
+- **They are released separately**, each by its own release-please configuration (`vX.Y.Z` for fjo, `gea-vX.Y.Z` for gea). A commit that touches only one forge's own directories (its spec, its generated crates, its package manifests, `gea/`) releases only that tool. A commit that touches shared source or a dependency releases both.
+
+The rest of this file is written about fjo. It holds for gea with the names swapped: `cargo xtask` is `cargo xtask-gea`, `spec/forgejo/` is `spec/gitea/`, and a per-forge `mise run` task takes `FORGE=gitea`. [gea/CONTRIBUTING.md](gea/CONTRIBUTING.md) lists the Gitea side of each.
 
 ## The boundary that matters: generated versus hand-written
 
@@ -40,7 +108,7 @@ crates/forgejo-client/src/generated/    202 files, ~54k lines     512 client met
                                                                   meta tables, field tables
 ```
 
-There are exactly two such directories. If a path does not contain `/generated/`, it is hand-written and yours to edit. If it does, it is not.
+There are exactly two such directories per forge (`crates/gitea-model` and `crates/gitea-client` are Gitea's). If a path does not contain `/generated/`, it is hand-written and yours to edit. If it does, it is not.
 
 ### 2. `cargo xtask codegen` deletes and rewrites the whole tree
 
@@ -49,8 +117,11 @@ Not "updates". The emitters render every file into a staging directory, format i
 Every generated file opens with the same header:
 
 ```rust
-// @generated by `cargo xtask codegen` from spec/forgejo-17.0.1.json
-// (sha256:6f49529c540acec0). DO NOT EDIT — your changes will be deleted on the next run.
+// @generated by `cargo xtask codegen` from spec/forgejo/forgejo-v17.0.2.json
+// (sha256:2f5cc4f0ca1e3a7e). DO NOT EDIT — your changes will be deleted on the next run.
+//
+// To change this file, change the generator (the `emit` module of crates/xtask) or
+// the spec in spec/forgejo/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 ```
 
 It records the *spec's* sha256 and never a timestamp, hostname or path, so a no-op regeneration produces a no-op diff.
@@ -70,13 +141,13 @@ It never touches the working tree — a failing check must not dirty the checkou
 Never add an inherent `impl` to a generated struct — the next `codegen` run deletes it.
 
 ```rust
-// crates/cli/forgejo/src/cmd/pr/view.rs  — hand-written, not under generated/
-impl Render for forgejo_model::PullRequest {
+// crates/cli/src/cmd/pr/view.rs  — hand-written, not under generated/
+impl Render for forge_model::PullRequest {
     // ...
 }
 ```
 
-If the *generator* is what needs to change, change the generator: `crates/xtask/forgejo/src/ir/` for a lowering decision, `crates/xtask/forgejo/src/emit/` for how it is rendered, `spec/overrides.toml` for a per-operation or per-field exception. All decisions happen in lowering; emitters are dumb, may not resolve a `$ref`, may not do string casing, and may not read `overrides.toml`.
+If the *generator* is what needs to change, change the generator: `crates/xtask/src/ir/` for a lowering decision, `crates/xtask/src/emit/` for how it is rendered, `crates/xtask/src/forgejo/overrides.toml` (or `gitea/overrides.toml`) for a per-operation or per-field exception. A generator change applies to both forges, so run `codegen-check` for both. All decisions happen in lowering; emitters are dumb, may not resolve a `$ref`, may not do string casing, and may not read `overrides.toml`.
 
 ## Formatting: `cargo fmt --all` is correct, and here is the trap it used to be
 
@@ -102,19 +173,19 @@ Two consequences:
 
 ## Where things live
 
-| Crate | Published | Contents |
-| --- | --- | --- |
-| `forgejo-core` | yes | Hand-written runtime: HTTP, auth, pagination, errors, config, git context |
-| `forgejo-model` | yes | Generated types, plus the `open_enum!` macro and lenient deserializers |
-| `forgejo-client` | yes | Generated client, metadata tables and `--json` field tables |
-| `fjo-raw` | no | Layer 2: builds clap commands at runtime from those tables |
-| `fjo` | no | The binary: `fjo api`, the porcelain, the output system |
-| `xtask` | no | The generator. Never a dependency of the binary |
-| `fjo-itest` | no | Integration tests against a real Forgejo |
+| Directory | Forgejo package | Gitea package | Published | Contents |
+| --- | --- | --- | --- | --- |
+| `crates/forge-core` | `forgejo-core` | `gitea-core` | yes | Hand-written runtime: HTTP, auth, pagination, errors, config, git context, identity |
+| `crates/<forge>-model` | `forgejo-model` | `gitea-model` | yes | Generated types, plus the `open_enum!` macro and lenient deserializers |
+| `crates/<forge>-client` | `forgejo-client` | `gitea-client` | yes | Generated client, metadata tables and `--json` field tables |
+| `crates/forge-raw` | `fjo-raw` | `gea-raw` | no | Layer 2: builds clap commands at runtime from those tables |
+| `crates/cli` | `fjo` | `gea` | no | The binary: `fjo api`, the porcelain, the output system |
+| `crates/xtask` | `xtask` | `xtask-gea` | no | The generator. Never a dependency of the binary |
+| `crates/itest` | `fjo-itest` | `gea-itest` | no | Integration tests against a real forge |
 
 `forgejo-core` deliberately does **not** depend on `forgejo-model`, so the two largest units compile in parallel. Do not add that dependency; if `forgejo-core` needs to read a response body, hand-write the small struct it needs.
 
-Three crates are published, so their public API is under semver from day one: `#[non_exhaustive]` on every public enum, doc comments that survive `RUSTDOCFLAGS=-D warnings`, and no new public type without thinking about the next spec bump.
+Three crates per forge are published, so their public API is under semver from day one: `#[non_exhaustive]` on every public enum, doc comments that survive `RUSTDOCFLAGS=-D warnings`, and no new public type without thinking about the next spec bump.
 
 ## Adding a porcelain command
 
@@ -123,9 +194,9 @@ Read [docs/porcelain-conventions.md](docs/porcelain-conventions.md) first — it
 - Layer 2 already reaches every endpoint, so a layer-3 command must earn its place by inferring context, orchestrating several calls, prompting, or rendering better than JSON. A command that is a renamed `fjo raw` call is not worth its maintenance.
 - Verbs are `gh`'s: `list`, `view`, `create`, `edit`, `close`, `delete` — not `get`/`update`/`remove`.
 - Never redeclare a global flag (`-R/--repo`, `--host`, `--login`, `--json`, `--jq`, `--template`, `--color`, `--sudo`, `--otp`, `--debug`, `--paginate`, `--limit`, `--force`, `--output`). **clap answers a duplicate long name with a panic, not an error**, so the command would crash on an ordinary command line rather than printing usage. Rename yours instead — `--as-template`, `--from-template`, `--bytes` all exist for this reason, and [docs/gh-differences.md](docs/gh-differences.md) records why. Do not reach for clap's `global` suppression: it is tree-wide, so one command suppressing `--limit` deletes it everywhere else.
-- `crates/cli/forgejo/tests/porcelain_cli.rs` walks the whole tree through clap's own `debug_assert` consistency checks. It is what catches the panics above. Keep it passing.
-- Route output through `fjo::output` and pass the generated field table, so `--json`, bare `--json`, `--jq` and `--template` all work without per-command effort.
-- Report failures as `forgejo_core::Error`. If the taxonomy cannot express the failure, **add a variant** — a test asserts every variant renders a "what to do" section.
+- `crates/cli/tests/porcelain_cli.rs` walks the whole tree through clap's own `debug_assert` consistency checks. It is what catches the panics above. Keep it passing.
+- Route output through `crate::output` and pass the generated field table, so `--json`, bare `--json`, `--jq` and `--template` all work without per-command effort.
+- Report failures as `forge_core::Error`. If the taxonomy cannot express the failure, **add a variant** — a test asserts every variant renders a "what to do" section.
 
 ## Changing the API surface
 
@@ -187,13 +258,13 @@ mise run ratchets         # every ratchet gate in one go
 mise run ci               # the full local gate, in CI's order
 ```
 
-**CI invokes the same tasks.** `.gitea/workflows/ci.yml` contains `run: mise run fmt-check`, `run: mise run clippy`, `run: mise run budget-check` and so on — it never restates a command. That is deliberate: the previous shape, where the workflow spelled out `cargo` invocations that also appeared in the docs, is the shape in which a local gate and a CI gate silently come to mean different things. Change a gate in `.mise/config.toml` and CI follows on the same commit; there is nowhere else for it to drift to.
+**CI invokes the same tasks.** `.github/workflows/ci.yaml` contains `run: mise run fmt-check`, `run: mise run clippy`, `run: mise run budget-check` and so on — it never restates a command. That is deliberate: the previous shape, where the workflow spelled out `cargo` invocations that also appeared in the docs, is the shape in which a local gate and a CI gate silently come to mean different things. Change a gate in `.mise/config.toml` and CI follows on the same commit; there is nowhere else for it to drift to.
 
 `rust-toolchain.toml` pins the same toolchain for anyone running bare `cargo` without mise. Bump the two together — a mismatch is silent, because rustup honours the toolchain file and mise honours its own.
 
 ## Ratchets, and the contract that makes them work
 
-Five of the gates are **ratchets**: `panic-check`, `exit-check`, `support-check`, `complexity-check` and `budget-check`. Read [docs/ratchets.md](docs/ratchets.md) before you touch one — it is the part people get wrong.
+Six of the gates are **ratchets**: `panic-check`, `exit-check`, `support-check`, `zero-check`, `complexity-check` and `budget-check`. Each keeps one budget per tool. Read [docs/ratchets.md](docs/ratchets.md) before you touch one — it is the part people get wrong.
 
 Each is a **count budget with an aspirational threshold**, not a threshold sized to the worst offender. Set `cognitive-complexity-threshold` at whatever the worst function scores and the gate is green *and now permits every new function up to that score*: a number meant to describe the debt has become a licence to write more of it. Freezing the *count* instead keeps the threshold where it belongs, so a new offender fails on the commit that introduces it while the legacy ones are still being paid down.
 
@@ -212,13 +283,13 @@ Every row is `mise run <task>`; the commands live in `.mise/config.toml` and now
 | --- | --- | --- |
 | Format | `fmt-check` | `cargo fmt --all --check` |
 | Lint | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
-| Test | `test` | `cargo test --workspace` |
-| Codegen drift | `codegen-check` | regenerate into `$TMPDIR` and diff |
-| Docs | `docs` | rustdoc for the three published crates, `RUSTDOCFLAGS=-D warnings` |
+| Test | `test`, `test-doc` | `cargo nextest run --workspace`, then the doctests |
+| Codegen drift | `codegen-check` | regenerate into `$TMPDIR` and diff, once per forge |
+| Docs | `docs` | rustdoc for the published crates, `RUSTDOCFLAGS=-D warnings` |
 | Licences and bans | `deny` | `cargo deny check` |
-| Ratchets | `panic-check`, `exit-check`, `support-check`, `complexity-check` | count budgets |
-| Budgets | `budget-check` | `fjo --version` under 25 ms, `fjo raw repo create-pull-request --help` under 40 ms, stripped release binary under `SIZE_BUDGET` |
-| Integration | `itest` | boots a throwaway `forgejo:17.0.1` in Docker |
+| Ratchets | `panic-check`, `exit-check`, `support-check`, `zero-check`, `complexity-check` | count budgets, one per tool |
+| Budgets | `budget-check` | `fjo --version` under 25 ms, `fjo raw repo create-pull-request --help` under 40 ms, stripped release binary under `SIZE_BUDGET`; once per forge |
+| Integration | `itest` | boots a throwaway Forgejo or Gitea in Docker, at the vendored spec's version |
 
 The budget job exists because layer 2 holds 512 commands. They are built lazily from a `const` data table by a two-phase parse in `main`, and if that ever regresses to eager construction, `fjo --version` is where it shows up first. The size half of the same job measures the same decision from the other side: ~61k generated lines with zero type generics and no macros-with-logic, so nothing monomorphises per call site.
 
@@ -257,8 +328,8 @@ While the version is below 1.0, `bump-patch-for-minor-pre-major` and `bump-minor
 mise run build
 mise run clippy
 mise run fmt
-mise run codegen-check        # the generated tree still matches the spec
-mise run ratchets             # all four count budgets
+mise run codegen-check        # the generated tree still matches the spec (FORGE=gitea for gea)
+mise run ratchets             # every count budget, for both tools
 mise run budget-check         # startup latency and binary size
 mise run itest                # boot a throwaway Forgejo in Docker and test against it
 mise run coverage-check       # itest, plus the ratchet over what it actually drove

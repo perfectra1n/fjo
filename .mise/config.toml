@@ -3,8 +3,10 @@
 # .github/workflows/ci.yaml invokes `mise run <task>` rather than restating the
 # commands, so the two cannot drift. Change a gate here and CI follows.
 #
-# Two tools, one workspace. fjo (Forgejo) and gea (Gitea) are members of the same
-# Cargo workspace, so there are two kinds of task here:
+# Two tools, one source. fjo (Forgejo) and gea (Gitea) are built from the same Cargo
+# workspace and the same hand-written code: crates/<crate>/src is compiled once per
+# forge, by the package manifests in crates/<crate>/forgejo and crates/<crate>/gitea.
+# So there are two kinds of task here:
 #
 #   * workspace-wide -- build, test, test-doc, clippy, fmt, docs, deny, and every
 #     text-scan ratchet. One invocation gates both tools.
@@ -204,7 +206,8 @@ cargo "$XTASK" itest
 #     number nobody has looked at since the day it was written.
 #
 # Two tools, two budgets. Each scan below runs once per forge over the source that
-# forge's tool is compiled from -- its private directories plus every shared one --
+# forge's tool is compiled from -- the shared crates/<crate>/src trees, minus items
+# cfg'd for the other forge, plus that forge's own generated crates and itest tree --
 # and each forge keeps its own number. A file both tools share therefore counts in
 # BOTH budgets, which is what keeps them meaningful: "panics in the code fjo is
 # built from" does not change when a file stops being duplicated. The comments
@@ -457,7 +460,7 @@ set -eu
 mise run build-release
 # RATCHET: three numbers that encode a design decision, not a preference.
 #
-# Layer 2 binds ~506 operations with clap's BUILDER api over a `const` table and
+# Layer 2 binds every API operation with clap's BUILDER api over a `const` table and
 # builds each subtree LAZILY, precisely because clap's derive path would
 # construct all ~3,000 args on every single invocation — including
 # `fjo --version`, which needs none of them. That decision is invisible in the
@@ -486,8 +489,8 @@ mise run build-release
 # "s", which is a bad trade once the budget is met.
 #
 # Where the bytes actually are, measured by symbol rather than assumed — because
-# the plan guessed wrong and so did this comment. The generated client binds all
-# 506 operations in 89,856 bytes of .text. clap's DERIVE glue for the 238
+# the plan guessed wrong and so did this comment. The generated client bound all
+# of its operations (506 when this was measured) in 89,856 bytes of .text. clap's DERIVE glue for the 238
 # hand-written porcelain commands costs 1,054,228, one symbol of which
 # (augment_subcommands) is 135,644 on its own. The "zero generics, zero
 # macros-with-logic" rule held perfectly in the generated half; it was never
@@ -592,7 +595,7 @@ set -eu
 # could measure. This measures it.
 #
 # Two planes, deliberately gated differently:
-#   * contract -- every one of the operations (512 for Forgejo, 506 for Gitea)
+#   * contract -- every one of the generated operations
 #     had its composed request checked against its own metadata
 #     (tests/raw_contract.rs in crates/cli). That
 #     test is a LOOP over OPS, so coverage is complete by construction and any

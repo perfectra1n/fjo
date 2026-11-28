@@ -140,7 +140,7 @@ fn build_binary(root: &Path) -> Result<()> {
 ///
 /// Only `live-*.jsonl` is removed. The porcelain inventory and the hermetic contract journal
 /// are written by the *other* suite, and deleting them here would make
-/// `cargo xtask coverage-check` report a contract gap of 506 whenever the integration suite ran
+/// `cargo xtask coverage-check` report a contract gap of every operation whenever the integration suite ran
 /// second — a failure with nothing wrong behind it.
 fn coverage_dir(root: &Path) -> Result<std::path::PathBuf> {
     let dir = root.join(crate::coverage::DEFAULT_DIR);

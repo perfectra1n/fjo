@@ -21,11 +21,11 @@ Three scrubbing passes, matching scan.rs:
 One workspace, two tools. Every check answers its question about ONE forge's
 tree -- the source that tool is compiled from -- selected with `--forge
 forgejo|gitea` (or the FORGE environment variable; default forgejo). That tree is
-the forge's private directories plus every shared one (see `walk`), and a
+every shared directory plus the forge's own (see `walk`), and a
 `#[cfg(feature = "<the other forge>")]` item inside a shared file is stripped the
 way `#[cfg(test)]` is. So a shared file counts once PER TOOL, each tool keeps its
-own budget, and moving a file from the two private trees into the shared one
-changes neither number. docs/ratchets.md has the reasoning.
+own budget, and where a file lives changes neither number. docs/ratchets.md has
+the reasoning.
 
 Run any check with `--list` to print the offending file:line rows instead of just
 the count; that is how you drain one.
@@ -69,11 +69,11 @@ def walk():
     The layout this encodes:
 
         crates/<forge>-model, crates/<forge>-client   one forge only
-        crates/<crate>/<forge>/                       one forge's package (its
-                                                      manifest, and its private
-                                                      source until the crate is
-                                                      shared)
         crates/<crate>/src, crates/<crate>/tests      shared by both forges
+        crates/<crate>/<forge>/                       one forge's package: its
+                                                      manifest, and for a crate
+                                                      that is not shared its
+                                                      source too
 
     Only the OTHER forge's private directories are pruned, so a shared
     directory is walked for both forges. Callers may still edit `dirs` in place.

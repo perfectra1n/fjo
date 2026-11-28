@@ -2,7 +2,7 @@
 //!
 //! # Why the builder API and not `derive`
 //!
-//! clap's derive path constructs the entire command tree inside `Parser::parse()`. With 506
+//! clap's derive path constructs the entire command tree inside `Parser::parse()`. With hundreds of
 //! operations and ~3,000 flags that is thousands of `Arg` allocations on *every* invocation,
 //! including `fjo --version` — 5–20 ms of work to build a parser the user never reaches, in a
 //! tool whose whole pre-network budget is 20 ms. So the binary [`peek`]s at `argv` first,
@@ -16,7 +16,7 @@
 //! | `fjo raw repo get --help` | exactly one full `Command`, with its args |
 //!
 //! [`lookup::ops_in`] hands back a group as a contiguous slice, so the middle case is
-//! O(group), never O(506).
+//! O(group), never O(every operation).
 //!
 //! # Why every argument is optional to clap
 //!
@@ -36,7 +36,7 @@ use forge_client::meta_types::{
     BodyField, GroupMeta, OpMeta, Pagination, ParamMeta, ValueTy, lookup,
 };
 
-/// Engine flags. These are the same on all 506 commands, so they claim their long names
+/// Engine flags. These are the same on every command, so they claim their long names
 /// first and a colliding *generated* flag is the one that moves (see [`unique_long`]).
 pub const ID_BODY_FILE: &str = concat!(forge_core::tool!(), ":body-file");
 pub const ID_DRY_RUN: &str = concat!(forge_core::tool!(), ":dry-run");
@@ -720,7 +720,7 @@ mod tests {
 /// The implementation deliberately takes `ops`/`groups` as parameters and never reaches for
 /// these statics, so that it can be developed and reviewed independently of the emitter. The
 /// tests, though, are the right place to close the loop: these are the checks that a table of
-/// 506 real operations cannot make the engine panic — and a duplicate long name or duplicate
+/// real operations cannot make the engine panic — and a duplicate long name or duplicate
 /// argument id is exactly a clap panic, i.e. a crash whose cause lives in generated data.
 #[cfg(test)]
 mod generated_table {
@@ -771,13 +771,16 @@ mod generated_table {
     }
 
     /// The laziness claim against the real table: the bare `raw` command holds one stub per
-    /// group, not 506 commands with their ~3,000 arguments.
+    /// group, not every command with its ~3,000 arguments.
     #[test]
     fn the_bare_raw_command_holds_one_stub_per_group() {
         let cmd = build(OPS, GROUPS, None, None);
         let raw = cmd.find_subcommand("raw").unwrap();
         assert_eq!(raw.get_subcommands().count(), GROUPS.len() + 1);
-        assert!(GROUPS.len() < 30, "a group count near 506 would defeat the purpose");
+        assert!(
+            GROUPS.len() < 30,
+            "a group count near the operation count would defeat the purpose"
+        );
         assert_eq!(
             raw.get_subcommands().map(|s| s.get_arguments().count()).sum::<usize>(),
             1,

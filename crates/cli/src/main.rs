@@ -2,7 +2,7 @@
 //!
 //! # The two-phase parse
 //!
-//! Layer 2 is all 506 API operations as clap commands. Building that tree eagerly would cost
+//! Layer 2 is every API operation as clap commands. Building that tree eagerly would cost
 //! thousands of `Arg` allocations on **every** invocation, `fjo --version` included: five to
 //! twenty milliseconds spent constructing a parser the user will never reach, in a tool whose
 //! whole pre-network budget is under twenty-five. So `main` looks at `argv` first:
@@ -288,7 +288,7 @@ fn is_unknown_remote(e: &clap::Error) -> bool {
 
 /// Build the layer-2 root and run whatever it parsed.
 fn layer2(argv: &[OsString], group: Option<&str>, leaf: Option<&str>) -> Result<(), Fail> {
-    // The root is built by `cli::raw::root` so that the 506-operation smoke test builds exactly
+    // The root is built by `cli::raw::root` so that the every-operation smoke test builds exactly
     // what runs here — see the comment there on why a duplicate flag name would be a panic.
     let matches = cli::raw::root(group, leaf).try_get_matches_from(argv)?;
     let raw_matches = matches
@@ -324,7 +324,7 @@ fn layer2(argv: &[OsString], group: Option<&str>, leaf: Option<&str>) -> Result<
     cli::raw::run(&globals, op, leaf_matches).map_err(Fail::from)
 }
 
-/// `fjo raw search <words>`: the answer to "506 commands are undiscoverable".
+/// `fjo raw search <words>`: the answer to "hundreds of commands are undiscoverable".
 fn search(m: &clap::ArgMatches) -> Result<(), Fail> {
     use std::io::Write;
     let terms: Vec<String> =

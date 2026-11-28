@@ -221,7 +221,7 @@ For repository-related 404 responses, `gea` checks whether the repository is acc
 
 ## Development
 
-gea is built from the Cargo workspace at the root of this repository, which it shares with `fjo`; run everything from there. [mise](https://mise.jdx.dev) installs the pinned toolchain and tools from `.mise/config.toml`. Local checks and CI use the same tasks, and the ones that are about one tool take `FORGE=gitea`:
+gea is built from the Cargo workspace at the root of this repository, and from the same source as `fjo`: one tree, compiled once per forge. Run everything from the root. [mise](https://mise.jdx.dev) installs the pinned toolchain and tools from `.mise/config.toml`. Local checks and CI use the same tasks, and the ones that are about one tool take `FORGE=gitea`:
 
 ```bash
 FORGE=gitea mise run build-release
@@ -244,19 +244,21 @@ cargo xtask-gea itest
 
 `rust-toolchain.toml` pins the Rust version for Cargo users. The nextest configuration excludes Docker integration tests from the default run; `cargo xtask-gea itest` builds the CLI and runs them against a temporary Gitea instance.
 
-CI also checks code-quality counts, startup time, and binary size. When a count drops, lower its budget in the same change. See [Ratchets](docs/ratchets.md).
+CI also checks code-quality counts, startup time, and binary size. When a count drops, lower its budget in the same change. See [Ratchets](../docs/ratchets.md).
 
 ## Project layout
 
-| Crate | Contents |
-| --- | --- |
-| `gitea-core` | HTTP, authentication, pagination, errors, configuration, and Git context |
-| `gitea-model` | Generated API types and deserializers |
-| `gitea-client` | Generated client methods and metadata |
-| `gea-raw` | Generated-command CLI built from metadata |
-| `gea` | CLI commands and output formatting |
-| `xtask` | Code generation and development tasks |
-| `gea-itest` | Integration tests against Gitea |
+| Package | Source | Contents |
+| --- | --- | --- |
+| `gitea-core` | `crates/forge-core` | HTTP, authentication, pagination, errors, configuration, and Git context |
+| `gitea-model` | `crates/gitea-model` | Generated API types and deserializers |
+| `gitea-client` | `crates/gitea-client` | Generated client methods and metadata |
+| `gea-raw` | `crates/forge-raw` | Generated-command CLI built from metadata |
+| `gea` | `crates/cli` | CLI commands and output formatting |
+| `xtask-gea` | `crates/xtask` | Code generation and development tasks |
+| `gea-itest` | `crates/itest/gitea` | Integration tests against Gitea |
+
+Every source directory except the two generated crates and `crates/itest/gitea` is shared with `fjo` and compiled with the `gitea` feature for gea. The [repository README](../README.md#project-layout) shows the layout.
 
 `gitea-core`, `gitea-model`, and `gitea-client` can also be used as a Rust SDK.
 
@@ -267,7 +269,7 @@ CI also checks code-quality counts, startup time, and binary size. When a count 
 - [Output and exit codes](docs/output.md)
 - [Differences from gh](docs/gh-differences.md)
 - [Command conventions](docs/porcelain-conventions.md)
-- [CI budgets](docs/ratchets.md)
+- [CI budgets](../docs/ratchets.md)
 - [Contributing](CONTRIBUTING.md)
 
 ## Related tools

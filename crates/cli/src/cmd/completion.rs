@@ -2,7 +2,7 @@
 //!
 //! # What is and is not covered, and why
 //!
-//! Layer 2 is 506 operations behind a two-phase parse: `main` never builds that tree unless the
+//! Layer 2 is hundreds of operations behind a two-phase parse: `main` never builds that tree unless the
 //! first non-flag word is `raw`, because constructing thousands of `Arg`s costs five to twenty
 //! milliseconds on a twenty-five millisecond startup budget. `clap_complete` generates from a
 //! **fully built** `Command`, so a completion script covering every layer-2 leaf would require

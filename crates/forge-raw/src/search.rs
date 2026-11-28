@@ -1,4 +1,4 @@
-//! `fjo raw search <terms>` — the answer to "506 commands are undiscoverable".
+//! `fjo raw search <terms>` — the answer to "hundreds of commands are undiscoverable".
 //!
 //! The matcher is hand-rolled, and deliberately so: `fuzzy-matcher` is unmaintained and banned
 //! in `deny.toml`, and the job is small. Ranking is substring-first with a subsequence

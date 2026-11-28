@@ -323,7 +323,7 @@ mod tests {
     #[test]
     fn a_trailing_period_is_dropped_from_the_short_form() {
         // clap `about` strings are not sentences in gh's style, and a stray period on half of
-        // 506 commands looks like an inconsistency rather than a choice.
+        // the commands looks like an inconsistency rather than a choice.
         assert_eq!(
             Doc::from_text(Some("List a repository's branches.")).short,
             "List a repository's branches"

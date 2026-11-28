@@ -11,8 +11,9 @@ name: Release Please
 #
 # They are two release-please CONFIGURATIONS, not two packages in one, and that is
 # forced. Both tools are built from one Cargo workspace, so "which commits belong to
-# gea" is not a directory: it is crates/cli/gitea and crates/gitea-*, but also every
-# shared crate, the root Cargo.toml and the one Cargo.lock. release-please (17.6.0, the
+# gea" is not a directory: it is crates/gitea-*, spec/gitea and gea/, but also the
+# source both tools are compiled from (crates/cli/src, crates/forge-core/src, ...), the
+# root Cargo.toml and the one Cargo.lock. release-please (17.6.0, the
 # version this action bundles) gives a non-root package only the commits that touch a
 # file under its own path, and has no option to add paths to it. The root package `.`
 # is the one that receives every commit, minus `exclude-paths`. So each tool is the
@@ -21,9 +22,11 @@ name: Release Please
 #   release-please-config.json      + .release-please-manifest.json      fjo
 #   release-please-config-gea.json  + .release-please-manifest-gea.json  gea
 #
-# and each config excludes the other forge's private directories. The result: a commit
-# under crates/cli/gitea releases only gea, one under crates/cli/forgejo only fjo, and a
-# shared crate or a dependency bump releases both. One imprecision is accepted:
+# and each config excludes the other forge's own directories: its spec, its generated
+# crates, its docs, and the per-forge package directories (crates/cli/gitea holds gea's
+# Cargo.toml and nothing else). The result: a commit that touches only gea's directories
+# releases only gea, one that touches only fjo's releases only fjo, and a change to
+# shared source or a dependency bump releases both. One imprecision is accepted:
 # `exclude-paths` matches directories, never single files, so a `fix:` that touches only
 # a root-level fjo file (install.sh, Dockerfile) is also counted for gea.
 #

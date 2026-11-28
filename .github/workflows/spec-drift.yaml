@@ -33,7 +33,7 @@ name: Spec drift
 # A tag whose spec is byte-identical to the vendored one is still a bump: lock.toml, the
 # canonical file name and the itest image all carry the version. That pull request is
 # labelled version-only, because otherwise its ~250-file diff — every generated file's
-# `@generated ... from spec/forgejo-X.Y.Z.json` header line, and nothing else — reads as
+# `@generated ... from spec/forgejo/forgejo-vX.Y.Z.json` header line, and nothing else — reads as
 # a large API change when no type, field or command moved.
 #
 # Both use `cargo xtask spec-diff`, whose exit status is the branch point: 0 is

@@ -4,7 +4,7 @@
 //!
 //! Two planes, because they answer different questions and deserve different gates:
 //!
-//! * **contract** — every one of the 506 generated operations had its composed request checked
+//! * **contract** — every one of the generated operations had its composed request checked
 //!   against its own metadata, hermetically (`crates/cli/tests/raw_contract.rs`). That test is a
 //!   loop over `OPS`, so its coverage is complete *by construction* and any gap is a bug in the
 //!   test rather than missing work. This plane is therefore a **hard failure at one**, not a

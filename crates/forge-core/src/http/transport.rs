@@ -30,7 +30,7 @@ use crate::error::{Error, ErrorKind, Phase, Result};
 /// A stream of response body chunks.
 ///
 /// **Concrete on purpose.** This is a boxed trait object rather than `impl Stream` because it
-/// appears in the return type of generated client methods, and there are 506 of them. An
+/// appears in the return type of generated client methods, and there are hundreds of them. An
 /// `impl Stream` return type is a distinct anonymous type per function, which monomorphises
 /// every downstream combinator per call site — superlinear compile cost across 42k generated
 /// lines — and, because the concrete type is unnameable, it also leaks into the published API

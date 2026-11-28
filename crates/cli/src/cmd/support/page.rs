@@ -32,7 +32,7 @@ pub fn item_cap(globals: &GlobalOpts) -> Option<usize> {
 /// Drain an [`ItemStream`] under a cap, for the `--paginate` half of a list command.
 ///
 /// `take` rather than letting the stream's own `Paging` do it: the generated stream methods take
-/// no `Paging`, and re-plumbing one through 506 signatures to save a `take` would be a poor
+/// no `Paging`, and re-plumbing one through every generated signature to save a `take` would be a poor
 /// trade.
 pub async fn drain<T>(stream: ItemStream<T>, cap: Option<usize>) -> Result<Vec<T>> {
     let mut stream = std::pin::pin!(stream.take(cap.unwrap_or(usize::MAX)));

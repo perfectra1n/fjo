@@ -432,7 +432,7 @@ impl<'a> Ctx<'a> {
             #[derive(Debug, Clone, Copy)]
             pub struct #ty<'a> {
                 // `pub(crate)` rather than private: the methods live in sibling modules, and a
-                // getter would be one more thing for 506 generated bodies to call.
+                // getter would be one more thing for every generated body to call.
                 pub(crate) client: &'a Client,
             }
 

@@ -1,6 +1,6 @@
 # Operations the live suite cannot drive, and what would change that.
 #
-# Read by `cargo xtask coverage-check` (crates/xtask/forgejo/src/coverage.rs). An entry here leaves the
+# Read by `cargo xtask coverage-check` (crates/xtask/src/coverage.rs). An entry here leaves the
 # operation OUT OF THE DENOMINATOR rather than counting it as covered, so the live budget stays
 # pure debt and its honest target is zero.
 #
