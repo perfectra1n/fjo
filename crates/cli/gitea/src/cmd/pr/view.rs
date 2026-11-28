@@ -1,4 +1,4 @@
-//! `gea pr view` — one pull request, in words.
+//! `fjo pr view` — one pull request, in words.
 
 use std::io::Write;
 
@@ -12,16 +12,16 @@ use crate::output::color::{paint, style_by_name};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Show a pull request.
 
 Without an argument, uses the pull request for the current branch.
 
-  gea pr view
-  gea pr view 42 --comments
-  gea pr view my-branch
-  gea pr view -w
-  gea pr view --json state,mergeable,head")]
+  ", forge_core::tool!(), " pr view
+  ", forge_core::tool!(), " pr view 42 --comments
+  ", forge_core::tool!(), " pr view my-branch
+  ", forge_core::tool!(), " pr view -w
+  ", forge_core::tool!(), " pr view --json state,mergeable,head"))]
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -74,10 +74,10 @@ fn is_machine(wanted: &support::machine::Wanted) -> bool {
 
 /// The comments, but only when something is going to print them.
 ///
-/// Bug this prevents: `gea pr view 42 -c --json state` paying for a comments request whose answer
+/// Bug this prevents: `fjo pr view 42 -c --json state` paying for a comments request whose answer
 /// is then discarded. `emit_or` renders the pull request alone on the machine path, so `-c` is a
 /// display flag and nothing more — and `pr view --json` is the shape a script polls in a loop.
-/// `gea issue view` has always returned before its comments fetch; this is the same guard.
+/// `fjo issue view` has always returned before its comments fetch; this is the same guard.
 ///
 /// Takes a bare [`Api`] rather than the [`Runtime`] it comes from, so a `FakeTransport` test can
 /// assert the request this does *not* make without a network or a config file.
@@ -158,6 +158,9 @@ mod tests {
     /// and `pr merge -d` can do — so the view has to say so.
     #[test]
     fn an_agit_pull_request_is_labelled_as_one() {
+        #[cfg(feature = "forgejo")]
+        let agit = PullRequest { flow: 1, ..pr() };
+        #[cfg(feature = "gitea")]
         let agit = PullRequest {
             head: Some(PrBranchInfo {
                 r#ref: "refs/pull/42/head".to_owned(),
@@ -182,10 +185,10 @@ mod tests {
         common::Found { slug: forge_core::types::RepoSlug::new("them", "proj"), pr: pr() }
     }
 
-    /// Bug this prevents — the reported one. `gea pr view 42 -c --json state` fetched the
+    /// Bug this prevents — the reported one. `fjo pr view 42 -c --json state` fetched the
     /// comments and then threw them away: `emit_or` prints the pull request alone on the machine
     /// path, so `-c` never reaches a renderer. Two requests for one answer, in the shape a script
-    /// polls in a loop. `gea issue view` returns before its comments fetch; this is the same
+    /// polls in a loop. `fjo issue view` returns before its comments fetch; this is the same
     /// guard, and this test is what keeps it.
     #[tokio::test]
     async fn the_machine_path_does_not_fetch_comments_it_will_not_print() {

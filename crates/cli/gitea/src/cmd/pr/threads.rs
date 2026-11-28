@@ -1,27 +1,48 @@
-//! `gea pr threads`, `reply`, `resolve` and `unresolve` — the inline half of a review.
+//! `fjo pr threads`, `reply`, `resolve` and `unresolve` — the inline half of a review.
 //!
 //! # What a thread is
 //!
-//! Gitea has no thread object. Its web UI groups the code comments on a pull request into
+//! Forgejo has no thread object. Its web UI groups the code comments on a pull request into
 //! "conversations" by **review, path and line**: two reviews commenting on the same line are two
-//! conversations, and a reply joins the review of the comment it answers (measured on 28.1: a reply
-//! by the pull request's author lands in the *reviewer's* review). [`group`] rebuilds exactly that
-//! grouping from the per-review comment lists, so a thread here is a conversation there.
+//! conversations, and a comment added to a review on a line that review already commented on joins
+//! that conversation (measured on Forgejo 16.0.5, by reading the `conversation-holder`s the files
+//! page renders; on Gitea 28.1 a reply by the pull request's author lands in the *reviewer's*
+//! review). [`group`] rebuilds exactly that grouping from the per-review comment lists, so a
+//! thread here is a conversation there.
+//!
+//! # Two routes Gitea has and Forgejo does not
+//!
+//! Gitea's API has a reply route (`POST /pulls/{n}/comments/{id}/replies`) and a resolve route
+//! (`POST /pulls/comments/{id}/resolve`, and `…/unresolve`), and the Gitea build calls them.
+//! Forgejo 16 has neither. Both are still possible there, because each is really something else:
+//!
+//! * **A reply is a comment added to the thread's review, on the thread's line.**
+//!   `POST /pulls/{n}/reviews/{id}/comments` accepts one from any account that can comment — the
+//!   pull request's author adding to the reviewer's review included — and the UI renders it inside
+//!   the existing conversation. That is what the web UI's own reply form does too: it posts the
+//!   review's id as `reply`.
+//! * **Resolving is a web route**, `POST /{owner}/{repo}/issues/resolve_conversation`, the one the
+//!   "Resolve conversation" button posts to. It needs a signed-in web session rather than a token
+//!   (`fjo auth login --with-password`), and goes through `crate::web` as `fjo project` does.
+//!   Forgejo 16 has no CSRF token there: its cross-origin protection allows a request with no
+//!   `Origin`, which is what a CLI sends.
 //!
 //! # Resolving is a property of the first comment
 //!
-//! `POST /pulls/comments/{id}/resolve` accepts *any* code comment, and resolving a reply records a
+//! Either forge's resolve route accepts *any* code comment, and resolving a reply records a
 //! resolver on that reply and nothing else — the conversation stays open, because the UI only reads
-//! the first comment's resolver. Measured on 28.1, and it is the bug these commands exist to
-//! prevent: `resolve` and `reply --resolve` always map the id they were given to its thread's first
-//! comment, so any comment in a thread names the thread.
+//! the first comment's resolver (its button always posts the first comment's id). Measured on
+//! Forgejo 16.0.5 and Gitea 28.1, and it is the bug these commands exist to prevent: `resolve` and
+//! `reply --resolve` always map the id they were given to its thread's first comment, so any
+//! comment in a thread names the thread.
 //!
 //! # Why the pull request is needed at all
 //!
-//! The resolve routes take no pull request, but finding a thread's first comment needs the pull
-//! request's comments, and `GET /issues/comments/{id}` answers an empty 204 for a code comment.
+//! Finding a thread's first comment, its review and its line needs the pull request's comments.
+//! That holds on Gitea too, whose resolve routes take no pull request: `GET /issues/comments/{id}`
+//! answers an empty 204 for a code comment.
 //!
-//! # Shaped like every other `gea pr` command
+//! # Shaped like every other `fjo pr` command
 //!
 //! The positional is the pull request — `[<number> | <url> | <branch>]`, inferred from the branch
 //! you are on when left out — because that is `gh`'s rule for every targeted `pr` command, and a
@@ -33,10 +54,18 @@ use std::io::Write;
 
 use clap::Args as ClapArgs;
 use forge_client::Api;
+#[cfg(feature = "forgejo")]
+use forge_core::http::Method;
 use forge_core::types::RepoSlug;
 use forge_core::types::ids::{CommentId, IssueIndex};
+#[cfg(feature = "forgejo")]
+use forge_core::web::WebBody;
 use forge_core::{Error, ErrorKind, Result};
-use forge_model::{CreatePullReviewCommentReplyOptions, PullReviewComment, ReviewStateType, User};
+#[cfg(feature = "forgejo")]
+use forge_model::CreatePullReviewComment;
+#[cfg(feature = "gitea")]
+use forge_model::CreatePullReviewCommentReplyOptions;
+use forge_model::{PullReviewComment, ReviewStateType, User};
 use futures::StreamExt;
 
 use super::common;
@@ -50,15 +79,15 @@ use crate::runtime::Runtime;
 // ---------------------------------------------------------------------------------------- threads
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 List the inline review threads on a pull request.
 
 Each thread is headed by its location and the id of its first comment. Pass that id,
-or the id of any comment in the thread, to `gea pr reply` and `gea pr resolve`.
+or the id of any comment in the thread, to `", forge_core::tool!(), " pr reply` and `", forge_core::tool!(), " pr resolve`.
 
-  gea pr threads
-  gea pr threads 42 --unresolved
-  gea pr threads --json id,path,position,body,resolver")]
+  ", forge_core::tool!(), " pr threads
+  ", forge_core::tool!(), " pr threads 42 --unresolved
+  ", forge_core::tool!(), " pr threads --json id,path,position,body,resolver"))]
 pub struct ThreadsArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -117,24 +146,61 @@ fn keep(thread: &Thread, args: &ThreadsArgs) -> bool {
 
 // ------------------------------------------------------------------------------------------ reply
 
+/// How `reply --help` ends its sentence on `--resolve`: on Forgejo resolving is a web route.
+#[cfg(feature = "forgejo")]
+macro_rules! reply_resolve_note {
+    () => {
+        ",
+which needs a web session: see `fjo auth login --with-password`."
+    };
+}
+
+/// How `reply --help` ends its sentence on `--resolve`: on Gitea there is nothing to add.
+#[cfg(feature = "gitea")]
+macro_rules! reply_resolve_note {
+    () => {
+        "."
+    };
+}
+
+/// What `resolve --help` adds about how it is done: on Forgejo resolving is a web route.
+#[cfg(feature = "forgejo")]
+macro_rules! resolve_note {
+    () => {
+        " Forgejo has no API route for this, so it needs a web
+session: see `fjo auth login --with-password`."
+    };
+}
+
+/// What `resolve --help` adds about how it is done: on Gitea, nothing.
+#[cfg(feature = "gitea")]
+macro_rules! resolve_note {
+    () => {
+        ""
+    };
+}
+
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Reply to an inline review comment.
 
-Name the comment with --to: an id from `gea pr threads`, or a comment URL copied from
+Name the comment with --to: an id from `", forge_core::tool!(), " pr threads`, or a comment URL copied from
 the web UI. A comment URL may also be given in place of the pull request, since it names
-both. The reply joins that comment's thread. With --resolve, the thread is resolved afterwards.
+both. The reply joins that comment's thread. With --resolve, the thread is resolved afterwards", reply_resolve_note!(), "
 
-  gea pr reply --to 123 -b 'fixed in 4f2e1c9'
-  gea pr reply 42 --to 123 --resolve -b 'renamed, as suggested'
-  gea pr reply https://git.example.org/o/r/pulls/42#issuecomment-123 -F reply.md")]
+  ", forge_core::tool!(), " pr reply --to 123 -b 'fixed in 4f2e1c9'
+  ", forge_core::tool!(), " pr reply 42 --to 123 --resolve -b 'renamed, as suggested'
+  ", forge_core::tool!(), " pr reply https://git.example.org/o/r/pulls/42#issuecomment-123 -F reply.md"))]
 pub struct ReplyArgs {
     /// Pull request number, URL, or branch, or a comment URL. Defaults to the branch you are on
     #[arg(value_name = "PR")]
     pub pr: Option<String>,
 
-    /// The comment to reply to: an id from `gea pr threads`, or a comment URL
-    #[arg(long, value_name = "COMMENT")]
+    #[arg(
+        long,
+        value_name = "COMMENT",
+        help = concat!("The comment to reply to: an id from `", forge_core::tool!(), " pr threads`, or a comment URL")
+    )]
     pub to: Option<String>,
 
     #[command(flatten)]
@@ -155,9 +221,20 @@ pub fn run_reply(globals: &GlobalOpts, args: &ReplyArgs) -> Result<()> {
         let [target] = targets.as_slice() else {
             return Err(support::usage("a reply answers one comment; pass --to once"));
         };
+        // Forgejo resolves through the web session, which the runtime renews in place.
+        #[cfg(feature = "forgejo")]
+        let mut rt = Runtime::new(globals)?;
+        #[cfg(feature = "gitea")]
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
         let found = common::find(&rt, globals, &api, selector.as_deref()).await?;
+        // Forgejo places a reply by its thread, so the thread is found first. Gitea's reply route
+        // takes the comment id, and the thread is only needed to resolve it.
+        #[cfg(feature = "forgejo")]
+        let threads = load(&api, &found.slug, found.index()).await?;
+        #[cfg(feature = "forgejo")]
+        let thread =
+            thread_of(&threads, target.id).ok_or_else(|| not_a_thread(target.id, &found))?;
 
         let supplied = args.body.resolve(&rt, "")?;
         let body = match supplied.into_text() {
@@ -169,23 +246,43 @@ pub fn run_reply(globals: &GlobalOpts, args: &ReplyArgs) -> Result<()> {
             return Err(Error::new(ErrorKind::Cancelled));
         }
 
-        let option = CreatePullReviewCommentReplyOptions { body: Some(body) };
-        let reply = api
-            .repo()
-            .create_pull_review_comment_reply(
-                &found.slug.owner,
-                &found.slug.name,
-                found.index(),
-                target.id.get(),
-                &option,
-            )
-            .await?;
+        #[cfg(feature = "forgejo")]
+        let reply = {
+            let root = thread.root();
+            api.repo()
+                .create_pull_review_comment(
+                    &found.slug.owner,
+                    &found.slug.name,
+                    found.index(),
+                    root.pull_request_review_id,
+                    &reply_to(root, body),
+                )
+                .await?
+        };
+        #[cfg(feature = "gitea")]
+        let reply = {
+            let option = CreatePullReviewCommentReplyOptions { body: Some(body) };
+            api.repo()
+                .create_pull_review_comment_reply(
+                    &found.slug.owner,
+                    &found.slug.name,
+                    found.index(),
+                    target.id.get(),
+                    &option,
+                )
+                .await?
+        };
 
         if args.resolve {
-            let threads = load(&api, &found.slug, found.index()).await?;
-            let thread =
-                thread_of(&threads, target.id).ok_or_else(|| not_a_thread(target.id, &found))?;
-            set_resolved(&rt, &api, &found.slug, thread, true).await?;
+            #[cfg(feature = "forgejo")]
+            set_resolved(&mut rt, &found.slug, thread, true).await?;
+            #[cfg(feature = "gitea")]
+            {
+                let threads = load(&api, &found.slug, found.index()).await?;
+                let thread = thread_of(&threads, target.id)
+                    .ok_or_else(|| not_a_thread(target.id, &found))?;
+                set_resolved(&rt, &api, &found.slug, thread, true).await?;
+            }
         }
 
         match &wanted {
@@ -203,31 +300,34 @@ pub fn run_reply(globals: &GlobalOpts, args: &ReplyArgs) -> Result<()> {
 // ------------------------------------------------------------------------------ resolve/unresolve
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Resolve inline review threads.
 
-Name each thread with --comment: the id of any comment in it, from `gea pr threads`, or
-a comment URL. A comment URL may also be given in place of the pull request.
+Name each thread with --comment: the id of any comment in it, from `", forge_core::tool!(), " pr threads`, or
+a comment URL. A comment URL may also be given in place of the pull request.", resolve_note!(), "
 
-  gea pr resolve --comment 123
-  gea pr resolve 42 --comment 123 --comment 130
-  gea pr resolve https://git.example.org/o/r/pulls/42#issuecomment-123")]
+  ", forge_core::tool!(), " pr resolve --comment 123
+  ", forge_core::tool!(), " pr resolve 42 --comment 123 --comment 130
+  ", forge_core::tool!(), " pr resolve https://git.example.org/o/r/pulls/42#issuecomment-123"))]
 pub struct ResolveArgs {
     /// Pull request number, URL, or branch, or a comment URL. Defaults to the branch you are on
     #[arg(value_name = "PR")]
     pub pr: Option<String>,
 
-    /// A comment in the thread: an id from `gea pr threads`, or a comment URL. Repeatable
-    #[arg(long = "comment", value_name = "COMMENT")]
+    #[arg(
+        long = "comment",
+        value_name = "COMMENT",
+        help = concat!("A comment in the thread: an id from `", forge_core::tool!(), " pr threads`, or a comment URL. Repeatable")
+    )]
     pub comments: Vec<String>,
 }
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Reopen resolved inline review threads.
 
-  gea pr unresolve --comment 123
-  gea pr unresolve 42 --comment 123")]
+  ", forge_core::tool!(), " pr unresolve --comment 123
+  ", forge_core::tool!(), " pr unresolve 42 --comment 123"))]
 pub struct UnresolveArgs {
     #[command(flatten)]
     pub inner: ResolveArgs,
@@ -244,6 +344,9 @@ pub fn run_unresolve(globals: &GlobalOpts, args: &UnresolveArgs) -> Result<()> {
 fn resolve_all(globals: &GlobalOpts, args: &ResolveArgs, resolve: bool) -> Result<()> {
     crate::runtime::block_on(async move {
         let (selector, targets) = targets(args.pr.as_deref(), &args.comments, "--comment")?;
+        #[cfg(feature = "forgejo")]
+        let mut rt = Runtime::new(globals)?;
+        #[cfg(feature = "gitea")]
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
         let found = common::find(&rt, globals, &api, selector.as_deref()).await?;
@@ -260,16 +363,37 @@ fn resolve_all(globals: &GlobalOpts, args: &ResolveArgs, resolve: bool) -> Resul
             }
         }
         for thread in chosen {
+            #[cfg(feature = "forgejo")]
+            set_resolved(&mut rt, &found.slug, thread, resolve).await?;
+            #[cfg(feature = "gitea")]
             set_resolved(&rt, &api, &found.slug, thread, resolve).await?;
         }
         Ok(())
     })
 }
 
+/// A reply: a comment in the thread's review, on the thread's line and side.
+#[cfg(feature = "forgejo")]
+pub(crate) fn reply_to(root: &PullReviewComment, body: String) -> CreatePullReviewComment {
+    let new_side = root.position > 0;
+    let line = |n: u64| i64::try_from(n).ok();
+    CreatePullReviewComment {
+        path: Some(root.path.clone()),
+        body: Some(body),
+        new_position: if new_side { line(root.position) } else { None },
+        old_position: if new_side { None } else { line(root.original_position) },
+        extra_lines_count: None,
+    }
+}
+
 /// Resolve or reopen `thread` through its first comment, the only one the server's state reads.
+///
+/// Forgejo's way is the web route the "Resolve conversation" button posts to, which is why it
+/// takes the runtime mutably (a lapsed session is renewed in place); Gitea's is an API route.
 async fn set_resolved(
-    rt: &Runtime,
-    api: &Api,
+    #[cfg(feature = "forgejo")] rt: &mut Runtime,
+    #[cfg(feature = "gitea")] rt: &Runtime,
+    #[cfg(feature = "gitea")] api: &Api,
     slug: &RepoSlug,
     thread: &Thread,
     resolve: bool,
@@ -281,14 +405,42 @@ async fn set_resolved(
         support::note(rt.term(), &format!("{place} (comment {}) is {already}", root.id));
         return Ok(());
     }
+    #[cfg(feature = "forgejo")]
+    {
+        let path = format!("{}/{}/issues/resolve_conversation", slug.owner, slug.name);
+        let form = WebBody::Form(resolve_form(root.id, resolve));
+        let resp = crate::web::request(rt, Method::POST, &path, form).await?;
+        // Success is the re-rendered conversation, as HTML; a refusal is a 400 or 500 page. A
+        // lapsed session has already been renewed, or reported, by `web::request`.
+        if !resp.status.is_success() {
+            return Err(Error::new(ErrorKind::Usage(format!(
+                "Forgejo answered {} to {path} for comment {}",
+                resp.status, root.id
+            ))));
+        }
+    }
+    #[cfg(feature = "gitea")]
     if resolve {
         api.repo().resolve_pull_review_comment(&slug.owner, &slug.name, root.id).await?;
-        support::note(rt.term(), &format!("Resolved {place} (comment {})", root.id));
     } else {
         api.repo().unresolve_pull_review_comment(&slug.owner, &slug.name, root.id).await?;
-        support::note(rt.term(), &format!("Reopened {place} (comment {})", root.id));
     }
+    let done = if resolve { "Resolved" } else { "Reopened" };
+    support::note(rt.term(), &format!("{done} {place} (comment {})", root.id));
     Ok(())
+}
+
+/// The form the "Resolve conversation" button posts.
+///
+/// `origin` only chooses which partial the server renders back; `diff` is what the files page
+/// sends. `action` is case-sensitive: anything but `Resolve` or `UnResolve` is a 400.
+#[cfg(feature = "forgejo")]
+pub(crate) fn resolve_form(comment: i64, resolve: bool) -> Vec<(String, String)> {
+    let action = if resolve { "Resolve" } else { "UnResolve" };
+    [("origin", "diff"), ("action", action), ("comment_id", &comment.to_string())]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
 }
 
 fn not_a_thread(id: CommentId, found: &common::Found) -> Error {
@@ -337,9 +489,9 @@ pub(crate) async fn load(api: &Api, slug: &RepoSlug, index: i64) -> Result<Vec<T
     Ok(group(comments))
 }
 
-/// Group comments the way Gitea's UI does: by review, path and line.
+/// Group comments the way Forgejo's UI does: by review, path and line.
 ///
-/// `position` and `original_position` together are the line: Gitea reports a comment on the new
+/// `position` and `original_position` together are the line: Forgejo reports a comment on the new
 /// side in the first and one on the old side in the second, so the pair distinguishes line 7 of
 /// the new file from line 7 of the old.
 pub(crate) fn group(mut comments: Vec<PullReviewComment>) -> Vec<Thread> {
@@ -505,7 +657,7 @@ pub(crate) fn render(threads: &[Thread], term: &Term) -> String {
 
 /// The last three lines of a hunk — the line commented on, and two of context above it.
 ///
-/// Gitea's hunk ends at the commented line, so the tail is the part worth showing; the whole hunk
+/// Forgejo's hunk ends at the commented line, so the tail is the part worth showing; the whole hunk
 /// can run to dozens of lines.
 fn hunk_tail(hunk: &str) -> Vec<&str> {
     let lines: Vec<&str> = hunk.lines().filter(|l| !l.starts_with("@@")).collect();
@@ -569,9 +721,10 @@ mod tests {
         assert_eq!(location(threads[1].root()), "f.txt:7 (old)");
     }
 
-    /// Bug this prevents — measured on Gitea 28.1: resolving a reply sets a resolver on the reply
-    /// and leaves the conversation open, because the UI reads the first comment only. Any id in a
-    /// thread must find the thread, and the thread's state must be its first comment's.
+    /// Bug this prevents — measured on Forgejo 16.0.5 and Gitea 28.1: resolving a reply sets a
+    /// resolver on the reply and leaves the conversation open, because the UI reads the first
+    /// comment only. Any id in a thread must find the thread, and the thread's state must be its
+    /// first comment's.
     #[test]
     fn any_comment_names_the_thread_and_only_the_first_carries_its_state() {
         let threads = group(vec![
@@ -649,6 +802,33 @@ mod tests {
         assert_eq!(text.into_text().as_deref(), Some("Good catch.\n\nFixed in 4f2e1c9."));
         let one = support::editor::split_editor_text("thanks\n");
         assert_eq!(one.into_text().as_deref(), Some("thanks"));
+    }
+
+    /// A reply is placed by the thread's first comment: same path, same line, same side. On the
+    /// wrong side it would start a new conversation instead of joining this one.
+    #[cfg(feature = "forgejo")]
+    #[test]
+    fn a_reply_lands_on_its_threads_line_and_side() {
+        let new = reply_to(&comment(2, 1, "f.txt", 7, 0, "bob"), "ok".to_owned());
+        assert_eq!(
+            serde_json::to_value(&new).unwrap(),
+            serde_json::json!({"path": "f.txt", "body": "ok", "new_position": 7})
+        );
+        let old = reply_to(&comment(3, 1, "f.txt", 0, 4, "bob"), "ok".to_owned());
+        assert_eq!(
+            serde_json::to_value(&old).unwrap(),
+            serde_json::json!({"path": "f.txt", "body": "ok", "old_position": 4})
+        );
+    }
+
+    #[cfg(feature = "forgejo")]
+    #[test]
+    fn the_resolve_form_is_the_one_the_button_posts() {
+        let pairs = |v: Vec<(String, String)>| -> Vec<String> {
+            v.into_iter().map(|(k, v)| format!("{k}={v}")).collect()
+        };
+        assert_eq!(pairs(resolve_form(2, true)), ["origin=diff", "action=Resolve", "comment_id=2"]);
+        assert_eq!(pairs(resolve_form(2, false))[1], "action=UnResolve");
     }
 
     #[test]

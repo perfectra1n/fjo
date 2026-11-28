@@ -1,4 +1,4 @@
-//! `gea pr checks` and `gea pr status`.
+//! `fjo pr checks` and `fjo pr status`.
 //!
 //! # Exit 8 when checks are pending
 //!
@@ -6,10 +6,10 @@
 //! checks are still running. That third code is the whole reason the command is scriptable:
 //!
 //! ```sh
-//! gea pr checks; case $? in 0) merge;; 8) sleep 60;; *) investigate;; esac
+//! fjo pr checks; case $? in 0) merge;; 8) sleep 60;; *) investigate;; esac
 //! ```
 //!
-//! `gea` matches it, through the taxonomy rather than around it:
+//! `fjo` matches it, through the taxonomy rather than around it:
 //! [`forge_core::ErrorKind::ChecksPending`] exits 8 and renders "nothing has failed — the checks
 //! simply have not finished", with the still-running check names as facts. Exit codes come from
 //! [`forge_core::ErrorKind::exit_code`] and from nowhere else, so the one table cannot drift
@@ -20,7 +20,7 @@
 //! `std::process::exit` in the tree, for want of a variant: `ChecksPending` is deliberately *not*
 //! a flavour of "checks failed", and every other exit-1 variant would print advice about
 //! something that did not happen — `Conflict` and `StateConflict` announce a server refusal that
-//! never came, and `RunFailed` points at `gea run view <run>`, which is wrong for any check
+//! never came, and `RunFailed` points at `fjo run view <run>`, which is wrong for any check
 //! posted through the commit-status API by external CI. `ChecksFailed` adds no prose the table
 //! did not already print; its whole job is that the exit code comes from
 //! [`forge_core::ErrorKind::exit_code`] like every other status, where a test can observe it
@@ -45,7 +45,9 @@ use forge_core::{Error, ErrorKind, Result};
 use forge_model::{CombinedStatus, CommitStatus};
 
 use super::common;
-use crate::cmd::run_ref::{parse_run_url, same_repo};
+use crate::cmd::run_ref::parse_run_url;
+#[cfg(feature = "gitea")]
+use crate::cmd::run_ref::same_repo;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -53,6 +55,7 @@ use crate::output::color::autocolor;
 use crate::output::table::Table;
 use crate::output::template::funcs::timeago;
 use crate::runtime::Runtime;
+use forge_core::identity::TOOL;
 
 /// `gh`'s exit code for "the checks have not finished yet".
 pub const EXIT_PENDING: i32 = 8;
@@ -61,15 +64,15 @@ pub const EXIT_PENDING: i32 = 8;
 pub const EXIT_FAILED: i32 = 1;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Show CI checks for a pull request.
 
 Exit codes: 0 for passed or no checks, 1 for failed checks, 8 for pending checks.
 
-  gea pr checks
-  gea pr checks 42
-  gea pr checks --json state,statuses
-  gea pr checks; case $? in 0) echo green;; 8) echo waiting;; *) echo red;; esac")]
+  ", forge_core::tool!(), " pr checks
+  ", forge_core::tool!(), " pr checks 42
+  ", forge_core::tool!(), " pr checks --json state,statuses
+  ", forge_core::tool!(), " pr checks; case $? in 0) echo green;; 8) echo waiting;; *) echo red;; esac"))]
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -81,13 +84,13 @@ pub struct Args {
 }
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Show a pull request's state, checks, and merge status.
 
 Without an argument, uses the pull request for the current branch.
 
-  gea pr status
-  gea pr status 42")]
+  ", forge_core::tool!(), " pr status
+  ", forge_core::tool!(), " pr status 42"))]
 pub struct StatusArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -198,7 +201,7 @@ pub fn run_status(globals: &GlobalOpts, args: &StatusArgs) -> Result<()> {
 /// * Best-effort. `pr status` is a summary, and a repository whose status endpoint is unavailable
 ///   should still get the pull request's state and mergeability rather than an error — which is
 ///   why this answers `Option` and not `Result`.
-/// * Bug this prevents: `gea pr status --json state` paying for a status request that only the
+/// * Bug this prevents: `fjo pr status --json state` paying for a status request that only the
 ///   human table reads. `emit_or` renders the pull request alone on the machine path, and
 ///   `pr status --json` is precisely the shape a script polls in a loop, so that wasted call was
 ///   being made once a second.
@@ -221,7 +224,7 @@ async fn status_for(api: &Api, found: &common::Found, wanted: bool) -> Option<Co
 /// the document it always did.
 ///
 /// Where the summary and hint go depends on the layout, the same switch that makes the table TSV:
-/// on a terminal they follow the table on `out`; piped, `out` stays pure TSV (`gea pr checks |
+/// on a terminal they follow the table on `out`; piped, `out` stays pure TSV (`fjo pr checks |
 /// cut -f2` keeps working, as it does with `gh`) and they go to `err` instead, which an agent
 /// capturing both streams still reads.
 fn write_report(
@@ -401,22 +404,28 @@ fn tally(check: &CommitStatus) -> Tally {
 /// Whether a `next:` hint has to carry `-R owner/name` to reach the same repository.
 ///
 /// It does unless the repository the hint would resolve on its own — from the checkout, `git
-/// config` or `$GEA_REPO` — is the one the pull request lives in. `-R` itself does not survive
+/// config` or `$FJO_REPO` — is the one the pull request lives in. `-R` itself does not survive
 /// into the next command, and a pull request named by URL can live anywhere.
 fn needs_repo_flag(context: Option<&RepoContext>, slug: &RepoSlug) -> bool {
     context.is_none_or(|ctx| matches!(ctx.source, RepoSource::Flag) || !same_repo(&ctx.slug, slug))
 }
 
-/// Whether a check is a Gitea Actions run of `slug` — the only kind `gea ci` can follow.
+/// Whether a check is a Forgejo Actions run of `slug` — the only kind `fjo ci` can follow.
 ///
 /// Parsed with the same function `RunRef` uses, so `pr checks` and `ci` cannot disagree about
 /// which URLs are runs. A run of a *different* repository (a fork's, or a reusable workflow
-/// elsewhere) is not this pull request's CI as `gea ci <pr>` sees it.
+/// elsewhere) is not this pull request's CI as `fjo ci <pr>` sees it.
 fn is_own_actions_run(check: &CommitStatus, slug: &RepoSlug) -> bool {
     parse_run_url(&check.target_url).is_some_and(|u| same_repo(&u.slug, slug))
 }
 
-/// What the human view prints after the table: the summary line and, when `gea ci` can help,
+/// Forgejo's owner and repository names are case-insensitive: `Them/Proj` in a URL is `them/proj`.
+#[cfg(feature = "forgejo")]
+fn same_repo(a: &RepoSlug, b: &RepoSlug) -> bool {
+    a.owner.eq_ignore_ascii_case(&b.owner) && a.name.eq_ignore_ascii_case(&b.name)
+}
+
+/// What the human view prints after the table: the summary line and, when `fjo ci` can help,
 /// one `next:` line.
 ///
 /// On a terminal this follows the table on stdout; piped, [`write_report`] sends it to stderr so
@@ -425,7 +434,7 @@ fn is_own_actions_run(check: &CommitStatus, slug: &RepoSlug) -> bool {
 /// as it was.
 ///
 /// The hint is only for checks posted by this repository's Actions. A failure from external CI
-/// has nothing `gea ci logs` could print, and pointing at it would send someone to an empty page.
+/// has nothing `fjo ci logs` could print, and pointing at it would send someone to an empty page.
 fn footer(status: &CombinedStatus, slug: &RepoSlug, pr: i64, scoped: bool) -> String {
     if status.statuses.is_empty() {
         return String::new();
@@ -454,7 +463,7 @@ fn footer(status: &CombinedStatus, slug: &RepoSlug, pr: i64, scoped: bool) -> St
         return out;
     };
     let scope = if scoped { format!(" -R {slug}") } else { String::new() };
-    out.push_str(&format!("next: gea ci {verb} {pr}{scope}\n"));
+    out.push_str(&format!("next: {TOOL} ci {verb} {pr}{scope}\n"));
     out
 }
 
@@ -466,7 +475,7 @@ fn display_name(check: &CommitStatus) -> String {
 /// The state as a word `autocolor` recognises.
 fn state_word(check: &CommitStatus) -> String {
     match check.status.as_str() {
-        // An empty status is Gitea's "queued but not started", and printing nothing there makes
+        // An empty status is Forgejo's "queued but not started", and printing nothing there makes
         // the row look truncated.
         "" => "pending".to_owned(),
         other => other.to_owned(),
@@ -511,7 +520,7 @@ mod tests {
         }
     }
 
-    /// Bug this prevents — the reported one. `gea pr status --json state` fetched the combined
+    /// Bug this prevents — the reported one. `fjo pr status --json state` fetched the combined
     /// commit status and then threw it away: `emit_or` prints the pull request alone on the
     /// machine path, and the status only ever reaches the human table. `pr status --json` is
     /// exactly the shape a script polls in a loop, so that was a wasted request once a second.
@@ -666,11 +675,16 @@ mod tests {
     }
 
     /// A check posted by this repository's own Actions for a job of run `run` — with the
-    /// path-only `target_url` Gitea 1.27 really posts (`/owner/name/actions/runs/<id>/jobs/<id>`).
-    /// The fixture used to carry a full URL, which no Actions status has, and so hid that the
-    /// parser required a scheme and recognised no real check.
+    /// path-only `target_url` the forge really posts: Forgejo 16.0.5
+    /// `/owner/name/actions/runs/<run number>/jobs/<job position>` (measured), Gitea 1.27
+    /// `/owner/name/actions/runs/<id>/jobs/<id>`. The fixture used to carry a full URL, which no
+    /// Actions status has, and so hid that the parser required a scheme and recognised no real
+    /// check.
     fn actions(context: &str, state: &str, run: i64) -> CommitStatus {
         CommitStatus {
+            #[cfg(feature = "forgejo")]
+            target_url: format!("/them/proj/actions/runs/{run}/jobs/0"),
+            #[cfg(feature = "gitea")]
             target_url: format!("/them/proj/actions/runs/{run}/jobs/{}", run * 10 + 1),
             ..check(context, state)
         }
@@ -701,7 +715,7 @@ mod tests {
         (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
     }
 
-    /// Bug this prevents: `gea pr checks | cut -f2` choking on a summary line that is not TSV.
+    /// Bug this prevents: `fjo pr checks | cut -f2` choking on a summary line that is not TSV.
     /// Piped, stdout is exactly the table it was before the summary existed, and the summary and
     /// hint move to stderr, where an agent capturing both streams still finds them.
     #[test]
@@ -733,7 +747,7 @@ mod tests {
         assert_eq!(err, "1 passed, 0 failed, 0 pending, 0 skipped\n");
     }
 
-    /// A failed Actions job is something `gea ci logs` can print, so the output says so — on
+    /// A failed Actions job is something `fjo ci logs` can print, so the output says so — on
     /// stdout, after the table, where an agent reading the result will see it.
     #[test]
     fn a_failed_actions_check_points_at_ci_logs() {
@@ -756,16 +770,21 @@ mod tests {
         insta::assert_snapshot!(human(&s, false));
     }
 
-    /// Bug this prevents: `next: gea ci logs 42` for a failure posted by external CI, which has
-    /// no Actions run — `gea ci logs` would find nothing failed and the hint would be a dead end.
+    /// Bug this prevents: `next: fjo ci logs 42` for a failure posted by external CI, which has
+    /// no Actions run — `fjo ci logs` would find nothing failed and the hint would be a dead end.
     /// The same goes for a run URL of some *other* repository.
     #[test]
     fn an_external_failure_gets_a_summary_but_no_hint() {
         let mut elsewhere = actions("fork / test", "failure", 7);
-        elsewhere.target_url = "https://gitea.example.org/someone/fork/actions/runs/7".to_owned();
+        elsewhere.target_url = concat!(
+            "https://",
+            forge_core::forge_lower!(),
+            ".example.org/someone/fork/actions/runs/7"
+        )
+        .to_owned();
         let s = status(vec![check("jenkins", "failure"), elsewhere, check("lint", "success")]);
         let out = human(&s, false);
-        assert!(!out.contains("next:"), "external CI has nothing for gea ci to show: {out}");
+        assert!(!out.contains("next:"), "external CI has nothing for {TOOL} ci to show: {out}");
         insta::assert_snapshot!(out);
     }
 
@@ -787,7 +806,10 @@ mod tests {
     fn logs_outranks_watch_and_the_hint_carries_the_repo_when_it_must() {
         let s = status(vec![actions("a", "pending", 1), actions("b", "error", 2)]);
         let out = human(&s, true);
-        assert!(out.ends_with("next: gea ci logs 42 -R them/proj\n"), "{out}");
+        assert!(
+            out.ends_with(concat!("next: ", forge_core::tool!(), " ci logs 42 -R them/proj\n")),
+            "{out}"
+        );
     }
 
     /// `-R` survives into the hint exactly when the hint would otherwise land somewhere else: the
@@ -797,7 +819,11 @@ mod tests {
     fn the_hint_names_the_repo_only_when_it_was_not_inferred() {
         let here = RepoSlug::new("them", "proj");
         let ctx = |source| RepoContext {
-            host: forge_core::config::HostKey::parse("gitea.example.org").unwrap(),
+            host: forge_core::config::HostKey::parse(concat!(
+                forge_core::forge_lower!(),
+                ".example.org"
+            ))
+            .unwrap(),
             login: None,
             slug: here.clone(),
             source,
@@ -805,7 +831,10 @@ mod tests {
         let remote = ctx(RepoSource::Remote { remote: "origin".to_owned(), score: 3 });
         assert!(!needs_repo_flag(Some(&remote), &here));
         assert!(!needs_repo_flag(Some(&remote), &RepoSlug::new("Them", "Proj")));
-        assert!(!needs_repo_flag(Some(&ctx(RepoSource::Env { var: "GEA_REPO" })), &here));
+        assert!(!needs_repo_flag(
+            Some(&ctx(RepoSource::Env { var: concat!(forge_core::tool_upper!(), "_REPO") })),
+            &here
+        ));
         assert!(needs_repo_flag(Some(&ctx(RepoSource::Flag)), &here));
         assert!(needs_repo_flag(Some(&remote), &RepoSlug::new("someone", "else")));
         assert!(needs_repo_flag(None, &here));

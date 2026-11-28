@@ -30,16 +30,16 @@ use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Check out a pull request locally.
 
 Supports forks and AGit pull requests by fetching refs/pull/<number>/head from
 the base repository. Use -f to force checkout; --force is a separate global option.
 
-  fjo pr checkout 42
-  fjo pr checkout 42 -b review/42
-  fjo pr checkout 42 --detach
-  fjo pr checkout 42 --worktree ../review-42")]
+  ", forge_core::tool!(), " pr checkout 42
+  ", forge_core::tool!(), " pr checkout 42 -b review/42
+  ", forge_core::tool!(), " pr checkout 42 --detach
+  ", forge_core::tool!(), " pr checkout 42 --worktree ../review-42"))]
 pub struct Args {
     /// Pull request number, URL, or branch
     #[arg(value_name = "PR")]
@@ -173,8 +173,10 @@ pub(crate) fn local_branch(args: &Args, pr: &PullRequest) -> String {
     }
     let index = pr.number.get();
     match pr.head.as_ref() {
-        // AGit pull requests have `flow == 1` and no usable head branch name.
-        Some(head) if pr.flow != 1 && !head.r#ref.is_empty() && !head.r#ref.contains('/') => {
+        // AGit pull requests have no usable head branch name.
+        Some(head)
+            if !common::is_agit(pr) && !head.r#ref.is_empty() && !head.r#ref.contains('/') =>
+        {
             head.r#ref.clone()
         }
         _ => format!("pr/{index}"),
@@ -183,7 +185,7 @@ pub(crate) fn local_branch(args: &Args, pr: &PullRequest) -> String {
 
 /// Whether the pull request's head branch lives in the base repository.
 pub(crate) fn same_repo(slug: &RepoSlug, pr: &PullRequest) -> bool {
-    if pr.flow == 1 {
+    if common::is_agit(pr) {
         return false;
     }
     match pr.head.as_ref().and_then(|h| h.repo.as_ref()) {
@@ -195,7 +197,7 @@ pub(crate) fn same_repo(slug: &RepoSlug, pr: &PullRequest) -> bool {
 }
 
 fn origin_of(pr: &PullRequest) -> String {
-    if pr.flow == 1 {
+    if common::is_agit(pr) {
         return "an AGit push (no branch)".to_owned();
     }
     pr.head
@@ -222,13 +224,24 @@ mod tests {
             .args
     }
 
-    fn pr(head_ref: &str, head_repo: Option<&str>, flow: i64) -> PullRequest {
+    /// `agit` is `1` for an AGit pull request, shaped the way the forge reports one: Forgejo sets
+    /// `flow`, Gitea blanks the label and leaves a `refs/pull/<n>/head` ref.
+    fn pr(head_ref: &str, head_repo: Option<&str>, agit: i64) -> PullRequest {
+        #[cfg(feature = "forgejo")]
+        let (r#ref, label) = (head_ref.to_owned(), head_ref.to_owned());
+        #[cfg(feature = "gitea")]
+        let (r#ref, label) = if agit == 1 {
+            ("refs/pull/42/head".to_owned(), String::new())
+        } else {
+            (head_ref.to_owned(), head_ref.to_owned())
+        };
         PullRequest {
             number: IssueIndex::new(42),
-            flow,
+            #[cfg(feature = "forgejo")]
+            flow: agit,
             head: Some(PrBranchInfo {
-                r#ref: head_ref.to_owned(),
-                label: head_ref.to_owned(),
+                r#ref,
+                label,
                 repo: head_repo
                     .map(|full| Repository { full_name: full.to_owned(), ..Repository::default() }),
                 ..PrBranchInfo::default()

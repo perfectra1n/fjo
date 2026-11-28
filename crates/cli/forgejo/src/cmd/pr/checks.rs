@@ -46,6 +46,8 @@ use forge_model::{CombinedStatus, CommitStatus};
 
 use super::common;
 use crate::cmd::run_ref::parse_run_url;
+#[cfg(feature = "gitea")]
+use crate::cmd::run_ref::same_repo;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -53,6 +55,7 @@ use crate::output::color::autocolor;
 use crate::output::table::Table;
 use crate::output::template::funcs::timeago;
 use crate::runtime::Runtime;
+use forge_core::identity::TOOL;
 
 /// `gh`'s exit code for "the checks have not finished yet".
 pub const EXIT_PENDING: i32 = 8;
@@ -61,15 +64,15 @@ pub const EXIT_PENDING: i32 = 8;
 pub const EXIT_FAILED: i32 = 1;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Show CI checks for a pull request.
 
 Exit codes: 0 for passed or no checks, 1 for failed checks, 8 for pending checks.
 
-  fjo pr checks
-  fjo pr checks 42
-  fjo pr checks --json state,statuses
-  fjo pr checks; case $? in 0) echo green;; 8) echo waiting;; *) echo red;; esac")]
+  ", forge_core::tool!(), " pr checks
+  ", forge_core::tool!(), " pr checks 42
+  ", forge_core::tool!(), " pr checks --json state,statuses
+  ", forge_core::tool!(), " pr checks; case $? in 0) echo green;; 8) echo waiting;; *) echo red;; esac"))]
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -81,13 +84,13 @@ pub struct Args {
 }
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Show a pull request's state, checks, and merge status.
 
 Without an argument, uses the pull request for the current branch.
 
-  fjo pr status
-  fjo pr status 42")]
+  ", forge_core::tool!(), " pr status
+  ", forge_core::tool!(), " pr status 42"))]
 pub struct StatusArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -417,6 +420,7 @@ fn is_own_actions_run(check: &CommitStatus, slug: &RepoSlug) -> bool {
 }
 
 /// Forgejo's owner and repository names are case-insensitive: `Them/Proj` in a URL is `them/proj`.
+#[cfg(feature = "forgejo")]
 fn same_repo(a: &RepoSlug, b: &RepoSlug) -> bool {
     a.owner.eq_ignore_ascii_case(&b.owner) && a.name.eq_ignore_ascii_case(&b.name)
 }
@@ -459,7 +463,7 @@ fn footer(status: &CombinedStatus, slug: &RepoSlug, pr: i64, scoped: bool) -> St
         return out;
     };
     let scope = if scoped { format!(" -R {slug}") } else { String::new() };
-    out.push_str(&format!("next: fjo ci {verb} {pr}{scope}\n"));
+    out.push_str(&format!("next: {TOOL} ci {verb} {pr}{scope}\n"));
     out
 }
 
@@ -670,14 +674,18 @@ mod tests {
         assert_eq!(display_name(&c), "finished in 4m");
     }
 
-    /// A check posted by this repository's own Actions for a job of run number `run` — with the
-    /// path-only `target_url` Forgejo 16.0.5 really posts
-    /// (`/owner/name/actions/runs/<run number>/jobs/<job position>`, measured). The fixture used
-    /// to carry a full URL, which no Actions status has, and so hid that the parser required a
-    /// scheme and recognised no real check.
+    /// A check posted by this repository's own Actions for a job of run `run` — with the
+    /// path-only `target_url` the forge really posts: Forgejo 16.0.5
+    /// `/owner/name/actions/runs/<run number>/jobs/<job position>` (measured), Gitea 1.27
+    /// `/owner/name/actions/runs/<id>/jobs/<id>`. The fixture used to carry a full URL, which no
+    /// Actions status has, and so hid that the parser required a scheme and recognised no real
+    /// check.
     fn actions(context: &str, state: &str, run: i64) -> CommitStatus {
         CommitStatus {
+            #[cfg(feature = "forgejo")]
             target_url: format!("/them/proj/actions/runs/{run}/jobs/0"),
+            #[cfg(feature = "gitea")]
+            target_url: format!("/them/proj/actions/runs/{run}/jobs/{}", run * 10 + 1),
             ..check(context, state)
         }
     }
@@ -768,10 +776,15 @@ mod tests {
     #[test]
     fn an_external_failure_gets_a_summary_but_no_hint() {
         let mut elsewhere = actions("fork / test", "failure", 7);
-        elsewhere.target_url = "https://forgejo.example.org/someone/fork/actions/runs/7".to_owned();
+        elsewhere.target_url = concat!(
+            "https://",
+            forge_core::forge_lower!(),
+            ".example.org/someone/fork/actions/runs/7"
+        )
+        .to_owned();
         let s = status(vec![check("jenkins", "failure"), elsewhere, check("lint", "success")]);
         let out = human(&s, false);
-        assert!(!out.contains("next:"), "external CI has nothing for fjo ci to show: {out}");
+        assert!(!out.contains("next:"), "external CI has nothing for {TOOL} ci to show: {out}");
         insta::assert_snapshot!(out);
     }
 
@@ -793,7 +806,10 @@ mod tests {
     fn logs_outranks_watch_and_the_hint_carries_the_repo_when_it_must() {
         let s = status(vec![actions("a", "pending", 1), actions("b", "error", 2)]);
         let out = human(&s, true);
-        assert!(out.ends_with("next: fjo ci logs 42 -R them/proj\n"), "{out}");
+        assert!(
+            out.ends_with(concat!("next: ", forge_core::tool!(), " ci logs 42 -R them/proj\n")),
+            "{out}"
+        );
     }
 
     /// `-R` survives into the hint exactly when the hint would otherwise land somewhere else: the
@@ -803,7 +819,11 @@ mod tests {
     fn the_hint_names_the_repo_only_when_it_was_not_inferred() {
         let here = RepoSlug::new("them", "proj");
         let ctx = |source| RepoContext {
-            host: forge_core::config::HostKey::parse("forgejo.example.org").unwrap(),
+            host: forge_core::config::HostKey::parse(concat!(
+                forge_core::forge_lower!(),
+                ".example.org"
+            ))
+            .unwrap(),
             login: None,
             slug: here.clone(),
             source,
@@ -811,7 +831,10 @@ mod tests {
         let remote = ctx(RepoSource::Remote { remote: "origin".to_owned(), score: 3 });
         assert!(!needs_repo_flag(Some(&remote), &here));
         assert!(!needs_repo_flag(Some(&remote), &RepoSlug::new("Them", "Proj")));
-        assert!(!needs_repo_flag(Some(&ctx(RepoSource::Env { var: "FJO_REPO" })), &here));
+        assert!(!needs_repo_flag(
+            Some(&ctx(RepoSource::Env { var: concat!(forge_core::tool_upper!(), "_REPO") })),
+            &here
+        ));
         assert!(needs_repo_flag(Some(&ctx(RepoSource::Flag)), &here));
         assert!(needs_repo_flag(Some(&remote), &RepoSlug::new("someone", "else")));
         assert!(needs_repo_flag(None, &here));

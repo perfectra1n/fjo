@@ -34,16 +34,16 @@ use crate::runtime::Runtime;
 const SCAN_FACTOR: usize = 10;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 List pull requests (open by default).
 
 -s merged lists merged pull requests; -s closed lists closed, unmerged requests.
 Piped output is tab-separated. Use -L or --limit to cap the result count.
 
-  fjo pr list
-  fjo pr list -s merged -L 10
-  fjo pr list -A @me --json number,title
-  fjo pr list -B main -l bug")]
+  ", forge_core::tool!(), " pr list
+  ", forge_core::tool!(), " pr list -s merged -L 10
+  ", forge_core::tool!(), " pr list -A @me --json number,title
+  ", forge_core::tool!(), " pr list -B main -l bug"))]
 pub struct Args {
     /// open, closed, merged, or all
     #[arg(short = 's', long, value_name = "STATE", default_value = "open",
@@ -125,8 +125,18 @@ async fn fetch(api: &Api, slug: &RepoSlug, args: &Args, limit: usize) -> Result<
     let mut query = forge_client::query::RepoListPullRequestsQuery::default()
         .with_state(server_state(&args.state));
     if let Some(base) = &args.base {
-        query = query.with_base(base);
+        // One filter, two spellings.
+        #[cfg(feature = "forgejo")]
+        {
+            query = query.with_base(base);
+        }
+        #[cfg(feature = "gitea")]
+        {
+            query = query.with_base_branch(base);
+        }
     }
+    // There is no `head` filter on Gitea's list route; there `--head` is applied in `keep`.
+    #[cfg(feature = "forgejo")]
     if let Some(head) = &args.head {
         query = query.with_head(head);
     }
@@ -169,6 +179,7 @@ async fn fetch(api: &Api, slug: &RepoSlug, args: &Args, limit: usize) -> Result<
         query = query.with_labels(ids);
     }
     let client_side = assignee.is_some()
+        || (cfg!(feature = "gitea") && args.head.is_some())
         || args.search.is_some()
         || args.state == "merged"
         || args.state == "closed";
@@ -213,6 +224,12 @@ pub(crate) fn keep(pr: &PullRequest, args: &Args, assignee: Option<&str>) -> boo
         if !assigned {
             return false;
         }
+    }
+    #[cfg(feature = "gitea")]
+    if let Some(head) = &args.head
+        && !common::head_matches(pr, head)
+    {
+        return false;
     }
     if let Some(text) = &args.search {
         let needle = text.to_lowercase();

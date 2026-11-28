@@ -2,7 +2,7 @@
 //!
 //! # How a pull request is named
 //!
-//! Every `gea pr` verb takes the same optional selector, and it accepts four shapes because those
+//! Every `fjo pr` verb takes the same optional selector, and it accepts four shapes because those
 //! are the four things people have to hand:
 //!
 //! | you type | what happens |
@@ -12,15 +12,15 @@
 //! | `my-branch` | the pull request whose head is that branch |
 //! | *nothing* | the pull request for the branch you are on |
 //!
-//! The last one is the whole reason this group exists. `gea pr merge` in a checkout, with no
+//! The last one is the whole reason this group exists. `fjo pr merge` in a checkout, with no
 //! argument, is the single most common thing anybody will type at this tool.
 //!
 //! # Drafts are a title prefix
 //!
-//! Gitea has **no draft field and no `ready` endpoint**. A pull request is a draft when its title
+//! Forgejo has **no draft field and no `ready` endpoint**. A pull request is a draft when its title
 //! starts with one of the instance's work-in-progress prefixes — `WIP:` or `[WIP]` by default,
 //! configurable as `repository.pull-request.WORK_IN_PROGRESS_PREFIXES`. `PullRequest.draft` is
-//! derived from the title by the server, and `--draft` and `gea pr ready` are implemented by
+//! derived from the title by the server, and `--draft` and `fjo pr ready` are implemented by
 //! editing the title. That is surprising enough to be worth stating once, here, rather than in five
 //! places.
 
@@ -38,7 +38,7 @@ use crate::output::color::{autocolor, paint, style_by_name};
 use crate::output::template::funcs::timeago;
 use crate::runtime::Runtime;
 
-/// Gitea's default work-in-progress title prefixes.
+/// Forgejo's default work-in-progress title prefixes.
 ///
 /// Matched case-insensitively, and the instance may be configured with others; a title we do not
 /// recognise simply is not treated as a draft, which is the safe direction — the server's own
@@ -48,7 +48,7 @@ pub const WIP_PREFIXES: &[&str] = &["WIP:", "[WIP]"];
 
 /// How many pull requests to scan when matching a branch name.
 ///
-/// A branch lookup that walked the whole collection would make `gea pr view` on a repository with
+/// A branch lookup that walked the whole collection would make `fjo pr view` on a repository with
 /// 4 000 pull requests take a minute. The server-side `head` filter is tried first and this is only
 /// the fallback's bound.
 const BRANCH_SCAN: usize = 100;
@@ -122,17 +122,33 @@ pub fn parse_url(raw: &str) -> Option<(RepoSlug, IssueIndex)> {
 
 /// The pull request whose head branch is `branch`.
 ///
-/// A scan, because Gitea's list route has no `head` filter — and a pull request opened from a
-/// *fork* records its head as `owner:branch` on some paths, so an exact-match lookup would miss
-/// it anyway.
+/// On Forgejo, tries the server's `head` filter first, then scans. The scan exists because that
+/// filter matches on the branch name alone, and a pull request opened from a *fork* records its
+/// head as `owner:branch` on some paths — so a filter miss is not proof of absence.
+///
+/// On Gitea it is the scan alone: its list route has no `head` filter.
 async fn by_branch(api: &Api, slug: &RepoSlug, branch: &str) -> Result<PullRequest> {
     let mut candidates: Vec<PullRequest> = Vec::new();
-    let all = forge_client::query::RepoListPullRequestsQuery::default().with_state("all");
-    let mut stream = api.repo().list_pull_requests(&slug.owner, &slug.name, &all).take(BRANCH_SCAN);
-    while let Some(item) = stream.next().await {
-        let pr = item?;
-        if head_matches(&pr, branch) {
-            candidates.push(pr);
+    #[cfg(feature = "forgejo")]
+    {
+        let filtered = forge_client::query::RepoListPullRequestsQuery::default()
+            .with_state("all")
+            .with_head(branch);
+        let mut stream = api.repo().list_pull_requests(&slug.owner, &slug.name, &filtered).take(20);
+        while let Some(item) = stream.next().await {
+            candidates.push(item?);
+        }
+    }
+
+    if candidates.is_empty() {
+        let all = forge_client::query::RepoListPullRequestsQuery::default().with_state("all");
+        let mut stream =
+            api.repo().list_pull_requests(&slug.owner, &slug.name, &all).take(BRANCH_SCAN);
+        while let Some(item) = stream.next().await {
+            let pr = item?;
+            if head_matches(&pr, branch) {
+                candidates.push(pr);
+            }
         }
     }
 
@@ -141,14 +157,23 @@ async fn by_branch(api: &Api, slug: &RepoSlug, branch: &str) -> Result<PullReque
 
 /// Whether the pull request arrived over AGit, with no branch in any repository.
 ///
+/// `flow` is Forgejo's own marker: 1 means AGit.
+#[cfg(feature = "forgejo")]
+pub fn is_agit(pr: &PullRequest) -> bool {
+    pr.flow == 1
+}
+
+/// Whether the pull request arrived over AGit, with no branch in any repository.
+///
 /// Gitea's API has no field for this. What it does is blank the head's `label` (the branch
 /// name) for an AGit pull request and point `ref` at `refs/pull/<n>/head`; an ordinary pull
 /// request whose branch was since deleted keeps its `label`, which is what tells the two apart.
+#[cfg(feature = "gitea")]
 pub fn is_agit(pr: &PullRequest) -> bool {
     pr.head.as_ref().is_some_and(|h| h.label.is_empty() && h.r#ref.starts_with("refs/pull/"))
 }
 
-/// Whether a pull request's head is `branch`, in either of the two forms Gitea reports.
+/// Whether a pull request's head is `branch`, in either of the two forms Forgejo reports.
 pub fn head_matches(pr: &PullRequest, branch: &str) -> bool {
     let Some(head) = &pr.head else { return false };
     head.r#ref == branch
@@ -187,7 +212,7 @@ fn pick_best(
 
 /// `open`, `draft`, `merged` or `closed`.
 ///
-/// **`merged` is not a state Gitea has.** `PullRequest.state` is `open`/`closed`, and a merged
+/// **`merged` is not a state Forgejo has.** `PullRequest.state` is `open`/`closed`, and a merged
 /// pull request is a closed one with `merged: true`. Collapsing that into one word here is what lets
 /// the table column, `-s/--state merged`, and the detail view all agree.
 pub fn state_of(pr: &PullRequest) -> &'static str {
@@ -208,7 +233,7 @@ pub fn is_wip(title: &str) -> bool {
     WIP_PREFIXES.iter().any(|p| lower.starts_with(&p.to_ascii_lowercase()))
 }
 
-/// The title with any work-in-progress prefix removed — `gea pr ready`.
+/// The title with any work-in-progress prefix removed — `fjo pr ready`.
 pub fn strip_wip(title: &str) -> String {
     let trimmed = title.trim_start();
     let lower = trimmed.to_ascii_lowercase();
@@ -220,7 +245,7 @@ pub fn strip_wip(title: &str) -> String {
     trimmed.to_owned()
 }
 
-/// The title with a work-in-progress prefix added — `--draft`, and `gea pr ready --undo`.
+/// The title with a work-in-progress prefix added — `--draft`, and `fjo pr ready --undo`.
 pub fn add_wip(title: &str) -> String {
     if is_wip(title) { title.trim_start().to_owned() } else { format!("WIP: {}", title.trim()) }
 }
@@ -317,7 +342,7 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
 
 /// Turn `-l/--label` names into the ids `CreatePullRequestOption.labels` wants.
 ///
-/// One resolver, in the issue group, because Gitea models a pull request **as** an issue: the
+/// One resolver, in the issue group, because Forgejo models a pull request **as** an issue: the
 /// labels are the same objects on the same routes. The copy that used to live here searched only
 /// the repository's own labels, so `-l <an org label>` was refused for a label the server would
 /// have taken — the divergence that having two of these produces.
@@ -381,7 +406,7 @@ mod tests {
         }
     }
 
-    /// Bug this prevents: `gea pr merge` acting on the *merged* pull request for a reused branch
+    /// Bug this prevents: `fjo pr merge` acting on the *merged* pull request for a reused branch
     /// instead of the open one. That is silent — the command succeeds against the wrong object.
     #[test]
     fn an_open_pull_request_wins_over_a_merged_one_on_the_same_branch() {
@@ -421,7 +446,7 @@ mod tests {
             "https://git.example.org/them/proj/pulls/42",
             "https://git.example.org/them/proj/pulls/42/files",
             // A subpath install: the prefix is not part of the slug.
-            "https://example.org/gitea/them/proj/pulls/42",
+            "https://example.org/forgejo/them/proj/pulls/42",
             // GitHub's spelling, because somebody will paste it out of habit.
             "https://git.example.org/them/proj/pull/42",
         ];
@@ -434,7 +459,7 @@ mod tests {
         assert_eq!(parse_url("https://git.example.org/them/proj"), None);
     }
 
-    /// Bug this prevents: `merged` being reported as `closed`, which is technically what Gitea
+    /// Bug this prevents: `merged` being reported as `closed`, which is technically what Forgejo
     /// stores and completely wrong for a human reading a list.
     #[test]
     fn merged_is_distinguished_from_closed() {
@@ -446,7 +471,7 @@ mod tests {
     }
 
     /// The draft-is-a-title-prefix rule, in both directions. Getting `strip_wip` wrong leaves a
-    /// pull request marked draft after `gea pr ready` reported success.
+    /// pull request marked draft after `fjo pr ready` reported success.
     #[test]
     fn work_in_progress_prefixes_round_trip() {
         for wip in ["WIP: add the thing", "wip: add the thing", "[WIP] add the thing"] {

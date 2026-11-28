@@ -20,15 +20,15 @@ use crate::output::table::Table;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 List files changed by a pull request.
 
 Filenames are escaped for safe terminal display.
 
-  fjo pr files
-  fjo pr files 42
-  fjo pr files 42 --json filename,additions,deletions
-  fjo pr files | cut -f1")]
+  ", forge_core::tool!(), " pr files
+  ", forge_core::tool!(), " pr files 42
+  ", forge_core::tool!(), " pr files 42 --json filename,additions,deletions
+  ", forge_core::tool!(), " pr files | cut -f1"))]
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]

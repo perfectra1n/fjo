@@ -3,7 +3,7 @@
 //! # One enum, not three booleans
 //!
 //! `gh` has `--merge`, `--squash` and `--rebase` as three independent booleans, and then has to
-//! reject two of them together. Forgejo's API takes a single `Do` field whose value is one of
+//! reject two of them together. The API takes a single `Do` field (Gitea: `do`) whose value is one of
 //! `merge`, `rebase`, `rebase-merge`, `squash`, `fast-forward-only`, `manually-merged` — so `-s`
 //! takes that value directly and cannot express a contradiction. `--merge`, `--squash` and
 //! `--rebase` are kept as aliases because the muscle memory is real, and they are `conflicts_with`
@@ -35,18 +35,19 @@ use super::common;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
+use forge_core::identity::TOOL;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Merge a pull request.
 
 Select a merge style with -s, including fast-forward-only. --merge, --rebase,
 and --squash are also accepted. If merging is refused, the server's reason is shown.
 
-  fjo pr merge
-  fjo pr merge 42 --squash -d
-  fjo pr merge -s fast-forward-only
-  fjo pr merge --auto --squash")]
+  ", forge_core::tool!(), " pr merge
+  ", forge_core::tool!(), " pr merge 42 --squash -d
+  ", forge_core::tool!(), " pr merge -s fast-forward-only
+  ", forge_core::tool!(), " pr merge --auto --squash"))]
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -109,7 +110,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             support::note(
                 rt.term(),
                 &format!(
-                    "#{} is a draft ({:?}). Mark it ready with `fjo pr ready` before merging.",
+                    "#{} is a draft ({:?}). Mark it ready with `{TOOL} pr ready` before merging.",
                     found.pr.number, found.pr.title
                 ),
             );
@@ -143,7 +144,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 /// `-s`, or whichever alias was given, or the repository's own default.
 ///
-/// No hardcoded fallback to `merge`: an empty `Do` makes Forgejo use the repository's configured
+/// No hardcoded fallback to `merge`: an empty `Do` makes the forge use the repository's configured
 /// default merge style, which is a better answer than one this tool invented.
 pub(crate) fn style_of(args: &Args) -> String {
     if let Some(style) = &args.style {
@@ -170,7 +171,7 @@ pub(crate) fn style_of(args: &Args) -> String {
 /// a local checkout could not be switched away from would be reporting a failure for something that
 /// succeeded. An AGit pull request has no head branch at all, so there is nothing to do.
 fn prune_local(rt: &Runtime, args: &Args, pr: &PullRequest) {
-    if !args.delete_branch || pr.flow == 1 {
+    if !args.delete_branch || common::is_agit(pr) {
         return;
     }
     let Some(head) = pr.head.as_ref().map(|h| h.r#ref.clone()) else { return };
@@ -328,7 +329,10 @@ mod tests {
             ..MergePullRequestOption::default()
         };
         let json = serde_json::to_value(&body).expect("serialisable");
+        #[cfg(feature = "forgejo")]
         assert_eq!(json["Do"], "squash", "the field is capitalised `Do` on the wire");
+        #[cfg(feature = "gitea")]
+        assert_eq!(json["do"], "squash", "Gitea spells it `do`, where Forgejo spells it `Do`");
         assert_eq!(json["delete_branch_after_merge"], true);
         assert_eq!(json["merge_when_checks_succeed"], true);
     }
@@ -341,7 +345,11 @@ mod tests {
             ..MergePullRequestOption::default()
         };
         let json = serde_json::to_value(&body).expect("serialisable");
-        assert_eq!(json["MergeTitleField"], "Merge the thing");
-        assert_eq!(json["MergeMessageField"], "because");
+        #[cfg(feature = "forgejo")]
+        let (title, message) = ("MergeTitleField", "MergeMessageField");
+        #[cfg(feature = "gitea")]
+        let (title, message) = ("merge_title_field", "merge_message_field");
+        assert_eq!(json[title], "Merge the thing");
+        assert_eq!(json[message], "because");
     }
 }

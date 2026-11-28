@@ -10,12 +10,12 @@
 //!
 //! # 1. Sparse patch bodies, not the generated `Edit*Option` models
 //!
-//! The Gitea Swagger document does not record which properties are Go pointers, so the
+//! The Forgejo Swagger document does not record which properties are Go pointers, so the
 //! generated `Edit*Option` structs have plain `String`/`bool`/`Vec` fields with no
-//! `skip_serializing_if`. Every one of them therefore serialises **every** field, and Gitea
+//! `skip_serializing_if`. Every one of them therefore serialises **every** field, and Forgejo
 //! reads a present-but-empty field as an instruction:
 //!
-//! | sent | Gitea does |
+//! | sent | Forgejo does |
 //! | --- | --- |
 //! | `"body": ""` | clears the issue body |
 //! | `"state": ""` | `"" != "closed"`, so it **reopens a closed issue** |
@@ -23,8 +23,8 @@
 //! | `"assignees": []` | unassigns everybody |
 //! | `"draft": false` | **publishes a draft release** |
 //!
-//! So `gea issue close 42` written the obvious way would close the issue and wipe its body,
-//! and `gea release edit v1 -n notes` would publish a draft. The bodies in this module are
+//! So `fjo issue close 42` written the obvious way would close the issue and wipe its body,
+//! and `fjo release edit v1 -n notes` would publish a draft. The bodies in this module are
 //! `Option`-per-field and skip `None`, so an unmentioned field is genuinely absent from the
 //! JSON.
 //!
@@ -72,6 +72,7 @@ use crate::global::GlobalOpts;
 use crate::output::template::funcs::timeago_between;
 use crate::output::{self, Dest, Selection, Table, Term, project};
 use crate::runtime::Runtime;
+use forge_core::identity::{FORGE, TOOL};
 
 // ------------------------------------------------------------------------------- output
 
@@ -112,7 +113,7 @@ impl Out {
     /// Resolve the output flags against a resource's generated field table.
     ///
     /// `Ok(None)` means bare `--json` already printed the field list and the command is done —
-    /// on **stdout**, with exit **0**, which is `gea`'s deliberate divergence from `gh`.
+    /// on **stdout**, with exit **0**, which is `fjo`'s deliberate divergence from `gh`.
     pub fn prepare(globals: &GlobalOpts, table: &'static [GenSpec]) -> Result<Option<Self>> {
         let specs = support::fields::for_table(table);
         let fields = match globals.json.as_deref() {
@@ -205,7 +206,7 @@ impl Cx {
         Ok(Self { repo: Some(slug), ..Self::global(rt, globals, out) })
     }
 
-    /// For a command that works without one — `gea label list --org acme`.
+    /// For a command that works without one — `fjo label list --org acme`.
     pub fn global(rt: &Runtime, _globals: &GlobalOpts, out: Out) -> Self {
         let env = &SystemEnv;
         let host = Some(rt.host().as_str());
@@ -278,7 +279,7 @@ impl Cx {
             None => open::that(url),
         };
         result.map_err(|e| {
-            support::usage(format!("could not open a browser for {url}: {e}; open it yourself, or set `gea config set browser <cmd>`"))
+            support::usage(format!("could not open a browser for {url}: {e}; open it yourself, or set `{TOOL} config set browser <cmd>`"))
         })
     }
 
@@ -289,7 +290,7 @@ impl Cx {
     pub fn edit_text(&self, initial: &str) -> Result<String> {
         let dir = std::env::temp_dir();
         let path = dir.join(format!(
-            "gea-{}-{}.md",
+            "{TOOL}-{}-{}.md",
             std::process::id(),
             Timestamp::now().as_jiff().as_nanosecond()
         ));
@@ -297,9 +298,11 @@ impl Cx {
 
         let mut parts = crate::output::pager::split_command(&self.editor);
         if parts.is_empty() {
-            return Err(support::usage(
-                "no editor is configured; set $EDITOR or `gea config set editor <cmd>`",
-            ));
+            return Err(support::usage(concat!(
+                "no editor is configured; set $EDITOR or `",
+                forge_core::tool!(),
+                " config set editor <cmd>`"
+            )));
         }
         let program = parts.remove(0);
         let status =
@@ -341,7 +344,7 @@ impl Cx {
 }
 
 fn prompt_disabled(env: &dyn forge_core::config::Env) -> bool {
-    env.get("GEA_PROMPT_DISABLED").is_some_and(|v| !v.is_empty())
+    env.get(concat!(forge_core::tool_upper!(), "_PROMPT_DISABLED")).is_some_and(|v| !v.is_empty())
 }
 
 /// Where a title and a body came from on the command line.
@@ -385,7 +388,7 @@ impl BodyFlags<'_> {
 /// The doc comment this replaces said a second implementation "would disagree in the first
 /// week", and it did. The hand-rolled buckets here said `about 3 minutes ago` where the
 /// documented helper says `3 minutes ago`, `just now` where it says `less than a minute ago`,
-/// and had no future case at all — so a Gitea whose clock ran a minute ahead of the client's
+/// and had no future case at all — so a Forgejo whose clock ran a minute ahead of the client's
 /// rendered as `just now` in a column and `in 1 minute` under
 /// `--template '{{timeago .updated_at}}'`, for the same field of the same response.
 ///
@@ -410,9 +413,9 @@ pub fn date(ts: Option<Timestamp>) -> String {
 
 /// A label's name, painted in the label's own colour on a colour terminal.
 ///
-/// Gitea stores the colour as `RRGGBB` (sometimes with a leading `#`). It is applied as a
+/// Forgejo stores the colour as `RRGGBB` (sometimes with a leading `#`). It is applied as a
 /// **foreground** colour: as a background it would be unreadable against half the themes in
-/// use, since Gitea does not record whether the label was designed for a light or dark one.
+/// use, since Forgejo does not record whether the label was designed for a light or dark one.
 pub fn label_chip(term: &Term, label: &Label) -> String {
     match (term.color, rgb(&label.color)) {
         (true, Some((r, g, b))) => {
@@ -493,7 +496,7 @@ fn bullet(line: &str) -> Option<&str> {
 /// | `GLOB is a__b` | `GLOB is ab` | unchanged |
 ///
 /// The first turns a true statement false, and the second silently deletes a line that was
-/// carrying meaning. Both reach `gea issue view` and `gea release view`, on a TTY only.
+/// carrying meaning. Both reach `fjo issue view` and `fjo release view`, on a TTY only.
 ///
 /// The rule is `cmd/repo/view.rs::inline`'s, arrived at independently there and correct; this
 /// copy had drifted. It is a heuristic, not a parser, and it is still wrong for an even number
@@ -544,7 +547,7 @@ pub struct IssuePatch {
     pub body: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
-    /// Gitea replaces the whole set, so a caller that means "add one" must read first.
+    /// Forgejo replaces the whole set, so a caller that means "add one" must read first.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assignees: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -694,7 +697,7 @@ pub async fn patch_label(
 
 /// Whether a label lives on a repository or on an organization.
 ///
-/// Gitea has both, and they are different objects with different ids on different routes —
+/// Forgejo has both, and they are different objects with different ids on different routes —
 /// a fact `gh` has no equivalent for, and the reason `--org` exists on every `label`
 /// subcommand.
 #[derive(Debug, Clone)]
@@ -738,16 +741,16 @@ pub async fn all_labels(api: &Api, scope: &LabelScope) -> Result<Vec<Label>> {
 /// `CreatePullRequestOption.labels` want.
 ///
 /// The create endpoint takes ids only, so a porcelain `-l bug` has to look them up; without
-/// this, `gea issue create -l bug` would be `gea issue create -l 4`, which nobody can type
+/// this, `fjo issue create -l bug` would be `fjo issue create -l 4`, which nobody can type
 /// from memory. Repository labels are searched first, then the owning organization's, because
-/// that is the order Gitea's own UI offers them in. The match is case-insensitive: label
+/// that is the order Forgejo's own UI offers them in. The match is case-insensitive: label
 /// names are display strings, and `Bug` vs `bug` is not a distinction worth a 404.
 ///
-/// `gea pr` reaches for this too, which is why it takes an `Api` and a slug rather than a
-/// [`Cx`]. Gitea models a pull request *as* an issue — same index space, same labels, same
+/// `fjo pr` reaches for this too, which is why it takes an `Api` and a slug rather than a
+/// [`Cx`]. Forgejo models a pull request *as* an issue — same index space, same labels, same
 /// `/issues/{index}` route — so `pr` depending on the issue group's label resolver is the real
 /// shape of the data, not a leftover. The copy `pr` used to carry searched only the repository's
-/// own labels, so `gea pr create -l <an org label>` failed with "has no label called" for a
+/// own labels, so `fjo pr create -l <an org label>` failed with "has no label called" for a
 /// label the server would have accepted.
 pub async fn label_ids(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<Vec<i64>> {
     if names.is_empty() {
@@ -793,9 +796,9 @@ fn label_missing(name: &str, known: &[Label], slug: &RepoSlug) -> Error {
 ///
 /// `-m/--milestone` is by title in every porcelain command, by the conventions, because a
 /// milestone id is not something a human has. Both open and closed milestones are searched:
-/// closing a milestone must not stop `gea issue list -m 1.0` from working.
+/// closing a milestone must not stop `fjo issue list -m 1.0` from working.
 ///
-/// **Two milestones may share a title.** Gitea does not enforce uniqueness — creating `1.0`
+/// **Two milestones may share a title.** Forgejo does not enforce uniqueness — creating `1.0`
 /// twice succeeds and yields two ids — so an ambiguous title is refused rather than resolved to
 /// whichever one the server listed first. Silently picking one is the same class of bug as
 /// confusing an `IssueIndex` with an `IssueId`: it succeeds, and it operates on the wrong object.
@@ -826,8 +829,8 @@ pub async fn milestone_by_title(cx: &Cx, title: &str) -> Result<Milestone> {
             )))
         }
         n => Err(support::usage(format!(
-            "{} has {n} milestones titled {title:?} (ids {}); Gitea does not require titles to \
-             be unique, so rename or delete one — gea will not guess which you meant",
+            "{} has {n} milestones titled {title:?} (ids {}); {FORGE} does not require titles to \
+             be unique, so rename or delete one — {TOOL} will not guess which you meant",
             cx.repo()?,
             hits.iter().map(|m| m.id.to_string()).collect::<Vec<_>>().join(", ")
         ))),
@@ -862,7 +865,7 @@ pub fn comment_id(comment: &Comment) -> CommentId {
 /// tag the user typed. Never swallows the server's own message — a non-404 is returned as-is.
 fn retarget_404(e: Error, kind: &'static str, id: &str, slug: Option<&RepoSlug>) -> Error {
     match &*e.kind {
-        // The server's own words are carried across, not dropped: Gitea answers some 404s with
+        // The server's own words are carried across, not dropped: Forgejo answers some 404s with
         // a body that is the entire diagnosis, and re-pointing the error at the tag the user
         // typed must not cost that sentence.
         ErrorKind::ResourceNotFound { server_message, .. } => {
@@ -997,7 +1000,7 @@ mod tests {
     }
 
     /// A piped body must be byte-identical to what the server holds: a script doing
-    /// `gea issue view 1 --json body --jq .body > file` and one doing `gea issue view 1`
+    /// `fjo issue view 1 --json body --jq .body > file` and one doing `fjo issue view 1`
     /// should not disagree about the text.
     #[test]
     fn markdown_is_untouched_when_output_is_not_a_terminal() {

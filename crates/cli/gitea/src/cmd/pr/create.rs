@@ -1,9 +1,9 @@
-//! `gea pr create` — including AGit, the thing `gh` structurally cannot do.
+//! `fjo pr create` — including AGit, the thing `gh` structurally cannot do.
 //!
 //! # AGit
 //!
 //! Every forge in the GitHub lineage requires a *branch* to open a pull request from, and — if you
-//! cannot push to the repository — a *fork* to put that branch in. Gitea also accepts pull
+//! cannot push to the repository — a *fork* to put that branch in. Forgejo also accepts pull
 //! requests over **AGit**, which needs neither. You push your commits to a magic ref:
 //!
 //! ```text
@@ -15,9 +15,9 @@
 //! against a repository that allows it. `git push` is the entire protocol, which is why this is
 //! structural rather than a feature `gh` merely lacks: there is no GitHub API call that would do it.
 //!
-//! Three rules the implementation has to respect, because Gitea enforces them:
+//! Three rules the implementation has to respect, because Forgejo enforces them:
 //!
-//! 1. **A topic is mandatory.** `refs/for/<base>` with no topic is refused. `gea` defaults the
+//! 1. **A topic is mandatory.** `refs/for/<base>` with no topic is refused. `fjo` defaults the
 //!    topic to the current branch's name, which is both memorable and stable — and stability is what
 //!    matters, because…
 //! 2. **Updating means pushing the same topic again.** A different topic opens a *second* pull
@@ -26,7 +26,8 @@
 //!    fast-forward. That is the same rule as any other push, arriving in a place people do not
 //!    expect it.
 //!
-//! Reference: <https://about.gitea.com/docs/latest/user/agit-support/>.
+//! Reference: <https://forgejo.org/docs/latest/user/agit-support/> and
+//! <https://about.gitea.com/docs/latest/user/agit-support/>.
 //!
 //! The push itself — the refspec, the push options, and the advice a refusal carries — lives in
 //! [`forge_core::context::git::agit`], because `git push` *is* the protocol and there is no API
@@ -39,10 +40,10 @@
 //! rather than letting this module `eprint!` it first. That is a deliberate choice between the two
 //! shapes `push_agit`'s own documentation offers, and the reason is redaction: a remote URL can
 //! carry an embedded credential, git repeats that URL verbatim in a push failure, and only
-//! `gitea-core` can scrub it. Echoing the raw stderr here and *then* erroring would publish a
+//! `forgejo-core` can scrub it. Echoing the raw stderr here and *then* erroring would publish a
 //! token into whatever the user pastes into a bug report. Nothing is lost — the error carries
 //! every line git said, under `git says:` — and the successful path still relays git's stderr as
-//! it arrives, which is where Gitea's `remote:` lines with the pull request URL show up.
+//! it arrives, which is where Forgejo's `remote:` lines with the pull request URL show up.
 //!
 //! # `--recover`
 //!
@@ -67,7 +68,7 @@ use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Create a pull request.
 
 --base defaults to the repository's default branch; --head defaults to the current
@@ -79,12 +80,12 @@ request; use --force-push after amending or rebasing commits.
 
 Use --title for the title; -t is reserved for output templates.
 
-  gea pr create --fill
-  gea pr create --title 'Fix the thing' -b 'Fixes #12' -l bug -r alice
-  gea pr create -e --draft
-  gea pr create --agit --topic fix-parser --fill
-  gea pr create --agit --force-push        # after amending
-  gea pr create --dry-run --fill")]
+  ", forge_core::tool!(), " pr create --fill
+  ", forge_core::tool!(), " pr create --title 'Fix the thing' -b 'Fixes #12' -l bug -r alice
+  ", forge_core::tool!(), " pr create -e --draft
+  ", forge_core::tool!(), " pr create --agit --topic fix-parser --fill
+  ", forge_core::tool!(), " pr create --agit --force-push        # after amending
+  ", forge_core::tool!(), " pr create --dry-run --fill"))]
 pub struct Args {
     /// Title. There is no `-t`: that is the global `--template`
     #[arg(long, value_name = "TEXT")]
@@ -105,8 +106,11 @@ pub struct Args {
     #[arg(long)]
     pub fill_first: bool,
 
-    /// Open as a draft. Gitea marks drafts with a `WIP:` title prefix
-    #[arg(short = 'd', long)]
+    #[arg(
+        short = 'd',
+        long,
+        help = concat!("Open as a draft. ", forge_core::forge!(), " marks drafts with a `WIP:` title prefix")
+    )]
     pub draft: bool,
 
     /// Branch to merge into. Defaults to the repository's default branch
@@ -168,9 +172,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let api = support::api(&rt);
         let slug = rt.repo(globals)?.slug.clone();
         // The base branch falls back to the repository's own default, which is one request and
-        // the difference between `gea pr create --fill` working and needing `-B main` every
+        // the difference between `fjo pr create --fill` working and needing `-B main` every
         // time. Asked for only when it is actually the answer: this used to be unconditional,
-        // and `--base` did not save the request, so `gea pr create --agit --dry-run --base main`
+        // and `--base` did not save the request, so `fjo pr create --agit --dry-run --base main`
         // — a command that changes nothing and was told the one thing the request would have
         // told it — still needed the network and a working token, and exited 6 without one.
         //
@@ -188,8 +192,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let remote = args.remote.clone().or(crate::cmd::repo::remote_for(&rt, &slug)?);
         // `--fill` measures "my commits" against the base *as the server has it*. A local
         // remote-tracking ref can be any amount behind, and every commit it is missing used to
-        // end up in the title and body (gea#2). Asked for only when filling, for the same reason
-        // the default branch is only asked for when `--base` is missing.
+        // end up in the title and body (fjo#30, gea#2). Asked for only when filling, for the same
+        // reason the default branch is only asked for when `--base` is missing.
         let server_base = if args.fill || args.fill_first {
             api.repo()
                 .get_branch(&slug.owner, &slug.name, &base)
@@ -507,7 +511,7 @@ async fn classic(
 /// The head branch, as the API wants it.
 ///
 /// Plain `branch` for a pull request inside one repository. `owner:branch` when the branch lives in
-/// a *fork* — which is the normal contributor shape, and the one Gitea cannot infer, because the
+/// a *fork* — which is the normal contributor shape, and the one Forgejo cannot infer, because the
 /// request is made against the base repository and there may be many forks with that branch name.
 fn head_for(rt: &Runtime, args: &Args) -> Result<String> {
     if let Some(head) = &args.head {
@@ -573,8 +577,12 @@ async fn agit(
         // and description, and the rest have to be applied afterwards.
         support::note(
             rt.term(),
-            "AGit push options carry only the title and description; apply assignees, labels and \
-             the milestone with `gea pr edit` once the pull request exists",
+            concat!(
+                "AGit push options carry only the title and description; apply assignees, labels and \
+             the milestone with `",
+                forge_core::tool!(),
+                " pr edit` once the pull request exists"
+            ),
         );
     }
 
@@ -586,7 +594,7 @@ async fn agit(
 
     rt.trace(&format!("agit: git {argv}"));
     let outcome = rt.git().push_agit(&push)?;
-    // Relayed verbatim on success. Gitea's answer to an accepted AGit push — the pull request
+    // Relayed verbatim on success. Forgejo's answer to an accepted AGit push — the pull request
     // URL, the "Processed 1 references" line — arrives on git's stderr as `remote:` lines, and a
     // wrapper that swallowed them would be the `tea` bug in a new place. A *refusal* is relayed
     // too, but through the error `push_agit` returns rather than ahead of it, so that its text is
@@ -600,7 +608,7 @@ async fn agit(
     //
     // `locate` used to be `?`, so any error reading the pull request back — a 401, a decode, a
     // dropped connection — exited non-zero for a push the server had already accepted. Measured
-    // with an invalid API token against a live Gitea (git auth is separate, so the push still
+    // with an invalid API token against a live Forgejo (git auth is separate, so the push still
     // lands): exit 4, "refused your token", and the caller above then printing "your title and
     // body were saved; re-run with --recover" — inviting a retry of work that was done. The
     // pull request URL is in git's own output three lines further up.
@@ -652,8 +660,12 @@ fn topic_for(rt: &Runtime, args: &Args) -> Result<String> {
         let topic = topic.trim();
         if topic.is_empty() {
             return Err(Error::new(ErrorKind::Usage(
-                "an AGit topic cannot be empty: Gitea refuses refs/for/<base> with no topic"
-                    .to_owned(),
+                concat!(
+                    "an AGit topic cannot be empty: ",
+                    forge_core::forge!(),
+                    " refuses refs/for/<base> with no topic"
+                )
+                .to_owned(),
             )));
         }
         return Ok(topic.to_owned());
@@ -683,6 +695,12 @@ async fn locate(
     if let Some(index) = reported {
         return api.repo().get_pull_request(&slug.owner, &slug.name, index).await.map(Some);
     }
+    // One filter, two spellings: `base` on Forgejo's list route, `base_branch` on Gitea's.
+    #[cfg(feature = "forgejo")]
+    let query = forge_client::query::RepoListPullRequestsQuery::default()
+        .with_state("open")
+        .with_base(base);
+    #[cfg(feature = "gitea")]
     let query = forge_client::query::RepoListPullRequestsQuery::default()
         .with_state("open")
         .with_base_branch(base);
@@ -690,10 +708,16 @@ async fn locate(
     let mut best: Option<PullRequest> = None;
     while let Some(item) = stream.next().await {
         let pr = item?;
+        // The only way to tell a pull request that arrived over AGit apart from an ordinary
+        // branch-based one.
         let agit = common::is_agit(&pr);
+        #[cfg(feature = "forgejo")]
+        let matches_topic =
+            pr.head.as_ref().is_some_and(|h| h.r#ref.contains(topic) || h.label.contains(topic));
         // Gitea blanks an AGit head's branch name in the API, so the topic is usually not there
         // to match on; an empty label is then the best evidence available, and the newest AGit
         // pull request against this base is the one the push just made.
+        #[cfg(feature = "gitea")]
         let matches_topic = pr.head.as_ref().is_some_and(|h| {
             h.label.is_empty() || h.r#ref.contains(topic) || h.label.contains(topic)
         });
@@ -718,7 +742,7 @@ mod tests {
     use forge_core::context::git::{FakeGit, GitOutput, agit};
 
     /// `locate` asks for the number the *push* reported, and this is the behaviour it depends on:
-    /// the pull request URL wins over the compare URL Gitea prints before it. Reading the first
+    /// the pull request URL wins over the compare URL Forgejo prints before it. Reading the first
     /// match would fetch pull request 0.
     #[test]
     fn the_pull_request_number_is_read_out_of_gits_output() {
@@ -754,7 +778,7 @@ mod tests {
 
     /// Bug this prevents: a refusal reaching the user as "push failed" with the server's reason —
     /// and the `--force-push` remedy — dropped. It arrives inside the error rather than on stderr
-    /// ahead of it, so that `gitea-core` can redact a credential embedded in the remote URL.
+    /// ahead of it, so that `forgejo-core` can redact a credential embedded in the remote URL.
     ///
     /// Asserted on the **variant** and on what `error::render` makes of it, not on
     /// `Display`. `push_agit` now returns `ErrorKind::AgitRefused { refspec, remedy, stderr }`
@@ -810,14 +834,14 @@ mod tests {
             args: Args,
         }
         assert!(
-            <Harness as clap::Parser>::try_parse_from(["gea", "--agit", "-H", "branch"]).is_err()
+            <Harness as clap::Parser>::try_parse_from(["fjo", "--agit", "-H", "branch"]).is_err()
         );
         // ...and --topic/--force-push are meaningless without it.
-        assert!(<Harness as clap::Parser>::try_parse_from(["gea", "--topic", "t"]).is_err());
-        assert!(<Harness as clap::Parser>::try_parse_from(["gea", "--force-push"]).is_err());
+        assert!(<Harness as clap::Parser>::try_parse_from(["fjo", "--topic", "t"]).is_err());
+        assert!(<Harness as clap::Parser>::try_parse_from(["fjo", "--force-push"]).is_err());
     }
 
-    /// A draft is a title prefix on Gitea. If this stops holding, `--draft` silently creates a
+    /// A draft is a title prefix on Forgejo. If this stops holding, `--draft` silently creates a
     /// perfectly ordinary pull request.
     #[test]
     fn draft_is_expressed_as_a_title_prefix() {
@@ -837,13 +861,13 @@ mod tests {
             #[command(flatten)]
             args: Args,
         }
-        let argv = ["gea", "--fill"].into_iter().chain(extra.iter().copied());
+        let argv = ["fjo", "--fill"].into_iter().chain(extra.iter().copied());
         <Harness as clap::Parser>::try_parse_from(argv).expect("valid flags").args
     }
 
     const SERVER: &str = "0123456789abcdef0123456789abcdef01234567";
 
-    /// Bug this prevents (gea#2, fjo#30): `aaa/main` fetched once and 30 commits behind. The
+    /// Bug this prevents (fjo#30, gea#2): `aaa/main` fetched once and 30 commits behind. The
     /// server's base commit is in the checkout (it arrived through `origin`), so the range starts
     /// there and the stale ref is never consulted.
     #[test]

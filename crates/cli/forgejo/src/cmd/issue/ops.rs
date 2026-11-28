@@ -35,6 +35,7 @@ use super::{
     PinArgs, TargetArgs, ViewArgs,
 };
 use crate::cmd::support;
+use forge_core::identity::TOOL;
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // The field table depends on what the verb answers with, and `--json` discovery has to be
@@ -117,7 +118,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| support::usage(format!("--recover {}: {e}", path.display())))?;
         let saved: Draft = serde_json::from_str(&text).map_err(|e| {
-            support::usage(format!("--recover {}: not a draft fjo wrote ({e})", path.display()))
+            support::usage(format!("--recover {}: not a draft {TOOL} wrote ({e})", path.display()))
         })?;
         draft = Draft {
             labels: if a.label.is_empty() { saved.labels } else { a.label.clone() },
@@ -231,7 +232,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
             // Never swallow the server's reason; add the draft path and re-raise.
             if let Some(path) = save_draft(&draft) {
                 eprintln!(
-                    "the issue was not created; your draft is at {} — retry with `fjo issue \
+                    "the issue was not created; your draft is at {} — retry with `{TOOL} issue \
                      create --recover {}`",
                     path.display(),
                     path.display()
@@ -252,7 +253,7 @@ fn or_dash(s: &str) -> &str {
 /// Best effort: a failure to save is reported by *not* mentioning a path, never by replacing
 /// the server's error with a filesystem one.
 fn save_draft(draft: &Draft) -> Option<std::path::PathBuf> {
-    let path = std::env::temp_dir().join(format!("fjo-issue-draft-{}.json", std::process::id()));
+    let path = std::env::temp_dir().join(format!("{TOOL}-issue-draft-{}.json", std::process::id()));
     let json = serde_json::to_vec_pretty(draft).ok()?;
     std::fs::write(&path, json).ok()?;
     Some(path)
@@ -463,10 +464,14 @@ async fn all_comments(cx: &Cx, index: IssueIndex) -> Result<Vec<Comment>> {
 async fn close(cx: &Cx, target: &TargetArgs, comment_text: Option<&str>) -> Result<()> {
     // The comment goes first: closing and *then* failing to explain why is the worse order.
     if let Some(text) = comment_text {
+        // Forgejo's option has more fields than the body; Gitea's has only it.
+        #[cfg(feature = "forgejo")]
         let body = forge_model::CreateIssueCommentOption {
             body: text.to_owned(),
             ..forge_model::CreateIssueCommentOption::default()
         };
+        #[cfg(feature = "gitea")]
+        let body = forge_model::CreateIssueCommentOption { body: text.to_owned() };
         cx.api.issue().create_comment(cx.owner()?, cx.name()?, target.number.get(), &body).await?;
     }
     let patch = IssuePatch { state: Some("closed".to_owned()), ..IssuePatch::default() };
@@ -531,17 +536,23 @@ async fn comment(cx: &Cx, a: &CommentArgs) -> Result<()> {
         // route from `/issues/{index}`. Passing one where the other belongs edits a real
         // comment on some other issue.
         Some(id) => {
+            #[cfg(feature = "forgejo")]
             let option = forge_model::EditIssueCommentOption {
                 body,
                 ..forge_model::EditIssueCommentOption::default()
             };
+            #[cfg(feature = "gitea")]
+            let option = forge_model::EditIssueCommentOption { body };
             cx.api.issue().edit_comment(cx.owner()?, cx.name()?, id.get(), &option).await?
         }
         None => {
+            #[cfg(feature = "forgejo")]
             let option = forge_model::CreateIssueCommentOption {
                 body,
                 ..forge_model::CreateIssueCommentOption::default()
             };
+            #[cfg(feature = "gitea")]
+            let option = forge_model::CreateIssueCommentOption { body };
             cx.api
                 .issue()
                 .create_comment(cx.owner()?, cx.name()?, a.target.number.get(), &option)
@@ -637,14 +648,18 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
     // Labels go through the label endpoints. `PUT /labels` would replace the set, which is
     // exactly the silent data loss `--add-label` exists to avoid.
     if !a.add_label.is_empty() {
+        #[cfg(feature = "forgejo")]
         let option = forge_model::IssueLabelsOption {
             labels: Some(a.add_label.clone()),
             ..forge_model::IssueLabelsOption::default()
         };
+        #[cfg(feature = "gitea")]
+        let option = forge_model::IssueLabelsOption { labels: Some(a.add_label.clone()) };
         cx.api.issue().add_label(cx.owner()?, cx.name()?, a.target.number.get(), &option).await?;
     }
+    #[cfg(feature = "forgejo")]
     for name in &a.remove_label {
-        // `{identifier}` accepts a name or an id, so no lookup is needed.
+        // Forgejo's `{identifier}` accepts a name or an id, so no lookup is needed.
         cx.api
             .issue()
             .remove_label(
@@ -655,6 +670,12 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
                 &forge_model::DeleteLabelsOption::default(),
             )
             .await?;
+    }
+    // Gitea's `DELETE …/labels/{id}` takes an id only, so the names are resolved first — and
+    // all of them before the first delete, so a typo in the second name removes nothing.
+    #[cfg(feature = "gitea")]
+    for id in shared::label_ids(&cx.api, cx.repo()?, &a.remove_label).await? {
+        cx.api.issue().remove_label(cx.owner()?, cx.name()?, a.target.number.get(), id).await?;
     }
 
     let issue = if patch.is_empty() {
@@ -733,11 +754,25 @@ async fn depends_write(cx: &Cx, a: &DependsArgs, add: bool) -> Result<()> {
     }
 
     let meta = forge_model::IssueMeta {
+        #[cfg(feature = "forgejo")]
         index: other.get(),
+        #[cfg(feature = "forgejo")]
         owner: slug.owner.clone(),
+        #[cfg(feature = "forgejo")]
         repo: slug.name.clone(),
+        #[cfg(feature = "gitea")]
+        index: Some(other.get()),
+        #[cfg(feature = "gitea")]
+        owner: Some(slug.owner.clone()),
+        #[cfg(feature = "gitea")]
+        repo: Some(slug.name.clone()),
     };
+    #[cfg(feature = "forgejo")]
     let index = a.target.number.get();
+    // Gitea declares `{index}` as a string on the dependency routes, and as an integer
+    // everywhere else.
+    #[cfg(feature = "gitea")]
+    let index = &a.target.number.get().to_string();
     let issue = match (add, blocked_by) {
         (true, true) => {
             cx.api.issue().create_issue_dependencies(&slug.owner, &slug.name, index, &meta).await?
@@ -768,7 +803,10 @@ async fn depends_write(cx: &Cx, a: &DependsArgs, add: bool) -> Result<()> {
 }
 
 async fn depends_list(cx: &Cx, a: &TargetArgs) -> Result<()> {
+    #[cfg(feature = "forgejo")]
     let index = a.number.get();
+    #[cfg(feature = "gitea")]
+    let index = &a.number.get().to_string();
     // `/dependencies` and `/blocks` are two independent collections, both keyed by an index that
     // is known before either starts, so they are walked at the same time rather than one after
     // the other.
@@ -853,7 +891,7 @@ fn emit_issue(cx: &Cx, issue: &Issue, verb: &str) -> Result<()> {
 #[allow(dead_code, reason = "used by tests and by future verbs that reject a pull request")]
 fn not_an_issue(index: IssueIndex) -> Error {
     Error::new(ErrorKind::Usage(format!(
-        "#{index} is a pull request, not an issue; use `fjo pr` for it"
+        "#{index} is a pull request, not an issue; use `{TOOL} pr` for it"
     )))
 }
 
@@ -887,7 +925,7 @@ mod tests {
     }
 
     fn slug() -> RepoSlug {
-        RepoSlug::new("perf3ct", "fjo")
+        RepoSlug::new("perf3ct", forge_core::tool!())
     }
 
     fn cx(
@@ -925,7 +963,7 @@ mod tests {
             r##"{{
         "id": 918273, "number": 42, "title": "It broke", "state": "open",
         "body": "# Steps\n\n- one\n- two\n",
-        "html_url": "https://git.example.org/perf3ct/fjo/issues/42",
+        "html_url": "https://git.example.org/perf3ct/{TOOL}/issues/42",
         "created_at": "{}", "updated_at": "{}",
         "comments": 1, "pin_order": 0,
         "user": {{"login": "alice"}},
@@ -944,7 +982,7 @@ mod tests {
         // would 404 at best and, on a large instance, address a different real issue.
         let fake = Arc::new(FakeTransport::new().on(
             method!("GET"),
-            "/api/v1/repos/perf3ct/fjo/issues/42",
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42"),
             Canned::json(200, issue_42()),
         ));
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -957,7 +995,10 @@ mod tests {
         };
         view(&cx, &args).await.unwrap();
 
-        assert_eq!(fake.calls()[0].path, "/api/v1/repos/perf3ct/fjo/issues/42");
+        assert_eq!(
+            fake.calls()[0].path,
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42")
+        );
         assert!(
             !fake.calls()[0].path.contains("918273"),
             "the database id must not reach the path"
@@ -969,7 +1010,7 @@ mod tests {
     async fn view_json_projects_the_requested_fields() {
         let fake = Arc::new(FakeTransport::new().on(
             method!("GET"),
-            "/api/v1/repos/perf3ct/fjo/issues/42",
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42"),
             Canned::json(200, issue_42()),
         ));
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -993,12 +1034,12 @@ mod tests {
             FakeTransport::new()
                 .on(
                     method!("POST"),
-                    "/api/v1/repos/perf3ct/fjo/issues/42/labels",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42/labels"),
                     Canned::json(200, "[]"),
                 )
                 .on(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/fjo/issues/42",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42"),
                     Canned::json(200, issue_42()),
                 ),
         );
@@ -1020,7 +1061,10 @@ mod tests {
         };
         edit(&cx, &args).await.unwrap();
 
-        let posts = fake.calls_to(&method!("POST"), "/api/v1/repos/perf3ct/fjo/issues/42/labels");
+        let posts = fake.calls_to(
+            &method!("POST"),
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42/labels"),
+        );
         assert_eq!(posts.len(), 1, "one additive call");
         assert_eq!(posts[0].body_str(), r#"{"labels":["ci"]}"#);
         assert!(
@@ -1037,7 +1081,7 @@ mod tests {
     async fn close_sends_only_the_state() {
         let fake = Arc::new(FakeTransport::new().on(
             method!("PATCH"),
-            "/api/v1/repos/perf3ct/fjo/issues/42",
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42"),
             Canned::json(200, issue_42()),
         ));
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -1064,7 +1108,7 @@ mod tests {
                 // `[]`, and so must the fake.
                 .on_sequence(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/fjo/issues",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues"),
                     Vec::from([
                         Canned::json(200, format!("[{}]", issue_42())),
                         Canned::json(200, "[]".to_owned()),
@@ -1089,7 +1133,7 @@ mod tests {
         let call = fake
             .calls()
             .into_iter()
-            .find(|c| c.path == "/api/v1/repos/perf3ct/fjo/issues")
+            .find(|c| c.path == concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues"))
             .expect("the list request");
         assert!(call.query.contains("type=issues"), "{}", call.query);
         assert!(call.query.contains("state=open"), "{}", call.query);
@@ -1118,7 +1162,7 @@ mod tests {
                 )
                 .on_sequence(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/fjo/issues",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues"),
                     Vec::from([
                         // The list itself, filled to the `-L 1` cap...
                         Canned::json(200, format!("[{}]", issue_42())),
@@ -1145,7 +1189,11 @@ mod tests {
 
         let out = text(&buf);
         assert!(
-            out.starts_with("Showing 1 of 43 open issues in perf3ct/fjo\n"),
+            out.starts_with(concat!(
+                "Showing 1 of 43 open issues in perf3ct/",
+                forge_core::tool!(),
+                "\n"
+            )),
             "the banner must admit what it withheld: {out}"
         );
 
@@ -1153,7 +1201,7 @@ mod tests {
         let probe = fake
             .calls()
             .into_iter()
-            .rfind(|c| c.path == "/api/v1/repos/perf3ct/fjo/issues")
+            .rfind(|c| c.path == concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues"))
             .expect("the probe request");
         assert!(
             probe.query.contains("limit=1"),
@@ -1180,7 +1228,7 @@ mod tests {
                 )
                 .on_sequence(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/fjo/issues",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues"),
                     Vec::from([
                         Canned::json(200, format!("[{}]", issue_42())),
                         Canned::json(200, "[]".to_owned()),
@@ -1202,12 +1250,20 @@ mod tests {
         };
         list(&cx, &globals, &args).await.unwrap();
 
-        assert!(text(&buf).starts_with("Showing 1 open issue in perf3ct/fjo\n"), "{}", text(&buf));
+        assert!(
+            text(&buf).starts_with(concat!(
+                "Showing 1 open issue in perf3ct/",
+                forge_core::tool!(),
+                "\n"
+            )),
+            "{}",
+            text(&buf)
+        );
         // Two: the one page of issues, and the `[]` that ends the walk. No third.
         let hits = fake
             .calls()
             .into_iter()
-            .filter(|c| c.path == "/api/v1/repos/perf3ct/fjo/issues")
+            .filter(|c| c.path == concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues"))
             .count();
         assert_eq!(hits, 2, "a complete list must not probe for a total it already knows");
     }
@@ -1220,7 +1276,7 @@ mod tests {
         let pinned = issue_42().replace(r#""pin_order": 0"#, r#""pin_order": 3"#);
         let fake = Arc::new(FakeTransport::new().on(
             method!("GET"),
-            "/api/v1/repos/perf3ct/fjo/issues/42",
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42"),
             Canned::json(200, pinned),
         ));
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -1251,7 +1307,11 @@ mod tests {
                 )
                 .on_sequence(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/fjo/issues/42/dependencies",
+                    concat!(
+                        "/api/v1/repos/perf3ct/",
+                        forge_core::tool!(),
+                        "/issues/42/dependencies"
+                    ),
                     Vec::from([
                         Canned::json(200, format!("[{}]", issue_42())),
                         Canned::json(200, "[]".to_owned()),
@@ -1259,7 +1319,7 @@ mod tests {
                 )
                 .on_sequence(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/fjo/issues/42/blocks",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42/blocks"),
                     Vec::from([Canned::json(200, "[]".to_owned())]),
                 ),
         );
@@ -1270,7 +1330,7 @@ mod tests {
         depends_list(&cx, &TargetArgs { number: IssueIndex::new(42) }).await.unwrap();
 
         for direction in ["dependencies", "blocks"] {
-            let path = format!("/api/v1/repos/perf3ct/fjo/issues/42/{direction}");
+            let path = format!("/api/v1/repos/perf3ct/{TOOL}/issues/42/{direction}");
             assert!(
                 fake.calls().iter().any(|c| c.path == path),
                 "{direction} was never walked: {:?}",
@@ -1292,12 +1352,12 @@ mod tests {
             FakeTransport::new()
                 .on(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/fjo/issues/42",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42"),
                     Canned::json(200, issue_42()),
                 )
                 .on(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/fjo/issues/42/comments",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42/comments"),
                     Canned::json(200, "[]"),
                 )
         };
@@ -1315,9 +1375,10 @@ mod tests {
         view(&human, &args()).await.unwrap();
         assert_eq!(fake.call_count(), 2, "{:?}", fake.calls());
         // Matched on path, not position: the two arms race, and an index would be flaky.
-        for path in
-            ["/api/v1/repos/perf3ct/fjo/issues/42", "/api/v1/repos/perf3ct/fjo/issues/42/comments"]
-        {
+        for path in [
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42"),
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42/comments"),
+        ] {
             assert!(fake.calls().iter().any(|c| c.path == path), "{path} was never read");
         }
 
@@ -1328,7 +1389,10 @@ mod tests {
         let machine = cx(fake.clone(), &buf, &globals, crate::output::Term::piped());
         view(&machine, &args()).await.unwrap();
         assert_eq!(fake.call_count(), 1, "--json must not pay for comments: {:?}", fake.calls());
-        assert_eq!(fake.calls()[0].path, "/api/v1/repos/perf3ct/fjo/issues/42");
+        assert_eq!(
+            fake.calls()[0].path,
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42")
+        );
     }
 
     /// Bug this prevents: `--blocked-by` and `--blocks` being wired to each other's endpoint.
@@ -1339,12 +1403,16 @@ mod tests {
             FakeTransport::new()
                 .on(
                     method!("POST"),
-                    "/api/v1/repos/perf3ct/fjo/issues/42/dependencies",
+                    concat!(
+                        "/api/v1/repos/perf3ct/",
+                        forge_core::tool!(),
+                        "/issues/42/dependencies"
+                    ),
                     Canned::json(200, issue_42()),
                 )
                 .on(
                     method!("POST"),
-                    "/api/v1/repos/perf3ct/fjo/issues/42/blocks",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42/blocks"),
                     Canned::json(200, issue_42()),
                 ),
         );
@@ -1366,9 +1434,15 @@ mod tests {
         depends_write(&cx, &blocks, true).await.unwrap();
 
         let calls = fake.calls();
-        assert_eq!(calls[0].path, "/api/v1/repos/perf3ct/fjo/issues/42/dependencies");
+        assert_eq!(
+            calls[0].path,
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42/dependencies")
+        );
         assert!(calls[0].body_str().contains(r#""index":7"#), "{}", calls[0].body_str());
-        assert_eq!(calls[1].path, "/api/v1/repos/perf3ct/fjo/issues/42/blocks");
+        assert_eq!(
+            calls[1].path,
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42/blocks")
+        );
         assert!(calls[1].body_str().contains(r#""index":9"#), "{}", calls[1].body_str());
         insta::assert_snapshot!("depends_human", text(&buf));
     }
@@ -1383,10 +1457,14 @@ mod tests {
             FakeTransport::new()
                 .on(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/fjo/issues/42",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42"),
                     Canned::json(200, issue_42()),
                 )
-                .on(method!("POST"), "/api/v1/repos/perf3ct/fjo/issues/42/pin", Canned::new(204)),
+                .on(
+                    method!("POST"),
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42/pin"),
+                    Canned::new(204),
+                ),
         );
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
@@ -1425,7 +1503,7 @@ mod tests {
     async fn editing_a_comment_uses_the_comment_id_route() {
         let fake = Arc::new(FakeTransport::new().on(
             method!("PATCH"),
-            "/api/v1/repos/perf3ct/fjo/issues/comments/555",
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/comments/555"),
             Canned::json(
                 200,
                 r#"{"id":555,"body":"fixed","html_url":"https://git.example.org/c/555"}"#,
@@ -1443,7 +1521,10 @@ mod tests {
             web: false,
         };
         comment(&cx, &args).await.unwrap();
-        assert_eq!(fake.calls()[0].path, "/api/v1/repos/perf3ct/fjo/issues/comments/555");
+        assert_eq!(
+            fake.calls()[0].path,
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/comments/555")
+        );
         assert_eq!(text(&buf), "https://git.example.org/c/555\n");
     }
 
@@ -1456,7 +1537,11 @@ mod tests {
                     "/api/v1/settings/api",
                     Canned::json(200, r#"{"max_response_items":50}"#),
                 )
-                .on(method!("GET"), "/api/v1/repos/perf3ct/fjo/issues", Canned::json(200, "[]")),
+                .on(
+                    method!("GET"),
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues"),
+                    Canned::json(200, "[]"),
+                ),
         );
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();

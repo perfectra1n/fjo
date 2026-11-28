@@ -1,9 +1,9 @@
-//! `gea pr close`, `reopen`, `ready`, `comment` and `edit`.
+//! `fjo pr close`, `reopen`, `ready`, `comment` and `edit`.
 //!
 //! # `ready` is a title edit
 //!
-//! Gitea has no draft field and no `ready` endpoint — a pull request is a draft when its title
-//! carries a work-in-progress prefix (`WIP:` by default). So `gea pr ready` reads the title, strips
+//! Forgejo has no draft field and no `ready` endpoint — a pull request is a draft when its title
+//! carries a work-in-progress prefix (`WIP:` by default). So `fjo pr ready` reads the title, strips
 //! the prefix, and PATCHes it back, and `--undo` puts it on. Both are one call and would be a
 //! two-step guessing game by hand, which is exactly what a porcelain command is for.
 //!
@@ -13,7 +13,7 @@
 //!
 //! 1. [`forge_model::EditPullRequestOption`] cannot express an absent field — the same defect
 //!    documented at length in [`crate::cmd::repo::edit`]. Worse here than there, because its
-//!    `labels: Vec<i64>` serialises to `[]`, and Gitea reads a present-but-empty label list as
+//!    `labels: Vec<i64>` serialises to `[]`, and Forgejo reads a present-but-empty label list as
 //!    "remove every label".
 //! 2. `--add-label`/`--remove-label` rather than `--label`, because the API replaces the whole set.
 //!    An edit with replace-semantics silently discards labels somebody else added between your read
@@ -34,14 +34,14 @@ use crate::runtime::Runtime;
 // ------------------------------------------------------------------------------- close and reopen
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Close a pull request without merging.
 
 Use -c/--comment to add a comment before closing.
 
-  gea pr close
-  gea pr close 42 -c 'superseded by #45'
-  gea pr close 42 -d")]
+  ", forge_core::tool!(), " pr close
+  ", forge_core::tool!(), " pr close 42 -c 'superseded by #45'
+  ", forge_core::tool!(), " pr close 42 -d"))]
 pub struct CloseArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -57,12 +57,12 @@ pub struct CloseArgs {
 }
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Reopen a closed pull request.
 
 Merged pull requests cannot be reopened.
 
-  gea pr reopen 42")]
+  ", forge_core::tool!(), " pr reopen 42"))]
 pub struct ReopenArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -83,6 +83,10 @@ pub fn run_close(globals: &GlobalOpts, args: &CloseArgs) -> Result<()> {
         // The comment goes first, so a failure to close does not leave an explanation for something
         // that is still open — and so the explanation is never lost to a failed close.
         if let Some(text) = &args.comment {
+            // Forgejo's option has more fields than the body; Gitea's has only it.
+            #[cfg(feature = "forgejo")]
+            let body = CreateIssueCommentOption { body: text.clone(), ..Default::default() };
+            #[cfg(feature = "gitea")]
             let body = CreateIssueCommentOption { body: text.clone() };
             api.issue()
                 .create_comment(&found.slug.owner, &found.slug.name, found.index(), &body)
@@ -139,13 +143,13 @@ async fn delete_head_branch(rt: &Runtime, api: &Api, slug: &RepoSlug, pr: &PullR
 // ------------------------------------------------------------------------------------------ ready
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Mark a pull request as ready for review.
 
 Removes the work-in-progress title prefix. --undo restores it.
 
-  gea pr ready
-  gea pr ready 42 --undo")]
+  ", forge_core::tool!(), " pr ready
+  ", forge_core::tool!(), " pr ready 42 --undo"))]
 pub struct ReadyArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -193,14 +197,14 @@ pub fn run_ready(globals: &GlobalOpts, args: &ReadyArgs) -> Result<()> {
 // ---------------------------------------------------------------------------------------- comment
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Add a comment to a pull request.
 
 Use -b for text, -F for a file (- for stdin), or -e to open an editor.
 
-  gea pr comment -b 'rebased onto main'
-  gea pr comment 42 -F notes.md
-  gea pr comment 42 -e")]
+  ", forge_core::tool!(), " pr comment -b 'rebased onto main'
+  ", forge_core::tool!(), " pr comment 42 -F notes.md
+  ", forge_core::tool!(), " pr comment 42 -e"))]
 pub struct CommentArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -230,6 +234,9 @@ pub fn run_comment(globals: &GlobalOpts, args: &CommentArgs) -> Result<()> {
             return Err(Error::new(ErrorKind::Cancelled));
         }
 
+        #[cfg(feature = "forgejo")]
+        let option = CreateIssueCommentOption { body, ..Default::default() };
+        #[cfg(feature = "gitea")]
         let option = CreateIssueCommentOption { body };
         let comment = api
             .issue()
@@ -251,16 +258,16 @@ pub fn run_comment(globals: &GlobalOpts, args: &CommentArgs) -> Result<()> {
 // ------------------------------------------------------------------------------------------- edit
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Edit a pull request's title, body, base branch, labels, or assignees.
 
 Use --add-label/--remove-label and --add-assignee/--remove-assignee to change sets.
 Use --title for titles; -t is reserved for output templates.
 
-  gea pr edit --title 'Teach the parser about tabs'
-  gea pr edit 42 --add-label bug --remove-label needs-triage
-  gea pr edit 42 -B main
-  gea pr edit 42 -e")]
+  ", forge_core::tool!(), " pr edit --title 'Teach the parser about tabs'
+  ", forge_core::tool!(), " pr edit 42 --add-label bug --remove-label needs-triage
+  ", forge_core::tool!(), " pr edit 42 -B main
+  ", forge_core::tool!(), " pr edit 42 -e"))]
 pub struct EditArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -378,7 +385,12 @@ pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
 
         if body.is_empty() {
             return Err(Error::new(ErrorKind::Usage(
-                "no changes specified; see `gea pr edit --help` for settings".to_owned(),
+                concat!(
+                    "no changes specified; see `",
+                    forge_core::tool!(),
+                    " pr edit --help` for settings"
+                )
+                .to_owned(),
             )));
         }
 
@@ -399,7 +411,7 @@ pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
 /// The `--add-X` / `--remove-X` set operation, order-preserving and case-insensitive.
 ///
 /// Order is preserved so an edit does not reshuffle a list for no reason, and comparison is
-/// case-insensitive because Gitea treats logins and label names that way — `--remove-assignee
+/// case-insensitive because Forgejo treats logins and label names that way — `--remove-assignee
 /// Alice` must remove `alice`.
 pub(crate) fn mutate(current: Vec<String>, add: &[String], remove: &[String]) -> Vec<String> {
     let mut out = current;
@@ -450,7 +462,7 @@ mod tests {
             ["needs-review", "bug", "docs"]
         );
         assert_eq!(mutate(current.clone(), &[], &["bug".to_owned()]), ["needs-review"]);
-        // Case-insensitive, as Gitea compares them.
+        // Case-insensitive, as Forgejo compares them.
         assert_eq!(mutate(current.clone(), &[], &["BUG".to_owned()]), ["needs-review"]);
         // Idempotent: adding what is already there must not duplicate it.
         assert_eq!(mutate(current.clone(), &["bug".to_owned()], &[]), ["needs-review", "bug"]);

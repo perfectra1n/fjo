@@ -122,17 +122,22 @@ pub fn parse_url(raw: &str) -> Option<(RepoSlug, IssueIndex)> {
 
 /// The pull request whose head branch is `branch`.
 ///
-/// Tries the server's `head` filter first, then scans. The scan exists because that filter matches
-/// on the branch name alone, and a pull request opened from a *fork* records its head as
-/// `owner:branch` on some paths — so a filter miss is not proof of absence.
+/// On Forgejo, tries the server's `head` filter first, then scans. The scan exists because that
+/// filter matches on the branch name alone, and a pull request opened from a *fork* records its
+/// head as `owner:branch` on some paths — so a filter miss is not proof of absence.
+///
+/// On Gitea it is the scan alone: its list route has no `head` filter.
 async fn by_branch(api: &Api, slug: &RepoSlug, branch: &str) -> Result<PullRequest> {
-    let filtered = forge_client::query::RepoListPullRequestsQuery::default()
-        .with_state("all")
-        .with_head(branch);
-    let mut stream = api.repo().list_pull_requests(&slug.owner, &slug.name, &filtered).take(20);
     let mut candidates: Vec<PullRequest> = Vec::new();
-    while let Some(item) = stream.next().await {
-        candidates.push(item?);
+    #[cfg(feature = "forgejo")]
+    {
+        let filtered = forge_client::query::RepoListPullRequestsQuery::default()
+            .with_state("all")
+            .with_head(branch);
+        let mut stream = api.repo().list_pull_requests(&slug.owner, &slug.name, &filtered).take(20);
+        while let Some(item) = stream.next().await {
+            candidates.push(item?);
+        }
     }
 
     if candidates.is_empty() {
@@ -148,6 +153,24 @@ async fn by_branch(api: &Api, slug: &RepoSlug, branch: &str) -> Result<PullReque
     }
 
     pick_best(candidates, slug, branch)
+}
+
+/// Whether the pull request arrived over AGit, with no branch in any repository.
+///
+/// `flow` is Forgejo's own marker: 1 means AGit.
+#[cfg(feature = "forgejo")]
+pub fn is_agit(pr: &PullRequest) -> bool {
+    pr.flow == 1
+}
+
+/// Whether the pull request arrived over AGit, with no branch in any repository.
+///
+/// Gitea's API has no field for this. What it does is blank the head's `label` (the branch
+/// name) for an AGit pull request and point `ref` at `refs/pull/<n>/head`; an ordinary pull
+/// request whose branch was since deleted keeps its `label`, which is what tells the two apart.
+#[cfg(feature = "gitea")]
+pub fn is_agit(pr: &PullRequest) -> bool {
+    pr.head.as_ref().is_some_and(|h| h.label.is_empty() && h.r#ref.starts_with("refs/pull/"))
 }
 
 /// Whether a pull request's head is `branch`, in either of the two forms Forgejo reports.
@@ -284,10 +307,9 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
     if let Some(m) = &pr.milestone {
         facts.push(("milestone", m.title.clone()));
     }
-    // `flow` is Forgejo's own marker: 1 means the pull request arrived over AGit, with no branch in
-    // the repository and no fork. Worth saying, because it changes what `pr checkout` and
-    // `pr merge -d` can do.
-    if pr.flow == 1 {
+    // An AGit pull request has no branch in the repository and no fork. Worth saying, because it
+    // changes what `pr checkout` and `pr merge -d` can do.
+    if is_agit(pr) {
         facts.push(("flow", "AGit (no head branch in the repository)".to_owned()));
     }
     if !facts.is_empty() {
