@@ -1,4 +1,4 @@
-//! The `gea issue` verbs.
+//! The `fjo issue` verbs.
 //!
 //! Split from the argument definitions so that the clap surface can be read in one screen and
 //! reviewed against `docs/porcelain-conventions.md` without scrolling past request assembly.
@@ -6,8 +6,8 @@
 //! Two behaviours here are load-bearing and easy to regress:
 //!
 //! * **`list` sends `type=issues`.** `GET /repos/{o}/{r}/issues` returns pull requests as well
-//!   as issues, so without it `gea issue list` shows pull requests — and then
-//!   `gea issue close` on one of them mangles a pull request.
+//!   as issues, so without it `fjo issue list` shows pull requests — and then
+//!   `fjo issue close` on one of them mangles a pull request.
 //! * **`edit` adds and removes labels through the label endpoints, never through the issue
 //!   body.** `PUT /issues/{i}/labels` replaces the whole set, so an edit that used it would
 //!   silently discard a label somebody else added between the read and the write.
@@ -35,6 +35,7 @@ use super::{
     PinArgs, TargetArgs, ViewArgs,
 };
 use crate::cmd::support;
+use forge_core::identity::TOOL;
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // The field table depends on what the verb answers with, and `--json` discovery has to be
@@ -117,7 +118,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| support::usage(format!("--recover {}: {e}", path.display())))?;
         let saved: Draft = serde_json::from_str(&text).map_err(|e| {
-            support::usage(format!("--recover {}: not a draft gea wrote ({e})", path.display()))
+            support::usage(format!("--recover {}: not a draft {TOOL} wrote ({e})", path.display()))
         })?;
         draft = Draft {
             labels: if a.label.is_empty() { saved.labels } else { a.label.clone() },
@@ -231,7 +232,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
             // Never swallow the server's reason; add the draft path and re-raise.
             if let Some(path) = save_draft(&draft) {
                 eprintln!(
-                    "the issue was not created; your draft is at {} — retry with `gea issue \
+                    "the issue was not created; your draft is at {} — retry with `{TOOL} issue \
                      create --recover {}`",
                     path.display(),
                     path.display()
@@ -252,7 +253,7 @@ fn or_dash(s: &str) -> &str {
 /// Best effort: a failure to save is reported by *not* mentioning a path, never by replacing
 /// the server's error with a filesystem one.
 fn save_draft(draft: &Draft) -> Option<std::path::PathBuf> {
-    let path = std::env::temp_dir().join(format!("gea-issue-draft-{}.json", std::process::id()));
+    let path = std::env::temp_dir().join(format!("{TOOL}-issue-draft-{}.json", std::process::id()));
     let json = serde_json::to_vec_pretty(draft).ok()?;
     std::fs::write(&path, json).ok()?;
     Some(path)
@@ -286,7 +287,7 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     }
 
     // `type=issues`: this endpoint answers with pull requests too, and a pull request that
-    // arrives in `gea issue list` is one `gea issue close` away from real damage.
+    // arrives in `fjo issue list` is one `fjo issue close` away from real damage.
     let mut query =
         IssueListIssuesQuery::default().with_state(a.state.as_str()).with_type("issues");
     if !a.label.is_empty() {
@@ -316,7 +317,7 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
 
     // The typed stream, capped with `take`. `ItemStream` follows the collection properly —
     // terminating on the `Link` header rather than on a short page — which matters because
-    // Gitea silently clamps `limit` to `max_response_items`, so `-L 100` on an instance whose
+    // Forgejo silently clamps `limit` to `max_response_items`, so `-L 100` on an instance whose
     // page size is 50 would otherwise stop at 50 and exit 0. See
     // `forge_core::http::paginate`.
     let mut stream = cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query).take(cap);
@@ -376,7 +377,7 @@ async fn view(cx: &Cx, a: &ViewArgs) -> Result<()> {
     //
     // Gated on all three flags, not just `-c`: `--web` returns below without rendering anything
     // and `--json` emits the issue alone, so fetching comments for either would buy a slowdown
-    // for output nobody reads. That is the guard `gea pr view` was missing.
+    // for output nobody reads. That is the guard `fjo pr view` was missing.
     let (issue, comments) = if a.comments && !a.web && !cx.out.is_machine() {
         let both = futures::join!(
             shared::get_issue(cx, a.target.number),
@@ -463,6 +464,13 @@ async fn all_comments(cx: &Cx, index: IssueIndex) -> Result<Vec<Comment>> {
 async fn close(cx: &Cx, target: &TargetArgs, comment_text: Option<&str>) -> Result<()> {
     // The comment goes first: closing and *then* failing to explain why is the worse order.
     if let Some(text) = comment_text {
+        // Forgejo's option has more fields than the body; Gitea's has only it.
+        #[cfg(feature = "forgejo")]
+        let body = forge_model::CreateIssueCommentOption {
+            body: text.to_owned(),
+            ..forge_model::CreateIssueCommentOption::default()
+        };
+        #[cfg(feature = "gitea")]
         let body = forge_model::CreateIssueCommentOption { body: text.to_owned() };
         cx.api.issue().create_comment(cx.owner()?, cx.name()?, target.number.get(), &body).await?;
     }
@@ -528,10 +536,22 @@ async fn comment(cx: &Cx, a: &CommentArgs) -> Result<()> {
         // route from `/issues/{index}`. Passing one where the other belongs edits a real
         // comment on some other issue.
         Some(id) => {
+            #[cfg(feature = "forgejo")]
+            let option = forge_model::EditIssueCommentOption {
+                body,
+                ..forge_model::EditIssueCommentOption::default()
+            };
+            #[cfg(feature = "gitea")]
             let option = forge_model::EditIssueCommentOption { body };
             cx.api.issue().edit_comment(cx.owner()?, cx.name()?, id.get(), &option).await?
         }
         None => {
+            #[cfg(feature = "forgejo")]
+            let option = forge_model::CreateIssueCommentOption {
+                body,
+                ..forge_model::CreateIssueCommentOption::default()
+            };
+            #[cfg(feature = "gitea")]
             let option = forge_model::CreateIssueCommentOption { body };
             cx.api
                 .issue()
@@ -604,7 +624,7 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
         patch.milestone = Some(shared::milestone_by_title(cx, title).await?.id.get());
     }
     if a.remove_milestone {
-        // 0 is Gitea's "no milestone". It is only ever sent when asked for, which is the
+        // 0 is Forgejo's "no milestone". It is only ever sent when asked for, which is the
         // whole reason this body is a sparse patch.
         patch.milestone = Some(0);
     }
@@ -628,11 +648,32 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
     // Labels go through the label endpoints. `PUT /labels` would replace the set, which is
     // exactly the silent data loss `--add-label` exists to avoid.
     if !a.add_label.is_empty() {
+        #[cfg(feature = "forgejo")]
+        let option = forge_model::IssueLabelsOption {
+            labels: Some(a.add_label.clone()),
+            ..forge_model::IssueLabelsOption::default()
+        };
+        #[cfg(feature = "gitea")]
         let option = forge_model::IssueLabelsOption { labels: Some(a.add_label.clone()) };
         cx.api.issue().add_label(cx.owner()?, cx.name()?, a.target.number.get(), &option).await?;
     }
+    #[cfg(feature = "forgejo")]
+    for name in &a.remove_label {
+        // Forgejo's `{identifier}` accepts a name or an id, so no lookup is needed.
+        cx.api
+            .issue()
+            .remove_label(
+                cx.owner()?,
+                cx.name()?,
+                a.target.number.get(),
+                name,
+                &forge_model::DeleteLabelsOption::default(),
+            )
+            .await?;
+    }
     // Gitea's `DELETE …/labels/{id}` takes an id only, so the names are resolved first — and
     // all of them before the first delete, so a typo in the second name removes nothing.
+    #[cfg(feature = "gitea")]
     for id in shared::label_ids(&cx.api, cx.repo()?, &a.remove_label).await? {
         cx.api.issue().remove_label(cx.owner()?, cx.name()?, a.target.number.get(), id).await?;
     }
@@ -657,7 +698,7 @@ async fn pin(cx: &Cx, a: &PinArgs) -> Result<()> {
         return Err(support::usage("--position counts from 1"));
     }
 
-    // Pinning something already pinned is a 400 from Gitea, and `gea issue pin 42
+    // Pinning something already pinned is a 400 from Forgejo, and `fjo issue pin 42
     // --position 1` on an already-pinned issue is a completely reasonable thing to type. One
     // read makes it work instead of failing on the first of two calls.
     let issue = shared::get_issue(cx, a.target.number).await?;
@@ -694,7 +735,7 @@ async fn unpin(cx: &Cx, a: &TargetArgs) -> Result<()> {
 
 // ------------------------------------------------------------------------- dependencies
 
-/// Which of Gitea's two dependency endpoints a flag means.
+/// Which of Forgejo's two dependency endpoints a flag means.
 ///
 /// `/issues/{i}/dependencies` holds the issues that must be finished **before** `i`;
 /// `/issues/{i}/blocks` holds the ones that are waiting **on** `i`. Naming them after the
@@ -713,12 +754,24 @@ async fn depends_write(cx: &Cx, a: &DependsArgs, add: bool) -> Result<()> {
     }
 
     let meta = forge_model::IssueMeta {
+        #[cfg(feature = "forgejo")]
+        index: other.get(),
+        #[cfg(feature = "forgejo")]
+        owner: slug.owner.clone(),
+        #[cfg(feature = "forgejo")]
+        repo: slug.name.clone(),
+        #[cfg(feature = "gitea")]
         index: Some(other.get()),
+        #[cfg(feature = "gitea")]
         owner: Some(slug.owner.clone()),
+        #[cfg(feature = "gitea")]
         repo: Some(slug.name.clone()),
     };
+    #[cfg(feature = "forgejo")]
+    let index = a.target.number.get();
     // Gitea declares `{index}` as a string on the dependency routes, and as an integer
     // everywhere else.
+    #[cfg(feature = "gitea")]
     let index = &a.target.number.get().to_string();
     let issue = match (add, blocked_by) {
         (true, true) => {
@@ -750,6 +803,9 @@ async fn depends_write(cx: &Cx, a: &DependsArgs, add: bool) -> Result<()> {
 }
 
 async fn depends_list(cx: &Cx, a: &TargetArgs) -> Result<()> {
+    #[cfg(feature = "forgejo")]
+    let index = a.number.get();
+    #[cfg(feature = "gitea")]
     let index = &a.number.get().to_string();
     // `/dependencies` and `/blocks` are two independent collections, both keyed by an index that
     // is known before either starts, so they are walked at the same time rather than one after
@@ -835,7 +891,7 @@ fn emit_issue(cx: &Cx, issue: &Issue, verb: &str) -> Result<()> {
 #[allow(dead_code, reason = "used by tests and by future verbs that reject a pull request")]
 fn not_an_issue(index: IssueIndex) -> Error {
     Error::new(ErrorKind::Usage(format!(
-        "#{index} is a pull request, not an issue; use `gea pr` for it"
+        "#{index} is a pull request, not an issue; use `{TOOL} pr` for it"
     )))
 }
 
@@ -858,7 +914,7 @@ mod tests {
 
     /// An `http::Method` without naming the type.
     ///
-    /// `http` is not a direct dependency of `gea` — `forge_core::http` re-exports what the
+    /// `http` is not a direct dependency of `fjo` — `forge_core::http` re-exports what the
     /// binary needs and deliberately not `Method`, which appears only in `FakeTransport`'s test
     /// API. A macro sidesteps the missing name: the literal is parsed into whatever the
     /// parameter wants. A `fn` would have to declare a return type, and there is none to write.
@@ -869,7 +925,7 @@ mod tests {
     }
 
     fn slug() -> RepoSlug {
-        RepoSlug::new("perf3ct", "gea")
+        RepoSlug::new("perf3ct", forge_core::tool!())
     }
 
     fn cx(
@@ -907,7 +963,7 @@ mod tests {
             r##"{{
         "id": 918273, "number": 42, "title": "It broke", "state": "open",
         "body": "# Steps\n\n- one\n- two\n",
-        "html_url": "https://git.example.org/perf3ct/gea/issues/42",
+        "html_url": "https://git.example.org/perf3ct/{TOOL}/issues/42",
         "created_at": "{}", "updated_at": "{}",
         "comments": 1, "pin_order": 0,
         "user": {{"login": "alice"}},
@@ -926,7 +982,7 @@ mod tests {
         // would 404 at best and, on a large instance, address a different real issue.
         let fake = Arc::new(FakeTransport::new().on(
             method!("GET"),
-            "/api/v1/repos/perf3ct/gea/issues/42",
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42"),
             Canned::json(200, issue_42()),
         ));
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -939,7 +995,10 @@ mod tests {
         };
         view(&cx, &args).await.unwrap();
 
-        assert_eq!(fake.calls()[0].path, "/api/v1/repos/perf3ct/gea/issues/42");
+        assert_eq!(
+            fake.calls()[0].path,
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42")
+        );
         assert!(
             !fake.calls()[0].path.contains("918273"),
             "the database id must not reach the path"
@@ -951,7 +1010,7 @@ mod tests {
     async fn view_json_projects_the_requested_fields() {
         let fake = Arc::new(FakeTransport::new().on(
             method!("GET"),
-            "/api/v1/repos/perf3ct/gea/issues/42",
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42"),
             Canned::json(200, issue_42()),
         ));
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -975,12 +1034,12 @@ mod tests {
             FakeTransport::new()
                 .on(
                     method!("POST"),
-                    "/api/v1/repos/perf3ct/gea/issues/42/labels",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42/labels"),
                     Canned::json(200, "[]"),
                 )
                 .on(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/gea/issues/42",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42"),
                     Canned::json(200, issue_42()),
                 ),
         );
@@ -1002,7 +1061,10 @@ mod tests {
         };
         edit(&cx, &args).await.unwrap();
 
-        let posts = fake.calls_to(&method!("POST"), "/api/v1/repos/perf3ct/gea/issues/42/labels");
+        let posts = fake.calls_to(
+            &method!("POST"),
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42/labels"),
+        );
         assert_eq!(posts.len(), 1, "one additive call");
         assert_eq!(posts[0].body_str(), r#"{"labels":["ci"]}"#);
         assert!(
@@ -1019,7 +1081,7 @@ mod tests {
     async fn close_sends_only_the_state() {
         let fake = Arc::new(FakeTransport::new().on(
             method!("PATCH"),
-            "/api/v1/repos/perf3ct/gea/issues/42",
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42"),
             Canned::json(200, issue_42()),
         ));
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -1029,7 +1091,7 @@ mod tests {
         assert_eq!(fake.calls()[0].body_str(), r#"{"state":"closed"}"#);
     }
 
-    /// Bug this prevents: `gea issue list` showing pull requests, because
+    /// Bug this prevents: `fjo issue list` showing pull requests, because
     /// `GET /repos/{o}/{r}/issues` returns both unless `type=issues` is sent.
     #[tokio::test]
     async fn list_asks_for_issues_only() {
@@ -1046,7 +1108,7 @@ mod tests {
                 // `[]`, and so must the fake.
                 .on_sequence(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/gea/issues",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues"),
                     Vec::from([
                         Canned::json(200, format!("[{}]", issue_42())),
                         Canned::json(200, "[]".to_owned()),
@@ -1071,7 +1133,7 @@ mod tests {
         let call = fake
             .calls()
             .into_iter()
-            .find(|c| c.path == "/api/v1/repos/perf3ct/gea/issues")
+            .find(|c| c.path == concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues"))
             .expect("the list request");
         assert!(call.query.contains("type=issues"), "{}", call.query);
         assert!(call.query.contains("state=open"), "{}", call.query);
@@ -1080,7 +1142,7 @@ mod tests {
         insta::assert_snapshot!("list_human", text(&buf));
     }
 
-    /// Bug this prevents — the reported one. Against a real Gitea with 43 open issues the
+    /// Bug this prevents — the reported one. Against a real Forgejo with 43 open issues the
     /// banner said `Showing 30 open issues`, hiding the 13 it had dropped, while `X-Total-Count`
     /// sat unread in the response.
     ///
@@ -1100,7 +1162,7 @@ mod tests {
                 )
                 .on_sequence(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/gea/issues",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues"),
                     Vec::from([
                         // The list itself, filled to the `-L 1` cap...
                         Canned::json(200, format!("[{}]", issue_42())),
@@ -1127,7 +1189,11 @@ mod tests {
 
         let out = text(&buf);
         assert!(
-            out.starts_with("Showing 1 of 43 open issues in perf3ct/gea\n"),
+            out.starts_with(concat!(
+                "Showing 1 of 43 open issues in perf3ct/",
+                forge_core::tool!(),
+                "\n"
+            )),
             "the banner must admit what it withheld: {out}"
         );
 
@@ -1135,7 +1201,7 @@ mod tests {
         let probe = fake
             .calls()
             .into_iter()
-            .rfind(|c| c.path == "/api/v1/repos/perf3ct/gea/issues")
+            .rfind(|c| c.path == concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues"))
             .expect("the probe request");
         assert!(
             probe.query.contains("limit=1"),
@@ -1162,7 +1228,7 @@ mod tests {
                 )
                 .on_sequence(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/gea/issues",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues"),
                     Vec::from([
                         Canned::json(200, format!("[{}]", issue_42())),
                         Canned::json(200, "[]".to_owned()),
@@ -1184,12 +1250,20 @@ mod tests {
         };
         list(&cx, &globals, &args).await.unwrap();
 
-        assert!(text(&buf).starts_with("Showing 1 open issue in perf3ct/gea\n"), "{}", text(&buf));
+        assert!(
+            text(&buf).starts_with(concat!(
+                "Showing 1 open issue in perf3ct/",
+                forge_core::tool!(),
+                "\n"
+            )),
+            "{}",
+            text(&buf)
+        );
         // Two: the one page of issues, and the `[]` that ends the walk. No third.
         let hits = fake
             .calls()
             .into_iter()
-            .filter(|c| c.path == "/api/v1/repos/perf3ct/gea/issues")
+            .filter(|c| c.path == concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues"))
             .count();
         assert_eq!(hits, 2, "a complete list must not probe for a total it already knows");
     }
@@ -1202,7 +1276,7 @@ mod tests {
         let pinned = issue_42().replace(r#""pin_order": 0"#, r#""pin_order": 3"#);
         let fake = Arc::new(FakeTransport::new().on(
             method!("GET"),
-            "/api/v1/repos/perf3ct/gea/issues/42",
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42"),
             Canned::json(200, pinned),
         ));
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -1233,7 +1307,11 @@ mod tests {
                 )
                 .on_sequence(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/gea/issues/42/dependencies",
+                    concat!(
+                        "/api/v1/repos/perf3ct/",
+                        forge_core::tool!(),
+                        "/issues/42/dependencies"
+                    ),
                     Vec::from([
                         Canned::json(200, format!("[{}]", issue_42())),
                         Canned::json(200, "[]".to_owned()),
@@ -1241,7 +1319,7 @@ mod tests {
                 )
                 .on_sequence(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/gea/issues/42/blocks",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42/blocks"),
                     Vec::from([Canned::json(200, "[]".to_owned())]),
                 ),
         );
@@ -1252,7 +1330,7 @@ mod tests {
         depends_list(&cx, &TargetArgs { number: IssueIndex::new(42) }).await.unwrap();
 
         for direction in ["dependencies", "blocks"] {
-            let path = format!("/api/v1/repos/perf3ct/gea/issues/42/{direction}");
+            let path = format!("/api/v1/repos/perf3ct/{TOOL}/issues/42/{direction}");
             assert!(
                 fake.calls().iter().any(|c| c.path == path),
                 "{direction} was never walked: {:?}",
@@ -1274,12 +1352,12 @@ mod tests {
             FakeTransport::new()
                 .on(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/gea/issues/42",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42"),
                     Canned::json(200, issue_42()),
                 )
                 .on(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/gea/issues/42/comments",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42/comments"),
                     Canned::json(200, "[]"),
                 )
         };
@@ -1297,9 +1375,10 @@ mod tests {
         view(&human, &args()).await.unwrap();
         assert_eq!(fake.call_count(), 2, "{:?}", fake.calls());
         // Matched on path, not position: the two arms race, and an index would be flaky.
-        for path in
-            ["/api/v1/repos/perf3ct/gea/issues/42", "/api/v1/repos/perf3ct/gea/issues/42/comments"]
-        {
+        for path in [
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42"),
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42/comments"),
+        ] {
             assert!(fake.calls().iter().any(|c| c.path == path), "{path} was never read");
         }
 
@@ -1310,7 +1389,10 @@ mod tests {
         let machine = cx(fake.clone(), &buf, &globals, crate::output::Term::piped());
         view(&machine, &args()).await.unwrap();
         assert_eq!(fake.call_count(), 1, "--json must not pay for comments: {:?}", fake.calls());
-        assert_eq!(fake.calls()[0].path, "/api/v1/repos/perf3ct/gea/issues/42");
+        assert_eq!(
+            fake.calls()[0].path,
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42")
+        );
     }
 
     /// Bug this prevents: `--blocked-by` and `--blocks` being wired to each other's endpoint.
@@ -1321,12 +1403,16 @@ mod tests {
             FakeTransport::new()
                 .on(
                     method!("POST"),
-                    "/api/v1/repos/perf3ct/gea/issues/42/dependencies",
+                    concat!(
+                        "/api/v1/repos/perf3ct/",
+                        forge_core::tool!(),
+                        "/issues/42/dependencies"
+                    ),
                     Canned::json(200, issue_42()),
                 )
                 .on(
                     method!("POST"),
-                    "/api/v1/repos/perf3ct/gea/issues/42/blocks",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42/blocks"),
                     Canned::json(200, issue_42()),
                 ),
         );
@@ -1348,14 +1434,20 @@ mod tests {
         depends_write(&cx, &blocks, true).await.unwrap();
 
         let calls = fake.calls();
-        assert_eq!(calls[0].path, "/api/v1/repos/perf3ct/gea/issues/42/dependencies");
+        assert_eq!(
+            calls[0].path,
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42/dependencies")
+        );
         assert!(calls[0].body_str().contains(r#""index":7"#), "{}", calls[0].body_str());
-        assert_eq!(calls[1].path, "/api/v1/repos/perf3ct/gea/issues/42/blocks");
+        assert_eq!(
+            calls[1].path,
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42/blocks")
+        );
         assert!(calls[1].body_str().contains(r#""index":9"#), "{}", calls[1].body_str());
         insta::assert_snapshot!("depends_human", text(&buf));
     }
 
-    /// Bug this prevents — the reported one. `gea issue pin 42 --position 0` sent `POST
+    /// Bug this prevents — the reported one. `fjo issue pin 42 --position 0` sent `POST
     /// .../pin`, pinned the issue, and *then* exited 2 saying "--position counts from 1". The
     /// user reads a usage error as "nothing happened" and the issue is pinned anyway, which is
     /// exactly the half-written state `create` refuses at the top of this file.
@@ -1365,10 +1457,14 @@ mod tests {
             FakeTransport::new()
                 .on(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/gea/issues/42",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42"),
                     Canned::json(200, issue_42()),
                 )
-                .on(method!("POST"), "/api/v1/repos/perf3ct/gea/issues/42/pin", Canned::new(204)),
+                .on(
+                    method!("POST"),
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/42/pin"),
+                    Canned::new(204),
+                ),
         );
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
@@ -1407,7 +1503,7 @@ mod tests {
     async fn editing_a_comment_uses_the_comment_id_route() {
         let fake = Arc::new(FakeTransport::new().on(
             method!("PATCH"),
-            "/api/v1/repos/perf3ct/gea/issues/comments/555",
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/comments/555"),
             Canned::json(
                 200,
                 r#"{"id":555,"body":"fixed","html_url":"https://git.example.org/c/555"}"#,
@@ -1425,7 +1521,10 @@ mod tests {
             web: false,
         };
         comment(&cx, &args).await.unwrap();
-        assert_eq!(fake.calls()[0].path, "/api/v1/repos/perf3ct/gea/issues/comments/555");
+        assert_eq!(
+            fake.calls()[0].path,
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues/comments/555")
+        );
         assert_eq!(text(&buf), "https://git.example.org/c/555\n");
     }
 
@@ -1438,7 +1537,11 @@ mod tests {
                     "/api/v1/settings/api",
                     Canned::json(200, r#"{"max_response_items":50}"#),
                 )
-                .on(method!("GET"), "/api/v1/repos/perf3ct/gea/issues", Canned::json(200, "[]")),
+                .on(
+                    method!("GET"),
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues"),
+                    Canned::json(200, "[]"),
+                ),
         );
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
@@ -1458,7 +1561,7 @@ mod tests {
     }
 
     /// Bug this prevents: `edit` with no flags silently doing nothing (or worse, sending an
-    /// empty patch that Gitea reads as "clear everything").
+    /// empty patch that Forgejo reads as "clear everything").
     #[tokio::test]
     async fn edit_with_no_flags_is_a_usage_error() {
         let fake = Arc::new(FakeTransport::new());

@@ -1,4 +1,4 @@
-//! `gea pr files` — what a pull request touches, and by how much.
+//! `fjo pr files` — what a pull request touches, and by how much.
 //!
 //! `pr diff --name-only` gives the names; this gives the names *with* their status and their line
 //! counts, which is the table you want when deciding whether a change is a one-line fix or a
@@ -20,15 +20,15 @@ use crate::output::table::Table;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 List files changed by a pull request.
 
 Filenames are escaped for safe terminal display.
 
-  gea pr files
-  gea pr files 42
-  gea pr files 42 --json filename,additions,deletions
-  gea pr files | cut -f1")]
+  ", forge_core::tool!(), " pr files
+  ", forge_core::tool!(), " pr files 42
+  ", forge_core::tool!(), " pr files 42 --json filename,additions,deletions
+  ", forge_core::tool!(), " pr files | cut -f1"))]
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]

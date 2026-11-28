@@ -1,6 +1,6 @@
-//! `gea ci logs` — the logs of a target's failed jobs, across every run of the commit.
+//! `fjo ci logs` — the logs of a target's failed jobs, across every run of the commit.
 //!
-//! The command an agent reaches for after `gea ci` says something is red, so its default is the
+//! The command an agent reaches for after `fjo ci` says something is red, so its default is the
 //! answer to "why": only the jobs that failed, each under a header naming its workflow, run and
 //! job. `--job` matches a name across *every* run's jobs, and because a push typically starts
 //! several workflows that each have a `build`, an ambiguous name is refused with the candidates
@@ -8,14 +8,16 @@
 
 use forge_client::Api;
 use forge_core::error::Result;
+use forge_core::identity::TOOL;
 use forge_core::types::RepoSlug;
-use forge_model::{ActionWorkflowJob, ActionWorkflowRun};
 use futures::{StreamExt, TryStreamExt};
 
+#[cfg(feature = "gitea")]
+use super::advice_slug;
 use super::target::{self, CiState, Resolved, ci_state};
 use super::view::{self, RunView, job_failed};
-use super::{LogsArgs, advice_slug, no_runs, select, sha7};
-use crate::cmd::run::{LOG_CONCURRENCY, concat_logs, fetch_jobs, fetch_logs, workflow_file};
+use super::{Job, LogsArgs, Run, jobs_of, no_runs, select, sha7, workflow_of};
+use crate::cmd::run::{LOG_CONCURRENCY, concat_logs, fetch_logs};
 use crate::cmd::run_ref::{JobRef, pick_job};
 use crate::cmd::support;
 use crate::cmd::support::listing as emit;
@@ -23,7 +25,7 @@ use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
 /// A job, with the run it belongs to.
-pub(crate) type Picked<'a> = (&'a ActionWorkflowRun, ActionWorkflowJob);
+pub(crate) type Picked<'a> = (&'a Run, Job);
 
 pub(super) async fn run(
     rt: &Runtime,
@@ -41,14 +43,18 @@ pub(super) async fn run(
     let picked = pick(api, &resolved.slug, &selected, args.all, args.job.as_ref()).await?;
     if picked.is_empty() {
         support::warn(&nothing_to_print(&resolved, &selected, args.all));
-        return view::verdict(&resolved, &bare(&selected), advice_slug(&resolved, globals));
+        #[cfg(feature = "forgejo")]
+        let advice = args.workflow.as_deref();
+        #[cfg(feature = "gitea")]
+        let advice = advice_slug(&resolved, globals);
+        return view::verdict(&resolved, &bare(&selected), advice);
     }
-    let wanted: Vec<&ActionWorkflowJob> = picked.iter().map(|(_, j)| j).collect();
+    let wanted: Vec<&Job> = picked.iter().map(|(_, j)| j).collect();
     let logs = fetch_logs(api, &resolved.slug, &wanted).await?;
     emit::text(rt, globals, &assemble(&picked, &logs))
 }
 
-fn bare<'a>(selected: &[&'a ActionWorkflowRun]) -> Vec<RunView<'a>> {
+fn bare<'a>(selected: &[&'a Run]) -> Vec<RunView<'a>> {
     selected.iter().map(|r| RunView::bare(r)).collect()
 }
 
@@ -58,13 +64,8 @@ fn bare<'a>(selected: &[&'a ActionWorkflowRun]) -> Vec<RunView<'a>> {
 /// workflow and run the log came from, and with several workflows per push that is not obvious.
 pub(crate) fn assemble(picked: &[Picked<'_>], logs: &[String]) -> String {
     concat_logs(picked.iter().zip(logs).map(|((run, job), text)| {
-        let header = format!(
-            "==> {} / {} (run {}, job {}) <==",
-            workflow_file(&run.path),
-            job.name,
-            run.id,
-            job.id
-        );
+        let header =
+            format!("==> {} / {} (run {}, job {}) <==", workflow_of(run), job.name, run.id, job.id);
         (Some(header), text.as_str())
     }))
 }
@@ -76,20 +77,19 @@ pub(crate) fn assemble(picked: &[Picked<'_>], logs: &[String]) -> String {
 pub(crate) async fn pick<'a>(
     api: &Api,
     slug: &RepoSlug,
-    selected: &[&'a ActionWorkflowRun],
+    selected: &[&'a Run],
     all: bool,
     job: Option<&JobRef>,
 ) -> Result<Vec<Picked<'a>>> {
-    let scope: Vec<&ActionWorkflowRun> = if all || job.is_some() {
+    let scope: Vec<&Run> = if all || job.is_some() {
         selected.to_vec()
     } else {
         selected.iter().copied().filter(|r| ci_state(r) == CiState::Failed).collect()
     };
-    let jobs: Vec<Vec<ActionWorkflowJob>> =
-        futures::stream::iter(scope.iter().map(|r| fetch_jobs(api, slug, r.id)))
-            .buffered(LOG_CONCURRENCY)
-            .try_collect()
-            .await?;
+    let jobs: Vec<Vec<Job>> = futures::stream::iter(scope.iter().map(|r| jobs_of(api, slug, r)))
+        .buffered(LOG_CONCURRENCY)
+        .try_collect()
+        .await?;
     let mut pairs: Vec<Picked<'a>> = scope
         .into_iter()
         .zip(jobs)
@@ -105,28 +105,31 @@ pub(crate) async fn pick<'a>(
     }
 }
 
-fn job_of<'x>(p: &'x Picked<'_>) -> &'x ActionWorkflowJob {
+fn job_of<'x>(p: &'x Picked<'_>) -> &'x Job {
     &p.1
 }
 
 /// A `--job` candidate, labelled with its workflow so two `build` jobs can be told apart.
 fn describe(p: &Picked<'_>) -> String {
-    format!("{} / {} (id {})", workflow_file(&p.0.path), p.1.name, p.1.id)
+    format!("{} / {} (id {})", workflow_of(p.0), p.1.name, p.1.id)
 }
 
 /// Why there is nothing to print. The exit code is [`view::verdict`]'s, so a run that failed
 /// without a failed job (cancelled before any job ran) still exits 1, and a pending one 8.
-fn nothing_to_print(resolved: &Resolved, selected: &[&ActionWorkflowRun], all: bool) -> String {
+fn nothing_to_print(resolved: &Resolved, selected: &[&Run], all: bool) -> String {
     let sha = sha7(&resolved.sha);
     let count = |s: CiState| selected.iter().filter(|r| ci_state(r) == s).count();
     if all {
         format!("the runs for {sha} have no jobs yet")
     } else if let Some(r) = selected.iter().find(|r| ci_state(r) == CiState::Failed) {
+        #[cfg(feature = "forgejo")]
+        let ended = format!("ended {}", r.status);
+        #[cfg(feature = "gitea")]
+        let ended = format!("concluded {}", r.conclusion);
         format!(
-            "{} (run {}) concluded {} but no job in it failed; `gea run view {}` shows why",
-            workflow_file(&r.path),
+            "{} (run {}) {ended} but no job in it failed; `{TOOL} run view {}` shows why",
+            workflow_of(r),
             r.id,
-            r.conclusion,
             r.id
         )
     } else if count(CiState::Pending) > 0 {

@@ -72,6 +72,7 @@ use crate::global::GlobalOpts;
 use crate::output::template::funcs::timeago_between;
 use crate::output::{self, Dest, Selection, Table, Term, project};
 use crate::runtime::Runtime;
+use forge_core::identity::{FORGE, TOOL};
 
 // ------------------------------------------------------------------------------- output
 
@@ -278,7 +279,7 @@ impl Cx {
             None => open::that(url),
         };
         result.map_err(|e| {
-            support::usage(format!("could not open a browser for {url}: {e}; open it yourself, or set `fjo config set browser <cmd>`"))
+            support::usage(format!("could not open a browser for {url}: {e}; open it yourself, or set `{TOOL} config set browser <cmd>`"))
         })
     }
 
@@ -289,7 +290,7 @@ impl Cx {
     pub fn edit_text(&self, initial: &str) -> Result<String> {
         let dir = std::env::temp_dir();
         let path = dir.join(format!(
-            "fjo-{}-{}.md",
+            "{TOOL}-{}-{}.md",
             std::process::id(),
             Timestamp::now().as_jiff().as_nanosecond()
         ));
@@ -297,9 +298,11 @@ impl Cx {
 
         let mut parts = crate::output::pager::split_command(&self.editor);
         if parts.is_empty() {
-            return Err(support::usage(
-                "no editor is configured; set $EDITOR or `fjo config set editor <cmd>`",
-            ));
+            return Err(support::usage(concat!(
+                "no editor is configured; set $EDITOR or `",
+                forge_core::tool!(),
+                " config set editor <cmd>`"
+            )));
         }
         let program = parts.remove(0);
         let status =
@@ -341,7 +344,7 @@ impl Cx {
 }
 
 fn prompt_disabled(env: &dyn forge_core::config::Env) -> bool {
-    env.get("FJO_PROMPT_DISABLED").is_some_and(|v| !v.is_empty())
+    env.get(concat!(forge_core::tool_upper!(), "_PROMPT_DISABLED")).is_some_and(|v| !v.is_empty())
 }
 
 /// Where a title and a body came from on the command line.
@@ -826,8 +829,8 @@ pub async fn milestone_by_title(cx: &Cx, title: &str) -> Result<Milestone> {
             )))
         }
         n => Err(support::usage(format!(
-            "{} has {n} milestones titled {title:?} (ids {}); Forgejo does not require titles to \
-             be unique, so rename or delete one — fjo will not guess which you meant",
+            "{} has {n} milestones titled {title:?} (ids {}); {FORGE} does not require titles to \
+             be unique, so rename or delete one — {TOOL} will not guess which you meant",
             cx.repo()?,
             hits.iter().map(|m| m.id.to_string()).collect::<Vec<_>>().join(", ")
         ))),

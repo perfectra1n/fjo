@@ -1,9 +1,9 @@
-//! `gea pr merge` — one style enum, and the server's own reason when it says no.
+//! `fjo pr merge` — one style enum, and the server's own reason when it says no.
 //!
 //! # One enum, not three booleans
 //!
 //! `gh` has `--merge`, `--squash` and `--rebase` as three independent booleans, and then has to
-//! reject two of them together. Gitea's API takes a single `do` field whose value is one of
+//! reject two of them together. The API takes a single `Do` field (Gitea: `do`) whose value is one of
 //! `merge`, `rebase`, `rebase-merge`, `squash`, `fast-forward-only`, `manually-merged` — so `-s`
 //! takes that value directly and cannot express a contradiction. `--merge`, `--squash` and
 //! `--rebase` are kept as aliases because the muscle memory is real, and they are `conflicts_with`
@@ -14,7 +14,7 @@
 //!
 //! # The refusal
 //!
-//! **Gitea answers an un-mergeable pull request with HTTP 405** and a body explaining why: the
+//! **Forgejo answers an un-mergeable pull request with HTTP 405** and a body explaining why: the
 //! branch is behind, a required check has not passed, a review is missing, the pull request is a
 //! draft. `tea`'s single worst bug is printing `failed to merge PR, is it still open?` for every one
 //! of those.
@@ -35,18 +35,19 @@ use super::common;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
+use forge_core::identity::TOOL;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Merge a pull request.
 
 Select a merge style with -s, including fast-forward-only. --merge, --rebase,
 and --squash are also accepted. If merging is refused, the server's reason is shown.
 
-  gea pr merge
-  gea pr merge 42 --squash -d
-  gea pr merge -s fast-forward-only
-  gea pr merge --auto --squash")]
+  ", forge_core::tool!(), " pr merge
+  ", forge_core::tool!(), " pr merge 42 --squash -d
+  ", forge_core::tool!(), " pr merge -s fast-forward-only
+  ", forge_core::tool!(), " pr merge --auto --squash"))]
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -109,7 +110,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             support::note(
                 rt.term(),
                 &format!(
-                    "#{} is a draft ({:?}). Mark it ready with `gea pr ready` before merging.",
+                    "#{} is a draft ({:?}). Mark it ready with `{TOOL} pr ready` before merging.",
                     found.pr.number, found.pr.title
                 ),
             );
@@ -143,7 +144,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 /// `-s`, or whichever alias was given, or the repository's own default.
 ///
-/// No hardcoded fallback to `merge`: an empty `do` makes Gitea use the repository's configured
+/// No hardcoded fallback to `merge`: an empty `Do` makes the forge use the repository's configured
 /// default merge style, which is a better answer than one this tool invented.
 pub(crate) fn style_of(args: &Args) -> String {
     if let Some(style) = &args.style {
@@ -160,7 +161,7 @@ pub(crate) fn style_of(args: &Args) -> String {
             return name.to_owned();
         }
     }
-    // `merge` is Gitea's own default for the field, and `MergeStyle::default()` says so.
+    // `merge` is Forgejo's own default for the field, and `MergeStyle::default()` says so.
     MergeStyle::default().as_str().to_owned()
 }
 
@@ -223,14 +224,14 @@ mod tests {
     /// merge commit somebody explicitly asked not to have.
     #[test]
     fn the_gh_shaped_aliases_all_map_onto_the_style_enum() {
-        assert_eq!(style_of(&args(&["gea", "--squash"])), "squash");
-        assert_eq!(style_of(&args(&["gea", "--rebase"])), "rebase");
-        assert_eq!(style_of(&args(&["gea", "--merge"])), "merge");
-        assert_eq!(style_of(&args(&["gea", "--rebase-merge"])), "rebase-merge");
-        assert_eq!(style_of(&args(&["gea", "--fast-forward-only"])), "fast-forward-only");
+        assert_eq!(style_of(&args(&["fjo", "--squash"])), "squash");
+        assert_eq!(style_of(&args(&["fjo", "--rebase"])), "rebase");
+        assert_eq!(style_of(&args(&["fjo", "--merge"])), "merge");
+        assert_eq!(style_of(&args(&["fjo", "--rebase-merge"])), "rebase-merge");
+        assert_eq!(style_of(&args(&["fjo", "--fast-forward-only"])), "fast-forward-only");
         // `-s` and the aliases agree, and `-s` wins when it is the one given.
-        assert_eq!(style_of(&args(&["gea", "-s", "squash"])), "squash");
-        assert_eq!(style_of(&args(&["gea"])), "merge");
+        assert_eq!(style_of(&args(&["fjo", "-s", "squash"])), "squash");
+        assert_eq!(style_of(&args(&["fjo"])), "merge");
     }
 
     /// Two styles at once is a contradiction, and picking one silently would produce a history the
@@ -243,27 +244,27 @@ mod tests {
             args: Args,
         }
         for words in [
-            &["gea", "--squash", "--rebase"][..],
-            &["gea", "--merge", "--squash"][..],
-            &["gea", "-s", "squash", "--rebase"][..],
-            &["gea", "--fast-forward-only", "--merge"][..],
+            &["fjo", "--squash", "--rebase"][..],
+            &["fjo", "--merge", "--squash"][..],
+            &["fjo", "-s", "squash", "--rebase"][..],
+            &["fjo", "--fast-forward-only", "--merge"][..],
         ] {
             assert!(<Harness as clap::Parser>::try_parse_from(words).is_err(), "{words:?}");
         }
     }
 
     /// Every style the API knows must be accepted by `-s`, or a spec bump leaves a value reachable
-    /// through `gea raw` and not through here.
+    /// through `fjo raw` and not through here.
     #[test]
     fn every_style_the_api_knows_is_accepted() {
         for style in MergeStyle::KNOWN {
-            assert_eq!(style_of(&args(&["gea", "-s", style])), *style);
+            assert_eq!(style_of(&args(&["fjo", "-s", style])), *style);
         }
         assert!(MergeStyle::KNOWN.contains(&"fast-forward-only"), "the one gh does not have");
     }
 
     /// **The headline test of this module.** `tea` answers every refusal with `failed to merge PR,
-    /// is it still open?`, discarding the actual reason. Gitea sends that reason in the body of
+    /// is it still open?`, discarding the actual reason. Forgejo sends that reason in the body of
     /// a **405**, so this goes through the real request path — typed client, real classifier —
     /// and asserts the server's words reach the rendered error.
     ///
@@ -317,7 +318,7 @@ mod tests {
         assert!(matches!(err.kind(), ErrorKind::RouteNotFound { .. }), "{:?}", err.kind());
     }
 
-    /// `--auto` and `-d` are independent, and both have to reach the wire under their Gitea
+    /// `--auto` and `-d` are independent, and both have to reach the wire under their Forgejo
     /// names — which are neither of the flag names.
     #[test]
     fn auto_and_delete_branch_use_the_apis_field_names() {
@@ -328,6 +329,9 @@ mod tests {
             ..MergePullRequestOption::default()
         };
         let json = serde_json::to_value(&body).expect("serialisable");
+        #[cfg(feature = "forgejo")]
+        assert_eq!(json["Do"], "squash", "the field is capitalised `Do` on the wire");
+        #[cfg(feature = "gitea")]
         assert_eq!(json["do"], "squash", "Gitea spells it `do`, where Forgejo spells it `Do`");
         assert_eq!(json["delete_branch_after_merge"], true);
         assert_eq!(json["merge_when_checks_succeed"], true);
@@ -341,7 +345,11 @@ mod tests {
             ..MergePullRequestOption::default()
         };
         let json = serde_json::to_value(&body).expect("serialisable");
-        assert_eq!(json["merge_title_field"], "Merge the thing");
-        assert_eq!(json["merge_message_field"], "because");
+        #[cfg(feature = "forgejo")]
+        let (title, message) = ("MergeTitleField", "MergeMessageField");
+        #[cfg(feature = "gitea")]
+        let (title, message) = ("merge_title_field", "merge_message_field");
+        assert_eq!(json[title], "Merge the thing");
+        assert_eq!(json[message], "because");
     }
 }

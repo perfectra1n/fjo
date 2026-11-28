@@ -12,16 +12,16 @@ use crate::output::color::{paint, style_by_name};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Show a pull request.
 
 Without an argument, uses the pull request for the current branch.
 
-  fjo pr view
-  fjo pr view 42 --comments
-  fjo pr view my-branch
-  fjo pr view -w
-  fjo pr view --json state,mergeable,head")]
+  ", forge_core::tool!(), " pr view
+  ", forge_core::tool!(), " pr view 42 --comments
+  ", forge_core::tool!(), " pr view my-branch
+  ", forge_core::tool!(), " pr view -w
+  ", forge_core::tool!(), " pr view --json state,mergeable,head"))]
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -158,7 +158,16 @@ mod tests {
     /// and `pr merge -d` can do — so the view has to say so.
     #[test]
     fn an_agit_pull_request_is_labelled_as_one() {
+        #[cfg(feature = "forgejo")]
         let agit = PullRequest { flow: 1, ..pr() };
+        #[cfg(feature = "gitea")]
+        let agit = PullRequest {
+            head: Some(PrBranchInfo {
+                r#ref: "refs/pull/42/head".to_owned(),
+                ..PrBranchInfo::default()
+            }),
+            ..pr()
+        };
         let out = common::detail(&agit, &Term::tty(80), false);
         assert!(out.contains("AGit"), "{out}");
     }

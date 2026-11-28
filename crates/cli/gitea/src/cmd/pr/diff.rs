@@ -1,4 +1,4 @@
-//! `gea pr diff` — the diff, with escape sequences defanged.
+//! `fjo pr diff` — the diff, with escape sequences defanged.
 //!
 //! # Why the sanitising is on by default
 //!
@@ -6,7 +6,7 @@
 //! and a terminal interprets what is written to it: an ESC sequence in a hunk can change the
 //! window title, switch the character set, hide subsequent output, redefine what the cursor is
 //! doing, or in some terminals stuff characters into the input queue. `gh` neutralises them for
-//! this reason and it is a security convention rather than a formatting preference, so `gea`
+//! this reason and it is a security convention rather than a formatting preference, so `fjo`
 //! matches it: control characters are rendered as caret notation (`^[`), and only
 //! `--allow-escape-sequences` turns that off.
 //!
@@ -15,7 +15,7 @@
 //!
 //! Note that `--color` is the **global** flag: it already means "when to colourise", it is
 //! propagated into every command, and declaring a second `--color` here would be a duplicate long
-//! name, which clap answers with a panic. So `gea pr diff --color never` works, and there is no
+//! name, which clap answers with a panic. So `fjo pr diff --color never` works, and there is no
 //! per-command flag to keep in step with it.
 
 use std::io::Write;
@@ -32,17 +32,17 @@ use crate::output::color::{paint, style_by_name};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Show a pull request diff.
 
 Terminal escape sequences are displayed as caret notation.
 --allow-escape-sequences disables this protection; use it only for trusted content.
 Color is controlled by the global --color option.
 
-  gea pr diff
-  gea pr diff 42 --name-only
-  gea pr diff --patch > change.patch
-  gea pr diff --color always | less -R")]
+  ", forge_core::tool!(), " pr diff
+  ", forge_core::tool!(), " pr diff 42 --name-only
+  ", forge_core::tool!(), " pr diff --patch > change.patch
+  ", forge_core::tool!(), " pr diff --color always | less -R"))]
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -257,7 +257,7 @@ mod tests {
             args: Args,
         }
         assert!(
-            <Harness as clap::Parser>::try_parse_from(["gea", "--name-only", "--patch"]).is_err()
+            <Harness as clap::Parser>::try_parse_from(["fjo", "--name-only", "--patch"]).is_err()
         );
     }
 }

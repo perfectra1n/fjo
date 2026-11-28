@@ -1,4 +1,4 @@
-//! `gea pr checkout` — get the code onto your disk, wherever it came from.
+//! `fjo pr checkout` — get the code onto your disk, wherever it came from.
 //!
 //! # Why `refs/pull/<n>/head` and not the head branch
 //!
@@ -6,7 +6,7 @@
 //! for the most common case: a pull request from a **fork** lives in a repository you may have no
 //! remote for, may not be able to read anonymously, and whose owner can force-push at will.
 //!
-//! Gitea — like Gitea and GitHub — publishes every pull request's tip inside the *base* repository
+//! Forgejo — like Gitea and GitHub — publishes every pull request's tip inside the *base* repository
 //! as `refs/pull/<index>/head`. Fetching that means one remote, one refspec, and identical handling
 //! for a same-repository pull request, a fork's, and an **AGit** one, which has no head branch
 //! anywhere at all and would be unreachable by any other route.
@@ -30,16 +30,16 @@ use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Check out a pull request locally.
 
 Supports forks and AGit pull requests by fetching refs/pull/<number>/head from
 the base repository. Use -f to force checkout; --force is a separate global option.
 
-  gea pr checkout 42
-  gea pr checkout 42 -b review/42
-  gea pr checkout 42 --detach
-  gea pr checkout 42 --worktree ../review-42")]
+  ", forge_core::tool!(), " pr checkout 42
+  ", forge_core::tool!(), " pr checkout 42 -b review/42
+  ", forge_core::tool!(), " pr checkout 42 --detach
+  ", forge_core::tool!(), " pr checkout 42 --worktree ../review-42"))]
 pub struct Args {
     /// Pull request number, URL, or branch
     #[arg(value_name = "PR")]
@@ -224,9 +224,12 @@ mod tests {
             .args
     }
 
-    /// `agit` is `1` for an AGit pull request, shaped the way Gitea reports one: a blank label and
-    /// a `refs/pull/<n>/head` ref.
+    /// `agit` is `1` for an AGit pull request, shaped the way the forge reports one: Forgejo sets
+    /// `flow`, Gitea blanks the label and leaves a `refs/pull/<n>/head` ref.
     fn pr(head_ref: &str, head_repo: Option<&str>, agit: i64) -> PullRequest {
+        #[cfg(feature = "forgejo")]
+        let (r#ref, label) = (head_ref.to_owned(), head_ref.to_owned());
+        #[cfg(feature = "gitea")]
         let (r#ref, label) = if agit == 1 {
             ("refs/pull/42/head".to_owned(), String::new())
         } else {
@@ -234,6 +237,8 @@ mod tests {
         };
         PullRequest {
             number: IssueIndex::new(42),
+            #[cfg(feature = "forgejo")]
+            flow: agit,
             head: Some(PrBranchInfo {
                 r#ref,
                 label,
@@ -247,17 +252,17 @@ mod tests {
 
     #[test]
     fn the_local_branch_is_the_head_branch_when_there_is_one() {
-        assert_eq!(local_branch(&args(&["gea"]), &pr("tabs", Some("them/proj"), 0)), "tabs");
-        assert_eq!(local_branch(&args(&["gea", "-b", "mine"]), &pr("tabs", None, 0)), "mine");
+        assert_eq!(local_branch(&args(&["fjo"]), &pr("tabs", Some("them/proj"), 0)), "tabs");
+        assert_eq!(local_branch(&args(&["fjo", "-b", "mine"]), &pr("tabs", None, 0)), "mine");
     }
 
     /// Bug this prevents: naming a local branch after an AGit pull request's internal ref, which is
     /// not a branch name and would make `git checkout` fail with a confusing message.
     #[test]
     fn an_agit_pull_request_gets_a_pr_number_branch() {
-        assert_eq!(local_branch(&args(&["gea"]), &pr("", None, 1)), "pr/42");
+        assert_eq!(local_branch(&args(&["fjo"]), &pr("", None, 1)), "pr/42");
         // A head "ref" with a slash in it is not a branch we should reuse either.
-        assert_eq!(local_branch(&args(&["gea"]), &pr("refs/pull/42/head", None, 0)), "pr/42");
+        assert_eq!(local_branch(&args(&["fjo"]), &pr("refs/pull/42/head", None, 0)), "pr/42");
     }
 
     /// Bug this prevents: configuring `git push` for a branch fetched from `refs/pull/<n>/head`,
@@ -286,9 +291,9 @@ mod tests {
             #[command(flatten)]
             args: Args,
         }
-        assert!(<Harness as clap::Parser>::try_parse_from(["gea", "--detach", "-b", "x"]).is_err());
+        assert!(<Harness as clap::Parser>::try_parse_from(["fjo", "--detach", "-b", "x"]).is_err());
         assert!(
-            <Harness as clap::Parser>::try_parse_from(["gea", "--detach", "--worktree", "p"])
+            <Harness as clap::Parser>::try_parse_from(["fjo", "--detach", "--worktree", "p"])
                 .is_err()
         );
     }

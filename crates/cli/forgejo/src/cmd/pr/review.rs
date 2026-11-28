@@ -6,20 +6,24 @@
 //!
 //! One rule the API enforces and nothing in the flags suggests: **`REQUEST_CHANGES` and `COMMENT`
 //! require a body.** An empty one is a 422 whose message is not obvious, so it is caught here with
-//! a prompt on a terminal and an error naming the flag without one. Inline comments stand in for
-//! the words of a `COMMENT` review but not of a `REQUEST_CHANGES` one: measured on 16.0.5, Forgejo
-//! accepts the first with an empty body and comments, and refuses the second with a 422.
+//! a prompt on a terminal and an error naming the flag without one. Whether inline comments count
+//! as the words is where the forges differ (`needs_body`):
+//!
+//! * Forgejo: for a `COMMENT` review but not a `REQUEST_CHANGES` one. Measured on 16.0.5, it
+//!   accepts the first with an empty body and comments, and refuses the second with a 422.
+//! * Gitea: for both. Its rule is "a body or a comment", so `--line` alone is a complete review.
 //!
 //! # Inline comments
 //!
 //! `--line PATH:LINE=TEXT` (and `--old-line` for a removed line) travel in the review's own
-//! `comments` array, so the review and its comments arrive together. With no verdict flag they
-//! make a `COMMENT` review, the one verdict that cannot be a mistake.
+//! `comments` array, so the review and its comments arrive together (Gitea has no route that adds
+//! one to an existing review). With no verdict flag they make a `COMMENT` review, the one verdict
+//! that cannot be a mistake.
 //!
 //! Each path is checked against the files the pull request changes before anything is sent.
-//! Forgejo answers 200 to a comment on a path the diff does not contain, and files it where no
-//! view will ever show it (measured on 16.0.5), so without the check a typo is a comment that
-//! silently never existed.
+//! The forge answers 200 to a comment on a path the diff does not contain, and files it where no
+//! view will ever show it (measured on Forgejo 16.0.5 and Gitea 28.1), so without the check a typo
+//! is a comment that silently never existed.
 
 use clap::Args as ClapArgs;
 use forge_core::{Error, ErrorKind, Result};
@@ -30,24 +34,45 @@ use super::common;
 use crate::cmd::support::{self, BodyOpts};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
+use forge_core::identity::{FORGE, TOOL};
 
-#[derive(Debug, ClapArgs)]
-#[command(long_about = "\
-Review a pull request.
-
+/// The paragraph of `--help` on when a review needs a body, which is where the forges differ.
+#[cfg(feature = "forgejo")]
+macro_rules! body_rule {
+    () => {
+        "\
 Choose one of --approve, --comment, or --request-changes. Change requests require a
 body; comments require a body or at least one inline comment. Supply a body with -b,
--F, or the interactive prompt.
+-F, or the interactive prompt."
+    };
+}
+
+/// The paragraph of `--help` on when a review needs a body, which is where the forges differ.
+#[cfg(feature = "gitea")]
+macro_rules! body_rule {
+    () => {
+        "\
+Choose one of --approve, --comment, or --request-changes. Comments and change
+requests require a body or at least one inline comment. Supply a body with -b, -F,
+or the interactive prompt."
+    };
+}
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = concat!("\
+Review a pull request.
+
+", body_rule!(), "
 
 Add inline comments with --line PATH:LINE=TEXT, or --old-line for a removed line.
 Both can be repeated. With inline comments and no verdict, the review is a comment.
 
-  fjo pr review --approve
-  fjo pr review 42 --request-changes -b 'the lexer still mishandles CRLF'
-  fjo pr review --comment -F notes.md
-  fjo pr review --approve -F -
-  fjo pr review --line src/lex.rs:42='CRLF is dropped here' --line src/lex.rs:57='and here'
-  fjo pr review -r -b 'see inline' --old-line README.md:3='why remove this?'")]
+  ", forge_core::tool!(), " pr review --approve
+  ", forge_core::tool!(), " pr review 42 --request-changes -b 'the lexer still mishandles CRLF'
+  ", forge_core::tool!(), " pr review --comment -F notes.md
+  ", forge_core::tool!(), " pr review --approve -F -
+  ", forge_core::tool!(), " pr review --line src/lex.rs:42='CRLF is dropped here' --line src/lex.rs:57='and here'
+  ", forge_core::tool!(), " pr review -r -b 'see inline' --old-line README.md:3='why remove this?'"))]
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -123,7 +148,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             None if support::can_prompt(&rt) => support::interact::ask("Review body", None)?,
             None => {
                 return Err(Error::new(ErrorKind::Usage(format!(
-                    "Forgejo requires a body for a {} review; pass -b/--body, -F/--body-file, or \
+                    "{FORGE} requires a body for a {} review; pass -b/--body, -F/--body-file, or \
                      -e/--editor",
                     event.as_str()
                 ))));
@@ -191,18 +216,22 @@ async fn inline_comments(
         .map(|(c, new_side)| {
             if !changed.contains(&c.path) {
                 return Err(support::usage(format!(
-                    "{} is not among the files #{} changes, and Forgejo would file a comment on \
-                     it where nobody can see it; `fjo pr files` lists the ones it does",
+                    "{} is not among the files #{} changes, and {FORGE} would file a comment on \
+                     it where nobody can see it; `{TOOL} pr files` lists the ones it does",
                     c.path, found.pr.number
                 )));
             }
             // The other side is left out rather than sent as 0, which is what the API reads an
             // absent position as.
             Ok(CreatePullReviewComment {
+                #[cfg(feature = "forgejo")]
                 path: Some(c.path.clone()),
+                #[cfg(feature = "gitea")]
+                path: c.path.clone(),
                 body: Some(c.body.clone()),
                 new_position: new_side.then_some(c.line),
                 old_position: (!new_side).then_some(c.line),
+                #[cfg(feature = "forgejo")]
                 extra_lines_count: None,
             })
         })
@@ -227,14 +256,18 @@ pub(crate) fn event_of(args: &Args) -> Result<ReviewStateType> {
     }
 }
 
-/// Whether Forgejo will reject this review without a body.
+/// Whether the forge will reject this review without a body.
 ///
-/// Inline comments are enough for a `COMMENT` review and never for a `REQUEST_CHANGES` one: Forgejo
-/// 16.0.5 answers the second `review event REQUEST_CHANGES requires a body` regardless.
+/// Inline comments are enough for a `COMMENT` review on both forges. For a `REQUEST_CHANGES` one
+/// they are enough on Gitea and never on Forgejo: 16.0.5 answers `review event REQUEST_CHANGES
+/// requires a body` regardless.
 pub(crate) fn needs_body(event: &ReviewStateType, inline: bool) -> bool {
     match event {
         ReviewStateType::Comment => !inline,
+        #[cfg(feature = "forgejo")]
         ReviewStateType::RequestChanges => true,
+        #[cfg(feature = "gitea")]
+        ReviewStateType::RequestChanges => !inline,
         _ => false,
     }
 }
@@ -295,6 +328,7 @@ mod tests {
 
     /// Bug this prevents — measured on Forgejo 16.0.5, where it differs from Gitea: a change request
     /// with inline comments and no body is a 422, so the prompt must still fire for one.
+    #[cfg(feature = "forgejo")]
     #[test]
     fn inline_comments_excuse_a_comment_review_from_a_body_but_not_a_change_request() {
         assert!(!needs_body(&ReviewStateType::Comment, true));

@@ -1,9 +1,9 @@
-//! `gea pr list` — the table people will look at most.
+//! `fjo pr list` — the table people will look at most.
 //!
 //! Two filters are done here rather than by the server, and both for the same reason: the endpoint
 //! does not have them.
 //!
-//! * **`-s merged`.** Gitea's `state` is `open`/`closed`/`all` and nothing else; a merged pull
+//! * **`-s merged`.** Forgejo's `state` is `open`/`closed`/`all` and nothing else; a merged pull
 //!   request is a *closed* one with `merged: true`. So `merged` asks the server for `closed` and
 //!   keeps the merged ones, and `closed` asks for `closed` and keeps the rest. Passing `merged`
 //!   through to the API would return an empty list with no error.
@@ -34,16 +34,16 @@ use crate::runtime::Runtime;
 const SCAN_FACTOR: usize = 10;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 List pull requests (open by default).
 
 -s merged lists merged pull requests; -s closed lists closed, unmerged requests.
 Piped output is tab-separated. Use -L or --limit to cap the result count.
 
-  gea pr list
-  gea pr list -s merged -L 10
-  gea pr list -A @me --json number,title
-  gea pr list -B main -l bug")]
+  ", forge_core::tool!(), " pr list
+  ", forge_core::tool!(), " pr list -s merged -L 10
+  ", forge_core::tool!(), " pr list -A @me --json number,title
+  ", forge_core::tool!(), " pr list -B main -l bug"))]
 pub struct Args {
     /// open, closed, merged, or all
     #[arg(short = 's', long, value_name = "STATE", default_value = "open",
@@ -125,9 +125,21 @@ async fn fetch(api: &Api, slug: &RepoSlug, args: &Args, limit: usize) -> Result<
     let mut query = forge_client::query::RepoListPullRequestsQuery::default()
         .with_state(server_state(&args.state));
     if let Some(base) = &args.base {
-        query = query.with_base_branch(base);
+        // One filter, two spellings.
+        #[cfg(feature = "forgejo")]
+        {
+            query = query.with_base(base);
+        }
+        #[cfg(feature = "gitea")]
+        {
+            query = query.with_base_branch(base);
+        }
     }
-    // There is no `head` filter on Gitea's list route; `--head` is applied in `keep`.
+    // There is no `head` filter on Gitea's list route; there `--head` is applied in `keep`.
+    #[cfg(feature = "forgejo")]
+    if let Some(head) = &args.head {
+        query = query.with_head(head);
+    }
     // `--author @me --assignee @me` used to be two identical `GET /user` requests one after the
     // other, with the label lookup in between; all three depend on nothing but the command line,
     // so they run at the same time. `join!` with a fixed unwrap order rather than `try_join!`, so
@@ -167,7 +179,7 @@ async fn fetch(api: &Api, slug: &RepoSlug, args: &Args, limit: usize) -> Result<
         query = query.with_labels(ids);
     }
     let client_side = assignee.is_some()
-        || args.head.is_some()
+        || (cfg!(feature = "gitea") && args.head.is_some())
         || args.search.is_some()
         || args.state == "merged"
         || args.state == "closed";
@@ -213,6 +225,7 @@ pub(crate) fn keep(pr: &PullRequest, args: &Args, assignee: Option<&str>) -> boo
             return false;
         }
     }
+    #[cfg(feature = "gitea")]
     if let Some(head) = &args.head
         && !common::head_matches(pr, head)
     {
@@ -274,14 +287,14 @@ mod tests {
 
         let merged = pr(1, "closed", true);
         let abandoned = pr(2, "closed", false);
-        assert!(keep(&merged, &args(&["gea", "-s", "merged"]), None));
-        assert!(!keep(&abandoned, &args(&["gea", "-s", "merged"]), None));
+        assert!(keep(&merged, &args(&["fjo", "-s", "merged"]), None));
+        assert!(!keep(&abandoned, &args(&["fjo", "-s", "merged"]), None));
         // ...and `closed` is the complement, so the two answers are disjoint.
-        assert!(!keep(&merged, &args(&["gea", "-s", "closed"]), None));
-        assert!(keep(&abandoned, &args(&["gea", "-s", "closed"]), None));
+        assert!(!keep(&merged, &args(&["fjo", "-s", "closed"]), None));
+        assert!(keep(&abandoned, &args(&["fjo", "-s", "closed"]), None));
         // `all` keeps both.
-        assert!(keep(&merged, &args(&["gea", "-s", "all"]), None));
-        assert!(keep(&abandoned, &args(&["gea", "-s", "all"]), None));
+        assert!(keep(&merged, &args(&["fjo", "-s", "all"]), None));
+        assert!(keep(&abandoned, &args(&["fjo", "-s", "all"]), None));
     }
 
     #[test]
@@ -291,19 +304,19 @@ mod tests {
         let mut many = pr(2, "open", false);
         many.assignees = vec![User { login: "Bob".to_owned(), ..User::default() }];
 
-        assert!(keep(&one, &args(&["gea"]), Some("alice")));
-        // Logins are compared case-insensitively, as Gitea treats them.
-        assert!(keep(&many, &args(&["gea"]), Some("bob")));
-        assert!(!keep(&one, &args(&["gea"]), Some("bob")));
+        assert!(keep(&one, &args(&["fjo"]), Some("alice")));
+        // Logins are compared case-insensitively, as Forgejo treats them.
+        assert!(keep(&many, &args(&["fjo"]), Some("bob")));
+        assert!(!keep(&one, &args(&["fjo"]), Some("bob")));
     }
 
     #[test]
     fn the_search_filter_covers_the_title_and_the_body() {
         let mut p = pr(1, "open", false);
         p.body = "fixes the PARSER".to_owned();
-        assert!(keep(&p, &args(&["gea", "-S", "parser"]), None));
-        assert!(keep(&p, &args(&["gea", "-S", "change 1"]), None));
-        assert!(!keep(&p, &args(&["gea", "-S", "unrelated"]), None));
+        assert!(keep(&p, &args(&["fjo", "-S", "parser"]), None));
+        assert!(keep(&p, &args(&["fjo", "-S", "change 1"]), None));
+        assert!(!keep(&p, &args(&["fjo", "-S", "unrelated"]), None));
     }
 
     #[test]
@@ -318,6 +331,6 @@ mod tests {
 
     #[test]
     fn the_default_state_is_open() {
-        assert_eq!(args(&["gea"]).state, "open");
+        assert_eq!(args(&["fjo"]).state, "open");
     }
 }

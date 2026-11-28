@@ -1,6 +1,6 @@
-//! `gea ci watch` — poll a target's runs until every one has finished, then report.
+//! `fjo ci watch` — poll a target's runs until every one has finished, then report.
 //!
-//! The same two guarantees as `gea run watch`, asserted by tests rather than assumed:
+//! The same two guarantees as `fjo run watch`, asserted by tests rather than assumed:
 //!
 //! * **It does not spin.** Every iteration that does not return sleeps for `--interval`, whose
 //!   parser refuses zero, so the worst case is one listing per second rather than a busy loop.
@@ -8,21 +8,31 @@
 //!   disposition and kills the process at once — including in the middle of a sleep.
 //!
 //! One thing `run watch` never faces: right after a push, the commit may have **no runs yet**,
-//! because Gitea has not processed the push. "No runs" is then not an answer, so the loop keeps
-//! polling for up to `--appear-timeout`. If none appears it fails with `CiNoRuns` (exit 8) —
-//! never 0, which `gea ci watch && gea pr merge` would read as a green commit.
+//! because Forgejo has not processed the push. "No runs" is then not an answer, so the loop keeps
+//! polling for up to `--appear-timeout`. What happens if none appears differs by forge: Forgejo's
+//! `ci watch` reports the commit as having none, as `ci status` does; Gitea's fails with
+//! `CiNoRuns` (exit 8) — never 0, which `gea ci watch && gea pr merge` would read as a green
+//! commit.
+//!
+//! And one Forgejo-specific edge: a run's status turns `failure` the moment one of its jobs
+//! fails, while its other jobs may still be running (measured on 16.0.5). The loop stops on the
+//! run's status, so a red commit is reported as soon as it is decided rather than when its last
+//! job ends — the answer cannot change, and `fjo ci watch && fjo pr merge` should fail fast.
 
 use std::future::Future;
 use std::time::Duration;
 
 use forge_client::Api;
 use forge_core::error::Result;
-use forge_model::ActionWorkflowRun;
 
 use super::target::{self, Resolved};
 use super::view::names;
-use super::{WatchArgs, no_runs_error, no_runs_message, report, select, sha7};
-use crate::cmd::run::{is_finished, outcome, warn_if_actions_disabled};
+use super::{Run, WatchArgs, report, select, sha7};
+#[cfg(feature = "gitea")]
+use super::{no_runs_error, no_runs_message, outcome_of};
+use crate::cmd::run::is_finished;
+#[cfg(feature = "gitea")]
+use crate::cmd::run::warn_if_actions_disabled;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -42,6 +52,9 @@ pub(super) async fn run(
     let runs =
         follow(api, &resolved, &poll, tokio::time::sleep, |line| support::note(rt.term(), line))
             .await?;
+    #[cfg(feature = "forgejo")]
+    let selected = select(&runs, false, poll.workflow);
+    #[cfg(feature = "gitea")]
     let selected = match appeared(&runs, &resolved, globals, poll.workflow) {
         Ok(selected) => selected,
         Err(e) => {
@@ -63,12 +76,13 @@ pub(super) async fn run(
 /// Where `gea ci status` reports an empty commit as success (an empty listing is not an error),
 /// `watch` is the command scripts gate on, and "CI never looked at this commit" must not pass
 /// the gate.
+#[cfg(feature = "gitea")]
 pub(crate) fn appeared<'r>(
-    runs: &'r [ActionWorkflowRun],
+    runs: &'r [Run],
     resolved: &Resolved,
     globals: &GlobalOpts,
     workflow: Option<&str>,
-) -> Result<Vec<&'r ActionWorkflowRun>> {
+) -> Result<Vec<&'r Run>> {
     let selected = select(runs, false, workflow);
     if selected.is_empty() {
         return Err(no_runs_error(resolved, globals, workflow));
@@ -96,7 +110,7 @@ pub(crate) async fn follow<S, F>(
     poll: &Poll<'_>,
     mut sleep: S,
     mut say: impl FnMut(&str),
-) -> Result<Vec<ActionWorkflowRun>>
+) -> Result<Vec<Run>>
 where
     S: FnMut(Duration) -> F,
     F: Future<Output = ()>,
@@ -137,7 +151,31 @@ where
     }
 }
 
+/// One selected run as of one poll: its name and outcome word.
+#[cfg(feature = "forgejo")]
+type State = (String, String);
+
+/// Each selected run's name and outcome word.
+#[cfg(feature = "forgejo")]
+fn states(selected: &[&Run]) -> Vec<State> {
+    names(selected).into_iter().zip(selected).map(|(name, r)| (name, r.status.clone())).collect()
+}
+
+/// One line per run whose state moved since the last poll: `ci.yml: running → failure`, or
+/// `ci.yml: waiting` for a run that was not there before.
+#[cfg(feature = "forgejo")]
+fn changes(before: &[State], now: &[State]) -> Vec<String> {
+    now.iter()
+        .filter_map(|(name, state)| match before.iter().find(|(n, _)| n == name) {
+            Some((_, was)) if was == state => None,
+            Some((_, was)) => Some(format!("{name}: {was} → {state}")),
+            None => Some(format!("{name}: {state}")),
+        })
+        .collect()
+}
+
 /// One selected run as of one poll.
+#[cfg(feature = "gitea")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct State {
     /// Which workflow this is: `(path, event)`, the key
@@ -151,14 +189,15 @@ pub(crate) struct State {
 }
 
 /// Each selected run's identity, name and outcome word.
-pub(crate) fn states(selected: &[&ActionWorkflowRun]) -> Vec<State> {
+#[cfg(feature = "gitea")]
+pub(crate) fn states(selected: &[&Run]) -> Vec<State> {
     names(selected)
         .into_iter()
         .zip(selected)
         .map(|(name, r)| State {
             key: (r.path.clone(), r.event.clone()),
             name,
-            outcome: outcome(&r.status, &r.conclusion).to_owned(),
+            outcome: outcome_of(r).to_owned(),
         })
         .collect()
 }
@@ -169,6 +208,7 @@ pub(crate) fn states(selected: &[&ActionWorkflowRun]) -> Vec<State> {
 /// Runs are matched across polls by [`State::key`], never by name: two workflows can share a
 /// file name, and a name changes when its twin appears, either of which would put one run's
 /// transition under another's name.
+#[cfg(feature = "gitea")]
 pub(crate) fn changes(before: &[State], now: &[State]) -> Vec<String> {
     now.iter()
         .filter_map(|s| match before.iter().find(|b| b.key == s.key) {

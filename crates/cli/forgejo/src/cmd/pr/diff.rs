@@ -32,17 +32,17 @@ use crate::output::color::{paint, style_by_name};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Show a pull request diff.
 
 Terminal escape sequences are displayed as caret notation.
 --allow-escape-sequences disables this protection; use it only for trusted content.
 Color is controlled by the global --color option.
 
-  fjo pr diff
-  fjo pr diff 42 --name-only
-  fjo pr diff --patch > change.patch
-  fjo pr diff --color always | less -R")]
+  ", forge_core::tool!(), " pr diff
+  ", forge_core::tool!(), " pr diff 42 --name-only
+  ", forge_core::tool!(), " pr diff --patch > change.patch
+  ", forge_core::tool!(), " pr diff --color always | less -R"))]
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]

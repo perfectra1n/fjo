@@ -34,14 +34,14 @@ use crate::runtime::Runtime;
 // ------------------------------------------------------------------------------- close and reopen
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Close a pull request without merging.
 
 Use -c/--comment to add a comment before closing.
 
-  fjo pr close
-  fjo pr close 42 -c 'superseded by #45'
-  fjo pr close 42 -d")]
+  ", forge_core::tool!(), " pr close
+  ", forge_core::tool!(), " pr close 42 -c 'superseded by #45'
+  ", forge_core::tool!(), " pr close 42 -d"))]
 pub struct CloseArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -57,12 +57,12 @@ pub struct CloseArgs {
 }
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Reopen a closed pull request.
 
 Merged pull requests cannot be reopened.
 
-  fjo pr reopen 42")]
+  ", forge_core::tool!(), " pr reopen 42"))]
 pub struct ReopenArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -83,7 +83,11 @@ pub fn run_close(globals: &GlobalOpts, args: &CloseArgs) -> Result<()> {
         // The comment goes first, so a failure to close does not leave an explanation for something
         // that is still open — and so the explanation is never lost to a failed close.
         if let Some(text) = &args.comment {
+            // Forgejo's option has more fields than the body; Gitea's has only it.
+            #[cfg(feature = "forgejo")]
             let body = CreateIssueCommentOption { body: text.clone(), ..Default::default() };
+            #[cfg(feature = "gitea")]
+            let body = CreateIssueCommentOption { body: text.clone() };
             api.issue()
                 .create_comment(&found.slug.owner, &found.slug.name, found.index(), &body)
                 .await?;
@@ -120,7 +124,7 @@ pub fn run_reopen(globals: &GlobalOpts, args: &ReopenArgs) -> Result<()> {
 /// An AGit pull request has no branch, and a fork's branch is not ours to delete — so both are
 /// skipped with a note rather than producing a 403 that looks like a failure of the close.
 async fn delete_head_branch(rt: &Runtime, api: &Api, slug: &RepoSlug, pr: &PullRequest) {
-    if pr.flow == 1 {
+    if common::is_agit(pr) {
         support::note(rt.term(), "no head branch to delete: this pull request arrived over AGit");
         return;
     }
@@ -139,13 +143,13 @@ async fn delete_head_branch(rt: &Runtime, api: &Api, slug: &RepoSlug, pr: &PullR
 // ------------------------------------------------------------------------------------------ ready
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Mark a pull request as ready for review.
 
 Removes the work-in-progress title prefix. --undo restores it.
 
-  fjo pr ready
-  fjo pr ready 42 --undo")]
+  ", forge_core::tool!(), " pr ready
+  ", forge_core::tool!(), " pr ready 42 --undo"))]
 pub struct ReadyArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -193,14 +197,14 @@ pub fn run_ready(globals: &GlobalOpts, args: &ReadyArgs) -> Result<()> {
 // ---------------------------------------------------------------------------------------- comment
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Add a comment to a pull request.
 
 Use -b for text, -F for a file (- for stdin), or -e to open an editor.
 
-  fjo pr comment -b 'rebased onto main'
-  fjo pr comment 42 -F notes.md
-  fjo pr comment 42 -e")]
+  ", forge_core::tool!(), " pr comment -b 'rebased onto main'
+  ", forge_core::tool!(), " pr comment 42 -F notes.md
+  ", forge_core::tool!(), " pr comment 42 -e"))]
 pub struct CommentArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -230,7 +234,10 @@ pub fn run_comment(globals: &GlobalOpts, args: &CommentArgs) -> Result<()> {
             return Err(Error::new(ErrorKind::Cancelled));
         }
 
+        #[cfg(feature = "forgejo")]
         let option = CreateIssueCommentOption { body, ..Default::default() };
+        #[cfg(feature = "gitea")]
+        let option = CreateIssueCommentOption { body };
         let comment = api
             .issue()
             .create_comment(&found.slug.owner, &found.slug.name, found.index(), &option)
@@ -251,16 +258,16 @@ pub fn run_comment(globals: &GlobalOpts, args: &CommentArgs) -> Result<()> {
 // ------------------------------------------------------------------------------------------- edit
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Edit a pull request's title, body, base branch, labels, or assignees.
 
 Use --add-label/--remove-label and --add-assignee/--remove-assignee to change sets.
 Use --title for titles; -t is reserved for output templates.
 
-  fjo pr edit --title 'Teach the parser about tabs'
-  fjo pr edit 42 --add-label bug --remove-label needs-triage
-  fjo pr edit 42 -B main
-  fjo pr edit 42 -e")]
+  ", forge_core::tool!(), " pr edit --title 'Teach the parser about tabs'
+  ", forge_core::tool!(), " pr edit 42 --add-label bug --remove-label needs-triage
+  ", forge_core::tool!(), " pr edit 42 -B main
+  ", forge_core::tool!(), " pr edit 42 -e"))]
 pub struct EditArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -378,7 +385,12 @@ pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
 
         if body.is_empty() {
             return Err(Error::new(ErrorKind::Usage(
-                "no changes specified; see `fjo pr edit --help` for settings".to_owned(),
+                concat!(
+                    "no changes specified; see `",
+                    forge_core::tool!(),
+                    " pr edit --help` for settings"
+                )
+                .to_owned(),
             )));
         }
 

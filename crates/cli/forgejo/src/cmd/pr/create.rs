@@ -26,7 +26,8 @@
 //!    fast-forward. That is the same rule as any other push, arriving in a place people do not
 //!    expect it.
 //!
-//! Reference: <https://forgejo.org/docs/latest/user/agit-support/>.
+//! Reference: <https://forgejo.org/docs/latest/user/agit-support/> and
+//! <https://about.gitea.com/docs/latest/user/agit-support/>.
 //!
 //! The push itself — the refspec, the push options, and the advice a refusal carries — lives in
 //! [`forge_core::context::git::agit`], because `git push` *is* the protocol and there is no API
@@ -67,7 +68,7 @@ use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Create a pull request.
 
 --base defaults to the repository's default branch; --head defaults to the current
@@ -79,12 +80,12 @@ request; use --force-push after amending or rebasing commits.
 
 Use --title for the title; -t is reserved for output templates.
 
-  fjo pr create --fill
-  fjo pr create --title 'Fix the thing' -b 'Fixes #12' -l bug -r alice
-  fjo pr create -e --draft
-  fjo pr create --agit --topic fix-parser --fill
-  fjo pr create --agit --force-push        # after amending
-  fjo pr create --dry-run --fill")]
+  ", forge_core::tool!(), " pr create --fill
+  ", forge_core::tool!(), " pr create --title 'Fix the thing' -b 'Fixes #12' -l bug -r alice
+  ", forge_core::tool!(), " pr create -e --draft
+  ", forge_core::tool!(), " pr create --agit --topic fix-parser --fill
+  ", forge_core::tool!(), " pr create --agit --force-push        # after amending
+  ", forge_core::tool!(), " pr create --dry-run --fill"))]
 pub struct Args {
     /// Title. There is no `-t`: that is the global `--template`
     #[arg(long, value_name = "TEXT")]
@@ -105,8 +106,11 @@ pub struct Args {
     #[arg(long)]
     pub fill_first: bool,
 
-    /// Open as a draft. Forgejo marks drafts with a `WIP:` title prefix
-    #[arg(short = 'd', long)]
+    #[arg(
+        short = 'd',
+        long,
+        help = concat!("Open as a draft. ", forge_core::forge!(), " marks drafts with a `WIP:` title prefix")
+    )]
     pub draft: bool,
 
     /// Branch to merge into. Defaults to the repository's default branch
@@ -188,8 +192,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let remote = args.remote.clone().or(crate::cmd::repo::remote_for(&rt, &slug)?);
         // `--fill` measures "my commits" against the base *as the server has it*. A local
         // remote-tracking ref can be any amount behind, and every commit it is missing used to
-        // end up in the title and body (fjo#30). Asked for only when filling, for the same reason
-        // the default branch is only asked for when `--base` is missing.
+        // end up in the title and body (fjo#30, gea#2). Asked for only when filling, for the same
+        // reason the default branch is only asked for when `--base` is missing.
         let server_base = if args.fill || args.fill_first {
             api.repo()
                 .get_branch(&slug.owner, &slug.name, &base)
@@ -573,8 +577,12 @@ async fn agit(
         // and description, and the rest have to be applied afterwards.
         support::note(
             rt.term(),
-            "AGit push options carry only the title and description; apply assignees, labels and \
-             the milestone with `fjo pr edit` once the pull request exists",
+            concat!(
+                "AGit push options carry only the title and description; apply assignees, labels and \
+             the milestone with `",
+                forge_core::tool!(),
+                " pr edit` once the pull request exists"
+            ),
         );
     }
 
@@ -652,8 +660,12 @@ fn topic_for(rt: &Runtime, args: &Args) -> Result<String> {
         let topic = topic.trim();
         if topic.is_empty() {
             return Err(Error::new(ErrorKind::Usage(
-                "an AGit topic cannot be empty: Forgejo refuses refs/for/<base> with no topic"
-                    .to_owned(),
+                concat!(
+                    "an AGit topic cannot be empty: ",
+                    forge_core::forge!(),
+                    " refuses refs/for/<base> with no topic"
+                )
+                .to_owned(),
             )));
         }
         return Ok(topic.to_owned());
@@ -683,18 +695,32 @@ async fn locate(
     if let Some(index) = reported {
         return api.repo().get_pull_request(&slug.owner, &slug.name, index).await.map(Some);
     }
+    // One filter, two spellings: `base` on Forgejo's list route, `base_branch` on Gitea's.
+    #[cfg(feature = "forgejo")]
     let query = forge_client::query::RepoListPullRequestsQuery::default()
         .with_state("open")
         .with_base(base);
+    #[cfg(feature = "gitea")]
+    let query = forge_client::query::RepoListPullRequestsQuery::default()
+        .with_state("open")
+        .with_base_branch(base);
     let mut stream = api.repo().list_pull_requests(&slug.owner, &slug.name, &query).take(50);
     let mut best: Option<PullRequest> = None;
     while let Some(item) = stream.next().await {
         let pr = item?;
-        // `flow == 1` is Forgejo's marker for a pull request that arrived over AGit, which is the
-        // only way to tell one apart from an ordinary branch-based one.
-        let agit = pr.flow == 1;
+        // The only way to tell a pull request that arrived over AGit apart from an ordinary
+        // branch-based one.
+        let agit = common::is_agit(&pr);
+        #[cfg(feature = "forgejo")]
         let matches_topic =
             pr.head.as_ref().is_some_and(|h| h.r#ref.contains(topic) || h.label.contains(topic));
+        // Gitea blanks an AGit head's branch name in the API, so the topic is usually not there
+        // to match on; an empty label is then the best evidence available, and the newest AGit
+        // pull request against this base is the one the push just made.
+        #[cfg(feature = "gitea")]
+        let matches_topic = pr.head.as_ref().is_some_and(|h| {
+            h.label.is_empty() || h.r#ref.contains(topic) || h.label.contains(topic)
+        });
         if agit && matches_topic && best.as_ref().is_none_or(|b| pr.number.get() > b.number.get()) {
             best = Some(pr);
         }
