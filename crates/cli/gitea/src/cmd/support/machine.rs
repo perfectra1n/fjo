@@ -48,7 +48,7 @@ impl Triad {
     /// network. See `docs/output.md`, divergence 2.
     ///
     /// The table is local, not generated, because `auth status`, `config list` and `status`
-    /// describe **gea's own state**: there is no operation in `forge_client::fields` to borrow
+    /// describe **fjo's own state**: there is no operation in `forge_client::fields` to borrow
     /// names from. `docs/porcelain-conventions.md` forbids inventing field names, and this is the
     /// case it allows — the object is not the API's, so there are no API names to be faithful to.
     /// Declaring one locally keeps the two properties that matter anyway: bare `--json` lists the

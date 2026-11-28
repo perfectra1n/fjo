@@ -96,7 +96,7 @@ pub fn read_source(path: &Path, stdin: &mut dyn Read) -> Result<String> {
 
 /// [`read_source`], with the flag that named the path in the message.
 ///
-/// `-` support is not a nicety: `pr create -F - <<'EOF'` and `… | gea issue comment -F -` are
+/// `-` support is not a nicety: `pr create -F - <<'EOF'` and `… | fjo issue comment -F -` are
 /// how bodies are supplied from a script, and a `-` read as a filename fails with
 /// "No such file or directory: -".
 pub fn read_flagged(flag: &str, path: &str, stdin: &mut dyn Read) -> Result<String> {
@@ -149,7 +149,7 @@ impl BodyOpts {
 
 /// Open the configured editor on `seed` and return what came back.
 ///
-/// The editor is `gea config get editor` → `$VISUAL` → `$EDITOR` → `git config core.editor` →
+/// The editor is `fjo config get editor` → `$VISUAL` → `$EDITOR` → `git config core.editor` →
 /// `vi`. `core.editor` is consulted here rather than in `forge_core::config` because it is the
 /// one link in the chain that needs a `GitCtx`, and `Config` deliberately does not depend on git.
 pub fn edit(rt: &Runtime, seed: &str) -> Result<String> {
@@ -172,7 +172,7 @@ pub fn edit(rt: &Runtime, seed: &str) -> Result<String> {
             .with_editor_command(&command)
             .with_predefined_text(seed)
             // `.md` so the editor turns on markdown highlighting; a body is markdown everywhere
-            // in Gitea, and `Fixes #123` linking is a markdown-adjacent habit.
+            // in Forgejo, and `Fixes #123` linking is a markdown-adjacent habit.
             .with_file_extension(".md")
             .prompt(),
     )

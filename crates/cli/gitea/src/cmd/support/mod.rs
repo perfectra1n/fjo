@@ -47,6 +47,7 @@
 use std::io::Write;
 
 use forge_core::error::{Error, ErrorKind};
+use forge_core::identity::TOOL;
 use forge_core::types::RepoSlug;
 
 use crate::output::Term;
@@ -58,6 +59,7 @@ pub mod interact;
 pub mod listing;
 pub mod machine;
 pub mod page;
+#[cfg(feature = "gitea")]
 pub mod size;
 #[cfg(test)]
 pub mod testing;
@@ -146,9 +148,9 @@ pub async fn me(api: &forge_client::Api) -> forge_core::error::Result<String> {
     Ok(api.user().get_current().await?.login)
 }
 
-/// Open a URL in the user's browser, honouring `gea config get browser` and `$BROWSER`.
+/// Open a URL in the user's browser, honouring `fjo config get browser` and `$BROWSER`.
 ///
-/// **Detached**, so `gea pr view --web` returns immediately instead of blocking until the
+/// **Detached**, so `fjo pr view --web` returns immediately instead of blocking until the
 /// browser exits — which for a `firefox` that was not already running is the difference between
 /// a prompt coming back and a hung terminal.
 pub fn open_web(rt: &crate::runtime::Runtime, url: &str) -> forge_core::error::Result<()> {
@@ -160,12 +162,12 @@ pub fn open_web(rt: &crate::runtime::Runtime, url: &str) -> forge_core::error::R
 /// [`open_web`] without a [`crate::runtime::Runtime`].
 ///
 /// `auth login` needs exactly this and cannot have the other: `Runtime::new` fails with "no
-/// Gitea host is set up yet", which is the very state `auth login` exists to leave. Rather
+/// Forgejo host is set up yet", which is the very state `auth login` exists to leave. Rather
 /// than let that command reach for `open::` directly and quietly lose the `browser` preference
 /// and the non-TTY behaviour, both callers share this.
 pub fn open_url(term: &Term, browser: Option<String>, url: &str) -> forge_core::error::Result<()> {
     if !term.tty {
-        // The URL is the answer when nobody is watching a browser: `gea pr view --web | cat`
+        // The URL is the answer when nobody is watching a browser: `fjo pr view --web | cat`
         // should still tell you where it would have gone.
         println!("{url}");
         return Ok(());
@@ -177,7 +179,7 @@ pub fn open_url(term: &Term, browser: Option<String>, url: &str) -> forge_core::
     };
     result.map_err(|e| {
         usage(format!(
-            "could not open a browser for {url}: {e}\nset one with `gea config set browser <cmd>`"
+            "could not open a browser for {url}: {e}\nset one with `{TOOL} config set browser <cmd>`"
         ))
     })
 }
@@ -201,11 +203,11 @@ pub fn ago(ts: Option<&forge_core::types::Timestamp>) -> String {
 
 /// A progress or status line. **stderr**, and only when the output terminal is real.
 ///
-/// stdout is the machine channel: `gea topic add rust --json topics | jq` must not receive
+/// stdout is the machine channel: `fjo topic add rust --json topics | jq` must not receive
 /// prose. The TTY check is because a note in a log file nobody reads is just noise.
 ///
 /// `writeln!` with the result discarded rather than `eprintln!`: `eprintln!` *panics* when the
-/// write fails, so `gea issue list 2>&1 | head -1` would abort the process on `EPIPE` instead
+/// write fails, so `fjo issue list 2>&1 | head -1` would abort the process on `EPIPE` instead
 /// of printing a table. A note is advisory; failing to deliver it is not worth a crash.
 pub fn note(term: &Term, message: &str) {
     if term.tty {
@@ -222,7 +224,7 @@ pub fn note(term: &Term, message: &str) {
 /// It is wrong for a message reporting that the command did *not* fully do what its output
 /// implies, which is exactly what a script cannot infer and most needs. The case this was added
 /// for: an AGit push is accepted, the pull request exists, and reading it back fails. Exit 0 with
-/// an empty stdout is then indistinguishable from success to `URL=$(gea pr create --agit …)`,
+/// an empty stdout is then indistinguishable from success to `URL=$(fjo pr create --agit …)`,
 /// and gating the only explanation on a TTY makes it a silent failure in precisely the situation
 /// where it matters.
 ///

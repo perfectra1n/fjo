@@ -1,14 +1,14 @@
-//! The one thing `gea admin` needs that no other group does: a 403 that names `write:admin`.
+//! The one thing `fjo admin` needs that no other group does: a 403 that names `write:admin`.
 
 use forge_core::error::{Error, ErrorKind};
 
 /// Turn a `403` on an admin route into an error that names `write:admin`.
 ///
-/// Gitea's own refusal for a non-admin token on `/admin/…` is `user must be site admin`, which
+/// Forgejo's own refusal for a non-admin token on `/admin/…` is `user must be site admin`, which
 /// mentions neither a scope nor a token, so [`forge_core::error::classify`] correctly reports it
 /// as a plain `Forbidden` — correct, but it leaves the reader without the one fact that fixes it:
-/// **a Gitea token's scopes are fixed at creation, so `write:admin` means minting a new token.**
-/// Every command under `gea admin` therefore passes its errors through here.
+/// **a Forgejo token's scopes are fixed at creation, so `write:admin` means minting a new token.**
+/// Every command under `fjo admin` therefore passes its errors through here.
 ///
 /// Deliberately narrow: it only *adds* the scope when classification found none, so a 403 that
 /// really is about something else (a purge refused because the user still owns repositories)

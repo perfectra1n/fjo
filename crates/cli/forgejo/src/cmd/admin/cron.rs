@@ -35,8 +35,10 @@ pub enum Cmd {
 
 #[derive(Debug, ClapArgs)]
 pub struct Run {
-    /// The task's name, exactly as `fjo admin cron list` prints it
-    #[arg(value_name = "TASK")]
+    #[arg(
+        value_name = "TASK",
+        help = concat!("The task's name, exactly as `", forge_core::tool!(), " admin cron list` prints it")
+    )]
     pub task: String,
 
     /// Do not confirm before running the task

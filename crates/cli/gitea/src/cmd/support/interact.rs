@@ -7,10 +7,10 @@
 //!
 //! - stdin alone is not enough. With stdout redirected the question itself is captured into the
 //!   file and the user stares at a command that looks hung with no visible prompt.
-//! - stdout alone is not enough. `gea repo delete x < /dev/null` in a CI job that allocates a
+//! - stdout alone is not enough. `fjo repo delete x < /dev/null` in a CI job that allocates a
 //!   TTY has a terminal on stdout and nothing on stdin: the prompt blocks until the job times
 //!   out. This is the failure the rule exists to prevent, and the reason the check here uses
-//!   the *real* `stdout().is_terminal()` and not [`crate::output::Term::tty`] — `GEA_FORCE_TTY`
+//!   the *real* `stdout().is_terminal()` and not [`crate::output::Term::tty`] — `FJO_FORCE_TTY`
 //!   asks for padded columns in a pipe, which is a rendering request and not a claim that a
 //!   human is watching.
 //!
@@ -18,7 +18,7 @@
 //!
 //! Ctrl-C or Ctrl-D at a prompt is [`ErrorKind::Cancelled`] — exit 130, which is what a shell
 //! expects from an interrupted interactive program — and not a generic error. A script wrapping
-//! `gea` has to be able to tell "the user said no" from "the command broke", so the
+//! `fjo` has to be able to tell "the user said no" from "the command broke", so the
 //! classification lives in exactly one function here.
 
 use std::io::IsTerminal;
@@ -31,11 +31,11 @@ use crate::runtime::Runtime;
 
 /// Whether prompting has been switched off by the environment.
 ///
-/// Presence, not a truthy value: someone who exported `GEA_PROMPT_DISABLED=` meant to disable
+/// Presence, not a truthy value: someone who exported `FJO_PROMPT_DISABLED=` meant to disable
 /// prompting, and for a flag whose failure mode is a hung command, erring towards "fail fast" is
 /// the safe direction.
 pub fn prompting_disabled() -> bool {
-    std::env::var_os("GEA_PROMPT_DISABLED").is_some()
+    std::env::var_os(concat!(forge_core::tool_upper!(), "_PROMPT_DISABLED")).is_some()
 }
 
 /// Both streams are terminals. See the module docs for why both.
@@ -117,7 +117,7 @@ pub fn confirm_question(may_prompt: bool, yes: bool, question: &str) -> Result<(
 /// [`confirm_action`] for a command that has only a terminal description to hand.
 ///
 /// The gate is [`may_prompt`] **and** a real output terminal: the wave this came from checked
-/// only `term.tty`, which meant `gea webhook delete 4 < /dev/null` on a TTY-allocating CI runner
+/// only `term.tty`, which meant `fjo webhook delete 4 < /dev/null` on a TTY-allocating CI runner
 /// would sit on a prompt nobody could answer — the exact failure the conventions' two-stream rule
 /// exists to prevent.
 pub fn confirm_term(term: &crate::output::Term, yes: bool, action: &str) -> Result<()> {

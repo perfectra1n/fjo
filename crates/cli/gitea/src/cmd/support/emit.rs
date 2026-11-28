@@ -30,7 +30,7 @@ impl Json {
     /// `--json`.
     ///
     /// Call this **first**, before the runtime exists. `op_id` is the operation whose response
-    /// shape the command emits — which is not always the operation it calls: `gea admin repo
+    /// shape the command emits — which is not always the operation it calls: `fjo admin repo
     /// list` calls `repoSearch` but emits the repositories inside `data`, so it passes `repoGet`.
     pub fn resolve(globals: &GlobalOpts, op_id: &str) -> Result<Self> {
         let Some(raw) = globals.json.as_deref() else { return Ok(Self::Fields(None)) };
@@ -104,7 +104,7 @@ impl<'a> Emit<'a> {
     /// Emit a collection, with the `Showing N of M` banner and the empty-set contract.
     ///
     /// An empty list is **exit 0**: an empty JSON array, or an empty table plus a one-line note
-    /// on stderr for a terminal. `if gea webhook list` must test reachability, not emptiness.
+    /// on stderr for a terminal. `if fjo webhook list` must test reachability, not emptiness.
     pub fn many<T: Serialize>(
         &mut self,
         items: &[T],
@@ -164,7 +164,7 @@ impl<'a> Emit<'a> {
 
     /// A one-line confirmation of a mutation, on stderr, terminal only.
     ///
-    /// stderr because stdout is the machine channel: `gea topic add rust --json topics | jq`
+    /// stderr because stdout is the machine channel: `fjo topic add rust --json topics | jq`
     /// must not receive prose. Terminal only because a script does not read it.
     pub fn done(&self, message: &str) {
         note(&self.term, message);

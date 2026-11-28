@@ -35,6 +35,8 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forge_client::Api;
+#[cfg(feature = "gitea")]
+use forge_client::forge_model::VisibilityMode;
 use forge_client::forge_model::{CreateUserOption, User};
 use forge_core::error::Result;
 use forge_core::http::{Paging, Request, encode};
@@ -88,10 +90,15 @@ pub enum Cmd {
     /// Unspecified settings are unchanged.
     Edit(Edit),
 
-    /// Remove an account from this instance
-    ///
-    /// Forgejo refuses by default if the account still owns repositories or packages. --purge
-    /// deletes those too, and there is no undo.
+    #[command(
+        about = "Remove an account from this instance",
+        long_about = concat!(
+            "Remove an account from this instance\n\n",
+            forge_core::forge!(),
+            " refuses by default if the account still owns repositories or packages. --purge \
+             deletes those too, and there is no undo."
+        )
+    )]
     Delete(Delete),
 }
 
@@ -120,8 +127,15 @@ pub struct Create {
     #[arg(value_name = "USERNAME")]
     pub username: String,
 
-    /// The account's email address; Forgejo requires one and refuses duplicates
-    #[arg(long, value_name = "EMAIL")]
+    #[arg(
+        long,
+        value_name = "EMAIL",
+        help = concat!(
+            "The account's email address; ",
+            forge_core::forge!(),
+            " requires one and refuses duplicates"
+        )
+    )]
     pub email: String,
 
     /// The initial password. Prompted for if omitted and you are on a terminal.
@@ -323,7 +337,10 @@ async fn create(api: &Api, emit: &mut Emit<'_>, args: &Create) -> Result<()> {
 
     let body = CreateUserOption {
         created_at: None,
+        #[cfg(feature = "forgejo")]
         email: Some(args.email.clone()),
+        #[cfg(feature = "gitea")]
+        email: args.email.clone(),
         full_name: args.full_name.clone(),
         login_name: args.login_name.clone(),
         // Defaulted the other way round from the API: the operator typed this password, so the
@@ -334,7 +351,10 @@ async fn create(api: &Api, emit: &mut Emit<'_>, args: &Create) -> Result<()> {
         send_notify: Some(args.send_notify),
         source_id: args.source_id,
         username: args.username.clone(),
+        #[cfg(feature = "forgejo")]
         visibility: args.visibility.clone(),
+        #[cfg(feature = "gitea")]
+        visibility: args.visibility.as_deref().map(VisibilityMode::from),
     };
 
     let mut user = api.admin().create_user(&body).await?;
@@ -465,7 +485,7 @@ fn detail(table: &mut Table, u: &User) {
     table.row(["full_name".to_owned(), u.full_name.clone()]);
     table.row(["site_admin".to_owned(), u.is_admin.to_string()]);
     table.row(["state".to_owned(), state_of(u)]);
-    table.row(["visibility".to_owned(), u.visibility.clone()]);
+    table.row(["visibility".to_owned(), u.visibility.to_string()]);
     if !u.login_name.is_empty() {
         table.row(["login_name".to_owned(), u.login_name.clone()]);
     }

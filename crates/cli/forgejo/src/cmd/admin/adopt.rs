@@ -28,10 +28,15 @@ use forge_core::http::Paging;
 
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
+use forge_core::identity::TOOL;
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// Show git directories on the server's disk that Forgejo has no record of
+    #[command(about = concat!(
+        "Show git directories on the server's disk that ",
+        forge_core::forge!(),
+        " has no record of"
+    ))]
     List(List),
 
     /// Register an unadopted directory as a repository owned by an existing account
@@ -40,23 +45,35 @@ pub enum Cmd {
     /// not create one.
     Adopt(One),
 
-    /// Delete an unadopted directory from the server's disk
-    ///
-    /// This erases files. Nothing in Forgejo undoes it.
+    #[command(
+        about = "Delete an unadopted directory from the server's disk",
+        long_about = concat!(
+            "Delete an unadopted directory from the server's disk\n\n",
+            "This erases files. Nothing in ",
+            forge_core::forge!(),
+            " undoes it."
+        )
+    )]
     Delete(One),
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct List {
-    /// Only paths matching this substring
+    #[cfg_attr(feature = "forgejo", arg(help = "Only paths matching this substring"))]
+    #[cfg_attr(
+        feature = "gitea",
+        arg(help = "Only paths matching this glob, as `owner` or `owner/name` (e.g. `alice/*`)")
+    )]
     #[arg(value_name = "PATTERN")]
     pub pattern: Option<String>,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct One {
-    /// The directory, as `fjo admin adopt list` prints it: owner/name
-    #[arg(value_name = "OWNER/NAME")]
+    #[arg(
+        value_name = "OWNER/NAME",
+        help = concat!("The directory, as `", forge_core::tool!(), " admin adopt list` prints it: owner/name")
+    )]
     pub path: String,
 
     /// Skip the confirmation
@@ -78,7 +95,14 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
         Cmd::List(a) => {
             let mut q = forge_client::query::AdminUnadoptedListQuery::default();
             if let Some(p) = &a.pattern {
-                q = q.with_pattern(p);
+                #[cfg(feature = "forgejo")]
+                {
+                    q = q.with_pattern(p);
+                }
+                #[cfg(feature = "gitea")]
+                {
+                    q = q.with_query(p);
+                }
             }
             let cap = support::item_cap(globals);
             let (paths, total) = if globals.paginate {
@@ -142,7 +166,7 @@ fn split(path: &str) -> Result<(&str, &str)> {
             Ok((owner, name))
         }
         _ => Err(support::usage(format!(
-            "{path:?} is not an owner/name pair; `fjo admin adopt list` prints them in exactly \
+            "{path:?} is not an owner/name pair; `{TOOL} admin adopt list` prints them in exactly \
              the form this command wants"
         ))),
     }

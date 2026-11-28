@@ -1,4 +1,4 @@
-//! `gea admin email` — find an account by its email address.
+//! `fjo admin email` — find an account by its email address.
 //!
 //! One verb, because there is one useful question: somebody wrote in from
 //! `alice@example.invalid` and you need to know which account that is. `GET /admin/emails/search`
@@ -113,7 +113,7 @@ mod tests {
     }
 
     /// Bug this prevents: sending an empty `q` to the search route when no query was given. Some
-    /// Gitea releases answer that with nothing at all, which reads as "no such account" for a
+    /// Forgejo releases answer that with nothing at all, which reads as "no such account" for a
     /// command that was asked to list every address.
     #[tokio::test]
     async fn a_query_searches_and_no_query_lists_everything() {

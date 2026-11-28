@@ -1,7 +1,7 @@
 //! The one adapter from the generated field tables to [`crate::output::project`].
 //!
 //! `forge_client::meta_types::FieldSpec` and [`crate::output::project::FieldSpec`] are
-//! structurally identical and deliberately distinct: `gea::output` is written against no
+//! structurally identical and deliberately distinct: `crate::output` is written against no
 //! generated code at all, so that field discovery keeps working — and keeps being testable —
 //! in a build where the generated crate is absent. One conversion is the whole price of that
 //! independence.

@@ -24,23 +24,26 @@
 //! `/tmp`. That is not incidental — an operator is usually not standing in a clone of the
 //! repository they are fixing.
 //!
-//! # Where `admin` stops and `fjo quota` starts
+//! # Where `admin` stops and `fjo quota` starts (Forgejo only)
 //!
 //! `fjo quota` (another group) is the **read** side: what a user's quota is, what they are using.
 //! `fjo admin quota` is the **write** side: creating rules and groups, and putting users in them.
 //! Both helps say so, because "why is there no `fjo quota rule create`?" is otherwise a fair
-//! question.
+//! question. `gea` has neither group.
 //!
-//! # Not implemented, for lack of an endpoint
+//! # Not implemented
 //!
-//! User **badges** have no route in the API description this build was generated from
-//! (`spec/forgejo/forgejo-v16.0.4.json` mentions `badge` nowhere), so `fjo admin badge` does not exist.
-//! When a Forgejo release adds it, `fjo raw search badge` will find it before this group does.
+//! User **badges** have no porcelain here. In Forgejo that is for lack of an endpoint: the API
+//! description that build was generated from (`spec/forgejo/forgejo-v16.0.4.json`) mentions
+//! `badge` nowhere, and when a release adds it, `fjo raw search badge` will find it before this
+//! group does. Gitea's API has three routes, reachable as `gea raw admin list-user-badges`,
+//! `add-user-badges` and `delete-user-badges`.
 
 pub mod adopt;
 pub mod cron;
 pub mod email;
 pub mod org;
+#[cfg(feature = "forgejo")]
 pub mod quota;
 pub mod repo;
 pub mod runner;
@@ -92,6 +95,7 @@ pub enum Cmd {
     Email(email::Cmd),
 
     /// Storage quota rules and groups (the write side; `fjo quota` reads)
+    #[cfg(feature = "forgejo")]
     #[command(subcommand)]
     Quota(quota::Cmd),
 }
@@ -108,6 +112,7 @@ impl Cmd {
             Self::Adopt(c) => adopt::op(c),
             Self::Runner(c) => runner::op(c),
             Self::Email(c) => email::op(c),
+            #[cfg(feature = "forgejo")]
             Self::Quota(c) => quota::op(c),
         }
     }
@@ -124,6 +129,7 @@ impl Cmd {
             Self::Adopt(c) => adopt::writes(c),
             Self::Runner(c) => runner::writes(c),
             Self::Email(_) => false,
+            #[cfg(feature = "forgejo")]
             Self::Quota(c) => quota::writes(c),
         };
         if writes { "write:admin" } else { "read:admin" }
@@ -159,6 +165,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Adopt(c) => adopt::run(&api, globals, &mut emit, c).await,
             Cmd::Runner(c) => runner::run(&api, globals, &mut emit, c).await,
             Cmd::Email(c) => email::run(&api, globals, &mut emit, c).await,
+            #[cfg(feature = "forgejo")]
             Cmd::Quota(c) => quota::run(&api, globals, &mut emit, c).await,
         };
         outcome.map_err(|e| scope::admin_scope(args.command.scope(), &host, &settings, e))
@@ -181,7 +188,9 @@ mod tests {
             cron::OP_CRON,
             runner::OP_RUNNER,
             email::OP_EMAIL,
+            #[cfg(feature = "forgejo")]
             quota::OP_GROUP,
+            #[cfg(feature = "forgejo")]
             quota::OP_RULE,
         ] {
             assert!(

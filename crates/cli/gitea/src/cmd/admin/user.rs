@@ -1,4 +1,4 @@
-//! `gea admin user` — accounts on the instance.
+//! `fjo admin user` — accounts on the instance.
 //!
 //! Creating an account is the single thing an instance operator does most often, and it is the one
 //! `tea admin users create` already covers, so this is the one place in the group where there is
@@ -6,7 +6,7 @@
 //!
 //! # Why `edit` builds its own request body
 //!
-//! `PATCH /admin/users/{username}` is a partial update on the wire: Gitea's own option struct
+//! `PATCH /admin/users/{username}` is a partial update on the wire: Forgejo's own option struct
 //! uses pointers, so a key that is *absent* means "leave it alone". The generated
 //! `EditUserOption` cannot express absence — every field is a plain `bool`/`String`/`i64` with
 //! `#[serde(default)]`, so all of them serialise on every request. Handing the typed method a
@@ -24,7 +24,7 @@
 //!
 //! Two guards keep that from rotting: `EDIT_KEYS` is checked against `EditUserOption`'s own
 //! serialisation by a test, so a spec rename fails the build rather than silently sending a key
-//! Gitea ignores; and a second test asserts the hand-built path is byte-identical to the one the
+//! Forgejo ignores; and a second test asserts the hand-built path is byte-identical to the one the
 //! generated method produces.
 //!
 //! **The emitter has since been fixed**: an optional PATCH body field is now `Option<T>` with
@@ -35,7 +35,9 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forge_client::Api;
-use forge_client::forge_model::{CreateUserOption, User, VisibilityMode};
+#[cfg(feature = "gitea")]
+use forge_client::forge_model::VisibilityMode;
+use forge_client::forge_model::{CreateUserOption, User};
 use forge_core::error::Result;
 use forge_core::http::{Paging, Request, encode};
 use serde_json::{Map, Value};
@@ -49,7 +51,7 @@ pub const OP_USER: &str = "adminSearchUsers";
 /// Every key `edit` is willing to send.
 ///
 /// Exists for the test that checks it against `EditUserOption`'s serialised field names, in both
-/// directions: a key that is not on the generated option is a key Gitea will ignore, and a
+/// directions: a key that is not on the generated option is a key Forgejo will ignore, and a
 /// silently ignored `--admin` reports success and changes nothing. `#[cfg(test)]` because the
 /// production path builds its keys from the flags directly — this is the list that says what those
 /// keys are *allowed* to be.
@@ -88,10 +90,15 @@ pub enum Cmd {
     /// Unspecified settings are unchanged.
     Edit(Edit),
 
-    /// Remove an account from this instance
-    ///
-    /// Gitea refuses by default if the account still owns repositories or packages. --purge
-    /// deletes those too, and there is no undo.
+    #[command(
+        about = "Remove an account from this instance",
+        long_about = concat!(
+            "Remove an account from this instance\n\n",
+            forge_core::forge!(),
+            " refuses by default if the account still owns repositories or packages. --purge \
+             deletes those too, and there is no undo."
+        )
+    )]
     Delete(Delete),
 }
 
@@ -120,8 +127,15 @@ pub struct Create {
     #[arg(value_name = "USERNAME")]
     pub username: String,
 
-    /// The account's email address; Gitea requires one and refuses duplicates
-    #[arg(long, value_name = "EMAIL")]
+    #[arg(
+        long,
+        value_name = "EMAIL",
+        help = concat!(
+            "The account's email address; ",
+            forge_core::forge!(),
+            " requires one and refuses duplicates"
+        )
+    )]
     pub email: String,
 
     /// The initial password. Prompted for if omitted and you are on a terminal.
@@ -323,6 +337,9 @@ async fn create(api: &Api, emit: &mut Emit<'_>, args: &Create) -> Result<()> {
 
     let body = CreateUserOption {
         created_at: None,
+        #[cfg(feature = "forgejo")]
+        email: Some(args.email.clone()),
+        #[cfg(feature = "gitea")]
         email: args.email.clone(),
         full_name: args.full_name.clone(),
         login_name: args.login_name.clone(),
@@ -334,6 +351,9 @@ async fn create(api: &Api, emit: &mut Emit<'_>, args: &Create) -> Result<()> {
         send_notify: Some(args.send_notify),
         source_id: args.source_id,
         username: args.username.clone(),
+        #[cfg(feature = "forgejo")]
+        visibility: args.visibility.clone(),
+        #[cfg(feature = "gitea")]
         visibility: args.visibility.as_deref().map(VisibilityMode::from),
     };
 
@@ -544,7 +564,7 @@ mod tests {
         assert_eq!(patch_from(&n)["max_repo_creation"], serde_json::json!(-1));
     }
 
-    /// Bug this prevents: a spec rename leaving `EDIT_KEYS` pointing at a key Gitea ignores, so
+    /// Bug this prevents: a spec rename leaving `EDIT_KEYS` pointing at a key Forgejo ignores, so
     /// `--admin` reports success and changes nothing.
     #[test]
     fn every_key_edit_can_send_exists_on_the_generated_option() {
