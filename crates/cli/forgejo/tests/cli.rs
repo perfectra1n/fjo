@@ -13,7 +13,14 @@ use std::io::Write;
 use std::process::{Command as StdCommand, Stdio};
 
 use assert_cmd::Command;
+use forge_core::identity::TOOL;
 use predicates::str::contains;
+
+// This package's own library, under one name in both builds.
+#[cfg(feature = "forgejo")]
+use fjo as cli;
+#[cfg(feature = "gitea")]
+use gea as cli;
 
 /// A configuration directory with nothing in it, plus every environment variable that could
 /// otherwise leak the developer's real setup into the test.
@@ -22,17 +29,17 @@ use predicates::str::contains;
 /// a keyring backend that cannot find `DBUS_SESSION_BUS_ADDRESS` behaves differently from one
 /// that finds a broken value — neither of which is what these tests are about.
 fn cmd(dir: &std::path::Path) -> Command {
-    let mut c = Command::cargo_bin("fjo").expect("the fjo binary is built for its own tests");
-    c.env("FJO_CONFIG_DIR", dir)
-        .env("FJO_CREDENTIAL_STORE", "env")
-        .env_remove("FJO_HOST")
-        .env_remove("FORGEJO_HOST")
-        .env_remove("FJO_TOKEN")
-        .env_remove("FORGEJO_TOKEN")
-        .env_remove("FJO_REPO")
-        .env_remove("FORGEJO_REPO")
-        .env_remove("FJO_USER")
-        .env_remove("FORGEJO_USER")
+    let mut c = Command::cargo_bin(TOOL).expect("the binary is built for its own tests");
+    c.env(concat!(forge_core::tool_upper!(), "_CONFIG_DIR"), dir)
+        .env(concat!(forge_core::tool_upper!(), "_CREDENTIAL_STORE"), "env")
+        .env_remove(concat!(forge_core::tool_upper!(), "_HOST"))
+        .env_remove(concat!(forge_core::forge_upper!(), "_HOST"))
+        .env_remove(concat!(forge_core::tool_upper!(), "_TOKEN"))
+        .env_remove(concat!(forge_core::forge_upper!(), "_TOKEN"))
+        .env_remove(concat!(forge_core::tool_upper!(), "_REPO"))
+        .env_remove(concat!(forge_core::forge_upper!(), "_REPO"))
+        .env_remove(concat!(forge_core::tool_upper!(), "_USER"))
+        .env_remove(concat!(forge_core::forge_upper!(), "_USER"))
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("NO_COLOR")
         .env_remove("CLICOLOR_FORCE");
@@ -50,10 +57,10 @@ fn version_prints_the_api_it_was_generated_against_and_exits_zero() {
         .arg("--version")
         .assert()
         .success()
-        .stdout(contains("fjo "))
+        .stdout(contains(concat!(forge_core::tool!(), " ")))
         // Not decoration: the whole coverage claim rests on which specification this build was
         // generated from, so `--version` has to say.
-        .stdout(contains("Forgejo API"));
+        .stdout(contains(concat!(forge_core::forge!(), " API")));
 }
 
 #[test]
@@ -82,23 +89,23 @@ fn a_closed_pipe_is_silent_and_never_panics() {
     use std::os::unix::process::ExitStatusExt;
 
     let dir = tmp();
-    let exe = assert_cmd::cargo::cargo_bin("fjo");
+    let exe = assert_cmd::cargo::cargo_bin(TOOL);
     // `raw repo get --json` lists ~70 field names and needs no network, no token, and no host.
-    let mut fjo = StdCommand::new(&exe)
+    let mut bin = StdCommand::new(&exe)
         .args(["raw", "repo", "get", "--json"])
-        .env("FJO_CONFIG_DIR", dir.path())
+        .env(concat!(forge_core::tool_upper!(), "_CONFIG_DIR"), dir.path())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn fjo");
+        .expect("spawn the binary");
 
-    let head_stdin = Stdio::from(fjo.stdout.take().expect("piped stdout"));
+    let head_stdin = Stdio::from(bin.stdout.take().expect("piped stdout"));
     let head = StdCommand::new("head")
         .args(["-n", "1"])
         .stdin(head_stdin)
         .output()
         .expect("head is a POSIX utility");
-    let out = fjo.wait_with_output().expect("wait for fjo");
+    let out = bin.wait_with_output().expect("wait for the binary");
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.is_empty(), "nothing belongs on stderr for a closed pipe, got: {stderr}");
@@ -159,7 +166,7 @@ fn with_no_host_configured_the_failure_is_exit_four_and_actionable() {
         .assert()
         .code(4)
         .stderr(contains("what to do"))
-        .stderr(contains("fjo auth login"));
+        .stderr(contains(concat!(forge_core::tool!(), " auth login")));
 }
 
 #[test]
@@ -207,7 +214,7 @@ fn body_field_flags_keep_their_json_types() {
 /// most verbose mode there is, so if the token is absent here it is absent everywhere.
 #[test]
 fn the_token_never_appears_in_debug_output() {
-    const SECRET: &str = "fjo-test-token-e5f1a9c3-do-not-log";
+    const SECRET: &str = concat!(forge_core::tool!(), "-test-token-e5f1a9c3-do-not-log");
     let dir = tmp();
     // Port 1 is reserved and never listening, so this fails at connect — after the credential has
     // been found, attached, and traced, which is precisely the window a leak would live in.
@@ -224,7 +231,7 @@ fn the_token_never_appears_in_debug_output() {
     .unwrap();
 
     let assert = cmd(dir.path())
-        .env("FJO_TOKEN", SECRET)
+        .env(concat!(forge_core::tool_upper!(), "_TOKEN"), SECRET)
         .args(["api", "user", "--debug", "--verbose", "--no-retry"])
         .assert()
         .failure();
@@ -236,7 +243,7 @@ fn the_token_never_appears_in_debug_output() {
     // …and the trace still did its job, or the test above proves nothing.
     assert!(stderr.contains("debug:"), "--debug printed no trace at all:\n{stderr}");
     assert!(
-        stderr.contains("$FJO_TOKEN"),
+        stderr.contains(concat!("$", forge_core::tool_upper!(), "_TOKEN")),
         "the trace must name where the token came from:\n{stderr}"
     );
     // A connect failure is exit 6, not a generic 1.
@@ -260,7 +267,10 @@ fn search_finds_an_operation_and_prints_a_copyable_invocation() {
         .args(["raw", "search", "pull", "request"])
         .assert()
         .success()
-        .stdout(contains("fjo raw repo create-pull-request <OWNER> <REPO>"))
+        .stdout(contains(concat!(
+            forge_core::tool!(),
+            " raw repo create-pull-request <OWNER> <REPO>"
+        )))
         .stdout(contains("POST /repos/{owner}/{repo}/pulls"));
 }
 
@@ -275,8 +285,8 @@ fn every_operation_builds_a_root_with_the_global_flags_attached() {
         // `--help` through the root is the only faithful check: clap propagates global arguments
         // into subcommands while *building*, so rendering a leaf lifted out of the tree would
         // show a tree the user never sees.
-        let argv = ["fjo", "raw", op.group, op.command, "--help"];
-        let err = fjo::raw::root(Some(op.group), Some(op.command))
+        let argv = [TOOL, "raw", op.group, op.command, "--help"];
+        let err = cli::raw::root(Some(op.group), Some(op.command))
             .try_get_matches_from(argv)
             .expect_err("clap reports --help as an error it wants printed");
         assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp, "{}", op.op_id);
@@ -301,7 +311,7 @@ fn every_operation_builds_a_root_with_the_global_flags_attached() {
 /// arguments, which is the cost the two-phase parse exists to avoid.
 #[test]
 fn the_bare_raw_root_holds_only_group_stubs() {
-    let root = fjo::raw::root(None, None);
+    let root = cli::raw::root(None, None);
     let raw = root.find_subcommand("raw").expect("raw");
     let subs: Vec<&str> = raw.get_subcommands().map(|c| c.get_name()).collect();
     assert!(subs.len() < 30, "expected a handful of group stubs, got {subs:?}");
@@ -336,7 +346,7 @@ fn a_malformed_field_is_rejected_before_the_host_is_even_resolved() {
 fn the_compat_note_is_suppressible() {
     let dir = tmp();
     cmd(dir.path())
-        .env("FJO_NO_COMPAT_NOTES", "1")
+        .env(concat!(forge_core::tool_upper!(), "_NO_COMPAT_NOTES"), "1")
         .arg("--version")
         .assert()
         .success()

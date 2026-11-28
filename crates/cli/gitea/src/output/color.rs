@@ -99,7 +99,7 @@ pub fn style_by_name(spec: &str) -> Option<anstyle::Style> {
 /// The state → color map.
 ///
 /// `None` means "no opinion", and the caller must then print the text **unchanged**. That
-/// case is load-bearing: `gitea-model`'s open enums surface a server's unrecognized state
+/// case is load-bearing: `forgejo-model`'s open enums surface a server's unrecognized state
 /// as `Unknown("needs_rebase")`, and a map that swallowed unknown states would print an
 /// empty cell instead of the value we do not understand.
 pub fn autocolor_style(state: &str) -> Option<anstyle::Style> {
@@ -296,9 +296,9 @@ mod tests {
     #[test]
     fn width_ignores_osc8_hyperlinks() {
         let term = Term { tty: true, width: 80, color: true, hyperlinks: true };
-        let link = hyperlink(&term, "https://example.org/a;b/c", "gea");
+        let link = hyperlink(&term, "https://example.org/a;b/c", "fjo");
         assert_eq!(display_width(&link), 3);
-        assert_eq!(strip_ansi(&link), "gea");
+        assert_eq!(strip_ansi(&link), "fjo");
     }
 
     /// Bug this prevents: counting CJK and emoji as one column each, so a table of Chinese
@@ -344,7 +344,7 @@ mod tests {
         assert_ne!(autocolor(&term, "open"), "open", "a known state should be styled");
     }
 
-    /// Bug this prevents: only matching the lowercase spellings, so Gitea's `WIP` prefix
+    /// Bug this prevents: only matching the lowercase spellings, so Forgejo's `WIP` prefix
     /// and a capitalized `Open` lose their color.
     #[test]
     fn autocolor_is_case_insensitive() {

@@ -14,7 +14,7 @@
 //!
 //! # Why the new refresh token is written before the new access token is used
 //!
-//! Gitea mints a new refresh token on every refresh. If the write fails and we use the access
+//! Forgejo mints a new refresh token on every refresh. If the write fails and we use the access
 //! token anyway, the session works for an hour and is then unrecoverable: the refresh token that
 //! would have renewed it was never recorded, and on an instance with
 //! `INVALIDATE_REFRESH_TOKENS` the old one is already dead. So a failed write means the refresh

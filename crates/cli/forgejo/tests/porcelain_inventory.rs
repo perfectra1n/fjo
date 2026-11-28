@@ -16,21 +16,28 @@
 use std::collections::BTreeSet;
 
 use clap::{CommandFactory, Parser};
+use forge_core::identity::TOOL;
+
+// This package's own library, under one name in both builds.
+#[cfg(feature = "forgejo")]
+use fjo as cli;
+#[cfg(feature = "gitea")]
+use gea as cli;
 
 /// The derive root the binary builds, rebuilt here.
 ///
 /// `main.rs`'s own `Cli` is private to the binary target and carries `api` and `raw` alongside the
 /// porcelain groups. Only the porcelain half is under test, and it is the half where a collision
-/// with a global is possible, so this reconstructs it from the public `fjo::cmd::Porcelain`.
+/// with a global is possible, so this reconstructs it from the public `cli::cmd::Porcelain`.
 #[derive(Parser)]
-#[command(name = "fjo")]
+#[command(name = forge_core::tool!())]
 struct Root {
     #[command(subcommand)]
-    _command: fjo::cmd::Porcelain,
+    _command: cli::cmd::Porcelain,
 }
 
 fn tree() -> clap::Command {
-    fjo::global::augment(Root::command(), &BTreeSet::new())
+    cli::global::augment(Root::command(), &BTreeSet::new())
 }
 
 /// Every leaf command, as the space-joined path a user types after `fjo`.
@@ -70,14 +77,14 @@ fn collect(cmd: &clap::Command, path: String, out: &mut Vec<String>) {
 /// them and every global assertion below would pass vacuously. `cli.rs` takes the same route for
 /// the layer-2 operations.
 fn render_leaf_help(leaf: &str) -> String {
-    let mut argv = vec!["fjo"];
+    let mut argv = vec![TOOL];
     argv.extend(leaf.split(' '));
     argv.push("--help");
 
     let err = tree()
         .try_get_matches_from(&argv)
         .expect_err("clap reports --help as an error it wants printed");
-    assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp, "fjo {leaf} --help");
+    assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp, "{TOOL} {leaf} --help");
     err.render().to_string()
 }
 
@@ -90,7 +97,7 @@ fn render_leaf_help(leaf: &str) -> String {
 fn every_leaf_command_renders_its_own_help_without_panicking() {
     for leaf in leaves() {
         let help = render_leaf_help(&leaf);
-        assert!(!help.is_empty(), "fjo {leaf} --help rendered nothing");
+        assert!(!help.is_empty(), "{TOOL} {leaf} --help rendered nothing");
     }
 }
 
@@ -101,15 +108,15 @@ fn every_leaf_command_renders_its_own_help_without_panicking() {
 fn the_global_flags_reach_every_leaf_command() {
     for leaf in leaves() {
         let help = render_leaf_help(&leaf);
-        assert!(help.contains("--host"), "fjo {leaf} lost --host:\n{help}");
+        assert!(help.contains("--host"), "{TOOL} {leaf} lost --host:\n{help}");
         // `--json` names a generated flag on no porcelain command, so it must survive everywhere.
-        assert!(help.contains("--json"), "fjo {leaf} lost --json:\n{help}");
+        assert!(help.contains("--json"), "{TOOL} {leaf} lost --json:\n{help}");
         // `-R` is the one global that must survive even where a command owns `--repo` as its own
         // positional or parameter, or repository context becomes unreachable. It renders as
         // `-R, --repo <…>` normally and as `-R <…>` where the long name was surrendered.
         assert!(
             help.contains("-R, --repo") || help.contains("-R <"),
-            "fjo {leaf} lost -R:\n{help}"
+            "{TOOL} {leaf} lost -R:\n{help}"
         );
     }
 }
@@ -139,7 +146,7 @@ fn check_about(cmd: &clap::Command, path: String, undocumented: &mut Vec<String>
     let mut children = cmd.get_subcommands().filter(|c| c.get_name() != "help").peekable();
     if children.peek().is_none() {
         if cmd.get_about().is_none_or(|a| a.to_string().trim().is_empty()) {
-            undocumented.push(format!("  fjo {path}"));
+            undocumented.push(format!("  {TOOL} {path}"));
         }
         return;
     }
@@ -157,11 +164,16 @@ fn check_about(cmd: &clap::Command, path: String, undocumented: &mut Vec<String>
 /// is the exhaustive half; this is only the tripwire.
 #[test]
 fn the_porcelain_tree_still_exposes_every_command_group_it_used_to() {
-    // 244 leaves across 36 top-level groups at the time of writing.
+    // At the time of writing: 244 leaves for Forgejo and 231 for Gitea, across 36 top-level
+    // groups in both.
+    #[cfg(feature = "forgejo")]
+    const LEAVES: usize = 243;
+    #[cfg(feature = "gitea")]
+    const LEAVES: usize = 231;
     let leaves = leaves();
     assert!(
-        leaves.len() >= 243,
-        "expected at least 243 leaf commands, found {} — a group has fallen out of `Porcelain`",
+        leaves.len() >= LEAVES,
+        "expected at least {LEAVES} leaf commands, found {} — a group has fallen out of `Porcelain`",
         leaves.len()
     );
 
@@ -183,7 +195,7 @@ fn the_porcelain_tree_still_exposes_every_command_group_it_used_to() {
 fn the_leaf_inventory_is_emitted_for_the_coverage_ratchet() {
     let leaves = leaves();
 
-    let Some(dir) = std::env::var_os("FJO_COVERAGE_DIR") else {
+    let Some(dir) = std::env::var_os(concat!(forge_core::tool_upper!(), "_COVERAGE_DIR")) else {
         return;
     };
 

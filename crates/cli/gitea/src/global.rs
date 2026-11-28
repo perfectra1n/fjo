@@ -1,6 +1,6 @@
 //! The global flags, defined once for both halves of the two-phase parse.
 //!
-//! `main` parses `argv` twice over, in two very different ways: `gea raw …` gets a
+//! `main` parses `argv` twice over, in two very different ways: `fjo raw …` gets a
 //! hand-built [`clap::Command`] carrying only the named layer-2 subtree, and everything else
 //! gets the derive tree. Both roots need the same `--host`, `--jq`, `--json`, … so those
 //! arguments are built here with the builder API and read back with [`GlobalOpts::from_matches`]
@@ -20,7 +20,7 @@
 //! So the layer-2 root asks [`taken`] what the subtree already claimed and passes it here. A
 //! global whose long name is taken keeps its short (`-R`, `-t`) and loses the long; one with
 //! neither is dropped. At that depth the leaf's own meaning is the more specific one anyway:
-//! on `gea raw repo get`, `--repo` naming the repository path parameter is what the user
+//! on `fjo raw repo get`, `--repo` naming the repository path parameter is what the user
 //! meant, and `-R owner/name` still supplies context.
 
 use std::collections::BTreeSet;
@@ -31,7 +31,7 @@ use forge_core::config::ColorPref;
 use forge_core::types::RepoRef;
 
 // Argument ids are prefixed so they cannot collide with layer 2's (`path:`, `query:`,
-// `body:`, `form:`, `gea:`) whatever the generated tables contain.
+// `body:`, `form:`, `fjo:`) whatever the generated tables contain.
 pub const HOST: &str = "g:host";
 pub const LOGIN: &str = "g:login";
 pub const REPO: &str = "g:repo";
@@ -110,8 +110,8 @@ impl GlobalOpts {
     /// Read the globals from a chain of matches, outermost last, taking the first value found.
     ///
     /// clap propagates a global argument's *value* between levels, but the direction it does so
-    /// is an implementation detail, and a global can legally appear at any depth — `gea --jq .
-    /// api user` and `gea api user --jq .` must behave identically. Merging across the levels we
+    /// is an implementation detail, and a global can legally appear at any depth — `fjo --jq .
+    /// api user` and `fjo api user --jq .` must behave identically. Merging across the levels we
     /// descended is a two-line guarantee of that, rather than a bet on which level clap chose.
     pub fn from_chain(chain: &[&ArgMatches]) -> Self {
         let mut out = Self::default();
@@ -210,10 +210,14 @@ pub fn args(taken: &BTreeSet<String>) -> Vec<Arg> {
 
     push(
         named(
-            Arg::new(HOST)
-                .value_name("HOST")
-                .action(ArgAction::Set)
-                .help("Gitea server to use [env: GEA_HOST, GITEA_HOST]"),
+            Arg::new(HOST).value_name("HOST").action(ArgAction::Set).help(concat!(
+                forge_core::forge!(),
+                " server to use [env: ",
+                forge_core::tool_upper!(),
+                "_HOST, ",
+                forge_core::forge_upper!(),
+                "_HOST]"
+            )),
             "host",
             None,
             taken,
@@ -224,10 +228,13 @@ pub fn args(taken: &BTreeSet<String>) -> Vec<Arg> {
     );
 
     push(named(
-        Arg::new(LOGIN)
-            .value_name("USER")
-            .action(ArgAction::Set)
-            .help("Account to use on the selected host [env: GEA_USER, GITEA_USER]"),
+        Arg::new(LOGIN).value_name("USER").action(ArgAction::Set).help(concat!(
+            "Account to use on the selected host [env: ",
+            forge_core::tool_upper!(),
+            "_USER, ",
+            forge_core::forge_upper!(),
+            "_USER]"
+        )),
         "login",
         None,
         taken,
@@ -300,10 +307,11 @@ pub fn args(taken: &BTreeSet<String>) -> Vec<Arg> {
     ));
 
     push(named(
-        Arg::new(OTP)
-            .value_name("CODE")
-            .action(ArgAction::Set)
-            .help("Two-factor code, sent as X-GITEA-OTP"),
+        Arg::new(OTP).value_name("CODE").action(ArgAction::Set).help(concat!(
+            "Two-factor code, sent as X-",
+            forge_core::forge_upper!(),
+            "-OTP"
+        )),
         "otp",
         None,
         taken,
@@ -417,7 +425,7 @@ mod tests {
     use super::*;
 
     fn root(taken: &BTreeSet<String>) -> Command {
-        augment(Command::new("gea").no_binary_name(false), taken)
+        augment(Command::new("fjo").no_binary_name(false), taken)
     }
 
     fn parse(words: &[&str]) -> GlobalOpts {
@@ -431,14 +439,14 @@ mod tests {
     fn bare_json_arrives_as_an_empty_string() {
         // Bug this prevents: wiring `--json` as a plain `Set` argument, which makes bare
         // `--json` a "requires a value" usage error and kills field discovery.
-        assert_eq!(parse(&["gea", "--json"]).json.as_deref(), Some(""));
-        assert_eq!(parse(&["gea", "--json", "a,b"]).json.as_deref(), Some("a,b"));
-        assert_eq!(parse(&["gea"]).json, None);
+        assert_eq!(parse(&["fjo", "--json"]).json.as_deref(), Some(""));
+        assert_eq!(parse(&["fjo", "--json", "a,b"]).json.as_deref(), Some("a,b"));
+        assert_eq!(parse(&["fjo"]).json, None);
     }
 
     #[test]
     fn shorts_and_env_shaped_flags_round_trip() {
-        let g = parse(&["gea", "-R", "them/proj", "-q", ".[0]", "-t", "{{.}}", "--limit", "7"]);
+        let g = parse(&["fjo", "-R", "them/proj", "-q", ".[0]", "-t", "{{.}}", "--limit", "7"]);
         assert_eq!(g.repo.map(|r| r.to_string()).as_deref(), Some("them/proj"));
         assert_eq!(g.jq.as_deref(), Some(".[0]"));
         assert_eq!(g.template.as_deref(), Some("{{.}}"));
@@ -447,7 +455,7 @@ mod tests {
 
     #[test]
     fn hostname_is_accepted_as_a_hidden_alias_of_host() {
-        assert_eq!(parse(&["gea", "--hostname", "x.example"]).host.as_deref(), Some("x.example"));
+        assert_eq!(parse(&["fjo", "--hostname", "x.example"]).host.as_deref(), Some("x.example"));
     }
 
     /// Bug this prevents: clap panicking on a duplicate long name when a global is propagated
@@ -465,17 +473,17 @@ mod tests {
         assert!(args.iter().all(|a| a.get_id() != COLOR));
     }
 
-    /// Bug this prevents: `gea api user --jq .login` silently ignoring `--jq` because the value
+    /// Bug this prevents: `fjo api user --jq .login` silently ignoring `--jq` because the value
     /// landed on the subcommand's matches while the caller read the root's (or the reverse).
     #[test]
     fn a_global_is_seen_wherever_on_the_line_it_appears() {
         let root = augment(
-            Command::new("gea").subcommand(Command::new("api").arg(Arg::new("e").index(1))),
+            Command::new("fjo").subcommand(Command::new("api").arg(Arg::new("e").index(1))),
             &BTreeSet::new(),
         );
         for words in [
-            &["gea", "--jq", ".login", "api", "user"][..],
-            &["gea", "api", "user", "--jq", ".login"][..],
+            &["fjo", "--jq", ".login", "api", "user"][..],
+            &["fjo", "api", "user", "--jq", ".login"][..],
         ] {
             let m = root.clone().try_get_matches_from(words).unwrap_or_else(|e| panic!("{e}"));
             let sub = m.subcommand_matches("api").expect("api");

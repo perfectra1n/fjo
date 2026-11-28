@@ -1,7 +1,7 @@
 //! The pager, with `gh`'s precedence and `gh`'s escape hatches.
 //!
-//! Precedence is `GEA_PAGER` → `PAGER` → the config file's `pager` value. The tool-specific
-//! variable comes first so that `GEA_PAGER=cat gea pr list` disables paging for one command
+//! Precedence is `FJO_PAGER` → `PAGER` → the config file's `pager` value. The tool-specific
+//! variable comes first so that `FJO_PAGER=cat fjo pr list` disables paging for one command
 //! without disturbing `PAGER`, which the user set for `git` and `man`.
 //!
 //! Paging is skipped entirely when stdout is not a TTY, when the resolved command is empty,
@@ -25,8 +25,10 @@ pub fn resolve(env: &dyn Env, term: &Term, config: Option<&str>) -> Option<Vec<S
         // inject terminal control sequences into machine-read output.
         return None;
     }
-    let raw =
-        env.var("GEA_PAGER").or_else(|| env.var("PAGER")).or_else(|| config.map(str::to_string))?;
+    let raw = env
+        .var(concat!(forge_core::tool_upper!(), "_PAGER"))
+        .or_else(|| env.var("PAGER"))
+        .or_else(|| config.map(str::to_string))?;
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "cat" {
         return None;
@@ -181,12 +183,14 @@ mod tests {
         Term::tty(80)
     }
 
-    /// Bug this prevents: reading `PAGER` before `GEA_PAGER`, so a per-command
-    /// `GEA_PAGER=cat` is ignored and the user cannot disable paging without editing their
+    /// Bug this prevents: reading `PAGER` before `FJO_PAGER`, so a per-command
+    /// `FJO_PAGER=cat` is ignored and the user cannot disable paging without editing their
     /// shell profile.
     #[test]
-    fn gea_pager_wins_over_pager_wins_over_config() {
-        let env = MapEnv::new().with("GEA_PAGER", "moar").with("PAGER", "less");
+    fn fjo_pager_wins_over_pager_wins_over_config() {
+        let env = MapEnv::new()
+            .with(concat!(forge_core::tool_upper!(), "_PAGER"), "moar")
+            .with("PAGER", "less");
         assert_eq!(resolve(&env, &tty(), Some("bat")), Some(vec!["moar".into()]));
 
         let env = MapEnv::new().with("PAGER", "less");

@@ -1,8 +1,8 @@
-//! Layer 1: `gea api <endpoint>`, modelled on `gh api`.
+//! Layer 1: `fjo api <endpoint>`, modelled on `gh api`.
 //!
 //! The escape hatch. Every endpoint on the instance is reachable here whether or not the
-//! specification this build was generated from mentions it, which is what makes `gea` useful
-//! against a Gitea newer than the pinned spec — and what makes it possible to answer "does
+//! specification this build was generated from mentions it, which is what makes `fjo` useful
+//! against a Forgejo newer than the pinned spec — and what makes it possible to answer "does
 //! this instance support X?" without waiting for a release.
 //!
 //! Deliberate choices, in the order they bite:
@@ -11,8 +11,8 @@
 //!   `api/v1/user` are the same request. People paste all three out of documentation, and
 //!   turning the third into `/api/v1/api/v1/user` would 404 with no hint why.
 //! * **`{owner}`, `{repo}`, and `{branch}` are substituted from resolved context**, so
-//!   `gea api 'repos/{owner}/{repo}/pulls'` works inside a clone. Context is resolved only
-//!   when a placeholder actually needs it — shelling out to `git` for `gea api version` would
+//!   `fjo api 'repos/{owner}/{repo}/pulls'` works inside a clone. Context is resolved only
+//!   when a placeholder actually needs it — shelling out to `git` for `fjo api version` would
 //!   be pure cost.
 //! * **The method is inferred: `GET`, or `POST` once any field is supplied.** That is `gh`'s
 //!   rule and it is right far more often than it is wrong; `-X` overrides it.
@@ -35,6 +35,7 @@ use crate::output::{self, Filter, Pipeline, Template};
 use crate::runtime::Runtime;
 
 use fields::Typing;
+use forge_core::identity::TOOL;
 
 /// Argument ids, spelled out so the interleaving read in [`ordered_fields`] cannot silently
 /// stop matching the derive's generated names.
@@ -92,7 +93,7 @@ pub struct ApiArgs {
 pub fn run(globals: &GlobalOpts, args: &ApiArgs, matches: &ArgMatches) -> Result<()> {
     // Everything that can be decided from the command line alone is decided **before** the
     // runtime is built, so a mistyped `--jq`, a field written without an `=`, or a bare `--json`
-    // is a usage error rather than `no Gitea host is set up yet`. Reporting a configuration
+    // is a usage error rather than `no Forgejo host is set up yet`. Reporting a configuration
     // problem for a typo sends the user to fix the wrong thing.
     let mut stdin = std::io::stdin();
     let parsed = fields::parse(&ordered_fields(args, matches), &mut stdin)?;
@@ -209,8 +210,14 @@ impl PipelineParts {
             // the `problem:` fact; a paragraph here would be printed twice.
             Some("") => {
                 return Err(usage(
-                    "gea api cannot list fields for arbitrary endpoints. Specify --json id,name, inspect with --jq keys, or list fields with `gea raw <group> <op> --json`."
-                        .to_owned(),
+                    concat!(
+                        forge_core::tool!(),
+                        " api cannot list fields for arbitrary endpoints. Specify --json id,name, \
+                         inspect with --jq keys, or list fields with `",
+                        forge_core::tool!(),
+                        " raw <group> <op> --json`."
+                    )
+                    .to_owned(),
                 ));
             }
             Some(list) => Some(
@@ -315,7 +322,7 @@ fn write_response(
     }
 
     if mime.is_text() {
-        // Verbatim, with no trailing newline added: `gea api repos/o/r/raw/README` is how you
+        // Verbatim, with no trailing newline added: `fjo api repos/o/r/raw/README` is how you
         // fetch a file, and "helpfully" appending a byte corrupts it.
         out.write_all(&resp.body)?;
         return Ok(());
@@ -377,7 +384,7 @@ async fn paginated(
 /// GET, or POST once any field was supplied; `-X` wins over both.
 ///
 /// One deliberate departure from `gh`: `any_field` is passed as `false` when `--paginate` is set,
-/// so `gea api repos/o/r/issues -f state=open --paginate` stays a GET with `state` in the query
+/// so `fjo api repos/o/r/issues -f state=open --paginate` stays a GET with `state` in the query
 /// string. `gh` would infer POST there and send the *same write* once per page. Nothing that
 /// works under `gh` behaves differently here; only a command that would have been a surprising
 /// write becomes the read the user meant. An explicit `-X POST --paginate` is still honoured.
@@ -401,10 +408,10 @@ fn method_for(args: &ApiArgs, any_field: bool) -> Result<String> {
 
 /// Set a request's method by name.
 ///
-/// `http::Method` is not a direct dependency of `gea`, so the type cannot be *named* here — but
+/// `http::Method` is not a direct dependency of `fjo`, so the type cannot be *named* here — but
 /// it can be inferred from the field being assigned, and its `FromStr` accepts any valid HTTP
 /// token. That keeps every method reachable (including `HEAD` and any extension a proxy wants)
-/// without `gea` taking a dependency purely to spell one type.
+/// without `fjo` taking a dependency purely to spell one type.
 pub(crate) fn set_method(req: &mut Request, name: &str) -> Result<()> {
     req.method = name.parse().map_err(|_| usage(format!("{name:?} is not an HTTP method")))?;
     Ok(())
@@ -432,7 +439,10 @@ fn endpoint_path(
     let substituted = substitute(endpoint, rt, globals)?;
     let trimmed = substituted.trim();
     if trimmed.is_empty() {
-        return Err(usage("the endpoint is empty; try `gea api version`".to_owned()));
+        return Err(usage(
+            concat!("the endpoint is empty; try `", forge_core::tool!(), " api version`")
+                .to_owned(),
+        ));
     }
     let (path, query) = match trimmed.split_once('?') {
         Some((path, qs)) => (path, split_query(qs)?),
@@ -485,7 +495,7 @@ fn strip_api_prefix(endpoint: &str) -> String {
 /// Replace `{owner}`, `{repo}`, and `{branch}`.
 ///
 /// Values are percent-encoded as path segments on the way in: an owner is a single segment, and
-/// a repository whose name contains a `/` (rejected by Gitea, but reachable through `-R`)
+/// a repository whose name contains a `/` (rejected by Forgejo, but reachable through `-R`)
 /// would otherwise silently address a different route.
 fn substitute(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<String> {
     if !endpoint.contains('{') {
@@ -505,7 +515,7 @@ fn substitute(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<Stri
             "branch" => rt.branch()?,
             other => {
                 return Err(usage(format!(
-                    "{{{other}}} is not a placeholder gea substitutes; \
+                    "{{{other}}} is not a placeholder {TOOL} substitutes; \
                      it knows {{owner}}, {{repo}}, and {{branch}}"
                 )));
             }
@@ -556,7 +566,7 @@ fn request_line(client: &Client, req: &Request) -> String {
 ///
 /// Only the headers *we* were asked to add are shown, and they go through
 /// [`redact::header_value`]. The credential headers — `Authorization`, `Sudo`,
-/// `X-GITEA-OTP` — are attached inside the client and are not visible here at all, which is
+/// `X-FORGEJO-OTP` — are attached inside the client and are not visible here at all, which is
 /// the strongest form of "the token cannot leak into `--verbose` output": there is nothing to
 /// redact because there is nothing to see.
 fn trace_request(client: &Client, req: &Request, headers: &[String]) {
@@ -579,7 +589,7 @@ fn trace_response(resp: &RawResponse) {
 
 /// A body whose first non-space byte is `{` or `[` is JSON whatever the header said.
 ///
-/// Gitea answers a few endpoints with `text/plain` and a JSON body, and one with no
+/// Forgejo answers a few endpoints with `text/plain` and a JSON body, and one with no
 /// `Content-Type` at all. Sniffing here means `--jq` works on them instead of failing with
 /// "the response is text/plain, not JSON".
 fn looks_like_json(body: &[u8]) -> bool {
@@ -690,20 +700,20 @@ mod tests {
 
     #[test]
     fn the_method_is_get_until_a_field_appears() {
-        let (args, _) = parse(&["gea", "user"]);
+        let (args, _) = parse(&["fjo", "user"]);
         assert_eq!(method_for(&args, false).unwrap(), "GET");
         // A field means the user is sending something, and sending something means POST.
         assert_eq!(method_for(&args, true).unwrap(), "POST");
 
-        let (args, _) = parse(&["gea", "user", "-X", "delete"]);
+        let (args, _) = parse(&["fjo", "user", "-X", "delete"]);
         assert_eq!(method_for(&args, true).unwrap(), "DELETE");
 
-        let (args, _) = parse(&["gea", "user", "--input", "-"]);
+        let (args, _) = parse(&["fjo", "user", "--input", "-"]);
         assert_eq!(method_for(&args, false).unwrap(), "POST");
 
-        let (args, _) = parse(&["gea", "user", "-X", "SLURP"]);
+        let (args, _) = parse(&["fjo", "user", "-X", "SLURP"]);
         assert!(method_for(&args, false).is_ok(), "an extension method is not our business");
-        let (args, _) = parse(&["gea", "user", "-X", "not a method"]);
+        let (args, _) = parse(&["fjo", "user", "-X", "not a method"]);
         assert_eq!(method_for(&args, false).unwrap_err().exit_code(), 2);
     }
 
@@ -711,7 +721,7 @@ mod tests {
     /// `-F 'labels[]=1' -f 'labels[]'` clears the list the user just built.
     #[test]
     fn interleaved_field_flags_keep_their_command_line_order() {
-        let (args, m) = parse(&["gea", "x", "-F", "a=1", "-f", "b=2", "-F", "c=3"]);
+        let (args, m) = parse(&["fjo", "x", "-F", "a=1", "-f", "b=2", "-F", "c=3"]);
         let specs = ordered_fields(&args, &m);
         assert_eq!(
             specs,
@@ -749,7 +759,7 @@ mod tests {
         let e = PipelineParts::compile(&globals).unwrap_err();
         let msg = e.to_string();
         assert!(msg.contains("--jq"), "{msg}");
-        assert!(msg.contains("gea raw"), "{msg}");
+        assert!(msg.contains(concat!(forge_core::tool!(), " raw")), "{msg}");
         assert_eq!(e.exit_code(), 2);
     }
 

@@ -1,7 +1,7 @@
 //! Layer 2's adapter: a [`PlannedRequest`] onto a `Client`, and its response onto
 //! [`crate::output`].
 //!
-//! `gea-raw` deliberately does no I/O — it turns [`clap::ArgMatches`] into a described request
+//! `fjo-raw` deliberately does no I/O — it turns [`clap::ArgMatches`] into a described request
 //! and stops. Everything that touches the network, the filesystem, or stdout is here, which is
 //! what makes 506 operations testable without a transport and `--dry-run` a `return` rather than
 //! a flag threaded through the client.
@@ -32,8 +32,9 @@ use crate::api::paginate;
 use crate::global::GlobalOpts;
 use crate::output::{self, Filter, Pipeline, Selection, Template, project};
 use crate::runtime::Runtime;
+use forge_core::identity::TOOL;
 
-/// The layer-2 root: `gea` with the global flags and **only** the named subtree.
+/// The layer-2 root: `fjo` with the global flags and **only** the named subtree.
 ///
 /// Lives here rather than in `main` so that the 506-operation smoke test can build the exact
 /// command tree the binary builds. That test is not decoration: clap answers a duplicate long
@@ -45,7 +46,7 @@ pub fn root(group: Option<&str>, leaf: Option<&str>) -> clap::Command {
         forge_raw::raw_command(forge_client::meta::OPS, forge_client::meta::GROUPS, group, leaf);
     let taken = crate::global::taken(&raw);
     crate::global::augment(
-        clap::Command::new("gea")
+        clap::Command::new(forge_core::tool!())
             .about(crate::ABOUT)
             .long_about(crate::LONG_ABOUT)
             .version(crate::version_string())
@@ -77,7 +78,7 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
 
     // `--dry-run` sends nothing, so it must not demand a configured host either: "show me what
     // this would send" is exactly the question someone asks *before* running `auth login`, and
-    // answering it with `no Gitea host is set up yet` would be perverse.
+    // answering it with `no Forgejo host is set up yet` would be perverse.
     if m.try_get_one::<bool>(forge_raw::build::ID_DRY_RUN).ok().flatten().copied().unwrap_or(false)
     {
         let plan =
@@ -152,13 +153,13 @@ async fn execute(
                 ));
                 // One merged array rather than a document per page: a layer-2 command has a
                 // known response shape, so the caller asked for "the collection", and
-                // `--json`/`--jq` should see it as one list the way `gea pr list` will.
+                // `--json`/`--jq` should see it as one list the way `fjo pr list` will.
                 let merged = paginate::flatten(walked.pages);
                 return render(rt, globals, &pipeline, merged);
             }
             if paginate_wanted {
                 return Err(usage(format!(
-                    "gea raw {} {} does not support pagination; remove --paginate",
+                    "{TOOL} raw {} {} does not support pagination; remove --paginate",
                     plan.op.group, plan.op.command
                 )));
             }
@@ -169,7 +170,7 @@ async fn execute(
         Produces::Text | Produces::Html => {
             if pipeline.is_explicit() {
                 return Err(usage(format!(
-                    "gea raw {} {} answers with {}, not JSON, so --json/--jq/--template have \
+                    "{TOOL} raw {} {} answers with {}, not JSON, so --json/--jq/--template have \
                      nothing to work on",
                     plan.op.group,
                     plan.op.command,
@@ -276,7 +277,7 @@ fn resolve_fields(op: &'static OpMeta, raw: &str) -> Result<Selection> {
     let fields = fields_for(op);
     if fields.is_empty() {
         return Err(usage(format!(
-            "gea raw {} {} has no selectable fields: it answers with {}, not a typed object.\n\
+            "{TOOL} raw {} {} has no selectable fields: it answers with {}, not a typed object.\n\
              use --jq to reach into the response instead",
             op.group,
             op.command,
@@ -295,7 +296,7 @@ fn resolve_fields(op: &'static OpMeta, raw: &str) -> Result<Selection> {
 /// The generated field table for an operation, in the output module's vocabulary.
 ///
 /// `forge_client::meta_types::FieldSpec` and [`crate::output::project::FieldSpec`] are
-/// structurally identical and deliberately distinct types: `gea::output` is written against no
+/// structurally identical and deliberately distinct types: `fjo::output` is written against no
 /// generated code at all, so that it can be developed and tested before the emitters exist.
 /// The price is this adapter, which is the whole cost of that independence.
 fn fields_for(op: &'static OpMeta) -> Vec<project::FieldSpec> {
@@ -358,7 +359,7 @@ mod tests {
         let op =
             lookup::op(OPS, group, command).unwrap_or_else(|| panic!("no op {group} {command}"));
         let cmd = forge_raw::build(OPS, GROUPS, Some(group), Some(command));
-        let mut argv: Vec<String> = vec!["gea".into(), "raw".into(), group.into(), command.into()];
+        let mut argv: Vec<String> = vec!["fjo".into(), "raw".into(), group.into(), command.into()];
         argv.extend(words.iter().map(|w| (*w).to_owned()));
         let m = cmd.try_get_matches_from(&argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
         let leaf = m

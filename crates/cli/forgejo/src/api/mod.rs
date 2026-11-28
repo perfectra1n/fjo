@@ -35,6 +35,7 @@ use crate::output::{self, Filter, Pipeline, Template};
 use crate::runtime::Runtime;
 
 use fields::Typing;
+use forge_core::identity::TOOL;
 
 /// Argument ids, spelled out so the interleaving read in [`ordered_fields`] cannot silently
 /// stop matching the derive's generated names.
@@ -209,8 +210,14 @@ impl PipelineParts {
             // the `problem:` fact; a paragraph here would be printed twice.
             Some("") => {
                 return Err(usage(
-                    "fjo api cannot list fields for arbitrary endpoints. Specify --json id,name, inspect with --jq keys, or list fields with `fjo raw <group> <op> --json`."
-                        .to_owned(),
+                    concat!(
+                        forge_core::tool!(),
+                        " api cannot list fields for arbitrary endpoints. Specify --json id,name, \
+                         inspect with --jq keys, or list fields with `",
+                        forge_core::tool!(),
+                        " raw <group> <op> --json`."
+                    )
+                    .to_owned(),
                 ));
             }
             Some(list) => Some(
@@ -432,7 +439,10 @@ fn endpoint_path(
     let substituted = substitute(endpoint, rt, globals)?;
     let trimmed = substituted.trim();
     if trimmed.is_empty() {
-        return Err(usage("the endpoint is empty; try `fjo api version`".to_owned()));
+        return Err(usage(
+            concat!("the endpoint is empty; try `", forge_core::tool!(), " api version`")
+                .to_owned(),
+        ));
     }
     let (path, query) = match trimmed.split_once('?') {
         Some((path, qs)) => (path, split_query(qs)?),
@@ -505,7 +515,7 @@ fn substitute(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<Stri
             "branch" => rt.branch()?,
             other => {
                 return Err(usage(format!(
-                    "{{{other}}} is not a placeholder fjo substitutes; \
+                    "{{{other}}} is not a placeholder {TOOL} substitutes; \
                      it knows {{owner}}, {{repo}}, and {{branch}}"
                 )));
             }
@@ -749,7 +759,7 @@ mod tests {
         let e = PipelineParts::compile(&globals).unwrap_err();
         let msg = e.to_string();
         assert!(msg.contains("--jq"), "{msg}");
-        assert!(msg.contains("fjo raw"), "{msg}");
+        assert!(msg.contains(concat!(forge_core::tool!(), " raw")), "{msg}");
         assert_eq!(e.exit_code(), 2);
     }
 

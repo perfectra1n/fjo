@@ -223,7 +223,7 @@ fn lex_path(chars: &[char], start: usize) -> (Vec<String>, usize) {
 
 /// Read an identifier: letters, digits, and `_`.
 ///
-/// `-` is deliberately excluded. Gitea's field names are snake_case, and allowing `-` would
+/// `-` is deliberately excluded. Forgejo's field names are snake_case, and allowing `-` would
 /// make `{{.a -}}` ambiguous with a field named `a-`. Map keys containing `-` are reachable
 /// with `--jq`.
 fn lex_ident(chars: &[char], start: usize) -> (String, usize) {

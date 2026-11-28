@@ -22,7 +22,7 @@
 //! | [`table`] | the one `Table`, shared by the human view and `tablerender` |
 //! | [`tty`] | TTY / width / color / hyperlink detection |
 //! | [`color`] | styling, and the ANSI-aware width primitives |
-//! | [`pager`] | `GEA_PAGER` → `PAGER` → config |
+//! | [`pager`] | `FJO_PAGER` → `PAGER` → config |
 //!
 //! The **Table / TSV** branch is driven by the command layer rather than by [`Pipeline`]:
 //! only the command knows which columns its resource has and what its `Showing N of M` banner
@@ -59,7 +59,7 @@ pub enum Payload {
     Json(Value),
     /// `text/plain` and `text/html` responses (raw file contents, a rendered markdown blob).
     /// Written through verbatim: adding a trailing newline would corrupt a file fetched with
-    /// `gea api repos/o/r/raw/README`.
+    /// `fjo api repos/o/r/raw/README`.
     Text(String),
     /// A streamed non-JSON body: release assets, action artifacts, archives.
     ///
@@ -286,7 +286,7 @@ mod tests {
 
     /// Bug this prevents: running `--jq` before projection. With the wrong order,
     /// `--json number --jq '.[0]'` would return the full object because the filter saw the
-    /// unprojected document, and `gea` would disagree with `gh` on a flag combination users
+    /// unprojected document, and `fjo` would disagree with `gh` on a flag combination users
     /// actually type.
     #[test]
     fn projection_happens_before_jq() {
@@ -370,7 +370,7 @@ mod tests {
             assert!(guard_binary(mime, &tty, &Dest::Stdout, false).is_ok(), "{mime}");
         }
         // An unknown mime defaults to binary, because a wedged terminal is worse.
-        assert!(guard_binary("application/x-gitea-blob", &tty, &Dest::Stdout, false).is_err());
+        assert!(guard_binary("application/x-forgejo-blob", &tty, &Dest::Stdout, false).is_err());
     }
 
     /// Bug this prevents: the refusal message being a dead end. Every local error owes the user

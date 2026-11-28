@@ -5,7 +5,7 @@
 //! `jaq`'s crate split has churned across releases: the value type moved out to `jaq-json`,
 //! the standard library to `jaq-std`, `Ctx` gained a data-kind type parameter, and the
 //! loader/compiler pipeline was reshaped more than once. Every one of those changes is a
-//! mechanical edit *here* and nowhere else, because the rest of `gea` sees exactly two
+//! mechanical edit *here* and nowhere else, because the rest of `fjo` sees exactly two
 //! methods: [`Filter::compile`] and [`Filter::run`]. Nothing outside this module mentions
 //! `Val`, `Ctx`, `Loader`, `Arena`, or `DataT`.
 //!
@@ -40,7 +40,7 @@ use super::color::display_width;
 
 /// A compiled `--jq` program.
 ///
-/// The whole `jaq` surface `gea` uses is the two inherent methods below.
+/// The whole `jaq` surface `fjo` uses is the two inherent methods below.
 pub struct Filter {
     /// `jaq_core::Filter` is `compile::Filter<Native<D>>` and owns its program graph — it
     /// borrows neither the source text nor the arena the loader used, which is what lets this
@@ -249,7 +249,7 @@ fn to_val(v: &Value) -> Val {
             if let Some(i) = n.as_i64() {
                 Val::Num(jaq_json::Num::from_integral(i))
             } else if let Some(u) = n.as_u64() {
-                // Gitea has two `uint64` fields; they exceed `i64` only at absurd values,
+                // Forgejo has two `uint64` fields; they exceed `i64` only at absurd values,
                 // but losing them to a float here would silently change the number.
                 Val::Num(jaq_json::Num::from_integral(u))
             } else {

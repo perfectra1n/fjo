@@ -12,8 +12,8 @@
 //!
 //! Resolving the host independently of the repository is what this arrangement exists to
 //! prevent, and it is not a hypothetical: asking [`Hosts::resolve_host`] directly took the slug
-//! from the checkout's remote and the host from `active`, so `gea pr list` in a clone of
-//! `code.example/them/proj` sent `GET /repos/them/proj/pulls` to whichever host `gea auth
+//! from the checkout's remote and the host from `active`, so `fjo pr list` in a clone of
+//! `code.example/them/proj` sent `GET /repos/them/proj/pulls` to whichever host `fjo auth
 //! switch` had last selected. The 404 was the *good* case; had that instance held a repository
 //! of the same name, the command would have answered confidently about the wrong repository on
 //! the wrong server, with `--debug` naming the host it chose and nothing naming the one it was
@@ -22,14 +22,14 @@
 //! So resolution is no longer deferred in full. [`Runtime::repo`] keeps its cell — commands that
 //! need the repository still ask for it, and the cell is pre-filled here when resolution
 //! succeeded, so the `git` subprocesses are spent once rather than twice. The one path that
-//! still skips them entirely is an explicit `--host`/`$GEA_HOST`/`$GITEA_HOST`, which outranks
+//! still skips them entirely is an explicit `--host`/`$FJO_HOST`/`$FORGEJO_HOST`, which outranks
 //! anything resolution could find and is how CI names its host.
 //!
 //! # Warnings are warnings
 //!
 //! [`Hosts::take_warnings`] and `Credentials::take_warnings` carry problems that are real but
 //! survivable: a keyring with no D-Bus session behind it, a `hosts.toml` entry this build does
-//! not understand, a mistyped `GEA_CREDENTIAL_STORE`. Those go to stderr through
+//! not understand, a mistyped `FJO_CREDENTIAL_STORE`. Those go to stderr through
 //! [`crate::exit::warn`] and the command continues. A missing keyring is the *normal* state
 //! over SSH, in containers, and in CI — exactly where a CLI runs — so making it fatal would
 //! break the tool in its most common environment.
@@ -49,6 +49,7 @@ use crate::exit;
 use crate::global::GlobalOpts;
 use crate::oauth_refresh;
 use crate::output::Term;
+use forge_core::identity::{FORGE_LOWER, TOOL};
 
 /// The process environment, as a `'static` so [`Credentials`] and [`resolve_repo`] can both
 /// borrow it for the life of the program.
@@ -91,9 +92,13 @@ impl Runtime {
             // One line, because the renderer restates a `Usage` message as both the headline and
             // the `problem:` fact; a paragraph here would be printed twice.
             return Err(Error::new(ErrorKind::Usage(
-                "--insecure-skip-tls-verify is not supported by this build; add the instance's \
-                 CA certificate to your operating system trust store instead, which gea reads"
-                    .to_owned(),
+                concat!(
+                    "--insecure-skip-tls-verify is not supported by this build; add the instance's \
+                     CA certificate to your operating system trust store instead, which ",
+                    forge_core::tool!(),
+                    " reads"
+                )
+                .to_owned(),
             )));
         }
 
@@ -103,7 +108,7 @@ impl Runtime {
 
         // Adopt a host named on the command line or in the environment that is not in
         // `hosts.toml`, provided a token is also in the environment. That is the CI pattern —
-        // `GITEA_HOST=… GITEA_TOKEN=… gea api user`, with no config file at all — and
+        // `FORGEJO_HOST=… FORGEJO_TOKEN=… fjo api user`, with no config file at all — and
         // without this it fails with "not one of your configured hosts". The adopted entry is
         // never persisted; see `Hosts::adopt_env_host`.
         hosts.adopt_env_host(globals.host.as_deref(), env)?;
@@ -112,7 +117,7 @@ impl Runtime {
         let (host, resolved) = client_host(globals, &hosts, &git, env)?;
 
         // An explicitly named login that does not exist is a usage error. An *absent* default
-        // is not: `gea api version` needs no credential, and a 401 from the server carries a
+        // is not: `fjo api version` needs no credential, and a 401 from the server carries a
         // far better message than anything we could say here.
         let login = match globals.login.as_deref() {
             Some(u) => Some(hosts.resolve_login(&host, Some(u))?),
@@ -197,7 +202,7 @@ impl Runtime {
             .on_wait(|n: &WaitNotice| eprintln!("{}", wait_line(n)));
         if let Some(source) = token_source.clone() {
             // So a 401 can say *which* token was rejected — the keyring entry, `hosts.toml`,
-            // or `$GITEA_TOKEN` — which is the whole difference between an actionable auth
+            // or `$FORGEJO_TOKEN` — which is the whole difference between an actionable auth
             // error and a baffling one.
             builder = builder.token_source(source);
         }
@@ -287,7 +292,7 @@ impl Runtime {
     }
 
     /// One `--debug` line. Deliberately never prints headers or request bodies: the
-    /// `Authorization`, `Sudo`, and `X-GITEA-OTP` headers are assembled inside the client,
+    /// `Authorization`, `Sudo`, and `X-FORGEJO-OTP` headers are assembled inside the client,
     /// and a trace that cannot see them cannot leak them. URLs go through
     /// [`forge_core::http::redact::url`] so a `?token=` a user pasted into an endpoint is
     /// masked too.
@@ -311,8 +316,8 @@ impl Runtime {
         WebClient::new(&entry.url, &user_agent())
     }
 
-    /// The login `gea web` stores and looks up its session under. Web credentials are
-    /// login-scoped the same as API tokens, so a stray `$GITEA_TOKEN`-only environment (which
+    /// The login `fjo web` stores and looks up its session under. Web credentials are
+    /// login-scoped the same as API tokens, so a stray `$FORGEJO_TOKEN`-only environment (which
     /// leaves `login` unset) has nothing to key a web session on and must be told so, not guessed
     /// at.
     pub fn login(&self) -> Option<&str> {
@@ -366,9 +371,10 @@ impl Runtime {
     }
 }
 
-/// `gea/0.1.0 (gitea-api 1.27.3)`, so an instance's logs can attribute the traffic.
+/// `fjo/0.1.0 (forgejo-api 16.0.4)` or `gea/0.1.0 (gitea-api 1.27.3)`, so an instance's logs can
+/// attribute the traffic.
 pub fn user_agent() -> String {
-    format!("gea/{} (gitea-api {})", env!("CARGO_PKG_VERSION"), crate::spec_version())
+    format!("{TOOL}/{} ({FORGE_LOWER}-api {})", env!("CARGO_PKG_VERSION"), crate::spec_version())
 }
 
 /// `--no-retry` and `--max-retries` on top of the runtime's defaults.
@@ -397,7 +403,7 @@ fn client_host(
     git: &dyn GitCtx,
     env: &dyn Env,
 ) -> Result<(HostKey, Option<RepoContext>)> {
-    // An explicit `--host`/`$GEA_HOST`/`$GITEA_HOST` outranks anything resolution could find,
+    // An explicit `--host`/`$FJO_HOST`/`$FORGEJO_HOST` outranks anything resolution could find,
     // so there is nothing to learn from `git` — and no reason to spend three subprocesses on a
     // CI invocation that already named its host.
     if host_named_explicitly(globals, env) {
@@ -406,7 +412,7 @@ fn client_host(
     match resolve_repo(&resolve_options(globals), hosts, git, env) {
         Ok(ctx) => Ok((ctx.host.clone(), Some(ctx))),
         // No repository here: not a work tree, a remote on a host `hosts.toml` does not know, or
-        // two equally plausible remotes. None of those is fatal — `gea api user` and `gea repo
+        // two equally plausible remotes. None of those is fatal — `fjo api user` and `fjo repo
         // list` need no repository at all — so `active` still answers the host question.
         //
         // The error is dropped rather than reported because a command that *does* need the
@@ -419,7 +425,9 @@ fn client_host(
 
 /// Whether the user named a host outright, in either of the three places that count.
 fn host_named_explicitly(globals: &GlobalOpts, env: &dyn Env) -> bool {
-    globals.host.is_some() || env.get("GEA_HOST").is_some() || env.get("GITEA_HOST").is_some()
+    globals.host.is_some()
+        || env.get(concat!(forge_core::tool_upper!(), "_HOST")).is_some()
+        || env.get(concat!(forge_core::forge_upper!(), "_HOST")).is_some()
 }
 
 /// The resolution inputs, in one place, so [`client_host`] and [`Runtime::repo`] cannot ask
@@ -556,8 +564,10 @@ mod tests {
     #[test]
     fn a_token_source_names_the_place_not_the_secret() {
         assert_eq!(
-            describe_source(Some(&TokenSource::Env { var: "GITEA_TOKEN".to_owned() })),
-            "$GITEA_TOKEN"
+            describe_source(Some(&TokenSource::Env {
+                var: concat!(forge_core::forge_upper!(), "_TOKEN").to_owned()
+            })),
+            concat!("$", forge_core::forge_upper!(), "_TOKEN")
         );
         assert_eq!(describe_source(None), "none");
     }

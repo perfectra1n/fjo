@@ -210,10 +210,14 @@ pub fn args(taken: &BTreeSet<String>) -> Vec<Arg> {
 
     push(
         named(
-            Arg::new(HOST)
-                .value_name("HOST")
-                .action(ArgAction::Set)
-                .help("Forgejo server to use [env: FJO_HOST, FORGEJO_HOST]"),
+            Arg::new(HOST).value_name("HOST").action(ArgAction::Set).help(concat!(
+                forge_core::forge!(),
+                " server to use [env: ",
+                forge_core::tool_upper!(),
+                "_HOST, ",
+                forge_core::forge_upper!(),
+                "_HOST]"
+            )),
             "host",
             None,
             taken,
@@ -224,10 +228,13 @@ pub fn args(taken: &BTreeSet<String>) -> Vec<Arg> {
     );
 
     push(named(
-        Arg::new(LOGIN)
-            .value_name("USER")
-            .action(ArgAction::Set)
-            .help("Account to use on the selected host [env: FJO_USER, FORGEJO_USER]"),
+        Arg::new(LOGIN).value_name("USER").action(ArgAction::Set).help(concat!(
+            "Account to use on the selected host [env: ",
+            forge_core::tool_upper!(),
+            "_USER, ",
+            forge_core::forge_upper!(),
+            "_USER]"
+        )),
         "login",
         None,
         taken,
@@ -300,10 +307,11 @@ pub fn args(taken: &BTreeSet<String>) -> Vec<Arg> {
     ));
 
     push(named(
-        Arg::new(OTP)
-            .value_name("CODE")
-            .action(ArgAction::Set)
-            .help("Two-factor code, sent as X-FORGEJO-OTP"),
+        Arg::new(OTP).value_name("CODE").action(ArgAction::Set).help(concat!(
+            "Two-factor code, sent as X-",
+            forge_core::forge_upper!(),
+            "-OTP"
+        )),
         "otp",
         None,
         taken,
