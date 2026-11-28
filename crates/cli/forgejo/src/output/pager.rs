@@ -25,8 +25,10 @@ pub fn resolve(env: &dyn Env, term: &Term, config: Option<&str>) -> Option<Vec<S
         // inject terminal control sequences into machine-read output.
         return None;
     }
-    let raw =
-        env.var("FJO_PAGER").or_else(|| env.var("PAGER")).or_else(|| config.map(str::to_string))?;
+    let raw = env
+        .var(concat!(forge_core::tool_upper!(), "_PAGER"))
+        .or_else(|| env.var("PAGER"))
+        .or_else(|| config.map(str::to_string))?;
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "cat" {
         return None;
@@ -186,7 +188,9 @@ mod tests {
     /// shell profile.
     #[test]
     fn fjo_pager_wins_over_pager_wins_over_config() {
-        let env = MapEnv::new().with("FJO_PAGER", "moar").with("PAGER", "less");
+        let env = MapEnv::new()
+            .with(concat!(forge_core::tool_upper!(), "_PAGER"), "moar")
+            .with("PAGER", "less");
         assert_eq!(resolve(&env, &tty(), Some("bat")), Some(vec!["moar".into()]));
 
         let env = MapEnv::new().with("PAGER", "less");

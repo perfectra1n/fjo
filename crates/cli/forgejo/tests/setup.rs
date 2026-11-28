@@ -13,6 +13,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use assert_cmd::Command;
+use forge_core::identity::TOOL;
 use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
 
@@ -25,19 +26,19 @@ const PLANTED_TOKEN: &str = "f1cc0nly-planted-token-9d2b7a4e";
 /// `FJO_CREDENTIAL_STORE=file` is not laziness: without it these tests would probe the developer's
 /// login keyring, which is both slow and rude.
 fn cmd(dir: &Path) -> Command {
-    let mut c = Command::cargo_bin("fjo").expect("the fjo binary is built for its own tests");
-    c.env("FJO_CONFIG_DIR", dir)
-        .env("FJO_CREDENTIAL_STORE", "file")
-        .env("FJO_PROMPT_DISABLED", "1")
+    let mut c = Command::cargo_bin(TOOL).expect("the binary is built for its own tests");
+    c.env(concat!(forge_core::tool_upper!(), "_CONFIG_DIR"), dir)
+        .env(concat!(forge_core::tool_upper!(), "_CREDENTIAL_STORE"), "file")
+        .env(concat!(forge_core::tool_upper!(), "_PROMPT_DISABLED"), "1")
         .env("NO_COLOR", "1")
-        .env_remove("FJO_HOST")
-        .env_remove("FORGEJO_HOST")
-        .env_remove("FJO_TOKEN")
-        .env_remove("FORGEJO_TOKEN")
-        .env_remove("FJO_USER")
-        .env_remove("FORGEJO_USER")
+        .env_remove(concat!(forge_core::tool_upper!(), "_HOST"))
+        .env_remove(concat!(forge_core::forge_upper!(), "_HOST"))
+        .env_remove(concat!(forge_core::tool_upper!(), "_TOKEN"))
+        .env_remove(concat!(forge_core::forge_upper!(), "_TOKEN"))
+        .env_remove(concat!(forge_core::tool_upper!(), "_USER"))
+        .env_remove(concat!(forge_core::forge_upper!(), "_USER"))
         .env_remove("XDG_CONFIG_HOME")
-        .env_remove("FJO_FORCE_TTY")
+        .env_remove(concat!(forge_core::tool_upper!(), "_FORCE_TTY"))
         .env_remove("CLICOLOR_FORCE");
     c.timeout(Duration::from_secs(30));
     c
@@ -46,7 +47,7 @@ fn cmd(dir: &Path) -> Command {
 /// The same, but pretending stdout is an 80-column terminal, so the human renderers run.
 fn tty(dir: &Path) -> Command {
     let mut c = cmd(dir);
-    c.env("FJO_FORCE_TTY", "80");
+    c.env(concat!(forge_core::tool_upper!(), "_FORCE_TTY"), "80");
     c
 }
 
@@ -155,7 +156,7 @@ fn mode_of(path: &Path) -> u32 {
 fn auth_status_never_prints_the_token_on_either_stream() {
     let dir = tmp();
     with_file_token(dir.path());
-    let out = tty(dir.path()).args(["auth", "status"]).output().expect("fjo runs");
+    let out = tty(dir.path()).args(["auth", "status"]).output().expect("the binary runs");
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -174,7 +175,7 @@ fn auth_status_json_has_no_token_field_at_all() {
     let dir = tmp();
     with_file_token(dir.path());
     // Bare `--json` lists what can be selected. If a token were selectable it would be here.
-    let out = cmd(dir.path()).args(["auth", "status", "--json"]).output().expect("fjo runs");
+    let out = cmd(dir.path()).args(["auth", "status", "--json"]).output().expect("the binary runs");
     let listed = String::from_utf8_lossy(&out.stdout);
     for forbidden in ["token\n", "password", "secret"] {
         assert!(!listed.contains(forbidden), "{forbidden:?} is selectable:\n{listed}");
@@ -184,7 +185,7 @@ fn auth_status_json_has_no_token_field_at_all() {
     let out = cmd(dir.path())
         .args(["auth", "status", "--json", "host,login,token_source,authenticated"])
         .output()
-        .expect("fjo runs");
+        .expect("the binary runs");
     let json = String::from_utf8_lossy(&out.stdout);
     assert!(!json.contains(PLANTED_TOKEN), "{json}");
 }
@@ -207,7 +208,7 @@ fn hosts_toml_is_written_mode_0600_and_a_loose_file_is_repaired() {
     let out = cmd(dir.path())
         .args(["auth", "switch", "--host", "localhost:1", "--login", "perf3ct"])
         .output()
-        .expect("fjo runs");
+        .expect("the binary runs");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 
     assert_eq!(mode_of(&path), 0o600, "hosts.toml must not be readable by other accounts");
@@ -230,7 +231,7 @@ fn auth_status_reports_a_failure_but_exits_zero_under_json() {
     let out = cmd(dir.path())
         .args(["auth", "status", "--json", "host,login,authenticated,error"])
         .output()
-        .expect("fjo runs");
+        .expect("the binary runs");
     assert!(out.status.success(), "--json must exit 0; got {:?}", out.status.code());
     let json: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("valid JSON even on failure");
@@ -302,7 +303,7 @@ fn auth_status_reports_the_first_host_in_the_file_when_several_fail() {
     for (broken_first, expected) in [(false, 4), (true, 6)] {
         let dir = tmp();
         two_failing_hosts(dir.path(), broken_first);
-        let out = cmd(dir.path()).args(["auth", "status"]).output().expect("fjo runs");
+        let out = cmd(dir.path()).args(["auth", "status"]).output().expect("the binary runs");
         let stdout = String::from_utf8_lossy(&out.stdout);
 
         // (a) Stanza order follows the file, and each host opens exactly one stanza.
@@ -424,7 +425,7 @@ fn auth_status_reports_an_oauth_session_without_printing_it() {
     let out = cmd(dir.path())
         .args(["auth", "status", "--json", "credential_kind,expires_at,login"])
         .output()
-        .expect("fjo runs");
+        .expect("the binary runs");
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("oauth2"), "{stdout}");
@@ -490,7 +491,7 @@ fn auth_token_prints_exactly_the_token_when_piped() {
     let out = cmd(dir.path())
         .args(["auth", "token", "--host", "localhost:1"])
         .output()
-        .expect("fjo runs");
+        .expect("the binary runs");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout), PLANTED_TOKEN);
     // The scrollback warning is for terminals only; in a pipe it would corrupt nothing but it
@@ -507,7 +508,7 @@ fn setup_git_dry_run_shows_a_pasteable_git_config_command() {
     let out = cmd(dir.path())
         .args(["auth", "setup-git", "--host", "localhost:1", "--dry-run"])
         .output()
-        .expect("fjo runs");
+        .expect("the binary runs");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("credential.http://localhost:1.helper"), "{stdout}");
     assert!(stdout.contains("auth git-credential"), "{stdout}");
@@ -543,7 +544,7 @@ fn config_set_get_honours_per_host_overrides() {
         .success();
 
     let value = |args: &[&str]| -> String {
-        let out = cmd(dir.path()).args(args).output().expect("fjo runs");
+        let out = cmd(dir.path()).args(args).output().expect("the binary runs");
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     };
     assert_eq!(value(&["config", "get", "editor"]), "hx");
@@ -580,7 +581,11 @@ fn config_set_rejects_a_value_outside_a_keys_vocabulary() {
 fn an_alias_is_expanded_before_the_command_line_is_parsed() {
     let dir = tmp();
     cmd(dir.path()).args(["alias", "set", "shell", "completion fish"]).assert().success();
-    cmd(dir.path()).arg("shell").assert().success().stdout(contains("complete -c fjo"));
+    cmd(dir.path())
+        .arg("shell")
+        .assert()
+        .success()
+        .stdout(contains(concat!("complete -c ", forge_core::tool!())));
     // And a global flag before the alias must not stop it being found.
     cmd(dir.path()).args(["--color", "never", "shell"]).assert().success();
 }
@@ -594,8 +599,8 @@ fn an_alias_that_shadows_a_real_command_is_refused_by_name() {
         .args(["alias", "set", "pr", "pr list"])
         .assert()
         .code(2)
-        .stderr(contains("already a real fjo command"))
-        .stderr(contains("fjo pr --help"));
+        .stderr(contains(concat!("already a real ", forge_core::tool!(), " command")))
+        .stderr(contains(concat!(forge_core::tool!(), " pr --help")));
     cmd(dir.path()).args(["alias", "set", "raw", "api version"]).assert().code(2);
 }
 
@@ -625,7 +630,11 @@ fn a_hand_edited_alias_loop_fails_instead_of_hanging() {
 fn placeholders_consume_positionally_and_the_rest_is_appended() {
     let dir = tmp();
     cmd(dir.path()).args(["alias", "set", "shell", "completion $1"]).assert().success();
-    cmd(dir.path()).args(["shell", "fish"]).assert().success().stdout(contains("complete -c fjo"));
+    cmd(dir.path())
+        .args(["shell", "fish"])
+        .assert()
+        .success()
+        .stdout(contains(concat!("complete -c ", forge_core::tool!())));
     // A missing placeholder names the alias and how many arguments it wants, rather than sending
     // a literal `$1` on to the command.
     cmd(dir.path()).arg("shell").assert().code(2).stderr(contains("$1"));
@@ -645,7 +654,8 @@ fn alias_import_skips_what_it_cannot_use_and_keeps_the_rest() {
     )
     .expect("write");
 
-    let out = cmd(dir.path()).args(["alias", "import"]).arg(&file).output().expect("fjo runs");
+    let out =
+        cmd(dir.path()).args(["alias", "import"]).arg(&file).output().expect("the binary runs");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("skipped pr"),
@@ -658,7 +668,7 @@ fn alias_import_skips_what_it_cannot_use_and_keeps_the_rest() {
     let listed = cmd(dir.path())
         .args(["alias", "list", "--json", "name,expansion"])
         .output()
-        .expect("fjo runs");
+        .expect("the binary runs");
     let json: serde_json::Value = serde_json::from_slice(&listed.stdout).expect("valid JSON");
     assert_eq!(json.as_array().map(Vec::len), Some(1), "{json}");
     assert_eq!(json[0]["name"], serde_json::json!("mine"));
@@ -673,7 +683,7 @@ fn alias_import_skips_what_it_cannot_use_and_keeps_the_rest() {
 fn completion_covers_layers_one_and_three_and_admits_what_it_omits() {
     let dir = tmp();
     for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
-        let out = cmd(dir.path()).args(["completion", shell]).output().expect("fjo runs");
+        let out = cmd(dir.path()).args(["completion", shell]).output().expect("the binary runs");
         assert!(out.status.success(), "{shell}: {}", String::from_utf8_lossy(&out.stderr));
         let script = String::from_utf8_lossy(&out.stdout);
         for word in ["auth", "config", "alias", "status", "api", "raw"] {
@@ -685,7 +695,7 @@ fn completion_covers_layers_one_and_three_and_admits_what_it_omits() {
         .assert()
         .success()
         .stdout(contains("Individual raw operations are not included"))
-        .stdout(contains("fjo raw search"));
+        .stdout(contains(concat!(forge_core::tool!(), " raw search")));
 }
 
 /// Completions must be generatable with no configuration at all — it is the first thing a user
@@ -720,12 +730,13 @@ fn human_output_goldens() {
         &["config", "list", "--host", "git.example.org"][..],
         &["alias", "list"][..],
     ] {
-        let out = tty(dir.path()).args(args).output().expect("fjo runs");
-        report.push_str(&format!("== fjo {}\n", args.join(" ")));
+        let out = tty(dir.path()).args(args).output().expect("the binary runs");
+        report.push_str(&format!("== {TOOL} {}\n", args.join(" ")));
         report.push_str(&String::from_utf8_lossy(&out.stdout));
         report.push('\n');
     }
-    insta::assert_snapshot!(report);
+    // Named for the tool: both builds run this file, and their goldens differ.
+    insta::assert_snapshot!(concat!(forge_core::tool!(), "_human_output_goldens"), report);
 }
 
 /// The same three commands piped, which is the stable machine-readable contract: TSV with no
@@ -746,10 +757,10 @@ fn piped_output_goldens() {
         &["alias", "list"][..],
         &["auth", "status", "--json", "host,login,authenticated,scopes"][..],
     ] {
-        let out = cmd(dir.path()).args(args).output().expect("fjo runs");
-        report.push_str(&format!("== fjo {}\n", args.join(" ")));
+        let out = cmd(dir.path()).args(args).output().expect("the binary runs");
+        report.push_str(&format!("== {TOOL} {}\n", args.join(" ")));
         report.push_str(&String::from_utf8_lossy(&out.stdout));
         report.push('\n');
     }
-    insta::assert_snapshot!(report);
+    insta::assert_snapshot!(concat!(forge_core::tool!(), "_piped_output_goldens"), report);
 }

@@ -4,16 +4,16 @@
 //!
 //! There is no casing translation anywhere in this module, and no `--json-case` flag. `gh`
 //! prints camelCase because that is literally what GitHub's GraphQL API returns; its actual
-//! principle is "the field names are the API's field names". Gitea's REST API is
+//! principle is "the field names are the API's field names". Forgejo's REST API is
 //! snake_case, so applying `gh`'s principle here yields snake_case, and copying `gh`'s
 //! *output* instead would be cargo-culting.
 //!
 //! Two concrete consequences make this load-bearing rather than cosmetic:
 //!
 //! * One `--jq` expression has to work across all three layers. `--jq '.[].head.ref'` is
-//!   identical for `gea api`, `gea raw`, and `gea pr list`. Under camelCase, layer 1 would
+//!   identical for `fjo api`, `fjo raw`, and `fjo pr list`. Under camelCase, layer 1 would
 //!   pass `head_repo` straight through while layers 2 and 3 said `headRepo` — a permanent
-//!   trap, and every Gitea API doc snippet a user copies would be wrong.
+//!   trap, and every Forgejo API doc snippet a user copies would be wrong.
 //! * Any translation has to be *bijective* for `--json` to round-trip, and it is not:
 //!   `html_url` maps to `htmlUrl` or `htmlURL` depending on the acronym rule, `id` and `ID`
 //!   collide, and `ssh_url` vs `sshUrl` vs `sSHUrl` is a bug farm. Zero translation, zero
@@ -32,7 +32,7 @@ use super::tty::Term;
 /// One selectable top-level field.
 ///
 /// Field metadata is passed **by reference** rather than through a trait implemented on
-/// generated types, so this module has no dependency on `gitea-model` or the generated
+/// generated types, so this module has no dependency on `forgejo-model` or the generated
 /// field tables. `xtask`'s `emit::fields` will later emit
 /// `static FIELDS_PULL_REQUEST: &[FieldSpec]` tables matching this exact shape, plus a
 /// sorted `OP_FIELDS` index for binary-search lookup; nothing here changes when it does.
@@ -100,7 +100,7 @@ pub enum Selection {
 ///
 /// The command layer calls this **before** it touches the network, and prints the listing (or
 /// the unknown-field error) without constructing a client. That is a contract, not an
-/// optimization: `gea pr list --json` answers "what can I select?", and that question needs
+/// optimization: `fjo pr list --json` answers "what can I select?", and that question needs
 /// neither credentials nor connectivity. A user exploring an API they are not yet
 /// authenticated against must not be told to log in first, and a user on a plane must still
 /// be able to read the field list.
@@ -192,7 +192,7 @@ fn levenshtein(a: &str, b: &str) -> usize {
 /// that stdout + exit 0 makes the obvious pipeline work:
 ///
 /// ```text
-/// gea pr list --json | fzf --multi | paste -sd,
+/// fjo pr list --json | fzf --multi | paste -sd,
 /// ```
 ///
 /// With `gh`'s behavior that pipeline gets an empty stdin and a non-zero status, and a `set -e`

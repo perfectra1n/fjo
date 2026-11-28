@@ -5,7 +5,7 @@
 //! `-f/--raw-field` is the **string** form and `-F/--field` is the **typed** form. Read as
 //! English that is inverted — "raw" sounds like the one that gets special treatment, and the
 //! capital letter looks like the emphatic version of the lowercase one. It is nonetheless
-//! exactly what `gh api` does, and anyone reaching for `gea api` has `gh api` in their
+//! exactly what `gh api` does, and anyone reaching for `fjo api` has `gh api` in their
 //! fingers. Matching a confusing convention beats being the only tool where a copied command
 //! line silently sends `"true"` instead of `true`.
 //!

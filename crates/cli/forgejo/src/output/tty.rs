@@ -154,8 +154,11 @@ enum ForceTty {
     Plain,
 }
 
+/// The variable itself: `FJO_FORCE_TTY` or `GEA_FORCE_TTY`.
+const FORCE_TTY: &str = concat!(forge_core::tool_upper!(), "_FORCE_TTY");
+
 fn force_tty(env: &dyn Env) -> Option<ForceTty> {
-    let raw = env.var("FJO_FORCE_TTY")?;
+    let raw = env.var(FORCE_TTY)?;
     let v = raw.trim();
     if v.is_empty() {
         // An empty value is treated as unset, so `FJO_FORCE_TTY=` in a wrapper script does
@@ -231,7 +234,7 @@ mod tests {
     /// terminal and goldens differ per machine.
     #[test]
     fn force_tty_integer_is_an_absolute_width() {
-        let t = Term::detect_with(&MapEnv::new().with("FJO_FORCE_TTY", "100"), false, Some(37));
+        let t = Term::detect_with(&MapEnv::new().with(FORCE_TTY, "100"), false, Some(37));
         assert!(t.tty);
         assert_eq!(t.width, 100);
     }
@@ -240,10 +243,10 @@ mod tests {
     /// a lenient number parser, silently turning "80% of my window" into "80 columns".
     #[test]
     fn force_tty_percent_is_relative_to_the_real_width() {
-        let env = MapEnv::new().with("FJO_FORCE_TTY", "50%");
+        let env = MapEnv::new().with(FORCE_TTY, "50%");
         assert_eq!(Term::detect_with(&env, false, Some(200)).width, 100);
         // and it must not be confused with the absolute form
-        let env = MapEnv::new().with("FJO_FORCE_TTY", "80%");
+        let env = MapEnv::new().with(FORCE_TTY, "80%");
         assert_eq!(Term::detect_with(&env, false, Some(100)).width, 80);
     }
 
@@ -252,7 +255,7 @@ mod tests {
     #[test]
     fn force_tty_other_value_forces_without_touching_width() {
         for v in ["true", "yes", "always"] {
-            let t = Term::detect_with(&MapEnv::new().with("FJO_FORCE_TTY", v), false, Some(42));
+            let t = Term::detect_with(&MapEnv::new().with(FORCE_TTY, v), false, Some(42));
             assert!(t.tty, "{v} should force TTY");
             assert_eq!(t.width, 42, "{v} must not override width");
         }
@@ -263,7 +266,7 @@ mod tests {
     /// against `GH_FORCE_TTY` must not change meaning here.
     #[test]
     fn force_tty_one_is_a_width_not_a_boolean() {
-        let t = Term::detect_with(&MapEnv::new().with("FJO_FORCE_TTY", "1"), false, Some(42));
+        let t = Term::detect_with(&MapEnv::new().with(FORCE_TTY, "1"), false, Some(42));
         assert!(t.tty);
         assert_eq!(t.width, 1);
     }
@@ -272,7 +275,7 @@ mod tests {
     /// forcing padded output into a pipe and breaking `cut -f2`.
     #[test]
     fn force_tty_empty_is_unset() {
-        let t = Term::detect_with(&MapEnv::new().with("FJO_FORCE_TTY", ""), false, Some(42));
+        let t = Term::detect_with(&MapEnv::new().with(FORCE_TTY, ""), false, Some(42));
         assert!(!t.tty);
     }
 
@@ -346,9 +349,9 @@ mod tests {
     /// column-shrinking arithmetic divide by zero.
     #[test]
     fn width_is_never_zero() {
-        let env = MapEnv::new().with("FJO_FORCE_TTY", "0");
+        let env = MapEnv::new().with(FORCE_TTY, "0");
         assert_eq!(Term::detect_with(&env, false, None).width, 1);
-        let env = MapEnv::new().with("FJO_FORCE_TTY", "1%");
+        let env = MapEnv::new().with(FORCE_TTY, "1%");
         assert!(Term::detect_with(&env, false, Some(10)).width >= 1);
     }
 }

@@ -62,7 +62,7 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
             })?;
             Ok(Value::String(color::paint(ctx.term, style, &to_text(&args[1]))))
         }
-        // Two arities. One argument is `gea`'s own form: look the value up in the state →
+        // Two arities. One argument is `fjo`'s own form: look the value up in the state →
         // color map. Two arguments is `gh`'s form (`autocolor "green" .x`), accepted so a
         // template copied from `gh` keeps working rather than failing on an arity check.
         "autocolor" => {
@@ -267,7 +267,7 @@ fn format_verb(verb: char, arg: &Value, line: usize) -> Result<String, Error> {
             .map(|f| format!("{f:.6}"))
             .ok_or_else(|| verb_mismatch(verb, "a number", arg, line)),
         // A double-quoted, escaped string. `serde_json`'s string encoder produces JSON escapes,
-        // which agree with Go's `%q` for everything a Gitea response can contain. Applied to
+        // which agree with Go's `%q` for everything a Forgejo response can contain. Applied to
         // the value's *text* form rather than to the raw value, because Go's `%q` on an integer
         // prints the character with that code point — a trap nobody wants in a template.
         'q' => Ok(serde_json::to_string(&Value::String(to_text(arg)))
@@ -280,7 +280,7 @@ fn verb_mismatch(verb: char, wanted: &str, arg: &Value, line: usize) -> Error {
     template_err(line, format!("printf `%{verb}` needs {wanted}, got {arg}"))
 }
 
-/// Accept a JSON integer, an integral float, or a numeric string. Gitea sends `int64` for
+/// Accept a JSON integer, an integral float, or a numeric string. Forgejo sends `int64` for
 /// every id, but a projected or `--jq`-reshaped document can legitimately carry `"42"`.
 fn as_i64(v: &Value) -> Option<i64> {
     v.as_i64()
@@ -316,13 +316,13 @@ pub const LAYOUTS: &[(&str, &str)] = &[
 
 /// Format an RFC 3339 timestamp with one of [`LAYOUTS`], rendered in `tz`.
 ///
-/// Rendering in the **local** zone is deliberate. Gitea marshals timestamps in the
+/// Rendering in the **local** zone is deliberate. Forgejo marshals timestamps in the
 /// *server's* configured offset, so echoing the input offset back would show a human a wall
 /// clock from a machine they have never seen. `RFC3339` still carries the offset, so nothing
 /// is lost for machine consumers.
 ///
 /// An unset or unparseable timestamp renders as the empty string. Go's zero time
-/// (`0001-01-01T00:00:00Z`) is what Gitea sends for `merged_at` on an unmerged pull request;
+/// (`0001-01-01T00:00:00Z`) is what Forgejo sends for `merged_at` on an unmerged pull request;
 /// formatting it would put a year-1 date in a table.
 pub fn timefmt_in(layout: &str, value: &str, tz: &TimeZone, line: usize) -> Result<String, Error> {
     let fmt = LAYOUTS.iter().find(|(go, _)| *go == layout).map(|(_, f)| *f).ok_or_else(|| {
@@ -360,7 +360,7 @@ pub fn timeago(value: &str) -> String {
 /// | < 365 days | `N months ago` |
 /// | otherwise | `N years ago` |
 ///
-/// Future instants are rendered as `in …` rather than as a negative age: Gitea can return a
+/// Future instants are rendered as `in …` rather than as a negative age: Forgejo can return a
 /// timestamp slightly ahead of the client's clock, and `-1 minutes ago` looks like a bug.
 ///
 /// `now` is a parameter rather than being read inside, so this is testable without a clock
@@ -387,7 +387,7 @@ fn plural(n: u64, unit: &str) -> String {
 
 /// Parse an RFC 3339 timestamp, returning `None` for anything unusable.
 ///
-/// "Unusable" includes Go's zero time and the unix epoch, both of which Gitea uses to mean
+/// "Unusable" includes Go's zero time and the unix epoch, both of which Forgejo uses to mean
 /// "unset" — the check is [`Timestamp::is_unset`], so templates and the typed models agree on
 /// what counts as absent.
 fn parse_timestamp(value: &str) -> Option<Timestamp> {

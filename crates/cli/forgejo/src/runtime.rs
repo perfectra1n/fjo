@@ -49,6 +49,7 @@ use crate::exit;
 use crate::global::GlobalOpts;
 use crate::oauth_refresh;
 use crate::output::Term;
+use forge_core::identity::{FORGE_LOWER, TOOL};
 
 /// The process environment, as a `'static` so [`Credentials`] and [`resolve_repo`] can both
 /// borrow it for the life of the program.
@@ -91,9 +92,13 @@ impl Runtime {
             // One line, because the renderer restates a `Usage` message as both the headline and
             // the `problem:` fact; a paragraph here would be printed twice.
             return Err(Error::new(ErrorKind::Usage(
-                "--insecure-skip-tls-verify is not supported by this build; add the instance's \
-                 CA certificate to your operating system trust store instead, which fjo reads"
-                    .to_owned(),
+                concat!(
+                    "--insecure-skip-tls-verify is not supported by this build; add the instance's \
+                     CA certificate to your operating system trust store instead, which ",
+                    forge_core::tool!(),
+                    " reads"
+                )
+                .to_owned(),
             )));
         }
 
@@ -366,9 +371,10 @@ impl Runtime {
     }
 }
 
-/// `fjo/0.1.0 (forgejo-api 16.0.4)`, so an instance's logs can attribute the traffic.
+/// `fjo/0.1.0 (forgejo-api 16.0.4)` or `gea/0.1.0 (gitea-api 1.27.3)`, so an instance's logs can
+/// attribute the traffic.
 pub fn user_agent() -> String {
-    format!("fjo/{} (forgejo-api {})", env!("CARGO_PKG_VERSION"), crate::spec_version())
+    format!("{TOOL}/{} ({FORGE_LOWER}-api {})", env!("CARGO_PKG_VERSION"), crate::spec_version())
 }
 
 /// `--no-retry` and `--max-retries` on top of the runtime's defaults.
@@ -419,7 +425,9 @@ fn client_host(
 
 /// Whether the user named a host outright, in either of the three places that count.
 fn host_named_explicitly(globals: &GlobalOpts, env: &dyn Env) -> bool {
-    globals.host.is_some() || env.get("FJO_HOST").is_some() || env.get("FORGEJO_HOST").is_some()
+    globals.host.is_some()
+        || env.get(concat!(forge_core::tool_upper!(), "_HOST")).is_some()
+        || env.get(concat!(forge_core::forge_upper!(), "_HOST")).is_some()
 }
 
 /// The resolution inputs, in one place, so [`client_host`] and [`Runtime::repo`] cannot ask
@@ -556,8 +564,10 @@ mod tests {
     #[test]
     fn a_token_source_names_the_place_not_the_secret() {
         assert_eq!(
-            describe_source(Some(&TokenSource::Env { var: "FORGEJO_TOKEN".to_owned() })),
-            "$FORGEJO_TOKEN"
+            describe_source(Some(&TokenSource::Env {
+                var: concat!(forge_core::forge_upper!(), "_TOKEN").to_owned()
+            })),
+            concat!("$", forge_core::forge_upper!(), "_TOKEN")
         );
         assert_eq!(describe_source(None), "none");
     }

@@ -33,6 +33,7 @@ use crate::api::fields::{self, Typing};
 use crate::global::GlobalOpts;
 use crate::output::{Filter, Pipeline, Template};
 use crate::runtime::Runtime;
+use forge_core::identity::TOOL;
 
 const ID_RAW_FIELD: &str = "web-raw-field";
 const ID_FIELD: &str = "web-field";
@@ -47,14 +48,25 @@ const EXPIRY_WARNING: jiff::SignedDuration = jiff::SignedDuration::from_hours(72
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
 pub struct WebArgs {
-    /// `[METHOD] PATH` — the method is optional and may be given here or with `-X`.
-    ///
-    /// Accepting it positionally is a deviation from `fjo api`, which takes `-X` only. It is
-    /// deliberate: these routes are transcribed from a browser's network tab or from a `curl`
-    /// line, where the method leads, and `fjo web POST owner/repo/projects/3/12/move` is how
-    /// everyone writes it down. A leading word is treated as a method only when it IS one, so a
-    /// path can never be mistaken for one.
-    #[arg(value_name = "[METHOD] PATH", num_args = 1..=2, required = true)]
+    // The long help names the tool, so it is an attribute and not a doc comment: clap reads a
+    // doc comment as a literal and cannot splice a name into it.
+    #[arg(
+        value_name = "[METHOD] PATH",
+        num_args = 1..=2,
+        required = true,
+        help = "`[METHOD] PATH` — the method is optional and may be given here or with `-X`",
+        long_help = concat!(
+            "`[METHOD] PATH` — the method is optional and may be given here or with `-X`.\n\n",
+            "Accepting it positionally is a deviation from `",
+            forge_core::tool!(),
+            " api`, which takes `-X` only. It is deliberate: these routes are transcribed from a \
+             browser's network tab or from a `curl` line, where the method leads, and `",
+            forge_core::tool!(),
+            " web POST owner/repo/projects/3/12/move` is how everyone writes it down. A leading \
+             word is treated as a method only when it IS one, so a path can never be mistaken \
+             for one."
+        )
+    )]
     pub target: Vec<String>,
 
     /// HTTP method; inferred as GET, or POST when any field is given
@@ -82,18 +94,20 @@ pub struct WebArgs {
     pub include: bool,
 }
 
-const LONG_ABOUT: &str = "\
-Call a route under the instance's web root, with a signed-in session.
-
-For the parts of Forgejo that have no REST API -- project boards above all.
-These routes are undocumented and unversioned, and a token will not work on
-them: Forgejo answers one with the same redirect it gives a signed-out
-request. Sign in first with `fjo auth login --with-password`.
-
-Prefer `fjo api` whenever the endpoint exists there.
-
-  fjo web GET  myorg/myrepo/projects/3
-  fjo web POST myorg/myrepo/projects/3/12/move --input cards.json";
+#[rustfmt::skip]
+const LONG_ABOUT: &str = concat!(
+    "Call a route under the instance's web root, with a signed-in session.\n",
+    "\n",
+    "For the parts of ", forge_core::forge!(), " that have no REST API -- project boards above all.\n",
+    "These routes are undocumented and unversioned, and a token will not work on\n",
+    "them: ", forge_core::forge!(), " answers one with the same redirect it gives a signed-out\n",
+    "request. Sign in first with `", forge_core::tool!(), " auth login --with-password`.\n",
+    "\n",
+    "Prefer `", forge_core::tool!(), " api` whenever the endpoint exists there.\n",
+    "\n",
+    "  ", forge_core::tool!(), " web GET  myorg/myrepo/projects/3\n",
+    "  ", forge_core::tool!(), " web POST myorg/myrepo/projects/3/12/move --input cards.json",
+);
 
 /// The methods recognised in the leading position.
 ///
@@ -109,7 +123,7 @@ impl WebArgs {
                 if METHODS.contains(&one.to_ascii_uppercase().as_str()) {
                     return Err(usage(format!(
                         "{one} is an HTTP method, not a path. Give the path too, as in \
-                         `fjo web {one} owner/repo/projects/3`."
+                         `{TOOL} web {one} owner/repo/projects/3`."
                     )));
                 }
                 Ok((None, one.clone()))
@@ -118,14 +132,17 @@ impl WebArgs {
                 let m = first.to_ascii_uppercase();
                 if !METHODS.contains(&m.as_str()) {
                     return Err(usage(format!(
-                        "{first} is not an HTTP method. Write `fjo web <METHOD> <PATH>`, or give \
+                        "{first} is not an HTTP method. Write `{TOOL} web <METHOD> <PATH>`, or give \
                          the path alone."
                     )));
                 }
                 Ok((Some(m), second.clone()))
             }
             // clap enforces 1..=2, so this is unreachable in practice; an error beats a panic.
-            _ => Err(usage("fjo web takes a path, optionally preceded by an HTTP method")),
+            _ => Err(usage(concat!(
+                forge_core::tool!(),
+                " web takes a path, optionally preceded by an HTTP method"
+            ))),
         }
     }
 }
@@ -186,8 +203,8 @@ async fn execute(
 /// One authenticated web request, with the whole session lifecycle around it.
 ///
 /// This is the single implementation of the mint/retry/persist rule described in the module
-/// comment, and both `fjo web` and `fjo project` go through it. Two copies of a retry rule are
-/// two places for it to drift, and that rule *is* the reliability story.
+/// comment, and every web request goes through it. Two copies of a retry rule are two places
+/// for it to drift, and that rule *is* the reliability story.
 pub(crate) async fn request(
     rt: &mut Runtime,
     method: Method,
@@ -260,7 +277,7 @@ async fn send(
 fn warn_if_expiring(cred: &WebCredential) {
     if cred.is_expiring(EXPIRY_WARNING, jiff::Timestamp::now()) {
         eprintln!(
-            "warning: the web session for {} lapses on {}; renew it with `fjo auth login \
+            "warning: the web session for {} lapses on {}; renew it with `{TOOL} auth login \
              --with-password`",
             cred.user,
             cred.remember_expires_at.strftime("%Y-%m-%d")
@@ -434,7 +451,7 @@ mod tests {
     #[test]
     fn a_method_alone_is_refused_with_the_shape_to_use() {
         let err = args(&["POST"]).split().expect_err("refuses");
-        assert!(err.to_string().contains("fjo web POST"), "{err}");
+        assert!(err.to_string().contains(concat!(forge_core::tool!(), " web POST")), "{err}");
     }
 
     #[test]

@@ -13,7 +13,7 @@
 //!   `fjo raw --help`, one full command for `fjo raw repo create-pull-request`.
 //! * Everything else goes through the small derive tree.
 //!
-//! Both roots carry the same global flags, from [`fjo::global`]. Layer 2's root is built here
+//! Both roots carry the same global flags, from [`cli::global`]. Layer 2's root is built here
 //! rather than by [`forge_raw::build`] for exactly that reason: the globals belong to the binary,
 //! and hanging the `raw` subtree off our own root is how they reach it.
 
@@ -30,11 +30,18 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use fjo::exit::{self, Fail};
-use fjo::global::{self, GlobalOpts};
-use fjo::{ABOUT, LONG_ABOUT};
+use cli::exit::{self, Fail};
+use cli::global::{self, GlobalOpts};
+use cli::{ABOUT, LONG_ABOUT};
 use forge_client::meta::OPS;
 use forge_client::meta_types::lookup;
+use forge_core::identity::TOOL;
+
+// This package's own library, under one name in both builds.
+#[cfg(feature = "forgejo")]
+use fjo as cli;
+#[cfg(feature = "gitea")]
+use gea as cli;
 
 fn main() -> ExitCode {
     reset_sigpipe();
@@ -66,7 +73,12 @@ fn reset_sigpipe() {
 fn reset_sigpipe() {}
 
 #[derive(Parser)]
-#[command(name = "fjo", about = ABOUT, long_about = LONG_ABOUT, disable_help_subcommand = true)]
+#[command(
+    name = forge_core::tool!(),
+    about = ABOUT,
+    long_about = LONG_ABOUT,
+    disable_help_subcommand = true
+)]
 struct Cli {
     #[command(subcommand)]
     command: Cmd,
@@ -74,23 +86,33 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Call any Forgejo REST endpoint by path
-    #[command(long_about = API_LONG_ABOUT)]
-    Api(fjo::api::ApiArgs),
+    // The help of these three names the forge, so it is spelled with `concat!` in an attribute
+    // instead of a doc comment: clap reads a doc comment as a literal and cannot splice a name
+    // into it.
+    #[command(
+        about = concat!("Call any ", forge_core::forge!(), " REST endpoint by path"),
+        long_about = API_LONG_ABOUT
+    )]
+    Api(cli::api::ApiArgs),
 
     /// Call a route under the instance's web root, with a signed-in session
-    ///
-    /// Layer 0: for the parts of Forgejo that have no REST API at all. Listed after `api`
-    /// because it is the rarer answer -- anything reachable under `/api/v1` should go there.
-    Web(fjo::web::WebArgs),
+    #[command(long_about = concat!(
+        "Call a route under the instance's web root, with a signed-in session\n\n",
+        "Layer 0: for the parts of ",
+        forge_core::forge!(),
+        " that have no REST API at all. Listed after `api` because it is the rarer answer -- \
+         anything reachable under `/api/v1` should go there."
+    ))]
+    Web(cli::web::WebArgs),
 
-    /// Call any Forgejo API operation directly
-    ///
-    /// Present so that `fjo --help` lists it. Real `fjo raw …` invocations never reach here:
-    /// `peek` diverts them to the layer-2 root before this tree is built. The variant still
-    /// forwards rather than panicking, so a shape `peek` has not thought of degrades to a
-    /// slightly slower correct answer instead of a crash.
-    #[command(disable_help_flag = true)]
+    // Present so that `fjo --help` lists it. Real `fjo raw …` invocations never reach here:
+    // `peek` diverts them to the layer-2 root before this tree is built. The variant still
+    // forwards rather than panicking, so a shape `peek` has not thought of degrades to a
+    // slightly slower correct answer instead of a crash.
+    #[command(
+        about = concat!("Call any ", forge_core::forge!(), " API operation directly"),
+        disable_help_flag = true
+    )]
     Raw {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
         rest: Vec<OsString>,
@@ -99,31 +121,33 @@ enum Cmd {
     /// The layer-3 groups, flattened in so that `fjo pr` sits beside `fjo api` rather than
     /// under a wrapper noun.
     #[command(flatten)]
-    Porcelain(fjo::cmd::Porcelain),
+    Porcelain(cli::cmd::Porcelain),
 }
 
-const API_LONG_ABOUT: &str = "\
-Call any Forgejo REST endpoint by path.
-
-The endpoint is a path relative to /api/v1; a leading slash is optional and an /api/v1 prefix is
-accepted and not doubled. {owner}, {repo}, and {branch} are filled in from the resolved
-repository.
-
--f/--raw-field sends strings. -F/--field sends
-JSON types and reads a file when the value starts with @ (@- is stdin).
-
-  fjo api version
-  fjo api user --jq .login
-  fjo api 'repos/{owner}/{repo}/pulls' --paginate --jq '.[].number'
-  fjo api -X POST -f title=hi -F draft=true 'repos/{owner}/{repo}/issues'
-  fjo api -i repos/o/r";
+#[rustfmt::skip]
+const API_LONG_ABOUT: &str = concat!(
+    "Call any ", forge_core::forge!(), " REST endpoint by path.\n",
+    "\n",
+    "The endpoint is a path relative to /api/v1; a leading slash is optional and an /api/v1 prefix is\n",
+    "accepted and not doubled. {owner}, {repo}, and {branch} are filled in from the resolved\n",
+    "repository.\n",
+    "\n",
+    "-f/--raw-field sends strings. -F/--field sends\n",
+    "JSON types and reads a file when the value starts with @ (@- is stdin).\n",
+    "\n",
+    "  ", forge_core::tool!(), " api version\n",
+    "  ", forge_core::tool!(), " api user --jq .login\n",
+    "  ", forge_core::tool!(), " api 'repos/{owner}/{repo}/pulls' --paginate --jq '.[].number'\n",
+    "  ", forge_core::tool!(), " api -X POST -f title=hi -F draft=true 'repos/{owner}/{repo}/issues'\n",
+    "  ", forge_core::tool!(), " api -i repos/o/r",
+);
 
 fn dispatch(argv: &[OsString]) -> Result<(), Fail> {
     // User aliases are expanded **before** either parse phase, because `fjo prs` is not a
     // subcommand either root knows about — the alias table is only readable once `config.toml`
     // has been. Returns `argv` unchanged, and reads nothing, when the first command word is not an
-    // alias. See `fjo::cmd::alias`.
-    let expanded = fjo::cmd::alias::expand(argv).map_err(Fail::from)?;
+    // alias. See `cli::cmd::alias`.
+    let expanded = cli::cmd::alias::expand(argv).map_err(Fail::from)?;
     let argv: &[OsString] = &expanded;
 
     // Nanoseconds, no allocation, and no layer-2 `Command` for anything that is not layer 2.
@@ -132,7 +156,7 @@ fn dispatch(argv: &[OsString]) -> Result<(), Fail> {
     }
 
     let root = global::augment(
-        Cli::command().version(fjo::version_string()),
+        Cli::command().version(cli::version_string()),
         &std::collections::BTreeSet::new(),
     )
     .arg(remote_nudge_arg());
@@ -154,7 +178,7 @@ fn dispatch(argv: &[OsString]) -> Result<(), Fail> {
         Cmd::Api(args) => {
             let sub = matches.subcommand_matches("api").expect("clap matched `api`");
             let globals = GlobalOpts::from_chain(&[sub, &matches]);
-            fjo::api::run(&globals, &args, sub).map_err(Fail::from)
+            cli::api::run(&globals, &args, sub).map_err(Fail::from)
         }
         Cmd::Web(args) => {
             // No `expect`: clap having matched `web` to reach this arm is true but not worth a
@@ -163,11 +187,11 @@ fn dispatch(argv: &[OsString]) -> Result<(), Fail> {
             match matches.subcommand_matches("web") {
                 Some(sub) => {
                     let globals = GlobalOpts::from_chain(&[sub, &matches]);
-                    fjo::web::run(&globals, &args, sub).map_err(Fail::from)
+                    cli::web::run(&globals, &args, sub).map_err(Fail::from)
                 }
                 None => {
                     let globals = GlobalOpts::from_chain(&[&matches]);
-                    fjo::web::run(&globals, &args, &matches).map_err(Fail::from)
+                    cli::web::run(&globals, &args, &matches).map_err(Fail::from)
                 }
             }
         }
@@ -191,9 +215,9 @@ fn dispatch(argv: &[OsString]) -> Result<(), Fail> {
 
 // --------------------------------------------------------------------------- the --remote nudge
 
-/// Id of the hidden root-level `--remote`. Prefixed like [`fjo::global`]'s so it cannot collide
+/// Id of the hidden root-level `--remote`. Prefixed like [`cli::global`]'s so it cannot collide
 /// with a generated layer-2 id.
-const REMOTE_NUDGE: &str = "fjo:remote-nudge";
+const REMOTE_NUDGE: &str = concat!(forge_core::tool!(), ":remote-nudge");
 
 /// The hidden `--remote`, **deliberately not `.global(true)`**.
 ///
@@ -203,7 +227,7 @@ const REMOTE_NUDGE: &str = "fjo:remote-nudge";
 /// `owner/name`. Those are different enough that a `tea` user typing `--remote origin` deserves to
 /// be told so rather than left with clap's "a similar argument exists: --repo".
 ///
-/// The obvious implementation — put `--remote` in [`fjo::global::args`] alongside `--repo` — is a
+/// The obvious implementation — put `--remote` in [`cli::global::args`] alongside `--repo` — is a
 /// **crash**. Every global there is `.global(true)`, which propagates it into every subcommand, and
 /// clap answers a duplicate long name with a `panic!`, not an error. `--remote` already exists,
 /// with its real meaning of a git remote, on three commands:
@@ -240,8 +264,8 @@ fn remote_nudge(given: Option<&str>) -> forge_core::Error {
     let example = named.map(|g| format!(" (you gave {g:?}, which is a git remote name)"));
     forge_core::Error::new(forge_core::ErrorKind::Usage(format!(
         "--remote is not supported here{}. -R/--repo takes owner/name, for example \
-         `fjo -R myorg/myrepo pr list`. To select a remote for this checkout, run \
-         `fjo repo set-default`. --remote is available on pr create, repo create, and repo fork.",
+         `{TOOL} -R myorg/myrepo pr list`. To select a remote for this checkout, run \
+         `{TOOL} repo set-default`. --remote is available on pr create, repo create, and repo fork.",
         example.unwrap_or_default()
     )))
 }
@@ -264,9 +288,9 @@ fn is_unknown_remote(e: &clap::Error) -> bool {
 
 /// Build the layer-2 root and run whatever it parsed.
 fn layer2(argv: &[OsString], group: Option<&str>, leaf: Option<&str>) -> Result<(), Fail> {
-    // The root is built by `fjo::raw::root` so that the 506-operation smoke test builds exactly
+    // The root is built by `cli::raw::root` so that the 506-operation smoke test builds exactly
     // what runs here — see the comment there on why a duplicate flag name would be a panic.
-    let matches = fjo::raw::root(group, leaf).try_get_matches_from(argv)?;
+    let matches = cli::raw::root(group, leaf).try_get_matches_from(argv)?;
     let raw_matches = matches
         .subcommand_matches("raw")
         .or_else(|| matches.subcommand_matches("x"))
@@ -290,14 +314,14 @@ fn layer2(argv: &[OsString], group: Option<&str>, leaf: Option<&str>) -> Result<
         // `lookup::op`'s binary search assumes, which is worth naming rather than unwrapping.
         forge_core::Error::new(forge_core::ErrorKind::Usage(format!(
             "`{group_name} {command_name}` parsed but is not in the operation table; \
-             this is a bug in fjo — please report it"
+             this is a bug in {TOOL} — please report it"
         )))
     })?;
 
     // Globals may appear at any of four depths: `fjo --host x raw repo get`,
     // `fjo raw --host x repo get`, `fjo raw repo --host x get`, `fjo raw repo get --host x`.
     let globals = GlobalOpts::from_chain(&[leaf_matches, group_matches, raw_matches, &matches]);
-    fjo::raw::run(&globals, op, leaf_matches).map_err(Fail::from)
+    cli::raw::run(&globals, op, leaf_matches).map_err(Fail::from)
 }
 
 /// `fjo raw search <words>`: the answer to "506 commands are undiscoverable".
@@ -397,7 +421,7 @@ mod tests {
     #[test]
     fn the_tea_aliases_are_not_subcommands_of_the_root() {
         let root = root();
-        for (name, _) in fjo::cmd::alias::BUILTIN {
+        for (name, _) in cli::cmd::alias::BUILTIN {
             assert!(
                 !root.get_subcommands().any(|c| c.get_name() == *name),
                 "{name} must stay an argv-level alias, not a clap subcommand"
@@ -410,7 +434,7 @@ mod tests {
     #[test]
     fn every_tea_alias_expands_to_something_the_root_accepts() {
         let root = root();
-        for (name, expansion) in fjo::cmd::alias::BUILTIN {
+        for (name, expansion) in cli::cmd::alias::BUILTIN {
             let mut argv = vec!["fjo".to_owned()];
             argv.extend(expansion.split_whitespace().map(str::to_owned));
             argv.push("--help".to_owned());

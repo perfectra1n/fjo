@@ -9,7 +9,7 @@
 //!
 //! One deviation is worth naming. [`Next::Url`] asks for the server's `Link: rel="next"` to be
 //! followed verbatim, and `Client` has no public exit that sends to an absolute URL, so this
-//! walk advances by page number instead. Gitea's next links are exactly `?page=N&limit=M`, so
+//! walk advances by page number instead. Forgejo's next links are exactly `?page=N&limit=M`, so
 //! for this API the two are the same request; the difference would only matter for a
 //! cursor-style link, which the API does not emit. The alternative — hand-rolling a second
 //! pagination loop with its own termination rules — is the failure mode that actually loses
@@ -104,7 +104,7 @@ mod tests {
         format!("[{}]", items.join(","))
     }
 
-    /// The highest-consequence silent bug in the tool, at layer 1: Gitea clamps the requested
+    /// The highest-consequence silent bug in the tool, at layer 1: Forgejo clamps the requested
     /// `limit` to `max_response_items`, so a page shorter than what we asked for is **not**
     /// evidence that it is the last page. Terminating on that would drop everything past the
     /// clamp. Here the server clamps 100 to 50 across three pages and we must see all 120

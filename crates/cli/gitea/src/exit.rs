@@ -6,7 +6,7 @@
 //!    mapping here. The table is documented in `docs/output.md` and scripts written against
 //!    `gh` depend on 0/1/2/4 agreeing with it; two mappings would drift the moment a variant
 //!    was added.
-//! 2. **A broken pipe is success.** `gea pr list | head -1` closes stdout under us on
+//! 2. **A broken pipe is success.** `fjo pr list | head -1` closes stdout under us on
 //!    purpose. Combined with restoring `SIGPIPE` in `main`, this is what makes that idiom
 //!    silent instead of a panic and a non-zero status.
 
@@ -15,6 +15,7 @@ use std::process::ExitCode;
 
 use anstyle::{AnsiColor, Style};
 use forge_core::error::{compat, render};
+use forge_core::identity::TOOL_UPPER;
 use forge_core::{Error, ErrorKind};
 
 /// A command failed, either while clap was still parsing or after.
@@ -41,7 +42,7 @@ impl From<Error> for Fail {
 }
 
 /// Whether to colour diagnostics, decided from **stderr** rather than stdout: that is where
-/// they go, and `gea … | jq` should still get a coloured error.
+/// they go, and `fjo … | jq` should still get a coloured error.
 pub fn color() -> render::Color {
     render::Color::from_tty(io::stderr().is_terminal())
 }
@@ -140,8 +141,13 @@ fn notes(color: render::Color) {
         }
     };
     let mut err = io::stderr().lock();
+    // Rows a listing carried as `null` are a different event from a value newer than the API
+    // description, and get a paragraph of their own. Only Gitea's listings produce them.
+    #[cfg(feature = "gitea")]
     let (null_rows, newer): (Vec<_>, Vec<_>) =
         notes.iter().partition(|n| matches!(n, compat::Note::NullRows { .. }));
+    #[cfg(feature = "forgejo")]
+    let newer: Vec<_> = notes.iter().collect();
     if !newer.is_empty() {
         let _ = writeln!(
             err,
@@ -157,9 +163,11 @@ fn notes(color: render::Color) {
                 writeln!(err, "      {type_name}: {value:?}")
             }
             compat::Note::Unparsed { what, value } => writeln!(err, "      {what}: {value:?}"),
+            #[cfg(feature = "gitea")]
             compat::Note::NullRows { .. } => Ok(()),
         };
     }
+    #[cfg(feature = "gitea")]
     if !null_rows.is_empty() {
         let _ = writeln!(
             err,
@@ -172,14 +180,14 @@ fn notes(color: render::Color) {
             }
         }
     }
-    let _ = writeln!(err, "      Silence this with GEA_NO_COMPAT_NOTES=1.");
+    let _ = writeln!(err, "      Silence this with {TOOL_UPPER}_NO_COMPAT_NOTES=1.");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Bug this prevents: `gea … | head -1` exiting non-zero, which turns every such pipeline
+    /// Bug this prevents: `fjo … | head -1` exiting non-zero, which turns every such pipeline
     /// in a `set -e` script into a failure.
     #[test]
     fn a_broken_pipe_is_success() {
@@ -202,6 +210,9 @@ mod tests {
             ErrorKind::KeyringUnavailable { cause: forge_core::error::KeyringCause::NoBackend };
         let rendered = render::render(&Error::new(clone_kindless(&kind)), render::Color::Never);
         assert!(rendered.contains("what to do"), "{rendered}");
-        assert!(rendered.contains("GEA_CREDENTIAL_STORE"), "{rendered}");
+        assert!(
+            rendered.contains(concat!(forge_core::tool_upper!(), "_CREDENTIAL_STORE")),
+            "{rendered}"
+        );
     }
 }

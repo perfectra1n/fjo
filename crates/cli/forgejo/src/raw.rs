@@ -32,6 +32,7 @@ use crate::api::paginate;
 use crate::global::GlobalOpts;
 use crate::output::{self, Filter, Pipeline, Selection, Template, project};
 use crate::runtime::Runtime;
+use forge_core::identity::TOOL;
 
 /// The layer-2 root: `fjo` with the global flags and **only** the named subtree.
 ///
@@ -45,7 +46,7 @@ pub fn root(group: Option<&str>, leaf: Option<&str>) -> clap::Command {
         forge_raw::raw_command(forge_client::meta::OPS, forge_client::meta::GROUPS, group, leaf);
     let taken = crate::global::taken(&raw);
     crate::global::augment(
-        clap::Command::new("fjo")
+        clap::Command::new(forge_core::tool!())
             .about(crate::ABOUT)
             .long_about(crate::LONG_ABOUT)
             .version(crate::version_string())
@@ -158,7 +159,7 @@ async fn execute(
             }
             if paginate_wanted {
                 return Err(usage(format!(
-                    "fjo raw {} {} does not support pagination; remove --paginate",
+                    "{TOOL} raw {} {} does not support pagination; remove --paginate",
                     plan.op.group, plan.op.command
                 )));
             }
@@ -169,7 +170,7 @@ async fn execute(
         Produces::Text | Produces::Html => {
             if pipeline.is_explicit() {
                 return Err(usage(format!(
-                    "fjo raw {} {} answers with {}, not JSON, so --json/--jq/--template have \
+                    "{TOOL} raw {} {} answers with {}, not JSON, so --json/--jq/--template have \
                      nothing to work on",
                     plan.op.group,
                     plan.op.command,
@@ -276,7 +277,7 @@ fn resolve_fields(op: &'static OpMeta, raw: &str) -> Result<Selection> {
     let fields = fields_for(op);
     if fields.is_empty() {
         return Err(usage(format!(
-            "fjo raw {} {} has no selectable fields: it answers with {}, not a typed object.\n\
+            "{TOOL} raw {} {} has no selectable fields: it answers with {}, not a typed object.\n\
              use --jq to reach into the response instead",
             op.group,
             op.command,

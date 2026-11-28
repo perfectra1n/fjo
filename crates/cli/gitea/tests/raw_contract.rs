@@ -1,4 +1,4 @@
-//! Every generated `gea raw` operation, composed into a request and checked against the
+//! Every generated `fjo raw` operation, composed into a request and checked against the
 //! metadata it was generated from.
 //!
 //! # What this is for
@@ -47,15 +47,22 @@ use std::path::{Path, PathBuf};
 use clap::ArgAction;
 use forge_client::meta::OPS;
 use forge_client::meta_types::{OpMeta, ParamMeta, PathEncoding, ValueTy};
+use forge_core::identity::{FORGE, TOOL};
 use forge_raw::build::{body_id, form_id, query_id};
 use serde_json::Value;
+
+// This package's own library, under one name in both builds.
+#[cfg(feature = "forgejo")]
+use fjo as cli;
+#[cfg(feature = "gitea")]
+use gea as cli;
 
 /// Operations whose invocation cannot be synthesised from metadata alone, with the reason.
 ///
 /// Empty, and the assertions below keep it honest in both directions: an operation missing from
 /// the table fails, and an operation listed here that actually *works* fails as a stale
 /// exemption. The point of the list is the reviewable diff — adding a line is a decision someone
-/// signs off on, exactly like `spec/gitea/live-coverage.toml` for the live plane.
+/// signs off on, exactly like `spec/forgejo/live-coverage.toml` for the live plane.
 const UNSYNTHESIZABLE: &[(&str, &str)] = &[];
 
 /// The verbs `forge_core::http` knows how to send. A generated `"get"` or `"Get"` would build,
@@ -212,7 +219,7 @@ fn arg_shapes(root: &clap::Command, op: &OpMeta) -> Option<BTreeMap<String, Shap
 /// operation by the same rule.
 fn synthesize(op: &'static OpMeta, shapes: &BTreeMap<String, Shape>, upload: &Path) -> Case {
     let mut case = Case {
-        argv: vec!["gea".to_owned(), "raw".to_owned(), op.group.to_owned(), op.command.to_owned()],
+        argv: vec![TOOL.to_owned(), "raw".to_owned(), op.group.to_owned(), op.command.to_owned()],
         path: op.path.to_owned(),
         path_values: Vec::new(),
         query: Vec::new(),
@@ -310,7 +317,7 @@ fn push_flag(
 
 /// Everything one operation's plan must satisfy. Returns the problems found, empty on success.
 fn check(op: &'static OpMeta, upload: &Path) -> Vec<String> {
-    let root = gea::raw::root(Some(op.group), Some(op.command));
+    let root = cli::raw::root(Some(op.group), Some(op.command));
     let Some(shapes) = arg_shapes(&root, op) else {
         return vec![format!(
             "{}: no `raw {} {}` leaf in the tree",
@@ -536,7 +543,8 @@ fn check_body(
 /// stream; a path to nowhere would let a binding that silently dropped the upload pass.
 fn upload_fixture(dir: &Path) -> PathBuf {
     let path = dir.join("attachment-sentinel.bin");
-    std::fs::write(&path, b"gea raw contract upload fixture").expect("a writable temp dir");
+    std::fs::write(&path, concat!(forge_core::tool!(), " raw contract upload fixture"))
+        .expect("a writable temp dir");
     path
 }
 
@@ -690,7 +698,7 @@ fn every_synthesized_timestamp_is_real_rfc3339() {
                 let text = sentinel_timestamp(name, nth);
                 assert!(
                     text.parse::<jiff::Timestamp>().is_ok(),
-                    "{name}: {text:?} is not a timestamp a Gitea would accept"
+                    "{name}: {text:?} is not a timestamp a {FORGE} would accept"
                 );
                 checked += 1;
             }
@@ -703,11 +711,11 @@ fn every_synthesized_timestamp_is_real_rfc3339() {
 ///
 /// `cargo xtask coverage-check` treats a gap here as a hard failure rather than a budget, since
 /// this plane is a loop over `OPS` and can only be incomplete through a bug in this file. With
-/// `GEA_COVERAGE_DIR` unset — the ordinary `mise run test` run — nothing is written at all: an
+/// `FJO_COVERAGE_DIR` unset — the ordinary `mise run test` run — nothing is written at all: an
 /// unconditional write would fail on a read-only checkout, and a partial journal read by the
 /// ratchet would understate coverage, which is the one direction a ratchet must never move.
 fn emit_journal(exercised: &[&str]) {
-    let Some(dir) = std::env::var_os("GEA_COVERAGE_DIR") else {
+    let Some(dir) = std::env::var_os(concat!(forge_core::tool_upper!(), "_COVERAGE_DIR")) else {
         return;
     };
     let dir = PathBuf::from(dir);

@@ -1,6 +1,6 @@
 //! The one table renderer.
 //!
-//! There is exactly one `Table` in `gea`, and both the default human renderer and the
+//! There is exactly one `Table` in `fjo`, and both the default human renderer and the
 //! `tablerender` template helper go through it. That is a decision, not an accident:
 //!
 //! * **No `comfy-table`.** `gh`'s look is space-padded columns with no box drawing. A
@@ -20,7 +20,7 @@
 //! | truncation | `…` when over budget | **never** |
 //! | empty cell | spaces | **an empty field, preserved** |
 //!
-//! The right-hand column is the contract that makes `gea pr list | cut -f2` work, and it is
+//! The right-hand column is the contract that makes `fjo pr list | cut -f2` work, and it is
 //! why every one of those rules is asserted by a test.
 
 use std::io::{self, Write};
@@ -74,7 +74,7 @@ impl Table {
     /// The `Showing N of M` hook.
     ///
     /// The banner text is *not* built here. Only the command layer knows what "N of M" means
-    /// for its resource (and whether `M` is even known — the Gitea API does not always send
+    /// for its resource (and whether `M` is even known — the Forgejo API does not always send
     /// `x-total-count`), so hardcoding a phrasing in the renderer would either be wrong or
     /// force every caller to work around it. Printed above the table, on a TTY only, because
     /// a banner in a pipe is an extra line that breaks `head -1`.
@@ -277,7 +277,7 @@ mod tests {
     }
 
     /// Bug this prevents: emitting padded, headered output into a pipe. `gh` users write
-    /// `gea pr list | cut -f2`; with padding that yields `open   ` and with a header it
+    /// `fjo pr list | cut -f2`; with padding that yields `open   ` and with a header it
     /// yields `STATE` as the first record.
     #[test]
     fn piped_output_is_real_tsv() {

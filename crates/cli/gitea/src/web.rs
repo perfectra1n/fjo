@@ -1,8 +1,8 @@
-//! `gea web <path>` — layer 0, the escape hatch below the escape hatch.
+//! `fjo web <path>` — layer 0, the escape hatch below the escape hatch.
 //!
-//! `gea api` reaches anything under `/api/v1`. This reaches anything under the instance's web
-//! root, which is where Gitea keeps the features it never gave an API — Projects above all.
-//! The flags are `gea api`'s, deliberately, so the muscle memory transfers; only the root and
+//! `fjo api` reaches anything under `/api/v1`. This reaches anything under the instance's web
+//! root, which is where Forgejo keeps the features it never gave an API — Projects above all.
+//! The flags are `fjo api`'s, deliberately, so the muscle memory transfers; only the root and
 //! the credential differ.
 //!
 //! # The session lifecycle lives here
@@ -33,6 +33,7 @@ use crate::api::fields::{self, Typing};
 use crate::global::GlobalOpts;
 use crate::output::{Filter, Pipeline, Template};
 use crate::runtime::Runtime;
+use forge_core::identity::TOOL;
 
 const ID_RAW_FIELD: &str = "web-raw-field";
 const ID_FIELD: &str = "web-field";
@@ -47,14 +48,25 @@ const EXPIRY_WARNING: jiff::SignedDuration = jiff::SignedDuration::from_hours(72
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
 pub struct WebArgs {
-    /// `[METHOD] PATH` — the method is optional and may be given here or with `-X`.
-    ///
-    /// Accepting it positionally is a deviation from `gea api`, which takes `-X` only. It is
-    /// deliberate: these routes are transcribed from a browser's network tab or from a `curl`
-    /// line, where the method leads, and `gea web POST owner/repo/projects/3/12/move` is how
-    /// everyone writes it down. A leading word is treated as a method only when it IS one, so a
-    /// path can never be mistaken for one.
-    #[arg(value_name = "[METHOD] PATH", num_args = 1..=2, required = true)]
+    // The long help names the tool, so it is an attribute and not a doc comment: clap reads a
+    // doc comment as a literal and cannot splice a name into it.
+    #[arg(
+        value_name = "[METHOD] PATH",
+        num_args = 1..=2,
+        required = true,
+        help = "`[METHOD] PATH` — the method is optional and may be given here or with `-X`",
+        long_help = concat!(
+            "`[METHOD] PATH` — the method is optional and may be given here or with `-X`.\n\n",
+            "Accepting it positionally is a deviation from `",
+            forge_core::tool!(),
+            " api`, which takes `-X` only. It is deliberate: these routes are transcribed from a \
+             browser's network tab or from a `curl` line, where the method leads, and `",
+            forge_core::tool!(),
+            " web POST owner/repo/projects/3/12/move` is how everyone writes it down. A leading \
+             word is treated as a method only when it IS one, so a path can never be mistaken \
+             for one."
+        )
+    )]
     pub target: Vec<String>,
 
     /// HTTP method; inferred as GET, or POST when any field is given
@@ -82,18 +94,20 @@ pub struct WebArgs {
     pub include: bool,
 }
 
-const LONG_ABOUT: &str = "\
-Call a route under the instance's web root, with a signed-in session.
-
-For the parts of Gitea that have no REST API -- project boards above all.
-These routes are undocumented and unversioned, and a token will not work on
-them: Gitea answers one with the same redirect it gives a signed-out
-request. Sign in first with `gea auth login --with-password`.
-
-Prefer `gea api` whenever the endpoint exists there.
-
-  gea web GET  myorg/myrepo/projects/3
-  gea web POST myorg/myrepo/projects/3/12/move --input cards.json";
+#[rustfmt::skip]
+const LONG_ABOUT: &str = concat!(
+    "Call a route under the instance's web root, with a signed-in session.\n",
+    "\n",
+    "For the parts of ", forge_core::forge!(), " that have no REST API -- project boards above all.\n",
+    "These routes are undocumented and unversioned, and a token will not work on\n",
+    "them: ", forge_core::forge!(), " answers one with the same redirect it gives a signed-out\n",
+    "request. Sign in first with `", forge_core::tool!(), " auth login --with-password`.\n",
+    "\n",
+    "Prefer `", forge_core::tool!(), " api` whenever the endpoint exists there.\n",
+    "\n",
+    "  ", forge_core::tool!(), " web GET  myorg/myrepo/projects/3\n",
+    "  ", forge_core::tool!(), " web POST myorg/myrepo/projects/3/12/move --input cards.json",
+);
 
 /// The methods recognised in the leading position.
 ///
@@ -109,7 +123,7 @@ impl WebArgs {
                 if METHODS.contains(&one.to_ascii_uppercase().as_str()) {
                     return Err(usage(format!(
                         "{one} is an HTTP method, not a path. Give the path too, as in \
-                         `gea web {one} owner/repo/projects/3`."
+                         `{TOOL} web {one} owner/repo/projects/3`."
                     )));
                 }
                 Ok((None, one.clone()))
@@ -118,14 +132,17 @@ impl WebArgs {
                 let m = first.to_ascii_uppercase();
                 if !METHODS.contains(&m.as_str()) {
                     return Err(usage(format!(
-                        "{first} is not an HTTP method. Write `gea web <METHOD> <PATH>`, or give \
+                        "{first} is not an HTTP method. Write `{TOOL} web <METHOD> <PATH>`, or give \
                          the path alone."
                     )));
                 }
                 Ok((Some(m), second.clone()))
             }
             // clap enforces 1..=2, so this is unreachable in practice; an error beats a panic.
-            _ => Err(usage("gea web takes a path, optionally preceded by an HTTP method")),
+            _ => Err(usage(concat!(
+                forge_core::tool!(),
+                " web takes a path, optionally preceded by an HTTP method"
+            ))),
         }
     }
 }
@@ -219,8 +236,8 @@ pub(crate) async fn request(
 
 /// Whether a response is worth one retry with a fresh session.
 ///
-/// `session::is_lapsed` covers the signal Gitea gives for a *public* resource: a `303` to
-/// `/user/login`. A **private** one is different and the difference is easy to miss — Gitea
+/// `session::is_lapsed` covers the signal Forgejo gives for a *public* resource: a `303` to
+/// `/user/login`. A **private** one is different and the difference is easy to miss — Forgejo
 /// answers an unauthenticated request with `404`, deliberately, so that the existence of a
 /// private repository is not disclosed by its error code. A dead session on a private repo is
 /// therefore indistinguishable from a genuinely missing page, and treating only the `303` as
@@ -260,7 +277,7 @@ async fn send(
 fn warn_if_expiring(cred: &WebCredential) {
     if cred.is_expiring(EXPIRY_WARNING, jiff::Timestamp::now()) {
         eprintln!(
-            "warning: the web session for {} lapses on {}; renew it with `gea auth login \
+            "warning: the web session for {} lapses on {}; renew it with `{TOOL} auth login \
              --with-password`",
             cred.user,
             cred.remember_expires_at.strftime("%Y-%m-%d")
@@ -289,7 +306,7 @@ fn body_for(args: &WebArgs, parsed: &[fields::Field], method: &str) -> Result<We
     if parsed.is_empty() || method == "GET" {
         return Ok(WebBody::None);
     }
-    // Gitea's web routes are HTML forms except where its own JavaScript posts JSON, and a
+    // Forgejo's web routes are HTML forms except where its own JavaScript posts JSON, and a
     // form body is what `-f`/`-F` most nearly mean. `--input` is the way to send JSON.
     Ok(WebBody::Form(fields::to_query(parsed)))
 }
@@ -304,7 +321,7 @@ fn read_input(source: &str, stdin: &mut dyn std::io::Read) -> Result<Vec<u8>> {
     std::fs::read(source).map_err(|e| usage(format!("could not read {source}: {e}")))
 }
 
-/// `{owner}` and `{repo}` from the resolved repository, as `gea api` does.
+/// `{owner}` and `{repo}` from the resolved repository, as `fjo api` does.
 fn substitute(path: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<String> {
     if !path.contains('{') {
         return Ok(path.to_owned());
@@ -367,16 +384,16 @@ fn write_response(
     Ok(())
 }
 
-/// Turn a non-success status into a failure, the way `gea api` does.
+/// Turn a non-success status into a failure, the way `fjo api` does.
 ///
-/// Without this `gea web` exits 0 on a 404 or a 403, so a script cannot tell a refused write
+/// Without this `fjo web` exits 0 on a 404 or a 403, so a script cannot tell a refused write
 /// from a successful one — and neither could this command's own integration tests, which is how
 /// it was found.
 fn classify(resp: &WebResponse, path: &str) -> Result<()> {
     if resp.status.is_success() || resp.status.is_redirection() {
         return Ok(());
     }
-    // Gitea answers a refused web write with a JSON `{"message": …}`; prefer its words.
+    // Forgejo answers a refused web write with a JSON `{"message": …}`; prefer its words.
     let said = serde_json::from_slice::<serde_json::Value>(&resp.body)
         .ok()
         .and_then(|v| v["message"].as_str().map(str::to_owned));
@@ -434,7 +451,7 @@ mod tests {
     #[test]
     fn a_method_alone_is_refused_with_the_shape_to_use() {
         let err = args(&["POST"]).split().expect_err("refuses");
-        assert!(err.to_string().contains("gea web POST"), "{err}");
+        assert!(err.to_string().contains(concat!(forge_core::tool!(), " web POST")), "{err}");
     }
 
     #[test]
@@ -451,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn the_method_is_inferred_the_way_gea_api_infers_it() {
+    fn the_method_is_inferred_the_way_fjo_api_infers_it() {
         assert_eq!(method_for(&args(&["o/r/x"]), None, false).expect("get"), "GET");
         assert_eq!(method_for(&args(&["o/r/x"]), None, true).expect("post"), "POST");
         let mut a = args(&["o/r/x"]);

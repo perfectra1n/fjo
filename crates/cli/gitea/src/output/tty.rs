@@ -2,9 +2,9 @@
 //!
 //! Every rule here is observable from a shell script, so "improving" one is a breaking
 //! change. `gh` users pipe `gh` into `cut`, set `NO_COLOR` in CI, and set `GH_FORCE_TTY` to
-//! get padded output inside `less`. `gea` answers the same knobs with the same semantics so
+//! get padded output inside `less`. `fjo` answers the same knobs with the same semantics so
 //! that the muscle memory transfers and so that a wrapper script written against `gh` keeps
-//! working when it is repointed at `gea`.
+//! working when it is repointed at `fjo`.
 //!
 //! Two deliberate implementation choices:
 //!
@@ -14,7 +14,7 @@
 //! * Environment access goes through the [`Env`] trait rather than [`std::env::var`]. Rust
 //!   test binaries run threads in one process, so a test that mutated the real environment
 //!   would race every other test in the file. Injecting the environment makes the
-//!   `GEA_FORCE_TTY` / `NO_COLOR` / `CLICOLOR_FORCE` matrix testable in parallel.
+//!   `FJO_FORCE_TTY` / `NO_COLOR` / `CLICOLOR_FORCE` matrix testable in parallel.
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
@@ -72,10 +72,10 @@ impl Env for MapEnv {
 pub struct Term {
     /// Whether to use the human layout: padded columns, headers, banners, pager.
     /// **When this is false the table renderer emits raw TSV**, which is the contract that
-    /// makes `gea pr list | cut -f2` work.
+    /// makes `fjo pr list | cut -f2` work.
     pub tty: bool,
     /// Usable width in columns. Meaningful even when `tty` is false, because
-    /// `GEA_FORCE_TTY=100` asks for padded 100-column output into a pipe.
+    /// `FJO_FORCE_TTY=100` asks for padded 100-column output into a pipe.
     pub width: usize,
     /// Whether to emit SGR escapes. Separate from `tty` because `CLICOLOR_FORCE=1` colors a
     /// pipe and `NO_COLOR=1` de-colors a terminal.
@@ -105,7 +105,7 @@ impl Term {
     /// The testable core of [`Term::detect`].
     ///
     /// `real_tty` and `real_width` are what the OS says; the environment can then override
-    /// both. Order matters: `GEA_FORCE_TTY` is applied first (it can *create* a TTY), then
+    /// both. Order matters: `FJO_FORCE_TTY` is applied first (it can *create* a TTY), then
     /// color, then hyperlink capability, because both of the latter depend on whether we
     /// ended up in TTY mode.
     pub fn detect_with(env: &dyn Env, real_tty: bool, real_width: Option<usize>) -> Self {
@@ -138,27 +138,30 @@ impl Term {
     }
 }
 
-/// The three shapes `GEA_FORCE_TTY` can take, mirroring `GH_FORCE_TTY`.
+/// The three shapes `FJO_FORCE_TTY` can take, mirroring `GH_FORCE_TTY`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ForceTty {
-    /// `GEA_FORCE_TTY=100` — force TTY mode at exactly 100 columns.
+    /// `FJO_FORCE_TTY=100` — force TTY mode at exactly 100 columns.
     ///
-    /// Note the gotcha, inherited from `GH_FORCE_TTY` deliberately: `GEA_FORCE_TTY=1` is the
+    /// Note the gotcha, inherited from `GH_FORCE_TTY` deliberately: `FJO_FORCE_TTY=1` is the
     /// *integer* 1, so it forces a one-column terminal rather than acting as a boolean. Use
-    /// `GEA_FORCE_TTY=true` for "just force it". Diverging here would break scripts that
+    /// `FJO_FORCE_TTY=true` for "just force it". Diverging here would break scripts that
     /// already carry `GH_FORCE_TTY=$COLUMNS`-style values.
     Width(usize),
-    /// `GEA_FORCE_TTY=80%` — force TTY mode at 80% of the real width.
+    /// `FJO_FORCE_TTY=80%` — force TTY mode at 80% of the real width.
     Percent(u32),
-    /// `GEA_FORCE_TTY=1`, `=true`, `=yes` — force TTY mode, keep the real width.
+    /// `FJO_FORCE_TTY=1`, `=true`, `=yes` — force TTY mode, keep the real width.
     Plain,
 }
 
+/// The variable itself: `FJO_FORCE_TTY` or `GEA_FORCE_TTY`.
+const FORCE_TTY: &str = concat!(forge_core::tool_upper!(), "_FORCE_TTY");
+
 fn force_tty(env: &dyn Env) -> Option<ForceTty> {
-    let raw = env.var("GEA_FORCE_TTY")?;
+    let raw = env.var(FORCE_TTY)?;
     let v = raw.trim();
     if v.is_empty() {
-        // An empty value is treated as unset, so `GEA_FORCE_TTY=` in a wrapper script does
+        // An empty value is treated as unset, so `FJO_FORCE_TTY=` in a wrapper script does
         // not silently force padded output.
         return None;
     }
@@ -226,12 +229,12 @@ fn real_width() -> Option<usize> {
 mod tests {
     use super::*;
 
-    /// Bug this prevents: treating `GEA_FORCE_TTY=100` as merely "force" and then padding
+    /// Bug this prevents: treating `FJO_FORCE_TTY=100` as merely "force" and then padding
     /// to the real window size, so redirected output width depends on the developer's
     /// terminal and goldens differ per machine.
     #[test]
     fn force_tty_integer_is_an_absolute_width() {
-        let t = Term::detect_with(&MapEnv::new().with("GEA_FORCE_TTY", "100"), false, Some(37));
+        let t = Term::detect_with(&MapEnv::new().with(FORCE_TTY, "100"), false, Some(37));
         assert!(t.tty);
         assert_eq!(t.width, 100);
     }
@@ -240,19 +243,19 @@ mod tests {
     /// a lenient number parser, silently turning "80% of my window" into "80 columns".
     #[test]
     fn force_tty_percent_is_relative_to_the_real_width() {
-        let env = MapEnv::new().with("GEA_FORCE_TTY", "50%");
+        let env = MapEnv::new().with(FORCE_TTY, "50%");
         assert_eq!(Term::detect_with(&env, false, Some(200)).width, 100);
         // and it must not be confused with the absolute form
-        let env = MapEnv::new().with("GEA_FORCE_TTY", "80%");
+        let env = MapEnv::new().with(FORCE_TTY, "80%");
         assert_eq!(Term::detect_with(&env, false, Some(100)).width, 80);
     }
 
-    /// Bug this prevents: a non-numeric force value (`GEA_FORCE_TTY=true`) falling through
+    /// Bug this prevents: a non-numeric force value (`FJO_FORCE_TTY=true`) falling through
     /// to `None` and leaving output in pipe mode, which is the exact opposite of the request.
     #[test]
     fn force_tty_other_value_forces_without_touching_width() {
         for v in ["true", "yes", "always"] {
-            let t = Term::detect_with(&MapEnv::new().with("GEA_FORCE_TTY", v), false, Some(42));
+            let t = Term::detect_with(&MapEnv::new().with(FORCE_TTY, v), false, Some(42));
             assert!(t.tty, "{v} should force TTY");
             assert_eq!(t.width, 42, "{v} must not override width");
         }
@@ -263,16 +266,16 @@ mod tests {
     /// against `GH_FORCE_TTY` must not change meaning here.
     #[test]
     fn force_tty_one_is_a_width_not_a_boolean() {
-        let t = Term::detect_with(&MapEnv::new().with("GEA_FORCE_TTY", "1"), false, Some(42));
+        let t = Term::detect_with(&MapEnv::new().with(FORCE_TTY, "1"), false, Some(42));
         assert!(t.tty);
         assert_eq!(t.width, 1);
     }
 
-    /// Bug this prevents: `GEA_FORCE_TTY=` (set but empty, a very common shell accident)
+    /// Bug this prevents: `FJO_FORCE_TTY=` (set but empty, a very common shell accident)
     /// forcing padded output into a pipe and breaking `cut -f2`.
     #[test]
     fn force_tty_empty_is_unset() {
-        let t = Term::detect_with(&MapEnv::new().with("GEA_FORCE_TTY", ""), false, Some(42));
+        let t = Term::detect_with(&MapEnv::new().with(FORCE_TTY, ""), false, Some(42));
         assert!(!t.tty);
     }
 
@@ -342,13 +345,13 @@ mod tests {
         assert_eq!(Term::detect_with(&env, true, Some(60)).width, 60);
     }
 
-    /// Bug this prevents: `GEA_FORCE_TTY=0` or `1%` producing width 0, which makes the
+    /// Bug this prevents: `FJO_FORCE_TTY=0` or `1%` producing width 0, which makes the
     /// column-shrinking arithmetic divide by zero.
     #[test]
     fn width_is_never_zero() {
-        let env = MapEnv::new().with("GEA_FORCE_TTY", "0");
+        let env = MapEnv::new().with(FORCE_TTY, "0");
         assert_eq!(Term::detect_with(&env, false, None).width, 1);
-        let env = MapEnv::new().with("GEA_FORCE_TTY", "1%");
+        let env = MapEnv::new().with(FORCE_TTY, "1%");
         assert!(Term::detect_with(&env, false, Some(10)).width >= 1);
     }
 }

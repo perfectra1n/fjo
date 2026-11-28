@@ -1,14 +1,20 @@
 //! Integration tests for the output system's *public* contract.
 //!
-//! These deliberately go through `gea::output`'s exported API only, so they fail if a type the
+//! These deliberately go through `cli::output`'s exported API only, so they fail if a type the
 //! command layer needs stops being reachable — something the in-module unit tests cannot catch,
 //! since they can see private items.
 //!
 //! The contract under test is the one shell scripts depend on: the same data, through the same
 //! pipeline, must produce a human layout on a TTY and real TSV when piped.
 
-use gea::output::{Dest, FieldKind, FieldSpec, Filter, Pipeline, Selection, Table, Template, Term};
+use cli::output::{Dest, FieldKind, FieldSpec, Filter, Pipeline, Selection, Table, Template, Term};
 use serde_json::{Value, json};
+
+// This package's own library, under one name in both builds.
+#[cfg(feature = "forgejo")]
+use fjo as cli;
+#[cfg(feature = "gitea")]
+use gea as cli;
 
 const FIELDS: &[FieldSpec] = &[
     FieldSpec { name: "number", kind: FieldKind::Int, doc: "Index within the repository" },
@@ -36,7 +42,7 @@ fn render(pipeline: &Pipeline, term: &Term) -> String {
     String::from_utf8(buf).unwrap()
 }
 
-/// Bug this prevents: the two rendering paths drifting apart, so `gea pr list | cut -f2`
+/// Bug this prevents: the two rendering paths drifting apart, so `fjo pr list | cut -f2`
 /// returns padded text, a header row, or a truncated title.
 #[test]
 fn the_same_data_renders_as_a_table_on_a_tty_and_as_tsv_when_piped() {
@@ -79,24 +85,24 @@ fn wide_characters_do_not_break_column_alignment() {
         .lines()
         .map(|line| {
             let (before, _) = line.rsplit_once("  ").expect(line);
-            gea::output::display_width(before) + 2
+            cli::output::display_width(before) + 2
         })
         .collect();
     assert_eq!(column_starts, vec![8, 8, 8, 8], "{out}");
 }
 
 /// Bug this prevents: field discovery needing a network call. It runs on the field table alone,
-/// which is what lets `gea pr list --json` answer without auth or connectivity.
+/// which is what lets `fjo pr list --json` answer without auth or connectivity.
 #[test]
 fn field_discovery_is_offline_and_exits_successfully() {
-    assert_eq!(gea::output::project::resolve("", FIELDS).unwrap(), Selection::Discover);
+    assert_eq!(cli::output::project::resolve("", FIELDS).unwrap(), Selection::Discover);
 
     let mut piped = Vec::new();
-    gea::output::project::write_field_list(FIELDS, &Term::piped(), &mut piped).unwrap();
+    cli::output::project::write_field_list(FIELDS, &Term::piped(), &mut piped).unwrap();
     assert_eq!(String::from_utf8(piped).unwrap(), "number\ntitle\nstate\nhtml_url\n");
 
     let mut tty = Vec::new();
-    gea::output::project::write_field_list(FIELDS, &Term::tty(100), &mut tty).unwrap();
+    cli::output::project::write_field_list(FIELDS, &Term::tty(100), &mut tty).unwrap();
     let tty = String::from_utf8(tty).unwrap();
     assert!(tty.contains("enum(open|closed)"), "{tty}");
     assert!(tty.contains("Index within the repository"), "{tty}");
@@ -117,11 +123,11 @@ fn projection_runs_before_jq() {
 #[test]
 fn binary_output_to_a_terminal_is_refused() {
     let err =
-        gea::output::guard_binary("application/octet-stream", &Term::tty(80), &Dest::Stdout, false)
+        cli::output::guard_binary("application/octet-stream", &Term::tty(80), &Dest::Stdout, false)
             .unwrap_err();
     assert_eq!(err.exit_code(), 2);
     assert!(
-        gea::output::guard_binary("application/octet-stream", &Term::tty(80), &Dest::Stdout, true)
+        cli::output::guard_binary("application/octet-stream", &Term::tty(80), &Dest::Stdout, true)
             .is_ok()
     );
 }

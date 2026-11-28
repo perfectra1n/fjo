@@ -15,6 +15,7 @@ use std::process::ExitCode;
 
 use anstyle::{AnsiColor, Style};
 use forge_core::error::{compat, render};
+use forge_core::identity::TOOL_UPPER;
 use forge_core::{Error, ErrorKind};
 
 /// A command failed, either while clap was still parsing or after.
@@ -140,22 +141,46 @@ fn notes(color: render::Color) {
         }
     };
     let mut err = io::stderr().lock();
-    let _ = writeln!(
-        err,
-        "{label} this instance sent {} value{} newer than the API description this build was \
-         generated from. They were passed through unchanged.",
-        notes.len(),
-        if notes.len() == 1 { "" } else { "s" }
-    );
-    for note in &notes {
+    // Rows a listing carried as `null` are a different event from a value newer than the API
+    // description, and get a paragraph of their own. Only Gitea's listings produce them.
+    #[cfg(feature = "gitea")]
+    let (null_rows, newer): (Vec<_>, Vec<_>) =
+        notes.iter().partition(|n| matches!(n, compat::Note::NullRows { .. }));
+    #[cfg(feature = "forgejo")]
+    let newer: Vec<_> = notes.iter().collect();
+    if !newer.is_empty() {
+        let _ = writeln!(
+            err,
+            "{label} this instance sent {} value{} newer than the API description this build was \
+             generated from. They were passed through unchanged.",
+            newer.len(),
+            if newer.len() == 1 { "" } else { "s" }
+        );
+    }
+    for note in &newer {
         let _ = match note {
             compat::Note::UnknownEnum { type_name, value } => {
                 writeln!(err, "      {type_name}: {value:?}")
             }
             compat::Note::Unparsed { what, value } => writeln!(err, "      {what}: {value:?}"),
+            #[cfg(feature = "gitea")]
+            compat::Note::NullRows { .. } => Ok(()),
         };
     }
-    let _ = writeln!(err, "      Silence this with FJO_NO_COMPAT_NOTES=1.");
+    #[cfg(feature = "gitea")]
+    if !null_rows.is_empty() {
+        let _ = writeln!(
+            err,
+            "{label} the server sent entries it could not render as null, and they were left out \
+             of the listing:"
+        );
+        for note in &null_rows {
+            if let compat::Note::NullRows { request } = note {
+                let _ = writeln!(err, "      {request}");
+            }
+        }
+    }
+    let _ = writeln!(err, "      Silence this with {TOOL_UPPER}_NO_COMPAT_NOTES=1.");
 }
 
 #[cfg(test)]
@@ -185,6 +210,9 @@ mod tests {
             ErrorKind::KeyringUnavailable { cause: forge_core::error::KeyringCause::NoBackend };
         let rendered = render::render(&Error::new(clone_kindless(&kind)), render::Color::Never);
         assert!(rendered.contains("what to do"), "{rendered}");
-        assert!(rendered.contains("FJO_CREDENTIAL_STORE"), "{rendered}");
+        assert!(
+            rendered.contains(concat!(forge_core::tool_upper!(), "_CREDENTIAL_STORE")),
+            "{rendered}"
+        );
     }
 }
