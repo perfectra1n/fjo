@@ -1,21 +1,21 @@
-//! `gea pr` — pull requests, including AGit.
+//! `fjo pr` — pull requests, including AGit.
 //!
 //! The group people will type most, so its shape is worth stating plainly.
 //!
 //! **Every verb takes the same optional selector**, and every verb infers it from the branch you are
-//! on when you leave it out. `gea pr merge`, `gea pr diff`, `gea pr checks` with no arguments, in a
+//! on when you leave it out. `fjo pr merge`, `fjo pr diff`, `fjo pr checks` with no arguments, in a
 //! checkout, are the commands this whole layer exists for. The selector accepts a number, a URL, or a
 //! branch name; see [`common`], which owns the rule and its tests. `reply`, `resolve` and
 //! `unresolve` keep the rule too: the comment they act on is a flag. See [`threads`].
 //!
-//! **AGit is here.** `gea pr create --agit` opens a pull request with no branch and no fork, by
-//! pushing to `refs/for/<base>/<topic>`. That is a Gitea capability with no GitHub equivalent — not
+//! **AGit is here.** `fjo pr create --agit` opens a pull request with no branch and no fork, by
+//! pushing to `refs/for/<base>/<topic>`. That is a Forgejo capability with no GitHub equivalent — not
 //! a feature `gh` has not got round to, but one there is no API call for — and [`create`] documents
 //! it at length because most users will never have met it.
 //!
-//! **Two Gitea shapes that surprise people**, both documented where they bite:
+//! **Two Forgejo shapes that surprise people**, both documented where they bite:
 //!
-//! * A **draft** is a `WIP:` title prefix, not a field. `--draft` and `gea pr ready` are title
+//! * A **draft** is a `WIP:` title prefix, not a field. `--draft` and `fjo pr ready` are title
 //!   edits. See [`common`].
 //! * A **merge style** is one enum value, not three booleans, and it has `fast-forward-only`, which
 //!   `gh` lacks. `--merge`/`--rebase`/`--squash` are kept as aliases. See [`merge`].

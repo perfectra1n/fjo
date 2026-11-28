@@ -1,16 +1,16 @@
-//! `gea user` — the authenticated user and other people: keys, tokens, follows, stars, watches.
+//! `fjo user` — the authenticated user and other people: keys, tokens, follows, stars, watches.
 //!
 //! # `token create` is the one endpoint that refuses your token
 //!
-//! `POST /users/{username}/tokens` (and, on Gitea, the sibling list and delete routes) is gated
+//! `POST /users/{username}/tokens` (and, on Forgejo, the sibling list and delete routes) is gated
 //! behind `reqBasicAuth()` on the server: a Bearer token is **not** accepted, no matter its scopes.
-//! That is deliberate on Gitea's side — a token must not be able to mint another token — and it
+//! That is deliberate on Forgejo's side — a token must not be able to mint another token — and it
 //! shapes this module:
 //!
 //! * a second [`forge_core::http::Client`] is built with HTTP Basic credentials for those three
 //!   routes only, at the same base URL, with the same user agent and retry policy;
 //! * the password is **never** a flag. It comes from a hidden prompt, or from stdin when there is
-//!   no terminal (`printf '%s' "$PASS" | gea user token create ci`), so it cannot land in shell
+//!   no terminal (`printf '%s' "$PASS" | fjo user token create ci`), so it cannot land in shell
 //!   history, in `ps` output, or in a CI log;
 //! * `--otp` (global) is passed through, because an account with 2FA enabled needs it here.
 //!
@@ -19,17 +19,18 @@
 //!
 //! # The `sha1` is shown once, and only once
 //!
-//! Gitea returns the token's plaintext exactly once, in the creation response; there is no route
+//! Forgejo returns the token's plaintext exactly once, in the creation response; there is no route
 //! that can ever show it again. So `token create` prints it as its *result* on stdout (which is
-//! what makes `TOKEN=$(gea user token create ci --jq .sha1)` work) and says on stderr that this
+//! what makes `TOKEN=$(fjo user token create ci --jq .sha1)` work) and says on stderr that this
 //! was the only chance. It is never written to a log, a config file, or a keyring by this command:
-//! storing it is `gea auth login`'s job, and doing it in two places would mean two places to leak
+//! storing it is `fjo auth login`'s job, and doing it in two places would mean two places to leak
 //! from.
 
 use clap::{Args as ClapArgs, Subcommand};
 use forge_client::{Api, query};
 use forge_core::error::{Error, ErrorKind, Result};
 use forge_core::http::{Auth, Client, Credentials, RetryPolicy};
+use forge_core::identity::TOOL;
 use forge_core::types::{RepoRef, RepoSlug};
 use forge_model::{
     AccessToken, CreateAccessTokenOption, CreateGpgKeyOption, CreateKeyOption, GpgKey, PublicKey,
@@ -271,7 +272,7 @@ fn fields_for(cmd: &Cmd) -> Fields {
 
 /// Resolve a user argument, treating `@me` and an absent value as the authenticated user.
 ///
-/// One request, and only when it is needed: `gea user view ada` asks the server nothing extra.
+/// One request, and only when it is needed: `fjo user view ada` asks the server nothing extra.
 async fn whom(api: &Api, given: Option<&str>) -> Result<String> {
     match given {
         Some(u) if u != ME => Ok(u.to_owned()),
@@ -296,6 +297,8 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
             ("name".to_owned(), user.full_name.clone()),
             ("id".to_owned(), user.id.to_string()),
             ("email".to_owned(), user.email.clone()),
+            #[cfg(feature = "forgejo")]
+            ("pronouns".to_owned(), user.pronouns.clone()),
             ("bio".to_owned(), user.description.clone()),
             ("location".to_owned(), user.location.clone()),
             ("website".to_owned(), user.website.clone()),
@@ -303,6 +306,9 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
             ("following".to_owned(), user.following_count.to_string()),
             ("starred".to_owned(), user.starred_repos_count.to_string()),
             ("admin".to_owned(), yes_no(user.is_admin)),
+            #[cfg(feature = "forgejo")]
+            ("visibility".to_owned(), user.visibility.clone()),
+            #[cfg(feature = "gitea")]
             ("visibility".to_owned(), user.visibility.to_string()),
             ("created".to_owned(), support::ago(user.created.as_ref())),
             ("last login".to_owned(), support::ago(user.last_login.as_ref())),
@@ -440,7 +446,7 @@ fn ssh_key_body(material: &str, title: Option<&str>) -> Result<CreateKeyOption> 
         title: match title {
             Some(t) => t.to_owned(),
             None if !comment.is_empty() => comment.to_owned(),
-            None => "added by gea".to_owned(),
+            None => concat!("added by ", forge_core::tool!()).to_owned(),
         },
         // Only meaningful for deploy keys; a user key is never read-only.
         read_only: Some(false),
@@ -575,7 +581,7 @@ async fn token_list(
                 tok.id.to_string(),
                 tok.name.clone(),
                 tok.scopes.join(", "),
-                // The last eight characters are all Gitea keeps of the value, and they are what
+                // The last eight characters are all Forgejo keeps of the value, and they are what
                 // lets you tell two tokens apart. Not a secret: they cannot be used to authenticate.
                 tok.token_last_eight.clone(),
                 support::ago(tok.created_at.as_ref()),
@@ -607,12 +613,22 @@ async fn token_create(
     };
 
     let basic = basic_api(rt, globals, &username)?;
-    let body =
-        CreateAccessTokenOption { name: args.name.clone(), scopes: Some(args.scopes.clone()) };
+    let body = CreateAccessTokenOption {
+        name: args.name.clone(),
+        scopes: Some(args.scopes.clone()),
+        // Omitted, not `[]`: Forgejo reads an empty list as "limited to these repositories" and
+        // refuses it with `400 Access tokens with specified repositories must have at least one
+        // repository`, which is how this command failed on every server until now.
+        #[cfg(feature = "forgejo")]
+        repositories: None,
+    };
     let created = basic.user().create_token(&username, &body).await?;
 
     // The value, once. On stderr so that `--jq .sha1` (stdout) stays clean.
-    support::note(rt.term(), "save this token now; Gitea will not show it again");
+    support::note(
+        rt.term(),
+        concat!("save this token now; ", forge_core::forge!(), " will not show it again"),
+    );
     if created.scopes.is_empty() {
         support::note(
             rt.term(),
@@ -662,7 +678,7 @@ async fn token_delete(
 
 /// Whether the server refused because it wants HTTP Basic rather than a token.
 ///
-/// Gitea's `reqBasicAuth()` answers 403 (and 401 when no credential was sent at all), so both
+/// Forgejo's `reqBasicAuth()` answers 403 (and 401 when no credential was sent at all), so both
 /// are treated as "try a password". A 404 is *not*: that means the user or the token is gone, and
 /// prompting for a password would be a confusing way to say so.
 fn needs_basic_auth(e: &Error) -> bool {
@@ -707,7 +723,7 @@ fn read_password(rt: &Runtime, username: &str) -> Result<String> {
     if password.is_empty() {
         return Err(support::usage(format!(
             "this endpoint needs {username}'s password (a token is refused there by design), and \
-             there is no terminal to ask on; pipe it in: printf '%s' \"$PASS\" | gea user token …"
+             there is no terminal to ask on; pipe it in: printf '%s' \"$PASS\" | {TOOL} user token …"
         )));
     }
     Ok(password)
@@ -857,7 +873,7 @@ mod tests {
     }
 
     /// `@me` and an absent user both mean the authenticated user, and a named user costs no extra
-    /// request. Bug this prevents: `gea user view @me` looking up a user literally called `@me`.
+    /// request. Bug this prevents: `fjo user view @me` looking up a user literally called `@me`.
     #[tokio::test]
     async fn at_me_resolves_to_the_authenticated_user() {
         let fake = Arc::new(FakeTransport::new().on(
@@ -895,7 +911,7 @@ mod tests {
 
         // No comment at all still produces something recognisable.
         let body = ssh_key_body("ssh-rsa AAAAB3Nz", None).unwrap();
-        assert_eq!(body.title, "added by gea");
+        assert_eq!(body.title, concat!("added by ", forge_core::tool!()));
     }
 
     #[test]
@@ -932,7 +948,7 @@ mod tests {
     }
 
     /// `token create` prints the value once and says so. Bug this prevents: the `sha1` being
-    /// dropped from the output (Gitea can never show it again), or being written to stderr where
+    /// dropped from the output (Forgejo can never show it again), or being written to stderr where
     /// `$(…)` cannot capture it.
     #[tokio::test]
     async fn a_created_token_reports_its_value_on_stdout() {

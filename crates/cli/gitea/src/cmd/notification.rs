@@ -1,8 +1,8 @@
-//! `gea notification` — the notification inbox.
+//! `fjo notification` — the notification inbox.
 //!
 //! # Three states, not two
 //!
-//! Gitea threads are `unread`, `read`, or **`pinned`**, and pinning is a real feature of the web
+//! Forgejo threads are `unread`, `read`, or **`pinned`**, and pinning is a real feature of the web
 //! UI with no GitHub equivalent (`gh` has no notification commands at all). `PATCH
 //! /notifications/threads/{id}?to-status=…` is the one route behind `read`, `unread` and `pin`.
 //!
@@ -29,7 +29,7 @@ use crate::cmd::support::listing::{self as emit, Fields, Listing};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
-/// The `status-types` values Gitea knows. Passed through rather than validated as an enum, on
+/// The `status-types` values Forgejo knows. Passed through rather than validated as an enum, on
 /// the usual grounds: a newer server may learn another one.
 const STATES: &[&str] = &["unread", "read", "pinned"];
 
@@ -181,7 +181,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 
 /// How wide to fan the per-thread PATCHes.
 ///
-/// Not unbounded: a self-hosted Gitea behind a small proxy rate-limits a wide burst, and then the
+/// Not unbounded: a self-hosted Forgejo behind a small proxy rate-limits a wide burst, and then the
 /// retry layer spends back everything the concurrency won.
 const MARK_CONCURRENCY: usize = 6;
 
@@ -204,8 +204,11 @@ async fn mark_each(
     let notify = api.notify();
     let q = to_status(status);
     // Gitea declares the thread `{id}` as a string, so each one is rendered before its request.
+    #[cfg(feature = "gitea")]
     let ids: Vec<String> = ids.map(|id| id.to_string()).collect();
-    futures::stream::iter(ids.iter())
+    #[cfg(feature = "gitea")]
+    let ids = ids.iter();
+    futures::stream::iter(ids)
         .map(|id| notify.read_thread(id, &q))
         .buffered(MARK_CONCURRENCY)
         .try_collect()
@@ -220,7 +223,7 @@ fn status_types(args: &ListArgs) -> Vec<String> {
     if args.all {
         return STATES.iter().map(|s| (*s).to_owned()).collect();
     }
-    // Gitea's own default, spelled out so the request says what it means.
+    // Forgejo's own default, spelled out so the request says what it means.
     vec!["unread".to_owned()]
 }
 
@@ -234,7 +237,7 @@ async fn mark(
     if !args.ids.is_empty() {
         // Named ids get one PATCH each — the collection route below would act on the whole inbox,
         // which is not what naming ids means. Concurrently, for the same reason as `--mark-read`:
-        // `gea notification read 1 2 3 … ` is otherwise one round trip per argument.
+        // `fjo notification read 1 2 3 … ` is otherwise one round trip per argument.
         mark_each(api, args.ids.iter().copied(), status).await?;
         support::note(rt.term(), &format!("marked {} thread(s) {status}", args.ids.len()));
         return Ok(());
@@ -242,7 +245,10 @@ async fn mark(
 
     // No ids: the collection routes, which is the "mark my inbox read" gesture.
     let q = query::NotifyReadListQuery {
+        #[cfg(feature = "forgejo")]
+        all: Some(args.all),
         // Gitea declares this `all` a string, unlike the one on the list routes.
+        #[cfg(feature = "gitea")]
         all: Some(args.all.to_string()),
         to_status: Some(status.to_owned()),
         ..Default::default()
@@ -250,6 +256,9 @@ async fn mark(
     let touched: Vec<NotificationThread> = match &globals.repo {
         Some(r) => {
             let q = query::NotifyReadRepoListQuery {
+                #[cfg(feature = "forgejo")]
+                all: Some(args.all),
+                #[cfg(feature = "gitea")]
                 all: Some(args.all.to_string()),
                 to_status: Some(status.to_owned()),
                 ..Default::default()
@@ -263,6 +272,9 @@ async fn mark(
 }
 
 async fn one(rt: &Runtime, api: &Api, id: i64, status: &str) -> Result<()> {
+    #[cfg(feature = "forgejo")]
+    api.notify().read_thread(id, &to_status(status)).await?;
+    #[cfg(feature = "gitea")]
     api.notify().read_thread(&id.to_string(), &to_status(status)).await?;
     support::note(rt.term(), &format!("thread {id} is now {status}"));
     Ok(())
@@ -340,7 +352,7 @@ mod tests {
         let q = query::NotifyGetRepoListQuery::default();
         let _: Vec<NotificationThread> =
             api.notify().get_repo_list("o", "r", &q).try_collect().await.unwrap();
-        // The paginator probes `/settings/api` and `/version` first; those are not the subject.
+        // The paginator's own capability probes come first; those are not the subject.
         let paths: Vec<String> = fake
             .calls()
             .iter()
@@ -357,7 +369,7 @@ mod tests {
 
     /// `pin`/`unpin`/`read`/`unread` are one route with a query parameter, and `unpin` has to pick
     /// a state because the API has no `unpinned`. Bug this prevents: sending
-    /// `to-status=unpinned`, which Gitea answers with a 400 nobody can act on.
+    /// `to-status=unpinned`, which Forgejo answers with a 400 nobody can act on.
     #[tokio::test]
     async fn every_state_change_uses_to_status_with_a_value_the_api_knows() {
         let fake = Arc::new(FakeTransport::new().on(
@@ -367,6 +379,9 @@ mod tests {
         ));
         let api = api_for(fake.clone());
         for status in ["read", "unread", "pinned"] {
+            #[cfg(feature = "forgejo")]
+            api.notify().read_thread(5, &to_status(status)).await.unwrap();
+            #[cfg(feature = "gitea")]
             api.notify().read_thread("5", &to_status(status)).await.unwrap();
         }
         let sent: Vec<String> = fake.calls().iter().map(|c| c.query.clone()).collect();
@@ -396,6 +411,9 @@ mod tests {
         );
         let api = api_for(fake.clone());
         for id in [1, 2] {
+            #[cfg(feature = "forgejo")]
+            api.notify().read_thread(id, &to_status("read")).await.unwrap();
+            #[cfg(feature = "gitea")]
             api.notify().read_thread(&id.to_string(), &to_status("read")).await.unwrap();
         }
         assert!(

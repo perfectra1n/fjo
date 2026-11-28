@@ -101,7 +101,11 @@ pub struct Common {
 
 #[derive(Debug, ClapArgs)]
 pub struct One {
-    /// The webhook's numeric id, as shown by `fjo webhook list`
+    #[arg(help = concat!(
+        "The webhook's numeric id, as shown by `",
+        forge_core::tool!(),
+        " webhook list`"
+    ))]
     #[arg(value_name = "ID")]
     pub id: HookId,
     #[command(flatten)]
@@ -134,10 +138,14 @@ pub struct Create {
     #[arg(long, value_name = "URL")]
     pub url: String,
 
-    /// Delivery format. The spec lists forgejo, gitea, gogs, slack, discord, dingtalk,
-    /// telegram, msteams, feishu, wechatwork, matrix and packagist; an unlisted value is sent
-    /// verbatim, so a newer instance's type still works.
-    #[arg(long = "type", value_name = "TYPE", default_value = "forgejo")]
+    #[arg(help = concat!(
+        "Delivery format. The spec lists ",
+        forge_core::forge_lower!(),
+        ", gitea, gogs, slack, discord, dingtalk, telegram, msteams, feishu, wechatwork, matrix ",
+        "and packagist; an unlisted value is sent verbatim, so a newer instance's type still ",
+        "works"
+    ))]
+    #[arg(long = "type", value_name = "TYPE", default_value = forge_core::forge_lower!())]
     pub kind: String,
 
     /// Events to deliver; repeatable. Defaults to `push`.
@@ -425,6 +433,8 @@ async fn create(
         branch_filter: args.branch_filter.clone(),
         config,
         events: Some(events),
+        #[cfg(feature = "gitea")]
+        name: None,
         r#type: CreateHookOptionType::from(args.kind.as_str()),
     };
 
@@ -445,14 +455,17 @@ async fn create(
 /// user was only renaming. Seeding from the current hook means an unspecified flag genuinely
 /// means "leave it alone".
 ///
-/// `authorization_header` must be sent back as it was read: Forgejo applies the field on every
-/// edit, and an empty value clears the header. The server echoes the stored value (decrypted), so
-/// resending it is what leaves it alone.
+/// `authorization_header` is sent back as it was read, which leaves it alone on both forges, for
+/// opposite reasons. Forgejo applies the field on every edit, and an empty value clears the
+/// header, but it echoes the stored value (decrypted). Gitea does not echo it back — it returns an
+/// empty string — but it also ignores an empty `authorization_header` on a PATCH, so
+/// round-tripping the blank is a no-op rather than a secret being cleared.
 ///
-/// `config` is the exception: only the keys being changed are sent. Forgejo's edit reads just
-/// `url` and `content_type` from it (and, for a Slack hook, the four keys in [`SLACK_META`]), each
-/// only when present, so an absent key already means "leave it alone" — and the hook's own
-/// `config`, which this used to merge into, is deprecated since Forgejo 17.
+/// `config` differs by forge. For Forgejo only the keys being changed are sent: its edit reads
+/// just `url` and `content_type` from it (and, for a Slack hook, the four keys in `SLACK_META`),
+/// each only when present, so an absent key already means "leave it alone" — and the hook's own
+/// `config`, which this used to merge into, is deprecated since Forgejo 17. For Gitea the hook's
+/// own `config` is sent back with the changes merged in.
 async fn edit(
     api: &Api,
     target: &Target,
@@ -462,13 +475,21 @@ async fn edit(
 ) -> Result<()> {
     let current = get(api, target, args.id).await?;
 
+    #[cfg(feature = "forgejo")]
     let mut config = config;
+    #[cfg(feature = "gitea")]
+    let mut config = {
+        let mut merged = current.config.clone();
+        merged.extend(config);
+        merged
+    };
     if let Some(url) = &args.url {
         config.insert("url".to_owned(), url.clone());
     }
     if let Some(ct) = &args.content_type {
         config.insert("content_type".to_owned(), ct.clone());
     }
+    #[cfg(feature = "forgejo")]
     carry_slack_meta(&current, &mut config);
 
     let mut events = current.events.clone();
@@ -495,8 +516,13 @@ async fn edit(
         branch_filter: Some(
             args.branch_filter.clone().unwrap_or_else(|| current.branch_filter.clone()),
         ),
+        #[cfg(feature = "forgejo")]
         config: (!config.is_empty()).then_some(config),
+        #[cfg(feature = "gitea")]
+        config: Some(config),
         events: Some(events),
+        #[cfg(feature = "gitea")]
+        name: None,
     };
 
     let hook = match target {
@@ -532,6 +558,7 @@ fn config_from(pairs: &[String]) -> Result<BTreeMap<String, String>> {
 }
 
 /// The keys Forgejo rebuilds a Slack hook's metadata from.
+#[cfg(feature = "forgejo")]
 const SLACK_META: [&str; 4] = ["channel", "username", "icon_url", "color"];
 
 /// Make a Slack edit carry all four of [`SLACK_META`] when it changes any of them.
@@ -540,6 +567,7 @@ const SLACK_META: [&str; 4] = ["channel", "username", "icon_url", "color"];
 /// four keys in that config, blanking any that are missing. So `-f username=x` alone would either
 /// change nothing (no `channel`) or, with it, wipe the icon and colour. The keys not being changed
 /// are read from the hook's `metadata`, which is where Forgejo serves them.
+#[cfg(feature = "forgejo")]
 fn carry_slack_meta(current: &Hook, config: &mut BTreeMap<String, String>) {
     if current.r#type != "slack" || !SLACK_META.iter().any(|k| config.contains_key(*k)) {
         return;
@@ -552,10 +580,18 @@ fn carry_slack_meta(current: &Hook, config: &mut BTreeMap<String, String>) {
 }
 
 /// The delivery URL.
+#[cfg(feature = "forgejo")]
 fn hook_url(h: &Hook) -> String {
     h.url.clone()
 }
 
+/// The delivery URL, which lives in the untyped config map rather than in a typed field.
+#[cfg(feature = "gitea")]
+fn hook_url(h: &Hook) -> String {
+    h.config.get("url").cloned().unwrap_or_default()
+}
+
+#[cfg(feature = "forgejo")]
 fn detail(table: &mut crate::output::Table, h: &Hook) {
     table.row(["id".to_owned(), h.id.to_string()]);
     table.row(["type".to_owned(), h.r#type.clone()]);
@@ -578,6 +614,24 @@ fn detail(table: &mut crate::output::Table, h: &Hook) {
     }
 }
 
+#[cfg(feature = "gitea")]
+fn detail(table: &mut crate::output::Table, h: &Hook) {
+    table.row(["id".to_owned(), h.id.to_string()]);
+    table.row(["type".to_owned(), h.r#type.clone()]);
+    table.row(["url".to_owned(), hook_url(h)]);
+    table.row(["active".to_owned(), h.active.to_string()]);
+    table.row(["events".to_owned(), h.events.join(",")]);
+    if !h.branch_filter.is_empty() {
+        table.row(["branch_filter".to_owned(), h.branch_filter.clone()]);
+    }
+    for (key, value) in &h.config {
+        if key == "url" {
+            continue;
+        }
+        table.row([format!("config.{key}"), value.clone()]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,9 +648,14 @@ mod tests {
         Target::Repo { owner: "acme".into(), name: "widget".into() }
     }
 
+    #[cfg(feature = "forgejo")]
     const ONE_HOOK: &str = r#"[{"id":4,"type":"forgejo","active":true,
         "events":["push","pull_request"],
         "url":"https://ci.example/hook","content_type":"json",
+        "config":{"url":"https://ci.example/hook","content_type":"json"}}]"#;
+    #[cfg(feature = "gitea")]
+    const ONE_HOOK: &str = r#"[{"id":4,"type":"gitea","active":true,
+        "events":["push","pull_request"],
         "config":{"url":"https://ci.example/hook","content_type":"json"}}]"#;
 
     /// Bug this prevents: the scope flags all reaching the same collection, so `--global` quietly
@@ -624,7 +683,11 @@ mod tests {
             assert_eq!(fake.calls()[0].path, path, "{target:?}");
             assert_eq!(
                 String::from_utf8(buf).unwrap(),
-                "4\tforgejo\thttps://ci.example/hook\tpush,pull_request\tactive\n"
+                concat!(
+                    "4\t",
+                    forge_core::forge_lower!(),
+                    "\thttps://ci.example/hook\tpush,pull_request\tactive\n"
+                )
             );
         }
     }
@@ -637,12 +700,19 @@ mod tests {
             FakeTransport::new(),
             "POST",
             "/api/v1/repos/acme/widget/hooks",
-            Canned::json(201, r#"{"id":9,"type":"forgejo","active":true,"events":["push"]}"#),
+            Canned::json(
+                201,
+                concat!(
+                    r#"{"id":9,"type":""#,
+                    forge_core::forge_lower!(),
+                    r#"","active":true,"events":["push"]}"#
+                ),
+            ),
         ));
         let api = testing::api(fake.clone());
         let args = Create {
             url: "https://ci.example/hook".into(),
-            kind: "forgejo".into(),
+            kind: forge_core::forge_lower!().into(),
             event: Vec::new(),
             content_type: "json".into(),
             branch_filter: None,
@@ -713,9 +783,14 @@ mod tests {
             "/api/v1/repos/acme/widget/hooks/4",
             Canned::json(
                 200,
+                #[cfg(feature = "forgejo")]
                 r#"{"id":4,"type":"forgejo","active":true,"branch_filter":"main",
                     "events":["push","issues"],"url":"https://old.example","content_type":"json",
                     "config":{"url":"https://old.example","content_type":"json"},"metadata":null}"#,
+                #[cfg(feature = "gitea")]
+                r#"{"id":4,"type":"gitea","active":true,"branch_filter":"main",
+                    "events":["push","issues"],
+                    "config":{"url":"https://old.example","content_type":"json","secret":"keep"}}"#,
             ),
         );
         let fake = Arc::new(testing::on(
@@ -749,13 +824,19 @@ mod tests {
         assert_eq!(body["branch_filter"], serde_json::json!("main"));
         // Only what changed goes in `config`: Forgejo reads each key only when present, so the
         // unchanged content type is left out rather than echoed back.
+        #[cfg(feature = "forgejo")]
         assert_eq!(body["config"], serde_json::json!({"url": "https://new.example"}));
+        #[cfg(feature = "gitea")]
+        assert_eq!(body["config"]["secret"], serde_json::json!("keep"));
+        #[cfg(feature = "gitea")]
+        assert_eq!(body["config"]["url"], serde_json::json!("https://new.example"));
         assert_eq!(body["events"], serde_json::json!(["push", "release"]));
     }
 
     /// Forgejo rebuilds a Slack hook's metadata from all four keys whenever `channel` is in the
     /// edit, so changing one must carry the other three, read from the hook's `metadata`. A
     /// non-Slack hook, or an edit touching none of the four, is left exactly as given.
+    #[cfg(feature = "forgejo")]
     #[test]
     fn a_slack_edit_carries_the_metadata_it_was_not_asked_to_change() {
         let slack: Hook = serde_json::from_value(serde_json::json!({

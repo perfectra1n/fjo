@@ -1,7 +1,7 @@
-//! `gea reaction` — reactions on issues, pull requests and comments.
+//! `fjo reaction` — reactions on issues, pull requests and comments.
 //!
 //! `gh` has no reaction command at all: its `reactionGroups` JSON field is read-only, so with
-//! `gh` you can see that eight people reacted and you cannot join them. Gitea has a full
+//! `gh` you can see that eight people reacted and you cannot join them. Forgejo has a full
 //! read/write collection, and this is it.
 //!
 //! # Two targets, two id kinds, two endpoints
@@ -61,17 +61,29 @@ pub struct Target {
     #[arg(long, value_name = "NUMBER")]
     pub issue: Option<IssueIndex>,
 
-    /// A comment's database id, as shown by `gea issue view --comments`
+    #[arg(help = concat!(
+        "A comment's database id, as shown by `",
+        forge_core::tool!(),
+        " issue view --comments`"
+    ))]
     #[arg(long, value_name = "ID")]
     pub comment: Option<CommentId>,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct Content {
-    /// The reaction, as Gitea names it: +1, -1, laugh, confused, heart, hooray, rocket, eyes
-    ///
-    /// `allow_hyphen_values` because `-1` is one of the two most-used reactions and would
-    /// otherwise be parsed as a short option, making it unreachable.
+    #[arg(help = concat!(
+        "The reaction, as ",
+        forge_core::forge!(),
+        " names it: +1, -1, laugh, confused, heart, hooray, rocket, eyes"
+    ))]
+    #[arg(long_help = concat!(
+        "The reaction, as ",
+        forge_core::forge!(),
+        " names it: +1, -1, laugh, confused, heart, hooray, rocket, ",
+        "eyes\n\n`allow_hyphen_values` because `-1` is one of the two most-used reactions and ",
+        "would otherwise be parsed as a short option, making it unreachable."
+    ))]
     #[arg(value_name = "REACTION", allow_hyphen_values = true)]
     pub content: String,
 

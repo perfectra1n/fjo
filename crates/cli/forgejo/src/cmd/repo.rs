@@ -73,7 +73,12 @@ pub enum Sub {
     Unarchive(archive::Args),
     /// Bring a fork's branch up to date with its upstream
     Sync(sync::Args),
-    /// Record which remote `fjo` should treat as the repository
+    #[command(about = concat!(
+        "Record which remote `",
+        forge_core::tool!(),
+        "` should treat as the repository"
+    ))]
+    #[command(long_about = None)]
     #[command(name = "set-default")]
     SetDefault(set_default::Args),
 }

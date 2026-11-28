@@ -1,15 +1,15 @@
-//! `gea org` — organizations, and their membership.
+//! `fjo org` — organizations, and their membership.
 //!
 //! `gh org` has exactly one subcommand (`list`). Everything else about an organization is a raw
 //! API call, which is why `create`, `edit`, `delete` and `member` are here: they are the commands
-//! a self-hosted instance's admin actually runs, and Gitea's API supports all of them.
+//! a self-hosted instance's admin actually runs, and Forgejo's API supports all of them.
 //!
 //! # Membership goes through teams
 //!
-//! There is **no** "add a member to an organization" route. Gitea has
+//! There is **no** "add a member to an organization" route. Forgejo has
 //! `PUT /orgs/{org}/public_members/{u}` (which only *publicises* an existing member) and
 //! `PUT /teams/{id}/members/{u}` — team membership *is* organization membership. So
-//! `gea org member add` takes `--team`, resolves the team name to its id, and adds the user
+//! `fjo org member add` takes `--team`, resolves the team name to its id, and adds the user
 //! there; omitting `--team` is an error that lists the organization's teams rather than a guess.
 //! Guessing would mean picking `Owners`, and silently making someone an owner is not a default any
 //! tool should have.
@@ -20,7 +20,7 @@
 //!
 //! # Works outside a checkout
 //!
-//! Nothing here resolves a repository, so `gea org list` works anywhere — which is required by
+//! Nothing here resolves a repository, so `fjo org list` works anywhere — which is required by
 //! `docs/porcelain-conventions.md` and asserted by a test in `tests/porcelain.rs`.
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -162,7 +162,10 @@ pub struct MemberAddArgs {
     /// The user to add
     #[arg(value_name = "USER")]
     pub user: String,
-    /// Which team to put them in — organization membership *is* team membership in Gitea
+    #[arg(help = concat!(
+        "Which team to put them in — organization membership *is* team membership in ",
+        forge_core::forge!()
+    ))]
     #[arg(long, value_name = "TEAM")]
     pub team: Option<String>,
 }
@@ -238,6 +241,9 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
             t.row([
                 o.username.clone(),
                 o.full_name.clone(),
+                #[cfg(feature = "forgejo")]
+                o.visibility.clone(),
+                #[cfg(feature = "gitea")]
                 o.visibility.to_string(),
                 o.description.clone(),
             ]);
@@ -260,6 +266,9 @@ fn detail(rt: &Runtime, globals: &GlobalOpts, org: &Organization) -> Result<()> 
             ("name".to_owned(), org.username.clone()),
             ("full name".to_owned(), org.full_name.clone()),
             ("description".to_owned(), org.description.clone()),
+            #[cfg(feature = "forgejo")]
+            ("visibility".to_owned(), org.visibility.clone()),
+            #[cfg(feature = "gitea")]
             ("visibility".to_owned(), org.visibility.to_string()),
             ("website".to_owned(), org.website.clone()),
             ("location".to_owned(), org.location.clone()),
@@ -280,7 +289,7 @@ async fn create(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &CreateArgs
         location: args.location.clone(),
         email: args.email.clone(),
         visibility: args.visibility.as_deref().map(VisibilityMode::from),
-        // Gitea's own default. Sent explicitly because the field is not an `Option` in the
+        // Forgejo's own default. Sent explicitly because the field is not an `Option` in the
         // generated model, so "not set" and "false" are the same bytes on the wire either way.
         repo_admin_change_team_access: Some(false),
     };
@@ -446,7 +455,7 @@ mod tests {
             .try_collect()
             .await
             .unwrap();
-        // `/settings/api` and `/version` are the paginator's own capability probe, not part of
+        // `/settings/api` and the instance route are the paginator's own capability probe, not part of
         // what this test is about.
         let paths: Vec<String> =
             fake.calls().iter().map(|c| c.path.clone()).filter(|p| p.contains("orgs")).collect();
@@ -515,7 +524,7 @@ mod tests {
     #[tokio::test]
     async fn member_add_without_a_team_lists_the_teams() {
         // A second, empty page: without it the paginator cannot know the collection ended, since
-        // Gitea sends no `Link` header here and a repeated full page looks like more data.
+        // Forgejo sends no `Link` header here and a repeated full page looks like more data.
         let fake = Arc::new(FakeTransport::new().on_sequence(
             "GET".parse().unwrap(),
             "/api/v1/orgs/acme/teams",
@@ -568,6 +577,9 @@ mod tests {
                     t.row([
                         o.username.clone(),
                         o.full_name.clone(),
+                        #[cfg(feature = "forgejo")]
+                        o.visibility.clone(),
+                        #[cfg(feature = "gitea")]
                         o.visibility.to_string(),
                         o.description.clone(),
                     ]);

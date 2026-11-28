@@ -2,23 +2,33 @@
 //!
 //! # What the API does and does not give us
 //!
-//! Forgejo 16.0.4 has **exactly one** workflow endpoint:
-//! `POST /repos/{owner}/{repo}/actions/workflows/{workflowfilename}/dispatches`. There is no
-//! `GET …/actions/workflows` and no enable/disable route — both exist in Gitea and neither was
-//! carried into Forgejo. So:
+//! The two forges give this group very different amounts to work with:
+//!
+//! * **Forgejo** 16.0.4 has **exactly one** workflow endpoint:
+//!   `POST /repos/{owner}/{repo}/actions/workflows/{workflowfilename}/dispatches`. There is no
+//!   `GET …/actions/workflows` and no enable/disable route — both exist in Gitea and neither was
+//!   carried into Forgejo.
+//! * **Gitea** 1.27 has workflow routes — list, get, enable, disable, dispatch — but the objects
+//!   they return know only a workflow's file name, display name and `state`. They say nothing
+//!   about what the file *does*, and what it does is what this group is for.
+//!
+//! So:
 //!
 //! * **`list` and `view` are built from the contents API.** The workflow directories
-//!   (`.forgejo/workflows`, `.gitea/workflows`, `.github/workflows` — Forgejo reads all three)
-//!   are listed, and each file is read and scanned by [`yaml`]. That is what makes the
-//!   `DISPATCH` and `RUNS-ON` columns possible, and `RUNS-ON` is the column that matters on
-//!   Forgejo, because a label no runner carries means the run waits forever (see [`crate::cmd::run`]).
-//! * **`enable` and `disable` probe the Gitea-compatible route.** They work against Gitea and
-//!   against any Forgejo that gains the route; against Forgejo 16 they report "this instance has
-//!   no such API endpoint", which is the truth and is more useful than refusing locally.
+//!   (`.forgejo/workflows`, `.gitea/workflows` and `.github/workflows` on Forgejo; the last two on
+//!   Gitea) are listed, and each file is read and scanned by [`yaml`]. That is what makes the
+//!   `DISPATCH` and `RUNS-ON` columns possible, and `RUNS-ON` is the column that matters, because
+//!   a label no runner carries means the run waits forever (see [`crate::cmd::run`]). On Gitea
+//!   the Actions listing is read alongside, for the one thing only it knows: whether the workflow
+//!   is enabled.
+//! * **`enable` and `disable` use the Gitea route.** Against Gitea that is the Actions API
+//!   itself. Against Forgejo 16 they report "this instance has no such API endpoint", which is
+//!   the truth and is more useful than refusing locally, and they work against any Forgejo that
+//!   gains the route.
 //!
 //! # Dispatch takes a *filename*, not an id
 //!
-//! `{workflowfilename}` is `ci.yml`, not a number — unlike GitHub, where the same command takes
+//! The workflow segment of the route is `ci.yml`, not a number — unlike GitHub, where the same command takes
 //! either. `fjo workflow run ci.yml` and `fjo workflow run .forgejo/workflows/ci.yml` both
 //! work: the path form is resolved against the discovered files and only the base name is sent.
 //!
@@ -38,7 +48,9 @@ use std::collections::BTreeMap;
 use clap::{Args as ClapArgs, Subcommand};
 use forge_client::{Api, query};
 use forge_core::error::{Error, ErrorKind, Result};
+#[cfg(feature = "forgejo")]
 use forge_core::http::Request;
+use forge_core::identity::{FORGE, TOOL};
 use forge_core::types::RepoSlug;
 use forge_model::ContentsResponse;
 use futures::{StreamExt, TryStreamExt};
@@ -61,7 +73,21 @@ use crate::runtime::Runtime;
 /// The usual repository has **one** of the three, so two of the three reads exist only to be
 /// discarded as 404s — see [`discover`], which therefore sends all three at once rather than
 /// paying two serial round trips for answers it is going to throw away.
+#[cfg(feature = "forgejo")]
 const WORKFLOW_DIRS: [&str; 3] = [".forgejo/workflows", ".gitea/workflows", ".github/workflows"];
+
+/// Where Gitea looks for workflow files, in the order it prefers them.
+///
+/// Both are read: `.gitea/workflows` is Gitea's own, and `.github/workflows` is what a
+/// repository mirrored from GitHub has. A tool that only looked in one of them would report "no
+/// workflows" for a repository whose Actions work. (`.forgejo/workflows` is Forgejo's, and Gitea
+/// does not read it.)
+///
+/// The usual repository has **one** of the two, so the other read exists only to be discarded as
+/// a 404 — see [`discover`], which therefore sends both at once rather than paying a serial round
+/// trip for an answer it is going to throw away.
+#[cfg(feature = "gitea")]
+const WORKFLOW_DIRS: [&str; 2] = [".gitea/workflows", ".github/workflows"];
 
 /// How many workflow files [`list`] reads at once.
 ///
@@ -73,11 +99,11 @@ const READ_CONCURRENCY: usize = 6;
 
 /// The shape `list` and `view` emit.
 ///
-/// Nine keys, and none of them invented: `path`, `name`, `sha` and `html_url` are
-/// `ContentsResponse`'s own; `workflow_name`, `dispatch`, `events`, `runs_on` and `jobs` are
-/// named after the keys in the workflow file itself (`name`, `on.workflow_dispatch`, `on`,
-/// `runs-on`, `jobs`). There is no API object for "a workflow" to borrow names from, because
-/// there is no API for workflows.
+/// Nine keys on Forgejo and ten on Gitea, and none of them invented: `path`, `name`, `sha` and
+/// `html_url` are `ContentsResponse`'s own; `workflow_name`, `dispatch`, `events`, `runs_on` and
+/// `jobs` are named after the keys in the workflow file itself (`name`, `on.workflow_dispatch`,
+/// `on`, `runs-on`, `jobs`). Gitea adds `state`, which is `ActionWorkflow`'s; Forgejo has no API
+/// object for "a workflow" to borrow names from, because it has no API for workflows.
 const WORKFLOW_FIELDS: &[FieldSpec] = &[
     FieldSpec { name: "path", kind: FieldKind::Str, doc: "path of the file in the repository" },
     FieldSpec { name: "name", kind: FieldKind::Str, doc: "the file's name" },
@@ -88,6 +114,8 @@ const WORKFLOW_FIELDS: &[FieldSpec] = &[
     FieldSpec { name: "jobs", kind: FieldKind::Json, doc: "job ids in the file" },
     FieldSpec { name: "sha", kind: FieldKind::Str, doc: "blob sha of the file" },
     FieldSpec { name: "html_url", kind: FieldKind::Str, doc: "web URL of the file" },
+    #[cfg(feature = "gitea")]
+    FieldSpec { name: "state", kind: FieldKind::Str, doc: "active, or why it is not" },
 ];
 
 #[derive(Debug, ClapArgs)]
@@ -104,9 +132,20 @@ pub enum Cmd {
     View(ViewArgs),
     /// Start a workflow that declares `workflow_dispatch`
     Run(RunArgs),
-    /// Enable a workflow (needs an instance with the Gitea-compatible route)
+    #[cfg_attr(
+        feature = "forgejo",
+        doc = "Enable a workflow (needs an instance with the Gitea-compatible route)"
+    )]
+    #[cfg_attr(feature = "gitea", doc = "Enable a workflow, so its triggers start runs again")]
     Enable(ToggleArgs),
-    /// Disable a workflow (needs an instance with the Gitea-compatible route)
+    #[cfg_attr(
+        feature = "forgejo",
+        doc = "Disable a workflow (needs an instance with the Gitea-compatible route)"
+    )]
+    #[cfg_attr(
+        feature = "gitea",
+        doc = "Disable a workflow: its triggers stop starting runs until it is enabled"
+    )]
     Disable(ToggleArgs),
 }
 
@@ -115,7 +154,11 @@ pub struct ListArgs {
     /// Read the workflows at this ref instead of the default branch
     #[arg(long = "ref", value_name = "REF")]
     pub git_ref: Option<String>,
-    /// Only workflows that can be started with `fjo workflow run`
+    #[arg(help = concat!(
+        "Only workflows that can be started with `",
+        forge_core::tool!(),
+        " workflow run`"
+    ))]
     #[arg(long)]
     pub dispatchable: bool,
 }
@@ -181,7 +224,10 @@ fn fields_for(cmd: &Cmd) -> Fields {
         Cmd::List(_) => Fields::Custom(WORKFLOW_FIELDS),
         Cmd::View(a) if a.yaml => Fields::None,
         Cmd::View(_) => Fields::Custom(WORKFLOW_FIELDS),
+        #[cfg(feature = "forgejo")]
         Cmd::Run(_) => Fields::Op("DispatchWorkflow"),
+        #[cfg(feature = "gitea")]
+        Cmd::Run(_) => Fields::Op("ActionsDispatchWorkflow"),
         Cmd::Enable(_) | Cmd::Disable(_) => Fields::None,
     }
 }
@@ -202,7 +248,13 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
     // at a time rather than one after another: nothing is printed until `emit::list` below, so
     // the serial version was N round trips for a table that could not appear until the last one
     // came back anyway.
+    #[cfg(feature = "forgejo")]
     let parsed = read_all(api, &slug, &entries, args.git_ref.as_deref()).await?;
+    #[cfg(feature = "gitea")]
+    let (parsed, states) =
+        futures::join!(read_all(api, &slug, &entries, args.git_ref.as_deref()), states(api, &slug));
+    #[cfg(feature = "gitea")]
+    let parsed = parsed?;
 
     let rows: Vec<(ContentsResponse, yaml::Parsed)> = entries
         .into_iter()
@@ -210,7 +262,12 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         .filter(|(_, p)| !args.dispatchable || p.dispatchable())
         .collect();
 
+    #[cfg(feature = "forgejo")]
     let value = Value::Array(rows.iter().map(|(e, p)| as_json(e, p)).collect());
+    #[cfg(feature = "gitea")]
+    let state_of = |e: &ContentsResponse| states.get(&e.name).cloned().unwrap_or_default();
+    #[cfg(feature = "gitea")]
+    let value = Value::Array(rows.iter().map(|(e, p)| as_json(e, p, &state_of(e))).collect());
     let listing = Listing {
         fields: Fields::Custom(WORKFLOW_FIELDS),
         value,
@@ -219,11 +276,16 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         noun: "workflows",
     };
     emit::list(rt, globals, listing, |t| {
+        #[cfg(feature = "forgejo")]
         t.headers(["NAME", "FILE", "DISPATCH", "RUNS-ON", "EVENTS", "JOBS"]);
+        #[cfg(feature = "gitea")]
+        t.headers(["NAME", "FILE", "STATE", "DISPATCH", "RUNS-ON", "EVENTS", "JOBS"]);
         for (entry, parsed) in &rows {
             t.row([
                 parsed.display_name(&entry.path),
                 entry.name.clone(),
+                #[cfg(feature = "gitea")]
+                state_of(entry),
                 if parsed.dispatchable() { "yes".to_owned() } else { String::new() },
                 join(&parsed.runs_on),
                 join(&parsed.events),
@@ -234,7 +296,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
     if rows.is_empty() {
         support::note(
             rt.term(),
-            &format!("no workflow files in {}; Forgejo reads {}", slug, WORKFLOW_DIRS.join(", ")),
+            &format!("no workflow files in {}; {FORGE} reads {}", slug, WORKFLOW_DIRS.join(", ")),
         );
     }
     Ok(())
@@ -252,16 +314,20 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
     }
 
     let parsed = yaml::parse(&source);
+    #[cfg(feature = "gitea")]
+    let state = states(api, &slug).await.remove(&entry.name).unwrap_or_default();
     let mut rows = vec![
         ("name".to_owned(), parsed.display_name(&entry.path)),
         ("path".to_owned(), entry.path.clone()),
+        #[cfg(feature = "gitea")]
+        ("state".to_owned(), state.clone()),
         ("events".to_owned(), join(&parsed.events)),
         ("runs-on".to_owned(), join(&parsed.runs_on)),
         ("jobs".to_owned(), join(&parsed.jobs)),
         (
             "dispatch".to_owned(),
             if parsed.dispatchable() {
-                format!("yes: `fjo workflow run {}`", entry.name)
+                format!("yes: `{TOOL} workflow run {}`", entry.name)
             } else {
                 "no (the file declares no workflow_dispatch trigger)".to_owned()
             },
@@ -284,7 +350,11 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
     }
     rows.push(("url".to_owned(), entry.html_url.clone()));
 
-    emit::detail(rt, globals, Fields::Custom(WORKFLOW_FIELDS), as_json(&entry, &parsed), rows)
+    #[cfg(feature = "forgejo")]
+    let value = as_json(&entry, &parsed);
+    #[cfg(feature = "gitea")]
+    let value = as_json(&entry, &parsed, &state);
+    emit::detail(rt, globals, Fields::Custom(WORKFLOW_FIELDS), value, rows)
 }
 
 // --------------------------------------------------------------------------------- dispatch
@@ -314,6 +384,7 @@ async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunArgs)
         None => default_ref(rt, api, &slug).await?,
     };
 
+    #[cfg(feature = "forgejo")]
     let body = forge_model::DispatchWorkflowOption {
         inputs: Some(inputs.clone()),
         r#ref: git_ref.clone(),
@@ -322,27 +393,67 @@ async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunArgs)
         // with an empty body and the decode fails on a request that in fact succeeded.
         return_run_info: Some(true),
     };
+    #[cfg(feature = "gitea")]
+    let body = forge_model::CreateActionWorkflowDispatch {
+        inputs: Some(inputs.clone()),
+        r#ref: git_ref.clone(),
+    };
+    #[cfg(feature = "forgejo")]
     let started = api.workflow().dispatch(&slug.owner, &slug.name, &filename, &body).await?;
+    #[cfg(feature = "gitea")]
+    let started = send_dispatch(api, &slug, &filename, &body).await?;
 
     emit::detail(
         rt,
         globals,
+        #[cfg(feature = "forgejo")]
         Fields::Op("DispatchWorkflow"),
+        #[cfg(feature = "gitea")]
+        Fields::Op("ActionsDispatchWorkflow"),
         serde_json::to_value(&started).map_err(encode_failed)?,
         vec![
             ("workflow".to_owned(), filename.clone()),
             ("ref".to_owned(), git_ref),
+            #[cfg(feature = "forgejo")]
             ("run".to_owned(), started.id.to_string()),
+            #[cfg(feature = "forgejo")]
             ("run number".to_owned(), started.run_number.to_string()),
+            #[cfg(feature = "forgejo")]
             ("jobs".to_owned(), started.jobs.join(", ")),
+            #[cfg(feature = "forgejo")]
             ("next".to_owned(), format!("fjo run watch {}", started.id)),
+            #[cfg(feature = "gitea")]
+            ("run".to_owned(), started.workflow_run_id.to_string()),
+            #[cfg(feature = "gitea")]
+            ("url".to_owned(), started.html_url.clone()),
+            #[cfg(feature = "gitea")]
+            ("next".to_owned(), format!("gea run watch {}", started.workflow_run_id)),
         ],
     )
 }
 
+/// The dispatch request itself, split out so a `FakeTransport` test can read what was sent.
+///
+/// `return_run_details` is always asked for, for two reasons: the caller wants the run id it just
+/// created, and the generated method decodes a `RunDetails` — without it the server answers 204
+/// with an empty body and the decode fails on a request that in fact succeeded.
+#[cfg(feature = "gitea")]
+async fn send_dispatch(
+    api: &Api,
+    slug: &RepoSlug,
+    filename: &str,
+    body: &forge_model::CreateActionWorkflowDispatch,
+) -> Result<forge_model::RunDetails> {
+    let q = query::ActionsDispatchWorkflowQuery {
+        return_run_details: Some(true),
+        ..Default::default()
+    };
+    api.workflow().dispatch(&slug.owner, &slug.name, filename, body, &q).await
+}
+
 /// `-f`, `-F` and `--input` into the one `inputs` map the endpoint accepts.
 ///
-/// Everything becomes a string, because that is what `DispatchWorkflowOption.inputs` is: a
+/// Everything becomes a string, because that is what the dispatch body's `inputs` is: a
 /// `map[string]string`. `-F verbose=true` therefore sends `"true"`, not `true` — the same value
 /// the web UI's checkbox sends. A nested object or array is refused rather than serialised into
 /// a string that no workflow could read.
@@ -373,7 +484,7 @@ fn collect_inputs(args: &RunArgs) -> Result<BTreeMap<String, String>> {
         if field.key.ends_with("[]") || field.key.contains('.') {
             return Err(support::usage(format!(
                 "{:?}: a workflow input is a flat name; arrays and nested keys have no meaning \
-                 here because Forgejo's inputs are a map of strings",
+                 here because {FORGE}'s inputs are a map of strings",
                 field.key
             )));
         }
@@ -397,7 +508,7 @@ fn scalar(key: &str, value: &Value) -> Result<String> {
              input out to use the workflow's default)"
         ))),
         Value::Array(_) | Value::Object(_) => Err(support::usage(format!(
-            "input {key:?} is a {}; Forgejo's workflow inputs are strings, so pass a single value",
+            "input {key:?} is a {}; {FORGE}'s workflow inputs are strings, so pass a single value",
             if value.is_array() { "list" } else { "object" }
         ))),
     }
@@ -418,7 +529,7 @@ fn check_inputs(
     let Some(declared) = &parsed.dispatch else {
         return Err(support::usage(format!(
             "{filename} declares no workflow_dispatch trigger, so it cannot be started from the \
-             API; add `on: workflow_dispatch:` to the file, or run `fjo workflow list \
+             API; add `on: workflow_dispatch:` to the file, or run `{TOOL} workflow list \
              --dispatchable` to see which workflows can"
         )));
     };
@@ -502,6 +613,7 @@ fn flag_for(input: &yaml::Input) -> String {
 /// on Gitea and on anything that later adopts it, and a 404 is classified into "this instance has
 /// no such API endpoint", which tells the user something true about their server. Refusing
 /// locally would tell them something true about our *spec file*, which is not their problem.
+#[cfg(feature = "forgejo")]
 async fn toggle(
     rt: &Runtime,
     globals: &GlobalOpts,
@@ -525,18 +637,41 @@ async fn toggle(
     Ok(())
 }
 
+/// `PUT …/actions/workflows/{file}/{enable,disable}`.
+#[cfg(feature = "gitea")]
+async fn toggle(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &ToggleArgs,
+    enable: bool,
+) -> Result<()> {
+    let slug = rt.repo(globals)?.slug.clone();
+    let entry = resolve_file(api, &slug, &args.file, None).await.ok();
+    let filename = entry.map(|e| e.name).unwrap_or_else(|| file_name(&args.file).to_owned());
+    let workflows = api.workflow();
+    if enable {
+        workflows.enable(&slug.owner, &slug.name, &filename).await?;
+    } else {
+        workflows.disable(&slug.owner, &slug.name, &filename).await?;
+    }
+    let verb = if enable { "enabled" } else { "disabled" };
+    support::note(rt.term(), &format!("{verb} {filename}"));
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------- plumbing
 
-/// Every workflow file in the repository, across all three directories Forgejo reads.
+/// Every workflow file in the repository, across every directory in [`WORKFLOW_DIRS`].
 ///
-/// # All three at once, and `join!` is not `try_join!`
+/// # All at once, and `join!` is not `try_join!`
 ///
-/// A repository normally has exactly one of the three directories, so two of these reads are
-/// 404s that the arm below deliberately discards — and read in series that is two round trips
-/// spent on answers nobody wants, charged to every `fjo workflow` subcommand because
-/// [`resolve_file`] comes through here too. [`futures::join!`] drives all three to completion;
-/// [`futures::try_join!`] would cancel the other two the moment one returned, and **a 404 here is
-/// the normal case**, so the first missing directory would take the present one down with it.
+/// A repository normally has exactly one of the directories, so every other read is a 404 that
+/// the arm below deliberately discards — and read in series those are round trips spent on
+/// answers nobody wants, charged to every `workflow` subcommand because [`resolve_file`] comes
+/// through here too. [`futures::join!`] drives all of them to completion;
+/// [`futures::try_join!`] would cancel the rest the moment one returned, and **a 404 here is the
+/// normal case**, so the first missing directory would take the present one down with it.
 ///
 /// The results are then triaged in `WORKFLOW_DIRS` order rather than in the order they arrived,
 /// so `first_error` still means "the first directory's error" and the message the user sees does
@@ -548,17 +683,30 @@ async fn discover(
 ) -> Result<Vec<ContentsResponse>> {
     // Destructured rather than indexed: adding a fourth directory to `WORKFLOW_DIRS` then fails
     // to compile here instead of quietly becoming a directory that is never read.
-    let [forgejo, gitea, github] = WORKFLOW_DIRS;
-    let (a, b, c) = futures::join!(
-        list_dir(api, slug, forgejo, git_ref),
-        list_dir(api, slug, gitea, git_ref),
-        list_dir(api, slug, github, git_ref),
-    );
+    #[cfg(feature = "forgejo")]
+    let results = {
+        let [forgejo, gitea, github] = WORKFLOW_DIRS;
+        let (a, b, c) = futures::join!(
+            list_dir(api, slug, forgejo, git_ref),
+            list_dir(api, slug, gitea, git_ref),
+            list_dir(api, slug, github, git_ref),
+        );
+        [a, b, c]
+    };
+    #[cfg(feature = "gitea")]
+    let results = {
+        let [gitea, github] = WORKFLOW_DIRS;
+        let (a, b) = futures::join!(
+            list_dir(api, slug, gitea, git_ref),
+            list_dir(api, slug, github, git_ref)
+        );
+        [a, b]
+    };
 
     let mut out: Vec<ContentsResponse> = Vec::new();
     let mut first_error: Option<Error> = None;
 
-    for result in [a, b, c] {
+    for result in results {
         match result {
             Ok(entries) => out.extend(
                 entries.into_iter().filter(|e| e.r#type == "file" && is_workflow_file(&e.name)),
@@ -682,6 +830,20 @@ async fn default_ref(rt: &Runtime, api: &Api, slug: &RepoSlug) -> Result<String>
     Ok(api.repo().get(&slug.owner, &slug.name).await?.default_branch)
 }
 
+/// Each workflow's `state` from the Actions listing, keyed by file name (which is what Gitea uses
+/// as a workflow's id).
+///
+/// Best-effort: it is one column, and a token or instance that cannot answer it should cost that
+/// column, not the command. An empty map leaves the column blank.
+#[cfg(feature = "gitea")]
+async fn states(api: &Api, slug: &RepoSlug) -> BTreeMap<String, String> {
+    match api.workflow().list(&slug.owner, &slug.name).await {
+        Ok(r) => r.workflows.into_iter().map(|w| (w.id, w.state)).collect(),
+        Err(_) => BTreeMap::new(),
+    }
+}
+
+#[cfg(feature = "forgejo")]
 fn as_json(entry: &ContentsResponse, parsed: &yaml::Parsed) -> Value {
     serde_json::json!({
         "path": entry.path,
@@ -693,6 +855,22 @@ fn as_json(entry: &ContentsResponse, parsed: &yaml::Parsed) -> Value {
         "jobs": parsed.jobs,
         "sha": entry.sha,
         "html_url": entry.html_url,
+    })
+}
+
+#[cfg(feature = "gitea")]
+fn as_json(entry: &ContentsResponse, parsed: &yaml::Parsed, state: &str) -> Value {
+    serde_json::json!({
+        "path": entry.path,
+        "name": entry.name,
+        "workflow_name": parsed.display_name(&entry.path),
+        "dispatch": parsed.dispatchable(),
+        "events": parsed.events,
+        "runs_on": parsed.runs_on,
+        "jobs": parsed.jobs,
+        "sha": entry.sha,
+        "html_url": entry.html_url,
+        "state": state,
     })
 }
 
@@ -731,6 +909,7 @@ mod tests {
     use super::*;
     use forge_core::http::transport::Canned;
     use forge_core::http::{Auth, Client, FakeTransport, RetryPolicy};
+    use forge_core::identity::FORGE_LOWER;
     use std::sync::Arc;
 
     fn api_for(fake: Arc<FakeTransport>) -> Api {
@@ -754,8 +933,37 @@ mod tests {
         }
     }
 
+    /// `list` must look in both directories Gitea reads, and must not fail because one of them is
+    /// absent — which is the normal case.
+    #[cfg(feature = "gitea")]
+    #[tokio::test]
+    async fn discovery_reads_both_directories_and_tolerates_a_missing_one() {
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    "GET".parse().unwrap(),
+                    "/api/v1/repos/o/r/contents/.gitea/workflows",
+                    Canned::json(
+                        200,
+                        r#"[{"name":"ci.yml","path":".gitea/workflows/ci.yml","type":"file"},
+                            {"name":"README.md","path":".gitea/workflows/README.md","type":"file"}]"#,
+                    ),
+                )
+                .fallback(Canned::json(404, r#"{"message":"path does not exist"}"#)),
+        );
+        let files = discover(&api_for(fake.clone()), &RepoSlug::new("o", "r"), None).await.unwrap();
+        // The non-YAML file is not a workflow.
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0].path, ".gitea/workflows/ci.yml");
+        let paths: Vec<String> = fake.calls().iter().map(|c| c.path.clone()).collect();
+        for dir in WORKFLOW_DIRS {
+            assert!(paths.iter().any(|p| p.ends_with(dir)), "{dir} was never listed: {paths:?}");
+        }
+    }
+
     /// `list` must look in all three directories Forgejo reads, and must not fail because two of
     /// them are absent — which is the normal case.
+    #[cfg(feature = "forgejo")]
     #[tokio::test]
     async fn discovery_reads_three_directories_and_tolerates_missing_ones() {
         let fake = Arc::new(
@@ -781,27 +989,31 @@ mod tests {
         }
     }
 
-    /// Bug this prevents: the three directory listings now overlap, so the error the user is shown
+    /// Bug this prevents: the directory listings overlap, so the error the user is shown
     /// would otherwise be whichever request the network happened to answer first — a message that
     /// changes between runs of the same command against the same broken instance. The triage runs
     /// in `WORKFLOW_DIRS` order, so the *first directory's* error is the one that survives.
     #[tokio::test]
     async fn a_concurrent_discovery_still_reports_the_first_directorys_error() {
-        // `.forgejo` is scope-shaped, the other two are 500s. Whatever order they come back in,
-        // the scope error is the one the user is told about.
+        // The first directory is scope-shaped, the rest are 500s. Whatever order they come back
+        // in, the scope error is the one the user is told about.
         let fake = Arc::new(
             FakeTransport::new()
                 .on(
                     "GET".parse().unwrap(),
-                    "/api/v1/repos/o/r/contents/.forgejo/workflows",
+                    concat!(
+                        "/api/v1/repos/o/r/contents/.",
+                        forge_core::forge_lower!(),
+                        "/workflows"
+                    ),
                     Canned::json(403, r#"{"message":"token does not have scope"}"#),
                 )
                 .fallback(Canned::json(500, r#"{"message":"boom"}"#)),
         );
         let e = discover(&api_for(fake.clone()), &RepoSlug::new("o", "r"), None).await.unwrap_err();
         assert!(matches!(e.kind(), ErrorKind::InsufficientScope { .. }), "{e:?}");
-        // All three are still asked for, concurrently: none was cancelled by an early return, the
-        // way `try_join!` would have cancelled them.
+        // Every directory is still asked for, concurrently: none was cancelled by an early
+        // return, the way `try_join!` would have cancelled them.
         let paths: Vec<String> = fake.calls().iter().map(|c| c.path.clone()).collect();
         for dir in WORKFLOW_DIRS {
             assert!(paths.iter().any(|p| p.ends_with(dir)), "{dir} was never listed: {paths:?}");
@@ -814,7 +1026,11 @@ mod tests {
             FakeTransport::new()
                 .on(
                     "GET".parse().unwrap(),
-                    "/api/v1/repos/o/r/contents/.forgejo/workflows",
+                    concat!(
+                        "/api/v1/repos/o/r/contents/.",
+                        forge_core::forge_lower!(),
+                        "/workflows"
+                    ),
                     Canned::json(500, r#"{"message":"boom"}"#),
                 )
                 .fallback(Canned::json(403, r#"{"message":"token does not have scope"}"#)),
@@ -839,7 +1055,11 @@ mod tests {
             FakeTransport::new()
                 .on(
                     "GET".parse().unwrap(),
-                    "/api/v1/repos/o/r/raw/.forgejo/workflows/a.yml",
+                    concat!(
+                        "/api/v1/repos/o/r/raw/.",
+                        forge_core::forge_lower!(),
+                        "/workflows/a.yml"
+                    ),
                     Canned::text(
                         200,
                         "name: A
@@ -849,7 +1069,11 @@ on: push
                 )
                 .on(
                     "GET".parse().unwrap(),
-                    "/api/v1/repos/o/r/raw/.forgejo/workflows/b.yml",
+                    concat!(
+                        "/api/v1/repos/o/r/raw/.",
+                        forge_core::forge_lower!(),
+                        "/workflows/b.yml"
+                    ),
                     Canned::text(
                         200,
                         "name: B
@@ -859,7 +1083,11 @@ on: push
                 )
                 .on(
                     "GET".parse().unwrap(),
-                    "/api/v1/repos/o/r/raw/.forgejo/workflows/c.yml",
+                    concat!(
+                        "/api/v1/repos/o/r/raw/.",
+                        forge_core::forge_lower!(),
+                        "/workflows/c.yml"
+                    ),
                     Canned::text(
                         200,
                         "name: C
@@ -872,7 +1100,7 @@ on: push
             .iter()
             .map(|n| ContentsResponse {
                 name: (*n).to_owned(),
-                path: format!(".forgejo/workflows/{n}"),
+                path: format!(".{FORGE_LOWER}/workflows/{n}"),
                 r#type: "file".to_owned(),
                 ..Default::default()
             })
@@ -904,6 +1132,7 @@ on: push
 
     /// Dispatch takes the workflow *filename*, and a path is reduced to it. Bug this prevents:
     /// posting to `…/workflows/.forgejo%2Fworkflows%2Fci.yml/dispatches`, which 404s.
+    #[cfg(feature = "forgejo")]
     #[tokio::test]
     async fn dispatch_posts_to_the_filename_with_string_inputs() {
         let fake = Arc::new(FakeTransport::new().on(
@@ -941,6 +1170,97 @@ on: push
         assert_eq!(sent["ref"], "main");
         // Without this the server answers 204 and the typed method fails to decode a success.
         assert_eq!(sent["return_run_info"], true);
+    }
+
+    /// Dispatch takes the workflow *filename*, and a path is reduced to it. Bug this prevents:
+    /// posting to `…/workflows/.gitea%2Fworkflows%2Fci.yml/dispatches`, which 404s.
+    #[cfg(feature = "gitea")]
+    #[tokio::test]
+    async fn dispatch_posts_to_the_filename_with_string_inputs() {
+        let fake = Arc::new(FakeTransport::new().on(
+            "POST".parse().unwrap(),
+            "/api/v1/repos/o/r/actions/workflows/ci.yml/dispatches",
+            Canned::json(
+                200,
+                r#"{"workflow_run_id":12,"html_url":"https://x/o/r/actions/runs/3"}"#,
+            ),
+        ));
+        let api = api_for(fake.clone());
+        let inputs =
+            collect_inputs(&run_args(&["environment=staging"], &["verbose=true"], None)).unwrap();
+        let body = forge_model::CreateActionWorkflowDispatch {
+            inputs: Some(inputs),
+            r#ref: "main".into(),
+        };
+        let started = send_dispatch(
+            &api,
+            &RepoSlug::new("o", "r"),
+            file_name(".gitea/workflows/ci.yml"),
+            &body,
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.workflow_run_id, 12);
+
+        // Matched on path, not on `calls()[0]`: an assertion that depends on *arrival order* is
+        // one concurrent request away from going flaky instead of failing honestly.
+        let posted = fake
+            .calls()
+            .into_iter()
+            .find(|c| c.path == "/api/v1/repos/o/r/actions/workflows/ci.yml/dispatches")
+            .expect("the dispatch POST");
+        // Without this the server answers 204 and the typed method fails to decode a success.
+        assert!(posted.query.contains("return_run_details=true"), "{}", posted.query);
+        let sent: Value = serde_json::from_slice(&posted.body.expect("a JSON body")).unwrap();
+        // Every input is a string on the wire, `-F verbose=true` included: that is what
+        // `CreateActionWorkflowDispatch.inputs` is, and a boolean here is rejected by the server.
+        assert_eq!(sent["inputs"]["environment"], "staging");
+        assert_eq!(sent["inputs"]["verbose"], "true");
+        assert_eq!(sent["ref"], "main");
+    }
+
+    /// Bug this prevents: `enable`/`disable` hand-building a route the spec now has, and drifting
+    /// from it — the generated method is the one kept in step with the vendored spec.
+    #[cfg(feature = "gitea")]
+    #[tokio::test]
+    async fn toggles_address_the_workflow_by_file_name() {
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    "PUT".parse().unwrap(),
+                    "/api/v1/repos/o/r/actions/workflows/ci.yml/disable",
+                    Canned::new(204),
+                )
+                .on(
+                    "PUT".parse().unwrap(),
+                    "/api/v1/repos/o/r/actions/workflows/ci.yml/enable",
+                    Canned::new(204),
+                ),
+        );
+        let api = api_for(fake.clone());
+        api.workflow().disable("o", "r", "ci.yml").await.unwrap();
+        api.workflow().enable("o", "r", "ci.yml").await.unwrap();
+        assert_eq!(fake.call_count(), 2);
+    }
+
+    /// The STATE column must come from the Actions listing, keyed by file name, and must not take
+    /// the command down with it when that listing cannot be read.
+    #[cfg(feature = "gitea")]
+    #[tokio::test]
+    async fn states_are_keyed_by_file_name_and_best_effort() {
+        let fake = Arc::new(FakeTransport::new().on(
+            "GET".parse().unwrap(),
+            "/api/v1/repos/o/r/actions/workflows",
+            Canned::json(
+                200,
+                r#"{"total_count":1,"workflows":[{"id":"ci.yml","name":"CI","state":"disabled_manually"}]}"#,
+            ),
+        ));
+        let got = states(&api_for(fake), &RepoSlug::new("o", "r")).await;
+        assert_eq!(got["ci.yml"], "disabled_manually");
+
+        let fake = Arc::new(FakeTransport::new().fallback(Canned::json(500, r#"{"message":"x"}"#)));
+        assert!(states(&api_for(fake), &RepoSlug::new("o", "r")).await.is_empty());
     }
 
     /// `--input -` is this build's spelling of `gh workflow run --json`, and it must agree with
@@ -1034,10 +1354,14 @@ on: push
         use crate::output::Term;
         let entry = ContentsResponse {
             name: "ci.yml".to_owned(),
-            path: ".forgejo/workflows/ci.yml".to_owned(),
+            path: concat!(".", forge_core::forge_lower!(), "/workflows/ci.yml").to_owned(),
             sha: "abc123".to_owned(),
-            html_url: "https://git.example.org/o/r/src/branch/main/.forgejo/workflows/ci.yml"
-                .to_owned(),
+            html_url: concat!(
+                "https://git.example.org/o/r/src/branch/main/.",
+                forge_core::forge_lower!(),
+                "/workflows/ci.yml"
+            )
+            .to_owned(),
             r#type: "file".to_owned(),
             ..Default::default()
         };
@@ -1051,22 +1375,36 @@ on: push
             (
                 "json/piped",
                 Term::piped(),
+                #[cfg(feature = "forgejo")]
                 GlobalOpts { json: Some("path,dispatch,runs_on".into()), ..Default::default() },
+                #[cfg(feature = "gitea")]
+                GlobalOpts {
+                    json: Some("path,state,dispatch,runs_on".into()),
+                    ..Default::default()
+                },
             ),
         ] {
             let listing = Listing {
                 fields: Fields::Custom(WORKFLOW_FIELDS),
+                #[cfg(feature = "forgejo")]
                 value: Value::Array(vec![as_json(&entry, &parsed)]),
+                #[cfg(feature = "gitea")]
+                value: Value::Array(vec![as_json(&entry, &parsed, "active")]),
                 count: 1,
                 total: None,
                 noun: "workflows",
             };
             let mut buf = Vec::new();
             emit::list_to(&mut buf, &term, &globals, listing, |t| {
+                #[cfg(feature = "forgejo")]
                 t.headers(["NAME", "FILE", "DISPATCH", "RUNS-ON", "EVENTS", "JOBS"]);
+                #[cfg(feature = "gitea")]
+                t.headers(["NAME", "FILE", "STATE", "DISPATCH", "RUNS-ON", "EVENTS", "JOBS"]);
                 t.row([
                     parsed.display_name(&entry.path),
                     entry.name.clone(),
+                    #[cfg(feature = "gitea")]
+                    "active".to_owned(),
                     "yes".to_owned(),
                     join(&parsed.runs_on),
                     join(&parsed.events),

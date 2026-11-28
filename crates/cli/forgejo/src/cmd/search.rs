@@ -10,7 +10,7 @@
 //!
 //! # `code` has no API
 //!
-//! Forgejo 16.0.4 has no code-search endpoint at all: the instance's `/explore/code` page is web
+//! Neither Forgejo 16.0.4 nor Gitea 1.27.3 has a code-search endpoint: the instance's `/explore/code` page is web
 //! UI only. `search code` therefore exists to say so and to offer `-w/--web`, which opens exactly
 //! that page with the query filled in. A subcommand that explains a gap and then does the next
 //! best thing beats "unrecognized subcommand", which reads as a spelling mistake.
@@ -18,6 +18,7 @@
 use clap::{Args as ClapArgs, Subcommand};
 use forge_client::{Api, query};
 use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::identity::{FORGE, TOOL};
 use forge_model::{Issue, Repository, TopicResponse, User};
 use futures::{StreamExt, TryStreamExt};
 
@@ -335,7 +336,7 @@ fn code(rt: &Runtime, args: &CodeArgs) -> Result<()> {
 /// Why `search code` cannot search.
 fn no_code_api(query: &str) -> Error {
     Error::new(ErrorKind::Usage(format!(
-        "Forgejo code search is only available in the web interface. Open it with:\n  fjo search code {query} --web\nor search repository names and descriptions:\n  fjo search repos {query}"
+        "{FORGE} code search is only available in the web interface. Open it with:\n  {TOOL} search code {query} --web\nor search repository names and descriptions:\n  {TOOL} search repos {query}"
     )))
 }
 
@@ -448,7 +449,7 @@ mod tests {
         let msg = e.to_string();
         assert!(msg.contains("code search is only available in the web interface"), "{msg}");
         assert!(msg.contains("--web"), "{msg}");
-        assert!(msg.contains("fjo search repos"), "{msg}");
+        assert!(msg.contains(concat!(forge_core::tool!(), " search repos")), "{msg}");
     }
 
     #[test]

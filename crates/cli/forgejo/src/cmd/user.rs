@@ -30,6 +30,7 @@ use clap::{Args as ClapArgs, Subcommand};
 use forge_client::{Api, query};
 use forge_core::error::{Error, ErrorKind, Result};
 use forge_core::http::{Auth, Client, Credentials, RetryPolicy};
+use forge_core::identity::TOOL;
 use forge_core::types::{RepoRef, RepoSlug};
 use forge_model::{
     AccessToken, CreateAccessTokenOption, CreateGpgKeyOption, CreateKeyOption, GpgKey, PublicKey,
@@ -296,6 +297,7 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
             ("name".to_owned(), user.full_name.clone()),
             ("id".to_owned(), user.id.to_string()),
             ("email".to_owned(), user.email.clone()),
+            #[cfg(feature = "forgejo")]
             ("pronouns".to_owned(), user.pronouns.clone()),
             ("bio".to_owned(), user.description.clone()),
             ("location".to_owned(), user.location.clone()),
@@ -304,7 +306,10 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
             ("following".to_owned(), user.following_count.to_string()),
             ("starred".to_owned(), user.starred_repos_count.to_string()),
             ("admin".to_owned(), yes_no(user.is_admin)),
+            #[cfg(feature = "forgejo")]
             ("visibility".to_owned(), user.visibility.clone()),
+            #[cfg(feature = "gitea")]
+            ("visibility".to_owned(), user.visibility.to_string()),
             ("created".to_owned(), support::ago(user.created.as_ref())),
             ("last login".to_owned(), support::ago(user.last_login.as_ref())),
             ("url".to_owned(), user.html_url.clone()),
@@ -441,7 +446,7 @@ fn ssh_key_body(material: &str, title: Option<&str>) -> Result<CreateKeyOption> 
         title: match title {
             Some(t) => t.to_owned(),
             None if !comment.is_empty() => comment.to_owned(),
-            None => "added by fjo".to_owned(),
+            None => concat!("added by ", forge_core::tool!()).to_owned(),
         },
         // Only meaningful for deploy keys; a user key is never read-only.
         read_only: Some(false),
@@ -614,12 +619,16 @@ async fn token_create(
         // Omitted, not `[]`: Forgejo reads an empty list as "limited to these repositories" and
         // refuses it with `400 Access tokens with specified repositories must have at least one
         // repository`, which is how this command failed on every server until now.
+        #[cfg(feature = "forgejo")]
         repositories: None,
     };
     let created = basic.user().create_token(&username, &body).await?;
 
     // The value, once. On stderr so that `--jq .sha1` (stdout) stays clean.
-    support::note(rt.term(), "save this token now; Forgejo will not show it again");
+    support::note(
+        rt.term(),
+        concat!("save this token now; ", forge_core::forge!(), " will not show it again"),
+    );
     if created.scopes.is_empty() {
         support::note(
             rt.term(),
@@ -714,7 +723,7 @@ fn read_password(rt: &Runtime, username: &str) -> Result<String> {
     if password.is_empty() {
         return Err(support::usage(format!(
             "this endpoint needs {username}'s password (a token is refused there by design), and \
-             there is no terminal to ask on; pipe it in: printf '%s' \"$PASS\" | fjo user token …"
+             there is no terminal to ask on; pipe it in: printf '%s' \"$PASS\" | {TOOL} user token …"
         )));
     }
     Ok(password)
@@ -902,7 +911,7 @@ mod tests {
 
         // No comment at all still produces something recognisable.
         let body = ssh_key_body("ssh-rsa AAAAB3Nz", None).unwrap();
-        assert_eq!(body.title, "added by fjo");
+        assert_eq!(body.title, concat!("added by ", forge_core::tool!()));
     }
 
     #[test]

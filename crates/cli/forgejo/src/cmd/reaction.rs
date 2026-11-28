@@ -61,17 +61,29 @@ pub struct Target {
     #[arg(long, value_name = "NUMBER")]
     pub issue: Option<IssueIndex>,
 
-    /// A comment's database id, as shown by `fjo issue view --comments`
+    #[arg(help = concat!(
+        "A comment's database id, as shown by `",
+        forge_core::tool!(),
+        " issue view --comments`"
+    ))]
     #[arg(long, value_name = "ID")]
     pub comment: Option<CommentId>,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct Content {
-    /// The reaction, as Forgejo names it: +1, -1, laugh, confused, heart, hooray, rocket, eyes
-    ///
-    /// `allow_hyphen_values` because `-1` is one of the two most-used reactions and would
-    /// otherwise be parsed as a short option, making it unreachable.
+    #[arg(help = concat!(
+        "The reaction, as ",
+        forge_core::forge!(),
+        " names it: +1, -1, laugh, confused, heart, hooray, rocket, eyes"
+    ))]
+    #[arg(long_help = concat!(
+        "The reaction, as ",
+        forge_core::forge!(),
+        " names it: +1, -1, laugh, confused, heart, hooray, rocket, ",
+        "eyes\n\n`allow_hyphen_values` because `-1` is one of the two most-used reactions and ",
+        "would otherwise be parsed as a short option, making it unreachable."
+    ))]
     #[arg(value_name = "REACTION", allow_hyphen_values = true)]
     pub content: String,
 

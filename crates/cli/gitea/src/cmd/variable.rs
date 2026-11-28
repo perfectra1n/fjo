@@ -1,4 +1,4 @@
-//! `gea variable` — Actions variables at repository, organization and user scope.
+//! `fjo variable` — Actions variables at repository, organization and user scope.
 //!
 //! The sibling of [`crate::cmd::secret`], and deliberately sharing its `--org`/`--user` scope
 //! flags (`secret::ScopeArgs`) so the two cannot drift: `--user` naming a different owner in
@@ -9,7 +9,7 @@
 //!
 //! * **`get` works.** `GET …/actions/variables/{name}` returns the value, so there is a `get`
 //!   here and a refusal in `secret`.
-//! * **`set` is an upsert built from two routes.** Gitea splits create (`POST`) from update
+//! * **`set` is an upsert built from two routes.** Forgejo splits create (`POST`) from update
 //!   (`PUT`) and answers 400/404 respectively when you pick the wrong one, while `gh variable
 //!   set` is idempotent. So `set` reads the variable first and then chooses. That costs one extra
 //!   GET and removes an error nobody can act on.
@@ -165,12 +165,17 @@ async fn set(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &SetArgs) -> R
     let scope = args.scope.resolve(rt, globals)?;
     let value = read_value(args)?;
 
-    // Upsert. Gitea has two routes and no idempotent one, so ask first: `POST` on an existing
+    // Upsert. Forgejo has two routes and no idempotent one, so ask first: `POST` on an existing
     // variable answers "variable already exists" and `PUT` on a missing one answers 404, and
     // neither message tells the user anything they can act on.
     let exists = fetch(api, &scope, &args.name).await.is_ok();
     if exists {
-        let body = UpdateVariableOption { name: Some(args.name.clone()), value, description: None };
+        let body = UpdateVariableOption {
+            name: Some(args.name.clone()),
+            value,
+            #[cfg(feature = "gitea")]
+            description: None,
+        };
         match &scope {
             Scope::Repo(slug) => {
                 api.repo().update_repo_variable(&slug.owner, &slug.name, &args.name, &body).await?
@@ -179,7 +184,11 @@ async fn set(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &SetArgs) -> R
             Scope::User => api.user().update_user_variable(&args.name, &body).await?,
         }
     } else {
-        let body = CreateVariableOption { value, description: None };
+        let body = CreateVariableOption {
+            value,
+            #[cfg(feature = "gitea")]
+            description: None,
+        };
         match &scope {
             Scope::Repo(slug) => {
                 api.repo().create_repo_variable(&slug.owner, &slug.name, &args.name, &body).await?
@@ -313,6 +322,7 @@ mod tests {
                 &UpdateVariableOption {
                     name: Some("REGISTRY".to_owned()),
                     value: "new".to_owned(),
+                    #[cfg(feature = "gitea")]
                     description: None,
                 },
             )
@@ -340,18 +350,22 @@ mod tests {
                 "o",
                 "r",
                 "REGISTRY",
-                &CreateVariableOption { value: "new".to_owned(), description: None },
+                &CreateVariableOption {
+                    value: "new".to_owned(),
+                    #[cfg(feature = "gitea")]
+                    description: None,
+                },
             )
             .await
             .unwrap();
         assert_eq!(missing.calls().last().unwrap().method, "POST");
     }
 
-    /// Each scope has its own three routes, and `--user` is the one with no GitHub equivalent.
     /// Bug this prevents: `variable delete` reporting "unexpected API response format" for a
     /// delete that succeeded. Gitea's spec declares an `ActionVariable` body on the repository and
     /// organization deletes, and the handler answers `204` with nothing — so decoding the declared
     /// type failed after the variable was already gone.
+    #[cfg(feature = "gitea")]
     #[tokio::test]
     async fn a_delete_answered_with_no_content_is_a_success_at_every_scope() {
         let fake = Arc::new(
@@ -379,6 +393,7 @@ mod tests {
         assert_eq!(fake.calls().len(), 3);
     }
 
+    /// Each scope has its own three routes, and `--user` is the one with no GitHub equivalent.
     #[tokio::test]
     async fn every_scope_reads_from_its_own_route() {
         let fake = Arc::new(

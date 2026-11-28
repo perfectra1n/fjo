@@ -1,14 +1,14 @@
-//! `gea secret` — Actions secrets at repository, organization and **user** scope.
+//! `fjo secret` — Actions secrets at repository, organization and **user** scope.
 //!
 //! # Three scopes, and one of them has no GitHub equivalent
 //!
-//! Gitea stores Actions secrets against a repository, an organization, *or a user*
-//! (`PUT /user/actions/secrets/{name}`). The user scope is genuinely Gitea-only — GitHub has
+//! Forgejo stores Actions secrets against a repository, an organization, *or a user*
+//! (`PUT /user/actions/secrets/{name}`). The user scope is genuinely Forgejo-only — GitHub has
 //! per-user Codespaces secrets, not Actions secrets — and it is what makes a personal runner
 //! usable across all of someone's repositories without copying a token into each one. So it is
-//! exposed as a first-class `--user` flag rather than left to `gea raw`.
+//! exposed as a first-class `--user` flag rather than left to `fjo raw`.
 //!
-//! The user scope is also **asymmetric**: Gitea has `PUT` and `DELETE` for
+//! The user scope is also **asymmetric**: Forgejo has `PUT` and `DELETE` for
 //! `/user/actions/secrets/{secretname}` and *no* `GET` for the collection. So `--user` can set
 //! and delete but not list, and `list --user` says exactly that instead of printing an empty
 //! table that would read as "you have none".
@@ -21,13 +21,14 @@
 //! a body prints only its length — see `OutBody`'s `fmt::Debug`. A test in this module asserts
 //! the value appears in no output stream.
 //!
-//! There is deliberately **no `secret get`** that works: Gitea (like GitHub) stores secrets
+//! There is deliberately **no `secret get`** that works: Forgejo (like GitHub) stores secrets
 //! encrypted for the runner and has no read route at all. The subcommand exists only to say so,
 //! because "unrecognized subcommand" would leave a user wondering whether they typed it wrong.
 
 use clap::{Args as ClapArgs, Subcommand};
 use forge_client::{Api, query};
 use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::identity::{FORGE, TOOL};
 use forge_core::types::RepoSlug;
 use forge_model::CreateOrUpdateSecretOption;
 use futures::{StreamExt, TryStreamExt};
@@ -48,7 +49,11 @@ pub struct ScopeArgs {
     /// The organization's secrets instead of this repository's
     #[arg(long, value_name = "ORG", conflicts_with = "user")]
     pub org: Option<String>,
-    /// Your own user-level secrets (Gitea has no GitHub Actions equivalent for these)
+    #[arg(help = concat!(
+        "Your own user-level secrets (",
+        forge_core::forge!(),
+        " has no GitHub Actions equivalent for these)"
+    ))]
     #[arg(long)]
     pub user: bool,
 }
@@ -64,7 +69,7 @@ pub(crate) enum Scope {
 impl ScopeArgs {
     /// Resolve the scope, touching `git` only when the repository scope is actually in play.
     ///
-    /// That ordering matters: `gea secret list --org acme` must work outside a checkout, and it
+    /// That ordering matters: `fjo secret list --org acme` must work outside a checkout, and it
     /// would not if the repository were resolved first "just in case".
     pub(crate) fn resolve(&self, rt: &Runtime, globals: &GlobalOpts) -> Result<Scope> {
         if self.user {
@@ -172,17 +177,17 @@ fn fields_for(cmd: &Cmd) -> Fields {
     }
 }
 
-/// The one honest answer to `gea secret get`.
+/// The one honest answer to `fjo secret get`.
 fn cannot_read(name: &str) -> Error {
     Error::new(ErrorKind::Usage(format!(
-        "secret {name} cannot be read back. Use `gea secret list` to list names or `gea secret set {name}` to replace it. Workflows access it as ${{{{ secrets.{name} }}}}. Use `gea variable` for readable values."
+        "secret {name} cannot be read back. Use `{TOOL} secret list` to list names or `{TOOL} secret set {name}` to replace it. Workflows access it as ${{{{ secrets.{name} }}}}. Use `{TOOL} variable` for readable values."
     )))
 }
 
 /// Why `secret list --user` cannot work.
 fn user_list_unsupported() -> Error {
     Error::new(ErrorKind::Usage(
-        "user-level secrets cannot be listed. Use `gea secret set --user` or `gea secret delete --user` to manage them. To list repository or organization secrets, run in a checkout or pass --org <name>."
+        concat!("user-level secrets cannot be listed. Use `", forge_core::tool!(), " secret set --user` or `", forge_core::tool!(), " secret delete --user` to manage them. To list repository or organization secrets, run in a checkout or pass --org <name>.")
             .to_owned(),
     ))
 }
@@ -226,7 +231,11 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 async fn set(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &SetArgs) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
     let value = read_value(rt.term(), support::can_prompt(rt), args)?;
-    let body = CreateOrUpdateSecretOption { data: value, description: None };
+    let body = CreateOrUpdateSecretOption {
+        data: value,
+        #[cfg(feature = "gitea")]
+        description: None,
+    };
 
     match &scope {
         Scope::Repo(slug) => {
@@ -266,7 +275,7 @@ async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs
 /// 3. a hidden prompt, when both streams are terminals.
 /// 4. stdin, with **one** trailing newline removed.
 ///
-/// Rule 4's trimming is the one judgement call. `echo hunter2 | gea secret set X` is the
+/// Rule 4's trimming is the one judgement call. `echo hunter2 | fjo secret set X` is the
 /// overwhelmingly common shape, and a trailing `\n` inside a token is invisible, ends up in an
 /// `Authorization` header, and fails with a 401 that nobody connects to this command. Anyone who
 /// needs the bytes exactly says `--body-file -`, which trims nothing.
@@ -291,7 +300,7 @@ fn read_value(term: &Term, may_prompt: bool, args: &SetArgs) -> Result<String> {
             // The API field is a JSON string, so a non-UTF-8 secret cannot be sent at all —
             // better to say why than to send replacement characters.
             support::usage(format!(
-                "--body-file {path} is not valid UTF-8, and Gitea's secret value is a JSON \
+                "--body-file {path} is not valid UTF-8, and {FORGE}'s secret value is a JSON \
                  string; base64-encode the file first"
             ))
         });
@@ -360,7 +369,11 @@ mod tests {
                 .on("PUT".parse().unwrap(), "/api/v1/user/actions/secrets/TOKEN", Canned::new(204)),
         );
         let api = api_for(fake.clone());
-        let body = CreateOrUpdateSecretOption { data: "s3cret".to_owned(), description: None };
+        let body = CreateOrUpdateSecretOption {
+            data: "s3cret".to_owned(),
+            #[cfg(feature = "gitea")]
+            description: None,
+        };
         api.repo().update_repo_secret("o", "r", "TOKEN", &body).await.unwrap();
         api.org().update_org_secret("acme", "TOKEN", &body).await.unwrap();
         api.user().update_user_secret("TOKEN", &body).await.unwrap();
@@ -400,7 +413,11 @@ mod tests {
                 "o",
                 "r",
                 "TOKEN",
-                &CreateOrUpdateSecretOption { data: VALUE.to_owned(), description: None },
+                &CreateOrUpdateSecretOption {
+                    data: VALUE.to_owned(),
+                    #[cfg(feature = "gitea")]
+                    description: None,
+                },
             )
             .await
             .unwrap();
@@ -467,8 +484,8 @@ mod tests {
         assert_eq!(e.exit_code(), 2);
         let msg = e.to_string();
         assert!(msg.contains("cannot be read back"), "{msg}");
-        assert!(msg.contains("gea secret list"), "{msg}");
-        assert!(msg.contains("gea variable"), "{msg}");
+        assert!(msg.contains(concat!(forge_core::tool!(), " secret list")), "{msg}");
+        assert!(msg.contains(concat!(forge_core::tool!(), " variable")), "{msg}");
     }
 
     /// `list --user` must say the route does not exist rather than print an empty table that
@@ -479,7 +496,7 @@ mod tests {
         let msg = e.to_string();
         assert!(msg.contains("user-level secrets cannot be listed"), "{msg}");
         // And it names what *does* work, so the user is not left at a dead end.
-        assert!(msg.contains("gea secret set --user"), "{msg}");
+        assert!(msg.contains(concat!(forge_core::tool!(), " secret set --user")), "{msg}");
         assert!(msg.contains("--org"), "{msg}");
     }
 
@@ -491,10 +508,17 @@ mod tests {
             #[command(subcommand)]
             cmd: Cmd,
         }
-        let e =
-            Harness::command().try_get_matches_from(["gea", "set", "A", "--org", "acme", "--user"]);
+        let e = Harness::command().try_get_matches_from([
+            forge_core::tool!(),
+            "set",
+            "A",
+            "--org",
+            "acme",
+            "--user",
+        ]);
         assert!(e.is_err(), "--org and --user are two different owners");
-        let m = Harness::try_parse_from(["gea", "set", "A", "--org", "acme"]).unwrap();
+        let m =
+            Harness::try_parse_from([forge_core::tool!(), "set", "A", "--org", "acme"]).unwrap();
         let Cmd::Set(s) = m.cmd else { panic!("set") };
         assert_eq!(s.scope.org.as_deref(), Some("acme"));
     }

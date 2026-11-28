@@ -1,7 +1,7 @@
-//! `gea stopwatch` — the live timer.
+//! `fjo stopwatch` — the live timer.
 //!
 //! `tea` does not expose this at all, and neither does `gh`, because GitHub has no equivalent
-//! feature. It is one of the clearer arguments for a Gitea-native CLI: the timer is already in
+//! feature. It is one of the clearer arguments for a Forgejo-native CLI: the timer is already in
 //! the web UI, and until now the only way to start one from a terminal was a hand-written
 //! `curl`.
 //!
@@ -13,9 +13,9 @@
 //!
 //! * `stop`, `cancel`, and `status` take **no arguments** and need **no repository**. The server
 //!   already knows which issue is being timed, so asking the user to repeat it — or to be inside
-//!   the right checkout — would be pure ceremony. `gea stopwatch stop` works from a home
+//!   the right checkout — would be pure ceremony. `fjo stopwatch stop` works from a home
 //!   directory, which is where you are when you remember you left one running.
-//! * `start` on a second issue cannot silently work. Gitea would refuse, or (worse, depending
+//! * `start` on a second issue cannot silently work. Forgejo would refuse, or (worse, depending
 //!   on version) move the timer. So `start` reads the running stopwatch first and, if there is
 //!   one, **names the issue it is on** and the two ways out. An error that says "conflict"
 //!   without saying *what* conflicts is the failure mode this exists to avoid.
@@ -30,6 +30,7 @@
 use clap::{Args as ClapArgs, Subcommand};
 use forge_client::Api;
 use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::identity::{FORGE, TOOL};
 use forge_core::types::RepoSlug;
 use forge_core::types::ids::IssueIndex;
 use forge_model::StopWatch;
@@ -43,17 +44,27 @@ use crate::runtime::Runtime;
 
 const STOPWATCH_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_STOP_WATCH);
 
-const LONG_ABOUT: &str = "\
+const LONG_ABOUT: &str = concat!(
+    "\
 Time work on an issue. Only one timer can run per user on a server.
 
 `stop` saves the elapsed time as a tracked-time entry; `cancel` discards it.
 Running timers are not included in tracked-time totals.
 `stop`, `cancel`, and `status` work outside a checkout.
 
-  gea stopwatch start 42   # begin timing issue #42 of this repository
-  gea stopwatch status     # what is running, and for how long
-  gea stopwatch stop       # stop it and record the elapsed time
-  gea stopwatch cancel     # stop it and discard the elapsed time";
+  ",
+    forge_core::tool!(),
+    " stopwatch start 42   # begin timing issue #42 of this repository
+  ",
+    forge_core::tool!(),
+    " stopwatch status     # what is running, and for how long
+  ",
+    forge_core::tool!(),
+    " stopwatch stop       # stop it and record the elapsed time
+  ",
+    forge_core::tool!(),
+    " stopwatch cancel     # stop it and discard the elapsed time"
+);
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -97,10 +108,10 @@ pub struct StopArgs {
 }
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Stop the timer and discard the elapsed time. This cannot be undone.
 
-Use `gea stopwatch stop` to save the time instead.")]
+Use `", forge_core::tool!(), " stopwatch stop` to save the time instead."))]
 pub struct CancelArgs {
     /// Placeholder so an explicit issue can still be named
     #[arg(hide = true, value_name = "ISSUE")]
@@ -187,9 +198,9 @@ async fn start(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &StartArgs) 
 /// to do about it"; one would be worth adding.
 fn already_running(running: &StopWatch) -> Error {
     Error::new(ErrorKind::Usage(format!(
-        "a stopwatch is already running on {} ({} so far), and Gitea allows only one at a \
-         time. Stop it and record the time with `gea stopwatch stop`, or discard it with \
-         `gea stopwatch cancel`.",
+        "a stopwatch is already running on {} ({} so far), and {FORGE} allows only one at a \
+         time. Stop it and record the time with `{TOOL} stopwatch stop`, or discard it with \
+         `{TOOL} stopwatch cancel`.",
         label(running),
         elapsed(running)
     )))
@@ -212,7 +223,7 @@ async fn stop(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &StopArgs) ->
             porcelain::note(
                 rt.term(),
                 &format!(
-                    "Stopped {} and recorded {}. View with `gea times list {}`.",
+                    "Stopped {} and recorded {}. View with `{TOOL} times list {}`.",
                     label(w),
                     elapsed(w),
                     w.issue_index
@@ -265,7 +276,11 @@ async fn status(rt: &Runtime, api: &Api, globals: &GlobalOpts) -> Result<()> {
             globals,
             rt.term(),
             machine.as_ref(),
-            "No timer running. `gea stopwatch start <issue>` starts one.",
+            concat!(
+                "No timer running. `",
+                forge_core::tool!(),
+                " stopwatch start <issue>` starts one."
+            ),
         );
     };
     if let Some(m) = machine {
@@ -279,7 +294,7 @@ async fn status(rt: &Runtime, api: &Api, globals: &GlobalOpts) -> Result<()> {
 ///
 /// Two shapes, as the output contract requires. Piped it is one TAB-separated line whose second
 /// field is the elapsed **seconds** rather than `1h25m`, because a script wants to compare it
-/// (`[ "$(gea stopwatch status | cut -f2)" -gt 3600 ]`) and cannot compare a Go duration.
+/// (`[ "$(fjo stopwatch status | cut -f2)" -gt 3600 ]`) and cannot compare a Go duration.
 pub(crate) fn render_status(term: &Term, w: &StopWatch) -> String {
     // `let _ =` throughout: `fmt::Write` on a `String` cannot fail, and threading a `Result`
     // through a pure renderer would add an error path that has no reachable case.
@@ -289,7 +304,7 @@ pub(crate) fn render_status(term: &Term, w: &StopWatch) -> String {
         let _ = writeln!(o, "{}  {}", label(w), porcelain::dash(&w.issue_title));
         let _ = writeln!(o, "elapsed  {}", elapsed(w));
         let _ = writeln!(o, "started  {}", porcelain::when(w.created));
-        let _ = writeln!(o, "\nNot yet recorded. Save with `gea stopwatch stop`.");
+        let _ = writeln!(o, "\nNot yet recorded. Save with `{TOOL} stopwatch stop`.");
     } else {
         let _ = writeln!(o, "{}\t{}\t{}", label(w), w.seconds, w.issue_title);
     }
@@ -328,7 +343,7 @@ impl Target {
 /// Resolve what to stop: the running stopwatch, or an explicitly named issue.
 ///
 /// The running stopwatch is preferred *and* supplies the repository, which is what makes
-/// `gea stopwatch stop` work outside a checkout. Repository resolution is only attempted when
+/// `fjo stopwatch stop` work outside a checkout. Repository resolution is only attempted when
 /// an issue was named explicitly, so the common case never shells out to `git`.
 async fn target(
     rt: &Runtime,
@@ -343,9 +358,11 @@ async fn target(
             issue: IssueIndex::new(w.issue_index),
             watch: Some(w),
         }),
-        (None, None) => Err(porcelain::usage(
-            "no stopwatch is running. Start one with `gea stopwatch start <issue>`.",
-        )),
+        (None, None) => Err(porcelain::usage(concat!(
+            "no stopwatch is running. Start one with `",
+            forge_core::tool!(),
+            " stopwatch start <issue>`."
+        ))),
         (Some(index), w) => {
             let slug = rt.repo(globals)?.slug.clone();
             let watch = w.filter(|w| is_same(w, &slug, index));
@@ -420,8 +437,8 @@ mod tests {
         let msg = e.to_string();
         assert!(msg.contains("them/proj#42"), "{msg}");
         assert!(msg.contains("1h 25m"), "the elapsed time is part of the decision: {msg}");
-        assert!(msg.contains("gea stopwatch stop"), "{msg}");
-        assert!(msg.contains("gea stopwatch cancel"), "{msg}");
+        assert!(msg.contains(concat!(forge_core::tool!(), " stopwatch stop")), "{msg}");
+        assert!(msg.contains(concat!(forge_core::tool!(), " stopwatch cancel")), "{msg}");
         // A usage error, so the message itself is the headline; see `already_running`.
         assert_eq!(e.exit_code(), 2);
     }
@@ -436,13 +453,13 @@ mod tests {
         assert!(!is_same(&w, &RepoSlug::new("them", "other"), IssueIndex::new(42)));
         assert!(!is_same(&w, &RepoSlug::new("someone", "proj"), IssueIndex::new(42)));
         assert!(!is_same(&w, &RepoSlug::new("them", "proj"), IssueIndex::new(43)));
-        // Gitea owner and repository names are case-insensitive, and `-R Them/Proj` is a
+        // Forgejo owner and repository names are case-insensitive, and `-R Them/Proj` is a
         // thing people type.
         assert!(is_same(&w, &RepoSlug::new("Them", "Proj"), IssueIndex::new(42)));
     }
 
     /// Bug this prevents: `stop` needing a repository. The running stopwatch already names one,
-    /// which is what makes `gea stopwatch stop` work from a home directory — and the request it
+    /// which is what makes `fjo stopwatch stop` work from a home directory — and the request it
     /// then builds has to use *that* repository, not the one you happen to be standing in.
     #[tokio::test]
     async fn stop_takes_its_repository_from_the_running_timer() {

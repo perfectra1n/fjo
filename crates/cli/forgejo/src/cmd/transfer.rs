@@ -32,6 +32,7 @@ use clap::{Args as ClapArgs, Subcommand};
 use forge_client::Api;
 use forge_client::forge_model::{Repository, TransferRepoOption};
 use forge_core::error::Result;
+use forge_core::identity::TOOL;
 use forge_core::types::RepoSlug;
 
 use crate::cmd::support::{self, Emit, Json};
@@ -49,11 +50,15 @@ pub struct Args {
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// Offer the repository to a new owner (run by the current owner)
-    ///
-    /// This does not move the repository. It records an offer that the new owner then has to
-    /// accept with `fjo transfer accept`, or refuse with `fjo transfer reject` — usually from a
-    /// different account and a different token.
+    #[command(about = "Offer the repository to a new owner (run by the current owner)")]
+    #[command(long_about = concat!(
+        "Offer the repository to a new owner (run by the current owner)\n\nThis does not move ",
+        "the repository. It records an offer that the new owner then has to accept with `",
+        forge_core::tool!(),
+        " transfer accept`, or refuse with `",
+        forge_core::tool!(),
+        " transfer reject` — usually from a different account and a different token."
+    ))]
     Start(Start),
 
     /// Accept a repository offered to you (run by the new owner)
@@ -125,7 +130,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 match &repo.repo_transfer {
                     Some(_) => emit.done(&format!(
                         "offered {slug} to {}. It stays at {slug} until they run \
-                         `fjo transfer accept -R {slug}`.",
+                         `{TOOL} transfer accept -R {slug}`.",
                         a.new_owner
                     )),
                     None => emit.done(&format!(
@@ -187,7 +192,7 @@ fn detail(table: &mut Table, repo: &Repository, slug: &RepoSlug) {
             table.row([
                 "next step".to_owned(),
                 format!(
-                    "the recipient runs `fjo transfer accept -R {slug}` (or `reject`) with \
+                    "the recipient runs `{TOOL} transfer accept -R {slug}` (or `reject`) with \
                      their own token"
                 ),
             ]);

@@ -1,16 +1,16 @@
-//! `gea search` — instance-wide search for repositories, issues, pull requests, users and topics.
+//! `fjo search` — instance-wide search for repositories, issues, pull requests, users and topics.
 //!
 //! # Everything here works outside a checkout
 //!
 //! No subcommand resolves a repository, so nothing shells out to `git` and nothing fails in `/tmp`.
-//! That is a requirement from `docs/porcelain-conventions.md` (`gea search` is named in it) and it
+//! That is a requirement from `docs/porcelain-conventions.md` (`fjo search` is named in it) and it
 //! is asserted by a test that runs the binary with `--repo`-less arguments in an empty directory.
 //! The one place a repository *could* creep in is `issues --repo`, which is why that filter is
 //! spelled `--owner`/`--repo-name` against the API's own parameters rather than reusing `-R`.
 //!
 //! # `code` has no API
 //!
-//! Gitea 1.27.3 has no code-search endpoint at all (nor does Forgejo): the instance's `/explore/code` page is web
+//! Neither Forgejo 16.0.4 nor Gitea 1.27.3 has a code-search endpoint: the instance's `/explore/code` page is web
 //! UI only. `search code` therefore exists to say so and to offer `-w/--web`, which opens exactly
 //! that page with the query filled in. A subcommand that explains a gap and then does the next
 //! best thing beats "unrecognized subcommand", which reads as a spelling mistake.
@@ -18,6 +18,7 @@
 use clap::{Args as ClapArgs, Subcommand};
 use forge_client::{Api, query};
 use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::identity::{FORGE, TOOL};
 use forge_model::{Issue, Repository, TopicResponse, User};
 use futures::{StreamExt, TryStreamExt};
 
@@ -163,9 +164,9 @@ fn fields_for(cmd: &Cmd) -> Fields {
 
 /// The positional query words, joined.
 ///
-/// Words rather than one string so `gea search repos anvil factory` works without quoting, which
+/// Words rather than one string so `fjo search repos anvil factory` works without quoting, which
 /// is how people type a search. An empty query is legal and means "everything", which is the
-/// natural reading of `gea search repos --owner acme`.
+/// natural reading of `fjo search repos --owner acme`.
 fn terms(words: &[String]) -> Option<String> {
     let joined = words.join(" ");
     (!joined.trim().is_empty()).then_some(joined)
@@ -335,7 +336,7 @@ fn code(rt: &Runtime, args: &CodeArgs) -> Result<()> {
 /// Why `search code` cannot search.
 fn no_code_api(query: &str) -> Error {
     Error::new(ErrorKind::Usage(format!(
-        "Gitea code search is only available in the web interface. Open it with:\n  gea search code {query} --web\nor search repository names and descriptions:\n  gea search repos {query}"
+        "{FORGE} code search is only available in the web interface. Open it with:\n  {TOOL} search code {query} --web\nor search repository names and descriptions:\n  {TOOL} search repos {query}"
     )))
 }
 
@@ -380,7 +381,7 @@ mod tests {
     }
 
     /// `--owner` is a *name* and `/repos/search` wants a numeric `uid`, so the name is resolved
-    /// first. Bug this prevents: sending `uid=acme`, which Gitea answers with an empty result set
+    /// first. Bug this prevents: sending `uid=acme`, which Forgejo answers with an empty result set
     /// rather than an error — a filter that silently matches nothing.
     #[tokio::test]
     async fn an_owner_name_is_resolved_to_a_uid() {
@@ -448,7 +449,7 @@ mod tests {
         let msg = e.to_string();
         assert!(msg.contains("code search is only available in the web interface"), "{msg}");
         assert!(msg.contains("--web"), "{msg}");
-        assert!(msg.contains("gea search repos"), "{msg}");
+        assert!(msg.contains(concat!(forge_core::tool!(), " search repos")), "{msg}");
     }
 
     #[test]
