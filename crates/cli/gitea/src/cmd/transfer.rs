@@ -1,15 +1,15 @@
-//! `gea transfer` — moving a repository to a new owner, as an **offer**.
+//! `fjo transfer` — moving a repository to a new owner, as an **offer**.
 //!
-//! `gh` has no `repo transfer` at all, and the reason it would not port cleanly is that Gitea's
-//! model is genuinely a different shape from GitHub's. On Gitea a transfer is a *pending offer*:
+//! `gh` has no `repo transfer` at all, and the reason it would not port cleanly is that Forgejo's
+//! model is genuinely a different shape from GitHub's. On Forgejo a transfer is a *pending offer*:
 //!
 //! ```text
 //!  the current owner            the new owner
 //!  ─────────────────            ─────────────
-//!  gea transfer start them  ─▶  (repository still lives at you/repo,
+//!  fjo transfer start them  ─▶  (repository still lives at you/repo,
 //!                                 marked as pending transfer to `them`)
-//!                                gea transfer accept  -R you/repo
-//!                                gea transfer reject  -R you/repo
+//!                                fjo transfer accept  -R you/repo
+//!                                fjo transfer reject  -R you/repo
 //! ```
 //!
 //! **The two commands are run by two different people, with two different tokens.** That is the
@@ -32,6 +32,7 @@ use clap::{Args as ClapArgs, Subcommand};
 use forge_client::Api;
 use forge_client::forge_model::{Repository, TransferRepoOption};
 use forge_core::error::Result;
+use forge_core::identity::TOOL;
 use forge_core::types::RepoSlug;
 
 use crate::cmd::support::{self, Emit, Json};
@@ -49,11 +50,15 @@ pub struct Args {
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// Offer the repository to a new owner (run by the current owner)
-    ///
-    /// This does not move the repository. It records an offer that the new owner then has to
-    /// accept with `gea transfer accept`, or refuse with `gea transfer reject` — usually from a
-    /// different account and a different token.
+    #[command(about = "Offer the repository to a new owner (run by the current owner)")]
+    #[command(long_about = concat!(
+        "Offer the repository to a new owner (run by the current owner)\n\nThis does not move ",
+        "the repository. It records an offer that the new owner then has to accept with `",
+        forge_core::tool!(),
+        " transfer accept`, or refuse with `",
+        forge_core::tool!(),
+        " transfer reject` — usually from a different account and a different token."
+    ))]
     Start(Start),
 
     /// Accept a repository offered to you (run by the new owner)
@@ -125,7 +130,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 match &repo.repo_transfer {
                     Some(_) => emit.done(&format!(
                         "offered {slug} to {}. It stays at {slug} until they run \
-                         `gea transfer accept -R {slug}`.",
+                         `{TOOL} transfer accept -R {slug}`.",
                         a.new_owner
                     )),
                     None => emit.done(&format!(
@@ -187,7 +192,7 @@ fn detail(table: &mut Table, repo: &Repository, slug: &RepoSlug) {
             table.row([
                 "next step".to_owned(),
                 format!(
-                    "the recipient runs `gea transfer accept -R {slug}` (or `reject`) with \
+                    "the recipient runs `{TOOL} transfer accept -R {slug}` (or `reject`) with \
                      their own token"
                 ),
             ]);

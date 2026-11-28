@@ -1,16 +1,16 @@
-//! `gea repo` — repositories: create, clone, fork, view, list, edit, archive, sync.
+//! `fjo repo` — repositories: create, clone, fork, view, list, edit, archive, sync.
 //!
 //! Every command here earns its place by one of the four tests in
 //! `docs/porcelain-conventions.md`, and most of them by *orchestration*: `repo create --clone
 //! --push` is an API call plus four `git` invocations, `repo fork --clone` is a fork plus a clone
 //! plus a remote rename plus a `set-default`, and neither is something anybody should have to
-//! type out of `gea raw`.
+//! type out of `fjo raw`.
 //!
-//! Two Gitea-specific things live here and nowhere else:
+//! Two Forgejo-specific things live here and nowhere else:
 //!
 //! * **`create --mirror-from <url>`.** A *pull* mirror can only be established when the
 //!   repository is created — `PATCH /repos/{owner}/{repo}` cannot turn an ordinary repository
-//!   into one. So the flag belongs on `create`, and `gea mirror` (a different group) covers push
+//!   into one. So the flag belongs on `create`, and `fjo mirror` (a different group) covers push
 //!   mirrors and syncing, which *are* editable afterwards.
 //! * **`create --object-format sha256`,** likewise irreversible, and `--trust-model`.
 //!
@@ -73,7 +73,12 @@ pub enum Sub {
     Unarchive(archive::Args),
     /// Bring a fork's branch up to date with its upstream
     Sync(sync::Args),
-    /// Record which remote `gea` should treat as the repository
+    #[command(about = concat!(
+        "Record which remote `",
+        forge_core::tool!(),
+        "` should treat as the repository"
+    ))]
+    #[command(long_about = None)]
     #[command(name = "set-default")]
     SetDefault(set_default::Args),
 }
@@ -100,7 +105,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// The repository a command is about: an argument if given, otherwise resolved context.
 ///
 /// A bare `name` with no `/` is resolved against the authenticated user, which is what makes
-/// `gea repo view gea` work — and is the one case that costs an extra request, so it is only
+/// `fjo repo view fjo` work — and is the one case that costs an extra request, so it is only
 /// paid when the argument really has no owner.
 pub async fn target(
     rt: &Runtime,
@@ -212,7 +217,7 @@ mod tests {
         forge_core::config::HostKey::parse("git.example.com").unwrap()
     }
 
-    /// Bug this prevents (gea#2, fjo#30): two remotes on the same URL, and the alphabetically
+    /// Bug this prevents (fjo#30, gea#2): two remotes on the same URL, and the alphabetically
     /// first one — fetched once, never again — chosen over the upstream the branch tracks.
     #[test]
     fn the_branchs_upstream_wins_when_several_remotes_name_the_repository() {

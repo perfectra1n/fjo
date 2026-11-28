@@ -1,6 +1,6 @@
-//! `gea status` — the cross-repository dashboard `tea` conspicuously lacks.
+//! `fjo status` — the cross-repository dashboard `tea` conspicuously lacks.
 //!
-//! Every other list command in `gea` is scoped to one repository, which means the question people
+//! Every other list command in `fjo` is scoped to one repository, which means the question people
 //! actually start their day with — *what is waiting for me anywhere?* — needs one command per
 //! repository and a lot of scrolling. `/repos/issues/search` answers it in a single call because it
 //! searches every repository the token can see, and the notification endpoint supplies what
@@ -12,7 +12,7 @@
 //!
 //! # Why the responses stay as `serde_json::Value`
 //!
-//! Not laziness, and not a preference for untyped code. Forgejo 16.0.4 (measured for fjo, which gea was ported from) sends
+//! Not laziness, and not a preference for untyped code. Forgejo 16.0.4 sends
 //! `"assignees": null` for an unassigned issue, while the generated
 //! `forge_model::Issue::assignees` is a `Vec<User>` carrying only `#[serde(default)]` — and
 //! `serde`'s `default` fills in a *missing* field, not an explicit `null`. So
@@ -25,7 +25,7 @@
 //!   expected: invalid type: null, expected a sequence
 //! ```
 //!
-//! Found by running this command against Forgejo 16.0.4 (measured for fjo, which gea was ported from). The proper fix belongs in the model
+//! Found by running this command against Forgejo 16.0.4. The proper fix belongs in the model
 //! emitter — a nullable array needs `deserialize_with` mapping `null` to empty — and it is *not*
 //! local to this command: it breaks every typed decode of an `Issue`. Until it lands, this command
 //! walks the JSON itself, which also means `--json` hands back the API's own objects untouched,
@@ -49,7 +49,7 @@ use crate::output::{Table, Term, project::FieldKind, project::FieldSpec};
 ///
 /// `--json review_requests --jq '.review_requests[].html_url'` is the intended shape; a section is
 /// an array of the API's own issue and notification objects, unmodified, so every field name inside
-/// one is Gitea's (see `docs/output.md`).
+/// one is Forgejo's (see `docs/output.md`).
 const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         name: "assigned_issues",
@@ -88,15 +88,25 @@ pub struct Args {
     pub org: Option<String>,
 }
 
-const LONG_HELP: &str = "\
+const LONG_HELP: &str = concat!(
+    "\
 Show assigned issues, assigned pull requests, review requests, and unread notifications.
 
 --limit applies separately to each section (default 30). No checkout is required.
 
-  gea status
-  gea status --org my-team
-  gea status -e noisy/repo -e other/repo
-  gea status --json review_requests --jq '.review_requests[].html_url'";
+  ",
+    forge_core::tool!(),
+    " status
+  ",
+    forge_core::tool!(),
+    " status --org my-team
+  ",
+    forge_core::tool!(),
+    " status -e noisy/repo -e other/repo
+  ",
+    forge_core::tool!(),
+    " status --json review_requests --jq '.review_requests[].html_url'"
+);
 
 /// One dashboard, assembled. Sections hold the API's own objects — see the module comment.
 struct Dashboard {
@@ -175,7 +185,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     }
 
     // Emptiness is success. A clear inbox is the good outcome, and exiting non-zero for it would
-    // break `gea status && echo all clear`.
+    // break `fjo status && echo all clear`.
     if board.is_empty() {
         support::note(
             &term,
@@ -193,7 +203,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// instance across a WAN the difference is four round trips against one. The runtime is
 /// single-threaded, which is irrelevant here — this is I/O concurrency, not parallelism.
 ///
-/// Each section goes through [`paginate::walk`] rather than one plain request, because Gitea
+/// Each section goes through [`paginate::walk`] rather than one plain request, because Forgejo
 /// silently clamps `limit` to `max_response_items` (50 by default): asking for `--limit 200` and
 /// stopping at the first short page is the data-loss bug `forge_core::http::paginate` documents at
 /// length.
@@ -307,7 +317,7 @@ fn write_human(board: &Dashboard, term: &Term, out: &mut dyn Write) -> std::io::
 ///
 /// The repository is part of the *first* column rather than a column of its own because the whole
 /// point of this command is that rows come from different repositories, and a reader scanning it
-/// needs `owner/repo#42` as one token they can paste into `gea issue view`.
+/// needs `owner/repo#42` as one token they can paste into `fjo issue view`.
 fn issue_row(item: &Value) -> [String; 3] {
     let repo = item["repository"]["full_name"].as_str().unwrap_or_default();
     let number = item["number"].as_i64().map(|n| n.to_string()).unwrap_or_default();
@@ -389,7 +399,7 @@ mod tests {
         assert!(board.is_empty(), "{}", board.to_json());
     }
 
-    /// Bug this prevents: dropping the repository from a row. Every other list command in gea is
+    /// Bug this prevents: dropping the repository from a row. Every other list command in fjo is
     /// single-repository, so a bare `#42` here is genuinely ambiguous — this is the one view where
     /// rows come from different repositories.
     #[test]
@@ -422,7 +432,7 @@ mod tests {
         let v = board.to_json();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(keys, FIELDS.iter().map(|f| f.name).collect::<Vec<_>>());
-        // Section contents are the API's own objects, so their field names are Gitea's.
+        // Section contents are the API's own objects, so their field names are Forgejo's.
         assert!(v["assigned_issues"][0]["number"].is_number(), "{v}");
     }
 

@@ -25,9 +25,11 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, Subcommand};
+#[cfg(feature = "forgejo")]
 use forge_client::query::RepoCompareDiffQuery;
 use forge_core::error::{Error, ErrorKind, Result};
 use forge_core::http::{Accept, Part, Progress, Request};
+use forge_core::identity::{FORGE, TOOL};
 use forge_core::types::ids::ReleaseId;
 use forge_model::{Attachment, Release};
 use futures::StreamExt;
@@ -45,16 +47,26 @@ pub struct Args {
     pub cmd: Cmd,
 }
 
-const LONG_ABOUT: &str = "\
+const LONG_ABOUT: &str = concat!(
+    "\
 Manage releases and their assets.
 
 Pass asset paths to `create` or `upload`; shell wildcards are supported.
 Uploads are streamed. Downloads use the server's web URLs.
 
-  fjo release create v1.0.0 ./dist/* --generate-notes
-  fjo release upload v1.0.0 ./dist/extra.tar.gz
-  fjo release download v1.0.0 -p '*.tar.gz' -D ./dl
-  fjo release download v1.0.0 -A tar.gz -O - | tar tzf -";
+  ",
+    forge_core::tool!(),
+    " release create v1.0.0 ./dist/* --generate-notes
+  ",
+    forge_core::tool!(),
+    " release upload v1.0.0 ./dist/extra.tar.gz
+  ",
+    forge_core::tool!(),
+    " release download v1.0.0 -p '*.tar.gz' -D ./dl
+  ",
+    forge_core::tool!(),
+    " release download v1.0.0 -A tar.gz -O - | tar tzf -"
+);
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -270,7 +282,11 @@ pub struct DeleteAssetArgs {
     #[command(flatten)]
     pub target: TagArgs,
 
-    /// The asset's name, as `fjo release view` prints it
+    #[arg(help = concat!(
+        "The asset's name, as `",
+        forge_core::tool!(),
+        " release view` prints it"
+    ))]
     #[arg(value_name = "NAME")]
     pub name: String,
 
@@ -386,7 +402,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
                 ErrorKind::ResourceNotFound { .. } | ErrorKind::RouteNotFound { .. } => {
                     support::usage(format!(
                         "--verify-tag: {} has no tag {:?}; push the tag first, or drop \
-                         --verify-tag to have Forgejo create it from --target",
+                         --verify-tag to have {FORGE} create it from --target",
                         cx.repo().map(|s| s.to_string()).unwrap_or_default(),
                         a.tag
                     ))
@@ -471,7 +487,10 @@ async fn generate_notes(cx: &Cx, tag: &str) -> Result<String> {
     // lists and signature checks it otherwise computes for every commit in the range. 16.0.5's
     // handler already honoured both parameters; v17's specification is the first to document
     // them.
+    #[cfg(feature = "forgejo")]
     let query = RepoCompareDiffQuery { files: Some(false), verification: Some(false) };
+    #[cfg(feature = "gitea")]
+    let query = Default::default();
     let compare = cx
         .api
         .repo()
@@ -703,6 +722,7 @@ async fn upload_one(
             cx.name()?,
             release.get(),
             Some(part),
+            #[cfg(feature = "forgejo")]
             None,
             &query,
             progress,
@@ -864,7 +884,11 @@ async fn download_archive(
         }
     }
 
+    #[cfg(feature = "forgejo")]
     let (mime, mut body) = cx.api.repo().get_archive(cx.owner()?, cx.name()?, &name).await?;
+    #[cfg(feature = "gitea")]
+    let (mime, mut body) =
+        cx.api.repo().get_archive(cx.owner()?, cx.name()?, &name, &Default::default()).await?;
     let bar = ProgressBar::for_upload(&cx.term, &name, None);
     let written = write_stream(mime.as_str(), &mut body, &dest, cx, globals, &bar).await?;
     bar.finish();
@@ -977,7 +1001,7 @@ async fn web_get(cx: &Cx, url: &str) -> Result<(String, forge_core::http::ByteSt
     let base = cx.api.client().web_base();
     let rest = url.strip_prefix(base).ok_or_else(|| {
         support::usage(format!(
-            "{url} is outside {base}. Download this external attachment separately; fjo will not send your token to another host."
+            "{url} is outside {base}. Download this external attachment separately; {TOOL} will not send your token to another host."
         ))
     })?;
     let rest = if rest.starts_with('/') { rest.to_owned() } else { format!("/{rest}") };
@@ -1072,7 +1096,7 @@ mod tests {
         let out = Out::to_buffer(globals, forge_client::fields::FIELDS_RELEASE, buf);
         Cx::for_test(
             forge_client::Api::new(client),
-            Some(RepoSlug::new("perf3ct", "fjo")),
+            Some(RepoSlug::new("perf3ct", forge_core::tool!())),
             term,
             out,
         )
@@ -1082,22 +1106,34 @@ mod tests {
         String::from_utf8(buf.lock().unwrap().clone()).expect("utf-8 output")
     }
 
-    const RELEASE: &str = r#"{
+    const RELEASE: &str = concat!(
+        r#"{
         "id": 3, "tag_name": "v1.0.0", "name": "First", "draft": false, "prerelease": false,
-        "body": "notes here", "html_url": "https://git.example.org/perf3ct/fjo/releases/tag/v1.0.0",
+        "body": "notes here", "html_url": "https://git.example.org/perf3ct/"#,
+        forge_core::tool!(),
+        r#"/releases/tag/v1.0.0",
         "author": {"login": "alice"},
         "assets": [
-            {"id": 11, "name": "fjo-x86_64.tar.gz", "size": 2048, "download_count": 7,
-             "browser_download_url": "https://git.example.org/perf3ct/fjo/releases/download/v1.0.0/fjo-x86_64.tar.gz"},
+            {"id": 11, "name": ""#,
+        forge_core::tool!(),
+        r#"-x86_64.tar.gz", "size": 2048, "download_count": 7,
+             "browser_download_url": "https://git.example.org/perf3ct/"#,
+        forge_core::tool!(),
+        r#"/releases/download/v1.0.0/"#,
+        forge_core::tool!(),
+        r#"-x86_64.tar.gz"},
             {"id": 12, "name": "checksums.txt", "size": 64, "download_count": 1,
-             "browser_download_url": "https://git.example.org/perf3ct/fjo/releases/download/v1.0.0/checksums.txt"}
+             "browser_download_url": "https://git.example.org/perf3ct/"#,
+        forge_core::tool!(),
+        r#"/releases/download/v1.0.0/checksums.txt"}
         ]
-    }"#;
+    }"#
+    );
 
     fn by_tag() -> FakeTransport {
         FakeTransport::new().on(
             method!("GET"),
-            "/api/v1/repos/perf3ct/fjo/releases/tags/v1.0.0",
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/releases/tags/v1.0.0"),
             Canned::json(200, RELEASE),
         )
     }
@@ -1136,7 +1172,7 @@ mod tests {
     async fn edit_sends_only_what_was_asked_for() {
         let fake = Arc::new(by_tag().on(
             method!("PATCH"),
-            "/api/v1/repos/perf3ct/fjo/releases/3",
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/releases/3"),
             Canned::json(200, RELEASE),
         ));
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -1152,7 +1188,10 @@ mod tests {
             new_tag: None,
         };
         edit(&cx, &args).await.unwrap();
-        let patch = fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/fjo/releases/3");
+        let patch = fake.calls_to(
+            &method!("PATCH"),
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/releases/3"),
+        );
         assert_eq!(patch[0].body_str(), r#"{"body":"new notes"}"#);
     }
 
@@ -1193,7 +1232,11 @@ mod tests {
         // the itest against a real Forgejo is what actually proves. See `web_get`.
         let fake = Arc::new(by_tag().on_fn(
             method!("GET"),
-            "/api/v1/../../perf3ct/fjo/releases/download/v1.0.0/checksums.txt",
+            concat!(
+                "/api/v1/../../perf3ct/",
+                forge_core::tool!(),
+                "/releases/download/v1.0.0/checksums.txt"
+            ),
             |_| Canned::new(200).with_header("content-type", "text/plain").with_body("deadbeef"),
         ));
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -1218,7 +1261,12 @@ mod tests {
             .expect("the asset request");
         // It climbs out of `/api/v1` rather than asking the API for bytes it does not serve.
         assert_eq!(
-            get.path, "/api/v1/../../perf3ct/fjo/releases/download/v1.0.0/checksums.txt",
+            get.path,
+            concat!(
+                "/api/v1/../../perf3ct/",
+                forge_core::tool!(),
+                "/releases/download/v1.0.0/checksums.txt"
+            ),
             "{}",
             get.url
         );
@@ -1252,7 +1300,7 @@ mod tests {
     async fn a_413_reaches_the_user_as_quota_exceeded() {
         let fake = Arc::new(by_tag().on(
             method!("POST"),
-            "/api/v1/repos/perf3ct/fjo/releases/3/assets",
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/releases/3/assets"),
             Canned::json(413, r#"{"message":"quota exceeded"}"#),
         ));
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -1328,11 +1376,14 @@ mod tests {
 
     #[test]
     fn globs_match_the_way_a_shell_would() {
-        assert!(glob_match("*.tar.gz", "fjo-x86_64.tar.gz"));
-        assert!(glob_match("fjo-*", "fjo-x86_64.tar.gz"));
+        assert!(glob_match("*.tar.gz", concat!(forge_core::tool!(), "-x86_64.tar.gz")));
+        assert!(glob_match(
+            concat!(forge_core::tool!(), "-*"),
+            concat!(forge_core::tool!(), "-x86_64.tar.gz")
+        ));
         assert!(glob_match("*", "anything"));
         assert!(glob_match("checksums.???", "checksums.txt"));
-        assert!(!glob_match("*.deb", "fjo.tar.gz"));
+        assert!(!glob_match("*.deb", concat!(forge_core::tool!(), ".tar.gz")));
         // The pathological pattern that makes a naive recursive matcher hang.
         assert!(!glob_match("*a*a*a*a*a*a*b", &"a".repeat(40)));
     }

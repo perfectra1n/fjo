@@ -48,6 +48,7 @@ use clap::{Args as ClapArgs, Subcommand};
 use forge_client::Api;
 use forge_client::forge_model::RepoTopicOptions;
 use forge_core::error::Result;
+use forge_core::identity::FORGE;
 use forge_core::types::RepoSlug;
 
 use crate::cmd::support::{self, Emit, Json};
@@ -82,7 +83,11 @@ pub enum Cmd {
 
 #[derive(Debug, ClapArgs)]
 pub struct Names {
-    /// One or more topic names. Names are lowercased for you, as Forgejo does.
+    #[arg(help = concat!(
+        "One or more topic names. Names are lowercased for you, as ",
+        forge_core::forge!(),
+        " does"
+    ))]
     #[arg(value_name = "TOPIC", required = true)]
     pub topics: Vec<String>,
 }
@@ -116,7 +121,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             let names = normalize(&a.topics)?;
             if names.len() > MAX_TOPICS {
                 return Err(support::usage(format!(
-                    "Forgejo allows at most {MAX_TOPICS} topics on a repository, and this is {}",
+                    "{FORGE} allows at most {MAX_TOPICS} topics on a repository, and this is {}",
                     names.len()
                 )));
             }
@@ -215,8 +220,8 @@ fn normalize(input: &[String]) -> Result<Vec<String>> {
         // explanation the user gets, so the "nothing was sent" half belongs in it: without that
         // sentence the natural reading of a rejection is that the server did the rejecting.
         let subject = match bad.len() {
-            1 => "that is not a topic name Forgejo accepts".to_owned(),
-            n => format!("{n} of those are not topic names Forgejo accepts"),
+            1 => concat!("that is not a topic name ", forge_core::forge!(), " accepts").to_owned(),
+            n => format!("{n} of those are not topic names {FORGE} accepts"),
         };
         return Err(support::usage(format!("{subject}. No request was made: {}", bad.join("; "))));
     }
@@ -233,7 +238,7 @@ fn reject(name: &str) -> Option<String> {
     }
     if name.chars().count() > MAX_TOPIC_LEN {
         return Some(format!(
-            "{} characters; Forgejo allows at most {MAX_TOPIC_LEN}",
+            "{} characters; {FORGE} allows at most {MAX_TOPIC_LEN}",
             name.chars().count()
         ));
     }
@@ -351,7 +356,10 @@ mod tests {
             FakeTransport::new(),
             "GET",
             "/api/v1/repos/acme/widget/topics",
-            Canned::json(200, r#"{"topics":["cli","forgejo","rust"]}"#),
+            Canned::json(
+                200,
+                concat!(r#"{"topics":["cli",""#, forge_core::forge_lower!(), r#"","rust"]}"#),
+            ),
         ));
         let api = testing::api(fake);
         let slug: RepoSlug = "acme/widget".parse().unwrap();
@@ -361,7 +369,7 @@ mod tests {
             testing::captured(&GlobalOpts::default(), None, &crate::output::Term::piped(), |e| {
                 show(e, &topics)
             });
-        assert_eq!(human, "cli\nforgejo\nrust\n");
+        assert_eq!(human, concat!("cli\n", forge_core::forge_lower!(), "\nrust\n"));
 
         let g = GlobalOpts { json: Some("topics".into()), ..GlobalOpts::default() };
         let json = testing::captured(
@@ -370,6 +378,9 @@ mod tests {
             &crate::output::Term::piped(),
             |e| show(e, &topics),
         );
-        assert_eq!(json, "{\"topics\":[\"cli\",\"forgejo\",\"rust\"]}\n");
+        assert_eq!(
+            json,
+            concat!("{\"topics\":[\"cli\",\"", forge_core::forge_lower!(), "\",\"rust\"]}\n")
+        );
     }
 }

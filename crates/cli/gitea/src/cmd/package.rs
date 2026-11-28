@@ -1,7 +1,7 @@
-//! `gea package` — the package registry.
+//! `fjo package` — the package registry.
 //!
 //! `gh` has no package commands and neither does `tea`, so there is no precedent to copy. Two
-//! properties of Gitea's registry shape everything below, and both are things users get wrong.
+//! properties of Forgejo's registry shape everything below, and both are things users get wrong.
 //!
 //! # A package belongs to an owner, not to a repository
 //!
@@ -12,7 +12,7 @@
 //!
 //! * deleting the repository does not delete its packages, and they keep counting against the
 //!   owner's quota (see [`crate::cmd::quota`]);
-//! * `gea package list` has to decide *whose* packages to list. It infers the owner from the
+//! * `fjo package list` has to decide *whose* packages to list. It infers the owner from the
 //!   repository when there is one, because a checkout of `acme/thing` almost always means "the
 //!   packages `acme` publishes" — and says which owner it used, so the inference is never silent.
 //!
@@ -28,16 +28,21 @@
 //! server error instead of the explanation, which is in `--help` where they will look first.
 //!
 //! Publishing is likewise absent, and is *not* an oversight: each of the 23 registry types has its
-//! own upload protocol (`cargo publish`, `npm publish`, `docker push`, …) and Gitea's REST API
-//! deliberately does not abstract over them. `gea` has nothing better to offer than the native
+//! own upload protocol (`cargo publish`, `npm publish`, `docker push`, …) and Forgejo's REST API
+//! deliberately does not abstract over them. `fjo` has nothing better to offer than the native
 //! tool, so it says so rather than wrapping one of them badly.
 
 use clap::{Args as ClapArgs, Subcommand};
 use forge_client::Api;
 use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::identity::TOOL;
 use forge_model::Package;
 use futures::StreamExt;
 
+#[cfg(feature = "forgejo")]
+use crate::cmd::quota::size;
+#[cfg(feature = "gitea")]
+use crate::cmd::support::size;
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -46,10 +51,10 @@ use crate::runtime::Runtime;
 const PACKAGE_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_PACKAGE);
 const FILE_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_PACKAGE_FILE);
 
-/// The registry types Gitea 16 implements, for `--type`'s help and for a typo warning.
+/// The registry types Forgejo 16 implements, for `--type`'s help and for a typo warning.
 ///
 /// Not used to reject a value: the list grows with each release and refusing a type a newer
-/// instance supports would make `gea` the reason a working registry is unreachable.
+/// instance supports would make `fjo` the reason a working registry is unreachable.
 const TYPES: &[&str] = &[
     "alpine",
     "arch",
@@ -75,7 +80,8 @@ const TYPES: &[&str] = &[
     "vagrant",
 ];
 
-const LONG_ABOUT: &str = "\
+const LONG_ABOUT: &str = concat!(
+    "\
 Manage package versions.
 
 Packages belong to a user or organization, not to a repository. Linking a package
@@ -87,12 +93,25 @@ tools, such as cargo publish, npm publish, or docker push.
 
 The owner defaults to the current repository's owner, or your account outside a checkout.
 
-  gea package list
-  gea package list acme --type container
-  gea package list --linked            # only packages linked to this repository
-  gea package view mycrate 1.2.3
-  gea package files mycrate 1.2.3
-  gea package delete mycrate 1.2.3";
+  ",
+    forge_core::tool!(),
+    " package list
+  ",
+    forge_core::tool!(),
+    " package list acme --type container
+  ",
+    forge_core::tool!(),
+    " package list --linked            # only packages linked to this repository
+  ",
+    forge_core::tool!(),
+    " package view mycrate 1.2.3
+  ",
+    forge_core::tool!(),
+    " package files mycrate 1.2.3
+  ",
+    forge_core::tool!(),
+    " package delete mycrate 1.2.3"
+);
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -114,17 +133,17 @@ pub enum Cmd {
 }
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 List packages belonging to a user or organization.
 
 The owner defaults to the current repository's owner, or your account outside a
 checkout. The selected owner is reported on stderr.
 
-  gea package list
-  gea package list acme
-  gea package list --type container
-  gea package list --name mycrate
-  gea package list --linked")]
+  ", forge_core::tool!(), " package list
+  ", forge_core::tool!(), " package list acme
+  ", forge_core::tool!(), " package list --type container
+  ", forge_core::tool!(), " package list --name mycrate
+  ", forge_core::tool!(), " package list --linked"))]
 pub struct ListArgs {
     /// User or organization; inferred from the repository, or you, when omitted
     #[arg(value_name = "OWNER")]
@@ -343,7 +362,7 @@ pub(crate) fn render_view(term: &Term, p: &Package) -> String {
     let _ = writeln!(
         o,
         "This version cannot be edited. Publish a new version to make changes.\n\
-         List its files with `gea package files {} {}`.",
+         List its files with `{TOOL} package files {} {}`.",
         shell_word(&p.name),
         shell_word(&p.version)
     );
@@ -378,10 +397,7 @@ async fn files(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &SelectArgs)
     let total: i64 = files.iter().map(|f| f.size).sum();
     porcelain::note(
         rt.term(),
-        &format!(
-            "{} of quota usage. Check `gea quota status`.",
-            crate::cmd::support::size::human(total)
-        ),
+        &format!("{} of quota usage. Check `{TOOL} quota status`.", size::human(total)),
     );
     Ok(())
 }
@@ -393,7 +409,7 @@ pub(crate) fn render_files(term: &Term, files: &[forge_model::PackageFile]) -> S
     for f in files {
         t.row([
             f.name.clone(),
-            crate::cmd::support::size::human(f.size),
+            size::human(f.size),
             // Twelve characters: enough to recognise, short enough not to eat the terminal. The
             // full digest is one `--json sha256` away.
             f.sha256.chars().take(12).collect::<String>(),
@@ -418,10 +434,13 @@ async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs
         ),
         args.yes,
     )?;
-    api.package()
-        .delete_package_version(&owner, &found.r#type, &found.name, &found.version)
-        .await
-        .map_err(|e| explain(e, &owner))?;
+    let packages = api.package();
+    #[cfg(feature = "forgejo")]
+    let deleted = packages.delete_package(&owner, &found.r#type, &found.name, &found.version);
+    #[cfg(feature = "gitea")]
+    let deleted =
+        packages.delete_package_version(&owner, &found.r#type, &found.name, &found.version);
+    deleted.await.map_err(|e| explain(e, &owner))?;
     porcelain::note(rt.term(), &format!("Deleted {} {} from {owner}", found.name, found.version));
     Ok(())
 }
@@ -486,7 +505,7 @@ async fn fetch(
 /// Find the one package version the user meant.
 ///
 /// The API's path needs `{type}` and `{version}` as well as the name, and a user reading
-/// `gea package list` knows the name. So an omitted type or version is resolved by listing and
+/// `fjo package list` knows the name. So an omitted type or version is resolved by listing and
 /// insisting the answer is unique — never by picking the first, which would silently delete the
 /// wrong version the one time it mattered.
 async fn resolve(
@@ -544,7 +563,7 @@ fn ambiguous(name: &str, candidates: &[Package]) -> Error {
     let mut lines = String::new();
     for p in candidates.iter().take(20) {
         lines.push_str(&format!(
-            "\n  gea package view {} {} --type {}",
+            "\n  {TOOL} package view {} {} --type {}",
             shell_word(&p.name),
             shell_word(&p.version),
             p.r#type
@@ -575,7 +594,7 @@ fn explain_missing(
                 _ => name.to_owned(),
             };
             Error::new(ErrorKind::Usage(format!(
-                "{owner} has no package {what}. Check the user or organization name, then run `gea package list {owner}`."
+                "{owner} has no package {what}. Check the user or organization name, then run `{TOOL} package list {owner}`."
             )))
         }
         _ => e,
@@ -585,9 +604,9 @@ fn explain_missing(
 fn explain(e: Error, owner: &str) -> Error {
     match &*e.kind {
         ErrorKind::RouteNotFound { .. } => Error::new(ErrorKind::Usage(
-            "this instance did not answer the package endpoint; the registry can be switched off \
-             with [packages] ENABLED = false in app.ini. `gea nodeinfo` shows what the instance \
-             is running."
+            concat!("this instance did not answer the package endpoint; the registry can be switched off \
+             with [packages] ENABLED = false in app.ini. `", forge_core::tool!(), " nodeinfo` shows what the instance \
+             is running.")
                 .to_owned(),
         )),
         ErrorKind::ResourceNotFound { .. } => Error::new(ErrorKind::Usage(format!(
@@ -678,7 +697,7 @@ mod tests {
 
     /// Bug this prevents: `--type` and `--name` reaching the wire under the wrong parameter names.
     /// The name filter is `q`, not `name`, and a request that sends `name=` is silently unfiltered
-    /// — so `gea package list --name mycrate` would list everything and look like it worked.
+    /// — so `fjo package list --name mycrate` would list everything and look like it worked.
     #[tokio::test]
     async fn the_filters_reach_the_wire_as_type_and_q() {
         let fake = Arc::new(FakeTransport::new().on(
@@ -698,7 +717,7 @@ mod tests {
         assert!(!call.path.contains("/repos/"), "{}", call.path);
     }
 
-    /// Bug this prevents: `q` being a substring match, so `gea package view mycrate` would find
+    /// Bug this prevents: `q` being a substring match, so `fjo package view mycrate` would find
     /// `mycrate-macros` too and either show the wrong package or refuse as ambiguous when it is
     /// not. The exact name is what was asked for.
     #[tokio::test]
@@ -803,7 +822,7 @@ mod tests {
             Some("cargo"),
         );
         let msg = e.to_string();
-        assert!(msg.contains("gea package list acme"), "{msg}");
+        assert!(msg.contains(concat!(forge_core::tool!(), " package list acme")), "{msg}");
         assert!(msg.contains("user or organization"), "{msg}");
     }
 
@@ -815,11 +834,11 @@ mod tests {
         assert_eq!(shell_word(""), "''");
     }
 
-    /// The 22 types in Gitea 16 (plus `arch`, added in 12), so `--type` help and the typo
+    /// The 22 types in Forgejo 16 (plus `arch`, added in 12), so `--type` help and the typo
     /// warning stay truthful. `container` is the one people reach for first and the one most
     /// often typed as `docker`.
     #[test]
-    fn the_known_types_cover_what_gitea_implements() {
+    fn the_known_types_cover_what_forgejo_implements() {
         assert!(TYPES.contains(&"container"));
         assert!(TYPES.contains(&"cargo"));
         assert!(TYPES.contains(&"generic"));

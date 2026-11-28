@@ -88,15 +88,25 @@ pub struct Args {
     pub org: Option<String>,
 }
 
-const LONG_HELP: &str = "\
+const LONG_HELP: &str = concat!(
+    "\
 Show assigned issues, assigned pull requests, review requests, and unread notifications.
 
 --limit applies separately to each section (default 30). No checkout is required.
 
-  fjo status
-  fjo status --org my-team
-  fjo status -e noisy/repo -e other/repo
-  fjo status --json review_requests --jq '.review_requests[].html_url'";
+  ",
+    forge_core::tool!(),
+    " status
+  ",
+    forge_core::tool!(),
+    " status --org my-team
+  ",
+    forge_core::tool!(),
+    " status -e noisy/repo -e other/repo
+  ",
+    forge_core::tool!(),
+    " status --json review_requests --jq '.review_requests[].html_url'"
+);
 
 /// One dashboard, assembled. Sections hold the API's own objects — see the module comment.
 struct Dashboard {

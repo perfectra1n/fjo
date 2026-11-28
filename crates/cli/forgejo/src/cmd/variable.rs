@@ -170,7 +170,12 @@ async fn set(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &SetArgs) -> R
     // neither message tells the user anything they can act on.
     let exists = fetch(api, &scope, &args.name).await.is_ok();
     if exists {
-        let body = UpdateVariableOption { name: Some(args.name.clone()), value };
+        let body = UpdateVariableOption {
+            name: Some(args.name.clone()),
+            value,
+            #[cfg(feature = "gitea")]
+            description: None,
+        };
         match &scope {
             Scope::Repo(slug) => {
                 api.repo().update_repo_variable(&slug.owner, &slug.name, &args.name, &body).await?
@@ -179,7 +184,11 @@ async fn set(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &SetArgs) -> R
             Scope::User => api.user().update_user_variable(&args.name, &body).await?,
         }
     } else {
-        let body = CreateVariableOption { value };
+        let body = CreateVariableOption {
+            value,
+            #[cfg(feature = "gitea")]
+            description: None,
+        };
         match &scope {
             Scope::Repo(slug) => {
                 api.repo().create_repo_variable(&slug.owner, &slug.name, &args.name, &body).await?
@@ -313,6 +322,8 @@ mod tests {
                 &UpdateVariableOption {
                     name: Some("REGISTRY".to_owned()),
                     value: "new".to_owned(),
+                    #[cfg(feature = "gitea")]
+                    description: None,
                 },
             )
             .await
@@ -339,11 +350,47 @@ mod tests {
                 "o",
                 "r",
                 "REGISTRY",
-                &CreateVariableOption { value: "new".to_owned() },
+                &CreateVariableOption {
+                    value: "new".to_owned(),
+                    #[cfg(feature = "gitea")]
+                    description: None,
+                },
             )
             .await
             .unwrap();
         assert_eq!(missing.calls().last().unwrap().method, "POST");
+    }
+
+    /// Bug this prevents: `variable delete` reporting "unexpected API response format" for a
+    /// delete that succeeded. Gitea's spec declares an `ActionVariable` body on the repository and
+    /// organization deletes, and the handler answers `204` with nothing — so decoding the declared
+    /// type failed after the variable was already gone.
+    #[cfg(feature = "gitea")]
+    #[tokio::test]
+    async fn a_delete_answered_with_no_content_is_a_success_at_every_scope() {
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    "DELETE".parse().unwrap(),
+                    "/api/v1/repos/o/r/actions/variables/A",
+                    Canned::new(204),
+                )
+                .on(
+                    "DELETE".parse().unwrap(),
+                    "/api/v1/orgs/acme/actions/variables/A",
+                    Canned::new(204),
+                )
+                .on(
+                    "DELETE".parse().unwrap(),
+                    "/api/v1/user/actions/variables/A",
+                    Canned::new(204),
+                ),
+        );
+        let api = api_for(fake.clone());
+        api.repo().delete_repo_variable("o", "r", "A").await.expect("repository scope");
+        api.org().delete_org_variable("acme", "A").await.expect("organization scope");
+        api.user().delete_user_variable("A").await.expect("user scope");
+        assert_eq!(fake.calls().len(), 3);
     }
 
     /// Each scope has its own three routes, and `--user` is the one with no GitHub equivalent.

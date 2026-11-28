@@ -1,4 +1,4 @@
-//! `gea release` — releases and their assets.
+//! `fjo release` — releases and their assets.
 //!
 //! # Uploads stream; they are never buffered
 //!
@@ -7,9 +7,9 @@
 //! the single most important property of this module, and it is why `upload` hands the client a
 //! `Part` and a `Progress` rather than bytes.
 //!
-//! # HTTP 413 is Gitea's quota, not a size limit
+//! # HTTP 413 is Forgejo's quota, not a size limit
 //!
-//! Gitea counts LFS objects, packages and release assets against one quota and answers 413
+//! Forgejo counts LFS objects, packages and release assets against one quota and answers 413
 //! when it is exceeded. `ErrorKind::QuotaExceeded` already renders that with a remedy, so every
 //! upload error is returned untouched: wrapping it in a local "upload failed" would throw away
 //! both the reason and the remedy. See [`upload_one`].
@@ -25,8 +25,11 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, Subcommand};
+#[cfg(feature = "forgejo")]
+use forge_client::query::RepoCompareDiffQuery;
 use forge_core::error::{Error, ErrorKind, Result};
 use forge_core::http::{Accept, Part, Progress, Request};
+use forge_core::identity::{FORGE, TOOL};
 use forge_core::types::ids::ReleaseId;
 use forge_model::{Attachment, Release};
 use futures::StreamExt;
@@ -44,16 +47,26 @@ pub struct Args {
     pub cmd: Cmd,
 }
 
-const LONG_ABOUT: &str = "\
+const LONG_ABOUT: &str = concat!(
+    "\
 Manage releases and their assets.
 
 Pass asset paths to `create` or `upload`; shell wildcards are supported.
 Uploads are streamed. Downloads use the server's web URLs.
 
-  gea release create v1.0.0 ./dist/* --generate-notes
-  gea release upload v1.0.0 ./dist/extra.tar.gz
-  gea release download v1.0.0 -p '*.tar.gz' -D ./dl
-  gea release download v1.0.0 -A tar.gz -O - | tar tzf -";
+  ",
+    forge_core::tool!(),
+    " release create v1.0.0 ./dist/* --generate-notes
+  ",
+    forge_core::tool!(),
+    " release upload v1.0.0 ./dist/extra.tar.gz
+  ",
+    forge_core::tool!(),
+    " release download v1.0.0 -p '*.tar.gz' -D ./dl
+  ",
+    forge_core::tool!(),
+    " release download v1.0.0 -A tar.gz -O - | tar tzf -"
+);
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -246,7 +259,7 @@ pub struct DownloadArgs {
     pub skip_existing: bool,
 }
 
-/// The two archive formats Gitea serves for a tag.
+/// The two archive formats Forgejo serves for a tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Archive {
     Zip,
@@ -269,7 +282,11 @@ pub struct DeleteAssetArgs {
     #[command(flatten)]
     pub target: TagArgs,
 
-    /// The asset's name, as `gea release view` prints it
+    #[arg(help = concat!(
+        "The asset's name, as `",
+        forge_core::tool!(),
+        " release view` prints it"
+    ))]
     #[arg(value_name = "NAME")]
     pub name: String,
 
@@ -377,7 +394,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
     }
 
     if a.verify_tag {
-        // gh's `--verify-tag`: refuse rather than create the tag. Gitea creates a tag from
+        // gh's `--verify-tag`: refuse rather than create the tag. Forgejo creates a tag from
         // `target_commitish` silently, which in a release pipeline is how you get `v1.0.0`
         // pointing at whatever the default branch happened to be.
         cx.api.repo().get_tag(cx.owner()?, cx.name()?, &a.tag).await.map_err(|e| {
@@ -385,7 +402,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
                 ErrorKind::ResourceNotFound { .. } | ErrorKind::RouteNotFound { .. } => {
                     support::usage(format!(
                         "--verify-tag: {} has no tag {:?}; push the tag first, or drop \
-                         --verify-tag to have Gitea create it from --target",
+                         --verify-tag to have {FORGE} create it from --target",
                         cx.repo().map(|s| s.to_string()).unwrap_or_default(),
                         a.tag
                     ))
@@ -445,7 +462,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
 
 /// Notes from the commits between the previous release's tag and this one.
 ///
-/// Gitea has no "generate release notes" endpoint — this is `GET /compare/{prev}...{tag}` plus
+/// Forgejo has no "generate release notes" endpoint — this is `GET /compare/{prev}...{tag}` plus
 /// formatting, which is exactly the kind of multi-call orchestration a porcelain command is for.
 /// With no previous release there is nothing to compare against, so the notes say so rather than
 /// comparing against the root commit and printing the whole history.
@@ -466,10 +483,18 @@ async fn generate_notes(cx: &Cx, tag: &str) -> Result<String> {
         return Ok(format!("First release, {tag}.\n"));
     };
 
+    // Only each commit's subject and sha are read, so the server can skip the per-commit file
+    // lists and signature checks it otherwise computes for every commit in the range. 16.0.5's
+    // handler already honoured both parameters; v17's specification is the first to document
+    // them.
+    #[cfg(feature = "forgejo")]
+    let query = RepoCompareDiffQuery { files: Some(false), verification: Some(false) };
+    #[cfg(feature = "gitea")]
+    let query = Default::default();
     let compare = cx
         .api
         .repo()
-        .compare_diff(cx.owner()?, cx.name()?, &format!("{prev}...{tag}"), &Default::default())
+        .compare_diff(cx.owner()?, cx.name()?, &format!("{prev}...{tag}"), &query)
         .await?;
     let mut notes = format!("## Changes since {prev}\n\n");
     for commit in &compare.commits {
@@ -675,8 +700,8 @@ async fn upload_one(
                 path.display()
             )));
         }
-        // Deleted first: Gitea happily accepts two assets with the same name, and a release
-        // with two `gea-x86_64.tar.gz` files is worse than a failed upload.
+        // Deleted first: Forgejo happily accepts two assets with the same name, and a release
+        // with two `fjo-x86_64.tar.gz` files is worse than a failed upload.
         cx.api
             .repo()
             .delete_release_attachment(cx.owner()?, cx.name()?, release.get(), old.id.get())
@@ -697,6 +722,8 @@ async fn upload_one(
             cx.name()?,
             release.get(),
             Some(part),
+            #[cfg(feature = "forgejo")]
+            None,
             &query,
             progress,
         )
@@ -709,7 +736,7 @@ async fn upload_one(
 ///
 /// A progress bar drawn into a pipe becomes thousands of carriage-return-separated lines in a CI
 /// log, so this is a no-op unless stdout is a terminal. It also draws to **stderr**, so
-/// `gea release upload … --json` stays parseable while the bar is running.
+/// `fjo release upload … --json` stays parseable while the bar is running.
 struct ProgressBar(Option<indicatif::ProgressBar>);
 
 impl ProgressBar {
@@ -857,6 +884,9 @@ async fn download_archive(
         }
     }
 
+    #[cfg(feature = "forgejo")]
+    let (mime, mut body) = cx.api.repo().get_archive(cx.owner()?, cx.name()?, &name).await?;
+    #[cfg(feature = "gitea")]
     let (mime, mut body) =
         cx.api.repo().get_archive(cx.owner()?, cx.name()?, &name, &Default::default()).await?;
     let bar = ProgressBar::for_upload(&cx.term, &name, None);
@@ -961,17 +991,17 @@ fn report_written(cx: &Cx, dest: &Dest, name: &str, bytes: u64) -> Result<()> {
 /// and error classification as every other request, which is the reason not to reach for a bare
 /// HTTP client here.
 ///
-/// **This is a workaround.** `gitea-core` should grow a `Client::web_bytes(&str)`; it is
+/// **This is a workaround.** `forgejo-core` should grow a `Client::web_bytes(&str)`; it is
 /// reported alongside this change.
 ///
-/// A URL that is not under the web root is refused rather than followed. Gitea supports
+/// A URL that is not under the web root is refused rather than followed. Forgejo supports
 /// *external* attachments whose URL points anywhere, and following one would make the server able
 /// to aim an authenticated client at a host of its choosing.
 async fn web_get(cx: &Cx, url: &str) -> Result<(String, forge_core::http::ByteStream)> {
     let base = cx.api.client().web_base();
     let rest = url.strip_prefix(base).ok_or_else(|| {
         support::usage(format!(
-            "{url} is outside {base}. Download this external attachment separately; gea will not send your token to another host."
+            "{url} is outside {base}. Download this external attachment separately; {TOOL} will not send your token to another host."
         ))
     })?;
     let rest = if rest.starts_with('/') { rest.to_owned() } else { format!("/{rest}") };
@@ -1066,7 +1096,7 @@ mod tests {
         let out = Out::to_buffer(globals, forge_client::fields::FIELDS_RELEASE, buf);
         Cx::for_test(
             forge_client::Api::new(client),
-            Some(RepoSlug::new("perf3ct", "gea")),
+            Some(RepoSlug::new("perf3ct", forge_core::tool!())),
             term,
             out,
         )
@@ -1076,22 +1106,34 @@ mod tests {
         String::from_utf8(buf.lock().unwrap().clone()).expect("utf-8 output")
     }
 
-    const RELEASE: &str = r#"{
+    const RELEASE: &str = concat!(
+        r#"{
         "id": 3, "tag_name": "v1.0.0", "name": "First", "draft": false, "prerelease": false,
-        "body": "notes here", "html_url": "https://git.example.org/perf3ct/gea/releases/tag/v1.0.0",
+        "body": "notes here", "html_url": "https://git.example.org/perf3ct/"#,
+        forge_core::tool!(),
+        r#"/releases/tag/v1.0.0",
         "author": {"login": "alice"},
         "assets": [
-            {"id": 11, "name": "gea-x86_64.tar.gz", "size": 2048, "download_count": 7,
-             "browser_download_url": "https://git.example.org/perf3ct/gea/releases/download/v1.0.0/gea-x86_64.tar.gz"},
+            {"id": 11, "name": ""#,
+        forge_core::tool!(),
+        r#"-x86_64.tar.gz", "size": 2048, "download_count": 7,
+             "browser_download_url": "https://git.example.org/perf3ct/"#,
+        forge_core::tool!(),
+        r#"/releases/download/v1.0.0/"#,
+        forge_core::tool!(),
+        r#"-x86_64.tar.gz"},
             {"id": 12, "name": "checksums.txt", "size": 64, "download_count": 1,
-             "browser_download_url": "https://git.example.org/perf3ct/gea/releases/download/v1.0.0/checksums.txt"}
+             "browser_download_url": "https://git.example.org/perf3ct/"#,
+        forge_core::tool!(),
+        r#"/releases/download/v1.0.0/checksums.txt"}
         ]
-    }"#;
+    }"#
+    );
 
     fn by_tag() -> FakeTransport {
         FakeTransport::new().on(
             method!("GET"),
-            "/api/v1/repos/perf3ct/gea/releases/tags/v1.0.0",
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/releases/tags/v1.0.0"),
             Canned::json(200, RELEASE),
         )
     }
@@ -1130,7 +1172,7 @@ mod tests {
     async fn edit_sends_only_what_was_asked_for() {
         let fake = Arc::new(by_tag().on(
             method!("PATCH"),
-            "/api/v1/repos/perf3ct/gea/releases/3",
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/releases/3"),
             Canned::json(200, RELEASE),
         ));
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -1146,7 +1188,10 @@ mod tests {
             new_tag: None,
         };
         edit(&cx, &args).await.unwrap();
-        let patch = fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/gea/releases/3");
+        let patch = fake.calls_to(
+            &method!("PATCH"),
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/releases/3"),
+        );
         assert_eq!(patch[0].body_str(), r#"{"body":"new notes"}"#);
     }
 
@@ -1183,11 +1228,15 @@ mod tests {
     async fn an_asset_is_fetched_from_the_web_root_not_the_api() {
         // Registered at the *unresolved* path, because `FakeTransport` matches the URL string
         // it is handed and does no URL parsing. A real transport parses first, and dot-segment
-        // removal turns this into `/perf3ct/gea/releases/download/v1.0.0/checksums.txt` — which
-        // the itest against a real Gitea is what actually proves. See `web_get`.
+        // removal turns this into `/perf3ct/fjo/releases/download/v1.0.0/checksums.txt` — which
+        // the itest against a real Forgejo is what actually proves. See `web_get`.
         let fake = Arc::new(by_tag().on_fn(
             method!("GET"),
-            "/api/v1/../../perf3ct/gea/releases/download/v1.0.0/checksums.txt",
+            concat!(
+                "/api/v1/../../perf3ct/",
+                forge_core::tool!(),
+                "/releases/download/v1.0.0/checksums.txt"
+            ),
             |_| Canned::new(200).with_header("content-type", "text/plain").with_body("deadbeef"),
         ));
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -1212,7 +1261,12 @@ mod tests {
             .expect("the asset request");
         // It climbs out of `/api/v1` rather than asking the API for bytes it does not serve.
         assert_eq!(
-            get.path, "/api/v1/../../perf3ct/gea/releases/download/v1.0.0/checksums.txt",
+            get.path,
+            concat!(
+                "/api/v1/../../perf3ct/",
+                forge_core::tool!(),
+                "/releases/download/v1.0.0/checksums.txt"
+            ),
             "{}",
             get.url
         );
@@ -1220,7 +1274,7 @@ mod tests {
     }
 
     /// Bug this prevents: following an *external* attachment URL with the user's token attached.
-    /// Gitea lets a release point an asset at any host, so the URL is server-controlled data.
+    /// Forgejo lets a release point an asset at any host, so the URL is server-controlled data.
     #[tokio::test]
     async fn an_external_attachment_url_is_refused() {
         let fake = Arc::new(FakeTransport::new());
@@ -1237,7 +1291,7 @@ mod tests {
         assert_eq!(fake.call_count(), 0, "not one byte is sent anywhere");
     }
 
-    /// Bug this prevents: wrapping an upload failure in a local message. Gitea answers 413
+    /// Bug this prevents: wrapping an upload failure in a local message. Forgejo answers 413
     /// when a repository's quota is exhausted — counting LFS, packages **and** release assets
     /// together — and `ErrorKind::QuotaExceeded` renders that with the remedy. A local
     /// "could not upload x.tar.gz" would throw away both the reason and the remedy, and would
@@ -1246,7 +1300,7 @@ mod tests {
     async fn a_413_reaches_the_user_as_quota_exceeded() {
         let fake = Arc::new(by_tag().on(
             method!("POST"),
-            "/api/v1/repos/perf3ct/gea/releases/3/assets",
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/releases/3/assets"),
             Canned::json(413, r#"{"message":"quota exceeded"}"#),
         ));
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -1322,11 +1376,14 @@ mod tests {
 
     #[test]
     fn globs_match_the_way_a_shell_would() {
-        assert!(glob_match("*.tar.gz", "gea-x86_64.tar.gz"));
-        assert!(glob_match("gea-*", "gea-x86_64.tar.gz"));
+        assert!(glob_match("*.tar.gz", concat!(forge_core::tool!(), "-x86_64.tar.gz")));
+        assert!(glob_match(
+            concat!(forge_core::tool!(), "-*"),
+            concat!(forge_core::tool!(), "-x86_64.tar.gz")
+        ));
         assert!(glob_match("*", "anything"));
         assert!(glob_match("checksums.???", "checksums.txt"));
-        assert!(!glob_match("*.deb", "gea.tar.gz"));
+        assert!(!glob_match("*.deb", concat!(forge_core::tool!(), ".tar.gz")));
         // The pathological pattern that makes a naive recursive matcher hang.
         assert!(!glob_match("*a*a*a*a*a*a*b", &"a".repeat(40)));
     }

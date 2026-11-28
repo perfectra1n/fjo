@@ -21,15 +21,20 @@
 //!
 //! # Units travel as `units_map`, never `units`
 //!
-//! Forgejo 17 deprecated the flat `units` list in favour of `units_map` (unit → access level).
-//! The two do not combine: when a body carries a map, Forgejo uses the map and ignores the list,
-//! and it also recomputes a below-admin `permission` from the map (the lowest level in it), so the
-//! level the caller asked for is ignored too. A team read back from the server always has a
-//! populated map, and this command used to send it back beside the list on every edit, which
-//! silently threw away both `--unit` and `--permission`. So `--unit` is translated here: each
-//! named unit gets the `--permission` level, which is what the server itself does with `units`,
-//! and `--permission` alone re-levels the units the team can already reach. The same move gea
-//! made for Gitea 28.
+//! Both forges deprecated the flat `units` list in favour of `units_map` (unit → access level),
+//! and a team read back from the server always has a populated map, so the list must never ride
+//! along on an edit. What happens when it does differs:
+//!
+//! * Forgejo 17 uses the map and ignores the list, and it also recomputes a below-admin
+//!   `permission` from the map (the lowest level in it), so the level the caller asked for is
+//!   ignored too. This command used to send the map back beside the list on every edit, which
+//!   silently threw away both `--unit` and `--permission`.
+//! * Gitea 28 answers a body carrying both with `400 only one of units or units_map can be set`,
+//!   which failed every edit.
+//!
+//! So `--unit` is translated here: each named unit gets the `--permission` level, which is what
+//! the server itself does with `units`, and `--permission` alone re-levels the units the team can
+//! already reach.
 
 use clap::{Args as ClapArgs, Subcommand};
 use forge_client::{Api, query};
@@ -130,7 +135,8 @@ pub struct CreateArgs {
     #[arg(long, value_name = "LEVEL", value_parser = PermissionLevel::KNOWN.to_vec())]
     pub permission: Option<String>,
     /// A unit the team can reach, e.g. `repo.code`; repeatable
-    #[arg(long = "unit", value_name = "UNIT", value_parser = UNITS)]
+    #[arg(long = "unit", value_name = "UNIT")]
+    #[cfg_attr(feature = "forgejo", arg(value_parser = UNITS))]
     pub units: Vec<String>,
     /// Give the team every repository in the organization, including future ones
     #[arg(long = "all-repositories")]
@@ -158,7 +164,8 @@ pub struct EditArgs {
     #[arg(long, value_name = "LEVEL", value_parser = PermissionLevel::KNOWN.to_vec())]
     pub permission: Option<String>,
     /// Replace the team's units, e.g. `--unit repo.code --unit repo.issues`
-    #[arg(long = "unit", value_name = "UNIT", value_parser = UNITS)]
+    #[arg(long = "unit", value_name = "UNIT")]
+    #[cfg_attr(feature = "forgejo", arg(value_parser = UNITS))]
     pub units: Vec<String>,
     /// Give the team every repository in the organization
     #[arg(long = "all-repositories", conflicts_with = "no_all_repositories")]
@@ -344,8 +351,7 @@ fn detail(rt: &Runtime, globals: &GlobalOpts, team: &Team) -> Result<()> {
             if team.can_create_org_repo { "yes".to_owned() } else { "no".to_owned() },
         ),
     ];
-    // The per-unit access map is the part people actually need when debugging permissions; the
-    // `units` row above names only the units the team can reach.
+    // The per-unit access map is the part people actually need when debugging permissions.
     for (unit, access) in &team.units_map {
         rows.push((format!("unit {unit}"), access.clone()));
     }
@@ -390,7 +396,17 @@ async fn create(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &CreateArgs
 
 async fn edit(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &EditArgs) -> Result<()> {
     let current = resolve(api, &args.org, &args.team).await?;
-    let team = api.org().edit_team(current.id.get(), &merge_edit(args, &current)?).await?;
+    #[cfg(feature = "forgejo")]
+    let id = current.id.get();
+    // Gitea declares this one route's `{id}` as int32 where every other team route says int64.
+    #[cfg(feature = "gitea")]
+    let id = i32::try_from(current.id.get()).map_err(|_| {
+        forge_core::error::usage(format!(
+            "team id {} is too large for Gitea's edit route",
+            current.id
+        ))
+    })?;
+    let team = api.org().edit_team(id, &merge_edit(args, &current)?).await?;
     detail(rt, globals, &team)
 }
 
@@ -400,10 +416,11 @@ async fn edit(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &EditArgs) ->
 /// every unit from a team makes its repositories invisible to its members, which is not something
 /// to do by omission.
 ///
-/// The units go out as `units_map` only (see the module docs), and the server derives a
-/// below-admin level from the map whenever one is present, so `--permission` without `--unit` is
-/// applied by re-levelling the units the team can already reach. Units at `none` stay at `none`:
-/// changing a level must not quietly grant access to a unit the team was kept out of.
+/// The units go out as `units_map` only (see the module docs), and with a map present the server
+/// does not take the level from `permission` (Forgejo derives a below-admin level from the map,
+/// Gitea ignores the field), so `--permission` without `--unit` is applied by re-levelling the
+/// units the team can already reach. Units at `none` stay at `none`: changing a level must not
+/// quietly grant access to a unit the team was kept out of.
 fn merge_edit(args: &EditArgs, current: &Team) -> Result<EditTeamOption> {
     let team_level = Some(current.permission.as_str()).filter(|p| *p != "none");
     let level = args.permission.as_deref().or(team_level);
@@ -439,7 +456,12 @@ fn merge_edit(args: &EditArgs, current: &Team) -> Result<EditTeamOption> {
         // permission is in the body, so leaving it out made `--all-repositories` a silent no-op
         // on a team whose units are all `none`. With a map present, Forgejo recomputes a
         // below-admin level from the map anyway.
+        #[cfg(feature = "forgejo")]
         permission: Some(PermissionLevel::from(level.unwrap_or("none"))),
+        // `none` is what Gitea reports for a team whose access is set per unit, and it rejects
+        // `none` as a requested level, so it is never echoed back.
+        #[cfg(feature = "gitea")]
+        permission: level.map(PermissionLevel::from),
         includes_all_repositories: if args.all_repositories {
             Some(true)
         } else if args.no_all_repositories {
@@ -456,6 +478,7 @@ fn merge_edit(args: &EditArgs, current: &Team) -> Result<EditTeamOption> {
 /// The unit keys Forgejo knows (`models/unit` at v17.0.1). Checked by clap: Forgejo stores an
 /// unknown key in `units_map` as an invalid unit rather than refusing it, so a typo would exit 0
 /// and leave the team with a nameless unit.
+#[cfg(feature = "forgejo")]
 const UNITS: [&str; 10] = [
     "repo.code",
     "repo.issues",
@@ -469,7 +492,7 @@ const UNITS: [&str; 10] = [
     "repo.actions",
 ];
 
-/// Every named unit at one access level — what Forgejo itself makes of the deprecated `units`
+/// Every named unit at one access level — what the server itself makes of the deprecated `units`
 /// list.
 fn units_at(units: &[String], level: &str) -> BTreeMap<String, String> {
     units.iter().map(|u| (u.clone(), level.to_owned())).collect()
@@ -699,10 +722,56 @@ mod tests {
         assert_eq!(merge_edit(&args, &current).unwrap().includes_all_repositories, Some(false));
     }
 
+    /// Bug this prevents: every `team edit` failing against Gitea 28, which answers a body with
+    /// both `units` and `units_map` set with `400 only one of units or units_map can be set`. A
+    /// team read back from the server always has a map, so the list must never ride along.
+    #[cfg(feature = "gitea")]
+    #[test]
+    fn edit_sends_units_only_as_a_map() {
+        let current = Team {
+            name: "Dev".into(),
+            permission: "none".into(),
+            units_map: BTreeMap::from([
+                ("repo.code".to_owned(), "write".to_owned()),
+                ("repo.wiki".to_owned(), "none".to_owned()),
+            ]),
+            ..Default::default()
+        };
+        let args = EditArgs {
+            org: "acme".into(),
+            team: "Dev".into(),
+            name: None,
+            description: None,
+            permission: None,
+            units: vec![],
+            all_repositories: false,
+            no_all_repositories: false,
+        };
+        let wire = serde_json::to_value(merge_edit(&args, &current).unwrap()).unwrap();
+        assert!(wire.get("units").is_none(), "the deprecated list rode along: {wire}");
+        // `none` is how Gitea reports a per-unit team, and it refuses `none` as a level.
+        assert!(wire.get("permission").is_none(), "{wire}");
+
+        // --permission re-levels the reachable units and leaves the excluded one excluded.
+        let relevel = EditArgs { permission: Some("read".into()), ..args };
+        let body = merge_edit(&relevel, &current).unwrap();
+        assert_eq!(body.units_map.unwrap()["repo.code"], "read");
+        let body = merge_edit(&relevel, &current).unwrap();
+        assert_eq!(body.units_map.unwrap()["repo.wiki"], "none", "a level change granted access");
+
+        // --unit replaces the set; with no level anywhere to take it from, it is a usage error.
+        let replace = EditArgs { permission: None, units: vec!["repo.issues".into()], ..relevel };
+        assert_eq!(merge_edit(&replace, &current).unwrap_err().exit_code(), 2);
+        let replace = EditArgs { permission: Some("write".into()), ..replace };
+        let body = merge_edit(&replace, &current).unwrap();
+        assert_eq!(body.units_map, Some(units_at(&["repo.issues".into()], "write")));
+    }
+
     /// Bug this prevents: `team edit --unit` and `--permission` doing nothing on a non-admin
     /// team. Forgejo uses the map whenever a body carries one, ignoring the `units` list beside it,
     /// and derives a below-admin level from the map, ignoring the requested one. The command used
     /// to send the team's current map back on every edit, so both flags were thrown away.
+    #[cfg(feature = "forgejo")]
     #[test]
     fn edit_sends_units_only_as_a_map_and_the_map_carries_the_change() {
         let current = Team {
@@ -749,6 +818,7 @@ mod tests {
     /// there is no level to take: Forgejo reports `none` when every unit of a team is `none`.
     /// Such a team still gets a `permission` in the body, because Forgejo applies
     /// `includes_all_repositories` only when one is present.
+    #[cfg(feature = "forgejo")]
     #[test]
     fn unit_without_a_level_anywhere_is_a_usage_error() {
         let current = Team { name: "Dev".into(), permission: "none".into(), ..Default::default() };
@@ -774,6 +844,7 @@ mod tests {
 
     /// Bug this prevents: `--unit issues` (for `repo.issues`) exiting 0 and leaving the team
     /// with a nameless unit, because Forgejo stores an unknown key instead of refusing it.
+    #[cfg(feature = "forgejo")]
     #[test]
     fn an_unknown_unit_is_refused_before_any_request() {
         use clap::Parser;

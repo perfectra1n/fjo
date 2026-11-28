@@ -35,9 +35,14 @@
 use clap::{Args as ClapArgs, Subcommand};
 use forge_client::Api;
 use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::identity::TOOL;
 use forge_model::Package;
 use futures::StreamExt;
 
+#[cfg(feature = "forgejo")]
+use crate::cmd::quota::size;
+#[cfg(feature = "gitea")]
+use crate::cmd::support::size;
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -75,7 +80,8 @@ const TYPES: &[&str] = &[
     "vagrant",
 ];
 
-const LONG_ABOUT: &str = "\
+const LONG_ABOUT: &str = concat!(
+    "\
 Manage package versions.
 
 Packages belong to a user or organization, not to a repository. Linking a package
@@ -87,12 +93,25 @@ tools, such as cargo publish, npm publish, or docker push.
 
 The owner defaults to the current repository's owner, or your account outside a checkout.
 
-  fjo package list
-  fjo package list acme --type container
-  fjo package list --linked            # only packages linked to this repository
-  fjo package view mycrate 1.2.3
-  fjo package files mycrate 1.2.3
-  fjo package delete mycrate 1.2.3";
+  ",
+    forge_core::tool!(),
+    " package list
+  ",
+    forge_core::tool!(),
+    " package list acme --type container
+  ",
+    forge_core::tool!(),
+    " package list --linked            # only packages linked to this repository
+  ",
+    forge_core::tool!(),
+    " package view mycrate 1.2.3
+  ",
+    forge_core::tool!(),
+    " package files mycrate 1.2.3
+  ",
+    forge_core::tool!(),
+    " package delete mycrate 1.2.3"
+);
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -114,17 +133,17 @@ pub enum Cmd {
 }
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 List packages belonging to a user or organization.
 
 The owner defaults to the current repository's owner, or your account outside a
 checkout. The selected owner is reported on stderr.
 
-  fjo package list
-  fjo package list acme
-  fjo package list --type container
-  fjo package list --name mycrate
-  fjo package list --linked")]
+  ", forge_core::tool!(), " package list
+  ", forge_core::tool!(), " package list acme
+  ", forge_core::tool!(), " package list --type container
+  ", forge_core::tool!(), " package list --name mycrate
+  ", forge_core::tool!(), " package list --linked"))]
 pub struct ListArgs {
     /// User or organization; inferred from the repository, or you, when omitted
     #[arg(value_name = "OWNER")]
@@ -343,7 +362,7 @@ pub(crate) fn render_view(term: &Term, p: &Package) -> String {
     let _ = writeln!(
         o,
         "This version cannot be edited. Publish a new version to make changes.\n\
-         List its files with `fjo package files {} {}`.",
+         List its files with `{TOOL} package files {} {}`.",
         shell_word(&p.name),
         shell_word(&p.version)
     );
@@ -378,10 +397,7 @@ async fn files(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &SelectArgs)
     let total: i64 = files.iter().map(|f| f.size).sum();
     porcelain::note(
         rt.term(),
-        &format!(
-            "{} of quota usage. Check `fjo quota status`.",
-            crate::cmd::quota::size::human(total)
-        ),
+        &format!("{} of quota usage. Check `{TOOL} quota status`.", size::human(total)),
     );
     Ok(())
 }
@@ -393,7 +409,7 @@ pub(crate) fn render_files(term: &Term, files: &[forge_model::PackageFile]) -> S
     for f in files {
         t.row([
             f.name.clone(),
-            crate::cmd::quota::size::human(f.size),
+            size::human(f.size),
             // Twelve characters: enough to recognise, short enough not to eat the terminal. The
             // full digest is one `--json sha256` away.
             f.sha256.chars().take(12).collect::<String>(),
@@ -418,10 +434,13 @@ async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs
         ),
         args.yes,
     )?;
-    api.package()
-        .delete_package(&owner, &found.r#type, &found.name, &found.version)
-        .await
-        .map_err(|e| explain(e, &owner))?;
+    let packages = api.package();
+    #[cfg(feature = "forgejo")]
+    let deleted = packages.delete_package(&owner, &found.r#type, &found.name, &found.version);
+    #[cfg(feature = "gitea")]
+    let deleted =
+        packages.delete_package_version(&owner, &found.r#type, &found.name, &found.version);
+    deleted.await.map_err(|e| explain(e, &owner))?;
     porcelain::note(rt.term(), &format!("Deleted {} {} from {owner}", found.name, found.version));
     Ok(())
 }
@@ -544,7 +563,7 @@ fn ambiguous(name: &str, candidates: &[Package]) -> Error {
     let mut lines = String::new();
     for p in candidates.iter().take(20) {
         lines.push_str(&format!(
-            "\n  fjo package view {} {} --type {}",
+            "\n  {TOOL} package view {} {} --type {}",
             shell_word(&p.name),
             shell_word(&p.version),
             p.r#type
@@ -575,7 +594,7 @@ fn explain_missing(
                 _ => name.to_owned(),
             };
             Error::new(ErrorKind::Usage(format!(
-                "{owner} has no package {what}. Check the user or organization name, then run `fjo package list {owner}`."
+                "{owner} has no package {what}. Check the user or organization name, then run `{TOOL} package list {owner}`."
             )))
         }
         _ => e,
@@ -585,9 +604,9 @@ fn explain_missing(
 fn explain(e: Error, owner: &str) -> Error {
     match &*e.kind {
         ErrorKind::RouteNotFound { .. } => Error::new(ErrorKind::Usage(
-            "this instance did not answer the package endpoint; the registry can be switched off \
-             with [packages] ENABLED = false in app.ini. `fjo nodeinfo` shows what the instance \
-             is running."
+            concat!("this instance did not answer the package endpoint; the registry can be switched off \
+             with [packages] ENABLED = false in app.ini. `", forge_core::tool!(), " nodeinfo` shows what the instance \
+             is running.")
                 .to_owned(),
         )),
         ErrorKind::ResourceNotFound { .. } => Error::new(ErrorKind::Usage(format!(
@@ -803,7 +822,7 @@ mod tests {
             Some("cargo"),
         );
         let msg = e.to_string();
-        assert!(msg.contains("fjo package list acme"), "{msg}");
+        assert!(msg.contains(concat!(forge_core::tool!(), " package list acme")), "{msg}");
         assert!(msg.contains("user or organization"), "{msg}");
     }
 

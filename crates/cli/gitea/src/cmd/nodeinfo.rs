@@ -1,21 +1,27 @@
-//! `gea nodeinfo` — what kind of instance this is, **before you log in**.
+//! `fjo nodeinfo` — what kind of instance this is, **before you log in**.
 //!
 //! # The gap this fills
 //!
-//! Every other command in `gea` assumes a configured host and a token. This one assumes neither,
+//! Every other command in `fjo` assumes a configured host and a token. This one assumes neither,
 //! because the question it answers comes *first*: someone has a URL and wants to know whether it
-//! is Gitea, which version, and what the API will let them ask for. All of that is public on a
-//! default instance: `/version` names the server's version and `/settings/api` its limits.
+//! is Forgejo or Gitea, which version, and what the API will let them ask for. All of that is
+//! public on a default instance, and where it lives is the one thing the two forges disagree on:
 //!
-//! The name is historical — Gitea's API specification has no NodeInfo document (Gitea serves one
-//! only with federation switched on), so the command reads `/version` instead, which every Gitea
-//! answers.
+//! * **Forgejo**: `/nodeinfo` is the NodeInfo 2.1 discovery document the fediverse standardised,
+//!   which also says whether they can even register, and `/settings/api` is unauthenticated.
+//! * **Gitea**: its API specification has no NodeInfo document (Gitea serves one only with
+//!   federation switched on), so the command reads `/version` instead, which every Gitea answers,
+//!   and `/settings/api` for the limits. The command's name is historical there.
 //!
-//! # Telling Gitea from Forgejo
+//! `tea` has the inverse of this problem: it probes the version on *every* command, gets it wrong
+//! against a Forgejo that is not the Gitea it expects, and ships `--no-version-check` to switch the
+//! probe off. Making the probe an explicit command instead means nothing else has to do it.
+//!
+//! # Telling Gitea from Forgejo, in the Gitea build
 //!
 //! Forgejo is a Gitea fork and answers the same `/version` route, but with its own version and a
 //! `+gitea-<ver>` suffix naming the Gitea API it is compatible with (`11.0.1+gitea-1.22.0`). That
-//! suffix is what [`Flavour::detect`] keys on: `gea` is generated from Gitea's specification, so
+//! suffix is what `Flavour::detect` keys on: `gea` is generated from Gitea's specification, so
 //! a Forgejo server works for most commands and not for the ones Forgejo has dropped or renamed,
 //! and saying that once, here, is why no other command has to probe.
 //!
@@ -28,7 +34,7 @@
 //! makes
 //!
 //! ```text
-//! gea --host gitea.com nodeinfo
+//! fjo --host codeberg.org nodeinfo
 //! ```
 //!
 //! work on a machine with no configuration at all, which is the whole point.
@@ -36,7 +42,8 @@
 //! # Why `/settings/api` failing is not fatal
 //!
 //! An instance can require authentication for `/settings/api`, or sit behind a proxy that blocks
-//! it. The `/version` half still answers "is this Gitea and which version", which is most of the
+//! it. The other half (NodeInfo, or `/version`) still answers "is this the forge I expect and
+//! which version", which is most of the
 //! value, so a failure there is a note on stderr rather than a non-zero exit.
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -44,16 +51,42 @@ use forge_client::Api;
 use forge_core::config::HostEntry;
 use forge_core::error::{Error, ErrorKind, Result};
 use forge_core::http::{Auth, Client};
+#[cfg(feature = "forgejo")]
+use forge_model::{GeneralApiSettings, NodeInfo};
+#[cfg(feature = "gitea")]
 use forge_model::{GeneralApiSettings, ServerVersion};
 
+#[cfg(feature = "forgejo")]
+use crate::cmd::quota::size;
+#[cfg(feature = "gitea")]
+use crate::cmd::support::size;
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 
+#[cfg(feature = "forgejo")]
+const NODE_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_NODE_INFO);
+#[cfg(feature = "gitea")]
 const VERSION_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_SERVER_VERSION);
 const SETTINGS_FIELDS: Fields =
     Fields::Generated(forge_client::fields::FIELDS_GENERAL_API_SETTINGS);
 
+#[cfg(feature = "forgejo")]
+const LONG_ABOUT: &str = "\
+Show server software, version, registration status, and API limits.
+
+No authentication is required. Use --host to query an unconfigured server.
+`nodeinfo` combines /nodeinfo and /settings/api; `nodeinfo limits` shows API limits,
+including max_response_items (the maximum page size).
+
+JSON fields follow each endpoint: NodeInfo uses camelCase; API settings use snake_case.
+
+  fjo nodeinfo
+  fjo nodeinfo --json software --jq .software.version
+  fjo nodeinfo limits
+  fjo --host codeberg.org nodeinfo";
+
+#[cfg(feature = "gitea")]
 const LONG_ABOUT: &str = "\
 Show the server's software, version, and API limits.
 
@@ -83,6 +116,9 @@ impl Args {
     fn fields(&self) -> Fields {
         match self.command {
             Some(Cmd::Limits) => SETTINGS_FIELDS,
+            #[cfg(feature = "forgejo")]
+            None => NODE_FIELDS,
+            #[cfg(feature = "gitea")]
             None => VERSION_FIELDS,
         }
     }
@@ -136,6 +172,60 @@ fn connect(globals: &GlobalOpts) -> Result<(Client, Term, String)> {
 
 // ---------------------------------------------------------------------------------- overview
 
+#[cfg(feature = "forgejo")]
+async fn overview(api: &Api, globals: &GlobalOpts, term: &Term, host: &str) -> Result<()> {
+    // Compiled before anything is sent, which `cmd::support::machine` states is the point rather
+    // than an optimisation: `fjo nodeinfo --jq '.bad['` is a typo in an argument, and it must be
+    // reported as one instead of after a round trip to a server that was never at fault.
+    let machine = Machine::compile(globals, NODE_FIELDS)?;
+
+    // The machine view is decided *before* any request, so it still costs exactly one: the
+    // `/settings/api` half exists to fill in the human table, and `--json`/`--jq` select out of
+    // the NodeInfo document alone.
+    if let Some(m) = machine {
+        let info = api.misc().get_node_info().await.map_err(explain)?;
+        return m.write(globals, term, porcelain::json_of(&info)?);
+    }
+
+    // Two independent documents, so two overlapped reads rather than two round trips in a row.
+    //
+    // `join!`, emphatically not `try_join!`: `/settings/api` is *allowed* to fail here — see the
+    // module docs and `capabilities.rs`'s "both endpoints are optional" rule — and `try_join!`
+    // would abandon the NodeInfo half the moment a guarded instance answered 401, turning the note
+    // below into a non-zero exit. Unwrapping in a fixed order afterwards also keeps `/nodeinfo`'s
+    // error the one the user sees, whichever request happened to finish first.
+    //
+    // One difference to know about: sequentially, a `/nodeinfo` that failed meant `/settings/api`
+    // was never asked for. Both now go out, so a wrong URL costs one extra request before the same
+    // error is reported.
+    //
+    // `misc`/`settings` are hoisted into `let`s because each borrows `api` and the future outlives
+    // the temporary an inline call would produce.
+    let (misc, settings_api) = (api.misc(), api.settings());
+    let (info, settings) =
+        futures::join!(misc.get_node_info(), settings_api.get_general_api_settings());
+    let info = info.map_err(explain)?;
+
+    // Best-effort: the NodeInfo half already answers "is this Forgejo", so an instance that guards
+    // `/settings/api` still gets a useful answer.
+    let settings = match settings {
+        Ok(s) => Some(s),
+        Err(e) => {
+            porcelain::note(
+                term,
+                &format!(
+                    "note: {host} did not answer /settings/api ({}), so the API limits below are \
+                     unknown. Some instances require a token for it.",
+                    headline(&e)
+                ),
+            );
+            None
+        }
+    };
+    porcelain::print(globals, &render_overview(term, host, &info, settings.as_ref()))
+}
+
+#[cfg(feature = "gitea")]
 async fn overview(api: &Api, globals: &GlobalOpts, term: &Term, host: &str) -> Result<()> {
     // Compiled before anything is sent, which `cmd::support::machine` states is the point rather
     // than an optimisation: `gea nodeinfo --jq '.bad['` is a typo in an argument, and it must be
@@ -184,25 +274,46 @@ async fn overview(api: &Api, globals: &GlobalOpts, term: &Term, host: &str) -> R
     porcelain::print(globals, &render_overview(term, host, &version, settings.as_ref()))
 }
 
-/// The overview: what the instance is and the limits it enforces.
+/// The overview: what the instance is, what it allows (where the forge says), and the limits it
+/// enforces.
 ///
 /// Two documents in one view, which is the orchestration that earns this a porcelain command:
-/// `/version` answers "is this Gitea and which version" and `/settings/api` answers "what will
+/// `/nodeinfo` (Forgejo) or `/version` (Gitea) answers "is this the forge I expect and which
+/// version" and `/settings/api` answers "what will
 /// it let me ask for", and nobody wants those separately.
 pub(crate) fn render_overview(
     term: &Term,
     host: &str,
-    version: &ServerVersion,
+    #[cfg(feature = "forgejo")] info: &NodeInfo,
+    #[cfg(feature = "gitea")] version: &ServerVersion,
     settings: Option<&GeneralApiSettings>,
 ) -> String {
     // `let _ =` throughout: `fmt::Write` on a `String` cannot fail.
     use std::fmt::Write as _;
+    #[cfg(feature = "forgejo")]
+    let software = info.software.as_ref();
+    #[cfg(feature = "forgejo")]
+    let name = software.map(|s| s.name.as_str()).unwrap_or("");
+    #[cfg(feature = "forgejo")]
+    let version = software.map(|s| s.version.as_str()).unwrap_or("");
+    #[cfg(feature = "gitea")]
     let flavour = Flavour::detect(&version.version);
     let mut o = String::new();
 
     if !term.tty {
-        // One TAB-separated line: `software<TAB>version<TAB>max_response_items`. Chosen so
-        // `gea nodeinfo | cut -f2` is the version check a script wants.
+        // One TAB-separated line: `software<TAB>version<TAB>max_response_items`, with
+        // `registrations` before the last field on Forgejo. Chosen so `nodeinfo | cut -f2` is the
+        // version check a script wants.
+        #[cfg(feature = "forgejo")]
+        let _ = writeln!(
+            o,
+            "{}\t{}\t{}\t{}",
+            name,
+            version,
+            if info.open_registrations { "open" } else { "closed" },
+            settings.map(|s| s.max_response_items.to_string()).unwrap_or_default()
+        );
+        #[cfg(feature = "gitea")]
         let _ = writeln!(
             o,
             "{}\t{}\t{}",
@@ -215,6 +326,42 @@ pub(crate) fn render_overview(
 
     let _ = writeln!(o, "{host}");
     let _ = writeln!(o);
+    #[cfg(feature = "forgejo")]
+    let _ = writeln!(o, "software      {}", porcelain::dash(&describe_software(name, version)));
+    #[cfg(feature = "forgejo")]
+    if let Some(s) = software
+        && !s.homepage.is_empty()
+    {
+        let _ = writeln!(o, "homepage      {}", s.homepage);
+    }
+    #[cfg(feature = "forgejo")]
+    let _ = writeln!(
+        o,
+        "registration  {}",
+        if info.open_registrations {
+            "open (anyone can sign up)"
+        } else {
+            "closed (admin creates accounts)"
+        }
+    );
+    #[cfg(feature = "forgejo")]
+    if !info.protocols.is_empty() {
+        let _ = writeln!(o, "protocols     {}", info.protocols.join(", "));
+    }
+    #[cfg(feature = "forgejo")]
+    if let Some(u) = &info.usage {
+        let users = u.users.as_ref();
+        let _ = writeln!(
+            o,
+            "users         {} total, {} active this month",
+            users.map(|x| x.total).unwrap_or(0),
+            users.map(|x| x.active_month).unwrap_or(0)
+        );
+        let _ = writeln!(o, "content       {} posts, {} comments", u.local_posts, u.local_comments);
+    }
+    #[cfg(feature = "forgejo")]
+    let _ = writeln!(o, "nodeinfo      schema {}", porcelain::dash(&info.version));
+    #[cfg(feature = "gitea")]
     let _ = writeln!(o, "software      {}", flavour.describe(&version.version));
 
     let _ = writeln!(o);
@@ -242,7 +389,7 @@ pub(crate) fn render_overview(
             let _ = writeln!(
                 o,
                 "  default_max_blob_size       {}  above this, file contents are omitted",
-                crate::cmd::support::size::human(s.default_max_blob_size)
+                size::human(s.default_max_blob_size)
             );
         }
         None => {
@@ -250,7 +397,11 @@ pub(crate) fn render_overview(
         }
     }
 
-    if let Some(note) = flavour.note() {
+    #[cfg(feature = "forgejo")]
+    let note = flavour_note(name);
+    #[cfg(feature = "gitea")]
+    let note = flavour.note();
+    if let Some(note) = note {
         let _ = writeln!(o);
         let _ = writeln!(o, "{note}");
     }
@@ -288,15 +439,14 @@ pub(crate) fn render_limits(term: &Term, settings: &GeneralApiSettings) -> Strin
     ]);
     t.row([
         "default_max_blob_size".to_owned(),
-        crate::cmd::support::size::human(settings.default_max_blob_size),
+        size::human(settings.default_max_blob_size),
         "file contents above this are omitted from responses".to_owned(),
     ]);
     porcelain::rendered_table(term, t, "settings", None)
 }
 
-// ------------------------------------------------------------------------------------ shared
-
 /// Which server software a `/version` string came from.
+#[cfg(feature = "gitea")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Flavour {
     /// A plain Gitea version, e.g. `1.27.3`.
@@ -308,6 +458,7 @@ enum Flavour {
     Unknown,
 }
 
+#[cfg(feature = "gitea")]
 impl Flavour {
     fn detect(version: &str) -> Self {
         let v = version.trim();
@@ -362,30 +513,74 @@ impl Flavour {
     }
 }
 
+// ------------------------------------------------------------------------------------ shared
+
+#[cfg(feature = "forgejo")]
+fn describe_software(name: &str, version: &str) -> String {
+    match (name.is_empty(), version.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => version.to_owned(),
+        (false, true) => name.to_owned(),
+        (false, false) => format!("{name} {version}"),
+    }
+}
+
+/// A line about what the reported software means for `fjo`.
+///
+/// The honest version of a version check: `fjo` is generated from Forgejo's specification, so a
+/// Gitea instance mostly works and a few endpoints do not exist there at all — quotas being the
+/// clearest example. Saying that once, here, is why no other command has to probe.
+#[cfg(feature = "forgejo")]
+fn flavour_note(name: &str) -> Option<String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "forgejo" => None,
+        "gitea" => Some(
+            "This server runs Gitea. Forgejo-specific commands, including fjo quota and AGit, may be unavailable."
+                .to_owned(),
+        ),
+        "" => Some(
+            "The instance did not name its software. That is unusual for Forgejo; it may be a \
+             proxy answering /nodeinfo, or a fork that trimmed the document."
+                .to_owned(),
+        ),
+        other => Some(format!(
+            "This server reports {other:?}, not Forgejo. Unsupported API endpoints will return 404."
+        )),
+    }
+}
+
 /// The first line of a rendered error, for a one-line note.
 fn headline(e: &Error) -> String {
     forge_core::error::render::headline(e.kind())
 }
 
-/// `/version` missing means this is almost certainly not a Gitea instance.
+/// The identity route missing (`/nodeinfo` on Forgejo, `/version` on Gitea) means this is almost
+/// certainly not an instance of the forge.
 ///
 /// The default 404 message talks about resources and tokens, neither of which is the issue when
-/// the version route itself is absent. Naming the likely cause — wrong URL, or a plain web
+/// the whole document is absent. Naming the likely cause — wrong URL, or a plain web
 /// server — is the difference between one more command and half an hour.
 fn explain(e: Error) -> Error {
     match &*e.kind {
         ErrorKind::RouteNotFound { .. } | ErrorKind::ResourceNotFound { .. } => {
-            Error::new(ErrorKind::Usage(
-                "/api/v1/version was not found. This may not be a Gitea server, or the URL may be wrong. Check the browser address, including any subpath such as https://example.org/gitea."
-                    .to_owned(),
-            ))
+            #[cfg(feature = "forgejo")]
+            let message = "/api/v1/nodeinfo was not found. This may not be a Forgejo or Gitea server, or the URL may be wrong. Check the browser address, including any subpath such as https://example.org/forgejo.";
+            #[cfg(feature = "gitea")]
+            let message = "/api/v1/version was not found. This may not be a Gitea server, or the URL may be wrong. Check the browser address, including any subpath such as https://example.org/gitea.";
+            Error::new(ErrorKind::Usage(message.to_owned()))
         }
         ErrorKind::NotAuthenticated { .. } | ErrorKind::TokenRejected { .. } => {
             Error::new(ErrorKind::Usage(
-                "this instance requires a credential even for its public metadata, which means \
-                 REQUIRE_SIGNIN_VIEW is on. Run `gea auth login` first, or pass a token in \
-                 $GITEA_TOKEN."
-                    .to_owned(),
+                concat!(
+                    "this instance requires a credential even for its public metadata, which means \
+                 REQUIRE_SIGNIN_VIEW is on. Run `",
+                    forge_core::tool!(),
+                    " auth login` first, or pass a token in \
+                 $",
+                    forge_core::forge_upper!(),
+                    "_TOKEN."
+                )
+                .to_owned(),
             ))
         }
         _ => e,
@@ -399,26 +594,53 @@ mod tests {
     use forge_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
 
+    #[cfg(feature = "gitea")]
     const VERSION: &str = r#"{"version":"1.27.3"}"#;
+
+    #[cfg(feature = "forgejo")]
+    const NODEINFO: &str = r#"{
+      "version":"2.1",
+      "software":{"name":"forgejo","version":"16.0.4",
+                  "repository":"https://codeberg.org/forgejo/forgejo","homepage":"https://forgejo.org/"},
+      "protocols":["activitypub"],
+      "services":{"inbound":[],"outbound":[]},
+      "openRegistrations":false,
+      "usage":{"users":{"total":3,"activeHalfyear":2,"activeMonth":1},
+               "localPosts":7,"localComments":11},
+      "metadata":{}
+    }"#;
+
+    /// The route that says what the instance is, and its canned reply.
+    #[cfg(feature = "forgejo")]
+    const IDENTITY: (&str, &str) = ("/api/v1/nodeinfo", NODEINFO);
+    #[cfg(feature = "gitea")]
+    const IDENTITY: (&str, &str) = ("/api/v1/version", VERSION);
 
     const SETTINGS: &str = r#"{"max_response_items":50,"default_paging_num":30,
       "default_git_trees_per_page":1000,"default_max_blob_size":10485760}"#;
 
+    #[cfg(feature = "gitea")]
     fn version() -> ServerVersion {
         serde_json::from_str(VERSION).expect("the fixture is valid ServerVersion JSON")
+    }
+
+    #[cfg(feature = "forgejo")]
+    fn info() -> NodeInfo {
+        serde_json::from_str(NODEINFO).expect("the fixture is valid NodeInfo JSON")
     }
 
     fn settings() -> GeneralApiSettings {
         serde_json::from_str(SETTINGS).expect("the fixture is valid GeneralApiSettings JSON")
     }
 
-    /// The property the whole command rests on: **no credential at all**. `Auth::None` means no
-    /// `Authorization` header reaches the wire, and both endpoints still answer.
+    /// The property the whole command rests on, and the one the task asks for: **no credential at
+    /// all**. `Auth::None` means no `Authorization` header reaches the wire, and both endpoints
+    /// still answer.
     #[tokio::test]
     async fn both_endpoints_are_read_with_no_credential() {
         let fake = Arc::new(
             FakeTransport::new()
-                .on(testing::method("GET"), "/api/v1/version", Canned::json(200, VERSION))
+                .on(testing::method("GET"), IDENTITY.0, Canned::json(200, IDENTITY.1))
                 .on(testing::method("GET"), "/api/v1/settings/api", Canned::json(200, SETTINGS))
                 .fallback(Canned::json(404, r#"{"message":"no"}"#)),
         );
@@ -430,6 +652,11 @@ mod tests {
             .expect("a well-formed base URL");
         let api = Api::new(client);
 
+        #[cfg(feature = "forgejo")]
+        let ni = api.misc().get_node_info().await.unwrap();
+        #[cfg(feature = "forgejo")]
+        assert_eq!(ni.software.as_ref().unwrap().name, "forgejo");
+        #[cfg(feature = "gitea")]
         assert_eq!(api.misc().get_version().await.unwrap().version, "1.27.3");
         let s = api.settings().get_general_api_settings().await.unwrap();
         assert_eq!(s.max_response_items, 50);
@@ -444,6 +671,30 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: `/settings/api` failing taking the whole command with it. The NodeInfo
+    /// half already answers "is this Forgejo and which version", which is most of the value, so a
+    /// guarded or proxied `/settings/api` must degrade to "unknown" rather than to a non-zero exit.
+    #[cfg(feature = "forgejo")]
+    #[tokio::test]
+    async fn a_guarded_settings_endpoint_does_not_fail_the_command() {
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(testing::method("GET"), "/api/v1/nodeinfo", Canned::json(200, NODEINFO))
+                .on(
+                    testing::method("GET"),
+                    "/api/v1/settings/api",
+                    Canned::json(401, r#"{"message":"token required"}"#),
+                ),
+        );
+        let api = testing::api(fake);
+        let ni = api.misc().get_node_info().await.unwrap();
+        assert!(api.settings().get_general_api_settings().await.is_err());
+        // The view renders without the settings half, and says the limits are unknown rather than
+        // inventing a number.
+        let out = render_overview(&testing::term(), "git.example.org", &ni, None);
+        assert!(out.contains("api limits    unknown"), "{out}");
+    }
+
     /// Everything `overview` writes goes to a file, so a test can call it without a snapshot of
     /// stdout being at stake — what is under test here is which requests it sends, not what it
     /// prints.
@@ -455,7 +706,7 @@ mod tests {
     fn both_documents() -> Arc<FakeTransport> {
         Arc::new(
             FakeTransport::new()
-                .on(testing::method("GET"), "/api/v1/version", Canned::json(200, VERSION))
+                .on(testing::method("GET"), IDENTITY.0, Canned::json(200, IDENTITY.1))
                 .on(testing::method("GET"), "/api/v1/settings/api", Canned::json(200, SETTINGS))
                 .fallback(Canned::json(404, r#"{"message":"no"}"#)),
         )
@@ -483,6 +734,7 @@ mod tests {
     /// Bug this prevents: `--json` paying for the human-only half of the view. `/settings/api`
     /// fills in a table nobody is rendering on the machine path, and a script that polls
     /// `gea nodeinfo --json version` should not double its request count for it.
+    #[cfg(feature = "gitea")]
     #[tokio::test]
     async fn the_machine_view_reads_only_the_version() {
         let fake = both_documents();
@@ -495,8 +747,25 @@ mod tests {
         assert_eq!(fake.call_count(), 1, "{:?}", fake.calls());
     }
 
+    /// Bug this prevents: `--json` paying for the human-only half of the view. `/settings/api`
+    /// fills in a table nobody is rendering on the machine path, and a script that polls
+    /// `fjo nodeinfo --json software` should not double its request count for it.
+    #[cfg(feature = "forgejo")]
+    #[tokio::test]
+    async fn the_machine_view_reads_only_nodeinfo() {
+        let fake = both_documents();
+        let api = testing::api(fake.clone());
+        let (globals, _dir) =
+            to_file(GlobalOpts { json: Some("software".into()), ..Default::default() });
+
+        overview(&api, &globals, &testing::term(), "git.example.org").await.unwrap();
+        assert_eq!(fake.calls_to(&testing::method("GET"), "/api/v1/settings/api").len(), 0);
+        assert_eq!(fake.call_count(), 1, "{:?}", fake.calls());
+    }
+
     /// The human view is two documents, and both are requested. Asserted as a *set*, not a
-    /// sequence: they are joined, so which one the transport sees first is not fixed.
+    /// sequence: they are joined, so which one the transport sees first is not fixed and an
+    /// index-based assertion here would go flaky instead of failing honestly.
     #[tokio::test]
     async fn the_human_view_reads_both_documents_once_each() {
         let fake = both_documents();
@@ -504,7 +773,7 @@ mod tests {
         let (globals, _dir) = to_file(GlobalOpts::default());
 
         overview(&api, &globals, &testing::term(), "git.example.org").await.unwrap();
-        assert_eq!(fake.calls_to(&testing::method("GET"), "/api/v1/version").len(), 1);
+        assert_eq!(fake.calls_to(&testing::method("GET"), IDENTITY.0).len(), 1);
         assert_eq!(fake.calls_to(&testing::method("GET"), "/api/v1/settings/api").len(), 1);
         assert_eq!(fake.call_count(), 2, "{:?}", fake.calls());
     }
@@ -516,7 +785,7 @@ mod tests {
     async fn a_guarded_settings_endpoint_does_not_fail_the_joined_overview() {
         let fake = Arc::new(
             FakeTransport::new()
-                .on(testing::method("GET"), "/api/v1/version", Canned::json(200, VERSION))
+                .on(testing::method("GET"), IDENTITY.0, Canned::json(200, IDENTITY.1))
                 .on(
                     testing::method("GET"),
                     "/api/v1/settings/api",
@@ -533,18 +802,34 @@ mod tests {
 
     #[test]
     fn the_overview_renders_the_same_data_two_ways() {
+        #[cfg(feature = "forgejo")]
+        let document = info();
+        #[cfg(feature = "gitea")]
+        let document = version();
         insta::assert_snapshot!(
             "nodeinfo_human",
-            render_overview(&testing::term(), "git.example.org", &version(), Some(&settings()))
+            render_overview(&testing::term(), "git.example.org", &document, Some(&settings()))
         );
         insta::assert_snapshot!(
             "nodeinfo_piped",
-            render_overview(&Term::piped(), "git.example.org", &version(), Some(&settings()))
+            render_overview(&Term::piped(), "git.example.org", &document, Some(&settings()))
         );
     }
 
     #[test]
     fn the_json_output_uses_the_documents_own_field_names() {
+        // camelCase here, because NodeInfo *is* camelCase — `fjo` never translates, so
+        // `openRegistrations` is the name to select. See `docs/output.md`, divergence 1.
+        #[cfg(feature = "forgejo")]
+        insta::assert_snapshot!(
+            "nodeinfo_json",
+            testing::as_json(
+                NODE_FIELDS,
+                "software,openRegistrations,protocols,version",
+                porcelain::json_of(&info()).unwrap()
+            )
+        );
+        #[cfg(feature = "gitea")]
         insta::assert_snapshot!(
             "nodeinfo_json",
             testing::as_json(VERSION_FIELDS, "version", porcelain::json_of(&version()).unwrap())
@@ -571,6 +856,7 @@ mod tests {
     /// overlap enough that most commands do, which is precisely why the difference has to be
     /// stated — otherwise `gea run list` 404ing looks like a bug in gea. And a plain Gitea must
     /// not be nagged about.
+    #[cfg(feature = "gitea")]
     #[test]
     fn a_forgejo_instance_is_named_and_gitea_is_not_nagged_about() {
         assert_eq!(Flavour::detect("1.27.3"), Flavour::Gitea);
@@ -592,6 +878,7 @@ mod tests {
 
     /// Bug this prevents: a 404 on `/version` being reported as "resource not found", which
     /// sends the user looking for a missing repository rather than at the URL they typed.
+    #[cfg(feature = "gitea")]
     #[test]
     fn a_missing_version_route_blames_the_url_not_the_token() {
         let e = explain(Error::new(ErrorKind::RouteNotFound {
@@ -601,6 +888,45 @@ mod tests {
         }));
         let msg = e.to_string();
         assert!(msg.contains("not be a Gitea server"), "{msg}");
+        assert!(msg.contains("subpath"), "{msg}");
+    }
+
+    #[cfg(feature = "forgejo")]
+    #[test]
+    fn software_is_named_even_when_half_the_document_is_missing() {
+        assert_eq!(describe_software("forgejo", "16.0.4"), "forgejo 16.0.4");
+        assert_eq!(describe_software("forgejo", ""), "forgejo");
+        assert_eq!(describe_software("", "16.0.4"), "16.0.4");
+        assert_eq!(describe_software("", ""), "");
+    }
+
+    /// Bug this prevents: reporting a Gitea instance as if everything will work. The APIs overlap
+    /// enough that most commands do, which is precisely why the difference has to be stated —
+    /// otherwise `fjo quota status` 404ing looks like a bug in fjo.
+    #[cfg(feature = "forgejo")]
+    #[test]
+    fn a_non_forgejo_instance_is_named_and_forgejo_is_not_nagged_about() {
+        assert!(flavour_note("forgejo").is_none());
+        assert!(flavour_note("Forgejo").is_none(), "the field's case is the server's choice");
+        let gitea = flavour_note("gitea").unwrap();
+        assert!(gitea.contains("fjo quota"), "{gitea}");
+        let other = flavour_note("mastodon").unwrap();
+        assert!(other.contains("mastodon"), "{other}");
+        assert!(flavour_note("").is_some(), "a document with no software name is worth noting");
+    }
+
+    /// Bug this prevents: a 404 on `/nodeinfo` being reported as "resource not found", which
+    /// sends the user looking for a missing repository rather than at the URL they typed.
+    #[cfg(feature = "forgejo")]
+    #[test]
+    fn a_missing_nodeinfo_document_blames_the_url_not_the_token() {
+        let e = explain(Error::new(ErrorKind::RouteNotFound {
+            method: "GET".to_owned(),
+            path: "/nodeinfo".to_owned(),
+            instance: None,
+        }));
+        let msg = e.to_string();
+        assert!(msg.contains("not be a Forgejo or Gitea"), "{msg}");
         assert!(msg.contains("subpath"), "{msg}");
     }
 
@@ -618,6 +944,9 @@ mod tests {
     #[test]
     fn the_help_promises_it_works_before_logging_in() {
         assert!(LONG_ABOUT.contains("No authentication is required"), "{LONG_ABOUT}");
+        #[cfg(feature = "forgejo")]
+        assert!(LONG_ABOUT.contains("--host codeberg.org nodeinfo"), "{LONG_ABOUT}");
+        #[cfg(feature = "gitea")]
         assert!(LONG_ABOUT.contains("--host gitea.com nodeinfo"), "{LONG_ABOUT}");
         assert!(LONG_ABOUT.contains("max_response_items"), "{LONG_ABOUT}");
     }

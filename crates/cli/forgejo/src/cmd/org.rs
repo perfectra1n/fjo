@@ -162,7 +162,10 @@ pub struct MemberAddArgs {
     /// The user to add
     #[arg(value_name = "USER")]
     pub user: String,
-    /// Which team to put them in — organization membership *is* team membership in Forgejo
+    #[arg(help = concat!(
+        "Which team to put them in — organization membership *is* team membership in ",
+        forge_core::forge!()
+    ))]
     #[arg(long, value_name = "TEAM")]
     pub team: Option<String>,
 }
@@ -238,7 +241,10 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
             t.row([
                 o.username.clone(),
                 o.full_name.clone(),
+                #[cfg(feature = "forgejo")]
                 o.visibility.clone(),
+                #[cfg(feature = "gitea")]
+                o.visibility.to_string(),
                 o.description.clone(),
             ]);
         }
@@ -260,7 +266,10 @@ fn detail(rt: &Runtime, globals: &GlobalOpts, org: &Organization) -> Result<()> 
             ("name".to_owned(), org.username.clone()),
             ("full name".to_owned(), org.full_name.clone()),
             ("description".to_owned(), org.description.clone()),
+            #[cfg(feature = "forgejo")]
             ("visibility".to_owned(), org.visibility.clone()),
+            #[cfg(feature = "gitea")]
+            ("visibility".to_owned(), org.visibility.to_string()),
             ("website".to_owned(), org.website.clone()),
             ("location".to_owned(), org.location.clone()),
             ("email".to_owned(), org.email.clone()),
@@ -446,7 +455,7 @@ mod tests {
             .try_collect()
             .await
             .unwrap();
-        // `/settings/api` and `/nodeinfo` are the paginator's own capability probe, not part of
+        // `/settings/api` and the instance route are the paginator's own capability probe, not part of
         // what this test is about.
         let paths: Vec<String> =
             fake.calls().iter().map(|c| c.path.clone()).filter(|p| p.contains("orgs")).collect();
@@ -568,7 +577,10 @@ mod tests {
                     t.row([
                         o.username.clone(),
                         o.full_name.clone(),
+                        #[cfg(feature = "forgejo")]
                         o.visibility.clone(),
+                        #[cfg(feature = "gitea")]
+                        o.visibility.to_string(),
                         o.description.clone(),
                     ]);
                 }

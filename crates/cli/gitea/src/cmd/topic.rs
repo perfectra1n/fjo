@@ -1,7 +1,7 @@
-//! `gea topic` — a repository's topics.
+//! `fjo topic` — a repository's topics.
 //!
 //! `gh` only reaches topics through `gh repo edit --add-topic`, which means removing one is a
-//! different command from adding one and listing them is not a command at all. Gitea has a
+//! different command from adding one and listing them is not a command at all. Forgejo has a
 //! proper collection, so this is `list` / `add` / `remove` / `set`.
 //!
 //! # `set` replaces, `add` and `remove` mutate
@@ -13,26 +13,26 @@
 //!
 //! # Which topic was rejected
 //!
-//! Gitea validates topic names and answers a bad one with `422` and an
+//! Forgejo validates topic names and answers a bad one with `422` and an
 //! `{"invalidTopics": […], "message": "…"}` body. `forge_core::error::classify` now harvests
 //! `invalidTopics` alongside the `message`, so the server's own 422 does name the offending
-//! values — reachable today through `gea raw repo update-topics`.
+//! values — reachable today through `fjo raw repo update-topics`.
 //!
-//! This module still applies Gitea's own rule — lowercase, trim, then `^[a-z0-9][a-z0-9-]*$`
+//! This module still applies Forgejo's own rule — lowercase, trim, then `^[a-z0-9][a-z0-9-]*$`
 //! and at most [`MAX_TOPIC_LEN`] characters — *before* sending. The classifier fix retires the
 //! first of the three reasons for that and leaves the other two standing:
 //!
 //! 1. ~~The server's 422 does not say which name was wrong.~~ It does now.
 //! 2. **Nothing half-applies.** This is the load-bearing one, and no server-side fix can reach
 //!    it: `add` and `remove` are a *loop* of per-topic `PUT`/`DELETE` calls (see below), so
-//!    `gea topic add good bad` without this check adds `good`, then fails — leaving the
+//!    `fjo topic add good bad` without this check adds `good`, then fails — leaving the
 //!    repository in a state the user did not ask for and did not see coming. `set` is one
 //!    request and would be atomic on its own, but having `set` validate and `add` not would be
 //!    a worse tool than having both.
 //! 3. **It costs no request**, so a typo is caught offline and instantly, and the rule can say
 //!    *which* rule was broken — `contains ' '` — which the server's `invalidTopics` never does.
 //!
-//! The server stays authoritative: a name this rule accepts and Gitea refuses still surfaces
+//! The server stays authoritative: a name this rule accepts and Forgejo refuses still surfaces
 //! the server's own message.
 //!
 //! # The refusal is a usage error, not a validation error
@@ -48,16 +48,17 @@ use clap::{Args as ClapArgs, Subcommand};
 use forge_client::Api;
 use forge_client::forge_model::RepoTopicOptions;
 use forge_core::error::Result;
+use forge_core::identity::FORGE;
 use forge_core::types::RepoSlug;
 
 use crate::cmd::support::{self, Emit, Json};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
-/// Gitea's limit on one topic name, from its own model validation.
+/// Forgejo's limit on one topic name, from its own model validation.
 pub const MAX_TOPIC_LEN: usize = 35;
 
-/// Gitea's limit on how many topics one repository may carry.
+/// Forgejo's limit on how many topics one repository may carry.
 pub const MAX_TOPICS: usize = 25;
 
 const OP_LIST: &str = "repoListTopics";
@@ -82,7 +83,11 @@ pub enum Cmd {
 
 #[derive(Debug, ClapArgs)]
 pub struct Names {
-    /// One or more topic names. Names are lowercased for you, as Gitea does.
+    #[arg(help = concat!(
+        "One or more topic names. Names are lowercased for you, as ",
+        forge_core::forge!(),
+        " does"
+    ))]
     #[arg(value_name = "TOPIC", required = true)]
     pub topics: Vec<String>,
 }
@@ -116,7 +121,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             let names = normalize(&a.topics)?;
             if names.len() > MAX_TOPICS {
                 return Err(support::usage(format!(
-                    "Gitea allows at most {MAX_TOPICS} topics on a repository, and this is {}",
+                    "{FORGE} allows at most {MAX_TOPICS} topics on a repository, and this is {}",
                     names.len()
                 )));
             }
@@ -175,7 +180,7 @@ async fn fetch(api: &Api, slug: &RepoSlug) -> Result<Vec<String>> {
 }
 
 /// Human output is one topic per line; `--json` keeps the API's `{"topics": […]}` envelope so
-/// that `--json topics` and `gea raw repo list-topics --json topics` agree.
+/// that `--json topics` and `fjo raw repo list-topics --json topics` agree.
 fn show(emit: &mut Emit<'_>, topics: &[String]) -> Result<()> {
     if emit.machine() {
         return emit.json(&serde_json::json!({ "topics": topics }));
@@ -193,10 +198,10 @@ fn show(emit: &mut Emit<'_>, topics: &[String]) -> Result<()> {
 
 // ------------------------------------------------------------------------------- validation
 
-/// Normalise and validate a list of topic names the way Gitea does.
+/// Normalise and validate a list of topic names the way Forgejo does.
 ///
-/// Normalisation is `trim` then `to_lowercase`, matching the server: `gea topic add Rust` and
-/// `gea topic add rust` are the same request, and echoing back `Rust` when the repository now
+/// Normalisation is `trim` then `to_lowercase`, matching the server: `fjo topic add Rust` and
+/// `fjo topic add rust` are the same request, and echoing back `Rust` when the repository now
 /// carries `rust` would be a small lie the user would later trip over.
 fn normalize(input: &[String]) -> Result<Vec<String>> {
     let mut bad: Vec<String> = Vec::new();
@@ -215,15 +220,15 @@ fn normalize(input: &[String]) -> Result<Vec<String>> {
         // explanation the user gets, so the "nothing was sent" half belongs in it: without that
         // sentence the natural reading of a rejection is that the server did the rejecting.
         let subject = match bad.len() {
-            1 => "that is not a topic name Gitea accepts".to_owned(),
-            n => format!("{n} of those are not topic names Gitea accepts"),
+            1 => concat!("that is not a topic name ", forge_core::forge!(), " accepts").to_owned(),
+            n => format!("{n} of those are not topic names {FORGE} accepts"),
         };
         return Err(support::usage(format!("{subject}. No request was made: {}", bad.join("; "))));
     }
     Ok(out)
 }
 
-/// Why Gitea would refuse this name, or `None` if it would accept it.
+/// Why Forgejo would refuse this name, or `None` if it would accept it.
 ///
 /// Kept as one function returning the *reason* rather than a bool, so the error can say which
 /// rule was broken instead of restating the regex at the user.
@@ -233,7 +238,7 @@ fn reject(name: &str) -> Option<String> {
     }
     if name.chars().count() > MAX_TOPIC_LEN {
         return Some(format!(
-            "{} characters; Gitea allows at most {MAX_TOPIC_LEN}",
+            "{} characters; {FORGE} allows at most {MAX_TOPIC_LEN}",
             name.chars().count()
         ));
     }
@@ -351,7 +356,10 @@ mod tests {
             FakeTransport::new(),
             "GET",
             "/api/v1/repos/acme/widget/topics",
-            Canned::json(200, r#"{"topics":["cli","gitea","rust"]}"#),
+            Canned::json(
+                200,
+                concat!(r#"{"topics":["cli",""#, forge_core::forge_lower!(), r#"","rust"]}"#),
+            ),
         ));
         let api = testing::api(fake);
         let slug: RepoSlug = "acme/widget".parse().unwrap();
@@ -361,7 +369,7 @@ mod tests {
             testing::captured(&GlobalOpts::default(), None, &crate::output::Term::piped(), |e| {
                 show(e, &topics)
             });
-        assert_eq!(human, "cli\ngitea\nrust\n");
+        assert_eq!(human, concat!("cli\n", forge_core::forge_lower!(), "\nrust\n"));
 
         let g = GlobalOpts { json: Some("topics".into()), ..GlobalOpts::default() };
         let json = testing::captured(
@@ -370,6 +378,9 @@ mod tests {
             &crate::output::Term::piped(),
             |e| show(e, &topics),
         );
-        assert_eq!(json, "{\"topics\":[\"cli\",\"gitea\",\"rust\"]}\n");
+        assert_eq!(
+            json,
+            concat!("{\"topics\":[\"cli\",\"", forge_core::forge_lower!(), "\",\"rust\"]}\n")
+        );
     }
 }
