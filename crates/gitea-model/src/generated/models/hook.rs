@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `Hook`, as declared in the Gitea API specification.
-use gitea_core::types::Timestamp;
-use gitea_core::types::ids::HookId;
+use forge_core::types::Timestamp;
+use forge_core::types::ids::HookId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 /// Hook a hook is a web hook when one repository changed
@@ -29,7 +29,7 @@ pub struct Hook {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created_at: Option<Timestamp>,
     /// List of events that trigger this webhook
@@ -48,7 +48,7 @@ pub struct Hook {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub updated_at: Option<Timestamp>,
 }

@@ -6,8 +6,8 @@
 
 //! `PublicKey`, as declared in the Gitea API specification.
 use crate::generated::User;
-use gitea_core::types::Timestamp;
-use gitea_core::types::ids::KeyId;
+use forge_core::types::Timestamp;
+use forge_core::types::ids::KeyId;
 use serde::{Deserialize, Serialize};
 /// PublicKey publickey is a user key to push code to repository
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -17,7 +17,7 @@ pub struct PublicKey {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created_at: Option<Timestamp>,
     /// Fingerprint is the key's fingerprint
@@ -36,7 +36,7 @@ pub struct PublicKey {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub last_used_at: Option<Timestamp>,
     /// ReadOnly indicates if the key has read-only access

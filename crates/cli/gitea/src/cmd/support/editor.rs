@@ -22,8 +22,8 @@
 use std::io::Read;
 use std::path::Path;
 
-use gitea_core::config::SystemEnv;
-use gitea_core::error::Result;
+use forge_core::config::SystemEnv;
+use forge_core::error::Result;
 
 use crate::runtime::Runtime;
 
@@ -150,7 +150,7 @@ impl BodyOpts {
 /// Open the configured editor on `seed` and return what came back.
 ///
 /// The editor is `gea config get editor` → `$VISUAL` → `$EDITOR` → `git config core.editor` →
-/// `vi`. `core.editor` is consulted here rather than in `gitea_core::config` because it is the
+/// `vi`. `core.editor` is consulted here rather than in `forge_core::config` because it is the
 /// one link in the chain that needs a `GitCtx`, and `Config` deliberately does not depend on git.
 pub fn edit(rt: &Runtime, seed: &str) -> Result<String> {
     if !super::can_prompt(rt) {

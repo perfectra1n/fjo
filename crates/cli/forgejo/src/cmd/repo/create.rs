@@ -12,11 +12,11 @@
 use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
-use forgejo_client::Api;
-use forgejo_core::context::git::{CloneSpec, GitCli, GitCtx, PushSpec};
-use forgejo_core::types::RepoSlug;
-use forgejo_core::{Error, ErrorKind, Result};
-use forgejo_model::{
+use forge_client::Api;
+use forge_core::context::git::{CloneSpec, GitCli, GitCtx, PushSpec};
+use forge_core::types::RepoSlug;
+use forge_core::{Error, ErrorKind, Result};
+use forge_model::{
     CreateRepoOption, CreateRepoOptionTrustModel, GenerateRepoOption, MigrateRepoOptions,
     ObjectFormatName, Repository,
 };
@@ -110,7 +110,7 @@ pub struct Args {
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Before the runtime, so a bad `--json` or `--jq` is a usage error rather than a
     // configuration complaint, and bare `--json` needs neither token nor network.
-    let wanted = support::machine::plan(globals, forgejo_client::fields::FIELDS_REPOSITORY)?;
+    let wanted = support::machine::plan(globals, forge_client::fields::FIELDS_REPOSITORY)?;
     if matches!(wanted, support::machine::Wanted::Listed) {
         return Ok(());
     }

@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `misc` — Markdown rendering, version, signing key, gitignore and licence templates.
-use gitea_core::Result;
-use gitea_core::http::{Accept, Body, Client, Request, Source, encode};
+use forge_core::Result;
+use forge_core::http::{Accept, Body, Client, Request, Source, encode};
 /// Markdown rendering, version, signing key, gitignore and licence templates.
 ///
 /// Obtain one from `Api::misc`, or wrap a bare `Client` with `Misc::new`.
@@ -29,7 +29,7 @@ impl<'a> Misc<'a> {
     /// Get the currently authenticated token
     ///
     /// `GET /token` — needs the `read:misc` token scope.
-    pub async fn get_current_token(&self) -> Result<gitea_model::CurrentAccessToken> {
+    pub async fn get_current_token(&self) -> Result<forge_model::CurrentAccessToken> {
         let req = Request::get("/token").scope("read:misc");
         self.client.json(req).await
     }
@@ -39,7 +39,7 @@ impl<'a> Misc<'a> {
     pub async fn get_gitignore_template_info(
         &self,
         name: &str,
-    ) -> Result<gitea_model::GitignoreTemplateInfo> {
+    ) -> Result<forge_model::GitignoreTemplateInfo> {
         let req =
             Request::get(format!("/gitignore/templates/{}", encode::seg(name))).scope("read:misc");
         self.client.json(req).await
@@ -50,12 +50,12 @@ impl<'a> Misc<'a> {
     pub async fn get_label_template_info(
         &self,
         name: &str,
-    ) -> Result<Vec<gitea_model::LabelTemplate>> {
+    ) -> Result<Vec<forge_model::LabelTemplate>> {
         let req =
             Request::get(format!("/label/templates/{}", encode::seg(name))).scope("read:misc");
         Ok(self
             .client
-            .json::<Option<Vec<gitea_model::LabelTemplate>>>(req)
+            .json::<Option<Vec<forge_model::LabelTemplate>>>(req)
             .await?
             .unwrap_or_default())
     }
@@ -65,7 +65,7 @@ impl<'a> Misc<'a> {
     pub async fn get_license_template_info(
         &self,
         name: &str,
-    ) -> Result<gitea_model::LicenseTemplateInfo> {
+    ) -> Result<forge_model::LicenseTemplateInfo> {
         let req = Request::get(format!("/licenses/{}", encode::seg(name))).scope("read:misc");
         self.client.json(req).await
     }
@@ -86,7 +86,7 @@ impl<'a> Misc<'a> {
     /// Returns the version of the Gitea application
     ///
     /// `GET /version` — needs the `read:misc` token scope.
-    pub async fn get_version(&self) -> Result<gitea_model::ServerVersion> {
+    pub async fn get_version(&self) -> Result<forge_model::ServerVersion> {
         let req = Request::get("/version").scope("read:misc");
         self.client.json(req).await
     }
@@ -109,18 +109,18 @@ impl<'a> Misc<'a> {
     /// `GET /licenses` — needs the `read:misc` token scope.
     pub async fn list_license_templates(
         &self,
-    ) -> Result<Vec<gitea_model::LicensesTemplateListEntry>> {
+    ) -> Result<Vec<forge_model::LicensesTemplateListEntry>> {
         let req = Request::get("/licenses").scope("read:misc");
         Ok(self
             .client
-            .json::<Option<Vec<gitea_model::LicensesTemplateListEntry>>>(req)
+            .json::<Option<Vec<forge_model::LicensesTemplateListEntry>>>(req)
             .await?
             .unwrap_or_default())
     }
     /// Render a markdown document as HTML
     ///
     /// `POST /markdown` — needs the `write:misc` token scope.
-    pub async fn render_markdown(&self, body: &gitea_model::MarkdownOption) -> Result<String> {
+    pub async fn render_markdown(&self, body: &forge_model::MarkdownOption) -> Result<String> {
         let req =
             Request::post("/markdown").scope("write:misc").accept(Accept::Html).json_body(body)?;
         crate::text(self.client, req).await
@@ -140,7 +140,7 @@ impl<'a> Misc<'a> {
     /// Render a markup document as HTML
     ///
     /// `POST /markup` — needs the `write:misc` token scope.
-    pub async fn render_markup(&self, body: &gitea_model::MarkupOption) -> Result<String> {
+    pub async fn render_markup(&self, body: &forge_model::MarkupOption) -> Result<String> {
         let req =
             Request::post("/markup").scope("write:misc").accept(Accept::Html).json_body(body)?;
         crate::text(self.client, req).await

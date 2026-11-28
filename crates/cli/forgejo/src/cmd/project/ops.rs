@@ -11,9 +11,9 @@
 //! willing to hold two boards called `Roadmap`, exactly as it holds two milestones called `1.0`
 //! — which real testing found, and which is why `fjo milestone` established this rule first.
 
-use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_core::http::Method;
-use forgejo_core::web::WebBody;
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::http::Method;
+use forge_core::web::WebBody;
 
 use super::parse::{Board, ProjectRef, parse_board, parse_index};
 use crate::global::GlobalOpts;

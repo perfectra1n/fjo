@@ -9,7 +9,7 @@ use crate::generated::ActivityOpType;
 use crate::generated::Comment;
 use crate::generated::Repository;
 use crate::generated::User;
-use forgejo_core::types::Timestamp;
+use forge_core::types::Timestamp;
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -27,7 +27,7 @@ pub struct Activity {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created: Option<Timestamp>,
     #[serde(default, deserialize_with = "crate::de::null_as_default")]

@@ -32,12 +32,12 @@
 use std::io::Write;
 
 use clap::Args as ClapArgs;
+use forge_client::Api;
+use forge_core::types::RepoSlug;
+use forge_core::types::ids::{CommentId, IssueIndex};
+use forge_core::{Error, ErrorKind, Result};
+use forge_model::{CreatePullReviewCommentReplyOptions, PullReviewComment, ReviewStateType, User};
 use futures::StreamExt;
-use gitea_client::Api;
-use gitea_core::types::RepoSlug;
-use gitea_core::types::ids::{CommentId, IssueIndex};
-use gitea_core::{Error, ErrorKind, Result};
-use gitea_model::{CreatePullReviewCommentReplyOptions, PullReviewComment, ReviewStateType, User};
 
 use super::common;
 use super::diff::sanitize;
@@ -74,7 +74,7 @@ pub struct ThreadsArgs {
 }
 
 pub fn run_threads(globals: &GlobalOpts, args: &ThreadsArgs) -> Result<()> {
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_PULL_REVIEW_COMMENT)?;
+    let wanted = support::machine::plan(globals, forge_client::fields::FIELDS_PULL_REVIEW_COMMENT)?;
     if matches!(wanted, support::machine::Wanted::Listed) {
         return Ok(());
     }
@@ -146,7 +146,7 @@ pub struct ReplyArgs {
 }
 
 pub fn run_reply(globals: &GlobalOpts, args: &ReplyArgs) -> Result<()> {
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_PULL_REVIEW_COMMENT)?;
+    let wanted = support::machine::plan(globals, forge_client::fields::FIELDS_PULL_REVIEW_COMMENT)?;
     if matches!(wanted, support::machine::Wanted::Listed) {
         return Ok(());
     }
@@ -320,7 +320,7 @@ impl Thread {
 /// see them, and a thread in one cannot be replied to or resolved. A review with no comments costs
 /// no request.
 pub(crate) async fn load(api: &Api, slug: &RepoSlug, index: i64) -> Result<Vec<Thread>> {
-    let query = gitea_client::query::RepoListPullReviewsQuery::default();
+    let query = forge_client::query::RepoListPullReviewsQuery::default();
     let mut stream = api.repo().list_pull_reviews(&slug.owner, &slug.name, index, &query);
     let mut comments = Vec::new();
     while let Some(review) = stream.next().await {
@@ -516,7 +516,7 @@ fn hunk_tail(hunk: &str) -> Vec<&str> {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
-    use gitea_core::http::transport::Canned;
+    use forge_core::http::transport::Canned;
 
     fn comment(
         id: i64,

@@ -29,10 +29,10 @@
 //! deliberate — a missing `repo_transfer` is an answer, not a 404.
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_client::Api;
-use gitea_client::gitea_model::{Repository, TransferRepoOption};
-use gitea_core::error::Result;
-use gitea_core::types::RepoSlug;
+use forge_client::Api;
+use forge_client::forge_model::{Repository, TransferRepoOption};
+use forge_core::error::Result;
+use forge_core::types::RepoSlug;
 
 use crate::cmd::support::{self, Emit, Json};
 use crate::global::GlobalOpts;
@@ -199,8 +199,8 @@ fn detail(table: &mut Table, repo: &Repository, slug: &RepoSlug) {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
-    use gitea_core::http::FakeTransport;
-    use gitea_core::http::transport::Canned;
+    use forge_core::http::FakeTransport;
+    use forge_core::http::transport::Canned;
     use std::sync::Arc;
 
     fn slug() -> RepoSlug {

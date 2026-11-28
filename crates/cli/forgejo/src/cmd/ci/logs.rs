@@ -6,10 +6,10 @@
 //! several workflows that each have a `build`, an ambiguous name is refused with the candidates
 //! labelled by workflow rather than guessed.
 
-use forgejo_client::Api;
-use forgejo_core::error::Result;
-use forgejo_core::types::RepoSlug;
-use forgejo_model::{ActionRun, ActionRunJob};
+use forge_client::Api;
+use forge_core::error::Result;
+use forge_core::types::RepoSlug;
+use forge_model::{ActionRun, ActionRunJob};
 use futures::{StreamExt, TryStreamExt};
 
 use super::target::{self, CiState, Resolved, ci_state};

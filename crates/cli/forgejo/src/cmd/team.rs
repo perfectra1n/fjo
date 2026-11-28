@@ -32,10 +32,10 @@
 //! made for Gitea 28.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::{Api, query};
-use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_core::types::RepoRef;
-use forgejo_model::{CreateTeamOption, EditTeamOption, PermissionLevel, Team, User};
+use forge_client::{Api, query};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::types::RepoRef;
+use forge_model::{CreateTeamOption, EditTeamOption, PermissionLevel, Team, User};
 use futures::{StreamExt, TryStreamExt};
 use std::collections::BTreeMap;
 
@@ -537,7 +537,7 @@ async fn member_change(rt: &Runtime, api: &Api, args: &MemberArgs, add: bool) ->
 async fn repo_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamArgs) -> Result<()> {
     let team = resolve(api, &args.org, &args.team).await?;
     let q = query::OrgListTeamReposQuery::default();
-    let repos: Vec<forgejo_model::Repository> = api
+    let repos: Vec<forge_model::Repository> = api
         .org()
         .list_team_repos(team.id.get(), &q)
         .take(support::limit(None, globals))
@@ -604,9 +604,9 @@ mod tests {
     use super::*;
     use crate::cmd::support::testing;
     use crate::output::Term;
-    use forgejo_core::http::transport::Canned;
-    use forgejo_core::http::{Auth, Client, FakeTransport, RetryPolicy};
-    use forgejo_core::types::ids::TeamId;
+    use forge_core::http::transport::Canned;
+    use forge_core::http::{Auth, Client, FakeTransport, RetryPolicy};
+    use forge_core::types::ids::TeamId;
     use std::sync::Arc;
 
     fn api_for(fake: Arc<FakeTransport>) -> Api {

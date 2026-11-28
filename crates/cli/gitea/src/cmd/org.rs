@@ -24,10 +24,10 @@
 //! `docs/porcelain-conventions.md` and asserted by a test in `tests/porcelain.rs`.
 
 use clap::{Args as ClapArgs, Subcommand};
+use forge_client::{Api, query};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_model::{CreateOrgOption, EditOrgOption, Organization, User, VisibilityMode};
 use futures::{StreamExt, TryStreamExt};
-use gitea_client::{Api, query};
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_model::{CreateOrgOption, EditOrgOption, Organization, User, VisibilityMode};
 
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
@@ -405,8 +405,8 @@ fn encode_failed(e: serde_json::Error) -> Error {
 mod tests {
     use super::*;
     use crate::output::Term;
-    use gitea_core::http::transport::Canned;
-    use gitea_core::http::{Auth, Client, FakeTransport, RetryPolicy};
+    use forge_core::http::transport::Canned;
+    use forge_core::http::{Auth, Client, FakeTransport, RetryPolicy};
     use std::sync::Arc;
 
     fn api_for(fake: Arc<FakeTransport>) -> Api {

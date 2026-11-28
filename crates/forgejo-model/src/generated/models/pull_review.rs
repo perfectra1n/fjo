@@ -8,8 +8,8 @@
 use crate::generated::ReviewStateType;
 use crate::generated::Team;
 use crate::generated::User;
-use forgejo_core::types::Timestamp;
-use forgejo_core::types::ids::ReviewId;
+use forge_core::types::Timestamp;
+use forge_core::types::ids::ReviewId;
 use serde::{Deserialize, Serialize};
 /// PullReview represents a pull request review
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -38,7 +38,7 @@ pub struct PullReview {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub submitted_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,7 +46,7 @@ pub struct PullReview {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub updated_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

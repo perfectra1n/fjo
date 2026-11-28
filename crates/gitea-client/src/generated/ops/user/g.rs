@@ -5,20 +5,20 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `user` operations: `g`.
-use gitea_core::Result;
-use gitea_core::http::{Accept, ItemStream, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{Accept, ItemStream, PageInfo, Paging, Request, encode};
 impl super::User<'_> {
     /// Get a user
     ///
     /// `GET /users/{username}` — needs the `read:user` token scope.
-    pub async fn get(&self, username: &str) -> Result<gitea_model::User> {
+    pub async fn get(&self, username: &str) -> Result<forge_model::User> {
         let req = Request::get(format!("/users/{}", encode::seg(username))).scope("read:user");
         self.client.json(req).await
     }
     /// Get the authenticated user
     ///
     /// `GET /user` — needs the `read:user` token scope.
-    pub async fn get_current(&self) -> Result<gitea_model::User> {
+    pub async fn get_current(&self) -> Result<forge_model::User> {
         let req = Request::get("/user").scope("read:user");
         self.client.json(req).await
     }
@@ -28,26 +28,26 @@ impl super::User<'_> {
     pub async fn get_heatmap_data(
         &self,
         username: &str,
-    ) -> Result<Vec<gitea_model::UserHeatmapData>> {
+    ) -> Result<Vec<forge_model::UserHeatmapData>> {
         let req =
             Request::get(format!("/users/{}/heatmap", encode::seg(username))).scope("read:user");
         Ok(self
             .client
-            .json::<Option<Vec<gitea_model::UserHeatmapData>>>(req)
+            .json::<Option<Vec<forge_model::UserHeatmapData>>>(req)
             .await?
             .unwrap_or_default())
     }
     /// Get a hook
     ///
     /// `GET /user/hooks/{id}` — needs the `read:user` token scope.
-    pub async fn get_hook(&self, id: i64) -> Result<gitea_model::Hook> {
+    pub async fn get_hook(&self, id: i64) -> Result<forge_model::Hook> {
         let req = Request::get(format!("/user/hooks/{}", id)).scope("read:user");
         self.client.json(req).await
     }
     /// get an OAuth2 Application
     ///
     /// `GET /user/applications/oauth2/{id}` — needs the `read:user` token scope.
-    pub async fn get_oauth2_application(&self, id: i64) -> Result<gitea_model::OAuth2Application> {
+    pub async fn get_oauth2_application(&self, id: i64) -> Result<forge_model::OAuth2Application> {
         let req = Request::get(format!("/user/applications/oauth2/{}", id)).scope("read:user");
         self.client.json(req).await
     }
@@ -65,7 +65,7 @@ impl super::User<'_> {
     pub fn get_stop_watches(
         &self,
         query: &crate::query::UserGetStopWatchesQuery,
-    ) -> ItemStream<gitea_model::StopWatch> {
+    ) -> ItemStream<forge_model::StopWatch> {
         let req = crate::stream_request(
             query.apply(Request::get("/user/stopwatches").scope("read:user")),
             "page",
@@ -83,7 +83,7 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserGetStopWatchesQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::StopWatch>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::StopWatch>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/user/stopwatches").scope("read:user")),
             paging,
@@ -105,7 +105,7 @@ impl super::User<'_> {
         &self,
         username: &str,
         query: &crate::query::UserGetTokensQuery,
-    ) -> ItemStream<gitea_model::AccessToken> {
+    ) -> ItemStream<forge_model::AccessToken> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/users/{}/tokens", encode::seg(username))).scope("read:user"),
@@ -126,7 +126,7 @@ impl super::User<'_> {
         username: &str,
         query: &crate::query::UserGetTokensQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::AccessToken>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::AccessToken>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/users/{}/tokens", encode::seg(username))).scope("read:user"),
@@ -138,7 +138,7 @@ impl super::User<'_> {
     /// Get a user-level runner
     ///
     /// `GET /user/actions/runners/{runner_id}` — needs the `read:user` token scope.
-    pub async fn get_user_runner(&self, runner_id: &str) -> Result<gitea_model::ActionRunner> {
+    pub async fn get_user_runner(&self, runner_id: &str) -> Result<forge_model::ActionRunner> {
         let req = Request::get(format!("/user/actions/runners/{}", encode::seg(runner_id)))
             .scope("read:user");
         self.client.json(req).await
@@ -149,14 +149,14 @@ impl super::User<'_> {
     pub async fn get_user_runners(
         &self,
         query: &crate::query::GetUserRunnersQuery,
-    ) -> Result<gitea_model::ActionRunnersResponse> {
+    ) -> Result<forge_model::ActionRunnersResponse> {
         let req = query.apply(Request::get("/user/actions/runners").scope("read:user"));
         self.client.json(req).await
     }
     /// Get user settings
     ///
     /// `GET /user/settings` — needs the `read:user` token scope.
-    pub async fn get_user_settings(&self) -> Result<gitea_model::UserSettings> {
+    pub async fn get_user_settings(&self) -> Result<forge_model::UserSettings> {
         let req = Request::get("/user/settings").scope("read:user");
         self.client.json(req).await
     }
@@ -166,7 +166,7 @@ impl super::User<'_> {
     pub async fn get_user_variable(
         &self,
         variablename: &str,
-    ) -> Result<gitea_model::ActionVariable> {
+    ) -> Result<forge_model::ActionVariable> {
         let req = Request::get(format!("/user/actions/variables/{}", encode::seg(variablename)))
             .scope("read:user");
         self.client.json(req).await
@@ -185,7 +185,7 @@ impl super::User<'_> {
     pub fn get_user_variables_list(
         &self,
         query: &crate::query::GetUserVariablesListQuery,
-    ) -> ItemStream<gitea_model::ActionVariable> {
+    ) -> ItemStream<forge_model::ActionVariable> {
         let req = crate::stream_request(
             query.apply(Request::get("/user/actions/variables").scope("read:user")),
             "page",
@@ -203,7 +203,7 @@ impl super::User<'_> {
         &self,
         query: &crate::query::GetUserVariablesListQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::ActionVariable>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::ActionVariable>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/user/actions/variables").scope("read:user")),
             paging,
@@ -216,7 +216,7 @@ impl super::User<'_> {
     pub async fn get_user_workflow_jobs(
         &self,
         query: &crate::query::GetUserWorkflowJobsQuery,
-    ) -> Result<gitea_model::ActionWorkflowJobsResponse> {
+    ) -> Result<forge_model::ActionWorkflowJobsResponse> {
         let req = query.apply(Request::get("/user/actions/jobs").scope("read:user"));
         self.client.json(req).await
     }
@@ -226,7 +226,7 @@ impl super::User<'_> {
     pub async fn get_user_workflow_runs(
         &self,
         query: &crate::query::GetUserWorkflowRunsQuery,
-    ) -> Result<gitea_model::ActionWorkflowRunsResponse> {
+    ) -> Result<forge_model::ActionWorkflowRunsResponse> {
         let req = query.apply(Request::get("/user/actions/runs").scope("read:user"));
         self.client.json(req).await
     }

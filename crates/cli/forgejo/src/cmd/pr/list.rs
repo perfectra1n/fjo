@@ -13,10 +13,10 @@
 //!   inventing field names.
 
 use clap::Args as ClapArgs;
-use forgejo_client::Api;
-use forgejo_core::Result;
-use forgejo_core::types::RepoSlug;
-use forgejo_model::PullRequest;
+use forge_client::Api;
+use forge_core::Result;
+use forge_core::types::RepoSlug;
+use forge_model::PullRequest;
 use futures::StreamExt;
 
 use super::common;
@@ -84,7 +84,7 @@ pub struct Args {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, forgejo_client::fields::FIELDS_PULL_REQUEST)?;
+    let wanted = support::machine::plan(globals, forge_client::fields::FIELDS_PULL_REQUEST)?;
     if matches!(wanted, support::machine::Wanted::Listed) {
         return Ok(());
     }
@@ -122,7 +122,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 }
 
 async fn fetch(api: &Api, slug: &RepoSlug, args: &Args, limit: usize) -> Result<Vec<PullRequest>> {
-    let mut query = forgejo_client::query::RepoListPullRequestsQuery::default()
+    let mut query = forge_client::query::RepoListPullRequestsQuery::default()
         .with_state(server_state(&args.state));
     if let Some(base) = &args.base {
         query = query.with_base(base);
@@ -235,8 +235,8 @@ pub(crate) fn table(prs: &[PullRequest], term: &Term) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forgejo_core::types::ids::IssueIndex;
-    use forgejo_model::{PrBranchInfo, StateType, User};
+    use forge_core::types::ids::IssueIndex;
+    use forge_model::{PrBranchInfo, StateType, User};
 
     fn args(words: &[&str]) -> Args {
         #[derive(clap::Parser)]

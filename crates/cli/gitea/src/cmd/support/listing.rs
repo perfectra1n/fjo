@@ -7,7 +7,7 @@
 
 use std::io::Write;
 
-use gitea_core::error::Result;
+use forge_core::error::Result;
 use serde_json::Value;
 
 use super::machine::Triad;

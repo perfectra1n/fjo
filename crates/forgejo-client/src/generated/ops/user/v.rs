@@ -5,16 +5,16 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `user` operations: `v`.
-use forgejo_core::Result;
-use forgejo_core::http::Request;
+use forge_core::Result;
+use forge_core::http::Request;
 impl super::User<'_> {
     /// Verify a GPG key
     ///
     /// `POST /user/gpg_key_verify` — needs the `write:user` token scope.
     pub async fn verify_gpg_key(
         &self,
-        body: &forgejo_model::VerifyGpgKeyOption,
-    ) -> Result<forgejo_model::GpgKey> {
+        body: &forge_model::VerifyGpgKeyOption,
+    ) -> Result<forge_model::GpgKey> {
         let req = Request::post("/user/gpg_key_verify").scope("write:user").json_body(body)?;
         self.client.json(req).await
     }

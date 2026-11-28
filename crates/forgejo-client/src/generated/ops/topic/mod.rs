@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `topic` — Repository topics.
-use forgejo_core::Result;
-use forgejo_core::http::{Client, Request};
+use forge_core::Result;
+use forge_core::http::{Client, Request};
 /// Repository topics.
 ///
 /// Obtain one from `Api::topic`, or wrap a bare `Client` with `Topic::new`.
@@ -25,7 +25,7 @@ impl<'a> Topic<'a> {
     pub async fn search(
         &self,
         query: &crate::query::TopicSearchQuery,
-    ) -> Result<forgejo_model::TopicSearchResponse> {
+    ) -> Result<forge_model::TopicSearchResponse> {
         let req = query.apply(Request::get("/topics/search").scope("read:repository"));
         self.client.json(req).await
     }

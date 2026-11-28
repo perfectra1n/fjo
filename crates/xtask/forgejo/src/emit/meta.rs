@@ -1,12 +1,12 @@
 //! The `meta` emitter: layer 2's `&'static` command tables.
 //!
-//! Output is [`forgejo_client::meta`](../../../forgejo-client/src/generated/meta/mod.rs):
+//! Output is [`forge_client::meta`](../../../forgejo-client/src/generated/meta/mod.rs):
 //! a flat `OPS: &[OpMeta]` covering all 506 operations, a `GROUPS: &[GroupMeta]` index into
 //! it, and one `ops_*.rs` file per group holding the `const OpMeta` initializers.
 //!
 //! # Why data instead of 506 derived clap structs
 //!
-//! See the module docs on `forgejo_client::meta_types`. The short version: clap's derive path
+//! See the module docs on `forge_client::meta_types`. The short version: clap's derive path
 //! builds the *entire* command tree inside `Parser::parse()`, so 506 `Args` structs would cost
 //! thousands of `Arg` allocations on every invocation including `fjo --version`. These tables
 //! are plain data — they land in `.rodata` and cost nothing until `fjo-raw` reads the one

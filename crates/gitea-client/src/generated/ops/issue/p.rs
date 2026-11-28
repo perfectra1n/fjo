@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `issue` operations: `p`.
-use gitea_core::Result;
-use gitea_core::http::{Request, encode};
+use forge_core::Result;
+use forge_core::http::{Request, encode};
 impl super::Issue<'_> {
     /// Pin an Issue
     ///
@@ -29,8 +29,8 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         id: i64,
-        body: &gitea_model::EditReactionOption,
-    ) -> Result<gitea_model::Reaction> {
+        body: &forge_model::EditReactionOption,
+    ) -> Result<forge_model::Reaction> {
         let req = Request::post(format!(
             "/repos/{}/{}/issues/comments/{}/reactions",
             encode::seg(owner),
@@ -49,8 +49,8 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-        body: &gitea_model::EditReactionOption,
-    ) -> Result<gitea_model::Reaction> {
+        body: &forge_model::EditReactionOption,
+    ) -> Result<forge_model::Reaction> {
         let req = Request::post(format!(
             "/repos/{}/{}/issues/{}/reactions",
             encode::seg(owner),

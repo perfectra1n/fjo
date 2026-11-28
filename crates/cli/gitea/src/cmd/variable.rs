@@ -15,10 +15,10 @@
 //!   GET and removes an error nobody can act on.
 
 use clap::{Args as ClapArgs, Subcommand};
+use forge_client::{Api, query};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_model::{ActionVariable, CreateVariableOption, UpdateVariableOption};
 use futures::{StreamExt, TryStreamExt};
-use gitea_client::{Api, query};
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_model::{ActionVariable, CreateVariableOption, UpdateVariableOption};
 
 use crate::cmd::secret::{Scope, ScopeArgs};
 use crate::cmd::support;
@@ -260,9 +260,9 @@ fn encode_failed(e: serde_json::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gitea_core::http::transport::Canned;
-    use gitea_core::http::{Auth, Client, FakeTransport, RetryPolicy};
-    use gitea_core::types::RepoSlug;
+    use forge_core::http::transport::Canned;
+    use forge_core::http::{Auth, Client, FakeTransport, RetryPolicy};
+    use forge_core::types::RepoSlug;
     use std::sync::Arc;
 
     fn api_for(fake: Arc<FakeTransport>) -> Api {

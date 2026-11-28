@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `issue` operations: `r`.
-use gitea_core::Result;
-use gitea_core::http::{Request, encode};
+use forge_core::Result;
+use forge_core::http::{Request, encode};
 impl super::Issue<'_> {
     /// Remove assignees from an issue
     ///
@@ -16,8 +16,8 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-        body: &gitea_model::IssueAssigneesOption,
-    ) -> Result<gitea_model::Issue> {
+        body: &forge_model::IssueAssigneesOption,
+    ) -> Result<forge_model::Issue> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/assignees",
             encode::seg(owner),
@@ -36,8 +36,8 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         index: &str,
-        body: &gitea_model::IssueMeta,
-    ) -> Result<gitea_model::Issue> {
+        body: &forge_model::IssueMeta,
+    ) -> Result<forge_model::Issue> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/blocks",
             encode::seg(owner),
@@ -56,8 +56,8 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         index: &str,
-        body: &gitea_model::IssueMeta,
-    ) -> Result<gitea_model::Issue> {
+        body: &forge_model::IssueMeta,
+    ) -> Result<forge_model::Issue> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/dependencies",
             encode::seg(owner),
@@ -90,8 +90,8 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-        body: &gitea_model::IssueLabelsOption,
-    ) -> Result<Vec<gitea_model::Label>> {
+        body: &forge_model::IssueLabelsOption,
+    ) -> Result<Vec<forge_model::Label>> {
         let req = Request::put(format!(
             "/repos/{}/{}/issues/{}/labels",
             encode::seg(owner),
@@ -100,7 +100,7 @@ impl super::Issue<'_> {
         ))
         .scope("write:issue")
         .json_body(body)?;
-        Ok(self.client.json::<Option<Vec<gitea_model::Label>>>(req).await?.unwrap_or_default())
+        Ok(self.client.json::<Option<Vec<forge_model::Label>>>(req).await?.unwrap_or_default())
     }
     /// Reset a tracked time of an issue
     ///

@@ -6,7 +6,7 @@
 
 //! `GPGKey`, as declared in the Forgejo API specification.
 use crate::generated::GpgKeyEmail;
-use forgejo_core::types::Timestamp;
+use forge_core::types::Timestamp;
 use serde::{Deserialize, Serialize};
 /// GPGKey a user GPG key to sign commit and tag in repository
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -23,7 +23,7 @@ pub struct GpgKey {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created_at: Option<Timestamp>,
     #[serde(default, deserialize_with = "crate::de::null_as_empty_vec")]
@@ -31,7 +31,7 @@ pub struct GpgKey {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub expires_at: Option<Timestamp>,
     #[serde(default, deserialize_with = "crate::de::null_as_default")]

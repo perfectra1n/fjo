@@ -23,7 +23,7 @@
 
 use std::io::{self, Write};
 
-use forgejo_core::{Error, ErrorKind};
+use forge_core::{Error, ErrorKind};
 use serde_json::{Map, Value};
 
 use super::table::Table;

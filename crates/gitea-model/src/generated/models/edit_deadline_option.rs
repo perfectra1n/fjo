@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `EditDeadlineOption`, as declared in the Gitea API specification.
-use gitea_core::types::Timestamp;
+use forge_core::types::Timestamp;
 use serde::{Deserialize, Serialize};
 /// EditDeadlineOption options for creating a deadline
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

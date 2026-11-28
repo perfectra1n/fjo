@@ -7,8 +7,8 @@
 //! The pipeline this crate implements, in order:
 //!
 //! ```text
-//! upstream v1_json.tmpl ──update-spec──> spec/forgejo-vX.json ──lower──> Ir ──emit──> code
-//!                                             + spec/lock.toml              + spec/name-lock.toml
+//! upstream v1_json.tmpl ──update-spec──> spec/forgejo/forgejo-vX.json ──lower──> Ir ──emit──> code
+//!                                             + spec/forgejo/lock.toml              + spec/forgejo/name-lock.toml
 //! ```
 //!
 //! Two invariants make the rest of the project safe to build on:
@@ -17,7 +17,7 @@
 //!    numbers were established by independent inspection of the spec. If the loader
 //!    disagrees, the loader is wrong — and finding that out here is far cheaper than finding
 //!    it out after 42k lines of generated code have been shaped by a miscount.
-//! 2. **`spec/name-lock.toml` makes every command name a versioned contract.** A spec bump
+//! 2. **`spec/forgejo/name-lock.toml` makes every command name a versioned contract.** A spec bump
 //!    that would rename a command is a hard error until a human passes `--accept-renames`,
 //!    because the alternative is silently breaking every script our users have written.
 #![forbid(unsafe_code)]
@@ -34,6 +34,14 @@ macro_rules! bail {
         return Err(::std::convert::Into::into(format!($($arg)*)))
     };
 }
+
+// One source, two packages: this code is compiled once as the Forgejo package and once as
+// the Gitea package, and exactly one of the two features says which (each package's
+// Cargo.toml turns its own on by default).
+#[cfg(all(feature = "forgejo", feature = "gitea"))]
+compile_error!("the `forgejo` and `gitea` features are mutually exclusive: enable exactly one");
+#[cfg(not(any(feature = "forgejo", feature = "gitea")))]
+compile_error!("enable exactly one of the `forgejo` and `gitea` features");
 
 mod coverage;
 mod emit;
@@ -53,7 +61,7 @@ use std::process::ExitCode;
 use clap::{ArgAction, Args, Parser, Subcommand};
 
 /// Errors here only ever reach a developer's terminal, so a boxed message beats a taxonomy.
-/// `forgejo-core`'s [`Error`](../forgejo_core/error/struct.Error.html) exists because *users*
+/// `forgejo-core`'s [`Error`](../forge_core/error/struct.Error.html) exists because *users*
 /// need remedies; `xtask` failures are read by whoever just ran the command.
 pub type Result<T, E = Box<dyn std::error::Error + Send + Sync>> = std::result::Result<T, E>;
 
@@ -136,7 +144,7 @@ enum Cmd {
         /// Pretty-print the whole IR to stdout.
         #[arg(long, action = ArgAction::SetTrue)]
         dump_ir: bool,
-        /// Rewrite `spec/name-lock.toml` for renamed commands, printing a CHANGELOG-ready diff.
+        /// Rewrite `spec/forgejo/name-lock.toml` for renamed commands, printing a CHANGELOG-ready diff.
         #[arg(long, action = ArgAction::SetTrue)]
         accept_renames: bool,
         /// Allow operations that disappeared upstream to be dropped from the name lock.
@@ -146,8 +154,8 @@ enum Cmd {
 
     /// Ratchet: how much of the command surface the test suites actually drove.
     ///
-    /// Reads the journals the suites write (see crates/fjo-itest/src/coverage.rs) and compares
-    /// them against spec/name-lock.toml and the porcelain inventory. The contract plane is a
+    /// Reads the journals the suites write (see crates/itest/forgejo/src/coverage.rs) and compares
+    /// them against spec/forgejo/name-lock.toml and the porcelain inventory. The contract plane is a
     /// hard failure at one gap; the live planes are count budgets that drain.
     CoverageCheck {
         /// Journal directory. Defaults to target/fjo-coverage under the workspace root.

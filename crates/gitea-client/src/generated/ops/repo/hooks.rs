@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `repo` operations: `hooks`.
-use gitea_core::Result;
-use gitea_core::http::{ItemStream, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{ItemStream, PageInfo, Paging, Request, encode};
 impl super::Repo<'_> {
     /// Create a hook
     ///
@@ -15,8 +15,8 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &gitea_model::CreateHookOption,
-    ) -> Result<gitea_model::Hook> {
+        body: &forge_model::CreateHookOption,
+    ) -> Result<forge_model::Hook> {
         let req =
             Request::post(format!("/repos/{}/{}/hooks", encode::seg(owner), encode::seg(repo)))
                 .scope("write:repository")
@@ -57,8 +57,8 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         id: &str,
-        body: &gitea_model::EditGitHookOption,
-    ) -> Result<gitea_model::GitHook> {
+        body: &forge_model::EditGitHookOption,
+    ) -> Result<forge_model::GitHook> {
         let req = Request::patch(format!(
             "/repos/{}/{}/hooks/git/{}",
             encode::seg(owner),
@@ -77,8 +77,8 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         id: i64,
-        body: &gitea_model::EditHookOption,
-    ) -> Result<gitea_model::Hook> {
+        body: &forge_model::EditHookOption,
+    ) -> Result<forge_model::Hook> {
         let req = Request::patch(format!(
             "/repos/{}/{}/hooks/{}",
             encode::seg(owner),
@@ -97,7 +97,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         id: &str,
-    ) -> Result<gitea_model::GitHook> {
+    ) -> Result<forge_model::GitHook> {
         let req = Request::get(format!(
             "/repos/{}/{}/hooks/git/{}",
             encode::seg(owner),
@@ -110,7 +110,7 @@ impl super::Repo<'_> {
     /// Get a hook
     ///
     /// `GET /repos/{owner}/{repo}/hooks/{id}` — needs the `read:repository` token scope.
-    pub async fn get_hook(&self, owner: &str, repo: &str, id: i64) -> Result<gitea_model::Hook> {
+    pub async fn get_hook(&self, owner: &str, repo: &str, id: i64) -> Result<forge_model::Hook> {
         let req = Request::get(format!(
             "/repos/{}/{}/hooks/{}",
             encode::seg(owner),
@@ -127,11 +127,11 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<Vec<gitea_model::GitHook>> {
+    ) -> Result<Vec<forge_model::GitHook>> {
         let req =
             Request::get(format!("/repos/{}/{}/hooks/git", encode::seg(owner), encode::seg(repo)))
                 .scope("read:repository");
-        Ok(self.client.json::<Option<Vec<gitea_model::GitHook>>>(req).await?.unwrap_or_default())
+        Ok(self.client.json::<Option<Vec<forge_model::GitHook>>>(req).await?.unwrap_or_default())
     }
     /// List the hooks in a repository
     ///
@@ -149,7 +149,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::RepoListHooksQuery,
-    ) -> ItemStream<gitea_model::Hook> {
+    ) -> ItemStream<forge_model::Hook> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/repos/{}/{}/hooks", encode::seg(owner), encode::seg(repo)))
@@ -172,7 +172,7 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListHooksQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Hook>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Hook>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/repos/{}/{}/hooks", encode::seg(owner), encode::seg(repo)))

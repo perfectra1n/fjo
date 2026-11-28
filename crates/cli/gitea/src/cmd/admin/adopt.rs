@@ -22,9 +22,9 @@
 //! are the API's own (`docs/output.md`).
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_client::Api;
-use gitea_core::error::Result;
-use gitea_core::http::Paging;
+use forge_client::Api;
+use forge_core::error::Result;
+use forge_core::http::Paging;
 
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
@@ -76,7 +76,7 @@ pub fn writes(cmd: &Cmd) -> bool {
 pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
     match cmd {
         Cmd::List(a) => {
-            let mut q = gitea_client::query::AdminUnadoptedListQuery::default();
+            let mut q = forge_client::query::AdminUnadoptedListQuery::default();
             if let Some(p) = &a.pattern {
                 q = q.with_query(p);
             }
@@ -152,8 +152,8 @@ fn split(path: &str) -> Result<(&str, &str)> {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
-    use gitea_core::http::FakeTransport;
-    use gitea_core::http::transport::Canned;
+    use forge_core::http::FakeTransport;
+    use forge_core::http::transport::Canned;
     use std::sync::Arc;
 
     #[test]

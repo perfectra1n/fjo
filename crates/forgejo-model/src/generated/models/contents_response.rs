@@ -6,7 +6,7 @@
 
 //! `ContentsResponse`, as declared in the Forgejo API specification.
 use crate::generated::FileLinksResponse;
-use forgejo_core::types::Timestamp;
+use forge_core::types::Timestamp;
 use serde::{Deserialize, Serialize};
 /// ContentsResponse contains information about a repo's entry's (dir, file, symlink, submodule)
 /// metadata and content
@@ -32,7 +32,7 @@ pub struct ContentsResponse {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub last_commit_when: Option<Timestamp>,
     #[serde(default, deserialize_with = "crate::de::null_as_default")]

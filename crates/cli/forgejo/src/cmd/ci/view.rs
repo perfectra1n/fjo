@@ -3,10 +3,10 @@
 //! Kept free of [`crate::runtime::Runtime`] so every piece is testable on its own: [`gather`]
 //! against a `FakeTransport`, [`render`] as a snapshot, [`verdict`] as an exit code.
 
-use forgejo_client::Api;
-use forgejo_core::error::{Error, ErrorKind, FailedRun, Result};
-use forgejo_core::types::RepoSlug;
-use forgejo_model::{ActionRun, ActionRunJob};
+use forge_client::Api;
+use forge_core::error::{Error, ErrorKind, FailedRun, Result};
+use forge_core::types::RepoSlug;
+use forge_model::{ActionRun, ActionRunJob};
 use futures::{StreamExt, TryStreamExt};
 
 use super::sha7;

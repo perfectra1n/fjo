@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `repo` operations: `contents`.
-use gitea_core::Result;
-use gitea_core::http::{Accept, ByteStream, Mime, Request, encode};
+use forge_core::Result;
+use forge_core::http::{Accept, ByteStream, Mime, Request, encode};
 impl super::Repo<'_> {
     /// Modify multiple files in a repository
     ///
@@ -15,8 +15,8 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &gitea_model::ChangeFilesOptions,
-    ) -> Result<gitea_model::FilesResponse> {
+        body: &forge_model::ChangeFilesOptions,
+    ) -> Result<forge_model::FilesResponse> {
         let req =
             Request::post(format!("/repos/{}/{}/contents", encode::seg(owner), encode::seg(repo)))
                 .scope("write:repository")
@@ -31,8 +31,8 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         filepath: &str,
-        body: &gitea_model::CreateFileOptions,
-    ) -> Result<gitea_model::FileResponse> {
+        body: &forge_model::CreateFileOptions,
+    ) -> Result<forge_model::FileResponse> {
         let req = Request::post(format!(
             "/repos/{}/{}/contents/{}",
             encode::seg(owner),
@@ -51,8 +51,8 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         filepath: &str,
-        body: &gitea_model::DeleteFileOptions,
-    ) -> Result<gitea_model::FileDeleteResponse> {
+        body: &forge_model::DeleteFileOptions,
+    ) -> Result<forge_model::FileDeleteResponse> {
         let req = Request::delete(format!(
             "/repos/{}/{}/contents/{}",
             encode::seg(owner),
@@ -74,7 +74,7 @@ impl super::Repo<'_> {
         repo: &str,
         filepath: &str,
         query: &crate::query::RepoGetContentsQuery,
-    ) -> Result<gitea_model::ContentsResponseOrList> {
+    ) -> Result<forge_model::ContentsResponseOrList> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/contents/{}",
@@ -95,14 +95,14 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::RepoGetContentsListQuery,
-    ) -> Result<Vec<gitea_model::ContentsResponse>> {
+    ) -> Result<Vec<forge_model::ContentsResponse>> {
         let req = query.apply(
             Request::get(format!("/repos/{}/{}/contents", encode::seg(owner), encode::seg(repo)))
                 .scope("read:repository"),
         );
         Ok(self
             .client
-            .json::<Option<Vec<gitea_model::ContentsResponse>>>(req)
+            .json::<Option<Vec<forge_model::ContentsResponse>>>(req)
             .await?
             .unwrap_or_default())
     }
@@ -158,8 +158,8 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         filepath: &str,
-        body: &gitea_model::UpdateFileOptions,
-    ) -> Result<gitea_model::FileResponse> {
+        body: &forge_model::UpdateFileOptions,
+    ) -> Result<forge_model::FileResponse> {
         let req = Request::put(format!(
             "/repos/{}/{}/contents/{}",
             encode::seg(owner),

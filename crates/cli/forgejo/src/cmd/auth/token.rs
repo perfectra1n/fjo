@@ -9,7 +9,7 @@
 use std::io::Write;
 
 use clap::Args as ClapArgs;
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forge_core::error::{Error, ErrorKind, Result};
 
 use super::common::{self, Setup};
 use crate::cmd::support;

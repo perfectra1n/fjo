@@ -1,6 +1,6 @@
 //! `gea config` — read and write `config.toml`.
 //!
-//! The key set is [`gitea_core::config::KEYS`], not a list maintained here. That matters twice:
+//! The key set is [`forge_core::config::KEYS`], not a list maintained here. That matters twice:
 //! an unknown key is rejected with the real list rather than a guess, and a key added to
 //! `gitea-core` becomes settable with no edit to this file.
 //!
@@ -10,8 +10,8 @@
 use std::io::Write;
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_core::config::{Config, HostKey, KEYS};
-use gitea_core::error::Result;
+use forge_core::config::{Config, HostKey, KEYS};
+use forge_core::error::Result;
 use serde_json::{Value, json};
 
 use super::auth::common::{self};
@@ -182,7 +182,7 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     // one's settings vanished.
     let unknown = config.unknown_keys();
     if !unknown.is_empty() {
-        common::warn(&gitea_core::ErrorKind::Usage(format!(
+        common::warn(&forge_core::ErrorKind::Usage(format!(
             "{} has {} key(s) this build does not recognise ({}); they are preserved, not applied",
             config.path().display(),
             unknown.len(),

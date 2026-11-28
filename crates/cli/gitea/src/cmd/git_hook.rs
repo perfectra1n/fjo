@@ -44,10 +44,10 @@
 //! `gea raw` kept working. Guessing wrong costs one 404 that names the hook.
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_client::Api;
-use gitea_client::gitea_model::{EditGitHookOption, GitHook};
-use gitea_core::config::SystemEnv;
-use gitea_core::error::Result;
+use forge_client::Api;
+use forge_client::forge_model::{EditGitHookOption, GitHook};
+use forge_core::config::SystemEnv;
+use forge_core::error::Result;
 
 use crate::cmd::support::{self, Emit, Json};
 use crate::global::GlobalOpts;
@@ -392,7 +392,7 @@ fn detail(table: &mut Table, h: &GitHook) {
 }
 
 /// The whole point of the hidden `delete` subcommand.
-fn delete_is_not_what_it_sounds_like(hook: &str) -> gitea_core::Error {
+fn delete_is_not_what_it_sounds_like(hook: &str) -> forge_core::Error {
     support::usage(format!(
         "Git hooks cannot be deleted (fixed hooks: {}). Disable {hook:?} with `gea git-hook disable {hook}`. This clears the script; the hook remains listed with active=false.",
         KNOWN_HOOKS.join(", ")
@@ -403,8 +403,8 @@ fn delete_is_not_what_it_sounds_like(hook: &str) -> gitea_core::Error {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
-    use gitea_core::http::FakeTransport;
-    use gitea_core::http::transport::Canned;
+    use forge_core::http::FakeTransport;
+    use forge_core::http::transport::Canned;
     use std::sync::Arc;
 
     const SCRIPT: &str = "#!/bin/sh\nexec >&2\necho no force pushes\nexit 1\n";
@@ -619,7 +619,7 @@ mod tests {
         assert_eq!(active(&hook(SCRIPT)), "active");
     }
 
-    /// Every subcommand has to be reachable and clap-consistent. `crates/gea/tests/
+    /// Every subcommand has to be reachable and clap-consistent. `crates/cli/gitea/tests/
     /// porcelain_cli.rs` walks the whole tree, but that is another wave's file; this keeps the
     /// group honest on its own.
     #[test]

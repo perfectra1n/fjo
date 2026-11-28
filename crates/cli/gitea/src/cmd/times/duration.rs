@@ -27,7 +27,7 @@
 //!   back. A formatter whose output its own parser rejects is a trap for anyone scripting
 //!   `gea times list --json time` into `gea times add`.
 
-use gitea_core::error::{Error, ErrorKind, Result};
+use forge_core::error::{Error, ErrorKind, Result};
 
 /// One second, in nanoseconds — the unit everything below is accumulated in, so that `1.5h` and
 /// `500ms` are both exact before the final rounding.

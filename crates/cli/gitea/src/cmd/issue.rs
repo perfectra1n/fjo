@@ -31,8 +31,8 @@ pub mod ops;
 pub mod shared;
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_core::Result;
-use gitea_core::types::ids::{CommentId, IssueIndex};
+use forge_core::Result;
+use forge_core::types::ids::{CommentId, IssueIndex};
 
 use crate::global::GlobalOpts;
 

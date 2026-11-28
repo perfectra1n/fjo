@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `job` — Actions jobs.
-use gitea_core::Result;
-use gitea_core::http::{Accept, ByteStream, Client, Mime, Request, encode};
+use forge_core::Result;
+use forge_core::http::{Accept, ByteStream, Client, Mime, Request, encode};
 /// Actions jobs.
 ///
 /// Obtain one from `Api::job`, or wrap a bare `Client` with `Job::new`.
@@ -27,7 +27,7 @@ impl<'a> Job<'a> {
         owner: &str,
         repo: &str,
         query: &crate::query::ListWorkflowJobsQuery,
-    ) -> Result<gitea_model::ActionWorkflowJobsResponse> {
+    ) -> Result<forge_model::ActionWorkflowJobsResponse> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/actions/jobs",
@@ -60,7 +60,7 @@ impl<'a> Job<'a> {
         owner: &str,
         repo: &str,
         job_id: &str,
-    ) -> Result<gitea_model::ActionWorkflowJob> {
+    ) -> Result<forge_model::ActionWorkflowJob> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/jobs/{}",
             encode::seg(owner),

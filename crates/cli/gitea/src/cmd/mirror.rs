@@ -30,11 +30,11 @@
 //! SSH-key authentication for push mirrors, so an address should be `https://`.
 
 use clap::{Args as ClapArgs, Subcommand};
+use forge_client::Api;
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::types::RepoSlug;
+use forge_model::{PushMirror, Repository};
 use futures::StreamExt;
-use gitea_client::Api;
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::types::RepoSlug;
-use gitea_model::{PushMirror, Repository};
 
 use crate::cmd::times::duration;
 use crate::cmd::times::porcelain::{self, Fields, Machine};
@@ -42,7 +42,7 @@ use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::runtime::Runtime;
 
-const MIRROR_FIELDS: Fields = Fields::Generated(gitea_client::fields::FIELDS_PUSH_MIRROR);
+const MIRROR_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_PUSH_MIRROR);
 
 const LONG_ABOUT: &str = "\
 Manage push mirrors and sync existing pull mirrors.
@@ -248,7 +248,7 @@ async fn add(
         (_, given) => given.clone(),
     };
 
-    let body = gitea_model::CreatePushMirrorOption {
+    let body = forge_model::CreatePushMirrorOption {
         interval,
         remote_address: Some(args.address.clone()),
         remote_password: password,
@@ -460,7 +460,7 @@ pub(crate) fn render_status(
 /// Split out from [`sync`] so a `FakeTransport` test can assert both requests without a
 /// [`Runtime`].
 async fn sync_state(api: &Api, slug: &RepoSlug) -> Result<(Repository, bool)> {
-    let query = gitea_client::query::RepoListPushMirrorsQuery::default();
+    let query = forge_client::query::RepoListPushMirrorsQuery::default();
     // Bound rather than called inline: `api.repo()` returns a borrow of `api`, and a temporary of
     // it does not outlive the `join!` that awaits both futures.
     let repos = api.repo();
@@ -495,7 +495,7 @@ async fn status_state(
 }
 
 async fn fetch(api: &Api, globals: &GlobalOpts, slug: &RepoSlug) -> Result<Vec<PushMirror>> {
-    let query = gitea_client::query::RepoListPushMirrorsQuery::default();
+    let query = forge_client::query::RepoListPushMirrorsQuery::default();
     let take = porcelain::item_limit(globals).unwrap_or(usize::MAX);
     let mut stream = api.repo().list_push_mirrors(&slug.owner, &slug.name, &query).take(take);
     let mut out = Vec::new();
@@ -536,7 +536,7 @@ fn explain_named(e: Error, remote: &str) -> Error {
 mod tests {
     use super::*;
     use crate::cmd::times::porcelain::testing;
-    use gitea_core::http::transport::{Canned, FakeTransport};
+    use forge_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
 
     const MIRRORS: &str = r#"[
@@ -667,7 +667,7 @@ mod tests {
             ),
         ));
         let api = testing::api(fake.clone());
-        let body = gitea_model::CreatePushMirrorOption {
+        let body = forge_model::CreatePushMirrorOption {
             interval: Some(go_interval("30m").unwrap()),
             remote_address: Some("https://github.com/me/proj.git".to_owned()),
             remote_password: Some("hunter2".to_owned()),

@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `org` operations: `l`.
-use gitea_core::Result;
-use gitea_core::http::{ItemStream, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{ItemStream, PageInfo, Paging, Request, encode};
 impl super::Org<'_> {
     /// List an organization's actions secrets
     ///
@@ -23,7 +23,7 @@ impl super::Org<'_> {
         &self,
         org: &str,
         query: &crate::query::OrgListActionsSecretsQuery,
-    ) -> ItemStream<gitea_model::Secret> {
+    ) -> ItemStream<forge_model::Secret> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/orgs/{}/actions/secrets", encode::seg(org)))
@@ -45,7 +45,7 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListActionsSecretsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Secret>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Secret>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/orgs/{}/actions/secrets", encode::seg(org)))
@@ -70,7 +70,7 @@ impl super::Org<'_> {
         &self,
         org: &str,
         query: &crate::query::OrgListActivityFeedsQuery,
-    ) -> ItemStream<gitea_model::Activity> {
+    ) -> ItemStream<forge_model::Activity> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/orgs/{}/activities/feeds", encode::seg(org)))
@@ -92,7 +92,7 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListActivityFeedsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Activity>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Activity>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/orgs/{}/activities/feeds", encode::seg(org)))
@@ -116,7 +116,7 @@ impl super::Org<'_> {
     pub fn list_current_user_orgs(
         &self,
         query: &crate::query::OrgListCurrentUserOrgsQuery,
-    ) -> ItemStream<gitea_model::Organization> {
+    ) -> ItemStream<forge_model::Organization> {
         let req = crate::stream_request(
             query.apply(Request::get("/user/orgs").scope("read:organization")),
             "page",
@@ -134,7 +134,7 @@ impl super::Org<'_> {
         &self,
         query: &crate::query::OrgListCurrentUserOrgsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Organization>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Organization>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/user/orgs").scope("read:organization")),
             paging,
@@ -156,7 +156,7 @@ impl super::Org<'_> {
         &self,
         org: &str,
         query: &crate::query::OrgListHooksQuery,
-    ) -> ItemStream<gitea_model::Hook> {
+    ) -> ItemStream<forge_model::Hook> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/orgs/{}/hooks", encode::seg(org)))
@@ -178,7 +178,7 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListHooksQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Hook>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Hook>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/orgs/{}/hooks", encode::seg(org)))
@@ -203,7 +203,7 @@ impl super::Org<'_> {
         &self,
         org: &str,
         query: &crate::query::OrgListLabelsQuery,
-    ) -> ItemStream<gitea_model::Label> {
+    ) -> ItemStream<forge_model::Label> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/orgs/{}/labels", encode::seg(org)))
@@ -225,7 +225,7 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListLabelsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Label>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Label>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/orgs/{}/labels", encode::seg(org)))
@@ -250,7 +250,7 @@ impl super::Org<'_> {
         &self,
         org: &str,
         query: &crate::query::OrgListMembersQuery,
-    ) -> ItemStream<gitea_model::User> {
+    ) -> ItemStream<forge_model::User> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/orgs/{}/members", encode::seg(org)))
@@ -272,7 +272,7 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListMembersQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::User>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::User>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/orgs/{}/members", encode::seg(org)))
@@ -297,7 +297,7 @@ impl super::Org<'_> {
         &self,
         org: &str,
         query: &crate::query::OrgListPublicMembersQuery,
-    ) -> ItemStream<gitea_model::User> {
+    ) -> ItemStream<forge_model::User> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/orgs/{}/public_members", encode::seg(org)))
@@ -319,7 +319,7 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListPublicMembersQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::User>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::User>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/orgs/{}/public_members", encode::seg(org)))
@@ -344,7 +344,7 @@ impl super::Org<'_> {
         &self,
         org: &str,
         query: &crate::query::OrgListReposQuery,
-    ) -> ItemStream<gitea_model::Repository> {
+    ) -> ItemStream<forge_model::Repository> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/orgs/{}/repos", encode::seg(org)))
@@ -366,7 +366,7 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListReposQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Repository>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Repository>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/orgs/{}/repos", encode::seg(org)))
@@ -391,7 +391,7 @@ impl super::Org<'_> {
         &self,
         id: i64,
         query: &crate::query::OrgListTeamActivityFeedsQuery,
-    ) -> ItemStream<gitea_model::Activity> {
+    ) -> ItemStream<forge_model::Activity> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/teams/{}/activities/feeds", id)).scope("read:organization"),
@@ -412,7 +412,7 @@ impl super::Org<'_> {
         id: i64,
         query: &crate::query::OrgListTeamActivityFeedsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Activity>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Activity>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/teams/{}/activities/feeds", id)).scope("read:organization"),
@@ -424,7 +424,7 @@ impl super::Org<'_> {
     /// List a particular member of team
     ///
     /// `GET /teams/{id}/members/{username}` — needs the `read:organization` token scope.
-    pub async fn list_team_member(&self, id: i64, username: &str) -> Result<gitea_model::User> {
+    pub async fn list_team_member(&self, id: i64, username: &str) -> Result<forge_model::User> {
         let req = Request::get(format!("/teams/{}/members/{}", id, encode::seg(username)))
             .scope("read:organization");
         self.client.json(req).await
@@ -444,7 +444,7 @@ impl super::Org<'_> {
         &self,
         id: i64,
         query: &crate::query::OrgListTeamMembersQuery,
-    ) -> ItemStream<gitea_model::User> {
+    ) -> ItemStream<forge_model::User> {
         let req = crate::stream_request(
             query.apply(Request::get(format!("/teams/{}/members", id)).scope("read:organization")),
             "page",
@@ -463,7 +463,7 @@ impl super::Org<'_> {
         id: i64,
         query: &crate::query::OrgListTeamMembersQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::User>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::User>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get(format!("/teams/{}/members", id)).scope("read:organization")),
             paging,
@@ -478,7 +478,7 @@ impl super::Org<'_> {
         id: i64,
         org: &str,
         repo: &str,
-    ) -> Result<gitea_model::Repository> {
+    ) -> Result<forge_model::Repository> {
         let req =
             Request::get(format!("/teams/{}/repos/{}/{}", id, encode::seg(org), encode::seg(repo)))
                 .scope("read:organization");
@@ -499,7 +499,7 @@ impl super::Org<'_> {
         &self,
         id: i64,
         query: &crate::query::OrgListTeamReposQuery,
-    ) -> ItemStream<gitea_model::Repository> {
+    ) -> ItemStream<forge_model::Repository> {
         let req = crate::stream_request(
             query.apply(Request::get(format!("/teams/{}/repos", id)).scope("read:organization")),
             "page",
@@ -518,7 +518,7 @@ impl super::Org<'_> {
         id: i64,
         query: &crate::query::OrgListTeamReposQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Repository>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Repository>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get(format!("/teams/{}/repos", id)).scope("read:organization")),
             paging,
@@ -540,7 +540,7 @@ impl super::Org<'_> {
         &self,
         org: &str,
         query: &crate::query::OrgListTeamsQuery,
-    ) -> ItemStream<gitea_model::Team> {
+    ) -> ItemStream<forge_model::Team> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/orgs/{}/teams", encode::seg(org)))
@@ -562,7 +562,7 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListTeamsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Team>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Team>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/orgs/{}/teams", encode::seg(org)))
@@ -587,7 +587,7 @@ impl super::Org<'_> {
         &self,
         username: &str,
         query: &crate::query::OrgListUserOrgsQuery,
-    ) -> ItemStream<gitea_model::Organization> {
+    ) -> ItemStream<forge_model::Organization> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/users/{}/orgs", encode::seg(username)))
@@ -609,7 +609,7 @@ impl super::Org<'_> {
         username: &str,
         query: &crate::query::OrgListUserOrgsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Organization>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Organization>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/users/{}/orgs", encode::seg(username)))

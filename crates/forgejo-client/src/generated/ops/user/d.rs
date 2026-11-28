@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `user` operations: `d`.
-use forgejo_core::Result;
-use forgejo_core::http::{Request, encode};
+use forge_core::Result;
+use forge_core::http::{Request, encode};
 impl super::User<'_> {
     /// Delete an access token from the specified user's account
     ///
@@ -30,7 +30,7 @@ impl super::User<'_> {
     /// Delete email addresses from the current user's account
     ///
     /// `DELETE /user/emails` — needs the `write:user` token scope.
-    pub async fn delete_email(&self, body: &forgejo_model::DeleteEmailOption) -> Result<()> {
+    pub async fn delete_email(&self, body: &forge_model::DeleteEmailOption) -> Result<()> {
         let req = Request::delete("/user/emails").scope("write:user").json_body(body)?;
         self.client.empty(req).await
     }

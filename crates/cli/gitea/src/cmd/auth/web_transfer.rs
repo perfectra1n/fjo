@@ -23,9 +23,9 @@
 //! never stdout, so `| gh secret set` stays a clean pipe.
 
 use clap::Args as ClapArgs;
-use gitea_core::config::{HostKey, Slot};
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::web::{WebClient, WebCredential, session};
+use forge_core::config::{HostKey, Slot};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::web::{WebClient, WebCredential, session};
 
 use crate::cmd::auth::common::{self, Setup, warn};
 use crate::cmd::auth::web_password;

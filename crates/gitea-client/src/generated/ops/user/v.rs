@@ -5,13 +5,13 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `user` operations: `v`.
-use gitea_core::Result;
-use gitea_core::http::Request;
+use forge_core::Result;
+use forge_core::http::Request;
 impl super::User<'_> {
     /// Verify a GPG key
     ///
     /// `POST /user/gpg_key_verify` — needs the `write:user` token scope.
-    pub async fn verify_gpg_key(&self) -> Result<gitea_model::GpgKey> {
+    pub async fn verify_gpg_key(&self) -> Result<forge_model::GpgKey> {
         let req = Request::post("/user/gpg_key_verify").scope("write:user");
         self.client.json(req).await
     }

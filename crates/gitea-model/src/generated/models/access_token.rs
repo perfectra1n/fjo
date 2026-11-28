@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `AccessToken`, as declared in the Gitea API specification.
-use gitea_core::types::Timestamp;
+use forge_core::types::Timestamp;
 use serde::{Deserialize, Serialize};
 /// AccessToken represents an API access token.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -15,7 +15,7 @@ pub struct AccessToken {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created_at: Option<Timestamp>,
     /// The unique identifier of the access token
@@ -25,7 +25,7 @@ pub struct AccessToken {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub last_used_at: Option<Timestamp>,
     /// The name of the access token

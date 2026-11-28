@@ -2,7 +2,7 @@
 //!
 //! Two rules:
 //!
-//! 1. **The exit code comes from [`forgejo_core::ErrorKind::exit_code`]**, never from a second
+//! 1. **The exit code comes from [`forge_core::ErrorKind::exit_code`]**, never from a second
 //!    mapping here. The table is documented in `docs/output.md` and scripts written against
 //!    `gh` depend on 0/1/2/4 agreeing with it; two mappings would drift the moment a variant
 //!    was added.
@@ -14,8 +14,8 @@ use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 use anstyle::{AnsiColor, Style};
-use forgejo_core::error::{compat, render};
-use forgejo_core::{Error, ErrorKind};
+use forge_core::error::{compat, render};
+use forge_core::{Error, ErrorKind};
 
 /// A command failed, either while clap was still parsing or after.
 ///
@@ -182,7 +182,7 @@ mod tests {
     #[test]
     fn a_keyring_warning_keeps_its_advice() {
         let kind =
-            ErrorKind::KeyringUnavailable { cause: forgejo_core::error::KeyringCause::NoBackend };
+            ErrorKind::KeyringUnavailable { cause: forge_core::error::KeyringCause::NoBackend };
         let rendered = render::render(&Error::new(clone_kindless(&kind)), render::Color::Never);
         assert!(rendered.contains("what to do"), "{rendered}");
         assert!(rendered.contains("FJO_CREDENTIAL_STORE"), "{rendered}");

@@ -11,9 +11,9 @@
 //! listing answer "whose is it" one scope at a time.
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_client::Api;
-use gitea_client::gitea_model::ActionRunner;
-use gitea_core::error::Result;
+use forge_client::Api;
+use forge_client::forge_model::ActionRunner;
+use forge_core::error::Result;
 
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
@@ -69,7 +69,7 @@ pub fn writes(cmd: &Cmd) -> bool {
 pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
     match cmd {
         Cmd::List(a) => {
-            let mut q = gitea_client::query::GetAdminRunnersQuery::default();
+            let mut q = forge_client::query::GetAdminRunnersQuery::default();
             if a.disabled {
                 q = q.with_disabled(true);
             }
@@ -127,8 +127,8 @@ fn yes(b: bool) -> String {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
-    use gitea_core::http::FakeTransport;
-    use gitea_core::http::transport::Canned;
+    use forge_core::http::FakeTransport;
+    use forge_core::http::transport::Canned;
     use std::sync::Arc;
 
     const RUNNERS: &str = r#"{"total_count":3,"runners":[

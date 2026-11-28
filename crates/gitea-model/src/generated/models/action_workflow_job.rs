@@ -6,8 +6,8 @@
 
 //! `ActionWorkflowJob`, as declared in the Gitea API specification.
 use crate::generated::ActionWorkflowStep;
-use gitea_core::types::Timestamp;
-use gitea_core::types::ids::JobId;
+use forge_core::types::Timestamp;
+use forge_core::types::ids::JobId;
 use serde::{Deserialize, Serialize};
 /// ActionWorkflowJob represents a WorkflowJob
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -16,7 +16,7 @@ pub struct ActionWorkflowJob {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub completed_at: Option<Timestamp>,
     #[serde(default, deserialize_with = "crate::de::null_as_default")]
@@ -24,7 +24,7 @@ pub struct ActionWorkflowJob {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created_at: Option<Timestamp>,
     #[serde(default, deserialize_with = "crate::de::null_as_default")]
@@ -52,7 +52,7 @@ pub struct ActionWorkflowJob {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub started_at: Option<Timestamp>,
     #[serde(default, deserialize_with = "crate::de::null_as_default")]

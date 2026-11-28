@@ -31,8 +31,8 @@
 //! and `view-16.0.5.facts.json` beside it is what this must produce from it. That pair is the
 //! whole reason this can be trusted: it is a recording of the real template, not a guess at it.
 
-use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_core::web::{VERIFIED_AGAINST, decode_entities};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::web::{VERIFIED_AGAINST, decode_entities};
 
 /// A board, as read from its page.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -412,7 +412,7 @@ mod tests {
     fn a_page_that_is_not_a_board_is_an_error_not_an_empty_board() {
         let err = parse_board("<html><body>signed out</body></html>").expect_err("refuses");
         let msg = err.to_string();
-        let verified = forgejo_core::web::VERIFIED_AGAINST;
+        let verified = forge_core::web::VERIFIED_AGAINST;
         assert!(msg.contains(verified), "the error should name the verified version: {msg}");
     }
 }

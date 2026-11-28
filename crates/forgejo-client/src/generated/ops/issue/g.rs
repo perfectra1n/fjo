@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `issue` operations: `g`.
-use forgejo_core::Result;
-use forgejo_core::http::{ItemStream, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{ItemStream, PageInfo, Paging, Request, encode};
 impl super::Issue<'_> {
     /// Get a comment
     ///
@@ -16,7 +16,7 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         id: i64,
-    ) -> Result<forgejo_model::Comment> {
+    ) -> Result<forge_model::Comment> {
         let req = Request::get(format!(
             "/repos/{}/{}/issues/comments/{}",
             encode::seg(owner),
@@ -34,7 +34,7 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         id: i64,
-    ) -> Result<Vec<forgejo_model::Reaction>> {
+    ) -> Result<Vec<forge_model::Reaction>> {
         let req = Request::get(format!(
             "/repos/{}/{}/issues/comments/{}/reactions",
             encode::seg(owner),
@@ -42,7 +42,7 @@ impl super::Issue<'_> {
             id
         ))
         .scope("read:issue");
-        Ok(self.client.json::<Option<Vec<forgejo_model::Reaction>>>(req).await?.unwrap_or_default())
+        Ok(self.client.json::<Option<Vec<forge_model::Reaction>>>(req).await?.unwrap_or_default())
     }
     /// List all comments on an issue
     ///
@@ -53,7 +53,7 @@ impl super::Issue<'_> {
         repo: &str,
         index: i64,
         query: &crate::query::IssueGetCommentsQuery,
-    ) -> Result<Vec<forgejo_model::Comment>> {
+    ) -> Result<Vec<forge_model::Comment>> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/issues/{}/comments",
@@ -63,7 +63,7 @@ impl super::Issue<'_> {
             ))
             .scope("read:issue"),
         );
-        Ok(self.client.json::<Option<Vec<forgejo_model::Comment>>>(req).await?.unwrap_or_default())
+        Ok(self.client.json::<Option<Vec<forge_model::Comment>>>(req).await?.unwrap_or_default())
     }
     /// List all comments and events on an issue
     ///
@@ -82,7 +82,7 @@ impl super::Issue<'_> {
         repo: &str,
         index: i64,
         query: &crate::query::IssueGetCommentsAndTimelineQuery,
-    ) -> ItemStream<forgejo_model::TimelineComment> {
+    ) -> ItemStream<forge_model::TimelineComment> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -111,7 +111,7 @@ impl super::Issue<'_> {
         index: i64,
         query: &crate::query::IssueGetCommentsAndTimelineQuery,
         paging: Paging,
-    ) -> Result<(Vec<forgejo_model::TimelineComment>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::TimelineComment>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -134,7 +134,7 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-    ) -> Result<forgejo_model::Issue> {
+    ) -> Result<forge_model::Issue> {
         let req = Request::get(format!(
             "/repos/{}/{}/issues/{}",
             encode::seg(owner),
@@ -153,7 +153,7 @@ impl super::Issue<'_> {
         repo: &str,
         index: i64,
         attachment_id: i64,
-    ) -> Result<forgejo_model::Attachment> {
+    ) -> Result<forge_model::Attachment> {
         let req = Request::get(format!(
             "/repos/{}/{}/issues/{}/assets/{}",
             encode::seg(owner),
@@ -173,7 +173,7 @@ impl super::Issue<'_> {
         repo: &str,
         id: i64,
         attachment_id: i64,
-    ) -> Result<forgejo_model::Attachment> {
+    ) -> Result<forge_model::Attachment> {
         let req = Request::get(format!(
             "/repos/{}/{}/issues/comments/{}/assets/{}",
             encode::seg(owner),
@@ -201,7 +201,7 @@ impl super::Issue<'_> {
         repo: &str,
         index: i64,
         query: &crate::query::IssueGetIssueReactionsQuery,
-    ) -> ItemStream<forgejo_model::Reaction> {
+    ) -> ItemStream<forge_model::Reaction> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -230,7 +230,7 @@ impl super::Issue<'_> {
         index: i64,
         query: &crate::query::IssueGetIssueReactionsQuery,
         paging: Paging,
-    ) -> Result<(Vec<forgejo_model::Reaction>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Reaction>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -248,12 +248,7 @@ impl super::Issue<'_> {
     /// Get a single label
     ///
     /// `GET /repos/{owner}/{repo}/labels/{id}` — needs the `read:issue` token scope.
-    pub async fn get_label(
-        &self,
-        owner: &str,
-        repo: &str,
-        id: i64,
-    ) -> Result<forgejo_model::Label> {
+    pub async fn get_label(&self, owner: &str, repo: &str, id: i64) -> Result<forge_model::Label> {
         let req = Request::get(format!(
             "/repos/{}/{}/labels/{}",
             encode::seg(owner),
@@ -271,7 +266,7 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-    ) -> Result<Vec<forgejo_model::Label>> {
+    ) -> Result<Vec<forge_model::Label>> {
         let req = Request::get(format!(
             "/repos/{}/{}/issues/{}/labels",
             encode::seg(owner),
@@ -279,7 +274,7 @@ impl super::Issue<'_> {
             index
         ))
         .scope("read:issue");
-        Ok(self.client.json::<Option<Vec<forgejo_model::Label>>>(req).await?.unwrap_or_default())
+        Ok(self.client.json::<Option<Vec<forge_model::Label>>>(req).await?.unwrap_or_default())
     }
     /// Get a milestone
     ///
@@ -289,7 +284,7 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         id: i64,
-    ) -> Result<forgejo_model::Milestone> {
+    ) -> Result<forge_model::Milestone> {
         let req = Request::get(format!(
             "/repos/{}/{}/milestones/{}",
             encode::seg(owner),
@@ -315,7 +310,7 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::IssueGetMilestonesListQuery,
-    ) -> ItemStream<forgejo_model::Milestone> {
+    ) -> ItemStream<forge_model::Milestone> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -342,7 +337,7 @@ impl super::Issue<'_> {
         repo: &str,
         query: &crate::query::IssueGetMilestonesListQuery,
         paging: Paging,
-    ) -> Result<(Vec<forgejo_model::Milestone>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Milestone>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -372,7 +367,7 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::IssueGetRepoCommentsQuery,
-    ) -> ItemStream<forgejo_model::Comment> {
+    ) -> ItemStream<forge_model::Comment> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -399,7 +394,7 @@ impl super::Issue<'_> {
         repo: &str,
         query: &crate::query::IssueGetRepoCommentsQuery,
         paging: Paging,
-    ) -> Result<(Vec<forgejo_model::Comment>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Comment>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(

@@ -6,7 +6,7 @@
 
 //! `Organization`, as declared in the Gitea API specification.
 use crate::generated::VisibilityMode;
-use gitea_core::types::ids::OrgId;
+use forge_core::types::ids::OrgId;
 use serde::{Deserialize, Serialize};
 /// Organization represents an organization
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

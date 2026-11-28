@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! Query-parameter structs for `repo_c`.
-use gitea_core::http::Request;
+use forge_core::http::Request;
 /// Query parameters for `repoCompareDiff`.
 ///
 /// `GET /repos/{owner}/{repo}/compare/{basehead}`.

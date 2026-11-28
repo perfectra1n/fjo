@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `repo` operations: `misc`.
-use gitea_core::Result;
-use gitea_core::http::{Accept, ByteStream, ItemStream, Mime, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{Accept, ByteStream, ItemStream, Mime, PageInfo, Paging, Request, encode};
 impl super::Repo<'_> {
     /// Accept a repo transfer
     ///
@@ -15,7 +15,7 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<gitea_model::Repository> {
+    ) -> Result<forge_model::Repository> {
         let req = Request::post(format!(
             "/repos/{}/{}/transfer/accept",
             encode::seg(owner),
@@ -31,8 +31,8 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &gitea_model::CreatePushMirrorOption,
-    ) -> Result<gitea_model::PushMirror> {
+        body: &forge_model::CreatePushMirrorOption,
+    ) -> Result<forge_model::PushMirror> {
         let req = Request::post(format!(
             "/repos/{}/{}/push_mirrors",
             encode::seg(owner),
@@ -49,8 +49,8 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &gitea_model::ApplyDiffPatchFileOptions,
-    ) -> Result<gitea_model::FileResponse> {
+        body: &forge_model::ApplyDiffPatchFileOptions,
+    ) -> Result<forge_model::FileResponse> {
         let req =
             Request::post(format!("/repos/{}/{}/diffpatch", encode::seg(owner), encode::seg(repo)))
                 .scope("write:repository")
@@ -62,8 +62,8 @@ impl super::Repo<'_> {
     /// `POST /user/repos` — needs the `write:user` token scope.
     pub async fn create_current_user_repo(
         &self,
-        body: &gitea_model::CreateRepoOption,
-    ) -> Result<gitea_model::Repository> {
+        body: &forge_model::CreateRepoOption,
+    ) -> Result<forge_model::Repository> {
         let req = Request::post("/user/repos").scope("write:user").json_body(body)?;
         self.client.json(req).await
     }
@@ -74,8 +74,8 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &gitea_model::CreateForkOption,
-    ) -> Result<gitea_model::Repository> {
+        body: &forge_model::CreateForkOption,
+    ) -> Result<forge_model::Repository> {
         let req =
             Request::post(format!("/repos/{}/{}/forks", encode::seg(owner), encode::seg(repo)))
                 .scope("write:repository")
@@ -90,8 +90,8 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         sha: &str,
-        body: &gitea_model::CreateStatusOption,
-    ) -> Result<gitea_model::CommitStatus> {
+        body: &forge_model::CreateStatusOption,
+    ) -> Result<forge_model::CommitStatus> {
         let req = Request::post(format!(
             "/repos/{}/{}/statuses/{}",
             encode::seg(owner),
@@ -109,8 +109,8 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &gitea_model::CreateTagProtectionOption,
-    ) -> Result<gitea_model::TagProtection> {
+        body: &forge_model::CreateTagProtectionOption,
+    ) -> Result<forge_model::TagProtection> {
         let req = Request::post(format!(
             "/repos/{}/{}/tag_protections",
             encode::seg(owner),
@@ -170,8 +170,8 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &gitea_model::EditRepoOption,
-    ) -> Result<gitea_model::Repository> {
+        body: &forge_model::EditRepoOption,
+    ) -> Result<forge_model::Repository> {
         let req = Request::patch(format!("/repos/{}/{}", encode::seg(owner), encode::seg(repo)))
             .scope("write:repository")
             .json_body(body)?;
@@ -185,8 +185,8 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         id: i32,
-        body: &gitea_model::EditTagProtectionOption,
-    ) -> Result<gitea_model::TagProtection> {
+        body: &forge_model::EditTagProtectionOption,
+    ) -> Result<forge_model::TagProtection> {
         let req = Request::patch(format!(
             "/repos/{}/{}/tag_protections/{}",
             encode::seg(owner),
@@ -204,8 +204,8 @@ impl super::Repo<'_> {
         &self,
         template_owner: &str,
         template_repo: &str,
-        body: &gitea_model::GenerateRepoOption,
-    ) -> Result<gitea_model::Repository> {
+        body: &forge_model::GenerateRepoOption,
+    ) -> Result<forge_model::Repository> {
         let req = Request::post(format!(
             "/repos/{}/{}/generate",
             encode::seg(template_owner),
@@ -218,7 +218,7 @@ impl super::Repo<'_> {
     /// Get a repository
     ///
     /// `GET /repos/{owner}/{repo}` — needs the `read:repository` token scope.
-    pub async fn get(&self, owner: &str, repo: &str) -> Result<gitea_model::Repository> {
+    pub async fn get(&self, owner: &str, repo: &str) -> Result<forge_model::Repository> {
         let req = Request::get(format!("/repos/{}/{}", encode::seg(owner), encode::seg(repo)))
             .scope("read:repository");
         self.client.json(req).await
@@ -248,7 +248,7 @@ impl super::Repo<'_> {
     /// Get a repository by id
     ///
     /// `GET /repositories/{id}` — needs the `read:repository` token scope.
-    pub async fn get_by_id(&self, id: i64) -> Result<gitea_model::Repository> {
+    pub async fn get_by_id(&self, id: i64) -> Result<forge_model::Repository> {
         let req = Request::get(format!("/repositories/{}", id)).scope("read:repository");
         self.client.json(req).await
     }
@@ -265,7 +265,7 @@ impl super::Repo<'_> {
         repo: &str,
         filepath: &str,
         query: &crate::query::RepoGetContentsExtQuery,
-    ) -> Result<gitea_model::ContentsExtResponse> {
+    ) -> Result<forge_model::ContentsExtResponse> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/contents-ext/{}",
@@ -307,7 +307,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::RepoGetFileContentsQuery,
-    ) -> Result<Vec<gitea_model::ContentsResponse>> {
+    ) -> Result<Vec<forge_model::ContentsResponse>> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/file-contents",
@@ -318,7 +318,7 @@ impl super::Repo<'_> {
         );
         Ok(self
             .client
-            .json::<Option<Vec<gitea_model::ContentsResponse>>>(req)
+            .json::<Option<Vec<forge_model::ContentsResponse>>>(req)
             .await?
             .unwrap_or_default())
     }
@@ -332,9 +332,9 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &gitea_model::GetFilesOptions,
+        body: &forge_model::GetFilesOptions,
         query: &crate::query::RepoGetFileContentsPostQuery,
-    ) -> Result<Vec<gitea_model::ContentsResponse>> {
+    ) -> Result<Vec<forge_model::ContentsResponse>> {
         let req = query.apply(
             Request::post(format!(
                 "/repos/{}/{}/file-contents",
@@ -346,7 +346,7 @@ impl super::Repo<'_> {
         );
         Ok(self
             .client
-            .json::<Option<Vec<gitea_model::ContentsResponse>>>(req)
+            .json::<Option<Vec<forge_model::ContentsResponse>>>(req)
             .await?
             .unwrap_or_default())
     }
@@ -357,7 +357,7 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<gitea_model::IssueConfig> {
+    ) -> Result<forge_model::IssueConfig> {
         let req = Request::get(format!(
             "/repos/{}/{}/issue_config",
             encode::seg(owner),
@@ -373,7 +373,7 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<Vec<gitea_model::IssueTemplate>> {
+    ) -> Result<Vec<forge_model::IssueTemplate>> {
         let req = Request::get(format!(
             "/repos/{}/{}/issue_templates",
             encode::seg(owner),
@@ -382,7 +382,7 @@ impl super::Repo<'_> {
         .scope("read:repository");
         Ok(self
             .client
-            .json::<Option<Vec<gitea_model::IssueTemplate>>>(req)
+            .json::<Option<Vec<forge_model::IssueTemplate>>>(req)
             .await?
             .unwrap_or_default())
     }
@@ -416,7 +416,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         name: &str,
-    ) -> Result<gitea_model::PushMirror> {
+    ) -> Result<forge_model::PushMirror> {
         let req = Request::get(format!(
             "/repos/{}/{}/push_mirrors/{}",
             encode::seg(owner),
@@ -434,7 +434,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         id: i32,
-    ) -> Result<gitea_model::TagProtection> {
+    ) -> Result<forge_model::TagProtection> {
         let req = Request::get(format!(
             "/repos/{}/{}/tag_protections/{}",
             encode::seg(owner),
@@ -460,7 +460,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::RepoListActivityFeedsQuery,
-    ) -> ItemStream<gitea_model::Activity> {
+    ) -> ItemStream<forge_model::Activity> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -487,7 +487,7 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListActivityFeedsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Activity>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Activity>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -517,7 +517,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::ListForksQuery,
-    ) -> ItemStream<gitea_model::Repository> {
+    ) -> ItemStream<forge_model::Repository> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/repos/{}/{}/forks", encode::seg(owner), encode::seg(repo)))
@@ -540,7 +540,7 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::ListForksQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Repository>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Repository>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/repos/{}/{}/forks", encode::seg(owner), encode::seg(repo)))
@@ -566,7 +566,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::RepoListPushMirrorsQuery,
-    ) -> ItemStream<gitea_model::PushMirror> {
+    ) -> ItemStream<forge_model::PushMirror> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -593,7 +593,7 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListPushMirrorsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::PushMirror>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::PushMirror>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -623,7 +623,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::RepoListStargazersQuery,
-    ) -> ItemStream<gitea_model::User> {
+    ) -> ItemStream<forge_model::User> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -650,7 +650,7 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListStargazersQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::User>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::User>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -681,7 +681,7 @@ impl super::Repo<'_> {
         repo: &str,
         sha: &str,
         query: &crate::query::RepoListStatusesQuery,
-    ) -> ItemStream<gitea_model::CommitStatus> {
+    ) -> ItemStream<forge_model::CommitStatus> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -710,7 +710,7 @@ impl super::Repo<'_> {
         sha: &str,
         query: &crate::query::RepoListStatusesQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::CommitStatus>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::CommitStatus>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -732,7 +732,7 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<Vec<gitea_model::TagProtection>> {
+    ) -> Result<Vec<forge_model::TagProtection>> {
         let req = Request::get(format!(
             "/repos/{}/{}/tag_protections",
             encode::seg(owner),
@@ -741,7 +741,7 @@ impl super::Repo<'_> {
         .scope("read:repository");
         Ok(self
             .client
-            .json::<Option<Vec<gitea_model::TagProtection>>>(req)
+            .json::<Option<Vec<forge_model::TagProtection>>>(req)
             .await?
             .unwrap_or_default())
     }
@@ -752,8 +752,8 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &gitea_model::MergeUpstreamRequest,
-    ) -> Result<gitea_model::MergeUpstreamResponse> {
+        body: &forge_model::MergeUpstreamRequest,
+    ) -> Result<forge_model::MergeUpstreamResponse> {
         let req = Request::post(format!(
             "/repos/{}/{}/merge-upstream",
             encode::seg(owner),
@@ -768,8 +768,8 @@ impl super::Repo<'_> {
     /// `POST /repos/migrate` — needs the `write:repository` token scope.
     pub async fn migrate(
         &self,
-        body: &gitea_model::MigrateRepoOptions,
-    ) -> Result<gitea_model::Repository> {
+        body: &forge_model::MigrateRepoOptions,
+    ) -> Result<forge_model::Repository> {
         let req = Request::post("/repos/migrate").scope("write:repository").json_body(body)?;
         self.client.json(req).await
     }
@@ -792,7 +792,7 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<gitea_model::NewIssuePinsAllowed> {
+    ) -> Result<forge_model::NewIssuePinsAllowed> {
         let req = Request::get(format!(
             "/repos/{}/{}/new_pin_allowed",
             encode::seg(owner),
@@ -820,7 +820,7 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<gitea_model::Repository> {
+    ) -> Result<forge_model::Repository> {
         let req = Request::post(format!(
             "/repos/{}/{}/transfer/reject",
             encode::seg(owner),
@@ -835,7 +835,7 @@ impl super::Repo<'_> {
     pub async fn search(
         &self,
         query: &crate::query::RepoSearchQuery,
-    ) -> Result<gitea_model::SearchResults> {
+    ) -> Result<forge_model::SearchResults> {
         let req = query.apply(Request::get("/repos/search").scope("read:repository"));
         self.client.json(req).await
     }
@@ -881,7 +881,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::RepoTrackedTimesQuery,
-    ) -> ItemStream<gitea_model::TrackedTime> {
+    ) -> ItemStream<forge_model::TrackedTime> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/repos/{}/{}/times", encode::seg(owner), encode::seg(repo)))
@@ -904,7 +904,7 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoTrackedTimesQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::TrackedTime>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::TrackedTime>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/repos/{}/{}/times", encode::seg(owner), encode::seg(repo)))
@@ -921,8 +921,8 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &gitea_model::TransferRepoOption,
-    ) -> Result<gitea_model::Repository> {
+        body: &forge_model::TransferRepoOption,
+    ) -> Result<forge_model::Repository> {
         let req =
             Request::post(format!("/repos/{}/{}/transfer", encode::seg(owner), encode::seg(repo)))
                 .scope("write:repository")
@@ -936,7 +936,7 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &gitea_model::UpdateRepoAvatarOption,
+        body: &forge_model::UpdateRepoAvatarOption,
     ) -> Result<()> {
         let req =
             Request::post(format!("/repos/{}/{}/avatar", encode::seg(owner), encode::seg(repo)))
@@ -951,7 +951,7 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<gitea_model::IssueConfigValidation> {
+    ) -> Result<forge_model::IssueConfigValidation> {
         let req = Request::get(format!(
             "/repos/{}/{}/issue_config/validate",
             encode::seg(owner),

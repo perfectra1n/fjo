@@ -20,7 +20,7 @@
 //!
 //! …for a command line that only said `--full-name "Ada Lovelace"`. That is silent, unrecoverable
 //! damage to somebody else's account, so `edit` assembles a body containing **only** the keys the
-//! operator named and sends it through [`gitea_core::http::Client`] directly.
+//! operator named and sends it through [`forge_core::http::Client`] directly.
 //!
 //! Two guards keep that from rotting: `EDIT_KEYS` is checked against `EditUserOption`'s own
 //! serialisation by a test, so a spec rename fails the build rather than silently sending a key
@@ -34,10 +34,10 @@
 //! catch a regression — but it is no longer working around a missing feature.
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_client::Api;
-use gitea_client::gitea_model::{CreateUserOption, User, VisibilityMode};
-use gitea_core::error::Result;
-use gitea_core::http::{Paging, Request, encode};
+use forge_client::Api;
+use forge_client::forge_model::{CreateUserOption, User, VisibilityMode};
+use forge_core::error::Result;
+use forge_core::http::{Paging, Request, encode};
 use serde_json::{Map, Value};
 
 use crate::cmd::support::{self, Emit};
@@ -270,7 +270,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
 }
 
 async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, args: &List) -> Result<()> {
-    let mut q = gitea_client::query::AdminSearchUsersQuery::default();
+    let mut q = forge_client::query::AdminSearchUsersQuery::default();
     if let Some(n) = &args.login_name {
         q = q.with_login_name(n);
     }
@@ -372,7 +372,7 @@ async fn delete(api: &Api, emit: &mut Emit<'_>, args: &Delete) -> Result<()> {
     };
     support::confirm_term(emit.term(), args.yes, &what)?;
 
-    let q = gitea_client::query::AdminDeleteUserQuery::default().with_purge(args.purge);
+    let q = forge_client::query::AdminDeleteUserQuery::default().with_purge(args.purge);
     api.admin().delete_user(&args.username, &q).await?;
     emit.done(&format!("deleted {}", args.username));
     Ok(())
@@ -440,7 +440,7 @@ fn prompt_password(emit: &Emit<'_>) -> Result<String> {
         .with_display_toggle_enabled()
         .without_confirmation()
         .prompt()
-        .map_err(|_| gitea_core::Error::new(gitea_core::ErrorKind::Cancelled))
+        .map_err(|_| forge_core::Error::new(forge_core::ErrorKind::Cancelled))
 }
 
 /// The words an operator scans for: whether the account can sign in at all.
@@ -475,9 +475,9 @@ fn detail(table: &mut Table, u: &User) {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
-    use gitea_client::gitea_model::EditUserOption;
-    use gitea_core::http::FakeTransport;
-    use gitea_core::http::transport::Canned;
+    use forge_client::forge_model::EditUserOption;
+    use forge_core::http::FakeTransport;
+    use forge_core::http::transport::Canned;
     use std::sync::Arc;
 
     fn blank_edit(username: &str) -> Edit {

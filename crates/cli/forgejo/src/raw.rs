@@ -20,11 +20,11 @@ use std::io::Write;
 use std::path::Path;
 
 use clap::ArgMatches;
-use fjo_raw::PlannedRequest;
-use forgejo_client::meta_types::{self, OpMeta, Produces};
-use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_core::http::{Accept, Body, Part, Request};
-use forgejo_core::types::RepoSlug;
+use forge_client::meta_types::{self, OpMeta, Produces};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::http::{Accept, Body, Part, Request};
+use forge_core::types::RepoSlug;
+use forge_raw::PlannedRequest;
 use futures::StreamExt;
 use serde_json::Value;
 
@@ -42,7 +42,7 @@ use crate::runtime::Runtime;
 /// with a code change.
 pub fn root(group: Option<&str>, leaf: Option<&str>) -> clap::Command {
     let raw =
-        fjo_raw::raw_command(forgejo_client::meta::OPS, forgejo_client::meta::GROUPS, group, leaf);
+        forge_raw::raw_command(forge_client::meta::OPS, forge_client::meta::GROUPS, group, leaf);
     let taken = crate::global::taken(&raw);
     crate::global::augment(
         clap::Command::new("fjo")
@@ -78,9 +78,10 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
     // `--dry-run` sends nothing, so it must not demand a configured host either: "show me what
     // this would send" is exactly the question someone asks *before* running `auth login`, and
     // answering it with `no Forgejo host is set up yet` would be perverse.
-    if m.try_get_one::<bool>(fjo_raw::build::ID_DRY_RUN).ok().flatten().copied().unwrap_or(false) {
+    if m.try_get_one::<bool>(forge_raw::build::ID_DRY_RUN).ok().flatten().copied().unwrap_or(false)
+    {
         let plan =
-            fjo_raw::bind(op, m, best_effort_slug(globals, op).as_ref(), &mut std::io::stdin())?;
+            forge_raw::bind(op, m, best_effort_slug(globals, op).as_ref(), &mut std::io::stdin())?;
         let mut out = std::io::stdout().lock();
         out.write_all(plan.describe().as_bytes())?;
         out.flush()?;
@@ -97,7 +98,7 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
         let slug: Option<RepoSlug> =
             if needs_context(op) { rt.repo(globals).ok().map(|c| c.slug.clone()) } else { None };
 
-        let plan = fjo_raw::bind(op, m, slug.as_ref(), &mut std::io::stdin())?;
+        let plan = forge_raw::bind(op, m, slug.as_ref(), &mut std::io::stdin())?;
         execute(&rt, globals, &plan, selected.as_deref()).await
     })
 }
@@ -293,14 +294,14 @@ fn resolve_fields(op: &'static OpMeta, raw: &str) -> Result<Selection> {
 
 /// The generated field table for an operation, in the output module's vocabulary.
 ///
-/// `forgejo_client::meta_types::FieldSpec` and [`crate::output::project::FieldSpec`] are
+/// `forge_client::meta_types::FieldSpec` and [`crate::output::project::FieldSpec`] are
 /// structurally identical and deliberately distinct types: `fjo::output` is written against no
 /// generated code at all, so that it can be developed and tested before the emitters exist.
 /// The price is this adapter, which is the whole cost of that independence.
 fn fields_for(op: &'static OpMeta) -> Vec<project::FieldSpec> {
-    forgejo_client::fields::OP_FIELDS
+    forge_client::fields::OP_FIELDS
         .binary_search_by(|(id, _)| (*id).cmp(op.op_id))
-        .map(|i| forgejo_client::fields::OP_FIELDS[i].1)
+        .map(|i| forge_client::fields::OP_FIELDS[i].1)
         .unwrap_or(&[])
         .iter()
         .map(|f| project::FieldSpec { name: f.name, kind: kind_of(&f.kind), doc: f.doc })
@@ -350,13 +351,13 @@ fn usage(msg: String) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forgejo_client::meta::{GROUPS, OPS};
-    use forgejo_client::meta_types::lookup;
+    use forge_client::meta::{GROUPS, OPS};
+    use forge_client::meta_types::lookup;
 
     fn plan_of(group: &str, command: &str, words: &[&str]) -> PlannedRequest {
         let op =
             lookup::op(OPS, group, command).unwrap_or_else(|| panic!("no op {group} {command}"));
-        let cmd = fjo_raw::build(OPS, GROUPS, Some(group), Some(command));
+        let cmd = forge_raw::build(OPS, GROUPS, Some(group), Some(command));
         let mut argv: Vec<String> = vec!["fjo".into(), "raw".into(), group.into(), command.into()];
         argv.extend(words.iter().map(|w| (*w).to_owned()));
         let m = cmd.try_get_matches_from(&argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
@@ -365,7 +366,7 @@ mod tests {
             .and_then(|m| m.subcommand_matches(group))
             .and_then(|m| m.subcommand_matches(command))
             .expect("leaf matches");
-        fjo_raw::bind(op, leaf, None, &mut std::io::empty()).unwrap()
+        forge_raw::bind(op, leaf, None, &mut std::io::empty()).unwrap()
     }
 
     #[test]
@@ -425,7 +426,7 @@ mod tests {
         let op = OPS
             .iter()
             .find(|o| {
-                forgejo_client::fields::OP_FIELDS
+                forge_client::fields::OP_FIELDS
                     .binary_search_by(|(id, _)| (*id).cmp(o.op_id))
                     .is_err()
             })
@@ -438,7 +439,7 @@ mod tests {
     /// contents on a `--json` that only asked what exists.
     #[test]
     fn every_generated_field_kind_converts() {
-        for (_, table) in forgejo_client::fields::OP_FIELDS {
+        for (_, table) in forge_client::fields::OP_FIELDS {
             for f in *table {
                 assert!(!kind_of(&f.kind).label().is_empty(), "{}", f.name);
             }

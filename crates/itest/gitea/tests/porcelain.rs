@@ -456,7 +456,7 @@ fn workflow_list_reads_both_directories_and_keeps_bodies_with_their_paths() {
         (".gitea/workflows/c.yaml", "CCC"),
     ];
     for (path, name) in files {
-        let body = gitea_core::http::base64::encode(format!(
+        let body = forge_core::http::base64::encode(format!(
             "name: {name}\non: [push]\njobs:\n  j:\n    runs-on: ubuntu-latest\n"
         ));
         let (code, reply) = repo.api(
@@ -509,7 +509,7 @@ fn workflow_list_tolerates_the_directory_that_is_not_there() {
     cover!(porcelain: ["workflow list"], hits: ["repoGetContents", "repoGetRawFile"]);
     let repo = TestRepo::create_initialized(inst, "workflow-onedir");
 
-    let body = gitea_core::http::base64::encode(
+    let body = forge_core::http::base64::encode(
         "name: only\non: [push]\njobs:\n  j:\n    runs-on: ubuntu-latest\n",
     );
     let (code, reply) = repo.api(
@@ -646,7 +646,7 @@ fn repo_view_prints_the_readme_it_fetched_concurrently() {
     let existing: serde_json::Value = serde_json::from_str(&body).expect("a contents response");
     let sha = existing["sha"].as_str().expect("a blob sha");
     let content =
-        gitea_core::http::base64::encode("# Title\n\nREADME_MARKER_FOR_CONCURRENT_VIEW\n");
+        forge_core::http::base64::encode("# Title\n\nREADME_MARKER_FOR_CONCURRENT_VIEW\n");
     let (code, body) = repo.api(
         "PUT",
         "contents/README.md",

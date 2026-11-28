@@ -19,10 +19,18 @@
 // broken for the only audience that sees it.
 #![allow(rustdoc::private_intra_doc_links)]
 #![forbid(unsafe_code)]
-// `gitea_core::Error` is 16 bytes but `ErrorKind` behind it is not, and clippy measures the
+// `forge_core::Error` is 16 bytes but `ErrorKind` behind it is not, and clippy measures the
 // enum rather than the handle on some paths. The right fix is upstream in `error/mod.rs`; the
 // same allow already sits at the top of `gitea-core`'s `config` and `context` modules.
 #![allow(clippy::result_large_err)]
+
+// One source, two packages: this code is compiled once as the Forgejo package and once as
+// the Gitea package, and exactly one of the two features says which (each package's
+// Cargo.toml turns its own on by default).
+#[cfg(all(feature = "forgejo", feature = "gitea"))]
+compile_error!("the `forgejo` and `gitea` features are mutually exclusive: enable exactly one");
+#[cfg(not(any(feature = "forgejo", feature = "gitea")))]
+compile_error!("enable exactly one of the `forgejo` and `gitea` features");
 
 pub mod api;
 pub mod cmd;
@@ -53,11 +61,11 @@ Choose a command:
 ///
 /// A re-export of the constant `cargo xtask codegen` emits into `gitea-client`, so the version
 /// in `gea --version` and in the `User-Agent` is the same value that stamped the generated
-/// tree. It used to be parsed out of an `include_str!` of `spec/lock.toml`, which only worked
+/// tree. It used to be parsed out of an `include_str!` of `spec/gitea/lock.toml`, which only worked
 /// because this crate is `publish = false` — `cargo package` drops files outside the package
 /// root, so the same trick in a published crate would break the publish.
 pub fn spec_version() -> &'static str {
-    gitea_client::SPEC_VERSION
+    forge_client::SPEC_VERSION
 }
 
 /// `gea 0.1.2 (Gitea API 1.27.3)` — the version string both parse phases hand to clap.
@@ -69,7 +77,7 @@ pub fn version_string() -> String {
 mod tests {
     /// Bug this prevents: `--version` reporting an API version that is not the one the client
     /// was generated against. The value now comes from the generator rather than from a parse
-    /// of `spec/lock.toml`, so the failure mode is a stale regenerate, not a stale parser.
+    /// of `spec/gitea/lock.toml`, so the failure mode is a stale regenerate, not a stale parser.
     #[test]
     fn the_spec_version_comes_from_the_generated_client() {
         let v = super::spec_version();

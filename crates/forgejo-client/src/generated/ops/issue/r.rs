@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `issue` operations: `r`.
-use forgejo_core::Result;
-use forgejo_core::http::{Request, encode};
+use forge_core::Result;
+use forge_core::http::{Request, encode};
 impl super::Issue<'_> {
     /// Unblock the issue given in the body by the issue in path
     ///
@@ -16,8 +16,8 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-        body: &forgejo_model::IssueMeta,
-    ) -> Result<forgejo_model::Issue> {
+        body: &forge_model::IssueMeta,
+    ) -> Result<forge_model::Issue> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/blocks",
             encode::seg(owner),
@@ -36,8 +36,8 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-        body: &forgejo_model::IssueMeta,
-    ) -> Result<forgejo_model::Issue> {
+        body: &forge_model::IssueMeta,
+    ) -> Result<forge_model::Issue> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/dependencies",
             encode::seg(owner),
@@ -57,7 +57,7 @@ impl super::Issue<'_> {
         repo: &str,
         index: i64,
         identifier: &str,
-        body: &forgejo_model::DeleteLabelsOption,
+        body: &forge_model::DeleteLabelsOption,
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/labels/{}",
@@ -78,8 +78,8 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-        body: &forgejo_model::IssueLabelsOption,
-    ) -> Result<Vec<forgejo_model::Label>> {
+        body: &forge_model::IssueLabelsOption,
+    ) -> Result<Vec<forge_model::Label>> {
         let req = Request::put(format!(
             "/repos/{}/{}/issues/{}/labels",
             encode::seg(owner),
@@ -88,7 +88,7 @@ impl super::Issue<'_> {
         ))
         .scope("write:issue")
         .json_body(body)?;
-        Ok(self.client.json::<Option<Vec<forgejo_model::Label>>>(req).await?.unwrap_or_default())
+        Ok(self.client.json::<Option<Vec<forge_model::Label>>>(req).await?.unwrap_or_default())
     }
     /// Reset a tracked time of an issue
     ///

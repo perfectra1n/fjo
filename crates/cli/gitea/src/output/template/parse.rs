@@ -20,7 +20,7 @@
 use serde_json::Value;
 
 use super::lex::{Item, Token, lex, template_err};
-use gitea_core::Error;
+use forge_core::Error;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Node {
@@ -332,7 +332,7 @@ fn describe(e: &Expr) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gitea_core::ErrorKind;
+    use forge_core::ErrorKind;
 
     #[test]
     fn text_and_field() {

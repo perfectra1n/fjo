@@ -9,15 +9,23 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+# Exactly one forge per package. Both names are declared in both packages of a pair so
+# `cfg(feature = "...")` is a known cfg in the shared source; this package turns on
+# `forgejo` and src/lib.rs refuses to build with both or neither.
+default = ["forgejo"]
+forgejo = []
+gitea = []
+
 [[bin]]
 name = "fjo"
 path = "src/main.rs"
 
 [dependencies]
-forgejo-core.workspace = true
-forgejo-model.workspace = true
-forgejo-client.workspace = true
-fjo-raw.workspace = true
+forge_core = { package = "forgejo-core", version = "0.1.0", path = "../../forge-core/forgejo" }
+forge_model = { package = "forgejo-model", version = "0.1.0", path = "../../forgejo-model" }
+forge_client = { package = "forgejo-client", version = "0.1.0", path = "../../forgejo-client" }
+forge_raw = { package = "fjo-raw", version = "0.1.0", path = "../../forge-raw/forgejo" }
 
 clap.workspace = true
 clap_complete.workspace = true

@@ -24,12 +24,12 @@
 //! editing the title. That is surprising enough to be worth stating once, here, rather than in five
 //! places.
 
+use forge_client::Api;
+use forge_core::types::RepoSlug;
+use forge_core::types::ids::IssueIndex;
+use forge_core::{Error, ErrorKind, Result};
+use forge_model::PullRequest;
 use futures::StreamExt;
-use gitea_client::Api;
-use gitea_core::types::RepoSlug;
-use gitea_core::types::ids::IssueIndex;
-use gitea_core::{Error, ErrorKind, Result};
-use gitea_model::PullRequest;
 
 use crate::cmd::support;
 use crate::global::GlobalOpts;
@@ -127,7 +127,7 @@ pub fn parse_url(raw: &str) -> Option<(RepoSlug, IssueIndex)> {
 /// it anyway.
 async fn by_branch(api: &Api, slug: &RepoSlug, branch: &str) -> Result<PullRequest> {
     let mut candidates: Vec<PullRequest> = Vec::new();
-    let all = gitea_client::query::RepoListPullRequestsQuery::default().with_state("all");
+    let all = forge_client::query::RepoListPullRequestsQuery::default().with_state("all");
     let mut stream = api.repo().list_pull_requests(&slug.owner, &slug.name, &all).take(BRANCH_SCAN);
     while let Some(item) = stream.next().await {
         let pr = item?;
@@ -330,7 +330,7 @@ pub async fn milestone_id(api: &Api, slug: &RepoSlug, title: &str) -> Result<i64
     if let Ok(id) = title.parse::<i64>() {
         return Ok(id);
     }
-    let query = gitea_client::query::IssueGetMilestonesListQuery::default().with_state("all");
+    let query = forge_client::query::IssueGetMilestonesListQuery::default().with_state("all");
     let mut stream = api.issue().get_milestones_list(&slug.owner, &slug.name, &query);
     let mut titles: Vec<String> = Vec::new();
     while let Some(item) = stream.next().await {
@@ -365,7 +365,7 @@ pub fn emit_or(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gitea_model::{PrBranchInfo, StateType};
+    use forge_model::{PrBranchInfo, StateType};
 
     fn pr(number: i64, state: &str, merged: bool, head: &str) -> PullRequest {
         PullRequest {

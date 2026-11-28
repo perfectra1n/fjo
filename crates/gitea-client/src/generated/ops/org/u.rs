@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `org` operations: `u`.
-use gitea_core::Result;
-use gitea_core::http::{Request, encode};
+use forge_core::Result;
+use forge_core::http::{Request, encode};
 impl super::Org<'_> {
     /// Update Avatar
     ///
@@ -14,7 +14,7 @@ impl super::Org<'_> {
     pub async fn update_avatar(
         &self,
         org: &str,
-        body: &gitea_model::UpdateUserAvatarOption,
+        body: &forge_model::UpdateUserAvatarOption,
     ) -> Result<()> {
         let req = Request::post(format!("/orgs/{}/avatar", encode::seg(org)))
             .scope("write:organization")
@@ -28,8 +28,8 @@ impl super::Org<'_> {
         &self,
         org: &str,
         runner_id: &str,
-        body: &gitea_model::EditActionRunnerOption,
-    ) -> Result<gitea_model::ActionRunner> {
+        body: &forge_model::EditActionRunnerOption,
+    ) -> Result<forge_model::ActionRunner> {
         let req = Request::patch(format!(
             "/orgs/{}/actions/runners/{}",
             encode::seg(org),
@@ -46,7 +46,7 @@ impl super::Org<'_> {
         &self,
         org: &str,
         secretname: &str,
-        body: &gitea_model::CreateOrUpdateSecretOption,
+        body: &forge_model::CreateOrUpdateSecretOption,
     ) -> Result<()> {
         let req = Request::put(format!(
             "/orgs/{}/actions/secrets/{}",
@@ -64,7 +64,7 @@ impl super::Org<'_> {
         &self,
         org: &str,
         variablename: &str,
-        body: &gitea_model::UpdateVariableOption,
+        body: &forge_model::UpdateVariableOption,
     ) -> Result<()> {
         let req = Request::put(format!(
             "/orgs/{}/actions/variables/{}",

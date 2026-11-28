@@ -10,6 +10,20 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+# One source tree, two packages. This manifest and ../gitea/Cargo.toml both compile
+# ../src; what differs between the two builds is the feature below, and through it
+# `forge_core::identity` and every `#[cfg(feature = "...")]` in the source.
+[lib]
+path = "../src/lib.rs"
+
+[features]
+# Exactly one forge per package. Both names are declared in both packages of a pair so
+# `cfg(feature = "...")` is a known cfg in the shared source; this package turns on
+# `forgejo` and ../src/lib.rs refuses to build with both or neither.
+default = ["forgejo"]
+forgejo = []
+gitea = []
+
 # This crate deliberately does NOT depend on forgejo-model. The Forgejo error body is a
 # small hand-written struct here, so the two largest units in the workspace (this crate
 # and the generated models) compile in parallel.

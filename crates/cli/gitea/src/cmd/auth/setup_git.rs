@@ -8,7 +8,7 @@ use std::io::Write;
 use std::process::Command;
 
 use clap::Args as ClapArgs;
-use gitea_core::error::Result;
+use forge_core::error::Result;
 
 use super::common::{self, Setup};
 use crate::cmd::support;
@@ -127,10 +127,10 @@ fn helper_command() -> Result<String> {
     Ok(format!("!{path} auth git-credential"))
 }
 
-/// `git config --global` has no equivalent on [`gitea_core::context::GitCtx`], which exposes
+/// `git config --global` has no equivalent on [`forge_core::context::GitCtx`], which exposes
 /// the read paths plus a repository-*local* setter. Shelling out here is deliberate and narrow: it
 /// is a write to the user's own git configuration, not remote-URL parsing, which
-/// `docs/porcelain-conventions.md` reserves to `gitea_core::context`.
+/// `docs/porcelain-conventions.md` reserves to `forge_core::context`.
 fn run_git(args: &[String]) -> Result<()> {
     let out = Command::new("git").args(args).output().map_err(|e| {
         support::usage(format!("could not run git ({e}); it has to be installed for this to work"))

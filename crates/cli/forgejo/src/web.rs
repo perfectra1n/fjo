@@ -7,7 +7,7 @@
 //!
 //! # The session lifecycle lives here
 //!
-//! [`forgejo_core::web`] knows how to mint a session and how to recognise a lapsed one. It does
+//! [`forge_core::web`] knows how to mint a session and how to recognise a lapsed one. It does
 //! not know where credentials are stored or when to give up, because those are decisions about
 //! *this* process. So the loop is here:
 //!
@@ -23,11 +23,11 @@
 //! reason: a session used but not written down is one the next invocation has to mint again.
 
 use clap::{ArgMatches, Args as ClapArgs};
-use forgejo_core::ErrorKind;
-use forgejo_core::error::{Error, Result};
-use forgejo_core::http::Method;
-use forgejo_core::web::session;
-use forgejo_core::web::{Cookie, SESSION_COOKIE, WebBody, WebClient, WebCredential, WebResponse};
+use forge_core::ErrorKind;
+use forge_core::error::{Error, Result};
+use forge_core::http::Method;
+use forge_core::web::session;
+use forge_core::web::{Cookie, SESSION_COOKIE, WebBody, WebClient, WebCredential, WebResponse};
 
 use crate::api::fields::{self, Typing};
 use crate::global::GlobalOpts;

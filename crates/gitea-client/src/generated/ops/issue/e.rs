@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `issue` operations: `e`.
-use gitea_core::Result;
-use gitea_core::http::{Request, encode};
+use forge_core::Result;
+use forge_core::http::{Request, encode};
 impl super::Issue<'_> {
     /// Edit a comment
     ///
@@ -16,8 +16,8 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         id: i64,
-        body: &gitea_model::EditIssueCommentOption,
-    ) -> Result<gitea_model::Comment> {
+        body: &forge_model::EditIssueCommentOption,
+    ) -> Result<forge_model::Comment> {
         let req = Request::patch(format!(
             "/repos/{}/{}/issues/comments/{}",
             encode::seg(owner),
@@ -40,8 +40,8 @@ impl super::Issue<'_> {
         repo: &str,
         index: i32,
         id: i64,
-        body: &gitea_model::EditIssueCommentOption,
-    ) -> Result<gitea_model::Comment> {
+        body: &forge_model::EditIssueCommentOption,
+    ) -> Result<forge_model::Comment> {
         let req = Request::patch(format!(
             "/repos/{}/{}/issues/{}/comments/{}",
             encode::seg(owner),
@@ -63,8 +63,8 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-        body: &gitea_model::EditIssueOption,
-    ) -> Result<gitea_model::Issue> {
+        body: &forge_model::EditIssueOption,
+    ) -> Result<forge_model::Issue> {
         let req = Request::patch(format!(
             "/repos/{}/{}/issues/{}",
             encode::seg(owner),
@@ -84,8 +84,8 @@ impl super::Issue<'_> {
         repo: &str,
         index: i64,
         attachment_id: i64,
-        body: &gitea_model::EditAttachmentOptions,
-    ) -> Result<gitea_model::Attachment> {
+        body: &forge_model::EditAttachmentOptions,
+    ) -> Result<forge_model::Attachment> {
         let req = Request::patch(format!(
             "/repos/{}/{}/issues/{}/assets/{}",
             encode::seg(owner),
@@ -106,8 +106,8 @@ impl super::Issue<'_> {
         repo: &str,
         id: i64,
         attachment_id: i64,
-        body: &gitea_model::EditAttachmentOptions,
-    ) -> Result<gitea_model::Attachment> {
+        body: &forge_model::EditAttachmentOptions,
+    ) -> Result<forge_model::Attachment> {
         let req = Request::patch(format!(
             "/repos/{}/{}/issues/comments/{}/assets/{}",
             encode::seg(owner),
@@ -128,8 +128,8 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-        body: &gitea_model::EditDeadlineOption,
-    ) -> Result<gitea_model::IssueDeadline> {
+        body: &forge_model::EditDeadlineOption,
+    ) -> Result<forge_model::IssueDeadline> {
         let req = Request::post(format!(
             "/repos/{}/{}/issues/{}/deadline",
             encode::seg(owner),
@@ -148,8 +148,8 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         id: i64,
-        body: &gitea_model::EditLabelOption,
-    ) -> Result<gitea_model::Label> {
+        body: &forge_model::EditLabelOption,
+    ) -> Result<forge_model::Label> {
         let req = Request::patch(format!(
             "/repos/{}/{}/labels/{}",
             encode::seg(owner),
@@ -168,8 +168,8 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         id: &str,
-        body: &gitea_model::EditMilestoneOption,
-    ) -> Result<gitea_model::Milestone> {
+        body: &forge_model::EditMilestoneOption,
+    ) -> Result<forge_model::Milestone> {
         let req = Request::patch(format!(
             "/repos/{}/{}/milestones/{}",
             encode::seg(owner),

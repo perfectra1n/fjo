@@ -19,10 +19,10 @@
 //! have — depending on which directory you are standing in — is a way to miss things.
 
 use clap::{Args as ClapArgs, Subcommand};
+use forge_client::{Api, query};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_model::NotificationThread;
 use futures::{StreamExt, TryStreamExt};
-use gitea_client::{Api, query};
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_model::NotificationThread;
 
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
@@ -290,10 +290,10 @@ fn encode_failed(e: serde_json::Error) -> Error {
 mod tests {
     use super::*;
     use crate::output::Term;
-    use gitea_core::http::transport::Canned;
-    use gitea_core::http::{Auth, Client, FakeTransport, RetryPolicy};
-    use gitea_core::types::RepoRef;
-    use gitea_model::{NotificationSubject, Repository};
+    use forge_core::http::transport::Canned;
+    use forge_core::http::{Auth, Client, FakeTransport, RetryPolicy};
+    use forge_core::types::RepoRef;
+    use forge_model::{NotificationSubject, Repository};
     use std::sync::Arc;
 
     fn api_for(fake: Arc<FakeTransport>) -> Api {

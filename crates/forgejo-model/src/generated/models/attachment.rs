@@ -6,8 +6,8 @@
 
 //! `Attachment`, as declared in the Forgejo API specification.
 use crate::generated::AttachmentType;
-use forgejo_core::types::Timestamp;
-use forgejo_core::types::ids::AttachmentId;
+use forge_core::types::Timestamp;
+use forge_core::types::ids::AttachmentId;
 use serde::{Deserialize, Serialize};
 /// Attachment a generic attachment
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -18,7 +18,7 @@ pub struct Attachment {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created_at: Option<Timestamp>,
     #[serde(default, deserialize_with = "crate::de::null_as_default")]

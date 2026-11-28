@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `run` — Actions runs.
-use forgejo_core::Result;
-use forgejo_core::http::{Client, ItemStream, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{Client, ItemStream, PageInfo, Paging, Request, encode};
 /// Actions runs.
 ///
 /// Obtain one from `Api::run`, or wrap a bare `Client` with `Run::new`.
@@ -36,7 +36,7 @@ impl<'a> Run<'a> {
         repo: &str,
         run_id: i64,
         query: &crate::query::ListActionRunArtifactsQuery,
-    ) -> ItemStream<forgejo_model::ActionArtifact> {
+    ) -> ItemStream<forge_model::ActionArtifact> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -65,7 +65,7 @@ impl<'a> Run<'a> {
         run_id: i64,
         query: &crate::query::ListActionRunArtifactsQuery,
         paging: Paging,
-    ) -> Result<(Vec<forgejo_model::ActionArtifact>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::ActionArtifact>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -118,7 +118,7 @@ impl<'a> Run<'a> {
         owner: &str,
         repo: &str,
         run_id: i64,
-    ) -> Result<Vec<forgejo_model::ActionRunJob>> {
+    ) -> Result<Vec<forge_model::ActionRunJob>> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/runs/{}/jobs",
             encode::seg(owner),
@@ -128,7 +128,7 @@ impl<'a> Run<'a> {
         .scope("read:repository");
         Ok(self
             .client
-            .json::<Option<Vec<forgejo_model::ActionRunJob>>>(req)
+            .json::<Option<Vec<forge_model::ActionRunJob>>>(req)
             .await?
             .unwrap_or_default())
     }
@@ -140,7 +140,7 @@ impl<'a> Run<'a> {
         owner: &str,
         repo: &str,
         query: &crate::query::ListActionRunsQuery,
-    ) -> Result<forgejo_model::ListActionRunResponse> {
+    ) -> Result<forge_model::ListActionRunResponse> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/actions/runs",
@@ -174,7 +174,7 @@ impl<'a> Run<'a> {
         owner: &str,
         repo: &str,
         run_id: i64,
-    ) -> Result<forgejo_model::ActionRun> {
+    ) -> Result<forge_model::ActionRun> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/runs/{}",
             encode::seg(owner),

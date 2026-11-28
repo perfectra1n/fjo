@@ -6,7 +6,7 @@
 
 //! `EditMilestoneOption`, as declared in the Gitea API specification.
 use crate::generated::StateType;
-use gitea_core::types::Timestamp;
+use forge_core::types::Timestamp;
 use serde::{Deserialize, Serialize};
 /// EditMilestoneOption options for editing a milestone
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -19,7 +19,7 @@ pub struct EditMilestoneOption {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub due_on: Option<Timestamp>,
     /// State indicates the updated state of the milestone

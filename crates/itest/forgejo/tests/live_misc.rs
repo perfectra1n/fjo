@@ -16,13 +16,13 @@
 //! * `activitypubPerson`, `activitypubPersonFeed`, `activitypubRepository` and the two activity
 //!   reads answer `request signature verification failed`. Forgejo demands an HTTP-signed request
 //!   even for a `GET`, so they need exactly the second-instance topology the five inbox/outbox
-//!   `POST`s need. They are recorded in `spec/live-coverage.toml`, and the test at the end of
+//!   `POST`s need. They are recorded in `spec/forgejo/live-coverage.toml`, and the test at the end of
 //!   this file asserts the refusal so the finding is executable rather than a note in a file.
 //!
 //! `/nodeinfo` belongs on that list with the ActivityPub routes, which is not obvious: without
 //! `[federation] ENABLED` it answers the router's bare `404 page not found` before any handler
 //! runs, exactly as `/activitypub/*` does. Since federation cannot be switched on for the shared
-//! instance — it breaks starring, see `FEDERATION_ENV` in `crates/fjo-itest/src/lib.rs` — the one
+//! instance — it breaks starring, see `FEDERATION_ENV` in `crates/itest/forgejo/src/lib.rs` — the one
 //! test that needs it takes [`fjo_itest::federated`]'s second container instead. Everything else
 //! here runs on the shared instance, where `[quota] ENABLED` is the switch this file depends on.
 
@@ -413,7 +413,7 @@ fn every_template_catalogue_lists_names_that_can_be_fetched_back_by_name() {
 }
 
 /// `/version`, `/signing-key.gpg` and `/signing-key.ssh` — three operations that between them
-/// exercise every non-JSON exit in `crates/fjo/src/raw.rs`.
+/// exercise every non-JSON exit in `crates/cli/forgejo/src/raw.rs`.
 ///
 /// `getSigningKey` is `Produces::Text`, so its output is written through the plain-text path
 /// rather than the JSON one; a default container has no GPG signing key, so the correct answer
@@ -462,7 +462,7 @@ fn the_version_and_signing_key_endpoints_answer_outside_json() {
 /// # Why `render-markdown-raw` is asserted more weakly than the other two
 ///
 /// Its request body is `text/plain`, and `fjo raw` has no way to send one. `--body-file` runs
-/// every body through `serde_json::from_str` (`crates/fjo-raw/src/bodyfile.rs`), the plan
+/// every body through `serde_json::from_str` (`crates/forge-raw/src/bodyfile.rs`), the plan
 /// carries a `serde_json::Value`, and the serializer emits JSON regardless of the declared
 /// content type. So the only body reachable from the command line is a **JSON-encoded string**:
 /// `--body-file` holding `"# x"` sends the five bytes `"# x"` — quotes included — under
@@ -1190,7 +1190,7 @@ fn the_quota_lifecycle_creates_a_rule_attaches_it_to_a_group_and_takes_it_all_ap
 /// on Forgejo's wording.
 ///
 /// No `cover!` for those five: nothing about the response body was proven, so claiming them would
-/// be claiming a round trip that did not happen. `spec/live-coverage.toml` records them with the
+/// be claiming a round trip that did not happen. `spec/forgejo/live-coverage.toml` records them with the
 /// second-instance topology that would unblock them, and the assertion below is what stops that
 /// exemption from rotting — the day a signed request becomes possible, this test fails and says
 /// so.

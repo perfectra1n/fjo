@@ -23,9 +23,9 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
-use forgejo_core::ErrorKind;
-use forgejo_core::error::{CallbackFailure, Error, Result};
-use forgejo_core::http::encode;
+use forge_core::ErrorKind;
+use forge_core::error::{CallbackFailure, Error, Result};
+use forge_core::http::encode;
 
 /// How long a single connection may take to send its request line. A browser sends it
 /// immediately; anything slower is a scanner or a half-open socket, and must not be allowed to

@@ -1,6 +1,6 @@
 //! `cargo xtask itest` — run the integration suite against a real Gitea.
 //!
-//! The container lifecycle deliberately lives in `crates/gea-itest`, not here: the tests
+//! The container lifecycle deliberately lives in `crates/itest/gitea`, not here: the tests
 //! themselves need to boot, reap and inspect instances, and duplicating that in the generator
 //! crate would mean two implementations drifting apart. This subcommand's whole job is to run
 //! `cargo test` with the right environment, and to make a skip impossible.
@@ -88,7 +88,7 @@ pub fn run(root: &Path, opts: Options) -> Result<()> {
     }
 
     // Coverage is recorded by the tests themselves, into one journal per process (see
-    // crates/gea-itest/src/coverage.rs). Stale journals are cleared first: a previous run's
+    // crates/itest/gitea/src/coverage.rs). Stale journals are cleared first: a previous run's
     // records would otherwise make a suite that has since stopped driving an operation keep
     // looking covered, which is the one direction this measurement must not drift.
     let coverage_dir = coverage_dir(root)?;

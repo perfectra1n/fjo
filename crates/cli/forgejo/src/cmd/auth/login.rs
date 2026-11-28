@@ -3,9 +3,9 @@
 use std::io::{Read, Write};
 
 use clap::Args as ClapArgs;
-use forgejo_core::config::{HostEntry, HostKey};
-use forgejo_core::error::{Result, TokenSource};
-use forgejo_core::types::Scope;
+use forge_core::config::{HostEntry, HostKey};
+use forge_core::error::{Result, TokenSource};
+use forge_core::types::Scope;
 
 use super::common::{self, Setup};
 use super::{web_login, web_password};
@@ -173,7 +173,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         {
             // Not fatal: the token is valid and we know whose it is. Silence would be worse —
             // the user would later wonder why `--login` names an account that is not there.
-            common::warn(&forgejo_core::ErrorKind::Usage(format!(
+            common::warn(&forge_core::ErrorKind::Usage(format!(
                 "--login {asked} was ignored: this token belongs to {}, and a token is always \
                  filed under the account it actually authenticates as",
                 me.login

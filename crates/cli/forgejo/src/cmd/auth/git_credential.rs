@@ -20,8 +20,8 @@
 use std::io::{BufRead, Write};
 
 use clap::Args as ClapArgs;
-use forgejo_core::Result;
-use forgejo_core::config::HostKey;
+use forge_core::Result;
+use forge_core::config::HostKey;
 
 use super::common::{self, Setup};
 use crate::global::GlobalOpts;
@@ -102,7 +102,7 @@ fn read_request(input: &mut dyn BufRead) -> Result<Request> {
 
 /// The credential for the host git is asking about, or `None`.
 ///
-/// Longest-prefix matching through [`forgejo_core::config::Hosts::match_prefix`] rather than a
+/// Longest-prefix matching through [`forge_core::config::Hosts::match_prefix`] rather than a
 /// bare hostname lookup, because two Forgejo instances can sit behind one authority at different
 /// path prefixes — the case `setup-git` enables `credential.useHttpPath` for. Matching on the
 /// authority alone would hand instance A's token to instance B.

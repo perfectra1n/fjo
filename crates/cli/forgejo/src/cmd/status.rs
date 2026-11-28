@@ -14,7 +14,7 @@
 //!
 //! Not laziness, and not a preference for untyped code. Forgejo 16.0.4 sends
 //! `"assignees": null` for an unassigned issue, while the generated
-//! `forgejo_model::Issue::assignees` is a `Vec<User>` carrying only `#[serde(default)]` — and
+//! `forge_model::Issue::assignees` is a `Vec<User>` carrying only `#[serde(default)]` — and
 //! `serde`'s `default` fills in a *missing* field, not an explicit `null`. So
 //! `Issue::search_issues_page` fails to decode against a real instance the moment any result is
 //! unassigned:
@@ -34,8 +34,8 @@
 use std::io::Write;
 
 use clap::Args as ClapArgs;
-use forgejo_core::Result;
-use forgejo_core::http::{Client, Request};
+use forge_core::Result;
+use forge_core::http::{Client, Request};
 use serde_json::{Value, json};
 
 use crate::api::paginate;
@@ -195,12 +195,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 ///
 /// Each section goes through [`paginate::walk`] rather than one plain request, because Forgejo
 /// silently clamps `limit` to `max_response_items` (50 by default): asking for `--limit 200` and
-/// stopping at the first short page is the data-loss bug `forgejo_core::http::paginate` documents at
+/// stopping at the first short page is the data-loss bug `forge_core::http::paginate` documents at
 /// length.
 /// Takes a bare [`Client`] rather than the [`crate::runtime::Runtime`] it comes from, so a
 /// `FakeTransport` test can assert the four requests this builds without a network or a config file.
 async fn fetch(client: &Client, org: Option<&str>, limit: usize) -> Result<Dashboard> {
-    use forgejo_client::query::{IssueSearchIssuesQuery, NotifyGetListQuery};
+    use forge_client::query::{IssueSearchIssuesQuery, NotifyGetListQuery};
 
     let search = |q: IssueSearchIssuesQuery| {
         let mut q = q.with_state("open");

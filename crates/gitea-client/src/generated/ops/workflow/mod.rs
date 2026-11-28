@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `workflow` — Actions workflows.
-use gitea_core::Result;
-use gitea_core::http::{Client, Request, encode};
+use forge_core::Result;
+use forge_core::http::{Client, Request, encode};
 /// Actions workflows.
 ///
 /// Obtain one from `Api::workflow`, or wrap a bare `Client` with `Workflow::new`.
@@ -40,9 +40,9 @@ impl<'a> Workflow<'a> {
         owner: &str,
         repo: &str,
         workflow_id: &str,
-        body: &gitea_model::CreateActionWorkflowDispatch,
+        body: &forge_model::CreateActionWorkflowDispatch,
         query: &crate::query::ActionsDispatchWorkflowQuery,
-    ) -> Result<gitea_model::RunDetails> {
+    ) -> Result<forge_model::RunDetails> {
         let req = query.apply(
             Request::post(format!(
                 "/repos/{}/{}/actions/workflows/{}/dispatches",
@@ -75,7 +75,7 @@ impl<'a> Workflow<'a> {
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<gitea_model::ActionWorkflowResponse> {
+    ) -> Result<forge_model::ActionWorkflowResponse> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/workflows",
             encode::seg(owner),
@@ -93,7 +93,7 @@ impl<'a> Workflow<'a> {
         repo: &str,
         workflow_id: &str,
         query: &crate::query::ActionsListWorkflowRunsQuery,
-    ) -> Result<gitea_model::ActionWorkflowRunsResponse> {
+    ) -> Result<forge_model::ActionWorkflowRunsResponse> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/actions/workflows/{}/runs",
@@ -113,7 +113,7 @@ impl<'a> Workflow<'a> {
         owner: &str,
         repo: &str,
         workflow_id: &str,
-    ) -> Result<gitea_model::ActionWorkflow> {
+    ) -> Result<forge_model::ActionWorkflow> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/workflows/{}",
             encode::seg(owner),

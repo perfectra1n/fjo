@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `DeleteLabelsOption`, as declared in the Forgejo API specification.
-use forgejo_core::types::Timestamp;
+use forge_core::types::Timestamp;
 use serde::{Deserialize, Serialize};
 /// DeleteLabelOption options for deleting a label
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -14,7 +14,7 @@ pub struct DeleteLabelsOption {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub updated_at: Option<Timestamp>,
 }

@@ -18,7 +18,7 @@ use std::io::Write;
 
 use clap::builder::PossibleValue;
 use clap::{Args as ClapArgs, Command, Subcommand, ValueEnum};
-use forgejo_core::Result;
+use forge_core::Result;
 
 use crate::cmd::support;
 use crate::global::GlobalOpts;
@@ -128,7 +128,7 @@ fn raw_group_stubs() -> Command {
                 .about("Find an operation by keyword")
                 .arg(clap::Arg::new("terms").num_args(1..)),
         );
-    for group in forgejo_client::meta::GROUPS {
+    for group in forge_client::meta::GROUPS {
         raw = raw.subcommand(Command::new(group.name).about(group.about));
     }
     raw

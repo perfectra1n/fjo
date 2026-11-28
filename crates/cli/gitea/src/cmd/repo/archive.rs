@@ -8,8 +8,8 @@
 //! "proceed because nobody was watching".
 
 use clap::Args as ClapArgs;
-use gitea_core::Result;
-use gitea_core::types::RepoSlug;
+use forge_core::Result;
+use forge_core::types::RepoSlug;
 
 use super::edit::patch_repo;
 use crate::cmd::support;
@@ -66,9 +66,9 @@ pub fn run(globals: &GlobalOpts, args: &Args, archived: bool) -> Result<()> {
 
         // `archived` and nothing else: every other field of `EditRepoOption` stays `None` and is
         // skipped on serialisation, so the two dozen settings nobody mentioned are not rewritten.
-        let body = gitea_model::EditRepoOption {
+        let body = forge_model::EditRepoOption {
             archived: Some(archived),
-            ..gitea_model::EditRepoOption::default()
+            ..forge_model::EditRepoOption::default()
         };
         patch_repo(&rt, &api, &slug, &body).await?;
         support::note(rt.term(), &format!("{verb} {slug}"));
@@ -98,13 +98,13 @@ fn confirm_delete(rt: &Runtime, slug: &RepoSlug, yes: bool) -> Result<()> {
         return Ok(());
     }
     if !support::can_prompt(rt) {
-        return Err(gitea_core::Error::new(gitea_core::ErrorKind::Usage(format!(
+        return Err(forge_core::Error::new(forge_core::ErrorKind::Usage(format!(
             "deleting {slug} cannot be undone, and there is no terminal to confirm on; pass --yes"
         ))));
     }
     let typed = support::interact::ask(&format!("Type {slug} to confirm deletion"), None)?;
     if typed.trim() != slug.to_string() {
-        return Err(gitea_core::Error::new(gitea_core::ErrorKind::Cancelled));
+        return Err(forge_core::Error::new(forge_core::ErrorKind::Cancelled));
     }
     Ok(())
 }

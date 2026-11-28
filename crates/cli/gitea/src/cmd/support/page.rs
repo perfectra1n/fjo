@@ -1,8 +1,8 @@
 //! Limits, draining, and the `Showing N of M` banner.
 
+use forge_core::error::Result;
+use forge_core::http::{ItemStream, PageInfo, Paging};
 use futures::StreamExt;
-use gitea_core::error::Result;
-use gitea_core::http::{ItemStream, PageInfo, Paging};
 
 use crate::global::GlobalOpts;
 
@@ -182,7 +182,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_probe_costs_the_total_and_nothing_else() {
         let refused = |_p: Paging| {
-            std::future::ready(Err(gitea_core::error::Error::new(gitea_core::ErrorKind::Usage(
+            std::future::ready(Err(forge_core::error::Error::new(forge_core::ErrorKind::Usage(
                 "no".to_owned(),
             ))))
         };

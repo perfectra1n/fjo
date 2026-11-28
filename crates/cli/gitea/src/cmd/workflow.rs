@@ -34,11 +34,11 @@ pub(crate) mod yaml;
 use std::collections::BTreeMap;
 
 use clap::{Args as ClapArgs, Subcommand};
+use forge_client::{Api, query};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::types::RepoSlug;
+use forge_model::ContentsResponse;
 use futures::{StreamExt, TryStreamExt};
-use gitea_client::{Api, query};
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::types::RepoSlug;
-use gitea_model::ContentsResponse;
 use serde_json::Value;
 
 use crate::api::fields::{self, Typing};
@@ -64,7 +64,7 @@ const WORKFLOW_DIRS: [&str; 2] = [".gitea/workflows", ".github/workflows"];
 /// How many workflow files [`list`] reads at once.
 ///
 /// Bounded rather than "all of them at once": an unbounded burst against a self-hosted instance
-/// behind a reverse proxy trips its rate limit, and `gitea_core::http`'s retry layer then spends
+/// behind a reverse proxy trips its rate limit, and `forge_core::http`'s retry layer then spends
 /// back in backoff everything the concurrency bought. Six is enough to hide the round trip of the
 /// handful of workflows a repository has.
 const READ_CONCURRENCY: usize = 6;
@@ -324,7 +324,7 @@ async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunArgs)
         None => default_ref(rt, api, &slug).await?,
     };
 
-    let body = gitea_model::CreateActionWorkflowDispatch {
+    let body = forge_model::CreateActionWorkflowDispatch {
         inputs: Some(inputs.clone()),
         r#ref: git_ref.clone(),
     };
@@ -354,8 +354,8 @@ async fn send_dispatch(
     api: &Api,
     slug: &RepoSlug,
     filename: &str,
-    body: &gitea_model::CreateActionWorkflowDispatch,
-) -> Result<gitea_model::RunDetails> {
+    body: &forge_model::CreateActionWorkflowDispatch,
+) -> Result<forge_model::RunDetails> {
     let q = query::ActionsDispatchWorkflowQuery {
         return_run_details: Some(true),
         ..Default::default()
@@ -754,8 +754,8 @@ fn encode_failed(e: serde_json::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gitea_core::http::transport::Canned;
-    use gitea_core::http::{Auth, Client, FakeTransport, RetryPolicy};
+    use forge_core::http::transport::Canned;
+    use forge_core::http::{Auth, Client, FakeTransport, RetryPolicy};
     use std::sync::Arc;
 
     fn api_for(fake: Arc<FakeTransport>) -> Api {
@@ -856,7 +856,7 @@ mod tests {
     /// wrong is a plausible-looking table with each row's `DISPATCH`/`RUNS-ON` columns taken from
     /// a different file. That half cannot fail here — `FakeTransport` resolves without ever
     /// returning `Pending`, so even `buffer_unordered` comes back in order (the same caveat
-    /// `gitea_core::capabilities`' own concurrency test records) — and it is written down so
+    /// `forge_core::capabilities`' own concurrency test records) — and it is written down so
     /// that the pairing is at least stated where the code that must preserve it can be read.
     #[tokio::test]
     async fn every_workflow_file_is_read_once_and_the_bodies_stay_in_path_order() {
@@ -942,7 +942,7 @@ on: push
         let api = api_for(fake.clone());
         let inputs =
             collect_inputs(&run_args(&["environment=staging"], &["verbose=true"], None)).unwrap();
-        let body = gitea_model::CreateActionWorkflowDispatch {
+        let body = forge_model::CreateActionWorkflowDispatch {
             inputs: Some(inputs),
             r#ref: "main".into(),
         };

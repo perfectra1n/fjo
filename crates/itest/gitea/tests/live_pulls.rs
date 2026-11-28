@@ -229,7 +229,7 @@ fn creating_a_pull_request_attaches_the_label_and_the_reviewer_it_was_given() {
 /// The whole write side of a pull request's life, each step read back from the server.
 ///
 /// Two things here are only observable against a real instance. `gea pr edit` builds its patch body
-/// by hand because [`gitea_model::EditPullRequestOption`] cannot express an absent field — its
+/// by hand because [`forge_model::EditPullRequestOption`] cannot express an absent field — its
 /// `labels: Vec<i64>` serialises to `[]`, which Gitea reads as *remove every label* — so an edit
 /// of the title alone must leave the labels alone, and only the server can say whether it did.
 /// And `pr close -c` posts the comment *before* the close, so that a failed close never loses the

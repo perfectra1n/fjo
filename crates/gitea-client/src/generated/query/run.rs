@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! Query-parameter structs for `run`.
-use gitea_core::http::Request;
+use forge_core::http::Request;
 /// Query parameters for `getArtifactsOfRun`.
 ///
 /// `GET /repos/{owner}/{repo}/actions/runs/{run}/artifacts`.

@@ -14,7 +14,7 @@
 //! # Which topic was rejected
 //!
 //! Forgejo validates topic names and answers a bad one with `422` and an
-//! `{"invalidTopics": […], "message": "…"}` body. `forgejo_core::error::classify` now harvests
+//! `{"invalidTopics": […], "message": "…"}` body. `forge_core::error::classify` now harvests
 //! `invalidTopics` alongside the `message`, so the server's own 422 does name the offending
 //! values — reachable today through `fjo raw repo update-topics`.
 //!
@@ -38,17 +38,17 @@
 //! # The refusal is a usage error, not a validation error
 //!
 //! Because the check happens here, **no request is made** — so this must not borrow
-//! [`forgejo_core::ErrorKind::Validation`], whose renderer states "(HTTP 422)" and "the request reached the
+//! [`forge_core::ErrorKind::Validation`], whose renderer states "(HTTP 422)" and "the request reached the
 //! server and its contents were rejected". Both sentences would be false, and an error that
 //! misdescribes what just happened sends the reader to the server's logs to look for a request
-//! that was never sent. It is a [`forgejo_core::ErrorKind::Usage`] — the command line named something the
+//! that was never sent. It is a [`forge_core::ErrorKind::Usage`] — the command line named something the
 //! command cannot use — which is also what the sibling [`MAX_TOPICS`] check already returns.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
-use forgejo_client::forgejo_model::RepoTopicOptions;
-use forgejo_core::error::Result;
-use forgejo_core::types::RepoSlug;
+use forge_client::Api;
+use forge_client::forge_model::RepoTopicOptions;
+use forge_core::error::Result;
+use forge_core::types::RepoSlug;
 
 use crate::cmd::support::{self, Emit, Json};
 use crate::global::GlobalOpts;
@@ -170,7 +170,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 /// The repository's topics, as the API returns them.
 async fn fetch(api: &Api, slug: &RepoSlug) -> Result<Vec<String>> {
-    let q = forgejo_client::query::RepoListTopicsQuery::default();
+    let q = forge_client::query::RepoListTopicsQuery::default();
     Ok(api.repo().list_topics(&slug.owner, &slug.name, &q).await?.topics)
 }
 
@@ -259,8 +259,8 @@ fn plural_count(n: usize) -> String {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
-    use forgejo_core::http::FakeTransport;
-    use forgejo_core::http::transport::Canned;
+    use forge_core::http::FakeTransport;
+    use forge_core::http::transport::Canned;
     use std::sync::Arc;
 
     /// The bug this exists to prevent: reporting a bad topic without saying which of the names
@@ -288,14 +288,14 @@ mod tests {
     fn a_client_side_refusal_claims_no_http_round_trip() {
         let e = normalize(&["not a topic".to_owned()]).unwrap_err();
         assert!(
-            matches!(&*e.kind, forgejo_core::ErrorKind::Usage(_)),
+            matches!(&*e.kind, forge_core::ErrorKind::Usage(_)),
             "a check that sends nothing must not be a server-side Validation: {:?}",
             e.kind
         );
         assert_eq!(e.exit_code(), 2, "a bad command line is exit 2");
 
         let rendered =
-            forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
+            forge_core::error::render::render(&e, forge_core::error::render::Color::Never);
         for lie in ["422", "reached the server"] {
             assert!(!rendered.contains(lie), "{lie:?} is not true of this error:\n{rendered}");
         }

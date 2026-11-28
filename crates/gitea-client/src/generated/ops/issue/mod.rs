@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `issue` — Issues, comments, labels, milestones, reactions and tracked time.
-use gitea_core::http::Client;
+use forge_core::http::Client;
 mod a;
 mod c;
 mod d;

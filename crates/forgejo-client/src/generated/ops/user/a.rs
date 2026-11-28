@@ -5,17 +5,17 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `user` operations: `a`.
-use forgejo_core::Result;
-use forgejo_core::http::Request;
+use forge_core::Result;
+use forge_core::http::Request;
 impl super::User<'_> {
     /// Add an email addresses to the current user's account
     ///
     /// `POST /user/emails` — needs the `write:user` token scope.
     pub async fn add_email(
         &self,
-        body: &forgejo_model::CreateEmailOption,
-    ) -> Result<Vec<forgejo_model::Email>> {
+        body: &forge_model::CreateEmailOption,
+    ) -> Result<Vec<forge_model::Email>> {
         let req = Request::post("/user/emails").scope("write:user").json_body(body)?;
-        Ok(self.client.json::<Option<Vec<forgejo_model::Email>>>(req).await?.unwrap_or_default())
+        Ok(self.client.json::<Option<Vec<forge_model::Email>>>(req).await?.unwrap_or_default())
     }
 }

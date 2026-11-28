@@ -24,12 +24,12 @@
 //! sends only the keys it was given. See `admin/user.rs` for the full argument.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
-use forgejo_client::forgejo_model::{
+use forge_client::Api;
+use forge_client::forge_model::{
     CreateQuotaGroupOptions, CreateQuotaRuleOptions, QuotaGroup, QuotaRuleInfo,
 };
-use forgejo_core::error::Result;
-use forgejo_core::http::{Request, encode};
+use forge_core::error::Result;
+use forge_core::http::{Request, encode};
 use serde_json::{Map, Value};
 
 use crate::cmd::support::{self, Emit};
@@ -409,9 +409,9 @@ fn group_detail(table: &mut Table, g: &QuotaGroup) {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
-    use forgejo_client::forgejo_model::EditQuotaRuleOptions;
-    use forgejo_core::http::FakeTransport;
-    use forgejo_core::http::transport::Canned;
+    use forge_client::forge_model::EditQuotaRuleOptions;
+    use forge_core::http::FakeTransport;
+    use forge_core::http::transport::Canned;
     use std::sync::Arc;
 
     fn emit_to<'a>(buf: &'a mut Vec<u8>, globals: &GlobalOpts) -> Emit<'a> {

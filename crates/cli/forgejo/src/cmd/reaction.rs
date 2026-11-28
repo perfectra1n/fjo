@@ -23,12 +23,12 @@
 //! pull request numbered 42 too.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
-use forgejo_client::forgejo_model::{EditReactionOption, Reaction};
-use forgejo_core::error::Result;
-use forgejo_core::http::Paging;
-use forgejo_core::types::RepoSlug;
-use forgejo_core::types::ids::{CommentId, IssueIndex};
+use forge_client::Api;
+use forge_client::forge_model::{EditReactionOption, Reaction};
+use forge_core::error::Result;
+use forge_core::http::Paging;
+use forge_core::types::RepoSlug;
+use forge_core::types::ids::{CommentId, IssueIndex};
 
 use crate::cmd::support::{self, Emit, Json};
 use crate::global::GlobalOpts;
@@ -182,7 +182,7 @@ async fn list(
     match on {
         On::Issue(index) => {
             let cap = support::item_cap(globals);
-            let q = forgejo_client::query::IssueGetIssueReactionsQuery::default();
+            let q = forge_client::query::IssueGetIssueReactionsQuery::default();
             if globals.paginate {
                 let items = support::drain(
                     api.issue().get_issue_reactions(&slug.owner, &slug.name, index.get(), &q),
@@ -240,8 +240,8 @@ async fn remove(api: &Api, slug: &RepoSlug, on: On, body: &EditReactionOption) -
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
-    use forgejo_core::http::FakeTransport;
-    use forgejo_core::http::transport::Canned;
+    use forge_core::http::FakeTransport;
+    use forge_core::http::transport::Canned;
     use std::sync::Arc;
 
     fn slug() -> RepoSlug {

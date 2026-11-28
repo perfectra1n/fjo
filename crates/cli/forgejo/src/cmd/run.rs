@@ -42,11 +42,11 @@
 //! `run_ref.rs` for both.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::{Api, query};
-use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_core::types::RepoSlug;
-use forgejo_core::types::ids::JobId;
-use forgejo_model::{ActionRun, ActionRunJob, ActionRunner};
+use forge_client::{Api, query};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::types::RepoSlug;
+use forge_core::types::ids::JobId;
+use forge_model::{ActionRun, ActionRunJob, ActionRunner};
 use futures::{StreamExt, TryStreamExt};
 
 use crate::global::GlobalOpts;
@@ -67,7 +67,7 @@ const STATUSES: &[&str] =
 ///
 /// Bounded rather than "one per job": a matrix build has dozens of jobs, and an unbounded burst
 /// against a self-hosted instance behind a reverse proxy trips its rate limit — after which
-/// `forgejo_core::http`'s retry layer spends the whole win back in backoff.
+/// `forge_core::http`'s retry layer spends the whole win back in backoff.
 pub(crate) const LOG_CONCURRENCY: usize = 6;
 
 /// The field tables `--json` validates against, shared with `fjo ci`.
@@ -355,7 +355,7 @@ async fn fetch_runs(
     slug: &RepoSlug,
     args: &ListArgs,
     limit: usize,
-) -> Result<forgejo_model::ListActionRunResponse> {
+) -> Result<forge_model::ListActionRunResponse> {
     let mut q = query::ListActionRunsQuery {
         event: args.event.clone(),
         status: args.status.clone(),
@@ -906,7 +906,7 @@ async fn artifacts(
 ) -> Result<()> {
     let slug = slug(rt, globals)?;
     let limit = support::limit(None, globals);
-    let items: Vec<forgejo_model::ActionArtifact> = match &args.run {
+    let items: Vec<forge_model::ActionArtifact> = match &args.run {
         Some(r) => {
             let run = resolve_run(api, slug, r).await?;
             let q = query::ListActionRunArtifactsQuery {
@@ -1156,9 +1156,9 @@ fn encode_failed(e: serde_json::Error) -> Error {
 mod tests {
     use super::*;
     use crate::output::Term;
-    use forgejo_core::http::transport::Canned;
-    use forgejo_core::http::{Auth, Client, FakeTransport, Method, RetryPolicy};
-    use forgejo_core::types::ids::RunId;
+    use forge_core::http::transport::Canned;
+    use forge_core::http::{Auth, Client, FakeTransport, Method, RetryPolicy};
+    use forge_core::types::ids::RunId;
     use std::sync::Arc;
 
     fn api_for(fake: Arc<FakeTransport>) -> Api {

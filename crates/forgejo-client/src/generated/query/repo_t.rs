@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! Query-parameter structs for `repo_t`.
-use forgejo_core::http::Request;
+use forge_core::http::Request;
 /// Query parameters for `repoTestHook`.
 ///
 /// `POST /repos/{owner}/{repo}/hooks/{id}/tests`.
@@ -50,19 +50,19 @@ impl RepoTestHookQuery {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RepoTrackedTimesQuery {
     /// Only show times updated before the given time. This is a timestamp in RFC 3339 format
-    pub before: Option<forgejo_core::types::Timestamp>,
+    pub before: Option<forge_core::types::Timestamp>,
     /// page size of results
     pub limit: Option<i32>,
     /// page number of results to return (1-based)
     pub page: Option<i32>,
     /// Only show times updated after the given time. This is a timestamp in RFC 3339 format
-    pub since: Option<forgejo_core::types::Timestamp>,
+    pub since: Option<forge_core::types::Timestamp>,
     /// optional filter by user (available for issue managers)
     pub user: Option<String>,
 }
 impl RepoTrackedTimesQuery {
     /// Only show times updated before the given time. This is a timestamp in RFC 3339 format
-    pub fn with_before(mut self, before: forgejo_core::types::Timestamp) -> Self {
+    pub fn with_before(mut self, before: forge_core::types::Timestamp) -> Self {
         self.before = Some(before);
         self
     }
@@ -77,7 +77,7 @@ impl RepoTrackedTimesQuery {
         self
     }
     /// Only show times updated after the given time. This is a timestamp in RFC 3339 format
-    pub fn with_since(mut self, since: forgejo_core::types::Timestamp) -> Self {
+    pub fn with_since(mut self, since: forge_core::types::Timestamp) -> Self {
         self.since = Some(since);
         self
     }

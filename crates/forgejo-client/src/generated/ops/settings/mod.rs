@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `settings` — What this instance allows: API limits, attachments, repository and UI settings.
-use forgejo_core::Result;
-use forgejo_core::http::{Client, Request};
+use forge_core::Result;
+use forge_core::http::{Client, Request};
 /// What this instance allows: API limits, attachments, repository and UI settings.
 ///
 /// Obtain one from `Api::settings`, or wrap a bare `Client` with `Settings::new`.
@@ -22,7 +22,7 @@ impl<'a> Settings<'a> {
     /// Get instance's global settings for api
     ///
     /// `GET /settings/api` — needs the `read:misc` token scope.
-    pub async fn get_general_api_settings(&self) -> Result<forgejo_model::GeneralApiSettings> {
+    pub async fn get_general_api_settings(&self) -> Result<forge_model::GeneralApiSettings> {
         let req = Request::get("/settings/api").scope("read:misc");
         self.client.json(req).await
     }
@@ -31,7 +31,7 @@ impl<'a> Settings<'a> {
     /// `GET /settings/attachment` — needs the `read:misc` token scope.
     pub async fn get_general_attachment_settings(
         &self,
-    ) -> Result<forgejo_model::GeneralAttachmentSettings> {
+    ) -> Result<forge_model::GeneralAttachmentSettings> {
         let req = Request::get("/settings/attachment").scope("read:misc");
         self.client.json(req).await
     }
@@ -40,14 +40,14 @@ impl<'a> Settings<'a> {
     /// `GET /settings/repository` — needs the `read:misc` token scope.
     pub async fn get_general_repository_settings(
         &self,
-    ) -> Result<forgejo_model::GeneralRepoSettings> {
+    ) -> Result<forge_model::GeneralRepoSettings> {
         let req = Request::get("/settings/repository").scope("read:misc");
         self.client.json(req).await
     }
     /// Get instance's global settings for ui
     ///
     /// `GET /settings/ui` — needs the `read:misc` token scope.
-    pub async fn get_general_ui_settings(&self) -> Result<forgejo_model::GeneralUiSettings> {
+    pub async fn get_general_ui_settings(&self) -> Result<forge_model::GeneralUiSettings> {
         let req = Request::get("/settings/ui").scope("read:misc");
         self.client.json(req).await
     }

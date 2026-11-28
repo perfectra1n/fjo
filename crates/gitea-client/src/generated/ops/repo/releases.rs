@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `repo` operations: `releases`.
-use gitea_core::Result;
-use gitea_core::http::{Body, ItemStream, PageInfo, Paging, Part, Progress, Request, encode};
+use forge_core::Result;
+use forge_core::http::{Body, ItemStream, PageInfo, Paging, Part, Progress, Request, encode};
 impl super::Repo<'_> {
     /// Create a release
     ///
@@ -15,8 +15,8 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &gitea_model::CreateReleaseOption,
-    ) -> Result<gitea_model::Release> {
+        body: &forge_model::CreateReleaseOption,
+    ) -> Result<forge_model::Release> {
         let req =
             Request::post(format!("/repos/{}/{}/releases", encode::seg(owner), encode::seg(repo)))
                 .scope("write:repository")
@@ -34,7 +34,7 @@ impl super::Repo<'_> {
         attachment: Option<Part>,
         query: &crate::query::RepoCreateReleaseAttachmentQuery,
         progress: Progress,
-    ) -> Result<gitea_model::Attachment> {
+    ) -> Result<forge_model::Attachment> {
         let mut parts: Vec<Part> = Vec::from([]);
         if let Some(attachment) = attachment {
             parts.push(Part { name: "attachment".to_owned(), ..attachment });
@@ -59,8 +59,8 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &gitea_model::CreateTagOption,
-    ) -> Result<gitea_model::Tag> {
+        body: &forge_model::CreateTagOption,
+    ) -> Result<forge_model::Tag> {
         let req =
             Request::post(format!("/repos/{}/{}/tags", encode::seg(owner), encode::seg(repo)))
                 .scope("write:repository")
@@ -134,8 +134,8 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         id: i64,
-        body: &gitea_model::EditReleaseOption,
-    ) -> Result<gitea_model::Release> {
+        body: &forge_model::EditReleaseOption,
+    ) -> Result<forge_model::Release> {
         let req = Request::patch(format!(
             "/repos/{}/{}/releases/{}",
             encode::seg(owner),
@@ -155,8 +155,8 @@ impl super::Repo<'_> {
         repo: &str,
         id: i64,
         attachment_id: i64,
-        body: &gitea_model::EditAttachmentOptions,
-    ) -> Result<gitea_model::Attachment> {
+        body: &forge_model::EditAttachmentOptions,
+    ) -> Result<forge_model::Attachment> {
         let req = Request::patch(format!(
             "/repos/{}/{}/releases/{}/assets/{}",
             encode::seg(owner),
@@ -175,7 +175,7 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<gitea_model::Release> {
+    ) -> Result<forge_model::Release> {
         let req = Request::get(format!(
             "/repos/{}/{}/releases/latest",
             encode::seg(owner),
@@ -192,7 +192,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         id: i64,
-    ) -> Result<gitea_model::Release> {
+    ) -> Result<forge_model::Release> {
         let req = Request::get(format!(
             "/repos/{}/{}/releases/{}",
             encode::seg(owner),
@@ -211,7 +211,7 @@ impl super::Repo<'_> {
         repo: &str,
         id: i64,
         attachment_id: i64,
-    ) -> Result<gitea_model::Attachment> {
+    ) -> Result<forge_model::Attachment> {
         let req = Request::get(format!(
             "/repos/{}/{}/releases/{}/assets/{}",
             encode::seg(owner),
@@ -230,7 +230,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         tag: &str,
-    ) -> Result<gitea_model::Release> {
+    ) -> Result<forge_model::Release> {
         let req = Request::get(format!(
             "/repos/{}/{}/releases/tags/{}",
             encode::seg(owner),
@@ -243,7 +243,7 @@ impl super::Repo<'_> {
     /// Get the tag of a repository by tag name
     ///
     /// `GET /repos/{owner}/{repo}/tags/{tag}` — needs the `read:repository` token scope.
-    pub async fn get_tag(&self, owner: &str, repo: &str, tag: &str) -> Result<gitea_model::Tag> {
+    pub async fn get_tag(&self, owner: &str, repo: &str, tag: &str) -> Result<forge_model::Tag> {
         let req = Request::get(format!(
             "/repos/{}/{}/tags/{}",
             encode::seg(owner),
@@ -261,7 +261,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         id: i64,
-    ) -> Result<Vec<gitea_model::Attachment>> {
+    ) -> Result<Vec<forge_model::Attachment>> {
         let req = Request::get(format!(
             "/repos/{}/{}/releases/{}/assets",
             encode::seg(owner),
@@ -269,7 +269,7 @@ impl super::Repo<'_> {
             id
         ))
         .scope("read:repository");
-        Ok(self.client.json::<Option<Vec<gitea_model::Attachment>>>(req).await?.unwrap_or_default())
+        Ok(self.client.json::<Option<Vec<forge_model::Attachment>>>(req).await?.unwrap_or_default())
     }
     /// List a repo's releases
     ///
@@ -287,7 +287,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::RepoListReleasesQuery,
-    ) -> ItemStream<gitea_model::Release> {
+    ) -> ItemStream<forge_model::Release> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -314,7 +314,7 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListReleasesQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Release>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Release>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -344,7 +344,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::RepoListTagsQuery,
-    ) -> ItemStream<gitea_model::Tag> {
+    ) -> ItemStream<forge_model::Tag> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/repos/{}/{}/tags", encode::seg(owner), encode::seg(repo)))
@@ -367,7 +367,7 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListTagsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Tag>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Tag>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/repos/{}/{}/tags", encode::seg(owner), encode::seg(repo)))

@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `org` operations: `a`.
-use forgejo_core::Result;
-use forgejo_core::http::{Request, encode};
+use forge_core::Result;
+use forge_core::http::{Request, encode};
 impl super::Org<'_> {
     /// Add a team member
     ///

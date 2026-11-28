@@ -10,20 +10,20 @@
 //! ```
 //!
 //! `gea` matches it, through the taxonomy rather than around it:
-//! [`gitea_core::ErrorKind::ChecksPending`] exits 8 and renders "nothing has failed — the checks
+//! [`forge_core::ErrorKind::ChecksPending`] exits 8 and renders "nothing has failed — the checks
 //! simply have not finished", with the still-running check names as facts. Exit codes come from
-//! [`gitea_core::ErrorKind::exit_code`] and from nowhere else, so the one table cannot drift
+//! [`forge_core::ErrorKind::exit_code`] and from nowhere else, so the one table cannot drift
 //! from `docs/output.md`.
 //!
 //! [`Verdict::Failed`] goes through the taxonomy too, as
-//! [`gitea_core::ErrorKind::ChecksFailed`], which exits **1**. It used to be the last
+//! [`forge_core::ErrorKind::ChecksFailed`], which exits **1**. It used to be the last
 //! `std::process::exit` in the tree, for want of a variant: `ChecksPending` is deliberately *not*
 //! a flavour of "checks failed", and every other exit-1 variant would print advice about
 //! something that did not happen — `Conflict` and `StateConflict` announce a server refusal that
 //! never came, and `RunFailed` points at `gea run view <run>`, which is wrong for any check
 //! posted through the commit-status API by external CI. `ChecksFailed` adds no prose the table
 //! did not already print; its whole job is that the exit code comes from
-//! [`gitea_core::ErrorKind::exit_code`] like every other status, where a test can observe it
+//! [`forge_core::ErrorKind::exit_code`] like every other status, where a test can observe it
 //! without spawning a process.
 //!
 //! # A pull request with no CI at all
@@ -37,12 +37,12 @@
 use std::io::Write;
 
 use clap::Args as ClapArgs;
-use gitea_client::Api;
-use gitea_core::context::{RepoContext, RepoSource};
-use gitea_core::error::FailedCheck;
-use gitea_core::types::RepoSlug;
-use gitea_core::{Error, ErrorKind, Result};
-use gitea_model::{CombinedStatus, CommitStatus};
+use forge_client::Api;
+use forge_core::context::{RepoContext, RepoSource};
+use forge_core::error::FailedCheck;
+use forge_core::types::RepoSlug;
+use forge_core::{Error, ErrorKind, Result};
+use forge_model::{CombinedStatus, CommitStatus};
 
 use super::common;
 use crate::cmd::run_ref::{parse_run_url, same_repo};
@@ -95,7 +95,7 @@ pub struct StatusArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_COMBINED_STATUS)?;
+    let wanted = support::machine::plan(globals, forge_client::fields::FIELDS_COMBINED_STATUS)?;
     if matches!(wanted, support::machine::Wanted::Listed) {
         return Ok(());
     }
@@ -147,7 +147,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 }
 
 pub fn run_status(globals: &GlobalOpts, args: &StatusArgs) -> Result<()> {
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_PULL_REQUEST)?;
+    let wanted = support::machine::plan(globals, forge_client::fields::FIELDS_PULL_REQUEST)?;
     if matches!(wanted, support::machine::Wanted::Listed) {
         return Ok(());
     }
@@ -251,7 +251,7 @@ fn write_report(
 }
 
 /// The commit the checks are attached to.
-fn head_sha(pr: &gitea_model::PullRequest) -> Option<String> {
+fn head_sha(pr: &forge_model::PullRequest) -> Option<String> {
     pr.head.as_ref().map(|h| h.sha.clone()).filter(|s| !s.is_empty())
 }
 
@@ -262,7 +262,7 @@ fn head_sha(pr: &gitea_model::PullRequest) -> Option<String> {
 /// never mirrored. Neither is a check failure, so both come back as an empty status rather than as an
 /// error the user cannot act on.
 async fn combined(api: &Api, slug: &RepoSlug, sha: &str) -> Result<CombinedStatus> {
-    let query = gitea_client::query::RepoGetCombinedStatusByRefQuery::default();
+    let query = forge_client::query::RepoGetCombinedStatusByRefQuery::default();
     match api.repo().get_combined_status_by_ref(&slug.owner, &slug.name, sha, &query).await {
         Ok(status) => Ok(status),
         Err(e)
@@ -310,7 +310,7 @@ pub fn verdict(status: &CombinedStatus) -> Verdict {
 /// Turn a verdict into this command's result.
 ///
 /// Pending is an `Err(ChecksPending)`, which exits 8 through
-/// [`gitea_core::ErrorKind::exit_code`] like every other status in the tool, and carries the
+/// [`forge_core::ErrorKind::exit_code`] like every other status in the tool, and carries the
 /// names of the checks still running so the message can say what is being waited on.
 ///
 /// Failed is an `Err(ChecksFailed)`, which exits 1 the same way, and carries the checks that
@@ -319,7 +319,7 @@ pub fn verdict(status: &CombinedStatus) -> Verdict {
 ///
 /// Neither arm prints anything itself. The table rendered directly above already names every
 /// check; the error's job is that the exit code comes from the one table in
-/// [`gitea_core::ErrorKind::exit_code`], where a unit test can read it without spawning a
+/// [`forge_core::ErrorKind::exit_code`], where a unit test can read it without spawning a
 /// process. This function used to end in `std::process::exit`, the last such call in the tree.
 fn finish(verdict: Verdict, slug: &RepoSlug, pr: &str, status: &CombinedStatus) -> Result<()> {
     match verdict {
@@ -491,7 +491,7 @@ fn summary(status: &CombinedStatus) -> String {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
-    use gitea_model::CommitStatusState;
+    use forge_model::CommitStatusState;
 
     fn check(context: &str, state: &str) -> CommitStatus {
         CommitStatus {
@@ -517,23 +517,23 @@ mod tests {
     /// exactly the shape a script polls in a loop, so that was a wasted request once a second.
     #[tokio::test]
     async fn the_machine_path_does_not_fetch_checks_it_will_not_print() {
-        let head = gitea_model::PrBranchInfo {
+        let head = forge_model::PrBranchInfo {
             sha: "deadbeef".to_owned(),
-            ..gitea_model::PrBranchInfo::default()
+            ..forge_model::PrBranchInfo::default()
         };
         let found = common::Found {
             slug: RepoSlug::new("them", "proj"),
-            pr: gitea_model::PullRequest {
-                number: gitea_core::types::ids::IssueIndex::new(42),
+            pr: forge_model::PullRequest {
+                number: forge_core::types::ids::IssueIndex::new(42),
                 head: Some(head),
-                ..gitea_model::PullRequest::default()
+                ..forge_model::PullRequest::default()
             },
         };
         let fake = std::sync::Arc::new(testing::on(
             testing::transport(),
             "GET",
             "/api/v1/repos/them/proj/commits/deadbeef/status",
-            gitea_core::http::transport::Canned::json(200, r#"{"sha":"deadbeef","statuses":[]}"#),
+            forge_core::http::transport::Canned::json(200, r#"{"sha":"deadbeef","statuses":[]}"#),
         ));
         let api = testing::api_at(testing::EXAMPLE, fake.clone());
 
@@ -679,9 +679,9 @@ mod tests {
     fn found() -> common::Found {
         common::Found {
             slug: RepoSlug::new("them", "proj"),
-            pr: gitea_model::PullRequest {
-                number: gitea_core::types::ids::IssueIndex::new(42),
-                ..gitea_model::PullRequest::default()
+            pr: forge_model::PullRequest {
+                number: forge_core::types::ids::IssueIndex::new(42),
+                ..forge_model::PullRequest::default()
             },
         }
     }
@@ -797,7 +797,7 @@ mod tests {
     fn the_hint_names_the_repo_only_when_it_was_not_inferred() {
         let here = RepoSlug::new("them", "proj");
         let ctx = |source| RepoContext {
-            host: gitea_core::config::HostKey::parse("gitea.example.org").unwrap(),
+            host: forge_core::config::HostKey::parse("gitea.example.org").unwrap(),
             login: None,
             slug: here.clone(),
             source,

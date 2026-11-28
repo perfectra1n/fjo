@@ -7,8 +7,8 @@
 //! `User`, as declared in the Gitea API specification.
 use crate::generated::UserType;
 use crate::generated::VisibilityMode;
-use gitea_core::types::Timestamp;
-use gitea_core::types::ids::UserId;
+use forge_core::types::Timestamp;
+use forge_core::types::ids::UserId;
 use serde::{Deserialize, Serialize};
 /// User represents a user
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -23,7 +23,7 @@ pub struct User {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created: Option<Timestamp>,
     /// the user's description
@@ -54,7 +54,7 @@ pub struct User {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub last_login: Option<Timestamp>,
     /// the user's location

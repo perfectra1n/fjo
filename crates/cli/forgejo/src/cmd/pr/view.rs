@@ -3,7 +3,7 @@
 use std::io::Write;
 
 use clap::Args as ClapArgs;
-use forgejo_core::Result;
+use forge_core::Result;
 
 use super::common;
 use crate::cmd::support;
@@ -37,7 +37,7 @@ pub struct Args {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, forgejo_client::fields::FIELDS_PULL_REQUEST)?;
+    let wanted = support::machine::plan(globals, forge_client::fields::FIELDS_PULL_REQUEST)?;
     if matches!(wanted, support::machine::Wanted::Listed) {
         return Ok(());
     }
@@ -82,14 +82,14 @@ fn is_machine(wanted: &support::machine::Wanted) -> bool {
 /// Takes a bare [`Api`] rather than the [`Runtime`] it comes from, so a `FakeTransport` test can
 /// assert the request this does *not* make without a network or a config file.
 async fn comments_for(
-    api: &forgejo_client::Api,
+    api: &forge_client::Api,
     found: &common::Found,
     wanted: bool,
-) -> Result<Vec<forgejo_model::Comment>> {
+) -> Result<Vec<forge_model::Comment>> {
     if !wanted {
         return Ok(Vec::new());
     }
-    let query = forgejo_client::query::IssueGetCommentsQuery::default();
+    let query = forge_client::query::IssueGetCommentsQuery::default();
     api.issue().get_comments(&found.slug.owner, &found.slug.name, found.index(), &query).await
 }
 
@@ -98,7 +98,7 @@ async fn comments_for(
 /// Not routed through `Table`: a comment body is prose of arbitrary length, and a table would
 /// truncate it to fit a column — which is the one thing that must not happen to the text somebody is
 /// reading the command to see.
-fn render_comments(comments: &[forgejo_model::Comment], term: &crate::output::Term) -> String {
+fn render_comments(comments: &[forge_model::Comment], term: &crate::output::Term) -> String {
     let dim = style_by_name("gray").unwrap_or_default();
     let bold = style_by_name("bold").unwrap_or_default();
     if comments.is_empty() {
@@ -126,8 +126,8 @@ mod tests {
     use super::*;
     use crate::cmd::support::testing;
     use crate::output::Term;
-    use forgejo_core::types::ids::{CommentId, IssueIndex};
-    use forgejo_model::{Comment, PrBranchInfo, PullRequest, StateType, User};
+    use forge_core::types::ids::{CommentId, IssueIndex};
+    use forge_model::{Comment, PrBranchInfo, PullRequest, StateType, User};
 
     fn pr() -> PullRequest {
         PullRequest {
@@ -173,7 +173,7 @@ mod tests {
     }
 
     fn found() -> common::Found {
-        common::Found { slug: forgejo_core::types::RepoSlug::new("them", "proj"), pr: pr() }
+        common::Found { slug: forge_core::types::RepoSlug::new("them", "proj"), pr: pr() }
     }
 
     /// Bug this prevents — the reported one. `fjo pr view 42 -c --json state` fetched the
@@ -187,7 +187,7 @@ mod tests {
             testing::transport(),
             "GET",
             "/api/v1/repos/them/proj/issues/42/comments",
-            forgejo_core::http::transport::Canned::json(200, "[]"),
+            forge_core::http::transport::Canned::json(200, "[]"),
         ));
         let api = testing::api_at(testing::EXAMPLE, fake.clone());
 

@@ -31,8 +31,8 @@ pub mod ops;
 pub mod shared;
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_core::Result;
-use forgejo_core::types::ids::{CommentId, IssueIndex};
+use forge_core::Result;
+use forge_core::types::ids::{CommentId, IssueIndex};
 
 use crate::global::GlobalOpts;
 

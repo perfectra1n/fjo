@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `task` — Actions tasks.
-use forgejo_core::Result;
-use forgejo_core::http::{Client, Request, encode};
+use forge_core::Result;
+use forge_core::http::{Client, Request, encode};
 /// Actions tasks.
 ///
 /// Obtain one from `Api::task`, or wrap a bare `Client` with `Task::new`.
@@ -27,7 +27,7 @@ impl<'a> Task<'a> {
         owner: &str,
         repo: &str,
         query: &crate::query::ListActionTasksQuery,
-    ) -> Result<forgejo_model::ActionTaskResponse> {
+    ) -> Result<forge_model::ActionTaskResponse> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/actions/tasks",

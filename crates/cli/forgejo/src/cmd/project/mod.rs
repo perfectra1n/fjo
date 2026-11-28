@@ -17,7 +17,7 @@ pub mod parse;
 
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forge_core::error::{Error, ErrorKind, Result};
 
 pub use parse::{Board, Card, Column, ProjectRef, parse_board, parse_index, parse_issue_id};
 
@@ -548,9 +548,9 @@ async fn internal_id(rt: &mut Runtime, globals: &GlobalOpts, number: i64) -> Res
     let path = format!("{owner}/{name}/issues/{number}");
     let resp = crate::web::request(
         rt,
-        forgejo_core::http::Method::GET,
+        forge_core::http::Method::GET,
         &path,
-        forgejo_core::web::WebBody::None,
+        forge_core::web::WebBody::None,
     )
     .await?;
     parse::parse_issue_id(&resp.text())

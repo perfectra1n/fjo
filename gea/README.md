@@ -79,7 +79,7 @@ The contract plane checks that every generated command composes the request its 
 
 The live plane boots a throwaway Gitea 28.1.0 and drives real lifecycles against it. It is the only thing that can show the server disagreeing with its own published specification, and it regularly does.
 
-No operation is exempted in [`spec/live-coverage.toml`](spec/live-coverage.toml). Five are not yet driven live: cheap routes whose tests are simply not written yet. `.mise/config.toml` names each one, and the budget only goes down.
+No operation is exempted in [`spec/gitea/live-coverage.toml`](../spec/gitea/live-coverage.toml). Five are not yet driven live: cheap routes whose tests are simply not written yet. `.mise/config.toml` names each one, and the budget only goes down.
 
 ```bash
 mise run test             # hermetic: contract plane included, no Docker
@@ -87,7 +87,7 @@ mise run itest            # the live plane (needs Docker)
 mise run coverage-check   # both, then the ratchet that prints the table above
 ```
 
-See [`crates/gea-itest/tests/`](crates/gea-itest/tests/) for the cases covered.
+See [`crates/itest/gitea/tests/`](../crates/itest/gitea/tests/) for the cases covered.
 
 One known limitation: permission advice for `gea api` infers the required token scope from the URL. It can differ from the scope recorded for the equivalent generated command.
 
@@ -221,28 +221,28 @@ For repository-related 404 responses, `gea` checks whether the repository is acc
 
 ## Development
 
-[mise](https://mise.jdx.dev) installs the pinned toolchain and tools from `.mise/config.toml`. Local checks and CI use the same tasks:
+gea is built from the Cargo workspace at the root of this repository, which it shares with `fjo`; run everything from there. [mise](https://mise.jdx.dev) installs the pinned toolchain and tools from `.mise/config.toml`. Local checks and CI use the same tasks, and the ones that are about one tool take `FORGE=gitea`:
 
 ```bash
-mise run build-release
-mise run test             # unit and snapshot tests; no Docker required
+FORGE=gitea mise run build-release
+mise run test                         # unit and snapshot tests for both tools; no Docker required
 mise run test-doc
-mise run codegen-check    # check generated code against the bundled specification
-mise run itest            # integration tests; requires Docker
-mise run ci               # all CI checks
+FORGE=gitea mise run codegen-check    # check generated code against the bundled specification
+FORGE=gitea mise run itest            # integration tests; requires Docker
+mise run ci                           # all CI checks, for both tools
 ```
 
 `mise tasks` lists available tasks. To run Cargo directly:
 
 ```bash
-cargo build --release
+cargo build --release -p gea
 cargo nextest run --workspace --locked
 cargo test --workspace --doc --locked
-cargo xtask codegen --check
-cargo xtask itest
+cargo xtask-gea codegen --check
+cargo xtask-gea itest
 ```
 
-`rust-toolchain.toml` pins the Rust version for Cargo users. The nextest configuration excludes Docker integration tests from the default run; `cargo xtask itest` builds the CLI and runs them against a temporary Gitea instance.
+`rust-toolchain.toml` pins the Rust version for Cargo users. The nextest configuration excludes Docker integration tests from the default run; `cargo xtask-gea itest` builds the CLI and runs them against a temporary Gitea instance.
 
 CI also checks code-quality counts, startup time, and binary size. When a count drops, lower its budget in the same change. See [Ratchets](docs/ratchets.md).
 

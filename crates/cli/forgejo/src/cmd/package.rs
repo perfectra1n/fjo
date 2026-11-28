@@ -33,9 +33,9 @@
 //! tool, so it says so rather than wrapping one of them badly.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
-use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_model::Package;
+use forge_client::Api;
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_model::Package;
 use futures::StreamExt;
 
 use crate::cmd::times::porcelain::{self, Fields, Machine};
@@ -43,8 +43,8 @@ use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::runtime::Runtime;
 
-const PACKAGE_FIELDS: Fields = Fields::Generated(forgejo_client::fields::FIELDS_PACKAGE);
-const FILE_FIELDS: Fields = Fields::Generated(forgejo_client::fields::FIELDS_PACKAGE_FILE);
+const PACKAGE_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_PACKAGE);
+const FILE_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_PACKAGE_FILE);
 
 /// The registry types Forgejo 16 implements, for `--type`'s help and for a typo warning.
 ///
@@ -387,7 +387,7 @@ async fn files(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &SelectArgs)
 }
 
 /// The `files` table.
-pub(crate) fn render_files(term: &Term, files: &[forgejo_model::PackageFile]) -> String {
+pub(crate) fn render_files(term: &Term, files: &[forge_model::PackageFile]) -> String {
     let mut t = porcelain::table(term);
     t.headers(["NAME", "SIZE", "SHA256"]);
     for f in files {
@@ -469,7 +469,7 @@ async fn fetch(
     r#type: Option<&str>,
     name: Option<&str>,
 ) -> Result<Vec<Package>> {
-    let query = forgejo_client::query::ListPackagesQuery {
+    let query = forge_client::query::ListPackagesQuery {
         r#type: r#type.map(str::to_owned),
         q: name.map(str::to_owned),
         ..Default::default()
@@ -628,7 +628,7 @@ mod tests {
     use super::*;
     use crate::cmd::times::porcelain::testing;
     use clap::{CommandFactory, Parser};
-    use forgejo_core::http::transport::{Canned, FakeTransport};
+    use forge_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
 
     #[derive(Parser)]

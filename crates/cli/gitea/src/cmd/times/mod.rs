@@ -27,12 +27,12 @@ pub(crate) mod duration;
 pub(crate) mod porcelain;
 
 use clap::{Args as ClapArgs, Subcommand};
+use forge_client::Api;
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::types::Timestamp;
+use forge_core::types::ids::{IssueIndex, TrackedTimeId};
+use forge_model::TrackedTime;
 use futures::StreamExt;
-use gitea_client::Api;
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::types::Timestamp;
-use gitea_core::types::ids::{IssueIndex, TrackedTimeId};
-use gitea_model::TrackedTime;
 use serde_json::{Value, json};
 
 use crate::global::GlobalOpts;
@@ -182,7 +182,7 @@ pub struct ResetArgs {
 impl Cmd {
     /// Which field table `--json` validates against, before any request is made.
     fn fields(&self) -> Option<Fields> {
-        let tracked = Fields::Generated(gitea_client::fields::FIELDS_TRACKED_TIME);
+        let tracked = Fields::Generated(forge_client::fields::FIELDS_TRACKED_TIME);
         match self {
             Self::Add(_) => Some(tracked),
             Self::List(a) if a.total => Some(Fields::Local(TOTAL_FIELDS)),
@@ -225,7 +225,7 @@ async fn add(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &AddArgs) -> R
         None => None,
     };
 
-    let body = gitea_model::AddTimeOption { created: None, time: seconds, user_name };
+    let body = forge_model::AddTimeOption { created: None, time: seconds, user_name };
     let added = api
         .issue()
         .add_time(&slug.owner, &slug.name, args.issue.get(), &body)
@@ -233,7 +233,7 @@ async fn add(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &AddArgs) -> R
         .map_err(|e| explain_not_found(e, &slug.to_string()))?;
 
     if let Some(m) =
-        Machine::compile(globals, Fields::Generated(gitea_client::fields::FIELDS_TRACKED_TIME))?
+        Machine::compile(globals, Fields::Generated(forge_client::fields::FIELDS_TRACKED_TIME))?
     {
         return m.write(globals, rt.term(), porcelain::json_of(&added)?);
     }
@@ -295,7 +295,7 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) ->
     }
 
     let machine =
-        Machine::compile(globals, Fields::Generated(gitea_client::fields::FIELDS_TRACKED_TIME))?;
+        Machine::compile(globals, Fields::Generated(forge_client::fields::FIELDS_TRACKED_TIME))?;
     if times.is_empty() {
         return porcelain::empty(globals, rt.term(), machine.as_ref(), &no_results(args));
     }
@@ -338,7 +338,7 @@ fn retain_user(times: &mut Vec<TrackedTime>, user: Option<&str>) {
 pub(crate) struct Scope {
     /// `/user/times`: every repository, and no repository context needed.
     pub all: bool,
-    pub slug: Option<gitea_core::types::RepoSlug>,
+    pub slug: Option<forge_core::types::RepoSlug>,
     pub issue: Option<IssueIndex>,
 }
 
@@ -356,7 +356,7 @@ pub(crate) async fn collect(
     take: usize,
 ) -> Result<Vec<TrackedTime>> {
     if scope.all {
-        let query = gitea_client::query::UserCurrentTrackedTimesQuery {
+        let query = forge_client::query::UserCurrentTrackedTimesQuery {
             since,
             before,
             ..Default::default()
@@ -378,7 +378,7 @@ pub(crate) async fn collect(
     let mut out = Vec::new();
     match scope.issue {
         Some(index) => {
-            let query = gitea_client::query::IssueTrackedTimesQuery {
+            let query = forge_client::query::IssueTrackedTimesQuery {
                 since,
                 before,
                 user: user.map(str::to_owned),
@@ -391,7 +391,7 @@ pub(crate) async fn collect(
             }
         }
         None => {
-            let query = gitea_client::query::RepoTrackedTimesQuery {
+            let query = forge_client::query::RepoTrackedTimesQuery {
                 since,
                 before,
                 user: user.map(str::to_owned),
@@ -567,7 +567,7 @@ pub(crate) fn explain_not_found(e: Error, slug: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gitea_core::http::transport::{Canned, FakeTransport};
+    use forge_core::http::transport::{Canned, FakeTransport};
     use porcelain::testing;
     use std::sync::Arc;
 
@@ -590,8 +590,8 @@ mod tests {
         serde_json::from_str(ENTRIES).expect("the fixture is valid TrackedTime JSON")
     }
 
-    fn slug() -> gitea_core::types::RepoSlug {
-        gitea_core::types::RepoSlug::new("them", "proj")
+    fn slug() -> forge_core::types::RepoSlug {
+        forge_core::types::RepoSlug::new("them", "proj")
     }
 
     /// Bug this prevents: `list` sending the *repository* path when an issue was named, or the
@@ -727,7 +727,7 @@ mod tests {
             Canned::json(200, r#"{"id":9,"time":5100,"user_name":"alice"}"#),
         ));
         let api = testing::api(fake.clone());
-        let body = gitea_model::AddTimeOption {
+        let body = forge_model::AddTimeOption {
             created: None,
             time: duration::parse_seconds("1h25m").unwrap(),
             user_name: None,
@@ -756,7 +756,7 @@ mod tests {
         insta::assert_snapshot!(
             "times_list_json",
             testing::as_json(
-                Fields::Generated(gitea_client::fields::FIELDS_TRACKED_TIME),
+                Fields::Generated(forge_client::fields::FIELDS_TRACKED_TIME),
                 "id,time,user_name",
                 value
             )
@@ -798,9 +798,9 @@ mod tests {
     #[test]
     fn the_issue_column_shows_the_number_users_recognise() {
         let mut entry = TrackedTime { issue_id: 91_827, ..TrackedTime::default() };
-        entry.issue = Some(gitea_model::Issue {
+        entry.issue = Some(forge_model::Issue {
             number: IssueIndex::new(42),
-            repository: Some(gitea_model::RepositoryMeta {
+            repository: Some(forge_model::RepositoryMeta {
                 full_name: "them/proj".to_owned(),
                 ..Default::default()
             }),

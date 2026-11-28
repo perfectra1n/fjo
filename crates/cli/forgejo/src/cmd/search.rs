@@ -16,9 +16,9 @@
 //! best thing beats "unrecognized subcommand", which reads as a spelling mistake.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::{Api, query};
-use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_model::{Issue, Repository, TopicResponse, User};
+use forge_client::{Api, query};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_model::{Issue, Repository, TopicResponse, User};
 use futures::{StreamExt, TryStreamExt};
 
 use crate::cmd::support;
@@ -325,7 +325,7 @@ fn code(rt: &Runtime, args: &CodeArgs) -> Result<()> {
         let url = format!(
             "{}/explore/code?q={}",
             rt.client().web_base(),
-            forgejo_core::http::encode::query(&query)
+            forge_core::http::encode::query(&query)
         );
         return crate::cmd::browse::open_or_print(rt, &url, false);
     }
@@ -357,8 +357,8 @@ fn encode_failed(e: serde_json::Error) -> Error {
 mod tests {
     use super::*;
     use crate::output::Term;
-    use forgejo_core::http::transport::Canned;
-    use forgejo_core::http::{Auth, Client, FakeTransport, RetryPolicy};
+    use forge_core::http::transport::Canned;
+    use forge_core::http::{Auth, Client, FakeTransport, RetryPolicy};
     use std::sync::Arc;
 
     fn api_for(fake: Arc<FakeTransport>) -> Api {

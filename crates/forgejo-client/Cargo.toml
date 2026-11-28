@@ -17,8 +17,8 @@ default = []
 sync = ["reqwest/blocking"]
 
 [dependencies]
-forgejo-core.workspace = true
-forgejo-model.workspace = true
+forge_core = { package = "forgejo-core", version = "0.1.0", path = "../forge-core/forgejo" }
+forge_model = { package = "forgejo-model", version = "0.1.0", path = "../forgejo-model" }
 serde.workspace = true
 serde_json.workspace = true
 futures.workspace = true

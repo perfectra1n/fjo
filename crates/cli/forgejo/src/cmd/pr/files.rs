@@ -6,8 +6,8 @@
 //! [`crate::cmd::pr::diff`] for why that is a security property and not a formatting one.
 
 use clap::Args as ClapArgs;
-use forgejo_core::Result;
-use forgejo_model::ChangedFile;
+use forge_core::Result;
+use forge_model::ChangedFile;
 use futures::StreamExt;
 
 use super::common;
@@ -44,7 +44,7 @@ pub struct Args {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, forgejo_client::fields::FIELDS_CHANGED_FILE)?;
+    let wanted = support::machine::plan(globals, forge_client::fields::FIELDS_CHANGED_FILE)?;
     if matches!(wanted, support::machine::Wanted::Listed) {
         return Ok(());
     }
@@ -59,7 +59,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             .or(globals.limit)
             .unwrap_or_else(|| usize::try_from(found.pr.changed_files).unwrap_or(0).max(30));
 
-        let query = forgejo_client::query::RepoGetPullRequestFilesQuery::default();
+        let query = forge_client::query::RepoGetPullRequestFilesQuery::default();
         let mut stream = api
             .repo()
             .get_pull_request_files(&found.slug.owner, &found.slug.name, found.index(), &query)

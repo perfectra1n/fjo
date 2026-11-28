@@ -32,10 +32,10 @@
 //!   surprise for anyone using a push mirror as a backup, so `add --ssh` says so out loud.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
-use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_core::types::RepoSlug;
-use forgejo_model::{PushMirror, Repository};
+use forge_client::Api;
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::types::RepoSlug;
+use forge_model::{PushMirror, Repository};
 use futures::StreamExt;
 
 use crate::cmd::times::duration;
@@ -44,7 +44,7 @@ use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::runtime::Runtime;
 
-const MIRROR_FIELDS: Fields = Fields::Generated(forgejo_client::fields::FIELDS_PUSH_MIRROR);
+const MIRROR_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_PUSH_MIRROR);
 
 const LONG_ABOUT: &str = "\
 Manage push mirrors and sync existing pull mirrors.
@@ -279,7 +279,7 @@ async fn add(
         (_, given) => given.clone(),
     };
 
-    let body = forgejo_model::CreatePushMirrorOption {
+    let body = forge_model::CreatePushMirrorOption {
         branch_filter: args.branch_filter.clone(),
         interval,
         remote_address: Some(args.address.clone()),
@@ -504,7 +504,7 @@ pub(crate) fn render_status(
 /// Split out from [`sync`] so a `FakeTransport` test can assert both requests without a
 /// [`Runtime`].
 async fn sync_state(api: &Api, slug: &RepoSlug) -> Result<(Repository, bool)> {
-    let query = forgejo_client::query::RepoListPushMirrorsQuery::default();
+    let query = forge_client::query::RepoListPushMirrorsQuery::default();
     // Bound rather than called inline: `api.repo()` returns a borrow of `api`, and a temporary of
     // it does not outlive the `join!` that awaits both futures.
     let repos = api.repo();
@@ -539,7 +539,7 @@ async fn status_state(
 }
 
 async fn fetch(api: &Api, globals: &GlobalOpts, slug: &RepoSlug) -> Result<Vec<PushMirror>> {
-    let query = forgejo_client::query::RepoListPushMirrorsQuery::default();
+    let query = forge_client::query::RepoListPushMirrorsQuery::default();
     let take = porcelain::item_limit(globals).unwrap_or(usize::MAX);
     let mut stream = api.repo().list_push_mirrors(&slug.owner, &slug.name, &query).take(take);
     let mut out = Vec::new();
@@ -580,7 +580,7 @@ fn explain_named(e: Error, remote: &str) -> Error {
 mod tests {
     use super::*;
     use crate::cmd::times::porcelain::testing;
-    use forgejo_core::http::transport::{Canned, FakeTransport};
+    use forge_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
 
     const MIRRORS: &str = r#"[
@@ -711,7 +711,7 @@ mod tests {
             ),
         ));
         let api = testing::api(fake.clone());
-        let body = forgejo_model::CreatePushMirrorOption {
+        let body = forge_model::CreatePushMirrorOption {
             branch_filter: Some("main, release/*".to_owned()),
             interval: Some(go_interval("30m").unwrap()),
             remote_address: Some("https://github.com/me/proj.git".to_owned()),

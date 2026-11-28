@@ -22,8 +22,8 @@
 //! silently never existed.
 
 use clap::Args as ClapArgs;
-use forgejo_core::{Error, ErrorKind, Result};
-use forgejo_model::{CreatePullReviewComment, CreatePullReviewOptions, ReviewStateType};
+use forge_core::{Error, ErrorKind, Result};
+use forge_model::{CreatePullReviewComment, CreatePullReviewOptions, ReviewStateType};
 use futures::StreamExt;
 
 use super::common;
@@ -104,7 +104,7 @@ fn parse_line_comment(raw: &str) -> std::result::Result<LineComment, String> {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, forgejo_client::fields::FIELDS_PULL_REVIEW)?;
+    let wanted = support::machine::plan(globals, forge_client::fields::FIELDS_PULL_REVIEW)?;
     if matches!(wanted, support::machine::Wanted::Listed) {
         return Ok(());
     }
@@ -163,14 +163,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 ///
 /// Costs a file listing only when there are inline comments to check.
 async fn inline_comments(
-    api: &forgejo_client::Api,
+    api: &forge_client::Api,
     found: &common::Found,
     args: &Args,
 ) -> Result<Vec<CreatePullReviewComment>> {
     if args.lines.is_empty() && args.old_lines.is_empty() {
         return Ok(Vec::new());
     }
-    let query = forgejo_client::query::RepoGetPullRequestFilesQuery::default();
+    let query = forge_client::query::RepoGetPullRequestFilesQuery::default();
     let mut stream = api.repo().get_pull_request_files(
         &found.slug.owner,
         &found.slug.name,
@@ -323,14 +323,14 @@ mod tests {
     }
 
     fn found() -> common::Found {
-        let pr = forgejo_model::PullRequest {
-            number: forgejo_core::types::ids::IssueIndex::new(42),
-            ..forgejo_model::PullRequest::default()
+        let pr = forge_model::PullRequest {
+            number: forge_core::types::ids::IssueIndex::new(42),
+            ..forge_model::PullRequest::default()
         };
-        common::Found { slug: forgejo_core::types::RepoSlug::new("o", "r"), pr }
+        common::Found { slug: forge_core::types::RepoSlug::new("o", "r"), pr }
     }
 
-    fn files_api() -> forgejo_client::Api {
+    fn files_api() -> forge_client::Api {
         let files = r#"[{"filename":"src/new.rs","previous_filename":"src/old.rs","status":"renamed"},
                         {"filename":"README.md","status":"modified"}]"#;
         let fake = testing::on(

@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `user` operations: `l`.
-use gitea_core::Result;
-use gitea_core::http::{ItemStream, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{ItemStream, PageInfo, Paging, Request, encode};
 impl super::User<'_> {
     /// List a user's activity feeds
     ///
@@ -23,7 +23,7 @@ impl super::User<'_> {
         &self,
         username: &str,
         query: &crate::query::UserListActivityFeedsQuery,
-    ) -> ItemStream<gitea_model::Activity> {
+    ) -> ItemStream<forge_model::Activity> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/users/{}/activities/feeds", encode::seg(username)))
@@ -45,7 +45,7 @@ impl super::User<'_> {
         username: &str,
         query: &crate::query::UserListActivityFeedsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Activity>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Activity>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/users/{}/activities/feeds", encode::seg(username)))
@@ -69,7 +69,7 @@ impl super::User<'_> {
     pub fn list_blocks(
         &self,
         query: &crate::query::UserListBlocksQuery,
-    ) -> ItemStream<gitea_model::User> {
+    ) -> ItemStream<forge_model::User> {
         let req = crate::stream_request(
             query.apply(Request::get("/user/blocks").scope("read:user")),
             "page",
@@ -87,7 +87,7 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserListBlocksQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::User>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::User>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/user/blocks").scope("read:user")),
             paging,
@@ -97,9 +97,9 @@ impl super::User<'_> {
     /// List the authenticated user's email addresses
     ///
     /// `GET /user/emails` — needs the `read:user` token scope.
-    pub async fn list_emails(&self) -> Result<Vec<gitea_model::Email>> {
+    pub async fn list_emails(&self) -> Result<Vec<forge_model::Email>> {
         let req = Request::get("/user/emails").scope("read:user");
-        Ok(self.client.json::<Option<Vec<gitea_model::Email>>>(req).await?.unwrap_or_default())
+        Ok(self.client.json::<Option<Vec<forge_model::Email>>>(req).await?.unwrap_or_default())
     }
     /// List the given user's followers
     ///
@@ -116,7 +116,7 @@ impl super::User<'_> {
         &self,
         username: &str,
         query: &crate::query::UserListFollowersQuery,
-    ) -> ItemStream<gitea_model::User> {
+    ) -> ItemStream<forge_model::User> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/users/{}/followers", encode::seg(username)))
@@ -138,7 +138,7 @@ impl super::User<'_> {
         username: &str,
         query: &crate::query::UserListFollowersQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::User>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::User>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/users/{}/followers", encode::seg(username)))
@@ -163,7 +163,7 @@ impl super::User<'_> {
         &self,
         username: &str,
         query: &crate::query::UserListFollowingQuery,
-    ) -> ItemStream<gitea_model::User> {
+    ) -> ItemStream<forge_model::User> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/users/{}/following", encode::seg(username)))
@@ -185,7 +185,7 @@ impl super::User<'_> {
         username: &str,
         query: &crate::query::UserListFollowingQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::User>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::User>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/users/{}/following", encode::seg(username)))
@@ -210,7 +210,7 @@ impl super::User<'_> {
         &self,
         username: &str,
         query: &crate::query::UserListGpgKeysQuery,
-    ) -> ItemStream<gitea_model::GpgKey> {
+    ) -> ItemStream<forge_model::GpgKey> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/users/{}/gpg_keys", encode::seg(username)))
@@ -232,7 +232,7 @@ impl super::User<'_> {
         username: &str,
         query: &crate::query::UserListGpgKeysQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::GpgKey>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::GpgKey>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/users/{}/gpg_keys", encode::seg(username)))
@@ -256,7 +256,7 @@ impl super::User<'_> {
     pub fn list_hooks(
         &self,
         query: &crate::query::UserListHooksQuery,
-    ) -> ItemStream<gitea_model::Hook> {
+    ) -> ItemStream<forge_model::Hook> {
         let req = crate::stream_request(
             query.apply(Request::get("/user/hooks").scope("read:user")),
             "page",
@@ -274,7 +274,7 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserListHooksQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Hook>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Hook>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/user/hooks").scope("read:user")),
             paging,
@@ -296,7 +296,7 @@ impl super::User<'_> {
         &self,
         username: &str,
         query: &crate::query::UserListKeysQuery,
-    ) -> ItemStream<gitea_model::PublicKey> {
+    ) -> ItemStream<forge_model::PublicKey> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/users/{}/keys", encode::seg(username))).scope("read:user"),
@@ -317,7 +317,7 @@ impl super::User<'_> {
         username: &str,
         query: &crate::query::UserListKeysQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::PublicKey>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::PublicKey>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/users/{}/keys", encode::seg(username))).scope("read:user"),
@@ -340,7 +340,7 @@ impl super::User<'_> {
     pub fn list_oauth2_applications(
         &self,
         query: &crate::query::UserGetOauth2ApplicationQuery,
-    ) -> ItemStream<gitea_model::OAuth2Application> {
+    ) -> ItemStream<forge_model::OAuth2Application> {
         let req = crate::stream_request(
             query.apply(Request::get("/user/applications/oauth2").scope("read:user")),
             "page",
@@ -358,7 +358,7 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserGetOauth2ApplicationQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::OAuth2Application>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::OAuth2Application>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/user/applications/oauth2").scope("read:user")),
             paging,
@@ -380,7 +380,7 @@ impl super::User<'_> {
         &self,
         username: &str,
         query: &crate::query::UserListReposQuery,
-    ) -> ItemStream<gitea_model::Repository> {
+    ) -> ItemStream<forge_model::Repository> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/users/{}/repos", encode::seg(username))).scope("read:user"),
@@ -401,7 +401,7 @@ impl super::User<'_> {
         username: &str,
         query: &crate::query::UserListReposQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Repository>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Repository>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/users/{}/repos", encode::seg(username))).scope("read:user"),
@@ -425,7 +425,7 @@ impl super::User<'_> {
         &self,
         username: &str,
         query: &crate::query::UserListStarredQuery,
-    ) -> ItemStream<gitea_model::Repository> {
+    ) -> ItemStream<forge_model::Repository> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/users/{}/starred", encode::seg(username)))
@@ -447,7 +447,7 @@ impl super::User<'_> {
         username: &str,
         query: &crate::query::UserListStarredQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Repository>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Repository>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/users/{}/starred", encode::seg(username)))
@@ -472,7 +472,7 @@ impl super::User<'_> {
         &self,
         username: &str,
         query: &crate::query::UserListSubscriptionsQuery,
-    ) -> ItemStream<gitea_model::Repository> {
+    ) -> ItemStream<forge_model::Repository> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/users/{}/subscriptions", encode::seg(username)))
@@ -494,7 +494,7 @@ impl super::User<'_> {
         username: &str,
         query: &crate::query::UserListSubscriptionsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Repository>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Repository>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/users/{}/subscriptions", encode::seg(username)))
@@ -518,7 +518,7 @@ impl super::User<'_> {
     pub fn list_teams(
         &self,
         query: &crate::query::UserListTeamsQuery,
-    ) -> ItemStream<gitea_model::Team> {
+    ) -> ItemStream<forge_model::Team> {
         let req = crate::stream_request(
             query.apply(Request::get("/user/teams").scope("read:user")),
             "page",
@@ -536,7 +536,7 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserListTeamsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Team>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Team>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/user/teams").scope("read:user")),
             paging,

@@ -16,10 +16,10 @@
 //! best thing beats "unrecognized subcommand", which reads as a spelling mistake.
 
 use clap::{Args as ClapArgs, Subcommand};
+use forge_client::{Api, query};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_model::{Issue, Repository, TopicResponse, User};
 use futures::{StreamExt, TryStreamExt};
-use gitea_client::{Api, query};
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_model::{Issue, Repository, TopicResponse, User};
 
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
@@ -325,7 +325,7 @@ fn code(rt: &Runtime, args: &CodeArgs) -> Result<()> {
         let url = format!(
             "{}/explore/code?q={}",
             rt.client().web_base(),
-            gitea_core::http::encode::query(&query)
+            forge_core::http::encode::query(&query)
         );
         return crate::cmd::browse::open_or_print(rt, &url, false);
     }
@@ -357,8 +357,8 @@ fn encode_failed(e: serde_json::Error) -> Error {
 mod tests {
     use super::*;
     use crate::output::Term;
-    use gitea_core::http::transport::Canned;
-    use gitea_core::http::{Auth, Client, FakeTransport, RetryPolicy};
+    use forge_core::http::transport::Canned;
+    use forge_core::http::{Auth, Client, FakeTransport, RetryPolicy};
     use std::sync::Arc;
 
     fn api_for(fake: Arc<FakeTransport>) -> Api {

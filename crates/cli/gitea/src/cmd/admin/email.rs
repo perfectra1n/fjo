@@ -10,9 +10,9 @@
 //! them all" and "find one" differ only in whether you know what you are looking for.
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_client::Api;
-use gitea_core::error::Result;
-use gitea_core::http::Paging;
+use forge_client::Api;
+use forge_core::error::Result;
+use forge_core::http::Paging;
 
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
@@ -49,7 +49,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
     // was asked to list everything.
     let (emails, total) = match &args.query {
         Some(q) => {
-            let query = gitea_client::query::AdminSearchEmailsQuery::default().with_q(q);
+            let query = forge_client::query::AdminSearchEmailsQuery::default().with_q(q);
             if globals.paginate {
                 let v = support::drain(api.admin().search_emails(&query), cap).await?;
                 let n = v.len() as u64;
@@ -63,7 +63,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
             }
         }
         None => {
-            let query = gitea_client::query::AdminGetAllEmailsQuery::default();
+            let query = forge_client::query::AdminGetAllEmailsQuery::default();
             if globals.paginate {
                 let v = support::drain(api.admin().get_all_emails(&query), cap).await?;
                 let n = v.len() as u64;
@@ -95,8 +95,8 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
-    use gitea_core::http::FakeTransport;
-    use gitea_core::http::transport::Canned;
+    use forge_core::http::FakeTransport;
+    use forge_core::http::transport::Canned;
     use std::sync::Arc;
 
     const FOUND: &str = r#"[{"email":"ada@example.invalid","username":"ada","primary":true,

@@ -24,11 +24,11 @@
 use std::path::PathBuf;
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
-use forgejo_client::forgejo_model::{CreateKeyOption, DeployKey};
-use forgejo_core::error::Result;
-use forgejo_core::http::Paging;
-use forgejo_core::types::ids::KeyId;
+use forge_client::Api;
+use forge_client::forge_model::{CreateKeyOption, DeployKey};
+use forge_core::error::Result;
+use forge_core::http::Paging;
+use forge_core::types::ids::KeyId;
 
 use crate::cmd::support::{self, Emit, Json};
 use crate::global::GlobalOpts;
@@ -128,14 +128,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::List => {
                 let cap = support::item_cap(globals);
                 let (keys, total) = if globals.paginate {
-                    let q = forgejo_client::query::RepoListKeysQuery::default();
+                    let q = forge_client::query::RepoListKeysQuery::default();
                     let keys =
                         support::drain(api.repo().list_keys(&slug.owner, &slug.name, &q), cap)
                             .await?;
                     let n = keys.len() as u64;
                     (keys, Some(n))
                 } else {
-                    let q = forgejo_client::query::RepoListKeysQuery::default();
+                    let q = forge_client::query::RepoListKeysQuery::default();
                     let (keys, info) = api
                         .repo()
                         .list_keys_page(
@@ -253,8 +253,8 @@ fn detail(table: &mut Table, k: &DeployKey) {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
-    use forgejo_core::http::FakeTransport;
-    use forgejo_core::http::transport::Canned;
+    use forge_core::http::FakeTransport;
+    use forge_core::http::transport::Canned;
     use std::sync::Arc;
 
     const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI deploy@ci";

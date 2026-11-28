@@ -36,10 +36,10 @@ mod watch;
 use std::io::Write;
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_client::Api;
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::types::RepoSlug;
-use gitea_model::ActionWorkflowRun;
+use forge_client::Api;
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::types::RepoSlug;
+use forge_model::ActionWorkflowRun;
 
 use crate::cmd::run::{RUN_FIELDS, Rerun, request_rerun, warn_if_actions_disabled, workflow_file};
 use crate::cmd::run_ref::JobRef;

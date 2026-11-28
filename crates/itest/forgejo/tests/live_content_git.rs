@@ -6,7 +6,7 @@
 //! Three classes of defect live here and none of them is reachable with a `FakeTransport`:
 //!
 //! * **Path encoding.** `GET /repos/{owner}/{repo}/contents/{filepath}` is called with values
-//!   like `src/deep/nested/main.rs`. `forgejo_client::meta_types::PathEncoding` exists solely
+//!   like `src/deep/nested/main.rs`. `forge_client::meta_types::PathEncoding` exists solely
 //!   to keep that `/` unencoded, and its doc comment says why: `src%2Fmain.rs` is a 404 for
 //!   every nested file in every repository. A mock answers whatever URL it is handed, so it
 //!   confirms the encoder agrees with itself. Only a server can say the URL was right.

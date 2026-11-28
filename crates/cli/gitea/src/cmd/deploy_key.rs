@@ -24,11 +24,11 @@
 use std::path::PathBuf;
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_client::Api;
-use gitea_client::gitea_model::{CreateKeyOption, DeployKey};
-use gitea_core::error::Result;
-use gitea_core::http::Paging;
-use gitea_core::types::ids::KeyId;
+use forge_client::Api;
+use forge_client::forge_model::{CreateKeyOption, DeployKey};
+use forge_core::error::Result;
+use forge_core::http::Paging;
+use forge_core::types::ids::KeyId;
 
 use crate::cmd::support::{self, Emit, Json};
 use crate::global::GlobalOpts;
@@ -128,14 +128,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::List => {
                 let cap = support::item_cap(globals);
                 let (keys, total) = if globals.paginate {
-                    let q = gitea_client::query::RepoListKeysQuery::default();
+                    let q = forge_client::query::RepoListKeysQuery::default();
                     let keys =
                         support::drain(api.repo().list_keys(&slug.owner, &slug.name, &q), cap)
                             .await?;
                     let n = keys.len() as u64;
                     (keys, Some(n))
                 } else {
-                    let q = gitea_client::query::RepoListKeysQuery::default();
+                    let q = forge_client::query::RepoListKeysQuery::default();
                     let (keys, info) = api
                         .repo()
                         .list_keys_page(
@@ -253,8 +253,8 @@ fn detail(table: &mut Table, k: &DeployKey) {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
-    use gitea_core::http::FakeTransport;
-    use gitea_core::http::transport::Canned;
+    use forge_core::http::FakeTransport;
+    use forge_core::http::transport::Canned;
     use std::sync::Arc;
 
     const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI deploy@ci";

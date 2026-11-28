@@ -37,11 +37,11 @@
 use std::collections::BTreeMap;
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_client::Api;
-use gitea_client::gitea_model::{CreateHookOption, CreateHookOptionType, EditHookOption, Hook};
-use gitea_core::error::Result;
-use gitea_core::http::Paging;
-use gitea_core::types::ids::HookId;
+use forge_client::Api;
+use forge_client::forge_model::{CreateHookOption, CreateHookOptionType, EditHookOption, Hook};
+use forge_core::error::Result;
+use forge_core::http::Paging;
+use forge_core::types::ids::HookId;
 
 use crate::cmd::support::{self, Emit, Json};
 use crate::global::GlobalOpts;
@@ -311,8 +311,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Test(a) => {
                 let slug = &rt.repo(globals)?.slug;
                 let query = match &a.r#ref {
-                    Some(r) => gitea_client::query::RepoTestHookQuery::default().with_ref(r),
-                    None => gitea_client::query::RepoTestHookQuery::default(),
+                    Some(r) => forge_client::query::RepoTestHookQuery::default().with_ref(r),
+                    None => forge_client::query::RepoTestHookQuery::default(),
                 };
                 api.repo().test_hook(&slug.owner, &slug.name, a.id.get(), &query).await?;
                 emit.done(&format!(
@@ -332,19 +332,19 @@ async fn list(api: &Api, target: &Target, globals: &GlobalOpts, emit: &mut Emit<
     let (hooks, total) = if globals.paginate {
         let hooks = match target {
             Target::Repo { owner, name } => {
-                let q = gitea_client::query::RepoListHooksQuery::default();
+                let q = forge_client::query::RepoListHooksQuery::default();
                 support::drain(api.repo().list_hooks(owner, name, &q), cap).await?
             }
             Target::Org(org) => {
-                let q = gitea_client::query::OrgListHooksQuery::default();
+                let q = forge_client::query::OrgListHooksQuery::default();
                 support::drain(api.org().list_hooks(org, &q), cap).await?
             }
             Target::User => {
-                let q = gitea_client::query::UserListHooksQuery::default();
+                let q = forge_client::query::UserListHooksQuery::default();
                 support::drain(api.user().list_hooks(&q), cap).await?
             }
             Target::Global => {
-                let q = gitea_client::query::AdminListHooksQuery::default();
+                let q = forge_client::query::AdminListHooksQuery::default();
                 support::drain(api.admin().list_hooks(&q), cap).await?
             }
         };
@@ -354,19 +354,19 @@ async fn list(api: &Api, target: &Target, globals: &GlobalOpts, emit: &mut Emit<
         let paging = Paging { limit: cap, per_page: None };
         let (hooks, info) = match target {
             Target::Repo { owner, name } => {
-                let q = gitea_client::query::RepoListHooksQuery::default();
+                let q = forge_client::query::RepoListHooksQuery::default();
                 api.repo().list_hooks_page(owner, name, &q, paging).await?
             }
             Target::Org(org) => {
-                let q = gitea_client::query::OrgListHooksQuery::default();
+                let q = forge_client::query::OrgListHooksQuery::default();
                 api.org().list_hooks_page(org, &q, paging).await?
             }
             Target::User => {
-                let q = gitea_client::query::UserListHooksQuery::default();
+                let q = forge_client::query::UserListHooksQuery::default();
                 api.user().list_hooks_page(&q, paging).await?
             }
             Target::Global => {
-                let q = gitea_client::query::AdminListHooksQuery::default();
+                let q = forge_client::query::AdminListHooksQuery::default();
                 api.admin().list_hooks_page(&q, paging).await?
             }
         };
@@ -554,8 +554,8 @@ fn detail(table: &mut crate::output::Table, h: &Hook) {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
-    use gitea_core::http::FakeTransport;
-    use gitea_core::http::transport::Canned;
+    use forge_core::http::FakeTransport;
+    use forge_core::http::transport::Canned;
     use std::sync::Arc;
 
     fn scope(org: Option<&str>, user: bool, global: bool) -> Scope {

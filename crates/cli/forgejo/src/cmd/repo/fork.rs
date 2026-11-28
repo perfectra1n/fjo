@@ -11,17 +11,17 @@
 //!
 //! `upstream` being recorded as the base repository — git config `remote.upstream.fjo-resolved =
 //! base` — is the step that makes a later `fjo pr create` open a pull request against the project
-//! instead of against your own copy. Remote-name scoring in `forgejo_core::context` would already
+//! instead of against your own copy. Remote-name scoring in `forge_core::context` would already
 //! prefer `upstream` over `origin`, but writing it down means the answer does not change if
 //! somebody later adds a third remote.
 
 use clap::Args as ClapArgs;
-use forgejo_client::Api;
-use forgejo_core::context::git::{CloneSpec, FetchSpec, GitCli, GitCtx};
-use forgejo_core::context::{RESOLVED_BASE, resolved_key};
-use forgejo_core::types::RepoSlug;
-use forgejo_core::{Error, ErrorKind, Result};
-use forgejo_model::{CreateForkOption, Repository};
+use forge_client::Api;
+use forge_core::context::git::{CloneSpec, FetchSpec, GitCli, GitCtx};
+use forge_core::context::{RESOLVED_BASE, resolved_key};
+use forge_core::types::RepoSlug;
+use forge_core::{Error, ErrorKind, Result};
+use forge_model::{CreateForkOption, Repository};
 
 use super::clone::clone_url;
 use crate::cmd::support;
@@ -76,7 +76,7 @@ pub struct Args {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, forgejo_client::fields::FIELDS_REPOSITORY)?;
+    let wanted = support::machine::plan(globals, forge_client::fields::FIELDS_REPOSITORY)?;
     if matches!(wanted, support::machine::Wanted::Listed) {
         return Ok(());
     }
@@ -201,7 +201,7 @@ fn clone_the_fork(rt: &Runtime, args: &Args, fork: &Repository, source: &Reposit
 /// would be a genuinely destructive surprise, and `git remote rename` also rewrites every
 /// `branch.*.remote` that referred to it.
 fn rewire_here(rt: &Runtime, args: &Args, fork: &Repository, source: &RepoSlug) -> Result<()> {
-    forgejo_core::context::require_git_repo(rt.git())?;
+    forge_core::context::require_git_repo(rt.git())?;
     let git = rt.git();
     let upstream = &args.upstream_name;
 
@@ -252,7 +252,7 @@ fn source_url(rt: &Runtime, source: &RepoSlug, ssh: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forgejo_core::http::transport::Canned;
+    use forge_core::http::transport::Canned;
     use std::sync::Arc;
     use support::testing;
 

@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `Label`, as declared in the Gitea API specification.
-use gitea_core::types::ids::LabelId;
+use forge_core::types::ids::LabelId;
 use serde::{Deserialize, Serialize};
 /// Label a label to an issue or a pr
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

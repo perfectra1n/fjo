@@ -41,10 +41,10 @@
 
 use std::str::FromStr;
 
-use gitea_client::{Api, query};
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::types::RepoSlug;
-use gitea_model::{ActionWorkflowJob, ActionWorkflowRun};
+use forge_client::{Api, query};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::types::RepoSlug;
+use forge_model::{ActionWorkflowJob, ActionWorkflowRun};
 
 use crate::cmd::run::int;
 use crate::cmd::support;
@@ -425,8 +425,8 @@ fn job_not_found(what: &str, have: Vec<String>) -> Error {
 mod tests {
     use super::*;
     use crate::cmd::support::testing::{self, on, on_fn};
-    use gitea_core::http::transport::Canned;
-    use gitea_core::types::ids::JobId;
+    use forge_core::http::transport::Canned;
+    use forge_core::types::ids::JobId;
     use std::sync::Arc;
 
     fn slug() -> RepoSlug {
@@ -719,7 +719,7 @@ mod tests {
 
     /// A 404 for `id`, and a run list in which a *different* run is numbered `id` — the trap the
     /// fallback can walk into.
-    fn id_missing_but_number_exists(id: i64) -> Arc<gitea_core::http::FakeTransport> {
+    fn id_missing_but_number_exists(id: i64) -> Arc<forge_core::http::FakeTransport> {
         Arc::new(on(
             on(
                 testing::transport(),

@@ -7,7 +7,7 @@
 
 use std::io::Write;
 
-use forgejo_core::error::Result;
+use forge_core::error::Result;
 use serde::Serialize;
 use serde_json::Value;
 

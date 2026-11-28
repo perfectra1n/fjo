@@ -6,7 +6,7 @@
 
 //! `GPGKey`, as declared in the Gitea API specification.
 use crate::generated::GpgKeyEmail;
-use gitea_core::types::Timestamp;
+use forge_core::types::Timestamp;
 use serde::{Deserialize, Serialize};
 /// GPGKey a user GPG key to sign commit and tag in repository
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -28,7 +28,7 @@ pub struct GpgKey {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created_at: Option<Timestamp>,
     /// List of email addresses associated with this GPG key
@@ -38,7 +38,7 @@ pub struct GpgKey {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub expires_at: Option<Timestamp>,
     /// The unique identifier of the GPG key

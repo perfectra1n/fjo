@@ -44,7 +44,7 @@ use std::path::{Path, PathBuf};
 use gea_itest::{Instance, TestRepo, commit_and_push, cover, instance_or_skip};
 
 /// `ErrorKind::ResourceNotFound` and its siblings, per `ErrorKind::exit_code` in
-/// `crates/gitea-core/src/error/mod.rs`. Named rather than inlined because the whole point of
+/// `crates/forge-core/src/error/mod.rs`. Named rather than inlined because the whole point of
 /// the not-found tests below is that they agree with that one table.
 const NOT_FOUND: i32 = 5;
 

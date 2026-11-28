@@ -10,7 +10,7 @@ use crate::generated::CommitMeta;
 use crate::generated::CommitStats;
 use crate::generated::RepoCommit;
 use crate::generated::User;
-use gitea_core::types::Timestamp;
+use forge_core::types::Timestamp;
 use serde::{Deserialize, Serialize};
 /// Commit contains information generated from a Git commit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -26,7 +26,7 @@ pub struct Commit {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created: Option<Timestamp>,
     /// Files contains information about files affected by the commit

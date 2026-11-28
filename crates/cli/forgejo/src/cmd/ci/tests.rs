@@ -6,12 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{CommandFactory, Parser};
-use forgejo_core::error::ErrorKind;
-use forgejo_core::http::FakeTransport;
-use forgejo_core::http::transport::Canned;
-use forgejo_core::types::RepoSlug;
-use forgejo_core::types::ids::JobId;
-use forgejo_model::ActionRunJob;
+use forge_core::error::ErrorKind;
+use forge_core::http::FakeTransport;
+use forge_core::http::transport::Canned;
+use forge_core::types::RepoSlug;
+use forge_core::types::ids::JobId;
+use forge_model::ActionRunJob;
 use serde_json::json;
 
 use super::view::{self, RunView};

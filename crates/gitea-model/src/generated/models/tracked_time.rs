@@ -6,8 +6,8 @@
 
 //! `TrackedTime`, as declared in the Gitea API specification.
 use crate::generated::Issue;
-use gitea_core::types::Timestamp;
-use gitea_core::types::ids::TrackedTimeId;
+use forge_core::types::Timestamp;
+use forge_core::types::ids::TrackedTimeId;
 use serde::{Deserialize, Serialize};
 /// TrackedTime worked time for an issue / pr
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -16,7 +16,7 @@ pub struct TrackedTime {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created: Option<Timestamp>,
     /// ID is the unique identifier for the tracked time entry

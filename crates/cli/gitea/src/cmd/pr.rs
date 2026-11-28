@@ -41,7 +41,7 @@ pub mod threads;
 pub mod view;
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_core::Result;
+use forge_core::Result;
 
 use crate::global::GlobalOpts;
 

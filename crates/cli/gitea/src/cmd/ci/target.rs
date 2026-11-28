@@ -30,13 +30,13 @@
 //! note says so, because "CI is green" about a commit that is not the one on screen is how
 //! unpushed work gets merged untested.
 
+use forge_client::{Api, query};
+use forge_core::context::RepoSource;
+use forge_core::context::git::GitCtx;
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::types::RepoSlug;
+use forge_model::{ActionWorkflowRun, PullRequest};
 use futures::StreamExt;
-use gitea_client::{Api, query};
-use gitea_core::context::RepoSource;
-use gitea_core::context::git::GitCtx;
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::types::RepoSlug;
-use gitea_model::{ActionWorkflowRun, PullRequest};
 
 use crate::cmd::pr::common;
 use crate::cmd::run::{is_finished, workflow_file};
@@ -548,9 +548,9 @@ pub(crate) fn sort_for_display(runs: &mut [&ActionWorkflowRun]) {
 mod tests {
     use super::*;
     use crate::cmd::support::testing::{self, on, on_fn, paged};
-    use gitea_core::context::git::{FakeGit, GitOutput};
-    use gitea_core::http::transport::Canned;
-    use gitea_core::types::ids::RunId;
+    use forge_core::context::git::{FakeGit, GitOutput};
+    use forge_core::http::transport::Canned;
+    use forge_core::types::ids::RunId;
     use std::sync::Arc;
 
     const SHA: &str = "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed";
@@ -609,7 +609,7 @@ mod tests {
         )
     }
 
-    fn with_settings(fake: gitea_core::http::FakeTransport) -> gitea_core::http::FakeTransport {
+    fn with_settings(fake: forge_core::http::FakeTransport) -> forge_core::http::FakeTransport {
         on(fake, "GET", "/api/v1/settings/api", Canned::json(200, r#"{"max_response_items":50}"#))
     }
 

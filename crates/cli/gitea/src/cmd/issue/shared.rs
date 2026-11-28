@@ -53,17 +53,17 @@ use std::io::{self, Write};
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
 
-use futures::StreamExt;
-use gitea_client::Api;
-use gitea_client::gitea_core::config::{Prompt, SystemEnv};
-use gitea_client::meta_types::FieldSpec as GenSpec;
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::http::Request;
-use gitea_core::types::ids::{
+use forge_client::Api;
+use forge_client::forge_core::config::{Prompt, SystemEnv};
+use forge_client::meta_types::FieldSpec as GenSpec;
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::http::Request;
+use forge_core::types::ids::{
     AttachmentId, CommentId, IssueIndex, LabelId, MilestoneId, ReleaseId,
 };
-use gitea_core::types::{RepoSlug, Timestamp};
-use gitea_model::{Comment, Issue, Label, Milestone, Release};
+use forge_core::types::{RepoSlug, Timestamp};
+use forge_model::{Comment, Issue, Label, Milestone, Release};
+use futures::StreamExt;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -340,7 +340,7 @@ impl Cx {
     }
 }
 
-fn prompt_disabled(env: &dyn gitea_core::config::Env) -> bool {
+fn prompt_disabled(env: &dyn forge_core::config::Env) -> bool {
     env.get("GEA_PROMPT_DISABLED").is_some_and(|v| !v.is_empty())
 }
 
@@ -535,7 +535,7 @@ impl State {
 // ------------------------------------------------------------------ sparse patch bodies
 
 /// A partial `PATCH /repos/{o}/{r}/issues/{index}` body. See the module docs for why this is
-/// not `gitea_model::EditIssueOption`.
+/// not `forge_model::EditIssueOption`.
 #[derive(Debug, Default, Clone, PartialEq, Serialize)]
 pub struct IssuePatch {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -640,8 +640,8 @@ pub async fn get_issue(cx: &Cx, index: IssueIndex) -> Result<Issue> {
 pub async fn patch_issue(cx: &Cx, index: IssueIndex, patch: &IssuePatch) -> Result<Issue> {
     let path = format!(
         "/repos/{}/{}/issues/{}",
-        gitea_core::http::encode::seg(cx.owner()?),
-        gitea_core::http::encode::seg(cx.name()?),
+        forge_core::http::encode::seg(cx.owner()?),
+        forge_core::http::encode::seg(cx.name()?),
         index
     );
     cx.api.client().json(Request::patch(path).json_body(patch)?).await
@@ -654,8 +654,8 @@ pub async fn patch_milestone(
 ) -> Result<Milestone> {
     let path = format!(
         "/repos/{}/{}/milestones/{}",
-        gitea_core::http::encode::seg(cx.owner()?),
-        gitea_core::http::encode::seg(cx.name()?),
+        forge_core::http::encode::seg(cx.owner()?),
+        forge_core::http::encode::seg(cx.name()?),
         id
     );
     cx.api.client().json(Request::patch(path).json_body(patch)?).await
@@ -664,8 +664,8 @@ pub async fn patch_milestone(
 pub async fn patch_release(cx: &Cx, id: ReleaseId, patch: &ReleasePatch) -> Result<Release> {
     let path = format!(
         "/repos/{}/{}/releases/{}",
-        gitea_core::http::encode::seg(cx.owner()?),
-        gitea_core::http::encode::seg(cx.name()?),
+        forge_core::http::encode::seg(cx.owner()?),
+        forge_core::http::encode::seg(cx.name()?),
         id
     );
     cx.api.client().json(Request::patch(path).json_body(patch)?).await
@@ -680,12 +680,12 @@ pub async fn patch_label(
 ) -> Result<Label> {
     let path = match scope {
         LabelScope::Org(org) => {
-            format!("/orgs/{}/labels/{}", gitea_core::http::encode::seg(org), id)
+            format!("/orgs/{}/labels/{}", forge_core::http::encode::seg(org), id)
         }
         LabelScope::Repo(slug) => format!(
             "/repos/{}/{}/labels/{}",
-            gitea_core::http::encode::seg(&slug.owner),
-            gitea_core::http::encode::seg(&slug.name),
+            forge_core::http::encode::seg(&slug.owner),
+            forge_core::http::encode::seg(&slug.name),
             id
         ),
     };
@@ -717,14 +717,14 @@ pub async fn all_labels(api: &Api, scope: &LabelScope) -> Result<Vec<Label>> {
     let mut out = Vec::new();
     match scope {
         LabelScope::Repo(slug) => {
-            let q = gitea_client::query::IssueListLabelsQuery::default();
+            let q = forge_client::query::IssueListLabelsQuery::default();
             let mut stream = api.issue().list_labels(&slug.owner, &slug.name, &q);
             while let Some(item) = stream.next().await {
                 out.push(item?);
             }
         }
         LabelScope::Org(org) => {
-            let q = gitea_client::query::OrgListLabelsQuery::default();
+            let q = forge_client::query::OrgListLabelsQuery::default();
             let mut stream = api.org().list_labels(org, &q);
             while let Some(item) = stream.next().await {
                 out.push(item?);
@@ -800,7 +800,7 @@ fn label_missing(name: &str, known: &[Label], slug: &RepoSlug) -> Error {
 /// whichever one the server listed first. Silently picking one is the same class of bug as
 /// confusing an `IssueIndex` with an `IssueId`: it succeeds, and it operates on the wrong object.
 pub async fn milestone_by_title(cx: &Cx, title: &str) -> Result<Milestone> {
-    let q = gitea_client::query::IssueGetMilestonesListQuery::default().with_state("all");
+    let q = forge_client::query::IssueGetMilestonesListQuery::default().with_state("all");
     let mut stream = cx.api.issue().get_milestones_list(cx.owner()?, cx.name()?, &q);
     let mut hits: Vec<Milestone> = Vec::new();
     let mut titles: Vec<String> = Vec::new();
@@ -844,11 +844,11 @@ pub async fn release_by_tag(cx: &Cx, tag: &str) -> Result<Release> {
 }
 
 /// An asset of a release, by name.
-pub fn asset_by_name<'a>(release: &'a Release, name: &str) -> Option<&'a gitea_model::Attachment> {
+pub fn asset_by_name<'a>(release: &'a Release, name: &str) -> Option<&'a forge_model::Attachment> {
     release.assets.iter().find(|a| a.name == name)
 }
 
-pub fn attachment_id(asset: &gitea_model::Attachment) -> AttachmentId {
+pub fn attachment_id(asset: &forge_model::Attachment) -> AttachmentId {
     asset.id
 }
 
@@ -962,10 +962,10 @@ mod tests {
     /// how this module distinguishes "clear this field" from "leave it alone".
     #[test]
     fn the_generated_edit_option_sends_nothing_it_was_not_given() {
-        let sent = serde_json::to_string(&gitea_model::EditIssueOption::default()).unwrap();
+        let sent = serde_json::to_string(&forge_model::EditIssueOption::default()).unwrap();
         assert_eq!(sent, "{}", "an unset request-body field must not reach the wire");
 
-        let one = serde_json::to_string(&gitea_model::EditIssueOption {
+        let one = serde_json::to_string(&forge_model::EditIssueOption {
             state: Some("closed".to_owned()),
             ..Default::default()
         })

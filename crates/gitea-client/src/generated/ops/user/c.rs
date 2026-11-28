@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `user` operations: `c`.
-use gitea_core::Result;
-use gitea_core::http::{ItemStream, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{ItemStream, PageInfo, Paging, Request, encode};
 impl super::User<'_> {
     /// Check if one user is following another user
     ///
@@ -33,8 +33,8 @@ impl super::User<'_> {
     /// `POST /user/hooks` — needs the `write:user` token scope.
     pub async fn create_hook(
         &self,
-        body: &gitea_model::CreateHookOption,
-    ) -> Result<gitea_model::Hook> {
+        body: &forge_model::CreateHookOption,
+    ) -> Result<forge_model::Hook> {
         let req = Request::post("/user/hooks").scope("write:user").json_body(body)?;
         self.client.json(req).await
     }
@@ -43,8 +43,8 @@ impl super::User<'_> {
     /// `POST /user/applications/oauth2` — needs the `write:user` token scope.
     pub async fn create_oauth2_application(
         &self,
-        body: &gitea_model::CreateOAuth2ApplicationOptions,
-    ) -> Result<gitea_model::OAuth2Application> {
+        body: &forge_model::CreateOAuth2ApplicationOptions,
+    ) -> Result<forge_model::OAuth2Application> {
         let req = Request::post("/user/applications/oauth2").scope("write:user").json_body(body)?;
         self.client.json(req).await
     }
@@ -61,8 +61,8 @@ impl super::User<'_> {
     pub async fn create_token(
         &self,
         username: &str,
-        body: &gitea_model::CreateAccessTokenOption,
-    ) -> Result<gitea_model::AccessToken> {
+        body: &forge_model::CreateAccessTokenOption,
+    ) -> Result<forge_model::AccessToken> {
         let req = Request::post(format!("/users/{}/tokens", encode::seg(username)))
             .scope("write:user")
             .json_body(body)?;
@@ -74,7 +74,7 @@ impl super::User<'_> {
     pub async fn create_user_variable(
         &self,
         variablename: &str,
-        body: &gitea_model::CreateVariableOption,
+        body: &forge_model::CreateVariableOption,
     ) -> Result<()> {
         let req = Request::post(format!("/user/actions/variables/{}", encode::seg(variablename)))
             .scope("write:user")
@@ -105,7 +105,7 @@ impl super::User<'_> {
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<gitea_model::WatchInfo> {
+    ) -> Result<forge_model::WatchInfo> {
         let req = Request::get(format!(
             "/repos/{}/{}/subscription",
             encode::seg(owner),
@@ -160,14 +160,14 @@ impl super::User<'_> {
     /// Get a GPG key
     ///
     /// `GET /user/gpg_keys/{id}` — needs the `read:user` token scope.
-    pub async fn current_get_gpg_key(&self, id: i64) -> Result<gitea_model::GpgKey> {
+    pub async fn current_get_gpg_key(&self, id: i64) -> Result<forge_model::GpgKey> {
         let req = Request::get(format!("/user/gpg_keys/{}", id)).scope("read:user");
         self.client.json(req).await
     }
     /// Get a public key
     ///
     /// `GET /user/keys/{id}` — needs the `read:user` token scope.
-    pub async fn current_get_key(&self, id: i64) -> Result<gitea_model::PublicKey> {
+    pub async fn current_get_key(&self, id: i64) -> Result<forge_model::PublicKey> {
         let req = Request::get(format!("/user/keys/{}", id)).scope("read:user");
         self.client.json(req).await
     }
@@ -185,7 +185,7 @@ impl super::User<'_> {
     pub fn current_list_followers(
         &self,
         query: &crate::query::UserCurrentListFollowersQuery,
-    ) -> ItemStream<gitea_model::User> {
+    ) -> ItemStream<forge_model::User> {
         let req = crate::stream_request(
             query.apply(Request::get("/user/followers").scope("read:user")),
             "page",
@@ -203,7 +203,7 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserCurrentListFollowersQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::User>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::User>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/user/followers").scope("read:user")),
             paging,
@@ -224,7 +224,7 @@ impl super::User<'_> {
     pub fn current_list_following(
         &self,
         query: &crate::query::UserCurrentListFollowingQuery,
-    ) -> ItemStream<gitea_model::User> {
+    ) -> ItemStream<forge_model::User> {
         let req = crate::stream_request(
             query.apply(Request::get("/user/following").scope("read:user")),
             "page",
@@ -242,7 +242,7 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserCurrentListFollowingQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::User>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::User>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/user/following").scope("read:user")),
             paging,
@@ -263,7 +263,7 @@ impl super::User<'_> {
     pub fn current_list_gpg_keys(
         &self,
         query: &crate::query::UserCurrentListGpgKeysQuery,
-    ) -> ItemStream<gitea_model::GpgKey> {
+    ) -> ItemStream<forge_model::GpgKey> {
         let req = crate::stream_request(
             query.apply(Request::get("/user/gpg_keys").scope("read:user")),
             "page",
@@ -281,7 +281,7 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserCurrentListGpgKeysQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::GpgKey>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::GpgKey>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/user/gpg_keys").scope("read:user")),
             paging,
@@ -302,7 +302,7 @@ impl super::User<'_> {
     pub fn current_list_keys(
         &self,
         query: &crate::query::UserCurrentListKeysQuery,
-    ) -> ItemStream<gitea_model::PublicKey> {
+    ) -> ItemStream<forge_model::PublicKey> {
         let req = crate::stream_request(
             query.apply(Request::get("/user/keys").scope("read:user")),
             "page",
@@ -320,7 +320,7 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserCurrentListKeysQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::PublicKey>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::PublicKey>, PageInfo)> {
         let req =
             crate::page_request(query.apply(Request::get("/user/keys").scope("read:user")), paging);
         self.client.page(req).await
@@ -339,7 +339,7 @@ impl super::User<'_> {
     pub fn current_list_repos(
         &self,
         query: &crate::query::UserCurrentListReposQuery,
-    ) -> ItemStream<gitea_model::Repository> {
+    ) -> ItemStream<forge_model::Repository> {
         let req = crate::stream_request(
             query.apply(Request::get("/user/repos").scope("read:user")),
             "page",
@@ -357,7 +357,7 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserCurrentListReposQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Repository>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Repository>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/user/repos").scope("read:user")),
             paging,
@@ -378,7 +378,7 @@ impl super::User<'_> {
     pub fn current_list_starred(
         &self,
         query: &crate::query::UserCurrentListStarredQuery,
-    ) -> ItemStream<gitea_model::Repository> {
+    ) -> ItemStream<forge_model::Repository> {
         let req = crate::stream_request(
             query.apply(Request::get("/user/starred").scope("read:user")),
             "page",
@@ -396,7 +396,7 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserCurrentListStarredQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Repository>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Repository>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/user/starred").scope("read:user")),
             paging,
@@ -417,7 +417,7 @@ impl super::User<'_> {
     pub fn current_list_subscriptions(
         &self,
         query: &crate::query::UserCurrentListSubscriptionsQuery,
-    ) -> ItemStream<gitea_model::Repository> {
+    ) -> ItemStream<forge_model::Repository> {
         let req = crate::stream_request(
             query.apply(Request::get("/user/subscriptions").scope("read:user")),
             "page",
@@ -435,7 +435,7 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserCurrentListSubscriptionsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Repository>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Repository>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/user/subscriptions").scope("read:user")),
             paging,
@@ -447,8 +447,8 @@ impl super::User<'_> {
     /// `POST /user/gpg_keys` — needs the `write:user` token scope.
     pub async fn current_post_gpg_key(
         &self,
-        body: &gitea_model::CreateGpgKeyOption,
-    ) -> Result<gitea_model::GpgKey> {
+        body: &forge_model::CreateGpgKeyOption,
+    ) -> Result<forge_model::GpgKey> {
         let req = Request::post("/user/gpg_keys").scope("write:user").json_body(body)?;
         self.client.json(req).await
     }
@@ -457,8 +457,8 @@ impl super::User<'_> {
     /// `POST /user/keys` — needs the `write:user` token scope.
     pub async fn current_post_key(
         &self,
-        body: &gitea_model::CreateKeyOption,
-    ) -> Result<gitea_model::PublicKey> {
+        body: &forge_model::CreateKeyOption,
+    ) -> Result<forge_model::PublicKey> {
         let req = Request::post("/user/keys").scope("write:user").json_body(body)?;
         self.client.json(req).await
     }
@@ -486,7 +486,7 @@ impl super::User<'_> {
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<gitea_model::WatchInfo> {
+    ) -> Result<forge_model::WatchInfo> {
         let req = Request::put(format!(
             "/repos/{}/{}/subscription",
             encode::seg(owner),
@@ -509,7 +509,7 @@ impl super::User<'_> {
     pub fn current_tracked_times(
         &self,
         query: &crate::query::UserCurrentTrackedTimesQuery,
-    ) -> ItemStream<gitea_model::TrackedTime> {
+    ) -> ItemStream<forge_model::TrackedTime> {
         let req = crate::stream_request(
             query.apply(Request::get("/user/times").scope("read:user")),
             "page",
@@ -527,7 +527,7 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserCurrentTrackedTimesQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::TrackedTime>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::TrackedTime>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/user/times").scope("read:user")),
             paging,

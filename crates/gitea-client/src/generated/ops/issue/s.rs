@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `issue` operations: `s`.
-use gitea_core::Result;
-use gitea_core::http::{ItemStream, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{ItemStream, PageInfo, Paging, Request, encode};
 impl super::Issue<'_> {
     /// Search for issues across the repositories that the user has access to
     ///
@@ -22,7 +22,7 @@ impl super::Issue<'_> {
     pub fn search_issues(
         &self,
         query: &crate::query::IssueSearchIssuesQuery,
-    ) -> ItemStream<gitea_model::Issue> {
+    ) -> ItemStream<forge_model::Issue> {
         let req = crate::stream_request(
             query.apply(Request::get("/repos/issues/search").scope("read:issue")),
             "page",
@@ -40,7 +40,7 @@ impl super::Issue<'_> {
         &self,
         query: &crate::query::IssueSearchIssuesQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Issue>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Issue>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/repos/issues/search").scope("read:issue")),
             paging,
@@ -90,7 +90,7 @@ impl super::Issue<'_> {
         repo: &str,
         index: i64,
         query: &crate::query::IssueSubscriptionsQuery,
-    ) -> ItemStream<gitea_model::User> {
+    ) -> ItemStream<forge_model::User> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -119,7 +119,7 @@ impl super::Issue<'_> {
         index: i64,
         query: &crate::query::IssueSubscriptionsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::User>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::User>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(

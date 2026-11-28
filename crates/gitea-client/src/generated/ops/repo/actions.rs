@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `repo` operations: `actions`.
-use gitea_core::Result;
-use gitea_core::http::{Accept, ByteStream, ItemStream, Mime, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{Accept, ByteStream, ItemStream, Mime, PageInfo, Paging, Request, encode};
 impl super::Repo<'_> {
     /// Approve a workflow run that requires approval
     ///
@@ -16,7 +16,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         run: i32,
-    ) -> Result<gitea_model::ActionWorkflowRun> {
+    ) -> Result<forge_model::ActionWorkflowRun> {
         let req = Request::post(format!(
             "/repos/{}/{}/actions/runs/{}/approve",
             encode::seg(owner),
@@ -34,7 +34,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         run: i32,
-    ) -> Result<gitea_model::ActionWorkflowRun> {
+    ) -> Result<forge_model::ActionWorkflowRun> {
         let req = Request::post(format!(
             "/repos/{}/{}/actions/runs/{}/cancel",
             encode::seg(owner),
@@ -52,7 +52,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         variablename: &str,
-        body: &gitea_model::CreateVariableOption,
+        body: &forge_model::CreateVariableOption,
     ) -> Result<()> {
         let req = Request::post(format!(
             "/repos/{}/{}/actions/variables/{}",
@@ -140,7 +140,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         run: i32,
-    ) -> Result<gitea_model::ActionWorkflowRun> {
+    ) -> Result<forge_model::ActionWorkflowRun> {
         let req = Request::post(format!(
             "/repos/{}/{}/actions/runs/{}/force-cancel",
             encode::seg(owner),
@@ -158,7 +158,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         runner_id: &str,
-    ) -> Result<gitea_model::ActionRunner> {
+    ) -> Result<forge_model::ActionRunner> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/runners/{}",
             encode::seg(owner),
@@ -176,7 +176,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::GetRepoRunnersQuery,
-    ) -> Result<gitea_model::ActionRunnersResponse> {
+    ) -> Result<forge_model::ActionRunnersResponse> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/actions/runners",
@@ -195,7 +195,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         variablename: &str,
-    ) -> Result<gitea_model::ActionVariable> {
+    ) -> Result<forge_model::ActionVariable> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/variables/{}",
             encode::seg(owner),
@@ -221,7 +221,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::GetRepoVariablesListQuery,
-    ) -> ItemStream<gitea_model::ActionVariable> {
+    ) -> ItemStream<forge_model::ActionVariable> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -248,7 +248,7 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::GetRepoVariablesListQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::ActionVariable>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::ActionVariable>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -297,7 +297,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::RepoListActionsSecretsQuery,
-    ) -> ItemStream<gitea_model::Secret> {
+    ) -> ItemStream<forge_model::Secret> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -324,7 +324,7 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListActionsSecretsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Secret>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Secret>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -346,8 +346,8 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         runner_id: &str,
-        body: &gitea_model::EditActionRunnerOption,
-    ) -> Result<gitea_model::ActionRunner> {
+        body: &forge_model::EditActionRunnerOption,
+    ) -> Result<forge_model::ActionRunner> {
         let req = Request::patch(format!(
             "/repos/{}/{}/actions/runners/{}",
             encode::seg(owner),
@@ -366,7 +366,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         secretname: &str,
-        body: &gitea_model::CreateOrUpdateSecretOption,
+        body: &forge_model::CreateOrUpdateSecretOption,
     ) -> Result<()> {
         let req = Request::put(format!(
             "/repos/{}/{}/actions/secrets/{}",
@@ -386,7 +386,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         variablename: &str,
-        body: &gitea_model::UpdateVariableOption,
+        body: &forge_model::UpdateVariableOption,
     ) -> Result<()> {
         let req = Request::put(format!(
             "/repos/{}/{}/actions/variables/{}",

@@ -1,7 +1,7 @@
 //! `cargo xtask spec-stats` — a self-test of the spec loader.
 //!
 //! This is not a report. Every number below was established by independent inspection of
-//! `spec/gitea-v1.27.2.json` before any loader existed, and [`Stats::verify`] asserts the
+//! `spec/gitea/gitea-v1.27.2.json` before any loader existed, and [`Stats::verify`] asserts the
 //! loader reproduces them. **If the numbers disagree, the loader is wrong**, not the
 //! expectations.
 //!

@@ -3,11 +3,11 @@
 //! Kept free of [`crate::runtime::Runtime`] so every piece is testable on its own: [`gather`]
 //! against a `FakeTransport`, [`render`] as a snapshot, [`verdict`] as an exit code.
 
+use forge_client::Api;
+use forge_core::error::{Error, ErrorKind, FailedRun, Result};
+use forge_core::types::RepoSlug;
+use forge_model::{ActionWorkflowJob, ActionWorkflowRun};
 use futures::{StreamExt, TryStreamExt};
-use gitea_client::Api;
-use gitea_core::error::{Error, ErrorKind, FailedRun, Result};
-use gitea_core::types::RepoSlug;
-use gitea_model::{ActionWorkflowJob, ActionWorkflowRun};
 
 use super::target::{CiState, Resolved, ci_state};
 use super::{select, sha7};

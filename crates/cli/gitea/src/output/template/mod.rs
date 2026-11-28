@@ -27,7 +27,7 @@ pub mod funcs;
 pub mod lex;
 pub mod parse;
 
-use gitea_core::Error;
+use forge_core::Error;
 use serde_json::Value;
 
 use super::tty::Term;
@@ -245,7 +245,7 @@ mod tests {
     fn unknown_function_lists_what_exists() {
         let err =
             Template::parse("{{nope .x}}").unwrap().render(&json!({}), &Term::piped()).unwrap_err();
-        let gitea_core::ErrorKind::Template { message, .. } = &*err.kind else { panic!() };
+        let forge_core::ErrorKind::Template { message, .. } = &*err.kind else { panic!() };
         assert!(message.contains("nope"), "{message}");
         assert!(message.contains("tablerender"), "{message}");
     }
@@ -258,7 +258,7 @@ mod tests {
             .unwrap()
             .render(&json!({}), &Term::piped())
             .unwrap_err();
-        let gitea_core::ErrorKind::Template { message, .. } = &*err.kind else { panic!() };
+        let forge_core::ErrorKind::Template { message, .. } = &*err.kind else { panic!() };
         assert!(message.contains("truncate takes 2"), "{message}");
     }
 

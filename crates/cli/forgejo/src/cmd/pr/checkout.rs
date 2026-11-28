@@ -19,10 +19,10 @@
 use std::path::Path;
 
 use clap::Args as ClapArgs;
-use forgejo_core::context::git::{Checkout, FetchSpec, GitCli, GitCtx};
-use forgejo_core::types::RepoSlug;
-use forgejo_core::{Error, ErrorKind, Result};
-use forgejo_model::PullRequest;
+use forge_core::context::git::{Checkout, FetchSpec, GitCli, GitCtx};
+use forge_core::types::RepoSlug;
+use forge_core::{Error, ErrorKind, Result};
+use forge_model::PullRequest;
 
 use super::common;
 use crate::cmd::support;
@@ -69,7 +69,7 @@ pub struct Args {
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
-        forgejo_core::context::require_git_repo(rt.git())?;
+        forge_core::context::require_git_repo(rt.git())?;
         let api = support::api(&rt);
         let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
         let remote =
@@ -208,8 +208,8 @@ fn origin_of(pr: &PullRequest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forgejo_core::types::ids::IssueIndex;
-    use forgejo_model::{PrBranchInfo, Repository};
+    use forge_core::types::ids::IssueIndex;
+    use forge_model::{PrBranchInfo, Repository};
 
     fn args(words: &[&str]) -> Args {
         #[derive(clap::Parser)]

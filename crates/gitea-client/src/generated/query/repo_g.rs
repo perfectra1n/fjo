@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! Query-parameter structs for `repo_g`.
-use gitea_core::http::Request;
+use forge_core::http::Request;
 /// Query parameters for `repoGetAllCommits`.
 ///
 /// `GET /repos/{owner}/{repo}/commits`.
@@ -27,11 +27,11 @@ pub struct RepoGetAllCommitsQuery {
     /// SHA or branch to start listing commits from (usually 'master')
     pub sha: Option<String>,
     /// Only commits after this date will be returned (ISO 8601 format)
-    pub since: Option<gitea_core::types::Timestamp>,
+    pub since: Option<forge_core::types::Timestamp>,
     /// include diff stats for every commit (disable for speedup, default 'true')
     pub stat: Option<bool>,
     /// Only commits before this date will be returned (ISO 8601 format)
-    pub until: Option<gitea_core::types::Timestamp>,
+    pub until: Option<forge_core::types::Timestamp>,
     /// include verification for every commit (disable for speedup, default 'true')
     pub verification: Option<bool>,
 }
@@ -67,7 +67,7 @@ impl RepoGetAllCommitsQuery {
         self
     }
     /// Only commits after this date will be returned (ISO 8601 format)
-    pub fn with_since(mut self, since: gitea_core::types::Timestamp) -> Self {
+    pub fn with_since(mut self, since: forge_core::types::Timestamp) -> Self {
         self.since = Some(since);
         self
     }
@@ -77,7 +77,7 @@ impl RepoGetAllCommitsQuery {
         self
     }
     /// Only commits before this date will be returned (ISO 8601 format)
-    pub fn with_until(mut self, until: gitea_core::types::Timestamp) -> Self {
+    pub fn with_until(mut self, until: forge_core::types::Timestamp) -> Self {
         self.until = Some(until);
         self
     }

@@ -12,10 +12,10 @@
 use std::io::Write;
 
 use clap::Args as ClapArgs;
-use gitea_core::config::secrets::CredentialStore;
-use gitea_core::config::{HostEntry, HostKey};
-use gitea_core::error::{Error, ErrorKind, Result, TokenSource, render};
-use gitea_core::http::Client;
+use forge_core::config::secrets::CredentialStore;
+use forge_core::config::{HostEntry, HostKey};
+use forge_core::error::{Error, ErrorKind, Result, TokenSource, render};
+use forge_core::http::Client;
 use serde_json::{Value, json};
 
 use super::common::{self, Setup};
@@ -27,7 +27,7 @@ use crate::output::{Term, project::FieldKind, project::FieldSpec};
 /// `--json` selectable fields.
 ///
 /// Hand-written because this command reports *gea's* state rather than an API resource, so there
-/// is no generated table in `gitea_client::fields` to borrow. Names are snake_case for the same
+/// is no generated table in `forge_client::fields` to borrow. Names are snake_case for the same
 /// reason every other `--json` name is (see `docs/output.md`).
 const FIELDS: &[FieldSpec] = &[
     FieldSpec { name: "host", kind: FieldKind::Str, doc: "host key as gea stores it" },
@@ -128,7 +128,7 @@ struct Row {
     /// remember token lapses.
     ///
     /// A login may hold a token, a session, both, or neither — they authenticate different
-    /// transports and neither substitutes for the other (see `gitea_core::web`). Reporting
+    /// transports and neither substitutes for the other (see `forge_core::web`). Reporting
     /// only the token would leave someone whose `gea web` commands started failing with
     /// nothing to look at, which is the question `auth status` exists to answer.
     ///
@@ -262,7 +262,7 @@ struct Pending {
     /// remember token lapses.
     ///
     /// A login may hold a token, a session, both, or neither — they authenticate different
-    /// transports and neither substitutes for the other (see `gitea_core::web`). Reporting
+    /// transports and neither substitutes for the other (see `forge_core::web`). Reporting
     /// only the token would leave someone whose `gea web` commands started failing with
     /// nothing to look at, which is the question `auth status` exists to answer.
     ///
@@ -355,12 +355,12 @@ fn plan_host(setup: &mut Setup, key: &HostKey, only: Option<&str>) -> Vec<Pendin
         // field's comment on `Pending`.
         let mut web_creds = setup.credentials(Some(key));
         let web = web_creds
-            .secret(&mut setup.hosts, key, &login, gitea_core::config::Slot::Web)
+            .secret(&mut setup.hosts, key, &login, forge_core::config::Slot::Web)
             .ok()
             .flatten()
             .and_then(|t| {
                 let source = t.source().clone();
-                gitea_core::web::WebCredential::parse(t.expose())
+                forge_core::web::WebCredential::parse(t.expose())
                     .map(|c| (source, c.remember_expires_at.strftime("%Y-%m-%d").to_string()))
             });
         for kind in web_creds.take_warnings() {

@@ -76,7 +76,7 @@ The contract plane checks that every generated command composes the request its 
 
 The live plane boots a throwaway Forgejo 17.0.1 and drives real lifecycles against it. It is the only thing that can show the server disagreeing with its own published specification, and it regularly does.
 
-Ten operations are held unreachable in [`spec/live-coverage.toml`](spec/live-coverage.toml), each with a reason and what would unblock it: all ten are ActivityPub routes that need a second federating instance and HTTP-signed requests. No gap remains on either plane, and the coverage ratchet keeps it that way: a new command without a live test fails CI.
+Ten operations are held unreachable in [`spec/forgejo/live-coverage.toml`](spec/forgejo/live-coverage.toml), each with a reason and what would unblock it: all ten are ActivityPub routes that need a second federating instance and HTTP-signed requests. No gap remains on either plane, and the coverage ratchet keeps it that way: a new command without a live test fails CI.
 
 ```bash
 mise run test             # hermetic: contract plane included, no Docker
@@ -84,7 +84,7 @@ mise run itest            # the live plane (needs Docker)
 mise run coverage-check   # both, then the ratchet that prints the table above
 ```
 
-See [`crates/fjo-itest/tests/`](crates/fjo-itest/tests/) for the cases covered.
+See [`crates/itest/forgejo/tests/`](crates/itest/forgejo/tests/) for the cases covered.
 
 One known limitation: permission advice for `fjo api` infers the required token scope from the URL. It can differ from the scope recorded for the equivalent generated command.
 
@@ -271,7 +271,7 @@ CI also checks code-quality counts, startup time, and binary size. When a count 
 
 ## gea, for Gitea
 
-This repository is also the home of [`gea`](gea/README.md), the same kind of CLI for [Gitea](https://about.gitea.com). It is a separate tool: its own binary, its own releases (tagged `gea-vX.Y.Z`), its own installer and its own container image, `ghcr.io/perfectra1n/gea`. It lives in the `gea/` directory as a Cargo workspace of its own. Nothing about `fjo` changes because of it.
+This repository is also the home of [`gea`](gea/README.md), the same kind of CLI for [Gitea](https://about.gitea.com). It is a separate tool: its own binary, its own releases (tagged `gea-vX.Y.Z`), its own installer and its own container image, `ghcr.io/perfectra1n/gea`. The two are built from one Cargo workspace and share their runtime; gea's README, installers and docs live in the `gea/` directory. Nothing about `fjo` changes because of it.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/perfectra1n/fjo/main/gea/install.sh | sh

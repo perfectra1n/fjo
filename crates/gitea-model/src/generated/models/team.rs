@@ -8,7 +8,7 @@
 use crate::generated::AccessMode;
 use crate::generated::Organization;
 use crate::generated::VisibilityMode;
-use gitea_core::types::ids::TeamId;
+use forge_core::types::ids::TeamId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 /// Team represents a team in an organization

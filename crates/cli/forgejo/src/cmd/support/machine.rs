@@ -10,10 +10,10 @@
 
 use std::io::Write;
 
-use forgejo_core::error::Result;
+use forge_core::error::Result;
 use serde_json::Value;
 
-use forgejo_client::meta_types::FieldSpec as GenSpec;
+use forge_client::meta_types::FieldSpec as GenSpec;
 
 use crate::global::GlobalOpts;
 use crate::output::{Filter, Pipeline, Template, Term, project};
@@ -48,7 +48,7 @@ impl Triad {
     /// network. See `docs/output.md`, divergence 2.
     ///
     /// The table is local, not generated, because `auth status`, `config list` and `status`
-    /// describe **fjo's own state**: there is no operation in `forgejo_client::fields` to borrow
+    /// describe **fjo's own state**: there is no operation in `forge_client::fields` to borrow
     /// names from. `docs/porcelain-conventions.md` forbids inventing field names, and this is the
     /// case it allows — the object is not the API's, so there are no API names to be faithful to.
     /// Declaring one locally keeps the two properties that matter anyway: bare `--json` lists the
@@ -173,7 +173,7 @@ mod tests {
     /// because nothing validated it against the API's own field names.
     #[test]
     fn json_field_names_are_validated_against_the_generated_table() {
-        let table = forgejo_client::fields::FIELDS_PULL_REQUEST;
+        let table = forge_client::fields::FIELDS_PULL_REQUEST;
         let g = GlobalOpts { json: Some("number,head".to_owned()), ..GlobalOpts::default() };
         assert!(matches!(plan(&g, table), Ok(Wanted::Machine(_))));
         assert!(matches!(plan(&GlobalOpts::default(), table), Ok(Wanted::Human)));

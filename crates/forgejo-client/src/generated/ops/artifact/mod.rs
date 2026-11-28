@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `artifact` — Actions artifacts.
-use forgejo_core::Result;
-use forgejo_core::http::{
+use forge_core::Result;
+use forge_core::http::{
     Accept, ByteStream, Client, ItemStream, Mime, PageInfo, Paging, Request, encode,
 };
 /// Actions artifacts.
@@ -70,7 +70,7 @@ impl<'a> Artifact<'a> {
         owner: &str,
         repo: &str,
         query: &crate::query::ListActionArtifactsQuery,
-    ) -> ItemStream<forgejo_model::ActionArtifact> {
+    ) -> ItemStream<forge_model::ActionArtifact> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -97,7 +97,7 @@ impl<'a> Artifact<'a> {
         repo: &str,
         query: &crate::query::ListActionArtifactsQuery,
         paging: Paging,
-    ) -> Result<(Vec<forgejo_model::ActionArtifact>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::ActionArtifact>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -119,7 +119,7 @@ impl<'a> Artifact<'a> {
         owner: &str,
         repo: &str,
         artifact_id: i64,
-    ) -> Result<forgejo_model::ActionArtifact> {
+    ) -> Result<forge_model::ActionArtifact> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/artifacts/{}",
             encode::seg(owner),

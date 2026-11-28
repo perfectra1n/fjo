@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `ActionRunJobStep`, as declared in the Forgejo API specification.
-use forgejo_core::types::Timestamp;
+use forge_core::types::Timestamp;
 use serde::{Deserialize, Serialize};
 /// ActionRunJobStep is a step in a workflow job's execution. The slice on ActionRunJob.Steps always
 /// includes a "Set up job" entry at number=0 and a "Complete job" entry as the last element; the
@@ -26,7 +26,7 @@ pub struct ActionRunJobStep {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub started: Option<Timestamp>,
     /// step status (success, failure, running, waiting, skipped, cancelled, ...)
@@ -36,7 +36,7 @@ pub struct ActionRunJobStep {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub stopped: Option<Timestamp>,
 }

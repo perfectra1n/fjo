@@ -6,7 +6,7 @@
 
 //! `ActionRunJob`, as declared in the Forgejo API specification.
 use crate::generated::ActionRunJobStep;
-use forgejo_core::types::ids::JobId;
+use forge_core::types::ids::JobId;
 use serde::{Deserialize, Serialize};
 /// ActionRunJob represents a job of a run
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

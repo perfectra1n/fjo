@@ -8,8 +8,8 @@
 use crate::generated::Attachment;
 use crate::generated::TagArchiveDownloadCount;
 use crate::generated::User;
-use forgejo_core::types::Timestamp;
-use forgejo_core::types::ids::ReleaseId;
+use forge_core::types::Timestamp;
+use forge_core::types::ids::ReleaseId;
 use serde::{Deserialize, Serialize};
 /// Release represents a repository release
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -26,7 +26,7 @@ pub struct Release {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created_at: Option<Timestamp>,
     #[serde(default, deserialize_with = "crate::de::null_as_default")]
@@ -44,7 +44,7 @@ pub struct Release {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub published_at: Option<Timestamp>,
     #[serde(default, deserialize_with = "crate::de::null_as_default")]

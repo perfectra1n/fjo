@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `run` — Actions runs.
-use gitea_core::Result;
-use gitea_core::http::{Client, Request, encode};
+use forge_core::Result;
+use forge_core::http::{Client, Request, encode};
 /// Actions runs.
 ///
 /// Obtain one from `Api::run`, or wrap a bare `Client` with `Run::new`.
@@ -28,7 +28,7 @@ impl<'a> Run<'a> {
         repo: &str,
         run: i32,
         query: &crate::query::GetArtifactsOfRunQuery,
-    ) -> Result<gitea_model::ActionArtifactsResponse> {
+    ) -> Result<forge_model::ActionArtifactsResponse> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/actions/runs/{}/artifacts",
@@ -49,7 +49,7 @@ impl<'a> Run<'a> {
         repo: &str,
         run: i32,
         attempt: i32,
-    ) -> Result<gitea_model::ActionWorkflowRun> {
+    ) -> Result<forge_model::ActionWorkflowRun> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/runs/{}/attempts/{}",
             encode::seg(owner),
@@ -70,7 +70,7 @@ impl<'a> Run<'a> {
         run: i32,
         attempt: i32,
         query: &crate::query::ListWorkflowRunAttemptJobsQuery,
-    ) -> Result<gitea_model::ActionWorkflowJobsResponse> {
+    ) -> Result<forge_model::ActionWorkflowJobsResponse> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/actions/runs/{}/attempts/{}/jobs",
@@ -105,7 +105,7 @@ impl<'a> Run<'a> {
         repo: &str,
         run: i32,
         query: &crate::query::ListWorkflowRunJobsQuery,
-    ) -> Result<gitea_model::ActionWorkflowJobsResponse> {
+    ) -> Result<forge_model::ActionWorkflowJobsResponse> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/actions/runs/{}/jobs",
@@ -125,7 +125,7 @@ impl<'a> Run<'a> {
         owner: &str,
         repo: &str,
         query: &crate::query::GetWorkflowRunsQuery,
-    ) -> Result<gitea_model::ActionWorkflowRunsResponse> {
+    ) -> Result<forge_model::ActionWorkflowRunsResponse> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/actions/runs",
@@ -144,7 +144,7 @@ impl<'a> Run<'a> {
         owner: &str,
         repo: &str,
         run: i32,
-    ) -> Result<gitea_model::ActionWorkflowRun> {
+    ) -> Result<forge_model::ActionWorkflowRun> {
         let req = Request::post(format!(
             "/repos/{}/{}/actions/runs/{}/rerun",
             encode::seg(owner),
@@ -176,7 +176,7 @@ impl<'a> Run<'a> {
         repo: &str,
         run: i32,
         job_id: i32,
-    ) -> Result<gitea_model::ActionWorkflowJob> {
+    ) -> Result<forge_model::ActionWorkflowJob> {
         let req = Request::post(format!(
             "/repos/{}/{}/actions/runs/{}/jobs/{}/rerun",
             encode::seg(owner),
@@ -195,7 +195,7 @@ impl<'a> Run<'a> {
         owner: &str,
         repo: &str,
         run: i32,
-    ) -> Result<gitea_model::ActionWorkflowRun> {
+    ) -> Result<forge_model::ActionWorkflowRun> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/runs/{}",
             encode::seg(owner),

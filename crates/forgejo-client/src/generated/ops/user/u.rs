@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `user` operations: `u`.
-use forgejo_core::Result;
-use forgejo_core::http::{Request, encode};
+use forge_core::Result;
+use forge_core::http::{Request, encode};
 impl super::User<'_> {
     /// Unblocks a user from the doer
     ///
@@ -19,7 +19,7 @@ impl super::User<'_> {
     /// Update avatar of the current user
     ///
     /// `POST /user/avatar` — needs the `write:user` token scope.
-    pub async fn update_avatar(&self, body: &forgejo_model::UpdateUserAvatarOption) -> Result<()> {
+    pub async fn update_avatar(&self, body: &forge_model::UpdateUserAvatarOption) -> Result<()> {
         let req = Request::post("/user/avatar").scope("write:user").json_body(body)?;
         self.client.empty(req).await
     }
@@ -29,8 +29,8 @@ impl super::User<'_> {
     pub async fn update_oauth2_application(
         &self,
         id: i64,
-        body: &forgejo_model::CreateOAuth2ApplicationOptions,
-    ) -> Result<forgejo_model::OAuth2Application> {
+        body: &forge_model::CreateOAuth2ApplicationOptions,
+    ) -> Result<forge_model::OAuth2Application> {
         let req = Request::patch(format!("/user/applications/oauth2/{}", id))
             .scope("write:user")
             .json_body(body)?;
@@ -42,7 +42,7 @@ impl super::User<'_> {
     pub async fn update_user_secret(
         &self,
         secretname: &str,
-        body: &forgejo_model::CreateOrUpdateSecretOption,
+        body: &forge_model::CreateOrUpdateSecretOption,
     ) -> Result<()> {
         let req = Request::put(format!("/user/actions/secrets/{}", encode::seg(secretname)))
             .scope("write:user")
@@ -54,8 +54,8 @@ impl super::User<'_> {
     /// `PATCH /user/settings` — needs the `write:user` token scope.
     pub async fn update_user_settings(
         &self,
-        body: &forgejo_model::UserSettingsOptions,
-    ) -> Result<forgejo_model::UserSettings> {
+        body: &forge_model::UserSettingsOptions,
+    ) -> Result<forge_model::UserSettings> {
         let req = Request::patch("/user/settings").scope("write:user").json_body(body)?;
         self.client.json(req).await
     }
@@ -65,7 +65,7 @@ impl super::User<'_> {
     pub async fn update_user_variable(
         &self,
         variablename: &str,
-        body: &forgejo_model::UpdateVariableOption,
+        body: &forge_model::UpdateVariableOption,
     ) -> Result<()> {
         let req = Request::put(format!("/user/actions/variables/{}", encode::seg(variablename)))
             .scope("write:user")

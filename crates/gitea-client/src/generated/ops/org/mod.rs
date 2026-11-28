@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `org` — Organizations, their members, teams and hooks.
-use gitea_core::http::Client;
+use forge_core::http::Client;
 mod a;
 mod c;
 mod d;

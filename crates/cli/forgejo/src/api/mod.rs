@@ -26,8 +26,8 @@ use std::borrow::Cow;
 use std::io::Write;
 
 use clap::{ArgMatches, Args};
-use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_core::http::{Accept, Body, Client, Mime, RawResponse, Request, encode, redact};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::http::{Accept, Body, Client, Mime, RawResponse, Request, encode, redact};
 use serde_json::Value;
 
 use crate::global::GlobalOpts;
@@ -620,14 +620,11 @@ mod tests {
     }
 
     fn client() -> Client {
-        use forgejo_core::http::transport::{Canned, FakeTransport};
-        forgejo_core::http::Client::builder(
-            "https://git.example.org",
-            forgejo_core::http::Auth::None,
-        )
-        .transport(std::sync::Arc::new(FakeTransport::new().fallback(Canned::json(200, "[]"))))
-        .build()
-        .unwrap()
+        use forge_core::http::transport::{Canned, FakeTransport};
+        forge_core::http::Client::builder("https://git.example.org", forge_core::http::Auth::None)
+            .transport(std::sync::Arc::new(FakeTransport::new().fallback(Canned::json(200, "[]"))))
+            .build()
+            .unwrap()
     }
 
     /// Build the request the way [`execute`] does, minus everything that needs a runtime.

@@ -966,7 +966,7 @@ mod tests {
 
     #[test]
     fn run_against_the_vendored_template_itself_reports_no_drift() {
-        // The vendored `spec/v1_json.tmpl` is exactly what `update-spec` fetched, so feeding
+        // The vendored `spec/gitea/v1_json.tmpl` is exactly what `update-spec` fetched, so feeding
         // it back through `--file` must canonicalize to the committed JSON byte-for-byte.
         let root = crate::workspace_root();
         let dir = tempfile::tempdir().unwrap();

@@ -35,10 +35,10 @@
 //!   than one with a bare number in it.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
-use forgejo_client::forgejo_model::BlockedUser;
-use forgejo_core::error::Result;
-use forgejo_core::http::Paging;
+use forge_client::Api;
+use forge_client::forge_model::BlockedUser;
+use forge_core::error::Result;
+use forge_core::http::Paging;
 
 use crate::cmd::support::{self, Emit, Json};
 use crate::global::GlobalOpts;
@@ -137,13 +137,13 @@ async fn list(
     let cap = support::item_cap(globals);
     let (blocked, total) = match (org, globals.paginate) {
         (Some(org), true) => {
-            let q = forgejo_client::query::OrgListBlockedUsersQuery::default();
+            let q = forge_client::query::OrgListBlockedUsersQuery::default();
             let v = support::drain(api.org().list_blocked_users(org, &q), cap).await?;
             let n = v.len() as u64;
             (v, Some(n))
         }
         (Some(org), false) => {
-            let q = forgejo_client::query::OrgListBlockedUsersQuery::default();
+            let q = forge_client::query::OrgListBlockedUsersQuery::default();
             let (v, info) = api
                 .org()
                 .list_blocked_users_page(org, &q, Paging { limit: cap, per_page: None })
@@ -151,13 +151,13 @@ async fn list(
             (v, info.total_count)
         }
         (None, true) => {
-            let q = forgejo_client::query::UserListBlockedUsersQuery::default();
+            let q = forge_client::query::UserListBlockedUsersQuery::default();
             let v = support::drain(api.user().list_blocked_users(&q), cap).await?;
             let n = v.len() as u64;
             (v, Some(n))
         }
         (None, false) => {
-            let q = forgejo_client::query::UserListBlockedUsersQuery::default();
+            let q = forge_client::query::UserListBlockedUsersQuery::default();
             let (v, info) = api
                 .user()
                 .list_blocked_users_page(&q, Paging { limit: cap, per_page: None })
@@ -194,7 +194,7 @@ async fn list(
 /// A failed lookup is not propagated: `block list` failing entirely because one blocked account
 /// has since been deleted would be a worse outcome than a row that shows `#4`.
 async fn login_of(api: &Api, b: &BlockedUser) -> String {
-    let q = forgejo_client::query::UserSearchQuery::default().with_uid(b.block_id);
+    let q = forge_client::query::UserSearchQuery::default().with_uid(b.block_id);
     match api.user().search(&q).await {
         Ok(found) => match found.data.first() {
             Some(u) if !u.login.is_empty() => u.login.clone(),
@@ -219,8 +219,8 @@ fn whose(org: Option<&str>) -> String {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
-    use forgejo_core::http::FakeTransport;
-    use forgejo_core::http::transport::Canned;
+    use forge_core::http::FakeTransport;
+    use forge_core::http::transport::Canned;
     use std::sync::Arc;
 
     const BLOCKED: &str = r#"[{"block_id":4,"created_at":"2024-03-01T09:00:00Z"},

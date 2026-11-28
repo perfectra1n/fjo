@@ -11,7 +11,7 @@
 //!
 //! Two reasons, and both are load-bearing:
 //!
-//! 1. [`forgejo_model::EditPullRequestOption`] cannot express an absent field — the same defect
+//! 1. [`forge_model::EditPullRequestOption`] cannot express an absent field — the same defect
 //!    documented at length in [`crate::cmd::repo::edit`]. Worse here than there, because its
 //!    `labels: Vec<i64>` serialises to `[]`, and Forgejo reads a present-but-empty label list as
 //!    "remove every label".
@@ -20,10 +20,10 @@
 //!    and your write; the add/remove pair reads the current set first and sends the union.
 
 use clap::Args as ClapArgs;
-use forgejo_client::Api;
-use forgejo_core::types::RepoSlug;
-use forgejo_core::{Error, ErrorKind, Result, http::Request, http::encode};
-use forgejo_model::{CreateIssueCommentOption, PullRequest};
+use forge_client::Api;
+use forge_core::types::RepoSlug;
+use forge_core::{Error, ErrorKind, Result, http::Request, http::encode};
+use forge_model::{CreateIssueCommentOption, PullRequest};
 use serde_json::{Map, Value};
 
 use super::common;
@@ -211,7 +211,7 @@ pub struct CommentArgs {
 }
 
 pub fn run_comment(globals: &GlobalOpts, args: &CommentArgs) -> Result<()> {
-    let wanted = support::machine::plan(globals, forgejo_client::fields::FIELDS_COMMENT)?;
+    let wanted = support::machine::plan(globals, forge_client::fields::FIELDS_COMMENT)?;
     if matches!(wanted, support::machine::Wanted::Listed) {
         return Ok(());
     }
@@ -297,7 +297,7 @@ pub struct EditArgs {
 }
 
 pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
-    let wanted = support::machine::plan(globals, forgejo_client::fields::FIELDS_PULL_REQUEST)?;
+    let wanted = support::machine::plan(globals, forge_client::fields::FIELDS_PULL_REQUEST)?;
     if matches!(wanted, support::machine::Wanted::Listed) {
         return Ok(());
     }
@@ -432,9 +432,9 @@ mod tests {
     /// call site.
     #[test]
     fn a_title_only_pull_request_edit_touches_nothing_else() {
-        let model = forgejo_model::EditPullRequestOption {
+        let model = forge_model::EditPullRequestOption {
             title: Some("new title".to_owned()),
-            ..forgejo_model::EditPullRequestOption::default()
+            ..forge_model::EditPullRequestOption::default()
         };
         let sent = serde_json::to_value(&model).expect("serialisable");
         assert_eq!(sent, serde_json::json!({"title": "new title"}));

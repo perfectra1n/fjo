@@ -27,8 +27,8 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
-use gitea_core::config::ColorPref;
-use gitea_core::types::RepoRef;
+use forge_core::config::ColorPref;
+use forge_core::types::RepoRef;
 
 // Argument ids are prefixed so they cannot collide with layer 2's (`path:`, `query:`,
 // `body:`, `form:`, `gea:`) whatever the generated tables contain.

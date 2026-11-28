@@ -16,8 +16,8 @@ pub mod ops;
 
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 
-use gitea_client::Api;
-use gitea_core::error::{Error, ErrorKind, Result};
+use forge_client::Api;
+use forge_core::error::{Error, ErrorKind, Result};
 
 pub use model::{Board, Card, Column, ProjectRef};
 

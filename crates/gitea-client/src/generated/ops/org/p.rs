@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `org` operations: `p`.
-use gitea_core::Result;
-use gitea_core::http::{Request, encode};
+use forge_core::Result;
+use forge_core::http::{Request, encode};
 impl super::Org<'_> {
     /// Publicize a user's membership
     ///

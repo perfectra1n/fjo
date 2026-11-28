@@ -1,11 +1,11 @@
 //! The one thing `gea admin` needs that no other group does: a 403 that names `write:admin`.
 
-use gitea_core::error::{Error, ErrorKind};
+use forge_core::error::{Error, ErrorKind};
 
 /// Turn a `403` on an admin route into an error that names `write:admin`.
 ///
 /// Gitea's own refusal for a non-admin token on `/admin/…` is `user must be site admin`, which
-/// mentions neither a scope nor a token, so [`gitea_core::error::classify`] correctly reports it
+/// mentions neither a scope nor a token, so [`forge_core::error::classify`] correctly reports it
 /// as a plain `Forbidden` — correct, but it leaves the reader without the one fact that fixes it:
 /// **a Gitea token's scopes are fixed at creation, so `write:admin` means minting a new token.**
 /// Every command under `gea admin` therefore passes its errors through here.

@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `package` — The package registry, owner-scoped.
-use forgejo_core::Result;
-use forgejo_core::http::{Client, ItemStream, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{Client, ItemStream, PageInfo, Paging, Request, encode};
 /// The package registry, owner-scoped.
 ///
 /// Obtain one from `Api::package`, or wrap a bare `Client` with `Package::new`.
@@ -48,7 +48,7 @@ impl<'a> Package<'a> {
         r#type: &str,
         name: &str,
         version: &str,
-    ) -> Result<forgejo_model::Package> {
+    ) -> Result<forge_model::Package> {
         let req = Request::get(format!(
             "/packages/{}/{}/{}/{}",
             encode::seg(owner),
@@ -88,7 +88,7 @@ impl<'a> Package<'a> {
         r#type: &str,
         name: &str,
         version: &str,
-    ) -> Result<Vec<forgejo_model::PackageFile>> {
+    ) -> Result<Vec<forge_model::PackageFile>> {
         let req = Request::get(format!(
             "/packages/{}/{}/{}/{}/files",
             encode::seg(owner),
@@ -99,7 +99,7 @@ impl<'a> Package<'a> {
         .scope("read:package");
         Ok(self
             .client
-            .json::<Option<Vec<forgejo_model::PackageFile>>>(req)
+            .json::<Option<Vec<forge_model::PackageFile>>>(req)
             .await?
             .unwrap_or_default())
     }
@@ -118,7 +118,7 @@ impl<'a> Package<'a> {
         &self,
         owner: &str,
         query: &crate::query::ListPackagesQuery,
-    ) -> ItemStream<forgejo_model::Package> {
+    ) -> ItemStream<forge_model::Package> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/packages/{}", encode::seg(owner))).scope("read:package"),
@@ -139,7 +139,7 @@ impl<'a> Package<'a> {
         owner: &str,
         query: &crate::query::ListPackagesQuery,
         paging: Paging,
-    ) -> Result<(Vec<forgejo_model::Package>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Package>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/packages/{}", encode::seg(owner))).scope("read:package"),

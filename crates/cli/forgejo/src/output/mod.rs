@@ -40,7 +40,7 @@ pub mod tty;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use forgejo_core::{Error, ErrorKind};
+use forge_core::{Error, ErrorKind};
 use serde_json::Value;
 
 pub use color::{display_width, strip_ansi, truncate_visible};

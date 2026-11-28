@@ -19,9 +19,9 @@
 //! have — depending on which directory you are standing in — is a way to miss things.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::{Api, query};
-use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_model::NotificationThread;
+use forge_client::{Api, query};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_model::NotificationThread;
 use futures::{StreamExt, TryStreamExt};
 
 use crate::cmd::support;
@@ -287,10 +287,10 @@ fn encode_failed(e: serde_json::Error) -> Error {
 mod tests {
     use super::*;
     use crate::output::Term;
-    use forgejo_core::http::transport::Canned;
-    use forgejo_core::http::{Auth, Client, FakeTransport, RetryPolicy};
-    use forgejo_core::types::RepoRef;
-    use forgejo_model::{NotificationSubject, Repository};
+    use forge_core::http::transport::Canned;
+    use forge_core::http::{Auth, Client, FakeTransport, RetryPolicy};
+    use forge_core::types::RepoRef;
+    use forge_model::{NotificationSubject, Repository};
     use std::sync::Arc;
 
     fn api_for(fake: Arc<FakeTransport>) -> Api {

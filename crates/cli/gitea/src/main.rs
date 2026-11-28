@@ -7,14 +7,14 @@
 //! twenty milliseconds spent constructing a parser the user will never reach, in a tool whose
 //! whole pre-network budget is under twenty-five. So `main` looks at `argv` first:
 //!
-//! * [`gea_raw::peek`] compares a few `OsStr`s. If the first non-flag word is not `raw` (or its
+//! * [`forge_raw::peek`] compares a few `OsStr`s. If the first non-flag word is not `raw` (or its
 //!   hidden alias `x`), it returns `None` in nanoseconds, having allocated nothing.
 //! * When it does match, only the named subtree is built — twelve group stubs for
 //!   `gea raw --help`, one full command for `gea raw repo create-pull-request`.
 //! * Everything else goes through the small derive tree.
 //!
 //! Both roots carry the same global flags, from [`gea::global`]. Layer 2's root is built here
-//! rather than by [`gea_raw::build`] for exactly that reason: the globals belong to the binary,
+//! rather than by [`forge_raw::build`] for exactly that reason: the globals belong to the binary,
 //! and hanging the `raw` subtree off our own root is how they reach it.
 
 // This crate is `publish = false`, so its rustdoc exists for contributors, who read it with
@@ -30,11 +30,11 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use forge_client::meta::OPS;
+use forge_client::meta_types::lookup;
 use gea::exit::{self, Fail};
 use gea::global::{self, GlobalOpts};
 use gea::{ABOUT, LONG_ABOUT};
-use gitea_client::meta::OPS;
-use gitea_client::meta_types::lookup;
 
 fn main() -> ExitCode {
     reset_sigpipe();
@@ -127,7 +127,7 @@ fn dispatch(argv: &[OsString]) -> Result<(), Fail> {
     let argv: &[OsString] = &expanded;
 
     // Nanoseconds, no allocation, and no layer-2 `Command` for anything that is not layer 2.
-    if let Some(peeked) = gea_raw::peek(argv) {
+    if let Some(peeked) = forge_raw::peek(argv) {
         return layer2(argv, peeked.group, peeked.leaf);
     }
 
@@ -182,7 +182,8 @@ fn dispatch(argv: &[OsString]) -> Result<(), Fail> {
 
         // `peek` should have caught this; forward rather than assume it cannot happen.
         Cmd::Raw { .. } => {
-            let peeked = gea_raw::peek(argv).unwrap_or(gea_raw::Peeked { group: None, leaf: None });
+            let peeked =
+                forge_raw::peek(argv).unwrap_or(forge_raw::Peeked { group: None, leaf: None });
             layer2(argv, peeked.group, peeked.leaf)
         }
     }
@@ -214,7 +215,7 @@ const REMOTE_NUDGE: &str = "gea:remote-nudge";
 /// ```
 ///
 /// A global copy would crash all three on an ordinary command line — the same failure
-/// `crates/gea/tests/porcelain_cli.rs` was written to catch after it happened three times in one
+/// `crates/cli/gitea/tests/porcelain_cli.rs` was written to catch after it happened three times in one
 /// commit. Suppressing the global per-command is not available either: clap's suppression is
 /// tree-wide.
 ///
@@ -234,10 +235,10 @@ fn remote_nudge_arg() -> clap::Arg {
 }
 
 /// What to say to somebody who typed `--remote`.
-fn remote_nudge(given: Option<&str>) -> gitea_core::Error {
+fn remote_nudge(given: Option<&str>) -> forge_core::Error {
     let named = given.filter(|g| !g.is_empty());
     let example = named.map(|g| format!(" (you gave {g:?}, which is a git remote name)"));
-    gitea_core::Error::new(gitea_core::ErrorKind::Usage(format!(
+    forge_core::Error::new(forge_core::ErrorKind::Usage(format!(
         "--remote is not supported here{}. -R/--repo takes owner/name, for example \
          `gea -R myorg/myrepo pr list`. To select a remote for this checkout, run \
          `gea repo set-default`. --remote is available on pr create, repo create, and repo fork.",
@@ -287,7 +288,7 @@ fn layer2(argv: &[OsString], group: Option<&str>, leaf: Option<&str>) -> Result<
         // Unreachable in practice: the subtree was built from this very table, so anything clap
         // accepted is in it. A wrong answer here would be a table sorted differently from what
         // `lookup::op`'s binary search assumes, which is worth naming rather than unwrapping.
-        gitea_core::Error::new(gitea_core::ErrorKind::Usage(format!(
+        forge_core::Error::new(forge_core::ErrorKind::Usage(format!(
             "`{group_name} {command_name}` parsed but is not in the operation table; \
              this is a bug in gea — please report it"
         )))
@@ -304,11 +305,11 @@ fn search(m: &clap::ArgMatches) -> Result<(), Fail> {
     use std::io::Write;
     let terms: Vec<String> =
         m.get_many::<String>("terms").map(|v| v.cloned().collect()).unwrap_or_default();
-    let hits = gea_raw::search::search(OPS, &terms, gea_raw::search::DEFAULT_LIMIT);
-    let text = gea_raw::search::render(&hits, &terms);
+    let hits = forge_raw::search::search(OPS, &terms, forge_raw::search::DEFAULT_LIMIT);
+    let text = forge_raw::search::render(&hits, &terms);
     let mut out = std::io::stdout().lock();
-    out.write_all(text.as_bytes()).map_err(|e| Fail::from(gitea_core::Error::from(e)))?;
-    out.flush().map_err(|e| Fail::from(gitea_core::Error::from(e)))?;
+    out.write_all(text.as_bytes()).map_err(|e| Fail::from(forge_core::Error::from(e)))?;
+    out.flush().map_err(|e| Fail::from(forge_core::Error::from(e)))?;
     Ok(())
 }
 

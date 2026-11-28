@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! Query-parameter structs for `repo_g`.
-use forgejo_core::http::Request;
+use forge_core::http::Request;
 /// Query parameters for `repoGetActionJobLogs`.
 ///
 /// `GET /repos/{owner}/{repo}/actions/jobs/{job_id}/logs`.

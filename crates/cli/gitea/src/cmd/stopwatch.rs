@@ -28,12 +28,12 @@
 //! stake before acting on it.
 
 use clap::{Args as ClapArgs, Subcommand};
+use forge_client::Api;
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::types::RepoSlug;
+use forge_core::types::ids::IssueIndex;
+use forge_model::StopWatch;
 use futures::StreamExt;
-use gitea_client::Api;
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::types::RepoSlug;
-use gitea_core::types::ids::IssueIndex;
-use gitea_model::StopWatch;
 
 use crate::cmd::times::duration;
 use crate::cmd::times::porcelain::{self, Fields, Machine};
@@ -41,7 +41,7 @@ use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::runtime::Runtime;
 
-const STOPWATCH_FIELDS: Fields = Fields::Generated(gitea_client::fields::FIELDS_STOP_WATCH);
+const STOPWATCH_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_STOP_WATCH);
 
 const LONG_ABOUT: &str = "\
 Time work on an issue. Only one timer can run per user on a server.
@@ -303,7 +303,7 @@ pub(crate) fn render_status(term: &Term, w: &StopWatch) -> String {
 /// `/user/stopwatches` is paginated in the specification and holds at most one item in practice,
 /// so this takes the first and does not walk further.
 async fn running(api: &Api) -> Result<Option<StopWatch>> {
-    let query = gitea_client::query::UserGetStopWatchesQuery::default();
+    let query = forge_client::query::UserGetStopWatchesQuery::default();
     let mut stream = api.user().get_stop_watches(&query).take(1);
     match stream.next().await {
         Some(item) => Ok(Some(item?)),
@@ -392,7 +392,7 @@ fn explain(e: Error, slug: &RepoSlug) -> Error {
 mod tests {
     use super::*;
     use crate::cmd::times::porcelain::testing;
-    use gitea_core::http::transport::{Canned, FakeTransport};
+    use forge_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
 
     const RUNNING: &str = r#"[{"issue_index":42,"issue_title":"Make it faster",

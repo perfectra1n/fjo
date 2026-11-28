@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `git` — Git plumbing: blobs, trees, annotated tags.
-use forgejo_core::Result;
-use forgejo_core::http::{Client, Request, encode};
+use forge_core::Result;
+use forge_core::http::{Client, Request, encode};
 /// Git plumbing: blobs, trees, annotated tags.
 ///
 /// Obtain one from `Api::git`, or wrap a bare `Client` with `Git::new`.
@@ -27,7 +27,7 @@ impl<'a> Git<'a> {
         owner: &str,
         repo: &str,
         sha: &str,
-    ) -> Result<forgejo_model::AnnotatedTag> {
+    ) -> Result<forge_model::AnnotatedTag> {
         let req = Request::get(format!(
             "/repos/{}/{}/git/tags/{}",
             encode::seg(owner),
@@ -40,7 +40,7 @@ impl<'a> Git<'a> {
     /// Gets the blob of a repository.
     ///
     /// `GET /repos/{owner}/{repo}/git/blobs/{sha}` — needs the `read:repository` token scope.
-    pub async fn blob(&self, owner: &str, repo: &str, sha: &str) -> Result<forgejo_model::GitBlob> {
+    pub async fn blob(&self, owner: &str, repo: &str, sha: &str) -> Result<forge_model::GitBlob> {
         let req = Request::get(format!(
             "/repos/{}/{}/git/blobs/{}",
             encode::seg(owner),
@@ -58,12 +58,12 @@ impl<'a> Git<'a> {
         owner: &str,
         repo: &str,
         query: &crate::query::GetBlobsQuery,
-    ) -> Result<Vec<forgejo_model::GitBlob>> {
+    ) -> Result<Vec<forge_model::GitBlob>> {
         let req = query.apply(
             Request::get(format!("/repos/{}/{}/git/blobs", encode::seg(owner), encode::seg(repo)))
                 .scope("read:repository"),
         );
-        Ok(self.client.json::<Option<Vec<forgejo_model::GitBlob>>>(req).await?.unwrap_or_default())
+        Ok(self.client.json::<Option<Vec<forge_model::GitBlob>>>(req).await?.unwrap_or_default())
     }
     /// Gets the tree of a repository.
     ///
@@ -74,7 +74,7 @@ impl<'a> Git<'a> {
         repo: &str,
         sha: &str,
         query: &crate::query::GetTreeQuery,
-    ) -> Result<forgejo_model::GitTreeResponse> {
+    ) -> Result<forge_model::GitTreeResponse> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/git/trees/{}",

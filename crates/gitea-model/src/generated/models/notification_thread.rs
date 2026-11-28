@@ -7,7 +7,7 @@
 //! `NotificationThread`, as declared in the Gitea API specification.
 use crate::generated::NotificationSubject;
 use crate::generated::Repository;
-use gitea_core::types::Timestamp;
+use forge_core::types::Timestamp;
 use serde::{Deserialize, Serialize};
 /// NotificationThread expose Notification on API
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -30,7 +30,7 @@ pub struct NotificationThread {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub updated_at: Option<Timestamp>,
     /// URL is the API URL for this notification thread

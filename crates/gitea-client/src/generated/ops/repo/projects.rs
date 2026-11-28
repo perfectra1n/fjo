@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `repo` operations: `projects`.
-use gitea_core::Result;
-use gitea_core::http::{ItemStream, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{ItemStream, PageInfo, Paging, Request, encode};
 impl super::Repo<'_> {
     /// Add an issue to a project column Assigns the issue to the project if it is not a member yet,
     /// then places it in the column.
@@ -38,8 +38,8 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &gitea_model::CreateProjectOption,
-    ) -> Result<gitea_model::Project> {
+        body: &forge_model::CreateProjectOption,
+    ) -> Result<forge_model::Project> {
         let req =
             Request::post(format!("/repos/{}/{}/projects", encode::seg(owner), encode::seg(repo)))
                 .scope("write:repository")
@@ -54,8 +54,8 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         id: i64,
-        body: &gitea_model::CreateProjectColumnOption,
-    ) -> Result<gitea_model::ProjectColumn> {
+        body: &forge_model::CreateProjectColumnOption,
+    ) -> Result<forge_model::ProjectColumn> {
         let req = Request::post(format!(
             "/repos/{}/{}/projects/{}/columns",
             encode::seg(owner),
@@ -108,8 +108,8 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         id: i64,
-        body: &gitea_model::EditProjectOption,
-    ) -> Result<gitea_model::Project> {
+        body: &forge_model::EditProjectOption,
+    ) -> Result<forge_model::Project> {
         let req = Request::patch(format!(
             "/repos/{}/{}/projects/{}",
             encode::seg(owner),
@@ -129,8 +129,8 @@ impl super::Repo<'_> {
         repo: &str,
         id: i64,
         column_id: i64,
-        body: &gitea_model::EditProjectColumnOption,
-    ) -> Result<gitea_model::ProjectColumn> {
+        body: &forge_model::EditProjectColumnOption,
+    ) -> Result<forge_model::ProjectColumn> {
         let req = Request::patch(format!(
             "/repos/{}/{}/projects/{}/columns/{}",
             encode::seg(owner),
@@ -150,7 +150,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         id: i64,
-    ) -> Result<gitea_model::Project> {
+    ) -> Result<forge_model::Project> {
         let req = Request::get(format!(
             "/repos/{}/{}/projects/{}",
             encode::seg(owner),
@@ -169,7 +169,7 @@ impl super::Repo<'_> {
         repo: &str,
         id: i64,
         column_id: i64,
-    ) -> Result<gitea_model::ProjectColumn> {
+    ) -> Result<forge_model::ProjectColumn> {
         let req = Request::get(format!(
             "/repos/{}/{}/projects/{}/columns/{}",
             encode::seg(owner),
@@ -198,7 +198,7 @@ impl super::Repo<'_> {
         id: i64,
         column_id: i64,
         query: &crate::query::RepoListProjectColumnIssuesQuery,
-    ) -> ItemStream<gitea_model::Issue> {
+    ) -> ItemStream<forge_model::Issue> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -229,7 +229,7 @@ impl super::Repo<'_> {
         column_id: i64,
         query: &crate::query::RepoListProjectColumnIssuesQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Issue>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Issue>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -262,7 +262,7 @@ impl super::Repo<'_> {
         repo: &str,
         id: i64,
         query: &crate::query::RepoListProjectColumnsQuery,
-    ) -> ItemStream<gitea_model::ProjectColumn> {
+    ) -> ItemStream<forge_model::ProjectColumn> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -291,7 +291,7 @@ impl super::Repo<'_> {
         id: i64,
         query: &crate::query::RepoListProjectColumnsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::ProjectColumn>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::ProjectColumn>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -322,7 +322,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::RepoListProjectsQuery,
-    ) -> ItemStream<gitea_model::Project> {
+    ) -> ItemStream<forge_model::Project> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -349,7 +349,7 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListProjectsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Project>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Project>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -372,7 +372,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         id: i64,
-        body: &gitea_model::MoveProjectColumnsOption,
+        body: &forge_model::MoveProjectColumnsOption,
     ) -> Result<()> {
         let req = Request::post(format!(
             "/repos/{}/{}/projects/{}/columns/move",
@@ -393,7 +393,7 @@ impl super::Repo<'_> {
         repo: &str,
         id: i64,
         issue_id: i64,
-        body: &gitea_model::MoveProjectIssueOption,
+        body: &forge_model::MoveProjectIssueOption,
     ) -> Result<()> {
         let req = Request::post(format!(
             "/repos/{}/{}/projects/{}/issues/{}/move",

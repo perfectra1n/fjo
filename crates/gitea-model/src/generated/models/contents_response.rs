@@ -6,7 +6,7 @@
 
 //! `ContentsResponse`, as declared in the Gitea API specification.
 use crate::generated::FileLinksResponse;
-use gitea_core::types::Timestamp;
+use forge_core::types::Timestamp;
 use serde::{Deserialize, Serialize};
 /// ContentsResponse contains information about a repo's entry's (dir, file, symlink, submodule)
 /// metadata and content
@@ -33,7 +33,7 @@ pub struct ContentsResponse {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub last_author_date: Option<Timestamp>,
     /// LastCommitMessage is the message of the last commit that affected this file
@@ -45,7 +45,7 @@ pub struct ContentsResponse {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub last_committer_date: Option<Timestamp>,
     /// LfsOid is the Git LFS object ID if this file is stored in LFS

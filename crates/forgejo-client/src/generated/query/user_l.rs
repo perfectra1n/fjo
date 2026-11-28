@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! Query-parameter structs for `user_l`.
-use forgejo_core::http::Request;
+use forge_core::http::Request;
 /// Query parameters for `userListActionsSecrets`.
 ///
 /// `GET /user/actions/secrets`.

@@ -10,10 +10,10 @@
 //! `owner_id: 0, repo_id: 4` means "repository-scoped".
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
-use forgejo_client::forgejo_model::ActionRunner;
-use forgejo_core::error::Result;
-use forgejo_core::http::Paging;
+use forge_client::Api;
+use forge_client::forge_model::ActionRunner;
+use forge_core::error::Result;
+use forge_core::http::Paging;
 
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
@@ -70,8 +70,8 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
         Cmd::List(a) => {
             // `visible=false` is the API's way of saying "only what the instance owns directly",
             // which reads backwards on the wire and is why the flag is spelled the other way here.
-            let q = forgejo_client::query::GetAdminRunnersQuery::default()
-                .with_visible(!a.instance_only);
+            let q =
+                forge_client::query::GetAdminRunnersQuery::default().with_visible(!a.instance_only);
             let cap = support::item_cap(globals);
             let (runners, total) = if globals.paginate {
                 let runners = support::drain(api.admin().get_admin_runners(&q), cap).await?;
@@ -140,8 +140,8 @@ fn ownership(r: &ActionRunner) -> String {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
-    use forgejo_core::http::FakeTransport;
-    use forgejo_core::http::transport::Canned;
+    use forge_core::http::FakeTransport;
+    use forge_core::http::transport::Canned;
     use std::sync::Arc;
 
     const RUNNERS: &str = r#"[

@@ -6,7 +6,7 @@
 //!
 //! # The question
 //!
-//! Someone pushes, and gets `413 Payload Too Large`. [`forgejo_core::ErrorKind::QuotaExceeded`]
+//! Someone pushes, and gets `413 Payload Too Large`. [`forge_core::ErrorKind::QuotaExceeded`]
 //! already tells them the cause is a quota and points them here. `fjo quota status` has to
 //! finish the sentence: *which* limit, how far over, and what is taking the space.
 //!
@@ -27,19 +27,19 @@ pub(crate) mod size;
 pub(crate) mod subject;
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
-use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_model::{QuotaGroup, QuotaInfo, QuotaRuleInfo};
+use forge_client::Api;
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_model::{QuotaGroup, QuotaInfo, QuotaRuleInfo};
 
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::runtime::Runtime;
 
-const INFO_FIELDS: Fields = Fields::Generated(forgejo_client::fields::FIELDS_QUOTA_INFO);
-const RULE_FIELDS: Fields = Fields::Generated(forgejo_client::fields::FIELDS_QUOTA_RULE_INFO);
-const GROUP_FIELDS: Fields = Fields::Generated(forgejo_client::fields::FIELDS_QUOTA_GROUP);
-const USER_FIELDS: Fields = Fields::Generated(forgejo_client::fields::FIELDS_USER);
+const INFO_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_QUOTA_INFO);
+const RULE_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_QUOTA_RULE_INFO);
+const GROUP_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_QUOTA_GROUP);
+const USER_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_USER);
 
 const LONG_ABOUT: &str = "\
 Show storage usage and manage quotas.
@@ -470,7 +470,7 @@ async fn rules(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &RulesCmd) ->
         RulesCmd::Create(a) => {
             let limit = size::parse(&a.limit)?;
             warn_unknown_subjects(rt, &a.subject);
-            let body = forgejo_model::CreateQuotaRuleOptions {
+            let body = forge_model::CreateQuotaRuleOptions {
                 limit: Some(limit),
                 name: Some(a.name.clone()),
                 subjects: Some(a.subject.clone()),
@@ -500,10 +500,8 @@ async fn rules(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &RulesCmd) ->
             let subjects =
                 if a.subject.is_empty() { current.subjects.clone() } else { a.subject.clone() };
             warn_unknown_subjects(rt, &subjects);
-            let body = forgejo_model::EditQuotaRuleOptions {
-                limit: Some(limit),
-                subjects: Some(subjects),
-            };
+            let body =
+                forge_model::EditQuotaRuleOptions { limit: Some(limit), subjects: Some(subjects) };
             let rule = api.admin().edit_quota_rule(&a.name, &body).await.map_err(explain_admin)?;
             porcelain::note(
                 rt.term(),
@@ -629,7 +627,7 @@ async fn groups(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &GroupsCmd) 
             write_groups(rt, globals, std::slice::from_ref(&group), true)
         }
         GroupsCmd::Create(a) => {
-            let body = forgejo_model::CreateQuotaGroupOptions {
+            let body = forge_model::CreateQuotaGroupOptions {
                 name: Some(a.name.clone()),
                 rules: Some(Vec::new()),
             };
@@ -819,8 +817,8 @@ fn summary(info: &QuotaInfo) -> serde_json::Value {
 mod tests {
     use super::*;
     use crate::cmd::times::porcelain::testing;
-    use forgejo_core::http::transport::{Canned, FakeTransport};
-    use forgejo_model::{QuotaUsed, QuotaUsedSize, QuotaUsedSizeGit, QuotaUsedSizeRepos};
+    use forge_core::http::transport::{Canned, FakeTransport};
+    use forge_model::{QuotaUsed, QuotaUsedSize, QuotaUsedSizeGit, QuotaUsedSizeRepos};
     use std::sync::Arc;
 
     /// One instance's response, as Forgejo actually shapes it: the usage tree's *leaves* under

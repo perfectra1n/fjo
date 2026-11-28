@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `package` — The package registry, owner-scoped.
-use gitea_core::Result;
-use gitea_core::http::{Client, ItemStream, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{Client, ItemStream, PageInfo, Paging, Request, encode};
 /// The package registry, owner-scoped.
 ///
 /// Obtain one from `Api::package`, or wrap a bare `Client` with `Package::new`.
@@ -60,7 +60,7 @@ impl<'a> Package<'a> {
         owner: &str,
         r#type: &str,
         name: &str,
-    ) -> Result<gitea_model::Package> {
+    ) -> Result<forge_model::Package> {
         let req = Request::get(format!(
             "/packages/{}/{}/{}/-/latest",
             encode::seg(owner),
@@ -79,7 +79,7 @@ impl<'a> Package<'a> {
         r#type: &str,
         name: &str,
         version: &str,
-    ) -> Result<gitea_model::Package> {
+    ) -> Result<forge_model::Package> {
         let req = Request::get(format!(
             "/packages/{}/{}/{}/{}",
             encode::seg(owner),
@@ -119,7 +119,7 @@ impl<'a> Package<'a> {
         r#type: &str,
         name: &str,
         version: &str,
-    ) -> Result<Vec<gitea_model::PackageFile>> {
+    ) -> Result<Vec<forge_model::PackageFile>> {
         let req = Request::get(format!(
             "/packages/{}/{}/{}/{}/files",
             encode::seg(owner),
@@ -130,7 +130,7 @@ impl<'a> Package<'a> {
         .scope("read:package");
         Ok(self
             .client
-            .json::<Option<Vec<gitea_model::PackageFile>>>(req)
+            .json::<Option<Vec<forge_model::PackageFile>>>(req)
             .await?
             .unwrap_or_default())
     }
@@ -151,7 +151,7 @@ impl<'a> Package<'a> {
         r#type: &str,
         name: &str,
         query: &crate::query::ListPackageVersionsQuery,
-    ) -> ItemStream<gitea_model::Package> {
+    ) -> ItemStream<forge_model::Package> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -180,7 +180,7 @@ impl<'a> Package<'a> {
         name: &str,
         query: &crate::query::ListPackageVersionsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Package>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Package>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -210,7 +210,7 @@ impl<'a> Package<'a> {
         &self,
         owner: &str,
         query: &crate::query::ListPackagesQuery,
-    ) -> ItemStream<gitea_model::Package> {
+    ) -> ItemStream<forge_model::Package> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/packages/{}", encode::seg(owner))).scope("read:package"),
@@ -231,7 +231,7 @@ impl<'a> Package<'a> {
         owner: &str,
         query: &crate::query::ListPackagesQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Package>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Package>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/packages/{}", encode::seg(owner))).scope("read:package"),

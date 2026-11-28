@@ -34,10 +34,10 @@ pub mod sync;
 pub mod view;
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
-use forgejo_core::context::git::GitCtx;
-use forgejo_core::types::{RepoRef, RepoSlug};
-use forgejo_core::{Error, ErrorKind, Result};
+use forge_client::Api;
+use forge_core::context::git::GitCtx;
+use forge_core::types::{RepoRef, RepoSlug};
+use forge_core::{Error, ErrorKind, Result};
 
 use crate::cmd::support;
 use crate::global::GlobalOpts;
@@ -166,10 +166,10 @@ pub fn remote_for(rt: &Runtime, slug: &RepoSlug) -> Result<Option<String>> {
 /// remote-tracking refs are what `pr create --fill` once measured "my commits" against.
 fn remote_in(
     git: &dyn GitCtx,
-    host: &forgejo_core::config::HostKey,
+    host: &forge_core::config::HostKey,
     slug: &RepoSlug,
 ) -> Result<Option<String>> {
-    use forgejo_core::context::remote_url;
+    use forge_core::context::remote_url;
     // A one-host key set: we only care whether the *path* names this repository, and which host
     // the command is about was already settled by resolution.
     let keys = [host.clone()];
@@ -208,8 +208,8 @@ mod tests {
         assert_eq!(split_owner("a/b/c"), None);
     }
 
-    fn host() -> forgejo_core::config::HostKey {
-        forgejo_core::config::HostKey::parse("git.example.com").unwrap()
+    fn host() -> forge_core::config::HostKey {
+        forge_core::config::HostKey::parse("git.example.com").unwrap()
     }
 
     /// Bug this prevents (fjo#30, gea#2): two remotes on the same URL, and the alphabetically
@@ -218,7 +218,7 @@ mod tests {
     fn the_branchs_upstream_wins_when_several_remotes_name_the_repository() {
         let url = "https://git.example.com/me/proj.git";
         let slug: RepoSlug = "me/proj".parse().unwrap();
-        let git = forgejo_core::context::git::FakeGit::repo()
+        let git = forge_core::context::git::FakeGit::repo()
             .with_remote("aaa", url)
             .with_remote("origin", url)
             .with_branch("topic")
@@ -231,7 +231,7 @@ mod tests {
     #[test]
     fn an_upstream_on_another_repository_does_not_override_the_match() {
         let slug: RepoSlug = "me/proj".parse().unwrap();
-        let git = forgejo_core::context::git::FakeGit::repo()
+        let git = forge_core::context::git::FakeGit::repo()
             .with_remote("fork", "https://git.example.com/you/proj.git")
             .with_remote("upstream", "https://git.example.com/me/proj.git")
             .with_branch("topic")

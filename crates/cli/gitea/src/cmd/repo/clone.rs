@@ -7,17 +7,17 @@
 //!
 //! That last step is the one that matters. Without it `gea pr create` in a fresh fork clone
 //! targets the fork, opening a pull request from a branch to itself; the resolver's remote-name
-//! scoring (`upstream` 3, `origin` 1, see `gitea_core::context`) is what fixes it, and this
+//! scoring (`upstream` 3, `origin` 1, see `forge_core::context`) is what fixes it, and this
 //! command is what puts the `upstream` remote there for it to score.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
-use gitea_core::context::git::{CloneSpec, FetchSpec, GitCli, GitCtx};
-use gitea_core::context::{RESOLVED_BASE, resolved_key};
-use gitea_core::{Result, types::RepoSlug};
-use gitea_model::Repository;
+use forge_core::context::git::{CloneSpec, FetchSpec, GitCli, GitCtx};
+use forge_core::context::{RESOLVED_BASE, resolved_key};
+use forge_core::{Result, types::RepoSlug};
+use forge_model::Repository;
 
 use crate::cmd::support;
 use crate::global::GlobalOpts;

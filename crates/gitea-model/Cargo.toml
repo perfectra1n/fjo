@@ -13,7 +13,7 @@ authors.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-gitea-core.workspace = true
+forge_core = { package = "gitea-core", version = "0.1.0", path = "../forge-core/gitea" }
 
 [dev-dependencies]
 insta.workspace = true

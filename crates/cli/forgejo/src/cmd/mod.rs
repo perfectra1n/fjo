@@ -61,7 +61,7 @@ pub mod wiki;
 pub mod workflow;
 
 use clap::Subcommand;
-use forgejo_core::Result;
+use forge_core::Result;
 
 use crate::global::GlobalOpts;
 

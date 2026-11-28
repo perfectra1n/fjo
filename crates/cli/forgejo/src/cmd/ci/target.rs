@@ -32,11 +32,11 @@
 //! note says so, because "CI is green" about a commit that is not the one on screen is how
 //! unpushed work gets merged untested.
 
-use forgejo_client::{Api, query};
-use forgejo_core::context::git::GitCtx;
-use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_core::types::RepoSlug;
-use forgejo_model::{ActionRun, PullRequest};
+use forge_client::{Api, query};
+use forge_core::context::git::GitCtx;
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::types::RepoSlug;
+use forge_model::{ActionRun, PullRequest};
 use futures::StreamExt;
 
 use crate::cmd::pr::common;
@@ -458,9 +458,9 @@ pub(crate) fn sort_for_display(runs: &mut [&ActionRun]) {
 mod tests {
     use super::*;
     use crate::cmd::support::testing::{self, on, on_fn, paged};
-    use forgejo_core::context::git::{FakeGit, GitOutput};
-    use forgejo_core::http::transport::Canned;
-    use forgejo_core::types::ids::RunId;
+    use forge_core::context::git::{FakeGit, GitOutput};
+    use forge_core::http::transport::Canned;
+    use forge_core::types::ids::RunId;
     use std::sync::Arc;
 
     const SHA: &str = "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed";
@@ -513,7 +513,7 @@ mod tests {
         )
     }
 
-    fn with_settings(fake: forgejo_core::http::FakeTransport) -> forgejo_core::http::FakeTransport {
+    fn with_settings(fake: forge_core::http::FakeTransport) -> forge_core::http::FakeTransport {
         on(fake, "GET", "/api/v1/settings/api", Canned::json(200, r#"{"max_response_items":50}"#))
     }
 

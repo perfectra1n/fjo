@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `team` — Teams, independent of their organization.
-use gitea_core::Result;
-use gitea_core::http::{Client, Request, encode};
+use forge_core::Result;
+use forge_core::http::{Client, Request, encode};
 /// Teams, independent of their organization.
 ///
 /// Obtain one from `Api::team`, or wrap a bare `Client` with `Team::new`.
@@ -26,7 +26,7 @@ impl<'a> Team<'a> {
         &self,
         org: &str,
         query: &crate::query::TeamSearchQuery,
-    ) -> Result<gitea_model::TeamSearchResponse> {
+    ) -> Result<forge_model::TeamSearchResponse> {
         let req = query.apply(
             Request::get(format!("/orgs/{}/teams/search", encode::seg(org)))
                 .scope("read:organization"),

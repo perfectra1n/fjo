@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `org` operations: `e`.
-use gitea_core::Result;
-use gitea_core::http::{Request, encode};
+use forge_core::Result;
+use forge_core::http::{Request, encode};
 impl super::Org<'_> {
     /// Edit an organization
     ///
@@ -14,8 +14,8 @@ impl super::Org<'_> {
     pub async fn edit(
         &self,
         org: &str,
-        body: &gitea_model::EditOrgOption,
-    ) -> Result<gitea_model::Organization> {
+        body: &forge_model::EditOrgOption,
+    ) -> Result<forge_model::Organization> {
         let req = Request::patch(format!("/orgs/{}", encode::seg(org)))
             .scope("write:organization")
             .json_body(body)?;
@@ -28,8 +28,8 @@ impl super::Org<'_> {
         &self,
         org: &str,
         id: i64,
-        body: &gitea_model::EditHookOption,
-    ) -> Result<gitea_model::Hook> {
+        body: &forge_model::EditHookOption,
+    ) -> Result<forge_model::Hook> {
         let req = Request::patch(format!("/orgs/{}/hooks/{}", encode::seg(org), id))
             .scope("write:organization")
             .json_body(body)?;
@@ -42,8 +42,8 @@ impl super::Org<'_> {
         &self,
         org: &str,
         id: i64,
-        body: &gitea_model::EditLabelOption,
-    ) -> Result<gitea_model::Label> {
+        body: &forge_model::EditLabelOption,
+    ) -> Result<forge_model::Label> {
         let req = Request::patch(format!("/orgs/{}/labels/{}", encode::seg(org), id))
             .scope("write:organization")
             .json_body(body)?;
@@ -55,8 +55,8 @@ impl super::Org<'_> {
     pub async fn edit_team(
         &self,
         id: i32,
-        body: &gitea_model::EditTeamOption,
-    ) -> Result<gitea_model::Team> {
+        body: &forge_model::EditTeamOption,
+    ) -> Result<forge_model::Team> {
         let req =
             Request::patch(format!("/teams/{}", id)).scope("write:organization").json_body(body)?;
         self.client.json(req).await

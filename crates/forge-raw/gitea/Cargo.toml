@@ -9,9 +9,23 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+# One source tree, two packages. This manifest and ../forgejo/Cargo.toml both compile
+# ../src; what differs between the two builds is the feature below, and through it
+# `forge_core::identity` and every `#[cfg(feature = "...")]` in the source.
+[lib]
+path = "../src/lib.rs"
+
+[features]
+# Exactly one forge per package. Both names are declared in both packages of a pair so
+# `cfg(feature = "...")` is a known cfg in the shared source; this package turns on
+# `gitea` and ../src/lib.rs refuses to build with both or neither.
+default = ["gitea"]
+forgejo = []
+gitea = []
+
 [dependencies]
-gitea-core.workspace = true
-gitea-client.workspace = true
+forge_core = { package = "gitea-core", version = "0.1.0", path = "../../forge-core/gitea" }
+forge_client = { package = "gitea-client", version = "0.1.0", path = "../../gitea-client" }
 clap.workspace = true
 serde_json.workspace = true
 

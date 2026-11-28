@@ -29,10 +29,10 @@
 //! deliberate — a missing `repo_transfer` is an answer, not a 404.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
-use forgejo_client::forgejo_model::{Repository, TransferRepoOption};
-use forgejo_core::error::Result;
-use forgejo_core::types::RepoSlug;
+use forge_client::Api;
+use forge_client::forge_model::{Repository, TransferRepoOption};
+use forge_core::error::Result;
+use forge_core::types::RepoSlug;
 
 use crate::cmd::support::{self, Emit, Json};
 use crate::global::GlobalOpts;
@@ -199,8 +199,8 @@ fn detail(table: &mut Table, repo: &Repository, slug: &RepoSlug) {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
-    use forgejo_core::http::FakeTransport;
-    use forgejo_core::http::transport::Canned;
+    use forge_core::http::FakeTransport;
+    use forge_core::http::transport::Canned;
     use std::sync::Arc;
 
     fn slug() -> RepoSlug {

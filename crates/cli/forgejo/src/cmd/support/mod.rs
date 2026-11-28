@@ -46,8 +46,8 @@
 
 use std::io::Write;
 
-use forgejo_core::error::{Error, ErrorKind};
-use forgejo_core::types::RepoSlug;
+use forge_core::error::{Error, ErrorKind};
+use forge_core::types::RepoSlug;
 
 use crate::output::Term;
 
@@ -90,7 +90,7 @@ pub fn not_found(kind: &'static str, id: impl std::fmt::Display, slug: &RepoSlug
 }
 
 /// Open the destination `--output` selected, defaulting to stdout.
-pub fn writer(globals: &crate::global::GlobalOpts) -> forgejo_core::error::Result<Box<dyn Write>> {
+pub fn writer(globals: &crate::global::GlobalOpts) -> forge_core::error::Result<Box<dyn Write>> {
     Ok(crate::output::open_dest(&crate::output::dest_for(globals.output.as_deref()))?)
 }
 
@@ -98,8 +98,8 @@ pub fn writer(globals: &crate::global::GlobalOpts) -> forgejo_core::error::Resul
 ///
 /// `Api` owns a `Client`, and `Client` is one `Arc`, so this is a refcount bump rather than a
 /// second connection pool.
-pub fn api(rt: &crate::runtime::Runtime) -> forgejo_client::Api {
-    forgejo_client::Api::new(rt.client().clone())
+pub fn api(rt: &crate::runtime::Runtime) -> forge_client::Api {
+    forge_client::Api::new(rt.client().clone())
 }
 
 /// A typed model as a `serde_json::Value`, for the machine path.
@@ -108,7 +108,7 @@ pub fn api(rt: &crate::runtime::Runtime) -> forgejo_client::Api {
 /// fields — but a `Decode` error is a far better report than an `unwrap` if that ever changes.
 pub fn to_value<T: serde::Serialize + ?Sized>(
     value: &T,
-) -> forgejo_core::error::Result<serde_json::Value> {
+) -> forge_core::error::Result<serde_json::Value> {
     serde_json::to_value(value).map_err(|e| {
         Error::new(ErrorKind::Decode {
             pointer: "/".to_owned(),
@@ -130,9 +130,9 @@ pub fn missing(flag: &str, what: &str) -> Error {
 ///
 /// One resolver, deliberately: two of these is exactly how `-a @me` comes to mean two things.
 pub async fn resolve_me(
-    api: &forgejo_client::Api,
+    api: &forge_client::Api,
     values: &[String],
-) -> forgejo_core::error::Result<Vec<String>> {
+) -> forge_core::error::Result<Vec<String>> {
     if !values.iter().any(|v| v == "@me") {
         return Ok(values.to_vec());
     }
@@ -141,7 +141,7 @@ pub async fn resolve_me(
 }
 
 /// The authenticated user's login, for a default owner or an `@me` in a scalar position.
-pub async fn me(api: &forgejo_client::Api) -> forgejo_core::error::Result<String> {
+pub async fn me(api: &forge_client::Api) -> forge_core::error::Result<String> {
     Ok(api.user().get_current().await?.login)
 }
 
@@ -150,9 +150,9 @@ pub async fn me(api: &forgejo_client::Api) -> forgejo_core::error::Result<String
 /// **Detached**, so `fjo pr view --web` returns immediately instead of blocking until the
 /// browser exits — which for a `firefox` that was not already running is the difference between
 /// a prompt coming back and a hung terminal.
-pub fn open_web(rt: &crate::runtime::Runtime, url: &str) -> forgejo_core::error::Result<()> {
+pub fn open_web(rt: &crate::runtime::Runtime, url: &str) -> forge_core::error::Result<()> {
     let browser =
-        rt.config().resolved_browser(Some(rt.host().as_str()), &forgejo_core::config::SystemEnv);
+        rt.config().resolved_browser(Some(rt.host().as_str()), &forge_core::config::SystemEnv);
     open_url(rt.term(), browser, url)
 }
 
@@ -162,11 +162,7 @@ pub fn open_web(rt: &crate::runtime::Runtime, url: &str) -> forgejo_core::error:
 /// Forgejo host is set up yet", which is the very state `auth login` exists to leave. Rather
 /// than let that command reach for `open::` directly and quietly lose the `browser` preference
 /// and the non-TTY behaviour, both callers share this.
-pub fn open_url(
-    term: &Term,
-    browser: Option<String>,
-    url: &str,
-) -> forgejo_core::error::Result<()> {
+pub fn open_url(term: &Term, browser: Option<String>, url: &str) -> forge_core::error::Result<()> {
     if !term.tty {
         // The URL is the answer when nobody is watching a browser: `fjo pr view --web | cat`
         // should still tell you where it would have gone.
@@ -194,7 +190,7 @@ pub fn empty_note(term: &Term, what: &str) {
 ///
 /// Routed through [`crate::output::template::funcs::timeago`] rather than reimplemented, so a
 /// column and a `--template {{timeago .updated_at}}` agree on the words.
-pub fn ago(ts: Option<&forgejo_core::types::Timestamp>) -> String {
+pub fn ago(ts: Option<&forge_core::types::Timestamp>) -> String {
     match ts {
         // An unset timestamp is the zero value, which `timeago` would render as "55 years ago".
         Some(t) if !t.is_unset() => crate::output::template::funcs::timeago(&t.to_string()),

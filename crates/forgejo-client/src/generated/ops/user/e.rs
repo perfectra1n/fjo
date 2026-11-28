@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `user` operations: `e`.
-use forgejo_core::Result;
-use forgejo_core::http::Request;
+use forge_core::Result;
+use forge_core::http::Request;
 impl super::User<'_> {
     /// Update a hook
     ///
@@ -14,8 +14,8 @@ impl super::User<'_> {
     pub async fn edit_hook(
         &self,
         id: i64,
-        body: &forgejo_model::EditHookOption,
-    ) -> Result<forgejo_model::Hook> {
+        body: &forge_model::EditHookOption,
+    ) -> Result<forge_model::Hook> {
         let req =
             Request::patch(format!("/user/hooks/{}", id)).scope("write:user").json_body(body)?;
         self.client.json(req).await

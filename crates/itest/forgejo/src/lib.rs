@@ -22,6 +22,14 @@
 // genuinely broken for the only audience that sees it.
 #![allow(rustdoc::private_intra_doc_links)]
 
+// One source, two packages: this code is compiled once as the Forgejo package and once as
+// the Gitea package, and exactly one of the two features says which (each package's
+// Cargo.toml turns its own on by default).
+#[cfg(all(feature = "forgejo", feature = "gitea"))]
+compile_error!("the `forgejo` and `gitea` features are mutually exclusive: enable exactly one");
+#[cfg(not(any(feature = "forgejo", feature = "gitea")))]
+compile_error!("enable exactly one of the `forgejo` and `gitea` features");
+
 pub mod coverage;
 pub mod runner;
 

@@ -1,7 +1,7 @@
 //! Limits, draining, and the `Showing N of M` banner.
 
-use forgejo_core::error::Result;
-use forgejo_core::http::{ItemStream, PageInfo, Paging};
+use forge_core::error::Result;
+use forge_core::http::{ItemStream, PageInfo, Paging};
 use futures::StreamExt;
 
 use crate::global::GlobalOpts;
@@ -182,9 +182,9 @@ mod tests {
     #[tokio::test]
     async fn a_failed_probe_costs_the_total_and_nothing_else() {
         let refused = |_p: Paging| {
-            std::future::ready(Err(forgejo_core::error::Error::new(
-                forgejo_core::ErrorKind::Usage("no".to_owned()),
-            )))
+            std::future::ready(Err(forge_core::error::Error::new(forge_core::ErrorKind::Usage(
+                "no".to_owned(),
+            ))))
         };
         assert_eq!(total_if_truncated::<u8, _, _>(30, 30, refused).await, None);
         assert_eq!(banner(30, None, "labels"), "Showing 30 labels");

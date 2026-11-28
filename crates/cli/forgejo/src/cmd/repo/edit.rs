@@ -6,7 +6,7 @@
 //! comment — as *"Only fields that are set will be changed."* In Forgejo's Go source those fields
 //! are pointers, and an absent key means "leave it alone".
 //!
-//! [`forgejo_model::EditRepoOption`] says the same thing in Rust: every non-required property of a
+//! [`forge_model::EditRepoOption`] says the same thing in Rust: every non-required property of a
 //! request body is `Option<T>` with `skip_serializing_if = "Option::is_none"`, so `None` is an
 //! absent key and `Some(v)` is a key with a value. That is a three-way distinction, and all three
 //! are reachable from the command line: `--enable-wiki` is `Some(true)`, `--disable-wiki` is
@@ -23,10 +23,10 @@
 //! ever reverts, it fails before anybody's repository does.
 
 use clap::Args as ClapArgs;
-use forgejo_client::Api;
-use forgejo_core::types::RepoSlug;
-use forgejo_core::{Error, ErrorKind, Result};
-use forgejo_model::{EditRepoOption, Repository};
+use forge_client::Api;
+use forge_core::types::RepoSlug;
+use forge_core::{Error, ErrorKind, Result};
+use forge_model::{EditRepoOption, Repository};
 
 use crate::cmd::support;
 use crate::global::GlobalOpts;
@@ -154,7 +154,7 @@ pub struct RenameArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, forgejo_client::fields::FIELDS_REPOSITORY)?;
+    let wanted = support::machine::plan(globals, forge_client::fields::FIELDS_REPOSITORY)?;
     if matches!(wanted, support::machine::Wanted::Listed) {
         return Ok(());
     }

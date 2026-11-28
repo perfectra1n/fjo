@@ -28,11 +28,11 @@
 //! unit gets the `--permission` level, which is exactly what the server itself does with `units`.
 
 use clap::{Args as ClapArgs, Subcommand};
+use forge_client::{Api, query};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::types::RepoRef;
+use forge_model::{CreateTeamOption, EditTeamOption, PermissionLevel, Team, User};
 use futures::{StreamExt, TryStreamExt};
-use gitea_client::{Api, query};
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::types::RepoRef;
-use gitea_model::{CreateTeamOption, EditTeamOption, PermissionLevel, Team, User};
 use std::collections::BTreeMap;
 
 use crate::cmd::support;
@@ -361,7 +361,7 @@ async fn create(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &CreateArgs
         None
     } else {
         let level = args.permission.as_deref().ok_or_else(|| {
-            gitea_core::error::usage(
+            forge_core::error::usage(
                 "--unit needs --permission, to say what the team may do in those units",
             )
         })?;
@@ -388,7 +388,7 @@ async fn edit(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &EditArgs) ->
     let current = resolve(api, &args.org, &args.team).await?;
     // Gitea declares this one route's `{id}` as int32 where every other team route says int64.
     let id = i32::try_from(current.id.get()).map_err(|_| {
-        gitea_core::error::usage(format!(
+        forge_core::error::usage(format!(
             "team id {} is too large for Gitea's edit route",
             current.id
         ))
@@ -412,7 +412,7 @@ fn merge_edit(args: &EditArgs, current: &Team) -> Result<EditTeamOption> {
     let level = args.permission.as_deref().or(team_level);
     let units_map = if !args.units.is_empty() {
         let level = level.ok_or_else(|| {
-            gitea_core::error::usage(format!(
+            forge_core::error::usage(format!(
                 "the team {} sets its access per unit, so --unit needs --permission to say what \
                  the team may do in those units",
                 current.name
@@ -521,7 +521,7 @@ async fn member_change(rt: &Runtime, api: &Api, args: &MemberArgs, add: bool) ->
 async fn repo_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamArgs) -> Result<()> {
     let team = resolve(api, &args.org, &args.team).await?;
     let q = query::OrgListTeamReposQuery::default();
-    let repos: Vec<gitea_model::Repository> = api
+    let repos: Vec<forge_model::Repository> = api
         .org()
         .list_team_repos(team.id.get(), &q)
         .take(support::limit(None, globals))
@@ -588,9 +588,9 @@ mod tests {
     use super::*;
     use crate::cmd::support::testing;
     use crate::output::Term;
-    use gitea_core::http::transport::Canned;
-    use gitea_core::http::{Auth, Client, FakeTransport, RetryPolicy};
-    use gitea_core::types::ids::TeamId;
+    use forge_core::http::transport::Canned;
+    use forge_core::http::{Auth, Client, FakeTransport, RetryPolicy};
+    use forge_core::types::ids::TeamId;
     use std::sync::Arc;
 
     fn api_for(fake: Arc<FakeTransport>) -> Api {

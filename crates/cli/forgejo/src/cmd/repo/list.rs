@@ -12,9 +12,9 @@
 //! rows we then discard.
 
 use clap::Args as ClapArgs;
-use forgejo_client::Api;
-use forgejo_core::{ErrorKind, Result};
-use forgejo_model::Repository;
+use forge_client::Api;
+use forge_core::{ErrorKind, Result};
+use forge_model::Repository;
 use futures::StreamExt;
 
 use crate::cmd::support;
@@ -79,7 +79,7 @@ pub struct Args {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, forgejo_client::fields::FIELDS_REPOSITORY)?;
+    let wanted = support::machine::plan(globals, forge_client::fields::FIELDS_REPOSITORY)?;
     if matches!(wanted, support::machine::Wanted::Listed) {
         return Ok(());
     }
@@ -126,7 +126,7 @@ async fn fetch(
     let mut out = Vec::new();
     match owner {
         None => {
-            let query = forgejo_client::query::UserCurrentListReposQuery::default();
+            let query = forge_client::query::UserCurrentListReposQuery::default();
             let mut stream = api.user().current_list_repos(&query);
             collect(&mut stream, args, limit, &mut out).await?;
         }
@@ -134,7 +134,7 @@ async fn fetch(
             // `/users/{name}/repos` answers for organizations too on most instances, because an
             // organization *is* a user row. Where it does not, the fallback is the org endpoint —
             // tried only after a 404, so the ordinary case still costs one request.
-            let query = forgejo_client::query::UserListReposQuery::default();
+            let query = forge_client::query::UserListReposQuery::default();
             let mut stream = api.user().list_repos(owner, &query);
             match collect(&mut stream, args, limit, &mut out).await {
                 Ok(()) => {}
@@ -145,7 +145,7 @@ async fn fetch(
                     ) =>
                 {
                     out.clear();
-                    let query = forgejo_client::query::OrgListReposQuery::default();
+                    let query = forge_client::query::OrgListReposQuery::default();
                     let mut stream = api.org().list_repos(owner, &query);
                     collect(&mut stream, args, limit, &mut out).await?;
                 }
@@ -157,7 +157,7 @@ async fn fetch(
 }
 
 async fn collect(
-    stream: &mut forgejo_core::http::ItemStream<Repository>,
+    stream: &mut forge_core::http::ItemStream<Repository>,
     args: &Args,
     limit: usize,
     out: &mut Vec<Repository>,

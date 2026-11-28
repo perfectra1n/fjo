@@ -5,17 +5,17 @@
 //! Two planes, because they answer different questions and deserve different gates:
 //!
 //! * **contract** — every one of the 506 generated operations had its composed request checked
-//!   against its own metadata, hermetically (`crates/gea/tests/raw_contract.rs`). That test is a
+//!   against its own metadata, hermetically (`crates/cli/gitea/tests/raw_contract.rs`). That test is a
 //!   loop over `OPS`, so its coverage is complete *by construction* and any gap is a bug in the
 //!   test rather than missing work. This plane is therefore a **hard failure at one**, not a
 //!   budget.
-//! * **live** — the operation was driven against a real Gitea (`crates/gea-itest`). This one
+//! * **live** — the operation was driven against a real Gitea (`crates/itest/gitea`). This one
 //!   is genuine, drainable debt, so it gets a count budget in the style of
 //!   [`docs/ratchets.md`](../../docs/ratchets.md): over budget fails, under budget nags.
 //!
 //! # Why it reads journals instead of scanning sources
 //!
-//! `crates/gea-itest/src/coverage.rs` explains the reasoning in full. The short version: the
+//! `crates/itest/gitea/src/coverage.rs` explains the reasoning in full. The short version: the
 //! live suite *skips* when Docker is unreachable, and a skip prints `ok`. A source scan cannot
 //! tell a skipped test from an executed one, so it would report full coverage over a suite that
 //! ran nothing — which is the exact failure `cargo xtask itest` already exists to prevent.
@@ -45,7 +45,7 @@ pub const DIR_ENV: &str = "GEA_COVERAGE_DIR";
 /// Default location for journals, matching what `cargo xtask itest` sets [`DIR_ENV`] to.
 pub const DEFAULT_DIR: &str = "target/gea-coverage";
 
-/// Where `crates/gea/tests/porcelain_inventory.rs` writes the layer-3 leaf list.
+/// Where `crates/cli/gitea/tests/porcelain_inventory.rs` writes the layer-3 leaf list.
 const INVENTORY: &str = "porcelain-inventory.json";
 
 /// The reviewed list of operations no throwaway container can drive.
@@ -73,7 +73,7 @@ struct Record {
 
 /// An operation that cannot be driven from the test topology, with the reason committed.
 ///
-/// Modelled on `spec/name-lock.toml`: the point is not the exemption but the **reviewable
+/// Modelled on `spec/gitea/name-lock.toml`: the point is not the exemption but the **reviewable
 /// diff**. Adding an entry is a decision someone signs off on, and `unblock` keeps it from
 /// becoming permanent by recording what would remove it.
 #[derive(Debug, Deserialize)]
@@ -282,7 +282,7 @@ enum Plane {
 }
 
 /// Which plane a journal belongs to is carried by its filename rather than by a field, so the
-/// hermetic writer in `crates/gea` and the live writer in `crates/gea-itest` can share one line
+/// hermetic writer in `crates/cli/gitea` and the live writer in `crates/itest/gitea` can share one line
 /// format without either having to know the other exists.
 fn plane_of(name: &str) -> Option<Plane> {
     if name.starts_with("live-") {

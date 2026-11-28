@@ -13,9 +13,9 @@ use crate::generated::PullRequestMeta;
 use crate::generated::RepositoryMeta;
 use crate::generated::StateType;
 use crate::generated::User;
-use gitea_core::types::Timestamp;
-use gitea_core::types::ids::IssueId;
-use gitea_core::types::ids::IssueIndex;
+use forge_core::types::Timestamp;
+use forge_core::types::ids::IssueId;
+use forge_core::types::ids::IssueIndex;
 use serde::{Deserialize, Serialize};
 /// Issue represents an issue in a repository
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -32,7 +32,7 @@ pub struct Issue {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub closed_at: Option<Timestamp>,
     #[serde(default, deserialize_with = "crate::de::null_as_default")]
@@ -43,13 +43,13 @@ pub struct Issue {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created_at: Option<Timestamp>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub due_date: Option<Timestamp>,
     #[serde(default, deserialize_with = "crate::de::null_as_default")]
@@ -87,7 +87,7 @@ pub struct Issue {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub updated_at: Option<Timestamp>,
     #[serde(default, deserialize_with = "crate::de::null_as_default")]

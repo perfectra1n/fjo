@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `WatchInfo`, as declared in the Gitea API specification.
-use gitea_core::types::Timestamp;
+use forge_core::types::Timestamp;
 use serde::{Deserialize, Serialize};
 /// WatchInfo represents an API watch status of one repository
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -15,7 +15,7 @@ pub struct WatchInfo {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created_at: Option<Timestamp>,
     /// Whether notifications for the repository are ignored

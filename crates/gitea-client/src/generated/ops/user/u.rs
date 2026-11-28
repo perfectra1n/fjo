@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `user` operations: `u`.
-use gitea_core::Result;
-use gitea_core::http::{Request, encode};
+use forge_core::Result;
+use forge_core::http::{Request, encode};
 impl super::User<'_> {
     /// Unblock a user
     ///
@@ -19,7 +19,7 @@ impl super::User<'_> {
     /// Update Avatar
     ///
     /// `POST /user/avatar` — needs the `write:user` token scope.
-    pub async fn update_avatar(&self, body: &gitea_model::UpdateUserAvatarOption) -> Result<()> {
+    pub async fn update_avatar(&self, body: &forge_model::UpdateUserAvatarOption) -> Result<()> {
         let req = Request::post("/user/avatar").scope("write:user").json_body(body)?;
         self.client.empty(req).await
     }
@@ -29,8 +29,8 @@ impl super::User<'_> {
     pub async fn update_oauth2_application(
         &self,
         id: i64,
-        body: &gitea_model::CreateOAuth2ApplicationOptions,
-    ) -> Result<gitea_model::OAuth2Application> {
+        body: &forge_model::CreateOAuth2ApplicationOptions,
+    ) -> Result<forge_model::OAuth2Application> {
         let req = Request::patch(format!("/user/applications/oauth2/{}", id))
             .scope("write:user")
             .json_body(body)?;
@@ -42,8 +42,8 @@ impl super::User<'_> {
     pub async fn update_user_runner(
         &self,
         runner_id: &str,
-        body: &gitea_model::EditActionRunnerOption,
-    ) -> Result<gitea_model::ActionRunner> {
+        body: &forge_model::EditActionRunnerOption,
+    ) -> Result<forge_model::ActionRunner> {
         let req = Request::patch(format!("/user/actions/runners/{}", encode::seg(runner_id)))
             .scope("write:user")
             .json_body(body)?;
@@ -55,7 +55,7 @@ impl super::User<'_> {
     pub async fn update_user_secret(
         &self,
         secretname: &str,
-        body: &gitea_model::CreateOrUpdateSecretOption,
+        body: &forge_model::CreateOrUpdateSecretOption,
     ) -> Result<()> {
         let req = Request::put(format!("/user/actions/secrets/{}", encode::seg(secretname)))
             .scope("write:user")
@@ -67,8 +67,8 @@ impl super::User<'_> {
     /// `PATCH /user/settings` — needs the `write:user` token scope.
     pub async fn update_user_settings(
         &self,
-        body: &gitea_model::UserSettingsOptions,
-    ) -> Result<gitea_model::UserSettings> {
+        body: &forge_model::UserSettingsOptions,
+    ) -> Result<forge_model::UserSettings> {
         let req = Request::patch("/user/settings").scope("write:user").json_body(body)?;
         self.client.json(req).await
     }
@@ -78,7 +78,7 @@ impl super::User<'_> {
     pub async fn update_user_variable(
         &self,
         variablename: &str,
-        body: &gitea_model::UpdateVariableOption,
+        body: &forge_model::UpdateVariableOption,
     ) -> Result<()> {
         let req = Request::put(format!("/user/actions/variables/{}", encode::seg(variablename)))
             .scope("write:user")

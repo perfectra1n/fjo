@@ -24,11 +24,11 @@
 //! editing the title. That is surprising enough to be worth stating once, here, rather than in five
 //! places.
 
-use forgejo_client::Api;
-use forgejo_core::types::RepoSlug;
-use forgejo_core::types::ids::IssueIndex;
-use forgejo_core::{Error, ErrorKind, Result};
-use forgejo_model::PullRequest;
+use forge_client::Api;
+use forge_core::types::RepoSlug;
+use forge_core::types::ids::IssueIndex;
+use forge_core::{Error, ErrorKind, Result};
+use forge_model::PullRequest;
 use futures::StreamExt;
 
 use crate::cmd::support;
@@ -126,7 +126,7 @@ pub fn parse_url(raw: &str) -> Option<(RepoSlug, IssueIndex)> {
 /// on the branch name alone, and a pull request opened from a *fork* records its head as
 /// `owner:branch` on some paths — so a filter miss is not proof of absence.
 async fn by_branch(api: &Api, slug: &RepoSlug, branch: &str) -> Result<PullRequest> {
-    let filtered = forgejo_client::query::RepoListPullRequestsQuery::default()
+    let filtered = forge_client::query::RepoListPullRequestsQuery::default()
         .with_state("all")
         .with_head(branch);
     let mut stream = api.repo().list_pull_requests(&slug.owner, &slug.name, &filtered).take(20);
@@ -136,7 +136,7 @@ async fn by_branch(api: &Api, slug: &RepoSlug, branch: &str) -> Result<PullReque
     }
 
     if candidates.is_empty() {
-        let all = forgejo_client::query::RepoListPullRequestsQuery::default().with_state("all");
+        let all = forge_client::query::RepoListPullRequestsQuery::default().with_state("all");
         let mut stream =
             api.repo().list_pull_requests(&slug.owner, &slug.name, &all).take(BRANCH_SCAN);
         while let Some(item) = stream.next().await {
@@ -333,7 +333,7 @@ pub async fn milestone_id(api: &Api, slug: &RepoSlug, title: &str) -> Result<i64
     if let Ok(id) = title.parse::<i64>() {
         return Ok(id);
     }
-    let query = forgejo_client::query::IssueGetMilestonesListQuery::default().with_state("all");
+    let query = forge_client::query::IssueGetMilestonesListQuery::default().with_state("all");
     let mut stream = api.issue().get_milestones_list(&slug.owner, &slug.name, &query);
     let mut titles: Vec<String> = Vec::new();
     while let Some(item) = stream.next().await {
@@ -368,7 +368,7 @@ pub fn emit_or(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forgejo_model::{PrBranchInfo, StateType};
+    use forge_model::{PrBranchInfo, StateType};
 
     fn pr(number: i64, state: &str, merged: bool, head: &str) -> PullRequest {
         PullRequest {

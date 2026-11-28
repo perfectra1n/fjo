@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `User`, as declared in the Forgejo API specification.
-use forgejo_core::types::Timestamp;
-use forgejo_core::types::ids::UserId;
+use forge_core::types::Timestamp;
+use forge_core::types::ids::UserId;
 use serde::{Deserialize, Serialize};
 /// User represents a user
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -21,7 +21,7 @@ pub struct User {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created: Option<Timestamp>,
     /// the user's description
@@ -52,7 +52,7 @@ pub struct User {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub last_login: Option<Timestamp>,
     /// the user's location

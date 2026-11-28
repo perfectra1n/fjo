@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{CommandFactory, Parser};
-use gitea_core::error::ErrorKind;
-use gitea_core::http::FakeTransport;
-use gitea_core::http::transport::Canned;
-use gitea_core::types::ids::{JobId, RunId};
-use gitea_model::ActionWorkflowJob;
+use forge_core::error::ErrorKind;
+use forge_core::http::FakeTransport;
+use forge_core::http::transport::Canned;
+use forge_core::types::ids::{JobId, RunId};
+use forge_model::ActionWorkflowJob;
 use serde_json::json;
 
 use super::view::{self, RunView};
@@ -512,8 +512,8 @@ fn all_still_fails_when_the_newest_run_failed() {
 
 // ------------------------------------------------------------------------------- -R advice
 
-fn rendered(err: &gitea_core::error::Error) -> String {
-    gitea_core::error::render::render(err, gitea_core::error::render::Color::Never)
+fn rendered(err: &forge_core::error::Error) -> String {
+    forge_core::error::render::render(err, forge_core::error::render::Color::Never)
 }
 
 fn red_views(runs: &[ActionWorkflowRun]) -> Vec<RunView<'_>> {

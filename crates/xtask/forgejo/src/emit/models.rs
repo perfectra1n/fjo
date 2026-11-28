@@ -643,7 +643,7 @@ fn deserialize_with(ty: &RustType, presence: Presence) -> Result<Option<&'static
         // Go's zero time, `"0001-01-01T00:00:00Z"`, is what Forgejo sends for an unset
         // `merged_at`. Parsed literally it renders as "2025 years ago" in a table.
         (RustType::Timestamp, Presence::Optional | Presence::OptionalBoxed) => {
-            Ok(Some("forgejo_core::types::opt_timestamp"))
+            Ok(Some("forge_core::types::opt_timestamp"))
         }
         (RustType::Timestamp, Presence::Required | Presence::DefaultPlain) => {
             Ok(Some("crate::de::lenient_timestamp"))
@@ -746,7 +746,7 @@ fn ident(name: &str) -> Result<proc_macro2::Ident> {
 struct Needs {
     /// Types from `crate::generated`, excluding the file's own.
     generated: BTreeSet<String>,
-    /// ID newtypes from `forgejo_core::types::ids`.
+    /// ID newtypes from `forge_core::types::ids`.
     ids: BTreeSet<String>,
     timestamp: bool,
     map: bool,
@@ -762,9 +762,9 @@ impl Needs {
         let mut ts = TokenStream::new();
         ts.extend(use_path(quote! { crate::generated }, &self.generated));
         if self.timestamp {
-            ts.extend(quote! { use forgejo_core::types::Timestamp; });
+            ts.extend(quote! { use forge_core::types::Timestamp; });
         }
-        ts.extend(use_path(quote! { forgejo_core::types::ids }, &self.ids));
+        ts.extend(use_path(quote! { forge_core::types::ids }, &self.ids));
         if is_struct {
             ts.extend(quote! { use serde::{Deserialize, Serialize}; });
         }
@@ -888,7 +888,7 @@ mod vendored {
             .count();
         let emitted: usize = files()
             .iter()
-            .map(|f| f.contents.matches("forgejo_core::types::opt_timestamp").count())
+            .map(|f| f.contents.matches("forge_core::types::opt_timestamp").count())
             .sum();
         assert_eq!(emitted, optional_timestamps);
         assert!(optional_timestamps > 90, "expected ~93, got {optional_timestamps}");
@@ -1203,8 +1203,8 @@ mod tests {
             Vec::new(),
         );
         let out = render_one(&ir, "Pr");
-        assert!(out.contains("deserialize_with = \"forgejo_core::types::opt_timestamp\""), "{out}");
-        assert!(out.contains("use forgejo_core::types::Timestamp;"), "{out}");
+        assert!(out.contains("deserialize_with = \"forge_core::types::opt_timestamp\""), "{out}");
+        assert!(out.contains("use forge_core::types::Timestamp;"), "{out}");
     }
 
     #[test]

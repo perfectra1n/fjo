@@ -19,9 +19,9 @@
 use std::future::Future;
 use std::time::Duration;
 
-use forgejo_client::Api;
-use forgejo_core::error::Result;
-use forgejo_model::ActionRun;
+use forge_client::Api;
+use forge_core::error::Result;
+use forge_model::ActionRun;
 
 use super::target::{self, Resolved};
 use super::view::names;

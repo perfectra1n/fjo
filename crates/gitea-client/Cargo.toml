@@ -17,8 +17,8 @@ default = []
 sync = ["reqwest/blocking"]
 
 [dependencies]
-gitea-core.workspace = true
-gitea-model.workspace = true
+forge_core = { package = "gitea-core", version = "0.1.0", path = "../forge-core/gitea" }
+forge_model = { package = "gitea-model", version = "0.1.0", path = "../gitea-model" }
 serde.workspace = true
 serde_json.workspace = true
 futures.workspace = true

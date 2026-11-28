@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `user` — The authenticated user, other users, keys, tokens and settings.
-use forgejo_core::http::Client;
+use forge_core::http::Client;
 mod a;
 mod b;
 mod c;

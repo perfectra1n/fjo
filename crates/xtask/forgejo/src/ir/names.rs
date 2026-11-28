@@ -1,7 +1,7 @@
 //! Name mangling. **The single source of truth for every generated name.**
 //!
 //! Everything downstream reads names from here: the clap command in layer 2, the SDK function
-//! it dispatches to, the module both live in, and the `spec/name-lock.toml` entry that makes
+//! it dispatches to, the module both live in, and the `spec/forgejo/name-lock.toml` entry that makes
 //! the pair a versioned contract. Nothing else is allowed to do string casing — if two places
 //! independently kebab-cased an `operationId`, they would agree today and disagree after the
 //! first spec bump, and the symptom would be a layer-2 flag that no longer matches the
@@ -427,7 +427,7 @@ mod tests {
     }
 
     /// Goldens for all 16 PascalCase operationIds. These are public command names; if one
-    /// changes, `spec/name-lock.toml` must change too, and that is a reviewed breaking change.
+    /// changes, `spec/forgejo/name-lock.toml` must change too, and that is a reviewed breaking change.
     #[test]
     fn all_sixteen_pascal_case_ids_land_where_intended() {
         let expected: [(&str, &str, &str, &str); 16] = [

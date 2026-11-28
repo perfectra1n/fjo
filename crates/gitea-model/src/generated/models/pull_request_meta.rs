@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `PullRequestMeta`, as declared in the Gitea API specification.
-use gitea_core::types::Timestamp;
+use forge_core::types::Timestamp;
 use serde::{Deserialize, Serialize};
 /// PullRequestMeta PR info if an issue is a PR
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -20,7 +20,7 @@ pub struct PullRequestMeta {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub merged_at: Option<Timestamp>,
 }

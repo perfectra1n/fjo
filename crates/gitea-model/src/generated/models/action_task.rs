@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `ActionTask`, as declared in the Gitea API specification.
-use gitea_core::types::Timestamp;
+use forge_core::types::Timestamp;
 use serde::{Deserialize, Serialize};
 /// ActionTask represents a ActionTask
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -14,7 +14,7 @@ pub struct ActionTask {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created_at: Option<Timestamp>,
     /// DisplayTitle is the display title for the workflow run
@@ -41,7 +41,7 @@ pub struct ActionTask {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub run_started_at: Option<Timestamp>,
     /// Status indicates the current status of the workflow run
@@ -50,7 +50,7 @@ pub struct ActionTask {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub updated_at: Option<Timestamp>,
     /// URL is the API URL for this workflow run

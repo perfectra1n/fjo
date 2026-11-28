@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! Query-parameter structs for `user_c`.
-use forgejo_core::http::Request;
+use forge_core::http::Request;
 /// Query parameters for `userCheckQuota`.
 ///
 /// `GET /user/quota/check`.
@@ -393,17 +393,17 @@ impl UserCurrentListSubscriptionsQuery {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UserCurrentTrackedTimesQuery {
     /// Only show times updated before the given time. This is a timestamp in RFC 3339 format
-    pub before: Option<forgejo_core::types::Timestamp>,
+    pub before: Option<forge_core::types::Timestamp>,
     /// page size of results
     pub limit: Option<i32>,
     /// page number of results to return (1-based)
     pub page: Option<i32>,
     /// Only show times updated after the given time. This is a timestamp in RFC 3339 format
-    pub since: Option<forgejo_core::types::Timestamp>,
+    pub since: Option<forge_core::types::Timestamp>,
 }
 impl UserCurrentTrackedTimesQuery {
     /// Only show times updated before the given time. This is a timestamp in RFC 3339 format
-    pub fn with_before(mut self, before: forgejo_core::types::Timestamp) -> Self {
+    pub fn with_before(mut self, before: forge_core::types::Timestamp) -> Self {
         self.before = Some(before);
         self
     }
@@ -418,7 +418,7 @@ impl UserCurrentTrackedTimesQuery {
         self
     }
     /// Only show times updated after the given time. This is a timestamp in RFC 3339 format
-    pub fn with_since(mut self, since: forgejo_core::types::Timestamp) -> Self {
+    pub fn with_since(mut self, since: forge_core::types::Timestamp) -> Self {
         self.since = Some(since);
         self
     }

@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `issue` operations: `l`.
-use forgejo_core::Result;
-use forgejo_core::http::{ItemStream, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{ItemStream, PageInfo, Paging, Request, encode};
 impl super::Issue<'_> {
     /// List issues that are blocked by this issue
     ///
@@ -25,7 +25,7 @@ impl super::Issue<'_> {
         repo: &str,
         index: i64,
         query: &crate::query::IssueListBlocksQuery,
-    ) -> ItemStream<forgejo_model::Issue> {
+    ) -> ItemStream<forge_model::Issue> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -54,7 +54,7 @@ impl super::Issue<'_> {
         index: i64,
         query: &crate::query::IssueListBlocksQuery,
         paging: Paging,
-    ) -> Result<(Vec<forgejo_model::Issue>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Issue>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -77,7 +77,7 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-    ) -> Result<Vec<forgejo_model::Attachment>> {
+    ) -> Result<Vec<forge_model::Attachment>> {
         let req = Request::get(format!(
             "/repos/{}/{}/issues/{}/assets",
             encode::seg(owner),
@@ -85,11 +85,7 @@ impl super::Issue<'_> {
             index
         ))
         .scope("read:issue");
-        Ok(self
-            .client
-            .json::<Option<Vec<forgejo_model::Attachment>>>(req)
-            .await?
-            .unwrap_or_default())
+        Ok(self.client.json::<Option<Vec<forge_model::Attachment>>>(req).await?.unwrap_or_default())
     }
     /// List comment's attachments
     ///
@@ -99,7 +95,7 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         id: i64,
-    ) -> Result<Vec<forgejo_model::Attachment>> {
+    ) -> Result<Vec<forge_model::Attachment>> {
         let req = Request::get(format!(
             "/repos/{}/{}/issues/comments/{}/assets",
             encode::seg(owner),
@@ -107,11 +103,7 @@ impl super::Issue<'_> {
             id
         ))
         .scope("read:issue");
-        Ok(self
-            .client
-            .json::<Option<Vec<forgejo_model::Attachment>>>(req)
-            .await?
-            .unwrap_or_default())
+        Ok(self.client.json::<Option<Vec<forge_model::Attachment>>>(req).await?.unwrap_or_default())
     }
     /// List an issue's dependencies, i.e all issues that block this issue.
     ///
@@ -130,7 +122,7 @@ impl super::Issue<'_> {
         repo: &str,
         index: i64,
         query: &crate::query::IssueListIssueDependenciesQuery,
-    ) -> ItemStream<forgejo_model::Issue> {
+    ) -> ItemStream<forge_model::Issue> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -159,7 +151,7 @@ impl super::Issue<'_> {
         index: i64,
         query: &crate::query::IssueListIssueDependenciesQuery,
         paging: Paging,
-    ) -> Result<(Vec<forgejo_model::Issue>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Issue>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -190,7 +182,7 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::IssueListIssuesQuery,
-    ) -> ItemStream<forgejo_model::Issue> {
+    ) -> ItemStream<forge_model::Issue> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/repos/{}/{}/issues", encode::seg(owner), encode::seg(repo)))
@@ -213,7 +205,7 @@ impl super::Issue<'_> {
         repo: &str,
         query: &crate::query::IssueListIssuesQuery,
         paging: Paging,
-    ) -> Result<(Vec<forgejo_model::Issue>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Issue>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/repos/{}/{}/issues", encode::seg(owner), encode::seg(repo)))
@@ -239,7 +231,7 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::IssueListLabelsQuery,
-    ) -> ItemStream<forgejo_model::Label> {
+    ) -> ItemStream<forge_model::Label> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/repos/{}/{}/labels", encode::seg(owner), encode::seg(repo)))
@@ -262,7 +254,7 @@ impl super::Issue<'_> {
         repo: &str,
         query: &crate::query::IssueListLabelsQuery,
         paging: Paging,
-    ) -> Result<(Vec<forgejo_model::Label>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Label>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/repos/{}/{}/labels", encode::seg(owner), encode::seg(repo)))
@@ -280,7 +272,7 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-        body: &forgejo_model::IssueLockOption,
+        body: &forge_model::IssueLockOption,
     ) -> Result<()> {
         let req = Request::put(format!(
             "/repos/{}/{}/issues/{}/lock",

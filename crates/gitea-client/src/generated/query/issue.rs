@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! Query-parameter structs for `issue`.
-use gitea_core::http::Request;
+use forge_core::http::Request;
 /// Query parameters for `issueCreateIssueAttachment`.
 ///
 /// `POST /repos/{owner}/{repo}/issues/{index}/assets`.
@@ -85,18 +85,18 @@ impl IssueCreateIssueCommentAttachmentQuery {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IssueGetCommentsQuery {
     /// if provided, only comments updated before the provided time are returned.
-    pub before: Option<gitea_core::types::Timestamp>,
+    pub before: Option<forge_core::types::Timestamp>,
     /// if provided, only comments updated since the specified time are returned.
-    pub since: Option<gitea_core::types::Timestamp>,
+    pub since: Option<forge_core::types::Timestamp>,
 }
 impl IssueGetCommentsQuery {
     /// if provided, only comments updated before the provided time are returned.
-    pub fn with_before(mut self, before: gitea_core::types::Timestamp) -> Self {
+    pub fn with_before(mut self, before: forge_core::types::Timestamp) -> Self {
         self.before = Some(before);
         self
     }
     /// if provided, only comments updated since the specified time are returned.
-    pub fn with_since(mut self, since: gitea_core::types::Timestamp) -> Self {
+    pub fn with_since(mut self, since: forge_core::types::Timestamp) -> Self {
         self.since = Some(since);
         self
     }
@@ -130,17 +130,17 @@ impl IssueGetCommentsQuery {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IssueGetCommentsAndTimelineQuery {
     /// if provided, only comments updated before the provided time are returned.
-    pub before: Option<gitea_core::types::Timestamp>,
+    pub before: Option<forge_core::types::Timestamp>,
     /// page size of results
     pub limit: Option<i32>,
     /// page number of results to return (1-based)
     pub page: Option<i32>,
     /// if provided, only comments updated since the specified time are returned.
-    pub since: Option<gitea_core::types::Timestamp>,
+    pub since: Option<forge_core::types::Timestamp>,
 }
 impl IssueGetCommentsAndTimelineQuery {
     /// if provided, only comments updated before the provided time are returned.
-    pub fn with_before(mut self, before: gitea_core::types::Timestamp) -> Self {
+    pub fn with_before(mut self, before: forge_core::types::Timestamp) -> Self {
         self.before = Some(before);
         self
     }
@@ -155,7 +155,7 @@ impl IssueGetCommentsAndTimelineQuery {
         self
     }
     /// if provided, only comments updated since the specified time are returned.
-    pub fn with_since(mut self, since: gitea_core::types::Timestamp) -> Self {
+    pub fn with_since(mut self, since: forge_core::types::Timestamp) -> Self {
         self.since = Some(since);
         self
     }
@@ -305,17 +305,17 @@ impl IssueGetMilestonesListQuery {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IssueGetRepoCommentsQuery {
     /// if provided, only comments updated before the provided time are returned.
-    pub before: Option<gitea_core::types::Timestamp>,
+    pub before: Option<forge_core::types::Timestamp>,
     /// page size of results
     pub limit: Option<i32>,
     /// page number of results to return (1-based)
     pub page: Option<i32>,
     /// if provided, only comments updated since the provided time are returned.
-    pub since: Option<gitea_core::types::Timestamp>,
+    pub since: Option<forge_core::types::Timestamp>,
 }
 impl IssueGetRepoCommentsQuery {
     /// if provided, only comments updated before the provided time are returned.
-    pub fn with_before(mut self, before: gitea_core::types::Timestamp) -> Self {
+    pub fn with_before(mut self, before: forge_core::types::Timestamp) -> Self {
         self.before = Some(before);
         self
     }
@@ -330,7 +330,7 @@ impl IssueGetRepoCommentsQuery {
         self
     }
     /// if provided, only comments updated since the provided time are returned.
-    pub fn with_since(mut self, since: gitea_core::types::Timestamp) -> Self {
+    pub fn with_since(mut self, since: forge_core::types::Timestamp) -> Self {
         self.since = Some(since);
         self
     }
@@ -462,7 +462,7 @@ pub struct IssueListIssuesQuery {
     /// Only show items for which the given user is assigned
     pub assigned_by: Option<String>,
     /// Only show items updated before the given time. This is a timestamp in RFC 3339 format
-    pub before: Option<gitea_core::types::Timestamp>,
+    pub before: Option<forge_core::types::Timestamp>,
     /// Only show items which were created by the given user
     pub created_by: Option<String>,
     /// comma separated list of label names. Fetch only issues that have any of this label names. Non
@@ -480,7 +480,7 @@ pub struct IssueListIssuesQuery {
     /// search string
     pub q: Option<String>,
     /// Only show items updated after the given time. This is a timestamp in RFC 3339 format
-    pub since: Option<gitea_core::types::Timestamp>,
+    pub since: Option<forge_core::types::Timestamp>,
     /// whether issue is open or closed
     ///
     /// Known values: `closed`, `open`, `all`. Not enforced — a newer server may accept others.
@@ -497,7 +497,7 @@ impl IssueListIssuesQuery {
         self
     }
     /// Only show items updated before the given time. This is a timestamp in RFC 3339 format
-    pub fn with_before(mut self, before: gitea_core::types::Timestamp) -> Self {
+    pub fn with_before(mut self, before: forge_core::types::Timestamp) -> Self {
         self.before = Some(before);
         self
     }
@@ -539,7 +539,7 @@ impl IssueListIssuesQuery {
         self
     }
     /// Only show items updated after the given time. This is a timestamp in RFC 3339 format
-    pub fn with_since(mut self, since: gitea_core::types::Timestamp) -> Self {
+    pub fn with_since(mut self, since: forge_core::types::Timestamp) -> Self {
         self.since = Some(since);
         self
     }
@@ -666,7 +666,7 @@ pub struct IssueSearchIssuesQuery {
     /// The server defaults this to `false` when it is absent.
     pub assigned: Option<bool>,
     /// Only show issues updated before the given time (RFC 3339 format)
-    pub before: Option<gitea_core::types::Timestamp>,
+    pub before: Option<forge_core::types::Timestamp>,
     /// Filter issues or pulls created by the authenticated user
     ///
     /// The server defaults this to `false` when it is absent.
@@ -702,7 +702,7 @@ pub struct IssueSearchIssuesQuery {
     /// The server defaults this to `false` when it is absent.
     pub reviewed: Option<bool>,
     /// Only show issues updated after the given time (RFC 3339 format)
-    pub since: Option<gitea_core::types::Timestamp>,
+    pub since: Option<forge_core::types::Timestamp>,
     /// State of the issue
     ///
     /// The server defaults this to `open` when it is absent.
@@ -724,7 +724,7 @@ impl IssueSearchIssuesQuery {
         self
     }
     /// Only show issues updated before the given time (RFC 3339 format)
-    pub fn with_before(mut self, before: gitea_core::types::Timestamp) -> Self {
+    pub fn with_before(mut self, before: forge_core::types::Timestamp) -> Self {
         self.before = Some(before);
         self
     }
@@ -796,7 +796,7 @@ impl IssueSearchIssuesQuery {
         self
     }
     /// Only show issues updated after the given time (RFC 3339 format)
-    pub fn with_since(mut self, since: gitea_core::types::Timestamp) -> Self {
+    pub fn with_since(mut self, since: forge_core::types::Timestamp) -> Self {
         self.since = Some(since);
         self
     }
@@ -940,19 +940,19 @@ impl IssueSubscriptionsQuery {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IssueTrackedTimesQuery {
     /// Only show times updated before the given time. This is a timestamp in RFC 3339 format
-    pub before: Option<gitea_core::types::Timestamp>,
+    pub before: Option<forge_core::types::Timestamp>,
     /// page size of results
     pub limit: Option<i32>,
     /// page number of results to return (1-based)
     pub page: Option<i32>,
     /// Only show times updated after the given time. This is a timestamp in RFC 3339 format
-    pub since: Option<gitea_core::types::Timestamp>,
+    pub since: Option<forge_core::types::Timestamp>,
     /// optional filter by user (available for issue managers)
     pub user: Option<String>,
 }
 impl IssueTrackedTimesQuery {
     /// Only show times updated before the given time. This is a timestamp in RFC 3339 format
-    pub fn with_before(mut self, before: gitea_core::types::Timestamp) -> Self {
+    pub fn with_before(mut self, before: forge_core::types::Timestamp) -> Self {
         self.before = Some(before);
         self
     }
@@ -967,7 +967,7 @@ impl IssueTrackedTimesQuery {
         self
     }
     /// Only show times updated after the given time. This is a timestamp in RFC 3339 format
-    pub fn with_since(mut self, since: gitea_core::types::Timestamp) -> Self {
+    pub fn with_since(mut self, since: forge_core::types::Timestamp) -> Self {
         self.since = Some(since);
         self
     }

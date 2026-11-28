@@ -5,7 +5,7 @@
 //! is usually one line typed at a shell prompt and, when it is not, it came from a file where
 //! the line is what the user can act on.
 
-use gitea_core::{Error, ErrorKind};
+use forge_core::{Error, ErrorKind};
 
 /// One piece of a template: literal output, or something to evaluate.
 #[derive(Debug, Clone, PartialEq)]

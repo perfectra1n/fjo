@@ -23,8 +23,8 @@
 
 use std::io::IsTerminal;
 
-use forgejo_core::config::{Config, Prompt};
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forge_core::config::{Config, Prompt};
+use forge_core::error::{Error, ErrorKind, Result};
 
 use super::usage;
 use crate::runtime::Runtime;

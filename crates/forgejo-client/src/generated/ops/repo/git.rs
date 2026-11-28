@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `repo` operations: `git`.
-use forgejo_core::Result;
-use forgejo_core::http::{Accept, ItemStream, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{Accept, ItemStream, PageInfo, Paging, Request, encode};
 impl super::Repo<'_> {
     /// Get commit comparison information
     ///
@@ -17,7 +17,7 @@ impl super::Repo<'_> {
         repo: &str,
         basehead: &str,
         query: &crate::query::RepoCompareDiffQuery,
-    ) -> Result<forgejo_model::Compare> {
+    ) -> Result<forge_model::Compare> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/compare/{}",
@@ -36,8 +36,8 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &forgejo_model::CreateKeyOption,
-    ) -> Result<forgejo_model::DeployKey> {
+        body: &forge_model::CreateKeyOption,
+    ) -> Result<forge_model::DeployKey> {
         let req =
             Request::post(format!("/repos/{}/{}/keys", encode::seg(owner), encode::seg(repo)))
                 .scope("write:repository")
@@ -94,7 +94,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::RepoGetAllCommitsQuery,
-    ) -> ItemStream<forgejo_model::Commit> {
+    ) -> ItemStream<forge_model::Commit> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -121,7 +121,7 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoGetAllCommitsQuery,
         paging: Paging,
-    ) -> Result<(Vec<forgejo_model::Commit>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Commit>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -144,7 +144,7 @@ impl super::Repo<'_> {
         repo: &str,
         r#ref: &str,
         query: &crate::query::RepoGetCombinedStatusByRefQuery,
-    ) -> Result<forgejo_model::CombinedStatus> {
+    ) -> Result<forge_model::CombinedStatus> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/commits/{}/status",
@@ -164,7 +164,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         sha: &str,
-    ) -> Result<forgejo_model::PullRequest> {
+    ) -> Result<forge_model::PullRequest> {
         let req = Request::get(format!(
             "/repos/{}/{}/commits/{}/pull",
             encode::seg(owner),
@@ -182,7 +182,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         id: i64,
-    ) -> Result<forgejo_model::DeployKey> {
+    ) -> Result<forge_model::DeployKey> {
         let req = Request::get(format!(
             "/repos/{}/{}/keys/{}",
             encode::seg(owner),
@@ -201,7 +201,7 @@ impl super::Repo<'_> {
         repo: &str,
         sha: &str,
         query: &crate::query::RepoGetNoteQuery,
-    ) -> Result<forgejo_model::Note> {
+    ) -> Result<forge_model::Note> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/git/notes/{}",
@@ -222,7 +222,7 @@ impl super::Repo<'_> {
         repo: &str,
         sha: &str,
         query: &crate::query::RepoGetSingleCommitQuery,
-    ) -> Result<forgejo_model::Commit> {
+    ) -> Result<forge_model::Commit> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/git/commits/{}",
@@ -241,15 +241,11 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<Vec<forgejo_model::Reference>> {
+    ) -> Result<Vec<forge_model::Reference>> {
         let req =
             Request::get(format!("/repos/{}/{}/git/refs", encode::seg(owner), encode::seg(repo)))
                 .scope("read:repository");
-        Ok(self
-            .client
-            .json::<Option<Vec<forgejo_model::Reference>>>(req)
-            .await?
-            .unwrap_or_default())
+        Ok(self.client.json::<Option<Vec<forge_model::Reference>>>(req).await?.unwrap_or_default())
     }
     /// Get specified ref or filtered repository's refs
     ///
@@ -259,7 +255,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         r#ref: &str,
-    ) -> Result<Vec<forgejo_model::Reference>> {
+    ) -> Result<Vec<forge_model::Reference>> {
         let req = Request::get(format!(
             "/repos/{}/{}/git/refs/{}",
             encode::seg(owner),
@@ -267,11 +263,7 @@ impl super::Repo<'_> {
             encode::path_like(r#ref)
         ))
         .scope("read:repository");
-        Ok(self
-            .client
-            .json::<Option<Vec<forgejo_model::Reference>>>(req)
-            .await?
-            .unwrap_or_default())
+        Ok(self.client.json::<Option<Vec<forge_model::Reference>>>(req).await?.unwrap_or_default())
     }
     /// List a repository's keys
     ///
@@ -289,7 +281,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::RepoListKeysQuery,
-    ) -> ItemStream<forgejo_model::DeployKey> {
+    ) -> ItemStream<forge_model::DeployKey> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/repos/{}/{}/keys", encode::seg(owner), encode::seg(repo)))
@@ -312,7 +304,7 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListKeysQuery,
         paging: Paging,
-    ) -> Result<(Vec<forgejo_model::DeployKey>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::DeployKey>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/repos/{}/{}/keys", encode::seg(owner), encode::seg(repo)))
@@ -339,7 +331,7 @@ impl super::Repo<'_> {
         repo: &str,
         r#ref: &str,
         query: &crate::query::RepoListStatusesByRefQuery,
-    ) -> ItemStream<forgejo_model::CommitStatus> {
+    ) -> ItemStream<forge_model::CommitStatus> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -368,7 +360,7 @@ impl super::Repo<'_> {
         r#ref: &str,
         query: &crate::query::RepoListStatusesByRefQuery,
         paging: Paging,
-    ) -> Result<(Vec<forgejo_model::CommitStatus>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::CommitStatus>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -404,8 +396,8 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         sha: &str,
-        body: &forgejo_model::NoteOptions,
-    ) -> Result<forgejo_model::Note> {
+        body: &forge_model::NoteOptions,
+    ) -> Result<forge_model::Note> {
         let req = Request::post(format!(
             "/repos/{}/{}/git/notes/{}",
             encode::seg(owner),

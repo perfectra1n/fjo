@@ -5,17 +5,17 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `user` operations: `a`.
-use gitea_core::Result;
-use gitea_core::http::Request;
+use forge_core::Result;
+use forge_core::http::Request;
 impl super::User<'_> {
     /// Add email addresses
     ///
     /// `POST /user/emails` — needs the `write:user` token scope.
     pub async fn add_email(
         &self,
-        body: &gitea_model::CreateEmailOption,
-    ) -> Result<Vec<gitea_model::Email>> {
+        body: &forge_model::CreateEmailOption,
+    ) -> Result<Vec<forge_model::Email>> {
         let req = Request::post("/user/emails").scope("write:user").json_body(body)?;
-        Ok(self.client.json::<Option<Vec<gitea_model::Email>>>(req).await?.unwrap_or_default())
+        Ok(self.client.json::<Option<Vec<forge_model::Email>>>(req).await?.unwrap_or_default())
     }
 }

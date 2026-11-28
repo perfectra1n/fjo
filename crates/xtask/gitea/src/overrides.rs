@@ -34,7 +34,7 @@ pub struct Overrides {
     #[serde(default)]
     pub path_like: Vec<String>,
 
-    /// `Model.field` → an ID newtype from `gitea_core::types::ids`.
+    /// `Model.field` → an ID newtype from `forge_core::types::ids`.
     ///
     /// Curated rather than automatic: newtyping every `*_id` field would mint two hundred
     /// near-identical types nobody asked for. The entries that earn their keep are the ones

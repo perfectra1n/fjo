@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `repo` operations: `collaborators`.
-use forgejo_core::Result;
-use forgejo_core::http::{ItemStream, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{ItemStream, PageInfo, Paging, Request, encode};
 impl super::Repo<'_> {
     /// Add a collaborator to a repository
     ///
@@ -16,7 +16,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         collaborator: &str,
-        body: &forgejo_model::AddCollaboratorOption,
+        body: &forge_model::AddCollaboratorOption,
     ) -> Result<()> {
         let req = Request::put(format!(
             "/repos/{}/{}/collaborators/{}",
@@ -81,7 +81,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         team: &str,
-    ) -> Result<forgejo_model::Team> {
+    ) -> Result<forge_model::Team> {
         let req = Request::get(format!(
             "/repos/{}/{}/teams/{}",
             encode::seg(owner),
@@ -138,11 +138,11 @@ impl super::Repo<'_> {
     /// Return all users that have write access and can be assigned to issues
     ///
     /// `GET /repos/{owner}/{repo}/assignees` — needs the `read:repository` token scope.
-    pub async fn get_assignees(&self, owner: &str, repo: &str) -> Result<Vec<forgejo_model::User>> {
+    pub async fn get_assignees(&self, owner: &str, repo: &str) -> Result<Vec<forge_model::User>> {
         let req =
             Request::get(format!("/repos/{}/{}/assignees", encode::seg(owner), encode::seg(repo)))
                 .scope("read:repository");
-        Ok(self.client.json::<Option<Vec<forgejo_model::User>>>(req).await?.unwrap_or_default())
+        Ok(self.client.json::<Option<Vec<forge_model::User>>>(req).await?.unwrap_or_default())
     }
     /// Get repository permissions for a user
     ///
@@ -152,7 +152,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         collaborator: &str,
-    ) -> Result<forgejo_model::RepoCollaboratorPermission> {
+    ) -> Result<forge_model::RepoCollaboratorPermission> {
         let req = Request::get(format!(
             "/repos/{}/{}/collaborators/{}/permission",
             encode::seg(owner),
@@ -165,11 +165,11 @@ impl super::Repo<'_> {
     /// Return all users that can be requested to review in this repo
     ///
     /// `GET /repos/{owner}/{repo}/reviewers` — needs the `read:repository` token scope.
-    pub async fn get_reviewers(&self, owner: &str, repo: &str) -> Result<Vec<forgejo_model::User>> {
+    pub async fn get_reviewers(&self, owner: &str, repo: &str) -> Result<Vec<forge_model::User>> {
         let req =
             Request::get(format!("/repos/{}/{}/reviewers", encode::seg(owner), encode::seg(repo)))
                 .scope("read:repository");
-        Ok(self.client.json::<Option<Vec<forgejo_model::User>>>(req).await?.unwrap_or_default())
+        Ok(self.client.json::<Option<Vec<forge_model::User>>>(req).await?.unwrap_or_default())
     }
     /// List a repository's collaborators
     ///
@@ -187,7 +187,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::RepoListCollaboratorsQuery,
-    ) -> ItemStream<forgejo_model::User> {
+    ) -> ItemStream<forge_model::User> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -214,7 +214,7 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListCollaboratorsQuery,
         paging: Paging,
-    ) -> Result<(Vec<forgejo_model::User>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::User>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -244,7 +244,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::RepoListSubscribersQuery,
-    ) -> ItemStream<forgejo_model::User> {
+    ) -> ItemStream<forge_model::User> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -271,7 +271,7 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListSubscribersQuery,
         paging: Paging,
-    ) -> Result<(Vec<forgejo_model::User>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::User>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -288,11 +288,11 @@ impl super::Repo<'_> {
     /// List a repository's teams
     ///
     /// `GET /repos/{owner}/{repo}/teams` — needs the `read:repository` token scope.
-    pub async fn list_teams(&self, owner: &str, repo: &str) -> Result<Vec<forgejo_model::Team>> {
+    pub async fn list_teams(&self, owner: &str, repo: &str) -> Result<Vec<forge_model::Team>> {
         let req =
             Request::get(format!("/repos/{}/{}/teams", encode::seg(owner), encode::seg(repo)))
                 .scope("read:repository");
-        Ok(self.client.json::<Option<Vec<forgejo_model::Team>>>(req).await?.unwrap_or_default())
+        Ok(self.client.json::<Option<Vec<forge_model::Team>>>(req).await?.unwrap_or_default())
     }
     /// Get list of topics that a repository has
     ///
@@ -302,7 +302,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::RepoListTopicsQuery,
-    ) -> Result<forgejo_model::TopicName> {
+    ) -> Result<forge_model::TopicName> {
         let req = query.apply(
             Request::get(format!("/repos/{}/{}/topics", encode::seg(owner), encode::seg(repo)))
                 .scope("read:repository"),
@@ -316,7 +316,7 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &forgejo_model::RepoTopicOptions,
+        body: &forge_model::RepoTopicOptions,
     ) -> Result<()> {
         let req =
             Request::put(format!("/repos/{}/{}/topics", encode::seg(owner), encode::seg(repo)))

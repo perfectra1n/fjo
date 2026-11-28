@@ -21,8 +21,8 @@
 use std::io::Write;
 
 use clap::Args as ClapArgs;
+use forge_core::Result;
 use futures::StreamExt;
-use gitea_core::Result;
 
 use super::common;
 use crate::cmd::support;
@@ -72,7 +72,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
 
         if args.name_only {
-            let query = gitea_client::query::RepoGetPullRequestFilesQuery::default();
+            let query = forge_client::query::RepoGetPullRequestFilesQuery::default();
             let mut stream = api.repo().get_pull_request_files(
                 &found.slug.owner,
                 &found.slug.name,
@@ -90,7 +90,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             return Ok(());
         }
 
-        let mut query = gitea_client::query::RepoDownloadPullDiffOrPatchQuery::default();
+        let mut query = forge_client::query::RepoDownloadPullDiffOrPatchQuery::default();
         if args.binary {
             query = query.with_binary(true);
         }

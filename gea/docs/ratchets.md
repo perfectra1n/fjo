@@ -1,5 +1,10 @@
 # Ratchets
 
+> gea and fjo are built from one workspace and share these gates: each ratchet scans both
+> tools and keeps one budget per tool. [The repository's ratchets document](../../docs/ratchets.md)
+> describes how a file the two tools share is counted. This page is the same reasoning with
+> gea's names in it.
+
 A **ratchet** is a gate that measures one number about the codebase, fails when it grows, and nags when it shrinks. Every ratchet in this repo is a `mise` task; run them all with `mise run ratchets`, or one at a time by name. CI runs the same tasks, so there is exactly one definition of each gate.
 
 ```
@@ -60,21 +65,21 @@ To drain: `python3 .mise/scan.py panic --list`, then return an `ErrorKind`. If t
 
 ### `exit-check` — `std::process::exit` outside `main.rs`
 
-Counts calls anywhere but `crates/gea/src/main.rs`. **Currently at zero**, so this is a "stays drained" gate.
+Counts calls anywhere but `crates/cli/gitea/src/main.rs`. **Currently at zero**, so this is a "stays drained" gate.
 
 `main.rs` owns the process exit code because the `ErrorKind` exit-code table is a public contract that scripts are invited to depend on: `0`/`1`/`2`/`4` matching `gh`, plus `5` not-found, `6` network, `7` server, `8` rate-limited, `130` SIGINT. A `process::exit` somewhere else hard-codes a number *beside* that table, so the code a calling script observes stops being the one the taxonomy documents. It also never unwinds, so it skips the pager flush and the grouped unknown-field note on the way out.
 
-It reached zero the hard way. `crates/gea/src/cmd/pr/checks.rs` (`Verdict::Failed`) was the last such call — its own doc comment flagged it as the one thing not yet on the taxonomy — and it is now an `ErrorKind`, so the exit code for a failed check run is decided in the same table as every other exit code.
+It reached zero the hard way. `crates/cli/gitea/src/cmd/pr/checks.rs` (`Verdict::Failed`) was the last such call — its own doc comment flagged it as the one thing not yet on the taxonomy — and it is now an `ErrorKind`, so the exit code for a failed check run is decided in the same table as every other exit code.
 
 ### `support-check` — non-admin modules reaching into `cmd/admin/support`
 
-Counts files outside `crates/gea/src/cmd/admin/` that import `crate::cmd::admin::support`. **Currently at zero**, so this is a "stays drained" gate.
+Counts files outside `crates/cli/gitea/src/cmd/admin/` that import `crate::cmd::admin::support`. **Currently at zero**, so this is a "stays drained" gate.
 
 `support` is general-purpose output plumbing (`Emit`/`Json` and the test helpers) that happens to live inside the admin command group. Every module that reaches into it writes an edge into the dependency graph asserting that *topics depend on administration*, that *webhooks depend on administration*, that *reactions depend on administration* — none of which is true, and all of which a reader of the module tree has to un-learn.
 
 The cause was mechanical rather than a design choice: `cmd/mod.rs` was frozen while six agents worked in parallel, so nobody could add a shared module without colliding, and the nearest already-existing home won. Eleven modules ended up reaching in — `topic`, `block`, `transfer`, `webhook`, `deploy_key`, `reaction` among them.
 
-The plumbing now lives at `crates/gea/src/cmd/support/` where it belongs, and the count is zero. The gate stays because the cause will recur: the next time a shared file is contended, the nearest already-existing home will look attractive again, and this is what says no.
+The plumbing now lives at `crates/cli/gitea/src/cmd/support/` where it belongs, and the count is zero. The gate stays because the cause will recur: the next time a shared file is contended, the nearest already-existing home will look attractive again, and this is what says no.
 
 ### `zero-check` — zero values written into omittable request-body fields
 

@@ -21,9 +21,9 @@
 //! with existing names skipped so that re-running it is safe.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_core::error::Result;
-use forgejo_core::types::{RepoRef, RepoSlug};
-use forgejo_model::Label;
+use forge_core::error::Result;
+use forge_core::types::{RepoRef, RepoSlug};
+use forge_model::Label;
 
 use crate::cmd::issue::shared::{self, Cx, LabelPatch, LabelScope, Out, label_chip};
 use crate::cmd::support;
@@ -170,7 +170,7 @@ pub struct CloneArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let Some(out) = Out::prepare(globals, forgejo_client::fields::FIELDS_LABEL)? else {
+    let Some(out) = Out::prepare(globals, forge_client::fields::FIELDS_LABEL)? else {
         return Ok(());
     };
 
@@ -306,7 +306,7 @@ async fn create(cx: &Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
     };
     validate_color(&color)?;
 
-    let body = forgejo_model::CreateLabelOption {
+    let body = forge_model::CreateLabelOption {
         name: a.name.clone(),
         color,
         description: a.description.clone(),
@@ -405,7 +405,7 @@ async fn clone_from(cx: &Cx, scope: &LabelScope, a: &CloneArgs) -> Result<()> {
                 updated.push(shared::patch_label(cx, scope, target.id, &patch).await?);
             }
             (None, _) => {
-                let body = forgejo_model::CreateLabelOption {
+                let body = forge_model::CreateLabelOption {
                     name: label.name.clone(),
                     color: normalise_color(&label.color),
                     description: Some(label.description.clone()),
@@ -498,8 +498,8 @@ fn emit(cx: &Cx, label: &Label, verb: &str, scope: &LabelScope) -> Result<()> {
 mod tests {
     use super::*;
     use crate::output::Term;
-    use forgejo_core::http::transport::Canned;
-    use forgejo_core::http::{Auth, Client, FakeTransport, RetryPolicy};
+    use forge_core::http::transport::Canned;
+    use forge_core::http::{Auth, Client, FakeTransport, RetryPolicy};
     use std::sync::{Arc, Mutex};
 
     macro_rules! method {
@@ -523,8 +523,8 @@ mod tests {
             .retry(RetryPolicy { max: 1, ..RetryPolicy::default() })
             .build()
             .expect("a well-formed base URL");
-        let out = Out::to_buffer(globals, forgejo_client::fields::FIELDS_LABEL, buf);
-        Cx::for_test(forgejo_client::Api::new(client), Some(slug()), term, out)
+        let out = Out::to_buffer(globals, forge_client::fields::FIELDS_LABEL, buf);
+        Cx::for_test(forge_client::Api::new(client), Some(slug()), term, out)
     }
 
     fn text(buf: &Arc<Mutex<Vec<u8>>>) -> String {

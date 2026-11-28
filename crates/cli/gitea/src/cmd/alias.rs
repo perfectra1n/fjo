@@ -26,8 +26,8 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_core::config::Config;
-use gitea_core::error::Result;
+use forge_core::config::Config;
+use forge_core::error::Result;
 use serde_json::{Value, json};
 
 use super::auth::common::{self};
@@ -340,7 +340,7 @@ fn import(_globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
         config.save()?;
     }
     for line in &skipped {
-        common::warn(&gitea_core::ErrorKind::Usage(format!("skipped {line}")));
+        common::warn(&forge_core::ErrorKind::Usage(format!("skipped {line}")));
     }
     support::note(&term, &format!("imported {added} of {} alias(es)", incoming.len()));
     Ok(())
@@ -352,7 +352,7 @@ fn import(_globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
 /// # Why this is not `toml::from_str`
 ///
 /// `toml` is deliberately not a dependency of the `gea` binary: all configuration parsing lives in
-/// `gitea_core::config`, and adding a second TOML reader here would be a second thing to keep in
+/// `forge_core::config`, and adding a second TOML reader here would be a second thing to keep in
 /// step with the format `Config` writes. What an alias file actually needs is one line shape —
 /// `name = "command"` — so that is what is accepted, and anything else is a usage error naming the
 /// shape rather than a TOML diagnostic about a construct nobody meant to use.
@@ -434,7 +434,7 @@ fn unquote(value: &str) -> Option<String> {
 /// Long flags that take a separate value, so a leading global flag's *value* is not mistaken for
 /// the command word.
 ///
-/// Mirrors `gea_raw::build`'s own list for the same reason it exists there: a wrong guess costs a
+/// Mirrors `forge_raw::build`'s own list for the same reason it exists there: a wrong guess costs a
 /// mis-expansion, which clap then reports as an ordinary unknown-subcommand error, never a crash.
 /// It is duplicated rather than shared because that list is private to another crate.
 const VALUE_FLAGS: &[&str] = &[

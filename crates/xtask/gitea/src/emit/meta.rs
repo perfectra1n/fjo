@@ -1,12 +1,12 @@
 //! The `meta` emitter: layer 2's `&'static` command tables.
 //!
-//! Output is [`gitea_client::meta`](../../../gitea-client/src/generated/meta/mod.rs):
+//! Output is [`forge_client::meta`](../../../gitea-client/src/generated/meta/mod.rs):
 //! a flat `OPS: &[OpMeta]` covering all 482 operations, a `GROUPS: &[GroupMeta]` index into
 //! it, and one `ops_*.rs` file per group holding the `const OpMeta` initializers.
 //!
 //! # Why data instead of 482 derived clap structs
 //!
-//! See the module docs on `gitea_client::meta_types`. The short version: clap's derive path
+//! See the module docs on `forge_client::meta_types`. The short version: clap's derive path
 //! builds the *entire* command tree inside `Parser::parse()`, so 482 `Args` structs would cost
 //! thousands of `Arg` allocations on every invocation including `gea --version`. These tables
 //! are plain data — they land in `.rodata` and cost nothing until `gea-raw` reads the one

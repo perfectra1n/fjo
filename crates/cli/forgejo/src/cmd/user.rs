@@ -7,7 +7,7 @@
 //! That is deliberate on Forgejo's side — a token must not be able to mint another token — and it
 //! shapes this module:
 //!
-//! * a second [`forgejo_core::http::Client`] is built with HTTP Basic credentials for those three
+//! * a second [`forge_core::http::Client`] is built with HTTP Basic credentials for those three
 //!   routes only, at the same base URL, with the same user agent and retry policy;
 //! * the password is **never** a flag. It comes from a hidden prompt, or from stdin when there is
 //!   no terminal (`printf '%s' "$PASS" | fjo user token create ci`), so it cannot land in shell
@@ -27,11 +27,11 @@
 //! from.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::{Api, query};
-use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_core::http::{Auth, Client, Credentials, RetryPolicy};
-use forgejo_core::types::{RepoRef, RepoSlug};
-use forgejo_model::{
+use forge_client::{Api, query};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::http::{Auth, Client, Credentials, RetryPolicy};
+use forge_core::types::{RepoRef, RepoSlug};
+use forge_model::{
     AccessToken, CreateAccessTokenOption, CreateGpgKeyOption, CreateKeyOption, GpgKey, PublicKey,
     Repository, User,
 };
@@ -847,9 +847,9 @@ fn encode_failed(e: serde_json::Error) -> Error {
 mod tests {
     use super::*;
     use crate::output::Term;
-    use forgejo_core::http::transport::Canned;
-    use forgejo_core::http::{Auth as HttpAuth, Client as HttpClient, FakeTransport};
-    use forgejo_core::types::ids::KeyId;
+    use forge_core::http::transport::Canned;
+    use forge_core::http::{Auth as HttpAuth, Client as HttpClient, FakeTransport};
+    use forge_core::types::ids::KeyId;
     use std::sync::Arc;
 
     fn api_for(fake: Arc<FakeTransport>) -> Api {

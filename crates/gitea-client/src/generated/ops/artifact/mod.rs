@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `artifact` — Actions artifacts.
-use gitea_core::Result;
-use gitea_core::http::{Accept, ByteStream, Client, Mime, Request, encode};
+use forge_core::Result;
+use forge_core::http::{Accept, ByteStream, Client, Mime, Request, encode};
 /// Actions artifacts.
 ///
 /// Obtain one from `Api::artifact`, or wrap a bare `Client` with `Artifact::new`.
@@ -59,7 +59,7 @@ impl<'a> Artifact<'a> {
         owner: &str,
         repo: &str,
         query: &crate::query::GetArtifactsQuery,
-    ) -> Result<gitea_model::ActionArtifactsResponse> {
+    ) -> Result<forge_model::ActionArtifactsResponse> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/actions/artifacts",
@@ -78,7 +78,7 @@ impl<'a> Artifact<'a> {
         owner: &str,
         repo: &str,
         artifact_id: &str,
-    ) -> Result<gitea_model::ActionArtifact> {
+    ) -> Result<forge_model::ActionArtifact> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/artifacts/{}",
             encode::seg(owner),

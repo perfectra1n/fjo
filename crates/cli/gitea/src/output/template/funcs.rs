@@ -1,7 +1,7 @@
 //! The `--template` function library: `gh`'s helper set, and nothing more.
 
-use gitea_core::Error;
-use gitea_core::types::Timestamp;
+use forge_core::Error;
+use forge_core::types::Timestamp;
 use jiff::tz::TimeZone;
 use serde_json::Value;
 
@@ -459,7 +459,7 @@ mod tests {
     #[test]
     fn unsupported_layouts_name_the_supported_set() {
         let err = timefmt_in("Jan 2, 2006", "2024-06-01T12:00:00Z", &TimeZone::UTC, 3).unwrap_err();
-        let gitea_core::ErrorKind::Template { message, line } = &*err.kind else { panic!() };
+        let forge_core::ErrorKind::Template { message, line } = &*err.kind else { panic!() };
         assert_eq!(*line, 3);
         assert!(message.contains("RFC3339"), "{message}");
         assert!(message.contains("2006-01-02"), "{message}");
@@ -533,7 +533,7 @@ mod tests {
             [("%v %v", vec![Value::from(1)]), ("%v", vec![Value::from(1), Value::from(2)])]
         {
             let err = printf(fmt, &args, 4).unwrap_err();
-            let gitea_core::ErrorKind::Template { message, line } = &*err.kind else { panic!() };
+            let forge_core::ErrorKind::Template { message, line } = &*err.kind else { panic!() };
             assert_eq!(*line, 4);
             assert!(message.contains("verb(s)") && message.contains("argument(s)"), "{message}");
         }
@@ -546,13 +546,13 @@ mod tests {
     fn unsupported_verbs_and_flags_name_the_supported_set() {
         for fmt in ["%-10s", "%.2f", "%+d", "%08x", "%x", "%T"] {
             let err = printf(fmt, &[Value::from(1)], 1).unwrap_err();
-            let gitea_core::ErrorKind::Template { message, .. } = &*err.kind else { panic!() };
+            let forge_core::ErrorKind::Template { message, .. } = &*err.kind else { panic!() };
             assert!(message.contains("%v, %s, %d, %f, %q, %%"), "{fmt}: {message}");
             assert!(message.contains("not supported"), "{fmt}: {message}");
         }
         // A lone trailing `%` is its own mistake, with its own remedy.
         let err = printf("50%", &[], 1).unwrap_err();
-        let gitea_core::ErrorKind::Template { message, .. } = &*err.kind else { panic!() };
+        let forge_core::ErrorKind::Template { message, .. } = &*err.kind else { panic!() };
         assert!(message.contains("`%%`"), "{message}");
     }
 
@@ -565,7 +565,7 @@ mod tests {
             [("%d", Value::from("nope")), ("%d", Value::from(1.7)), ("%f", Value::Bool(true))]
         {
             let err = printf(fmt, std::slice::from_ref(&arg), 1).unwrap_err();
-            let gitea_core::ErrorKind::Template { message, .. } = &*err.kind else { panic!() };
+            let forge_core::ErrorKind::Template { message, .. } = &*err.kind else { panic!() };
             assert!(message.contains(fmt.trim_start_matches('%')), "{fmt} {arg}: {message}");
         }
     }

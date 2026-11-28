@@ -7,10 +7,10 @@
 //! here rather than pretending otherwise.
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_client::Api;
-use gitea_client::gitea_model::{CreateOrgOption, Organization, VisibilityMode};
-use gitea_core::error::Result;
-use gitea_core::http::Paging;
+use forge_client::Api;
+use forge_client::forge_model::{CreateOrgOption, Organization, VisibilityMode};
+use forge_core::error::Result;
+use forge_core::http::Paging;
 
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
@@ -81,7 +81,7 @@ pub fn writes(cmd: &Cmd) -> bool {
 pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
     match cmd {
         Cmd::List => {
-            let q = gitea_client::query::AdminGetAllOrgsQuery::default();
+            let q = forge_client::query::AdminGetAllOrgsQuery::default();
             let cap = support::item_cap(globals);
             let (orgs, total) = if globals.paginate {
                 let orgs = support::drain(api.admin().get_all_orgs(&q), cap).await?;
@@ -149,8 +149,8 @@ fn detail(table: &mut Table, o: &Organization) {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
-    use gitea_core::http::FakeTransport;
-    use gitea_core::http::transport::Canned;
+    use forge_core::http::FakeTransport;
+    use forge_core::http::transport::Canned;
     use std::sync::Arc;
 
     /// Bug this prevents: creating the organization under `/orgs` with an ordinary token, which

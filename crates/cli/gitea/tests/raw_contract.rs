@@ -17,7 +17,7 @@
 //!
 //! # Why it can afford to do that 506 times
 //!
-//! [`gea_raw::bind`] is pure: `ArgMatches` in, `PlannedRequest` out, no socket, no filesystem,
+//! [`forge_raw::bind`] is pure: `ArgMatches` in, `PlannedRequest` out, no socket, no filesystem,
 //! no subprocess. The whole loop is string work, which is what makes exhaustive coverage cost
 //! milliseconds instead of a container per operation.
 //!
@@ -45,9 +45,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use clap::ArgAction;
-use gea_raw::build::{body_id, form_id, query_id};
-use gitea_client::meta::OPS;
-use gitea_client::meta_types::{OpMeta, ParamMeta, PathEncoding, ValueTy};
+use forge_client::meta::OPS;
+use forge_client::meta_types::{OpMeta, ParamMeta, PathEncoding, ValueTy};
+use forge_raw::build::{body_id, form_id, query_id};
 use serde_json::Value;
 
 /// Operations whose invocation cannot be synthesised from metadata alone, with the reason.
@@ -55,10 +55,10 @@ use serde_json::Value;
 /// Empty, and the assertions below keep it honest in both directions: an operation missing from
 /// the table fails, and an operation listed here that actually *works* fails as a stale
 /// exemption. The point of the list is the reviewable diff — adding a line is a decision someone
-/// signs off on, exactly like `spec/live-coverage.toml` for the live plane.
+/// signs off on, exactly like `spec/gitea/live-coverage.toml` for the live plane.
 const UNSYNTHESIZABLE: &[(&str, &str)] = &[];
 
-/// The verbs `gitea_core::http` knows how to send. A generated `"get"` or `"Get"` would build,
+/// The verbs `forge_core::http` knows how to send. A generated `"get"` or `"Get"` would build,
 /// parse, bind, and then fail at the transport — long after the point where a test can name it.
 const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
@@ -106,7 +106,7 @@ fn sentinel_timestamp(name: &str, nth: usize) -> String {
 /// One flag value, as the text clap will see.
 ///
 /// `nth` distinguishes the values of a repeatable flag so that
-/// [`gea_raw::bind`] preserving *order* is observable: `--labels=v-labels-1 --labels=v-labels-2`
+/// [`forge_raw::bind`] preserving *order* is observable: `--labels=v-labels-1 --labels=v-labels-2`
 /// must arrive as exactly that sequence, not as a set.
 fn scalar_text(ty: ValueTy, name: &str, nth: usize, upload: &Path) -> String {
     match ty {
@@ -339,7 +339,7 @@ fn check(op: &'static OpMeta, upload: &Path) -> Vec<String> {
 
     // `ctx` is `None` on purpose: every path parameter was supplied explicitly, so repository
     // context cannot mask a parameter this test failed to pass.
-    let plan = match gea_raw::bind(op, leaf, None, &mut std::io::empty()) {
+    let plan = match forge_raw::bind(op, leaf, None, &mut std::io::empty()) {
         Ok(p) => p,
         Err(e) => {
             problems.push(format!("{}: bind failed: {e}", op.op_id));
@@ -371,7 +371,7 @@ fn check(op: &'static OpMeta, upload: &Path) -> Vec<String> {
     problems
 }
 
-fn check_method(op: &OpMeta, plan: &gea_raw::PlannedRequest, problems: &mut Vec<String>) {
+fn check_method(op: &OpMeta, plan: &forge_raw::PlannedRequest, problems: &mut Vec<String>) {
     if plan.method() != op.method {
         problems.push(format!("{}: method {} != {}", op.op_id, plan.method(), op.method));
     }
@@ -383,7 +383,7 @@ fn check_method(op: &OpMeta, plan: &gea_raw::PlannedRequest, problems: &mut Vec<
 fn check_path(
     op: &OpMeta,
     case: &Case,
-    plan: &gea_raw::PlannedRequest,
+    plan: &forge_raw::PlannedRequest,
     problems: &mut Vec<String>,
 ) {
     if plan.path != case.path {
@@ -432,7 +432,7 @@ fn check_path(
 fn check_query(
     op: &OpMeta,
     case: &Case,
-    plan: &gea_raw::PlannedRequest,
+    plan: &forge_raw::PlannedRequest,
     problems: &mut Vec<String>,
 ) {
     // Exact and ordered, which is three assertions in one: every query parameter is present,
@@ -459,7 +459,7 @@ fn check_query(
 fn check_body(
     op: &OpMeta,
     case: &Case,
-    plan: &gea_raw::PlannedRequest,
+    plan: &forge_raw::PlannedRequest,
     problems: &mut Vec<String>,
 ) {
     let Some(b) = op.body else {

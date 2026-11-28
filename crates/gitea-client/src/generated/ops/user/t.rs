@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `user` operations: `t`.
-use gitea_core::Result;
-use gitea_core::http::{Request, encode};
+use forge_core::Result;
+use forge_core::http::{Request, encode};
 impl super::User<'_> {
     /// List a user's tracked times in a repo
     ///
@@ -19,7 +19,7 @@ impl super::User<'_> {
         owner: &str,
         repo: &str,
         user: &str,
-    ) -> Result<Vec<gitea_model::TrackedTime>> {
+    ) -> Result<Vec<forge_model::TrackedTime>> {
         let req = Request::get(format!(
             "/repos/{}/{}/times/{}",
             encode::seg(owner),
@@ -29,7 +29,7 @@ impl super::User<'_> {
         .scope("read:repository");
         Ok(self
             .client
-            .json::<Option<Vec<gitea_model::TrackedTime>>>(req)
+            .json::<Option<Vec<forge_model::TrackedTime>>>(req)
             .await?
             .unwrap_or_default())
     }

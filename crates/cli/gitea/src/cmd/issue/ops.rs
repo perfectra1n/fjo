@@ -14,16 +14,16 @@
 
 use std::io::Write as _;
 
-use futures::StreamExt;
-use gitea_client::fields;
-use gitea_client::query::{
+use forge_client::fields;
+use forge_client::query::{
     IssueGetCommentsQuery, IssueListBlocksQuery, IssueListIssueDependenciesQuery,
     IssueListIssuesQuery,
 };
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::http::encode;
-use gitea_core::types::ids::{CommentId, IssueIndex};
-use gitea_model::{Comment, Issue};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::http::encode;
+use forge_core::types::ids::{CommentId, IssueIndex};
+use forge_model::{Comment, Issue};
+use futures::StreamExt;
 
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -197,12 +197,12 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
     let milestone = resolved.1?;
     let assignees = resolved.2?;
 
-    let mut body = gitea_model::CreateIssueOption {
+    let mut body = forge_model::CreateIssueOption {
         title: draft.title.clone(),
         body: Some(draft.body.clone()),
         assignees: Some(assignees.clone()),
         labels: Some(label_ids),
-        ..gitea_model::CreateIssueOption::default()
+        ..forge_model::CreateIssueOption::default()
     };
     if let Some(m) = &milestone {
         body.milestone = Some(m.id.get());
@@ -258,7 +258,7 @@ fn save_draft(draft: &Draft) -> Option<std::path::PathBuf> {
     Some(path)
 }
 
-async fn pick_template(cx: &Cx, name: &str) -> Result<gitea_model::IssueTemplate> {
+async fn pick_template(cx: &Cx, name: &str) -> Result<forge_model::IssueTemplate> {
     let templates = cx.api.repo().get_issue_templates(cx.owner()?, cx.name()?).await?;
     let hit = templates
         .iter()
@@ -318,7 +318,7 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     // terminating on the `Link` header rather than on a short page — which matters because
     // Gitea silently clamps `limit` to `max_response_items`, so `-L 100` on an instance whose
     // page size is 50 would otherwise stop at 50 and exit 0. See
-    // `gitea_core::http::paginate`.
+    // `forge_core::http::paginate`.
     let mut stream = cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query).take(cap);
 
     let mut issues: Vec<Issue> = Vec::new();
@@ -463,7 +463,7 @@ async fn all_comments(cx: &Cx, index: IssueIndex) -> Result<Vec<Comment>> {
 async fn close(cx: &Cx, target: &TargetArgs, comment_text: Option<&str>) -> Result<()> {
     // The comment goes first: closing and *then* failing to explain why is the worse order.
     if let Some(text) = comment_text {
-        let body = gitea_model::CreateIssueCommentOption { body: text.to_owned() };
+        let body = forge_model::CreateIssueCommentOption { body: text.to_owned() };
         cx.api.issue().create_comment(cx.owner()?, cx.name()?, target.number.get(), &body).await?;
     }
     let patch = IssuePatch { state: Some("closed".to_owned()), ..IssuePatch::default() };
@@ -528,11 +528,11 @@ async fn comment(cx: &Cx, a: &CommentArgs) -> Result<()> {
         // route from `/issues/{index}`. Passing one where the other belongs edits a real
         // comment on some other issue.
         Some(id) => {
-            let option = gitea_model::EditIssueCommentOption { body };
+            let option = forge_model::EditIssueCommentOption { body };
             cx.api.issue().edit_comment(cx.owner()?, cx.name()?, id.get(), &option).await?
         }
         None => {
-            let option = gitea_model::CreateIssueCommentOption { body };
+            let option = forge_model::CreateIssueCommentOption { body };
             cx.api
                 .issue()
                 .create_comment(cx.owner()?, cx.name()?, a.target.number.get(), &option)
@@ -628,7 +628,7 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
     // Labels go through the label endpoints. `PUT /labels` would replace the set, which is
     // exactly the silent data loss `--add-label` exists to avoid.
     if !a.add_label.is_empty() {
-        let option = gitea_model::IssueLabelsOption { labels: Some(a.add_label.clone()) };
+        let option = forge_model::IssueLabelsOption { labels: Some(a.add_label.clone()) };
         cx.api.issue().add_label(cx.owner()?, cx.name()?, a.target.number.get(), &option).await?;
     }
     // Gitea's `DELETE …/labels/{id}` takes an id only, so the names are resolved first — and
@@ -712,7 +712,7 @@ async fn depends_write(cx: &Cx, a: &DependsArgs, add: bool) -> Result<()> {
         return Err(support::usage("an issue cannot depend on itself"));
     }
 
-    let meta = gitea_model::IssueMeta {
+    let meta = forge_model::IssueMeta {
         index: Some(other.get()),
         owner: Some(slug.owner.clone()),
         repo: Some(slug.name.clone()),
@@ -851,14 +851,14 @@ mod tests {
     use super::*;
     use crate::cmd::issue::TargetArgs;
     use crate::cmd::issue::shared::State;
-    use gitea_core::http::transport::Canned;
-    use gitea_core::http::{Auth, Client, FakeTransport, RetryPolicy};
-    use gitea_core::types::RepoSlug;
+    use forge_core::http::transport::Canned;
+    use forge_core::http::{Auth, Client, FakeTransport, RetryPolicy};
+    use forge_core::types::RepoSlug;
     use std::sync::{Arc, Mutex};
 
     /// An `http::Method` without naming the type.
     ///
-    /// `http` is not a direct dependency of `gea` — `gitea_core::http` re-exports what the
+    /// `http` is not a direct dependency of `gea` — `forge_core::http` re-exports what the
     /// binary needs and deliberately not `Method`, which appears only in `FakeTransport`'s test
     /// API. A macro sidesteps the missing name: the literal is parsed into whatever the
     /// parameter wants. A `fn` would have to declare a return type, and there is none to write.
@@ -884,7 +884,7 @@ mod tests {
             .build()
             .expect("a well-formed base URL");
         let out = Out::to_buffer(globals, fields::FIELDS_ISSUE, buf);
-        Cx::for_test(gitea_client::Api::new(client), Some(slug()), term, out)
+        Cx::for_test(forge_client::Api::new(client), Some(slug()), term, out)
     }
 
     fn text(buf: &Arc<Mutex<Vec<u8>>>) -> String {

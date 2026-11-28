@@ -13,10 +13,10 @@
 use std::sync::Arc;
 
 use futures::StreamExt;
-use gitea_client::gitea_core::ErrorKind;
-use gitea_client::gitea_core::error::classify::infer_scope;
-use gitea_client::gitea_core::http::transport::Canned;
-use gitea_client::gitea_core::http::{
+use gitea_client::forge_core::ErrorKind;
+use gitea_client::forge_core::error::classify::infer_scope;
+use gitea_client::forge_core::http::transport::Canned;
+use gitea_client::forge_core::http::{
     Auth, Client, FakeTransport, Paging, Part, Progress, RetryPolicy,
 };
 use gitea_client::{Api, query};
@@ -55,7 +55,7 @@ async fn a_body_is_serialised_from_the_generated_option_type() {
         "/api/v1/repos/perf3ct/gea/pulls",
         Canned::json(201, r#"{"number":8}"#),
     ));
-    let body = gitea_client::gitea_model::CreatePullRequestOption {
+    let body = gitea_client::forge_model::CreatePullRequestOption {
         title: Some("hi".to_owned()),
         base: Some("main".to_owned()),
         head: Some("topic".to_owned()),
@@ -421,7 +421,7 @@ async fn a_403_names_the_scope_codegen_recorded_not_the_one_inferred_from_the_pa
         // check fails rather than the token middleware's.
         Canned::json(403, r#"{"message":"token does not have sufficient scope"}"#),
     ));
-    let body = gitea_client::gitea_model::CreatePullRequestOption {
+    let body = gitea_client::forge_model::CreatePullRequestOption {
         title: Some("hi".to_owned()),
         ..Default::default()
     };
@@ -475,7 +475,7 @@ async fn a_403_that_is_not_about_scopes_stays_forbidden_even_though_the_scope_is
         "/api/v1/repos/perf3ct/gea/pulls",
         Canned::json(403, r#"{"message":"user is not a collaborator on this repository"}"#),
     ));
-    let body = gitea_client::gitea_model::CreatePullRequestOption {
+    let body = gitea_client::forge_model::CreatePullRequestOption {
         title: Some("hi".to_owned()),
         ..Default::default()
     };
@@ -498,7 +498,7 @@ async fn a_scope_the_server_names_beats_the_one_the_request_carries() {
             r#"{"message":"token does not have at least one of required scope(s): [write:issue]"}"#,
         ),
     ));
-    let body = gitea_client::gitea_model::CreatePullRequestOption {
+    let body = gitea_client::forge_model::CreatePullRequestOption {
         title: Some("hi".to_owned()),
         ..Default::default()
     };

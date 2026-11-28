@@ -10,9 +10,9 @@
 //! *your* repositories, and it will not error to tell you so.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
-use forgejo_client::forgejo_model::{CreateRepoOption, Repository};
-use forgejo_core::error::Result;
+use forge_client::Api;
+use forge_client::forge_model::{CreateRepoOption, Repository};
+use forge_core::error::Result;
 
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
@@ -113,7 +113,7 @@ pub fn writes(cmd: &Cmd) -> bool {
 pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
     match cmd {
         Cmd::List(a) => {
-            let mut q = forgejo_client::query::RepoSearchQuery::default().with_private(true);
+            let mut q = forge_client::query::RepoSearchQuery::default().with_private(true);
             if let Some(text) = &a.query {
                 q = q.with_q(text);
             }
@@ -214,8 +214,8 @@ fn detail(table: &mut Table, r: &Repository) {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
-    use forgejo_core::http::FakeTransport;
-    use forgejo_core::http::transport::Canned;
+    use forge_core::http::FakeTransport;
+    use forge_core::http::transport::Canned;
     use std::sync::Arc;
 
     fn list_args() -> List {

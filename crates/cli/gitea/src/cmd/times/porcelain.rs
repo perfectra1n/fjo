@@ -26,9 +26,9 @@
 
 use std::io::Write;
 
-use gitea_client::fields::FieldSpec as ClientFieldSpec;
-use gitea_core::config::Config;
-use gitea_core::error::{Error, Result};
+use forge_client::fields::FieldSpec as ClientFieldSpec;
+use forge_core::config::Config;
+use forge_core::error::{Error, Result};
 use serde_json::Value;
 
 use crate::global::GlobalOpts;
@@ -239,7 +239,7 @@ pub fn dash(s: &str) -> String {
 ///
 /// Local rather than UTC because the reader is a person deciding whether something happened this
 /// morning, and `git log` sets that expectation.
-pub fn when(t: Option<gitea_core::types::Timestamp>) -> String {
+pub fn when(t: Option<forge_core::types::Timestamp>) -> String {
     when_in(t, &jiff::tz::TimeZone::system())
 }
 
@@ -248,7 +248,7 @@ pub fn when(t: Option<gitea_core::types::Timestamp>) -> String {
 /// Split out so the formatting is testable: a test that went through [`when`] would assert a
 /// different string on a developer's machine than in CI, which is how a snapshot becomes something
 /// people re-accept without reading.
-pub fn when_in(t: Option<gitea_core::types::Timestamp>, tz: &jiff::tz::TimeZone) -> String {
+pub fn when_in(t: Option<forge_core::types::Timestamp>, tz: &jiff::tz::TimeZone) -> String {
     match t {
         Some(ts) if !ts.is_unset() => {
             let z = ts.as_jiff().to_zoned(tz.clone());
@@ -444,7 +444,7 @@ pub async fn resolve_user(rt: &Runtime, name: &str) -> Result<String> {
 /// rather than a cosmetic slip. The request is also the only thing that proves the token still
 /// works before a mutation is attempted.
 pub async fn me(rt: &Runtime) -> Result<String> {
-    let api = gitea_client::Api::new(rt.client().clone());
+    let api = forge_client::Api::new(rt.client().clone());
     Ok(api.user().get_current().await?.login)
 }
 
@@ -461,8 +461,8 @@ pub mod testing {
 
     /// An `Api` over a fake transport, at the base this wave's snapshots name.
     pub fn api(
-        fake: std::sync::Arc<gitea_core::http::transport::FakeTransport>,
-    ) -> gitea_client::Api {
+        fake: std::sync::Arc<forge_core::http::transport::FakeTransport>,
+    ) -> forge_client::Api {
         crate::cmd::support::testing::api_at(crate::cmd::support::testing::EXAMPLE, fake)
     }
 
@@ -479,7 +479,7 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use gitea_core::error::ErrorKind;
+    use forge_core::error::ErrorKind;
 
     use super::*;
 
@@ -498,7 +498,7 @@ mod tests {
     #[test]
     fn an_unknown_json_field_is_rejected_before_any_request() {
         let g = GlobalOpts { json: Some("issue_idx".to_owned()), ..GlobalOpts::default() };
-        let e = discovery(&g, Fields::Generated(gitea_client::fields::FIELDS_TRACKED_TIME))
+        let e = discovery(&g, Fields::Generated(forge_client::fields::FIELDS_TRACKED_TIME))
             .unwrap_err();
         assert_eq!(e.exit_code(), 2);
         // The taxonomy carries the suggestion; this asserts we route through it rather than
@@ -518,9 +518,9 @@ mod tests {
     #[test]
     fn an_unset_timestamp_renders_as_a_dash() {
         assert_eq!(when(None), "-");
-        assert_eq!(when(Some(gitea_core::types::Timestamp::default())), "-");
+        assert_eq!(when(Some(forge_core::types::Timestamp::default())), "-");
         // Go's zero time, which is what Gitea actually sends for an unset field.
-        let go_zero = gitea_core::types::Timestamp::from_jiff(
+        let go_zero = forge_core::types::Timestamp::from_jiff(
             "0001-01-01T00:00:00Z".parse().expect("a valid instant"),
         );
         assert_eq!(when(Some(go_zero)), "-");
@@ -530,7 +530,7 @@ mod tests {
     /// make the assertion depend on where it runs.
     #[test]
     fn a_real_timestamp_is_rendered_to_the_minute() {
-        let ts = gitea_core::types::Timestamp::from_jiff(
+        let ts = forge_core::types::Timestamp::from_jiff(
             "2026-09-10T09:15:42Z".parse().expect("a valid instant"),
         );
         assert_eq!(when_in(Some(ts), &jiff::tz::TimeZone::UTC), "2026-09-10 09:15");

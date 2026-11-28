@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `user` operations: `d`.
-use gitea_core::Result;
-use gitea_core::http::{Request, encode};
+use forge_core::Result;
+use forge_core::http::{Request, encode};
 impl super::User<'_> {
     /// delete an access token
     ///
@@ -30,7 +30,7 @@ impl super::User<'_> {
     /// Delete email addresses
     ///
     /// `DELETE /user/emails` — needs the `write:user` token scope.
-    pub async fn delete_email(&self, body: &gitea_model::DeleteEmailOption) -> Result<()> {
+    pub async fn delete_email(&self, body: &forge_model::DeleteEmailOption) -> Result<()> {
         let req = Request::delete("/user/emails").scope("write:user").json_body(body)?;
         self.client.empty(req).await
     }

@@ -8,11 +8,11 @@
 use std::io::Write;
 
 use clap::Args as ClapArgs;
+use forge_client::Api;
+use forge_core::types::RepoSlug;
+use forge_core::{Result, http::Mime};
+use forge_model::Repository;
 use futures::StreamExt;
-use gitea_client::Api;
-use gitea_core::types::RepoSlug;
-use gitea_core::{Result, http::Mime};
-use gitea_model::Repository;
 
 use crate::cmd::support;
 use crate::global::GlobalOpts;
@@ -50,7 +50,7 @@ pub struct Args {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_REPOSITORY)?;
+    let wanted = support::machine::plan(globals, forge_client::fields::FIELDS_REPOSITORY)?;
     if matches!(wanted, support::machine::Wanted::Listed) {
         return Ok(());
     }
@@ -125,7 +125,7 @@ async fn fetch(
 /// those is a reason for `gea repo view` to fail, because the repository *was* found and its
 /// details are the answer to the question that was asked.
 async fn readme(api: &Api, slug: &RepoSlug, r#ref: Option<&str>) -> Option<String> {
-    let mut query = gitea_client::query::RepoGetContentsListQuery::default();
+    let mut query = forge_client::query::RepoGetContentsListQuery::default();
     if let Some(r) = r#ref {
         query = query.with_ref(r);
     }
@@ -136,7 +136,7 @@ async fn readme(api: &Api, slug: &RepoSlug, r#ref: Option<&str>) -> Option<Strin
         .iter()
         .find(|e| e.r#type == "file" && e.name.to_ascii_lowercase().starts_with("readme"))?;
 
-    let mut raw = gitea_client::query::RepoGetRawFileQuery::default();
+    let mut raw = forge_client::query::RepoGetRawFileQuery::default();
     if let Some(r) = r#ref {
         raw = raw.with_ref(r);
     }
@@ -301,7 +301,7 @@ fn inline(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gitea_core::http::transport::Canned;
+    use forge_core::http::transport::Canned;
     use std::sync::Arc;
     use support::testing;
 

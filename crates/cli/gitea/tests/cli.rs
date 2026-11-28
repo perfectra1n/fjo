@@ -269,7 +269,7 @@ fn search_finds_an_operation_and_prints_a_copyable_invocation() {
 /// which would be a crash arriving with a specification bump rather than with a code change.
 #[test]
 fn every_operation_builds_a_root_with_the_global_flags_attached() {
-    use gitea_client::meta::OPS;
+    use forge_client::meta::OPS;
 
     for op in OPS {
         // `--help` through the root is the only faithful check: clap propagates global arguments

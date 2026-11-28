@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! Query-parameter structs for `job`.
-use gitea_core::http::Request;
+use forge_core::http::Request;
 /// Query parameters for `listWorkflowJobs`.
 ///
 /// `GET /repos/{owner}/{repo}/actions/jobs`.

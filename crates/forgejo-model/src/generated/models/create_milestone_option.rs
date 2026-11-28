@@ -6,7 +6,7 @@
 
 //! `CreateMilestoneOption`, as declared in the Forgejo API specification.
 use crate::generated::CreateMilestoneOptionState;
-use forgejo_core::types::Timestamp;
+use forge_core::types::Timestamp;
 use serde::{Deserialize, Serialize};
 /// CreateMilestoneOption options for creating a milestone
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -17,7 +17,7 @@ pub struct CreateMilestoneOption {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub due_on: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

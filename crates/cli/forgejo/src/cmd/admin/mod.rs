@@ -34,7 +34,7 @@
 //! # Not implemented, for lack of an endpoint
 //!
 //! User **badges** have no route in the API description this build was generated from
-//! (`spec/forgejo-v16.0.4.json` mentions `badge` nowhere), so `fjo admin badge` does not exist.
+//! (`spec/forgejo/forgejo-v16.0.4.json` mentions `badge` nowhere), so `fjo admin badge` does not exist.
 //! When a Forgejo release adds it, `fjo raw search badge` will find it before this group does.
 
 pub mod adopt;
@@ -48,8 +48,8 @@ pub mod scope;
 pub mod user;
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
-use forgejo_core::error::Result;
+use forge_client::Api;
+use forge_core::error::Result;
 
 use crate::cmd::support::{Emit, Json};
 use crate::global::GlobalOpts;

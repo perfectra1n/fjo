@@ -18,13 +18,13 @@
 //! and this moved onto it, as `docs/layers.md` planned: the commands now need only a token, and
 //! the markup parser and its captured fixtures are gone.
 
-use futures::{StreamExt, TryStreamExt};
-use gitea_client::Api;
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_model::{
+use forge_client::Api;
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_model::{
     CreateProjectColumnOption, CreateProjectOption, EditProjectColumnOption, EditProjectOption,
     EditProjectOptionState, MoveProjectColumnsOption, MoveProjectIssueOption,
 };
+use futures::{StreamExt, TryStreamExt};
 
 use super::model::{Board, Card, Column, ProjectRef};
 use crate::global::GlobalOpts;
@@ -115,22 +115,22 @@ macro_rules! all {
 /// Every board in one state.
 pub async fn list(api: &Api, scope: &Scope, state: &str) -> Result<Vec<ProjectRef>> {
     let state = Some(state.to_owned());
-    let boards: Vec<gitea_model::Project> = match scope {
+    let boards: Vec<forge_model::Project> = match scope {
         Scope::Repo { owner, repo } => {
-            let q = gitea_client::query::RepoListProjectsQuery { state, ..Default::default() };
+            let q = forge_client::query::RepoListProjectsQuery { state, ..Default::default() };
             api.repo().list_projects(owner, repo, &q).take(RESOLVE_CAP).try_collect().await?
         }
         Scope::Org(org) => {
-            let q = gitea_client::query::OrgListProjectsQuery { state, ..Default::default() };
+            let q = forge_client::query::OrgListProjectsQuery { state, ..Default::default() };
             api.org().list_projects(org, &q).take(RESOLVE_CAP).try_collect().await?
         }
         Scope::Me => {
             let q =
-                gitea_client::query::UserCurrentListProjectsQuery { state, ..Default::default() };
+                forge_client::query::UserCurrentListProjectsQuery { state, ..Default::default() };
             api.user().current_list_projects(&q).take(RESOLVE_CAP).try_collect().await?
         }
         Scope::User(name) => {
-            let q = gitea_client::query::UserListProjectsQuery { state, ..Default::default() };
+            let q = forge_client::query::UserListProjectsQuery { state, ..Default::default() };
             api.user().list_projects(name, &q).take(RESOLVE_CAP).try_collect().await?
         }
     };
@@ -165,12 +165,12 @@ pub async fn find(api: &Api, scope: &Scope, name: &str, id: Option<i64>) -> Resu
 
 /// A board's full contents: its columns in order, and each column's cards.
 pub async fn view(api: &Api, scope: &Scope, board: &ProjectRef) -> Result<Board> {
-    let mut columns: Vec<gitea_model::ProjectColumn> =
+    let mut columns: Vec<forge_model::ProjectColumn> =
         all!(api, scope, list_project_columns / current_list_project_columns(board.id))?;
     columns.sort_by_key(|c| (c.sorting, c.id));
     let mut out = Vec::with_capacity(columns.len());
     for column in columns {
-        let issues: Vec<gitea_model::Issue> = all!(
+        let issues: Vec<forge_model::Issue> = all!(
             api,
             scope,
             list_project_column_issues / current_list_project_column_issues(board.id, column.id)
@@ -216,7 +216,7 @@ pub async fn create(
         template_type: Some(template.to_owned()),
         card_type: Some("images_and_text".to_owned()),
     };
-    let made: gitea_model::Project =
+    let made: forge_model::Project =
         at!(api, scope, create_project / current_create_project(&body))?;
     Ok(made.into())
 }
@@ -224,7 +224,7 @@ pub async fn create(
 pub async fn set_state(api: &Api, scope: &Scope, id: i64, closed: bool) -> Result<()> {
     let state = if closed { EditProjectOptionState::Closed } else { EditProjectOptionState::Open };
     let body = EditProjectOption { state: Some(state), ..Default::default() };
-    let _: gitea_model::Project = at!(api, scope, edit_project / current_edit_project(id, &body))?;
+    let _: forge_model::Project = at!(api, scope, edit_project / current_edit_project(id, &body))?;
     Ok(())
 }
 
@@ -237,7 +237,7 @@ pub async fn add_column(api: &Api, scope: &Scope, id: i64, title: &str, color: &
         title: title.to_owned(),
         color: Some(color.to_owned()).filter(|c| !c.is_empty()),
     };
-    let _: gitea_model::ProjectColumn =
+    let _: forge_model::ProjectColumn =
         at!(api, scope, create_project_column / current_create_project_column(id, &body))?;
     Ok(())
 }
@@ -257,7 +257,7 @@ pub async fn edit_column(
         color: color.map(str::to_owned),
         sorting: None,
     };
-    let _: gitea_model::ProjectColumn =
+    let _: forge_model::ProjectColumn =
         at!(api, scope, edit_project_column / current_edit_project_column(id, column, &body))?;
     Ok(())
 }

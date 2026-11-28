@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `org` operations: `c`.
-use forgejo_core::Result;
-use forgejo_core::http::{Request, encode};
+use forge_core::Result;
+use forge_core::http::{Request, encode};
 impl super::Org<'_> {
     /// Check if the organization is over quota for a given subject
     ///
@@ -39,8 +39,8 @@ impl super::Org<'_> {
     /// `POST /orgs` — needs the `write:organization` token scope.
     pub async fn create(
         &self,
-        body: &forgejo_model::CreateOrgOption,
-    ) -> Result<forgejo_model::Organization> {
+        body: &forge_model::CreateOrgOption,
+    ) -> Result<forge_model::Organization> {
         let req = Request::post("/orgs").scope("write:organization").json_body(body)?;
         self.client.json(req).await
     }
@@ -50,8 +50,8 @@ impl super::Org<'_> {
     pub async fn create_hook(
         &self,
         org: &str,
-        body: &forgejo_model::CreateHookOption,
-    ) -> Result<forgejo_model::Hook> {
+        body: &forge_model::CreateHookOption,
+    ) -> Result<forge_model::Hook> {
         let req = Request::post(format!("/orgs/{}/hooks", encode::seg(org)))
             .scope("write:organization")
             .json_body(body)?;
@@ -63,8 +63,8 @@ impl super::Org<'_> {
     pub async fn create_label(
         &self,
         org: &str,
-        body: &forgejo_model::CreateLabelOption,
-    ) -> Result<forgejo_model::Label> {
+        body: &forge_model::CreateLabelOption,
+    ) -> Result<forge_model::Label> {
         let req = Request::post(format!("/orgs/{}/labels", encode::seg(org)))
             .scope("write:organization")
             .json_body(body)?;
@@ -76,8 +76,8 @@ impl super::Org<'_> {
     pub async fn create_org_repo(
         &self,
         org: &str,
-        body: &forgejo_model::CreateRepoOption,
-    ) -> Result<forgejo_model::Repository> {
+        body: &forge_model::CreateRepoOption,
+    ) -> Result<forge_model::Repository> {
         let req = Request::post(format!("/orgs/{}/repos", encode::seg(org)))
             .scope("write:organization")
             .json_body(body)?;
@@ -92,8 +92,8 @@ impl super::Org<'_> {
     pub async fn create_org_repo_deprecated(
         &self,
         org: &str,
-        body: &forgejo_model::CreateRepoOption,
-    ) -> Result<forgejo_model::Repository> {
+        body: &forge_model::CreateRepoOption,
+    ) -> Result<forge_model::Repository> {
         let req = Request::post(format!("/org/{}/repos", encode::seg(org)))
             .scope("write:organization")
             .json_body(body)?;
@@ -106,7 +106,7 @@ impl super::Org<'_> {
         &self,
         org: &str,
         variablename: &str,
-        body: &forgejo_model::CreateVariableOption,
+        body: &forge_model::CreateVariableOption,
     ) -> Result<()> {
         let req = Request::post(format!(
             "/orgs/{}/actions/variables/{}",
@@ -123,8 +123,8 @@ impl super::Org<'_> {
     pub async fn create_team(
         &self,
         org: &str,
-        body: &forgejo_model::CreateTeamOption,
-    ) -> Result<forgejo_model::Team> {
+        body: &forge_model::CreateTeamOption,
+    ) -> Result<forge_model::Team> {
         let req = Request::post(format!("/orgs/{}/teams", encode::seg(org)))
             .scope("write:organization")
             .json_body(body)?;

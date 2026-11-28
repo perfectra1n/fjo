@@ -2,7 +2,7 @@
 //!
 //! # Uploads stream; they are never buffered
 //!
-//! `gitea_core::http::multipart` builds the body from a `Part::file`, which is read as a
+//! `forge_core::http::multipart` builds the body from a `Part::file`, which is read as a
 //! stream, so a 2 GB asset never lands in RAM. Nothing here reads a file into a `Vec` — that is
 //! the single most important property of this module, and it is why `upload` hands the client a
 //! `Part` and a `Progress` rather than bytes.
@@ -25,11 +25,11 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, Subcommand};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::http::{Accept, Part, Progress, Request};
+use forge_core::types::ids::ReleaseId;
+use forge_model::{Attachment, Release};
 use futures::StreamExt;
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::http::{Accept, Part, Progress, Request};
-use gitea_core::types::ids::ReleaseId;
-use gitea_model::{Attachment, Release};
 
 use crate::cmd::issue::shared::{self, BodyFlags, Cx, Out, ReleasePatch};
 use crate::cmd::support;
@@ -280,8 +280,8 @@ pub struct DeleteAssetArgs {
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let table = match &args.cmd {
-        Cmd::Upload(_) | Cmd::DeleteAsset(_) => gitea_client::fields::FIELDS_ATTACHMENT,
-        _ => gitea_client::fields::FIELDS_RELEASE,
+        Cmd::Upload(_) | Cmd::DeleteAsset(_) => forge_client::fields::FIELDS_ATTACHMENT,
+        _ => forge_client::fields::FIELDS_RELEASE,
     };
     let Some(out) = Out::prepare(globals, table)? else { return Ok(()) };
 
@@ -304,7 +304,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 // ---------------------------------------------------------------------------------- list
 
 async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
-    let mut query = gitea_client::query::RepoListReleasesQuery::default();
+    let mut query = forge_client::query::RepoListReleasesQuery::default();
     if let Some(v) = a.draft {
         query = query.with_draft(v);
     }
@@ -411,14 +411,14 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
         }
     }
 
-    let body = gitea_model::CreateReleaseOption {
+    let body = forge_model::CreateReleaseOption {
         tag_name: a.tag.clone(),
         target_commitish: a.target.clone(),
         name: Some(a.title.clone().unwrap_or_else(|| a.tag.clone())),
         body: Some(notes),
         draft: Some(a.draft),
         prerelease: Some(a.prerelease),
-        ..gitea_model::CreateReleaseOption::default()
+        ..forge_model::CreateReleaseOption::default()
     };
     let release = cx.api.repo().create_release(cx.owner()?, cx.name()?, &body).await?;
 
@@ -450,7 +450,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
 /// With no previous release there is nothing to compare against, so the notes say so rather than
 /// comparing against the root commit and printing the whole history.
 async fn generate_notes(cx: &Cx, tag: &str) -> Result<String> {
-    let query = gitea_client::query::RepoListReleasesQuery::default();
+    let query = forge_client::query::RepoListReleasesQuery::default();
     let mut stream = cx.api.repo().list_releases(cx.owner()?, cx.name()?, &query).take(10);
     let mut previous: Option<String> = None;
     while let Some(item) = stream.next().await {
@@ -687,7 +687,7 @@ async fn upload_one(
         ProgressBar::for_upload(&cx.term, &name, std::fs::metadata(path).ok().map(|m| m.len()));
     let progress = bar.hook();
     let part = Part::file("attachment", path.to_path_buf()).with_filename(name.clone());
-    let query = gitea_client::query::RepoCreateReleaseAttachmentQuery::default().with_name(&name);
+    let query = forge_client::query::RepoCreateReleaseAttachmentQuery::default().with_name(&name);
 
     let result = cx
         .api
@@ -911,7 +911,7 @@ async fn stream_to(
 /// file never triggers it.
 async fn write_stream(
     mime: &str,
-    body: &mut gitea_core::http::ByteStream,
+    body: &mut forge_core::http::ByteStream,
     dest: &Dest,
     cx: &Cx,
     globals: &GlobalOpts,
@@ -967,7 +967,7 @@ fn report_written(cx: &Cx, dest: &Dest, name: &str, bytes: u64) -> Result<()> {
 /// A URL that is not under the web root is refused rather than followed. Gitea supports
 /// *external* attachments whose URL points anywhere, and following one would make the server able
 /// to aim an authenticated client at a host of its choosing.
-async fn web_get(cx: &Cx, url: &str) -> Result<(String, gitea_core::http::ByteStream)> {
+async fn web_get(cx: &Cx, url: &str) -> Result<(String, forge_core::http::ByteStream)> {
     let base = cx.api.client().web_base();
     let rest = url.strip_prefix(base).ok_or_else(|| {
         support::usage(format!(
@@ -1041,9 +1041,9 @@ fn human_size(bytes: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gitea_core::http::transport::Canned;
-    use gitea_core::http::{Auth, Client, FakeTransport, RetryPolicy};
-    use gitea_core::types::RepoSlug;
+    use forge_core::http::transport::Canned;
+    use forge_core::http::{Auth, Client, FakeTransport, RetryPolicy};
+    use forge_core::types::RepoSlug;
     use std::sync::{Arc, Mutex};
 
     macro_rules! method {
@@ -1063,9 +1063,9 @@ mod tests {
             .retry(RetryPolicy { max: 1, ..RetryPolicy::default() })
             .build()
             .expect("a well-formed base URL");
-        let out = Out::to_buffer(globals, gitea_client::fields::FIELDS_RELEASE, buf);
+        let out = Out::to_buffer(globals, forge_client::fields::FIELDS_RELEASE, buf);
         Cx::for_test(
-            gitea_client::Api::new(client),
+            forge_client::Api::new(client),
             Some(RepoSlug::new("perf3ct", "gea")),
             term,
             out,

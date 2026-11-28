@@ -7,8 +7,8 @@
 //! `Release`, as declared in the Gitea API specification.
 use crate::generated::Attachment;
 use crate::generated::User;
-use gitea_core::types::Timestamp;
-use gitea_core::types::ids::ReleaseId;
+use forge_core::types::Timestamp;
+use forge_core::types::ids::ReleaseId;
 use serde::{Deserialize, Serialize};
 /// Release represents a repository release
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -25,7 +25,7 @@ pub struct Release {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created_at: Option<Timestamp>,
     /// Whether the release is a draft
@@ -46,7 +46,7 @@ pub struct Release {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub published_at: Option<Timestamp>,
     /// The name of the git tag associated with the release

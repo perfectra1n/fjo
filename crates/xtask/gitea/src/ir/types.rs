@@ -64,7 +64,7 @@ pub enum RustType {
     U64,
     F64,
     String,
-    /// `gitea_core::types::Timestamp`, always behind an `Option`. See the module docs.
+    /// `forge_core::types::Timestamp`, always behind an `Option`. See the module docs.
     Timestamp,
     Vec(Box<RustType>),
     /// `BTreeMap<String, T>`. BTree rather than Hash so `--json` output and `Debug` are
@@ -74,7 +74,7 @@ pub enum RustType {
     Model(String),
     /// A generated open enum, by type name.
     OpenEnum(String),
-    /// A curated ID newtype from `gitea_core::types::ids`.
+    /// A curated ID newtype from `forge_core::types::ids`.
     Newtype(String),
     /// `serde_json::Value`: free-form objects, and `application/ld+json` responses.
     Json,

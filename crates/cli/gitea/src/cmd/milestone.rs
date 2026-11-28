@@ -12,10 +12,10 @@
 //! ("what is left in 1.0?").
 
 use clap::{Args as ClapArgs, Subcommand};
+use forge_core::error::Result;
+use forge_core::types::Timestamp;
+use forge_model::Milestone;
 use futures::StreamExt;
-use gitea_core::error::Result;
-use gitea_core::types::Timestamp;
-use gitea_model::Milestone;
 
 use crate::cmd::issue::shared::{self, Cx, MilestonePatch, Out, State, label_chip, timeago};
 use crate::cmd::support;
@@ -142,8 +142,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // `issues` answers with issues; everything else with milestones. The table has to be right
     // before the first request, because bare `--json` is answered without one.
     let table = match &args.cmd {
-        Cmd::Issues(_) => gitea_client::fields::FIELDS_ISSUE,
-        _ => gitea_client::fields::FIELDS_MILESTONE,
+        Cmd::Issues(_) => forge_client::fields::FIELDS_ISSUE,
+        _ => forge_client::fields::FIELDS_MILESTONE,
     };
     let Some(out) = Out::prepare(globals, table)? else { return Ok(()) };
 
@@ -166,7 +166,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     let query =
-        gitea_client::query::IssueGetMilestonesListQuery::default().with_state(a.state.as_str());
+        forge_client::query::IssueGetMilestonesListQuery::default().with_state(a.state.as_str());
     let cap = support::limit(a.limit, globals);
     let mut stream = cx.api.issue().get_milestones_list(cx.owner()?, cx.name()?, &query).take(cap);
 
@@ -217,10 +217,10 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
 // -------------------------------------------------------------------------------- create
 
 async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
-    let mut body = gitea_model::CreateMilestoneOption {
+    let mut body = forge_model::CreateMilestoneOption {
         title: Some(a.title.clone()),
         description: a.description.clone(),
-        ..gitea_model::CreateMilestoneOption::default()
+        ..forge_model::CreateMilestoneOption::default()
     };
     if let Some(text) = &a.deadline {
         body.due_on = Some(parse_deadline(text)?);
@@ -293,7 +293,7 @@ async fn issues(cx: &Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()> {
     // `type=issues` for the same reason as `gea issue list`: this endpoint answers with pull
     // requests too. `milestones` takes the title; the id would also work, but the title is what
     // the `Link` header then echoes, which keeps `--paginate` legible in `--debug`.
-    let query = gitea_client::query::IssueListIssuesQuery::default()
+    let query = forge_client::query::IssueListIssuesQuery::default()
         .with_state(a.state.as_str())
         .with_type("issues")
         .with_milestones(&milestone.title);
@@ -379,9 +379,9 @@ fn emit(cx: &Cx, milestone: &Milestone, verb: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::output::Term;
-    use gitea_core::http::transport::Canned;
-    use gitea_core::http::{Auth, Client, FakeTransport, RetryPolicy};
-    use gitea_core::types::RepoSlug;
+    use forge_core::http::transport::Canned;
+    use forge_core::http::{Auth, Client, FakeTransport, RetryPolicy};
+    use forge_core::types::RepoSlug;
     use std::sync::{Arc, Mutex};
 
     macro_rules! method {
@@ -395,7 +395,7 @@ mod tests {
         buf: &Arc<Mutex<Vec<u8>>>,
         globals: &GlobalOpts,
         term: Term,
-        table: &'static [gitea_client::meta_types::FieldSpec],
+        table: &'static [forge_client::meta_types::FieldSpec],
     ) -> Cx {
         let client = Client::builder("https://git.example.org", Auth::token("t"))
             .transport(fake)
@@ -404,7 +404,7 @@ mod tests {
             .expect("a well-formed base URL");
         let out = Out::to_buffer(globals, table, buf);
         Cx::for_test(
-            gitea_client::Api::new(client),
+            forge_client::Api::new(client),
             Some(RepoSlug::new("perf3ct", "gea")),
             term,
             out,
@@ -448,7 +448,7 @@ mod tests {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
         let cx =
-            cx(fake.clone(), &buf, &globals, Term::piped(), gitea_client::fields::FIELDS_MILESTONE);
+            cx(fake.clone(), &buf, &globals, Term::piped(), forge_client::fields::FIELDS_MILESTONE);
         set_state(&cx, &TitleArgs { title: "1.0".to_owned() }, "closed").await.unwrap();
 
         let patch = fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/gea/milestones/7");
@@ -493,7 +493,7 @@ mod tests {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
         let cx =
-            cx(fake.clone(), &buf, &globals, Term::piped(), gitea_client::fields::FIELDS_MILESTONE);
+            cx(fake.clone(), &buf, &globals, Term::piped(), forge_client::fields::FIELDS_MILESTONE);
         let e = set_state(&cx, &TitleArgs { title: "1.0".to_owned() }, "closed").await.unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("ids 7, 8"), "{e}");
@@ -508,7 +508,7 @@ mod tests {
         let fake = Arc::new(with_milestones());
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
-        let cx = cx(fake, &buf, &globals, Term::piped(), gitea_client::fields::FIELDS_MILESTONE);
+        let cx = cx(fake, &buf, &globals, Term::piped(), forge_client::fields::FIELDS_MILESTONE);
         let e = set_state(&cx, &TitleArgs { title: "3.0".to_owned() }, "closed").await.unwrap_err();
         // Exit 2: the argument was wrong, and nothing reached the server — so this must not
         // render as "the server rejected the values in this request".
@@ -521,7 +521,7 @@ mod tests {
         let fake = Arc::new(with_milestones());
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
-        let cx = cx(fake, &buf, &globals, Term::tty(90), gitea_client::fields::FIELDS_MILESTONE);
+        let cx = cx(fake, &buf, &globals, Term::tty(90), forge_client::fields::FIELDS_MILESTONE);
         let args = ListArgs { state: State::Open, limit: None };
         list(&cx, &globals, &args).await.unwrap();
         insta::assert_snapshot!("list_human", text(&buf));
@@ -535,7 +535,7 @@ mod tests {
             json: Some("title,open_issues,closed_issues".to_owned()),
             ..GlobalOpts::default()
         };
-        let cx = cx(fake, &buf, &globals, Term::piped(), gitea_client::fields::FIELDS_MILESTONE);
+        let cx = cx(fake, &buf, &globals, Term::piped(), forge_client::fields::FIELDS_MILESTONE);
         let args = ListArgs { state: State::Open, limit: None };
         list(&cx, &globals, &args).await.unwrap();
         insta::assert_snapshot!("list_json", text(&buf));
@@ -559,7 +559,7 @@ mod tests {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
         let cx =
-            cx(fake.clone(), &buf, &globals, Term::tty(90), gitea_client::fields::FIELDS_ISSUE);
+            cx(fake.clone(), &buf, &globals, Term::tty(90), forge_client::fields::FIELDS_ISSUE);
         let args = IssuesArgs {
             target: TitleArgs { title: "1.0".to_owned() },
             state: State::Open,
@@ -598,7 +598,7 @@ mod tests {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
         let cx =
-            cx(fake.clone(), &buf, &globals, Term::piped(), gitea_client::fields::FIELDS_MILESTONE);
+            cx(fake.clone(), &buf, &globals, Term::piped(), forge_client::fields::FIELDS_MILESTONE);
         let args = EditArgs {
             target: TitleArgs { title: "1.0".to_owned() },
             new_title: None,

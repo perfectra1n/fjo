@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `notify` — Notification threads and read state.
-use gitea_core::Result;
-use gitea_core::http::{Client, ItemStream, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{Client, ItemStream, PageInfo, Paging, Request, encode};
 /// Notification threads and read state.
 ///
 /// Obtain one from `Api::notify`, or wrap a bare `Client` with `Notify::new`.
@@ -33,7 +33,7 @@ impl<'a> Notify<'a> {
     pub fn get_list(
         &self,
         query: &crate::query::NotifyGetListQuery,
-    ) -> ItemStream<gitea_model::NotificationThread> {
+    ) -> ItemStream<forge_model::NotificationThread> {
         let req = crate::stream_request(
             query.apply(Request::get("/notifications").scope("read:notification")),
             "page",
@@ -51,7 +51,7 @@ impl<'a> Notify<'a> {
         &self,
         query: &crate::query::NotifyGetListQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::NotificationThread>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::NotificationThread>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/notifications").scope("read:notification")),
             paging,
@@ -74,7 +74,7 @@ impl<'a> Notify<'a> {
         owner: &str,
         repo: &str,
         query: &crate::query::NotifyGetRepoListQuery,
-    ) -> ItemStream<gitea_model::NotificationThread> {
+    ) -> ItemStream<forge_model::NotificationThread> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -101,7 +101,7 @@ impl<'a> Notify<'a> {
         repo: &str,
         query: &crate::query::NotifyGetRepoListQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::NotificationThread>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::NotificationThread>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -118,7 +118,7 @@ impl<'a> Notify<'a> {
     /// Get notification thread by ID
     ///
     /// `GET /notifications/threads/{id}` — needs the `read:notification` token scope.
-    pub async fn get_thread(&self, id: &str) -> Result<gitea_model::NotificationThread> {
+    pub async fn get_thread(&self, id: &str) -> Result<forge_model::NotificationThread> {
         let req = Request::get(format!("/notifications/threads/{}", encode::seg(id)))
             .scope("read:notification");
         self.client.json(req).await
@@ -126,7 +126,7 @@ impl<'a> Notify<'a> {
     /// Check if unread notifications exist
     ///
     /// `GET /notifications/new` — needs the `read:notification` token scope.
-    pub async fn new_available(&self) -> Result<gitea_model::NotificationCount> {
+    pub async fn new_available(&self) -> Result<forge_model::NotificationCount> {
         let req = Request::get("/notifications/new").scope("read:notification");
         self.client.json(req).await
     }
@@ -136,11 +136,11 @@ impl<'a> Notify<'a> {
     pub async fn read_list(
         &self,
         query: &crate::query::NotifyReadListQuery,
-    ) -> Result<Vec<gitea_model::NotificationThread>> {
+    ) -> Result<Vec<forge_model::NotificationThread>> {
         let req = query.apply(Request::put("/notifications").scope("write:notification"));
         Ok(self
             .client
-            .json::<Option<Vec<gitea_model::NotificationThread>>>(req)
+            .json::<Option<Vec<forge_model::NotificationThread>>>(req)
             .await?
             .unwrap_or_default())
     }
@@ -152,7 +152,7 @@ impl<'a> Notify<'a> {
         owner: &str,
         repo: &str,
         query: &crate::query::NotifyReadRepoListQuery,
-    ) -> Result<Vec<gitea_model::NotificationThread>> {
+    ) -> Result<Vec<forge_model::NotificationThread>> {
         let req = query.apply(
             Request::put(format!(
                 "/repos/{}/{}/notifications",
@@ -163,7 +163,7 @@ impl<'a> Notify<'a> {
         );
         Ok(self
             .client
-            .json::<Option<Vec<gitea_model::NotificationThread>>>(req)
+            .json::<Option<Vec<forge_model::NotificationThread>>>(req)
             .await?
             .unwrap_or_default())
     }
@@ -174,7 +174,7 @@ impl<'a> Notify<'a> {
         &self,
         id: &str,
         query: &crate::query::NotifyReadThreadQuery,
-    ) -> Result<gitea_model::NotificationThread> {
+    ) -> Result<forge_model::NotificationThread> {
         let req = query.apply(
             Request::patch(format!("/notifications/threads/{}", encode::seg(id)))
                 .scope("write:notification"),

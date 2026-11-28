@@ -27,7 +27,7 @@
 
 use std::io::Read;
 
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forge_core::error::{Error, ErrorKind, Result};
 use serde_json::{Map, Value};
 
 /// Which flag a field came from, i.e. whether its value is typed.

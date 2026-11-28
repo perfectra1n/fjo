@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `repo` operations: `branches`.
-use gitea_core::Result;
-use gitea_core::http::{ItemStream, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{ItemStream, PageInfo, Paging, Request, encode};
 impl super::Repo<'_> {
     /// Create a branch
     ///
@@ -15,8 +15,8 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &gitea_model::CreateBranchRepoOption,
-    ) -> Result<gitea_model::Branch> {
+        body: &forge_model::CreateBranchRepoOption,
+    ) -> Result<forge_model::Branch> {
         let req =
             Request::post(format!("/repos/{}/{}/branches", encode::seg(owner), encode::seg(repo)))
                 .scope("write:repository")
@@ -30,8 +30,8 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &gitea_model::CreateBranchProtectionOption,
-    ) -> Result<gitea_model::BranchProtection> {
+        body: &forge_model::CreateBranchProtectionOption,
+    ) -> Result<forge_model::BranchProtection> {
         let req = Request::post(format!(
             "/repos/{}/{}/branch_protections",
             encode::seg(owner),
@@ -80,8 +80,8 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         name: &str,
-        body: &gitea_model::EditBranchProtectionOption,
-    ) -> Result<gitea_model::BranchProtection> {
+        body: &forge_model::EditBranchProtectionOption,
+    ) -> Result<forge_model::BranchProtection> {
         let req = Request::patch(format!(
             "/repos/{}/{}/branch_protections/{}",
             encode::seg(owner),
@@ -100,7 +100,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         branch: &str,
-    ) -> Result<gitea_model::Branch> {
+    ) -> Result<forge_model::Branch> {
         let req = Request::get(format!(
             "/repos/{}/{}/branches/{}",
             encode::seg(owner),
@@ -118,7 +118,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         name: &str,
-    ) -> Result<gitea_model::BranchProtection> {
+    ) -> Result<forge_model::BranchProtection> {
         let req = Request::get(format!(
             "/repos/{}/{}/branch_protections/{}",
             encode::seg(owner),
@@ -135,7 +135,7 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<Vec<gitea_model::BranchProtection>> {
+    ) -> Result<Vec<forge_model::BranchProtection>> {
         let req = Request::get(format!(
             "/repos/{}/{}/branch_protections",
             encode::seg(owner),
@@ -144,7 +144,7 @@ impl super::Repo<'_> {
         .scope("read:repository");
         Ok(self
             .client
-            .json::<Option<Vec<gitea_model::BranchProtection>>>(req)
+            .json::<Option<Vec<forge_model::BranchProtection>>>(req)
             .await?
             .unwrap_or_default())
     }
@@ -164,7 +164,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::RepoListBranchesQuery,
-    ) -> ItemStream<gitea_model::Branch> {
+    ) -> ItemStream<forge_model::Branch> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -191,7 +191,7 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListBranchesQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Branch>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Branch>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -213,7 +213,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         branch: &str,
-        body: &gitea_model::RenameBranchRepoOption,
+        body: &forge_model::RenameBranchRepoOption,
     ) -> Result<()> {
         let req = Request::patch(format!(
             "/repos/{}/{}/branches/{}",
@@ -233,7 +233,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         branch: &str,
-        body: &gitea_model::UpdateBranchRepoOption,
+        body: &forge_model::UpdateBranchRepoOption,
     ) -> Result<()> {
         let req = Request::put(format!(
             "/repos/{}/{}/branches/{}",
@@ -252,7 +252,7 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &gitea_model::UpdateBranchProtectionPriories,
+        body: &forge_model::UpdateBranchProtectionPriories,
     ) -> Result<()> {
         let req = Request::post(format!(
             "/repos/{}/{}/branch_protections/priority",

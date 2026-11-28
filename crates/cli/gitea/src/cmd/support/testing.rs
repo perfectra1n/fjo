@@ -12,9 +12,9 @@
 
 use std::sync::Arc;
 
-use gitea_client::Api;
-use gitea_core::http::transport::{Canned, RecordedCall};
-use gitea_core::http::{Auth, Client, FakeTransport, Request, RetryPolicy};
+use forge_client::Api;
+use forge_core::http::transport::{Canned, RecordedCall};
+use forge_core::http::{Auth, Client, FakeTransport, Request, RetryPolicy};
 use serde_json::Value;
 
 use super::emit::Emit;
@@ -135,7 +135,7 @@ pub fn captured(
     globals: &GlobalOpts,
     fields: Option<Vec<String>>,
     term: &Term,
-    body: impl FnOnce(&mut Emit<'_>) -> gitea_core::Result<()>,
+    body: impl FnOnce(&mut Emit<'_>) -> forge_core::Result<()>,
 ) -> String {
     let mut buf: Vec<u8> = Vec::new();
     {

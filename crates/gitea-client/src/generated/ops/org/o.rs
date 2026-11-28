@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `org` operations: `o`.
-use gitea_core::Result;
-use gitea_core::http::{ItemStream, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{ItemStream, PageInfo, Paging, Request, encode};
 impl super::Org<'_> {
     /// Block a user
     ///
@@ -47,7 +47,7 @@ impl super::Org<'_> {
         &self,
         org: &str,
         query: &crate::query::OrganizationListBlocksQuery,
-    ) -> ItemStream<gitea_model::User> {
+    ) -> ItemStream<forge_model::User> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/orgs/{}/blocks", encode::seg(org)))
@@ -69,7 +69,7 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrganizationListBlocksQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::User>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::User>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/orgs/{}/blocks", encode::seg(org)))

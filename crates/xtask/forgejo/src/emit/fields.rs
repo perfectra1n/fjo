@@ -1,6 +1,6 @@
 //! The `fields` emitter: the `--json` field tables.
 //!
-//! Output is [`forgejo_client::fields`](../../../forgejo-client/src/generated/fields/mod.rs):
+//! Output is [`forge_client::fields`](../../../forgejo-client/src/generated/fields/mod.rs):
 //! one `FIELDS_<MODEL>: &[FieldSpec]` per model that can come back from an operation, plus
 //! `OP_FIELDS`, a sorted `op_id → fields` index that `fjo` binary-searches to answer bare
 //! `--json` without auth and without a network round trip.

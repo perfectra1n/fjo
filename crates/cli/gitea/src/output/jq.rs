@@ -30,7 +30,7 @@
 
 use std::io::{self, Write};
 
-use gitea_core::{Error, ErrorKind};
+use forge_core::{Error, ErrorKind};
 use jaq_core::load::{Arena, File, Loader};
 use jaq_core::{Compiler, Ctx, Vars, data, unwrap_valr};
 use jaq_json::Val;

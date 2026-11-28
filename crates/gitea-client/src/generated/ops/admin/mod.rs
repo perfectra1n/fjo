@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `admin` — Instance administration: users, orgs, cron, runners, hooks.
-use gitea_core::Result;
-use gitea_core::http::{Client, ItemStream, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{Client, ItemStream, PageInfo, Paging, Request, encode};
 /// Instance administration: users, orgs, cron, runners, hooks.
 ///
 /// Obtain one from `Api::admin`, or wrap a bare `Client` with `Admin::new`.
@@ -25,7 +25,7 @@ impl<'a> Admin<'a> {
     pub async fn add_user_badges(
         &self,
         username: &str,
-        body: &gitea_model::UserBadgeOption,
+        body: &forge_model::UserBadgeOption,
     ) -> Result<()> {
         let req = Request::post(format!("/admin/users/{}/badges", encode::seg(username)))
             .scope("write:admin")
@@ -46,8 +46,8 @@ impl<'a> Admin<'a> {
     /// `POST /admin/hooks` — needs the `write:admin` token scope.
     pub async fn create_hook(
         &self,
-        body: &gitea_model::CreateHookOption,
-    ) -> Result<gitea_model::Hook> {
+        body: &forge_model::CreateHookOption,
+    ) -> Result<forge_model::Hook> {
         let req = Request::post("/admin/hooks").scope("write:admin").json_body(body)?;
         self.client.json(req).await
     }
@@ -57,8 +57,8 @@ impl<'a> Admin<'a> {
     pub async fn create_org(
         &self,
         username: &str,
-        body: &gitea_model::CreateOrgOption,
-    ) -> Result<gitea_model::Organization> {
+        body: &forge_model::CreateOrgOption,
+    ) -> Result<forge_model::Organization> {
         let req = Request::post(format!("/admin/users/{}/orgs", encode::seg(username)))
             .scope("write:admin")
             .json_body(body)?;
@@ -70,8 +70,8 @@ impl<'a> Admin<'a> {
     pub async fn create_public_key(
         &self,
         username: &str,
-        body: &gitea_model::CreateKeyOption,
-    ) -> Result<gitea_model::PublicKey> {
+        body: &forge_model::CreateKeyOption,
+    ) -> Result<forge_model::PublicKey> {
         let req = Request::post(format!("/admin/users/{}/keys", encode::seg(username)))
             .scope("write:admin")
             .json_body(body)?;
@@ -83,8 +83,8 @@ impl<'a> Admin<'a> {
     pub async fn create_repo(
         &self,
         username: &str,
-        body: &gitea_model::CreateRepoOption,
-    ) -> Result<gitea_model::Repository> {
+        body: &forge_model::CreateRepoOption,
+    ) -> Result<forge_model::Repository> {
         let req = Request::post(format!("/admin/users/{}/repos", encode::seg(username)))
             .scope("write:admin")
             .json_body(body)?;
@@ -102,8 +102,8 @@ impl<'a> Admin<'a> {
     /// `POST /admin/users` — needs the `write:admin` token scope.
     pub async fn create_user(
         &self,
-        body: &gitea_model::CreateUserOption,
-    ) -> Result<gitea_model::User> {
+        body: &forge_model::CreateUserOption,
+    ) -> Result<forge_model::User> {
         let req = Request::post("/admin/users").scope("write:admin").json_body(body)?;
         self.client.json(req).await
     }
@@ -121,7 +121,7 @@ impl<'a> Admin<'a> {
     pub fn cron_list(
         &self,
         query: &crate::query::AdminCronListQuery,
-    ) -> ItemStream<gitea_model::Cron> {
+    ) -> ItemStream<forge_model::Cron> {
         let req = crate::stream_request(
             query.apply(Request::get("/admin/cron").scope("read:admin")),
             "page",
@@ -139,7 +139,7 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::AdminCronListQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Cron>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Cron>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/admin/cron").scope("read:admin")),
             paging,
@@ -199,7 +199,7 @@ impl<'a> Admin<'a> {
     pub async fn delete_user_badges(
         &self,
         username: &str,
-        body: &gitea_model::UserBadgeOption,
+        body: &forge_model::UserBadgeOption,
     ) -> Result<()> {
         let req = Request::delete(format!("/admin/users/{}/badges", encode::seg(username)))
             .scope("write:admin")
@@ -220,8 +220,8 @@ impl<'a> Admin<'a> {
     pub async fn edit_hook(
         &self,
         id: i64,
-        body: &gitea_model::EditHookOption,
-    ) -> Result<gitea_model::Hook> {
+        body: &forge_model::EditHookOption,
+    ) -> Result<forge_model::Hook> {
         let req =
             Request::patch(format!("/admin/hooks/{}", id)).scope("write:admin").json_body(body)?;
         self.client.json(req).await
@@ -232,8 +232,8 @@ impl<'a> Admin<'a> {
     pub async fn edit_user(
         &self,
         username: &str,
-        body: &gitea_model::EditUserOption,
-    ) -> Result<gitea_model::User> {
+        body: &forge_model::EditUserOption,
+    ) -> Result<forge_model::User> {
         let req = Request::patch(format!("/admin/users/{}", encode::seg(username)))
             .scope("write:admin")
             .json_body(body)?;
@@ -242,7 +242,7 @@ impl<'a> Admin<'a> {
     /// Get a global runner
     ///
     /// `GET /admin/actions/runners/{runner_id}` — needs the `read:admin` token scope.
-    pub async fn get_admin_runner(&self, runner_id: &str) -> Result<gitea_model::ActionRunner> {
+    pub async fn get_admin_runner(&self, runner_id: &str) -> Result<forge_model::ActionRunner> {
         let req = Request::get(format!("/admin/actions/runners/{}", encode::seg(runner_id)))
             .scope("read:admin");
         self.client.json(req).await
@@ -253,7 +253,7 @@ impl<'a> Admin<'a> {
     pub async fn get_admin_runners(
         &self,
         query: &crate::query::GetAdminRunnersQuery,
-    ) -> Result<gitea_model::ActionRunnersResponse> {
+    ) -> Result<forge_model::ActionRunnersResponse> {
         let req = query.apply(Request::get("/admin/actions/runners").scope("read:admin"));
         self.client.json(req).await
     }
@@ -271,7 +271,7 @@ impl<'a> Admin<'a> {
     pub fn get_all_emails(
         &self,
         query: &crate::query::AdminGetAllEmailsQuery,
-    ) -> ItemStream<gitea_model::Email> {
+    ) -> ItemStream<forge_model::Email> {
         let req = crate::stream_request(
             query.apply(Request::get("/admin/emails").scope("read:admin")),
             "page",
@@ -289,7 +289,7 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::AdminGetAllEmailsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Email>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Email>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/admin/emails").scope("read:admin")),
             paging,
@@ -310,7 +310,7 @@ impl<'a> Admin<'a> {
     pub fn get_all_orgs(
         &self,
         query: &crate::query::AdminGetAllOrgsQuery,
-    ) -> ItemStream<gitea_model::Organization> {
+    ) -> ItemStream<forge_model::Organization> {
         let req = crate::stream_request(
             query.apply(Request::get("/admin/orgs").scope("read:admin")),
             "page",
@@ -328,7 +328,7 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::AdminGetAllOrgsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Organization>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Organization>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/admin/orgs").scope("read:admin")),
             paging,
@@ -338,7 +338,7 @@ impl<'a> Admin<'a> {
     /// Get a hook
     ///
     /// `GET /admin/hooks/{id}` — needs the `read:admin` token scope.
-    pub async fn get_hook(&self, id: i64) -> Result<gitea_model::Hook> {
+    pub async fn get_hook(&self, id: i64) -> Result<forge_model::Hook> {
         let req = Request::get(format!("/admin/hooks/{}", id)).scope("read:admin");
         self.client.json(req).await
     }
@@ -348,7 +348,7 @@ impl<'a> Admin<'a> {
     pub async fn list_admin_workflow_jobs(
         &self,
         query: &crate::query::ListAdminWorkflowJobsQuery,
-    ) -> Result<gitea_model::ActionWorkflowJobsResponse> {
+    ) -> Result<forge_model::ActionWorkflowJobsResponse> {
         let req = query.apply(Request::get("/admin/actions/jobs").scope("read:admin"));
         self.client.json(req).await
     }
@@ -358,7 +358,7 @@ impl<'a> Admin<'a> {
     pub async fn list_admin_workflow_runs(
         &self,
         query: &crate::query::ListAdminWorkflowRunsQuery,
-    ) -> Result<gitea_model::ActionWorkflowRunsResponse> {
+    ) -> Result<forge_model::ActionWorkflowRunsResponse> {
         let req = query.apply(Request::get("/admin/actions/runs").scope("read:admin"));
         self.client.json(req).await
     }
@@ -376,7 +376,7 @@ impl<'a> Admin<'a> {
     pub fn list_hooks(
         &self,
         query: &crate::query::AdminListHooksQuery,
-    ) -> ItemStream<gitea_model::Hook> {
+    ) -> ItemStream<forge_model::Hook> {
         let req = crate::stream_request(
             query.apply(Request::get("/admin/hooks").scope("read:admin")),
             "page",
@@ -394,7 +394,7 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::AdminListHooksQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Hook>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Hook>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/admin/hooks").scope("read:admin")),
             paging,
@@ -415,7 +415,7 @@ impl<'a> Admin<'a> {
     pub fn list_packages(
         &self,
         query: &crate::query::AdminListPackagesQuery,
-    ) -> ItemStream<gitea_model::Package> {
+    ) -> ItemStream<forge_model::Package> {
         let req = crate::stream_request(
             query.apply(Request::get("/admin/packages").scope("read:admin")),
             "page",
@@ -433,7 +433,7 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::AdminListPackagesQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Package>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Package>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/admin/packages").scope("read:admin")),
             paging,
@@ -443,10 +443,10 @@ impl<'a> Admin<'a> {
     /// List a user's badges
     ///
     /// `GET /admin/users/{username}/badges` — needs the `read:admin` token scope.
-    pub async fn list_user_badges(&self, username: &str) -> Result<Vec<gitea_model::Badge>> {
+    pub async fn list_user_badges(&self, username: &str) -> Result<Vec<forge_model::Badge>> {
         let req = Request::get(format!("/admin/users/{}/badges", encode::seg(username)))
             .scope("read:admin");
-        Ok(self.client.json::<Option<Vec<gitea_model::Badge>>>(req).await?.unwrap_or_default())
+        Ok(self.client.json::<Option<Vec<forge_model::Badge>>>(req).await?.unwrap_or_default())
     }
     /// Rename a user
     ///
@@ -454,7 +454,7 @@ impl<'a> Admin<'a> {
     pub async fn rename_user(
         &self,
         username: &str,
-        body: &gitea_model::RenameUserOption,
+        body: &forge_model::RenameUserOption,
     ) -> Result<()> {
         let req = Request::post(format!("/admin/users/{}/rename", encode::seg(username)))
             .scope("write:admin")
@@ -475,7 +475,7 @@ impl<'a> Admin<'a> {
     pub fn search_emails(
         &self,
         query: &crate::query::AdminSearchEmailsQuery,
-    ) -> ItemStream<gitea_model::Email> {
+    ) -> ItemStream<forge_model::Email> {
         let req = crate::stream_request(
             query.apply(Request::get("/admin/emails/search").scope("read:admin")),
             "page",
@@ -493,7 +493,7 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::AdminSearchEmailsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Email>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Email>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/admin/emails/search").scope("read:admin")),
             paging,
@@ -514,7 +514,7 @@ impl<'a> Admin<'a> {
     pub fn search_users(
         &self,
         query: &crate::query::AdminSearchUsersQuery,
-    ) -> ItemStream<gitea_model::User> {
+    ) -> ItemStream<forge_model::User> {
         let req = crate::stream_request(
             query.apply(Request::get("/admin/users").scope("read:admin")),
             "page",
@@ -532,7 +532,7 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::AdminSearchUsersQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::User>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::User>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/admin/users").scope("read:admin")),
             paging,
@@ -584,8 +584,8 @@ impl<'a> Admin<'a> {
     pub async fn update_admin_runner(
         &self,
         runner_id: &str,
-        body: &gitea_model::EditActionRunnerOption,
-    ) -> Result<gitea_model::ActionRunner> {
+        body: &forge_model::EditActionRunnerOption,
+    ) -> Result<forge_model::ActionRunner> {
         let req = Request::patch(format!("/admin/actions/runners/{}", encode::seg(runner_id)))
             .scope("write:admin")
             .json_body(body)?;

@@ -460,7 +460,7 @@ fn an_explicit_null_in_a_scalar_is_the_zero_value() {
     // The boundary that remains: a `null` *element* inside a collection field is still an error.
     // Go does marshal a `[]*User` with a nil member as `[null]`; Gitea has been observed doing it
     // only at the top level of a listing (`GET /user/repos`), which the paginator handles by
-    // dropping the row *and reporting it* (see `gitea_core::http`). Inside a model there is no
+    // dropping the row *and reporting it* (see `forge_core::http`). Inside a model there is no
     // such channel, and silently dropping an entry would be a worse answer than failing.
     let err = serde_json::from_str::<Issue>(r#"{"assignees": [null]}"#).unwrap_err();
     assert!(err.to_string().contains("invalid type: null"), "{err}");

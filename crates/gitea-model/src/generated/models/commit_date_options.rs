@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `CommitDateOptions`, as declared in the Gitea API specification.
-use gitea_core::types::Timestamp;
+use forge_core::types::Timestamp;
 use serde::{Deserialize, Serialize};
 /// CommitDateOptions store dates for GIT_AUTHOR_DATE and GIT_COMMITTER_DATE
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -15,14 +15,14 @@ pub struct CommitDateOptions {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub author: Option<Timestamp>,
     /// Committer is the committer date for the commit
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub committer: Option<Timestamp>,
 }

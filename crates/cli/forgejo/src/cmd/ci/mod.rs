@@ -44,9 +44,9 @@ mod watch;
 use std::io::Write;
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
-use forgejo_core::error::Result;
-use forgejo_model::ActionRun;
+use forge_client::Api;
+use forge_core::error::Result;
+use forge_model::ActionRun;
 
 use crate::cmd::run::{RUN_FIELDS, warn_if_actions_disabled};
 use crate::cmd::run_ref::JobRef;
@@ -399,7 +399,7 @@ pub(crate) struct RerunSummary {
     /// How many runs had at least one job rerun.
     pub(crate) runs: usize,
     /// The first refusal, when any run could not be rerun (fully). The rest were still tried.
-    pub(crate) refused: Option<forgejo_core::error::Error>,
+    pub(crate) refused: Option<forge_core::error::Error>,
 }
 
 /// Rerun the failed jobs of every failed run in `selected`, saying so for each as it goes. A run
@@ -411,7 +411,7 @@ pub(crate) struct RerunSummary {
 /// what `fjo ci`'s own failure advice tells them to do.
 pub(crate) async fn rerun_failed(
     api: &Api,
-    slug: &forgejo_core::types::RepoSlug,
+    slug: &forge_core::types::RepoSlug,
     selected: &[&ActionRun],
     mut say: impl FnMut(&str),
 ) -> RerunSummary {

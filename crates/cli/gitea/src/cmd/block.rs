@@ -13,10 +13,10 @@
 //! alongside the block and shows in the web UI's blocklist.
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_client::Api;
-use gitea_client::gitea_model::User;
-use gitea_core::error::Result;
-use gitea_core::http::Paging;
+use forge_client::Api;
+use forge_client::forge_model::User;
+use forge_core::error::Result;
+use forge_core::http::Paging;
 
 use crate::cmd::support::{self, Emit, Json};
 use crate::global::GlobalOpts;
@@ -107,14 +107,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 async fn block(api: &Api, w: &Who, note: Option<&str>) -> Result<()> {
     match &w.scope.org {
         Some(org) => {
-            let mut q = gitea_client::query::OrganizationBlockUserQuery::default();
+            let mut q = forge_client::query::OrganizationBlockUserQuery::default();
             if let Some(n) = note {
                 q = q.with_note(n);
             }
             api.org().organization_block_user(org, &w.user, &q).await
         }
         None => {
-            let mut q = gitea_client::query::UserBlockUserQuery::default();
+            let mut q = forge_client::query::UserBlockUserQuery::default();
             if let Some(n) = note {
                 q = q.with_note(n);
             }
@@ -133,24 +133,24 @@ async fn list(
     let paging = Paging { limit: cap, per_page: None };
     let (blocked, total): (Vec<User>, Option<u64>) = match (org, globals.paginate) {
         (Some(org), true) => {
-            let q = gitea_client::query::OrganizationListBlocksQuery::default();
+            let q = forge_client::query::OrganizationListBlocksQuery::default();
             let v = support::drain(api.org().organization_list_blocks(org, &q), cap).await?;
             let n = v.len() as u64;
             (v, Some(n))
         }
         (Some(org), false) => {
-            let q = gitea_client::query::OrganizationListBlocksQuery::default();
+            let q = forge_client::query::OrganizationListBlocksQuery::default();
             let (v, info) = api.org().organization_list_blocks_page(org, &q, paging).await?;
             (v, info.total_count)
         }
         (None, true) => {
-            let q = gitea_client::query::UserListBlocksQuery::default();
+            let q = forge_client::query::UserListBlocksQuery::default();
             let v = support::drain(api.user().list_blocks(&q), cap).await?;
             let n = v.len() as u64;
             (v, Some(n))
         }
         (None, false) => {
-            let q = gitea_client::query::UserListBlocksQuery::default();
+            let q = forge_client::query::UserListBlocksQuery::default();
             let (v, info) = api.user().list_blocks_page(&q, paging).await?;
             (v, info.total_count)
         }
@@ -175,8 +175,8 @@ fn whose(org: Option<&str>) -> String {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
-    use gitea_core::http::FakeTransport;
-    use gitea_core::http::transport::Canned;
+    use forge_core::http::FakeTransport;
+    use forge_core::http::transport::Canned;
     use std::sync::Arc;
 
     /// Bug this prevents: `--org` and the bare form sharing a path, so blocking somebody for an

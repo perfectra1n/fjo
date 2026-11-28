@@ -7,8 +7,8 @@
 //! `Comment`, as declared in the Gitea API specification.
 use crate::generated::Attachment;
 use crate::generated::User;
-use gitea_core::types::Timestamp;
-use gitea_core::types::ids::CommentId;
+use forge_core::types::Timestamp;
+use forge_core::types::ids::CommentId;
 use serde::{Deserialize, Serialize};
 /// Comment represents a comment on a commit or issue
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -23,7 +23,7 @@ pub struct Comment {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created_at: Option<Timestamp>,
     /// HTMLURL is the web URL for viewing the comment
@@ -47,7 +47,7 @@ pub struct Comment {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub updated_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `issue` operations: `t`.
-use forgejo_core::Result;
-use forgejo_core::http::{ItemStream, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{ItemStream, PageInfo, Paging, Request, encode};
 impl super::Issue<'_> {
     /// List an issue's tracked times
     ///
@@ -25,7 +25,7 @@ impl super::Issue<'_> {
         repo: &str,
         index: i64,
         query: &crate::query::IssueTrackedTimesQuery,
-    ) -> ItemStream<forgejo_model::TrackedTime> {
+    ) -> ItemStream<forge_model::TrackedTime> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -54,7 +54,7 @@ impl super::Issue<'_> {
         index: i64,
         query: &crate::query::IssueTrackedTimesQuery,
         paging: Paging,
-    ) -> Result<(Vec<forgejo_model::TrackedTime>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::TrackedTime>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(

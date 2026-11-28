@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `repo` operations: `issues`.
-use forgejo_core::Result;
-use forgejo_core::http::{Request, encode};
+use forge_core::Result;
+use forge_core::http::{Request, encode};
 impl super::Repo<'_> {
     /// List a repo's pinned issues
     ///
@@ -15,13 +15,13 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<Vec<forgejo_model::Issue>> {
+    ) -> Result<Vec<forge_model::Issue>> {
         let req = Request::get(format!(
             "/repos/{}/{}/issues/pinned",
             encode::seg(owner),
             encode::seg(repo)
         ))
         .scope("read:repository");
-        Ok(self.client.json::<Option<Vec<forgejo_model::Issue>>>(req).await?.unwrap_or_default())
+        Ok(self.client.json::<Option<Vec<forge_model::Issue>>>(req).await?.unwrap_or_default())
     }
 }

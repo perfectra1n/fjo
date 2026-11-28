@@ -29,13 +29,13 @@
 //! Reference: <https://forgejo.org/docs/latest/user/agit-support/>.
 //!
 //! The push itself — the refspec, the push options, and the advice a refusal carries — lives in
-//! [`forgejo_core::context::git::agit`], because `git push` *is* the protocol and there is no API
+//! [`forge_core::context::git::agit`], because `git push` *is* the protocol and there is no API
 //! call to pair it with. This module supplies the title, the body and the topic, and reads back
 //! the pull request the server says it created.
 //!
 //! ## Where a refusal is printed
 //!
-//! [`forgejo_core::context::git::GitCtx::push_agit`] folds git's stderr into the error it returns
+//! [`forge_core::context::git::GitCtx::push_agit`] folds git's stderr into the error it returns
 //! rather than letting this module `eprint!` it first. That is a deliberate choice between the two
 //! shapes `push_agit`'s own documentation offers, and the reason is redaction: a remote URL can
 //! carry an embedded credential, git repeats that URL verbatim in a push failure, and only
@@ -54,11 +54,11 @@
 use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
-use forgejo_client::Api;
-use forgejo_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx};
-use forgejo_core::types::RepoSlug;
-use forgejo_core::{Error, ErrorKind, Result};
-use forgejo_model::{CreatePullRequestOption, PullRequest, PullReviewRequestOptions};
+use forge_client::Api;
+use forge_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx};
+use forge_core::types::RepoSlug;
+use forge_core::{Error, ErrorKind, Result};
+use forge_model::{CreatePullRequestOption, PullRequest, PullReviewRequestOptions};
 use futures::StreamExt;
 
 use super::common;
@@ -159,7 +159,7 @@ pub struct Args {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, forgejo_client::fields::FIELDS_PULL_REQUEST)?;
+    let wanted = support::machine::plan(globals, forge_client::fields::FIELDS_PULL_REQUEST)?;
     if matches!(wanted, support::machine::Wanted::Listed) {
         return Ok(());
     }
@@ -561,7 +561,7 @@ async fn agit(
         )))
     })?;
     // The refspec, the push options and the three rules above all live in
-    // `forgejo_core::context::git::agit`, so the shape of an AGit push is described in one place
+    // `forge_core::context::git::agit`, so the shape of an AGit push is described in one place
     // and a test can assert on the argv rather than on a real server's answer.
     let push = AgitPush::new(remote, AgitRef::new(base, &topic)?)
         .with_title(&draft.title)
@@ -670,7 +670,7 @@ fn topic_for(rt: &Runtime, args: &Args) -> Result<String> {
 /// Find the pull request an AGit push created.
 ///
 /// The server tells us: it prints the URL as a `remote:` line, which
-/// [`forgejo_core::context::git::agit::pull_index`] reads back — far more reliable than guessing
+/// [`forge_core::context::git::agit::pull_index`] reads back — far more reliable than guessing
 /// from the topic. Listing is the fallback for an instance whose message differs from the one we
 /// know.
 async fn locate(
@@ -683,7 +683,7 @@ async fn locate(
     if let Some(index) = reported {
         return api.repo().get_pull_request(&slug.owner, &slug.name, index).await.map(Some);
     }
-    let query = forgejo_client::query::RepoListPullRequestsQuery::default()
+    let query = forge_client::query::RepoListPullRequestsQuery::default()
         .with_state("open")
         .with_base(base);
     let mut stream = api.repo().list_pull_requests(&slug.owner, &slug.name, &query).take(50);
@@ -713,7 +713,7 @@ fn open_compare(rt: &Runtime, slug: &RepoSlug, base: &str, head: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forgejo_core::context::git::{FakeGit, GitOutput, agit};
+    use forge_core::context::git::{FakeGit, GitOutput, agit};
 
     /// `locate` asks for the number the *push* reported, and this is the behaviour it depends on:
     /// the pull request URL wins over the compare URL Forgejo prints before it. Reading the first
@@ -761,7 +761,7 @@ mod tests {
     /// the remedy is classified once, from the scrubbed stderr, and the two can never disagree.
     #[test]
     fn a_refused_agit_push_carries_both_the_advice_and_gits_own_words() {
-        use forgejo_core::error::{AgitRemedy, ErrorKind, render};
+        use forge_core::error::{AgitRemedy, ErrorKind, render};
 
         let git = FakeGit::repo().with_response(GitOutput::failure(
             1,

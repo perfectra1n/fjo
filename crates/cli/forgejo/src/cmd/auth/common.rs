@@ -14,14 +14,14 @@
 //!
 //! `secrecy` is deliberately not a dependency of this crate, so `SecretString` cannot be *named*
 //! here. That is a feature: every place a plaintext token exists is a `&str` passed straight into
-//! either an `Authorization` header or [`forgejo_core::config::Credentials::store`], and there is
+//! either an `Authorization` header or [`forge_core::config::Credentials::store`], and there is
 //! no local binding for a `grep` to find or a `Debug` to print.
 
-use forgejo_core::config::secrets::{CredentialStore, Token};
-use forgejo_core::config::{Config, Credentials, Env, HostEntry, HostKey, Hosts, SystemEnv};
-use forgejo_core::error::{ErrorKind, Result, TokenSource};
-use forgejo_core::http::{Auth, Client, Credentials as HttpCredentials};
-use forgejo_core::oauth::StoredOauth;
+use forge_core::config::secrets::{CredentialStore, Token};
+use forge_core::config::{Config, Credentials, Env, HostEntry, HostKey, Hosts, SystemEnv};
+use forge_core::error::{ErrorKind, Result, TokenSource};
+use forge_core::http::{Auth, Client, Credentials as HttpCredentials};
+use forge_core::oauth::StoredOauth;
 
 /// The process environment as a `'static`, so [`Credentials`] can borrow it for the life of the
 /// command.
@@ -103,8 +103,8 @@ pub fn client_for_kind(
 ///
 /// Used by `login` to discover the login a token *actually* belongs to, and by `status` to answer
 /// "does this still work?".
-pub async fn whoami(client: &Client) -> Result<forgejo_model::User> {
-    forgejo_client::ops::User::new(client).get_current().await
+pub async fn whoami(client: &Client) -> Result<forge_model::User> {
+    forge_client::ops::User::new(client).get_current().await
 }
 
 /// A resolved credential, whichever kind the store held.

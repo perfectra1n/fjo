@@ -28,7 +28,7 @@
 //! [`tests::the_aggregates_are_the_sums_of_their_leaves`], which is the test that would fail if
 //! a future Forgejo moved a leaf between branches.
 
-use forgejo_model::QuotaUsed;
+use forge_model::QuotaUsed;
 
 /// Every subject Forgejo knows, with what it counts, in the order `--help` should list them.
 ///
@@ -158,7 +158,7 @@ pub fn is_known(subject: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forgejo_model::{
+    use forge_model::{
         QuotaUsedSize, QuotaUsedSizeAssets, QuotaUsedSizeAssetsAttachments,
         QuotaUsedSizeAssetsPackages, QuotaUsedSizeGit, QuotaUsedSizeRepos,
     };

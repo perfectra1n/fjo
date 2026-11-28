@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `Attachment`, as declared in the Gitea API specification.
-use gitea_core::types::Timestamp;
-use gitea_core::types::ids::AttachmentId;
+use forge_core::types::Timestamp;
+use forge_core::types::ids::AttachmentId;
 use serde::{Deserialize, Serialize};
 /// Attachment a generic attachment
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -19,7 +19,7 @@ pub struct Attachment {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created_at: Option<Timestamp>,
     /// DownloadCount is the number of times the attachment has been downloaded

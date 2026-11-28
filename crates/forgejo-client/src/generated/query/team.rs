@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! Query-parameter structs for `team`.
-use forgejo_core::http::Request;
+use forge_core::http::Request;
 /// Query parameters for `teamSearch`.
 ///
 /// `GET /orgs/{org}/teams/search`.

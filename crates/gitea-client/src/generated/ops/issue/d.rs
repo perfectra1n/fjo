@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `issue` operations: `d`.
-use gitea_core::Result;
-use gitea_core::http::{Request, encode};
+use forge_core::Result;
+use forge_core::http::{Request, encode};
 impl super::Issue<'_> {
     /// Delete an issue
     ///
@@ -65,7 +65,7 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         id: i64,
-        body: &gitea_model::EditReactionOption,
+        body: &forge_model::EditReactionOption,
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/comments/{}/reactions",
@@ -125,7 +125,7 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-        body: &gitea_model::EditReactionOption,
+        body: &forge_model::EditReactionOption,
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/reactions",

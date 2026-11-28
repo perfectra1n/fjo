@@ -22,11 +22,11 @@
 use std::io::Write;
 use std::time::Duration;
 
-use gitea_core::ErrorKind;
-use gitea_core::config::{HostEntry, HostKey, SystemEnv};
-use gitea_core::error::{Error, Result, TokenSource};
-use gitea_core::http::{Auth, Client, Credentials as HttpCredentials};
-use gitea_core::oauth::{self, AuthorizeParams, Endpoints, Pkce, StoredOauth};
+use forge_core::ErrorKind;
+use forge_core::config::{HostEntry, HostKey, SystemEnv};
+use forge_core::error::{Error, Result, TokenSource};
+use forge_core::http::{Auth, Client, Credentials as HttpCredentials};
+use forge_core::oauth::{self, AuthorizeParams, Endpoints, Pkce, StoredOauth};
 
 use super::callback::{Callback, Params};
 use super::common::{self, Setup};

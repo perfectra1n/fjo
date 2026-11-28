@@ -15,9 +15,9 @@
 use std::future::Future;
 use std::time::Duration;
 
-use gitea_client::Api;
-use gitea_core::error::Result;
-use gitea_model::ActionWorkflowRun;
+use forge_client::Api;
+use forge_core::error::Result;
+use forge_model::ActionWorkflowRun;
 
 use super::target::{self, Resolved};
 use super::view::names;

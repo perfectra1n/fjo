@@ -56,7 +56,7 @@ pub fn name_lock_path(root: &Path) -> PathBuf {
     spec_dir(root).join("name-lock.toml")
 }
 
-/// `spec/lock.toml`.
+/// `spec/forgejo/lock.toml`.
 ///
 /// Both hashes are recorded because they answer different questions. `upstream_sha256` proves
 /// *what we fetched* (and lets a future audit re-fetch the tag and compare). `canonical_sha256`

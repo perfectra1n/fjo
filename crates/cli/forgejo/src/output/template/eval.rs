@@ -12,7 +12,7 @@
 //! unsupported `timefmt` layout. Those are the author's bugs, and they are the same on every
 //! row.
 
-use forgejo_core::Error;
+use forge_core::Error;
 use serde_json::Value;
 
 use super::funcs;
@@ -328,7 +328,7 @@ mod tests {
     #[test]
     fn piping_into_a_non_function_is_an_error() {
         let err = render(&parse("{{.a | .b}}").unwrap(), &json!({}), &Term::piped()).unwrap_err();
-        assert!(matches!(&*err.kind, forgejo_core::ErrorKind::Template { .. }));
+        assert!(matches!(&*err.kind, forge_core::ErrorKind::Template { .. }));
     }
 
     #[test]

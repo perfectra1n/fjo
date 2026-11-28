@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `ActionArtifact`, as declared in the Forgejo API specification.
-use forgejo_core::types::Timestamp;
-use forgejo_core::types::ids::ArtifactId;
+use forge_core::types::Timestamp;
+use forge_core::types::ids::ArtifactId;
 use serde::{Deserialize, Serialize};
 /// ActionArtifact represents an artifact of a workflow run
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -18,7 +18,7 @@ pub struct ActionArtifact {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created_at: Option<Timestamp>,
     /// whether the artifact has expired
@@ -27,7 +27,7 @@ pub struct ActionArtifact {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub expires_at: Option<Timestamp>,
     /// the artifact's ID
@@ -45,7 +45,7 @@ pub struct ActionArtifact {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub updated_at: Option<Timestamp>,
 }

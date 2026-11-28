@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `issue` operations: `c`.
-use forgejo_core::Result;
-use forgejo_core::http::{Body, Part, Progress, Request, encode};
+use forge_core::Result;
+use forge_core::http::{Body, Part, Progress, Request, encode};
 impl super::Issue<'_> {
     /// Check if user is subscribed to an issue
     ///
@@ -16,7 +16,7 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-    ) -> Result<forgejo_model::WatchInfo> {
+    ) -> Result<forge_model::WatchInfo> {
         let req = Request::get(format!(
             "/repos/{}/{}/issues/{}/subscriptions/check",
             encode::seg(owner),
@@ -34,7 +34,7 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-        body: &forgejo_model::DeleteLabelsOption,
+        body: &forge_model::DeleteLabelsOption,
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/labels",
@@ -54,8 +54,8 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-        body: &forgejo_model::CreateIssueCommentOption,
-    ) -> Result<forgejo_model::Comment> {
+        body: &forge_model::CreateIssueCommentOption,
+    ) -> Result<forge_model::Comment> {
         let req = Request::post(format!(
             "/repos/{}/{}/issues/{}/comments",
             encode::seg(owner),
@@ -74,8 +74,8 @@ impl super::Issue<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &forgejo_model::CreateIssueOption,
-    ) -> Result<forgejo_model::Issue> {
+        body: &forge_model::CreateIssueOption,
+    ) -> Result<forge_model::Issue> {
         let req =
             Request::post(format!("/repos/{}/{}/issues", encode::seg(owner), encode::seg(repo)))
                 .scope("write:issue")
@@ -93,7 +93,7 @@ impl super::Issue<'_> {
         attachment: Part,
         query: &crate::query::IssueCreateIssueAttachmentQuery,
         progress: Progress,
-    ) -> Result<forgejo_model::Attachment> {
+    ) -> Result<forge_model::Attachment> {
         let parts: Vec<Part> = Vec::from([Part { name: "attachment".to_owned(), ..attachment }]);
         let req = query.apply(
             Request::post(format!(
@@ -116,8 +116,8 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-        body: &forgejo_model::IssueMeta,
-    ) -> Result<forgejo_model::Issue> {
+        body: &forge_model::IssueMeta,
+    ) -> Result<forge_model::Issue> {
         let req = Request::post(format!(
             "/repos/{}/{}/issues/{}/blocks",
             encode::seg(owner),
@@ -139,7 +139,7 @@ impl super::Issue<'_> {
         attachment: Part,
         query: &crate::query::IssueCreateIssueCommentAttachmentQuery,
         progress: Progress,
-    ) -> Result<forgejo_model::Attachment> {
+    ) -> Result<forge_model::Attachment> {
         let parts: Vec<Part> = Vec::from([Part { name: "attachment".to_owned(), ..attachment }]);
         let req = query.apply(
             Request::post(format!(
@@ -162,8 +162,8 @@ impl super::Issue<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-        body: &forgejo_model::IssueMeta,
-    ) -> Result<forgejo_model::Issue> {
+        body: &forge_model::IssueMeta,
+    ) -> Result<forge_model::Issue> {
         let req = Request::post(format!(
             "/repos/{}/{}/issues/{}/dependencies",
             encode::seg(owner),
@@ -181,8 +181,8 @@ impl super::Issue<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &forgejo_model::CreateLabelOption,
-    ) -> Result<forgejo_model::Label> {
+        body: &forge_model::CreateLabelOption,
+    ) -> Result<forge_model::Label> {
         let req =
             Request::post(format!("/repos/{}/{}/labels", encode::seg(owner), encode::seg(repo)))
                 .scope("write:issue")
@@ -196,8 +196,8 @@ impl super::Issue<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &forgejo_model::CreateMilestoneOption,
-    ) -> Result<forgejo_model::Milestone> {
+        body: &forge_model::CreateMilestoneOption,
+    ) -> Result<forge_model::Milestone> {
         let req = Request::post(format!(
             "/repos/{}/{}/milestones",
             encode::seg(owner),

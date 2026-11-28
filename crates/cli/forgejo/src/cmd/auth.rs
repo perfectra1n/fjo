@@ -33,7 +33,7 @@ mod web_password;
 mod web_transfer;
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_core::Result;
+use forge_core::Result;
 
 use crate::global::GlobalOpts;
 

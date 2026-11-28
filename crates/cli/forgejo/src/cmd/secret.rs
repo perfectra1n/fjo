@@ -17,7 +17,7 @@
 //!
 //! Not on success, not in an error, not under `--debug`. It is read from `-b`, from a file, from
 //! stdin, or from a hidden prompt; it goes into the request body and nowhere else. The one place
-//! it could leak is a diagnostic that quotes the request, and `forgejo_core::http`'s `Debug` for
+//! it could leak is a diagnostic that quotes the request, and `forge_core::http`'s `Debug` for
 //! a body prints only its length — see `OutBody`'s `fmt::Debug`. A test in this module asserts
 //! the value appears in no output stream.
 //!
@@ -26,10 +26,10 @@
 //! because "unrecognized subcommand" would leave a user wondering whether they typed it wrong.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::{Api, query};
-use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_core::types::RepoSlug;
-use forgejo_model::CreateOrUpdateSecretOption;
+use forge_client::{Api, query};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::types::RepoSlug;
+use forge_model::CreateOrUpdateSecretOption;
 use futures::{StreamExt, TryStreamExt};
 
 use crate::cmd::support;
@@ -190,7 +190,7 @@ fn user_list_unsupported() -> Error {
 async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
     let limit = support::limit(None, globals);
-    let secrets: Vec<forgejo_model::Secret> = match &scope {
+    let secrets: Vec<forge_model::Secret> = match &scope {
         Scope::Repo(slug) => {
             let q = query::RepoListActionsSecretsQuery::default();
             api.repo()
@@ -326,8 +326,8 @@ fn encode_failed(e: serde_json::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forgejo_core::http::transport::Canned;
-    use forgejo_core::http::{Auth, Client, FakeTransport, RetryPolicy};
+    use forge_core::http::transport::Canned;
+    use forge_core::http::{Auth, Client, FakeTransport, RetryPolicy};
     use std::sync::Arc;
 
     fn api_for(fake: Arc<FakeTransport>) -> Api {

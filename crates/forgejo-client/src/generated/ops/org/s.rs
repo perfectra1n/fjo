@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `org` operations: `s`.
-use forgejo_core::Result;
-use forgejo_core::http::{Request, encode};
+use forge_core::Result;
+use forge_core::http::{Request, encode};
 impl super::Org<'_> {
     /// Search for organization's action jobs according filter conditions
     ///
@@ -15,14 +15,14 @@ impl super::Org<'_> {
         &self,
         org: &str,
         query: &crate::query::OrgSearchRunJobsQuery,
-    ) -> Result<Vec<forgejo_model::ActionRunJob>> {
+    ) -> Result<Vec<forge_model::ActionRunJob>> {
         let req = query.apply(
             Request::get(format!("/orgs/{}/actions/runners/jobs", encode::seg(org)))
                 .scope("read:organization"),
         );
         Ok(self
             .client
-            .json::<Option<Vec<forgejo_model::ActionRunJob>>>(req)
+            .json::<Option<Vec<forge_model::ActionRunJob>>>(req)
             .await?
             .unwrap_or_default())
     }

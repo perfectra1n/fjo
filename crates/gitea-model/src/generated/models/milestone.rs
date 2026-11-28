@@ -6,8 +6,8 @@
 
 //! `Milestone`, as declared in the Gitea API specification.
 use crate::generated::StateType;
-use gitea_core::types::Timestamp;
-use gitea_core::types::ids::MilestoneId;
+use forge_core::types::Timestamp;
+use forge_core::types::ids::MilestoneId;
 use serde::{Deserialize, Serialize};
 /// Milestone milestone is a collection of issues on one repository
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -16,7 +16,7 @@ pub struct Milestone {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub closed_at: Option<Timestamp>,
     /// ClosedIssues is the number of closed issues in this milestone
@@ -25,7 +25,7 @@ pub struct Milestone {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created_at: Option<Timestamp>,
     /// Description provides details about the milestone
@@ -34,7 +34,7 @@ pub struct Milestone {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub due_on: Option<Timestamp>,
     /// ID is the unique identifier for the milestone
@@ -52,7 +52,7 @@ pub struct Milestone {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub updated_at: Option<Timestamp>,
 }

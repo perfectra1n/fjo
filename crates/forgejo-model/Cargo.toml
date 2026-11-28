@@ -13,7 +13,7 @@ authors.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-forgejo-core.workspace = true
+forge_core = { package = "forgejo-core", version = "0.1.0", path = "../forge-core/forgejo" }
 
 [dev-dependencies]
 insta.workspace = true

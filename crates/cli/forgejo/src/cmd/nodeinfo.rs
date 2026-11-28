@@ -33,19 +33,19 @@
 //! value, so a failure there is a note on stderr rather than a non-zero exit.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
-use forgejo_core::config::HostEntry;
-use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_core::http::{Auth, Client};
-use forgejo_model::{GeneralApiSettings, NodeInfo};
+use forge_client::Api;
+use forge_core::config::HostEntry;
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::http::{Auth, Client};
+use forge_model::{GeneralApiSettings, NodeInfo};
 
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 
-const NODE_FIELDS: Fields = Fields::Generated(forgejo_client::fields::FIELDS_NODE_INFO);
+const NODE_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_NODE_INFO);
 const SETTINGS_FIELDS: Fields =
-    Fields::Generated(forgejo_client::fields::FIELDS_GENERAL_API_SETTINGS);
+    Fields::Generated(forge_client::fields::FIELDS_GENERAL_API_SETTINGS);
 
 const LONG_ABOUT: &str = "\
 Show server software, version, registration status, and API limits.
@@ -252,7 +252,7 @@ pub(crate) fn render_overview(
         Some(s) => {
             let _ = writeln!(o, "api limits");
             // `max_response_items` first and explained, because it is the one that silently
-            // truncates a paginated walk — the failure `forgejo_core::http::paginate` exists to
+            // truncates a paginated walk — the failure `forge_core::http::paginate` exists to
             // survive, and the reason most "my loop stopped after 50" reports happen.
             let _ = writeln!(
                 o,
@@ -360,7 +360,7 @@ fn flavour_note(name: &str) -> Option<String> {
 
 /// The first line of a rendered error, for a one-line note.
 fn headline(e: &Error) -> String {
-    forgejo_core::error::render::headline(e.kind())
+    forge_core::error::render::headline(e.kind())
 }
 
 /// `/nodeinfo` missing means this is almost certainly not a Forgejo or Gitea instance.
@@ -392,7 +392,7 @@ fn explain(e: Error) -> Error {
 mod tests {
     use super::*;
     use crate::cmd::times::porcelain::testing;
-    use forgejo_core::http::transport::{Canned, FakeTransport};
+    use forge_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
 
     const NODEINFO: &str = r#"{

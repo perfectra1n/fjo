@@ -63,12 +63,12 @@
 //! rather than present-and-failing, and `gea run view --web` opens the page that has the button.
 
 use clap::{Args as ClapArgs, Subcommand};
+use forge_client::{Api, query};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::types::RepoSlug;
+use forge_core::types::ids::{JobId, RunId};
+use forge_model::{ActionRunner, ActionWorkflowJob, ActionWorkflowRun};
 use futures::{StreamExt, TryStreamExt};
-use gitea_client::{Api, query};
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::types::RepoSlug;
-use gitea_core::types::ids::{JobId, RunId};
-use gitea_model::{ActionRunner, ActionWorkflowJob, ActionWorkflowRun};
 
 use crate::global::GlobalOpts;
 use crate::output::color;
@@ -96,7 +96,7 @@ const STATUSES: &[&str] = &[
 ///
 /// Bounded rather than "one per job": a matrix build has dozens of jobs, and an unbounded burst
 /// against a self-hosted instance behind a reverse proxy trips its rate limit — after which
-/// `gitea_core::http`'s retry layer spends the whole win back in backoff.
+/// `forge_core::http`'s retry layer spends the whole win back in backoff.
 pub(crate) const LOG_CONCURRENCY: usize = 6;
 
 /// The field tables `--json` validates against. Items, never the envelopes the list endpoints
@@ -367,7 +367,7 @@ async fn fetch_runs(
     slug: &RepoSlug,
     args: &ListArgs,
     limit: usize,
-) -> Result<gitea_model::ActionWorkflowRunsResponse> {
+) -> Result<forge_model::ActionWorkflowRunsResponse> {
     let page_size = Some(i32::try_from(limit).unwrap_or(i32::MAX));
     let mut response = match &args.workflow {
         Some(file) => {
@@ -893,7 +893,7 @@ async fn artifacts(
 ) -> Result<()> {
     let slug = slug(rt, globals)?;
     let limit = support::limit(None, globals);
-    let mut items: Vec<gitea_model::ActionArtifact> = match &args.run {
+    let mut items: Vec<forge_model::ActionArtifact> = match &args.run {
         Some(r) => {
             let run = resolve_run(api, slug, r, Fallback::ToNumber).await?;
             let q = query::GetArtifactsOfRunQuery { name: args.name.clone() };
@@ -1149,8 +1149,8 @@ pub(crate) fn labels(labels: &[String]) -> String {
 /// Wall-clock time between two timestamps, or nothing when either is unset — which is what a run
 /// that has not started, or not finished, reports.
 pub(crate) fn duration(
-    started: Option<&gitea_core::types::Timestamp>,
-    completed: Option<&gitea_core::types::Timestamp>,
+    started: Option<&forge_core::types::Timestamp>,
+    completed: Option<&forge_core::types::Timestamp>,
 ) -> String {
     let (Some(s), Some(c)) = (started, completed) else { return String::new() };
     if s.is_unset() || c.is_unset() {
@@ -1191,9 +1191,9 @@ fn encode_failed(e: serde_json::Error) -> Error {
 mod tests {
     use super::*;
     use crate::output::Term;
-    use gitea_core::http::transport::Canned;
-    use gitea_core::http::{Auth, Client, FakeTransport, RetryPolicy};
-    use gitea_model::ActionRunnerLabel;
+    use forge_core::http::transport::Canned;
+    use forge_core::http::{Auth, Client, FakeTransport, RetryPolicy};
+    use forge_model::ActionRunnerLabel;
     use std::sync::Arc;
 
     fn api_for(fake: Arc<FakeTransport>) -> Api {
@@ -1567,7 +1567,7 @@ mod tests {
     }
 
     fn jobs_6442() -> Vec<ActionWorkflowJob> {
-        serde_json::from_str::<gitea_model::ActionWorkflowJobsResponse>(JOBS_6442).unwrap().jobs
+        serde_json::from_str::<forge_model::ActionWorkflowJobsResponse>(JOBS_6442).unwrap().jobs
     }
 
     /// `run logs 6442 --job lint`: a name nobody has to look up an id for.

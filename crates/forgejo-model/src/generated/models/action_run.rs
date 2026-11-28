@@ -7,8 +7,8 @@
 //! `ActionRun`, as declared in the Forgejo API specification.
 use crate::generated::Repository;
 use crate::generated::User;
-use forgejo_core::types::Timestamp;
-use forgejo_core::types::ids::RunId;
+use forge_core::types::Timestamp;
+use forge_core::types::ids::RunId;
 use serde::{Deserialize, Serialize};
 /// ActionRun represents an action run
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -27,7 +27,7 @@ pub struct ActionRun {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created: Option<Timestamp>,
     #[serde(default, deserialize_with = "crate::de::null_as_default")]
@@ -66,7 +66,7 @@ pub struct ActionRun {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub started: Option<Timestamp>,
     /// the current status of this run
@@ -76,7 +76,7 @@ pub struct ActionRun {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub stopped: Option<Timestamp>,
     /// the action run's title
@@ -91,7 +91,7 @@ pub struct ActionRun {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub updated: Option<Timestamp>,
     /// the name of workflow file

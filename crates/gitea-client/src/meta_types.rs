@@ -154,9 +154,9 @@ pub enum Pagination {
 pub struct OpMeta {
     /// The spec's `operationId`, verbatim. The stable identity of this operation.
     pub op_id: &'static str,
-    /// Layer-2 group, e.g. `repo`. Locked in `spec/name-lock.toml`.
+    /// Layer-2 group, e.g. `repo`. Locked in `spec/gitea/name-lock.toml`.
     pub group: &'static str,
-    /// Layer-2 leaf command, e.g. `create-pull-request`. Locked in `spec/name-lock.toml`.
+    /// Layer-2 leaf command, e.g. `create-pull-request`. Locked in `spec/gitea/name-lock.toml`.
     pub command: &'static str,
     pub method: &'static str,
     /// The path template, with `{param}` placeholders.

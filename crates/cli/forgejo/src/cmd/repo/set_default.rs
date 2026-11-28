@@ -20,11 +20,11 @@
 //! that value *verbatim* rather than looking at the URL again.
 
 use clap::Args as ClapArgs;
-use forgejo_core::context::{
+use forge_core::context::{
     RESOLVED_BASE, RESOLVED_NONE, RESOLVED_SUFFIX, remote_score, resolved_key,
 };
-use forgejo_core::types::RepoSlug;
-use forgejo_core::{Error, ErrorKind, Result};
+use forge_core::types::RepoSlug;
+use forge_core::{Error, ErrorKind, Result};
 
 use crate::cmd::support;
 use crate::global::GlobalOpts;
@@ -77,7 +77,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let rt = Runtime::new(globals)?;
         // Every path here writes or reads git config in *this* checkout, so unlike the rest of the
         // group there is no `-R` shortcut: without a work tree there is nothing to configure.
-        forgejo_core::context::require_git_repo(rt.git())?;
+        forge_core::context::require_git_repo(rt.git())?;
 
         if args.view {
             return view(&rt, globals);
@@ -125,7 +125,7 @@ fn unset(rt: &Runtime) -> Result<()> {
 
 /// Every remote, with the repository its URL names, best-scoring first.
 fn candidates(rt: &Runtime) -> Result<Vec<Candidate>> {
-    use forgejo_core::context::remote_url;
+    use forge_core::context::remote_url;
     let keys = [rt.host().clone()];
     let mut out: Vec<Candidate> = Vec::new();
     for remote in rt.git().remotes()? {

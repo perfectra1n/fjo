@@ -11,12 +11,12 @@
 //!
 //! `secrecy` is deliberately not a dependency of the `gea` crate — see `auth/common.rs` — so a
 //! plaintext credential must never be bound to a named `String` here. The password travels from
-//! the prompt (or stdin) straight into [`gitea_core::web::password`] and is dropped. Nothing
+//! the prompt (or stdin) straight into [`forge_core::web::password`] and is dropped. Nothing
 //! in this file should ever read `let password = ...`.
 
-use gitea_core::config::{HostKey, Slot};
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::web::{LoginStep, WebClient, WebCredential, login, session};
+use forge_core::config::{HostKey, Slot};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::web::{LoginStep, WebClient, WebCredential, login, session};
 
 use crate::cmd::auth::common::{Setup, warn};
 
@@ -126,7 +126,7 @@ fn read_password(ctx: &Ctx<'_>) -> Result<String> {
 }
 
 pub(crate) fn store(setup: &mut Setup, key: &HostKey, cred: &WebCredential) -> Result<()> {
-    let mut creds = gitea_core::config::Credentials::new(crate::cmd::auth::common::env())
+    let mut creds = forge_core::config::Credentials::new(crate::cmd::auth::common::env())
         .with_preference(setup.config.credential_store(Some(key.as_str())));
     let doc = cred.to_json()?;
     creds.store_in(&mut setup.hosts, key, &cred.user, Slot::Web, &doc, Vec::new(), None)?;

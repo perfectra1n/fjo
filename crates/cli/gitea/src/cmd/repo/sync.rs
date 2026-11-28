@@ -20,11 +20,11 @@
 //! accepting the flag and ignoring it.
 
 use clap::Args as ClapArgs;
-use gitea_client::Api;
-use gitea_core::context::git::{FetchSpec, GitCtx};
-use gitea_core::types::RepoSlug;
-use gitea_core::{Error, ErrorKind, Result};
-use gitea_model::{MergeUpstreamRequest, MergeUpstreamResponse};
+use forge_client::Api;
+use forge_core::context::git::{FetchSpec, GitCtx};
+use forge_core::types::RepoSlug;
+use forge_core::{Error, ErrorKind, Result};
+use forge_model::{MergeUpstreamRequest, MergeUpstreamResponse};
 
 use crate::cmd::support;
 use crate::global::GlobalOpts;
@@ -145,7 +145,7 @@ fn outcome(resp: &MergeUpstreamResponse, slug: &RepoSlug, branch: &str) -> Strin
 // ------------------------------------------------------------------------------------ local sync
 
 async fn local_sync(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> Result<()> {
-    gitea_core::context::require_git_repo(rt.git())?;
+    forge_core::context::require_git_repo(rt.git())?;
     let git = rt.git();
 
     // Where to sync *from*. With no `--source`, that is whatever resolution decided the repository
@@ -229,8 +229,8 @@ fn fast_forward(
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
-    use gitea_core::http::FakeTransport;
-    use gitea_core::http::transport::Canned;
+    use forge_core::http::FakeTransport;
+    use forge_core::http::transport::Canned;
     use std::sync::Arc;
 
     fn resp(t: &str) -> MergeUpstreamResponse {

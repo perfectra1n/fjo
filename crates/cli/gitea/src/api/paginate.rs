@@ -3,7 +3,7 @@
 //! The termination rules are **not** reimplemented here: [`Paginator`] is the one
 //! implementation, and it is the one place the clamped-page data-loss bug is guarded against
 //! (a server that silently clamps `limit=100` to 50 makes a full page look like the last one).
-//! This module only supplies the plumbing [`gitea_core::http::Client`] does not expose
+//! This module only supplies the plumbing [`forge_core::http::Client`] does not expose
 //! publicly — a page-at-a-time walk that keeps page *boundaries*, which `--slurp` needs and
 //! which `Client::items` deliberately flattens away.
 //!
@@ -15,9 +15,9 @@
 //! pagination loop with its own termination rules — is the failure mode that actually loses
 //! data.
 
-use gitea_core::error::Result;
-use gitea_core::http::paginate::{self, Next, PageInfo, Paginator, StopReason};
-use gitea_core::http::{Client, Request};
+use forge_core::error::Result;
+use forge_core::http::paginate::{self, Next, PageInfo, Paginator, StopReason};
+use forge_core::http::{Client, Request};
 use serde_json::Value;
 
 /// Every page of `base`, each as a JSON array, plus why the walk stopped.
@@ -89,8 +89,8 @@ pub fn flatten(pages: Vec<Value>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gitea_core::http::transport::{Canned, FakeTransport};
-    use gitea_core::http::{Auth, Client};
+    use forge_core::http::transport::{Canned, FakeTransport};
+    use forge_core::http::{Auth, Client};
     use std::sync::Arc;
 
     /// `http::Method` is not a direct dependency of this crate, so its constants cannot be

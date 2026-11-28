@@ -3,7 +3,7 @@
 use std::io::Write;
 
 use clap::Args as ClapArgs;
-use forgejo_core::Result;
+use forge_core::Result;
 
 use super::common::{self, Setup};
 use crate::cmd::support;
@@ -57,11 +57,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         common::warn(&kind);
     }
 
-    if forgejo_core::config::secrets::TOKEN_VARS.iter().any(|v| common::env().get(v).is_some()) {
-        common::warn(&forgejo_core::ErrorKind::Usage(format!(
+    if forge_core::config::secrets::TOKEN_VARS.iter().any(|v| common::env().get(v).is_some()) {
+        common::warn(&forge_core::ErrorKind::Usage(format!(
             "a token is still exported in your environment ({}), and no process can unset a \
              variable in its parent shell; unset it yourself or fjo will keep using it",
-            forgejo_core::config::secrets::TOKEN_VARS.join(" or ")
+            forge_core::config::secrets::TOKEN_VARS.join(" or ")
         )));
     }
 

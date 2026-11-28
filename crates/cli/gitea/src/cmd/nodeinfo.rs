@@ -40,19 +40,19 @@
 //! value, so a failure there is a note on stderr rather than a non-zero exit.
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_client::Api;
-use gitea_core::config::HostEntry;
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::http::{Auth, Client};
-use gitea_model::{GeneralApiSettings, ServerVersion};
+use forge_client::Api;
+use forge_core::config::HostEntry;
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::http::{Auth, Client};
+use forge_model::{GeneralApiSettings, ServerVersion};
 
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 
-const VERSION_FIELDS: Fields = Fields::Generated(gitea_client::fields::FIELDS_SERVER_VERSION);
+const VERSION_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_SERVER_VERSION);
 const SETTINGS_FIELDS: Fields =
-    Fields::Generated(gitea_client::fields::FIELDS_GENERAL_API_SETTINGS);
+    Fields::Generated(forge_client::fields::FIELDS_GENERAL_API_SETTINGS);
 
 const LONG_ABOUT: &str = "\
 Show the server's software, version, and API limits.
@@ -222,7 +222,7 @@ pub(crate) fn render_overview(
         Some(s) => {
             let _ = writeln!(o, "api limits");
             // `max_response_items` first and explained, because it is the one that silently
-            // truncates a paginated walk — the failure `gitea_core::http::paginate` exists to
+            // truncates a paginated walk — the failure `forge_core::http::paginate` exists to
             // survive, and the reason most "my loop stopped after 50" reports happen.
             let _ = writeln!(
                 o,
@@ -364,7 +364,7 @@ impl Flavour {
 
 /// The first line of a rendered error, for a one-line note.
 fn headline(e: &Error) -> String {
-    gitea_core::error::render::headline(e.kind())
+    forge_core::error::render::headline(e.kind())
 }
 
 /// `/version` missing means this is almost certainly not a Gitea instance.
@@ -396,7 +396,7 @@ fn explain(e: Error) -> Error {
 mod tests {
     use super::*;
     use crate::cmd::times::porcelain::testing;
-    use gitea_core::http::transport::{Canned, FakeTransport};
+    use forge_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
 
     const VERSION: &str = r#"{"version":"1.27.3"}"#;

@@ -27,15 +27,15 @@ repository = "https://github.com/perfectra1n/fjo"
 authors = ["perf3ct"]
 
 [workspace.dependencies]
-# --- internal ---
-forgejo-core = { version = "0.1.0", path = "crates/forge-core/forgejo" }
-forgejo-model = { version = "0.1.0", path = "crates/forgejo-model" }
-forgejo-client = { version = "0.1.0", path = "crates/forgejo-client" }
-fjo-raw = { version = "0.1.0", path = "crates/forge-raw/forgejo" }
-gitea-core = { version = "0.1.0", path = "crates/forge-core/gitea" }
-gitea-model = { version = "0.1.0", path = "crates/gitea-model" }
-gitea-client = { version = "0.1.0", path = "crates/gitea-client" }
-gea-raw = { version = "0.1.0", path = "crates/forge-raw/gitea" }
+# The workspace's own crates are not listed here. Each one exists once per forge
+# (forgejo-core and gitea-core, fjo-raw and gea-raw, ...), and code that both forges
+# share has to name its siblings the same way in both builds. So every member depends
+# on them directly, under a neutral name:
+#
+#     forge_core = { package = "gitea-core", version = "0.1.0", path = "../../forge-core/gitea" }
+#
+# and the source says `forge_core::`, `forge_model::`, `forge_client::`, `forge_raw::`.
+# A workspace dependency cannot do that: its key would have to mean two packages.
 
 # --- serde / data ---
 serde = { version = "1", features = ["derive"] }

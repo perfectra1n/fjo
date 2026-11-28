@@ -26,8 +26,8 @@ use std::borrow::Cow;
 use std::io::Write;
 
 use clap::{ArgMatches, Args};
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::http::{Accept, Body, Client, Mime, RawResponse, Request, encode, redact};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::http::{Accept, Body, Client, Mime, RawResponse, Request, encode, redact};
 use serde_json::Value;
 
 use crate::global::GlobalOpts;
@@ -620,8 +620,8 @@ mod tests {
     }
 
     fn client() -> Client {
-        use gitea_core::http::transport::{Canned, FakeTransport};
-        gitea_core::http::Client::builder("https://git.example.org", gitea_core::http::Auth::None)
+        use forge_core::http::transport::{Canned, FakeTransport};
+        forge_core::http::Client::builder("https://git.example.org", forge_core::http::Auth::None)
             .transport(std::sync::Arc::new(FakeTransport::new().fallback(Canned::json(200, "[]"))))
             .build()
             .unwrap()

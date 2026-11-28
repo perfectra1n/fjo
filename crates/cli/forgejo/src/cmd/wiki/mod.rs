@@ -24,10 +24,10 @@ pub(crate) mod b64;
 pub(crate) mod markdown;
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
-use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_core::types::RepoSlug;
-use forgejo_model::{CreateWikiPageOptions, WikiPage, WikiPageMetaData};
+use forge_client::Api;
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::types::RepoSlug;
+use forge_model::{CreateWikiPageOptions, WikiPage, WikiPageMetaData};
 use futures::StreamExt;
 
 use crate::cmd::times::porcelain::{self, BodyOpts, Fields, Machine};
@@ -35,9 +35,9 @@ use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::runtime::Runtime;
 
-const PAGE_FIELDS: Fields = Fields::Generated(forgejo_client::fields::FIELDS_WIKI_PAGE);
-const META_FIELDS: Fields = Fields::Generated(forgejo_client::fields::FIELDS_WIKI_PAGE_META_DATA);
-const COMMIT_FIELDS: Fields = Fields::Generated(forgejo_client::fields::FIELDS_WIKI_COMMIT);
+const PAGE_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_WIKI_PAGE);
+const META_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_WIKI_PAGE_META_DATA);
+const COMMIT_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_WIKI_COMMIT);
 
 const LONG_ABOUT: &str = "\
 Manage wiki pages and revisions.
@@ -219,7 +219,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 // -------------------------------------------------------------------------------------- list
 
 async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, slug: &RepoSlug) -> Result<()> {
-    let query = forgejo_client::query::RepoGetWikiPagesQuery::default();
+    let query = forge_client::query::RepoGetWikiPagesQuery::default();
     let take = porcelain::item_limit(globals).unwrap_or(usize::MAX);
     let mut stream = api.repo().get_wiki_pages(&slug.owner, &slug.name, &query).take(take);
     let mut pages: Vec<WikiPageMetaData> = Vec::new();
@@ -492,7 +492,7 @@ async fn revisions(
     args: &RevisionsArgs,
 ) -> Result<()> {
     let query =
-        forgejo_client::query::RepoGetWikiPageRevisionsQuery::default().with_page(args.page_number);
+        forge_client::query::RepoGetWikiPageRevisionsQuery::default().with_page(args.page_number);
     let list = api
         .repo()
         .get_wiki_page_revisions(&slug.owner, &slug.name, &wire_name(&args.page), &query)
@@ -526,7 +526,7 @@ async fn revisions(
 /// "N of M" rather than only counting what it printed.
 pub(crate) fn render_revisions(
     term: &Term,
-    commits: &[forgejo_model::WikiCommit],
+    commits: &[forge_model::WikiCommit],
     total: Option<u64>,
 ) -> String {
     let mut t = porcelain::table(term);
@@ -650,7 +650,7 @@ fn explain(e: Error, slug: &RepoSlug, page: Option<&str>) -> Error {
 mod tests {
     use super::*;
     use crate::cmd::times::porcelain::testing;
-    use forgejo_core::http::transport::{Canned, FakeTransport};
+    use forge_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
 
     const PAGES: &str = r#"[
@@ -788,7 +788,7 @@ mod tests {
 
     #[test]
     fn the_revisions_table_says_n_of_m_because_the_wiki_reports_a_total() {
-        let commits: Vec<forgejo_model::WikiCommit> = serde_json::from_str(
+        let commits: Vec<forge_model::WikiCommit> = serde_json::from_str(
             r#"[
               {"sha":"0123456789abcdef","message":"Add a home page\n\nmore",
                "author":{"name":"alice","email":"a@example.invalid",

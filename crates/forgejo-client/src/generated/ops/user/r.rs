@@ -5,16 +5,16 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `user` operations: `r`.
-use forgejo_core::Result;
-use forgejo_core::http::Request;
+use forge_core::Result;
+use forge_core::http::Request;
 impl super::User<'_> {
     /// Register a new user-level runner
     ///
     /// `POST /user/actions/runners` — needs the `write:user` token scope.
     pub async fn register_user_runner(
         &self,
-        body: &forgejo_model::RegisterRunnerOptions,
-    ) -> Result<forgejo_model::RegisterRunnerResponse> {
+        body: &forge_model::RegisterRunnerOptions,
+    ) -> Result<forge_model::RegisterRunnerResponse> {
         let req = Request::post("/user/actions/runners").scope("write:user").json_body(body)?;
         self.client.json(req).await
     }

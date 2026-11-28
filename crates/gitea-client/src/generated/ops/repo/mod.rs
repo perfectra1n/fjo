@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `repo` — Repositories, pull requests, issues, contents, releases and everything under /repos.
-use gitea_core::http::Client;
+use forge_core::http::Client;
 mod actions;
 mod branches;
 mod collaborators;

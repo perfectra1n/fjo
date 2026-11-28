@@ -1,4 +1,4 @@
-//! `spec/name-lock.toml` — command names as a versioned contract.
+//! `spec/forgejo/name-lock.toml` — command names as a versioned contract.
 //!
 //! Every operation's `(group, command, fn)` triple is committed. Lowering compares against the
 //! lock and **hard-errors on any change** unless a human passes `--accept-renames`.

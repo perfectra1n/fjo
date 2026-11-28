@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! Query-parameter structs for `notify`.
-use forgejo_core::http::Request;
+use forge_core::http::Request;
 /// Query parameters for `notifyGetList`.
 ///
 /// `GET /notifications`.
@@ -17,13 +17,13 @@ pub struct NotifyGetListQuery {
     /// If true, show notifications marked as read. Default value is false
     pub all: Option<bool>,
     /// Only show notifications updated before the given time. This is a timestamp in RFC 3339 format
-    pub before: Option<forgejo_core::types::Timestamp>,
+    pub before: Option<forge_core::types::Timestamp>,
     /// page size of results
     pub limit: Option<i32>,
     /// page number of results to return (1-based)
     pub page: Option<i32>,
     /// Only show notifications updated after the given time. This is a timestamp in RFC 3339 format
-    pub since: Option<forgejo_core::types::Timestamp>,
+    pub since: Option<forge_core::types::Timestamp>,
     /// Show notifications with the provided status types. Options are: unread, read and/or pinned.
     /// Defaults to unread & pinned.
     pub status_types: Vec<String>,
@@ -39,7 +39,7 @@ impl NotifyGetListQuery {
         self
     }
     /// Only show notifications updated before the given time. This is a timestamp in RFC 3339 format
-    pub fn with_before(mut self, before: forgejo_core::types::Timestamp) -> Self {
+    pub fn with_before(mut self, before: forge_core::types::Timestamp) -> Self {
         self.before = Some(before);
         self
     }
@@ -54,7 +54,7 @@ impl NotifyGetListQuery {
         self
     }
     /// Only show notifications updated after the given time. This is a timestamp in RFC 3339 format
-    pub fn with_since(mut self, since: forgejo_core::types::Timestamp) -> Self {
+    pub fn with_since(mut self, since: forge_core::types::Timestamp) -> Self {
         self.since = Some(since);
         self
     }
@@ -118,13 +118,13 @@ pub struct NotifyGetRepoListQuery {
     /// If true, show notifications marked as read. Default value is false
     pub all: Option<bool>,
     /// Only show notifications updated before the given time. This is a timestamp in RFC 3339 format
-    pub before: Option<forgejo_core::types::Timestamp>,
+    pub before: Option<forge_core::types::Timestamp>,
     /// page size of results
     pub limit: Option<i32>,
     /// page number of results to return (1-based)
     pub page: Option<i32>,
     /// Only show notifications updated after the given time. This is a timestamp in RFC 3339 format
-    pub since: Option<forgejo_core::types::Timestamp>,
+    pub since: Option<forge_core::types::Timestamp>,
     /// Show notifications with the provided status types. Options are: unread, read and/or pinned.
     /// Defaults to unread & pinned
     pub status_types: Vec<String>,
@@ -140,7 +140,7 @@ impl NotifyGetRepoListQuery {
         self
     }
     /// Only show notifications updated before the given time. This is a timestamp in RFC 3339 format
-    pub fn with_before(mut self, before: forgejo_core::types::Timestamp) -> Self {
+    pub fn with_before(mut self, before: forge_core::types::Timestamp) -> Self {
         self.before = Some(before);
         self
     }
@@ -155,7 +155,7 @@ impl NotifyGetRepoListQuery {
         self
     }
     /// Only show notifications updated after the given time. This is a timestamp in RFC 3339 format
-    pub fn with_since(mut self, since: forgejo_core::types::Timestamp) -> Self {
+    pub fn with_since(mut self, since: forge_core::types::Timestamp) -> Self {
         self.since = Some(since);
         self
     }
@@ -220,7 +220,7 @@ pub struct NotifyReadListQuery {
     pub all: Option<bool>,
     /// Describes the last point that notifications were checked. Anything updated since this time will
     /// not be updated.
-    pub last_read_at: Option<forgejo_core::types::Timestamp>,
+    pub last_read_at: Option<forge_core::types::Timestamp>,
     /// Mark notifications with the provided status types. Options are: unread, read and/or pinned.
     /// Defaults to unread.
     pub status_types: Vec<String>,
@@ -235,7 +235,7 @@ impl NotifyReadListQuery {
     }
     /// Describes the last point that notifications were checked. Anything updated since this time will
     /// not be updated.
-    pub fn with_last_read_at(mut self, last_read_at: forgejo_core::types::Timestamp) -> Self {
+    pub fn with_last_read_at(mut self, last_read_at: forge_core::types::Timestamp) -> Self {
         self.last_read_at = Some(last_read_at);
         self
     }
@@ -289,7 +289,7 @@ pub struct NotifyReadRepoListQuery {
     pub all: Option<bool>,
     /// Describes the last point that notifications were checked. Anything updated since this time will
     /// not be updated.
-    pub last_read_at: Option<forgejo_core::types::Timestamp>,
+    pub last_read_at: Option<forge_core::types::Timestamp>,
     /// Mark notifications with the provided status types. Options are: unread, read and/or pinned.
     /// Defaults to unread.
     pub status_types: Vec<String>,
@@ -304,7 +304,7 @@ impl NotifyReadRepoListQuery {
     }
     /// Describes the last point that notifications were checked. Anything updated since this time will
     /// not be updated.
-    pub fn with_last_read_at(mut self, last_read_at: forgejo_core::types::Timestamp) -> Self {
+    pub fn with_last_read_at(mut self, last_read_at: forge_core::types::Timestamp) -> Self {
         self.last_read_at = Some(last_read_at);
         self
     }

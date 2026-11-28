@@ -16,11 +16,11 @@
 //! is no server-side force. Saying so is better than accepting the flag and ignoring it.
 
 use clap::Args as ClapArgs;
-use forgejo_client::Api;
-use forgejo_core::context::git::{FetchSpec, GitCtx};
-use forgejo_core::types::RepoSlug;
-use forgejo_core::{Error, ErrorKind, Result};
-use forgejo_model::SyncForkInfo;
+use forge_client::Api;
+use forge_core::context::git::{FetchSpec, GitCtx};
+use forge_core::types::RepoSlug;
+use forge_core::{Error, ErrorKind, Result};
+use forge_model::SyncForkInfo;
 
 use crate::cmd::support;
 use crate::global::GlobalOpts;
@@ -135,7 +135,7 @@ fn refusal(info: &SyncForkInfo, slug: &RepoSlug, branch: Option<&str>) -> Option
 // ------------------------------------------------------------------------------------ local sync
 
 async fn local_sync(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> Result<()> {
-    forgejo_core::context::require_git_repo(rt.git())?;
+    forge_core::context::require_git_repo(rt.git())?;
     let git = rt.git();
 
     // Where to sync *from*. With no `--source`, that is whatever resolution decided the repository

@@ -10,7 +10,7 @@
 //! synchronous callers to restructure.
 //!
 //! A fresh thread carries no tokio thread-local, so it is correct from either side. This is the
-//! same shape, and the same reasoning, as `gitea_core::config::secrets`'s keyring timeout.
+//! same shape, and the same reasoning, as `forge_core::config::secrets`'s keyring timeout.
 //!
 //! # Why the new refresh token is written before the new access token is used
 //!
@@ -22,10 +22,10 @@
 
 use std::time::Duration;
 
-use gitea_core::config::{Credentials, HostKey, Hosts};
-use gitea_core::error::Result;
-use gitea_core::http::{Client, Credentials as HttpCredentials};
-use gitea_core::oauth::{self, StoredOauth};
+use forge_core::config::{Credentials, HostKey, Hosts};
+use forge_core::error::Result;
+use forge_core::http::{Client, Credentials as HttpCredentials};
+use forge_core::oauth::{self, StoredOauth};
 
 /// How long before expiry a session is renewed.
 ///
@@ -66,7 +66,7 @@ pub fn refresh_blocking(
         // A panic in that thread is our bug, and the join error carries nothing useful. Report
         // it as a refresh failure so the caller's warn-and-continue path handles it.
         .unwrap_or_else(|_| {
-            Err(gitea_core::error::Error::new(gitea_core::ErrorKind::OauthRefreshFailed {
+            Err(forge_core::error::Error::new(forge_core::ErrorKind::OauthRefreshFailed {
                 host: host.to_string(),
                 login: login.to_owned(),
                 reason: Some("the refresh thread did not finish".to_owned()),

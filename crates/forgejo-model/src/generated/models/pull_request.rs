@@ -11,9 +11,9 @@ use crate::generated::PrBranchInfo;
 use crate::generated::StateType;
 use crate::generated::Team;
 use crate::generated::User;
-use forgejo_core::types::Timestamp;
-use forgejo_core::types::ids::IssueIndex;
-use forgejo_core::types::ids::PullRequestId;
+use forge_core::types::Timestamp;
+use forge_core::types::ids::IssueIndex;
+use forge_core::types::ids::PullRequestId;
 use serde::{Deserialize, Serialize};
 /// PullRequest represents a pull request
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -36,7 +36,7 @@ pub struct PullRequest {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub closed_at: Option<Timestamp>,
     #[serde(default, deserialize_with = "crate::de::null_as_default")]
@@ -44,7 +44,7 @@ pub struct PullRequest {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created_at: Option<Timestamp>,
     #[serde(default, deserialize_with = "crate::de::null_as_default")]
@@ -56,7 +56,7 @@ pub struct PullRequest {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub due_date: Option<Timestamp>,
     #[serde(default, deserialize_with = "crate::de::null_as_default")]
@@ -82,7 +82,7 @@ pub struct PullRequest {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub merged_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,7 +110,7 @@ pub struct PullRequest {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub updated_at: Option<Timestamp>,
     #[serde(default, deserialize_with = "crate::de::null_as_default")]

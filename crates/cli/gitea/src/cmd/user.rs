@@ -7,7 +7,7 @@
 //! That is deliberate on Gitea's side — a token must not be able to mint another token — and it
 //! shapes this module:
 //!
-//! * a second [`gitea_core::http::Client`] is built with HTTP Basic credentials for those three
+//! * a second [`forge_core::http::Client`] is built with HTTP Basic credentials for those three
 //!   routes only, at the same base URL, with the same user agent and retry policy;
 //! * the password is **never** a flag. It comes from a hidden prompt, or from stdin when there is
 //!   no terminal (`printf '%s' "$PASS" | gea user token create ci`), so it cannot land in shell
@@ -27,15 +27,15 @@
 //! from.
 
 use clap::{Args as ClapArgs, Subcommand};
-use futures::{StreamExt, TryStreamExt};
-use gitea_client::{Api, query};
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::http::{Auth, Client, Credentials, RetryPolicy};
-use gitea_core::types::{RepoRef, RepoSlug};
-use gitea_model::{
+use forge_client::{Api, query};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::http::{Auth, Client, Credentials, RetryPolicy};
+use forge_core::types::{RepoRef, RepoSlug};
+use forge_model::{
     AccessToken, CreateAccessTokenOption, CreateGpgKeyOption, CreateKeyOption, GpgKey, PublicKey,
     Repository, User,
 };
+use futures::{StreamExt, TryStreamExt};
 
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
@@ -840,9 +840,9 @@ fn encode_failed(e: serde_json::Error) -> Error {
 mod tests {
     use super::*;
     use crate::output::Term;
-    use gitea_core::http::transport::Canned;
-    use gitea_core::http::{Auth as HttpAuth, Client as HttpClient, FakeTransport};
-    use gitea_core::types::ids::KeyId;
+    use forge_core::http::transport::Canned;
+    use forge_core::http::{Auth as HttpAuth, Client as HttpClient, FakeTransport};
+    use forge_core::types::ids::KeyId;
     use std::sync::Arc;
 
     fn api_for(fake: Arc<FakeTransport>) -> Api {

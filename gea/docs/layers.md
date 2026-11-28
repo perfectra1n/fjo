@@ -15,7 +15,7 @@ Layers 1 and 2 are complete by construction, over the surface the vendored spec 
 
 This is the story for layers 1 through 3 — everything downstream of the generator. Layer 0 has no generator to be downstream of; its own coverage story is next.
 
-The generator (`cargo xtask codegen`) reads `spec/gitea-v28.1.0.json` — a canonicalized, key-sorted copy of Gitea's Swagger 2.0 document, vendored at git tag `v28.1.0` — and emits four things:
+The generator (`cargo xtask codegen`) reads `spec/gitea/gitea-v28.1.0.json` — a canonicalized, key-sorted copy of Gitea's Swagger 2.0 document, vendored at git tag `v28.1.0` — and emits four things:
 
 | Emitter | Output | Feeds |
 | --- | --- | --- |

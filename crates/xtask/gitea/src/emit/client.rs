@@ -12,7 +12,7 @@
 //! So every polymorphic thing lives in hand-written `gitea-core`: `Client::json` is generic,
 //! `create_pull_request` is not. Concretely, that means:
 //!
-//! - Request bodies are `&gitea_model::CreatePullRequestOption`, never `impl Serialize`.
+//! - Request bodies are `&forge_model::CreatePullRequestOption`, never `impl Serialize`.
 //! - Responses are named types; the generic `Client::json::<T>` call is the only turbofish.
 //! - A streamed body is `ByteStream` (a boxed trait object) and a paginated one is `ItemStream<T>`
 //!   — both concrete, so they can appear in a published signature without an `impl Trait` that
@@ -24,8 +24,8 @@
 //! ```text
 //! impl Repo<'_> {
 //!     pub async fn create_pull_request(
-//!         &self, owner: &str, repo: &str, body: &gitea_model::CreatePullRequestOption,
-//!     ) -> Result<gitea_model::PullRequest> { … }
+//!         &self, owner: &str, repo: &str, body: &forge_model::CreatePullRequestOption,
+//!     ) -> Result<forge_model::PullRequest> { … }
 //! }
 //! ```
 //!
@@ -318,7 +318,7 @@ impl<'a> Ctx<'a> {
 
     // ------------------------------------------------------------------------------ ops/mod.rs
 
-    /// The group accessors, `impl`emented onto the hand-written `gitea_client::Api`.
+    /// The group accessors, `impl`emented onto the hand-written `forge_client::Api`.
     ///
     /// Generated rather than hand-written next to `Api` itself, because a hand-written list of 17
     /// accessors is a list that silently goes stale: a spec bump that adds a group would add a
@@ -339,7 +339,7 @@ impl<'a> Ctx<'a> {
             let accessor = g.module.to_ident();
             let doc = format!(" {}.", g.doc.trim_end_matches('.'));
 
-            // The module is private and the type is re-exported: `gitea_client::ops::Repo` is
+            // The module is private and the type is re-exported: `forge_client::ops::Repo` is
             // the path worth documenting, and a published crate should not expose a module tree
             // whose shape is a line-count artefact.
             mods.extend(quote! { mod #module; });
@@ -1093,12 +1093,12 @@ impl<'a> Ctx<'a> {
             RustType::U64 => quote! { u64 },
             RustType::F64 => quote! { f64 },
             RustType::String => quote! { &str },
-            RustType::Timestamp => quote! { gitea_core::types::Timestamp },
+            RustType::Timestamp => quote! { forge_core::types::Timestamp },
             // `Copy`, so by value — and deliberately not `Deref`, so a caller cannot pass an
             // `IssueId` where an `IssueIndex` belongs.
             RustType::Newtype(name) => {
                 let ident = IrIdent::new(name.as_str()).to_ident();
-                quote! { gitea_core::types::ids::#ident }
+                quote! { forge_core::types::ids::#ident }
             }
             _ => return None,
         })
@@ -1128,7 +1128,7 @@ impl<'a> Ctx<'a> {
             RustType::U64 => quote! { u64 },
             RustType::F64 => quote! { f64 },
             RustType::String => quote! { String },
-            RustType::Timestamp => quote! { gitea_core::types::Timestamp },
+            RustType::Timestamp => quote! { forge_core::types::Timestamp },
             RustType::Json => quote! { ::serde_json::Value },
             RustType::Vec(inner) => {
                 let inner = self.ty(inner)?;
@@ -1146,21 +1146,21 @@ impl<'a> Ctx<'a> {
                     );
                 };
                 let ident = rust.to_ident();
-                quote! { gitea_model::#ident }
+                quote! { forge_model::#ident }
             }
             RustType::OpenEnum(name) => {
                 if !self.enums.contains(name.as_str()) {
                     bail!("refers to open enum {name:?}, which is not in `Ir::open_enums`.");
                 }
                 let ident = IrIdent::new(name.as_str()).to_ident();
-                quote! { gitea_model::#ident }
+                quote! { forge_model::#ident }
             }
             // A curated ID newtype. The friction is the point: `IssueIndex` and `IssueId` are the
             // per-repo counter and the global row id, and the API is inconsistent about which a
             // route wants. Passing the wrong one silently operates on a different real issue.
             RustType::Newtype(name) => {
                 let ident = IrIdent::new(name.as_str()).to_ident();
-                quote! { gitea_core::types::ids::#ident }
+                quote! { forge_core::types::ids::#ident }
             }
             // Response shapes with their own `Client` exit; reaching here means `exit` grew a
             // hole rather than that this type needs spelling.
@@ -1264,7 +1264,7 @@ fn doc_lines(doc: &Doc) -> TokenStream {
 /// warning and CI builds with `-D warnings`.
 #[derive(Default)]
 struct Needs {
-    /// Names from `gitea_core::http`.
+    /// Names from `forge_core::http`.
     http: BTreeSet<&'static str>,
     result: bool,
 }
@@ -1279,7 +1279,7 @@ impl Needs {
         }
         let mut ts = TokenStream::new();
         if self.result {
-            ts.extend(quote! { use gitea_core::Result; });
+            ts.extend(quote! { use forge_core::Result; });
         }
         if !names.is_empty() {
             let idents: Vec<proc_macro2::Ident> = names
@@ -1289,9 +1289,9 @@ impl Needs {
             // rustfmt unwraps a single-item brace list, and `cargo fmt --check` covers this tree.
             ts.extend(if idents.len() == 1 {
                 let only = &idents[0];
-                quote! { use gitea_core::http::#only; }
+                quote! { use forge_core::http::#only; }
             } else {
-                quote! { use gitea_core::http::{#(#idents),*}; }
+                quote! { use forge_core::http::{#(#idents),*}; }
             });
         }
         ts
@@ -1568,7 +1568,7 @@ mod tests {
         let src = source("ops/git/mod.rs");
         assert!(src.contains("pub async fn tree("), "{src}");
         assert!(!src.contains("pub async fn tree_page("), "{src}");
-        assert!(src.contains("gitea_model::GitTreeResponse"), "{src}");
+        assert!(src.contains("forge_model::GitTreeResponse"), "{src}");
     }
 
     #[test]

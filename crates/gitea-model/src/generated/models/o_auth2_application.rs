@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `OAuth2Application`, as declared in the Gitea API specification.
-use gitea_core::types::Timestamp;
+use forge_core::types::Timestamp;
 use serde::{Deserialize, Serialize};
 /// OAuth2Application represents an OAuth2 application.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -24,7 +24,7 @@ pub struct OAuth2Application {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "gitea_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub created: Option<Timestamp>,
     /// The unique identifier of the OAuth2 application

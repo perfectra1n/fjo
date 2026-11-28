@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `workflow` — Actions workflows.
-use forgejo_core::Result;
-use forgejo_core::http::{Client, Request, encode};
+use forge_core::Result;
+use forge_core::http::{Client, Request, encode};
 /// Actions workflows.
 ///
 /// Obtain one from `Api::workflow`, or wrap a bare `Client` with `Workflow::new`.
@@ -27,8 +27,8 @@ impl<'a> Workflow<'a> {
         owner: &str,
         repo: &str,
         workflowfilename: &str,
-        body: &forgejo_model::DispatchWorkflowOption,
-    ) -> Result<forgejo_model::DispatchWorkflowRun> {
+        body: &forge_model::DispatchWorkflowOption,
+    ) -> Result<forge_model::DispatchWorkflowRun> {
         let req = Request::post(format!(
             "/repos/{}/{}/actions/workflows/{}/dispatches",
             encode::seg(owner),

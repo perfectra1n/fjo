@@ -19,10 +19,10 @@
 use std::path::Path;
 
 use clap::Args as ClapArgs;
-use gitea_core::context::git::{Checkout, FetchSpec, GitCli, GitCtx};
-use gitea_core::types::RepoSlug;
-use gitea_core::{Error, ErrorKind, Result};
-use gitea_model::PullRequest;
+use forge_core::context::git::{Checkout, FetchSpec, GitCli, GitCtx};
+use forge_core::types::RepoSlug;
+use forge_core::{Error, ErrorKind, Result};
+use forge_model::PullRequest;
 
 use super::common;
 use crate::cmd::support;
@@ -69,7 +69,7 @@ pub struct Args {
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
-        gitea_core::context::require_git_repo(rt.git())?;
+        forge_core::context::require_git_repo(rt.git())?;
         let api = support::api(&rt);
         let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
         let remote =
@@ -210,8 +210,8 @@ fn origin_of(pr: &PullRequest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gitea_core::types::ids::IssueIndex;
-    use gitea_model::{PrBranchInfo, Repository};
+    use forge_core::types::ids::IssueIndex;
+    use forge_model::{PrBranchInfo, Repository};
 
     fn args(words: &[&str]) -> Args {
         #[derive(clap::Parser)]

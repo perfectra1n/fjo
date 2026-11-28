@@ -39,8 +39,8 @@ pub mod scope;
 pub mod user;
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_client::Api;
-use gitea_core::error::Result;
+use forge_client::Api;
+use forge_core::error::Result;
 
 use crate::cmd::support::{Emit, Json};
 use crate::global::GlobalOpts;

@@ -4,7 +4,7 @@
 # are forbidden from touching this file.
 #
 # Adding an entry here is a *naming* decision with user-visible consequences: it changes a
-# command in `spec/name-lock.toml`, which is a versioned contract. Renaming an existing entry
+# command in `spec/forgejo/name-lock.toml`, which is a versioned contract. Renaming an existing entry
 # therefore requires `cargo xtask codegen --accept-renames` and shows up in the changelog.
 
 # NOTE ON ORDERING: TOML puts every bare key after a `[table]` header *inside* that table,

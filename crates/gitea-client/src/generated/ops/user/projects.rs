@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `user` operations: `projects`.
-use gitea_core::Result;
-use gitea_core::http::{ItemStream, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{ItemStream, PageInfo, Paging, Request, encode};
 impl super::User<'_> {
     /// Add an issue to a project column Assigns the issue to the project if it is not a member yet,
     /// then places it in the column.
@@ -30,8 +30,8 @@ impl super::User<'_> {
     /// `POST /user/projects` — needs the `write:user` token scope.
     pub async fn current_create_project(
         &self,
-        body: &gitea_model::CreateProjectOption,
-    ) -> Result<gitea_model::Project> {
+        body: &forge_model::CreateProjectOption,
+    ) -> Result<forge_model::Project> {
         let req = Request::post("/user/projects").scope("write:user").json_body(body)?;
         self.client.json(req).await
     }
@@ -41,8 +41,8 @@ impl super::User<'_> {
     pub async fn current_create_project_column(
         &self,
         id: i64,
-        body: &gitea_model::CreateProjectColumnOption,
-    ) -> Result<gitea_model::ProjectColumn> {
+        body: &forge_model::CreateProjectColumnOption,
+    ) -> Result<forge_model::ProjectColumn> {
         let req = Request::post(format!("/user/projects/{}/columns", id))
             .scope("write:user")
             .json_body(body)?;
@@ -70,8 +70,8 @@ impl super::User<'_> {
     pub async fn current_edit_project(
         &self,
         id: i64,
-        body: &gitea_model::EditProjectOption,
-    ) -> Result<gitea_model::Project> {
+        body: &forge_model::EditProjectOption,
+    ) -> Result<forge_model::Project> {
         let req =
             Request::patch(format!("/user/projects/{}", id)).scope("write:user").json_body(body)?;
         self.client.json(req).await
@@ -83,8 +83,8 @@ impl super::User<'_> {
         &self,
         id: i64,
         column_id: i64,
-        body: &gitea_model::EditProjectColumnOption,
-    ) -> Result<gitea_model::ProjectColumn> {
+        body: &forge_model::EditProjectColumnOption,
+    ) -> Result<forge_model::ProjectColumn> {
         let req = Request::patch(format!("/user/projects/{}/columns/{}", id, column_id))
             .scope("write:user")
             .json_body(body)?;
@@ -93,7 +93,7 @@ impl super::User<'_> {
     /// Get a project
     ///
     /// `GET /user/projects/{id}` — needs the `read:user` token scope.
-    pub async fn current_get_project(&self, id: i64) -> Result<gitea_model::Project> {
+    pub async fn current_get_project(&self, id: i64) -> Result<forge_model::Project> {
         let req = Request::get(format!("/user/projects/{}", id)).scope("read:user");
         self.client.json(req).await
     }
@@ -104,7 +104,7 @@ impl super::User<'_> {
         &self,
         id: i64,
         column_id: i64,
-    ) -> Result<gitea_model::ProjectColumn> {
+    ) -> Result<forge_model::ProjectColumn> {
         let req =
             Request::get(format!("/user/projects/{}/columns/{}", id, column_id)).scope("read:user");
         self.client.json(req).await
@@ -125,7 +125,7 @@ impl super::User<'_> {
         id: i64,
         column_id: i64,
         query: &crate::query::UserCurrentListProjectColumnIssuesQuery,
-    ) -> ItemStream<gitea_model::Issue> {
+    ) -> ItemStream<forge_model::Issue> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/user/projects/{}/columns/{}/issues", id, column_id))
@@ -148,7 +148,7 @@ impl super::User<'_> {
         column_id: i64,
         query: &crate::query::UserCurrentListProjectColumnIssuesQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Issue>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Issue>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/user/projects/{}/columns/{}/issues", id, column_id))
@@ -173,7 +173,7 @@ impl super::User<'_> {
         &self,
         id: i64,
         query: &crate::query::UserCurrentListProjectColumnsQuery,
-    ) -> ItemStream<gitea_model::ProjectColumn> {
+    ) -> ItemStream<forge_model::ProjectColumn> {
         let req = crate::stream_request(
             query.apply(Request::get(format!("/user/projects/{}/columns", id)).scope("read:user")),
             "page",
@@ -192,7 +192,7 @@ impl super::User<'_> {
         id: i64,
         query: &crate::query::UserCurrentListProjectColumnsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::ProjectColumn>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::ProjectColumn>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get(format!("/user/projects/{}/columns", id)).scope("read:user")),
             paging,
@@ -213,7 +213,7 @@ impl super::User<'_> {
     pub fn current_list_projects(
         &self,
         query: &crate::query::UserCurrentListProjectsQuery,
-    ) -> ItemStream<gitea_model::Project> {
+    ) -> ItemStream<forge_model::Project> {
         let req = crate::stream_request(
             query.apply(Request::get("/user/projects").scope("read:user")),
             "page",
@@ -231,7 +231,7 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserCurrentListProjectsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Project>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Project>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/user/projects").scope("read:user")),
             paging,
@@ -245,7 +245,7 @@ impl super::User<'_> {
     pub async fn current_move_project_columns(
         &self,
         id: i64,
-        body: &gitea_model::MoveProjectColumnsOption,
+        body: &forge_model::MoveProjectColumnsOption,
     ) -> Result<()> {
         let req = Request::post(format!("/user/projects/{}/columns/move", id))
             .scope("write:user")
@@ -259,7 +259,7 @@ impl super::User<'_> {
         &self,
         id: i64,
         issue_id: i64,
-        body: &gitea_model::MoveProjectIssueOption,
+        body: &forge_model::MoveProjectIssueOption,
     ) -> Result<()> {
         let req = Request::post(format!("/user/projects/{}/issues/{}/move", id, issue_id))
             .scope("write:user")
@@ -305,7 +305,7 @@ impl super::User<'_> {
         &self,
         username: &str,
         query: &crate::query::UserListProjectsQuery,
-    ) -> ItemStream<gitea_model::Project> {
+    ) -> ItemStream<forge_model::Project> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/users/{}/projects", encode::seg(username)))
@@ -327,7 +327,7 @@ impl super::User<'_> {
         username: &str,
         query: &crate::query::UserListProjectsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Project>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Project>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/users/{}/projects", encode::seg(username)))

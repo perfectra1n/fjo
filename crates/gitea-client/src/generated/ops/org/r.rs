@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `org` operations: `r`.
-use gitea_core::Result;
-use gitea_core::http::{Request, encode};
+use forge_core::Result;
+use forge_core::http::{Request, encode};
 impl super::Org<'_> {
     /// Remove a team member
     ///
@@ -33,7 +33,7 @@ impl super::Org<'_> {
     /// Rename an organization
     ///
     /// `POST /orgs/{org}/rename` — needs the `write:organization` token scope.
-    pub async fn rename_org(&self, org: &str, body: &gitea_model::RenameOrgOption) -> Result<()> {
+    pub async fn rename_org(&self, org: &str, body: &forge_model::RenameOrgOption) -> Result<()> {
         let req = Request::post(format!("/orgs/{}/rename", encode::seg(org)))
             .scope("write:organization")
             .json_body(body)?;

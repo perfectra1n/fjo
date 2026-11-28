@@ -11,9 +11,9 @@
 //! not lying about a maintenance job.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
-use forgejo_core::error::Result;
-use forgejo_core::http::Paging;
+use forge_client::Api;
+use forge_core::error::Result;
+use forge_core::http::Paging;
 use futures::StreamExt;
 
 use crate::cmd::support::{self, Emit};
@@ -59,7 +59,7 @@ pub fn writes(cmd: &Cmd) -> bool {
 pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
     match cmd {
         Cmd::List => {
-            let q = forgejo_client::query::AdminCronListQuery::default();
+            let q = forge_client::query::AdminCronListQuery::default();
             let cap = support::item_cap(globals);
             let (tasks, total) = if globals.paginate {
                 let tasks = support::drain(api.admin().cron_list(&q), cap).await?;
@@ -110,7 +110,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
 /// Walked rather than one page: the check would otherwise reject a real task that happened to sit
 /// on page two, which is a worse failure than not checking at all.
 async fn task_names(api: &Api) -> Result<Vec<String>> {
-    let q = forgejo_client::query::AdminCronListQuery::default();
+    let q = forge_client::query::AdminCronListQuery::default();
     let mut stream = std::pin::pin!(api.admin().cron_list(&q));
     let mut names = Vec::new();
     while let Some(task) = stream.next().await {
@@ -119,7 +119,7 @@ async fn task_names(api: &Api) -> Result<Vec<String>> {
     Ok(names)
 }
 
-fn stamp(t: &Option<forgejo_core::types::Timestamp>) -> String {
+fn stamp(t: &Option<forge_core::types::Timestamp>) -> String {
     t.as_ref().map(ToString::to_string).unwrap_or_default()
 }
 
@@ -127,8 +127,8 @@ fn stamp(t: &Option<forgejo_core::types::Timestamp>) -> String {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
-    use forgejo_core::http::FakeTransport;
-    use forgejo_core::http::transport::Canned;
+    use forge_core::http::FakeTransport;
+    use forge_core::http::transport::Canned;
     use std::sync::Arc;
 
     const TASKS: &str = r#"[

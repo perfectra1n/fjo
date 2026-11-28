@@ -22,11 +22,11 @@
 use std::io::Write;
 use std::time::Duration;
 
-use forgejo_core::ErrorKind;
-use forgejo_core::config::{HostEntry, HostKey, SystemEnv};
-use forgejo_core::error::{Error, Result, TokenSource};
-use forgejo_core::http::{Auth, Client, Credentials as HttpCredentials};
-use forgejo_core::oauth::{self, AuthorizeParams, Endpoints, Pkce, StoredOauth};
+use forge_core::ErrorKind;
+use forge_core::config::{HostEntry, HostKey, SystemEnv};
+use forge_core::error::{Error, Result, TokenSource};
+use forge_core::http::{Auth, Client, Credentials as HttpCredentials};
+use forge_core::oauth::{self, AuthorizeParams, Endpoints, Pkce, StoredOauth};
 
 use super::callback::{Callback, Params};
 use super::common::{self, Setup};

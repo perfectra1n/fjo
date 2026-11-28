@@ -3,8 +3,8 @@
 use std::io::Write;
 
 use clap::Args as ClapArgs;
-use forgejo_core::Result;
-use forgejo_core::config::HostKey;
+use forge_core::Result;
+use forge_core::config::HostKey;
 
 use super::common::{self, Setup};
 use crate::cmd::support;
@@ -30,7 +30,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
 
     let hosts = setup.hosts.known();
     if hosts.is_empty() {
-        return Err(forgejo_core::Error::new(forgejo_core::ErrorKind::NoHostConfigured));
+        return Err(forge_core::Error::new(forge_core::ErrorKind::NoHostConfigured));
     }
 
     // An explicit --host still goes through `resolve_host` so a typo gets `UnknownHost`, whose

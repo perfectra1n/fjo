@@ -19,10 +19,10 @@
 //!   issues and pull requests share one numbering sequence.
 
 use clap::Args as ClapArgs;
-use gitea_core::config::SystemEnv;
-use gitea_core::error::Result;
-use gitea_core::http::encode;
-use gitea_core::types::RepoSlug;
+use forge_core::config::SystemEnv;
+use forge_core::error::Result;
+use forge_core::http::encode;
+use forge_core::types::RepoSlug;
 
 use crate::cmd::support::{self, listing as emit};
 use crate::global::GlobalOpts;
@@ -117,7 +117,7 @@ async fn resolve_ref(
     if let Ok(Some(branch)) = rt.git().current_branch() {
         return Ok(Ref::Branch(branch));
     }
-    let api = gitea_client::Api::new(rt.client().clone());
+    let api = forge_client::Api::new(rt.client().clone());
     let repo = api.repo().get(&slug.owner, &slug.name).await?;
     let _ = globals;
     Ok(Ref::Branch(repo.default_branch))

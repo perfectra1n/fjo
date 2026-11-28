@@ -19,7 +19,7 @@
 //! draft. `tea`'s single worst bug is printing `failed to merge PR, is it still open?` for every one
 //! of those.
 //!
-//! Nothing in this module is needed to avoid it any more. `forgejo_core`'s classifier splits a 405
+//! Nothing in this module is needed to avoid it any more. `forge_core`'s classifier splits a 405
 //! on its body: an HTML page or an empty body really is a missing route and stays
 //! `RouteNotFound`, while a 405 that carries words becomes `ErrorKind::StateConflict`, which names
 //! the resource (`pull request 4212`) and prints the server's own reason. So the merge goes
@@ -27,9 +27,9 @@
 //! has somewhere to put it.
 
 use clap::Args as ClapArgs;
-use forgejo_core::Result;
-use forgejo_core::context::git::Checkout;
-use forgejo_model::{MergePullRequestOption, MergeStyle, PullRequest};
+use forge_core::Result;
+use forge_core::context::git::Checkout;
+use forge_model::{MergePullRequestOption, MergeStyle, PullRequest};
 
 use super::common;
 use crate::cmd::support;
@@ -202,8 +202,8 @@ fn prune_local(rt: &Runtime, args: &Args, pr: &PullRequest) {
 mod tests {
     use std::sync::Arc;
 
-    use forgejo_core::ErrorKind;
-    use forgejo_core::http::transport::Canned;
+    use forge_core::ErrorKind;
+    use forge_core::http::transport::Canned;
     use support::testing;
 
     use super::*;
@@ -286,7 +286,7 @@ mod tests {
             .expect_err("a 405 is a refusal");
 
         let rendered =
-            forgejo_core::error::render::render(&err, forgejo_core::error::render::Color::Never);
+            forge_core::error::render::render(&err, forge_core::error::render::Color::Never);
         assert!(rendered.contains("Please rebase your branch onto main first"), "{rendered}");
         // ...and it names what was refused, which `RouteNotFound` could not.
         assert!(rendered.contains("pull request 42"), "{rendered}");

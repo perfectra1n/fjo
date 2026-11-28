@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `repo` operations: `pulls`.
-use gitea_core::Result;
-use gitea_core::http::{Accept, ItemStream, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{Accept, ItemStream, PageInfo, Paging, Request, encode};
 impl super::Repo<'_> {
     /// Cancel the scheduled auto merge for the given pull request
     ///
@@ -33,8 +33,8 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-        body: &gitea_model::CreatePullRequestOption,
-    ) -> Result<gitea_model::PullRequest> {
+        body: &forge_model::CreatePullRequestOption,
+    ) -> Result<forge_model::PullRequest> {
         let req =
             Request::post(format!("/repos/{}/{}/pulls", encode::seg(owner), encode::seg(repo)))
                 .scope("write:repository")
@@ -49,8 +49,8 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-        body: &gitea_model::CreatePullReviewOptions,
-    ) -> Result<gitea_model::PullReview> {
+        body: &forge_model::CreatePullReviewOptions,
+    ) -> Result<forge_model::PullReview> {
         let req = Request::post(format!(
             "/repos/{}/{}/pulls/{}/reviews",
             encode::seg(owner),
@@ -70,8 +70,8 @@ impl super::Repo<'_> {
         repo: &str,
         index: i64,
         id: i64,
-        body: &gitea_model::CreatePullReviewCommentReplyOptions,
-    ) -> Result<gitea_model::PullReviewComment> {
+        body: &forge_model::CreatePullReviewCommentReplyOptions,
+    ) -> Result<forge_model::PullReviewComment> {
         let req = Request::post(format!(
             "/repos/{}/{}/pulls/{}/comments/{}/replies",
             encode::seg(owner),
@@ -91,8 +91,8 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-        body: &gitea_model::PullReviewRequestOptions,
-    ) -> Result<Vec<gitea_model::PullReview>> {
+        body: &forge_model::PullReviewRequestOptions,
+    ) -> Result<Vec<forge_model::PullReview>> {
         let req = Request::post(format!(
             "/repos/{}/{}/pulls/{}/requested_reviewers",
             encode::seg(owner),
@@ -101,7 +101,7 @@ impl super::Repo<'_> {
         ))
         .scope("write:repository")
         .json_body(body)?;
-        Ok(self.client.json::<Option<Vec<gitea_model::PullReview>>>(req).await?.unwrap_or_default())
+        Ok(self.client.json::<Option<Vec<forge_model::PullReview>>>(req).await?.unwrap_or_default())
     }
     /// Delete a specific review from a pull request
     ///
@@ -131,7 +131,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-        body: &gitea_model::PullReviewRequestOptions,
+        body: &forge_model::PullReviewRequestOptions,
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/pulls/{}/requested_reviewers",
@@ -152,8 +152,8 @@ impl super::Repo<'_> {
         repo: &str,
         index: i64,
         id: i64,
-        body: &gitea_model::DismissPullReviewOptions,
-    ) -> Result<gitea_model::PullReview> {
+        body: &forge_model::DismissPullReviewOptions,
+    ) -> Result<forge_model::PullReview> {
         let req = Request::post(format!(
             "/repos/{}/{}/pulls/{}/reviews/{}/dismissals",
             encode::seg(owner),
@@ -198,8 +198,8 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-        body: &gitea_model::EditPullRequestOption,
-    ) -> Result<gitea_model::PullRequest> {
+        body: &forge_model::EditPullRequestOption,
+    ) -> Result<forge_model::PullRequest> {
         let req = Request::patch(format!(
             "/repos/{}/{}/pulls/{}",
             encode::seg(owner),
@@ -218,7 +218,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-    ) -> Result<gitea_model::PullRequest> {
+    ) -> Result<forge_model::PullRequest> {
         let req = Request::get(format!(
             "/repos/{}/{}/pulls/{}",
             encode::seg(owner),
@@ -237,7 +237,7 @@ impl super::Repo<'_> {
         repo: &str,
         base: &str,
         head: &str,
-    ) -> Result<gitea_model::PullRequest> {
+    ) -> Result<forge_model::PullRequest> {
         let req = Request::get(format!(
             "/repos/{}/{}/pulls/{}/{}",
             encode::seg(owner),
@@ -265,7 +265,7 @@ impl super::Repo<'_> {
         repo: &str,
         index: i64,
         query: &crate::query::RepoGetPullRequestCommitsQuery,
-    ) -> ItemStream<gitea_model::Commit> {
+    ) -> ItemStream<forge_model::Commit> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -294,7 +294,7 @@ impl super::Repo<'_> {
         index: i64,
         query: &crate::query::RepoGetPullRequestCommitsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::Commit>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::Commit>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -326,7 +326,7 @@ impl super::Repo<'_> {
         repo: &str,
         index: i64,
         query: &crate::query::RepoGetPullRequestFilesQuery,
-    ) -> ItemStream<gitea_model::ChangedFile> {
+    ) -> ItemStream<forge_model::ChangedFile> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -355,7 +355,7 @@ impl super::Repo<'_> {
         index: i64,
         query: &crate::query::RepoGetPullRequestFilesQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::ChangedFile>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::ChangedFile>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -379,7 +379,7 @@ impl super::Repo<'_> {
         repo: &str,
         index: i64,
         id: i64,
-    ) -> Result<gitea_model::PullReview> {
+    ) -> Result<forge_model::PullReview> {
         let req = Request::get(format!(
             "/repos/{}/{}/pulls/{}/reviews/{}",
             encode::seg(owner),
@@ -399,7 +399,7 @@ impl super::Repo<'_> {
         repo: &str,
         index: i64,
         id: i64,
-    ) -> Result<Vec<gitea_model::PullReviewComment>> {
+    ) -> Result<Vec<forge_model::PullReviewComment>> {
         let req = Request::get(format!(
             "/repos/{}/{}/pulls/{}/reviews/{}/comments",
             encode::seg(owner),
@@ -410,7 +410,7 @@ impl super::Repo<'_> {
         .scope("read:repository");
         Ok(self
             .client
-            .json::<Option<Vec<gitea_model::PullReviewComment>>>(req)
+            .json::<Option<Vec<forge_model::PullReviewComment>>>(req)
             .await?
             .unwrap_or_default())
     }
@@ -421,7 +421,7 @@ impl super::Repo<'_> {
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<Vec<gitea_model::PullRequest>> {
+    ) -> Result<Vec<forge_model::PullRequest>> {
         let req = Request::get(format!(
             "/repos/{}/{}/pulls/pinned",
             encode::seg(owner),
@@ -430,7 +430,7 @@ impl super::Repo<'_> {
         .scope("read:repository");
         Ok(self
             .client
-            .json::<Option<Vec<gitea_model::PullRequest>>>(req)
+            .json::<Option<Vec<forge_model::PullRequest>>>(req)
             .await?
             .unwrap_or_default())
     }
@@ -450,7 +450,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         query: &crate::query::RepoListPullRequestsQuery,
-    ) -> ItemStream<gitea_model::PullRequest> {
+    ) -> ItemStream<forge_model::PullRequest> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/repos/{}/{}/pulls", encode::seg(owner), encode::seg(repo)))
@@ -473,7 +473,7 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListPullRequestsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::PullRequest>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::PullRequest>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/repos/{}/{}/pulls", encode::seg(owner), encode::seg(repo)))
@@ -500,7 +500,7 @@ impl super::Repo<'_> {
         repo: &str,
         index: i64,
         query: &crate::query::RepoListPullReviewsQuery,
-    ) -> ItemStream<gitea_model::PullReview> {
+    ) -> ItemStream<forge_model::PullReview> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!(
@@ -529,7 +529,7 @@ impl super::Repo<'_> {
         index: i64,
         query: &crate::query::RepoListPullReviewsQuery,
         paging: Paging,
-    ) -> Result<(Vec<gitea_model::PullReview>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::PullReview>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!(
@@ -552,7 +552,7 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
         index: i64,
-        body: &gitea_model::MergePullRequestOption,
+        body: &forge_model::MergePullRequestOption,
     ) -> Result<()> {
         let req = Request::post(format!(
             "/repos/{}/{}/pulls/{}/merge",
@@ -604,8 +604,8 @@ impl super::Repo<'_> {
         repo: &str,
         index: i64,
         id: i64,
-        body: &gitea_model::SubmitPullReviewOptions,
-    ) -> Result<gitea_model::PullReview> {
+        body: &forge_model::SubmitPullReviewOptions,
+    ) -> Result<forge_model::PullReview> {
         let req = Request::post(format!(
             "/repos/{}/{}/pulls/{}/reviews/{}",
             encode::seg(owner),
@@ -626,7 +626,7 @@ impl super::Repo<'_> {
         repo: &str,
         index: i64,
         id: i64,
-    ) -> Result<gitea_model::PullReview> {
+    ) -> Result<forge_model::PullReview> {
         let req = Request::post(format!(
             "/repos/{}/{}/pulls/{}/reviews/{}/undismissals",
             encode::seg(owner),

@@ -27,7 +27,7 @@ pub struct Column {
 }
 
 impl Column {
-    pub fn new(c: gitea_model::ProjectColumn, cards: Vec<Card>) -> Self {
+    pub fn new(c: forge_model::ProjectColumn, cards: Vec<Card>) -> Self {
         Self {
             id: c.id,
             title: c.title,
@@ -53,8 +53,8 @@ pub struct Card {
     pub title: String,
 }
 
-impl From<gitea_model::Issue> for Card {
-    fn from(i: gitea_model::Issue) -> Self {
+impl From<forge_model::Issue> for Card {
+    fn from(i: forge_model::Issue) -> Self {
         Self { number: i.number.get(), id: i.id.get(), title: i.title }
     }
 }
@@ -70,10 +70,10 @@ pub struct ProjectRef {
     pub html_url: String,
 }
 
-impl From<gitea_model::Project> for ProjectRef {
-    fn from(p: gitea_model::Project) -> Self {
+impl From<forge_model::Project> for ProjectRef {
+    fn from(p: forge_model::Project) -> Self {
         // `state`, not the deprecated `is_closed` that carries the same fact.
-        let closed = p.state == gitea_model::ProjectState::Closed;
+        let closed = p.state == forge_model::ProjectState::Closed;
         Self { id: p.id, title: p.title, closed, html_url: p.html_url }
     }
 }

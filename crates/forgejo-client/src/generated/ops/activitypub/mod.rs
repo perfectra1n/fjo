@@ -5,8 +5,8 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `activitypub` — ActivityPub federation actors and inboxes.
-use forgejo_core::Result;
-use forgejo_core::http::{Accept, Client, Request};
+use forge_core::Result;
+use forge_core::http::{Accept, Client, Request};
 /// ActivityPub federation actors and inboxes.
 ///
 /// Obtain one from `Api::activitypub`, or wrap a bare `Client` with `Activitypub::new`.
@@ -22,7 +22,7 @@ impl<'a> Activitypub<'a> {
     /// Returns the instance's Actor
     ///
     /// `GET /activitypub/actor` — needs the `read:activitypub` token scope.
-    pub async fn instance_actor(&self) -> Result<forgejo_model::ActivityPub> {
+    pub async fn instance_actor(&self) -> Result<forge_model::ActivityPub> {
         let req = Request::get("/activitypub/actor").scope("read:activitypub");
         self.client.json(req).await
     }
@@ -45,7 +45,7 @@ impl<'a> Activitypub<'a> {
     /// Returns the Person actor for a user
     ///
     /// `GET /activitypub/user-id/{user-id}` — needs the `read:activitypub` token scope.
-    pub async fn person(&self, user_id: i64) -> Result<forgejo_model::ActivityPub> {
+    pub async fn person(&self, user_id: i64) -> Result<forge_model::ActivityPub> {
         let req =
             Request::get(format!("/activitypub/user-id/{}", user_id)).scope("read:activitypub");
         self.client.json(req).await
@@ -57,7 +57,7 @@ impl<'a> Activitypub<'a> {
         &self,
         user_id: i32,
         activity_id: i32,
-    ) -> Result<forgejo_model::ActivityPub> {
+    ) -> Result<forge_model::ActivityPub> {
         let req = Request::get(format!(
             "/activitypub/user-id/{}/activities/{}/activity",
             user_id, activity_id
@@ -72,7 +72,7 @@ impl<'a> Activitypub<'a> {
         &self,
         user_id: i32,
         activity_id: i32,
-    ) -> Result<forgejo_model::ActivityPub> {
+    ) -> Result<forge_model::ActivityPub> {
         let req =
             Request::get(format!("/activitypub/user-id/{}/activities/{}", user_id, activity_id))
                 .scope("read:activitypub");
@@ -97,7 +97,7 @@ impl<'a> Activitypub<'a> {
     /// Returns the Repository actor for a repo
     ///
     /// `GET /activitypub/repository-id/{repository-id}` — needs the `read:activitypub` token scope.
-    pub async fn repository(&self, repository_id: i64) -> Result<forgejo_model::ActivityPub> {
+    pub async fn repository(&self, repository_id: i64) -> Result<forge_model::ActivityPub> {
         let req = Request::get(format!("/activitypub/repository-id/{}", repository_id))
             .scope("read:activitypub");
         self.client.json(req).await

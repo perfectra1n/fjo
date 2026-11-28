@@ -5,7 +5,7 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `CommitDateOptions`, as declared in the Forgejo API specification.
-use forgejo_core::types::Timestamp;
+use forge_core::types::Timestamp;
 use serde::{Deserialize, Serialize};
 /// CommitDateOptions store dates for GIT_AUTHOR_DATE and GIT_COMMITTER_DATE
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -14,13 +14,13 @@ pub struct CommitDateOptions {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub author: Option<Timestamp>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "forgejo_core::types::opt_timestamp"
+        deserialize_with = "forge_core::types::opt_timestamp"
     )]
     pub committer: Option<Timestamp>,
 }

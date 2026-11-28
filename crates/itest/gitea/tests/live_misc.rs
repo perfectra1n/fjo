@@ -484,7 +484,7 @@ fn the_version_and_signing_key_endpoints_answer_outside_json() {
 /// # Why `render-markdown-raw` is asserted more weakly than the other two
 ///
 /// Its request body is `text/plain`, and `gea raw` has no way to send one. `--body-file` runs
-/// every body through `serde_json::from_str` (`crates/gea-raw/src/bodyfile.rs`), the plan
+/// every body through `serde_json::from_str` (`crates/forge-raw/src/bodyfile.rs`), the plan
 /// carries a `serde_json::Value`, and the serializer emits JSON regardless of the declared
 /// content type. So the only body reachable from the command line is a **JSON-encoded string**:
 /// `--body-file` holding `"# x"` sends the five bytes `"# x"` — quotes included — under
@@ -760,7 +760,7 @@ fn the_notification_endpoints_walk_a_thread_from_unread_to_read() {
 /// denied`: a 401 about the *mirror target* that reads exactly like a bad token. A real hostname
 /// would need DNS, and the container has no outbound network guarantee.
 ///
-/// The harness sets `[migrations] ALLOW_LOCALNETWORKS = true` (see `crates/gea-itest/src/lib.rs`),
+/// The harness sets `[migrations] ALLOW_LOCALNETWORKS = true` (see `crates/itest/gitea/src/lib.rs`),
 /// which puts loopback on the allow-list. Port 9 is `discard`, closed in the container, so a sync
 /// attempt is refused immediately and no packet ever leaves it.
 const UNROUTABLE_MIRROR: &str = "https://127.0.0.1:9/example/mirror.git";

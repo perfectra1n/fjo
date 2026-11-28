@@ -1,6 +1,6 @@
 //! The one adapter from the generated field tables to [`crate::output::project`].
 //!
-//! `gitea_client::meta_types::FieldSpec` and [`crate::output::project::FieldSpec`] are
+//! `forge_client::meta_types::FieldSpec` and [`crate::output::project::FieldSpec`] are
 //! structurally identical and deliberately distinct: `gea::output` is written against no
 //! generated code at all, so that field discovery keeps working — and keeps being testable —
 //! in a build where the generated crate is absent. One conversion is the whole price of that
@@ -12,7 +12,7 @@
 //! recursive form kept here is the one `crate::raw` uses, so layer 2 and layer 3 now describe
 //! the same field the same way.
 
-use gitea_client::meta_types::{self, FieldSpec as GenSpec};
+use forge_client::meta_types::{self, FieldSpec as GenSpec};
 
 use crate::output::project;
 
@@ -21,9 +21,9 @@ use crate::output::project;
 /// An unknown id yields an empty table rather than an error: the caller decides whether that is
 /// "this command has no JSON document" (a usage error) or simply nothing to select.
 pub fn for_op(op_id: &str) -> Vec<project::FieldSpec> {
-    let table = gitea_client::fields::OP_FIELDS
+    let table = forge_client::fields::OP_FIELDS
         .binary_search_by(|(id, _)| (*id).cmp(op_id))
-        .map(|i| gitea_client::fields::OP_FIELDS[i].1)
+        .map(|i| forge_client::fields::OP_FIELDS[i].1)
         .unwrap_or(&[]);
     for_table(table)
 }
@@ -105,7 +105,7 @@ mod tests {
     /// `--json` that only asked what exists.
     #[test]
     fn every_pull_request_field_kind_has_a_label() {
-        for f in for_table(gitea_client::fields::FIELDS_PULL_REQUEST) {
+        for f in for_table(forge_client::fields::FIELDS_PULL_REQUEST) {
             assert!(!f.kind.label().is_empty(), "{}", f.name);
         }
     }

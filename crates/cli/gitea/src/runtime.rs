@@ -8,7 +8,7 @@
 //! One [`Client`] speaks to one host, and it is built here — so the host has to be *final* here.
 //! It therefore comes from [`resolve_repo`], the same call that decides the repository, because
 //! the checkout's remotes are part of that decision and `hosts.toml`'s `active` is only its last
-//! resort. See the [`gitea_core::context`] module docs for the full precedence.
+//! resort. See the [`forge_core::context`] module docs for the full precedence.
 //!
 //! Resolving the host independently of the repository is what this arrangement exists to
 //! prevent, and it is not a hypothetical: asking [`Hosts::resolve_host`] directly took the slug
@@ -37,13 +37,13 @@
 use std::cell::OnceCell;
 use std::time::Duration;
 
-use gitea_core::config::secrets::{CredStore, EnvStore, Slot};
-use gitea_core::config::{ColorPref, Config, Env, HostKey, Hosts, SystemEnv};
-use gitea_core::context::{GitCli, GitCtx, RepoContext, ResolveOptions, resolve_repo};
-use gitea_core::error::{Error, ErrorKind, Result, TokenSource, render};
-use gitea_core::http::{Auth, Client, Credentials as HttpCredentials, RetryPolicy, WaitNotice};
-use gitea_core::oauth::StoredOauth;
-use gitea_core::web::{WebClient, WebCredential};
+use forge_core::config::secrets::{CredStore, EnvStore, Slot};
+use forge_core::config::{ColorPref, Config, Env, HostKey, Hosts, SystemEnv};
+use forge_core::context::{GitCli, GitCtx, RepoContext, ResolveOptions, resolve_repo};
+use forge_core::error::{Error, ErrorKind, Result, TokenSource, render};
+use forge_core::http::{Auth, Client, Credentials as HttpCredentials, RetryPolicy, WaitNotice};
+use forge_core::oauth::StoredOauth;
+use forge_core::web::{WebClient, WebCredential};
 
 use crate::exit;
 use crate::global::GlobalOpts;
@@ -53,7 +53,7 @@ use crate::output::Term;
 /// The process environment, as a `'static` so [`Credentials`] and [`resolve_repo`] can both
 /// borrow it for the life of the program.
 ///
-/// [`gitea_core::config::Env`] is a trait rather than direct `std::env::var` calls because
+/// [`forge_core::config::Env`] is a trait rather than direct `std::env::var` calls because
 /// `std::env::set_var` is `unsafe` in Rust 2024, which makes environment-dependent tests in
 /// that crate impossible to write hermetically. The binary is the one place that legitimately
 /// wants the real thing.
@@ -119,7 +119,7 @@ impl Runtime {
             None => hosts.resolve_login(&host, None).ok(),
         };
 
-        let mut creds = gitea_core::config::Credentials::new(env)
+        let mut creds = forge_core::config::Credentials::new(env)
             .with_preference(config.credential_store(Some(host.as_str())));
         let token = match &login {
             Some(l) => creds.token(&mut hosts, &host, l)?,
@@ -289,7 +289,7 @@ impl Runtime {
     /// One `--debug` line. Deliberately never prints headers or request bodies: the
     /// `Authorization`, `Sudo`, and `X-GITEA-OTP` headers are assembled inside the client,
     /// and a trace that cannot see them cannot leak them. URLs go through
-    /// [`gitea_core::http::redact::url`] so a `?token=` a user pasted into an endpoint is
+    /// [`forge_core::http::redact::url`] so a `?token=` a user pasted into an endpoint is
     /// masked too.
     pub fn trace(&self, message: &str) {
         if self.debug {
@@ -329,7 +329,7 @@ impl Runtime {
         let Some(login) = self.login.clone() else {
             return Ok(None);
         };
-        let mut creds = gitea_core::config::Credentials::new(&SYS_ENV)
+        let mut creds = forge_core::config::Credentials::new(&SYS_ENV)
             .with_preference(self.config.credential_store(Some(self.host.as_str())));
         let token = creds.secret(&mut self.hosts, &self.host, &login, Slot::Web)?;
         for kind in creds.take_warnings() {
@@ -352,7 +352,7 @@ impl Runtime {
         let login = self.login.clone().ok_or_else(|| {
             Error::new(ErrorKind::WebSessionMissing { host: self.host.to_string() })
         })?;
-        let mut creds = gitea_core::config::Credentials::new(&SYS_ENV)
+        let mut creds = forge_core::config::Credentials::new(&SYS_ENV)
             .with_preference(self.config.credential_store(Some(self.host.as_str())));
         let doc = cred.to_json()?;
         // `store_in` persists on its own; a second `save_if_dirty` here would be a needless
@@ -446,9 +446,9 @@ fn seeded(ctx: Option<RepoContext>) -> OnceCell<RepoContext> {
 
 fn wait_line(n: &WaitNotice) -> String {
     let why = match n.reason {
-        gitea_core::http::retry::RetryReason::RateLimited => "rate limited".to_owned(),
-        gitea_core::http::retry::RetryReason::ServerError(s) => format!("HTTP {s}"),
-        gitea_core::http::retry::RetryReason::Transport => "connection failed".to_owned(),
+        forge_core::http::retry::RetryReason::RateLimited => "rate limited".to_owned(),
+        forge_core::http::retry::RetryReason::ServerError(s) => format!("HTTP {s}"),
+        forge_core::http::retry::RetryReason::Transport => "connection failed".to_owned(),
     };
     format!(
         "{} is {why}; waiting {:.1}s before attempt {} of {}",
@@ -544,7 +544,7 @@ mod tests {
             attempt: 1,
             of: 3,
             after: Duration::from_millis(2500),
-            reason: gitea_core::http::retry::RetryReason::RateLimited,
+            reason: forge_core::http::retry::RetryReason::RateLimited,
         };
         let line = wait_line(&n);
         assert!(line.contains("git.example.org"), "{line}");

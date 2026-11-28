@@ -36,11 +36,11 @@ pub(crate) mod yaml;
 use std::collections::BTreeMap;
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::{Api, query};
-use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_core::http::Request;
-use forgejo_core::types::RepoSlug;
-use forgejo_model::ContentsResponse;
+use forge_client::{Api, query};
+use forge_core::error::{Error, ErrorKind, Result};
+use forge_core::http::Request;
+use forge_core::types::RepoSlug;
+use forge_model::ContentsResponse;
 use futures::{StreamExt, TryStreamExt};
 use serde_json::Value;
 
@@ -66,7 +66,7 @@ const WORKFLOW_DIRS: [&str; 3] = [".forgejo/workflows", ".gitea/workflows", ".gi
 /// How many workflow files [`list`] reads at once.
 ///
 /// Bounded rather than "all of them at once": an unbounded burst against a self-hosted instance
-/// behind a reverse proxy trips its rate limit, and `forgejo_core::http`'s retry layer then spends
+/// behind a reverse proxy trips its rate limit, and `forge_core::http`'s retry layer then spends
 /// back in backoff everything the concurrency bought. Six is enough to hide the round trip of the
 /// handful of workflows a repository has.
 const READ_CONCURRENCY: usize = 6;
@@ -314,7 +314,7 @@ async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunArgs)
         None => default_ref(rt, api, &slug).await?,
     };
 
-    let body = forgejo_model::DispatchWorkflowOption {
+    let body = forge_model::DispatchWorkflowOption {
         inputs: Some(inputs.clone()),
         r#ref: git_ref.clone(),
         // Always asked for, for two reasons: the caller wants the run id it just created, and the
@@ -516,9 +516,9 @@ async fn toggle(
 
     let path = format!(
         "/repos/{}/{}/actions/workflows/{}/{verb}",
-        forgejo_core::http::encode::seg(&slug.owner),
-        forgejo_core::http::encode::seg(&slug.name),
-        forgejo_core::http::encode::seg(&filename),
+        forge_core::http::encode::seg(&slug.owner),
+        forge_core::http::encode::seg(&slug.name),
+        forge_core::http::encode::seg(&filename),
     );
     api.client().empty(Request::put(path)).await?;
     support::note(rt.term(), &format!("{verb}d {filename}"));
@@ -729,8 +729,8 @@ fn encode_failed(e: serde_json::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forgejo_core::http::transport::Canned;
-    use forgejo_core::http::{Auth, Client, FakeTransport, RetryPolicy};
+    use forge_core::http::transport::Canned;
+    use forge_core::http::{Auth, Client, FakeTransport, RetryPolicy};
     use std::sync::Arc;
 
     fn api_for(fake: Arc<FakeTransport>) -> Api {
@@ -831,7 +831,7 @@ mod tests {
     /// wrong is a plausible-looking table with each row's `DISPATCH`/`RUNS-ON` columns taken from
     /// a different file. That half cannot fail here — `FakeTransport` resolves without ever
     /// returning `Pending`, so even `buffer_unordered` comes back in order (the same caveat
-    /// `forgejo_core::capabilities`' own concurrency test records) — and it is written down so
+    /// `forge_core::capabilities`' own concurrency test records) — and it is written down so
     /// that the pairing is at least stated where the code that must preserve it can be read.
     #[tokio::test]
     async fn every_workflow_file_is_read_once_and_the_bodies_stay_in_path_order() {
@@ -914,7 +914,7 @@ on: push
         let api = api_for(fake.clone());
         let inputs =
             collect_inputs(&run_args(&["environment=staging"], &["verbose=true"], None)).unwrap();
-        let body = forgejo_model::DispatchWorkflowOption {
+        let body = forge_model::DispatchWorkflowOption {
             inputs: Some(inputs),
             r#ref: "main".to_owned(),
             return_run_info: Some(true),

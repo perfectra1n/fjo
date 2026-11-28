@@ -40,7 +40,7 @@ use std::sync::{Mutex, OnceLock};
 
 /// Directory for coverage journals. Set by `cargo xtask itest`; unset means record nothing.
 ///
-/// Shared with the hermetic plane: `crates/fjo/tests/porcelain_inventory.rs` writes the
+/// Shared with the hermetic plane: `crates/cli/forgejo/tests/porcelain_inventory.rs` writes the
 /// porcelain command inventory into the same directory, so `cargo xtask coverage-check` has one
 /// place to look for both halves of the picture.
 pub const DIR_ENV: &str = "FJO_COVERAGE_DIR";
@@ -131,7 +131,7 @@ fn render(kind: Kind, ids: &[&str], site: &str) -> String {
 /// ```
 ///
 /// `hits:` is what lets a porcelain test pay for the endpoints underneath it. Those ids are
-/// validated against `spec/name-lock.toml` by `cargo xtask coverage-check`, so a typo or an
+/// validated against `spec/forgejo/name-lock.toml` by `cargo xtask coverage-check`, so a typo or an
 /// operation renamed by a spec bump fails the gate instead of quietly crediting nothing.
 ///
 /// Lists are bracketed rather than bare-comma-separated on purpose: `macro_rules!` does not

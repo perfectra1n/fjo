@@ -5,20 +5,20 @@
 // in spec/, then run `cargo xtask codegen`. See CONTRIBUTING.md.
 
 //! `user` operations: `g`.
-use forgejo_core::Result;
-use forgejo_core::http::{Accept, ItemStream, PageInfo, Paging, Request, encode};
+use forge_core::Result;
+use forge_core::http::{Accept, ItemStream, PageInfo, Paging, Request, encode};
 impl super::User<'_> {
     /// Get a user
     ///
     /// `GET /users/{username}` — needs the `read:user` token scope.
-    pub async fn get(&self, username: &str) -> Result<forgejo_model::User> {
+    pub async fn get(&self, username: &str) -> Result<forge_model::User> {
         let req = Request::get(format!("/users/{}", encode::seg(username))).scope("read:user");
         self.client.json(req).await
     }
     /// Get the authenticated user
     ///
     /// `GET /user` — needs the `read:user` token scope.
-    pub async fn get_current(&self) -> Result<forgejo_model::User> {
+    pub async fn get_current(&self) -> Result<forge_model::User> {
         let req = Request::get("/user").scope("read:user");
         self.client.json(req).await
     }
@@ -28,36 +28,33 @@ impl super::User<'_> {
     pub async fn get_heatmap_data(
         &self,
         username: &str,
-    ) -> Result<Vec<forgejo_model::UserHeatmapData>> {
+    ) -> Result<Vec<forge_model::UserHeatmapData>> {
         let req =
             Request::get(format!("/users/{}/heatmap", encode::seg(username))).scope("read:user");
         Ok(self
             .client
-            .json::<Option<Vec<forgejo_model::UserHeatmapData>>>(req)
+            .json::<Option<Vec<forge_model::UserHeatmapData>>>(req)
             .await?
             .unwrap_or_default())
     }
     /// Get a hook
     ///
     /// `GET /user/hooks/{id}` — needs the `read:user` token scope.
-    pub async fn get_hook(&self, id: i64) -> Result<forgejo_model::Hook> {
+    pub async fn get_hook(&self, id: i64) -> Result<forge_model::Hook> {
         let req = Request::get(format!("/user/hooks/{}", id)).scope("read:user");
         self.client.json(req).await
     }
     /// Get an OAuth2 application
     ///
     /// `GET /user/applications/oauth2/{id}` — needs the `read:user` token scope.
-    pub async fn get_oauth2_application(
-        &self,
-        id: i64,
-    ) -> Result<forgejo_model::OAuth2Application> {
+    pub async fn get_oauth2_application(&self, id: i64) -> Result<forge_model::OAuth2Application> {
         let req = Request::get(format!("/user/applications/oauth2/{}", id)).scope("read:user");
         self.client.json(req).await
     }
     /// Get quota information for the authenticated user
     ///
     /// `GET /user/quota` — needs the `read:user` token scope.
-    pub async fn get_quota(&self) -> Result<forgejo_model::QuotaInfo> {
+    pub async fn get_quota(&self) -> Result<forge_model::QuotaInfo> {
         let req = Request::get("/user/quota").scope("read:user");
         self.client.json(req).await
     }
@@ -68,7 +65,7 @@ impl super::User<'_> {
     #[deprecated(
         note = "deprecated by the Forgejo API; see the endpoint's documentation for the replacement"
     )]
-    pub async fn get_runner_registration_token(&self) -> Result<forgejo_model::RegistrationToken> {
+    pub async fn get_runner_registration_token(&self) -> Result<forge_model::RegistrationToken> {
         let req = Request::get("/user/actions/runners/registration-token").scope("read:user");
         self.client.json(req).await
     }
@@ -86,7 +83,7 @@ impl super::User<'_> {
     pub fn get_stop_watches(
         &self,
         query: &crate::query::UserGetStopWatchesQuery,
-    ) -> ItemStream<forgejo_model::StopWatch> {
+    ) -> ItemStream<forge_model::StopWatch> {
         let req = crate::stream_request(
             query.apply(Request::get("/user/stopwatches").scope("read:user")),
             "page",
@@ -104,7 +101,7 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserGetStopWatchesQuery,
         paging: Paging,
-    ) -> Result<(Vec<forgejo_model::StopWatch>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::StopWatch>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/user/stopwatches").scope("read:user")),
             paging,
@@ -126,7 +123,7 @@ impl super::User<'_> {
         &self,
         username: &str,
         query: &crate::query::UserGetTokensQuery,
-    ) -> ItemStream<forgejo_model::AccessToken> {
+    ) -> ItemStream<forge_model::AccessToken> {
         let req = crate::stream_request(
             query.apply(
                 Request::get(format!("/users/{}/tokens", encode::seg(username))).scope("read:user"),
@@ -147,7 +144,7 @@ impl super::User<'_> {
         username: &str,
         query: &crate::query::UserGetTokensQuery,
         paging: Paging,
-    ) -> Result<(Vec<forgejo_model::AccessToken>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::AccessToken>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/users/{}/tokens", encode::seg(username))).scope("read:user"),
@@ -159,7 +156,7 @@ impl super::User<'_> {
     /// Get a particular runner that belongs to the user
     ///
     /// `GET /user/actions/runners/{runner_id}` — needs the `read:user` token scope.
-    pub async fn get_user_runner(&self, runner_id: &str) -> Result<forgejo_model::ActionRunner> {
+    pub async fn get_user_runner(&self, runner_id: &str) -> Result<forge_model::ActionRunner> {
         let req = Request::get(format!("/user/actions/runners/{}", encode::seg(runner_id)))
             .scope("read:user");
         self.client.json(req).await
@@ -178,7 +175,7 @@ impl super::User<'_> {
     pub fn get_user_runners(
         &self,
         query: &crate::query::GetUserRunnersQuery,
-    ) -> ItemStream<forgejo_model::ActionRunner> {
+    ) -> ItemStream<forge_model::ActionRunner> {
         let req = crate::stream_request(
             query.apply(Request::get("/user/actions/runners").scope("read:user")),
             "page",
@@ -196,7 +193,7 @@ impl super::User<'_> {
         &self,
         query: &crate::query::GetUserRunnersQuery,
         paging: Paging,
-    ) -> Result<(Vec<forgejo_model::ActionRunner>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::ActionRunner>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/user/actions/runners").scope("read:user")),
             paging,
@@ -206,7 +203,7 @@ impl super::User<'_> {
     /// Get current user's account settings
     ///
     /// `GET /user/settings` — needs the `read:user` token scope.
-    pub async fn get_user_settings(&self) -> Result<forgejo_model::UserSettings> {
+    pub async fn get_user_settings(&self) -> Result<forge_model::UserSettings> {
         let req = Request::get("/user/settings").scope("read:user");
         self.client.json(req).await
     }
@@ -216,7 +213,7 @@ impl super::User<'_> {
     pub async fn get_user_variable(
         &self,
         variablename: &str,
-    ) -> Result<forgejo_model::ActionVariable> {
+    ) -> Result<forge_model::ActionVariable> {
         let req = Request::get(format!("/user/actions/variables/{}", encode::seg(variablename)))
             .scope("read:user");
         self.client.json(req).await
@@ -235,7 +232,7 @@ impl super::User<'_> {
     pub fn get_user_variables_list(
         &self,
         query: &crate::query::GetUserVariablesListQuery,
-    ) -> ItemStream<forgejo_model::ActionVariable> {
+    ) -> ItemStream<forge_model::ActionVariable> {
         let req = crate::stream_request(
             query.apply(Request::get("/user/actions/variables").scope("read:user")),
             "page",
@@ -253,7 +250,7 @@ impl super::User<'_> {
         &self,
         query: &crate::query::GetUserVariablesListQuery,
         paging: Paging,
-    ) -> Result<(Vec<forgejo_model::ActionVariable>, PageInfo)> {
+    ) -> Result<(Vec<forge_model::ActionVariable>, PageInfo)> {
         let req = crate::page_request(
             query.apply(Request::get("/user/actions/variables").scope("read:user")),
             paging,

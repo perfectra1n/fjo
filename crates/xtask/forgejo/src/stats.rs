@@ -1,7 +1,7 @@
 //! `cargo xtask spec-stats` — a self-test of the spec loader.
 //!
 //! This is not a report. Every number below was established by independent inspection of
-//! `spec/forgejo-v16.0.4.json` before any loader existed, and [`Stats::verify`] asserts the
+//! `spec/forgejo/forgejo-v16.0.4.json` before any loader existed, and [`Stats::verify`] asserts the
 //! loader reproduces them. For v17.0.1 they were re-derived by a separate counter that first
 //! reproduced every v16.0.5 figure exactly. **If the numbers disagree, the loader is wrong**, not the
 //! expectations.

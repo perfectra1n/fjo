@@ -60,7 +60,7 @@ pub mod wiki;
 pub mod workflow;
 
 use clap::Subcommand;
-use gitea_core::Result;
+use forge_core::Result;
 
 use crate::global::GlobalOpts;
 

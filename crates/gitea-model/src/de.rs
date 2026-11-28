@@ -25,19 +25,19 @@
 //!   `PullReviewComment` fields because the Go type is `uint64`. Values do not reliably arrive
 //!   as JSON numbers: a large `uint64` may be quoted, and an unset one may be `null`.
 //! - **Timestamps declared `required`.** Optional timestamps go through
-//!   [`gitea_core::types::opt_timestamp`], which maps Go's zero time to `None`. A *required*
+//!   [`forge_core::types::opt_timestamp`], which maps Go's zero time to `None`. A *required*
 //!   timestamp has no `None` to map to, so it needs its own tolerant path rather than a hard
 //!   failure on a value the server is entitled to send.
 //!
 //! The rule both follow: **never fail the request over one field.** A value we cannot use
-//! becomes the zero value plus a note in [`gitea_core::error::compat`], which the binary
+//! becomes the zero value plus a note in [`forge_core::error::compat`], which the binary
 //! drains into one grouped message at exit. Tolerant, but not silent.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
-use gitea_core::error::compat;
-use gitea_core::types::Timestamp;
+use forge_core::error::compat;
+use forge_core::types::Timestamp;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, Visitor};
 
@@ -211,7 +211,7 @@ impl<'de> Visitor<'de> for LenientU64 {
 
 /// Deserializes a non-optional [`Timestamp`], falling back to the epoch.
 ///
-/// The 94 optional timestamps use [`gitea_core::types::opt_timestamp`]; exactly one field in
+/// The 94 optional timestamps use [`forge_core::types::opt_timestamp`]; exactly one field in
 /// v1.27.2 (`EditDeadlineOption.due_date`) is declared `required`, so it has no `None` to fall
 /// back to. It falls back to [`Timestamp::default`] — the epoch, which
 /// [`Timestamp::is_unset`] already reports as unset, so renderers treat it the same way they
@@ -224,7 +224,7 @@ pub fn lenient_timestamp<'de, D>(d: D) -> Result<Timestamp, D::Error>
 where
     D: Deserializer<'de>,
 {
-    Ok(gitea_core::types::opt_timestamp(d)?.unwrap_or_default())
+    Ok(forge_core::types::opt_timestamp(d)?.unwrap_or_default())
 }
 
 #[cfg(test)]
