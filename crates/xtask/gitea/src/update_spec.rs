@@ -1,28 +1,20 @@
-//! `cargo xtask update-spec --version v1.27.2`.
+//! `cargo xtask update-spec --version v16.0.4`.
 //!
-//! Fetches the Gitea Swagger document at a git tag and turns it into a canonical JSON
+//! Fetches the forge's Swagger document at a git tag and turns it into a canonical JSON
 //! document the generator can read.
-//!
-//! ## Two upstream layouts
-//!
-//! Gitea 28 moved the document (see [`crate::spec::Layout`]). Up to 1.27 it is the Go template
-//! described next; from 28 it is `v1-swagger.generated.json`, plain JSON in which the version
-//! and sub-URL are literal sentinels (`0.0.0+GITEA-API-APP-VERSION`, `/GITEA-API-APP-SUBURL/`)
-//! that Gitea's `swaggerJsonServe` swaps at request time. Both sit inside JSON strings, so both
-//! are handled the same way — substitute, then pin — and both get the same "exactly these,
-//! exactly once" guard: [`check_placeholders`] for the template, [`check_sentinels`] for the
-//! generated file. [`check_upstream`] picks the one the text calls for.
 //!
 //! ## Why a Go template can be treated as JSON
 //!
 //! Upstream's spec is `templates/swagger/v1_json.tmpl` — a Go template, not a JSON file. It
 //! happens to parse as valid JSON because its only two placeholders sit *inside* JSON string
-//! values:
+//! values. Forgejo spells them:
 //!
 //! ```text
-//! "version":  "{{.SwaggerAppVer}}"
-//! "basePath": "{{.SwaggerAppSubUrl}}/api/v1"
+//! "version":  "{{AppVer | JSEscape}}"
+//! "basePath": "{{AppSubUrl | JSEscape}}/api/v1"
 //! ```
+//!
+//! and Gitea `{{.SwaggerAppVer}}` and `{{.SwaggerAppSubUrl}}`, in the same two positions.
 //!
 //! That "happens to" is load-bearing and fragile, so [`check_placeholders`] asserts there are
 //! **exactly two** placeholders and that they are exactly those two. A third placeholder — or
@@ -30,11 +22,22 @@
 //! the whole approach needs revisiting. Hard-erroring here is the entire reason we are allowed
 //! to pretend this file is JSON.
 //!
+//! ## Gitea's second upstream layout
+//!
+//! Gitea 28 moved the document (see `crate::spec::Layout`). Up to 1.27 it is the Go template
+//! described above; from 28 it is `v1-swagger.generated.json`, plain JSON in which the version
+//! and sub-URL are literal sentinels (`0.0.0+GITEA-API-APP-VERSION`, `/GITEA-API-APP-SUBURL/`)
+//! that Gitea's `swaggerJsonServe` swaps at request time. Both sit inside JSON strings, so both
+//! are handled the same way — substitute, then pin — and both get the same "exactly these,
+//! exactly once" guard: [`check_placeholders`] for the template, `check_sentinels` for the
+//! generated file. [`check_upstream`] picks the one the text calls for. Forgejo has only the
+//! template.
+//!
 //! ## Why HTTP is `curl`
 //!
 //! `xtask` has no HTTP crate on purpose. Adding `reqwest` to the generator would put a TLS
 //! stack and an async runtime on the critical path of `cargo xtask --help`, to fetch one file
-//! once per Gitea release. Shelling out to `curl` is the right amount of machinery for a
+//! once per forge release. Shelling out to `curl` is the right amount of machinery for a
 //! developer-only tool.
 
 use std::collections::BTreeMap;
@@ -44,18 +47,48 @@ use std::process::Command;
 use serde_json::Value;
 
 use crate::Result;
-use crate::spec::{self, Lock, sha256_hex};
+use crate::forge::{FORGE, FORGE_LOWER, XTASK, XTASK_SRC};
+use crate::spec::{self, EXAMPLE_TAG, Lock, sha256_hex};
+
+/// The template's placeholder for the instance's version, as a literal.
+#[cfg(feature = "forgejo")]
+macro_rules! version_placeholder {
+    () => {
+        "{{AppVer | JSEscape}}"
+    };
+}
+#[cfg(feature = "gitea")]
+macro_rules! version_placeholder {
+    () => {
+        "{{.SwaggerAppVer}}"
+    };
+}
+
+/// The template's placeholder for the instance's sub-URL, as a literal.
+#[cfg(feature = "forgejo")]
+macro_rules! sub_url_placeholder {
+    () => {
+        "{{AppSubUrl | JSEscape}}"
+    };
+}
+#[cfg(feature = "gitea")]
+macro_rules! sub_url_placeholder {
+    () => {
+        "{{.SwaggerAppSubUrl}}"
+    };
+}
 
 /// The only two placeholders the substitution step knows how to handle.
-pub const EXPECTED_PLACEHOLDERS: [&str; 2] = ["{{.SwaggerAppSubUrl}}", "{{.SwaggerAppVer}}"];
+pub const EXPECTED_PLACEHOLDERS: [&str; 2] = [sub_url_placeholder!(), version_placeholder!()];
 
-/// Every Gitea API is mounted here. Upstream writes `{{AppSubUrl}}/api/v1` because a
+/// Every API of the forge is mounted here. Upstream writes `{{AppSubUrl}}/api/v1` because a
 /// self-hosted instance may live under a path prefix; the *client* learns that prefix from the
 /// configured host URL at runtime, so the vendored spec pins the bare API root.
 pub const BASE_PATH: &str = "/api/v1";
 
 /// The generated file's stand-ins for the two template placeholders, exactly as Gitea 28's
 /// `routers/web/swagger_json.go` replaces them.
+#[cfg(feature = "gitea")]
 pub const EXPECTED_SENTINELS: [&str; 2] = ["0.0.0+GITEA-API-APP-VERSION", "/GITEA-API-APP-SUBURL/"];
 
 pub fn run(root: &Path, version: &str, dry_run: bool, verify: bool) -> Result<()> {
@@ -67,7 +100,7 @@ pub fn run(root: &Path, version: &str, dry_run: bool, verify: bool) -> Result<()
     let upstream_sha = sha256_hex(upstream.as_bytes());
     eprintln!("  {} bytes, sha256 {}", upstream.len(), upstream_sha);
 
-    let layout = spec::Layout::for_tag(&tag);
+    let upstream_name = spec::upstream_file_name(&tag);
     check_upstream(&upstream)?;
 
     let json = canonicalize(&upstream, &bare)?;
@@ -77,7 +110,7 @@ pub fn run(root: &Path, version: &str, dry_run: bool, verify: bool) -> Result<()
         tag: tag.clone(),
         version: bare.clone(),
         source: url,
-        upstream: layout.file_name().to_owned(),
+        upstream: upstream_name.to_owned(),
         upstream_sha256: upstream_sha,
         canonical: spec::canonical_name(&bare),
         canonical_sha256: canonical_sha.clone(),
@@ -91,7 +124,7 @@ pub fn run(root: &Path, version: &str, dry_run: bool, verify: bool) -> Result<()
 
     if dry_run {
         eprintln!("dry run: nothing written");
-        eprintln!("  would write {}", spec::spec_dir(root).join(layout.file_name()).display());
+        eprintln!("  would write {}", spec::spec_dir(root).join(upstream_name).display());
         eprintln!("  would write {}", spec::spec_dir(root).join(&lock.canonical).display());
         eprintln!("  would write {}", spec::lock_path(root).display());
         eprintln!("  canonical sha256 {canonical_sha}");
@@ -101,24 +134,21 @@ pub fn run(root: &Path, version: &str, dry_run: bool, verify: bool) -> Result<()
     let dir = spec::spec_dir(root);
     std::fs::create_dir_all(&dir)?;
     let mut wrote = 0;
-    wrote += usize::from(write_if_changed(&dir.join(layout.file_name()), upstream.as_bytes())?);
+    wrote += usize::from(write_if_changed(&dir.join(upstream_name), upstream.as_bytes())?);
     // A bump across the Gitea 28 move leaves the other layout's file behind, unreferenced by
     // lock.toml — remove it, as `remove_stale_canonicals` does for the canonical JSON.
+    #[cfg(feature = "gitea")]
     for other in [spec::Layout::Template, spec::Layout::Generated] {
         let stale = dir.join(other.file_name());
-        if other != layout && stale.exists() {
+        if other.file_name() != upstream_name && stale.exists() {
             std::fs::remove_file(&stale)?;
-            eprintln!(
-                "  removed:   {} (upstream moved to {})",
-                stale.display(),
-                layout.file_name()
-            );
+            eprintln!("  removed:   {} (upstream moved to {upstream_name})", stale.display());
         }
     }
     wrote += usize::from(write_if_changed(&dir.join(&lock.canonical), json.as_bytes())?);
 
     let lock_text = format!(
-        "# @generated by `cargo xtask update-spec`. DO NOT EDIT.\n\
+        "# @generated by `{XTASK} update-spec`. DO NOT EDIT.\n\
          #\n\
          # `upstream_sha256` proves what we fetched; `canonical_sha256` proves what the\n\
          # generator read and is the value stamped into every generated file's header.\n\n{}",
@@ -133,22 +163,20 @@ pub fn run(root: &Path, version: &str, dry_run: bool, verify: bool) -> Result<()
         eprintln!("spec/ is already at {} — nothing to do", lock.tag);
     } else {
         eprintln!("wrote {wrote} file(s) under spec/ for {}", lock.tag);
-        eprintln!("  next: cargo xtask codegen --check-names");
+        eprintln!("  next: {XTASK} codegen --check-names");
     }
     if !verify {
         // The expected counts in stats.rs are for ONE version, so on a bump `verify` fails
         // by design until a human re-derives them. The spec-drift workflow passes
         // --no-verify to get the files written and leaves that step in the PR checklist;
         // the counts it printed above are the input to it.
-        eprintln!(
-            "note: --no-verify given; update the expected counts in crates/xtask/src/stats.rs"
-        );
+        eprintln!("note: --no-verify given; update the expected counts in {XTASK_SRC}/stats.rs");
         return Ok(());
     }
     stats.verify(&bare)
 }
 
-/// Deletes every `gitea-v*.json` under `dir` other than `keep`, returning what it removed.
+/// Deletes every `<forge>-v*.json` under `dir` other than `keep`, returning what it removed.
 ///
 /// `lock.toml` names exactly one canonical file, and [`crate::spec::load`] reads only that
 /// one, so a previous version's file is dead weight — 850 KB of it — that a reader has to
@@ -158,7 +186,10 @@ fn remove_stale_canonicals(dir: &Path, keep: &str) -> Result<Vec<std::path::Path
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        if name.starts_with("gitea-v") && name.ends_with(".json") && name != keep {
+        if name.starts_with(concat!(forge_lower!(), "-v"))
+            && name.ends_with(".json")
+            && name != keep
+        {
             std::fs::remove_file(&path)?;
             removed.push(path);
         }
@@ -167,15 +198,17 @@ fn remove_stale_canonicals(dir: &Path, keep: &str) -> Result<Vec<std::path::Path
     Ok(removed)
 }
 
-/// Accepts `v1.27.2` or `1.27.2` and returns `(tag, bare)`.
+/// Accepts `v16.0.4` or `16.0.4` and returns `(tag, bare)`.
 fn normalize_version(v: &str) -> Result<(String, String)> {
     let v = v.trim();
     if v.is_empty() {
-        bail!("--version is empty; expected something like v1.27.2");
+        bail!("--version is empty; expected something like {EXAMPLE_TAG}");
     }
     let bare = v.strip_prefix('v').unwrap_or(v);
     if !bare.starts_with(|c: char| c.is_ascii_digit()) {
-        bail!("--version {v:?} does not look like a Gitea release tag (expected e.g. v1.27.2)");
+        bail!(
+            "--version {v:?} does not look like a {FORGE} release tag (expected e.g. {EXAMPLE_TAG})"
+        );
     }
     Ok((format!("v{bare}"), bare.to_owned()))
 }
@@ -197,7 +230,7 @@ pub(crate) fn fetch(url: &str) -> Result<String> {
             format!(
                 "could not run curl: {e}\n  \
                  xtask deliberately has no HTTP client of its own; install curl or download \
-                 {url} by hand into spec/"
+                 {url} by hand into spec/{FORGE_LOWER}/"
             )
         })?;
 
@@ -276,6 +309,7 @@ pub fn check_placeholders(s: &str) -> Result<()> {
 /// Same reasoning as [`check_placeholders`]. A sentinel that vanished means the version or
 /// sub-URL is now spelled some other way, and one that appears twice means upstream substitutes
 /// in a second position — either way the substitution below would be silently incomplete.
+#[cfg(feature = "gitea")]
 pub fn check_sentinels(s: &str) -> Result<()> {
     for sentinel in EXPECTED_SENTINELS {
         let n = s.matches(sentinel).count();
@@ -291,29 +325,40 @@ pub fn check_sentinels(s: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether text is in either upstream layout, and passes that layout's guard.
+/// Whether text is an upstream document, and passes the guard for its layout.
 ///
-/// Template placeholders mean the 1.x layout, sentinels the 28.x one. Text with neither is not
-/// an upstream document at all (it may be canonical JSON, which `spec-diff --file` accepts on
-/// purpose), so that is an error here and the caller decides whether to tolerate it.
+/// Forgejo has one layout, the template. For Gitea, template placeholders mean the 1.x layout
+/// and sentinels the 28.x one; text with neither is not an upstream document at all (it may be
+/// canonical JSON, which `spec-diff --file` accepts on purpose), so that is an error here and
+/// the caller decides whether to tolerate it.
 pub fn check_upstream(s: &str) -> Result<()> {
-    if !find_placeholders(s).is_empty() {
-        return check_placeholders(s);
+    #[cfg(feature = "forgejo")]
+    {
+        check_placeholders(s)
     }
-    if EXPECTED_SENTINELS.iter().any(|x| s.contains(x)) {
-        return check_sentinels(s);
+    #[cfg(feature = "gitea")]
+    {
+        if !find_placeholders(s).is_empty() {
+            return check_placeholders(s);
+        }
+        if EXPECTED_SENTINELS.iter().any(|x| s.contains(x)) {
+            return check_sentinels(s);
+        }
+        bail!(
+            "the upstream document has neither the Go-template placeholders ({}) nor Gitea 28's \
+             sentinels ({}); its layout has changed again",
+            EXPECTED_PLACEHOLDERS.join(", "),
+            EXPECTED_SENTINELS.join(", "),
+        )
     }
-    bail!(
-        "the upstream document has neither the Go-template placeholders ({}) nor Gitea 28's \
-         sentinels ({}); its layout has changed again",
-        EXPECTED_PLACEHOLDERS.join(", "),
-        EXPECTED_SENTINELS.join(", "),
-    )
 }
 
-/// Whether text is an upstream document (either layout) rather than canonical JSON.
+/// Whether text is an upstream document (in any layout) rather than canonical JSON.
 pub fn is_upstream(s: &str) -> bool {
-    !find_placeholders(s).is_empty() || EXPECTED_SENTINELS.iter().any(|x| s.contains(x))
+    let upstream = !find_placeholders(s).is_empty();
+    #[cfg(feature = "gitea")]
+    let upstream = upstream || EXPECTED_SENTINELS.iter().any(|x| s.contains(x));
+    upstream
 }
 
 /// Substitutes the placeholders, pins `info.version` and `basePath`, and re-serializes with
@@ -326,13 +371,13 @@ pub fn canonicalize(template: &str, version: &str) -> Result<String> {
     // Substituting `AppSubUrl` with the empty string already yields `/api/v1`; we overwrite
     // `basePath` explicitly below anyway, so the substitution only has to make the document
     // parse.
+    let substituted =
+        template.replace(version_placeholder!(), version).replace(sub_url_placeholder!(), "");
     // Gitea 28's sentinels are swapped the way its own `swaggerJsonServe` does it: the version
     // for the version, and the sub-URL (with its trailing slash) for a bare `/`.
-    let substituted = template
-        .replace("{{.SwaggerAppVer}}", version)
-        .replace("{{.SwaggerAppSubUrl}}", "")
-        .replace(EXPECTED_SENTINELS[0], version)
-        .replace(EXPECTED_SENTINELS[1], "/");
+    #[cfg(feature = "gitea")]
+    let substituted =
+        substituted.replace(EXPECTED_SENTINELS[0], version).replace(EXPECTED_SENTINELS[1], "/");
 
     let mut value: Value = serde_json::from_str(&substituted).map_err(|e| {
         format!(
@@ -393,8 +438,15 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<bool> {
 mod tests {
     use super::*;
 
-    const TWO: &str = r#"{"info":{"version":"{{.SwaggerAppVer}}"},
-                          "basePath":"{{.SwaggerAppSubUrl}}/api/v1"}"#;
+    /// A template in this forge's spelling: both placeholders, each once.
+    const TWO: &str = concat!(
+        r#"{"info":{"version":""#,
+        version_placeholder!(),
+        r#""},
+            "basePath":""#,
+        sub_url_placeholder!(),
+        r#"/api/v1"}"#
+    );
 
     #[test]
     fn accepts_exactly_the_two_known_placeholders() {
@@ -414,14 +466,16 @@ mod tests {
 
     #[test]
     fn rejects_a_repeated_known_placeholder() {
-        let dup = format!("{TWO} {{{{.SwaggerAppVer}}}}");
+        let dup = format!("{TWO} {}", version_placeholder!());
         assert!(check_placeholders(&dup).is_err());
     }
 
     /// The shape of Gitea 28's `v1-swagger.generated.json`, sentinels and all.
+    #[cfg(feature = "gitea")]
     const GENERATED: &str = r#"{"info":{"version":"0.0.0+GITEA-API-APP-VERSION"},
                                 "basePath":"/GITEA-API-APP-SUBURL/api/v1","paths":{}}"#;
 
+    #[cfg(feature = "gitea")]
     #[test]
     fn the_gitea_28_generated_file_passes_its_guard_and_canonicalizes() {
         check_upstream(GENERATED).unwrap();
@@ -432,6 +486,7 @@ mod tests {
         assert!(!out.contains("GITEA-API-APP"), "{out}");
     }
 
+    #[cfg(feature = "gitea")]
     #[test]
     fn a_missing_or_repeated_sentinel_is_refused() {
         let missing = GENERATED.replace("/GITEA-API-APP-SUBURL/api/v1", "/api/v1");
@@ -440,6 +495,7 @@ mod tests {
         assert!(check_upstream(&twice).is_err());
     }
 
+    #[cfg(feature = "gitea")]
     #[test]
     fn a_document_in_neither_layout_is_refused() {
         let err = check_upstream(r#"{"info":{"version":"1"}}"#).unwrap_err().to_string();
@@ -454,10 +510,16 @@ mod tests {
         // would see upstream's order and generated code would move whenever upstream
         // reshuffled a struct.
         let out = canonicalize(
-            r#"{"swagger":"2.0","info":{"version":"{{.SwaggerAppVer}}","title":"t"},
-                "basePath":"{{.SwaggerAppSubUrl}}/api/v1",
-                "definitions":{"Zed":{"type":"object"},"Alpha":{"type":"object"}}}"#,
-            "1.27.2",
+            concat!(
+                r#"{"swagger":"2.0","info":{"version":""#,
+                version_placeholder!(),
+                r#"","title":"t"},
+                "basePath":""#,
+                sub_url_placeholder!(),
+                r#"/api/v1",
+                "definitions":{"Zed":{"type":"object"},"Alpha":{"type":"object"}}}"#
+            ),
+            "16.0.4",
         )
         .unwrap();
         let alpha = out.find("\"Alpha\"").unwrap();
@@ -468,9 +530,9 @@ mod tests {
 
     #[test]
     fn canonicalize_pins_version_and_base_path() {
-        let out = canonicalize(TWO, "1.27.2").unwrap();
+        let out = canonicalize(TWO, "16.0.4").unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["info"]["version"], "1.27.2");
+        assert_eq!(v["info"]["version"], "16.0.4");
         // Not `{{AppSubUrl}}/api/v1`, and not an instance's subpath either: the runtime owns
         // the prefix.
         assert_eq!(v["basePath"], "/api/v1");
@@ -478,7 +540,7 @@ mod tests {
 
     #[test]
     fn canonicalize_indents_with_two_spaces_and_ends_with_a_newline() {
-        let out = canonicalize(TWO, "1.27.2").unwrap();
+        let out = canonicalize(TWO, "16.0.4").unwrap();
         assert!(out.contains("\n  \""), "expected two-space indent:\n{out}");
         assert!(out.ends_with('\n'));
     }
@@ -488,9 +550,15 @@ mod tests {
         // Sorting an `enum` array would reorder generated open-enum variants for no reason,
         // and sorting `required` would be a meaningless diff.
         let out = canonicalize(
-            r#"{"info":{"version":"{{.SwaggerAppVer}}"},
-                "basePath":"{{.SwaggerAppSubUrl}}/api/v1",
-                "x":{"enum":["zebra","apple"]}}"#,
+            concat!(
+                r#"{"info":{"version":""#,
+                version_placeholder!(),
+                r#""},
+                "basePath":""#,
+                sub_url_placeholder!(),
+                r#"/api/v1",
+                "x":{"enum":["zebra","apple"]}}"#
+            ),
             "1.0.0",
         )
         .unwrap();
@@ -499,27 +567,28 @@ mod tests {
 
     #[test]
     fn stale_canonical_files_are_removed_but_the_current_one_and_the_rest_are_kept() {
-        // A bump from v1.27.2 to v1.27.3 writes gitea-v1.27.3.json; without this, the
-        // v1.27.2 file lingers next to it, unreferenced by lock.toml, and the next reader
+        // A bump from v16.0.4 to v16.0.5 writes <forge>-v16.0.5.json; without this, the
+        // v16.0.4 file lingers next to it, unreferenced by lock.toml, and the next reader
         // has two "vendored specs" to choose between.
         let dir = tempfile::tempdir().unwrap();
-        for name in ["gitea-v1.27.2.json", "gitea-v1.27.3.json", "v1_json.tmpl", "lock.toml"] {
+        let (old, new) = (spec::canonical_name("16.0.4"), spec::canonical_name("16.0.5"));
+        for name in [old.as_str(), new.as_str(), "v1_json.tmpl", "lock.toml"] {
             std::fs::write(dir.path().join(name), "x").unwrap();
         }
-        let removed = remove_stale_canonicals(dir.path(), "gitea-v1.27.3.json").unwrap();
-        assert_eq!(removed, vec![dir.path().join("gitea-v1.27.2.json")]);
+        let removed = remove_stale_canonicals(dir.path(), &new).unwrap();
+        assert_eq!(removed, vec![dir.path().join(&old)]);
         let mut left: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
-        assert_eq!(left, ["gitea-v1.27.3.json", "lock.toml", "v1_json.tmpl"]);
+        assert_eq!(left, [new.as_str(), "lock.toml", "v1_json.tmpl"]);
     }
 
     #[test]
     fn version_accepts_bare_or_prefixed() {
-        assert_eq!(normalize_version("v1.27.2").unwrap(), ("v1.27.2".into(), "1.27.2".into()));
-        assert_eq!(normalize_version("1.27.2").unwrap(), ("v1.27.2".into(), "1.27.2".into()));
+        assert_eq!(normalize_version("v16.0.4").unwrap(), ("v16.0.4".into(), "16.0.4".into()));
+        assert_eq!(normalize_version("16.0.4").unwrap(), ("v16.0.4".into(), "16.0.4".into()));
         assert!(normalize_version("main").is_err());
     }
 }

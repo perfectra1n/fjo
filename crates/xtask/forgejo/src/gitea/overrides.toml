@@ -5,7 +5,7 @@
 #
 # Adding an entry here is a *naming* decision with user-visible consequences: it changes a
 # command in `spec/gitea/name-lock.toml`, which is a versioned contract. Renaming an existing entry
-# therefore requires `cargo xtask codegen --accept-renames` and shows up in the changelog.
+# therefore requires `cargo xtask-gea codegen --accept-renames` and shows up in the changelog.
 
 # NOTE ON ORDERING: TOML puts every bare key after a `[table]` header *inside* that table,
 # so the two top-level lists have to come before the first section. Moving them below one

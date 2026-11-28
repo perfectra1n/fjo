@@ -1,4 +1,4 @@
-//! `xtask` — the fjo generator and repository tooling.
+//! `xtask` — the generator and repository tooling for `fjo` (Forgejo) and `gea` (Gitea).
 //!
 //! Never a dependency of the binary. Everything here runs on a developer's machine or in CI,
 //! which is why it is allowed to shell out to `curl` instead of pulling an HTTP stack into the
@@ -7,8 +7,8 @@
 //! The pipeline this crate implements, in order:
 //!
 //! ```text
-//! upstream v1_json.tmpl ──update-spec──> spec/forgejo/forgejo-vX.json ──lower──> Ir ──emit──> code
-//!                                             + spec/forgejo/lock.toml              + spec/forgejo/name-lock.toml
+//! upstream spec ──update-spec──> spec/<forge>/<forge>-vX.json ──lower──> Ir ──emit──> code
+//!                                + spec/<forge>/lock.toml               + spec/<forge>/name-lock.toml
 //! ```
 //!
 //! Two invariants make the rest of the project safe to build on:
@@ -17,7 +17,7 @@
 //!    numbers were established by independent inspection of the spec. If the loader
 //!    disagrees, the loader is wrong — and finding that out here is far cheaper than finding
 //!    it out after 42k lines of generated code have been shaped by a miscount.
-//! 2. **`spec/forgejo/name-lock.toml` makes every command name a versioned contract.** A spec bump
+//! 2. **`spec/<forge>/name-lock.toml` makes every command name a versioned contract.** A spec bump
 //!    that would rename a command is a hard error until a human passes `--accept-renames`,
 //!    because the alternative is silently breaking every script our users have written.
 #![forbid(unsafe_code)]
@@ -43,6 +43,9 @@ compile_error!("the `forgejo` and `gitea` features are mutually exclusive: enabl
 #[cfg(not(any(feature = "forgejo", feature = "gitea")))]
 compile_error!("enable exactly one of the `forgejo` and `gitea` features");
 
+#[macro_use]
+mod forge;
+
 mod coverage;
 mod emit;
 mod ir;
@@ -60,8 +63,10 @@ use std::process::ExitCode;
 
 use clap::{ArgAction, Args, Parser, Subcommand};
 
+use crate::forge::XTASK;
+
 /// Errors here only ever reach a developer's terminal, so a boxed message beats a taxonomy.
-/// `forgejo-core`'s [`Error`](../forge_core/error/struct.Error.html) exists because *users*
+/// `forge_core`'s [`Error`](../forge_core/error/struct.Error.html) exists because *users*
 /// need remedies; `xtask` failures are read by whoever just ran the command.
 pub type Result<T, E = Box<dyn std::error::Error + Send + Sync>> = std::result::Result<T, E>;
 
@@ -74,12 +79,16 @@ pub fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(3)
-        .expect("crates/xtask/forgejo is three levels below the workspace root")
+        .expect(concat!(
+            "crates/xtask/",
+            forge_lower!(),
+            " is three levels below the workspace root"
+        ))
         .to_path_buf()
 }
 
 #[derive(Parser)]
-#[command(name = "xtask", about = "fjo generator and repository tooling", version)]
+#[command(name = "xtask", about = concat!(tool!(), " generator and repository tooling"), version)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -87,9 +96,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Vendor the Forgejo Swagger spec at a git tag into `spec/`.
+    #[command(about = concat!("Vendor the ", forge!(), " Swagger spec at a git tag into `spec/`"))]
     UpdateSpec {
-        /// Forgejo tag, e.g. `v16.0.4`. A bare `16.0.4` is accepted too.
+        #[cfg_attr(
+            feature = "forgejo",
+            doc = " Forgejo tag, e.g. `v16.0.4`. A bare `16.0.4` is accepted too."
+        )]
+        #[cfg_attr(
+            feature = "gitea",
+            doc = " Gitea tag, e.g. `v1.27.2`. A bare `1.27.2` is accepted too."
+        )]
         #[arg(long)]
         version: String,
         /// Fetch, check and canonicalize, but write nothing. Prints what would change.
@@ -106,7 +122,14 @@ enum Cmd {
     ///
     /// The right-hand side is the required `--tag`/`--branch`/`--file`. The left-hand side is
     /// the vendored spec unless a `--baseline-*` moves it: `--baseline-tag <latest> --branch
-    /// forgejo` reports what upstream has on its development branch and in no release yet.
+    #[cfg_attr(
+        feature = "forgejo",
+        doc = " forgejo` reports what upstream has on its development branch and in no release yet."
+    )]
+    #[cfg_attr(
+        feature = "gitea",
+        doc = " gitea` reports what upstream has on its development branch and in no release yet."
+    )]
     ///
     /// Exit status is 0 when the two agree, 3 when they differ, 1 on error — so
     /// `.github/workflows/spec-drift.yaml` can branch on drift without parsing the report.
@@ -138,13 +161,24 @@ enum Cmd {
         /// which is the whole reason 42k lines of generated code can be trusted.
         #[arg(long, action = ArgAction::SetTrue)]
         check: bool,
-        /// Assert the naming invariants: 512 unique `(module, fn)` and `(group, command)`.
+        #[cfg_attr(
+            feature = "forgejo",
+            doc = " Assert the naming invariants: 512 unique `(module, fn)` and `(group, command)`."
+        )]
+        #[cfg_attr(
+            feature = "gitea",
+            doc = " Assert the naming invariants: 506 unique `(module, fn)` and `(group, command)`."
+        )]
         #[arg(long, action = ArgAction::SetTrue)]
         check_names: bool,
         /// Pretty-print the whole IR to stdout.
         #[arg(long, action = ArgAction::SetTrue)]
         dump_ir: bool,
-        /// Rewrite `spec/forgejo/name-lock.toml` for renamed commands, printing a CHANGELOG-ready diff.
+        #[arg(help = concat!(
+                "Rewrite `spec/",
+                forge_lower!(),
+                "/name-lock.toml` for renamed commands, printing a CHANGELOG-ready diff"
+            ))]
         #[arg(long, action = ArgAction::SetTrue)]
         accept_renames: bool,
         /// Allow operations that disappeared upstream to be dropped from the name lock.
@@ -154,11 +188,29 @@ enum Cmd {
 
     /// Ratchet: how much of the command surface the test suites actually drove.
     ///
-    /// Reads the journals the suites write (see crates/itest/forgejo/src/coverage.rs) and compares
-    /// them against spec/forgejo/name-lock.toml and the porcelain inventory. The contract plane is a
+    #[cfg_attr(
+        feature = "forgejo",
+        doc = " Reads the journals the suites write (see crates/itest/forgejo/src/coverage.rs) and compares"
+    )]
+    #[cfg_attr(
+        feature = "gitea",
+        doc = " Reads the journals the suites write (see crates/itest/gitea/src/coverage.rs) and compares"
+    )]
+    #[cfg_attr(
+        feature = "forgejo",
+        doc = " them against spec/forgejo/name-lock.toml and the porcelain inventory. The contract plane is a"
+    )]
+    #[cfg_attr(
+        feature = "gitea",
+        doc = " them against spec/gitea/name-lock.toml and the porcelain inventory. The contract plane is a"
+    )]
     /// hard failure at one gap; the live planes are count budgets that drain.
     CoverageCheck {
-        /// Journal directory. Defaults to target/fjo-coverage under the workspace root.
+        #[arg(help = concat!(
+                "Journal directory. Defaults to target/",
+                tool!(),
+                "-coverage under the workspace root"
+            ))]
         #[arg(long)]
         dir: Option<PathBuf>,
         /// Ceiling on live raw operations still untested.
@@ -172,15 +224,19 @@ enum Cmd {
         list: bool,
     },
 
-    /// Run the integration suite against a real Forgejo, booting one in Docker if needed.
+    #[command(about = concat!(
+            "Run the integration suite against a real ",
+            forge!(),
+            ", booting one in Docker if needed"
+        ))]
     Itest {
         /// Leave the container running afterwards for inspection.
         #[arg(long, action = ArgAction::SetTrue)]
         keep: bool,
-        /// Use a different Forgejo image than the vendored spec targets.
+        #[arg(help = concat!("Use a different ", forge!(), " image than the vendored spec targets"))]
         #[arg(long)]
         image: Option<String>,
-        /// Permit a skip when no Forgejo is reachable. CI must never pass this.
+        #[arg(help = concat!("Permit a skip when no ", forge!(), " is reachable. CI must never pass this"))]
         #[arg(long, action = ArgAction::SetTrue)]
         allow_skip: bool,
         /// Only run tests whose name contains this.
@@ -196,10 +252,17 @@ enum Cmd {
 #[derive(Args)]
 #[group(required = true, multiple = false)]
 struct SpecDiffSource {
-    /// A Forgejo release tag, e.g. `v16.0.5`.
+    #[cfg_attr(feature = "forgejo", doc = " A Forgejo release tag, e.g. `v16.0.5`.")]
+    #[cfg_attr(feature = "gitea", doc = " A Gitea release tag, e.g. `v1.27.3`.")]
     #[arg(long)]
     tag: Option<String>,
-    /// A Forgejo branch, e.g. `forgejo` (upstream's development branch).
+    #[arg(help = concat!(
+            "A ",
+            forge!(),
+            " branch, e.g. `",
+            forge_lower!(),
+            "` (upstream's development branch)"
+        ))]
     #[arg(long)]
     branch: Option<String>,
     /// A `v1_json.tmpl` or canonical JSON file already on disk.
@@ -209,7 +272,7 @@ struct SpecDiffSource {
 
 /// Moves the left-hand side of `spec-diff` off the vendored spec. Optional; at most one.
 ///
-/// `--baseline-tag <latest> --branch forgejo` is the comparison that separates "upstream has
+/// `--baseline-tag <latest> --branch <development branch>` is the comparison that separates "upstream has
 /// released this, take the bump" from "upstream is only thinking about this, wait".
 #[derive(Args)]
 #[group(required = false, multiple = false)]
@@ -350,7 +413,7 @@ fn run_unit(root: &Path, cmd: Cmd) -> Result<()> {
                 }
                 bail!(
                     "the committed generated tree does not match the spec.\n\
-                     Run `cargo xtask codegen` and commit the result.\n\
+                     Run `{XTASK} codegen` and commit the result.\n\
                      Edit the generator, not files under src/generated/. See CONTRIBUTING.md."
                 );
             }

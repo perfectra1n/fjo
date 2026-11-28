@@ -1,9 +1,9 @@
-//! The `models` emitter: [`Ir::models`] → `crates/gitea-model/src/generated/**`.
+//! The `models` emitter: [`Ir::models`] → `crates/<forge>-model/src/generated/**`.
 //!
 //! ## One type per file
 //!
 //! 244 files of 20–120 lines rather than one 9,000-line module. The point is `git log
-//! crates/gitea-model/src/generated/models/pull_request.rs`: when a spec bump adds a field to
+//! crates/<forge>-model/src/generated/models/pull_request.rs`: when a spec bump adds a field to
 //! `PullRequest`, the diff is three lines in a file whose whole history is about `PullRequest`.
 //! In a single module the same change is three lines lost inside a file whose blame is useless
 //! and whose diff review is a scroll.
@@ -26,7 +26,7 @@
 //! - `#[serde(default)]` means `{}` deserializes, and a server that *stops* sending a field we
 //!   marked `Required` degrades to a zero value instead of failing the command. Only 39 of 246
 //!   definitions declare `required` at all, so the spec's `required` is advisory here.
-//! - No `deny_unknown_fields` means a newer Gitea adding a field is invisible to us rather
+//! - No `deny_unknown_fields` means a newer Forgejo adding a field is invisible to us rather
 //!   than fatal.
 //!
 //! On top of that, five deserializers exist purely to absorb Go's marshalling habits:
@@ -35,7 +35,7 @@
 //! because `json.Marshal` renders a nil *pointer*, a nil slice and a nil map all as `null`.
 //! `{"assignees": null}` is the *normal* wire form of an unassigned issue, and
 //! `{"merge_commit_sha": null}` the normal wire form of an open pull request; a derived
-//! `Vec<User>` rejects the first and a derived `String` the second. Gitea uses `*string`,
+//! `Vec<User>` rejects the first and a derived `String` the second. Forgejo uses `*string`,
 //! `*int64` and `*bool` for optional scalars throughout and the specification records none of
 //! it, so the tolerant path goes on **every** plain field rather than on the ones we have
 //! watched fail.
@@ -47,12 +47,13 @@ use quote::quote;
 
 use super::{GeneratedFile, render};
 use crate::Result;
+use crate::forge::{FORGE, FORGE_LOWER, OVERRIDES_PATH};
 use crate::ir::doc::Doc;
 use crate::ir::types::{Presence, RustType};
 use crate::ir::{Field, Ir, Model, ModelKind, OpenEnum};
 
 /// The tree this emitter owns, workspace-relative.
-const ROOT: &str = "crates/gitea-model/src/generated";
+const ROOT: &str = super::MODEL_ROOT;
 
 /// Names this emitter imports into model files. A generated type spelled the same way would
 /// shadow the import and produce an error pointing at a `use` line nobody wrote, so
@@ -155,7 +156,7 @@ impl<'a> Ctx<'a> {
                     m.wire
                 )
             }
-            _ => format!(" `{}`, as declared in the Gitea API specification.", m.wire),
+            _ => format!(" `{}`, as declared in the {FORGE} API specification.", m.wire),
         };
         let imports =
             needs.imports(matches!(m.kind, ModelKind::Struct(_) | ModelKind::OneOrMany(_)));
@@ -179,7 +180,7 @@ impl<'a> Ctx<'a> {
     /// input serde can hand it**, including an empty object. So `One` is not "the object arm";
     /// it is a catch-all that swallows whatever `Many` rejected and yields an all-default value.
     ///
-    /// That is exactly how `gea workflow list` came to print nothing, with exit 0, for a
+    /// That is exactly how `fjo workflow list` came to print nothing, with exit 0, for a
     /// repository that has `ci.yml`: the real directory array failed `Many` on four `null`
     /// fields, matched `One` instead, produced an entry with `name: ""` and `type: ""`, and the
     /// `type == "file"` filter dropped it. A wrong answer delivered as a success.
@@ -343,7 +344,7 @@ impl<'a> Ctx<'a> {
             #doc
             #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
             // `default` so `{}` deserializes and a server that drops a field degrades to a zero
-            // value. Deliberately no `deny_unknown_fields`: a newer Gitea adding a field must
+            // value. Deliberately no `deny_unknown_fields`: a newer Forgejo adding a field must
             // not turn every request into a decode error.
             #[serde(default)]
             pub struct #name {
@@ -380,14 +381,7 @@ impl<'a> Ctx<'a> {
         let serde = (!args.is_empty()).then(|| quote! { #[serde(#(#args),*)] });
 
         let doc = doc_attrs(&f.doc);
-        let deprecated = f.deprecated.then(|| {
-            quote! {
-                #[deprecated(
-                    note = "marked deprecated by the Gitea API specification; \
-                            it is still deserialized, but do not build on it"
-                )]
-            }
-        });
+        let deprecated = f.deprecated.then(deprecated_field_attr);
 
         Ok(quote! {
             #doc
@@ -488,7 +482,11 @@ impl<'a> Ctx<'a> {
             "//! Each of these is a string that the specification — or `overrides.toml`, for the\n",
             "//! six Go named string types whose values the spec omits — lists known values for.\n",
             "//! They are *open*: an unlisted value deserializes into `Unknown` and re-serializes\n",
-            "//! verbatim, so pointing `gea` at a newer Gitea cannot turn a listing into a\n",
+            "//! verbatim, so pointing `",
+            tool!(),
+            "` at a newer ",
+            forge!(),
+            " cannot turn a listing into a\n",
             "//! decode error. See `crate::open_enum` for the four properties that buys.\n",
         ));
 
@@ -507,7 +505,7 @@ impl<'a> Ctx<'a> {
         if e.variants.is_empty() {
             bail!(
                 "has no known values, so there is no `default` variant to name. Add its values \
-                 under `[enum_values]` in crates/xtask/src/overrides.toml (the list may be \
+                 under `[enum_values]` in {OVERRIDES_PATH} (the list may be \
                  incomplete — an open enum accepts anything)."
             );
         }
@@ -519,7 +517,7 @@ impl<'a> Ctx<'a> {
             bail!(
                 "lists the value {:?}, which mangles to the variant `Unknown` — the same name \
                  `open_enum!` gives its catch-all arm. Remove it from `[enum_values]` in \
-                 crates/xtask/src/overrides.toml; the open-enum arm already covers it and \
+                 {OVERRIDES_PATH}; the open-enum arm already covers it and \
                  round-trips it verbatim.",
                 v.wire
             );
@@ -564,11 +562,12 @@ impl<'a> Ctx<'a> {
             })
             .collect();
 
+        let path_doc = concat!(" `", forge_lower!(), "_model::PullRequest` is the path to use.");
         quote! {
             #![doc = " One module per type, so that `git log` on a model is about that model."]
             #![doc = ""]
             #![doc = " Everything here is re-exported from the crate root;"]
-            #![doc = " `gitea_model::PullRequest` is the path to use."]
+            #![doc = #path_doc]
 
             #(#mods)*
         }
@@ -598,10 +597,16 @@ impl<'a> Ctx<'a> {
             })
             .collect();
 
+        let about = concat!(" Generated types for the ", forge!(), " API.");
+        let flat_doc = concat!(
+            " Everything is re-exported flat, so `",
+            forge_lower!(),
+            "_model::PullRequest` works and"
+        );
         quote! {
-            #![doc = " Generated types for the Gitea API."]
+            #![doc = #about]
             #![doc = ""]
-            #![doc = " Everything is re-exported flat, so `gitea_model::PullRequest` works and"]
+            #![doc = #flat_doc]
             #![doc = " the module layout stays an implementation detail. The `pub use` lines are"]
             #![doc = " explicit rather than a glob so that a spec bump adding a type shows up as a"]
             #![doc = " line in the diff."]
@@ -630,9 +635,35 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// The attribute a field the spec marks deprecated carries.
+///
+/// Written out once per forge rather than with the name spliced in: `quote!` copies the
+/// literal into the output exactly as it is spelled here, line continuation included, and a
+/// string built at run time would be re-spelled on one line.
+#[cfg(feature = "forgejo")]
+fn deprecated_field_attr() -> TokenStream {
+    quote! {
+        #[deprecated(
+            note = "marked deprecated by the Forgejo API specification; \
+                            it is still deserialized, but do not build on it"
+        )]
+    }
+}
+
+/// The attribute a field the spec marks deprecated carries.
+#[cfg(feature = "gitea")]
+fn deprecated_field_attr() -> TokenStream {
+    quote! {
+        #[deprecated(
+            note = "marked deprecated by the Gitea API specification; \
+                            it is still deserialized, but do not build on it"
+        )]
+    }
+}
+
 /// Which `deserialize_with` a field needs, if any.
 ///
-/// Every entry here exists because Gitea is written in Go and Go's `encoding/json` has habits
+/// Every entry here exists because Forgejo is written in Go and Go's `encoding/json` has habits
 /// that a strict deserializer rejects. The unifying one is `null`: Go marshals a nil pointer, a
 /// nil slice and a nil map all as `null`, the specification records none of the three, and
 /// `#[serde(default)]` covers an *absent* key rather than an explicit `null`. So every plain
@@ -640,7 +671,7 @@ impl<'a> Ctx<'a> {
 /// caught sending `null` for, because the spec gives no signal which those are.
 fn deserialize_with(ty: &RustType, presence: Presence) -> Result<Option<&'static str>> {
     match (ty, presence) {
-        // Go's zero time, `"0001-01-01T00:00:00Z"`, is what Gitea sends for an unset
+        // Go's zero time, `"0001-01-01T00:00:00Z"`, is what Forgejo sends for an unset
         // `merged_at`. Parsed literally it renders as "2025 years ago" in a table.
         (RustType::Timestamp, Presence::Optional | Presence::OptionalBoxed) => {
             Ok(Some("forge_core::types::opt_timestamp"))
@@ -655,7 +686,7 @@ fn deserialize_with(ty: &RustType, presence: Presence) -> Result<Option<&'static
         }
         (RustType::U64, Presence::Optional | Presence::OptionalBoxed) => bail!(
             "an `Option<u64>` field appeared. `crate::de::lenient_u64` deserializes a bare \
-             `u64`; add an `Option` flavour to crates/gitea-model/src/de.rs and map it here."
+             `u64`; add an `Option` flavour to crates/{FORGE_LOWER}-model/src/de.rs and map it here."
         ),
         // A `Vec<Timestamp>` or `BTreeMap<_, Timestamp>` would silently skip the zero-time
         // handling, which is exactly the bug `opt_timestamp` exists to prevent.
@@ -680,7 +711,7 @@ fn deserialize_with(ty: &RustType, presence: Presence) -> Result<Option<&'static
         (RustType::Map(_), Presence::Required | Presence::DefaultPlain) => {
             Ok(Some("crate::de::null_as_empty_map"))
         }
-        // The scalar case, and the widest one. Gitea spells an optional scalar `*string`,
+        // The scalar case, and the widest one. Forgejo spells an optional scalar `*string`,
         // `*int64` or `*bool` throughout, and a nil pointer marshals as `null` exactly as a nil
         // slice does. The specification cannot tell us which fields those are — it records
         // `"type": "string"` for a `*string` and for a `string` alike — so the tolerant path
@@ -934,7 +965,7 @@ mod vendored {
     fn every_plain_scalar_tolerates_a_null() {
         // The widest of the `null` rules, and the one that took out an entire command group.
         //
-        // Go marshals a nil pointer as `null`, Gitea spells optional scalars `*string` /
+        // Go marshals a nil pointer as `null`, Forgejo spells optional scalars `*string` /
         // `*int64` / `*bool` throughout, and the specification records none of it — a `*string`
         // and a `string` are both `"type": "string"`. So there is no subset of fields that is
         // "the nullable ones"; either every plain scalar tolerates a `null` or the next one a
@@ -993,7 +1024,7 @@ mod vendored {
         // must not be: `#[serde(untagged)]` takes the first variant that parses, and because
         // every generated model defaults every field, `One` parses anything. That is how a real
         // directory array became an all-default entry with `name: ""` and `type: ""`, which
-        // `gea workflow list` then filtered away — reporting no workflows, with exit 0, for a
+        // `fjo workflow list` then filtered away — reporting no workflows, with exit 0, for a
         // repository that has one.
         assert!(src.contains("#[derive(Debug, Clone, PartialEq, Serialize)]"), "{src}");
         assert!(src.contains("#[serde(untagged)]"), "{src}");
@@ -1029,7 +1060,7 @@ mod vendored {
 
     #[test]
     fn no_struct_forbids_unknown_fields() {
-        // A newer Gitea adding a field must be invisible to us, not fatal. This is cheap to
+        // A newer Forgejo adding a field must be invisible to us, not fatal. This is cheap to
         // assert and catastrophic to get wrong, since the symptom is a total outage against a
         // newer server rather than a test failure.
         for f in files() {
@@ -1039,7 +1070,7 @@ mod vendored {
 
     #[test]
     fn every_type_is_reachable_from_the_crate_root() {
-        // `gitea_model::PullRequest` is the documented path. A missing re-export makes a type
+        // `forgejo_model::PullRequest` is the documented path. A missing re-export makes a type
         // exist but be unusable, which no compile error catches.
         let root = &file("generated/mod.rs").contents;
         for m in ir().models.iter() {
@@ -1055,9 +1086,12 @@ mod vendored {
     }
 
     #[test]
-    fn the_twenty_two_open_enums_are_all_emitted() {
+    fn the_open_enums_are_all_emitted() {
         let c = &file("generated/enums.rs").contents;
         assert_eq!(c.matches("crate::open_enum! {").count(), ir().open_enums.len());
+        #[cfg(feature = "forgejo")]
+        assert_eq!(ir().open_enums.len(), 19);
+        #[cfg(feature = "gitea")]
         assert_eq!(ir().open_enums.len(), 22);
     }
 }
@@ -1097,7 +1131,7 @@ mod tests {
 
     fn ir(models: Vec<Model>, open_enums: Vec<OpenEnum>) -> Ir {
         Ir {
-            spec_version: "1.27.2".to_owned(),
+            spec_version: "16.0.4".to_owned(),
             spec_sha256: "0".repeat(64),
             models,
             open_enums,

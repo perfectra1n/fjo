@@ -4,8 +4,8 @@
 //!
 //! | file | job |
 //! | --- | --- |
-//! | `v1_json.tmpl` or `v1-swagger.generated.json` | byte-for-byte upstream vendor, named per [`Layout`]. Provenance only — **never parsed** |
-//! | `gitea-v<ver>.json` | de-templated, key-sorted canonical JSON. The generator's input |
+//! | `v1_json.tmpl` (Gitea 28 and later: `v1-swagger.generated.json`, see `Layout`) | byte-for-byte upstream vendor. Provenance only — **never parsed** |
+//! | `<forge>-v<ver>.json` | de-templated, key-sorted canonical JSON. The generator's input |
 //! | `lock.toml` | the tag, the source URL, and a sha256 of each of the two files above |
 //!
 //! [`load`] verifies the canonical file against the sha256 in `lock.toml` on every run. That
@@ -19,11 +19,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::Result;
+use crate::forge::{FORGE_LOWER, XTASK};
 use crate::swagger::Spec;
+
+/// A release tag of this forge, for messages that show what `--version` looks like.
+#[cfg(feature = "forgejo")]
+pub const EXAMPLE_TAG: &str = "v16.0.4";
+#[cfg(feature = "gitea")]
+pub const EXAMPLE_TAG: &str = "v1.27.2";
 
 /// How upstream ships the Swagger document. It moved in Gitea 28, and a tag decides which
 /// layout it has, so both stay readable: the vendored spec is a 1.x tag while drift detection
 /// already has to read 28.x tags and `main`.
+#[cfg(feature = "gitea")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
     /// Up to 1.27: `templates/swagger/v1_json.tmpl`, a Go template whose two placeholders
@@ -36,8 +44,10 @@ pub enum Layout {
 }
 
 /// The first Gitea major whose tags carry [`Layout::Generated`]. Gitea jumped from 1.27 to 28.
+#[cfg(feature = "gitea")]
 const GENERATED_SINCE_MAJOR: u64 = 28;
 
+#[cfg(feature = "gitea")]
 impl Layout {
     /// The layout a release tag carries, judged by its major version. A tag this cannot read
     /// a major from is assumed to be current, because that is the side drift detection reads.
@@ -67,31 +77,68 @@ impl Layout {
     }
 }
 
+/// The name of the upstream document at a release tag, both upstream (under
+/// `templates/swagger/`) and as vendored in `spec/`.
+pub fn upstream_file_name(tag: &str) -> &'static str {
+    #[cfg(feature = "forgejo")]
+    {
+        let _ = tag;
+        "v1_json.tmpl"
+    }
+    #[cfg(feature = "gitea")]
+    {
+        Layout::for_tag(tag).file_name()
+    }
+}
+
 /// Where the spec lives upstream. Not a release asset — it is a file in the source tree,
 /// which is why `update-spec` fetches it at a tag rather than through an API.
 pub fn source_url(tag: &str) -> String {
-    let file = Layout::for_tag(tag).file_name();
-    format!(
-        "https://raw.githubusercontent.com/go-gitea/gitea/refs/tags/{tag}/templates/swagger/{file}"
-    )
+    let file = upstream_file_name(tag);
+    #[cfg(feature = "forgejo")]
+    {
+        format!("https://codeberg.org/forgejo/forgejo/raw/tag/{tag}/templates/swagger/{file}")
+    }
+    #[cfg(feature = "gitea")]
+    {
+        format!(
+            "https://raw.githubusercontent.com/go-gitea/gitea/refs/tags/{tag}/templates/swagger/{file}"
+        )
+    }
 }
 
-/// The same file on a moving branch — `main` is upstream's development branch. Only
-/// `spec-diff` reads this; `update-spec` deliberately cannot, because a branch is not a
-/// version and the vendored spec must stay pinnable.
+/// The same file on a moving branch (`forgejo` is Forgejo's development branch, `main` is
+/// Gitea's). Only `spec-diff` reads this; `update-spec` deliberately cannot, because a branch
+/// is not a version and the vendored spec must stay pinnable.
 pub fn branch_url(branch: &str) -> String {
-    let file = Layout::for_branch(branch).file_name();
-    format!(
-        "https://raw.githubusercontent.com/go-gitea/gitea/refs/heads/{branch}/templates/swagger/{file}"
-    )
+    #[cfg(feature = "forgejo")]
+    {
+        format!(
+            "https://codeberg.org/forgejo/forgejo/raw/branch/{branch}/templates/swagger/v1_json.tmpl"
+        )
+    }
+    #[cfg(feature = "gitea")]
+    {
+        let file = Layout::for_branch(branch).file_name();
+        format!(
+            "https://raw.githubusercontent.com/go-gitea/gitea/refs/heads/{branch}/templates/swagger/{file}"
+        )
+    }
 }
 
 pub fn spec_dir(root: &Path) -> PathBuf {
-    root.join("spec").join("gitea")
+    root.join("spec").join(FORGE_LOWER)
+}
+
+/// The vendored upstream file.
+#[cfg(feature = "forgejo")]
+pub fn tmpl_path(root: &Path) -> PathBuf {
+    spec_dir(root).join("v1_json.tmpl")
 }
 
 /// The vendored upstream file, named as `lock.toml` records it (`upstream`), so a bump across
 /// the Gitea 28 layout change finds whichever file it wrote.
+#[cfg(feature = "gitea")]
 pub fn tmpl_path(root: &Path) -> PathBuf {
     let name = load_lock(root).map(|l| l.upstream);
     spec_dir(root).join(name.as_deref().unwrap_or(Layout::Template.file_name()))
@@ -102,14 +149,14 @@ pub fn lock_path(root: &Path) -> PathBuf {
 }
 
 pub fn canonical_name(version: &str) -> String {
-    format!("gitea-v{version}.json")
+    format!("{FORGE_LOWER}-v{version}.json")
 }
 
 pub fn name_lock_path(root: &Path) -> PathBuf {
     spec_dir(root).join("name-lock.toml")
 }
 
-/// `spec/gitea/lock.toml`.
+/// `spec/<forge>/lock.toml`.
 ///
 /// Both hashes are recorded because they answer different questions. `upstream_sha256` proves
 /// *what we fetched* (and lets a future audit re-fetch the tag and compare). `canonical_sha256`
@@ -117,10 +164,10 @@ pub fn name_lock_path(root: &Path) -> PathBuf {
 /// header.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Lock {
-    /// The git tag, e.g. `v1.27.2`.
+    /// The git tag, e.g. `v16.0.4`.
     pub tag: String,
-    /// The tag without its `v`, e.g. `1.27.2`. This is what `info.version` is set to and what
-    /// `gea --version` reports.
+    /// The tag without its `v`, e.g. `16.0.4`. This is what `info.version` is set to and what
+    /// the tool's `--version` reports.
     pub version: String,
     pub source: String,
     pub upstream: String,
@@ -153,7 +200,7 @@ pub fn load_lock(root: &Path) -> Result<Lock> {
     let path = lock_path(root);
     let text = std::fs::read_to_string(&path).map_err(|e| {
         format!(
-            "cannot read {}: {e}\n  run: cargo xtask update-spec --version v1.27.2",
+            "cannot read {}: {e}\n  run: {XTASK} update-spec --version {EXAMPLE_TAG}",
             path.display()
         )
     })?;
@@ -171,11 +218,11 @@ pub fn load(root: &Path) -> Result<Loaded> {
     let actual = sha256_hex(json.as_bytes());
     if actual != lock.canonical_sha256 {
         bail!(
-            "{} does not match spec/lock.toml\n  \
+            "{} does not match spec/{FORGE_LOWER}/lock.toml\n  \
              expected sha256: {}\n  \
              actual sha256:   {}\n  \
              The vendored spec is generated; edit it and every generated file's provenance \
-             header becomes a lie. Re-run: cargo xtask update-spec --version {}",
+             header becomes a lie. Re-run: {XTASK} update-spec --version {}",
             path.display(),
             lock.canonical_sha256,
             actual,
@@ -215,6 +262,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "gitea")]
     #[test]
     fn the_layout_follows_the_gitea_28_move() {
         assert_eq!(Layout::for_tag("v1.27.3"), Layout::Template);
@@ -227,6 +275,7 @@ mod tests {
         assert_eq!(Layout::for_branch("release/v28.1"), Layout::Generated);
     }
 
+    #[cfg(feature = "gitea")]
     #[test]
     fn a_28_tag_is_fetched_from_the_generated_file() {
         // The 404 the daily spec-drift job hit from 2026-10-07: v28 has no v1_json.tmpl.
@@ -243,6 +292,12 @@ mod tests {
     #[test]
     fn source_url_points_at_the_tag_not_a_branch() {
         // Fetching from a branch would make the vendored spec unpinnable.
+        #[cfg(feature = "forgejo")]
+        assert_eq!(
+            source_url("v16.0.4"),
+            "https://codeberg.org/forgejo/forgejo/raw/tag/v16.0.4/templates/swagger/v1_json.tmpl"
+        );
+        #[cfg(feature = "gitea")]
         assert_eq!(
             source_url("v1.27.2"),
             "https://raw.githubusercontent.com/go-gitea/gitea/refs/tags/v1.27.2/templates/swagger/v1_json.tmpl"

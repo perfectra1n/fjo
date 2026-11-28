@@ -1,6 +1,6 @@
-//! A serde model of exactly the Swagger 2.0 subset the Gitea spec uses.
+//! A serde model of exactly the Swagger 2.0 subset the Forgejo spec uses.
 //!
-//! Why hand-roll this instead of using an OpenAPI crate: the Gitea spec is Swagger 2.0
+//! Why hand-roll this instead of using an OpenAPI crate: the Forgejo spec is Swagger 2.0
 //! (not 3.x), it uses no polymorphism at all, and — most importantly — we want to *notice*
 //! when upstream starts using a construct we do not model. A general-purpose parser silently
 //! accepts `allOf` and hands us a shape the emitters would quietly mistranslate.
@@ -33,7 +33,7 @@ pub struct Spec {
     pub paths: BTreeMap<String, PathItem>,
     #[serde(default)]
     pub definitions: BTreeMap<String, Schema>,
-    /// The shared `#/responses/...` section. Gitea declares 174 named responses and almost
+    /// The shared `#/responses/...` section. Forgejo declares 174 named responses and almost
     /// every operation `$ref`s into it, so resolving these is mandatory, not optional.
     #[serde(default)]
     pub responses: BTreeMap<String, Response>,
@@ -87,7 +87,7 @@ impl HttpMethod {
     }
 
     /// Whether a retry of this method could duplicate a side effect. Mirrors the rule in
-    /// `gitea-core::http::retry`; the generated meta table carries it so layer 2 does not
+    /// `forgejo-core::http::retry`; the generated meta table carries it so layer 2 does not
     /// have to re-derive it.
     pub const fn is_idempotent(self) -> bool {
         matches!(
@@ -110,7 +110,7 @@ pub struct PathItem {
     pub delete: Option<Operation>,
     pub head: Option<Operation>,
     pub options: Option<Operation>,
-    /// Path-level parameters shared by every operation on the path. Gitea declares none,
+    /// Path-level parameters shared by every operation on the path. Forgejo declares none,
     /// but the field exists so that a future spec adding them fails a test rather than
     /// silently dropping parameters.
     #[serde(default)]
@@ -155,7 +155,7 @@ pub struct Operation {
     pub responses: BTreeMap<String, Response>,
     #[serde(default)]
     pub deprecated: bool,
-    /// Per-operation security requirements. Gitea declares these once at the document
+    /// Per-operation security requirements. Forgejo declares these once at the document
     /// level, so this is normally empty.
     #[serde(default)]
     pub security: Vec<BTreeMap<String, Vec<String>>>,
@@ -224,7 +224,7 @@ impl Response {
 }
 
 /// `additionalProperties` is `true`/`false` in some Swagger documents and a schema in others.
-/// Gitea only ever uses the schema form, but modelling both means a spec bump produces a
+/// Forgejo only ever uses the schema form, but modelling both means a spec bump produces a
 /// clear IR decision instead of a parse error 200 lines into a stack trace.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
@@ -287,7 +287,7 @@ impl Schema {
         self.ty.as_deref() == Some("array")
     }
 
-    /// A `type: object` with neither properties nor `additionalProperties`: Gitea emits
+    /// A `type: object` with neither properties nor `additionalProperties`: Forgejo emits
     /// this for Go types the swagger generator could not introspect
     /// (`ForgeLike`, `ForgeOutbox`). There is nothing to type, so these become
     /// `serde_json::Value`.
@@ -336,7 +336,7 @@ mod tests {
     #[test]
     fn walk_reaches_array_items_and_map_values() {
         // The bug this prevents: counting `format: int64` over top-level properties only
-        // yields 165 for the Gitea spec, where the true count is 171. The six it misses
+        // yields 165 for the Forgejo spec, where the true count is 171. The six it misses
         // are array `items` and definitions that are themselves an int64 alias — exactly
         // the nodes this test pins.
         let s: Schema = serde_json::from_str(

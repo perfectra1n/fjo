@@ -1,17 +1,17 @@
 //! The `fields` emitter: the `--json` field tables.
 //!
-//! Output is [`forge_client::fields`](../../../gitea-client/src/generated/fields/mod.rs):
+//! Output is `forge_client::fields` (`crates/<forge>-client/src/generated/fields/mod.rs`):
 //! one `FIELDS_<MODEL>: &[FieldSpec]` per model that can come back from an operation, plus
-//! `OP_FIELDS`, a sorted `op_id → fields` index that `gea` binary-searches to answer bare
+//! `OP_FIELDS`, a sorted `op_id → fields` index that `fjo` binary-searches to answer bare
 //! `--json` without auth and without a network round trip.
 //!
 //! # Wire names, verbatim
 //!
-//! `FieldSpec::name` is the JSON key exactly as Gitea writes it. There is no case translation
+//! `FieldSpec::name` is the JSON key exactly as the forge writes it. There is no case translation
 //! anywhere in this project — `docs/output.md` argues it at length, and the short version is
 //! that `gh`'s rule is "field names are the API's field names", which for a snake_case REST API
 //! yields snake_case. Copying `gh`'s camelCase *output* would break `--jq` portability between
-//! `gea api` and `gea pr list` and would need a bijective mapping that `html_url` does not
+//! `fjo api` and `fjo pr list` and would need a bijective mapping that `html_url` does not
 //! have.
 //!
 //! # `Vec<T>` resolves to `T`'s fields
@@ -53,6 +53,7 @@ use quote::quote;
 
 use super::{GeneratedFile, MAX_LINES, render};
 use crate::Result;
+use crate::forge::XTASK_SRC;
 use crate::ir::types::RustType;
 use crate::ir::{Ir, Model, ModelKind, Success};
 
@@ -72,7 +73,7 @@ pub fn emit(ir: &Ir) -> Result<Vec<GeneratedFile>> {
             bail!(
                 "{bucket}.rs would be {lines} lines, over the {MAX_LINES}-line review cap. The \
                  field tables bucket by the first letter of the model's module name; a single \
-                 letter this large needs a finer rule in crates/xtask/src/emit/fields.rs."
+                 letter this large needs a finer rule in {XTASK_SRC}/emit/fields.rs."
             );
         }
         files.push(GeneratedFile::new(path(&format!("{bucket}.rs")), text));
@@ -91,7 +92,7 @@ pub fn emit(ir: &Ir) -> Result<Vec<GeneratedFile>> {
 }
 
 fn path(leaf: &str) -> String {
-    format!("crates/gitea-client/src/generated/fields/{leaf}")
+    format!("{}/fields/{leaf}", super::CLIENT_ROOT)
 }
 
 // -------------------------------------------------------------------------------- the context
@@ -494,6 +495,12 @@ fn mod_file(cx: &Context<'_>) -> Result<TokenStream> {
 // ----------------------------------------------------------------------------- invariants.rs
 
 fn invariants_file(cx: &Context<'_>) -> TokenStream {
+    // The tool's name, spliced into the output as a literal.
+    let sorted_doc = concat!(
+        " `",
+        tool!(),
+        "` binary-searches `OP_FIELDS`. Unsorted, bare `--json` reports \"no such"
+    );
     // One assertion per field a cycle passes through, named. Without these the cycle-breaking
     // rule is invisible: the tables simply compile, and the next person to "improve"
     // `Repository.parent` into a `FieldKind::Object` gets a `cycle detected when simplifying
@@ -536,7 +543,7 @@ fn invariants_file(cx: &Context<'_>) -> TokenStream {
             }
         }
 
-        /// `gea` binary-searches `OP_FIELDS`. Unsorted, bare `--json` reports "no such
+        #[doc = #sorted_doc]
         /// operation" for roughly half the API while the operation itself works fine.
         #[test]
         fn op_fields_is_sorted_by_op_id() {
@@ -680,7 +687,7 @@ mod tests {
     #[test]
     fn responses_with_nothing_to_select_get_no_entry() {
         // A 204, a plain-text body and a byte stream have no fields; an empty table would be a
-        // lie, and `gea` reports "this command has no --json fields" from the absence.
+        // lie, and `fjo` reports "this command has no --json fields" from the absence.
         let cx = Context::build(ir()).unwrap();
         assert!(!cx.op_models.contains_key("issueDelete"));
         assert!(!cx.op_models.contains_key("repoGetRawFile"));

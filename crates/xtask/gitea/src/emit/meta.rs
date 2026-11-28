@@ -1,24 +1,24 @@
 //! The `meta` emitter: layer 2's `&'static` command tables.
 //!
-//! Output is [`forge_client::meta`](../../../gitea-client/src/generated/meta/mod.rs):
-//! a flat `OPS: &[OpMeta]` covering all 482 operations, a `GROUPS: &[GroupMeta]` index into
+//! Output is `forge_client::meta` (`crates/<forge>-client/src/generated/meta/mod.rs`):
+//! a flat `OPS: &[OpMeta]` covering every operation, a `GROUPS: &[GroupMeta]` index into
 //! it, and one `ops_*.rs` file per group holding the `const OpMeta` initializers.
 //!
-//! # Why data instead of 482 derived clap structs
+//! # Why data instead of 500 derived clap structs
 //!
 //! See the module docs on `forge_client::meta_types`. The short version: clap's derive path
-//! builds the *entire* command tree inside `Parser::parse()`, so 482 `Args` structs would cost
-//! thousands of `Arg` allocations on every invocation including `gea --version`. These tables
-//! are plain data — they land in `.rodata` and cost nothing until `gea-raw` reads the one
+//! builds the *entire* command tree inside `Parser::parse()`, so 500 `Args` structs would cost
+//! thousands of `Arg` allocations on every invocation including `fjo --version`. These tables
+//! are plain data — they land in `.rodata` and cost nothing until `fjo-raw` reads the one
 //! subtree the user named.
 //!
-//! # The two invariants `gea-raw` cannot function without
+//! # The two invariants `fjo-raw` cannot function without
 //!
 //! 1. **`OPS` is sorted by `(group, command)`.** `lookup::op` binary-searches it. An unsorted
 //!    table does not error; it silently fails to find roughly half the commands.
 //! 2. **`GroupMeta::{first, len}` is a correct, contiguous slice of `OPS`.** `lookup::ops_in`
 //!    hands that slice straight to the clap builder, so a wrong index puts another group's
-//!    operations under `gea raw repo`.
+//!    operations under `fjo raw repo`.
 //!
 //! Both are asserted by the generated `meta/invariants.rs` test module against the committed
 //! table, not merely arranged for here — the assertion is worth more than the arrangement,
@@ -39,6 +39,7 @@ use quote::quote;
 
 use super::{GeneratedFile, MAX_LINES, render};
 use crate::Result;
+use crate::forge::{FORGE, XTASK_SRC};
 use crate::ir::types::{Mime, RustType};
 use crate::ir::{CtxFill, Ir, Operation, Pagination, Param, PathEncoding};
 
@@ -55,7 +56,7 @@ pub fn emit(ir: &Ir) -> Result<Vec<GeneratedFile>> {
 
     // `lower` sorts operations by `(group, command)`, which is exactly the order `OPS` needs.
     // Re-check rather than trust: if lowering ever stops sorting, every binary search in
-    // `gea-raw` starts missing commands, and nothing else in the build would notice.
+    // `fjo-raw` starts missing commands, and nothing else in the build would notice.
     for w in ir.operations.windows(2) {
         let (a, b) = (&w[0], &w[1]);
         if (a.group.as_str(), a.command.as_str()) >= (b.group.as_str(), b.command.as_str()) {
@@ -93,7 +94,7 @@ pub fn emit(ir: &Ir) -> Result<Vec<GeneratedFile>> {
 }
 
 fn path(leaf: &str) -> String {
-    format!("crates/gitea-client/src/generated/meta/{leaf}")
+    format!("{}/meta/{leaf}", super::CLIENT_ROOT)
 }
 
 // --------------------------------------------------------------------------- file assignment
@@ -152,7 +153,7 @@ fn assign_files(ir: &Ir, enums: &EnumTable) -> Result<Assignment> {
                 bail!(
                     "{leaf}.rs would be {lines} lines, over the {MAX_LINES}-line review cap, \
                      even after splitting {key} by the command's first letter. Add a \
-                     `sub_bucket` rule for this group in crates/xtask/src/ir/lower.rs rather \
+                     `sub_bucket` rule for this group in {XTASK_SRC}/ir/lower.rs rather \
                      than raising the cap: the point of committing generated code is that its \
                      diff is reviewable."
                 );
@@ -235,7 +236,7 @@ fn enum_table(ir: &Ir) -> EnumTable {
 
 /// The values to suggest for a parameter or body field.
 ///
-/// A parameter that declares `enum` inline carries its own values. A `$ref` to one of Gitea's
+/// A parameter that declares `enum` inline carries its own values. A `$ref` to one of the forge's
 /// bare `type: string` definitions (`ReviewStateType`, `CommitStatusState`) does not — the spec
 /// has no variants for those at all — so they come from the generated open enum, which is the
 /// same curated list the models use. Without this, three body flags would suggest nothing.
@@ -260,9 +261,9 @@ fn values(enums: &EnumTable, declared: Option<&Vec<String>>, ty: &RustType) -> V
 ///   layer 2 only *suggests* them — the server may accept a value our pinned spec does not list,
 ///   and rejecting it locally would make the CLI less capable than `curl`.
 /// * `Vec<T>` collapses to `List`, losing the element type, except that a list of integers is
-///   `IntList`. A query string is text either way, but a body field is JSON, and Gitea's
-///   `[]int64` fields (`MoveProjectColumnsOption.column_ids`,
-///   `UpdateBranchProtectionPriories.ids`) refuse an array of strings.
+///   `IntList`. A query string is text either way, but a body field is JSON, and the
+///   `[]int64` fields (Forgejo's `CreateIssueOption.labels` and `TransferRepoOption.team_ids`,
+///   Gitea's `MoveProjectColumnsOption.column_ids`) refuse an array of strings.
 /// * `BTreeMap<String, T>` becomes `Json`. `ValueTy` has no map variant, and the eleven affected
 ///   body fields (`config` on every webhook, `units_map`, `DispatchWorkflow.inputs`) are
 ///   free-form key/value bags. `Json` says "hand me an object", which `--body-file` and a
@@ -456,7 +457,7 @@ fn param(p: &Param, location: TokenStream, enums: &EnumTable) -> Result<TokenStr
         // `meta_types::CtxFill` has no `Branch`. Five `repo` operations take a `branch` path
         // parameter that the IR marks context-fillable; they stay required here rather than
         // being silently filled from the checkout. Reported upstream of this file — changing
-        // `meta_types` is not this emitter's call while `gea-raw` is being written against it.
+        // `meta_types` is not this emitter's call while `fjo-raw` is being written against it.
         Some(CtxFill::Branch) | None => quote! { None },
     };
     let vals = values(enums, p.enum_values.as_ref(), &p.ty);
@@ -495,7 +496,7 @@ fn body_type_name(ty: &RustType) -> &str {
     }
 }
 
-/// RFC 6901 escaping. No Gitea field name contains `~` or `/` today, but a pointer that
+/// RFC 6901 escaping. No Forgejo field name contains `~` or `/` today, but a pointer that
 /// silently means a different location than the field it came from is the kind of bug that
 /// surfaces as "the flag did nothing".
 fn json_pointer(wire: &str) -> String {
@@ -543,20 +544,32 @@ fn mod_file(ir: &Ir, a: &Assignment) -> Result<TokenStream> {
 
     let count = ir.operations.len();
     let ops_doc = format!(
-        " Every operation in the Gitea API — all {count} of them — sorted by \
+        " Every operation in the {FORGE} API — all {count} of them — sorted by \
          `(group, command)`."
     );
+
+    let dispatch_doc = concat!(
+        " `OPS` is the table `",
+        tool!(),
+        " raw` dispatches from. Two properties of it are"
+    );
+    // The figure is the operation count of the first spec each generator was written against.
+    // It is prose in the output, so it stays what each forge's committed tree says.
+    #[cfg(feature = "forgejo")]
+    let scan_doc = "    makes building one group's clap tree a slice rather than a scan of 506.";
+    #[cfg(feature = "gitea")]
+    let scan_doc = "    makes building one group's clap tree a slice rather than a scan of 482.";
 
     Ok(quote! {
         #![doc = " Generated layer-2 command metadata: the whole API as `&'static` data."]
         #![doc = ""]
-        #![doc = " `OPS` is the table `gea raw` dispatches from. Two properties of it are"]
+        #![doc = #dispatch_doc]
         #![doc = " load-bearing and asserted by this module's `invariants` tests:"]
         #![doc = ""]
         #![doc = " 1. It is sorted by `(group, command)`, which is what makes `lookup::op` a"]
         #![doc = "    binary search."]
         #![doc = " 2. Each `GroupMeta` in `GROUPS` names a contiguous run of it, which is what"]
-        #![doc = "    makes building one group's clap tree a slice rather than a scan of 482."]
+        #![doc = #scan_doc]
         #![doc = ""]
         #![doc = " `GROUPS` is sorted by `name` for the same reason."]
 
@@ -583,14 +596,28 @@ fn mod_file(ir: &Ir, a: &Assignment) -> Result<TokenStream> {
 /// The generated test module.
 ///
 /// It is generated rather than hand-written for one reason: it must live inside the crate that
-/// owns `OPS`, and everything inside `crates/gitea-client/src/generated/` is deleted and
+/// owns `OPS`, and everything inside the client crate's `src/generated/` is deleted and
 /// rewritten by `xtask codegen`. A hand-written file there would vanish on the next run.
 ///
 /// The coverage test loads the vendored spec and compares operation sets, rather than asserting
-/// a hardcoded 482. A hardcoded count emitted *from the IR* would be self-fulfilling: the
+/// a hardcoded number. A hardcoded count emitted *from the IR* would be self-fulfilling: the
 /// generator would be checking its own arithmetic. Reading the spec makes the test an
 /// independent witness, and it is the mechanical proof of this project's headline claim.
 fn invariants_file() -> TokenStream {
+    // The forge's names, spliced into the output as literals.
+    let scan_doc = concat!(
+        " The spec is located by scanning `spec/` for `",
+        forge_lower!(),
+        "-*.json` rather than by a"
+    );
+    let spec_dir = concat!("/../../spec/", forge_lower!());
+    let spec_prefix = concat!(forge_lower!(), "-");
+    let not_found = concat!("lookup::op could not find `", tool!(), " raw {} {}`");
+    let slice_doc = concat!(
+        " A wrong `first`/`len` puts another group's operations under `",
+        tool!(),
+        " raw <group>`, with"
+    );
     quote! {
         #![doc = " Invariants of the generated tables, asserted against the committed data."]
 
@@ -601,17 +628,17 @@ fn invariants_file() -> TokenStream {
 
         /// Every `operationId` in the vendored spec.
         ///
-        /// The spec is located by scanning `spec/` for `gitea-*.json` rather than by a
+        #[doc = #scan_doc]
         /// filename baked in here, so a version bump does not silently turn this test into a
         /// no-op — a missing file panics instead.
         fn spec_operation_ids() -> BTreeSet<String> {
-            let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/gitea");
+            let dir = concat!(env!("CARGO_MANIFEST_DIR"), #spec_dir);
             let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
                 .unwrap_or_else(|e| panic!("cannot read the vendored spec directory {dir}: {e}"))
                 .map(|e| e.expect("directory entry").path())
                 .filter(|p| {
                     let name = p.file_name().unwrap_or_default().to_string_lossy();
-                    name.starts_with("gitea-") && name.ends_with(".json")
+                    name.starts_with(#spec_prefix) && name.ends_with(".json")
                 })
                 .collect();
             found.sort();
@@ -691,7 +718,7 @@ fn invariants_file() -> TokenStream {
                 assert_eq!(
                     found.map(|o| o.op_id),
                     Some(op.op_id),
-                    "lookup::op could not find `gea raw {} {}`",
+                    #not_found,
                     op.group,
                     op.command
                 );
@@ -709,7 +736,7 @@ fn invariants_file() -> TokenStream {
             }
         }
 
-        /// A wrong `first`/`len` puts another group's operations under `gea raw <group>`, with
+        #[doc = #slice_doc]
         /// no error anywhere — the clap tree is simply built from the wrong slice.
         #[test]
         fn group_indices_slice_ops_exactly_and_cover_all_of_it() {
@@ -882,6 +909,9 @@ mod tests {
         assert_eq!(owner("repoGetContents"), "ops_repo_contents");
         assert_eq!(owner("GetTree"), "ops_git");
         // A small group stays in one unsplit file, so the letter split is not applied blindly.
+        #[cfg(feature = "forgejo")]
+        assert_eq!(owner("DispatchWorkflow"), "ops_workflow");
+        #[cfg(feature = "gitea")]
         assert_eq!(owner("ActionsDispatchWorkflow"), "ops_workflow");
     }
 
@@ -900,13 +930,17 @@ mod tests {
 
     #[test]
     fn html_defaulting_operations_are_still_json() {
-        // 40 operations declare no `produces` of their own and inherit the document-level one.
-        // Gitea's is `["application/json"]` (Forgejo's added `text/html`), so an inherited
-        // default must classify as JSON: calling `WikiPage` or `WatchInfo` HTML would hand the
-        // user an opaque string instead of an object.
+        // Some operations (35 in Forgejo, 40 in Gitea) declare no `produces` of their own and
+        // inherit the document-level one. Forgejo's is `["application/json", "text/html"]`, so
+        // classifying from the media type alone would call `WikiPage` and `WatchInfo` HTML and
+        // hand the user an opaque string instead of an object; the success *type* has to lead.
+        // Gitea's is `["application/json"]`, and the inherited default must classify as JSON.
         let ir = ir();
         for op_id in ["repoCreateWikiPage", "userCurrentCheckSubscription"] {
             let op = ir.operation(op_id).unwrap();
+            #[cfg(feature = "forgejo")]
+            assert!(op.produces.contains(&Mime::TextHtml), "{op_id}");
+            #[cfg(feature = "gitea")]
             assert!(op.produces.contains(&Mime::Json), "{op_id}");
             assert_eq!(
                 produces(op).unwrap().to_string(),

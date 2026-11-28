@@ -5,17 +5,17 @@
 //! Two planes, because they answer different questions and deserve different gates:
 //!
 //! * **contract** — every one of the 506 generated operations had its composed request checked
-//!   against its own metadata, hermetically (`crates/cli/gitea/tests/raw_contract.rs`). That test is a
+//!   against its own metadata, hermetically (`crates/cli/<forge>/tests/raw_contract.rs`). That test is a
 //!   loop over `OPS`, so its coverage is complete *by construction* and any gap is a bug in the
 //!   test rather than missing work. This plane is therefore a **hard failure at one**, not a
 //!   budget.
-//! * **live** — the operation was driven against a real Gitea (`crates/itest/gitea`). This one
+//! * **live** — the operation was driven against a real forge (`crates/itest/<forge>`). This one
 //!   is genuine, drainable debt, so it gets a count budget in the style of
 //!   [`docs/ratchets.md`](../../docs/ratchets.md): over budget fails, under budget nags.
 //!
 //! # Why it reads journals instead of scanning sources
 //!
-//! `crates/itest/gitea/src/coverage.rs` explains the reasoning in full. The short version: the
+//! `crates/itest/<forge>/src/coverage.rs` explains the reasoning in full. The short version: the
 //! live suite *skips* when Docker is unreachable, and a skip prints `ok`. A source scan cannot
 //! tell a skipped test from an executed one, so it would report full coverage over a suite that
 //! ran nothing — which is the exact failure `cargo xtask itest` already exists to prevent.
@@ -32,24 +32,25 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::Result;
+use crate::forge::{FORGE, FORGE_LOWER, TOOL_UPPER, XTASK};
 use crate::name_lock::Entry;
 use crate::spec;
 
 /// The variable that tells both suites where to record.
 ///
-/// Duplicated from `gea_itest::coverage::DIR_ENV` rather than shared, because `xtask` is
+/// Duplicated from the itest crate's `coverage::DIR_ENV` rather than shared, because `xtask` is
 /// deliberately not in the same dependency graph as the crates it tools (see this crate's
 /// module docs). The two spellings must match; that is what the name in this comment is for.
-pub const DIR_ENV: &str = "GEA_COVERAGE_DIR";
+pub const DIR_ENV: &str = concat!(tool_upper!(), "_COVERAGE_DIR");
 
 /// Default location for journals, matching what `cargo xtask itest` sets [`DIR_ENV`] to.
-pub const DEFAULT_DIR: &str = "target/gea-coverage";
+pub const DEFAULT_DIR: &str = concat!("target/", tool!(), "-coverage");
 
-/// Where `crates/cli/gitea/tests/porcelain_inventory.rs` writes the layer-3 leaf list.
+/// Where `crates/cli/<forge>/tests/porcelain_inventory.rs` writes the layer-3 leaf list.
 const INVENTORY: &str = "porcelain-inventory.json";
 
 /// The reviewed list of operations no throwaway container can drive.
-const UNREACHABLE: &str = "spec/gitea/live-coverage.toml";
+const UNREACHABLE: &str = concat!("spec/", forge_lower!(), "/live-coverage.toml");
 
 pub struct Options {
     /// Override the journal directory. Defaults to [`DEFAULT_DIR`] under the workspace root.
@@ -73,7 +74,7 @@ struct Record {
 
 /// An operation that cannot be driven from the test topology, with the reason committed.
 ///
-/// Modelled on `spec/gitea/name-lock.toml`: the point is not the exemption but the **reviewable
+/// Modelled on `spec/<forge>/name-lock.toml`: the point is not the exemption but the **reviewable
 /// diff**. Adding an entry is a decision someone signs off on, and `unblock` keeps it from
 /// becoming permanent by recording what would remove it.
 #[derive(Debug, Deserialize)]
@@ -96,8 +97,8 @@ pub fn run(root: &Path, opts: Options) -> Result<()> {
             "no coverage journals at {}.\n\
              Coverage is recorded while the suites run, so they have to run first:\n\
              \n    mise run coverage-check\n\
-             \nwhich drives the hermetic inventory and then `cargo xtask itest` with \
-             GEA_COVERAGE_DIR set.",
+             \nwhich drives the hermetic inventory and then `{XTASK} itest` with \
+             {DIR_ENV} set.",
             dir.display()
         );
     }
@@ -110,9 +111,9 @@ pub fn run(root: &Path, opts: Options) -> Result<()> {
     if journals.is_empty() {
         bail!(
             "{} exists but holds no journal lines.\n\
-             That means the suites ran without recording, which happens when GEA_COVERAGE_DIR \
-             was not set, or when every test skipped for want of a Gitea. Run \
-             `cargo xtask itest` (it sets GEA_ITEST_REQUIRE, so a skip becomes an error).",
+             That means the suites ran without recording, which happens when {DIR_ENV} \
+             was not set, or when every test skipped for want of a {FORGE}. Run \
+             `{XTASK} itest` (it sets {TOOL_UPPER}_ITEST_REQUIRE, so a skip becomes an error).",
             dir.display()
         );
     }
@@ -179,7 +180,8 @@ fn enforce(b: &Budgets, contract_gap: usize, raw_gap: usize, porcelain_gap: usiz
     if contract_gap > 0 {
         eprintln!(
             "error: {contract_gap} operation(s) have no request-contract check.\n\
-             That plane is a loop over OPS in crates/gea/tests/raw_contract.rs, so a gap means \
+             That plane is a loop over OPS in crates/cli/{FORGE_LOWER}/tests/raw_contract.rs, so \
+             a gap means \
              an operation was added to a skip list there. Re-run with --list to name them, then \
              make the synthesis handle them rather than excluding them."
         );
@@ -189,7 +191,7 @@ fn enforce(b: &Budgets, contract_gap: usize, raw_gap: usize, porcelain_gap: usiz
     if raw_gap > b.raw {
         eprintln!(
             "error: untested raw operations grew ({raw_gap} > {}).\n\
-             Add a live test under crates/gea-itest/tests/ that drives the operation and \
+             Add a live test under crates/itest/{FORGE_LOWER}/tests/ that drives the operation and \
              declares it with cover!(raw: [..]). Run with --list to name them.\n\
              Do not raise the budget.",
             b.raw
@@ -282,7 +284,7 @@ enum Plane {
 }
 
 /// Which plane a journal belongs to is carried by its filename rather than by a field, so the
-/// hermetic writer in `crates/cli/gitea` and the live writer in `crates/itest/gitea` can share one line
+/// hermetic writer in `crates/cli` and the live writer in `crates/itest` can share one line
 /// format without either having to know the other exists.
 fn plane_of(name: &str) -> Option<Plane> {
     if name.starts_with("live-") {
@@ -355,9 +357,9 @@ fn validate_ids(
     if !bad.is_empty() {
         bail!(
             "these coverage claims name nothing that exists:\n{}\n\n\
-             A raw id must be an operationId from spec/name-lock.toml; a porcelain id must be \
-             a leaf command path such as \"pr list\". If a spec bump renamed the operation, the \
-             rename is in that file's diff.",
+             A raw id must be an operationId from spec/{FORGE_LOWER}/name-lock.toml; a porcelain \
+             id must be a leaf command path such as \"pr list\". If a spec bump renamed the \
+             operation, the rename is in that file's diff.",
             bad.join("\n"),
         );
     }
@@ -392,7 +394,8 @@ fn load_inventory(dir: &Path) -> Result<BTreeSet<String>> {
     let text = std::fs::read_to_string(&path).map_err(|e| {
         format!(
             "could not read the porcelain inventory at {}: {e}\n\
-             It is written by crates/gea/tests/porcelain_inventory.rs when GEA_COVERAGE_DIR is \
+             It is written by crates/cli/{FORGE_LOWER}/tests/porcelain_inventory.rs when \
+             {DIR_ENV} is \
              set. `mise run coverage-check` runs that test first.",
             path.display()
         )

@@ -9,7 +9,8 @@
 //!   single thing emitters see. An emitter that consulted overrides could disagree with
 //!   another emitter about the same name, which is precisely the class of bug this project
 //!   cannot afford across 42k lines.
-//! - **Overrides are data, not code.** It is `include_str!`d, so the generator has no runtime
+//! - **Overrides are data, not code.** The forge's file (`forgejo/overrides.toml` or
+//!   `gitea/overrides.toml`) is `include_str!`d, so the generator has no runtime
 //!   file lookup and cannot behave differently depending on where it was invoked.
 //! - **Nothing here disambiguates automatically.** A name collision is a hard error that names
 //!   the exact entry to add. Silent auto-disambiguation would let a spec bump quietly rename a
@@ -20,6 +21,7 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 
 use crate::Result;
+use crate::forge::OVERRIDES_PATH;
 
 /// Parsed `overrides.toml`, compiled into the binary.
 #[derive(Debug, Default, Deserialize)]
@@ -65,7 +67,7 @@ pub struct Overrides {
     #[serde(default)]
     pub demote_required: Vec<String>,
 
-    /// Group name → one-line description, for `gea raw --help`.
+    /// Group name → one-line description, for `<tool> raw --help`.
     #[serde(default)]
     pub group_doc: BTreeMap<String, String>,
 
@@ -73,7 +75,7 @@ pub struct Overrides {
     /// model the spec declares *or* a list of it.
     ///
     /// For the handful of routes whose declared response type is simply wrong because the
-    /// shape depends on the request. There is one in v1.27.3: `repoGetContents` is declared to
+    /// shape depends on the request. There is one: `repoGetContents` is declared to
     /// return a single `ContentsResponse`, and returns an **array** of them when the path names
     /// a directory — the operation's own summary says so ("or a list of entries if a dir")
     /// while its `responses` block does not.
@@ -84,6 +86,22 @@ pub struct Overrides {
     #[serde(default)]
     pub one_or_many: BTreeMap<String, String>,
 
+    /// `operationId` → the definition its success body really carries, for routes whose
+    /// spec describes that body's fields as response *headers* and declares no schema.
+    ///
+    /// Forgejo v17 publishes `AccessToken` and `OAuth2Application` that way: every field of
+    /// the model appears under `headers`, and `schema` is gone. Taken literally that lowers to
+    /// `()`, so `fjo raw user create-token` threw away the one value the route exists to hand
+    /// out, while the server still answers the JSON object it always has.
+    ///
+    /// Lowering refuses an entry whose operation already declares a body, whose response no
+    /// longer lists the model's fields as headers, or that names an operation that does not
+    /// exist. Each means the entry has outlived its reason. It also refuses the reverse: a
+    /// header-only success response with no entry here.
+    #[cfg(feature = "forgejo")]
+    #[serde(default)]
+    pub response_model: BTreeMap<String, String>,
+
     /// `operationId` → `"bytes"` for routes whose success response the spec leaves untyped, or
     /// `"empty"` for routes whose spec declares a body the handler never sends, or `"json"` for
     /// routes that send a JSON body the spec does not describe.
@@ -91,6 +109,7 @@ pub struct Overrides {
     /// Gitea declares a few downloads — `repoGetArchive`, the job-log route — as `200` with no
     /// schema under a JSON `produces`, which lowers to `()` and throws the body away. The real
     /// response is an archive or a log, and this says which.
+    #[cfg(feature = "gitea")]
     #[serde(default)]
     pub response_type: BTreeMap<String, String>,
 }
@@ -112,9 +131,12 @@ pub const DEFAULT_PATH_LIKE: [&str; 5] = ["filepath", "treePath", "ref", "path",
 
 impl Overrides {
     pub fn load() -> Result<Self> {
-        let text = include_str!("overrides.toml");
-        let mut o: Overrides = toml::from_str(text)
-            .map_err(|e| format!("crates/xtask/src/overrides.toml is malformed: {e}"))?;
+        #[cfg(feature = "forgejo")]
+        let text = include_str!("forgejo/overrides.toml");
+        #[cfg(feature = "gitea")]
+        let text = include_str!("gitea/overrides.toml");
+        let mut o: Overrides =
+            toml::from_str(text).map_err(|e| format!("{OVERRIDES_PATH} is malformed: {e}"))?;
         if o.path_like.is_empty() {
             o.path_like = DEFAULT_PATH_LIKE.iter().map(|s| (*s).to_owned()).collect();
         }
@@ -145,9 +167,32 @@ mod tests {
 
     #[test]
     fn every_pascal_case_operation_id_is_overridden() {
-        // The 11 PascalCase ids are Actions and Git endpoints. Without overrides the mangler
+        // Forgejo: the 16 PascalCase ids are Actions and Git endpoints. Without overrides the mangler
+        // derives their group from `tags[0]` (`repository`), burying `fjo raw run list` at
+        // `fjo raw repo list-action-runs`.
+        #[cfg(feature = "forgejo")]
+        const PASCAL: [&str; 16] = [
+            "ActionRun",
+            "CancelActionRun",
+            "DeleteActionArtifact",
+            "DeleteActionRun",
+            "DispatchWorkflow",
+            "DownloadActionArtifact",
+            "GetActionArtifact",
+            "GetAnnotatedTag",
+            "GetBlob",
+            "GetBlobs",
+            "GetTree",
+            "ListActionArtifacts",
+            "ListActionRunArtifacts",
+            "ListActionRunJobs",
+            "ListActionRuns",
+            "ListActionTasks",
+        ];
+        // Gitea: the 11 PascalCase ids are Actions and Git endpoints. Without overrides the mangler
         // derives their group from `tags[0]` (`repository`), burying `gea raw run view` at
         // `gea raw repo get-workflow-run`.
+        #[cfg(feature = "gitea")]
         const PASCAL: [&str; 11] = [
             "ActionsDisableWorkflow",
             "ActionsDispatchWorkflow",
