@@ -1,13 +1,13 @@
-//! `gea git-hook` — the server-side git hooks Gitea runs on push.
+//! `fjo git-hook` — the server-side git hooks Forgejo runs on push.
 //!
 //! Neither `gh` nor `tea` has this: GitHub has no server-side hook API at all, and `tea` never
-//! wrapped Gitea's. Layer 2 already reaches all four operations
-//! (`gea raw repo list-git-hooks` and friends), so this group exists only for the three things
+//! wrapped Forgejo's. Layer 2 already reaches all four operations
+//! (`fjo raw repo list-git-hooks` and friends), so this group exists only for the three things
 //! layer 2 cannot do well — see `docs/porcelain-conventions.md`.
 //!
 //! # There is no `delete`, because the API's DELETE does not delete
 //!
-//! `DELETE /repos/{o}/{r}/hooks/git/{id}` reads as "remove the hook", and it does not. Gitea's
+//! `DELETE /repos/{o}/{r}/hooks/git/{id}` reads as "remove the hook", and it does not. Forgejo's
 //! git hooks are a **fixed set** built into the server ([`KNOWN_HOOKS`]); a repository always has
 //! all of them and the API exposes no way to add or remove one. The DELETE route loads the named
 //! hook, sets its content to the empty string and writes it back, which removes the hook *file*
@@ -15,7 +15,7 @@
 //! afterwards, unchanged but inactive.
 //!
 //! So the verb here is [`Cmd::Disable`], not `delete`. Somebody who types
-//! `gea git-hook delete pre-receive` expecting the hook to stop existing has been misled by the
+//! `fjo git-hook delete pre-receive` expecting the hook to stop existing has been misled by the
 //! route name, and the fix is not to repeat the lie: `delete` is accepted as a **hidden**
 //! subcommand whose whole job is to explain what actually happens and name `disable`. That is
 //! strictly better than clap's "unrecognized subcommand", which leaves the reader believing the
@@ -29,7 +29,7 @@
 //! script to stdout **verbatim**, so that
 //!
 //! ```text
-//! gea git-hook view pre-receive > pre-receive && chmod +x pre-receive
+//! fjo git-hook view pre-receive > pre-receive && chmod +x pre-receive
 //! ```
 //!
 //! yields the file the server is running. `--json`/`--jq`/`--template` still go through the
@@ -37,11 +37,11 @@
 //!
 //! # Hook names are suggested, never enforced
 //!
-//! [`KNOWN_HOOKS`] is what Gitea ships today, and it is used for help text and for the hint in
+//! [`KNOWN_HOOKS`] is what Forgejo ships today, and it is used for help text and for the hint in
 //! an error — but any name is sent to the server as typed. This is the same rule the generated
 //! open enums follow: the server is authoritative about its own vocabulary, and a client-side
-//! allowlist would make a newer Gitea's fourth hook unreachable through the porcelain while
-//! `gea raw` kept working. Guessing wrong costs one 404 that names the hook.
+//! allowlist would make a newer Forgejo's fourth hook unreachable through the porcelain while
+//! `fjo raw` kept working. Guessing wrong costs one 404 that names the hook.
 
 use clap::{Args as ClapArgs, Subcommand};
 use forge_client::Api;
@@ -53,8 +53,9 @@ use crate::cmd::support::{self, Emit, Json};
 use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
+use forge_core::identity::TOOL;
 
-/// The git hooks Gitea ships. Advisory — see the module comment.
+/// The git hooks Forgejo ships. Advisory — see the module comment.
 pub const KNOWN_HOOKS: &[&str] = &["pre-receive", "update", "post-receive"];
 
 const OP_LIST: &str = "repoListGitHooks";
@@ -68,18 +69,34 @@ pub struct Args {
     pub command: Cmd,
 }
 
-const LONG_HELP: &str = "\
+const LONG_HELP: &str = concat!(
+    "\
 Manage server-side Git hooks: pre-receive, update, and post-receive.
 
-These scripts run on the Gitea server during pushes. Editing them usually
+These scripts run on the ",
+    forge_core::forge!(),
+    " server during pushes. Editing them usually
 requires an admin token. `disable` clears a hook's script; the hook remains listed.
 
-  gea git-hook list
-  gea git-hook view pre-receive > pre-receive.sh
-  gea git-hook edit pre-receive -F pre-receive.sh
-  cat hook.sh | gea git-hook edit update -F -
-  gea git-hook edit post-receive -e            # opens $EDITOR on what is there now
-  gea git-hook disable pre-receive --yes";
+  ",
+    forge_core::tool!(),
+    " git-hook list
+  ",
+    forge_core::tool!(),
+    " git-hook view pre-receive > pre-receive.sh
+  ",
+    forge_core::tool!(),
+    " git-hook edit pre-receive -F pre-receive.sh
+  cat hook.sh | ",
+    forge_core::tool!(),
+    " git-hook edit update -F -
+  ",
+    forge_core::tool!(),
+    " git-hook edit post-receive -e            # opens $EDITOR on what is there now
+  ",
+    forge_core::tool!(),
+    " git-hook disable pre-receive --yes"
+);
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -309,7 +326,7 @@ fn seed(current: &GitHook) -> String {
 /// applies shell highlighting to what is, in fact, a shell script.
 fn open_editor(editor: &str, initial: &str) -> Result<String> {
     let path = std::env::temp_dir().join(format!(
-        "gea-hook-{}-{}.sh",
+        "{TOOL}-hook-{}-{}.sh",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -320,9 +337,11 @@ fn open_editor(editor: &str, initial: &str) -> Result<String> {
 
     let mut parts = crate::output::pager::split_command(editor);
     if parts.is_empty() {
-        return Err(support::usage(
-            "no editor is configured; set $EDITOR or `gea config set editor <cmd>`",
-        ));
+        return Err(support::usage(concat!(
+            "no editor is configured; set $EDITOR or `",
+            forge_core::tool!(),
+            " config set editor <cmd>`"
+        )));
     }
     let program = parts.remove(0);
     let status = std::process::Command::new(&program)
@@ -344,7 +363,8 @@ fn open_editor(editor: &str, initial: &str) -> Result<String> {
 /// Whether an interactive fallback is allowed: both streams are terminals and prompting has not
 /// been switched off.
 fn can_prompt() -> bool {
-    terminals_attached() && std::env::var_os("GEA_PROMPT_DISABLED").is_none()
+    terminals_attached()
+        && std::env::var_os(concat!(forge_core::tool_upper!(), "_PROMPT_DISABLED")).is_none()
 }
 
 /// Both stdin and stdout are terminals. Stdout matters as much as stdin: an editor that paints
@@ -394,7 +414,7 @@ fn detail(table: &mut Table, h: &GitHook) {
 /// The whole point of the hidden `delete` subcommand.
 fn delete_is_not_what_it_sounds_like(hook: &str) -> forge_core::Error {
     support::usage(format!(
-        "Git hooks cannot be deleted (fixed hooks: {}). Disable {hook:?} with `gea git-hook disable {hook}`. This clears the script; the hook remains listed with active=false.",
+        "Git hooks cannot be deleted (fixed hooks: {}). Disable {hook:?} with `{TOOL} git-hook disable {hook}`. This clears the script; the hook remains listed with active=false.",
         KNOWN_HOOKS.join(", ")
     ))
 }
@@ -427,7 +447,10 @@ mod tests {
         let e = delete_is_not_what_it_sounds_like("pre-receive");
         assert_eq!(e.exit_code(), 2);
         let text = e.to_string();
-        assert!(text.contains("gea git-hook disable pre-receive"), "{text}");
+        assert!(
+            text.contains(concat!(forge_core::tool!(), " git-hook disable pre-receive")),
+            "{text}"
+        );
         assert!(text.contains("fixed hooks"), "{text}");
         assert!(text.contains("clears the script"), "{text}");
         for name in KNOWN_HOOKS {
@@ -436,7 +459,7 @@ mod tests {
     }
 
     /// Bug this prevents: rendering a hook through the shared `Table`, which replaces every
-    /// newline with a space. `gea git-hook view pre-receive > hook.sh` would then write one
+    /// newline with a space. `fjo git-hook view pre-receive > hook.sh` would then write one
     /// unrunnable line, and nothing about the output would say it had been mangled.
     #[test]
     fn view_writes_the_script_verbatim_rather_than_through_a_table() {
@@ -499,7 +522,7 @@ mod tests {
     }
 
     /// Bug this prevents: `edit` sending the script somewhere other than the body's `content`
-    /// field — as a query parameter, say — which Gitea answers by quietly storing nothing.
+    /// field — as a query parameter, say — which Forgejo answers by quietly storing nothing.
     #[tokio::test]
     async fn edit_sends_the_script_as_the_body_content_field() {
         let fake = Arc::new(testing::on(
@@ -539,11 +562,14 @@ mod tests {
     }
 
     #[test]
-    fn a_hook_name_is_sent_as_typed_so_a_newer_gitea_stays_reachable() {
+    fn a_hook_name_is_sent_as_typed_so_a_newer_server_stays_reachable() {
         // No allowlist: `proc-receive` is not in KNOWN_HOOKS and must still be expressible.
         assert!(!KNOWN_HOOKS.contains(&"proc-receive"));
         let e = delete_is_not_what_it_sounds_like("proc-receive");
-        assert!(e.to_string().contains("gea git-hook disable proc-receive"), "{e}");
+        assert!(
+            e.to_string().contains(concat!(forge_core::tool!(), " git-hook disable proc-receive")),
+            "{e}"
+        );
     }
 
     #[test]
@@ -569,7 +595,7 @@ mod tests {
         );
     }
 
-    /// Bug this prevents: `gea git-hook edit update` with no script spending a `GET` before
+    /// Bug this prevents: `fjo git-hook edit update` with no script spending a `GET` before
     /// discovering it has nothing to send. The refusal has to happen from the flags alone, and it
     /// has to name all three ways to supply a script.
     #[test]
@@ -619,7 +645,7 @@ mod tests {
         assert_eq!(active(&hook(SCRIPT)), "active");
     }
 
-    /// Every subcommand has to be reachable and clap-consistent. `crates/cli/gitea/tests/
+    /// Every subcommand has to be reachable and clap-consistent. `crates/cli/forgejo/tests/
     /// porcelain_cli.rs` walks the whole tree, but that is another wave's file; this keeps the
     /// group honest on its own.
     #[test]

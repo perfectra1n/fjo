@@ -22,6 +22,7 @@ use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
+use forge_core::identity::TOOL;
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -30,15 +31,25 @@ pub struct Args {
     pub cmd: Cmd,
 }
 
-const LONG_ABOUT: &str = "\
+const LONG_ABOUT: &str = concat!(
+    "\
 Manage milestones and list their issues.
 
 Select milestones by title, not ID. Both open and closed milestones are searched.
 
-  fjo milestone list -s all
-  fjo milestone create 1.0 -d 2026-12-31 --description 'first stable release'
-  fjo milestone issues 1.0
-  fjo milestone close 1.0";
+  ",
+    forge_core::tool!(),
+    " milestone list -s all
+  ",
+    forge_core::tool!(),
+    " milestone create 1.0 -d 2026-12-31 --description 'first stable release'
+  ",
+    forge_core::tool!(),
+    " milestone issues 1.0
+  ",
+    forge_core::tool!(),
+    " milestone close 1.0"
+);
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -276,7 +287,12 @@ async fn delete(cx: &Cx, a: &DeleteArgs) -> Result<()> {
         ),
         a.yes,
     )?;
+    // The generated clients disagree on the path parameter's type: a number for Forgejo, a
+    // string for Gitea. The request is the same.
+    #[cfg(feature = "forgejo")]
     cx.api.issue().delete_milestone(cx.owner()?, cx.name()?, existing.id.get()).await?;
+    #[cfg(feature = "gitea")]
+    cx.api.issue().delete_milestone(cx.owner()?, cx.name()?, &existing.id.to_string()).await?;
     if cx.out.is_machine() {
         return cx.out.machine(support::to_value(&existing)?, &cx.term);
     }
@@ -352,9 +368,9 @@ fn parse_deadline(text: &str) -> Result<Timestamp> {
         return Ok(Timestamp::from_jiff(ts));
     }
     if let Ok(date) = trimmed.parse::<jiff::civil::Date>() {
-        let zoned = date
-            .to_zoned(jiff::tz::TimeZone::UTC)
-            .map_err(|e| support::usage(format!("{trimmed:?} is not a date fjo can use: {e}")))?;
+        let zoned = date.to_zoned(jiff::tz::TimeZone::UTC).map_err(|e| {
+            support::usage(format!("{trimmed:?} is not a date {TOOL} can use: {e}"))
+        })?;
         return Ok(Timestamp::from_jiff(zoned.timestamp()));
     }
     Err(support::usage(format!(
@@ -405,7 +421,7 @@ mod tests {
         let out = Out::to_buffer(globals, table, buf);
         Cx::for_test(
             forge_client::Api::new(client),
-            Some(RepoSlug::new("perf3ct", "fjo")),
+            Some(RepoSlug::new("perf3ct", forge_core::tool!())),
             term,
             out,
         )
@@ -430,7 +446,7 @@ mod tests {
             )
             .on_sequence(
                 method!("GET"),
-                "/api/v1/repos/perf3ct/fjo/milestones",
+                concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/milestones"),
                 Vec::from([Canned::json(200, MILESTONES), Canned::json(200, "[]")]),
             )
     }
@@ -442,7 +458,7 @@ mod tests {
     async fn a_title_is_resolved_to_the_id_the_route_wants() {
         let fake = Arc::new(with_milestones().on(
             method!("PATCH"),
-            "/api/v1/repos/perf3ct/fjo/milestones/7",
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/milestones/7"),
             Canned::json(200, r#"{"id":7,"title":"1.0","state":"closed"}"#),
         ));
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -451,7 +467,10 @@ mod tests {
             cx(fake.clone(), &buf, &globals, Term::piped(), forge_client::fields::FIELDS_MILESTONE);
         set_state(&cx, &TitleArgs { title: "1.0".to_owned() }, "closed").await.unwrap();
 
-        let patch = fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/fjo/milestones/7");
+        let patch = fake.calls_to(
+            &method!("PATCH"),
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/milestones/7"),
+        );
         assert_eq!(patch.len(), 1, "the id came from the lookup, not from the title");
         // Only the state: `EditMilestoneOption` would also send `description:""`, erasing it.
         assert_eq!(patch[0].body_str(), r#"{"state":"closed"}"#);
@@ -459,7 +478,9 @@ mod tests {
         let lookup = fake
             .calls()
             .into_iter()
-            .find(|c| c.path == "/api/v1/repos/perf3ct/fjo/milestones")
+            .find(|c| {
+                c.path == concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/milestones")
+            })
             .expect("the lookup");
         assert!(lookup.query.contains("state=all"), "{}", lookup.query);
         assert_eq!(text(&buf), "Closed milestone \"1.0\" (closed, due —)\n");
@@ -479,7 +500,7 @@ mod tests {
                 )
                 .on_sequence(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/fjo/milestones",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/milestones"),
                     Vec::from([
                         Canned::json(
                             200,
@@ -547,7 +568,7 @@ mod tests {
     async fn milestone_issues_filters_by_title_and_excludes_pull_requests() {
         let fake = Arc::new(with_milestones().on_sequence(
             method!("GET"),
-            "/api/v1/repos/perf3ct/fjo/issues",
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues"),
             Vec::from([
                 Canned::json(
                     200,
@@ -570,7 +591,7 @@ mod tests {
         let call = fake
             .calls()
             .into_iter()
-            .find(|c| c.path == "/api/v1/repos/perf3ct/fjo/issues")
+            .find(|c| c.path == concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues"))
             .expect("the issue list request");
         assert!(call.query.contains("milestones=1.0"), "{}", call.query);
         assert!(call.query.contains("type=issues"), "{}", call.query);

@@ -34,6 +34,7 @@ use crate::cmd::support::{self, Emit, Json};
 use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
+use forge_core::identity::FORGE;
 
 const OP_LIST: &str = "repoListKeys";
 const OP_ONE: &str = "repoGetKey";
@@ -80,8 +81,10 @@ pub struct Add {
 
 #[derive(Debug, ClapArgs)]
 pub struct View {
-    /// The key's numeric id, as shown by `fjo deploy-key list`
-    #[arg(value_name = "ID")]
+    #[arg(
+        value_name = "ID",
+        help = concat!("The key's numeric id, as shown by `", forge_core::tool!(), " deploy-key list`")
+    )]
     pub id: KeyId,
 }
 
@@ -204,7 +207,7 @@ impl Pending {
         }
         if key.lines().count() > 1 {
             return Err(support::usage(format!(
-                "{} holds {} lines; Forgejo takes one key per deploy key, so add them one at a \
+                "{} holds {} lines; {FORGE} takes one key per deploy key, so add them one at a \
                  time",
                 args.key_file.display(),
                 key.lines().count()

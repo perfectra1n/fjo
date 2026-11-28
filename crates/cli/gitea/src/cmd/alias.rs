@@ -1,24 +1,24 @@
-//! `gea alias` — shortcuts for commands you run often, plus the expansion that makes them work.
+//! `fjo alias` — shortcuts for commands you run often, plus the expansion that makes them work.
 //!
 //! # Expansion happens before parsing
 //!
-//! `gea prs` cannot be a clap subcommand: clap would have to be told about it, and the alias
+//! `fjo prs` cannot be a clap subcommand: clap would have to be told about it, and the alias
 //! table is not known until `config.toml` has been read. So [`expand`] rewrites `argv` *before*
-//! either parse phase, exactly as `gh` does. `gea alias set prs 'pr list --json number,title'`
-//! then makes `gea prs` become `gea pr list --json number,title`.
+//! either parse phase, exactly as `gh` does. `fjo alias set prs 'pr list --json number,title'`
+//! then makes `fjo prs` become `fjo pr list --json number,title`.
 //!
 //! Three rules keep that from being a footgun:
 //!
 //! * **An alias may not shadow a real command.** [`set`] refuses it and names what it collided
-//!   with. Without that, `gea alias set pr 'pr list'` would make `gea pr create` unreachable and
+//!   with. Without that, `fjo alias set pr 'pr list'` would make `fjo pr create` unreachable and
 //!   the only clue would be a clap error about `create`.
 //! * **Expansion is recursion-safe.** An alias whose expansion begins with itself — directly or
 //!   through a chain — is refused at `set` time *and* detected at expansion time, because
 //!   `config.toml` can be hand-edited. A loop here would hang the process before it printed
 //!   anything, which is the worst possible failure mode for a command-line tool.
 //! * **`$1`-style placeholders are positional, and unconsumed arguments are appended.** So
-//!   `alias set co 'pr checkout $1'` makes `gea co 42 --force` become
-//!   `gea pr checkout 42 --force`, and `gea co` fails naming how many arguments `co` needs
+//!   `alias set co 'pr checkout $1'` makes `fjo co 42 --force` become
+//!   `fjo pr checkout 42 --force`, and `fjo co` fails naming how many arguments `co` needs
 //!   rather than sending a request with a literal `$1` in the path.
 
 use std::collections::BTreeMap;
@@ -35,6 +35,7 @@ use crate::cmd::support;
 use crate::cmd::support::machine::Triad;
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term, project::FieldKind, project::FieldSpec};
+use forge_core::identity::TOOL;
 
 /// `--json` selectable fields for `alias list`.
 const FIELDS: &[FieldSpec] = &[
@@ -44,16 +45,16 @@ const FIELDS: &[FieldSpec] = &[
 
 /// The hidden `tea` aliases, and the only built-in aliases there are.
 ///
-/// `gh`'s names are `gea`'s names, so these do **not** appear in `--help`, in completions, or in
-/// `gea alias list`. They exist for one reason: somebody with `tea` in their fingers types
-/// `gea pull ls` and should land on `gea pr ls` rather than on "unrecognized subcommand". Two of
+/// `gh`'s names are `fjo`'s names, so these do **not** appear in `--help`, in completions, or in
+/// `fjo alias list`. They exist for one reason: somebody with `tea` in their fingers types
+/// `fjo pull ls` and should land on `fjo pr ls` rather than on "unrecognized subcommand". Two of
 /// the five expand to *two* words (`login` → `auth login`, `whoami` → `auth status`), which is why
 /// they live here rather than as `#[command(alias = …)]` on [`super::Porcelain`] — a clap alias
 /// renames one subcommand and cannot reach into another group.
 ///
 /// One table, in one file, per `docs/porcelain-conventions.md`. A user's own alias of the same
 /// name **wins**: [`expand`] fills these in only where the user has not defined the name, so
-/// `gea alias set pull 'pr list --state all'` does exactly what it says.
+/// `fjo alias set pull 'pr list --state all'` does exactly what it says.
 pub const BUILTIN: &[(&str, &str)] = &[
     ("pull", "pr"),
     ("labels", "label"),
@@ -75,7 +76,8 @@ pub struct Args {
     pub command: Cmd,
 }
 
-const LONG_HELP: &str = "\
+const LONG_HELP: &str = concat!(
+    "\
 Manage command shortcuts stored in config.toml.
 
 Aliases can contain commands and flags. $1 through $9 substitute positional
@@ -85,14 +87,31 @@ commands or contain expansion cycles.
 Built-in aliases: pull -> pr, labels -> label, ms -> milestone, login -> auth login,
 whoami -> auth status. They are hidden from `alias list`; user aliases can replace them.
 
-  gea alias set prs 'pr list --json number,title'
-  gea prs                                          # runs the above
-  gea alias set co 'pr checkout $1'
-  gea co 42 --force                                # -> pr checkout 42 --force
-  gea alias list
-  gea alias delete co
-  gea alias import my-aliases.toml
-  gea alias import -                               # from stdin";
+  ",
+    forge_core::tool!(),
+    " alias set prs 'pr list --json number,title'
+  ",
+    forge_core::tool!(),
+    " prs                                          # runs the above
+  ",
+    forge_core::tool!(),
+    " alias set co 'pr checkout $1'
+  ",
+    forge_core::tool!(),
+    " co 42 --force                                # -> pr checkout 42 --force
+  ",
+    forge_core::tool!(),
+    " alias list
+  ",
+    forge_core::tool!(),
+    " alias delete co
+  ",
+    forge_core::tool!(),
+    " alias import my-aliases.toml
+  ",
+    forge_core::tool!(),
+    " alias import -                               # from stdin"
+);
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -167,7 +186,7 @@ fn set(_globals: &GlobalOpts, args: &SetArgs) -> Result<()> {
     Ok(())
 }
 
-/// A usable alias name that does not collide with anything `gea` already answers to.
+/// A usable alias name that does not collide with anything `fjo` already answers to.
 ///
 /// The command list comes from [`super::completion::root`], the same tree completions are
 /// generated from, so a group added to [`super::Porcelain`] immediately becomes unaliasable with no
@@ -181,14 +200,14 @@ fn check_name(name: &str) -> Result<()> {
     }
     if super::completion::command_names().iter().any(|c| c == name) {
         return Err(support::usage(format!(
-            "{name:?} is already a real gea command, so an alias by that name could never run; \
-             `gea {name} --help` shows what it does. Pick another name."
+            "{name:?} is already a real {TOOL} command, so an alias by that name could never run; \
+             `{TOOL} {name} --help` shows what it does. Pick another name."
         )));
     }
     Ok(())
 }
 
-/// The expansion must be non-empty, must start with something `gea` can actually run, and must
+/// The expansion must be non-empty, must start with something `fjo` can actually run, and must
 /// not close a cycle.
 fn check_expansion(name: &str, expansion: &str, existing: &BTreeMap<String, String>) -> Result<()> {
     let words = split(expansion)?;
@@ -198,7 +217,7 @@ fn check_expansion(name: &str, expansion: &str, existing: &BTreeMap<String, Stri
     if head.starts_with('-') {
         return Err(support::usage(format!(
             "the expansion for {name:?} starts with the flag {head:?}; it has to start with a \
-             command, because that is the word gea will look up"
+             command, because that is the word {TOOL} will look up"
         )));
     }
     let known_command = super::completion::command_names().iter().any(|c| c == head);
@@ -207,8 +226,8 @@ fn check_expansion(name: &str, expansion: &str, existing: &BTreeMap<String, Stri
         || head == name;
     if !known_command && !known_alias {
         return Err(support::usage(format!(
-            "{head:?} is not a real gea command or an existing alias, so {name:?} could never run; \
-             `gea --help` lists the commands and `gea raw search {head}` searches the API"
+            "{head:?} is not a real {TOOL} command or an existing alias, so {name:?} could never run; \
+             `{TOOL} --help` lists the commands and `{TOOL} raw search {head}` searches the API"
         )));
     }
 
@@ -220,7 +239,7 @@ fn check_expansion(name: &str, expansion: &str, existing: &BTreeMap<String, Stri
     table.insert(name.to_owned(), expansion.to_owned());
     if let Some(chain) = find_cycle(name, &table) {
         return Err(support::usage(format!(
-            "that would make an alias loop: {}. gea would expand it forever, so it is refused.",
+            "that would make an alias loop: {}. {TOOL} would expand it forever, so it is refused.",
             chain.join(" -> ")
         )));
     }
@@ -264,12 +283,16 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
         return Ok(());
     }
 
-    // Emptiness is not an error, and the note goes to stderr so `gea alias list | wc -l` stays
+    // Emptiness is not an error, and the note goes to stderr so `fjo alias list | wc -l` stays
     // honest.
     if aliases.is_empty() {
         support::note(
             &term,
-            "no aliases configured. Add one with `gea alias set <name> '<command>'`.",
+            concat!(
+                "no aliases configured. Add one with `",
+                forge_core::tool!(),
+                " alias set <name> '<command>'`."
+            ),
         );
     }
     let mut table = Table::new(&term);
@@ -289,7 +312,7 @@ fn delete(_globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
     let name = args.name.trim();
     let Some(expansion) = config.alias(name) else {
         return Err(support::usage(format!(
-            "no alias {name:?}; `gea alias list` shows the ones you have"
+            "no alias {name:?}; `{TOOL} alias list` shows the ones you have"
         )));
     };
     config.remove_alias(name);
@@ -351,7 +374,7 @@ fn import(_globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
 ///
 /// # Why this is not `toml::from_str`
 ///
-/// `toml` is deliberately not a dependency of the `gea` binary: all configuration parsing lives in
+/// `toml` is deliberately not a dependency of the `fjo` binary: all configuration parsing lives in
 /// `forge_core::config`, and adding a second TOML reader here would be a second thing to keep in
 /// step with the format `Config` writes. What an alias file actually needs is one line shape —
 /// `name = "command"` — so that is what is accepted, and anything else is a usage error naming the
@@ -527,7 +550,7 @@ fn command_word_index(argv: &[OsString]) -> Option<usize> {
     None
 }
 
-/// Resolve `name` plus `args` into the words `gea` should actually parse.
+/// Resolve `name` plus `args` into the words `fjo` should actually parse.
 fn expand_words(
     name: &str,
     args: &[String],
@@ -544,7 +567,7 @@ fn expand_words(
             // Reachable only from a hand-edited config.toml, since `set` refuses cycles. Still
             // checked, because the alternative is an infinite loop before any output.
             return Err(support::usage(format!(
-                "the alias {name:?} expands in a loop: {}. Fix it with `gea alias delete \
+                "the alias {name:?} expands in a loop: {}. Fix it with `{TOOL} alias delete \
                  {name}` or by editing config.toml.",
                 seen.join(" -> ")
             )));
@@ -576,7 +599,7 @@ fn expand_words(
 /// Replace `$1`..`$9` and return the arguments no placeholder consumed.
 ///
 /// Unconsumed arguments are *appended* rather than discarded, which is `gh`'s behaviour and the
-/// useful one: `alias set co 'pr checkout $1'` still lets `gea co 42 --force` pass `--force`
+/// useful one: `alias set co 'pr checkout $1'` still lets `fjo co 42 --force` pass `--force`
 /// through.
 fn substitute(name: &str, words: &[String], args: &[String]) -> Result<(Vec<String>, Vec<String>)> {
     let mut used = [false; 9];
@@ -624,7 +647,7 @@ fn substitute(name: &str, words: &[String], args: &[String]) -> Result<(Vec<Stri
 /// characters, and the resulting issue title would be wrong in a way nobody blames the alias for.
 ///
 /// Deliberately *not* a shell: no variable expansion, no globbing, no pipelines. An expansion is a
-/// command line for `gea`, and running it through a shell would make `alias set x 'repo view;
+/// command line for `fjo`, and running it through a shell would make `alias set x 'repo view;
 /// rm -rf ~'` mean something.
 fn split(input: &str) -> Result<Vec<String>> {
     let mut out = Vec::new();
@@ -731,7 +754,7 @@ mod tests {
     }
 
     /// The bug this prevents is the worst one in this file: an alias that expands to itself
-    /// looping forever, so `gea x` hangs with no output and no clue.
+    /// looping forever, so `fjo x` hangs with no output and no clue.
     #[test]
     fn a_self_referential_alias_fails_instead_of_looping() {
         let e = words("x", &[], &[("x", "x --json")]).unwrap_err();
@@ -749,12 +772,15 @@ mod tests {
         assert_eq!(got, ["issue", "list", "--assignee", "@me"]);
     }
 
-    /// Bug this prevents: `gea alias set pr 'pr list'` succeeding, after which `gea pr create`
+    /// Bug this prevents: `fjo alias set pr 'pr list'` succeeding, after which `fjo pr create`
     /// expands to `pr list create` and the user gets a clap error about `create`.
     #[test]
     fn an_alias_may_not_shadow_a_real_command() {
         let e = check_name("pr").unwrap_err();
-        assert!(e.to_string().contains("already a real gea command"), "{e}");
+        assert!(
+            e.to_string().contains(concat!("already a real ", forge_core::tool!(), " command")),
+            "{e}"
+        );
         assert!(check_name("prs").is_ok());
         assert!(check_name("-x").is_err(), "a flag-looking name would never be reachable");
         assert!(check_name("two words").is_err());
@@ -767,7 +793,10 @@ mod tests {
         let empty = BTreeMap::new();
         assert!(check_expansion("prs", "pr list", &empty).is_ok());
         let e = check_expansion("prs", "prr list", &empty).unwrap_err();
-        assert!(e.to_string().contains("not a real gea command"), "{e}");
+        assert!(
+            e.to_string().contains(concat!("not a real ", forge_core::tool!(), " command")),
+            "{e}"
+        );
         let e = check_expansion("prs", "--json number", &empty).unwrap_err();
         assert!(e.to_string().contains("starts with the flag"), "{e}");
         // ...but chaining onto another alias is fine.
@@ -782,16 +811,16 @@ mod tests {
         assert!(e.to_string().contains("loop"), "{e}");
     }
 
-    /// Bug this prevents: taking `argv[1]` blindly, so `gea --debug prs` does not expand and the
+    /// Bug this prevents: taking `argv[1]` blindly, so `fjo --debug prs` does not expand and the
     /// alias appears to work only sometimes.
     #[test]
     fn the_command_word_is_found_past_leading_global_flags() {
         let argv = |words: &[&str]| -> Vec<OsString> { words.iter().map(OsString::from).collect() };
-        assert_eq!(command_word_index(&argv(&["gea", "prs"])), Some(1));
-        assert_eq!(command_word_index(&argv(&["gea", "--debug", "prs"])), Some(2));
-        assert_eq!(command_word_index(&argv(&["gea", "--host", "h", "prs"])), Some(3));
-        assert_eq!(command_word_index(&argv(&["gea", "--host=h", "prs"])), Some(2));
-        assert_eq!(command_word_index(&argv(&["gea", "--help"])), None);
+        assert_eq!(command_word_index(&argv(&["fjo", "prs"])), Some(1));
+        assert_eq!(command_word_index(&argv(&["fjo", "--debug", "prs"])), Some(2));
+        assert_eq!(command_word_index(&argv(&["fjo", "--host", "h", "prs"])), Some(3));
+        assert_eq!(command_word_index(&argv(&["fjo", "--host=h", "prs"])), Some(2));
+        assert_eq!(command_word_index(&argv(&["fjo", "--help"])), None);
     }
 
     /// Both shapes a hand-written import file takes, plus a clear refusal for a non-string value.
@@ -816,7 +845,7 @@ mod tests {
 
     /// Bug this prevents: a `tea` user's muscle memory hitting "unrecognized subcommand". These
     /// five are the aliases the plan promised, and the expansion has to carry the rest of the
-    /// command line through — `gea pull ls --state all` is the whole point, not bare `gea pull`.
+    /// command line through — `fjo pull ls --state all` is the whole point, not bare `fjo pull`.
     #[test]
     fn the_built_in_tea_aliases_expand_including_the_two_word_ones() {
         let builtins = with_builtins(BTreeMap::new());
@@ -835,7 +864,7 @@ mod tests {
     }
 
     /// Bug this prevents: a built-in silently overriding the alias a user set by that name, so
-    /// `gea alias list` shows one thing and `gea whoami` does another.
+    /// `fjo alias list` shows one thing and `fjo whoami` does another.
     #[test]
     fn a_users_own_alias_beats_a_built_in_of_the_same_name() {
         let user = table(&[("whoami", "api user")]);
@@ -845,7 +874,7 @@ mod tests {
         assert_eq!(merged.get("pull").map(String::as_str), Some("pr"));
     }
 
-    /// Every built-in has to expand to something `gea` can actually run, or it is a worse
+    /// Every built-in has to expand to something `fjo` can actually run, or it is a worse
     /// failure than the "unrecognized subcommand" it was added to avoid.
     #[test]
     fn every_built_in_expands_to_a_real_command() {

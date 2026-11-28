@@ -19,6 +19,7 @@ use crate::cmd::support;
 use crate::cmd::support::machine::Triad;
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term, project::FieldKind, project::FieldSpec};
+use forge_core::identity::TOOL;
 
 /// `--json` selectable fields for `config list`.
 const FIELDS: &[FieldSpec] = &[
@@ -38,20 +39,36 @@ pub struct Args {
     pub command: Cmd,
 }
 
-const LONG_HELP: &str = "\
-Read and write fjo configuration.
+const LONG_HELP: &str = concat!(
+    "\
+Read and write ",
+    forge_core::tool!(),
+    " configuration.
 
 `config get` prints the stored value, or nothing if unset. `config list` includes
 defaults. Use --host for host-specific settings.
 
-Manage aliases with `fjo alias`. Tokens are stored separately in the keyring
+Manage aliases with `",
+    forge_core::tool!(),
+    " alias`. Tokens are stored separately in the keyring
 or hosts.toml, not config.toml.
 
-  fjo config list
-  fjo config get editor
-  fjo config set editor 'code --wait'
-  fjo config set pager cat --host git.example.org     # only for that host
-  fjo config unset pager --host git.example.org";
+  ",
+    forge_core::tool!(),
+    " config list
+  ",
+    forge_core::tool!(),
+    " config get editor
+  ",
+    forge_core::tool!(),
+    " config set editor 'code --wait'
+  ",
+    forge_core::tool!(),
+    " config set pager cat --host git.example.org     # only for that host
+  ",
+    forge_core::tool!(),
+    " config unset pager --host git.example.org"
+);
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -121,7 +138,7 @@ fn checked_key(key: &str) -> Result<&str> {
         return Ok(key);
     }
     Err(support::usage(format!(
-        "unknown config key {key:?}; the keys fjo recognises are: {}",
+        "unknown config key {key:?}; the keys {TOOL} recognises are: {}",
         KEYS.join(", ")
     )))
 }

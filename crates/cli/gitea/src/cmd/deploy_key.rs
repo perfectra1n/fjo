@@ -1,4 +1,4 @@
-//! `gea deploy-key` — a repository's deploy keys.
+//! `fjo deploy-key` — a repository's deploy keys.
 //!
 //! `gh` has `gh repo deploy-key`; `tea` has nothing at all, which is an open request upstream.
 //! The command name is `deploy-key` (hyphen) while the module is `deploy_key`, because Rust
@@ -10,7 +10,7 @@
 //! access**. That is the wrong default for a credential you paste into a CI job, and it is the
 //! kind of wrong default nobody notices until the key is used to force-push. So:
 //!
-//! * `gea deploy-key add id_ed25519.pub` adds a read-only key.
+//! * `fjo deploy-key add id_ed25519.pub` adds a read-only key.
 //! * `--read-only` is accepted and is a no-op, for scripts that want to say it out loud.
 //! * `--allow-write` is the only way to get a writable key, and `list` prints the access level
 //!   as its own column so an audit is one command.
@@ -34,6 +34,7 @@ use crate::cmd::support::{self, Emit, Json};
 use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
+use forge_core::identity::FORGE;
 
 const OP_LIST: &str = "repoListKeys";
 const OP_ONE: &str = "repoGetKey";
@@ -80,8 +81,10 @@ pub struct Add {
 
 #[derive(Debug, ClapArgs)]
 pub struct View {
-    /// The key's numeric id, as shown by `gea deploy-key list`
-    #[arg(value_name = "ID")]
+    #[arg(
+        value_name = "ID",
+        help = concat!("The key's numeric id, as shown by `", forge_core::tool!(), " deploy-key list`")
+    )]
     pub id: KeyId,
 }
 
@@ -204,7 +207,7 @@ impl Pending {
         }
         if key.lines().count() > 1 {
             return Err(support::usage(format!(
-                "{} holds {} lines; Gitea takes one key per deploy key, so add them one at a \
+                "{} holds {} lines; {FORGE} takes one key per deploy key, so add them one at a \
                  time",
                 args.key_file.display(),
                 key.lines().count()

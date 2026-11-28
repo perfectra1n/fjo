@@ -31,16 +31,36 @@ pub struct Args {
     pub shell: Shell,
 }
 
-const LONG_HELP: &str = "\
+const LONG_HELP: &str = concat!(
+    "\
 Generate a shell completion script.
 
-Completions include common commands, flags, and `fjo raw` group names.
-Individual raw operations are not included. Find them with `fjo raw search <words>`
-or `fjo raw <group> --help`.
+Completions include common commands, flags, and `",
+    forge_core::tool!(),
+    " raw` group names.
+Individual raw operations are not included. Find them with `",
+    forge_core::tool!(),
+    " raw search <words>`
+or `",
+    forge_core::tool!(),
+    " raw <group> --help`.
 
-  fjo completion bash > /etc/bash_completion.d/fjo
-  fjo completion zsh  > \"${fpath[1]}/_fjo\"
-  fjo completion fish > ~/.config/fish/completions/fjo.fish";
+  ",
+    forge_core::tool!(),
+    " completion bash > /etc/bash_completion.d/",
+    forge_core::tool!(),
+    "
+  ",
+    forge_core::tool!(),
+    " completion zsh  > \"${fpath[1]}/_",
+    forge_core::tool!(),
+    "\"
+  ",
+    forge_core::tool!(),
+    " completion fish > ~/.config/fish/completions/",
+    forge_core::tool!(),
+    ".fish"
+);
 
 /// The shells `clap_complete` ships generators for.
 ///
@@ -87,7 +107,12 @@ impl From<Shell> for clap_complete::Shell {
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let mut cmd = root();
     let mut out = support::writer(globals)?;
-    clap_complete::generate(clap_complete::Shell::from(args.shell), &mut cmd, "fjo", &mut out);
+    clap_complete::generate(
+        clap_complete::Shell::from(args.shell),
+        &mut cmd,
+        forge_core::tool!(),
+        &mut out,
+    );
     out.flush()?;
     Ok(())
 }
@@ -101,15 +126,17 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// `api`, the flattened layer-3 groups, and `raw` — so a group added to
 /// [`crate::cmd::Porcelain`] appears here with no further edit.
 pub fn root() -> Command {
-    let cmd = Command::new("fjo")
+    let cmd = Command::new(forge_core::tool!())
         .about(crate::ABOUT)
         .version(crate::version_string())
         .subcommand_required(true)
         .arg_required_else_help(true)
         .disable_help_subcommand(true)
-        .subcommand(crate::api::ApiArgs::augment_args(
-            Command::new("api").about("Call any Forgejo REST endpoint by path"),
-        ))
+        .subcommand(crate::api::ApiArgs::augment_args(Command::new("api").about(concat!(
+            "Call any ",
+            forge_core::forge!(),
+            " REST endpoint by path"
+        ))))
         .subcommand(raw_group_stubs());
     let cmd = <super::Porcelain as Subcommand>::augment_subcommands(cmd);
     crate::global::augment(cmd, &std::collections::BTreeSet::new())
@@ -122,7 +149,7 @@ pub fn root() -> Command {
 fn raw_group_stubs() -> Command {
     let mut raw = Command::new("raw")
         .visible_alias("x")
-        .about("Call any Forgejo API operation directly")
+        .about(concat!("Call any ", forge_core::forge!(), " API operation directly"))
         .subcommand(
             Command::new("search")
                 .about("Find an operation by keyword")
@@ -186,7 +213,12 @@ mod tests {
         for shell in <Shell as ValueEnum>::value_variants() {
             let mut buf = Vec::new();
             let mut cmd = root();
-            clap_complete::generate(clap_complete::Shell::from(*shell), &mut cmd, "fjo", &mut buf);
+            clap_complete::generate(
+                clap_complete::Shell::from(*shell),
+                &mut cmd,
+                forge_core::tool!(),
+                &mut buf,
+            );
             let text = String::from_utf8(buf).expect("generated scripts are UTF-8");
             assert!(text.contains("auth"), "{shell:?} script has no auth");
             assert!(!text.is_empty());
@@ -198,6 +230,6 @@ mod tests {
     #[test]
     fn the_help_admits_what_it_does_not_cover() {
         assert!(LONG_HELP.contains("Individual raw operations are not included"), "{LONG_HELP}");
-        assert!(LONG_HELP.contains("fjo raw search"), "{LONG_HELP}");
+        assert!(LONG_HELP.contains(concat!(forge_core::tool!(), " raw search")), "{LONG_HELP}");
     }
 }

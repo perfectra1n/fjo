@@ -18,18 +18,22 @@
 //!
 //! # What a push mirror actually does
 //!
-//! Four behaviours that are not obvious from the API's field names, all surfaced in `--help` and
-//! in the `list` table:
+//! Behaviours that are not obvious from the API's field names, all surfaced in `--help` (and,
+//! on Forgejo, in the `list` table):
 //!
 //! * **It is a force push.** The remote's history is replaced, not merged. A push mirror pointed
 //!   at a repository someone else commits to will discard their commits.
-//! * **No branch filter means `git push --mirror`**: every branch and every tag, and refs deleted
-//!   here are deleted there. A filter narrows it to a comma-separated list of globs
-//!   (`main, release/*`), and then only those refs are touched.
+//! * **It is `git push --mirror`**: every branch and every tag, and refs deleted here are deleted
+//!   there. On Forgejo a branch filter narrows it to a comma-separated list of globs
+//!   (`main, release/*`), and then only those refs are touched. Gitea has no per-mirror branch
+//!   filter, so there is no way to narrow it.
 //! * **`--sync-on-commit`** pushes on every commit instead of only on the interval.
-//! * **LFS is not mirrored over SSH.** Forgejo's LFS transfer needs the HTTP endpoint, so a
-//!   mirror configured with `--ssh` silently leaves LFS objects behind. That is a data-loss
+//! * **Forgejo: LFS is not mirrored over SSH.** Forgejo's LFS transfer needs the HTTP endpoint,
+//!   so a mirror configured with `--ssh` silently leaves LFS objects behind. That is a data-loss
 //!   surprise for anyone using a push mirror as a backup, so `add --ssh` says so out loud.
+//! * **Gitea: no SSH at all.** Gitea's push-mirror API takes a username and password (or token)
+//!   and nothing else: there is no SSH-key authentication for push mirrors, so an address
+//!   should be `https://`.
 
 use clap::{Args as ClapArgs, Subcommand};
 use forge_client::Api;
@@ -43,10 +47,15 @@ use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::runtime::Runtime;
+use forge_core::identity::{FORGE, TOOL};
 
 const MIRROR_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_PUSH_MIRROR);
 
-const LONG_ABOUT: &str = "\
+// The group help is written once per forge: Forgejo's push mirrors have a branch filter and
+// SSH authentication, Gitea's have neither, and the paragraph about what gets pushed says so.
+#[cfg(feature = "forgejo")]
+const LONG_ABOUT: &str = concat!(
+    "\
 Manage push mirrors and sync existing pull mirrors.
 
 A push mirror copies this repository to a remote. It force-pushes changes and can
@@ -56,15 +65,65 @@ and deletions. Filters are comma-separated globs, such as 'main, release/*'.
 Use HTTPS to mirror LFS objects; SSH mirroring does not include them.
 
 A pull mirror is read-only and must be set up when creating the repository:
-`fjo repo create <name> --mirror-from <url>`. Once created, use `mirror sync`
+`",
+    forge_core::tool!(),
+    " repo create <name> --mirror-from <url>`. Once created, use `mirror sync`
 and `mirror status` to manage it.
 
-  fjo repo create <name> --mirror-from <url>
-  fjo mirror list
-  fjo mirror add https://github.com/me/proj.git --username me --interval 8h
-  fjo mirror add https://codeberg.org/me/proj.git --branch-filter 'main, release/*'
-  fjo mirror sync
-  fjo mirror status";
+  ",
+    forge_core::tool!(),
+    " repo create <name> --mirror-from <url>
+  ",
+    forge_core::tool!(),
+    " mirror list
+  ",
+    forge_core::tool!(),
+    " mirror add https://github.com/me/proj.git --username me --interval 8h
+  ",
+    forge_core::tool!(),
+    " mirror add https://codeberg.org/me/proj.git --branch-filter 'main, release/*'
+  ",
+    forge_core::tool!(),
+    " mirror sync
+  ",
+    forge_core::tool!(),
+    " mirror status"
+);
+#[cfg(feature = "gitea")]
+const LONG_ABOUT: &str = concat!(
+    "\
+Manage push mirrors and sync existing pull mirrors.
+
+A push mirror copies this repository to a remote. It force-pushes changes and can
+overwrite remote history: every branch, tag and deletion is mirrored, like
+`git push --mirror`. --sync-on-commit syncs on each commit as well as at the
+configured interval.
+
+A pull mirror is read-only and must be set up when creating the repository:
+`",
+    forge_core::tool!(),
+    " repo create <name> --mirror-from <url>`. Once created, use `mirror sync`
+and `mirror status` to manage it.
+
+  ",
+    forge_core::tool!(),
+    " repo create <name> --mirror-from <url>
+  ",
+    forge_core::tool!(),
+    " mirror list
+  ",
+    forge_core::tool!(),
+    " mirror add https://github.com/me/proj.git --username me --interval 8h
+  ",
+    forge_core::tool!(),
+    " mirror add https://codeberg.org/me/proj.git --sync-on-commit
+  ",
+    forge_core::tool!(),
+    " mirror sync
+  ",
+    forge_core::tool!(),
+    " mirror status"
+);
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -87,8 +146,9 @@ pub enum Cmd {
     Status,
 }
 
-#[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[cfg(feature = "forgejo")]
+const ADD_LONG_ABOUT: &str = concat!(
+    "\
 Add a push mirror.
 
 Syncs force-push this repository to the remote. Commits that exist only on the
@@ -96,13 +156,49 @@ remote will be lost. Without --branch-filter, all branches, tags, and deletions
 are mirrored. Use comma-separated globs to filter branches.
 
 Pass --username and enter the password at the prompt. Passwords in URLs can be
-saved in shell history and Forgejo's stored remote. Use HTTPS for LFS support.
+saved in shell history and ",
+    forge_core::forge!(),
+    "'s stored remote. Use HTTPS for LFS support.
 
-  fjo mirror add https://github.com/me/proj.git --username me
-  fjo mirror add git@codeberg.org:me/proj.git --ssh
-  fjo mirror add https://git.example.org/me/proj.git --branch-filter 'main, release/*'  --interval 30m --sync-on-commit")]
+  ",
+    forge_core::tool!(),
+    " mirror add https://github.com/me/proj.git --username me
+  ",
+    forge_core::tool!(),
+    " mirror add git@codeberg.org:me/proj.git --ssh
+  ",
+    forge_core::tool!(),
+    " mirror add https://git.example.org/me/proj.git --branch-filter 'main, release/*'  --interval 30m --sync-on-commit"
+);
+#[cfg(feature = "gitea")]
+const ADD_LONG_ABOUT: &str = concat!(
+    "\
+Add a push mirror.
+
+Syncs force-push this repository to the remote. Commits that exist only on the
+remote will be lost. All branches, tags, and deletions are mirrored.
+
+Pass --username and enter the password at the prompt. Passwords in URLs can be
+saved in shell history and ",
+    forge_core::forge!(),
+    "'s stored remote.
+
+  ",
+    forge_core::tool!(),
+    " mirror add https://github.com/me/proj.git --username me
+  ",
+    forge_core::tool!(),
+    " mirror add https://git.example.org/me/proj.git --interval 30m --sync-on-commit"
+);
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = ADD_LONG_ABOUT)]
 pub struct AddArgs {
-    /// Where to push: an https:// or ssh:// URL, or git@host:owner/name
+    #[cfg_attr(
+        feature = "forgejo",
+        doc = "Where to push: an https:// or ssh:// URL, or git@host:owner/name"
+    )]
+    #[cfg_attr(feature = "gitea", doc = "Where to push: an https:// URL")]
     #[arg(value_name = "ADDRESS")]
     pub address: String,
 
@@ -111,6 +207,7 @@ pub struct AddArgs {
     pub interval: Option<String>,
 
     /// Comma-separated globs; omit to mirror every branch and tag
+    #[cfg(feature = "forgejo")]
     #[arg(long, value_name = "GLOBS")]
     pub branch_filter: Option<String>,
 
@@ -120,6 +217,7 @@ pub struct AddArgs {
 
     /// Authenticate with the repository's SSH key rather than a password. LFS is not mirrored
     /// over SSH
+    #[cfg(feature = "forgejo")]
     #[arg(long)]
     pub ssh: bool,
 
@@ -134,8 +232,10 @@ pub struct AddArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
-    /// The mirror's remote name, from the REMOTE column of `fjo mirror list`
-    #[arg(value_name = "REMOTE")]
+    #[arg(
+        value_name = "REMOTE",
+        help = concat!("The mirror's remote name, from the REMOTE column of `", forge_core::tool!(), " mirror list`")
+    )]
     pub remote: String,
 
     /// Skip the confirmation
@@ -144,11 +244,11 @@ pub struct DeleteArgs {
 }
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Sync mirrors now.
 
 Without flags, syncs both pull and push mirrors for this repository.
-Forgejo syncs all push mirrors together; individual mirrors cannot be selected.")]
+", forge_core::forge!(), " syncs all push mirrors together; individual mirrors cannot be selected."))]
 pub struct SyncArgs {
     /// Only the push mirrors (this repository → remotes)
     #[arg(long)]
@@ -200,7 +300,7 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, slug: &RepoSlug) ->
             rt.term(),
             machine.as_ref(),
             &format!(
-                "{slug} has no push mirrors. Add one with `fjo mirror add <address>`. For a new pull mirror, use `fjo repo create --mirror-from`."
+                "{slug} has no push mirrors. Add one with `{TOOL} mirror add <address>`. For a new pull mirror, use `{TOOL} repo create --mirror-from`."
             ),
         );
     }
@@ -212,8 +312,12 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, slug: &RepoSlug) ->
     if mirrors.iter().any(|m| !m.last_error.trim().is_empty()) {
         porcelain::note(
             rt.term(),
-            "A mirror with an ERROR is not retrying on its own schedule until the cause is fixed; \
-             `fjo mirror sync --push` retries now.",
+            concat!(
+                "A mirror with an ERROR is not retrying on its own schedule until the cause is fixed; \
+             `",
+                forge_core::tool!(),
+                " mirror sync --push` retries now."
+            ),
         );
     }
     Ok(())
@@ -222,17 +326,21 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, slug: &RepoSlug) ->
 /// The `list` table.
 pub(crate) fn render_list(term: &Term, mirrors: &[PushMirror]) -> String {
     let mut t = porcelain::table(term);
+    #[cfg(feature = "forgejo")]
     t.headers(["REMOTE", "ADDRESS", "BRANCHES", "INTERVAL", "ON COMMIT", "LAST SYNC", "ERROR"]);
+    #[cfg(feature = "gitea")]
+    t.headers(["REMOTE", "ADDRESS", "INTERVAL", "ON COMMIT", "LAST SYNC", "ERROR"]);
     for m in mirrors {
-        t.row([
-            porcelain::dash(&m.remote_name),
-            porcelain::dash(&m.remote_address),
-            branches(&m.branch_filter),
+        let mut row = vec![porcelain::dash(&m.remote_name), porcelain::dash(&m.remote_address)];
+        #[cfg(feature = "forgejo")]
+        row.push(branches(&m.branch_filter));
+        row.extend([
             porcelain::dash(&m.interval),
             if m.sync_on_commit { "yes".to_owned() } else { "no".to_owned() },
             porcelain::when(m.last_update),
             porcelain::dash(&first_line(&m.last_error)),
         ]);
+        t.row(row);
     }
     porcelain::rendered_table(term, t, "push mirrors", None)
 }
@@ -241,6 +349,7 @@ pub(crate) fn render_list(term: &Term, mirrors: &[PushMirror]) -> String {
 ///
 /// An empty `branch_filter` is not "no branches" — it is *every* branch and tag, which is the
 /// opposite reading and the one a blank cell invites.
+#[cfg(feature = "forgejo")]
 fn branches(filter: &str) -> String {
     if filter.trim().is_empty() { "(all, --mirror)".to_owned() } else { filter.to_owned() }
 }
@@ -257,6 +366,7 @@ async fn add(
     if let Some(warning) = credentials_in_address(&args.address) {
         porcelain::note(rt.term(), &warning);
     }
+    #[cfg(feature = "forgejo")]
     if args.ssh {
         // Said before the call, not after: someone mirroring an LFS repository as a backup needs
         // to know this while they can still choose an https:// address.
@@ -280,28 +390,34 @@ async fn add(
     };
 
     let body = forge_model::CreatePushMirrorOption {
+        #[cfg(feature = "forgejo")]
         branch_filter: args.branch_filter.clone(),
         interval,
         remote_address: Some(args.address.clone()),
         remote_password: password,
         remote_username: args.username.clone(),
         sync_on_commit: Some(args.sync_on_commit),
+        #[cfg(feature = "forgejo")]
         use_ssh: Some(args.ssh),
     };
     let mirror =
         api.repo().add_push_mirror(&slug.owner, &slug.name, &body).await.map_err(explain)?;
 
+    // Forgejo can narrow a mirror to a branch filter; on Gitea it is always every ref.
+    #[cfg(feature = "forgejo")]
+    let what = if mirror.branch_filter.trim().is_empty() {
+        "all branches and tags (force push, like git push --mirror)".to_owned()
+    } else {
+        format!("branches matching {} (force push)", mirror.branch_filter)
+    };
+    #[cfg(feature = "gitea")]
+    let what = "all branches and tags (force push, like git push --mirror)";
     porcelain::note(
         rt.term(),
         &format!(
-            "Mirroring {slug} to {} as {}: {}, every {}",
+            "Mirroring {slug} to {} as {}: {what}, every {}",
             porcelain::dash(&mirror.remote_address),
             porcelain::dash(&mirror.remote_name),
-            if mirror.branch_filter.trim().is_empty() {
-                "all branches and tags (force push, like git push --mirror)".to_owned()
-            } else {
-                format!("branches matching {} (force push)", mirror.branch_filter)
-            },
             porcelain::dash(&mirror.interval)
         ),
     );
@@ -325,8 +441,12 @@ fn credentials_in_address(address: &str) -> Option<String> {
         return None;
     }
     Some(
-        "note: this URL contains a password that may be saved in shell history and Forgejo. Use --username and enter the password at the prompt instead."
-            .to_owned(),
+        concat!(
+            "note: this URL contains a password that may be saved in shell history and ",
+            forge_core::forge!(),
+            ". Use --username and enter the password at the prompt instead."
+        )
+        .to_owned(),
     )
 }
 
@@ -375,7 +495,7 @@ async fn sync(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &SyncArgs) -> Resu
 
     if !do_pull && !do_push {
         return Err(porcelain::usage(format!(
-            "{slug} has no mirrors to sync. Add a push mirror with `fjo mirror add <address>`. Pull mirrors must be created with `fjo repo create --mirror-from`."
+            "{slug} has no mirrors to sync. Add a push mirror with `{TOOL} mirror add <address>`. Pull mirrors must be created with `{TOOL} repo create --mirror-from`."
         )));
     }
 
@@ -399,7 +519,7 @@ async fn sync(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &SyncArgs) -> Resu
         porcelain::note(
             rt.term(),
             &format!(
-                "Queued a push to all mirrors of {slug}. Check results with `fjo mirror list`."
+                "Queued a push to all mirrors of {slug}. Check results with `{TOOL} mirror list`."
             ),
         );
     }
@@ -432,17 +552,31 @@ pub(crate) fn render_status(
 
     if !term.tty {
         // One line per mirror, prefixed by direction, so both kinds share one stable shape:
-        // `direction<TAB>name<TAB>address<TAB>branches<TAB>interval<TAB>error`.
+        // `direction<TAB>name<TAB>address<TAB>branches<TAB>interval<TAB>error`; Gitea has no
+        // branch filter and so no `branches` column.
         if repo.mirror {
+            #[cfg(feature = "forgejo")]
             let _ = writeln!(o, "pull\t-\t{}\t-\t{}\t", repo.original_url, repo.mirror_interval);
+            #[cfg(feature = "gitea")]
+            let _ = writeln!(o, "pull\t-\t{}\t{}\t", repo.original_url, repo.mirror_interval);
         }
         for m in mirrors {
+            #[cfg(feature = "forgejo")]
             let _ = writeln!(
                 o,
                 "push\t{}\t{}\t{}\t{}\t{}",
                 m.remote_name,
                 m.remote_address,
                 m.branch_filter,
+                m.interval,
+                first_line(&m.last_error)
+            );
+            #[cfg(feature = "gitea")]
+            let _ = writeln!(
+                o,
+                "push\t{}\t{}\t{}\t{}",
+                m.remote_name,
+                m.remote_address,
                 m.interval,
                 first_line(&m.last_error)
             );
@@ -461,20 +595,24 @@ pub(crate) fn render_status(
         let _ = writeln!(o, "pull mirror  none");
         let _ = writeln!(
             o,
-            "  Forgejo can only make a repository a pull mirror when it is created:\n  \
-             `fjo repo create <name> --mirror-from <url>`."
+            "  {FORGE} can only make a repository a pull mirror when it is created:\n  \
+             `{TOOL} repo create <name> --mirror-from <url>`."
         );
     }
     let _ = writeln!(o);
     if mirrors.is_empty() {
-        let _ = writeln!(o, "push mirrors none  (`fjo mirror add <address>`)");
+        let _ = writeln!(o, "push mirrors none  (`{TOOL} mirror add <address>`)");
         return o;
     }
+    #[cfg(feature = "forgejo")]
     let _ = writeln!(o, "push mirrors  {} (force push)", mirrors.len());
+    #[cfg(feature = "gitea")]
+    let _ = writeln!(o, "push mirrors  {} (force push of every branch and tag)", mirrors.len());
     for m in mirrors {
         let _ = writeln!(o);
         let _ = writeln!(o, "  {}", porcelain::dash(&m.remote_name));
         let _ = writeln!(o, "    to        {}", porcelain::dash(&m.remote_address));
+        #[cfg(feature = "forgejo")]
         let _ = writeln!(o, "    branches  {}", branches(&m.branch_filter));
         let _ = writeln!(o, "    interval  {}", porcelain::dash(&m.interval));
         let _ = writeln!(o, "    on commit {}", if m.sync_on_commit { "yes" } else { "no" });
@@ -482,6 +620,7 @@ pub(crate) fn render_status(
         if !m.last_error.trim().is_empty() {
             let _ = writeln!(o, "    error     {}", first_line(&m.last_error));
         }
+        #[cfg(feature = "forgejo")]
         if !m.public_key.trim().is_empty() {
             // The key the *remote* has to authorise. Nothing else in the tool prints it, and a
             // mirror configured with --ssh does not work until it is installed there.
@@ -558,10 +697,14 @@ fn first_line(s: &str) -> String {
 fn explain(e: Error) -> Error {
     match &*e.kind {
         ErrorKind::RouteNotFound { .. } => Error::new(ErrorKind::Usage(
-            "this instance did not answer the mirror endpoint. Mirroring can be switched off \
+            concat!(
+                "this instance did not answer the mirror endpoint. Mirroring can be switched off \
              instance-wide with [mirror] ENABLED = false (and push mirrors separately with \
-             ALLOW_PUSH_MIRRORS = false) — ask an administrator, or check `fjo nodeinfo`."
-                .to_owned(),
+             ALLOW_PUSH_MIRRORS = false) — ask an administrator, or check `",
+                forge_core::tool!(),
+                " nodeinfo`."
+            )
+            .to_owned(),
         )),
         _ => e,
     }
@@ -570,7 +713,7 @@ fn explain(e: Error) -> Error {
 fn explain_named(e: Error, remote: &str) -> Error {
     match &*e.kind {
         ErrorKind::ResourceNotFound { .. } => Error::new(ErrorKind::Usage(format!(
-            "no push mirror named {remote:?}. Use the generated name from the REMOTE column of `fjo mirror list`."
+            "no push mirror named {remote:?}. Use the generated name from the REMOTE column of `{TOOL} mirror list`."
         ))),
         _ => explain(e),
     }
@@ -583,6 +726,7 @@ mod tests {
     use forge_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
 
+    #[cfg(feature = "forgejo")]
     const MIRRORS: &str = r#"[
       {"remote_name":"remote_mirror_abc123",
        "remote_address":"https://github.com/me/proj.git",
@@ -593,6 +737,18 @@ mod tests {
        "branch_filter":"main, release/*","interval":"10m0s","sync_on_commit":false,
        "last_error":"authentication required\nsee the log","last_update":null,
        "repo_name":"proj","public_key":""}
+    ]"#;
+    #[cfg(feature = "gitea")]
+    const MIRRORS: &str = r#"[
+      {"remote_name":"remote_mirror_abc123",
+       "remote_address":"https://github.com/me/proj.git",
+       "interval":"8h0m0s","sync_on_commit":true,
+       "last_error":"","last_update":null,"repo_name":"proj"},
+      {"remote_name":"remote_mirror_def456",
+       "remote_address":"https://codeberg.org/me/proj.git",
+       "interval":"10m0s","sync_on_commit":false,
+       "last_error":"authentication required\nsee the log","last_update":null,
+       "repo_name":"proj"}
     ]"#;
 
     fn mirrors() -> Vec<PushMirror> {
@@ -633,7 +789,8 @@ mod tests {
         assert!(repo.mirror);
         assert!(has_push);
         // Counted per path rather than with `call_count`: the paginator's one-off capability
-        // probe (`/settings/api`, `/nodeinfo`) is cached on the client and is not this command's
+        // probe (`/settings/api`, then `/nodeinfo` on Forgejo or `/version` on Gitea) is cached on
+        // the client and is not this command's
         // cost, so counting every recorded call would measure the wrong thing.
         assert_eq!(requests(&both), (1, 1), "{:?}", both.calls());
 
@@ -695,29 +852,37 @@ mod tests {
         assert!(matches!(e.kind(), ErrorKind::ServerError { .. }), "{e:?}");
     }
 
-    /// Bug this prevents: `add` putting the branch filter, the interval, or `use_ssh` in the wrong
-    /// field — a mirror configured with `sync_on_commit` where the user asked for a branch filter
-    /// force-pushes every ref on every commit, which is a data-loss shape.
+    /// Bug this prevents: `add` putting an option in the wrong field. On Forgejo: the branch
+    /// filter, the interval, or `use_ssh` — a mirror configured with `sync_on_commit` where the
+    /// user asked for a branch filter force-pushes every ref on every commit, which is a
+    /// data-loss shape. On Gitea: the interval, the credentials or `sync_on_commit` — a mirror
+    /// that syncs on every commit when the user asked for a schedule force-pushes every ref far
+    /// more often than they expected.
     #[tokio::test]
     async fn add_posts_every_option_under_the_apis_own_field_name() {
+        #[cfg(feature = "forgejo")]
+        const REPLY: &str = r#"{"remote_name":"remote_mirror_abc123",
+              "remote_address":"https://github.com/me/proj.git",
+              "branch_filter":"main, release/*","interval":"0h30m0s","sync_on_commit":true}"#;
+        #[cfg(feature = "gitea")]
+        const REPLY: &str = r#"{"remote_name":"remote_mirror_abc123",
+              "remote_address":"https://github.com/me/proj.git",
+              "interval":"0h30m0s","sync_on_commit":true}"#;
         let fake = Arc::new(FakeTransport::new().on(
             testing::method("POST"),
             "/api/v1/repos/them/proj/push_mirrors",
-            Canned::json(
-                201,
-                r#"{"remote_name":"remote_mirror_abc123",
-              "remote_address":"https://github.com/me/proj.git",
-              "branch_filter":"main, release/*","interval":"0h30m0s","sync_on_commit":true}"#,
-            ),
+            Canned::json(201, REPLY),
         ));
         let api = testing::api(fake.clone());
         let body = forge_model::CreatePushMirrorOption {
+            #[cfg(feature = "forgejo")]
             branch_filter: Some("main, release/*".to_owned()),
             interval: Some(go_interval("30m").unwrap()),
             remote_address: Some("https://github.com/me/proj.git".to_owned()),
             remote_password: Some("hunter2".to_owned()),
             remote_username: Some("me".to_owned()),
             sync_on_commit: Some(true),
+            #[cfg(feature = "forgejo")]
             use_ssh: Some(false),
         };
         api.repo().add_push_mirror("them", "proj", &body).await.unwrap();
@@ -726,10 +891,14 @@ mod tests {
             &fake.calls_to(&testing::method("POST"), "/api/v1/repos/them/proj/push_mirrors")[0];
         let sent: serde_json::Value =
             serde_json::from_slice(call.body.as_ref().expect("a JSON body")).unwrap();
+        #[cfg(feature = "forgejo")]
         assert_eq!(sent["branch_filter"], "main, release/*");
         assert_eq!(sent["interval"], "0h30m0s");
         assert_eq!(sent["sync_on_commit"], true);
+        #[cfg(feature = "forgejo")]
         assert_eq!(sent["use_ssh"], false);
+        #[cfg(feature = "gitea")]
+        assert_eq!(sent["remote_password"], "hunter2");
         assert_eq!(sent["remote_username"], "me");
     }
 
@@ -774,13 +943,13 @@ mod tests {
 
     #[test]
     fn the_json_output_uses_the_apis_own_field_names() {
+        #[cfg(feature = "forgejo")]
+        const FIELDS: &str = "remote_name,remote_address,branch_filter,interval,sync_on_commit";
+        #[cfg(feature = "gitea")]
+        const FIELDS: &str = "remote_name,remote_address,interval,sync_on_commit";
         insta::assert_snapshot!(
             "mirror_list_json",
-            testing::as_json(
-                MIRROR_FIELDS,
-                "remote_name,remote_address,branch_filter,interval,sync_on_commit",
-                porcelain::json_of(&mirrors()).unwrap()
-            )
+            testing::as_json(MIRROR_FIELDS, FIELDS, porcelain::json_of(&mirrors()).unwrap())
         );
     }
 
@@ -798,6 +967,7 @@ mod tests {
     /// Bug this prevents — the most consequential misreading in this group: an empty
     /// `branch_filter` rendering as a blank cell, which reads as "no branches are mirrored" when
     /// it means the exact opposite: every branch and every tag, deletions included.
+    #[cfg(feature = "forgejo")]
     #[test]
     fn an_empty_branch_filter_says_all_branches_not_nothing() {
         assert_eq!(branches(""), "(all, --mirror)");

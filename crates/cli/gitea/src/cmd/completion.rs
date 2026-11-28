@@ -1,4 +1,4 @@
-//! `gea completion` — a shell completion script.
+//! `fjo completion` — a shell completion script.
 //!
 //! # What is and is not covered, and why
 //!
@@ -9,9 +9,9 @@
 //! building exactly the tree the two-phase parse exists to avoid — and the resulting bash script
 //! would be well over a megabyte.
 //!
-//! So the generated script covers layer 1 (`gea api`), all of layer 3, and the `raw` **group**
+//! So the generated script covers layer 1 (`fjo api`), all of layer 3, and the `raw` **group**
 //! names, stopping there. `--help` says so, out loud: a completion that silently omits half the
-//! tool teaches users the omitted half does not exist. `gea raw search <words>` is the discovery
+//! tool teaches users the omitted half does not exist. `fjo raw search <words>` is the discovery
 //! tool for the rest, and it is named in the help text for that reason.
 
 use std::io::Write;
@@ -31,16 +31,36 @@ pub struct Args {
     pub shell: Shell,
 }
 
-const LONG_HELP: &str = "\
+const LONG_HELP: &str = concat!(
+    "\
 Generate a shell completion script.
 
-Completions include common commands, flags, and `gea raw` group names.
-Individual raw operations are not included. Find them with `gea raw search <words>`
-or `gea raw <group> --help`.
+Completions include common commands, flags, and `",
+    forge_core::tool!(),
+    " raw` group names.
+Individual raw operations are not included. Find them with `",
+    forge_core::tool!(),
+    " raw search <words>`
+or `",
+    forge_core::tool!(),
+    " raw <group> --help`.
 
-  gea completion bash > /etc/bash_completion.d/gea
-  gea completion zsh  > \"${fpath[1]}/_gea\"
-  gea completion fish > ~/.config/fish/completions/gea.fish";
+  ",
+    forge_core::tool!(),
+    " completion bash > /etc/bash_completion.d/",
+    forge_core::tool!(),
+    "
+  ",
+    forge_core::tool!(),
+    " completion zsh  > \"${fpath[1]}/_",
+    forge_core::tool!(),
+    "\"
+  ",
+    forge_core::tool!(),
+    " completion fish > ~/.config/fish/completions/",
+    forge_core::tool!(),
+    ".fish"
+);
 
 /// The shells `clap_complete` ships generators for.
 ///
@@ -87,7 +107,12 @@ impl From<Shell> for clap_complete::Shell {
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let mut cmd = root();
     let mut out = support::writer(globals)?;
-    clap_complete::generate(clap_complete::Shell::from(args.shell), &mut cmd, "gea", &mut out);
+    clap_complete::generate(
+        clap_complete::Shell::from(args.shell),
+        &mut cmd,
+        forge_core::tool!(),
+        &mut out,
+    );
     out.flush()?;
     Ok(())
 }
@@ -101,28 +126,30 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// `api`, the flattened layer-3 groups, and `raw` — so a group added to
 /// [`crate::cmd::Porcelain`] appears here with no further edit.
 pub fn root() -> Command {
-    let cmd = Command::new("gea")
+    let cmd = Command::new(forge_core::tool!())
         .about(crate::ABOUT)
         .version(crate::version_string())
         .subcommand_required(true)
         .arg_required_else_help(true)
         .disable_help_subcommand(true)
-        .subcommand(crate::api::ApiArgs::augment_args(
-            Command::new("api").about("Call any Gitea REST endpoint by path"),
-        ))
+        .subcommand(crate::api::ApiArgs::augment_args(Command::new("api").about(concat!(
+            "Call any ",
+            forge_core::forge!(),
+            " REST endpoint by path"
+        ))))
         .subcommand(raw_group_stubs());
     let cmd = <super::Porcelain as Subcommand>::augment_subcommands(cmd);
     crate::global::augment(cmd, &std::collections::BTreeSet::new())
 }
 
-/// `gea raw <group>` with no leaves under it.
+/// `fjo raw <group>` with no leaves under it.
 ///
-/// The group names come from the generated table, so they cannot drift from what `gea raw` will
+/// The group names come from the generated table, so they cannot drift from what `fjo raw` will
 /// actually accept. Leaves are deliberately absent — see the module comment.
 fn raw_group_stubs() -> Command {
     let mut raw = Command::new("raw")
         .visible_alias("x")
-        .about("Call any Gitea API operation directly")
+        .about(concat!("Call any ", forge_core::forge!(), " API operation directly"))
         .subcommand(
             Command::new("search")
                 .about("Find an operation by keyword")
@@ -134,7 +161,7 @@ fn raw_group_stubs() -> Command {
     raw
 }
 
-/// Every top-level word `gea` itself answers to, for `alias set`'s shadow check.
+/// Every top-level word `fjo` itself answers to, for `alias set`'s shadow check.
 pub fn command_names() -> Vec<String> {
     let root = root();
     let mut out = Vec::new();
@@ -186,7 +213,12 @@ mod tests {
         for shell in <Shell as ValueEnum>::value_variants() {
             let mut buf = Vec::new();
             let mut cmd = root();
-            clap_complete::generate(clap_complete::Shell::from(*shell), &mut cmd, "gea", &mut buf);
+            clap_complete::generate(
+                clap_complete::Shell::from(*shell),
+                &mut cmd,
+                forge_core::tool!(),
+                &mut buf,
+            );
             let text = String::from_utf8(buf).expect("generated scripts are UTF-8");
             assert!(text.contains("auth"), "{shell:?} script has no auth");
             assert!(!text.is_empty());
@@ -198,6 +230,6 @@ mod tests {
     #[test]
     fn the_help_admits_what_it_does_not_cover() {
         assert!(LONG_HELP.contains("Individual raw operations are not included"), "{LONG_HELP}");
-        assert!(LONG_HELP.contains("gea raw search"), "{LONG_HELP}");
+        assert!(LONG_HELP.contains(concat!(forge_core::tool!(), " raw search")), "{LONG_HELP}");
     }
 }

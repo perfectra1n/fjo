@@ -35,6 +35,7 @@ use crate::cmd::support;
 use crate::cmd::support::machine::Triad;
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term, project::FieldKind, project::FieldSpec};
+use forge_core::identity::TOOL;
 
 /// `--json` selectable fields for `alias list`.
 const FIELDS: &[FieldSpec] = &[
@@ -75,7 +76,8 @@ pub struct Args {
     pub command: Cmd,
 }
 
-const LONG_HELP: &str = "\
+const LONG_HELP: &str = concat!(
+    "\
 Manage command shortcuts stored in config.toml.
 
 Aliases can contain commands and flags. $1 through $9 substitute positional
@@ -85,14 +87,31 @@ commands or contain expansion cycles.
 Built-in aliases: pull -> pr, labels -> label, ms -> milestone, login -> auth login,
 whoami -> auth status. They are hidden from `alias list`; user aliases can replace them.
 
-  fjo alias set prs 'pr list --json number,title'
-  fjo prs                                          # runs the above
-  fjo alias set co 'pr checkout $1'
-  fjo co 42 --force                                # -> pr checkout 42 --force
-  fjo alias list
-  fjo alias delete co
-  fjo alias import my-aliases.toml
-  fjo alias import -                               # from stdin";
+  ",
+    forge_core::tool!(),
+    " alias set prs 'pr list --json number,title'
+  ",
+    forge_core::tool!(),
+    " prs                                          # runs the above
+  ",
+    forge_core::tool!(),
+    " alias set co 'pr checkout $1'
+  ",
+    forge_core::tool!(),
+    " co 42 --force                                # -> pr checkout 42 --force
+  ",
+    forge_core::tool!(),
+    " alias list
+  ",
+    forge_core::tool!(),
+    " alias delete co
+  ",
+    forge_core::tool!(),
+    " alias import my-aliases.toml
+  ",
+    forge_core::tool!(),
+    " alias import -                               # from stdin"
+);
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -181,8 +200,8 @@ fn check_name(name: &str) -> Result<()> {
     }
     if super::completion::command_names().iter().any(|c| c == name) {
         return Err(support::usage(format!(
-            "{name:?} is already a real fjo command, so an alias by that name could never run; \
-             `fjo {name} --help` shows what it does. Pick another name."
+            "{name:?} is already a real {TOOL} command, so an alias by that name could never run; \
+             `{TOOL} {name} --help` shows what it does. Pick another name."
         )));
     }
     Ok(())
@@ -198,7 +217,7 @@ fn check_expansion(name: &str, expansion: &str, existing: &BTreeMap<String, Stri
     if head.starts_with('-') {
         return Err(support::usage(format!(
             "the expansion for {name:?} starts with the flag {head:?}; it has to start with a \
-             command, because that is the word fjo will look up"
+             command, because that is the word {TOOL} will look up"
         )));
     }
     let known_command = super::completion::command_names().iter().any(|c| c == head);
@@ -207,8 +226,8 @@ fn check_expansion(name: &str, expansion: &str, existing: &BTreeMap<String, Stri
         || head == name;
     if !known_command && !known_alias {
         return Err(support::usage(format!(
-            "{head:?} is not a real fjo command or an existing alias, so {name:?} could never run; \
-             `fjo --help` lists the commands and `fjo raw search {head}` searches the API"
+            "{head:?} is not a real {TOOL} command or an existing alias, so {name:?} could never run; \
+             `{TOOL} --help` lists the commands and `{TOOL} raw search {head}` searches the API"
         )));
     }
 
@@ -220,7 +239,7 @@ fn check_expansion(name: &str, expansion: &str, existing: &BTreeMap<String, Stri
     table.insert(name.to_owned(), expansion.to_owned());
     if let Some(chain) = find_cycle(name, &table) {
         return Err(support::usage(format!(
-            "that would make an alias loop: {}. fjo would expand it forever, so it is refused.",
+            "that would make an alias loop: {}. {TOOL} would expand it forever, so it is refused.",
             chain.join(" -> ")
         )));
     }
@@ -269,7 +288,11 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     if aliases.is_empty() {
         support::note(
             &term,
-            "no aliases configured. Add one with `fjo alias set <name> '<command>'`.",
+            concat!(
+                "no aliases configured. Add one with `",
+                forge_core::tool!(),
+                " alias set <name> '<command>'`."
+            ),
         );
     }
     let mut table = Table::new(&term);
@@ -289,7 +312,7 @@ fn delete(_globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
     let name = args.name.trim();
     let Some(expansion) = config.alias(name) else {
         return Err(support::usage(format!(
-            "no alias {name:?}; `fjo alias list` shows the ones you have"
+            "no alias {name:?}; `{TOOL} alias list` shows the ones you have"
         )));
     };
     config.remove_alias(name);
@@ -544,7 +567,7 @@ fn expand_words(
             // Reachable only from a hand-edited config.toml, since `set` refuses cycles. Still
             // checked, because the alternative is an infinite loop before any output.
             return Err(support::usage(format!(
-                "the alias {name:?} expands in a loop: {}. Fix it with `fjo alias delete \
+                "the alias {name:?} expands in a loop: {}. Fix it with `{TOOL} alias delete \
                  {name}` or by editing config.toml.",
                 seen.join(" -> ")
             )));
@@ -754,7 +777,10 @@ mod tests {
     #[test]
     fn an_alias_may_not_shadow_a_real_command() {
         let e = check_name("pr").unwrap_err();
-        assert!(e.to_string().contains("already a real fjo command"), "{e}");
+        assert!(
+            e.to_string().contains(concat!("already a real ", forge_core::tool!(), " command")),
+            "{e}"
+        );
         assert!(check_name("prs").is_ok());
         assert!(check_name("-x").is_err(), "a flag-looking name would never be reachable");
         assert!(check_name("two words").is_err());
@@ -767,7 +793,10 @@ mod tests {
         let empty = BTreeMap::new();
         assert!(check_expansion("prs", "pr list", &empty).is_ok());
         let e = check_expansion("prs", "prr list", &empty).unwrap_err();
-        assert!(e.to_string().contains("not a real fjo command"), "{e}");
+        assert!(
+            e.to_string().contains(concat!("not a real ", forge_core::tool!(), " command")),
+            "{e}"
+        );
         let e = check_expansion("prs", "--json number", &empty).unwrap_err();
         assert!(e.to_string().contains("starts with the flag"), "{e}");
         // ...but chaining onto another alias is fine.

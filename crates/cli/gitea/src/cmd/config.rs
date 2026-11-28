@@ -1,8 +1,8 @@
-//! `gea config` — read and write `config.toml`.
+//! `fjo config` — read and write `config.toml`.
 //!
 //! The key set is [`forge_core::config::KEYS`], not a list maintained here. That matters twice:
 //! an unknown key is rejected with the real list rather than a guess, and a key added to
-//! `gitea-core` becomes settable with no edit to this file.
+//! `forgejo-core` becomes settable with no edit to this file.
 //!
 //! `--host` selects a per-host override. Reads prefer the override and fall back to the top-level
 //! value, which is what makes `editor` global while `pager` differs for one slow instance.
@@ -19,6 +19,7 @@ use crate::cmd::support;
 use crate::cmd::support::machine::Triad;
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term, project::FieldKind, project::FieldSpec};
+use forge_core::identity::TOOL;
 
 /// `--json` selectable fields for `config list`.
 const FIELDS: &[FieldSpec] = &[
@@ -38,20 +39,36 @@ pub struct Args {
     pub command: Cmd,
 }
 
-const LONG_HELP: &str = "\
-Read and write gea configuration.
+const LONG_HELP: &str = concat!(
+    "\
+Read and write ",
+    forge_core::tool!(),
+    " configuration.
 
 `config get` prints the stored value, or nothing if unset. `config list` includes
 defaults. Use --host for host-specific settings.
 
-Manage aliases with `gea alias`. Tokens are stored separately in the keyring
+Manage aliases with `",
+    forge_core::tool!(),
+    " alias`. Tokens are stored separately in the keyring
 or hosts.toml, not config.toml.
 
-  gea config list
-  gea config get editor
-  gea config set editor 'code --wait'
-  gea config set pager cat --host git.example.org     # only for that host
-  gea config unset pager --host git.example.org";
+  ",
+    forge_core::tool!(),
+    " config list
+  ",
+    forge_core::tool!(),
+    " config get editor
+  ",
+    forge_core::tool!(),
+    " config set editor 'code --wait'
+  ",
+    forge_core::tool!(),
+    " config set pager cat --host git.example.org     # only for that host
+  ",
+    forge_core::tool!(),
+    " config unset pager --host git.example.org"
+);
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -113,7 +130,7 @@ fn host_of(globals: &GlobalOpts) -> Result<Option<String>> {
 /// A key, checked against [`KEYS`].
 ///
 /// `Config::set` validates on the way in, but `Config::get` deliberately does not — it is also the
-/// path `gea` itself reads through. So `config get` and `config unset` check here, and the message
+/// path `fjo` itself reads through. So `config get` and `config unset` check here, and the message
 /// lists the whole vocabulary: a user who mistyped `credentials_store` needs to see
 /// `credential_store`, not merely to be told they are wrong.
 fn checked_key(key: &str) -> Result<&str> {
@@ -121,7 +138,7 @@ fn checked_key(key: &str) -> Result<&str> {
         return Ok(key);
     }
     Err(support::usage(format!(
-        "unknown config key {key:?}; the keys gea recognises are: {}",
+        "unknown config key {key:?}; the keys {TOOL} recognises are: {}",
         KEYS.join(", ")
     )))
 }
@@ -178,7 +195,7 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     let term = Term::detect();
 
     // Keys the file holds that this build does not know. Reported rather than dropped, because
-    // `Config` preserves them on save and a user running an older gea must not think a newer
+    // `Config` preserves them on save and a user running an older fjo must not think a newer
     // one's settings vanished.
     let unknown = config.unknown_keys();
     if !unknown.is_empty() {

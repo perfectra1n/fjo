@@ -1,22 +1,22 @@
-//! `gea label` — labels, at repository *and* organization scope.
+//! `fjo label` — labels, at repository *and* organization scope.
 //!
 //! # Why `--org` is on every subcommand
 //!
-//! Gitea (like Gitea, unlike GitHub) has organization-level labels: `/orgs/{org}/labels`
+//! Forgejo (like Gitea, unlike GitHub) has organization-level labels: `/orgs/{org}/labels`
 //! alongside `/repos/{owner}/{repo}/labels`. They are separate objects with separate ids on
 //! separate routes, and an issue can carry either. A `label` group that only knew about
-//! repository labels would silently be half a group — `gea label list` on a repo in an
+//! repository labels would silently be half a group — `fjo label list` on a repo in an
 //! organization would omit the labels most of its issues actually use.
 //!
 //! There is a known upstream wart worth being explicit about: creating an organization label
 //! does **not** associate it with any repository, and it does not appear in a repository's
-//! label list. That is Gitea's behaviour, not a bug here, and it is why `list` renders a
+//! label list. That is Forgejo's behaviour, not a bug here, and it is why `list` renders a
 //! `SCOPE` column when both scopes are shown — otherwise "I created it and it vanished" is the
 //! only conclusion available.
 //!
 //! # `clone`
 //!
-//! `gea label clone <owner/name>` copies labels from another repository, which is the one
+//! `fjo label clone <owner/name>` copies labels from another repository, which is the one
 //! thing in this group that no single API call does: it is a list plus one create per label,
 //! with existing names skipped so that re-running it is safe.
 
@@ -38,17 +38,33 @@ pub struct Args {
     pub cmd: Cmd,
 }
 
-const LONG_ABOUT: &str = "\
+const LONG_ABOUT: &str = concat!(
+    "\
 Manage repository and organization labels.
 
 Use --org to manage organization labels. They are available to the organization's
 repositories but are only listed here with --org.
 
-  gea label list
-  gea label create bug -c e11d21 -d 'Something is broken'
-  gea label edit bug --name defect
-  gea label clone gitea/gitea
-  gea label list --org acme";
+  ",
+    forge_core::tool!(),
+    " label list
+  ",
+    forge_core::tool!(),
+    " label create bug -c e11d21 -d 'Something is broken'
+  ",
+    forge_core::tool!(),
+    " label edit bug --name defect
+  ",
+    forge_core::tool!(),
+    " label clone ",
+    forge_core::forge_lower!(),
+    "/",
+    forge_core::forge_lower!(),
+    "
+  ",
+    forge_core::tool!(),
+    " label list --org acme"
+);
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -106,8 +122,14 @@ pub struct CreateArgs {
     #[arg(short = 'd', long, value_name = "TEXT")]
     pub description: Option<String>,
 
-    /// Make the label mutually exclusive within its `scope/` prefix (Gitea-only)
-    #[arg(long)]
+    #[arg(
+        long,
+        help = concat!(
+            "Make the label mutually exclusive within its `scope/` prefix (",
+            forge_core::forge!(),
+            "-only)"
+        )
+    )]
     pub exclusive: bool,
 }
 
@@ -177,7 +199,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         // `--org` genuinely needs no repository, and resolving one anyway would make
-        // `gea label list --org acme` fail outside a checkout for no reason.
+        // `fjo label list --org acme` fail outside a checkout for no reason.
         let scope_args = match &args.cmd {
             Cmd::List(a) => &a.scope,
             Cmd::Create(a) => &a.scope,
@@ -293,7 +315,7 @@ fn scope_word(scope: &LabelScope) -> String {
 
 // -------------------------------------------------------------------------------- create
 
-/// Gitea's own default when the web UI creates a label with no colour chosen.
+/// Forgejo's own default when the web UI creates a label with no colour chosen.
 ///
 /// The API rejects an empty colour outright, so a porcelain `create` has to pick something; the
 /// alternative is making `-c` mandatory, which no other label tool does.
@@ -463,8 +485,8 @@ async fn by_name(cx: &Cx, scope: &LabelScope, name: &str) -> Result<Label> {
 
 /// `e11d21` and `#e11d21` both become `#e11d21`.
 ///
-/// Gitea accepts both on the way in and answers with the bare form, so normalising on the way
-/// out keeps `gea label list` stable whichever way the label was created — and keeps the value
+/// Forgejo accepts both on the way in and answers with the bare form, so normalising on the way
+/// out keeps `fjo label list` stable whichever way the label was created — and keeps the value
 /// paste-able back into `-c`.
 fn normalise_color(color: &str) -> String {
     let hex = color.trim().trim_start_matches('#');
@@ -473,7 +495,7 @@ fn normalise_color(color: &str) -> String {
 
 fn validate_color(color: &str) -> Result<()> {
     let hex = color.trim_start_matches('#');
-    // Gitea accepts 3- and 6-digit hex. Checking here rather than letting the server refuse
+    // Forgejo accepts 3- and 6-digit hex. Checking here rather than letting the server refuse
     // means the message can say what the format is; the server's is "color is not valid".
     if (hex.len() == 3 || hex.len() == 6) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return Ok(());
@@ -509,7 +531,7 @@ mod tests {
     }
 
     fn slug() -> RepoSlug {
-        RepoSlug::new("perf3ct", "gea")
+        RepoSlug::new("perf3ct", forge_core::tool!())
     }
 
     fn cx(
@@ -545,7 +567,7 @@ mod tests {
             )
             .on_sequence(
                 method!("GET"),
-                "/api/v1/repos/perf3ct/gea/labels",
+                concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/labels"),
                 Vec::from([Canned::json(200, LABELS), Canned::json(200, "[]")]),
             )
     }
@@ -561,7 +583,7 @@ mod tests {
         insta::assert_snapshot!("list_human", text(&buf));
     }
 
-    /// Bug this prevents — the reported one. Against a real Gitea with 61 labels the banner
+    /// Bug this prevents — the reported one. Against a real Forgejo with 61 labels the banner
     /// said `Showing 30 labels`, which is the one thing a truncation banner must not do: claim a
     /// count without admitting the 31 it withheld. `all_labels` walks the whole collection, so
     /// the total is already in hand before `-L` is applied and costs no second request.
@@ -576,7 +598,11 @@ mod tests {
 
         let out = text(&buf);
         assert!(
-            out.starts_with("Showing 1 of 2 labels in perf3ct/gea\n"),
+            out.starts_with(concat!(
+                "Showing 1 of 2 labels in perf3ct/",
+                forge_core::tool!(),
+                "\n"
+            )),
             "the banner must name the total it did not print: {out}"
         );
     }
@@ -585,8 +611,8 @@ mod tests {
     #[tokio::test]
     async fn a_complete_list_states_only_what_it_printed() {
         for (cap, expected) in [
-            (2usize, "Showing 2 labels in perf3ct/gea\n"),
-            (30, "Showing 2 labels in perf3ct/gea\n"),
+            (2usize, concat!("Showing 2 labels in perf3ct/", forge_core::tool!(), "\n")),
+            (30, concat!("Showing 2 labels in perf3ct/", forge_core::tool!(), "\n")),
         ] {
             let fake = Arc::new(label_routes());
             let buf = Arc::new(Mutex::new(Vec::new()));
@@ -619,7 +645,10 @@ mod tests {
         list(&cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
 
         let out = text(&buf);
-        assert!(out.starts_with("Showing 2 labels in perf3ct/gea\n"), "{out}");
+        assert!(
+            out.starts_with(concat!("Showing 2 labels in perf3ct/", forge_core::tool!(), "\n")),
+            "{out}"
+        );
         assert!(out.contains("SCOPE"), "both scopes were asked for, so the column is shown: {out}");
         assert!(out.contains("repo"), "the repository's labels must survive the org 404: {out}");
         // Matched on path, not position: the two walks race, and an index would be flaky.
@@ -642,7 +671,7 @@ mod tests {
     }
 
     /// Bug this prevents: an org-scoped subcommand addressing the repository route. The two
-    /// have different ids, so `gea label edit --org acme bug -c fff` against
+    /// have different ids, so `fjo label edit --org acme bug -c fff` against
     /// `/repos/...` either 404s or edits an unrelated repository label with the same id.
     #[tokio::test]
     async fn org_scope_uses_the_org_route() {
@@ -680,7 +709,7 @@ mod tests {
 
         let patch = fake.calls_to(&method!("PATCH"), "/api/v1/orgs/acme/labels/4");
         assert_eq!(patch.len(), 1);
-        // Only the name: a full `EditLabelOption` would also send `color:""`, which Gitea
+        // Only the name: a full `EditLabelOption` would also send `color:""`, which Forgejo
         // rejects, and `exclusive:false`, which would un-exclusive the label.
         assert_eq!(patch[0].body_str(), r#"{"name":"defect"}"#);
         assert!(
@@ -704,12 +733,18 @@ mod tests {
                 )
                 .on_sequence(
                     method!("GET"),
-                    "/api/v1/repos/gitea/gitea/labels",
+                    concat!(
+                        "/api/v1/repos/",
+                        forge_core::forge_lower!(),
+                        "/",
+                        forge_core::forge_lower!(),
+                        "/labels"
+                    ),
                     Vec::from([Canned::json(200, LABELS), Canned::json(200, "[]")]),
                 )
                 .on_sequence(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/gea/labels",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/labels"),
                     Vec::from([
                         Canned::json(200, r#"[{"id":9,"name":"bug","color":"000000"}]"#),
                         Canned::json(200, "[]"),
@@ -717,7 +752,7 @@ mod tests {
                 )
                 .on(
                     method!("POST"),
-                    "/api/v1/repos/perf3ct/gea/labels",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/labels"),
                     Canned::json(201, r#"{"id":10,"name":"ci","color":"1d76db"}"#),
                 ),
         );
@@ -725,13 +760,18 @@ mod tests {
         let globals = GlobalOpts::default();
         let cx = cx(fake.clone(), &buf, &globals, Term::piped());
         let args = CloneArgs {
-            source: "gitea/gitea".parse().unwrap(),
+            source: concat!(forge_core::forge_lower!(), "/", forge_core::forge_lower!())
+                .parse()
+                .unwrap(),
             scope: ScopeArgs { org: None },
             overwrite: false,
         };
         clone_from(&cx, &LabelScope::Repo(slug()), &args).await.unwrap();
 
-        let posts = fake.calls_to(&method!("POST"), "/api/v1/repos/perf3ct/gea/labels");
+        let posts = fake.calls_to(
+            &method!("POST"),
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/labels"),
+        );
         assert_eq!(posts.len(), 1, "only the label that did not already exist");
         assert!(posts[0].body_str().contains(r#""name":"ci""#), "{}", posts[0].body_str());
         assert!(
