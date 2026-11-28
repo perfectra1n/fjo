@@ -53,6 +53,7 @@ use crate::cmd::support::{self, Emit, Json};
 use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
+use forge_core::identity::TOOL;
 
 /// The git hooks Forgejo ships. Advisory — see the module comment.
 pub const KNOWN_HOOKS: &[&str] = &["pre-receive", "update", "post-receive"];
@@ -68,18 +69,34 @@ pub struct Args {
     pub command: Cmd,
 }
 
-const LONG_HELP: &str = "\
+const LONG_HELP: &str = concat!(
+    "\
 Manage server-side Git hooks: pre-receive, update, and post-receive.
 
-These scripts run on the Forgejo server during pushes. Editing them usually
+These scripts run on the ",
+    forge_core::forge!(),
+    " server during pushes. Editing them usually
 requires an admin token. `disable` clears a hook's script; the hook remains listed.
 
-  fjo git-hook list
-  fjo git-hook view pre-receive > pre-receive.sh
-  fjo git-hook edit pre-receive -F pre-receive.sh
-  cat hook.sh | fjo git-hook edit update -F -
-  fjo git-hook edit post-receive -e            # opens $EDITOR on what is there now
-  fjo git-hook disable pre-receive --yes";
+  ",
+    forge_core::tool!(),
+    " git-hook list
+  ",
+    forge_core::tool!(),
+    " git-hook view pre-receive > pre-receive.sh
+  ",
+    forge_core::tool!(),
+    " git-hook edit pre-receive -F pre-receive.sh
+  cat hook.sh | ",
+    forge_core::tool!(),
+    " git-hook edit update -F -
+  ",
+    forge_core::tool!(),
+    " git-hook edit post-receive -e            # opens $EDITOR on what is there now
+  ",
+    forge_core::tool!(),
+    " git-hook disable pre-receive --yes"
+);
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -309,7 +326,7 @@ fn seed(current: &GitHook) -> String {
 /// applies shell highlighting to what is, in fact, a shell script.
 fn open_editor(editor: &str, initial: &str) -> Result<String> {
     let path = std::env::temp_dir().join(format!(
-        "fjo-hook-{}-{}.sh",
+        "{TOOL}-hook-{}-{}.sh",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -320,9 +337,11 @@ fn open_editor(editor: &str, initial: &str) -> Result<String> {
 
     let mut parts = crate::output::pager::split_command(editor);
     if parts.is_empty() {
-        return Err(support::usage(
-            "no editor is configured; set $EDITOR or `fjo config set editor <cmd>`",
-        ));
+        return Err(support::usage(concat!(
+            "no editor is configured; set $EDITOR or `",
+            forge_core::tool!(),
+            " config set editor <cmd>`"
+        )));
     }
     let program = parts.remove(0);
     let status = std::process::Command::new(&program)
@@ -344,7 +363,8 @@ fn open_editor(editor: &str, initial: &str) -> Result<String> {
 /// Whether an interactive fallback is allowed: both streams are terminals and prompting has not
 /// been switched off.
 fn can_prompt() -> bool {
-    terminals_attached() && std::env::var_os("FJO_PROMPT_DISABLED").is_none()
+    terminals_attached()
+        && std::env::var_os(concat!(forge_core::tool_upper!(), "_PROMPT_DISABLED")).is_none()
 }
 
 /// Both stdin and stdout are terminals. Stdout matters as much as stdin: an editor that paints
@@ -394,7 +414,7 @@ fn detail(table: &mut Table, h: &GitHook) {
 /// The whole point of the hidden `delete` subcommand.
 fn delete_is_not_what_it_sounds_like(hook: &str) -> forge_core::Error {
     support::usage(format!(
-        "Git hooks cannot be deleted (fixed hooks: {}). Disable {hook:?} with `fjo git-hook disable {hook}`. This clears the script; the hook remains listed with active=false.",
+        "Git hooks cannot be deleted (fixed hooks: {}). Disable {hook:?} with `{TOOL} git-hook disable {hook}`. This clears the script; the hook remains listed with active=false.",
         KNOWN_HOOKS.join(", ")
     ))
 }
@@ -427,7 +447,10 @@ mod tests {
         let e = delete_is_not_what_it_sounds_like("pre-receive");
         assert_eq!(e.exit_code(), 2);
         let text = e.to_string();
-        assert!(text.contains("fjo git-hook disable pre-receive"), "{text}");
+        assert!(
+            text.contains(concat!(forge_core::tool!(), " git-hook disable pre-receive")),
+            "{text}"
+        );
         assert!(text.contains("fixed hooks"), "{text}");
         assert!(text.contains("clears the script"), "{text}");
         for name in KNOWN_HOOKS {
@@ -539,11 +562,14 @@ mod tests {
     }
 
     #[test]
-    fn a_hook_name_is_sent_as_typed_so_a_newer_forgejo_stays_reachable() {
+    fn a_hook_name_is_sent_as_typed_so_a_newer_server_stays_reachable() {
         // No allowlist: `proc-receive` is not in KNOWN_HOOKS and must still be expressible.
         assert!(!KNOWN_HOOKS.contains(&"proc-receive"));
         let e = delete_is_not_what_it_sounds_like("proc-receive");
-        assert!(e.to_string().contains("fjo git-hook disable proc-receive"), "{e}");
+        assert!(
+            e.to_string().contains(concat!(forge_core::tool!(), " git-hook disable proc-receive")),
+            "{e}"
+        );
     }
 
     #[test]

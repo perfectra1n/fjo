@@ -1,7 +1,9 @@
-//! `fjo block` — the users you (or an organization you run) have blocked.
+//! `block` — the users you (or an organization you run) have blocked.
 //!
-//! `gh` has nothing here at all. Forgejo has two parallel collections, and `--org` is what picks
-//! between them:
+//! `gh` has nothing here at all. The forge has two parallel collections, and `--org` is what picks
+//! between them. The two forges spell them differently, and answer the listing differently.
+//!
+//! # Forgejo
 //!
 //! ```text
 //! /user/list_blocked  ·  PUT /user/block/{username}  ·  PUT /user/unblock/{username}
@@ -33,10 +35,24 @@
 //! * A lookup that fails — the account was deleted, or the token cannot see it — leaves the id in
 //!   place rather than dropping the row. A blocklist that silently omits entries would be worse
 //!   than one with a bare number in it.
+//!
+//! # Gitea
+//!
+//! ```text
+//! GET /user/blocks  ·  PUT /user/blocks/{username}  ·  DELETE /user/blocks/{username}
+//! GET /orgs/{org}/blocks  ·  PUT /orgs/{org}/blocks/{u}  ·  DELETE /orgs/{org}/blocks/{u}
+//! ```
+//!
+//! The listing answers with full `User` objects, so `list` needs no follow-up lookups and its
+//! `--json` fields are `User`'s own. Blocking takes an optional `--note`, which Gitea stores
+//! alongside the block and shows in the web UI's blocklist.
 
 use clap::{Args as ClapArgs, Subcommand};
 use forge_client::Api;
+#[cfg(feature = "forgejo")]
 use forge_client::forge_model::BlockedUser;
+#[cfg(feature = "gitea")]
+use forge_client::forge_model::User;
 use forge_core::error::Result;
 use forge_core::http::Paging;
 
@@ -44,7 +60,10 @@ use crate::cmd::support::{self, Emit, Json};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
+#[cfg(feature = "forgejo")]
 const OP_LIST: &str = "userListBlockedUsers";
+#[cfg(feature = "gitea")]
+const OP_LIST: &str = "userListBlocks";
 
 /// How many `GET /users/search?uid=N` lookups `list` keeps in flight at once.
 ///
@@ -52,6 +71,7 @@ const OP_LIST: &str = "userListBlockedUsers";
 /// a wide burst with 429s, and the retry layer then spends back — with backoff on top — exactly the
 /// latency the concurrency won. Eight is deep enough that a typical blocklist finishes in one or
 /// two waves and shallow enough that no proxy notices.
+#[cfg(feature = "forgejo")]
 const LOOKUPS_AT_ONCE: usize = 8;
 
 #[derive(Debug, ClapArgs)]
@@ -62,10 +82,15 @@ pub struct Args {
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// List blocked accounts, resolving each id to a login
+    #[cfg_attr(feature = "forgejo", doc = "List blocked accounts, resolving each id to a login")]
+    #[cfg_attr(feature = "gitea", doc = "List blocked accounts")]
     List(Scope),
     /// Block an account
+    #[cfg(feature = "forgejo")]
     Add(Who),
+    /// Block an account
+    #[cfg(feature = "gitea")]
+    Add(Block),
     /// Unblock an account
     Remove(Who),
 }
@@ -88,6 +113,17 @@ pub struct Who {
     pub scope: Scope,
 }
 
+#[cfg(feature = "gitea")]
+#[derive(Debug, ClapArgs)]
+pub struct Block {
+    #[command(flatten)]
+    pub who: Who,
+
+    /// A private note to keep with the block, shown in the web UI's blocklist
+    #[arg(long, value_name = "TEXT")]
+    pub note: Option<String>,
+}
+
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let fields = match &args.command {
         Cmd::List(_) => match Json::resolve(globals, OP_LIST)? {
@@ -106,6 +142,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
         match &args.command {
             Cmd::List(scope) => list(&api, scope.org.as_deref(), globals, &mut emit).await,
+            #[cfg(feature = "forgejo")]
             Cmd::Add(w) => {
                 match &w.scope.org {
                     Some(org) => api.org().block_user(org, &w.user).await?,
@@ -114,9 +151,19 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 emit.done(&format!("blocked {} {}", w.user, whose(w.scope.org.as_deref())));
                 Ok(())
             }
+            #[cfg(feature = "gitea")]
+            Cmd::Add(b) => {
+                block(&api, &b.who, b.note.as_deref()).await?;
+                let w = &b.who;
+                emit.done(&format!("blocked {} {}", w.user, whose(w.scope.org.as_deref())));
+                Ok(())
+            }
             Cmd::Remove(w) => {
                 match &w.scope.org {
+                    #[cfg(feature = "forgejo")]
                     Some(org) => api.org().unblock_user(org, &w.user).await?,
+                    #[cfg(feature = "gitea")]
+                    Some(org) => api.org().organization_unblock_user(org, &w.user).await?,
                     None => api.user().unblock_user(&w.user).await?,
                 }
                 emit.done(&format!("unblocked {} {}", w.user, whose(w.scope.org.as_deref())));
@@ -126,6 +173,27 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     })
 }
 
+#[cfg(feature = "gitea")]
+async fn block(api: &Api, w: &Who, note: Option<&str>) -> Result<()> {
+    match &w.scope.org {
+        Some(org) => {
+            let mut q = forge_client::query::OrganizationBlockUserQuery::default();
+            if let Some(n) = note {
+                q = q.with_note(n);
+            }
+            api.org().organization_block_user(org, &w.user, &q).await
+        }
+        None => {
+            let mut q = forge_client::query::UserBlockUserQuery::default();
+            if let Some(n) = note {
+                q = q.with_note(n);
+            }
+            api.user().block_user(&w.user, &q).await
+        }
+    }
+}
+
+#[cfg(feature = "forgejo")]
 async fn list(
     api: &Api,
     org: Option<&str>,
@@ -189,10 +257,53 @@ async fn list(
     })
 }
 
+#[cfg(feature = "gitea")]
+async fn list(
+    api: &Api,
+    org: Option<&str>,
+    globals: &GlobalOpts,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
+    let cap = support::item_cap(globals);
+    let paging = Paging { limit: cap, per_page: None };
+    let (blocked, total): (Vec<User>, Option<u64>) = match (org, globals.paginate) {
+        (Some(org), true) => {
+            let q = forge_client::query::OrganizationListBlocksQuery::default();
+            let v = support::drain(api.org().organization_list_blocks(org, &q), cap).await?;
+            let n = v.len() as u64;
+            (v, Some(n))
+        }
+        (Some(org), false) => {
+            let q = forge_client::query::OrganizationListBlocksQuery::default();
+            let (v, info) = api.org().organization_list_blocks_page(org, &q, paging).await?;
+            (v, info.total_count)
+        }
+        (None, true) => {
+            let q = forge_client::query::UserListBlocksQuery::default();
+            let v = support::drain(api.user().list_blocks(&q), cap).await?;
+            let n = v.len() as u64;
+            (v, Some(n))
+        }
+        (None, false) => {
+            let q = forge_client::query::UserListBlocksQuery::default();
+            let (v, info) = api.user().list_blocks_page(&q, paging).await?;
+            (v, info.total_count)
+        }
+    };
+
+    emit.many(&blocked, total, "blocked accounts", |table, users| {
+        table.headers(["USER", "NAME"]);
+        for u in users {
+            table.row([u.login.clone(), u.full_name.clone()]);
+        }
+    })
+}
+
 /// The blocked account's login, or its bare id when the lookup cannot answer.
 ///
 /// A failed lookup is not propagated: `block list` failing entirely because one blocked account
 /// has since been deleted would be a worse outcome than a row that shows `#4`.
+#[cfg(feature = "forgejo")]
 async fn login_of(api: &Api, b: &BlockedUser) -> String {
     let q = forge_client::query::UserSearchQuery::default().with_uid(b.block_id);
     match api.user().search(&q).await {
@@ -204,6 +315,7 @@ async fn login_of(api: &Api, b: &BlockedUser) -> String {
     }
 }
 
+#[cfg(feature = "forgejo")]
 fn created(b: &BlockedUser) -> String {
     b.created_at.as_ref().map(ToString::to_string).unwrap_or_default()
 }
@@ -223,9 +335,11 @@ mod tests {
     use forge_core::http::transport::Canned;
     use std::sync::Arc;
 
+    #[cfg(feature = "forgejo")]
     const BLOCKED: &str = r#"[{"block_id":4,"created_at":"2024-03-01T09:00:00Z"},
                               {"block_id":9,"created_at":"2024-03-02T09:00:00Z"}]"#;
 
+    #[cfg(feature = "forgejo")]
     fn resolver(fake: FakeTransport) -> FakeTransport {
         testing::on_fn(fake, "GET", "/api/v1/users/search", |call| {
             match call.query_param("uid") {
@@ -239,6 +353,7 @@ mod tests {
     /// Bug this prevents: `--org` and the bare form sharing a path, so blocking somebody for an
     /// organization blocks them for you instead. Also pins the surprise that *unblocking* is a
     /// `PUT`, not a `DELETE`.
+    #[cfg(feature = "forgejo")]
     #[tokio::test]
     async fn the_org_and_account_scopes_use_different_paths() {
         let fake = testing::on(
@@ -267,8 +382,49 @@ mod tests {
         insta::assert_snapshot!(seen.join("\n"));
     }
 
+    /// Bug this prevents: `--org` and the bare form sharing a path, so blocking somebody for an
+    /// organization blocks them for you instead. Also pins that unblocking is a `DELETE` on the
+    /// same path blocking `PUT`s to, and that `--note` travels as a query parameter.
+    #[cfg(feature = "gitea")]
+    #[tokio::test]
+    async fn the_org_and_account_scopes_use_different_paths() {
+        let fake = testing::on(
+            FakeTransport::new(),
+            "PUT",
+            "/api/v1/user/blocks/mallory",
+            testing::empty(),
+        );
+        let fake = testing::on(fake, "DELETE", "/api/v1/user/blocks/mallory", testing::empty());
+        let fake = testing::on(fake, "PUT", "/api/v1/orgs/acme/blocks/mallory", testing::empty());
+        let fake = Arc::new(testing::on(
+            fake,
+            "DELETE",
+            "/api/v1/orgs/acme/blocks/mallory",
+            testing::empty(),
+        ));
+        let api = testing::api(fake.clone());
+
+        let me = Who { user: "mallory".into(), scope: Scope { org: None } };
+        let acme = Who { user: "mallory".into(), scope: Scope { org: Some("acme".into()) } };
+        block(&api, &me, Some("spam")).await.unwrap();
+        api.user().unblock_user("mallory").await.unwrap();
+        block(&api, &acme, None).await.unwrap();
+        api.org().organization_unblock_user("acme", "mallory").await.unwrap();
+
+        let seen: Vec<String> = fake
+            .calls()
+            .into_iter()
+            .map(|c| {
+                let note = c.query_param("note").map(|n| format!(" note={n}")).unwrap_or_default();
+                format!("{} {}{note}", c.method.as_str(), c.path)
+            })
+            .collect();
+        insta::assert_snapshot!(seen.join("\n"));
+    }
+
     /// The reason this command exists: the API answers with ids only, so a human `list` that did
     /// not resolve them would print `4` and `9` and be useless.
+    #[cfg(feature = "forgejo")]
     #[tokio::test]
     async fn list_turns_block_ids_into_logins() {
         let fake = testing::on(
@@ -306,6 +462,7 @@ mod tests {
     /// synchronously, so every lookup is ready on its first poll and `buffer_unordered` would
     /// happen to drain in input order too. That half of the property needs a fake that can be
     /// slow; `auth status` has one (a host nothing listens on) and pins it there.
+    #[cfg(feature = "forgejo")]
     #[tokio::test]
     async fn the_rendered_rows_follow_the_listing_order_not_the_lookup_order() {
         // `login_for` makes a uid's login sort against its uid: uid 20 becomes u79, uid 1 u98.
@@ -350,6 +507,7 @@ mod tests {
 
     /// Bug this prevents: inventing a `login` key in `--json` output. `--json` promises the API's
     /// own field names, so the machine path must show `block_id` and make no extra request.
+    #[cfg(feature = "forgejo")]
     #[tokio::test]
     async fn json_output_keeps_the_apis_own_shape_and_resolves_nothing() {
         let fake = Arc::new(testing::on(
@@ -373,5 +531,32 @@ mod tests {
         }
         assert_eq!(String::from_utf8(buf).unwrap(), "[{\"block_id\":4},{\"block_id\":9}]\n");
         assert_eq!(fake.calls().len(), 1, "no id lookups under --json: {:?}", fake.calls());
+    }
+
+    /// The listing is already `User`s, so the human table reads logins straight off it with no
+    /// per-row lookups.
+    #[cfg(feature = "gitea")]
+    #[tokio::test]
+    async fn list_prints_logins_without_extra_requests() {
+        let fake = Arc::new(testing::on(
+            FakeTransport::new(),
+            "GET",
+            "/api/v1/user/blocks",
+            Canned::json(
+                200,
+                r#"[{"id":4,"login":"spammer","full_name":"Spam Bot"},
+                    {"id":9,"login":"troll","full_name":""}]"#,
+            ),
+        ));
+        let api = testing::api(fake.clone());
+        let globals = GlobalOpts::default();
+        let mut buf: Vec<u8> = Vec::new();
+        {
+            let mut emit =
+                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+            list(&api, None, &globals, &mut emit).await.unwrap();
+        }
+        insta::assert_snapshot!(String::from_utf8(buf).unwrap());
+        assert_eq!(fake.call_count(), 1);
     }
 }

@@ -52,28 +52,52 @@ pub struct Args {
     pub command: Cmd,
 }
 
-const LONG_HELP: &str = "\
-Authenticate with a Forgejo server.
+const LONG_HELP: &str = concat!(
+    "\
+Authenticate with a ",
+    forge_core::forge!(),
+    " server.
 
 Token scopes use read:<area> and write:<area>, such as read:repository or write:issue.
 Scopes are fixed when a token is created; create a new token to change them.
 
-`fjo auth status` never prints tokens. Use `fjo auth token` to retrieve one.
+`",
+    forge_core::tool!(),
+    " auth status` never prints tokens. Use `",
+    forge_core::tool!(),
+    " auth token` to retrieve one.
 
 --web logs in through the browser instead. OAuth sessions renew themselves and
-lapse after about 30 days; scopes do not apply to them, because Forgejo does not
+lapse after about 30 days; scopes do not apply to them, because ",
+    forge_core::forge!(),
+    " does not
 enforce scopes on an OAuth token. For CI, prefer a token, which does not expire.
 
-  fjo auth login --host codeberg.org             # prompts for a token
-  fjo auth login --host codeberg.org --web       # logs in through your browser
-  fjo auth login --host git.example.org --with-token < token.txt
-  fjo auth status                                # per host: who you are, and whether it works
-  fjo auth switch --host git.example.org         # change the active host or login
-  fjo auth setup-git --host git.example.org      # let git push and pull with your fjo token";
+  ",
+    forge_core::tool!(),
+    " auth login --host codeberg.org             # prompts for a token
+  ",
+    forge_core::tool!(),
+    " auth login --host codeberg.org --web       # logs in through your browser
+  ",
+    forge_core::tool!(),
+    " auth login --host git.example.org --with-token < token.txt
+  ",
+    forge_core::tool!(),
+    " auth status                                # per host: who you are, and whether it works
+  ",
+    forge_core::tool!(),
+    " auth switch --host git.example.org         # change the active host or login
+  ",
+    forge_core::tool!(),
+    " auth setup-git --host git.example.org      # let git push and pull with your ",
+    forge_core::tool!(),
+    " token"
+);
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// Store a token for a Forgejo instance
+    #[command(about = concat!("Store a token for a ", forge_core::forge!(), " instance"), long_about = None)]
     Login(login::Args),
     /// Remove a stored credential
     Logout(logout::Args),
@@ -87,14 +111,23 @@ pub enum Cmd {
     Export(web_transfer::ExportArgs),
     /// Store a web session exported from another machine
     Import(web_transfer::ImportArgs),
-    /// Configure git to authenticate with your fjo token
+    #[command(
+        about = concat!("Configure git to authenticate with your ", forge_core::tool!(), " token"),
+        long_about = None
+    )]
     SetupGit(setup_git::Args),
     /// git's credential-helper protocol, for `auth setup-git`
-    ///
-    /// Hidden because it is not for humans: `git` runs it, one line of key=value per stdin
-    /// line. It is a subcommand rather than a separate binary so that `setup-git` can point
-    /// git at whatever `fjo` the user actually invoked.
-    #[command(hide = true)]
+    #[command(
+        hide = true,
+        long_about = concat!(
+            "git's credential-helper protocol, for `auth setup-git`\n\n\
+             Hidden because it is not for humans: `git` runs it, one line of key=value per stdin \
+             line. It is a subcommand rather than a separate binary so that `setup-git` can point \
+             git at whatever `",
+            forge_core::tool!(),
+            "` the user actually invoked."
+        )
+    )]
     GitCredential(git_credential::Args),
 }
 

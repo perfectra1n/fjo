@@ -38,17 +38,33 @@ pub struct Args {
     pub cmd: Cmd,
 }
 
-const LONG_ABOUT: &str = "\
+const LONG_ABOUT: &str = concat!(
+    "\
 Manage repository and organization labels.
 
 Use --org to manage organization labels. They are available to the organization's
 repositories but are only listed here with --org.
 
-  fjo label list
-  fjo label create bug -c e11d21 -d 'Something is broken'
-  fjo label edit bug --name defect
-  fjo label clone forgejo/forgejo
-  fjo label list --org acme";
+  ",
+    forge_core::tool!(),
+    " label list
+  ",
+    forge_core::tool!(),
+    " label create bug -c e11d21 -d 'Something is broken'
+  ",
+    forge_core::tool!(),
+    " label edit bug --name defect
+  ",
+    forge_core::tool!(),
+    " label clone ",
+    forge_core::forge_lower!(),
+    "/",
+    forge_core::forge_lower!(),
+    "
+  ",
+    forge_core::tool!(),
+    " label list --org acme"
+);
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -106,8 +122,14 @@ pub struct CreateArgs {
     #[arg(short = 'd', long, value_name = "TEXT")]
     pub description: Option<String>,
 
-    /// Make the label mutually exclusive within its `scope/` prefix (Forgejo-only)
-    #[arg(long)]
+    #[arg(
+        long,
+        help = concat!(
+            "Make the label mutually exclusive within its `scope/` prefix (",
+            forge_core::forge!(),
+            "-only)"
+        )
+    )]
     pub exclusive: bool,
 }
 
@@ -509,7 +531,7 @@ mod tests {
     }
 
     fn slug() -> RepoSlug {
-        RepoSlug::new("perf3ct", "fjo")
+        RepoSlug::new("perf3ct", forge_core::tool!())
     }
 
     fn cx(
@@ -545,7 +567,7 @@ mod tests {
             )
             .on_sequence(
                 method!("GET"),
-                "/api/v1/repos/perf3ct/fjo/labels",
+                concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/labels"),
                 Vec::from([Canned::json(200, LABELS), Canned::json(200, "[]")]),
             )
     }
@@ -576,7 +598,11 @@ mod tests {
 
         let out = text(&buf);
         assert!(
-            out.starts_with("Showing 1 of 2 labels in perf3ct/fjo\n"),
+            out.starts_with(concat!(
+                "Showing 1 of 2 labels in perf3ct/",
+                forge_core::tool!(),
+                "\n"
+            )),
             "the banner must name the total it did not print: {out}"
         );
     }
@@ -585,8 +611,8 @@ mod tests {
     #[tokio::test]
     async fn a_complete_list_states_only_what_it_printed() {
         for (cap, expected) in [
-            (2usize, "Showing 2 labels in perf3ct/fjo\n"),
-            (30, "Showing 2 labels in perf3ct/fjo\n"),
+            (2usize, concat!("Showing 2 labels in perf3ct/", forge_core::tool!(), "\n")),
+            (30, concat!("Showing 2 labels in perf3ct/", forge_core::tool!(), "\n")),
         ] {
             let fake = Arc::new(label_routes());
             let buf = Arc::new(Mutex::new(Vec::new()));
@@ -619,7 +645,10 @@ mod tests {
         list(&cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
 
         let out = text(&buf);
-        assert!(out.starts_with("Showing 2 labels in perf3ct/fjo\n"), "{out}");
+        assert!(
+            out.starts_with(concat!("Showing 2 labels in perf3ct/", forge_core::tool!(), "\n")),
+            "{out}"
+        );
         assert!(out.contains("SCOPE"), "both scopes were asked for, so the column is shown: {out}");
         assert!(out.contains("repo"), "the repository's labels must survive the org 404: {out}");
         // Matched on path, not position: the two walks race, and an index would be flaky.
@@ -704,12 +733,18 @@ mod tests {
                 )
                 .on_sequence(
                     method!("GET"),
-                    "/api/v1/repos/forgejo/forgejo/labels",
+                    concat!(
+                        "/api/v1/repos/",
+                        forge_core::forge_lower!(),
+                        "/",
+                        forge_core::forge_lower!(),
+                        "/labels"
+                    ),
                     Vec::from([Canned::json(200, LABELS), Canned::json(200, "[]")]),
                 )
                 .on_sequence(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/fjo/labels",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/labels"),
                     Vec::from([
                         Canned::json(200, r#"[{"id":9,"name":"bug","color":"000000"}]"#),
                         Canned::json(200, "[]"),
@@ -717,7 +752,7 @@ mod tests {
                 )
                 .on(
                     method!("POST"),
-                    "/api/v1/repos/perf3ct/fjo/labels",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/labels"),
                     Canned::json(201, r#"{"id":10,"name":"ci","color":"1d76db"}"#),
                 ),
         );
@@ -725,13 +760,18 @@ mod tests {
         let globals = GlobalOpts::default();
         let cx = cx(fake.clone(), &buf, &globals, Term::piped());
         let args = CloneArgs {
-            source: "forgejo/forgejo".parse().unwrap(),
+            source: concat!(forge_core::forge_lower!(), "/", forge_core::forge_lower!())
+                .parse()
+                .unwrap(),
             scope: ScopeArgs { org: None },
             overwrite: false,
         };
         clone_from(&cx, &LabelScope::Repo(slug()), &args).await.unwrap();
 
-        let posts = fake.calls_to(&method!("POST"), "/api/v1/repos/perf3ct/fjo/labels");
+        let posts = fake.calls_to(
+            &method!("POST"),
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/labels"),
+        );
         assert_eq!(posts.len(), 1, "only the label that did not already exist");
         assert!(posts[0].body_str().contains(r#""name":"ci""#), "{}", posts[0].body_str());
         assert!(

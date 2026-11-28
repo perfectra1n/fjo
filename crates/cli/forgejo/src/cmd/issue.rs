@@ -7,7 +7,7 @@
 //!
 //! # What Forgejo's API cannot do, and so neither can this
 //!
-//! `gh issue` has four verbs with no Forgejo endpoint behind them at API version 16.0.4:
+//! `gh issue` has four verbs with no endpoint behind them (measured at Forgejo API version 16.0.4):
 //! `lock`/`unlock` (`Issue.is_locked` is reported but not writable), `transfer`, and `develop`.
 //! They are deliberately absent rather than present-and-failing: a subcommand that exists and
 //! always errors is worse than one that was never offered, because it survives into scripts.
@@ -45,17 +45,29 @@ pub struct Args {
     pub cmd: Cmd,
 }
 
-const LONG_ABOUT: &str = "\
+const LONG_ABOUT: &str = concat!(
+    "\
 Manage issues, including dependencies and pinned issues.
 
 The API does not support locking issues, moving them between repositories, or
 creating branches from issues.
 
-  fjo issue list -s all -l bug
-  fjo issue create --title 'It broke' -b 'here is how' -a @me -m 1.0
-  fjo issue view 42 --comments
-  fjo issue edit 42 --add-label bug --remove-assignee @me
-  fjo issue depends add 42 --blocked-by 7";
+  ",
+    forge_core::tool!(),
+    " issue list -s all -l bug
+  ",
+    forge_core::tool!(),
+    " issue create --title 'It broke' -b 'here is how' -a @me -m 1.0
+  ",
+    forge_core::tool!(),
+    " issue view 42 --comments
+  ",
+    forge_core::tool!(),
+    " issue edit 42 --add-label bug --remove-assignee @me
+  ",
+    forge_core::tool!(),
+    " issue depends add 42 --blocked-by 7"
+);
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -215,8 +227,14 @@ pub struct CommentArgs {
     #[arg(short = 'e', long)]
     pub editor: bool,
 
-    /// Edit an existing comment instead of adding one. This is a comment id — a database id,
-    /// not an issue number — as printed by `fjo issue view --comments`
+    #[arg(
+        help = concat!(
+            "Edit an existing comment instead of adding one. This is a comment id — a database \
+             id, not an issue number — as printed by `",
+            forge_core::tool!(),
+            " issue view --comments`"
+        )
+    )]
     #[arg(long, value_name = "COMMENT-ID", value_parser = clap::value_parser!(CommentId))]
     pub edit: Option<CommentId>,
 
@@ -286,8 +304,11 @@ pub struct PinArgs {
     #[command(flatten)]
     pub target: TargetArgs,
 
-    /// Move the pin to this position, 1 being first. Forgejo-only
-    #[arg(long, value_name = "N")]
+    #[arg(
+        long,
+        value_name = "N",
+        help = concat!("Move the pin to this position, 1 being first. ", forge_core::forge!(), "-only")
+    )]
     pub position: Option<i64>,
 }
 

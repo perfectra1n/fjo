@@ -1,6 +1,6 @@
 //! Layer 3: the hand-written, `gh`-shaped commands.
 //!
-//! Layer 2 (`gea raw`) already reaches all 506 operations, so a command belongs here only if
+//! Layer 2 (`fjo raw`) already reaches all 506 operations, so a command belongs here only if
 //! it is *nicer* than layer 2 — by inferring the repository, orchestrating several calls,
 //! prompting when something is missing, or rendering better than pretty-printed JSON. See
 //! `docs/porcelain-conventions.md`, which is binding.
@@ -16,7 +16,7 @@
 //! is domain code and stays with its group.
 //!
 //! Groups whose module still holds a stub answer with a "not implemented yet" that names the
-//! `gea raw` command doing the same job. That is deliberate: every endpoint already works, so
+//! `fjo raw` command doing the same job. That is deliberate: every endpoint already works, so
 //! an unimplemented porcelain command is a missing convenience, never a missing capability.
 
 pub mod admin;
@@ -39,6 +39,8 @@ pub mod org;
 pub mod package;
 pub mod pr;
 pub mod project;
+#[cfg(feature = "forgejo")]
+pub mod quota;
 pub mod reaction;
 pub mod release;
 pub mod repo;
@@ -67,11 +69,13 @@ use crate::global::GlobalOpts;
 /// Every layer-3 group.
 #[derive(Debug, Subcommand)]
 pub enum Porcelain {
-    /// Authenticate with a Gitea instance
-    #[command(name = "auth")]
+    #[command(
+        name = "auth",
+        about = concat!("Authenticate with a ", forge_core::forge!(), " instance"),
+        long_about = None
+    )]
     Auth(auth::Args),
-    /// Read and write gea's configuration
-    #[command(name = "config")]
+    #[command(name = "config", about = concat!("Read and write ", forge_core::tool!(), "'s configuration"), long_about = None)]
     Config(config::Args),
     /// Shortcuts for commands you run often
     #[command(name = "alias")]
@@ -103,14 +107,19 @@ pub enum Porcelain {
     /// Releases and their assets
     #[command(name = "release")]
     Release(release::Args),
-    /// Gitea Actions runs
-    #[command(name = "run")]
+    #[command(name = "run", about = concat!(forge_core::forge!(), " Actions runs"), long_about = None)]
     Run(run::Args),
-    /// CI status, logs and reruns for a pull request, branch or commit
+    #[cfg_attr(
+        feature = "forgejo",
+        doc = "CI status and logs for a pull request, branch or commit"
+    )]
+    #[cfg_attr(
+        feature = "gitea",
+        doc = "CI status, logs and reruns for a pull request, branch or commit"
+    )]
     #[command(name = "ci", long_about = ci::LONG_ABOUT)]
     Ci(ci::Args),
-    /// Gitea Actions workflows
-    #[command(name = "workflow")]
+    #[command(name = "workflow", about = concat!(forge_core::forge!(), " Actions workflows"), long_about = None)]
     Workflow(workflow::Args),
     /// Actions secrets
     #[command(name = "secret")]
@@ -148,6 +157,10 @@ pub enum Porcelain {
     /// Push and pull mirrors
     #[command(name = "mirror")]
     Mirror(mirror::Args),
+    /// Storage quotas
+    #[cfg(feature = "forgejo")]
+    #[command(name = "quota")]
+    Quota(quota::Args),
     /// The package registry
     #[command(name = "package")]
     Package(package::Args),
@@ -210,6 +223,8 @@ impl Porcelain {
             Self::Stopwatch(a) => stopwatch::run(globals, a),
             Self::Wiki(a) => wiki::run(globals, a),
             Self::Mirror(a) => mirror::run(globals, a),
+            #[cfg(feature = "forgejo")]
+            Self::Quota(a) => quota::run(globals, a),
             Self::Package(a) => package::run(globals, a),
             Self::Nodeinfo(a) => nodeinfo::run(globals, a),
             Self::Webhook(a) => webhook::run(globals, a),

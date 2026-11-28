@@ -1,10 +1,10 @@
-//! `gea milestone` — milestones.
+//! `fjo milestone` — milestones.
 //!
-//! What this adds over `gea raw issue edit-milestone`: **every subcommand takes a title, not an
-//! id.** Gitea's milestone routes are all `/milestones/{id}`, and nobody knows that a
+//! What this adds over `fjo raw issue edit-milestone`: **every subcommand takes a title, not an
+//! id.** Forgejo's milestone routes are all `/milestones/{id}`, and nobody knows that a
 //! milestone called `1.0` is id 7. `list --state all` is searched, so closing a milestone does
 //! not make it unreachable, and an *ambiguous* title is refused rather than guessed —
-//! Gitea happily allows two milestones called `1.0`, which real testing turned up. See
+//! Forgejo happily allows two milestones called `1.0`, which real testing turned up. See
 //! `crate::cmd::issue::shared::milestone_by_title`.
 //!
 //! `issues` is the other reason this group exists: it is `issue list -m <title>` with the
@@ -22,6 +22,7 @@ use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
+use forge_core::identity::TOOL;
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -30,15 +31,25 @@ pub struct Args {
     pub cmd: Cmd,
 }
 
-const LONG_ABOUT: &str = "\
+const LONG_ABOUT: &str = concat!(
+    "\
 Manage milestones and list their issues.
 
 Select milestones by title, not ID. Both open and closed milestones are searched.
 
-  gea milestone list -s all
-  gea milestone create 1.0 -d 2026-12-31 --description 'first stable release'
-  gea milestone issues 1.0
-  gea milestone close 1.0";
+  ",
+    forge_core::tool!(),
+    " milestone list -s all
+  ",
+    forge_core::tool!(),
+    " milestone create 1.0 -d 2026-12-31 --description 'first stable release'
+  ",
+    forge_core::tool!(),
+    " milestone issues 1.0
+  ",
+    forge_core::tool!(),
+    " milestone close 1.0"
+);
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -258,7 +269,7 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
 async fn set_state(cx: &Cx, a: &TitleArgs, state: &str) -> Result<()> {
     let existing = shared::milestone_by_title(cx, &a.title).await?;
     // A sparse patch: `EditMilestoneOption` would also send `description:""`, erasing it, and
-    // `title:""`, which Gitea rejects outright.
+    // `title:""`, which Forgejo rejects outright.
     let patch = MilestonePatch { state: Some(state.to_owned()), ..MilestonePatch::default() };
     let milestone = shared::patch_milestone(cx, existing.id, &patch).await?;
     emit(cx, &milestone, if state == "closed" { "Closed" } else { "Reopened" })
@@ -276,6 +287,11 @@ async fn delete(cx: &Cx, a: &DeleteArgs) -> Result<()> {
         ),
         a.yes,
     )?;
+    // The generated clients disagree on the path parameter's type: a number for Forgejo, a
+    // string for Gitea. The request is the same.
+    #[cfg(feature = "forgejo")]
+    cx.api.issue().delete_milestone(cx.owner()?, cx.name()?, existing.id.get()).await?;
+    #[cfg(feature = "gitea")]
     cx.api.issue().delete_milestone(cx.owner()?, cx.name()?, &existing.id.to_string()).await?;
     if cx.out.is_machine() {
         return cx.out.machine(support::to_value(&existing)?, &cx.term);
@@ -290,7 +306,7 @@ async fn issues(cx: &Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()> {
     // empty list that looks like a finished milestone.
     let milestone = shared::milestone_by_title(cx, &a.target.title).await?;
 
-    // `type=issues` for the same reason as `gea issue list`: this endpoint answers with pull
+    // `type=issues` for the same reason as `fjo issue list`: this endpoint answers with pull
     // requests too. `milestones` takes the title; the id would also work, but the title is what
     // the `Link` header then echoes, which keeps `--paginate` legible in `--debug`.
     let query = forge_client::query::IssueListIssuesQuery::default()
@@ -345,16 +361,16 @@ async fn issues(cx: &Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()> {
 /// A bare date is what people type, and it is not a valid RFC 3339 timestamp — so without this
 /// the server answers `parsing time "2026-12-31" as "2006-01-02T15:04:05Z07:00": cannot parse`,
 /// which tells a user nothing about what to write instead. Midnight UTC is the interpretation
-/// Gitea's own web UI uses for a date picker.
+/// Forgejo's own web UI uses for a date picker.
 fn parse_deadline(text: &str) -> Result<Timestamp> {
     let trimmed = text.trim();
     if let Ok(ts) = trimmed.parse::<jiff::Timestamp>() {
         return Ok(Timestamp::from_jiff(ts));
     }
     if let Ok(date) = trimmed.parse::<jiff::civil::Date>() {
-        let zoned = date
-            .to_zoned(jiff::tz::TimeZone::UTC)
-            .map_err(|e| support::usage(format!("{trimmed:?} is not a date gea can use: {e}")))?;
+        let zoned = date.to_zoned(jiff::tz::TimeZone::UTC).map_err(|e| {
+            support::usage(format!("{trimmed:?} is not a date {TOOL} can use: {e}"))
+        })?;
         return Ok(Timestamp::from_jiff(zoned.timestamp()));
     }
     Err(support::usage(format!(
@@ -405,7 +421,7 @@ mod tests {
         let out = Out::to_buffer(globals, table, buf);
         Cx::for_test(
             forge_client::Api::new(client),
-            Some(RepoSlug::new("perf3ct", "gea")),
+            Some(RepoSlug::new("perf3ct", forge_core::tool!())),
             term,
             out,
         )
@@ -430,7 +446,7 @@ mod tests {
             )
             .on_sequence(
                 method!("GET"),
-                "/api/v1/repos/perf3ct/gea/milestones",
+                concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/milestones"),
                 Vec::from([Canned::json(200, MILESTONES), Canned::json(200, "[]")]),
             )
     }
@@ -442,7 +458,7 @@ mod tests {
     async fn a_title_is_resolved_to_the_id_the_route_wants() {
         let fake = Arc::new(with_milestones().on(
             method!("PATCH"),
-            "/api/v1/repos/perf3ct/gea/milestones/7",
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/milestones/7"),
             Canned::json(200, r#"{"id":7,"title":"1.0","state":"closed"}"#),
         ));
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -451,7 +467,10 @@ mod tests {
             cx(fake.clone(), &buf, &globals, Term::piped(), forge_client::fields::FIELDS_MILESTONE);
         set_state(&cx, &TitleArgs { title: "1.0".to_owned() }, "closed").await.unwrap();
 
-        let patch = fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/gea/milestones/7");
+        let patch = fake.calls_to(
+            &method!("PATCH"),
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/milestones/7"),
+        );
         assert_eq!(patch.len(), 1, "the id came from the lookup, not from the title");
         // Only the state: `EditMilestoneOption` would also send `description:""`, erasing it.
         assert_eq!(patch[0].body_str(), r#"{"state":"closed"}"#);
@@ -459,14 +478,16 @@ mod tests {
         let lookup = fake
             .calls()
             .into_iter()
-            .find(|c| c.path == "/api/v1/repos/perf3ct/gea/milestones")
+            .find(|c| {
+                c.path == concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/milestones")
+            })
             .expect("the lookup");
         assert!(lookup.query.contains("state=all"), "{}", lookup.query);
         assert_eq!(text(&buf), "Closed milestone \"1.0\" (closed, due —)\n");
     }
 
     /// Bug this prevents: resolving an ambiguous title to whichever milestone the server
-    /// listed first. Gitea does not enforce unique titles — creating `1.0` twice succeeds —
+    /// listed first. Forgejo does not enforce unique titles — creating `1.0` twice succeeds —
     /// so "pick the first" would close, edit or delete the wrong milestone and report success.
     #[tokio::test]
     async fn two_milestones_with_one_title_are_refused_rather_than_guessed() {
@@ -479,7 +500,7 @@ mod tests {
                 )
                 .on_sequence(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/gea/milestones",
+                    concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/milestones"),
                     Vec::from([
                         Canned::json(
                             200,
@@ -547,7 +568,7 @@ mod tests {
     async fn milestone_issues_filters_by_title_and_excludes_pull_requests() {
         let fake = Arc::new(with_milestones().on_sequence(
             method!("GET"),
-            "/api/v1/repos/perf3ct/gea/issues",
+            concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues"),
             Vec::from([
                 Canned::json(
                     200,
@@ -570,7 +591,7 @@ mod tests {
         let call = fake
             .calls()
             .into_iter()
-            .find(|c| c.path == "/api/v1/repos/perf3ct/gea/issues")
+            .find(|c| c.path == concat!("/api/v1/repos/perf3ct/", forge_core::tool!(), "/issues"))
             .expect("the issue list request");
         assert!(call.query.contains("milestones=1.0"), "{}", call.query);
         assert!(call.query.contains("type=issues"), "{}", call.query);

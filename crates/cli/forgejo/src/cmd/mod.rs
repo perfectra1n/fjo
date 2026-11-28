@@ -39,6 +39,7 @@ pub mod org;
 pub mod package;
 pub mod pr;
 pub mod project;
+#[cfg(feature = "forgejo")]
 pub mod quota;
 pub mod reaction;
 pub mod release;
@@ -68,11 +69,13 @@ use crate::global::GlobalOpts;
 /// Every layer-3 group.
 #[derive(Debug, Subcommand)]
 pub enum Porcelain {
-    /// Authenticate with a Forgejo instance
-    #[command(name = "auth")]
+    #[command(
+        name = "auth",
+        about = concat!("Authenticate with a ", forge_core::forge!(), " instance"),
+        long_about = None
+    )]
     Auth(auth::Args),
-    /// Read and write fjo's configuration
-    #[command(name = "config")]
+    #[command(name = "config", about = concat!("Read and write ", forge_core::tool!(), "'s configuration"), long_about = None)]
     Config(config::Args),
     /// Shortcuts for commands you run often
     #[command(name = "alias")]
@@ -104,14 +107,19 @@ pub enum Porcelain {
     /// Releases and their assets
     #[command(name = "release")]
     Release(release::Args),
-    /// Forgejo Actions runs
-    #[command(name = "run")]
+    #[command(name = "run", about = concat!(forge_core::forge!(), " Actions runs"), long_about = None)]
     Run(run::Args),
-    /// CI status and logs for a pull request, branch or commit
+    #[cfg_attr(
+        feature = "forgejo",
+        doc = "CI status and logs for a pull request, branch or commit"
+    )]
+    #[cfg_attr(
+        feature = "gitea",
+        doc = "CI status, logs and reruns for a pull request, branch or commit"
+    )]
     #[command(name = "ci", long_about = ci::LONG_ABOUT)]
     Ci(ci::Args),
-    /// Forgejo Actions workflows
-    #[command(name = "workflow")]
+    #[command(name = "workflow", about = concat!(forge_core::forge!(), " Actions workflows"), long_about = None)]
     Workflow(workflow::Args),
     /// Actions secrets
     #[command(name = "secret")]
@@ -150,6 +158,7 @@ pub enum Porcelain {
     #[command(name = "mirror")]
     Mirror(mirror::Args),
     /// Storage quotas
+    #[cfg(feature = "forgejo")]
     #[command(name = "quota")]
     Quota(quota::Args),
     /// The package registry
@@ -214,6 +223,7 @@ impl Porcelain {
             Self::Stopwatch(a) => stopwatch::run(globals, a),
             Self::Wiki(a) => wiki::run(globals, a),
             Self::Mirror(a) => mirror::run(globals, a),
+            #[cfg(feature = "forgejo")]
             Self::Quota(a) => quota::run(globals, a),
             Self::Package(a) => package::run(globals, a),
             Self::Nodeinfo(a) => nodeinfo::run(globals, a),

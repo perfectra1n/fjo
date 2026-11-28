@@ -1,4 +1,4 @@
-//! `gea browse` — open the repository, or a thing in it, in a browser.
+//! `fjo browse` — open the repository, or a thing in it, in a browser.
 //!
 //! Modelled on `gh browse`, and a real improvement on `tea open`, which takes no target flags at
 //! all: it can open the repository and nothing else. Every flag here saves a round trip through
@@ -7,14 +7,14 @@
 //! Three decisions worth recording:
 //!
 //! * **`-n/--no-browser` prints the URL and opens nothing.** That is what makes the command
-//!   usable over SSH, in a container, and in a script (`xdg-open $(gea browse -n)`), and it is
+//!   usable over SSH, in a container, and in a script (`xdg-open $(fjo browse -n)`), and it is
 //!   the only mode a test can assert, so it is also how the URL builder is tested.
 //! * **The URL is built from the client's web base**, not from a `html_url` we fetched. Every
-//!   target below is a documented Gitea web route, so building them locally means `gea browse`
+//!   target below is a documented Forgejo web route, so building them locally means `fjo browse`
 //!   makes **zero API requests** in the common case — instant, and it works while the API is
 //!   down. The one exception is a file path with no branch given and no checkout to infer one
 //!   from, which needs the repository's default branch.
-//! * **A number opens `/issues/{n}`.** Gitea redirects that to `/pulls/{n}` when the index
+//! * **A number opens `/issues/{n}`.** Forgejo redirects that to `/pulls/{n}` when the index
 //!   belongs to a pull request, so one flag-free form covers both — and it matches the fact that
 //!   issues and pull requests share one numbering sequence.
 
@@ -153,7 +153,7 @@ pub(crate) fn build_url(root: &str, args: &Args, at: &Ref) -> Result<String> {
     }
 
     match args.target.as_deref() {
-        // Issues and pull requests share one numbering sequence, and Gitea redirects
+        // Issues and pull requests share one numbering sequence, and Forgejo redirects
         // `/issues/{n}` to the pull request when that is what `n` is.
         Some(t) if t.chars().all(|c| c.is_ascii_digit()) && !t.is_empty() => {
             Ok(format!("{root}/issues/{t}"))
@@ -206,7 +206,7 @@ fn looks_like_path(target: Option<&str>) -> bool {
 
 /// Open a URL, or print it.
 ///
-/// Shared with `gea run view --web` (and anything else that grows a `-w/--web`) so that the
+/// Shared with `fjo run view --web` (and anything else that grows a `-w/--web`) so that the
 /// browser preference — `browser` in the config file, then `$BROWSER`, then the platform's
 /// default handler — is consulted in exactly one place.
 pub(crate) fn open_or_print(rt: &Runtime, url: &str, no_browser: bool) -> Result<()> {
@@ -235,7 +235,7 @@ pub(crate) fn open_or_print(rt: &Runtime, url: &str, no_browser: bool) -> Result
 mod tests {
     use super::*;
 
-    const ROOT: &str = "https://git.example.org/perf3ct/gea";
+    const ROOT: &str = "https://git.example.org/perf3ct/fjo";
 
     fn args(target: Option<&str>) -> Args {
         Args {
@@ -279,7 +279,7 @@ mod tests {
         }
     }
 
-    /// A bare number is an issue *or* a pull request: Gitea redirects, and the two share one
+    /// A bare number is an issue *or* a pull request: Forgejo redirects, and the two share one
     /// numbering sequence. Bug this prevents: guessing `/pulls/42` for a number that is an issue,
     /// which 404s.
     #[test]
@@ -289,14 +289,14 @@ mod tests {
 
     #[test]
     fn a_path_is_anchored_to_a_branch_a_commit_and_a_line() {
-        let a = args(Some("crates/gea/src/main.rs"));
+        let a = args(Some("crates/fjo/src/main.rs"));
         assert_eq!(
             url(&a, &Ref::Branch("main".into())),
-            format!("{ROOT}/src/branch/main/crates/gea/src/main.rs")
+            format!("{ROOT}/src/branch/main/crates/fjo/src/main.rs")
         );
         assert_eq!(
             url(&a, &Ref::Commit("deadbeef".into())),
-            format!("{ROOT}/src/commit/deadbeef/crates/gea/src/main.rs")
+            format!("{ROOT}/src/commit/deadbeef/crates/fjo/src/main.rs")
         );
         let a = args(Some("src/main.rs:120"));
         assert_eq!(
@@ -324,7 +324,7 @@ mod tests {
     }
 
     /// Bug this prevents: resolving a branch (a `git` subprocess, or an API call for the default
-    /// branch) for a target that does not need one — `gea browse --releases` must be offline.
+    /// branch) for a target that does not need one — `fjo browse --releases` must be offline.
     #[test]
     fn only_a_file_path_needs_a_ref() {
         assert!(looks_like_path(Some("src/main.rs")));
