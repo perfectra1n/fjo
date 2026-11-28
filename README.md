@@ -2,7 +2,7 @@
 
 A command-line interface for [Forgejo](https://forgejo.org), with commands similar to `gh`.
 
-Use `fjo pr`, `fjo issue`, and `fjo repo` for common tasks. For other API operations, use `fjo raw` or `fjo api`. The generated `raw` commands cover all 512 operations in the bundled Forgejo 17.0.1 API specification, and every one that a single test instance can reach (502 of them) is driven against a real Forgejo by the integration suite.
+Use `fjo pr`, `fjo issue`, and `fjo repo` for common tasks. For other API operations, use `fjo raw` or `fjo api`. The generated `raw` commands cover all 512 operations in the bundled Forgejo 17.0.2 API specification, and every one that a single test instance can reach (502 of them) is driven against a real Forgejo by the integration suite.
 
 ## Install
 
@@ -74,7 +74,7 @@ Use `fjo --help` to list command groups, or add `--help` to any command.
 
 The contract plane checks that every generated command composes the request its metadata declares — method, path substitution, per-parameter encoding, query keys, body types. It runs in the ordinary test suite and needs no Docker.
 
-The live plane boots a throwaway Forgejo 17.0.1 and drives real lifecycles against it. It is the only thing that can show the server disagreeing with its own published specification, and it regularly does.
+The live plane boots a throwaway Forgejo 17.0.2 and drives real lifecycles against it. It is the only thing that can show the server disagreeing with its own published specification, and it regularly does.
 
 Ten operations are held unreachable in [`spec/forgejo/live-coverage.toml`](spec/forgejo/live-coverage.toml), each with a reason and what would unblock it: all ten are ActivityPub routes that need a second federating instance and HTTP-signed requests. No gap remains on either plane, and the coverage ratchet keeps it that way: a new command without a live test fails CI.
 
@@ -84,7 +84,7 @@ mise run itest            # the live plane (needs Docker)
 mise run coverage-check   # both, then the ratchet that prints the table above
 ```
 
-See [`crates/itest/forgejo/tests/`](crates/itest/forgejo/tests/) for the cases covered.
+See [`crates/itest/tests/`](crates/itest/tests/) for the cases covered.
 
 One known limitation: permission advice for `fjo api` infers the required token scope from the URL. It can differ from the scope recorded for the equivalent generated command.
 

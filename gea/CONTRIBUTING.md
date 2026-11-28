@@ -16,7 +16,7 @@ This directory (`gea/`) holds what is gea's alone and is not code: this file, th
 | Generated crates | `crates/forgejo-model`, `crates/forgejo-client` | `crates/gitea-model`, `crates/gitea-client` |
 | Generator overrides | `crates/xtask/src/forgejo/overrides.toml` | `crates/xtask/src/gitea/overrides.toml` |
 | Runtime and layer-2 packages | `forgejo-core`, `fjo-raw` | `gitea-core`, `gea-raw` |
-| Live tests | `crates/itest/forgejo` (`fjo-itest`) | `crates/itest/gitea` (`gea-itest`) |
+| Live-test package | `fjo-itest`, `crates/itest/forgejo/Cargo.toml` | `gea-itest`, `crates/itest/gitea/Cargo.toml` |
 | Environment variables | `FJO_*` | `GEA_*` |
 | Upstream development branch for `spec-diff` | `forgejo` | `main` |
 | Spec automation | `spec-drift.yaml` | `spec-drift-gea.yaml` |

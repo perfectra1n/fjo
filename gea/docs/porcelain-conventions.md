@@ -100,7 +100,7 @@ Per command, at minimum:
 
 - A `FakeTransport` unit test for the request it builds — method, path, query, body.
 - An `insta` snapshot of human output, and one of `--json` output.
-- An integration test in `crates/itest/gitea` for anything with more than one API call.
+- An integration test in `crates/itest/tests` for anything with more than one API call.
 - A test naming any bug the command's logic exists to prevent.
 
 Golden rule for test names: `merges_with_squash_when_asked`, not `test_merge_2`.

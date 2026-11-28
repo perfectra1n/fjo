@@ -39,7 +39,7 @@
 //! `/nodeinfo` belongs on that list with the ActivityPub routes, which is not obvious: without
 //! `[federation] ENABLED` it answers the router's bare `404 page not found` before any handler
 //! runs, exactly as `/activitypub/*` does. Since federation cannot be switched on for the shared
-//! instance — it breaks starring, see `FEDERATION_ENV` in `crates/itest/forgejo/src/lib.rs` — the one
+//! instance — it breaks starring, see `FEDERATION_ENV` in `crates/itest/src/lib.rs` — the one
 //! test that needs it takes [`fjo_itest::federated`]'s second container instead. Everything else
 //! here runs on the shared instance, where `[quota] ENABLED` is the switch this file depends on.
 //!
@@ -555,7 +555,7 @@ fn every_template_catalogue_lists_names_that_can_be_fetched_back_by_name() {
 }
 
 /// `/version`, `/signing-key.gpg` and `/signing-key.ssh` — three operations that between them
-/// exercise every non-JSON exit in `crates/cli/forgejo/src/raw.rs`.
+/// exercise every non-JSON exit in `crates/cli/src/raw.rs`.
 ///
 /// `getSigningKey` is `Produces::Text`, so its output is written through the plain-text path
 /// rather than the JSON one; a default container has no GPG signing key, so the correct answer
@@ -1032,7 +1032,7 @@ fn a_push_mirror_keeps_its_interval_and_branch_filter_through_a_round_trip() {
 /// denied`: a 401 about the *mirror target* that reads exactly like a bad token. A real hostname
 /// would need DNS, and the container has no outbound network guarantee.
 ///
-/// The harness sets `[migrations] ALLOW_LOCALNETWORKS = true` (see `crates/itest/gitea/src/lib.rs`),
+/// The harness sets `[migrations] ALLOW_LOCALNETWORKS = true` (see `crates/itest/src/lib.rs`),
 /// which puts loopback on the allow-list. Port 9 is `discard`, closed in the container, so a sync
 /// attempt is refused immediately and no packet ever leaves it.
 #[cfg(feature = "gitea")]

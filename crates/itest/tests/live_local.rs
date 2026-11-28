@@ -4,7 +4,7 @@
 //! # Why these need a live instance at all
 //!
 //! Most of this group is the part of `fjo` that touches the *local machine* — a `hosts.toml`, a
-//! `config.toml`, a `~/.gitconfig` — and `crates/cli/forgejo/tests/setup.rs` already drives all of it
+//! `config.toml`, a `~/.gitconfig` — and `crates/cli/tests/setup.rs` already drives all of it
 //! hermetically against hosts nothing listens on. What that plane structurally cannot reach is
 //! the moment the two halves meet:
 //!
@@ -26,7 +26,7 @@
 //! the rest of the suite — nothing there writes configuration. Everything here does, and these
 //! tests run on parallel threads, so each one sets `FJO_CONFIG_DIR` to a directory of its own
 //! (see [`Config`]). `FJO_CREDENTIAL_STORE=file` goes with it, for the reason
-//! `crates/cli/forgejo/tests/setup.rs` gives: without it a test would probe the developer's login
+//! `crates/cli/tests/setup.rs` gives: without it a test would probe the developer's login
 //! keyring, which is both slow and rude.
 //!
 //! # Tokens
@@ -312,7 +312,7 @@ fn a_login_files_the_token_under_the_account_the_server_names() {
 /// one: exactly the bytes, no banner, no trailing newline — and it has to be a credential the
 /// server still accepts.
 ///
-/// The last part is what a hermetic test cannot do. `crates/cli/forgejo/tests/setup.rs` proves the bytes
+/// The last part is what a hermetic test cannot do. `crates/cli/tests/setup.rs` proves the bytes
 /// match a token it planted; only a live instance can prove the bytes that came back out of
 /// `hosts.toml` authenticate as the account `auth status` claims they belong to.
 #[test]
@@ -660,7 +660,7 @@ fn a_stored_configuration_value_survives_the_file_and_reaches_a_live_command() {
 /// The claim the whole alias feature makes: `fjo alias set X '<command>'` then `fjo X` runs that
 /// command — including its positional placeholders — against the server.
 ///
-/// `crates/cli/forgejo/tests/setup.rs` proves expansion happens, using `completion fish` because it is
+/// `crates/cli/tests/setup.rs` proves expansion happens, using `completion fish` because it is
 /// the one command needing neither a host nor a network. That leaves the interesting half
 /// untested: an alias whose expansion carries `-R`, `--json` and a `$1` has to survive
 /// re-parsing as a real command line and produce the same answer the command would have.
@@ -924,7 +924,7 @@ fn browse_composes_every_route_and_asks_the_server_only_when_it_must() {
 /// Completions are the first thing a new user generates, often before `auth login`, and each
 /// shell has to get its own script rather than whichever one was generated first.
 ///
-/// The distinctness check is the part `crates/cli/forgejo/tests/setup.rs` does not make: a `<SHELL>`
+/// The distinctness check is the part `crates/cli/tests/setup.rs` does not make: a `<SHELL>`
 /// argument that was parsed and then ignored would still produce five successful runs naming
 /// `fjo`, and every assertion about content would pass.
 #[test]

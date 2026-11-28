@@ -70,10 +70,8 @@ def walk():
 
         crates/<forge>-model, crates/<forge>-client   one forge only
         crates/<crate>/src, crates/<crate>/tests      shared by both forges
-        crates/<crate>/<forge>/                       one forge's package: its
-                                                      manifest, and for a crate
-                                                      that is not shared its
-                                                      source too
+        crates/<crate>/<forge>/                       one forge's package: a
+                                                      manifest and no source
 
     Only the OTHER forge's private directories are pruned, so a shared
     directory is walked for both forges. Callers may still edit `dirs` in place.

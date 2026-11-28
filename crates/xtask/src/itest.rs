@@ -92,7 +92,7 @@ pub fn run(root: &Path, opts: Options) -> Result<()> {
     }
 
     // Coverage is recorded by the tests themselves, into one journal per process (see
-    // crates/itest/<forge>/src/coverage.rs). Stale journals are cleared first: a previous run's
+    // crates/itest/src/coverage.rs). Stale journals are cleared first: a previous run's
     // records would otherwise make a suite that has since stopped driving an operation keep
     // looking covered, which is the one direction this measurement must not drift.
     let coverage_dir = coverage_dir(root)?;

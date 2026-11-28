@@ -183,11 +183,11 @@ enum Cmd {
     ///
     #[cfg_attr(
         feature = "forgejo",
-        doc = " Reads the journals the suites write (see crates/itest/forgejo/src/coverage.rs) and compares"
+        doc = " Reads the journals the suites write (see crates/itest/src/coverage.rs) and compares"
     )]
     #[cfg_attr(
         feature = "gitea",
-        doc = " Reads the journals the suites write (see crates/itest/gitea/src/coverage.rs) and compares"
+        doc = " Reads the journals the suites write (see crates/itest/src/coverage.rs) and compares"
     )]
     #[cfg_attr(
         feature = "forgejo",
