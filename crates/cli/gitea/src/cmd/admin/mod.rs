@@ -1,7 +1,7 @@
-//! `gea admin` — instance administration.
+//! `fjo admin` — instance administration.
 //!
 //! This group has **no equivalent in `gh` at all**, and `tea` covers only `tea admin users`. It is
-//! the largest single capability gap between `gea` and both of them, so it is written for the
+//! the largest single capability gap between `fjo` and both of them, so it is written for the
 //! person most likely to be reading it: an operator with a broken instance and a terminal.
 //!
 //! Three rules follow from that reader:
@@ -10,29 +10,41 @@
 //!    calls. "Create an account and, optionally, make it a site administrator" is useful at 03:00;
 //!    "POST /admin/users" is not.
 //! 2. **Nothing destructive happens without a confirmation** on a terminal, or `--yes` off one.
-//!    `admin adopt delete` erases a git directory that Gitea does not have a record of, and
+//!    `admin adopt delete` erases a git directory that Forgejo does not have a record of, and
 //!    there is nothing to undo it with.
-//! 3. **A 403 names `write:admin`.** Gitea refuses a non-admin token on `/admin/…` with
+//! 3. **A 403 names `write:admin`.** Forgejo refuses a non-admin token on `/admin/…` with
 //!    `user must be site admin`, which mentions neither a scope nor a token, so the generic
 //!    classifier reports it as a plain `Forbidden`. Every command here routes its errors through
-//!    [`scope::admin_scope`] so the message says the one thing that fixes it: **a Gitea token's
+//!    [`scope::admin_scope`] so the message says the one thing that fixes it: **a Forgejo token's
 //!    scopes are fixed at creation, so this needs a new token.**
 //!
 //! # Everything here works outside a checkout
 //!
-//! No command in this group touches [`Runtime::repo`], so `gea admin user create` works from
+//! No command in this group touches [`Runtime::repo`], so `fjo admin user create` works from
 //! `/tmp`. That is not incidental — an operator is usually not standing in a clone of the
 //! repository they are fixing.
 //!
-//! # Not implemented yet
+//! # Where `admin` stops and `fjo quota` starts (Forgejo only)
 //!
-//! User **badges** have three routes in Gitea's API and no porcelain here yet. They are reachable
-//! as `gea raw admin list-user-badges`, `add-user-badges` and `delete-user-badges`.
+//! `fjo quota` (another group) is the **read** side: what a user's quota is, what they are using.
+//! `fjo admin quota` is the **write** side: creating rules and groups, and putting users in them.
+//! Both helps say so, because "why is there no `fjo quota rule create`?" is otherwise a fair
+//! question. `gea` has neither group.
+//!
+//! # Not implemented
+//!
+//! User **badges** have no porcelain here. In Forgejo that is for lack of an endpoint: the API
+//! description that build was generated from (`spec/forgejo/forgejo-v16.0.4.json`) mentions
+//! `badge` nowhere, and when a release adds it, `fjo raw search badge` will find it before this
+//! group does. Gitea's API has three routes, reachable as `gea raw admin list-user-badges`,
+//! `add-user-badges` and `delete-user-badges`.
 
 pub mod adopt;
 pub mod cron;
 pub mod email;
 pub mod org;
+#[cfg(feature = "forgejo")]
+pub mod quota;
 pub mod repo;
 pub mod runner;
 pub mod scope;
@@ -81,6 +93,11 @@ pub enum Cmd {
     /// Find an account by email address
     #[command(subcommand)]
     Email(email::Cmd),
+
+    /// Storage quota rules and groups (the write side; `fjo quota` reads)
+    #[cfg(feature = "forgejo")]
+    #[command(subcommand)]
+    Quota(quota::Cmd),
 }
 
 impl Cmd {
@@ -95,6 +112,8 @@ impl Cmd {
             Self::Adopt(c) => adopt::op(c),
             Self::Runner(c) => runner::op(c),
             Self::Email(c) => email::op(c),
+            #[cfg(feature = "forgejo")]
+            Self::Quota(c) => quota::op(c),
         }
     }
 
@@ -110,6 +129,8 @@ impl Cmd {
             Self::Adopt(c) => adopt::writes(c),
             Self::Runner(c) => runner::writes(c),
             Self::Email(_) => false,
+            #[cfg(feature = "forgejo")]
+            Self::Quota(c) => quota::writes(c),
         };
         if writes { "write:admin" } else { "read:admin" }
     }
@@ -144,6 +165,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Adopt(c) => adopt::run(&api, globals, &mut emit, c).await,
             Cmd::Runner(c) => runner::run(&api, globals, &mut emit, c).await,
             Cmd::Email(c) => email::run(&api, globals, &mut emit, c).await,
+            #[cfg(feature = "forgejo")]
+            Cmd::Quota(c) => quota::run(&api, globals, &mut emit, c).await,
         };
         outcome.map_err(|e| scope::admin_scope(args.command.scope(), &host, &settings, e))
     })
@@ -165,6 +188,10 @@ mod tests {
             cron::OP_CRON,
             runner::OP_RUNNER,
             email::OP_EMAIL,
+            #[cfg(feature = "forgejo")]
+            quota::OP_GROUP,
+            #[cfg(feature = "forgejo")]
+            quota::OP_RULE,
         ] {
             assert!(
                 !crate::cmd::support::fields::for_op(op).is_empty(),
@@ -175,7 +202,7 @@ mod tests {
 
     /// A read must not tell the operator to mint a `write:admin` token, and a write must not tell
     /// them `read:admin` will do — the second one costs them a second round trip through the
-    /// token page, because Gitea scopes cannot be widened after creation.
+    /// token page, because Forgejo scopes cannot be widened after creation.
     #[test]
     fn reads_ask_for_read_admin_and_writes_for_write_admin() {
         let list = Cmd::Cron(cron::Cmd::List);

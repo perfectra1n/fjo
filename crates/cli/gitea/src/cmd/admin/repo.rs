@@ -1,4 +1,4 @@
-//! `gea admin repo` — repositories across the whole instance.
+//! `fjo admin repo` — repositories across the whole instance.
 //!
 //! `create` is `POST /admin/users/{username}/repos`: it makes a repository **owned by a named
 //! account**, which is what you want when you are setting one up on somebody's behalf.

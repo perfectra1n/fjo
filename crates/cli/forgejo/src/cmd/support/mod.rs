@@ -47,6 +47,7 @@
 use std::io::Write;
 
 use forge_core::error::{Error, ErrorKind};
+use forge_core::identity::TOOL;
 use forge_core::types::RepoSlug;
 
 use crate::output::Term;
@@ -58,6 +59,8 @@ pub mod interact;
 pub mod listing;
 pub mod machine;
 pub mod page;
+#[cfg(feature = "gitea")]
+pub mod size;
 #[cfg(test)]
 pub mod testing;
 
@@ -176,7 +179,7 @@ pub fn open_url(term: &Term, browser: Option<String>, url: &str) -> forge_core::
     };
     result.map_err(|e| {
         usage(format!(
-            "could not open a browser for {url}: {e}\nset one with `fjo config set browser <cmd>`"
+            "could not open a browser for {url}: {e}\nset one with `{TOOL} config set browser <cmd>`"
         ))
     })
 }

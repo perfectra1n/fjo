@@ -1,9 +1,9 @@
-//! `gea admin org` — organizations on the instance.
+//! `fjo admin org` — organizations on the instance.
 //!
 //! Only two verbs, because only two exist: `GET /admin/orgs` lists every organization including
 //! the private ones an ordinary token cannot see, and `POST /admin/users/{username}/orgs` creates
 //! one **owned by a named account**. There is no admin route for editing or deleting an
-//! organization — `gea org` does that with an ordinary token, which is why this subgroup stops
+//! organization — `fjo org` does that with an ordinary token, which is why this subgroup stops
 //! here rather than pretending otherwise.
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -23,9 +23,15 @@ pub enum Cmd {
     /// List every organization on this instance, private ones included
     List,
 
-    /// Create an organization owned by an existing account
-    ///
-    /// The owner must already exist; Gitea has no route that creates an unowned organization.
+    #[command(
+        about = "Create an organization owned by an existing account",
+        long_about = concat!(
+            "Create an organization owned by an existing account\n\n",
+            "The owner must already exist; ",
+            forge_core::forge!(),
+            " has no route that creates an unowned organization."
+        )
+    )]
     Create(Create),
 }
 

@@ -1,6 +1,6 @@
 //! Test scaffolding shared by every group's unit tests.
 //!
-//! `http::Method` is deliberately never named here. `gea` does not depend on the `http` crate,
+//! `http::Method` is deliberately never named here. `fjo` does not depend on the `http` crate,
 //! and taking a dependency purely so tests can spell one type would put a public crate in
 //! `Cargo.toml` for the benefit of `#[cfg(test)]` code. [`on`] therefore takes the method as a
 //! string and routes it through the same `Request` constructors the client uses, which is also
@@ -74,7 +74,7 @@ where
     fake.on_fn(carrier(method).method, path, f)
 }
 
-/// A 204, which is what most of Gitea's mutating endpoints answer with.
+/// A 204, which is what most of Forgejo's mutating endpoints answer with.
 pub fn empty() -> Canned {
     Canned::new(204)
 }
@@ -87,8 +87,8 @@ pub fn method<T: std::str::FromStr>(name: &str) -> T {
 /// A canned JSON page that the paginator can *terminate* on.
 ///
 /// A bare `Canned::json` repeats for ever, and `http::paginate` deliberately refuses to treat a
-/// short page as the last one (Gitea clamps `limit` silently, so that rule loses data). A
-/// `Link` header with no `rel="next"` is the authoritative end-of-collection signal, and Gitea
+/// short page as the last one (Forgejo clamps `limit` silently, so that rule loses data). A
+/// `Link` header with no `rel="next"` is the authoritative end-of-collection signal, and Forgejo
 /// does send one — so a fake that omits it is not modelling the real server.
 pub fn one_page(body: &str) -> Canned {
     Canned::json(200, body)

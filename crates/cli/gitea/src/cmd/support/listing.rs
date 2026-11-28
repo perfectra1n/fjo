@@ -22,8 +22,8 @@ pub enum Fields {
     /// The generated table for an operation id, e.g. `"orgGetAll"`. Preferred: the names are
     /// then the API's own, and they cannot drift from the response.
     Op(&'static str),
-    /// A hand-written table, for output no single operation describes — `gea workflow list`
-    /// is assembled from the contents API, and `gea search topics` unwraps a response
+    /// A hand-written table, for output no single operation describes — `fjo workflow list`
+    /// is assembled from the contents API, and `fjo search topics` unwraps a response
     /// envelope. Names are still copied from the model, never invented.
     Custom(&'static [project::FieldSpec]),
     /// The command produces no JSON document at all (log text, a browser URL). `--json` on one
@@ -102,7 +102,7 @@ pub fn list_to(
 ) -> Result<()> {
     let triad = compile(globals, listing.fields)?;
     if triad.is_explicit() {
-        // An empty collection is `[]` and exit 0, never an error: `if gea run list --json id`
+        // An empty collection is `[]` and exit 0, never an error: `if fjo run list --json id`
         // must test reachability, not emptiness.
         return triad.pipeline().render(listing.value, term, out);
     }
@@ -225,9 +225,21 @@ mod tests {
     #[test]
     fn every_op_id_these_groups_name_has_a_field_table() {
         for op_id in [
+            #[cfg(feature = "forgejo")]
+            "ActionRun",
+            #[cfg(feature = "forgejo")]
+            "ListActionRunJobs",
+            #[cfg(feature = "forgejo")]
+            "ListActionRunArtifacts",
+            #[cfg(feature = "forgejo")]
+            "getRepoRunners",
+            #[cfg(feature = "gitea")]
             "GetWorkflowRun",
+            #[cfg(feature = "gitea")]
             "getWorkflowJob",
+            #[cfg(feature = "gitea")]
             "getArtifact",
+            #[cfg(feature = "gitea")]
             "getRepoRunner",
             "repoListActionsSecrets",
             "getRepoVariablesList",
@@ -248,6 +260,9 @@ mod tests {
             "notifyGetList",
             "repoGet",
             "issueSearchIssues",
+            #[cfg(feature = "forgejo")]
+            "DispatchWorkflow",
+            #[cfg(feature = "gitea")]
             "ActionsDispatchWorkflow",
             "repoGetContentsList",
         ] {

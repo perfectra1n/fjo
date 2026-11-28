@@ -23,9 +23,15 @@ pub enum Cmd {
     /// List every organization on this instance, private ones included
     List,
 
-    /// Create an organization owned by an existing account
-    ///
-    /// The owner must already exist; Forgejo has no route that creates an unowned organization.
+    #[command(
+        about = "Create an organization owned by an existing account",
+        long_about = concat!(
+            "Create an organization owned by an existing account\n\n",
+            "The owner must already exist; ",
+            forge_core::forge!(),
+            " has no route that creates an unowned organization."
+        )
+    )]
     Create(Create),
 }
 
@@ -100,7 +106,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
                     table.row([
                         name_of(o),
                         o.full_name.clone(),
-                        o.visibility.clone(),
+                        o.visibility.to_string(),
                         o.description.clone(),
                     ]);
                 }
@@ -139,7 +145,7 @@ fn detail(table: &mut Table, o: &Organization) {
     table.row(["name".to_owned(), name_of(o)]);
     table.row(["id".to_owned(), o.id.to_string()]);
     table.row(["full_name".to_owned(), o.full_name.clone()]);
-    table.row(["visibility".to_owned(), o.visibility.clone()]);
+    table.row(["visibility".to_owned(), o.visibility.to_string()]);
     if !o.description.is_empty() {
         table.row(["description".to_owned(), o.description.clone()]);
     }

@@ -35,7 +35,7 @@ use crate::runtime::Runtime;
 /// prompting, and for a flag whose failure mode is a hung command, erring towards "fail fast" is
 /// the safe direction.
 pub fn prompting_disabled() -> bool {
-    std::env::var_os("FJO_PROMPT_DISABLED").is_some()
+    std::env::var_os(concat!(forge_core::tool_upper!(), "_PROMPT_DISABLED")).is_some()
 }
 
 /// Both streams are terminals. See the module docs for why both.

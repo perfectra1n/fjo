@@ -46,7 +46,7 @@ pub async fn drain<T>(stream: ItemStream<T>, cap: Option<usize>) -> Result<Vec<T
 /// `Showing 2 of 40 webhooks`, or `Showing 2 webhooks` when the server did not send
 /// `x-total-count`.
 ///
-/// Claiming a total we were not given would be worse than omitting it: the Gitea API sends
+/// Claiming a total we were not given would be worse than omitting it: the Forgejo API sends
 /// `x-total-count` on some collections and not others, and `Showing 2 of 2` on a truncated list
 /// is a lie a user would act on.
 ///
@@ -95,7 +95,7 @@ pub fn truncation_banner(shown: usize, total: Option<usize>, noun: &str) -> Opti
 ///
 /// Note this is *not* the shape `block`/`reaction` use. Those fetch the list itself through the
 /// `_page` twin, which reads `x-total-count` for free but takes `limit` as a page size — and
-/// Gitea silently clamps that to `max_response_items`, so `-L 100` on a 50-item instance
+/// Forgejo silently clamps that to `max_response_items`, so `-L 100` on a 50-item instance
 /// quietly returns 50. The lists here follow the `Link` header through `ItemStream` precisely to
 /// avoid that, and keeping the total on a separate probe is what lets them keep doing so.
 pub async fn total_if_truncated<T, F, Fut>(shown: usize, cap: usize, probe: F) -> Option<u64>

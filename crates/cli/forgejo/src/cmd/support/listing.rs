@@ -225,10 +225,22 @@ mod tests {
     #[test]
     fn every_op_id_these_groups_name_has_a_field_table() {
         for op_id in [
+            #[cfg(feature = "forgejo")]
             "ActionRun",
+            #[cfg(feature = "forgejo")]
             "ListActionRunJobs",
+            #[cfg(feature = "forgejo")]
             "ListActionRunArtifacts",
+            #[cfg(feature = "forgejo")]
             "getRepoRunners",
+            #[cfg(feature = "gitea")]
+            "GetWorkflowRun",
+            #[cfg(feature = "gitea")]
+            "getWorkflowJob",
+            #[cfg(feature = "gitea")]
+            "getArtifact",
+            #[cfg(feature = "gitea")]
+            "getRepoRunner",
             "repoListActionsSecrets",
             "getRepoVariablesList",
             "getRepoVariable",
@@ -248,7 +260,10 @@ mod tests {
             "notifyGetList",
             "repoGet",
             "issueSearchIssues",
+            #[cfg(feature = "forgejo")]
             "DispatchWorkflow",
+            #[cfg(feature = "gitea")]
+            "ActionsDispatchWorkflow",
             "repoGetContentsList",
         ] {
             assert!(!fields::for_op(op_id).is_empty(), "no field table for {op_id:?}");

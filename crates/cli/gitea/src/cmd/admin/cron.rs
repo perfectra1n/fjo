@@ -1,6 +1,6 @@
-//! `gea admin cron` — the instance's scheduled maintenance tasks.
+//! `fjo admin cron` — the instance's scheduled maintenance tasks.
 //!
-//! Gitea runs a set of internal cron jobs: garbage collection, mirror updates, expiring stale
+//! Forgejo runs a set of internal cron jobs: garbage collection, mirror updates, expiring stale
 //! sessions, checking repository health. `list` shows their schedules and when each last ran;
 //! `run` triggers one **now**, which is the thing an operator wants when a mirror is stale or a
 //! repository's statistics are wrong and they do not want to wait for the next tick.
@@ -35,8 +35,10 @@ pub enum Cmd {
 
 #[derive(Debug, ClapArgs)]
 pub struct Run {
-    /// The task's name, exactly as `gea admin cron list` prints it
-    #[arg(value_name = "TASK")]
+    #[arg(
+        value_name = "TASK",
+        help = concat!("The task's name, exactly as `", forge_core::tool!(), " admin cron list` prints it")
+    )]
     pub task: String,
 
     /// Do not confirm before running the task
