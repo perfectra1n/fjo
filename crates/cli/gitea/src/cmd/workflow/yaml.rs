@@ -2,8 +2,8 @@
 //!
 //! # Why a hand-rolled scanner and not a YAML crate
 //!
-//! `gea` has no YAML dependency, and adding one to answer three questions about a file the
-//! *server* also parses would be a poor trade — a workflow's authority is Gitea's own parser,
+//! `fjo` has no YAML dependency, and adding one to answer three questions about a file the
+//! *server* also parses would be a poor trade — a workflow's authority is Forgejo's own parser,
 //! not ours. What this module extracts is used for **description only**: the workflow's display
 //! name, whether it can be dispatched (and with which inputs), and which runner labels its jobs
 //! ask for. Nothing here decides what gets sent to the server except the *list* of input names
@@ -21,7 +21,7 @@
 
 /// One `workflow_dispatch` input, as declared in the file.
 ///
-/// `kind` is Gitea's/GitHub's input type: `string` (the default), `boolean`, `number`, or
+/// `kind` is Forgejo's/GitHub's input type: `string` (the default), `boolean`, `number`, or
 /// `choice` — and `choice` is the one that matters, because its legal values are only knowable
 /// from `options`, which is why they are kept.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -43,11 +43,11 @@ impl Input {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Parsed {
-    /// The `name:` at the top of the file. Absent means Gitea falls back to the file name.
+    /// The `name:` at the top of the file. Absent means Forgejo falls back to the file name.
     pub name: Option<String>,
     /// The events under `on:`, in file order.
     pub events: Vec<String>,
-    /// `Some` when `workflow_dispatch` is declared — i.e. when `gea workflow run` can start it.
+    /// `Some` when `workflow_dispatch` is declared — i.e. when `fjo workflow run` can start it.
     pub dispatch: Option<Vec<Input>>,
     /// Every `runs-on:` label in the file, deduplicated. The labels a runner must carry.
     pub runs_on: Vec<String>,
@@ -60,7 +60,7 @@ impl Parsed {
         self.dispatch.is_some()
     }
 
-    /// The name to show: the declared one, or the file's stem, which is what Gitea shows too.
+    /// The name to show: the declared one, or the file's stem, which is what Forgejo shows too.
     pub(crate) fn display_name(&self, path: &str) -> String {
         match &self.name {
             Some(n) if !n.is_empty() => n.clone(),
@@ -359,7 +359,7 @@ jobs:
     }
 
     /// Bug this prevents: reporting `on: [push, workflow_dispatch]` as not dispatchable, so
-    /// `gea workflow list` says a workflow cannot be started when it can.
+    /// `fjo workflow list` says a workflow cannot be started when it can.
     #[test]
     fn an_inline_event_list_is_recognised() {
         let p = parse("name: x\non: [push, workflow_dispatch]\njobs:\n  a:\n    runs-on: docker\n");
@@ -387,11 +387,11 @@ jobs:
         assert_eq!(p.name.as_deref(), Some("real"));
     }
 
-    /// A file with no `name:` falls back to the file name, which is what Gitea's own UI shows.
+    /// A file with no `name:` falls back to the file name, which is what Forgejo's own UI shows.
     #[test]
     fn a_nameless_workflow_falls_back_to_its_file_name() {
         let p = parse("on: push\njobs:\n  a:\n    runs-on: docker\n");
-        assert_eq!(p.display_name(".gitea/workflows/release.yml"), "release.yml");
+        assert_eq!(p.display_name(".forgejo/workflows/release.yml"), "release.yml");
         assert!(!p.dispatchable());
     }
 

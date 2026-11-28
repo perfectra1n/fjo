@@ -39,19 +39,34 @@ use crate::global::GlobalOpts;
 use crate::output::{FieldKind, Term};
 use crate::runtime::Runtime;
 
+use forge_core::identity::TOOL;
 use porcelain::{Fields, LocalField, Machine, local};
 
-const LONG_ABOUT: &str = "\
+const LONG_ABOUT: &str = concat!(
+    "\
 Manage time recorded on issues.
 
-Use `fjo stopwatch` for a running timer. Time is added to these totals only when
+Use `",
+    forge_core::tool!(),
+    " stopwatch` for a running timer. Time is added to these totals only when
 the timer stops. Durations require units: 1h25m, 90m, 2h, 45s, 1.5h, or 3d.
 
-  fjo times add 42 1h25m              # record on issue #42 of this repository
-  fjo times list 42                   # what has been recorded on #42
-  fjo times list --total              # this repository's total, all issues, all users
-  fjo times list --all --mine --total everything you have recorded, in every repository
-  fjo times list --from 7d --user bob what bob logged here in the last week";
+  ",
+    forge_core::tool!(),
+    " times add 42 1h25m              # record on issue #42 of this repository
+  ",
+    forge_core::tool!(),
+    " times list 42                   # what has been recorded on #42
+  ",
+    forge_core::tool!(),
+    " times list --total              # this repository's total, all issues, all users
+  ",
+    forge_core::tool!(),
+    " times list --all --mine --total everything you have recorded, in every repository
+  ",
+    forge_core::tool!(),
+    " times list --from 7d --user bob what bob logged here in the last week"
+);
 
 /// Fields of the document `--total` produces.
 ///
@@ -84,13 +99,13 @@ pub enum Cmd {
 }
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Record time spent on an issue.
 
 Include a duration unit: 1h25m, 90m, 2h, 45s, 1.5h, or 3d.
 
-  fjo times add 42 1h25m
-  fjo times add '#42' 90m --user bob")]
+  ", forge_core::tool!(), " times add 42 1h25m
+  ", forge_core::tool!(), " times add '#42' 90m --user bob"))]
 pub struct AddArgs {
     /// Issue number, as you see it: 42 or #42
     #[arg(value_name = "ISSUE")]
@@ -106,16 +121,16 @@ pub struct AddArgs {
 }
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 List recorded time.
 
 Specify an issue number for one issue, omit it for this repository, or use --all
 for all accessible repositories. --total shows a sum instead of entries; JSON
 totals contain duration, entries, and seconds.
 
-  fjo times list 42     # one issue
-  fjo times list        # every issue in this repository
-  fjo times list --all  # every repository you can see — works outside a checkout")]
+  ", forge_core::tool!(), " times list 42     # one issue
+  ", forge_core::tool!(), " times list        # every issue in this repository
+  ", forge_core::tool!(), " times list --all  # every repository you can see — works outside a checkout"))]
 pub struct ListArgs {
     /// Issue number; omit for the whole repository
     #[arg(value_name = "ISSUE")]
@@ -148,17 +163,16 @@ pub struct ListArgs {
 }
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Delete a time entry.
 
-Use the entry ID from `fjo times list`, not the issue number.")]
+Use the entry ID from `", forge_core::tool!(), " times list`, not the issue number."))]
 pub struct DeleteArgs {
     /// Issue the entry is on
     #[arg(value_name = "ISSUE")]
     pub issue: IssueIndex,
 
-    /// Entry id, from `fjo times list`
-    #[arg(value_name = "ID")]
+    #[arg(value_name = "ID", help = concat!("Entry id, from `", forge_core::tool!(), " times list`"))]
     pub id: TrackedTimeId,
 
     /// Skip the confirmation
@@ -474,8 +488,8 @@ fn no_results(args: &ListArgs) -> String {
         (false, None) => "this repository".to_owned(),
     };
     format!(
-        "No tracked time on {scope}. `fjo times add <issue> <duration>` records some, and \
-         `fjo stopwatch start <issue>` times it live."
+        "No tracked time on {scope}. `{TOOL} times add <issue> <duration>` records some, and \
+         `{TOOL} stopwatch start <issue>` times it live."
     )
 }
 
@@ -556,7 +570,7 @@ pub(crate) fn explain_not_found(e: Error, slug: &str) -> Error {
             Error::new(ErrorKind::Usage(format!(
                 "{slug} answered \"not found\" for a tracked-time request. Either the issue does \
                  not exist, or time tracking is switched off for this repository — check \
-                 Settings ▸ Units ▸ Enable Time Tracking, or `fjo repo view --json \
+                 Settings ▸ Units ▸ Enable Time Tracking, or `{TOOL} repo view --json \
                  has_issues`. Instance-wide it is [service] ENABLE_TIMETRACKING."
             )))
         }

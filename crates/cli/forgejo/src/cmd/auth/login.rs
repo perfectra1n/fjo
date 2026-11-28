@@ -23,6 +23,21 @@ use crate::output::Term;
 const SUGGESTED_SCOPES: &[&str] =
     &["read:user", "write:repository", "write:issue", "read:organization", "read:notification"];
 
+/// The commands that need a web session, as `--with-password`'s help lists them. Forgejo has
+/// project boards behind its web routes; Gitea's build has no `project` command.
+#[cfg(feature = "forgejo")]
+macro_rules! web_only_commands {
+    () => {
+        "`fjo web`, `fjo project`"
+    };
+}
+#[cfg(feature = "gitea")]
+macro_rules! web_only_commands {
+    () => {
+        "`gea web`"
+    };
+}
+
 #[derive(Debug, ClapArgs)]
 #[command(after_long_help = LONG_HELP)]
 pub struct Args {
@@ -50,11 +65,24 @@ pub struct Args {
     #[arg(long, conflicts_with_all = ["with_token", "token"])]
     pub web: bool,
 
-    /// Sign in with a password, for the web-only routes (`fjo web`, `fjo project`)
-    ///
-    /// Yields a session rather than a token. Forgejo's web routes accept no token at all, so
-    /// this is the only way to reach the features it never gave an API.
-    #[arg(long, conflicts_with_all = ["with_token", "token", "web"])]
+    // Yields a session rather than a token: the forge's web routes accept no token at all.
+    #[arg(
+        long,
+        conflicts_with_all = ["with_token", "token", "web"],
+        help = concat!(
+            "Sign in with a password, for the web-only routes (",
+            web_only_commands!(),
+            ")"
+        ),
+        long_help = concat!(
+            "Sign in with a password, for the web-only routes (",
+            web_only_commands!(),
+            ")\n\nYields a session rather than a token. ",
+            forge_core::forge!(),
+            "'s web routes accept no token at all, so this is the only way to reach the features \
+             it never gave an API."
+        )
+    )]
     pub with_password: bool,
 
     /// Print the authorization URL instead of opening a browser, and paste the reply back
@@ -70,23 +98,41 @@ pub struct Args {
     pub timeout: u64,
 }
 
-const LONG_HELP: &str = "\
-Verify and store a token for a Forgejo server.
+const LONG_HELP: &str = concat!(
+    "\
+Verify and store a token for a ",
+    forge_core::forge!(),
+    " server.
 
 The token is checked with GET /user and saved under the account it belongs to.
-If the keyring is unavailable, fjo reports the fallback to hosts.toml with
+If the keyring is unavailable, ",
+    forge_core::tool!(),
+    " reports the fallback to hosts.toml with
 0600 permissions.
 
-With --web, fjo opens your browser, you click Authorize, and the session is
+With --web, ",
+    forge_core::tool!(),
+    " opens your browser, you click Authorize, and the session is
 stored without a token ever crossing the clipboard. OAuth sessions are renewed
 automatically and lapse after about 30 days; a token created in the web UI does
 not expire, which is what CI should use.
 
-  fjo auth login --host codeberg.org
-  fjo auth login --host codeberg.org --web
-  fjo auth login --host git.example.org --web --no-browser
-  fjo auth login --host git.example.org --with-token < token.txt
-  echo $TOKEN | fjo auth login --host git.example.org --with-token";
+  ",
+    forge_core::tool!(),
+    " auth login --host codeberg.org
+  ",
+    forge_core::tool!(),
+    " auth login --host codeberg.org --web
+  ",
+    forge_core::tool!(),
+    " auth login --host git.example.org --web --no-browser
+  ",
+    forge_core::tool!(),
+    " auth login --host git.example.org --with-token < token.txt
+  echo $TOKEN | ",
+    forge_core::tool!(),
+    " auth login --host git.example.org --with-token"
+);
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Everything decidable locally is decided before the network is touched, so a missing token
@@ -139,8 +185,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             // restriction Forgejo never applied, which is worse than saying nothing.
             support::note(
                 &term,
-                "note: --scopes is ignored for --web; Forgejo does not enforce scopes on an \
-                 OAuth token",
+                concat!(
+                    "note: --scopes is ignored for --web; ",
+                    forge_core::forge!(),
+                    " does not enforce scopes on an \
+                 OAuth token"
+                ),
             );
         }
         return web_login::run(
@@ -215,7 +265,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 fn ask_host() -> Result<String> {
     support::interact::prompted(
         "--host",
-        inquire::Text::new("Forgejo instance:")
+        inquire::Text::new(concat!(forge_core::forge!(), " instance:"))
             .with_default("codeberg.org")
             .with_help_message("a hostname, host:port, or a URL for a subpath install")
             .prompt(),
@@ -332,7 +382,7 @@ mod tests {
     /// Forgejo's scopes are not GitHub's, and the suggested set must be spelled in Forgejo's
     /// vocabulary or the hint sends people looking for scopes that do not exist.
     #[test]
-    fn suggested_scopes_are_forgejo_scopes() {
+    fn suggested_scopes_are_the_forges_own_scopes() {
         for s in SUGGESTED_SCOPES {
             let scope = Scope::from(*s);
             assert!(scope.parts().is_some(), "{s} is not read:<area> / write:<area>");

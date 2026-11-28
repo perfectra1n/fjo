@@ -1,19 +1,19 @@
-//! `gea times` — tracked time.
+//! `fjo times` — tracked time.
 //!
 //! # The distinction that trips everyone up
 //!
-//! Gitea has **two** time features and they are not the same thing:
+//! Forgejo has **two** time features and they are not the same thing:
 //!
 //! * **Tracked time** (this group) is a list of recorded durations attached to an issue. Each
 //!   entry has an id, a user, and a length. Nothing is running.
 //! * **A stopwatch** ([`crate::cmd::stopwatch`]) is a live timer. At most one runs per user at
 //!   a time, and stopping it *creates* a tracked-time entry.
 //!
-//! So `gea times add 42 1h25m` records an hour and twenty-five minutes you already spent, and
-//! `gea stopwatch start 42` begins measuring time you are about to spend. Neither can see the
+//! So `fjo times add 42 1h25m` records an hour and twenty-five minutes you already spent, and
+//! `fjo stopwatch start 42` begins measuring time you are about to spend. Neither can see the
 //! other's state: a running stopwatch contributes nothing to a total until it is stopped.
 //!
-//! # What earns this a porcelain command over `gea raw`
+//! # What earns this a porcelain command over `fjo raw`
 //!
 //! * **Durations.** The API takes an integer number of seconds. Nobody types 5100. See
 //!   [`duration`], which is also the only place in the tool that knows Go's syntax.
@@ -39,24 +39,39 @@ use crate::global::GlobalOpts;
 use crate::output::{FieldKind, Term};
 use crate::runtime::Runtime;
 
+use forge_core::identity::TOOL;
 use porcelain::{Fields, LocalField, Machine, local};
 
-const LONG_ABOUT: &str = "\
+const LONG_ABOUT: &str = concat!(
+    "\
 Manage time recorded on issues.
 
-Use `gea stopwatch` for a running timer. Time is added to these totals only when
+Use `",
+    forge_core::tool!(),
+    " stopwatch` for a running timer. Time is added to these totals only when
 the timer stops. Durations require units: 1h25m, 90m, 2h, 45s, 1.5h, or 3d.
 
-  gea times add 42 1h25m              # record on issue #42 of this repository
-  gea times list 42                   # what has been recorded on #42
-  gea times list --total              # this repository's total, all issues, all users
-  gea times list --all --mine --total everything you have recorded, in every repository
-  gea times list --from 7d --user bob what bob logged here in the last week";
+  ",
+    forge_core::tool!(),
+    " times add 42 1h25m              # record on issue #42 of this repository
+  ",
+    forge_core::tool!(),
+    " times list 42                   # what has been recorded on #42
+  ",
+    forge_core::tool!(),
+    " times list --total              # this repository's total, all issues, all users
+  ",
+    forge_core::tool!(),
+    " times list --all --mine --total everything you have recorded, in every repository
+  ",
+    forge_core::tool!(),
+    " times list --from 7d --user bob what bob logged here in the last week"
+);
 
 /// Fields of the document `--total` produces.
 ///
 /// Invented names, which `docs/porcelain-conventions.md` otherwise forbids — permissible only
-/// because this document is `gea`'s own sum rather than anything the API returns, so there are
+/// because this document is `fjo`'s own sum rather than anything the API returns, so there are
 /// no API names to be faithful to.
 static TOTAL_FIELDS: &[LocalField] = &[
     local("duration", FieldKind::Str, "The total, Go-style: 1h25m"),
@@ -84,13 +99,13 @@ pub enum Cmd {
 }
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Record time spent on an issue.
 
 Include a duration unit: 1h25m, 90m, 2h, 45s, 1.5h, or 3d.
 
-  gea times add 42 1h25m
-  gea times add '#42' 90m --user bob")]
+  ", forge_core::tool!(), " times add 42 1h25m
+  ", forge_core::tool!(), " times add '#42' 90m --user bob"))]
 pub struct AddArgs {
     /// Issue number, as you see it: 42 or #42
     #[arg(value_name = "ISSUE")]
@@ -106,16 +121,16 @@ pub struct AddArgs {
 }
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 List recorded time.
 
 Specify an issue number for one issue, omit it for this repository, or use --all
 for all accessible repositories. --total shows a sum instead of entries; JSON
 totals contain duration, entries, and seconds.
 
-  gea times list 42     # one issue
-  gea times list        # every issue in this repository
-  gea times list --all  # every repository you can see — works outside a checkout")]
+  ", forge_core::tool!(), " times list 42     # one issue
+  ", forge_core::tool!(), " times list        # every issue in this repository
+  ", forge_core::tool!(), " times list --all  # every repository you can see — works outside a checkout"))]
 pub struct ListArgs {
     /// Issue number; omit for the whole repository
     #[arg(value_name = "ISSUE")]
@@ -148,17 +163,16 @@ pub struct ListArgs {
 }
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Delete a time entry.
 
-Use the entry ID from `gea times list`, not the issue number.")]
+Use the entry ID from `", forge_core::tool!(), " times list`, not the issue number."))]
 pub struct DeleteArgs {
     /// Issue the entry is on
     #[arg(value_name = "ISSUE")]
     pub issue: IssueIndex,
 
-    /// Entry id, from `gea times list`
-    #[arg(value_name = "ID")]
+    #[arg(value_name = "ID", help = concat!("Entry id, from `", forge_core::tool!(), " times list`"))]
     pub id: TrackedTimeId,
 
     /// Skip the confirmation
@@ -194,7 +208,7 @@ impl Cmd {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    // Before the runtime, so `gea times list --json` answers with no token and no network.
+    // Before the runtime, so `fjo times list --json` answers with no token and no network.
     if let Some(fields) = args.command.fields()
         && porcelain::discovery(globals, fields)?
     {
@@ -263,7 +277,7 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) ->
 
     let times = if args.all {
         // `--all` reaches `/user/times`, which needs no repository — so repository resolution is
-        // never attempted, and `gea times list --all` works from a home directory.
+        // never attempted, and `fjo times list --all` works from a home directory.
         let scope = Scope { all: true, slug: None, issue: args.issue };
 
         // Independent reads, so they overlap. `/user/times` takes no `user` parameter — it is
@@ -304,7 +318,7 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) ->
     }
     porcelain::print(globals, &render_list(rt.term(), &times, args.all))?;
     // A timesheet is read for its total, so it is always offered — on stderr, so
-    // `gea times list | cut -f3` still sees only entries.
+    // `fjo times list | cut -f3` still sees only entries.
     let seconds: i64 = times.iter().map(|e| e.time).sum();
     porcelain::note(rt.term(), &format!("Total: {}", duration::format(seconds)));
     Ok(())
@@ -421,7 +435,7 @@ fn write_total(rt: &Runtime, globals: &GlobalOpts, times: &[TrackedTime]) -> Res
     if let Some(m) = Machine::compile(globals, Fields::Local(TOTAL_FIELDS))? {
         return m.write(globals, rt.term(), total_value(times));
     }
-    // One line on stdout, not stderr: this *is* the answer, and `gea times list --total`
+    // One line on stdout, not stderr: this *is* the answer, and `fjo times list --total`
     // belongs in a `$(…)`.
     let mut out = porcelain::writer(globals)?;
     use std::io::Write;
@@ -474,8 +488,8 @@ fn no_results(args: &ListArgs) -> String {
         (false, None) => "this repository".to_owned(),
     };
     format!(
-        "No tracked time on {scope}. `gea times add <issue> <duration>` records some, and \
-         `gea stopwatch start <issue>` times it live."
+        "No tracked time on {scope}. `{TOOL} times add <issue> <duration>` records some, and \
+         `{TOOL} stopwatch start <issue>` times it live."
     )
 }
 
@@ -547,7 +561,7 @@ fn parse_when(input: &str) -> Result<Timestamp> {
 
 /// Turn the 404 an instance with time tracking switched off returns into an explanation.
 ///
-/// Gitea answers *every* tracked-time endpoint with 404 when the repository has the timetracker
+/// Forgejo answers *every* tracked-time endpoint with 404 when the repository has the timetracker
 /// unit disabled — indistinguishable, from the status alone, from a missing issue. `tea` reports
 /// "not found" here and users conclude they typed the wrong number.
 pub(crate) fn explain_not_found(e: Error, slug: &str) -> Error {
@@ -556,7 +570,7 @@ pub(crate) fn explain_not_found(e: Error, slug: &str) -> Error {
             Error::new(ErrorKind::Usage(format!(
                 "{slug} answered \"not found\" for a tracked-time request. Either the issue does \
                  not exist, or time tracking is switched off for this repository — check \
-                 Settings ▸ Units ▸ Enable Time Tracking, or `gea repo view --json \
+                 Settings ▸ Units ▸ Enable Time Tracking, or `{TOOL} repo view --json \
                  has_issues`. Instance-wide it is [service] ENABLE_TIMETRACKING."
             )))
         }
@@ -794,7 +808,7 @@ mod tests {
     }
 
     /// Bug this prevents: printing the deprecated `issue_id` — a database id — in a column
-    /// headed ISSUE, so `gea times delete <that number>` operates on a different, real issue.
+    /// headed ISSUE, so `fjo times delete <that number>` operates on a different, real issue.
     #[test]
     fn the_issue_column_shows_the_number_users_recognise() {
         let mut entry = TrackedTime { issue_id: 91_827, ..TrackedTime::default() };

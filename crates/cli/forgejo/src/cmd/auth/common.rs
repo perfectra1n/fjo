@@ -214,8 +214,10 @@ mod tests {
     #[test]
     fn a_source_label_names_the_place_not_the_secret() {
         assert_eq!(
-            source_label(&TokenSource::Env { var: "FORGEJO_TOKEN".to_owned() }),
-            "$FORGEJO_TOKEN"
+            source_label(&TokenSource::Env {
+                var: concat!(forge_core::forge_upper!(), "_TOKEN").to_owned()
+            }),
+            concat!("$", forge_core::forge_upper!(), "_TOKEN")
         );
         assert_eq!(
             source_label(&TokenSource::Keyring { entry: "fjo:me@h".to_owned() }),

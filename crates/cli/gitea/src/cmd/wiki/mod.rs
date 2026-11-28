@@ -1,13 +1,13 @@
-//! `gea wiki` — wiki pages and their history.
+//! `fjo wiki` — wiki pages and their history.
 //!
 //! # Why this group exists at all
 //!
 //! **GitHub has no wiki REST API.** None. `gh` can only open the wiki in a browser, and every
 //! GitHub wiki automation in the wild is a `git clone` of the `.wiki` repository followed by
-//! text munging. Gitea exposes the whole thing over REST, so `gea wiki` is not a
+//! text munging. Forgejo exposes the whole thing over REST, so `fjo wiki` is not a
 //! reimplementation of something `gh` does — it is a capability `gh` does not have.
 //!
-//! # The three things that make this more than `gea raw`
+//! # The three things that make this more than `fjo raw`
 //!
 //! 1. **Content is base64.** `WikiPage.content_base64` says so; `sidebar` and `footer` are
 //!    encoded too and the specification does *not* say so. See [`b64`], whose decoder is lenient
@@ -18,7 +18,7 @@
 //!    content. That is the single most destructive thing in this group and the reason it is not
 //!    left to layer 2.
 //! 3. **Markdown is for reading.** On a terminal the page is rendered ([`markdown`]); piped, it
-//!    is the raw bytes that were committed, so `gea wiki view Home > Home.md` produces the file.
+//!    is the raw bytes that were committed, so `fjo wiki view Home > Home.md` produces the file.
 
 pub(crate) mod b64;
 pub(crate) mod markdown;
@@ -34,22 +34,35 @@ use crate::cmd::times::porcelain::{self, BodyOpts, Fields, Machine};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::runtime::Runtime;
+use forge_core::identity::TOOL;
 
 const PAGE_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_WIKI_PAGE);
 const META_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_WIKI_PAGE_META_DATA);
 const COMMIT_FIELDS: Fields = Fields::Generated(forge_client::fields::FIELDS_WIKI_COMMIT);
 
-const LONG_ABOUT: &str = "\
+const LONG_ABOUT: &str = concat!(
+    "\
 Manage wiki pages and revisions.
 
 Pages use Markdown. In a terminal, page content is formatted; piped output
 preserves the original bytes. Select pages by title; spaces and dashes are accepted.
 
-  gea wiki list
-  gea wiki view Home
-  gea wiki create 'Release Process' -F notes.md
-  gea wiki edit Home -e
-  gea wiki revisions Home";
+  ",
+    forge_core::tool!(),
+    " wiki list
+  ",
+    forge_core::tool!(),
+    " wiki view Home
+  ",
+    forge_core::tool!(),
+    " wiki create 'Release Process' -F notes.md
+  ",
+    forge_core::tool!(),
+    " wiki edit Home -e
+  ",
+    forge_core::tool!(),
+    " wiki revisions Home"
+);
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -75,15 +88,15 @@ pub enum Cmd {
 }
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Show a wiki page.
 
 Terminal output is formatted and paged. Piped output is the original Markdown
 without a header or added newline.
 
-  gea wiki view Home
-  gea wiki view Home > Home.md
-  gea wiki view Home --sidebar")]
+  ", forge_core::tool!(), " wiki view Home
+  ", forge_core::tool!(), " wiki view Home > Home.md
+  ", forge_core::tool!(), " wiki view Home --sidebar"))]
 pub struct ViewArgs {
     /// Page title, or its dashed form
     #[arg(value_name = "PAGE")]
@@ -103,15 +116,15 @@ pub struct ViewArgs {
 }
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Create a wiki page.
 
 Supply the body with -b, -F (file or - for stdin), or -e ($EDITOR).
 With -e and no title argument, the editor's first line becomes the title.
 
-  gea wiki create Home -b 'Welcome.'
-  gea wiki create 'Release Process' -F release.md
-  cat notes.md | gea wiki create Notes -F -")]
+  ", forge_core::tool!(), " wiki create Home -b 'Welcome.'
+  ", forge_core::tool!(), " wiki create 'Release Process' -F release.md
+  cat notes.md | ", forge_core::tool!(), " wiki create Notes -F -"))]
 pub struct CreateArgs {
     /// Page title
     #[arg(value_name = "TITLE")]
@@ -126,14 +139,14 @@ pub struct CreateArgs {
 }
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Edit a wiki page's content or title.
 
 Renaming without a body option preserves the existing content.
 
-  gea wiki edit Home -b 'Rewritten.'
-  gea wiki edit Home -e
-  gea wiki edit Home --title 'Start Here'")]
+  ", forge_core::tool!(), " wiki edit Home -b 'Rewritten.'
+  ", forge_core::tool!(), " wiki edit Home -e
+  ", forge_core::tool!(), " wiki edit Home --title 'Start Here'"))]
 pub struct EditArgs {
     /// Page to change
     #[arg(value_name = "PAGE")]
@@ -234,7 +247,7 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, slug: &RepoSlug) ->
             rt.term(),
             machine.as_ref(),
             &format!(
-                "{slug} has no wiki pages. `gea wiki create <title> -b <text>` makes the first \
+                "{slug} has no wiki pages. `{TOOL} wiki create <title> -b <text>` makes the first \
                  one; if the wiki is switched off entirely, enable it in Settings ▸ Units."
             ),
         );
@@ -283,7 +296,7 @@ async fn view(
     if args.meta {
         // The metadata view is the one place `--json` makes sense on `view`, and it deliberately
         // does *not* include the decoded content: a 400 KB page inside a table cell is not a
-        // view, and `gea wiki view <page>` already prints it.
+        // view, and `fjo wiki view <page>` already prints it.
         if let Some(m) = Machine::compile(globals, PAGE_FIELDS)? {
             return m.write(globals, rt.term(), porcelain::json_of(&page)?);
         }
@@ -302,7 +315,7 @@ async fn view(
     }
 
     // Piped: the committed bytes, verbatim, with nothing added. This is the contract that makes
-    // `gea wiki view Home > Home.md` produce the file that is in the wiki's git history.
+    // `fjo wiki view Home > Home.md` produce the file that is in the wiki's git history.
     if !rt.term().tty || globals.output.is_some() {
         use std::io::Write;
         let mut out = porcelain::writer(globals)?;
@@ -346,7 +359,7 @@ pub(crate) fn render_page(
     body.push_str(&markdown::render(content, term));
     if commit_count > 0 {
         body.push_str(&format!(
-            "\n{commit_count} revision{} — `gea wiki revisions {}`\n",
+            "\n{commit_count} revision{} — `{TOOL} wiki revisions {}`\n",
             if commit_count == 1 { "" } else { "s" },
             shell_word(title)
         ));
@@ -371,7 +384,7 @@ pub(crate) fn render_meta(term: &Term, slug: &RepoSlug, page: &WikiPage) -> Stri
         let _ = writeln!(o, "commit     {}", porcelain::dash(&sha));
         let _ = writeln!(o, "url        {}", porcelain::dash(&page.html_url));
         // The decoded length, not the base64 one: `content_base64.len()` is a third larger and
-        // would not match what `gea wiki view Home | wc -c` reports.
+        // would not match what `fjo wiki view Home | wc -c` reports.
         let _ = writeln!(o, "bytes      {}", b64::decode(&page.content_base64).len());
     } else {
         let _ = writeln!(o, "{}\t{}\t{}\t{}", page.title, page.commit_count, sha, page.html_url);
@@ -407,10 +420,12 @@ async fn create(
             (t.clone(), content)
         }
         (None, false) => {
-            return Err(porcelain::usage(
-                "name the page: `gea wiki create <TITLE>`, or use -e and make the first line of \
-                 the buffer the title",
-            ));
+            return Err(porcelain::usage(concat!(
+                "name the page: `",
+                forge_core::tool!(),
+                " wiki create <TITLE>`, or use -e and make the first line of \
+                 the buffer the title"
+            )));
         }
     };
 
@@ -451,9 +466,14 @@ async fn edit(
         message: Some(args.message.clone().unwrap_or_else(|| {
             format!("Update {}", args.title.as_deref().unwrap_or(&current.title))
         })),
-        // Never omitted, though the spec marks it optional: an absent title renamed the page to
-        // `unnamed` on Gitea 1.27, and Gitea 28 rejects it with `422 [Title]: Required`. Not
-        // renaming means resending the title the page already has.
+        // Forgejo: omitted means "keep unchanged". The field is only a rename, and sending an
+        // empty string for it says the same thing the long way round.
+        #[cfg(feature = "forgejo")]
+        title: args.title.clone(),
+        // Gitea: never omitted, though the spec marks it optional. An absent title renamed the
+        // page to `unnamed` on Gitea 1.27, and Gitea 28 rejects it with `422 [Title]: Required`.
+        // Not renaming means resending the title the page already has.
+        #[cfg(feature = "gitea")]
         title: Some(args.title.clone().unwrap_or_else(|| current.title.clone())),
     };
     let page = api
@@ -553,10 +573,10 @@ async fn fetch(api: &Api, slug: &RepoSlug, page: &str) -> Result<WikiPage> {
         .map_err(|e| explain(e, slug, Some(page)))
 }
 
-/// The path segment Gitea wants for a page title.
+/// The path segment Forgejo wants for a page title.
 ///
-/// Gitea stores a page as a file whose name has spaces replaced by dashes, and the API's
-/// `{pageName}` is that file name. A user who reads `Release Process` off `gea wiki list` and
+/// Forgejo stores a page as a file whose name has spaces replaced by dashes, and the API's
+/// `{pageName}` is that file name. A user who reads `Release Process` off `fjo wiki list` and
 /// pastes it back must not get a 404, so the substitution happens here rather than in their head.
 /// A title that already uses dashes is unaffected, which is why this is safe to apply always.
 fn wire_name(title: &str) -> String {
@@ -625,7 +645,7 @@ fn shell_word(title: &str) -> String {
 
 /// Turn a bare 404 into the two explanations that actually apply to a wiki.
 ///
-/// Gitea answers 404 both for "no such page" and for "this repository's wiki unit is disabled",
+/// Forgejo answers 404 both for "no such page" and for "this repository's wiki unit is disabled",
 /// and the remedies are completely different. Guessing one leaves half of all users checking the
 /// wrong thing.
 fn explain(e: Error, slug: &RepoSlug, page: Option<&str>) -> Error {
@@ -633,13 +653,13 @@ fn explain(e: Error, slug: &RepoSlug, page: Option<&str>) -> Error {
         ErrorKind::ResourceNotFound { .. } | ErrorKind::RouteNotFound { .. } => {
             Error::new(ErrorKind::Usage(match page {
                 Some(p) => format!(
-                    "{slug} has no wiki page {p:?} — check `gea wiki list`. If the list is also \
+                    "{slug} has no wiki page {p:?} — check `{TOOL} wiki list`. If the list is also \
                      empty, the repository's wiki may be switched off (Settings ▸ Units ▸ Wiki), \
                      or this may be a mirror whose wiki was never cloned."
                 ),
                 None => format!(
                     "{slug} has no wiki. Enable it in Settings ▸ Units ▸ Wiki, or check \
-                     `gea repo view --json has_wiki`."
+                     `{TOOL} repo view --json has_wiki`."
                 ),
             }))
         }
@@ -733,7 +753,7 @@ mod tests {
     }
 
     /// Bug this prevents: addressing a page by its display title, so `Release Process` 404s.
-    /// Gitea's `{pageName}` is the dashed file name.
+    /// Forgejo's `{pageName}` is the dashed file name.
     #[tokio::test]
     async fn a_title_with_spaces_is_requested_by_its_dashed_page_name() {
         let fake = Arc::new(
@@ -803,8 +823,8 @@ mod tests {
         );
     }
 
-    /// Bug this prevents: pasting a title straight out of `gea wiki list` into
-    /// `gea wiki view` and getting a 404, because Gitea addresses the page by its
+    /// Bug this prevents: pasting a title straight out of `fjo wiki list` into
+    /// `fjo wiki view` and getting a 404, because Forgejo addresses the page by its
     /// dash-separated file name.
     #[test]
     fn a_title_with_spaces_becomes_the_dashed_page_name() {

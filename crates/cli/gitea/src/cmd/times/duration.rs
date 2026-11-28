@@ -1,13 +1,13 @@
 //! Go-style durations, parsed and formatted.
 //!
-//! Gitea's tracked time is an integer number of seconds on the wire, but nobody thinks in
+//! Forgejo's tracked time is an integer number of seconds on the wire, but nobody thinks in
 //! seconds: the web UI, `tea`, and every issue tracker anyone has used take `1h25m`. So the
 //! command line takes `1h25m` and this module is the only place that knows how.
 //!
 //! # Why this is hand-written rather than delegated
 //!
 //! `jiff` can parse ISO-8601 (`PT1H25M`) and its own friendly format, but not Go's
-//! `time.ParseDuration` syntax, and Go's is what Gitea's own documentation, its web UI hints,
+//! `time.ParseDuration` syntax, and Go's is what Forgejo's own documentation, its web UI hints,
 //! and `tea` all use. A user who types `1h25m` must not be told to write `PT1H25M`.
 //!
 //! # The rules, and why each one
@@ -17,7 +17,7 @@
 //!   not a fixed duration; that objection does not apply to *tracked work time*, where "2d"
 //!   means two working entries of 24 h and nobody is crossing a DST boundary in an issue
 //!   comment. Refusing `2d` would send people to a calculator.
-//! * **A bare number is refused.** Go accepts only `0`. `gea times add 42 90` could plausibly
+//! * **A bare number is refused.** Go accepts only `0`. `fjo times add 42 90` could plausibly
 //!   mean 90 seconds (the API's unit) or 90 minutes (what a human means), and guessing either
 //!   way silently records the wrong number. The error names both spellings.
 //! * **Fractions are allowed** (`1.5h`), like Go.
@@ -25,7 +25,7 @@
 //!   issue's total, which is a way to falsify a timesheet by typo rather than a feature.
 //! * **Whitespace between components is allowed**, so [`format`]'s output (`1h 25m`) parses
 //!   back. A formatter whose output its own parser rejects is a trap for anyone scripting
-//!   `gea times list --json time` into `gea times add`.
+//!   `fjo times list --json time` into `fjo times add`.
 
 use forge_core::error::{Error, ErrorKind, Result};
 
@@ -46,7 +46,10 @@ pub fn parse_seconds(input: &str) -> Result<i64> {
     if secs == 0 {
         return Err(bad(
             input,
-            "Gitea records tracked time in whole seconds, and this rounds to zero",
+            concat!(
+                forge_core::forge!(),
+                " records tracked time in whole seconds, and this rounds to zero"
+            ),
         ));
     }
     i64::try_from(secs).map_err(|_| bad(input, "that is longer than the API can represent"))
@@ -64,8 +67,14 @@ pub fn parse_nanos(input: &str) -> Result<i128> {
     if text.starts_with('-') {
         return Err(bad(
             input,
-            "tracked time cannot be negative; to remove an entry use `gea times delete`, or \
-             `gea times reset` to clear an issue",
+            concat!(
+                "tracked time cannot be negative; to remove an entry use `",
+                forge_core::tool!(),
+                " times delete`, or \
+             `",
+                forge_core::tool!(),
+                " times reset` to clear an issue"
+            ),
         ));
     }
     // `0` alone is legal in Go and means zero; keep that so a script that computes a duration
@@ -220,7 +229,7 @@ mod tests {
     }
 
     /// Bug this prevents: guessing a unit for a bare number. The API's unit is seconds and a
-    /// human's is minutes, so `gea times add 42 90` is ambiguous by a factor of 60 — and both
+    /// human's is minutes, so `fjo times add 42 90` is ambiguous by a factor of 60 — and both
     /// readings are plausible enough that nobody would notice the wrong one for weeks.
     #[test]
     fn a_bare_number_is_refused_and_the_message_names_both_readings() {
@@ -276,7 +285,7 @@ mod tests {
     }
 
     /// Bug this prevents: a formatter whose output its own parser rejects. Anyone piping
-    /// `gea times list` into `gea times add` would hit it, and so would every doc example.
+    /// `fjo times list` into `fjo times add` would hit it, and so would every doc example.
     #[test]
     fn every_formatted_duration_parses_back_to_itself() {
         for secs in [1i64, 45, 60, 61, 3_599, 3_600, 5_100, 86_399, 86_400, 604_800, 788_400] {

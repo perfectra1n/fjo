@@ -1,4 +1,4 @@
-//! `gea auth export --web` and `gea auth import --web` — moving a session between machines.
+//! `fjo auth export --web` and `fjo auth import --web` — moving a session between machines.
 //!
 //! # Why the remember token and not the session cookie
 //!
@@ -10,7 +10,7 @@
 //!
 //! # Why only `--web`
 //!
-//! API tokens are deliberately not exportable. `GEA_TOKEN` with a scoped token created in the
+//! API tokens are deliberately not exportable. `FJO_TOKEN` with a scoped token created in the
 //! web UI is already the better CI story, and an exported one would lose the `scopes` recorded
 //! on the login — which is the only reason an `InsufficientScope` error can say what the token
 //! actually has instead of `unknown`.
@@ -30,6 +30,7 @@ use forge_core::web::{WebClient, WebCredential, session};
 use crate::cmd::auth::common::{self, Setup, warn};
 use crate::cmd::auth::web_password;
 use crate::global::GlobalOpts;
+use forge_core::identity::{TOOL, TOOL_UPPER};
 
 #[derive(Debug, ClapArgs)]
 pub struct ExportArgs {
@@ -65,7 +66,7 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
     if std::io::IsTerminal::is_terminal(&std::io::stdout()) && !globals.force {
         return Err(Error::new(ErrorKind::Usage(format!(
             "refusing to print a web session to the terminal: it authenticates the whole {} \
-             account until {}, and cannot be scoped. Pipe it (`| gh secret set GEA_WEB_SESSION`), \
+             account until {}, and cannot be scoped. Pipe it (`| gh secret set {TOOL_UPPER}_WEB_SESSION`), \
              redirect it, or pass --force if you really want it on screen.",
             cred.user,
             cred.remember_expires_at.strftime("%Y-%m-%d")
@@ -96,10 +97,12 @@ pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
     std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut raw)
         .map_err(|e| usage(format!("could not read the session from stdin: {e}")))?;
     let cred = WebCredential::parse(raw.trim()).ok_or_else(|| {
-        usage(
+        usage(concat!(
             "that does not look like a session document. Produce one with \
-             `gea auth export --web` on a machine that is signed in.",
-        )
+             `",
+            forge_core::tool!(),
+            " auth export --web` on a machine that is signed in."
+        ))
     })?;
 
     // Verify before storing, the same contract login and import share: filing away a credential
@@ -117,19 +120,19 @@ pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
 }
 
 /// `--web` is required rather than defaulted, so that a future second kind cannot silently
-/// change what a bare `gea auth export` means in someone's script.
+/// change what a bare `fjo auth export` means in someone's script.
 fn require_web(web: bool, verb: &str) -> Result<()> {
     if web {
         return Ok(());
     }
     Err(usage(format!(
-        "say what to {verb}: `gea auth {verb} --web`. API tokens are not transferable this way; \
-         use a scoped token in GEA_TOKEN for CI instead."
+        "say what to {verb}: `{TOOL} auth {verb} --web`. API tokens are not transferable this way; \
+         use a scoped token in {TOOL_UPPER}_TOKEN for CI instead."
     )))
 }
 
 /// Host and login exactly as every other `auth` subcommand resolves them, so that
-/// `--host`/`--login` mean here what they mean in `gea auth token`.
+/// `--host`/`--login` mean here what they mean in `fjo auth token`.
 fn resolve(setup: &mut Setup, globals: &GlobalOpts) -> Result<(HostKey, String)> {
     let key = setup.hosts.resolve_host(globals.host.as_deref(), common::env())?;
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;

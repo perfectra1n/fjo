@@ -1,9 +1,9 @@
-//! `gea auth status` — who you are on each host, and whether the token still works.
+//! `fjo auth status` — who you are on each host, and whether the token still works.
 //!
 //! Two properties are load-bearing and both are pinned by tests:
 //!
 //! * **No token, ever, in any form.** This is the output people paste into bug reports and
-//!   screenshots. There is deliberately no `--show-token`; `gea auth token` is the scripting
+//!   screenshots. There is deliberately no `--show-token`; `fjo auth token` is the scripting
 //!   exit, and it warns when it is about to write a secret into scrollback.
 //! * **`--json` exits 0 even when a host fails.** That is `gh`'s behaviour and scripts depend on
 //!   it: a machine-readable report of a *failure* is a successful report. Without `--json` the
@@ -23,18 +23,46 @@ use crate::cmd::support;
 use crate::cmd::support::machine::Triad;
 use crate::global::GlobalOpts;
 use crate::output::{Term, project::FieldKind, project::FieldSpec};
+use forge_core::identity::{FORGE, TOOL};
+
+/// The commands a web session is for, as the `web_session` field and its line name them.
+/// Forgejo has project boards behind its web routes; Gitea's build has no `project` command.
+#[cfg(feature = "forgejo")]
+macro_rules! web_session_users {
+    () => {
+        "fjo web and fjo project"
+    };
+}
+#[cfg(feature = "gitea")]
+macro_rules! web_session_users {
+    () => {
+        "gea web"
+    };
+}
 
 /// `--json` selectable fields.
 ///
-/// Hand-written because this command reports *gea's* state rather than an API resource, so there
+/// Hand-written because this command reports *fjo's* state rather than an API resource, so there
 /// is no generated table in `forge_client::fields` to borrow. Names are snake_case for the same
 /// reason every other `--json` name is (see `docs/output.md`).
 const FIELDS: &[FieldSpec] = &[
-    FieldSpec { name: "host", kind: FieldKind::Str, doc: "host key as gea stores it" },
+    FieldSpec {
+        name: "host",
+        kind: FieldKind::Str,
+        doc: concat!("host key as ", forge_core::tool!(), " stores it"),
+    },
     FieldSpec { name: "url", kind: FieldKind::Str, doc: "instance base URL" },
     FieldSpec { name: "login", kind: FieldKind::Str, doc: "account name on that host" },
-    FieldSpec { name: "active", kind: FieldKind::Bool, doc: "the login gea uses by default" },
-    FieldSpec { name: "active_host", kind: FieldKind::Bool, doc: "the host gea uses by default" },
+    FieldSpec {
+        name: "active",
+        kind: FieldKind::Bool,
+        doc: concat!("the login ", forge_core::tool!(), " uses by default"),
+    },
+    FieldSpec {
+        name: "active_host",
+        kind: FieldKind::Bool,
+        doc: concat!("the host ", forge_core::tool!(), " uses by default"),
+    },
     FieldSpec {
         name: "credential_store",
         kind: FieldKind::Enum(CredentialStore::VALUES),
@@ -64,23 +92,37 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         name: "web_session",
         kind: FieldKind::Str,
-        doc: "the web session for gea web: where it is kept and when it lapses",
+        doc: concat!(
+            "the web session for ",
+            web_session_users!(),
+            ": where it is kept and when it lapses"
+        ),
     },
     FieldSpec { name: "is_admin", kind: FieldKind::Bool, doc: "site administrator" },
     FieldSpec { name: "error", kind: FieldKind::Str, doc: "why authentication failed, or null" },
 ];
 
+/// The command the "no web session" line says a password login is for.
+#[cfg(feature = "forgejo")]
+const WEB_SESSION_NEEDED_BY: &str = "fjo project";
+#[cfg(feature = "gitea")]
+const WEB_SESSION_NEEDED_BY: &str = "gea web";
+
 #[derive(Debug, ClapArgs)]
 #[command(after_long_help = LONG_HELP)]
 pub struct Args {}
 
-const LONG_HELP: &str = "\
+const LONG_HELP: &str = concat!(
+    "\
 Show saved accounts and check their tokens.
 
 Returns a nonzero exit code if any host fails authentication. With --json, returns
 0 and includes authentication failures in the report.
 
-Shows token locations, never token values. Use `gea auth token` to print a token.";
+Shows token locations, never token values. Use `",
+    forge_core::tool!(),
+    " auth token` to print a token."
+);
 
 /// How many hosts `status` checks at once.
 ///
@@ -100,9 +142,10 @@ fn session_line(expires_at: &str) -> String {
     };
     let secs = at.duration_since(jiff::Timestamp::now()).as_secs();
     if secs <= 0 {
-        return "expired; run `gea auth login --web` to renew it".to_owned();
+        return concat!("expired; run `", forge_core::tool!(), " auth login --web` to renew it")
+            .to_owned();
     }
-    // Gitea issues hour-long access tokens by default, but the lifetime is an instance
+    // Forgejo issues hour-long access tokens by default, but the lifetime is an instance
     // setting, and "expires in 38018984 minutes" is not a sentence anybody should read.
     let left = match secs {
         s if s < 60 * 60 => format!("{} minutes", s / 60),
@@ -129,7 +172,7 @@ struct Row {
     ///
     /// A login may hold a token, a session, both, or neither — they authenticate different
     /// transports and neither substitutes for the other (see `forge_core::web`). Reporting
-    /// only the token would leave someone whose `gea web` commands started failing with
+    /// only the token would leave someone whose `fjo web` commands started failing with
     /// nothing to look at, which is the question `auth status` exists to answer.
     ///
     /// Read from the store and never checked over the network: a session is verified by being
@@ -178,7 +221,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
 
     if selected.is_empty() {
         // `[]` and exit 0 under a machine flag, for the same reason an empty list is not an error
-        // anywhere else in gea. Without one, the taxonomy's own remedy ("run gea auth login")
+        // anywhere else in fjo. Without one, the taxonomy's own remedy ("run fjo auth login")
         // is exactly the message this situation wants, so do not paraphrase it.
         if machine.is_explicit() {
             machine.pipeline().render(Value::Array(Vec::new()), &term, &mut out)?;
@@ -197,10 +240,10 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     }
 
     // Phase 2, concurrent. This is the only part that talks to a server, and it is the one loop in
-    // gea where every iteration targets a *different* host: `common::client_for` builds with the
+    // fjo where every iteration targets a *different* host: `common::client_for` builds with the
     // default `RetryPolicy`, so one decommissioned instance still in `hosts.toml` used to burn its
     // whole connect-timeout × retry budget before the next host was even tried — which is why a
-    // stale entry made `gea auth status` look hung rather than slow.
+    // stale entry made `fjo auth status` look hung rather than slow.
     //
     // `rows` is filled by reference rather than returned: `runtime::block_on` is typed
     // `Future<Output = Result<()>>` and borrows nothing, so a plain `&mut` out-parameter is the
@@ -230,7 +273,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
 
     // Report the first real failure through the taxonomy rather than inventing an exit code, so
     // the "what to do" block the renderer attaches to a `TokenRejected` survives. Note this is
-    // exit 4 (authentication required), not `gh`'s 1 — see `docs/output.md`'s table, which gea
+    // exit 4 (authentication required), not `gh`'s 1 — see `docs/output.md`'s table, which fjo
     // scripts are written against.
     match rows.into_iter().find_map(|r| r.outcome.err()) {
         Some(e) => Err(e),
@@ -263,7 +306,7 @@ struct Pending {
     ///
     /// A login may hold a token, a session, both, or neither — they authenticate different
     /// transports and neither substitutes for the other (see `forge_core::web`). Reporting
-    /// only the token would leave someone whose `gea web` commands started failing with
+    /// only the token would leave someone whose `fjo web` commands started failing with
     /// nothing to look at, which is the question `auth status` exists to answer.
     ///
     /// Read from the store and never checked over the network: a session is verified by being
@@ -464,37 +507,42 @@ fn write_human(rows: &[Row], term: &Term, out: &mut dyn Write) -> std::io::Resul
         writeln!(out, "  - Credential store: {}", common::store_label(row.store))?;
         match &row.source {
             Some(s) => writeln!(out, "  - Token kept in: {}", common::source_label(s))?,
-            None => writeln!(out, "  - Token kept in: nowhere gea can find one")?,
+            None => writeln!(out, "  - Token kept in: nowhere {TOOL} can find one")?,
         }
         match &row.web {
             Some((src, until)) => writeln!(
                 out,
-                "  - Web session: {} (for gea web; lapses {until})",
-                common::source_label(src)
+                "  - Web session: {} (for {}; lapses {until})",
+                common::source_label(src),
+                web_session_users!()
             )?,
             // Said explicitly rather than omitted: "no line about it" and "no session" render
             // identically, and only one of them is a fact the reader can act on.
             None => writeln!(
                 out,
-                "  - Web session: none (run `gea auth login --with-password` for gea web)"
+                "  - Web session: none (run `{TOOL} auth login --with-password` for {})",
+                WEB_SESSION_NEEDED_BY
             )?,
         }
-        // Never the token. `gea auth token` is the way to get the value, and this line says so
+        // Never the token. `fjo auth token` is the way to get the value, and this line says so
         // rather than leaving a reader to look for a flag that does not exist.
-        writeln!(out, "  - Token: hidden; use `gea auth token` to print it")?;
+        writeln!(out, "  - Token: hidden; use `{TOOL} auth token` to print it")?;
         if let Some(at) = &row.expires_at {
             writeln!(out, "  - OAuth session: {}", session_line(at))?;
         }
         if row.kind == Some("oauth2") {
-            // Not "unknown": Gitea does not implement OAuth2 scopes at all, so an OAuth token
+            // Not "unknown": Forgejo does not implement OAuth2 scopes at all, so an OAuth token
             // can do whatever the user can. Offering `--scopes` here would be advice for a
             // restriction that does not exist, which is worse than saying nothing.
-            writeln!(out, "  - Token scopes: not applicable (Gitea does not scope OAuth tokens)")?;
+            writeln!(
+                out,
+                "  - Token scopes: not applicable ({FORGE} does not scope OAuth tokens)"
+            )?;
         } else if row.scopes.is_empty() {
             writeln!(
                 out,
-                "  - Token scopes: unknown (Gitea does not report them; record them with \
-                 `gea auth login --scopes`)"
+                "  - Token scopes: unknown ({FORGE} does not report them; record them with \
+                 `{TOOL} auth login --scopes`)"
             )?;
         } else {
             writeln!(out, "  - Token scopes: {}", row.scopes.join(", "))?;
@@ -515,7 +563,7 @@ mod tests {
             active: true,
             active_host: true,
             store: CredentialStore::Keyring,
-            source: Some(TokenSource::Keyring { entry: "gea:perf3ct@git.example.org".to_owned() }),
+            source: Some(TokenSource::Keyring { entry: "fjo:perf3ct@git.example.org".to_owned() }),
             scopes: vec!["read:repository".to_owned(), "write:issue".to_owned()],
             kind: Some("pat"),
             expires_at: None,
@@ -551,11 +599,14 @@ mod tests {
     /// A lapsed session must say so rather than report a negative countdown.
     #[test]
     fn an_expired_session_says_how_to_renew_it() {
-        assert!(session_line("2000-01-01T00:00:00Z").contains("gea auth login --web"));
+        assert!(
+            session_line("2000-01-01T00:00:00Z")
+                .contains(concat!(forge_core::tool!(), " auth login --web"))
+        );
         assert!(session_line("not a timestamp").contains("not a timestamp"));
     }
 
-    /// Bug this prevents: "expires in 38018984 minutes". Gitea's access tokens are hour-long
+    /// Bug this prevents: "expires in 38018984 minutes". Forgejo's access tokens are hour-long
     /// by default, but the lifetime is an instance setting and the unit has to keep up.
     #[test]
     fn a_long_lived_session_is_not_reported_in_minutes() {
@@ -565,7 +616,7 @@ mod tests {
         assert!(!line.contains("minutes"), "{line}");
     }
 
-    /// Gitea does not implement OAuth2 scopes, so an OAuth row must not offer `--scopes` as a
+    /// Forgejo does not implement OAuth2 scopes, so an OAuth row must not offer `--scopes` as a
     /// remedy for a restriction that will never be applied.
     #[test]
     fn an_oauth_row_does_not_suggest_recording_scopes() {
@@ -607,7 +658,7 @@ mod tests {
         for ok in [true, false] {
             let out = rendered(&[row(ok)]);
             assert!(out.contains("Token: hidden"), "{out}");
-            assert!(out.contains("gea auth token"), "{out}");
+            assert!(out.contains(concat!(forge_core::tool!(), " auth token")), "{out}");
             assert!(out.contains("Token kept in: keyring entry"), "{out}");
             assert!(
                 out.contains("Web session: none"),

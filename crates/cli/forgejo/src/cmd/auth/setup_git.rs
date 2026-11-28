@@ -13,6 +13,7 @@ use forge_core::error::Result;
 use super::common::{self, Setup};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
+use forge_core::identity::TOOL;
 
 #[derive(Debug, ClapArgs)]
 #[command(after_long_help = LONG_HELP)]
@@ -22,15 +23,23 @@ pub struct Args {
     pub dry_run: bool,
 }
 
-const LONG_HELP: &str = "\
-Configure Git to authenticate over HTTPS using your saved fjo token.
+const LONG_HELP: &str = concat!(
+    "\
+Configure Git to authenticate over HTTPS using your saved ",
+    forge_core::tool!(),
+    " token.
 
 Writes a host-specific credential helper to your global Git configuration.
 Other hosts and helpers are unchanged. Avoid tokens in remote URLs: they can
 appear in .git/config and git remote -v output.
 
-  fjo auth setup-git --host git.example.org
-  fjo auth setup-git --host git.example.org --dry-run";
+  ",
+    forge_core::tool!(),
+    " auth setup-git --host git.example.org
+  ",
+    forge_core::tool!(),
+    " auth setup-git --host git.example.org --dry-run"
+);
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let setup = Setup::load()?;
@@ -100,7 +109,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     for step in &steps {
         run_git(step)?;
     }
-    writeln!(out, "git will now authenticate to {key} with your fjo token")?;
+    writeln!(out, "git will now authenticate to {key} with your {TOOL} token")?;
     writeln!(out, "Helper: {helper}")?;
     out.flush()?;
     Ok(())
@@ -115,7 +124,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 fn helper_command() -> Result<String> {
     let exe = std::env::current_exe().map_err(|e| {
         support::usage(format!(
-            "cannot find the fjo executable path for the Git credential helper: {e}"
+            "cannot find the {TOOL} executable path for the Git credential helper: {e}"
         ))
     })?;
     let path = exe.display().to_string();

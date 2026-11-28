@@ -1,4 +1,4 @@
-//! `gea auth git-credential` — git's credential-helper protocol.
+//! `fjo auth git-credential` — git's credential-helper protocol.
 //!
 //! `git` runs this; a human never does. The protocol is documented in `gitcredentials(7)`: a
 //! verb as `argv[1]`, then `key=value` lines on stdin terminated by a blank line or EOF, and for
@@ -10,12 +10,12 @@
 //!
 //! * On `get`, a helper that cannot answer is expected to say **nothing** and exit 0, so git moves
 //!   on to the next helper or prompts. Exiting non-zero makes `git push` fail outright, so a host
-//!   `gea` happens not to know about would break pushes that used to work.
+//!   `fjo` happens not to know about would break pushes that used to work.
 //! * `store` is ignored, because git would otherwise hand us a password a *user* typed and we
 //!   would silently overwrite the token `auth login` verified.
 //! * `erase` is ignored, and this one matters most: git erases credentials after a 401. Honouring
-//!   it would mean one expired-token push silently logged the user out of `gea` itself, and the
-//!   next `gea pr list` would report "you are not logged in" with no connection to the push.
+//!   it would mean one expired-token push silently logged the user out of `fjo` itself, and the
+//!   next `fjo pr list` would report "you are not logged in" with no connection to the push.
 
 use std::io::{BufRead, Write};
 
@@ -103,7 +103,7 @@ fn read_request(input: &mut dyn BufRead) -> Result<Request> {
 /// The credential for the host git is asking about, or `None`.
 ///
 /// Longest-prefix matching through [`forge_core::config::Hosts::match_prefix`] rather than a
-/// bare hostname lookup, because two Gitea instances can sit behind one authority at different
+/// bare hostname lookup, because two Forgejo instances can sit behind one authority at different
 /// path prefixes — the case `setup-git` enables `credential.useHttpPath` for. Matching on the
 /// authority alone would hand instance A's token to instance B.
 /// Resolve a credential for the host git is asking about, renewing an OAuth session first.
@@ -196,7 +196,7 @@ mod tests {
     }
 
     /// Bug this prevents: honouring `erase`. git erases credentials after a 401, so one expired
-    /// token during `git push` would silently log the user out of gea, and the next `gea`
+    /// token during `git push` would silently log the user out of fjo, and the next `fjo`
     /// command would report "you are not logged in" with nothing linking it to the push.
     #[test]
     fn store_and_erase_do_nothing_at_all() {

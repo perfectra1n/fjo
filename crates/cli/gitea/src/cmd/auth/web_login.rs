@@ -1,4 +1,4 @@
-//! `gea auth login --web` — the browser half of logging in.
+//! `fjo auth login --web` — the browser half of logging in.
 //!
 //! # Shape
 //!
@@ -13,7 +13,7 @@
 //!
 //! # Secrecy
 //!
-//! `secrecy` is deliberately not a dependency of the `gea` crate (see `auth/common.rs`), so a
+//! `secrecy` is deliberately not a dependency of the `fjo` crate (see `auth/common.rs`), so a
 //! plaintext credential must never be bound to a named `String` here. The access token travels
 //! from the token response, which holds it as a `SecretString`, straight into
 //! `StoredOauth::to_json` and then into `Credentials::store`. Nothing in this file should ever
@@ -33,6 +33,7 @@ use super::common::{self, Setup};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
+use forge_core::identity::TOOL;
 
 /// Everything `login::run` has already worked out.
 pub struct Ctx<'a> {
@@ -57,7 +58,7 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
     let pkce = Pkce::generate()?;
     let state = oauth::random_state()?;
 
-    // 2. Endpoints. Never fails; falls back to Gitea's fixed paths.
+    // 2. Endpoints. Never fails; falls back to Forgejo's fixed paths.
     let endpoints: Endpoints = crate::runtime::block_on_value(Endpoints::discover(&client));
 
     let url = oauth::authorize_url(
@@ -129,7 +130,7 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
         let me = common::whoami(&authed).await?;
 
         let mut creds = setup.credentials(Some(&ctx.key)).insecure_storage(ctx.insecure_storage);
-        // No scopes recorded: Gitea does not enforce scopes on an OAuth token, so a list here
+        // No scopes recorded: Forgejo does not enforce scopes on an OAuth token, so a list here
         // would make `InsufficientScope` print a restriction that was never applied.
         let source = creds.store(
             &mut setup.hosts,
@@ -156,7 +157,7 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
     })
 }
 
-/// `--client-id`, then the per-host or global preference, then Gitea's built-in application.
+/// `--client-id`, then the per-host or global preference, then Forgejo's built-in application.
 ///
 /// One function so the order exists in exactly one place.
 fn client_id_for(setup: &Setup, ctx: &Ctx<'_>) -> String {
@@ -182,7 +183,7 @@ fn open_and_wait(setup: &Setup, ctx: &Ctx<'_>, callback: &Callback, url: &str) -
     // The URL goes out first, and to stderr, whatever happens next. It is the one thing that
     // unblocks a user in every failure mode this function has.
     let mut err = std::io::stderr().lock();
-    let _ = writeln!(err, "Open this URL to authorize gea:\n\n  {url}\n");
+    let _ = writeln!(err, "Open this URL to authorize {TOOL}:\n\n  {url}\n");
     drop(err);
 
     let browser = setup.config.resolved_browser(Some(ctx.key.as_str()), &SystemEnv);
@@ -198,7 +199,7 @@ fn open_and_wait(setup: &Setup, ctx: &Ctx<'_>, callback: &Callback, url: &str) -
 /// Ask the user to paste the redirect URL back.
 ///
 /// For the case the loopback listener cannot serve: the browser is on a different machine from
-/// `gea`. Gitea redirects to `127.0.0.1` *there*, the browser shows a connection error, and
+/// `fjo`. Forgejo redirects to `127.0.0.1` *there*, the browser shows a connection error, and
 /// the URL bar holds everything we need.
 fn paste_back(ctx: &Ctx<'_>, url: &str) -> Result<Params> {
     if !ctx.interactive {
@@ -209,7 +210,7 @@ fn paste_back(ctx: &Ctx<'_>, url: &str) -> Result<Params> {
     }
 
     let mut err = std::io::stderr().lock();
-    let _ = writeln!(err, "Open this URL to authorize gea:\n\n  {url}\n");
+    let _ = writeln!(err, "Open this URL to authorize {TOOL}:\n\n  {url}\n");
     let _ = writeln!(
         err,
         "Your browser will then fail to reach 127.0.0.1, which is expected.\n\

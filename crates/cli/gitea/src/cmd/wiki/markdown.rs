@@ -16,7 +16,7 @@
 //! inconvenience, but a document whose text is *lost* would be a data-integrity bug.
 //!
 //! **It runs only on a terminal.** Piped output is the raw markdown, byte for byte, because
-//! `gea wiki view Home > Home.md` has to produce the file that was committed. The command
+//! `fjo wiki view Home > Home.md` has to produce the file that was committed. The command
 //! layer enforces that; this module is not reached at all when output is not a TTY.
 
 use anstyle::{AnsiColor, Style};

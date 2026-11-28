@@ -1,6 +1,6 @@
-//! `gea auth setup-git` — teach `git` to authenticate with the token `gea` already has.
+//! `fjo auth setup-git` — teach `git` to authenticate with the token `fjo` already has.
 //!
-//! Without this, a user who has just run `gea auth login` still gets a password prompt from
+//! Without this, a user who has just run `fjo auth login` still gets a password prompt from
 //! `git push`, and the obvious "fix" is to paste the token into the remote URL — where it ends up
 //! in `.git/config`, in `git remote -v` output, and in every screenshot of the repository.
 
@@ -13,6 +13,7 @@ use forge_core::error::Result;
 use super::common::{self, Setup};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
+use forge_core::identity::TOOL;
 
 #[derive(Debug, ClapArgs)]
 #[command(after_long_help = LONG_HELP)]
@@ -22,15 +23,23 @@ pub struct Args {
     pub dry_run: bool,
 }
 
-const LONG_HELP: &str = "\
-Configure Git to authenticate over HTTPS using your saved gea token.
+const LONG_HELP: &str = concat!(
+    "\
+Configure Git to authenticate over HTTPS using your saved ",
+    forge_core::tool!(),
+    " token.
 
 Writes a host-specific credential helper to your global Git configuration.
 Other hosts and helpers are unchanged. Avoid tokens in remote URLs: they can
 appear in .git/config and git remote -v output.
 
-  gea auth setup-git --host git.example.org
-  gea auth setup-git --host git.example.org --dry-run";
+  ",
+    forge_core::tool!(),
+    " auth setup-git --host git.example.org
+  ",
+    forge_core::tool!(),
+    " auth setup-git --host git.example.org --dry-run"
+);
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let setup = Setup::load()?;
@@ -70,7 +79,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     ];
 
     // A subpath install shares its authority with anything else behind the same proxy, and git
-    // only sends the path to a helper when asked to. Without this, two Gitea instances at
+    // only sends the path to a helper when asked to. Without this, two Forgejo instances at
     // example.org/a and example.org/b are indistinguishable to the helper.
     if !key.subpath().is_empty() {
         steps.push(vec![
@@ -100,22 +109,22 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     for step in &steps {
         run_git(step)?;
     }
-    writeln!(out, "git will now authenticate to {key} with your gea token")?;
+    writeln!(out, "git will now authenticate to {key} with your {TOOL} token")?;
     writeln!(out, "Helper: {helper}")?;
     out.flush()?;
     Ok(())
 }
 
-/// The value git stores, e.g. `!/usr/local/bin/gea auth git-credential`.
+/// The value git stores, e.g. `!/usr/local/bin/fjo auth git-credential`.
 ///
 /// A leading `!` makes git run the string as a shell command rather than looking for
 /// `git-credential-<name>` on `$PATH`. The absolute path of *this* executable is used rather than
-/// the bare word `gea`, so a user running `./target/debug/gea` does not end up with a git
-/// configuration pointing at some other `gea` on their `$PATH`.
+/// the bare word `fjo`, so a user running `./target/debug/fjo` does not end up with a git
+/// configuration pointing at some other `fjo` on their `$PATH`.
 fn helper_command() -> Result<String> {
     let exe = std::env::current_exe().map_err(|e| {
         support::usage(format!(
-            "cannot find the gea executable path for the Git credential helper: {e}"
+            "cannot find the {TOOL} executable path for the Git credential helper: {e}"
         ))
     })?;
     let path = exe.display().to_string();
@@ -149,8 +158,8 @@ fn run_git(args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// Bug this prevents: a helper entry that names the bare word `gea`, so a developer testing
-    /// `./target/debug/gea auth setup-git` silently configures git to use whatever other `gea`
+    /// Bug this prevents: a helper entry that names the bare word `fjo`, so a developer testing
+    /// `./target/debug/fjo auth setup-git` silently configures git to use whatever other `fjo`
     /// is first on `$PATH` — or none at all.
     #[test]
     fn the_helper_names_this_executable_absolutely() {
@@ -163,7 +172,7 @@ mod tests {
 
     /// Bug this prevents: a path containing a space becoming two shell words, so git reports
     /// `credential helper '!/Users/a' not found` and nobody connects that to the space in
-    /// `/Users/a b/bin/gea`.
+    /// `/Users/a b/bin/fjo`.
     #[test]
     fn a_path_with_a_space_is_quoted() {
         // Exercised through the same expression the function uses, because `current_exe` cannot
@@ -175,8 +184,8 @@ mod tests {
                 format!("!{path} auth git-credential")
             }
         };
-        assert_eq!(quote("/a b/gea"), "!'/a b/gea' auth git-credential");
-        assert_eq!(quote("/a/gea"), "!/a/gea auth git-credential");
-        assert_eq!(quote("/it's/gea"), r"!'/it'\''s/gea' auth git-credential");
+        assert_eq!(quote("/a b/fjo"), "!'/a b/fjo' auth git-credential");
+        assert_eq!(quote("/a/fjo"), "!/a/fjo auth git-credential");
+        assert_eq!(quote("/it's/fjo"), r"!'/it'\''s/fjo' auth git-credential");
     }
 }

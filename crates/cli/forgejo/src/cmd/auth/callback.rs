@@ -197,17 +197,31 @@ pub fn parse_request_target(line: &str) -> Option<Params> {
     Some(p)
 }
 
-const PAGE_OK: &str = "<!doctype html><meta charset=utf-8><title>fjo</title>\
+const PAGE_OK: &str = concat!(
+    "<!doctype html><meta charset=utf-8><title>",
+    forge_core::tool!(),
+    "</title>\
 <body style=\"font-family:system-ui;padding:3rem;max-width:32rem\">\
-<h1>You are logged in.</h1><p>You can close this tab and go back to the terminal.</p>";
+<h1>You are logged in.</h1><p>You can close this tab and go back to the terminal.</p>"
+);
 
-const PAGE_DENIED: &str = "<!doctype html><meta charset=utf-8><title>fjo</title>\
+const PAGE_DENIED: &str = concat!(
+    "<!doctype html><meta charset=utf-8><title>",
+    forge_core::tool!(),
+    "</title>\
 <body style=\"font-family:system-ui;padding:3rem;max-width:32rem\">\
-<h1>Login was not completed.</h1><p>Go back to the terminal for the details.</p>";
+<h1>Login was not completed.</h1><p>Go back to the terminal for the details.</p>"
+);
 
-const PAGE_NOT_FOUND: &str = "<!doctype html><meta charset=utf-8><title>fjo</title>\
+const PAGE_NOT_FOUND: &str = concat!(
+    "<!doctype html><meta charset=utf-8><title>",
+    forge_core::tool!(),
+    "</title>\
 <body style=\"font-family:system-ui;padding:3rem;max-width:32rem\">\
-<p>fjo is waiting for a login redirect.</p>";
+<p>",
+    forge_core::tool!(),
+    " is waiting for a login redirect.</p>"
+);
 
 #[cfg(test)]
 mod tests {

@@ -19,6 +19,7 @@ use forge_core::error::{Error, ErrorKind, Result};
 use forge_core::web::{LoginStep, WebClient, WebCredential, login, session};
 
 use crate::cmd::auth::common::{Setup, warn};
+use forge_core::identity::TOOL;
 
 pub struct Ctx<'a> {
     pub key: HostKey,
@@ -47,7 +48,7 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
 
     let when = cred.remember_expires_at.strftime("%Y-%m-%d");
     println!("✓ web session for {} on {} stored; it lapses on {when}", cred.user, ctx.key);
-    println!("  renew it with `fjo auth login --host {} --with-password`", ctx.key);
+    println!("  renew it with `{TOOL} auth login --host {} --with-password`", ctx.key);
     Ok(())
 }
 
@@ -93,10 +94,16 @@ fn ask_user(ctx: &Ctx<'_>) -> Result<String> {
     }
     if !ctx.interactive {
         return Err(Error::new(ErrorKind::Usage(
-            "no username to sign in as: pass --login <USER>, or run this on a terminal. In CI, \
-             prefer setting FJO_WEB_SESSION from a session exported with \
-             `fjo auth export --web`."
-                .to_owned(),
+            concat!(
+                "no username to sign in as: pass --login <USER>, or run this on a terminal. In CI, \
+             prefer setting ",
+                forge_core::tool_upper!(),
+                "_WEB_SESSION from a session exported with \
+             `",
+                forge_core::tool!(),
+                " auth export --web`."
+            )
+            .to_owned(),
         )));
     }
     inquire::Text::new("Username:")

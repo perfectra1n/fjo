@@ -8,6 +8,7 @@ use forge_core::Result;
 use super::common::{self, Setup};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
+use forge_core::identity::TOOL;
 
 #[derive(Debug, ClapArgs)]
 #[command(after_long_help = LONG_HELP)]
@@ -17,14 +18,26 @@ pub struct Args {
     pub yes: bool,
 }
 
-const LONG_HELP: &str = "\
+const LONG_HELP: &str = concat!(
+    "\
 Remove a saved login and its stored token.
 
-Environment tokens cannot be removed by fjo. Unset FJO_TOKEN or FORGEJO_TOKEN
+Environment tokens cannot be removed by ",
+    forge_core::tool!(),
+    ". Unset ",
+    forge_core::tool_upper!(),
+    "_TOKEN or ",
+    forge_core::forge_upper!(),
+    "_TOKEN
 in your shell if needed.
 
-  fjo auth logout --host git.example.org
-  fjo auth logout --host git.example.org --login ci-bot --yes";
+  ",
+    forge_core::tool!(),
+    " auth logout --host git.example.org
+  ",
+    forge_core::tool!(),
+    " auth logout --host git.example.org --login ci-bot --yes"
+);
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let mut setup = Setup::load()?;
@@ -60,7 +73,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     if forge_core::config::secrets::TOKEN_VARS.iter().any(|v| common::env().get(v).is_some()) {
         common::warn(&forge_core::ErrorKind::Usage(format!(
             "a token is still exported in your environment ({}), and no process can unset a \
-             variable in its parent shell; unset it yourself or fjo will keep using it",
+             variable in its parent shell; unset it yourself or {TOOL} will keep using it",
             forge_core::config::secrets::TOKEN_VARS.join(" or ")
         )));
     }

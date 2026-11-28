@@ -1,4 +1,4 @@
-//! `gea auth switch` — change which host and login every other command defaults to.
+//! `fjo auth switch` — change which host and login every other command defaults to.
 
 use std::io::Write;
 
@@ -9,21 +9,32 @@ use forge_core::config::HostKey;
 use super::common::{self, Setup};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
+use forge_core::identity::TOOL;
 
 #[derive(Debug, ClapArgs)]
 #[command(after_long_help = LONG_HELP)]
 pub struct Args {}
 
-const LONG_HELP: &str = "\
+const LONG_HELP: &str = concat!(
+    "\
 Change the active host, login, or both.
 
 Prompts when several choices are available. Without a terminal, specify --host
 or --login to resolve an ambiguous choice. The updated hosts.toml uses 0600 permissions.
 
-  gea auth switch                                  # pick interactively
-  gea auth switch --host git.example.org
-  gea auth switch --login ci-bot
-  gea auth switch --host git.example.org --login ci-bot";
+  ",
+    forge_core::tool!(),
+    " auth switch                                  # pick interactively
+  ",
+    forge_core::tool!(),
+    " auth switch --host git.example.org
+  ",
+    forge_core::tool!(),
+    " auth switch --login ci-bot
+  ",
+    forge_core::tool!(),
+    " auth switch --host git.example.org --login ci-bot"
+);
 
 pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let mut setup = Setup::load()?;
@@ -55,7 +66,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
         .unwrap_or_default();
     if logins.is_empty() {
         return Err(support::usage(format!(
-            "no logins are recorded for {key}; run `gea auth login --host {key}` first"
+            "no logins are recorded for {key}; run `{TOOL} auth login --host {key}` first"
         )));
     }
 

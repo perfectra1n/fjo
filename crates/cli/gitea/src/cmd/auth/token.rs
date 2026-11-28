@@ -1,7 +1,7 @@
-//! `gea auth token` — the deliberate, single exit through which a token becomes plaintext.
+//! `fjo auth token` — the deliberate, single exit through which a token becomes plaintext.
 //!
 //! `auth status` will not print a token under any flag. This command will, because a script
-//! genuinely needs one (`curl -H "Authorization: token $(gea auth token)"`, a `docker login`,
+//! genuinely needs one (`curl -H "Authorization: token $(fjo auth token)"`, a `docker login`,
 //! a `git` remote helper). Concentrating that into one obviously-named command is the point: it
 //! makes "where can a token leak from?" answerable, and it lets *this* command warn when the
 //! destination is a terminal, where the secret lands in scrollback and in any recording.
@@ -20,13 +20,17 @@ use crate::output::Term;
 #[command(after_long_help = LONG_HELP)]
 pub struct Args {}
 
-const LONG_HELP: &str = "\
+const LONG_HELP: &str = concat!(
+    "\
 Print the token for a host. Treat this output as a secret.
 
 On a terminal, a warning is printed first because the token may remain in scrollback
 or recordings. Piped output has no trailing newline.
 
-  curl -H \"Authorization: token $(gea auth token --host git.example.org)\" ...";
+  curl -H \"Authorization: token $(",
+    forge_core::tool!(),
+    " auth token --host git.example.org)\" ..."
+);
 
 pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let mut setup = Setup::load()?;
@@ -54,8 +58,12 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let term = Term::detect();
     support::note(
         &term,
-        "warning: this token is now in your terminal's scrollback; `gea auth token | pbcopy` \
-         or a pipe keeps it out of your history",
+        concat!(
+            "warning: this token is now in your terminal's scrollback; `",
+            forge_core::tool!(),
+            " auth token | pbcopy` \
+         or a pipe keeps it out of your history"
+        ),
     );
     if credential.session().is_some() {
         support::note(
@@ -66,7 +74,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     }
 
     let mut out = support::writer(globals)?;
-    // A newline for a human, none for a pipe. `$(gea auth token)` strips a trailing newline
+    // A newline for a human, none for a pipe. `$(fjo auth token)` strips a trailing newline
     // anyway, but `read -r -N` and a `curl --config -` do not, and a stray byte in an
     // `Authorization` header is a 401 nobody can explain.
     if term.tty {

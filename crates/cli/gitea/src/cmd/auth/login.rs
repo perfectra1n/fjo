@@ -1,4 +1,4 @@
-//! `gea auth login` — the command every authentication error tells the user to run.
+//! `fjo auth login` — the command every authentication error tells the user to run.
 
 use std::io::{Read, Write};
 
@@ -15,13 +15,28 @@ use crate::output::Term;
 
 /// Scopes worth suggesting interactively.
 ///
-/// Not a validated list and not a default — Gitea cannot be asked to mint a token over the API
-/// without a password, so all `gea` can do is tell the user what to tick in the web UI. The
-/// point of printing them is that Gitea's vocabulary is **not** GitHub's: someone following a
+/// Not a validated list and not a default — Forgejo cannot be asked to mint a token over the API
+/// without a password, so all `fjo` can do is tell the user what to tick in the web UI. The
+/// point of printing them is that Forgejo's vocabulary is **not** GitHub's: someone following a
 /// GitHub guide goes looking for `repo` and `read:org`, finds neither, and concludes the
 /// instance is broken.
 const SUGGESTED_SCOPES: &[&str] =
     &["read:user", "write:repository", "write:issue", "read:organization", "read:notification"];
+
+/// The commands that need a web session, as `--with-password`'s help lists them. Forgejo has
+/// project boards behind its web routes; Gitea's build has no `project` command.
+#[cfg(feature = "forgejo")]
+macro_rules! web_only_commands {
+    () => {
+        "`fjo web`, `fjo project`"
+    };
+}
+#[cfg(feature = "gitea")]
+macro_rules! web_only_commands {
+    () => {
+        "`gea web`"
+    };
+}
 
 #[derive(Debug, ClapArgs)]
 #[command(after_long_help = LONG_HELP)]
@@ -43,18 +58,31 @@ pub struct Args {
     pub scopes: Vec<String>,
 
     // Long-only on purpose, and not a doc comment because this is a note to the next person
-    // editing this file rather than to a user reading --help. Every other `-w` in gea means
+    // editing this file rather than to a user reading --help. Every other `-w` in fjo means
     // "show me this in a browser *instead of* acting"; here the browser is how the acting
-    // happens, so `gea auth login -w` would read as "open the login page" and do something else.
+    // happens, so `fjo auth login -w` would read as "open the login page" and do something else.
     /// Log in through your browser instead of pasting a token
     #[arg(long, conflicts_with_all = ["with_token", "token"])]
     pub web: bool,
 
-    /// Sign in with a password, for the web-only routes (`gea web`)
-    ///
-    /// Yields a session rather than a token. Gitea's web routes accept no token at all, so
-    /// this is the only way to reach the features it never gave an API.
-    #[arg(long, conflicts_with_all = ["with_token", "token", "web"])]
+    // Yields a session rather than a token: the forge's web routes accept no token at all.
+    #[arg(
+        long,
+        conflicts_with_all = ["with_token", "token", "web"],
+        help = concat!(
+            "Sign in with a password, for the web-only routes (",
+            web_only_commands!(),
+            ")"
+        ),
+        long_help = concat!(
+            "Sign in with a password, for the web-only routes (",
+            web_only_commands!(),
+            ")\n\nYields a session rather than a token. ",
+            forge_core::forge!(),
+            "'s web routes accept no token at all, so this is the only way to reach the features \
+             it never gave an API."
+        )
+    )]
     pub with_password: bool,
 
     /// Print the authorization URL instead of opening a browser, and paste the reply back
@@ -70,23 +98,41 @@ pub struct Args {
     pub timeout: u64,
 }
 
-const LONG_HELP: &str = "\
-Verify and store a token for a Gitea server.
+const LONG_HELP: &str = concat!(
+    "\
+Verify and store a token for a ",
+    forge_core::forge!(),
+    " server.
 
 The token is checked with GET /user and saved under the account it belongs to.
-If the keyring is unavailable, gea reports the fallback to hosts.toml with
+If the keyring is unavailable, ",
+    forge_core::tool!(),
+    " reports the fallback to hosts.toml with
 0600 permissions.
 
-With --web, gea opens your browser, you click Authorize, and the session is
+With --web, ",
+    forge_core::tool!(),
+    " opens your browser, you click Authorize, and the session is
 stored without a token ever crossing the clipboard. OAuth sessions are renewed
 automatically and lapse after about 30 days; a token created in the web UI does
 not expire, which is what CI should use.
 
-  gea auth login --host codeberg.org
-  gea auth login --host codeberg.org --web
-  gea auth login --host git.example.org --web --no-browser
-  gea auth login --host git.example.org --with-token < token.txt
-  echo $TOKEN | gea auth login --host git.example.org --with-token";
+  ",
+    forge_core::tool!(),
+    " auth login --host codeberg.org
+  ",
+    forge_core::tool!(),
+    " auth login --host codeberg.org --web
+  ",
+    forge_core::tool!(),
+    " auth login --host git.example.org --web --no-browser
+  ",
+    forge_core::tool!(),
+    " auth login --host git.example.org --with-token < token.txt
+  echo $TOKEN | ",
+    forge_core::tool!(),
+    " auth login --host git.example.org --with-token"
+);
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Everything decidable locally is decided before the network is touched, so a missing token
@@ -136,11 +182,15 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     if args.web {
         if !args.scopes.is_empty() {
             // Recording them would make a later `InsufficientScope` print `token has: ...` for a
-            // restriction Gitea never applied, which is worse than saying nothing.
+            // restriction Forgejo never applied, which is worse than saying nothing.
             support::note(
                 &term,
-                "note: --scopes is ignored for --web; Gitea does not enforce scopes on an \
-                 OAuth token",
+                concat!(
+                    "note: --scopes is ignored for --web; ",
+                    forge_core::forge!(),
+                    " does not enforce scopes on an \
+                 OAuth token"
+                ),
             );
         }
         return web_login::run(
@@ -210,12 +260,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 /// The interactive host question.
 ///
-/// `codeberg.org` is offered as the default because it is the largest public Gitea and the
-/// answer for anyone trying `gea` out; a self-hosted user types over it.
+/// `codeberg.org` is offered as the default because it is the largest public Forgejo and the
+/// answer for anyone trying `fjo` out; a self-hosted user types over it.
 fn ask_host() -> Result<String> {
     support::interact::prompted(
         "--host",
-        inquire::Text::new("Gitea instance:")
+        inquire::Text::new(concat!(forge_core::forge!(), " instance:"))
             .with_default("codeberg.org")
             .with_help_message("a hostname, host:port, or a URL for a subpath install")
             .prompt(),
@@ -248,7 +298,7 @@ fn read_token(args: &Args, settings_url: &str, interactive: bool, term: &Term) -
         ));
     }
 
-    // The hint is the whole reason this path is not just a bare prompt: Gitea's scope names are
+    // The hint is the whole reason this path is not just a bare prompt: Forgejo's scope names are
     // not GitHub's, and a user hunting for `repo` will not find it.
     let mut err = std::io::stderr().lock();
     let _ = writeln!(err, "Create a token at {settings_url}");
@@ -277,7 +327,7 @@ fn read_token(args: &Args, settings_url: &str, interactive: bool, term: &Term) -
 /// The whole of stdin, reduced to the first non-empty line.
 ///
 /// `gh auth login --with-token` accepts a file with a trailing newline, and so must this: the
-/// natural way to produce one is `gea ... --with-token < token.txt`, and a token carrying a
+/// natural way to produce one is `fjo ... --with-token < token.txt`, and a token carrying a
 /// `\n` fails authentication with a 401 that says nothing about whitespace.
 fn read_stdin_token() -> Result<String> {
     let mut buf = String::new();
@@ -295,7 +345,7 @@ mod tests {
     use super::*;
 
     /// Bug this prevents: a trailing newline surviving into the `Authorization` header, so
-    /// `gea auth login --with-token < token.txt` fails with a 401 that blames the token rather
+    /// `fjo auth login --with-token < token.txt` fails with a 401 that blames the token rather
     /// than the whitespace.
     #[test]
     fn a_token_from_stdin_loses_its_trailing_newline() {
@@ -329,15 +379,15 @@ mod tests {
         assert!(e.to_string().contains("--with-token"), "{e}");
     }
 
-    /// Gitea's scopes are not GitHub's, and the suggested set must be spelled in Gitea's
+    /// Forgejo's scopes are not GitHub's, and the suggested set must be spelled in Forgejo's
     /// vocabulary or the hint sends people looking for scopes that do not exist.
     #[test]
-    fn suggested_scopes_are_gitea_scopes() {
+    fn suggested_scopes_are_the_forges_own_scopes() {
         for s in SUGGESTED_SCOPES {
             let scope = Scope::from(*s);
             assert!(scope.parts().is_some(), "{s} is not read:<area> / write:<area>");
         }
         assert!(!SUGGESTED_SCOPES.contains(&"repo"), "that is GitHub's name");
-        assert!(!SUGGESTED_SCOPES.contains(&"read:org"), "Gitea spells it read:organization");
+        assert!(!SUGGESTED_SCOPES.contains(&"read:org"), "Forgejo spells it read:organization");
     }
 }

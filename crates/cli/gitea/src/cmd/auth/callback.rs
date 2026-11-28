@@ -1,4 +1,4 @@
-//! The loopback listener that receives Gitea's OAuth redirect.
+//! The loopback listener that receives Forgejo's OAuth redirect.
 //!
 //! # Why this is hand-rolled
 //!
@@ -13,9 +13,9 @@
 //! staying outside the async runtime means Ctrl-C terminates the process normally, with no
 //! signal handler and no cancellation plumbing.
 //!
-//! # Why it lives in `gea` and not `gitea-core`
+//! # Why it lives in `fjo` and not `forgejo-core`
 //!
-//! `gitea-core` is a published SDK and every one of its tests is hermetic; binding a port is
+//! `forgejo-core` is a published SDK and every one of its tests is hermetic; binding a port is
 //! the thing its transport module explicitly argues against. Keeping the socket here keeps the
 //! SDK egress-only, and the parser below is pure so the interesting half needs no socket either.
 
@@ -73,7 +73,7 @@ impl Callback {
 
     /// The `redirect_uri` to send, which is **the origin and nothing else**.
     ///
-    /// No path, no trailing slash. Gitea compares redirect URIs by exact string after
+    /// No path, no trailing slash. Forgejo compares redirect URIs by exact string after
     /// uppercasing and trimming one trailing slash; for a public client on `http` and a loopback
     /// IP it first strips the port and compares again. The built-in applications register
     /// `http://127.0.0.1`, so the port is forgiven and a path is not — appending the `/callback`
@@ -197,17 +197,31 @@ pub fn parse_request_target(line: &str) -> Option<Params> {
     Some(p)
 }
 
-const PAGE_OK: &str = "<!doctype html><meta charset=utf-8><title>gea</title>\
+const PAGE_OK: &str = concat!(
+    "<!doctype html><meta charset=utf-8><title>",
+    forge_core::tool!(),
+    "</title>\
 <body style=\"font-family:system-ui;padding:3rem;max-width:32rem\">\
-<h1>You are logged in.</h1><p>You can close this tab and go back to the terminal.</p>";
+<h1>You are logged in.</h1><p>You can close this tab and go back to the terminal.</p>"
+);
 
-const PAGE_DENIED: &str = "<!doctype html><meta charset=utf-8><title>gea</title>\
+const PAGE_DENIED: &str = concat!(
+    "<!doctype html><meta charset=utf-8><title>",
+    forge_core::tool!(),
+    "</title>\
 <body style=\"font-family:system-ui;padding:3rem;max-width:32rem\">\
-<h1>Login was not completed.</h1><p>Go back to the terminal for the details.</p>";
+<h1>Login was not completed.</h1><p>Go back to the terminal for the details.</p>"
+);
 
-const PAGE_NOT_FOUND: &str = "<!doctype html><meta charset=utf-8><title>gea</title>\
+const PAGE_NOT_FOUND: &str = concat!(
+    "<!doctype html><meta charset=utf-8><title>",
+    forge_core::tool!(),
+    "</title>\
 <body style=\"font-family:system-ui;padding:3rem;max-width:32rem\">\
-<p>gea is waiting for a login redirect.</p>";
+<p>",
+    forge_core::tool!(),
+    " is waiting for a login redirect.</p>"
+);
 
 #[cfg(test)]
 mod tests {
@@ -255,7 +269,7 @@ mod tests {
         assert_eq!(p.state.as_deref(), Some("xyz"));
     }
 
-    /// Percent-encoded values must survive. A Gitea authorization code is URL-safe, but an
+    /// Percent-encoded values must survive. A Forgejo authorization code is URL-safe, but an
     /// error_description is prose and routinely is not.
     #[test]
     fn percent_encoded_values_are_decoded() {
@@ -277,7 +291,7 @@ mod tests {
         let cb = Callback::bind("git.example.org").expect("binding a loopback port");
         let uri = cb.redirect_uri();
         assert!(uri.starts_with("http://127.0.0.1:"), "{uri}");
-        assert!(!uri.contains("localhost"), "Gitea parses the host as an IP: {uri}");
+        assert!(!uri.contains("localhost"), "Forgejo parses the host as an IP: {uri}");
         assert_eq!(uri.matches('/').count(), 2, "no path is allowed: {uri}");
         assert!(!uri.ends_with('/'), "{uri}");
     }

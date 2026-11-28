@@ -30,6 +30,7 @@ use forge_core::web::{WebClient, WebCredential, session};
 use crate::cmd::auth::common::{self, Setup, warn};
 use crate::cmd::auth::web_password;
 use crate::global::GlobalOpts;
+use forge_core::identity::{TOOL, TOOL_UPPER};
 
 #[derive(Debug, ClapArgs)]
 pub struct ExportArgs {
@@ -65,7 +66,7 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
     if std::io::IsTerminal::is_terminal(&std::io::stdout()) && !globals.force {
         return Err(Error::new(ErrorKind::Usage(format!(
             "refusing to print a web session to the terminal: it authenticates the whole {} \
-             account until {}, and cannot be scoped. Pipe it (`| gh secret set FJO_WEB_SESSION`), \
+             account until {}, and cannot be scoped. Pipe it (`| gh secret set {TOOL_UPPER}_WEB_SESSION`), \
              redirect it, or pass --force if you really want it on screen.",
             cred.user,
             cred.remember_expires_at.strftime("%Y-%m-%d")
@@ -96,10 +97,12 @@ pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
     std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut raw)
         .map_err(|e| usage(format!("could not read the session from stdin: {e}")))?;
     let cred = WebCredential::parse(raw.trim()).ok_or_else(|| {
-        usage(
+        usage(concat!(
             "that does not look like a session document. Produce one with \
-             `fjo auth export --web` on a machine that is signed in.",
-        )
+             `",
+            forge_core::tool!(),
+            " auth export --web` on a machine that is signed in."
+        ))
     })?;
 
     // Verify before storing, the same contract login and import share: filing away a credential
@@ -123,8 +126,8 @@ fn require_web(web: bool, verb: &str) -> Result<()> {
         return Ok(());
     }
     Err(usage(format!(
-        "say what to {verb}: `fjo auth {verb} --web`. API tokens are not transferable this way; \
-         use a scoped token in FJO_TOKEN for CI instead."
+        "say what to {verb}: `{TOOL} auth {verb} --web`. API tokens are not transferable this way; \
+         use a scoped token in {TOOL_UPPER}_TOKEN for CI instead."
     )))
 }
 
