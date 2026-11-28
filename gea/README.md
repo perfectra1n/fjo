@@ -87,7 +87,7 @@ mise run itest            # the live plane (needs Docker)
 mise run coverage-check   # both, then the ratchet that prints the table above
 ```
 
-See [`crates/itest/gitea/tests/`](../crates/itest/gitea/tests/) for the cases covered.
+See [`crates/itest/tests/`](../crates/itest/tests/) for the cases covered.
 
 One known limitation: permission advice for `gea api` infers the required token scope from the URL. It can differ from the scope recorded for the equivalent generated command.
 
@@ -256,9 +256,9 @@ CI also checks code-quality counts, startup time, and binary size. When a count 
 | `gea-raw` | `crates/forge-raw` | Generated-command CLI built from metadata |
 | `gea` | `crates/cli` | CLI commands and output formatting |
 | `xtask-gea` | `crates/xtask` | Code generation and development tasks |
-| `gea-itest` | `crates/itest/gitea` | Integration tests against Gitea |
+| `gea-itest` | `crates/itest` | Integration tests against Gitea |
 
-Every source directory except the two generated crates and `crates/itest/gitea` is shared with `fjo` and compiled with the `gitea` feature for gea. The [repository README](../README.md#project-layout) shows the layout.
+Every source directory except the two generated crates is shared with `fjo` and compiled with the `gitea` feature for gea. The [repository README](../README.md#project-layout) shows the layout.
 
 `gitea-core`, `gitea-model`, and `gitea-client` can also be used as a Rust SDK.
 

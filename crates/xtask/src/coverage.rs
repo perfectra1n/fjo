@@ -9,13 +9,13 @@
 //!   loop over `OPS`, so its coverage is complete *by construction* and any gap is a bug in the
 //!   test rather than missing work. This plane is therefore a **hard failure at one**, not a
 //!   budget.
-//! * **live** — the operation was driven against a real forge (`crates/itest/<forge>`). This one
+//! * **live** — the operation was driven against a real forge (`crates/itest`). This one
 //!   is genuine, drainable debt, so it gets a count budget in the style of
 //!   [`docs/ratchets.md`](../../docs/ratchets.md): over budget fails, under budget nags.
 //!
 //! # Why it reads journals instead of scanning sources
 //!
-//! `crates/itest/<forge>/src/coverage.rs` explains the reasoning in full. The short version: the
+//! `crates/itest/src/coverage.rs` explains the reasoning in full. The short version: the
 //! live suite *skips* when Docker is unreachable, and a skip prints `ok`. A source scan cannot
 //! tell a skipped test from an executed one, so it would report full coverage over a suite that
 //! ran nothing — which is the exact failure `cargo xtask itest` already exists to prevent.
@@ -191,7 +191,7 @@ fn enforce(b: &Budgets, contract_gap: usize, raw_gap: usize, porcelain_gap: usiz
     if raw_gap > b.raw {
         eprintln!(
             "error: untested raw operations grew ({raw_gap} > {}).\n\
-             Add a live test under crates/itest/{FORGE_LOWER}/tests/ that drives the operation and \
+             Add a live test under crates/itest/tests/ that drives the operation and \
              declares it with cover!(raw: [..]). Run with --list to name them.\n\
              Do not raise the budget.",
             b.raw

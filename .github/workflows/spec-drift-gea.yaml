@@ -363,9 +363,12 @@ jobs:
           # The integration job boots the image named here; a bump that leaves it
           # behind tests the new spec against the old server.
           version="${TAG#v}"
-          sed -i -E "/^pub const GITEA_IMAGE/ s|:[0-9]+\.[0-9]+\.[0-9]+\"|:${version}\"|" \
-            crates/itest/gitea/src/lib.rs
-          grep -n '^pub const GITEA_IMAGE' crates/itest/gitea/src/lib.rs
+          # lib.rs is one file for both forges and holds one FORGE_IMAGE each, told apart
+          # by the cfg line above it. Only Gitea's may move here.
+          sed -i -E "/^#\[cfg\(feature = \"gitea\"\)\]\$/{n;s|^(pub const FORGE_IMAGE: &str = \"[^\"]*):[0-9]+\.[0-9]+\.[0-9]+\";|\1:${version}\";|;}" \
+            crates/itest/src/lib.rs
+          grep -n -A1 '^#\[cfg(feature = "gitea")\]$' crates/itest/src/lib.rs \
+            | grep -F "pub const FORGE_IMAGE: &str = \"" | grep -F ":${version}\";"
 
           # EXPECTED_VERSION only. The counts beside it are an independent oracle —
           # "if the numbers disagree, the loader is wrong, not the expectations" — so
@@ -431,7 +434,7 @@ jobs:
               echo "> That makes this a version-only bump, and this is the whole of it:"
               echo ">"
               echo "> - \`spec/gitea/lock.toml\`, the canonical spec's file name, and its sha256 — which moves because \`info.version\` is inside the hashed bytes."
-              echo "> - Two lines of ordinary source: \`GITEA_IMAGE\` in \`crates/itest/gitea/src/lib.rs\` and Gitea's \`EXPECTED_VERSION\` in \`crates/xtask/src/stats.rs\`."
+              echo "> - Two lines of ordinary source: Gitea's \`FORGE_IMAGE\` in \`crates/itest/src/lib.rs\` and Gitea's \`EXPECTED_VERSION\` in \`crates/xtask/src/stats.rs\`."
               echo "> - Every generated file, each changed by the same two header lines naming the spec it came from, and nothing else."
               echo ">"
               echo "> So expect a few hundred changed files with no substance in them. \`.gitattributes\` marks them \`-diff\` and \`linguist-generated\`, so GitHub collapses them and \`git diff\` calls them binary; \`git diff --text\` shows the two header lines."
@@ -451,9 +454,9 @@ jobs:
               echo "- [ ] Read the diff under \`crates/\`: it is the API changelog for this release."
             else
               echo "- [ ] Nothing to re-derive in \`crates/xtask/src/stats.rs\`. The API is unchanged, so every independently-verified count still holds; only \`EXPECTED_VERSION\` — the label saying which version they were verified against — moved, and this run already moved it. \`cargo xtask-gea spec-stats\` passed **with** verification below; that is the proof, and the job fails if it does not."
-              echo "- [ ] Skim \`git diff -- crates/ ':!*/generated/*'\` — it should be empty apart from \`GITEA_IMAGE\` and \`EXPECTED_VERSION\`."
+              echo "- [ ] Skim \`git diff -- crates/ ':!*/generated/*'\` — it should be empty apart from \`FORGE_IMAGE\` and \`EXPECTED_VERSION\`."
             fi
-            echo "- [ ] Confirm the \`Integration\` job booted \`docker.io/gitea/gitea:${TAG#v}\` (the constant in \`crates/itest/gitea/src/lib.rs\` was updated here)."
+            echo "- [ ] Confirm the \`Integration\` job booted \`docker.io/gitea/gitea:${TAG#v}\` (Gitea's \`FORGE_IMAGE\` in \`crates/itest/src/lib.rs\` was updated here)."
             if [ "$BREAKING" = true ]; then
               echo "- [ ] Retitle this PR with a \`!\` (e.g. \`feat(spec)!: …\`) so release-please cuts a major, and copy the rename report into the changelog."
             fi

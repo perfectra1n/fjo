@@ -84,7 +84,7 @@ mise run itest            # the live plane (needs Docker)
 mise run coverage-check   # both, then the ratchet that prints the table above
 ```
 
-See [`crates/itest/forgejo/tests/`](crates/itest/forgejo/tests/) for the cases covered.
+See [`crates/itest/tests/`](crates/itest/tests/) for the cases covered.
 
 One known limitation: permission advice for `fjo api` infers the required token scope from the URL. It can differ from the scope recorded for the equivalent generated command.
 

@@ -22,12 +22,11 @@ What a forge's count is taken over is **the source that forge's tool is compiled
 
 ```
 crates/<forge>-model, crates/<forge>-client    that forge only (generated)
-crates/itest/<forge>/                          that forge only
 crates/<crate>/src, crates/<crate>/tests       shared: compiled into both tools
 crates/<crate>/<forge>/Cargo.toml              the package manifest; no source
 ```
 
-`forge-core`, `forge-raw`, `cli` and `xtask` are shared, which is nearly all of the hand-written code.
+`forge-core`, `forge-raw`, `cli`, `xtask` and `itest` are shared, which is all of the hand-written code.
 
 So a shared file counts once *per tool*: an `unwrap()` in `crates/forge-core/src` is one in fjo's panic budget and one in gea's. That is a decision, and the alternative — one combined budget in which a shared file counts once — was rejected for three reasons.
 

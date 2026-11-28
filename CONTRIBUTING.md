@@ -9,7 +9,7 @@ crates/forge-core/      runtime          src/                 forgejo-core, gite
 crates/forge-raw/       layer 2          src/                 fjo-raw, gea-raw
 crates/cli/             the binaries     src/, tests/         fjo, gea
 crates/xtask/           the generator    src/                 xtask (`cargo xtask`), xtask-gea (`cargo xtask-gea`)
-crates/itest/           live tests       forgejo/, gitea/     fjo-itest, gea-itest (a source tree each)
+crates/itest/           live tests       src/, tests/         fjo-itest, gea-itest
 crates/forgejo-model/   crates/forgejo-client/    generated from spec/forgejo/
 crates/gitea-model/     crates/gitea-client/      generated from spec/gitea/
 ```

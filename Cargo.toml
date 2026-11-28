@@ -116,7 +116,7 @@ heck = "0.5"
 
 # --- dev / test ---
 # Pinned exactly: the itest harness depends on how `get_host()` resolves the daemon address
-# (see crates/itest/*/src/lib.rs), which is behaviour, not API, and a minor bump could
+# (see crates/itest/src/lib.rs), which is behaviour, not API, and a minor bump could
 # change it without changing the signature. `blocking` provides the synchronous `Container`
 # the harness uses; the `http_wait` feature is deliberately off — our own probe loop reports
 # *why* a health check failed, which `HttpWaitStrategy` does not.

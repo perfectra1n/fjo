@@ -18,11 +18,11 @@
 # ActivityPub.
 #
 # Measured against codeberg.org/forgejo/forgejo:16.0.4 with FORGEJO__federation__ENABLED=true,
-# which is what crates/itest/forgejo/src/lib.rs now boots:
+# which is what crates/itest/src/lib.rs now boots:
 #
 #   * `/api/v1/nodeinfo` and `/api/v1/activitypub/actor` answer 200. They are NOT exempt — see
 #     `the_instance_level_federation_documents_answer_and_the_actor_scoped_ones_demand_a_signature`
-#     in crates/itest/forgejo/tests/live_misc.rs, which covers both.
+#     in crates/itest/tests/live_misc.rs, which covers both.
 #   * Every actor-scoped read — user-id, its outbox, repository-id, and the two activity reads —
 #     answers `request signature verification failed`. Forgejo puts HTTP signature verification
 #     in front of these even for a GET, so a bearer token of any scope is refused. They need the

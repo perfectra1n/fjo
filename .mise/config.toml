@@ -207,7 +207,7 @@ cargo "$XTASK" itest
 #
 # Two tools, two budgets. Each scan below runs once per forge over the source that
 # forge's tool is compiled from -- the shared crates/<crate>/src trees, minus items
-# cfg'd for the other forge, plus that forge's own generated crates and itest tree --
+# cfg'd for the other forge, plus that forge's own generated crates --
 # and each forge keeps its own number. A file both tools share therefore counts in
 # BOTH budgets, which is what keeps them meaningful: "panics in the code fjo is
 # built from" does not change when a file stops being duplicated. The comments
@@ -628,7 +628,7 @@ case "$FORGE" in
     # getCurrentToken, deleteCurrentToken, orgDeleteRepos,
     # repoUpdateBranchProtectionPriories, userCheckUserBlock. (The Actions
     # reruns/attempts/job and workflow reads that needed a run that actually
-    # executed are driven by crates/itest/gitea/tests/live_ci.rs against the
+    # executed are driven by crates/itest/tests/live_ci.rs against the
     # harness's real runner.)
     #
     # This budget drains to zero by writing those tests, never by raising it.

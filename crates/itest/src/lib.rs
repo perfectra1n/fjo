@@ -1633,3 +1633,35 @@ mod probe_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod layout_tests {
+    /// Bug this prevents: a test file nobody compiles. The sources live one directory above
+    /// the package, so Cargo discovers no target on its own (`autotests = false`) and a new
+    /// file in `crates/itest/tests/` runs only once this package's manifest names it. Both
+    /// packages run this test, so the file has to be declared in both.
+    ///
+    /// It reads two files and needs no server, so it runs with or without Docker.
+    #[test]
+    fn every_test_file_is_a_declared_target() {
+        let dir = env!("CARGO_MANIFEST_DIR");
+        let manifest =
+            std::fs::read_to_string(format!("{dir}/Cargo.toml")).expect("read Cargo.toml");
+        let mut files: Vec<String> = std::fs::read_dir(format!("{dir}/../tests"))
+            .expect("read crates/itest/tests")
+            .map(|entry| entry.expect("directory entry").file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".rs"))
+            .collect();
+        files.sort();
+        assert!(!files.is_empty(), "crates/itest/tests has no test files; has it moved?");
+        for file in files {
+            assert!(
+                manifest.contains(&format!("path = \"../tests/{file}\"")),
+                "crates/itest/tests/{file} has no [[test]] entry in crates/itest/{}/Cargo.toml, \
+                 so it is never compiled. Add one to both crates/itest/forgejo/Cargo.toml and \
+                 crates/itest/gitea/Cargo.toml.",
+                forge_core::identity::FORGE_LOWER
+            );
+        }
+    }
+}

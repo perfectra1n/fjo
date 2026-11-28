@@ -33,8 +33,8 @@
 # catching hangs in the other 1300 tests.
 slow-timeout = { period = "15s", terminate-after = 2 }
 
-# The two integration crates (`fjo-itest` in crates/itest/forgejo, `gea-itest`
-# in crates/itest/gitea; everything below says `fjo-itest` and holds for both)
+# The two integration packages (`fjo-itest` and `gea-itest`, both built from
+# crates/itest; everything below says `fjo-itest` and holds for both)
 # each boot a real forge container and share ONE instance per PROCESS (a
 # `OnceLock` in src/lib.rs), and every boot first calls `reap_stale()`, which
 # force-removes every container carrying the crate's own label (`fjo-itest` or
@@ -85,7 +85,7 @@ test-group = 'forge-container'
 [test-groups]
 # Four forge containers at a time, Forgejo and Gitea together.
 #
-# This used to be 1, and had to be: `reap_stale()` in crates/itest/forgejo swept
+# This used to be 1, and had to be: `reap_stale()` in crates/itest swept
 # every container carrying the `fjo-itest` label, so under nextest's
 # process-per-test model each new boot deleted the server a running test was
 # talking to — 11+ live containers and 8 failures, measured.
