@@ -29,7 +29,7 @@ Where the two forges differ, the shared source says so with `#[cfg(feature = "fo
 
 This is the story for layers 1 through 3 — everything downstream of the generator. Layer 0 has no generator to be downstream of; its own coverage story is next.
 
-The generator (`cargo xtask codegen`) reads `spec/forgejo/forgejo-v17.0.1.json` — a de-templated, key-sorted copy of Forgejo's Swagger 2.0 document, vendored at git tag `v17.0.1` — and emits four things:
+The generator (`cargo xtask codegen`) reads `spec/forgejo/forgejo-v17.0.2.json` — a de-templated, key-sorted copy of Forgejo's Swagger 2.0 document, vendored at git tag `v17.0.2` — and emits four things:
 
 | Emitter | Output | Feeds |
 | --- | --- | --- |
@@ -44,13 +44,13 @@ Nobody writes 512 commands. Nobody has to.
 
 ## Layer 0 — `fjo web <path>`
 
-Forgejo has features with no REST API at all. Projects — the per-repository and per-organisation kanban boards — are the one that forced this layer into existence: the OpenAPI spec Forgejo serves has zero `project` paths on 16.0.5 and still none on 17.0.1, and the web routes that actually back the board UI reject an API token outright, answering `303 → /user/login` instead of `401`. Layers 1 through 3 all descend from the vendored spec — a generated client, a generated command tree, and porcelain hand-written on top of both — so none of them can reach a route the spec never mentions.
+Forgejo has features with no REST API at all. Projects — the per-repository and per-organisation kanban boards — are the one that forced this layer into existence: the OpenAPI spec Forgejo serves has zero `project` paths on 16.0.5 and still none on 17.0.2, and the web routes that actually back the board UI reject an API token outright, answering `303 → /user/login` instead of `401`. Layers 1 through 3 all descend from the vendored spec — a generated client, a generated command tree, and porcelain hand-written on top of both — so none of them can reach a route the spec never mentions.
 
 `fjo web <path>` requests the instance's web root instead of `/api/v1`: the same flags as `fjo api` (`-X`, `-f`, `-F`, `--input`, `-H`, `-i`), the same `{owner}`/`{repo}` substitution, the same `--json`/`--jq`/`--template` pipeline, but authenticated with a session cookie rather than a token, because the web routes only accept the former.
 
 This is a difference in kind, not degree, and it should be said plainly rather than softened: layers 1 through 3 are pinned to the vendored spec — the JSON file this repository vendors and diffs on every bump, named above. Layer 0 is pinned to Forgejo's *source* at the same tag — undocumented, unversioned web routes that no spec describes and that Forgejo is free to change in any release, including a patch release, without telling anyone. There is nothing to diff.
 
-That pin is nevertheless enforced, which is what makes it acceptable rather than reckless: the live integration suite boots `codeberg.org/forgejo/forgejo:17.0.1`, the same version this layer is written against, so a Forgejo release that changes a route or the board template turns the suite red before it reaches a user. This is the same mechanism in spirit as `ops_is_a_bijection_with_the_specs_operation_ids` enforcing the spec for layer 2 — coverage and correctness are test failures here too, not judgement calls — and the `coverage-check` ratchet refuses a new porcelain leaf, `fjo project` included, that was never actually driven against a real server.
+That pin is nevertheless enforced, which is what makes it acceptable rather than reckless: the live integration suite boots `codeberg.org/forgejo/forgejo:17.0.2`, the version of the vendored spec (this layer was written against 17.0.1), so a Forgejo release that changes a route or the board template turns the suite red before it reaches a user. This is the same mechanism in spirit as `ops_is_a_bijection_with_the_specs_operation_ids` enforcing the spec for layer 2 — coverage and correctness are test failures here too, not judgement calls — and the `coverage-check` ratchet refuses a new porcelain leaf, `fjo project` included, that was never actually driven against a real server.
 
 ```bash
 fjo web POST AtvikSecurity/VulnCorp/projects/3/12/move --input cards.json
@@ -178,10 +178,10 @@ This is the property the layering exists to buy, and it is worth being concrete 
 
 ### `fjo admin badge` — the API has no badge route
 
-`spec/forgejo/forgejo-v17.0.1.json` contains the string `badge` zero times:
+`spec/forgejo/forgejo-v17.0.2.json` contains the string `badge` zero times:
 
 ```console
-$ grep -c badge spec/forgejo/forgejo-v17.0.1.json
+$ grep -c badge spec/forgejo/forgejo-v17.0.2.json
 0
 ```
 
