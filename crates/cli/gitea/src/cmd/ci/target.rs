@@ -1,12 +1,14 @@
-//! What `gea ci` is asked about, and the runs that answer it.
+//! What `fjo ci` is asked about, and the runs that answer it.
 //!
 //! # Every target is a commit
 //!
-//! `gea ci [TARGET]` accepts a pull request, a branch, a commit, or nothing ("where I am"), and
+//! `fjo ci [TARGET]` accepts a pull request, a branch, a commit, or nothing ("where I am"), and
 //! every one of them is reduced to **one full SHA** before a single run is listed. That is the
-//! point of the design, not an implementation detail: Gitea leaves `head_branch` empty on
-//! `pull_request` runs, so `run list --branch X` silently misses every run a pull request
-//! started, while `GET …/actions/runs?head_sha=<sha>` finds runs from every event alike.
+//! point of the design, not an implementation detail: neither forge files a `pull_request` run
+//! under its branch. Forgejo files it under the pull request (measured: `prettyref` reads `#12`,
+//! and `?ref=refs/heads/<branch>` finds only the branch's `push` runs) and Gitea leaves its
+//! `head_branch` empty, so listing runs by ref or branch silently misses every run a pull
+//! request started, while `GET …/actions/runs?head_sha=<sha>` finds runs from every event alike.
 //!
 //! | you type | kind | the SHA is |
 //! | --- | --- | --- |
@@ -31,15 +33,18 @@
 //! unpushed work gets merged untested.
 
 use forge_client::{Api, query};
+#[cfg(feature = "gitea")]
 use forge_core::context::RepoSource;
 use forge_core::context::git::GitCtx;
 use forge_core::error::{Error, ErrorKind, Result};
 use forge_core::types::RepoSlug;
-use forge_model::{ActionWorkflowRun, PullRequest};
+use forge_model::PullRequest;
 use futures::StreamExt;
 
+use super::{Run, workflow_of};
 use crate::cmd::pr::common;
-use crate::cmd::run::{is_finished, workflow_file};
+#[cfg(feature = "gitea")]
+use crate::cmd::run::is_finished;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -55,13 +60,14 @@ const OPEN_PR_SCAN: usize = 200;
 /// how a pathological one is paged.
 const RUNS_PAGE_SIZE: i32 = 50;
 
-/// How many pages of runs a commit's run listing reads before giving up.
+/// How many pages of runs a commit's run listing reads before giving up. Gitea only.
 ///
 /// A commit has a handful of runs, so a server that honours `head_sha` answers in one page. The
 /// cap is for one that ignores the filter and answers with every run in the repository: without
-/// it, every `gea ci` — and every poll of `gea ci watch` — would page the repository's entire
+/// it, every `ci` — and every poll of `ci watch` — would page the repository's entire
 /// history to keep the few runs that match. Hitting the cap is reported, since the list may then
 /// be incomplete.
+#[cfg(feature = "gitea")]
 const RUNS_SCAN_PAGES: i32 = 10;
 
 /// What the user asked about, before any request.
@@ -131,12 +137,12 @@ pub(crate) struct Resolved {
     pub sha: String,
     /// For humans: `PR #2626 (renovate/zip-9.x)`, `branch main`, `commit f36d1a7`.
     pub label: String,
-    /// What to put after `gea ci <verb>` in a hint so it resolves to the same thing: the target
+    /// What to put after `fjo ci <verb>` in a hint so it resolves to the same thing: the target
     /// as the user gave it, or `None` for "here", which must stay implicit.
     pub selector: Option<String>,
 }
 
-/// Resolve the optional positional of a `gea ci` subcommand.
+/// Resolve the optional positional of a `fjo ci` subcommand.
 ///
 /// Errors: a pull request, branch or commit that does not exist is `ResourceNotFound` (exit 5);
 /// no positional outside a checkout is a usage error naming the positional.
@@ -168,7 +174,10 @@ pub(crate) async fn resolve_target(
         }
         Target::Commit(c) => {
             let ctx = rt.repo(globals)?;
+            #[cfg(feature = "forgejo")]
+            let local = Some(rt.git());
             // The checkout's objects only say anything about the checkout's repository.
+            #[cfg(feature = "gitea")]
             let local = from_checkout(&ctx.source).then(|| rt.git());
             resolve_commit(local, api, &ctx.slug, &c).await
         }
@@ -219,11 +228,12 @@ async fn resolve_branch(
     Ok(Resolved { slug: slug.clone(), label: format!("branch {branch}"), sha, selector })
 }
 
-/// The newest open pull request whose head is `branch` **in this repository**, when there is one.
+/// The newest open pull request whose head is `branch`, when there is one.
 ///
-/// A fork's pull request is never "the branch's pull request": a fork opening a PR from its own
-/// `main` has a head labelled `main` too, and matching on the name alone made `gea ci main` report
-/// the fork's commit as the base repository's `main`. See [`head_is_base_repo`].
+/// On Gitea, only one whose head is **in this repository**. A fork's pull request is never "the
+/// branch's pull request": a fork opening a PR from its own `main` has a head labelled `main`
+/// too, and matching on the name alone made `gea ci main` report the fork's commit as the base
+/// repository's `main`. See `head_is_base_repo`.
 async fn open_pr_for_branch(
     api: &Api,
     slug: &RepoSlug,
@@ -235,8 +245,11 @@ async fn open_pr_for_branch(
     let mut best: Option<PullRequest> = None;
     while let Some(item) = stream.next().await {
         let pr = item?;
+        #[cfg(feature = "gitea")]
+        if !head_is_base_repo(&pr, slug) {
+            continue;
+        }
         if common::head_matches(&pr, branch)
-            && head_is_base_repo(&pr, slug)
             && best.as_ref().is_none_or(|b| pr.number.get() > b.number.get())
         {
             best = Some(pr);
@@ -251,6 +264,7 @@ async fn open_pr_for_branch(
 /// otherwise the head repository's `full_name` against `slug`, case-insensitively as Gitea's names
 /// are. When neither is known the answer is no: the cost of a wrong no is only the "PR #N" in the
 /// label (the branch's tip is the same commit), while a wrong yes reports another repository's CI.
+#[cfg(feature = "gitea")]
 fn head_is_base_repo(pr: &PullRequest, slug: &RepoSlug) -> bool {
     let Some(head) = &pr.head else { return false };
     let base_id = pr.base.as_ref().map_or(0, |b| b.repo_id);
@@ -268,6 +282,7 @@ fn head_is_base_repo(pr: &PullRequest, slug: &RepoSlug) -> bool {
 ///
 /// `-R` and `$GEA_REPO` can name any repository; expanding a short SHA against the local clone
 /// of a different one finds the wrong commit (or one the named repository does not have).
+#[cfg(feature = "gitea")]
 fn from_checkout(source: &RepoSource) -> bool {
     matches!(source, RepoSource::Remote { .. } | RepoSource::GitConfig { .. })
 }
@@ -275,9 +290,10 @@ fn from_checkout(source: &RepoSource) -> bool {
 /// A commit, expanded to its full SHA.
 ///
 /// A full SHA is taken as it is: listing runs for it is the existence check, and an empty list
-/// is an honest answer. A short one is expanded locally when `git` is given — the repository is
-/// the checkout's — (no request), and through the API otherwise. A short SHA no commit has falls
-/// back to a branch of that name, for the `defaced` case the module docs describe.
+/// is an honest answer. A short one is expanded locally when `git` is given (no request), and
+/// through the API otherwise. Forgejo always gives it; Gitea only when the repository is the
+/// checkout's. A short SHA no commit has falls back to a branch of that name, for the `defaced`
+/// case the module docs describe.
 async fn resolve_commit(
     git: Option<&dyn GitCtx>,
     api: &Api,
@@ -315,18 +331,24 @@ async fn resolve_commit(
 /// happily resolve a tree or a blob. A local miss is not final — the commit may simply not have
 /// been fetched — so it falls through to the server rather than failing.
 ///
-/// Both answers must **start with what was typed**. `rev-parse` (and the server's commit lookup)
-/// resolve ref names too, so a hex-looking branch `deadbeef` would otherwise come back as that
-/// branch's tip — locally, possibly an unpushed one — labelled "commit deadbeef". A result that
-/// is not a prefix match is not this commit; the caller then tries the branch.
+/// On Gitea both answers must **start with what was typed**. `rev-parse` (and the server's commit
+/// lookup) resolve ref names too, so a hex-looking branch `deadbeef` would otherwise come back as
+/// that branch's tip — locally, possibly an unpushed one — labelled "commit deadbeef". A result
+/// that is not a prefix match is not this commit; the caller then tries the branch. Forgejo takes
+/// any full SHA.
 async fn expand_sha(
     git: Option<&dyn GitCtx>,
     api: &Api,
     slug: &RepoSlug,
     short: &str,
 ) -> Result<String> {
+    #[cfg(feature = "forgejo")]
+    let expands = is_full_sha;
+    #[cfg(feature = "gitea")]
     let short = short.to_ascii_lowercase();
+    #[cfg(feature = "gitea")]
     let short = short.as_str();
+    #[cfg(feature = "gitea")]
     let expands = |full: &str| is_full_sha(full) && full.starts_with(short);
     if let Some(git) = git
         && git.git_dir()?.is_some()
@@ -421,6 +443,33 @@ fn is_missing(e: &Error) -> bool {
 
 // ------------------------------------------------------------------------------------- runs
 
+/// Every Actions run for one commit, all pages.
+///
+/// The server filters on `head_sha`; the result is filtered again here (on the run's
+/// `commit_sha`). Not redundancy for its own sake: an instance that does not know the parameter
+/// ignores it and answers with every run in the repository, and `fjo ci` would then report some
+/// other commit's red run as this one's.
+#[cfg(feature = "forgejo")]
+pub(crate) async fn runs_for_sha(api: &Api, slug: &RepoSlug, sha: &str) -> Result<Vec<Run>> {
+    let mut runs: Vec<Run> = Vec::new();
+    for page in 1.. {
+        let q = query::ListActionRunsQuery {
+            head_sha: Some(sha.to_owned()),
+            page: Some(page),
+            limit: Some(RUNS_PAGE_SIZE),
+            ..Default::default()
+        };
+        let resp = api.run().list(&slug.owner, &slug.name, &q).await?;
+        let got = resp.workflow_runs.len();
+        runs.extend(resp.workflow_runs);
+        if got == 0 || runs.len() as i64 >= resp.total_count {
+            break;
+        }
+    }
+    runs.retain(|r| r.commit_sha.eq_ignore_ascii_case(sha));
+    Ok(runs)
+}
+
 /// Every Actions run for one commit.
 ///
 /// The server filters on `head_sha`; the result is filtered again here. Not redundancy for its
@@ -428,11 +477,8 @@ fn is_missing(e: &Error) -> bool {
 /// in the repository, and `gea ci` would then report some other commit's red run as this one's.
 /// On such an instance the scan is bounded (see [`scan_runs_for_sha`]), and hitting the bound is
 /// said once on stderr rather than passed off as the complete list.
-pub(crate) async fn runs_for_sha(
-    api: &Api,
-    slug: &RepoSlug,
-    sha: &str,
-) -> Result<Vec<ActionWorkflowRun>> {
+#[cfg(feature = "gitea")]
+pub(crate) async fn runs_for_sha(api: &Api, slug: &RepoSlug, sha: &str) -> Result<Vec<Run>> {
     let scan = scan_runs_for_sha(api, slug, sha).await?;
     if scan.capped {
         support::warn(&format!(
@@ -445,9 +491,10 @@ pub(crate) async fn runs_for_sha(
 }
 
 /// What [`scan_runs_for_sha`] found, and whether it stopped at [`RUNS_SCAN_PAGES`].
+#[cfg(feature = "gitea")]
 #[derive(Debug)]
 struct RunScan {
-    runs: Vec<ActionWorkflowRun>,
+    runs: Vec<Run>,
     capped: bool,
 }
 
@@ -457,8 +504,9 @@ struct RunScan {
 /// once one has been seen (runs are listed newest first, so a commit's runs are contiguous enough
 /// that a page past them means they are over — this is what keeps a filter-ignoring server cheap
 /// in the common case of a recent commit); [`RUNS_SCAN_PAGES`] pages, reported as `capped`.
+#[cfg(feature = "gitea")]
 async fn scan_runs_for_sha(api: &Api, slug: &RepoSlug, sha: &str) -> Result<RunScan> {
-    let mut runs: Vec<ActionWorkflowRun> = Vec::new();
+    let mut runs: Vec<Run> = Vec::new();
     let mut listed: i64 = 0;
     for page in 1..=RUNS_SCAN_PAGES {
         let q = query::GetWorkflowRunsQuery {
@@ -482,22 +530,42 @@ async fn scan_runs_for_sha(api: &Api, slug: &RepoSlug, sha: &str) -> Result<RunS
     Ok(RunScan { runs, capped: true })
 }
 
-/// Where a run stands, in the order `gea ci` lists runs: what needs attention first.
+/// Where a run stands, in the order `fjo ci` lists runs: what needs attention first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum CiState {
-    /// Finished with `failure`, `cancelled` or `timed_out`.
+    /// Ended badly: `failure` or `cancelled` — and, on Gitea, `timed_out`.
     Failed,
-    /// Not finished: queued, waiting or in progress.
+    /// Not finished. Forgejo: `waiting`, `running`, `blocked`, `unknown`. Gitea: queued, waiting
+    /// or in progress.
     Pending,
-    /// Finished with `success` — or `skipped`, which blocks nothing and so counts as passing.
+    /// `success` — or `skipped`, which blocks nothing and so counts as passing.
     Passed,
-    /// Finished with a conclusion this build does not recognise.
+    /// A status (on Gitea, a conclusion) this build does not recognise.
     Other,
 }
 
 /// Classify one run. The exit-code mapping (`CiFailed`/`CiPending`) and the listing order both
 /// read this, so they cannot disagree about what "failed" means.
-pub(crate) fn ci_state(run: &ActionWorkflowRun) -> CiState {
+///
+/// Forgejo's `status` *is* the outcome — there is no `completed` + `conclusion` pair as on
+/// Gitea. And a run reads `failure` as soon as one job fails, while its other jobs may still be
+/// running (measured); that is the right answer here, because no later job can turn it green.
+#[cfg(feature = "forgejo")]
+pub(crate) fn ci_state(run: &Run) -> CiState {
+    match run.status.as_str() {
+        "failure" | "cancelled" => CiState::Failed,
+        "success" | "skipped" => CiState::Passed,
+        "waiting" | "running" | "blocked" | "unknown" => CiState::Pending,
+        _ => CiState::Other,
+    }
+}
+
+/// Classify one run. The exit-code mapping (`CiFailed`/`CiPending`) and the listing order both
+/// read this, so they cannot disagree about what "failed" means.
+///
+/// Gitea's `status` says whether the run has finished and its `conclusion` how.
+#[cfg(feature = "gitea")]
+pub(crate) fn ci_state(run: &Run) -> CiState {
     if !is_finished(&run.status) {
         return CiState::Pending;
     }
@@ -508,20 +576,33 @@ pub(crate) fn ci_state(run: &ActionWorkflowRun) -> CiState {
     }
 }
 
+/// What makes two runs runs of the same workflow: the workflow file and the event — and, on
+/// Gitea, the ref, which its `path` (`ci.yml@refs/heads/main`) carries after the file.
+#[cfg(feature = "forgejo")]
+fn workflow_key(run: &Run) -> (&str, &str) {
+    (&run.workflow_id, &run.event)
+}
+
+#[cfg(feature = "gitea")]
+fn workflow_key(run: &Run) -> (&str, &str) {
+    (&run.path, &run.event)
+}
+
 /// The newest run of each workflow, failed first.
 ///
 /// One commit collects several runs of the same workflow — a re-push of the same SHA, a manual
 /// re-trigger, a cancelled duplicate — and only the newest says anything about the commit now:
 /// reporting a superseded red run next to its green replacement is how a CI summary cries wolf.
-/// "Same workflow" is `(path, event)`, so a workflow that runs on both `push` and `pull_request`
-/// keeps one run of each; the highest id wins, ids being allocated in creation order.
+/// "Same workflow" is [`workflow_key`], so a workflow that runs on both `push` and
+/// `pull_request` keeps one run of each; the highest id wins, ids being allocated in creation
+/// order.
 ///
 /// Ordered failed → pending → passed → other, then by workflow file, so the line a reader needs
 /// is the first one.
-pub(crate) fn latest_per_workflow(runs: &[ActionWorkflowRun]) -> Vec<&ActionWorkflowRun> {
-    let mut latest: Vec<&ActionWorkflowRun> = Vec::new();
+pub(crate) fn latest_per_workflow(runs: &[Run]) -> Vec<&Run> {
+    let mut latest: Vec<&Run> = Vec::new();
     for run in runs {
-        match latest.iter_mut().find(|r| r.path == run.path && r.event == run.event) {
+        match latest.iter_mut().find(|r| workflow_key(r) == workflow_key(run)) {
             Some(slot) if slot.id.get() < run.id.get() => *slot = run,
             Some(_) => {}
             None => latest.push(run),
@@ -533,11 +614,11 @@ pub(crate) fn latest_per_workflow(runs: &[ActionWorkflowRun]) -> Vec<&ActionWork
 
 /// [`latest_per_workflow`]'s order, for `--all`, which skips the de-duplication but not the
 /// ordering.
-pub(crate) fn sort_for_display(runs: &mut [&ActionWorkflowRun]) {
+pub(crate) fn sort_for_display(runs: &mut [&Run]) {
     runs.sort_by(|a, b| {
-        (ci_state(a), workflow_file(&a.path), &a.event, std::cmp::Reverse(a.id.get())).cmp(&(
+        (ci_state(a), workflow_of(a), &a.event, std::cmp::Reverse(a.id.get())).cmp(&(
             ci_state(b),
-            workflow_file(&b.path),
+            workflow_of(b),
             &b.event,
             std::cmp::Reverse(b.id.get()),
         ))
@@ -555,6 +636,12 @@ mod tests {
 
     const SHA: &str = "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed";
     const OTHER: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// The field a run carries its commit in.
+    #[cfg(feature = "forgejo")]
+    const SHA_FIELD: &str = "commit_sha";
+    #[cfg(feature = "gitea")]
+    const SHA_FIELD: &str = "head_sha";
 
     fn slug() -> RepoSlug {
         RepoSlug::new("o", "r")
@@ -597,12 +684,21 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "forgejo")]
+    fn pr_json(number: i64, branch: &str, sha: &str) -> String {
+        format!(
+            r#"{{"number":{number},"state":"open","head":{{"ref":"{branch}","label":"{branch}","sha":"{sha}"}}}}"#
+        )
+    }
+
     /// A same-repository pull request, as Gitea sends it: base and head share a repository id.
+    #[cfg(feature = "gitea")]
     fn pr_json(number: i64, branch: &str, sha: &str) -> String {
         pr_json_from(number, branch, sha, 1)
     }
 
     /// A pull request whose head lives in the repository `head_repo_id` (the base is id 1).
+    #[cfg(feature = "gitea")]
     fn pr_json_from(number: i64, branch: &str, sha: &str, head_repo_id: i64) -> String {
         format!(
             r#"{{"number":{number},"state":"open","base":{{"ref":"main","repo_id":1}},"head":{{"ref":"{branch}","label":"{branch}","sha":"{sha}","repo_id":{head_repo_id}}}}}"#
@@ -642,6 +738,7 @@ mod tests {
 
     /// Bug this prevents: a fork's pull request from *its* `main` matched `gea ci main` by head
     /// name, so the base repository's `main` was reported as the fork's commit.
+    #[cfg(feature = "gitea")]
     #[tokio::test]
     async fn a_forks_pull_request_from_a_same_named_branch_is_not_the_branchs() {
         let list = format!("[{}]", pr_json_from(9, "main", OTHER, 2));
@@ -664,6 +761,7 @@ mod tests {
 
     /// The fork test's other half: without ids, the head repository's name decides, and it is
     /// compared case-insensitively as Gitea's names are.
+    #[cfg(feature = "gitea")]
     #[test]
     fn the_head_repository_is_matched_by_id_else_by_name() {
         let pr = |json: &str| serde_json::from_str::<PullRequest>(json).unwrap();
@@ -751,6 +849,7 @@ mod tests {
     /// Bug this prevents: `rev-parse deadbeef^{commit}` resolves a local *branch* named
     /// `deadbeef` to its (possibly unpushed) tip, which was then labelled "commit deadbeef". A
     /// result that does not start with the input is not that commit; the branch is tried instead.
+    #[cfg(feature = "gitea")]
     #[tokio::test]
     async fn a_local_expansion_that_is_not_a_prefix_match_is_a_branch_name() {
         let git =
@@ -775,6 +874,7 @@ mod tests {
 
     /// Bug this prevents: with `-R other/repo`, the short SHA was expanded against the local
     /// checkout — a different repository's objects.
+    #[cfg(feature = "gitea")]
     #[tokio::test]
     async fn a_repository_not_from_the_checkout_expands_on_the_server_only() {
         let git =
@@ -872,8 +972,21 @@ mod tests {
 
     // ------------------------------------------------------------------------------- runs
 
-    fn run(id: i64, path: &str, event: &str, status: &str, conclusion: &str) -> ActionWorkflowRun {
-        ActionWorkflowRun {
+    #[cfg(feature = "forgejo")]
+    fn run(id: i64, workflow: &str, event: &str, status: &str) -> Run {
+        Run {
+            id: RunId::new(id),
+            workflow_id: workflow.into(),
+            event: event.into(),
+            status: status.into(),
+            commit_sha: SHA.into(),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(feature = "gitea")]
+    fn run(id: i64, path: &str, event: &str, status: &str, conclusion: &str) -> Run {
+        Run {
             id: RunId::new(id),
             path: path.into(),
             event: event.into(),
@@ -896,10 +1009,10 @@ mod tests {
                 let page: i64 = c.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
                 let body = match page {
                     1 => format!(
-                        r#"{{"total_count":3,"workflow_runs":[{{"id":3,"head_sha":"{SHA}"}},{{"id":2,"head_sha":"{OTHER}"}}]}}"#
+                        r#"{{"total_count":3,"workflow_runs":[{{"id":3,"{SHA_FIELD}":"{SHA}"}},{{"id":2,"{SHA_FIELD}":"{OTHER}"}}]}}"#
                     ),
                     _ => format!(
-                        r#"{{"total_count":3,"workflow_runs":[{{"id":1,"head_sha":"{SHA}"}}]}}"#
+                        r#"{{"total_count":3,"workflow_runs":[{{"id":1,"{SHA_FIELD}":"{SHA}"}}]}}"#
                     ),
                 };
                 Canned::json(200, &body)
@@ -912,6 +1025,7 @@ mod tests {
     }
 
     /// A full page of runs, none of them for `SHA` — what a server ignoring `head_sha` sends.
+    #[cfg(feature = "gitea")]
     fn foreign_page(page: i64) -> String {
         let runs: Vec<String> = (0..RUNS_PAGE_SIZE as i64)
             .map(|i| format!(r#"{{"id":{},"head_sha":"{OTHER}"}}"#, 100_000 - page * 100 - i))
@@ -921,6 +1035,7 @@ mod tests {
 
     /// Bug this prevents: on a server that ignores `head_sha`, every `gea ci` (and every watch
     /// poll) paged the repository's entire history. The scan stops at the cap and says so.
+    #[cfg(feature = "gitea")]
     #[tokio::test]
     async fn a_server_ignoring_head_sha_is_scanned_up_to_the_cap() {
         let fake =
@@ -936,6 +1051,7 @@ mod tests {
 
     /// Runs are newest first, so once a commit's runs have been seen, a page without any means
     /// they are over — the common case on a filter-ignoring server costs a page or two, not ten.
+    #[cfg(feature = "gitea")]
     #[tokio::test]
     async fn the_scan_stops_at_the_first_page_without_a_match_after_one() {
         let fake = Arc::new(on_fn(
@@ -963,6 +1079,17 @@ mod tests {
     /// the run that replaced it, so a green commit reads as red.
     #[test]
     fn superseded_runs_are_dropped_and_the_rest_are_ordered_by_what_needs_attention() {
+        #[cfg(feature = "forgejo")]
+        let runs = vec![
+            run(10, "ci.yml", "push", "failure"),
+            run(14, "ci.yml", "push", "success"),
+            run(11, "release.yml", "push", "failure"),
+            run(12, "lint.yml", "push", "running"),
+            run(13, "ci.yml", "pull_request", "cancelled"),
+            run(15, "zz.yml", "push", "skipped"),
+            run(16, "aa.yml", "push", "neutral"),
+        ];
+        #[cfg(feature = "gitea")]
         let runs = vec![
             run(10, "ci.yml@refs/heads/main", "push", "completed", "failure"),
             run(14, "ci.yml@refs/heads/main", "push", "completed", "success"),
@@ -985,5 +1112,22 @@ mod tests {
                 (16, CiState::Other),
             ]
         );
+    }
+
+    /// Every status Forgejo documents lands in exactly one bucket. Bug this prevents: `waiting`
+    /// (no runner has it yet) or `blocked` (an unmet `needs:`) reading as passed, so `fjo ci`
+    /// exits 0 for CI that has not run.
+    #[cfg(feature = "forgejo")]
+    #[test]
+    fn every_forgejo_status_is_classified() {
+        let state = |s: &str| ci_state(&run(1, "ci.yml", "push", s));
+        assert_eq!(state("failure"), CiState::Failed);
+        assert_eq!(state("cancelled"), CiState::Failed);
+        for s in ["waiting", "running", "blocked", "unknown"] {
+            assert_eq!(state(s), CiState::Pending, "{s}");
+        }
+        assert_eq!(state("success"), CiState::Passed);
+        assert_eq!(state("skipped"), CiState::Passed);
+        assert_eq!(state("something-new"), CiState::Other);
     }
 }
