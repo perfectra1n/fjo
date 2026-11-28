@@ -55,13 +55,16 @@ use testcontainers::core::{ContainerPort, ExecCommand};
 use testcontainers::runners::SyncRunner;
 use testcontainers::{Container, GenericImage, ImageExt};
 
-/// The Forgejo release these tests — and the vendored specification — target.
+// The image is the one thing here a spec bump edits, so each forge's is in its own file:
+// bumping one forge's spec then touches no file the other tool's tests are built from.
 #[cfg(feature = "forgejo")]
-pub const FORGE_IMAGE: &str = "codeberg.org/forgejo/forgejo:17.0.2";
-
-/// The Gitea release these tests — and the vendored specification — target.
+#[path = "forgejo/image.rs"]
+mod image;
 #[cfg(feature = "gitea")]
-pub const FORGE_IMAGE: &str = "docker.io/gitea/gitea:28.4.0";
+#[path = "gitea/image.rs"]
+mod image;
+
+pub use image::FORGE_IMAGE;
 
 /// How long to wait for Forgejo to answer before giving up and explaining why.
 ///

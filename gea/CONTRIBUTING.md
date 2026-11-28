@@ -15,6 +15,8 @@ This directory (`gea/`) holds what is gea's alone and is not code: this file, th
 | Vendored spec and name lock | `spec/forgejo/` | `spec/gitea/` |
 | Generated crates | `crates/forgejo-model`, `crates/forgejo-client` | `crates/gitea-model`, `crates/gitea-client` |
 | Generator overrides | `crates/xtask/src/forgejo/overrides.toml` | `crates/xtask/src/gitea/overrides.toml` |
+| Verified spec counts (`EXPECTED_VERSION`) | `crates/xtask/src/forgejo/stats.rs` | `crates/xtask/src/gitea/stats.rs` |
+| Image the live tests boot (`FORGE_IMAGE`) | `crates/itest/src/forgejo/image.rs` | `crates/itest/src/gitea/image.rs` |
 | Runtime and layer-2 packages | `forgejo-core`, `fjo-raw` | `gitea-core`, `gea-raw` |
 | Live-test package | `fjo-itest`, `crates/itest/forgejo/Cargo.toml` | `gea-itest`, `crates/itest/gitea/Cargo.toml` |
 | Environment variables | `FJO_*` | `GEA_*` |

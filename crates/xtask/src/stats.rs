@@ -1,6 +1,7 @@
 //! `cargo xtask spec-stats` — a self-test of the spec loader.
 //!
-//! This is not a report. Every number below was established by independent inspection of
+//! This is not a report. Every expected number (they are in `forgejo/stats.rs` and
+//! `gitea/stats.rs`, one file per forge) was established by independent inspection of
 //! the vendored spec (Forgejo's at v16.0.4, Gitea's at v1.27.2) before any loader existed, and
 //! [`Stats::verify`] asserts the loader reproduces them. For Forgejo v17.0.1 they were
 //! re-derived by a separate counter that first reproduced every v16.0.5 figure exactly. **If
@@ -31,15 +32,21 @@
 use std::collections::BTreeMap;
 
 use crate::Result;
-use crate::forge::{FORGE, XTASK_SRC};
+use crate::forge::{FORGE, STATS_PATH};
 use crate::swagger::{ParamIn, Spec};
 
-/// The version these expectations were verified against.
+// Everything a spec bump edits is in the forge's own file, so that a bump of one forge's spec
+// touches no file the other tool is built from: `forgejo/stats.rs` or `gitea/stats.rs`, next
+// to that forge's `overrides.toml`.
 #[cfg(feature = "forgejo")]
-pub const EXPECTED_VERSION: &str = "17.0.2";
-/// The version these expectations were verified against.
+#[path = "forgejo/stats.rs"]
+mod expected;
 #[cfg(feature = "gitea")]
-pub const EXPECTED_VERSION: &str = "28.4.0";
+#[path = "gitea/stats.rs"]
+mod expected;
+
+use expected::EXPECTED;
+pub use expected::EXPECTED_VERSION;
 
 pub struct Stats {
     pub paths: usize,
@@ -79,67 +86,6 @@ struct Expected {
     polymorphism: usize,
     tag_counts: &'static [(&'static str, usize)],
 }
-
-/// Forgejo, [`EXPECTED_VERSION`].
-#[cfg(feature = "forgejo")]
-const EXPECTED: Expected = Expected {
-    paths: 331,
-    operations: 512,
-    definitions: 248,
-    tags: 10,
-    path_params: 960,
-    query_params: 386,
-    body_params: 126,
-    form_data_params: 4,
-    enum_properties: 17,
-    date_time_props: 96,
-    int64_props: 172,
-    uint64_props: 2,
-    defs_with_required: 38,
-    polymorphism: 0,
-    tag_counts: &[
-        ("activitypub", 11),
-        ("admin", 51),
-        ("issue", 69),
-        ("miscellaneous", 14),
-        ("notification", 7),
-        ("organization", 69),
-        ("package", 6),
-        ("repository", 201),
-        ("settings", 4),
-        ("user", 81),
-    ],
-};
-
-/// Gitea, [`EXPECTED_VERSION`].
-#[cfg(feature = "gitea")]
-const EXPECTED: Expected = Expected {
-    paths: 342,
-    operations: 537,
-    definitions: 225,
-    tags: 9,
-    path_params: 1091,
-    query_params: 443,
-    body_params: 140,
-    form_data_params: 3,
-    enum_properties: 42,
-    date_time_props: 105,
-    int64_props: 179,
-    uint64_props: 2,
-    defs_with_required: 44,
-    polymorphism: 0,
-    tag_counts: &[
-        ("admin", 33),
-        ("issue", 72),
-        ("miscellaneous", 14),
-        ("notification", 7),
-        ("organization", 83),
-        ("package", 9),
-        ("repository", 222),
-        ("settings", 4),
-        ("user", 93),
-    ],
-};
 
 impl Stats {
     pub fn compute(spec: &Spec) -> Self {
@@ -257,7 +203,7 @@ impl Stats {
     pub fn verify(&self, version: &str) -> Result<()> {
         if version != EXPECTED_VERSION {
             bail!(
-                "the verified counts in {XTASK_SRC}/stats.rs are for {FORGE} \
+                "the verified counts in {STATS_PATH} are for {FORGE} \
                  {EXPECTED_VERSION}, but the vendored spec is {version}.\n  \
                  Inspect the new specification and update the expected counts there before \
                  continuing."
@@ -327,25 +273,7 @@ fn row(cells: &[(&str, usize)]) -> String {
 mod tests {
     use super::*;
 
-    /// The layout the milestone specifies, verbatim. A test rather than a comment because the
-    /// column widths are the sort of thing a well-meaning cleanup silently reflows.
-    #[cfg(feature = "forgejo")]
-    const GOLDEN: &str = "\
-paths                331      operations         512      definitions        248
-tags                  10      path params        960      query params       386
-body params          126      formData params      4      enum properties     17
-date-time props       96      int64 props        172      uint64 props         2
-defs with required    38      allOf/oneOf/anyOf/not/discriminator   0
-";
-
-    #[cfg(feature = "gitea")]
-    const GOLDEN: &str = "\
-paths                342      operations         537      definitions        225
-tags                   9      path params       1091      query params       443
-body params          140      formData params      3      enum properties     42
-date-time props      105      int64 props        179      uint64 props         2
-defs with required    44      allOf/oneOf/anyOf/not/discriminator   0
-";
+    use super::expected::GOLDEN;
 
     fn known_good() -> Stats {
         Stats {

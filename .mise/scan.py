@@ -72,6 +72,10 @@ def walk():
         crates/<crate>/src, crates/<crate>/tests      shared by both forges
         crates/<crate>/<forge>/                       one forge's package: a
                                                       manifest and no source
+        crates/<crate>/src/<forge>/                   one forge's values inside a
+                                                      shared crate (xtask's verified
+                                                      spec counts, itest's image),
+                                                      included by a cfg'd `#[path]`
 
     Only the OTHER forge's private directories are pruned, so a shared
     directory is walked for both forges. Callers may still edit `dirs` in place.
@@ -81,7 +85,7 @@ def walk():
         depth = 0 if base == CRATES else os.path.relpath(base, CRATES).count(os.sep) + 1
         if depth == 0:
             dirs[:] = [d for d in dirs if not d.startswith(other + "-")]
-        elif depth == 1:
+        elif depth == 1 or (depth == 2 and os.path.basename(base) == "src"):
             dirs[:] = [d for d in dirs if d != other]
         yield base, dirs, files
 

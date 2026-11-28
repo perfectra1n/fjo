@@ -23,8 +23,8 @@
 //!
 //! Anything that differs by more than a name — an upstream URL, a lowering rule, the verified
 //! spec counts — is `#[cfg(feature = "forgejo")]` / `#[cfg(feature = "gitea")]` at the place it
-//! differs, not a value here. The per-forge `overrides.toml` lives in `forgejo/` and `gitea/`
-//! next to this file.
+//! differs, not a value here. The per-forge `overrides.toml` and `stats.rs` (the verified spec
+//! counts) live in `forgejo/` and `gitea/` next to this file.
 
 #[cfg(feature = "forgejo")]
 #[macro_use]
@@ -130,6 +130,8 @@ pub const XTASK: &str = xtask!();
 pub const XTASK_SRC: &str = xtask_src!();
 /// The per-forge overrides file, workspace-relative.
 pub const OVERRIDES_PATH: &str = concat!(xtask_src!(), "/", forge_lower!(), "/overrides.toml");
+/// The per-forge verified spec counts (`stats::EXPECTED`), workspace-relative.
+pub const STATS_PATH: &str = concat!(xtask_src!(), "/", forge_lower!(), "/stats.rs");
 
 #[cfg(test)]
 mod tests {
@@ -156,5 +158,6 @@ mod tests {
         let root = crate::workspace_root();
         assert!(root.join(XTASK_SRC).join("main.rs").is_file(), "{XTASK_SRC}");
         assert!(root.join(OVERRIDES_PATH).is_file(), "{OVERRIDES_PATH}");
+        assert!(root.join(STATS_PATH).is_file(), "{STATS_PATH}");
     }
 }
