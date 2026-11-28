@@ -1,7 +1,8 @@
 {
   "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
   "release-type": "simple",
-  "pull-request-title-pattern": "chore(release):${component} ${version}",
+  "pull-request-title-pattern": "release:${component} ${version}",
+  "group-pull-request-title-pattern": "chore(release):${component} ${version}",
   "separate-pull-requests": true,
   "packages": {
     ".": {
@@ -17,7 +18,9 @@
         "crates/forge-raw/forgejo",
         "crates/cli/forgejo",
         "crates/itest/forgejo",
-        "crates/xtask/forgejo"
+        "crates/itest/src/forgejo",
+        "crates/xtask/forgejo",
+        "crates/xtask/src/forgejo"
       ],
       "extra-files": [
         {
@@ -86,6 +89,11 @@
     {
       "type": "deps",
       "section": "Dependencies"
+    },
+    {
+      "type": "release",
+      "section": "Releases",
+      "hidden": true
     }
   ]
 }

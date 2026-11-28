@@ -78,7 +78,7 @@ The other tool's build never sees the module, so `gea quota` does not exist and 
 
 Its snapshots land in the shared `snapshots/` directory beside the other tool's. Snapshot names are prefixed with the crate name (`fjo__...`, `gea__...`), so the two never collide; in `crates/cli/tests/`, where the prefix is the test file's name, give a snapshot that differs between the tools a per-tool name.
 
-Per-forge data that is not Rust lives under a directory named for the forge: `spec/forgejo/`, `spec/gitea/`, and the generator's `crates/xtask/src/forgejo/overrides.toml` and `crates/xtask/src/gitea/overrides.toml`.
+Per-forge data lives under a directory named for the forge: `spec/forgejo/` and `spec/gitea/`, and inside the shared crates `crates/xtask/src/<forge>/` (the generator's `overrides.toml`, and `stats.rs`, the verified counts for that forge's spec) and `crates/itest/src/<forge>/image.rs` (the image the integration tests boot). The two Rust files are pulled in by a cfg'd `#[path]` module. They are separate files for one reason: a spec bump edits them, and a commit releases only one tool when every file it touches is in that forge's own directories.
 
 ### Running things for one tool or both
 
@@ -92,7 +92,7 @@ Per-forge data that is not Rust lives under a directory named for the forge: `sp
 
 - **Each forge has its own generator command**: `cargo xtask` for Forgejo and `cargo xtask-gea` for Gitea (aliases in `.cargo/config.toml`). They are the same source built twice.
 - **With bare Cargo, name the package**: `cargo test -p fjo`, `cargo test -p gea`. A change to shared source is not done until both pass.
-- **They are released separately**, each by its own release-please configuration (`vX.Y.Z` for fjo, `gea-vX.Y.Z` for gea). A commit that touches only one forge's own directories (its spec, its generated crates, its package manifests, `gea/`) releases only that tool. A commit that touches shared source or a dependency releases both.
+- **They are released separately**, each by its own release-please configuration (`vX.Y.Z` for fjo, `gea-vX.Y.Z` for gea). A commit that touches only one forge's own directories (its spec, its generated crates, its package manifests, its `crates/xtask/src/<forge>/` and `crates/itest/src/<forge>/`, `gea/`) releases only that tool. A commit that touches anything else — shared source, a dependency, a root-level file — releases both. The comment at the top of [`release-please.yaml`](.github/workflows/release-please.yaml) has the exact rule.
 
 The rest of this file is written about fjo. It holds for gea with the names swapped: `cargo xtask` is `cargo xtask-gea`, `spec/forgejo/` is `spec/gitea/`, and a per-forge `mise run` task takes `FORGE=gitea`. [gea/CONTRIBUTING.md](gea/CONTRIBUTING.md) lists the Gitea side of each.
 
@@ -242,7 +242,7 @@ The issue names both refs in its title and leads with a table saying which side 
 
 A newer tag whose spec is identical to the vendored one is still a bump — `lock.toml`, the canonical file name and the itest image all carry the version — so that PR is labelled `spec-version-only` and says plainly that no operation, definition or field moved. Without that it looks alarming: the two specs differ by one line (`info.version`), but every generated file's `@generated` header names the spec it came from, so a few hundred files change by two header lines each. A PR that does change the API is labelled `spec-api-change`.
 
-`stats.rs` is where the automation stops. Its expected counts are the loader's independent self-test — *if the numbers disagree, the loader is wrong, not the expectations* — so CI must never write them from the loader's own output. On a real API change the PR body carries the new `spec-stats` table and a checklist item to transcribe it. The one exception is the version-only bump: the API did not change, so every count still holds and only `EXPECTED_VERSION` is stale. CI moves that single constant and then runs `cargo xtask spec-stats` **with** verification; the job fails if it does not agree, which is what keeps the oracle honest.
+`crates/xtask/src/forgejo/stats.rs` is where the automation stops. Its expected counts are the loader's independent self-test — *if the numbers disagree, the loader is wrong, not the expectations* — so CI must never write them from the loader's own output. On a real API change the PR body carries the new `spec-stats` table and a checklist item to transcribe it. The one exception is the version-only bump: the API did not change, so every count still holds and only `EXPECTED_VERSION` is stale. CI moves that single constant and then runs `cargo xtask spec-stats` **with** verification; the job fails if it does not agree, which is what keeps the oracle honest.
 
 A `SPEC_BOT_TOKEN` repository secret (a fine-grained PAT with contents and pull-requests write) makes CI run on the bot's PR; without it, GitHub's rule that `GITHUB_TOKEN` cannot trigger workflows means the PR needs a close/reopen or a push first.
 
@@ -297,7 +297,7 @@ The budget job exists because layer 2 holds 512 commands. They are built lazily 
 
 Releases are cut by release-please, which reads commit subjects. A commit that is not `type(scope): subject` is invisible to it — no changelog line, and if it is the only commit since the last release, no release at all. This fails silently, which is the whole trap: nothing errors, the release PR simply never appears.
 
-Merging to `main` opens (or updates) a `chore(release): x.y.z` pull request holding the version bump and the `CHANGELOG.md` entry. Merging *that* tags the commit and creates the GitHub Release; `release.yaml` then builds the five archives and attaches them.
+Merging to `main` opens (or updates) a `release: x.y.z` pull request (`release: gea x.y.z` for gea) holding the version bump and the `CHANGELOG.md` entry. Merging *that* tags the commit and creates the GitHub Release; `release.yaml` then builds the five archives and attaches them.
 
 Two details are worth knowing before they surprise you.
 

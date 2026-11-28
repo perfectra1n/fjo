@@ -1,7 +1,8 @@
 {
   "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
   "release-type": "simple",
-  "pull-request-title-pattern": "chore(release):${component} ${version}",
+  "pull-request-title-pattern": "release:${component} ${version}",
+  "group-pull-request-title-pattern": "chore(release):${component} ${version}",
   "separate-pull-requests": true,
   "packages": {
     ".": {
@@ -16,7 +17,9 @@
         "crates/forge-raw/gitea",
         "crates/cli/gitea",
         "crates/itest/gitea",
-        "crates/xtask/gitea"
+        "crates/itest/src/gitea",
+        "crates/xtask/gitea",
+        "crates/xtask/src/gitea"
       ],
       "extra-files": [
         {
@@ -85,6 +88,11 @@
     {
       "type": "deps",
       "section": "Dependencies"
+    },
+    {
+      "type": "release",
+      "section": "Releases",
+      "hidden": true
     }
   ]
 }
