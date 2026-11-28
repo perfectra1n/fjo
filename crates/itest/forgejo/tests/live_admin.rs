@@ -1,10 +1,22 @@
 //! `fjo admin` against a real Forgejo.
 //!
+//! On Forgejo:
+//!
 //! Instance administration is the group where a `FakeTransport` proves the least. Almost every
 //! command here is a single call, so a mock confirms only that we built the URL we meant to
 //! build — never that Forgejo routes it, never that it enforces the rule we think it enforces,
 //! and never that the side effect actually happened. Three classes of failure live here and
 //! none of them are reachable without a server:
+//!
+//! On Gitea:
+//!
+//! Instance administration is the group where a `FakeTransport` proves the least. Almost every
+//! command here is a single call, so a mock confirms only that we built the URL we meant to
+//! build — never that Gitea routes it, never that it enforces the rule we think it enforces,
+//! and never that the side effect actually happened. Two classes of failure live here and
+//! none of them are reachable without a server:
+//!
+//! On Forgejo:
 //!
 //! * **Bodies the server reinterprets.** `POST /admin/quota/groups` takes whole rule
 //!   *definitions*, so `fjo` has to send a limit for a rule the user named by `--rule` and sends
@@ -19,12 +31,23 @@
 //!   the same set — see [`a_webhook_survives_a_round_trip_but_never_reaches_the_admin_listing`].
 //!   Only the server knows that.
 //!
+//! On Gitea:
+//!
+//! * **Server-side rules with no client-side shadow.** "An account that still owns repositories cannot be deleted without `--purge`", and
+//!   "`read:admin` reads but does not write" are all decided by Gitea. A mock decides them
+//!   for us, which is the opposite of a test.
+//! * **Asymmetric endpoint pairs.** `POST /admin/hooks` and `GET /admin/hooks` do not describe
+//!   the same set — see [`a_webhook_survives_a_round_trip_but_never_reaches_the_admin_listing`].
+//!   Only the server knows that.
+//!
 //! # Sharing one instance with eight other test binaries
 //!
 //! Everything here is instance-wide by nature, so no assertion counts rows. Each test names its
 //! own account, organization, repository or runner via [`fjo_itest::Instance::unique_repo_name`]
 //! and asserts on *that* name being present or absent. A test that asserted "there are three
 //! organizations" would fail the moment another file created one.
+//!
+//! On Forgejo:
 //!
 //! Two things here are genuinely instance-wide. `admin cron run` runs a task chosen so that
 //! sharing is safe — see [`running_the_update_checker_advances_its_execution_count`]. Quota
@@ -33,8 +56,20 @@
 //! are throwaways; the harness admin, which every other test binary acts as, is never put into
 //! a group. Rules and groups clean themselves up through [`QuotaRule`] and [`QuotaGroup`] even
 //! when an assertion panics.
+//!
+//! On Gitea:
+//!
+//! One thing here is genuinely instance-wide: `admin cron run` runs a task chosen so that sharing
+//! is safe — see [`running_the_update_checker_advances_its_execution_count`].
 
-use fjo_itest::{Instance, TestRepo, cover, instance_or_skip};
+#[cfg(feature = "forgejo")]
+use fjo_itest as itest;
+use forge_core::identity::{FORGE, TOOL};
+use forge_core::{forge_lower, tool};
+#[cfg(feature = "gitea")]
+use gea_itest as itest;
+
+use itest::{Instance, TestRepo, cover, instance_or_skip};
 
 // --------------------------------------------------------------------------------- fixtures
 
@@ -55,7 +90,7 @@ impl<'a> TempUser<'a> {
             "POST",
             "admin/users",
             Some(&format!(
-                r#"{{"username":"{name}","email":"{name}@example.invalid","password":"fjo-itest-admin-pass-1","must_change_password":false}}"#
+                r#"{{"username":"{name}","email":"{name}@example.invalid","password":"{TOOL}-itest-admin-pass-1","must_change_password":false}}"#
             )),
         );
         assert!(
@@ -90,7 +125,11 @@ impl Drop for TempUser<'_> {
 /// constant would fail whichever ran second — and only when run in parallel, which is the worst
 /// possible shape for a flake. Generated once with `ssh-keygen -t ed25519`; the private halves
 /// were discarded because nothing here ever authenticates with them.
-const SSH_KEY_ADMIN_CREATE: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILh+AqIc4PQsBzxA8nLc7jCM3wrIOPXQOchTZOx89Oqn fjo-itest-admin-1@example.invalid";
+const SSH_KEY_ADMIN_CREATE: &str = concat!(
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILh+AqIc4PQsBzxA8nLc7jCM3wrIOPXQOchTZOx89Oqn ",
+    tool!(),
+    "-itest-admin-1@example.invalid"
+);
 
 /// Read one account's SSH keys out of band.
 fn keys_of(inst: &Instance, user: &str) -> serde_json::Value {
@@ -123,7 +162,7 @@ fn creating_an_account_and_editing_it_changes_exactly_the_settings_named() {
     let name = inst.unique_repo_name("adm-crud");
     let email = format!("{name}@example.invalid");
 
-    inst.fjo([
+    inst.cli([
         "admin",
         "user",
         "create",
@@ -131,12 +170,12 @@ fn creating_an_account_and_editing_it_changes_exactly_the_settings_named() {
         "--email",
         &email,
         "--password",
-        "fjo-itest-admin-pass-1",
+        concat!(tool!(), "-itest-admin-pass-1"),
         "--no-must-change-password",
         "--full-name",
         "Before The Edit",
     ])
-    .assert_ok("fjo admin user create");
+    .assert_ok(concat!(tool!(), " admin user create"));
 
     let (code, before) = inst.api("GET", &format!("users/{name}"), None);
     assert_eq!(code, 200, "the account should exist after create: {before}");
@@ -150,8 +189,8 @@ fn creating_an_account_and_editing_it_changes_exactly_the_settings_named() {
     // The account has to be findable through the command as well as through the API, and
     // `--paginate` is load-bearing: other test binaries create accounts on this same instance,
     // so a new login can easily land past the first page of a default listing.
-    let listed = inst.fjo(["admin", "user", "list", "--paginate", "--json", "login"]);
-    listed.assert_ok("fjo admin user list");
+    let listed = inst.cli(["admin", "user", "list", "--paginate", "--json", "login"]);
+    listed.assert_ok(concat!(tool!(), " admin user list"));
     let logins: Vec<String> = listed
         .json()
         .as_array()
@@ -161,7 +200,7 @@ fn creating_an_account_and_editing_it_changes_exactly_the_settings_named() {
         .collect();
     assert!(logins.contains(&name), "admin user list did not include {name}: {logins:?}");
 
-    inst.fjo([
+    inst.cli([
         "admin",
         "user",
         "edit",
@@ -173,7 +212,7 @@ fn creating_an_account_and_editing_it_changes_exactly_the_settings_named() {
         "--max-repo-creation",
         "7",
     ])
-    .assert_ok("fjo admin user edit");
+    .assert_ok(concat!(tool!(), " admin user edit"));
 
     let (code, after) = inst.api("GET", &format!("users/{name}"), None);
     assert_eq!(code, 200, "{after}");
@@ -187,7 +226,8 @@ fn creating_an_account_and_editing_it_changes_exactly_the_settings_named() {
     assert_eq!(after["is_admin"], false, "an unnamed setting was rewritten by the edit");
     assert_eq!(after["email"], email.as_str(), "an unnamed setting was rewritten by the edit");
 
-    inst.fjo(["admin", "user", "delete", &name, "--yes"]).assert_ok("fjo admin user delete");
+    inst.cli(["admin", "user", "delete", &name, "--yes"])
+        .assert_ok(concat!(tool!(), " admin user delete"));
 
     let (code, body) = inst.api("GET", &format!("users/{name}"), None);
     assert_eq!(code, 404, "the account should be gone after delete: HTTP {code}: {body}");
@@ -214,7 +254,7 @@ fn deleting_an_account_that_still_owns_a_repository_is_refused_until_purge() {
     let owner = TempUser::create(inst, "adm-owner");
     let repo = inst.unique_repo_name("adm-owned");
 
-    inst.fjo([
+    inst.cli([
         "admin",
         "repo",
         "create",
@@ -225,7 +265,7 @@ fn deleting_an_account_that_still_owns_a_repository_is_refused_until_purge() {
         "-d",
         "owned by somebody else",
     ])
-    .assert_ok("fjo admin repo create");
+    .assert_ok(concat!(tool!(), " admin repo create"));
 
     // Ownership is the whole point of this endpoint and it is decided by the server, so it is
     // read back rather than inferred from the exit code.
@@ -239,8 +279,8 @@ fn deleting_an_account_that_still_owns_a_repository_is_refused_until_purge() {
     // Scoped by name rather than by owner: `admin repo list --owner` filters client-side over
     // `/repos/search`, whose `q` matches repository *names*, so it finds nothing for an owner
     // whose name is not part of the repository's. `--query` is the filter that works.
-    let listed = inst.fjo(["admin", "repo", "list", "--query", &repo, "--json", "full_name"]);
-    listed.assert_ok("fjo admin repo list --query");
+    let listed = inst.cli(["admin", "repo", "list", "--query", &repo, "--json", "full_name"]);
+    listed.assert_ok(concat!(tool!(), " admin repo list --query"));
     let names: Vec<String> = listed
         .json()
         .as_array()
@@ -253,7 +293,7 @@ fn deleting_an_account_that_still_owns_a_repository_is_refused_until_purge() {
         "admin repo list --query did not find {repo}: {names:?}"
     );
 
-    let refused = inst.fjo(["admin", "user", "delete", &owner.name, "--yes"]);
+    let refused = inst.cli(["admin", "user", "delete", &owner.name, "--yes"]);
     assert!(!refused.ok(), "deleting a repository owner should be refused:\n{}", refused.stderr);
     // fjo's own rendering of the class of failure, not the server's sentence — the wording of
     // "user still has ownership of repositories" is Forgejo's to change.
@@ -263,8 +303,8 @@ fn deleting_an_account_that_still_owns_a_repository_is_refused_until_purge() {
     assert_eq!(code, 200, "a refused delete must leave the account intact: {still}");
     assert_eq!(still["login"], owner.name.as_str());
 
-    inst.fjo(["admin", "user", "delete", &owner.name, "--purge", "--yes"])
-        .assert_ok("fjo admin user delete --purge");
+    inst.cli(["admin", "user", "delete", &owner.name, "--purge", "--yes"])
+        .assert_ok(concat!(tool!(), " admin user delete --purge"));
 
     let (code, body) = owner.read();
     assert_eq!(code, 404, "--purge should have removed the account: HTTP {code}: {body}");
@@ -286,30 +326,34 @@ fn an_admin_added_ssh_key_lands_on_the_named_account_and_disappears_with_it() {
 
     let user = TempUser::create(inst, "adm-key");
 
-    let created = inst.fjo([
+    let created = inst.cli([
         "raw",
         "admin",
         "create-public-key",
         &user.name,
         "--title",
-        "fjo-itest-admin-key",
+        concat!(tool!(), "-itest-admin-key"),
         "--key",
         SSH_KEY_ADMIN_CREATE,
     ]);
-    created.assert_ok("fjo raw admin create-public-key");
+    created.assert_ok(concat!(tool!(), " raw admin create-public-key"));
     let key_id = created.json()["id"].as_i64().expect("the new key's id");
 
     let keys = keys_of(inst, &user.name);
     let listed = keys.as_array().expect("an array");
     assert_eq!(listed.len(), 1, "expected exactly one key on a fresh account: {keys}");
-    assert_eq!(listed[0]["title"], "fjo-itest-admin-key", "the title did not reach the server");
+    assert_eq!(
+        listed[0]["title"],
+        concat!(tool!(), "-itest-admin-key"),
+        "the title did not reach the server"
+    );
     assert_eq!(
         listed[0]["key"], SSH_KEY_ADMIN_CREATE,
         "the server stored different key material than we sent"
     );
 
-    inst.fjo(["raw", "admin", "delete-user-public-key", &user.name, &key_id.to_string()])
-        .assert_ok("fjo raw admin delete-user-public-key");
+    inst.cli(["raw", "admin", "delete-user-public-key", &user.name, &key_id.to_string()])
+        .assert_ok(concat!(tool!(), " raw admin delete-user-public-key"));
 
     let keys = keys_of(inst, &user.name);
     assert_eq!(
@@ -327,6 +371,7 @@ fn an_admin_added_ssh_key_lands_on_the_named_account_and_disappears_with_it() {
 /// The token's own listing is checked for the same reason `fjo` never prints one twice — the
 /// listing must show the last eight characters and **not** the secret, so an operator reading a
 /// list cannot accidentally leak a live credential.
+#[cfg(feature = "forgejo")]
 #[test]
 fn a_token_minted_for_another_account_authenticates_as_that_account() {
     let inst = instance_or_skip!();
@@ -339,7 +384,7 @@ fn a_token_minted_for_another_account_authenticates_as_that_account() {
     let user = TempUser::create(inst, "adm-tok");
     let token_name = "fjo-itest-minted";
 
-    let made = inst.fjo([
+    let made = inst.cli([
         "raw",
         "admin",
         "create-user-access-token",
@@ -360,7 +405,7 @@ fn a_token_minted_for_another_account_authenticates_as_that_account() {
     let who: serde_json::Value = serde_json::from_str(&who).expect("a user");
     assert_eq!(who["login"], user.name.as_str(), "the token authenticated as the wrong account");
 
-    let listed = inst.fjo(["raw", "admin", "list-user-access-tokens", &user.name]);
+    let listed = inst.cli(["raw", "admin", "list-user-access-tokens", &user.name]);
     listed.assert_ok("fjo raw admin list-user-access-tokens");
     let listed = listed.json();
     let rows = listed.as_array().expect("an array of tokens");
@@ -371,7 +416,7 @@ fn a_token_minted_for_another_account_authenticates_as_that_account() {
         "a token listing must never repeat the secret; only creation may show it: {listed}"
     );
 
-    inst.fjo(["raw", "admin", "delete-user-access-token", &user.name, token_name])
+    inst.cli(["raw", "admin", "delete-user-access-token", &user.name, token_name])
         .assert_ok("fjo raw admin delete-user-access-token");
 
     // Revocation has to actually revoke, which is again the server's call and not ours.
@@ -389,6 +434,7 @@ fn a_token_minted_for_another_account_authenticates_as_that_account() {
 ///
 /// The secondary address is added with the account's own token, because there is no admin route
 /// that adds one — `/user/emails` is self-service only.
+#[cfg(feature = "forgejo")]
 #[test]
 fn an_admin_can_remove_a_secondary_address_but_never_the_primary_one() {
     let inst = instance_or_skip!();
@@ -397,7 +443,7 @@ fn an_admin_can_remove_a_secondary_address_but_never_the_primary_one() {
     let user = TempUser::create(inst, "adm-mail");
     let secondary = format!("{}-alt@example.invalid", user.name);
 
-    let minted = inst.fjo([
+    let minted = inst.cli([
         "raw",
         "admin",
         "create-user-access-token",
@@ -417,7 +463,7 @@ fn an_admin_can_remove_a_secondary_address_but_never_the_primary_one() {
     );
     assert!((200..300).contains(&code), "could not add a secondary address: HTTP {code}: {body}");
 
-    let listed = inst.fjo(["raw", "admin", "list-user-emails", &user.name]);
+    let listed = inst.cli(["raw", "admin", "list-user-emails", &user.name]);
     listed.assert_ok("fjo raw admin list-user-emails");
     let addresses: Vec<String> = listed
         .json()
@@ -430,14 +476,14 @@ fn an_admin_can_remove_a_secondary_address_but_never_the_primary_one() {
     assert!(addresses.contains(&secondary), "the secondary address is missing: {addresses:?}");
 
     let refused =
-        inst.fjo(["raw", "admin", "delete-user-emails", &user.name, "--emails", &user.email()]);
+        inst.cli(["raw", "admin", "delete-user-emails", &user.name, "--emails", &user.email()]);
     assert!(!refused.ok(), "deleting a primary address should be refused:\n{}", refused.stderr);
     refused.assert_says("HTTP 422");
 
-    inst.fjo(["raw", "admin", "delete-user-emails", &user.name, "--emails", &secondary])
+    inst.cli(["raw", "admin", "delete-user-emails", &user.name, "--emails", &secondary])
         .assert_ok("fjo raw admin delete-user-emails on a secondary address");
 
-    let listed = inst.fjo(["raw", "admin", "list-user-emails", &user.name]);
+    let listed = inst.cli(["raw", "admin", "list-user-emails", &user.name]);
     listed.assert_ok("fjo raw admin list-user-emails after the deletion");
     let addresses: Vec<String> = listed
         .json()
@@ -471,8 +517,8 @@ fn searching_for_an_address_finds_the_account_that_owns_it_by_either_route() {
 
     let user = TempUser::create(inst, "adm-find");
 
-    let found = inst.fjo(["admin", "email", "search", &user.name, "--json", "email,username"]);
-    found.assert_ok("fjo admin email search <keyword>");
+    let found = inst.cli(["admin", "email", "search", &user.name, "--json", "email,username"]);
+    found.assert_ok(concat!(tool!(), " admin email search <keyword>"));
     let rows = found.json();
     let rows = rows.as_array().expect("an array of addresses");
     assert_eq!(rows.len(), 1, "a unique keyword should match one address: {rows:?}");
@@ -485,8 +531,8 @@ fn searching_for_an_address_finds_the_account_that_owns_it_by_either_route() {
 
     // No keyword: the other endpoint. `--paginate` because this lists every address on the
     // instance and other test binaries are adding accounts to it concurrently.
-    let all = inst.fjo(["admin", "email", "search", "--paginate", "--json", "email,username"]);
-    all.assert_ok("fjo admin email search with no keyword");
+    let all = inst.cli(["admin", "email", "search", "--paginate", "--json", "email,username"]);
+    all.assert_ok(concat!(tool!(), " admin email search with no keyword"));
     let owner = all
         .json()
         .as_array()
@@ -529,8 +575,8 @@ fn renaming_an_account_moves_it_rather_than_copying_it() {
     let id_before = before["id"].as_i64().expect("an account id");
 
     let renamed = format!("{}-moved", user.name);
-    inst.fjo(["raw", "admin", "rename-user", &user.name, "--new-username", &renamed])
-        .assert_ok("fjo raw admin rename-user");
+    inst.cli(["raw", "admin", "rename-user", &user.name, "--new-username", &renamed])
+        .assert_ok(concat!(tool!(), " raw admin rename-user"));
 
     let (code, body) = inst.api("GET", &format!("users/{renamed}"), None);
     assert_eq!(code, 200, "the account should answer at its new name: HTTP {code}: {body}");
@@ -557,8 +603,8 @@ fn renaming_an_account_moves_it_rather_than_copying_it() {
         "the redirect from the old login does not point at {renamed}:\n{headers}"
     );
 
-    let listed = inst.fjo(["raw", "admin", "search-users", "--paginate"]);
-    listed.assert_ok("fjo raw admin search-users");
+    let listed = inst.cli(["raw", "admin", "search-users", "--paginate"]);
+    listed.assert_ok(concat!(tool!(), " raw admin search-users"));
     let logins: Vec<String> = listed
         .json()
         .as_array()
@@ -594,7 +640,7 @@ fn an_organization_is_created_under_the_account_named_in_the_path() {
     let owner = TempUser::create(inst, "adm-orgown");
     let org = inst.unique_repo_name("adm-org");
 
-    inst.fjo([
+    inst.cli([
         "admin",
         "org",
         "create",
@@ -606,7 +652,7 @@ fn an_organization_is_created_under_the_account_named_in_the_path() {
         "--visibility",
         "limited",
     ])
-    .assert_ok("fjo admin org create");
+    .assert_ok(concat!(tool!(), " admin org create"));
 
     let (code, body) = inst.api("GET", &format!("orgs/{org}"), None);
     assert_eq!(code, 200, "the organization should exist: {body}");
@@ -627,8 +673,8 @@ fn an_organization_is_created_under_the_account_named_in_the_path() {
     );
 
     // `--paginate`: instance-wide, and other test binaries create organizations too.
-    let listed = inst.fjo(["admin", "org", "list", "--paginate", "--json", "username"]);
-    listed.assert_ok("fjo admin org list");
+    let listed = inst.cli(["admin", "org", "list", "--paginate", "--json", "username"]);
+    listed.assert_ok(concat!(tool!(), " admin org list"));
     let names: Vec<String> = listed
         .json()
         .as_array()
@@ -678,8 +724,8 @@ fn running_the_update_checker_advances_its_execution_count() {
     const TASK: &str = "update_checker";
 
     let runs = |inst: &Instance| -> i64 {
-        let listed = inst.fjo(["admin", "cron", "list", "--json", "name,exec_times"]);
-        listed.assert_ok("fjo admin cron list");
+        let listed = inst.cli(["admin", "cron", "list", "--json", "name,exec_times"]);
+        listed.assert_ok(concat!(tool!(), " admin cron list"));
         listed
             .json()
             .as_array()
@@ -692,7 +738,8 @@ fn running_the_update_checker_advances_its_execution_count() {
     };
 
     let before = runs(inst);
-    inst.fjo(["admin", "cron", "run", TASK, "--yes"]).assert_ok("fjo admin cron run");
+    inst.cli(["admin", "cron", "run", TASK, "--yes"])
+        .assert_ok(concat!(tool!(), " admin cron run"));
     let after = runs(inst);
 
     assert!(
@@ -718,15 +765,15 @@ fn cron_run_refuses_an_unknown_task_and_refuses_to_run_unconfirmed() {
     let inst = instance_or_skip!();
     cover!(porcelain: ["admin cron run"], hits: ["adminCronList"]);
 
-    let unknown = inst.fjo(["admin", "cron", "run", "no-such-task-at-all", "--yes"]);
-    unknown.assert_code(2, "fjo admin cron run with an unknown task");
+    let unknown = inst.cli(["admin", "cron", "run", "no-such-task-at-all", "--yes"]);
+    unknown.assert_code(2, concat!(tool!(), " admin cron run with an unknown task"));
     unknown.assert_says("no scheduled task");
     // The point of listing first: the message names what this instance actually has.
     unknown.assert_says("update_checker");
 
     // No `--yes`, and the test harness is not a terminal, so there is nowhere to confirm.
-    let unconfirmed = inst.fjo(["admin", "cron", "run", "update_checker"]);
-    unconfirmed.assert_code(2, "fjo admin cron run without --yes");
+    let unconfirmed = inst.cli(["admin", "cron", "run", "update_checker"]);
+    unconfirmed.assert_code(2, concat!(tool!(), " admin cron run without --yes"));
     unconfirmed.assert_says("--yes");
 }
 
@@ -740,14 +787,15 @@ fn cron_run_refuses_an_unknown_task_and_refuses_to_run_unconfirmed() {
 ///
 /// They agree today. If a future Forgejo splits them, this is the test that says so, which is
 /// worth more than either call in isolation.
+#[cfg(feature = "forgejo")]
 #[test]
 fn both_deprecated_registration_token_routes_hand_out_the_same_token() {
     let inst = instance_or_skip!();
     cover!(raw: ["adminGetRegistrationToken", "adminGetRunnerRegistrationToken"]);
 
-    let old = inst.fjo(["raw", "admin", "get-registration-token"]);
+    let old = inst.cli(["raw", "admin", "get-registration-token"]);
     old.assert_ok("fjo raw admin get-registration-token");
-    let new = inst.fjo(["raw", "admin", "get-runner-registration-token"]);
+    let new = inst.cli(["raw", "admin", "get-runner-registration-token"]);
     new.assert_ok("fjo raw admin get-runner-registration-token");
 
     let old = old.json()["token"].as_str().unwrap_or_default().to_owned();
@@ -773,6 +821,7 @@ fn both_deprecated_registration_token_routes_hand_out_the_same_token() {
 ///
 /// Counting is avoided throughout: other test binaries share this instance and may register
 /// runners of their own.
+#[cfg(feature = "forgejo")]
 #[test]
 fn a_registered_runner_is_listed_as_instance_scoped_until_it_is_deleted() {
     let inst = instance_or_skip!();
@@ -782,7 +831,7 @@ fn a_registered_runner_is_listed_as_instance_scoped_until_it_is_deleted() {
     );
 
     let name = inst.unique_repo_name("adm-runner");
-    let registered = inst.fjo([
+    let registered = inst.cli([
         "raw",
         "admin",
         "register-admin-runner",
@@ -799,7 +848,7 @@ fn a_registered_runner_is_listed_as_instance_scoped_until_it_is_deleted() {
         "registration returned no token, so no runner could ever use it: {registered}"
     );
 
-    let fetched = inst.fjo(["raw", "admin", "get-admin-runner", &id.to_string()]);
+    let fetched = inst.cli(["raw", "admin", "get-admin-runner", &id.to_string()]);
     fetched.assert_ok("fjo raw admin get-admin-runner");
     let fetched = fetched.json();
     assert_eq!(fetched["name"], name.as_str(), "the id names a different runner");
@@ -810,7 +859,7 @@ fn a_registered_runner_is_listed_as_instance_scoped_until_it_is_deleted() {
     assert_eq!(fetched["owner_id"], 0, "a global runner must not be owned by an account");
     assert_eq!(fetched["repo_id"], 0, "a global runner must not be bound to a repository");
 
-    let listed = inst.fjo(["admin", "runner", "list", "--json", "id,name,owner_id,repo_id"]);
+    let listed = inst.cli(["admin", "runner", "list", "--json", "id,name,owner_id,repo_id"]);
     listed.assert_ok("fjo admin runner list");
     let listed = listed.json();
     let mine = listed
@@ -822,7 +871,7 @@ fn a_registered_runner_is_listed_as_instance_scoped_until_it_is_deleted() {
     assert_eq!(mine["name"], name.as_str());
 
     // The derived column, checked on the human path where it is actually rendered.
-    let human = inst.fjo(["admin", "runner", "list", "--instance-only"]);
+    let human = inst.cli(["admin", "runner", "list", "--instance-only"]);
     human.assert_ok("fjo admin runner list --instance-only");
     let row = human.stdout.lines().find(|l| l.contains(&name)).unwrap_or_else(|| {
         panic!("runner {name} is missing from --instance-only:\n{}", human.stdout)
@@ -832,10 +881,79 @@ fn a_registered_runner_is_listed_as_instance_scoped_until_it_is_deleted() {
         "a runner with no owner and no repository must be scoped `instance`, got: {row}"
     );
 
-    inst.fjo(["admin", "runner", "delete", &id.to_string(), "--yes"])
+    inst.cli(["admin", "runner", "delete", &id.to_string(), "--yes"])
         .assert_ok("fjo admin runner delete");
 
-    let gone = inst.fjo(["raw", "admin", "get-admin-runner", &id.to_string()]);
+    let gone = inst.cli(["raw", "admin", "get-admin-runner", &id.to_string()]);
+    assert!(!gone.ok(), "the runner should be gone after delete:\n{}", gone.stdout);
+    gone.assert_says("HTTP 404");
+}
+
+// -------------------------------------------------------------------------------- runners
+
+/// A whole runner lifecycle without a runner process: the registration token is minted through
+/// the REST API and redeemed the way `act_runner register` would, so nothing has to connect.
+///
+/// The runner is looked up by id rather than the listing merely being non-empty — other test
+/// binaries share this instance and may register runners of their own, so counting is avoided
+/// throughout — and the `--status` filter, which `gea` applies itself because the endpoint has no
+/// such parameter, is checked against a runner whose status is known: registered, never seen,
+/// therefore `offline`.
+#[cfg(feature = "gitea")]
+#[test]
+fn a_registered_runner_is_listed_by_the_instance_until_it_is_deleted() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["admin runner list", "admin runner delete"],
+        hits: [
+            "adminCreateRunnerRegistrationToken", "getAdminRunner", "getAdminRunners",
+            "updateAdminRunner", "deleteAdminRunner",
+        ],
+    );
+
+    let name = inst.unique_repo_name("adm-runner");
+    let id = inst.register_runner("admin", &name, &["ubuntu-latest"]);
+
+    let fetched = inst.cli(["raw", "admin", "get-admin-runner", &id.to_string()]);
+    fetched.assert_ok("gea raw admin get-admin-runner");
+    let fetched = fetched.json();
+    assert_eq!(fetched["name"], name.as_str(), "the id names a different runner");
+
+    let listed = inst.cli(["admin", "runner", "list", "--json", "id,name,status"]);
+    listed.assert_ok("gea admin runner list");
+    let listed = listed.json();
+    let mine = listed
+        .as_array()
+        .expect("an array of runners")
+        .iter()
+        .find(|r| r["id"].as_i64() == Some(id))
+        .unwrap_or_else(|| panic!("runner {id} is missing from admin runner list: {listed}"));
+    assert_eq!(mine["name"], name.as_str());
+    assert_eq!(mine["status"], "offline", "a runner that never connected: {mine}");
+
+    let offline = inst.cli(["admin", "runner", "list", "--status", "offline"]);
+    offline.assert_ok("gea admin runner list --status offline");
+    assert!(offline.stdout.contains(&name), "{}", offline.stdout);
+    let online = inst.cli(["admin", "runner", "list", "--status", "online"]);
+    online.assert_ok("gea admin runner list --status online");
+    assert!(!online.stdout.contains(&name), "{}", online.stdout);
+
+    let disabled =
+        inst.cli(["raw", "admin", "update-admin-runner", &id.to_string(), "--disabled=true"]);
+    disabled.assert_ok("gea raw admin update-admin-runner --disabled=true");
+    assert_eq!(disabled.json()["disabled"], true, "the edit did not stick: {}", disabled.stdout);
+    let only_disabled = inst.cli(["admin", "runner", "list", "--disabled", "--json", "id"]);
+    only_disabled.assert_ok("gea admin runner list --disabled");
+    assert!(
+        only_disabled.json().as_array().is_some_and(|a| a.iter().any(|r| r["id"] == id)),
+        "the disabled runner is missing from --disabled: {}",
+        only_disabled.stdout
+    );
+
+    inst.cli(["admin", "runner", "delete", &id.to_string(), "--yes"])
+        .assert_ok("gea admin runner delete");
+
+    let gone = inst.cli(["raw", "admin", "get-admin-runner", &id.to_string()]);
     assert!(!gone.ok(), "the runner should be gone after delete:\n{}", gone.stdout);
     gone.assert_says("HTTP 404");
 }
@@ -869,13 +987,13 @@ fn adopting_a_directory_that_is_not_on_disk_is_refused_and_creates_nothing() {
     // See the doc comment: this exists so the repository root exists.
     let anchor = TestRepo::create(inst, "adm-adopt-anchor");
 
-    let listed = inst.fjo(["admin", "adopt", "list", "--paginate"]);
-    listed.assert_ok("fjo admin adopt list");
+    let listed = inst.cli(["admin", "adopt", "list", "--paginate"]);
+    listed.assert_ok(concat!(tool!(), " admin adopt list"));
 
     let missing = inst.unique_repo_name("adm-not-on-disk");
     let slug = format!("{}/{missing}", inst.user);
 
-    let adopt = inst.fjo(["admin", "adopt", "adopt", &slug, "--yes"]);
+    let adopt = inst.cli(["admin", "adopt", "adopt", &slug, "--yes"]);
     assert!(!adopt.ok(), "adopting a directory that is not there should fail:\n{}", adopt.stdout);
     adopt.assert_says("HTTP 404");
 
@@ -885,7 +1003,7 @@ fn adopting_a_directory_that_is_not_on_disk_is_refused_and_creates_nothing() {
         "a failed adopt must not have created a repository instead: HTTP {code}: {body}"
     );
 
-    let delete = inst.fjo(["admin", "adopt", "delete", &slug, "--yes"]);
+    let delete = inst.cli(["admin", "adopt", "delete", &slug, "--yes"]);
     assert!(!delete.ok(), "deleting a directory that is not there should fail:\n{}", delete.stdout);
     delete.assert_says("HTTP 404");
 
@@ -903,11 +1021,13 @@ fn adopting_a_directory_that_is_not_on_disk_is_refused_and_creates_nothing() {
 /// fixture that created it would test nothing. What this buys is cleanup after a panicking
 /// assertion — quota rules are instance-wide and a failed run must not leave one behind for the
 /// next one to collide with.
+#[cfg(feature = "forgejo")]
 struct QuotaRule<'a> {
     inst: &'a Instance,
     name: String,
 }
 
+#[cfg(feature = "forgejo")]
 impl<'a> QuotaRule<'a> {
     fn reserve(inst: &'a Instance, prefix: &str) -> Self {
         Self { inst, name: inst.unique_repo_name(prefix) }
@@ -920,6 +1040,7 @@ impl<'a> QuotaRule<'a> {
     }
 }
 
+#[cfg(feature = "forgejo")]
 impl Drop for QuotaRule<'_> {
     fn drop(&mut self) {
         let _ = self.inst.api("DELETE", &format!("admin/quota/rules/{}", self.name), None);
@@ -932,11 +1053,13 @@ impl Drop for QuotaRule<'_> {
 /// the group first. Either order in fact works — deleting a rule detaches it from every group —
 /// but relying on that would make this cleanup depend on the very behaviour
 /// [`deleting_a_rule_detaches_it_from_every_group_that_used_it`] exists to check.
+#[cfg(feature = "forgejo")]
 struct QuotaGroup<'a> {
     inst: &'a Instance,
     name: String,
 }
 
+#[cfg(feature = "forgejo")]
 impl<'a> QuotaGroup<'a> {
     fn reserve(inst: &'a Instance, prefix: &str) -> Self {
         Self { inst, name: inst.unique_repo_name(prefix) }
@@ -960,6 +1083,7 @@ impl<'a> QuotaGroup<'a> {
     }
 }
 
+#[cfg(feature = "forgejo")]
 impl Drop for QuotaGroup<'_> {
     fn drop(&mut self) {
         let _ = self.inst.api("DELETE", &format!("admin/quota/groups/{}", self.name), None);
@@ -970,6 +1094,7 @@ impl Drop for QuotaGroup<'_> {
 /// limit on an account another test happened to use would turn this file into a source of
 /// unexplained push failures elsewhere. For the same reason no test here ever puts the harness
 /// admin — the account every other test binary acts as — into a group.
+#[cfg(feature = "forgejo")]
 const GENEROUS_LIMIT: i64 = 1_073_741_824;
 
 /// `admin quota rule edit` promises to change "a rule's limit or subjects, leaving the other
@@ -985,6 +1110,7 @@ const GENEROUS_LIMIT: i64 = 1_073_741_824;
 /// Subjects are compared as an ordered list, not a set. They arrive as a JSON array and the
 /// order is the server's answer to "what did you store"; a rule whose subjects came back
 /// reordered would mean the round trip is not the identity it appears to be.
+#[cfg(feature = "forgejo")]
 #[test]
 fn a_quota_rule_round_trips_and_an_edit_touches_only_what_it_names() {
     let inst = instance_or_skip!();
@@ -1006,7 +1132,7 @@ fn a_quota_rule_round_trips_and_an_edit_touches_only_what_it_names() {
 
     let rule = QuotaRule::reserve(inst, "q-rule");
 
-    inst.fjo([
+    inst.cli([
         "admin",
         "quota",
         "rule",
@@ -1032,12 +1158,12 @@ fn a_quota_rule_round_trips_and_an_edit_touches_only_what_it_names() {
 
     // `raw admin get-quota-rule` must agree with the direct read. It is a different code path
     // to the same route, and the point of driving both is that a disagreement is visible.
-    let fetched = inst.fjo(["raw", "admin", "get-quota-rule", &rule.name]);
+    let fetched = inst.cli(["raw", "admin", "get-quota-rule", &rule.name]);
     fetched.assert_ok("fjo raw admin get-quota-rule");
     assert_eq!(fetched.json(), stored, "get-quota-rule disagrees with the server's own answer");
 
     // Instance-wide listing, so scoped by name: other test binaries share this Forgejo.
-    let listed = inst.fjo(["admin", "quota", "rule", "list", "--json", "name,limit"]);
+    let listed = inst.cli(["admin", "quota", "rule", "list", "--json", "name,limit"]);
     listed.assert_ok("fjo admin quota rule list");
     let listed = listed.json();
     let mine = listed
@@ -1050,7 +1176,7 @@ fn a_quota_rule_round_trips_and_an_edit_touches_only_what_it_names() {
 
     // Edit one half. The other must survive — a limit silently reset to 0 here would mean
     // "nothing may be stored" for every account the rule reaches.
-    inst.fjo(["admin", "quota", "rule", "edit", &rule.name, "--subject", "size:all"])
+    inst.cli(["admin", "quota", "rule", "edit", &rule.name, "--subject", "size:all"])
         .assert_ok("fjo admin quota rule edit --subject");
     let (_, after) = rule.read();
     assert_eq!(after["subjects"], serde_json::json!(["size:all"]), "--subject did not replace");
@@ -1062,7 +1188,7 @@ fn a_quota_rule_round_trips_and_an_edit_touches_only_what_it_names() {
 
     // And the other half, the same way round.
     let halved = GENEROUS_LIMIT / 2;
-    inst.fjo(["admin", "quota", "rule", "edit", &rule.name, "--bytes", &halved.to_string()])
+    inst.cli(["admin", "quota", "rule", "edit", &rule.name, "--bytes", &halved.to_string()])
         .assert_ok("fjo admin quota rule edit --bytes");
     let (_, after) = rule.read();
     assert_eq!(after["limit"].as_i64(), Some(halved), "--bytes did not apply");
@@ -1075,7 +1201,7 @@ fn a_quota_rule_round_trips_and_an_edit_touches_only_what_it_names() {
     // A second rule under the same name must be refused rather than redefine the first. The
     // server decides this, and the consequence of it going the other way is an operator
     // silently rewriting a limit somebody else's group depends on.
-    let clash = inst.fjo([
+    let clash = inst.cli([
         "admin",
         "quota",
         "rule",
@@ -1094,7 +1220,7 @@ fn a_quota_rule_round_trips_and_an_edit_touches_only_what_it_names() {
         "the refused create overwrote the existing rule anyway"
     );
 
-    inst.fjo(["admin", "quota", "rule", "delete", &rule.name, "--yes"])
+    inst.cli(["admin", "quota", "rule", "delete", &rule.name, "--yes"])
         .assert_ok("fjo admin quota rule delete");
     let (code, body) = rule.read();
     assert_eq!(code, 404, "the rule should be gone after delete: HTTP {code}: {body}");
@@ -1113,6 +1239,7 @@ fn a_quota_rule_round_trips_and_an_edit_touches_only_what_it_names() {
 /// The other half of the same flag is pinned too: naming a rule that does **not** exist really
 /// does conjure one with a zero limit. That is the API's behaviour and the command's help warns
 /// about it, so it needs to be true rather than merely documented.
+#[cfg(feature = "forgejo")]
 #[test]
 fn naming_an_existing_rule_when_creating_a_group_attaches_it_without_redefining_it() {
     let inst = instance_or_skip!();
@@ -1137,7 +1264,7 @@ fn naming_an_existing_rule_when_creating_a_group_attaches_it_without_redefining_
     let conjured = QuotaRule::reserve(inst, "q-conjured");
     let ghost_group = QuotaGroup::reserve(inst, "q-ghost-grp");
 
-    inst.fjo([
+    inst.cli([
         "admin",
         "quota",
         "rule",
@@ -1150,7 +1277,7 @@ fn naming_an_existing_rule_when_creating_a_group_attaches_it_without_redefining_
     ])
     .assert_ok("fjo admin quota rule create");
 
-    inst.fjo(["admin", "quota", "group", "create", &group.name, "--rule", &rule.name])
+    inst.cli(["admin", "quota", "group", "create", &group.name, "--rule", &rule.name])
         .assert_ok("fjo admin quota group create --rule");
 
     assert_eq!(
@@ -1173,13 +1300,13 @@ fn naming_an_existing_rule_when_creating_a_group_attaches_it_without_redefining_
     assert_eq!(after["subjects"], serde_json::json!(["size:all"]), "the rule's subjects were lost");
 
     // `raw admin get-quota-group` must see the same group as the direct read.
-    let fetched = inst.fjo(["raw", "admin", "get-quota-group", &group.name]);
+    let fetched = inst.cli(["raw", "admin", "get-quota-group", &group.name]);
     fetched.assert_ok("fjo raw admin get-quota-group");
     let (_, direct) = group.read();
     assert_eq!(fetched.json(), direct, "get-quota-group disagrees with the server's own answer");
 
     // Instance-wide, so scoped by name.
-    let listed = inst.fjo(["admin", "quota", "group", "list", "--json", "name,rules"]);
+    let listed = inst.cli(["admin", "quota", "group", "list", "--json", "name,rules"]);
     listed.assert_ok("fjo admin quota group list");
     let listed = listed.json();
     let mine = listed
@@ -1195,7 +1322,7 @@ fn naming_an_existing_rule_when_creating_a_group_attaches_it_without_redefining_
     );
 
     // The other half of --rule: a name that does not exist yet becomes a real, zero-limit rule.
-    inst.fjo(["admin", "quota", "group", "create", &ghost_group.name, "--rule", &conjured.name])
+    inst.cli(["admin", "quota", "group", "create", &ghost_group.name, "--rule", &conjured.name])
         .assert_ok("fjo admin quota group create with an unknown rule name");
     let (code, born) = conjured.read();
     assert_eq!(code, 200, "naming an unknown rule should have created it: HTTP {code}: {born}");
@@ -1205,7 +1332,7 @@ fn naming_an_existing_rule_when_creating_a_group_attaches_it_without_redefining_
         "the conjured rule should carry the zero limit the help warns about, got {born}"
     );
 
-    inst.fjo(["admin", "quota", "group", "delete", &group.name, "--yes"])
+    inst.cli(["admin", "quota", "group", "delete", &group.name, "--yes"])
         .assert_ok("fjo admin quota group delete");
     let (code, body) = group.read();
     assert_eq!(code, 404, "the group should be gone after delete: HTTP {code}: {body}");
@@ -1223,6 +1350,7 @@ fn naming_an_existing_rule_when_creating_a_group_attaches_it_without_redefining_
 /// The failure this guards is the quiet one: a rule row deleted while the group keeps a dangling
 /// reference. The group would still be listed as limiting something it can no longer describe,
 /// and an operator auditing quotas would read a limit that no longer exists.
+#[cfg(feature = "forgejo")]
 #[test]
 fn deleting_a_rule_detaches_it_from_every_group_that_used_it() {
     let inst = instance_or_skip!();
@@ -1243,7 +1371,7 @@ fn deleting_a_rule_detaches_it_from_every_group_that_used_it() {
     let group = QuotaGroup::reserve(inst, "q-cascade-grp");
 
     for rule in [&kept, &doomed] {
-        inst.fjo([
+        inst.cli([
             "admin",
             "quota",
             "rule",
@@ -1256,12 +1384,12 @@ fn deleting_a_rule_detaches_it_from_every_group_that_used_it() {
         ])
         .assert_ok("fjo admin quota rule create");
     }
-    inst.fjo(["admin", "quota", "group", "create", &group.name])
+    inst.cli(["admin", "quota", "group", "create", &group.name])
         .assert_ok("fjo admin quota group create");
     assert!(group.rule_names().is_empty(), "a group created with no --rule must limit nothing");
 
     for rule in [&kept, &doomed] {
-        inst.fjo(["admin", "quota", "group", "add-rule", &group.name, &rule.name])
+        inst.cli(["admin", "quota", "group", "add-rule", &group.name, &rule.name])
             .assert_ok("fjo admin quota group add-rule");
     }
     let attached = group.rule_names();
@@ -1270,7 +1398,7 @@ fn deleting_a_rule_detaches_it_from_every_group_that_used_it() {
 
     // Detaching one must leave the other, which is the pair that catches a handler keyed on the
     // group instead of on the (group, rule) it was given.
-    inst.fjo(["admin", "quota", "group", "remove-rule", &group.name, &kept.name])
+    inst.cli(["admin", "quota", "group", "remove-rule", &group.name, &kept.name])
         .assert_ok("fjo admin quota group remove-rule");
     assert_eq!(
         group.rule_names(),
@@ -1281,7 +1409,7 @@ fn deleting_a_rule_detaches_it_from_every_group_that_used_it() {
     let (code, body) = kept.read();
     assert_eq!(code, 200, "remove-rule deleted the rule rather than detaching it: {body}");
 
-    inst.fjo(["admin", "quota", "rule", "delete", &doomed.name, "--yes"])
+    inst.cli(["admin", "quota", "rule", "delete", &doomed.name, "--yes"])
         .assert_ok("fjo admin quota rule delete");
 
     assert!(
@@ -1310,6 +1438,7 @@ fn deleting_a_rule_detaches_it_from_every_group_that_used_it() {
 /// The account is a throwaway created for this test. The harness admin is deliberately never put
 /// into a quota group: it is the account every other test binary acts as, and a limit applied to
 /// it would surface as unexplained push failures in files that have nothing to do with quota.
+#[cfg(feature = "forgejo")]
 #[test]
 fn quota_group_membership_reaches_the_accounts_quota_and_is_released_with_the_group() {
     let inst = instance_or_skip!();
@@ -1333,7 +1462,7 @@ fn quota_group_membership_reaches_the_accounts_quota_and_is_released_with_the_gr
     let primary = QuotaGroup::reserve(inst, "q-primary");
     let secondary = QuotaGroup::reserve(inst, "q-secondary");
 
-    inst.fjo([
+    inst.cli([
         "admin",
         "quota",
         "rule",
@@ -1346,13 +1475,13 @@ fn quota_group_membership_reaches_the_accounts_quota_and_is_released_with_the_gr
     ])
     .assert_ok("fjo admin quota rule create");
     for group in [&primary, &secondary] {
-        inst.fjo(["admin", "quota", "group", "create", &group.name, "--rule", &rule.name])
+        inst.cli(["admin", "quota", "group", "create", &group.name, "--rule", &rule.name])
             .assert_ok("fjo admin quota group create");
     }
 
     // The account's groups, as the server resolves them.
     let groups_of = |who: &str| -> Vec<String> {
-        let run = inst.fjo(["raw", "admin", "get-user-quota", who]);
+        let run = inst.cli(["raw", "admin", "get-user-quota", who]);
         run.assert_ok("fjo raw admin get-user-quota");
         let quota = run.json();
         assert!(
@@ -1369,10 +1498,10 @@ fn quota_group_membership_reaches_the_accounts_quota_and_is_released_with_the_gr
 
     assert!(groups_of(&user.name).is_empty(), "a fresh account must not be in a quota group");
 
-    inst.fjo(["admin", "quota", "group", "add-user", &primary.name, &user.name])
+    inst.cli(["admin", "quota", "group", "add-user", &primary.name, &user.name])
         .assert_ok("fjo admin quota group add-user");
 
-    let members = inst.fjo(["admin", "quota", "group", "users", &primary.name, "--json", "login"]);
+    let members = inst.cli(["admin", "quota", "group", "users", &primary.name, "--json", "login"]);
     members.assert_ok("fjo admin quota group users");
     let logins: Vec<String> = members
         .json()
@@ -1385,7 +1514,7 @@ fn quota_group_membership_reaches_the_accounts_quota_and_is_released_with_the_gr
 
     // Membership must reach the other view too, carrying the rule with it — that is the join no
     // mock performs.
-    let run = inst.fjo(["raw", "admin", "get-user-quota", &user.name]);
+    let run = inst.cli(["raw", "admin", "get-user-quota", &user.name]);
     run.assert_ok("fjo raw admin get-user-quota");
     let quota = run.json();
     assert_eq!(quota["groups"][0]["name"], primary.name.as_str(), "{quota}");
@@ -1407,12 +1536,12 @@ fn quota_group_membership_reaches_the_accounts_quota_and_is_released_with_the_gr
         "add-user enrolled the account in a group it did not name: {other}"
     );
 
-    inst.fjo(["admin", "quota", "group", "remove-user", &primary.name, &user.name])
+    inst.cli(["admin", "quota", "group", "remove-user", &primary.name, &user.name])
         .assert_ok("fjo admin quota group remove-user");
     assert!(groups_of(&user.name).is_empty(), "remove-user left the account in the group");
 
     // `set` replaces rather than adds, which is the distinction the name is carrying alone.
-    inst.fjo([
+    inst.cli([
         "raw",
         "admin",
         "set-user-quota-groups",
@@ -1429,7 +1558,7 @@ fn quota_group_membership_reaches_the_accounts_quota_and_is_released_with_the_gr
     want.sort();
     assert_eq!(both, want, "set-user-quota-groups did not set the list it was given");
 
-    inst.fjo(["raw", "admin", "set-user-quota-groups", &user.name, "--groups", &secondary.name])
+    inst.cli(["raw", "admin", "set-user-quota-groups", &user.name, "--groups", &secondary.name])
         .assert_ok("fjo raw admin set-user-quota-groups with a shorter list");
     assert_eq!(
         groups_of(&user.name),
@@ -1438,7 +1567,7 @@ fn quota_group_membership_reaches_the_accounts_quota_and_is_released_with_the_gr
     );
 
     // Deleting a group with a member still in it must release the member.
-    inst.fjo(["admin", "quota", "group", "delete", &secondary.name, "--yes"])
+    inst.cli(["admin", "quota", "group", "delete", &secondary.name, "--yes"])
         .assert_ok("fjo admin quota group delete with a member still in it");
     assert!(
         groups_of(&user.name).is_empty(),
@@ -1473,45 +1602,50 @@ fn a_webhook_survives_a_round_trip_but_never_reaches_the_admin_listing() {
 
     // Inactive and pointed at an unroutable host: nothing should ever deliver, and `.invalid`
     // is reserved by RFC 2606 precisely so it cannot resolve.
-    let created = inst.fjo([
+    let created = inst.cli([
         "raw",
         "admin",
         "create-hook",
         "--type",
-        "forgejo",
+        forge_lower!(),
         "--active=false",
         "--events",
         "push",
         "--config",
-        r#"{"url":"http://fjo-itest-admin.invalid/hook","content_type":"json"}"#,
+        concat!(
+            r#"{"url":"http://"#,
+            tool!(),
+            r#"-itest-admin.invalid/hook","content_type":"json"}"#
+        ),
     ]);
-    created.assert_ok("fjo raw admin create-hook");
+    created.assert_ok(concat!(tool!(), " raw admin create-hook"));
     let id = created.json()["id"].as_i64().expect("the new hook's id");
 
-    let fetched = inst.fjo(["raw", "admin", "get-hook", &id.to_string()]);
-    fetched.assert_ok("fjo raw admin get-hook");
+    let fetched = inst.cli(["raw", "admin", "get-hook", &id.to_string()]);
+    fetched.assert_ok(concat!(tool!(), " raw admin get-hook"));
     let fetched = fetched.json();
     assert_eq!(fetched["active"], false, "--active=false did not reach the server");
     assert_eq!(
-        fetched["config"]["url"], "http://fjo-itest-admin.invalid/hook",
+        fetched["config"]["url"],
+        concat!("http://", tool!(), "-itest-admin.invalid/hook"),
         "the config object was not stored as sent"
     );
 
     let edited =
-        inst.fjo(["raw", "admin", "edit-hook", &id.to_string(), "--branch-filter", "main"]);
-    edited.assert_ok("fjo raw admin edit-hook");
+        inst.cli(["raw", "admin", "edit-hook", &id.to_string(), "--branch-filter", "main"]);
+    edited.assert_ok(concat!(tool!(), " raw admin edit-hook"));
     assert_eq!(
         edited.json()["branch_filter"],
         "main",
         "the PATCH reported success without applying --branch-filter"
     );
     // Read back through a second GET: a reply echoing our own request would look identical.
-    let confirmed = inst.fjo(["raw", "admin", "get-hook", &id.to_string()]);
-    confirmed.assert_ok("fjo raw admin get-hook after the edit");
+    let confirmed = inst.cli(["raw", "admin", "get-hook", &id.to_string()]);
+    confirmed.assert_ok(concat!(tool!(), " raw admin get-hook after the edit"));
     assert_eq!(confirmed.json()["branch_filter"], "main", "the edit did not persist");
 
-    let listed = inst.fjo(["raw", "admin", "list-hooks", "--paginate"]);
-    listed.assert_ok("fjo raw admin list-hooks");
+    let listed = inst.cli(["raw", "admin", "list-hooks", "--paginate"]);
+    listed.assert_ok(concat!(tool!(), " raw admin list-hooks"));
     let ids: Vec<i64> = listed
         .json()
         .as_array()
@@ -1522,15 +1656,15 @@ fn a_webhook_survives_a_round_trip_but_never_reaches_the_admin_listing() {
     assert!(
         !ids.contains(&id),
         "GET /admin/hooks now returns hooks created by POST /admin/hooks. That is a better \
-         world, but it is a change in Forgejo's behaviour and the note in this test's \
+         world, but it is a change in {FORGE}'s behaviour and the note in this test's \
          documentation — that an admin-created hook is invisible to the admin listing — is now \
          wrong and should be removed. Listed: {ids:?}, created: {id}"
     );
 
-    inst.fjo(["raw", "admin", "delete-hook", &id.to_string()])
-        .assert_ok("fjo raw admin delete-hook");
+    inst.cli(["raw", "admin", "delete-hook", &id.to_string()])
+        .assert_ok(concat!(tool!(), " raw admin delete-hook"));
 
-    let gone = inst.fjo(["raw", "admin", "get-hook", &id.to_string()]);
+    let gone = inst.cli(["raw", "admin", "get-hook", &id.to_string()]);
     assert!(!gone.ok(), "the hook should be gone after delete:\n{}", gone.stdout);
     gone.assert_says("HTTP 404");
 }
@@ -1545,14 +1679,15 @@ fn a_webhook_survives_a_round_trip_but_never_reaches_the_admin_listing() {
 /// The harness boots Forgejo with Actions disabled, so both answer `null` rather than a list —
 /// which is itself worth pinning, because `null` for an empty collection is the exact shape that
 /// makes a decoder expecting `[]` fail at runtime while every mock test passes.
+#[cfg(feature = "forgejo")]
 #[test]
 fn the_deprecated_and_current_action_job_searches_answer_alike() {
     let inst = instance_or_skip!();
     cover!(raw: ["adminGetActionRunJobs", "adminSearchRunJobs"]);
 
-    let current = inst.fjo(["raw", "admin", "get-action-run-jobs"]);
+    let current = inst.cli(["raw", "admin", "get-action-run-jobs"]);
     current.assert_ok("fjo raw admin get-action-run-jobs");
-    let deprecated = inst.fjo(["raw", "admin", "search-run-jobs"]);
+    let deprecated = inst.cli(["raw", "admin", "search-run-jobs"]);
     deprecated.assert_ok("fjo raw admin search-run-jobs");
 
     let current = current.json();
@@ -1567,6 +1702,10 @@ fn the_deprecated_and_current_action_job_searches_answer_alike() {
         "a job search must answer null or a list, got {current}"
     );
 }
+
+// On Gitea:
+//
+// ------------------------------------------------------------------------------ action jobs
 
 // --------------------------------------------------------------------------------- scopes
 
@@ -1591,12 +1730,14 @@ fn the_deprecated_and_current_action_job_searches_answer_alike() {
 #[test]
 fn a_read_only_admin_token_may_list_but_may_not_create() {
     let inst = instance_or_skip!();
+    #[cfg(feature = "forgejo")]
     cover!(
         porcelain: ["admin user list", "admin cron list", "admin user create"],
         hits: ["adminCreateUserAccessToken"],
     );
 
-    let minted = inst.fjo([
+    #[cfg(feature = "forgejo")]
+    let minted = inst.cli([
         "raw",
         "admin",
         "create-user-access-token",
@@ -1606,16 +1747,43 @@ fn a_read_only_admin_token_may_list_but_may_not_create() {
         "--scopes",
         "read:admin",
     ]);
+    #[cfg(feature = "forgejo")]
     minted.assert_ok("minting a read-only admin token");
+    #[cfg(feature = "forgejo")]
     let read_only = minted.json()["sha1"].as_str().expect("a secret").to_owned();
+    #[cfg(feature = "gitea")]
+    cover!(porcelain: ["admin user list", "admin cron list", "admin user create"]);
 
-    inst.fjo_as(&read_only, ["admin", "user", "list", "--json", "login"])
+    // Gitea has no admin route that mints a token for an account, and `/users/{name}/tokens`
+    // accepts only a password, so the narrow token is minted the way a person would mint it.
+    #[cfg(feature = "gitea")]
+    let Some(password) = inst.web_password() else {
+        println!("SKIPPED: attached to an instance whose admin password this harness never had");
+        return;
+    };
+    #[cfg(feature = "gitea")]
+    let token_name = inst.unique_repo_name("ro-admin");
+    #[cfg(feature = "gitea")]
+    let out = std::process::Command::new("curl")
+        .args(["-sS", "--max-time", "30", "-u", &format!("{}:{password}", inst.user)])
+        .args(["-H", "Content-Type: application/json", "-X", "POST"])
+        .args(["-d", &format!(r#"{{"name":"{token_name}","scopes":["read:admin"]}}"#)])
+        .arg(format!("{}/users/{}/tokens", inst.api_base(), inst.user))
+        .output()
+        .expect("curl should run");
+    #[cfg(feature = "gitea")]
+    let minted: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("the token route answers JSON");
+    #[cfg(feature = "gitea")]
+    let read_only = minted["sha1"].as_str().expect("a secret").to_owned();
+
+    inst.cli_as(&read_only, ["admin", "user", "list", "--json", "login"])
         .assert_ok("admin user list with a read:admin token");
-    inst.fjo_as(&read_only, ["admin", "cron", "list", "--json", "name"])
+    inst.cli_as(&read_only, ["admin", "cron", "list", "--json", "name"])
         .assert_ok("admin cron list with a read:admin token");
 
     let blocked = inst.unique_repo_name("adm-scope");
-    let refused = inst.fjo_as(
+    let refused = inst.cli_as(
         &read_only,
         [
             "admin",
@@ -1625,7 +1793,7 @@ fn a_read_only_admin_token_may_list_but_may_not_create() {
             "--email",
             &format!("{blocked}@example.invalid"),
             "--password",
-            "fjo-itest-admin-pass-1",
+            concat!(tool!(), "-itest-admin-pass-1"),
             "--no-must-change-password",
         ],
     );
@@ -1641,7 +1809,7 @@ fn a_read_only_admin_token_may_list_but_may_not_create() {
     let outsider = inst
         .scoped_user("admoutsider", &["read:repository"])
         .expect("a second account with a narrow token");
-    let refused = inst.fjo_as(&outsider.token, ["admin", "user", "list"]);
+    let refused = inst.cli_as(&outsider.token, ["admin", "user", "list"]);
     refused.assert_code(4, "admin user list with no admin scope");
     refused.assert_says("read:admin");
 
@@ -1652,4 +1820,55 @@ fn a_read_only_admin_token_may_list_but_may_not_create() {
         "could not clean up {}: HTTP {code}: {body}",
         outsider.name
     );
+}
+
+// ------------------------------------------------------------------------------------ badges
+
+/// User badges, which Gitea can attach and detach through the API but not create: there is no
+/// route that makes a badge, so a fresh instance has none to attach.
+///
+/// That shapes what can be asserted. The listing of a new account is an empty array, not `null`
+/// and not a 404; attaching a slug that does not exist is refused — with a **500** and the
+/// server's own "badge does not exist", which `gea` must relay rather than swallow; and
+/// detaching one is a quiet 204, because the server deletes by slug and deleting nothing is not
+/// an error. A mock would have answered all three however the fixture said.
+#[cfg(feature = "gitea")]
+#[test]
+fn badges_can_be_listed_and_detached_but_only_existing_ones_attached() {
+    let inst = instance_or_skip!();
+    cover!(raw: ["adminListUserBadges", "adminAddUserBadges", "adminDeleteUserBadges"]);
+    let user = TempUser::create(inst, "badged");
+
+    let listed = inst.cli(["raw", "admin", "list-user-badges", &user.name]);
+    listed.assert_ok("gea raw admin list-user-badges");
+    assert_eq!(listed.json(), serde_json::json!([]), "a new account has no badges");
+
+    let refused =
+        inst.cli(["raw", "admin", "add-user-badges", &user.name, "--badge-slugs", "no-such-badge"]);
+    assert!(!refused.ok(), "attaching a badge that does not exist succeeded:\n{}", refused.stdout);
+    refused.assert_says("badge does not exist");
+
+    inst.cli(["raw", "admin", "delete-user-badges", &user.name, "--badge-slugs", "no-such-badge"])
+        .assert_ok("gea raw admin delete-user-badges");
+}
+
+/// The instance-wide Actions listings answer with a count beside the list, never `null`.
+///
+/// Other binaries share this instance and dispatch workflows, so no count is asserted — only the
+/// shape, which is the part a generated client decodes and a mock would have invented.
+#[cfg(feature = "gitea")]
+#[test]
+fn the_instance_wide_actions_listings_answer_with_a_count_and_a_list() {
+    let inst = instance_or_skip!();
+    cover!(raw: ["listAdminWorkflowJobs", "listAdminWorkflowRuns"]);
+
+    for (cmd, key) in
+        [("list-admin-workflow-jobs", "jobs"), ("list-admin-workflow-runs", "workflow_runs")]
+    {
+        let listed = inst.cli(["raw", "admin", cmd]);
+        listed.assert_ok(&format!("gea raw admin {cmd}"));
+        let listed = listed.json();
+        assert!(listed["total_count"].is_u64(), "no count in {listed}");
+        assert!(listed[key].is_array(), "no {key} array in {listed}");
+    }
 }

@@ -33,6 +33,8 @@
 //! would understate coverage and demand budgets be raised — the one direction a ratchet must
 //! never be pushed.
 
+use forge_core::tool_upper;
+
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -43,7 +45,7 @@ use std::sync::{Mutex, OnceLock};
 /// Shared with the hermetic plane: `crates/cli/forgejo/tests/porcelain_inventory.rs` writes the
 /// porcelain command inventory into the same directory, so `cargo xtask coverage-check` has one
 /// place to look for both halves of the picture.
-pub const DIR_ENV: &str = "FJO_COVERAGE_DIR";
+pub const DIR_ENV: &str = concat!(tool_upper!(), "_COVERAGE_DIR");
 
 /// Which surface an entry names.
 ///

@@ -1,12 +1,12 @@
 //! Issues, comments, labels, milestones, reactions, attachments, tracked time and stopwatches,
-//! driven end to end against a real Gitea.
+//! driven end to end against a real Forgejo.
 //!
 //! # Why these lifecycles cannot be mocked
 //!
-//! Every test here is a *round trip*: a `gea` command writes, and the result is read back out of
+//! Every test here is a *round trip*: a `fjo` command writes, and the result is read back out of
 //! band with `curl`. That second half is the whole point. A `FakeTransport` test decides for
 //! itself what the server returns, so it proves the request matched our reading of the
-//! specification and nothing about whether Gitea agrees. The failures that only show up here
+//! specification and nothing about whether Forgejo agrees. The failures that only show up here
 //! are the ones where both sides are individually plausible:
 //!
 //! * a body field serialised under the wrong wire name, which the server ignores and answers
@@ -19,10 +19,17 @@
 //! both collections in the same test with deliberately non-equal ids, and nothing is believed
 //! because a command exited 0.
 
+#[cfg(feature = "forgejo")]
+use fjo_itest as itest;
+use forge_core::identity::TOOL;
+use forge_core::tool;
+#[cfg(feature = "gitea")]
+use gea_itest as itest;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use gea_itest::{TestRepo, cover, instance_or_skip};
+use itest::{TestRepo, cover, instance_or_skip};
 
 // ------------------------------------------------------------------------------- fixtures
 
@@ -34,7 +41,8 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let d = std::env::temp_dir().join(format!("gea-itest-issues-{}-{tag}", std::process::id()));
+        let d =
+            std::env::temp_dir().join(format!("{TOOL}-itest-issues-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).expect("creating the scratch directory");
         Self(d)
@@ -57,7 +65,7 @@ impl Drop for Scratch {
 
 /// Create an issue straight through the API and return its index.
 ///
-/// Seeding with `curl` rather than with `gea` on purpose: a test of `issue edit` that seeds with
+/// Seeding with `curl` rather than with `fjo` on purpose: a test of `issue edit` that seeds with
 /// `issue create` fails for two different reasons with one message.
 fn seed_issue(repo: &TestRepo<'_>, title: &str) -> i64 {
     let (code, body) = repo.api("POST", "issues", Some(&format!(r#"{{"title":"{title}"}}"#)));
@@ -134,7 +142,7 @@ fn download(url: &str, token: &str) -> Vec<u8> {
 
 /// One field of every object in a list, sorted — the shape most assertions here want.
 ///
-/// A JSON `null` counts as an empty list rather than as a failure: Gitea answers *some* empty
+/// A JSON `null` counts as an empty list rather than as a failure: Forgejo answers *some* empty
 /// collections with `null` and others with `[]` (the reaction endpoints are the former), and a
 /// helper that panicked on the difference would turn "nothing here, as expected" into a crash.
 fn names(v: &serde_json::Value, key: &str) -> Vec<String> {
@@ -164,7 +172,7 @@ fn count(v: &serde_json::Value) -> usize {
 /// The layer-2 issue lifecycle, end to end.
 ///
 /// The read-backs are what make this worth running: `edit-issue` sends a sparse patch, and a
-/// field serialised under a name Gitea does not know is answered with `200` and the issue
+/// field serialised under a name Forgejo does not know is answered with `200` and the issue
 /// unchanged. Only a fresh `GET` can tell "the server applied it" from "the server ignored it".
 ///
 /// `delete` is included because an issue that survives its own deletion is the one failure a
@@ -182,7 +190,7 @@ fn a_raw_issue_can_be_created_read_edited_listed_and_deleted() {
     let repo = TestRepo::create(inst, "raw-issue-crud");
 
     let created = inst
-        .gea([
+        .cli([
             "raw",
             "issue",
             "create-issue",
@@ -193,18 +201,18 @@ fn a_raw_issue_can_be_created_read_edited_listed_and_deleted() {
             "--body",
             "the original body",
         ])
-        .assert_ok("gea raw issue create-issue")
+        .assert_ok(concat!(tool!(), " raw issue create-issue"))
         .json();
     let index = created["number"].as_i64().expect("the created issue carries a number");
 
     let got = inst
-        .gea(["raw", "issue", "get-issue", &repo.owner, &repo.name, &index.to_string()])
-        .assert_ok("gea raw issue get-issue")
+        .cli(["raw", "issue", "get-issue", &repo.owner, &repo.name, &index.to_string()])
+        .assert_ok(concat!(tool!(), " raw issue get-issue"))
         .json();
     assert_eq!(got["title"], "layer two created me", "get-issue returned a different issue");
     assert_eq!(got["body"], "the original body");
 
-    inst.gea([
+    inst.cli([
         "raw",
         "issue",
         "edit-issue",
@@ -216,7 +224,7 @@ fn a_raw_issue_can_be_created_read_edited_listed_and_deleted() {
         "--state",
         "closed",
     ])
-    .assert_ok("gea raw issue edit-issue");
+    .assert_ok(concat!(tool!(), " raw issue edit-issue"));
 
     let issue = read_issue(&repo, index);
     assert_eq!(issue["title"], "layer two edited me", "the patched title never reached the server");
@@ -229,18 +237,69 @@ fn a_raw_issue_can_be_created_read_edited_listed_and_deleted() {
     // `--state all`: the issue is closed by now, so the default filter would hide it and the
     // listing would pass vacuously.
     let listed = inst
-        .gea(["raw", "issue", "list-issues", &repo.owner, &repo.name, "--state", "all"])
-        .assert_ok("gea raw issue list-issues")
+        .cli(["raw", "issue", "list-issues", &repo.owner, &repo.name, "--state", "all"])
+        .assert_ok(concat!(tool!(), " raw issue list-issues"))
         .json();
     assert!(
         listed.as_array().is_some_and(|a| a.iter().any(|i| i["number"].as_i64() == Some(index))),
         "the issue is missing from list-issues: {listed}"
     );
 
-    inst.gea(["raw", "issue", "delete", &repo.owner, &repo.name, &index.to_string()])
-        .assert_ok("gea raw issue delete");
+    inst.cli(["raw", "issue", "delete", &repo.owner, &repo.name, &index.to_string()])
+        .assert_ok(concat!(tool!(), " raw issue delete"));
     let (code, body) = repo.api("GET", &format!("issues/{index}"), None);
     assert_eq!(code, 404, "the issue survived its own deletion: HTTP {code}: {body}");
+}
+
+/// Bug this prevents: an integer-list body field sent as JSON strings (`["3","2"]`), which the
+/// server rejects.
+///
+/// `CreateIssueOption.labels` is a `[]int64`, unlike the heterogeneous `IssueLabelsOption.labels`
+/// that `add-label` takes below, so there is no name form to fall back on: the ids have to go out
+/// as JSON numbers or the issue is never created. The labels are seeded and the issue read back
+/// with `curl`, so a failure here can only be the flag's encoding.
+#[cfg(feature = "forgejo")]
+#[test]
+fn a_raw_issue_created_with_label_ids_carries_both_labels() {
+    let inst = instance_or_skip!();
+    cover!(raw: ["issueCreateIssue"]);
+    let repo = TestRepo::create(inst, "raw-issue-label-ids");
+
+    let mut ids = Vec::new();
+    for (name, color) in [("first", "e11d21"), ("second", "00ff00")] {
+        let (code, body) = repo.api(
+            "POST",
+            "labels",
+            Some(&format!(r##"{{"name":"{name}","color":"#{color}"}}"##)),
+        );
+        assert!((200..300).contains(&code), "seeding label {name:?} failed: HTTP {code}: {body}");
+        let label: serde_json::Value = serde_json::from_str(&body).expect("the created label");
+        ids.push(label["id"].as_i64().unwrap_or_else(|| panic!("the label has no id: {body}")));
+    }
+
+    let created = inst
+        .cli([
+            "raw",
+            "issue",
+            "create-issue",
+            &repo.owner,
+            &repo.name,
+            "--title",
+            "t",
+            "--labels",
+            &ids[0].to_string(),
+            "--labels",
+            &ids[1].to_string(),
+        ])
+        .assert_ok("fjo raw issue create-issue --labels <id> --labels <id>")
+        .json();
+    let index = created["number"].as_i64().expect("the created issue carries a number");
+
+    assert_eq!(
+        names(&read_issue(&repo, index)["labels"], "name"),
+        ["first", "second"],
+        "create-issue did not attach both labels it was given by id"
+    );
 }
 
 /// `/repos/issues/search` is the one issue read that is not scoped to a repository, so it is the
@@ -264,7 +323,7 @@ fn searching_issues_across_repositories_finds_one_just_created() {
         .to_owned();
 
     let found = inst
-        .gea([
+        .cli([
             "raw",
             "issue",
             "search-issues",
@@ -278,7 +337,7 @@ fn searching_issues_across_repositories_finds_one_just_created() {
             "500",
             "--paginate",
         ])
-        .assert_ok("gea raw issue search-issues")
+        .assert_ok(concat!(tool!(), " raw issue search-issues"))
         .json();
     let hit = found
         .as_array()
@@ -297,7 +356,7 @@ fn searching_issues_across_repositories_finds_one_just_created() {
 
 // ----------------------------------------------------------------------------- comments
 
-/// Comments have two route families and Gitea still serves both: `/issues/comments/{id}` and
+/// Comments have two route families and Forgejo still serves both: `/issues/comments/{id}` and
 /// the deprecated `/issues/{index}/comments/{id}`. They take *different kinds of number* in the
 /// same position, and a mix-up does not 404 — a comment id is a perfectly good issue index, so
 /// the wrong route edits a real, unrelated object.
@@ -324,8 +383,8 @@ fn comments_round_trip_through_both_the_current_and_the_deprecated_routes() {
     burn_colliding_comment_ids(&repo, index);
 
     let first = inst
-        .gea(["raw", "issue", "create-comment", &repo.owner, &repo.name, &idx, "--body", "first"])
-        .assert_ok("gea raw issue create-comment")
+        .cli(["raw", "issue", "create-comment", &repo.owner, &repo.name, &idx, "--body", "first"])
+        .assert_ok(concat!(tool!(), " raw issue create-comment"))
         .json();
     let first_id = first["id"].as_i64().expect("the comment carries an id");
     let second_id = seed_comment(&repo, index, "second");
@@ -336,18 +395,18 @@ fn comments_round_trip_through_both_the_current_and_the_deprecated_routes() {
     assert_ne!(second_id, index, "the comment id happens to equal the issue index");
 
     let listed = inst
-        .gea(["raw", "issue", "get-comments", &repo.owner, &repo.name, &idx])
-        .assert_ok("gea raw issue get-comments")
+        .cli(["raw", "issue", "get-comments", &repo.owner, &repo.name, &idx])
+        .assert_ok(concat!(tool!(), " raw issue get-comments"))
         .json();
     assert_eq!(names(&listed, "body"), ["first", "second"], "get-comments lost a comment");
 
     let one = inst
-        .gea(["raw", "issue", "get-comment", &repo.owner, &repo.name, &first_id.to_string()])
-        .assert_ok("gea raw issue get-comment")
+        .cli(["raw", "issue", "get-comment", &repo.owner, &repo.name, &first_id.to_string()])
+        .assert_ok(concat!(tool!(), " raw issue get-comment"))
         .json();
     assert_eq!(one["body"], "first", "get-comment answered with a different comment");
 
-    inst.gea([
+    inst.cli([
         "raw",
         "issue",
         "edit-comment",
@@ -357,11 +416,11 @@ fn comments_round_trip_through_both_the_current_and_the_deprecated_routes() {
         "--body",
         "first, amended",
     ])
-    .assert_ok("gea raw issue edit-comment");
+    .assert_ok(concat!(tool!(), " raw issue edit-comment"));
 
     // The deprecated route takes the issue index *and* the comment id. Sending them the other
     // way round is the mistake; it is only detectable by checking which comment changed.
-    inst.gea([
+    inst.cli([
         "raw",
         "issue",
         "edit-comment-deprecated",
@@ -372,7 +431,7 @@ fn comments_round_trip_through_both_the_current_and_the_deprecated_routes() {
         "--body",
         "second, amended",
     ])
-    .assert_ok("gea raw issue edit-comment-deprecated");
+    .assert_ok(concat!(tool!(), " raw issue edit-comment-deprecated"));
 
     let (code, body) = repo.api("GET", &format!("issues/{index}/comments"), None);
     assert_eq!(code, 200, "{body}");
@@ -384,8 +443,8 @@ fn comments_round_trip_through_both_the_current_and_the_deprecated_routes() {
     );
 
     let repo_wide = inst
-        .gea(["raw", "issue", "get-repo-comments", &repo.owner, &repo.name, "--paginate"])
-        .assert_ok("gea raw issue get-repo-comments")
+        .cli(["raw", "issue", "get-repo-comments", &repo.owner, &repo.name, "--paginate"])
+        .assert_ok(concat!(tool!(), " raw issue get-repo-comments"))
         .json();
     assert_eq!(
         names(&repo_wide, "body"),
@@ -396,7 +455,7 @@ fn comments_round_trip_through_both_the_current_and_the_deprecated_routes() {
     // The timeline is a superset: it carries state changes as well as comments, so this asserts
     // the comments are present rather than that nothing else is.
     let timeline = inst
-        .gea([
+        .cli([
             "raw",
             "issue",
             "get-comments-and-timeline",
@@ -405,16 +464,16 @@ fn comments_round_trip_through_both_the_current_and_the_deprecated_routes() {
             &idx,
             "--paginate",
         ])
-        .assert_ok("gea raw issue get-comments-and-timeline")
+        .assert_ok(concat!(tool!(), " raw issue get-comments-and-timeline"))
         .json();
     let bodies = names(&timeline, "body");
     for want in ["first, amended", "second, amended"] {
         assert!(bodies.iter().any(|b| b == want), "the timeline is missing {want:?}: {timeline}");
     }
 
-    inst.gea(["raw", "issue", "delete-comment", &repo.owner, &repo.name, &first_id.to_string()])
-        .assert_ok("gea raw issue delete-comment");
-    inst.gea([
+    inst.cli(["raw", "issue", "delete-comment", &repo.owner, &repo.name, &first_id.to_string()])
+        .assert_ok(concat!(tool!(), " raw issue delete-comment"));
+    inst.cli([
         "raw",
         "issue",
         "delete-comment-deprecated",
@@ -423,7 +482,7 @@ fn comments_round_trip_through_both_the_current_and_the_deprecated_routes() {
         &idx,
         &second_id.to_string(),
     ])
-    .assert_ok("gea raw issue delete-comment-deprecated");
+    .assert_ok(concat!(tool!(), " raw issue delete-comment-deprecated"));
 
     let (code, body) = repo.api("GET", &format!("issues/{index}/comments"), None);
     assert_eq!(code, 200, "{body}");
@@ -461,7 +520,7 @@ fn issue_labels_can_be_added_replaced_removed_and_cleared() {
     let mut ids = Vec::new();
     for (name, color) in [("bug", "e11d21"), ("chore", "00ff00"), ("urgent", "0000ff")] {
         let made = inst
-            .gea([
+            .cli([
                 "raw",
                 "issue",
                 "create-label",
@@ -472,24 +531,24 @@ fn issue_labels_can_be_added_replaced_removed_and_cleared() {
                 "--color",
                 color,
             ])
-            .assert_ok("gea raw issue create-label")
+            .assert_ok(concat!(tool!(), " raw issue create-label"))
             .json();
         ids.push(made["id"].as_i64().expect("the label carries an id"));
     }
 
     let listed = inst
-        .gea(["raw", "issue", "list-labels", &repo.owner, &repo.name, "--paginate"])
-        .assert_ok("gea raw issue list-labels")
+        .cli(["raw", "issue", "list-labels", &repo.owner, &repo.name, "--paginate"])
+        .assert_ok(concat!(tool!(), " raw issue list-labels"))
         .json();
     assert_eq!(names(&listed, "name"), ["bug", "chore", "urgent"], "list-labels lost a label");
 
     let one = inst
-        .gea(["raw", "issue", "get-label", &repo.owner, &repo.name, &ids[0].to_string()])
-        .assert_ok("gea raw issue get-label")
+        .cli(["raw", "issue", "get-label", &repo.owner, &repo.name, &ids[0].to_string()])
+        .assert_ok(concat!(tool!(), " raw issue get-label"))
         .json();
     assert_eq!(one["name"], "bug");
 
-    inst.gea([
+    inst.cli([
         "raw",
         "issue",
         "edit-label",
@@ -499,7 +558,7 @@ fn issue_labels_can_be_added_replaced_removed_and_cleared() {
         "--description",
         "something is broken",
     ])
-    .assert_ok("gea raw issue edit-label");
+    .assert_ok(concat!(tool!(), " raw issue edit-label"));
     let (code, body) = repo.api("GET", &format!("labels/{}", ids[0]), None);
     assert_eq!(code, 200, "{body}");
     let label: serde_json::Value = serde_json::from_str(&body).expect("a label");
@@ -509,14 +568,14 @@ fn issue_labels_can_be_added_replaced_removed_and_cleared() {
     // `--labels` is repeatable and arrives as a JSON array; two flags must become two members
     // rather than the last one winning.
     //
-    // **Names, not ids — and that is a finding rather than a convenience.** Gitea's
+    // **Names, not ids — and that is a finding rather than a convenience.** Forgejo's
     // `IssueLabelsOption.labels` is a heterogeneous list and the server switches on each item's
     // JSON *type*: a number is a label id, a string is a label name. Everything a command line
-    // carries is a string, so `--labels 3` goes out as `"3"`, Gitea looks for a label literally
+    // carries is a string, so `--labels 3` goes out as `"3"`, Forgejo looks for a label literally
     // called `3`, finds none, and answers 200 having attached nothing. The id form is therefore
     // unreachable through this flag; `--body-file` below is how layer 2 gets at it, which is
     // exactly why that branch is exercised too.
-    inst.gea([
+    inst.cli([
         "raw",
         "issue",
         "add-label",
@@ -528,10 +587,10 @@ fn issue_labels_can_be_added_replaced_removed_and_cleared() {
         "--labels",
         "chore",
     ])
-    .assert_ok("gea raw issue add-label");
+    .assert_ok(concat!(tool!(), " raw issue add-label"));
     let on_issue = inst
-        .gea(["raw", "issue", "get-labels", &repo.owner, &repo.name, &idx])
-        .assert_ok("gea raw issue get-labels")
+        .cli(["raw", "issue", "get-labels", &repo.owner, &repo.name, &idx])
+        .assert_ok(concat!(tool!(), " raw issue get-labels"))
         .json();
     assert_eq!(names(&on_issue, "name"), ["bug", "chore"], "add-label did not add both labels");
 
@@ -540,7 +599,7 @@ fn issue_labels_can_be_added_replaced_removed_and_cleared() {
     // on — and the half no combination of flags can produce.
     let scratch = Scratch::new("rawlabels");
     let body = scratch.file("labels.json", format!(r#"{{"labels":[{}]}}"#, ids[2]).as_bytes());
-    inst.gea([
+    inst.cli([
         "raw",
         "issue",
         "replace-labels",
@@ -550,39 +609,58 @@ fn issue_labels_can_be_added_replaced_removed_and_cleared() {
         "--body-file",
         &body.to_string_lossy(),
     ])
-    .assert_ok("gea raw issue replace-labels --body-file");
+    .assert_ok(concat!(tool!(), " raw issue replace-labels --body-file"));
     assert_eq!(
         names(&read_issue(&repo, index)["labels"], "name"),
         ["urgent"],
         "replace-labels behaved like add-label and kept the labels it was not given"
     );
 
+    // On Forgejo:
+    //
+    // `{identifier}` takes a name as happily as an id, which is the branch a name-to-id
+    // resolution bug would skip entirely.
+    //
+    // On Gitea:
+    //
     // `add-label` takes names as happily as ids, while `DELETE …/labels/{id}` takes an id only:
     // Gitea answers a name there with 404 "label does not exist". So the removal is by id, and
     // the name is asserted to be refused — that asymmetry is why `gea issue edit --remove-label`
     // resolves names first.
-    inst.gea(["raw", "issue", "add-label", &repo.owner, &repo.name, &idx, "--labels", "bug"])
-        .assert_ok("gea raw issue add-label, second time");
-    inst.gea(["raw", "issue", "remove-label", &repo.owner, &repo.name, &idx, "bug"])
+    inst.cli(["raw", "issue", "add-label", &repo.owner, &repo.name, &idx, "--labels", "bug"])
+        .assert_ok(concat!(tool!(), " raw issue add-label, second time"));
+    #[cfg(feature = "forgejo")]
+    inst.cli(["raw", "issue", "remove-label", &repo.owner, &repo.name, &idx, "bug"])
+        .assert_ok("fjo raw issue remove-label by name");
+    #[cfg(feature = "forgejo")]
+    assert_eq!(
+        names(&read_issue(&repo, index)["labels"], "name"),
+        ["urgent"],
+        "remove-label by name removed the wrong label, or none"
+    );
+    #[cfg(feature = "gitea")]
+    inst.cli(["raw", "issue", "remove-label", &repo.owner, &repo.name, &idx, "bug"])
         .assert_code(5, "gea raw issue remove-label by name, which Gitea does not accept");
-    inst.gea(["raw", "issue", "remove-label", &repo.owner, &repo.name, &idx, &ids[0].to_string()])
+    #[cfg(feature = "gitea")]
+    inst.cli(["raw", "issue", "remove-label", &repo.owner, &repo.name, &idx, &ids[0].to_string()])
         .assert_ok("gea raw issue remove-label by id");
+    #[cfg(feature = "gitea")]
     assert_eq!(
         names(&read_issue(&repo, index)["labels"], "name"),
         ["urgent"],
         "remove-label by id removed the wrong label, or none"
     );
 
-    inst.gea(["raw", "issue", "clear-labels", &repo.owner, &repo.name, &idx])
-        .assert_ok("gea raw issue clear-labels");
+    inst.cli(["raw", "issue", "clear-labels", &repo.owner, &repo.name, &idx])
+        .assert_ok(concat!(tool!(), " raw issue clear-labels"));
     assert_eq!(
         count(&read_issue(&repo, index)["labels"]),
         0,
         "clear-labels left labels on the issue"
     );
 
-    inst.gea(["raw", "issue", "delete-label", &repo.owner, &repo.name, &ids[2].to_string()])
-        .assert_ok("gea raw issue delete-label");
+    inst.cli(["raw", "issue", "delete-label", &repo.owner, &repo.name, &ids[2].to_string()])
+        .assert_ok(concat!(tool!(), " raw issue delete-label"));
     let (code, _) = repo.api("GET", &format!("labels/{}", ids[2]), None);
     assert_eq!(code, 404, "the label survived its own deletion");
 }
@@ -606,22 +684,22 @@ fn the_label_porcelain_resolves_names_to_ids_for_edit_delete_and_clone() {
     let target = TestRepo::create(inst, "label-dst");
 
     for (name, color) in [("bug", "e11d21"), ("chore", "00ff00")] {
-        inst.gea(["label", "create", name, "-c", color, "-R", &source.slug()])
-            .assert_ok("gea label create");
+        inst.cli(["label", "create", name, "-c", color, "-R", &source.slug()])
+            .assert_ok(concat!(tool!(), " label create"));
     }
     // A label that already exists in the target under the same name, so `clone`'s skip path is
     // exercised rather than assumed.
-    inst.gea(["label", "create", "bug", "-c", "111111", "-d", "mine", "-R", &target.slug()])
-        .assert_ok("gea label create in the target");
+    inst.cli(["label", "create", "bug", "-c", "111111", "-d", "mine", "-R", &target.slug()])
+        .assert_ok(concat!(tool!(), " label create in the target"));
 
     let listed = inst
-        .gea(["label", "list", "-R", &source.slug(), "--json", "name,color"])
-        .assert_ok("gea label list")
+        .cli(["label", "list", "-R", &source.slug(), "--json", "name,color"])
+        .assert_ok(concat!(tool!(), " label list"))
         .json();
     assert_eq!(names(&listed, "name"), ["bug", "chore"], "label list lost a label");
 
     // Rename by name: the command has to find `chore`'s id first.
-    inst.gea([
+    inst.cli([
         "label",
         "edit",
         "chore",
@@ -632,7 +710,7 @@ fn the_label_porcelain_resolves_names_to_ids_for_edit_delete_and_clone() {
         "-R",
         &source.slug(),
     ])
-    .assert_ok("gea label edit");
+    .assert_ok(concat!(tool!(), " label edit"));
     let (code, body) = source.api("GET", "labels", None);
     assert_eq!(code, 200, "{body}");
     let after: serde_json::Value = serde_json::from_str(&body).expect("a label list");
@@ -649,7 +727,8 @@ fn the_label_porcelain_resolves_names_to_ids_for_edit_delete_and_clone() {
         .expect("the renamed label");
     assert_eq!(renamed["description"], "tidy up", "the description was dropped by the rename");
 
-    inst.gea(["label", "clone", &source.slug(), "-R", &target.slug()]).assert_ok("gea label clone");
+    inst.cli(["label", "clone", &source.slug(), "-R", &target.slug()])
+        .assert_ok(concat!(tool!(), " label clone"));
     let (code, body) = target.api("GET", "labels", None);
     assert_eq!(code, 200, "{body}");
     let cloned: serde_json::Value = serde_json::from_str(&body).expect("a label list");
@@ -665,8 +744,8 @@ fn the_label_porcelain_resolves_names_to_ids_for_edit_delete_and_clone() {
         "clone overwrote a label that already existed, which is what --overwrite is for"
     );
 
-    inst.gea(["label", "delete", "housekeeping", "--yes", "-R", &source.slug()])
-        .assert_ok("gea label delete");
+    inst.cli(["label", "delete", "housekeeping", "--yes", "-R", &source.slug()])
+        .assert_ok(concat!(tool!(), " label delete"));
     let (code, body) = source.api("GET", "labels", None);
     assert_eq!(code, 200, "{body}");
     let left: serde_json::Value = serde_json::from_str(&body).expect("a label list");
@@ -694,7 +773,7 @@ fn a_raw_milestone_can_be_created_read_edited_listed_and_deleted() {
     let repo = TestRepo::create(inst, "raw-milestone");
 
     let made = inst
-        .gea([
+        .cli([
             "raw",
             "issue",
             "create-milestone",
@@ -705,17 +784,17 @@ fn a_raw_milestone_can_be_created_read_edited_listed_and_deleted() {
             "--description",
             "the first one",
         ])
-        .assert_ok("gea raw issue create-milestone")
+        .assert_ok(concat!(tool!(), " raw issue create-milestone"))
         .json();
     let id = made["id"].as_i64().expect("the milestone carries an id");
 
     let got = inst
-        .gea(["raw", "issue", "get-milestone", &repo.owner, &repo.name, &id.to_string()])
-        .assert_ok("gea raw issue get-milestone")
+        .cli(["raw", "issue", "get-milestone", &repo.owner, &repo.name, &id.to_string()])
+        .assert_ok(concat!(tool!(), " raw issue get-milestone"))
         .json();
     assert_eq!(got["title"], "v1.0", "get-milestone answered with a different milestone");
 
-    inst.gea([
+    inst.cli([
         "raw",
         "issue",
         "edit-milestone",
@@ -727,7 +806,7 @@ fn a_raw_milestone_can_be_created_read_edited_listed_and_deleted() {
         "--state",
         "closed",
     ])
-    .assert_ok("gea raw issue edit-milestone");
+    .assert_ok(concat!(tool!(), " raw issue edit-milestone"));
     let (code, body) = repo.api("GET", &format!("milestones/{id}"), None);
     assert_eq!(code, 200, "{body}");
     let stone: serde_json::Value = serde_json::from_str(&body).expect("a milestone");
@@ -738,12 +817,34 @@ fn a_raw_milestone_can_be_created_read_edited_listed_and_deleted() {
     // Now that it is closed, `--state open` must hide it. That is the proof `state` reached the
     // server as a query parameter rather than being dropped on the floor.
     //
+    // Note which way round this is, because it is the opposite of the intuitive reading — and of
+    // what the equivalent GitHub endpoint does. Forgejo's milestone listing narrows *only* when
+    // `state` is `open` or `closed`; with no `state` at all it returns every milestone. So the
+    // unfiltered listing is the one that still contains a closed milestone. Asserting the other
+    // way round is how this test failed when it was first written, which is exactly the class of
+    // disagreement a mock cannot surface: both readings are perfectly plausible from the
+    // specification, and only the server settles it.
+    #[cfg(feature = "forgejo")]
+    let unfiltered = inst
+        .cli(["raw", "issue", "get-milestones-list", &repo.owner, &repo.name, "--paginate"])
+        .assert_ok("fjo raw issue get-milestones-list")
+        .json();
+    #[cfg(feature = "forgejo")]
+    assert!(
+        unfiltered.as_array().is_some_and(|a| a.iter().any(|m| m["id"].as_i64() == Some(id))),
+        "the unfiltered milestone listing lost the milestone: {unfiltered}"
+    );
+
+    // Now that it is closed, `--state open` must hide it. That is the proof `state` reached the
+    // server as a query parameter rather than being dropped on the floor.
+    //
     // Gitea's milestone listing defaults to `open` when `state` is absent — the unfiltered
     // listing does NOT contain a closed milestone (measured against 1.27.3; Forgejo does the
     // opposite and returns everything). So `all` is the listing that must contain it, and `open`
     // the one that must not; a dropped `state` parameter fails the first assertion.
+    #[cfg(feature = "gitea")]
     let every = inst
-        .gea([
+        .cli([
             "raw",
             "issue",
             "get-milestones-list",
@@ -755,13 +856,14 @@ fn a_raw_milestone_can_be_created_read_edited_listed_and_deleted() {
         ])
         .assert_ok("gea raw issue get-milestones-list --state all")
         .json();
+    #[cfg(feature = "gitea")]
     assert!(
         every.as_array().is_some_and(|a| a.iter().any(|m| m["id"].as_i64() == Some(id))),
         "the milestone is missing from --state all, so the filter never reached the server: \
          {every}"
     );
     let open = inst
-        .gea([
+        .cli([
             "raw",
             "issue",
             "get-milestones-list",
@@ -771,7 +873,7 @@ fn a_raw_milestone_can_be_created_read_edited_listed_and_deleted() {
             "open",
             "--paginate",
         ])
-        .assert_ok("gea raw issue get-milestones-list --state open")
+        .assert_ok(concat!(tool!(), " raw issue get-milestones-list --state open"))
         .json();
     assert!(
         !open.as_array().is_some_and(|a| a.iter().any(|m| m["id"].as_i64() == Some(id))),
@@ -779,13 +881,13 @@ fn a_raw_milestone_can_be_created_read_edited_listed_and_deleted() {
          server: {open}"
     );
 
-    inst.gea(["raw", "issue", "delete-milestone", &repo.owner, &repo.name, &id.to_string()])
-        .assert_ok("gea raw issue delete-milestone");
+    inst.cli(["raw", "issue", "delete-milestone", &repo.owner, &repo.name, &id.to_string()])
+        .assert_ok(concat!(tool!(), " raw issue delete-milestone"));
     let (code, _) = repo.api("GET", &format!("milestones/{id}"), None);
     assert_eq!(code, 404, "the milestone survived its own deletion");
 }
 
-/// Every `milestone` subcommand takes a **title**, and Gitea happily allows two milestones with
+/// Every `milestone` subcommand takes a **title**, and Forgejo happily allows two milestones with
 /// the same one — so the group's title lookup searches open *and* closed milestones and refuses
 /// an ambiguous match. Closing a milestone and then editing it by title is the sequence that
 /// breaks the moment the lookup forgets `--state all`, and it is untestable against a mock,
@@ -805,12 +907,12 @@ fn the_milestone_porcelain_finds_closed_milestones_by_title() {
     );
     let repo = TestRepo::create(inst, "milestone-porcelain");
 
-    inst.gea(["milestone", "create", "1.0", "--description", "first", "-R", &repo.slug()])
-        .assert_ok("gea milestone create");
+    inst.cli(["milestone", "create", "1.0", "--description", "first", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " milestone create"));
 
     let listed = inst
-        .gea(["milestone", "list", "-R", &repo.slug(), "--json", "title,state"])
-        .assert_ok("gea milestone list")
+        .cli(["milestone", "list", "-R", &repo.slug(), "--json", "title,state"])
+        .assert_ok(concat!(tool!(), " milestone list"))
         .json();
     assert_eq!(names(&listed, "title"), ["1.0"], "milestone list lost the milestone");
 
@@ -826,8 +928,8 @@ fn the_milestone_porcelain_finds_closed_milestones_by_title() {
     assert!((200..300).contains(&code), "attaching the milestone failed: HTTP {code}: {body}");
 
     let in_milestone = inst
-        .gea(["milestone", "issues", "1.0", "-R", &repo.slug(), "--json", "number,title"])
-        .assert_ok("gea milestone issues")
+        .cli(["milestone", "issues", "1.0", "-R", &repo.slug(), "--json", "number,title"])
+        .assert_ok(concat!(tool!(), " milestone issues"))
         .json();
     assert!(
         in_milestone
@@ -836,7 +938,8 @@ fn the_milestone_porcelain_finds_closed_milestones_by_title() {
         "milestone issues did not find the issue attached to it: {in_milestone}"
     );
 
-    inst.gea(["milestone", "close", "1.0", "-R", &repo.slug()]).assert_ok("gea milestone close");
+    inst.cli(["milestone", "close", "1.0", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " milestone close"));
     let (code, body) = repo.api("GET", &format!("milestones/{id}"), None);
     assert_eq!(code, 200, "{body}");
     let stone: serde_json::Value = serde_json::from_str(&body).expect("a milestone");
@@ -844,7 +947,7 @@ fn the_milestone_porcelain_finds_closed_milestones_by_title() {
 
     // The edit-by-title on a *closed* milestone: the lookup has to search closed ones too, or
     // this fails with "no milestone called 1.0" on a milestone that plainly exists.
-    inst.gea([
+    inst.cli([
         "milestone",
         "edit",
         "1.0",
@@ -855,7 +958,7 @@ fn the_milestone_porcelain_finds_closed_milestones_by_title() {
         "-R",
         &repo.slug(),
     ])
-    .assert_ok("gea milestone edit on a closed milestone");
+    .assert_ok(concat!(tool!(), " milestone edit on a closed milestone"));
     let (code, body) = repo.api("GET", &format!("milestones/{id}"), None);
     assert_eq!(code, 200, "{body}");
     let stone: serde_json::Value = serde_json::from_str(&body).expect("a milestone");
@@ -863,17 +966,17 @@ fn the_milestone_porcelain_finds_closed_milestones_by_title() {
     assert_eq!(stone["description"], "patched");
     assert_eq!(stone["state"], "closed", "editing a closed milestone reopened it");
 
-    inst.gea(["milestone", "reopen", "1.0.1", "-R", &repo.slug()])
-        .assert_ok("gea milestone reopen");
+    inst.cli(["milestone", "reopen", "1.0.1", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " milestone reopen"));
     let (code, body) = repo.api("GET", &format!("milestones/{id}"), None);
     assert_eq!(code, 200, "{body}");
     let stone: serde_json::Value = serde_json::from_str(&body).expect("a milestone");
     assert_eq!(stone["state"], "open", "milestone reopen did not reopen it: {body}");
 
-    inst.gea(["milestone", "delete", "1.0.1", "--yes", "-R", &repo.slug()])
-        .assert_ok("gea milestone delete");
+    inst.cli(["milestone", "delete", "1.0.1", "--yes", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " milestone delete"));
     let (code, _) = repo.api("GET", &format!("milestones/{id}"), None);
-    assert_eq!(code, 404, "the milestone survived `gea milestone delete`");
+    assert_eq!(code, 404, "the milestone survived `{TOOL} milestone delete`");
 }
 
 // ---------------------------------------------------------------------------- reactions
@@ -885,7 +988,7 @@ fn the_milestone_porcelain_finds_closed_milestones_by_title() {
 /// *different* contents and asserts neither collection contains the other's reaction.
 ///
 /// Both layers are exercised on both targets: layer 2 with `+1`, the porcelain with `heart`.
-/// Gitea allows one reaction per user per content, so using two contents is what lets one test
+/// Forgejo allows one reaction per user per content, so using two contents is what lets one test
 /// cover the add/list/remove cycle twice.
 #[test]
 fn issue_reactions_and_comment_reactions_stay_in_their_own_collections() {
@@ -914,7 +1017,7 @@ fn issue_reactions_and_comment_reactions_stay_in_their_own_collections() {
     assert_ne!(comment_id, index, "the comment id equals the issue index, so a mix-up would hide");
 
     // Layer 2 on the issue.
-    inst.gea([
+    inst.cli([
         "raw",
         "issue",
         "post-issue-reaction",
@@ -924,14 +1027,14 @@ fn issue_reactions_and_comment_reactions_stay_in_their_own_collections() {
         "--content",
         "+1",
     ])
-    .assert_ok("gea raw issue post-issue-reaction");
+    .assert_ok(concat!(tool!(), " raw issue post-issue-reaction"));
     // The porcelain on the issue, with a different content so both survive side by side.
-    inst.gea(["reaction", "add", "heart", "--issue", &idx, "-R", &repo.slug()])
-        .assert_ok("gea reaction add --issue");
+    inst.cli(["reaction", "add", "heart", "--issue", &idx, "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " reaction add --issue"));
 
     // Layer 2 on the comment, with contents chosen so that a route mix-up is visible: the
     // comment gets `rocket`, which the issue never receives.
-    inst.gea([
+    inst.cli([
         "raw",
         "issue",
         "post-comment-reaction",
@@ -941,13 +1044,13 @@ fn issue_reactions_and_comment_reactions_stay_in_their_own_collections() {
         "--content",
         "rocket",
     ])
-    .assert_ok("gea raw issue post-comment-reaction");
-    inst.gea(["reaction", "add", "eyes", "--comment", &cid, "-R", &repo.slug()])
-        .assert_ok("gea reaction add --comment");
+    .assert_ok(concat!(tool!(), " raw issue post-comment-reaction"));
+    inst.cli(["reaction", "add", "eyes", "--comment", &cid, "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " reaction add --comment"));
 
     let on_issue = inst
-        .gea(["raw", "issue", "get-issue-reactions", &repo.owner, &repo.name, &idx, "--paginate"])
-        .assert_ok("gea raw issue get-issue-reactions")
+        .cli(["raw", "issue", "get-issue-reactions", &repo.owner, &repo.name, &idx, "--paginate"])
+        .assert_ok(concat!(tool!(), " raw issue get-issue-reactions"))
         .json();
     assert_eq!(
         names(&on_issue, "content"),
@@ -956,8 +1059,8 @@ fn issue_reactions_and_comment_reactions_stay_in_their_own_collections() {
     );
 
     let on_comment = inst
-        .gea(["raw", "issue", "get-comment-reactions", &repo.owner, &repo.name, &cid])
-        .assert_ok("gea raw issue get-comment-reactions")
+        .cli(["raw", "issue", "get-comment-reactions", &repo.owner, &repo.name, &cid])
+        .assert_ok(concat!(tool!(), " raw issue get-comment-reactions"))
         .json();
     assert_eq!(
         names(&on_comment, "content"),
@@ -967,19 +1070,19 @@ fn issue_reactions_and_comment_reactions_stay_in_their_own_collections() {
 
     // The porcelain listing must agree with the endpoint it wraps, for both targets.
     let porcelain_issue = inst
-        .gea(["reaction", "list", "--issue", &idx, "-R", &repo.slug(), "--json", "content"])
-        .assert_ok("gea reaction list --issue")
+        .cli(["reaction", "list", "--issue", &idx, "-R", &repo.slug(), "--json", "content"])
+        .assert_ok(concat!(tool!(), " reaction list --issue"))
         .json();
     assert_eq!(names(&porcelain_issue, "content"), ["+1", "heart"]);
     let porcelain_comment = inst
-        .gea(["reaction", "list", "--comment", &cid, "-R", &repo.slug(), "--json", "content"])
-        .assert_ok("gea reaction list --comment")
+        .cli(["reaction", "list", "--comment", &cid, "-R", &repo.slug(), "--json", "content"])
+        .assert_ok(concat!(tool!(), " reaction list --comment"))
         .json();
     assert_eq!(names(&porcelain_comment, "content"), ["eyes", "rocket"]);
 
     // Removal, one per route and one per layer, then a read of each collection: a `DELETE` that
     // ignored its body would take away everything rather than the one content named.
-    inst.gea([
+    inst.cli([
         "raw",
         "issue",
         "delete-issue-reaction",
@@ -989,10 +1092,10 @@ fn issue_reactions_and_comment_reactions_stay_in_their_own_collections() {
         "--content",
         "+1",
     ])
-    .assert_ok("gea raw issue delete-issue-reaction");
-    inst.gea(["reaction", "remove", "eyes", "--comment", &cid, "-R", &repo.slug()])
-        .assert_ok("gea reaction remove --comment");
-    inst.gea([
+    .assert_ok(concat!(tool!(), " raw issue delete-issue-reaction"));
+    inst.cli(["reaction", "remove", "eyes", "--comment", &cid, "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " reaction remove --comment"));
+    inst.cli([
         "raw",
         "issue",
         "delete-comment-reaction",
@@ -1002,7 +1105,7 @@ fn issue_reactions_and_comment_reactions_stay_in_their_own_collections() {
         "--content",
         "rocket",
     ])
-    .assert_ok("gea raw issue delete-comment-reaction");
+    .assert_ok(concat!(tool!(), " raw issue delete-comment-reaction"));
 
     let (code, body) = repo.api("GET", &format!("issues/{index}/reactions"), None);
     assert_eq!(code, 200, "{body}");
@@ -1013,8 +1116,8 @@ fn issue_reactions_and_comment_reactions_stay_in_their_own_collections() {
         "removing one reaction took the others with it: {body}"
     );
 
-    inst.gea(["reaction", "remove", "heart", "--issue", &idx, "-R", &repo.slug()])
-        .assert_ok("gea reaction remove --issue");
+    inst.cli(["reaction", "remove", "heart", "--issue", &idx, "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " reaction remove --issue"));
     let (code, body) = repo.api("GET", &format!("issues/{index}/reactions"), None);
     assert_eq!(code, 200, "{body}");
     let left: serde_json::Value = serde_json::from_str(&body).expect("a reaction list");
@@ -1052,14 +1155,14 @@ fn issue_attachment_bytes_survive_the_multipart_round_trip() {
     let scratch = Scratch::new("issueassets");
     // Not text, and past any single read buffer: a truncation at 8 KiB or 64 KiB shows up.
     let blob: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
-    // `.log`, not `.bin`. Gitea enforces `attachment.ALLOWED_TYPES`, whose default list is by
+    // `.log`, not `.bin`. Forgejo enforces `attachment.ALLOWED_TYPES`, whose default list is by
     // *extension*, and a `.bin` upload is refused with 422 "This file extension or type is not
     // allowed to be uploaded". A matching extension is the whole check, so the payload underneath
     // stays binary and the round trip still proves what it is here to prove.
     let path = scratch.file("payload.log", &blob);
 
     let made = inst
-        .gea([
+        .cli([
             "raw",
             "issue",
             "create-issue-attachment",
@@ -1071,7 +1174,7 @@ fn issue_attachment_bytes_survive_the_multipart_round_trip() {
             "--name",
             "payload.log",
         ])
-        .assert_ok("gea raw issue create-issue-attachment")
+        .assert_ok(concat!(tool!(), " raw issue create-issue-attachment"))
         .json();
     let asset_id = made["id"].as_i64().expect("the attachment carries an id");
     assert_eq!(
@@ -1082,8 +1185,8 @@ fn issue_attachment_bytes_survive_the_multipart_round_trip() {
     );
 
     let listed = inst
-        .gea(["raw", "issue", "list-issue-attachments", &repo.owner, &repo.name, &idx])
-        .assert_ok("gea raw issue list-issue-attachments")
+        .cli(["raw", "issue", "list-issue-attachments", &repo.owner, &repo.name, &idx])
+        .assert_ok(concat!(tool!(), " raw issue list-issue-attachments"))
         .json();
     assert_eq!(
         names(&listed, "name"),
@@ -1092,7 +1195,7 @@ fn issue_attachment_bytes_survive_the_multipart_round_trip() {
     );
 
     let one = inst
-        .gea([
+        .cli([
             "raw",
             "issue",
             "get-issue-attachment",
@@ -1101,7 +1204,7 @@ fn issue_attachment_bytes_survive_the_multipart_round_trip() {
             &idx,
             &asset_id.to_string(),
         ])
-        .assert_ok("gea raw issue get-issue-attachment")
+        .assert_ok(concat!(tool!(), " raw issue get-issue-attachment"))
         .json();
     let url = one["browser_download_url"].as_str().expect("a download URL").to_owned();
 
@@ -1116,7 +1219,7 @@ fn issue_attachment_bytes_survive_the_multipart_round_trip() {
     );
     assert!(back == blob, "the downloaded bytes differ from the uploaded ones");
 
-    inst.gea([
+    inst.cli([
         "raw",
         "issue",
         "edit-issue-attachment",
@@ -1127,7 +1230,7 @@ fn issue_attachment_bytes_survive_the_multipart_round_trip() {
         "--name",
         "renamed.log",
     ])
-    .assert_ok("gea raw issue edit-issue-attachment");
+    .assert_ok(concat!(tool!(), " raw issue edit-issue-attachment"));
     let (code, body) = repo.api("GET", &format!("issues/{index}/assets/{asset_id}"), None);
     assert_eq!(code, 200, "{body}");
     let asset: serde_json::Value = serde_json::from_str(&body).expect("an attachment");
@@ -1138,7 +1241,7 @@ fn issue_attachment_bytes_survive_the_multipart_round_trip() {
         "renaming an attachment changed its size, so the patch replaced the object"
     );
 
-    inst.gea([
+    inst.cli([
         "raw",
         "issue",
         "delete-issue-attachment",
@@ -1147,7 +1250,7 @@ fn issue_attachment_bytes_survive_the_multipart_round_trip() {
         &idx,
         &asset_id.to_string(),
     ])
-    .assert_ok("gea raw issue delete-issue-attachment");
+    .assert_ok(concat!(tool!(), " raw issue delete-issue-attachment"));
     let (code, _) = repo.api("GET", &format!("issues/{index}/assets/{asset_id}"), None);
     assert_eq!(code, 404, "the attachment survived its own deletion");
 }
@@ -1179,12 +1282,12 @@ fn comment_attachment_bytes_survive_the_multipart_round_trip() {
 
     let scratch = Scratch::new("commentassets");
     let blob: Vec<u8> = (0..120_000u32).map(|i| ((i * 7) % 253) as u8).collect();
-    // A `.log` name for the reason the issue-attachment test above records: Gitea's default
+    // A `.log` name for the reason the issue-attachment test above records: Forgejo's default
     // attachment allow-list is by extension.
     let path = scratch.file("comment.log", &blob);
 
     let made = inst
-        .gea([
+        .cli([
             "raw",
             "issue",
             "create-issue-comment-attachment",
@@ -1196,13 +1299,13 @@ fn comment_attachment_bytes_survive_the_multipart_round_trip() {
             "--name",
             "comment.log",
         ])
-        .assert_ok("gea raw issue create-issue-comment-attachment")
+        .assert_ok(concat!(tool!(), " raw issue create-issue-comment-attachment"))
         .json();
     let asset_id = made["id"].as_i64().expect("the attachment carries an id");
 
     let listed = inst
-        .gea(["raw", "issue", "list-issue-comment-attachments", &repo.owner, &repo.name, &cid])
-        .assert_ok("gea raw issue list-issue-comment-attachments")
+        .cli(["raw", "issue", "list-issue-comment-attachments", &repo.owner, &repo.name, &cid])
+        .assert_ok(concat!(tool!(), " raw issue list-issue-comment-attachments"))
         .json();
     assert_eq!(names(&listed, "name"), ["comment.log"], "the comment attachment is not listed");
 
@@ -1217,7 +1320,7 @@ fn comment_attachment_bytes_survive_the_multipart_round_trip() {
     );
 
     let one = inst
-        .gea([
+        .cli([
             "raw",
             "issue",
             "get-issue-comment-attachment",
@@ -1226,14 +1329,14 @@ fn comment_attachment_bytes_survive_the_multipart_round_trip() {
             &cid,
             &asset_id.to_string(),
         ])
-        .assert_ok("gea raw issue get-issue-comment-attachment")
+        .assert_ok(concat!(tool!(), " raw issue get-issue-comment-attachment"))
         .json();
     let url = one["browser_download_url"].as_str().expect("a download URL").to_owned();
     let back = download(&url, &inst.token);
     assert_eq!(back.len(), blob.len(), "the comment attachment came back a different length");
     assert!(back == blob, "the downloaded comment attachment differs from what was uploaded");
 
-    inst.gea([
+    inst.cli([
         "raw",
         "issue",
         "edit-issue-comment-attachment",
@@ -1244,13 +1347,13 @@ fn comment_attachment_bytes_survive_the_multipart_round_trip() {
         "--name",
         "renamed-comment.log",
     ])
-    .assert_ok("gea raw issue edit-issue-comment-attachment");
+    .assert_ok(concat!(tool!(), " raw issue edit-issue-comment-attachment"));
     let (code, body) = repo.api("GET", &format!("issues/comments/{comment_id}/assets"), None);
     assert_eq!(code, 200, "{body}");
     let after: serde_json::Value = serde_json::from_str(&body).expect("an attachment list");
     assert_eq!(names(&after, "name"), ["renamed-comment.log"], "the rename never landed: {body}");
 
-    inst.gea([
+    inst.cli([
         "raw",
         "issue",
         "delete-issue-comment-attachment",
@@ -1259,7 +1362,7 @@ fn comment_attachment_bytes_survive_the_multipart_round_trip() {
         &cid,
         &asset_id.to_string(),
     ])
-    .assert_ok("gea raw issue delete-issue-comment-attachment");
+    .assert_ok(concat!(tool!(), " raw issue delete-issue-comment-attachment"));
     let (code, body) = repo.api("GET", &format!("issues/comments/{comment_id}/assets"), None);
     assert_eq!(code, 200, "{body}");
     let left: serde_json::Value = serde_json::from_str(&body).expect("an attachment list");
@@ -1293,18 +1396,19 @@ fn tracked_time_survives_the_round_trip_in_seconds() {
     let idx = index.to_string();
 
     let added = inst
-        .gea(["raw", "issue", "add-time", &repo.owner, &repo.name, &idx, "--time", "3600"])
-        .assert_ok("gea raw issue add-time")
+        .cli(["raw", "issue", "add-time", &repo.owner, &repo.name, &idx, "--time", "3600"])
+        .assert_ok(concat!(tool!(), " raw issue add-time"))
         .json();
     let raw_entry = added["id"].as_i64().expect("the tracked-time entry carries an id");
 
     // The porcelain's duration parser, checked in the only place that can prove it: the value
     // the server stored.
-    inst.gea(["times", "add", &idx, "1h25m", "-R", &repo.slug()]).assert_ok("gea times add");
+    inst.cli(["times", "add", &idx, "1h25m", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " times add"));
 
     let entries = inst
-        .gea(["raw", "issue", "tracked-times", &repo.owner, &repo.name, &idx, "--paginate"])
-        .assert_ok("gea raw issue tracked-times")
+        .cli(["raw", "issue", "tracked-times", &repo.owner, &repo.name, &idx, "--paginate"])
+        .assert_ok(concat!(tool!(), " raw issue tracked-times"))
         .json();
     let mut seconds: Vec<i64> = entries
         .as_array()
@@ -1322,8 +1426,8 @@ fn tracked_time_survives_the_round_trip_in_seconds() {
     // The repository-wide listing (`times list` with no issue) is a different endpoint from the
     // per-issue one, and it must see the same entries.
     let repo_wide = inst
-        .gea(["times", "list", "-R", &repo.slug(), "--json", "id,time"])
-        .assert_ok("gea times list for the whole repository")
+        .cli(["times", "list", "-R", &repo.slug(), "--json", "id,time"])
+        .assert_ok(concat!(tool!(), " times list for the whole repository"))
         .json();
     let mut wide: Vec<i64> = repo_wide
         .as_array()
@@ -1335,7 +1439,7 @@ fn tracked_time_survives_the_round_trip_in_seconds() {
     assert_eq!(wide, [3600, 5100], "the repository-wide listing disagrees with the issue's own");
 
     // One entry deleted by id through layer 2; the other must survive.
-    inst.gea([
+    inst.cli([
         "raw",
         "issue",
         "delete-time",
@@ -1344,7 +1448,7 @@ fn tracked_time_survives_the_round_trip_in_seconds() {
         &idx,
         &raw_entry.to_string(),
     ])
-    .assert_ok("gea raw issue delete-time");
+    .assert_ok(concat!(tool!(), " raw issue delete-time"));
     let (code, body) = repo.api("GET", &format!("issues/{index}/times"), None);
     assert_eq!(code, 200, "{body}");
     let left: serde_json::Value = serde_json::from_str(&body).expect("a tracked-time list");
@@ -1362,9 +1466,10 @@ fn tracked_time_survives_the_round_trip_in_seconds() {
 
     // And the porcelain's own delete, on the entry that is left.
     let remaining = left[0]["id"].as_i64().expect("the surviving entry has an id");
-    inst.gea(["times", "add", &idx, "45s", "-R", &repo.slug()]).assert_ok("gea times add, again");
-    inst.gea(["times", "delete", &idx, &remaining.to_string(), "--yes", "-R", &repo.slug()])
-        .assert_ok("gea times delete");
+    inst.cli(["times", "add", &idx, "45s", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " times add, again"));
+    inst.cli(["times", "delete", &idx, &remaining.to_string(), "--yes", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " times delete"));
     let (code, body) = repo.api("GET", &format!("issues/{index}/times"), None);
     assert_eq!(code, 200, "{body}");
     let left: serde_json::Value = serde_json::from_str(&body).expect("a tracked-time list");
@@ -1374,23 +1479,25 @@ fn tracked_time_survives_the_round_trip_in_seconds() {
         .iter()
         .map(|t| t["time"].as_i64().unwrap_or_default())
         .collect();
-    assert_eq!(left_seconds, [45], "gea times delete removed the wrong entry: {body}");
+    assert_eq!(left_seconds, [45], "{TOOL} times delete removed the wrong entry: {body}");
 
     // `reset` through layer 2 clears what is left; then the porcelain's reset must be a no-op
     // that still succeeds rather than an error on an empty collection.
-    inst.gea(["raw", "issue", "reset-time", &repo.owner, &repo.name, &idx])
-        .assert_ok("gea raw issue reset-time");
+    inst.cli(["raw", "issue", "reset-time", &repo.owner, &repo.name, &idx])
+        .assert_ok(concat!(tool!(), " raw issue reset-time"));
     let (code, body) = repo.api("GET", &format!("issues/{index}/times"), None);
     assert_eq!(code, 200, "{body}");
     let left: serde_json::Value = serde_json::from_str(&body).expect("a tracked-time list");
     assert_eq!(count(&left), 0, "reset-time left entries behind: {body}");
 
-    inst.gea(["times", "add", &idx, "2h", "-R", &repo.slug()]).assert_ok("gea times add for reset");
-    inst.gea(["times", "reset", &idx, "--yes", "-R", &repo.slug()]).assert_ok("gea times reset");
+    inst.cli(["times", "add", &idx, "2h", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " times add for reset"));
+    inst.cli(["times", "reset", &idx, "--yes", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " times reset"));
     let (code, body) = repo.api("GET", &format!("issues/{index}/times"), None);
     assert_eq!(code, 200, "{body}");
     let left: serde_json::Value = serde_json::from_str(&body).expect("a tracked-time list");
-    assert_eq!(count(&left), 0, "gea times reset left entries behind: {body}");
+    assert_eq!(count(&left), 0, "{TOOL} times reset left entries behind: {body}");
 }
 
 // ---------------------------------------------------------------------------- stopwatch
@@ -1440,8 +1547,8 @@ fn stopping_a_stopwatch_records_time_and_cancelling_one_does_not() {
     }
 
     // ---- layer 2: start, then stop, which must create a tracked-time entry.
-    inst.gea(["raw", "issue", "start-stop-watch", &repo.owner, &repo.name, &first.to_string()])
-        .assert_ok("gea raw issue start-stop-watch");
+    inst.cli(["raw", "issue", "start-stop-watch", &repo.owner, &repo.name, &first.to_string()])
+        .assert_ok(concat!(tool!(), " raw issue start-stop-watch"));
     let (code, body) = inst.api("GET", "user/stopwatches", None);
     assert_eq!(code, 200, "{body}");
     let running: serde_json::Value = serde_json::from_str(&body).expect("a stopwatch list");
@@ -1451,8 +1558,8 @@ fn stopping_a_stopwatch_records_time_and_cancelling_one_does_not() {
         "the stopwatch is not on the issue it was started on: {body}"
     );
 
-    inst.gea(["raw", "issue", "stop-stop-watch", &repo.owner, &repo.name, &first.to_string()])
-        .assert_ok("gea raw issue stop-stop-watch");
+    inst.cli(["raw", "issue", "stop-stop-watch", &repo.owner, &repo.name, &first.to_string()])
+        .assert_ok(concat!(tool!(), " raw issue stop-stop-watch"));
     let (code, body) = repo.api("GET", &format!("issues/{first}/times"), None);
     assert_eq!(code, 200, "{body}");
     let times: serde_json::Value = serde_json::from_str(&body).expect("a tracked-time list");
@@ -1464,10 +1571,10 @@ fn stopping_a_stopwatch_records_time_and_cancelling_one_does_not() {
     );
 
     // ---- layer 2: start, then delete, which must record nothing.
-    inst.gea(["raw", "issue", "start-stop-watch", &repo.owner, &repo.name, &second.to_string()])
-        .assert_ok("gea raw issue start-stop-watch on the second issue");
-    inst.gea(["raw", "issue", "delete-stop-watch", &repo.owner, &repo.name, &second.to_string()])
-        .assert_ok("gea raw issue delete-stop-watch");
+    inst.cli(["raw", "issue", "start-stop-watch", &repo.owner, &repo.name, &second.to_string()])
+        .assert_ok(concat!(tool!(), " raw issue start-stop-watch on the second issue"));
+    inst.cli(["raw", "issue", "delete-stop-watch", &repo.owner, &repo.name, &second.to_string()])
+        .assert_ok(concat!(tool!(), " raw issue delete-stop-watch"));
     let (code, body) = repo.api("GET", &format!("issues/{second}/times"), None);
     assert_eq!(code, 200, "{body}");
     let times: serde_json::Value = serde_json::from_str(&body).expect("a tracked-time list");
@@ -1478,12 +1585,12 @@ fn stopping_a_stopwatch_records_time_and_cancelling_one_does_not() {
     );
 
     // ---- the porcelain, which adds the read-before-write that names the issue already timed.
-    inst.gea(["stopwatch", "start", &second.to_string(), "-R", &repo.slug()])
-        .assert_ok("gea stopwatch start");
+    inst.cli(["stopwatch", "start", &second.to_string(), "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " stopwatch start"));
 
     let status = inst
-        .gea(["stopwatch", "status", "--json", "issue_index,issue_title,seconds"])
-        .assert_ok("gea stopwatch status")
+        .cli(["stopwatch", "status", "--json", "issue_index,issue_title,seconds"])
+        .assert_ok(concat!(tool!(), " stopwatch status"))
         .json();
     assert_eq!(
         status["issue_index"].as_i64(),
@@ -1493,7 +1600,7 @@ fn stopping_a_stopwatch_records_time_and_cancelling_one_does_not() {
 
     // Starting a second timer must be refused with the issue that holds it named, rather than
     // with an unexplained conflict — and it must not move the running timer.
-    let clash = inst.gea(["stopwatch", "start", &first.to_string(), "-R", &repo.slug()]);
+    let clash = inst.cli(["stopwatch", "start", &first.to_string(), "-R", &repo.slug()]);
     assert!(
         !clash.ok(),
         "a second stopwatch should not start:\n{}\n{}",
@@ -1510,29 +1617,31 @@ fn stopping_a_stopwatch_records_time_and_cancelling_one_does_not() {
         "the refused start moved the running timer: {body}"
     );
 
-    inst.gea(["stopwatch", "cancel", "--yes"]).assert_ok("gea stopwatch cancel");
+    inst.cli(["stopwatch", "cancel", "--yes"]).assert_ok(concat!(tool!(), " stopwatch cancel"));
     let (code, body) = repo.api("GET", &format!("issues/{second}/times"), None);
     assert_eq!(code, 200, "{body}");
     let times: serde_json::Value = serde_json::from_str(&body).expect("a tracked-time list");
     assert_eq!(
         count(&times),
         0,
-        "gea stopwatch cancel recorded the time it was supposed to discard: {body}"
+        "{TOOL} stopwatch cancel recorded the time it was supposed to discard: {body}"
     );
 
     // And `stop` through the porcelain, which works with no repository named because the server
     // already knows which issue is being timed.
-    inst.gea(["stopwatch", "start", &second.to_string(), "-R", &repo.slug()])
-        .assert_ok("gea stopwatch start, again");
-    inst.gea(["stopwatch", "stop"]).assert_ok("gea stopwatch stop with no repository");
+    inst.cli(["stopwatch", "start", &second.to_string(), "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " stopwatch start, again"));
+    inst.cli(["stopwatch", "stop"])
+        .assert_ok(concat!(tool!(), " stopwatch stop with no repository"));
     let (code, body) = repo.api("GET", &format!("issues/{second}/times"), None);
     assert_eq!(code, 200, "{body}");
     let times: serde_json::Value = serde_json::from_str(&body).expect("a tracked-time list");
-    assert_eq!(count(&times), 1, "gea stopwatch stop did not record the elapsed time: {body}");
+    assert_eq!(count(&times), 1, "{TOOL} stopwatch stop did not record the elapsed time: {body}");
 
     // Nothing running is not an error: a script asking "am I timing anything?" reads the
     // output, not the exit code.
-    inst.gea(["stopwatch", "status"]).assert_ok("gea stopwatch status with nothing running");
+    inst.cli(["stopwatch", "status"])
+        .assert_ok(concat!(tool!(), " stopwatch status with nothing running"));
 }
 
 // ------------------------------------------------------------------------- dependencies
@@ -1561,7 +1670,7 @@ fn issue_dependencies_and_blocks_are_written_and_removed_independently() {
     let blocked = seed_issue(&repo, "the blocked");
     let subj = subject.to_string();
 
-    inst.gea([
+    inst.cli([
         "raw",
         "issue",
         "create-issue-dependencies",
@@ -1575,8 +1684,8 @@ fn issue_dependencies_and_blocks_are_written_and_removed_independently() {
         "--body-index",
         &blocker.to_string(),
     ])
-    .assert_ok("gea raw issue create-issue-dependencies");
-    inst.gea([
+    .assert_ok(concat!(tool!(), " raw issue create-issue-dependencies"));
+    inst.cli([
         "raw",
         "issue",
         "create-issue-blocking",
@@ -1590,10 +1699,10 @@ fn issue_dependencies_and_blocks_are_written_and_removed_independently() {
         "--body-index",
         &blocked.to_string(),
     ])
-    .assert_ok("gea raw issue create-issue-blocking");
+    .assert_ok(concat!(tool!(), " raw issue create-issue-blocking"));
 
     let deps = inst
-        .gea([
+        .cli([
             "raw",
             "issue",
             "list-issue-dependencies",
@@ -1602,7 +1711,7 @@ fn issue_dependencies_and_blocks_are_written_and_removed_independently() {
             &subj,
             "--paginate",
         ])
-        .assert_ok("gea raw issue list-issue-dependencies")
+        .assert_ok(concat!(tool!(), " raw issue list-issue-dependencies"))
         .json();
     assert_eq!(
         names(&deps, "title"),
@@ -1611,8 +1720,8 @@ fn issue_dependencies_and_blocks_are_written_and_removed_independently() {
     );
 
     let blocks = inst
-        .gea(["raw", "issue", "list-blocks", &repo.owner, &repo.name, &subj, "--paginate"])
-        .assert_ok("gea raw issue list-blocks")
+        .cli(["raw", "issue", "list-blocks", &repo.owner, &repo.name, &subj, "--paginate"])
+        .assert_ok(concat!(tool!(), " raw issue list-blocks"))
         .json();
     assert_eq!(
         names(&blocks, "title"),
@@ -1621,7 +1730,7 @@ fn issue_dependencies_and_blocks_are_written_and_removed_independently() {
     );
 
     // Removing the blocking edge must leave the dependency edge alone.
-    inst.gea([
+    inst.cli([
         "raw",
         "issue",
         "remove-issue-blocking",
@@ -1635,7 +1744,7 @@ fn issue_dependencies_and_blocks_are_written_and_removed_independently() {
         "--body-index",
         &blocked.to_string(),
     ])
-    .assert_ok("gea raw issue remove-issue-blocking");
+    .assert_ok(concat!(tool!(), " raw issue remove-issue-blocking"));
     let (code, body) = repo.api("GET", &format!("issues/{subject}/blocks"), None);
     assert_eq!(code, 200, "{body}");
     let left: serde_json::Value = serde_json::from_str(&body).expect("an issue list");
@@ -1651,7 +1760,7 @@ fn issue_dependencies_and_blocks_are_written_and_removed_independently() {
 
     // The porcelain's removal, on the edge that is left. `--blocked-by` is the direction that
     // reaches `/dependencies`, which is what makes this cover the same endpoint from layer 3.
-    inst.gea([
+    inst.cli([
         "issue",
         "depends",
         "remove",
@@ -1661,7 +1770,7 @@ fn issue_dependencies_and_blocks_are_written_and_removed_independently() {
         "-R",
         &repo.slug(),
     ])
-    .assert_ok("gea issue depends remove --blocked-by");
+    .assert_ok(concat!(tool!(), " issue depends remove --blocked-by"));
     let (code, body) = repo.api("GET", &format!("issues/{subject}/dependencies"), None);
     assert_eq!(code, 200, "{body}");
     let left: serde_json::Value = serde_json::from_str(&body).expect("an issue list");
@@ -1669,7 +1778,7 @@ fn issue_dependencies_and_blocks_are_written_and_removed_independently() {
 
     // Layer 2's own removal, on an edge recreated for it, so the operation is genuinely driven
     // rather than credited from the porcelain's call.
-    inst.gea([
+    inst.cli([
         "raw",
         "issue",
         "create-issue-dependencies",
@@ -1683,8 +1792,8 @@ fn issue_dependencies_and_blocks_are_written_and_removed_independently() {
         "--body-index",
         &blocker.to_string(),
     ])
-    .assert_ok("gea raw issue create-issue-dependencies, again");
-    inst.gea([
+    .assert_ok(concat!(tool!(), " raw issue create-issue-dependencies, again"));
+    inst.cli([
         "raw",
         "issue",
         "remove-issue-dependencies",
@@ -1698,7 +1807,7 @@ fn issue_dependencies_and_blocks_are_written_and_removed_independently() {
         "--body-index",
         &blocker.to_string(),
     ])
-    .assert_ok("gea raw issue remove-issue-dependencies");
+    .assert_ok(concat!(tool!(), " raw issue remove-issue-dependencies"));
     let (code, body) = repo.api("GET", &format!("issues/{subject}/dependencies"), None);
     assert_eq!(code, 200, "{body}");
     let left: serde_json::Value = serde_json::from_str(&body).expect("an issue list");
@@ -1713,7 +1822,7 @@ fn issue_dependencies_and_blocks_are_written_and_removed_independently() {
 /// whichever one the test author wrote down.
 ///
 /// A second account is minted because the interesting case is subscribing somebody else:
-/// Gitea subscribes the author automatically, so a test that only watches its own
+/// Forgejo subscribes the author automatically, so a test that only watches its own
 /// subscription cannot tell "the write worked" from "it was already true".
 #[test]
 fn subscribing_another_user_to_an_issue_is_visible_and_reversible() {
@@ -1734,8 +1843,8 @@ fn subscribing_another_user_to_an_issue_is_visible_and_reversible() {
 
     // The author is subscribed automatically, so this is the control: `check` must say so.
     let before = inst
-        .gea(["raw", "issue", "check-subscription", &repo.owner, &repo.name, &idx])
-        .assert_ok("gea raw issue check-subscription")
+        .cli(["raw", "issue", "check-subscription", &repo.owner, &repo.name, &idx])
+        .assert_ok(concat!(tool!(), " raw issue check-subscription"))
         .json();
     assert_eq!(
         before["subscribed"].as_bool(),
@@ -1744,11 +1853,11 @@ fn subscribing_another_user_to_an_issue_is_visible_and_reversible() {
          authenticated user: {before}"
     );
 
-    inst.gea(["raw", "issue", "add-subscription", &repo.owner, &repo.name, &idx, &watcher.name])
-        .assert_ok("gea raw issue add-subscription");
+    inst.cli(["raw", "issue", "add-subscription", &repo.owner, &repo.name, &idx, &watcher.name])
+        .assert_ok(concat!(tool!(), " raw issue add-subscription"));
     let watchers = inst
-        .gea(["raw", "issue", "subscriptions", &repo.owner, &repo.name, &idx, "--paginate"])
-        .assert_ok("gea raw issue subscriptions")
+        .cli(["raw", "issue", "subscriptions", &repo.owner, &repo.name, &idx, "--paginate"])
+        .assert_ok(concat!(tool!(), " raw issue subscriptions"))
         .json();
     assert!(
         watchers
@@ -1757,8 +1866,8 @@ fn subscribing_another_user_to_an_issue_is_visible_and_reversible() {
         "the user just subscribed is missing from the subscriber list: {watchers}"
     );
 
-    inst.gea(["raw", "issue", "delete-subscription", &repo.owner, &repo.name, &idx, &watcher.name])
-        .assert_ok("gea raw issue delete-subscription");
+    inst.cli(["raw", "issue", "delete-subscription", &repo.owner, &repo.name, &idx, &watcher.name])
+        .assert_ok(concat!(tool!(), " raw issue delete-subscription"));
     let (code, body) = repo.api("GET", &format!("issues/{index}/subscriptions"), None);
     assert_eq!(code, 200, "{body}");
     let left: serde_json::Value = serde_json::from_str(&body).expect("a subscriber list");
@@ -1771,11 +1880,11 @@ fn subscribing_another_user_to_an_issue_is_visible_and_reversible() {
 
     // Unsubscribing the author must also work, and `check` must then say false — which is the
     // half that proves `check` reads state rather than returning a constant.
-    inst.gea(["raw", "issue", "delete-subscription", &repo.owner, &repo.name, &idx, &inst.user])
-        .assert_ok("gea raw issue delete-subscription for the author");
+    inst.cli(["raw", "issue", "delete-subscription", &repo.owner, &repo.name, &idx, &inst.user])
+        .assert_ok(concat!(tool!(), " raw issue delete-subscription for the author"));
     let after = inst
-        .gea(["raw", "issue", "check-subscription", &repo.owner, &repo.name, &idx])
-        .assert_ok("gea raw issue check-subscription after unsubscribing")
+        .cli(["raw", "issue", "check-subscription", &repo.owner, &repo.name, &idx])
+        .assert_ok(concat!(tool!(), " raw issue check-subscription after unsubscribing"))
         .json();
     assert_eq!(
         after["subscribed"].as_bool(),
@@ -1802,10 +1911,10 @@ fn pinning_two_issues_and_reordering_them_changes_their_pin_order() {
     let first = seed_issue(&repo, "pinned first");
     let second = seed_issue(&repo, "pinned second");
 
-    inst.gea(["raw", "issue", "pin-issue", &repo.owner, &repo.name, &first.to_string()])
-        .assert_ok("gea raw issue pin-issue");
-    inst.gea(["raw", "issue", "pin-issue", &repo.owner, &repo.name, &second.to_string()])
-        .assert_ok("gea raw issue pin-issue, second");
+    inst.cli(["raw", "issue", "pin-issue", &repo.owner, &repo.name, &first.to_string()])
+        .assert_ok(concat!(tool!(), " raw issue pin-issue"));
+    inst.cli(["raw", "issue", "pin-issue", &repo.owner, &repo.name, &second.to_string()])
+        .assert_ok(concat!(tool!(), " raw issue pin-issue, second"));
     assert_eq!(
         read_issue(&repo, first)["pin_order"].as_i64(),
         Some(1),
@@ -1819,8 +1928,8 @@ fn pinning_two_issues_and_reordering_them_changes_their_pin_order() {
 
     // Moving the second to the front must demote the first, rather than leaving two issues
     // claiming the same position.
-    inst.gea(["raw", "issue", "move-issue-pin", &repo.owner, &repo.name, &second.to_string(), "1"])
-        .assert_ok("gea raw issue move-issue-pin");
+    inst.cli(["raw", "issue", "move-issue-pin", &repo.owner, &repo.name, &second.to_string(), "1"])
+        .assert_ok(concat!(tool!(), " raw issue move-issue-pin"));
     assert_eq!(
         read_issue(&repo, second)["pin_order"].as_i64(),
         Some(1),
@@ -1832,8 +1941,8 @@ fn pinning_two_issues_and_reordering_them_changes_their_pin_order() {
         "moving one pin left another issue at the same position"
     );
 
-    inst.gea(["raw", "issue", "unpin-issue", &repo.owner, &repo.name, &first.to_string()])
-        .assert_ok("gea raw issue unpin-issue");
+    inst.cli(["raw", "issue", "unpin-issue", &repo.owner, &repo.name, &first.to_string()])
+        .assert_ok(concat!(tool!(), " raw issue unpin-issue"));
     assert_eq!(
         read_issue(&repo, first)["pin_order"].as_i64(),
         Some(0),
@@ -1841,33 +1950,33 @@ fn pinning_two_issues_and_reordering_them_changes_their_pin_order() {
     );
 
     // The porcelain re-pins it and moves it in one invocation — two calls behind one command,
-    // which is what earns `issue pin` its place over `gea raw`.
-    inst.gea(["issue", "pin", &first.to_string(), "--position", "1", "-R", &repo.slug()])
-        .assert_ok("gea issue pin --position 1");
+    // which is what earns `issue pin` its place over `fjo raw`.
+    inst.cli(["issue", "pin", &first.to_string(), "--position", "1", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " issue pin --position 1"));
     assert_eq!(
         read_issue(&repo, first)["pin_order"].as_i64(),
         Some(1),
-        "gea issue pin --position did not pin and move in one go"
+        "{TOOL} issue pin --position did not pin and move in one go"
     );
 
-    // Pinning something already pinned is a 400 from Gitea; the porcelain reads first so the
+    // Pinning something already pinned is a 400 from Forgejo; the porcelain reads first so the
     // ordinary "pin it again at a new position" invocation works.
-    inst.gea(["issue", "pin", &first.to_string(), "--position", "2", "-R", &repo.slug()])
-        .assert_ok("gea issue pin on an already-pinned issue");
+    inst.cli(["issue", "pin", &first.to_string(), "--position", "2", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " issue pin on an already-pinned issue"));
     assert_eq!(read_issue(&repo, first)["pin_order"].as_i64(), Some(2));
 
-    inst.gea(["issue", "unpin", &first.to_string(), "-R", &repo.slug()])
-        .assert_ok("gea issue unpin");
+    inst.cli(["issue", "unpin", &first.to_string(), "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " issue unpin"));
     assert_eq!(
         read_issue(&repo, first)["pin_order"].as_i64(),
         Some(0),
-        "gea issue unpin did nothing"
+        "{TOOL} issue unpin did nothing"
     );
 }
 
 /// The deadline is a `POST` to its own sub-resource rather than a field of `edit-issue`, and its
 /// body carries a timestamp. A timestamp serialised in the wrong format is the classic silent
-/// failure here: Gitea takes only the date part and ignores the time of day, so an encoding
+/// failure here: Forgejo takes only the date part and ignores the time of day, so an encoding
 /// that is off by a timezone still parses and lands on the wrong day.
 #[test]
 fn setting_an_issue_deadline_stores_the_date_it_was_given() {
@@ -1879,7 +1988,7 @@ fn setting_an_issue_deadline_stores_the_date_it_was_given() {
     let before = read_issue(&repo, index);
     assert!(before["due_date"].is_null(), "a fresh issue already has a deadline: {before}");
 
-    inst.gea([
+    inst.cli([
         "raw",
         "issue",
         "edit-issue-deadline",
@@ -1889,7 +1998,7 @@ fn setting_an_issue_deadline_stores_the_date_it_was_given() {
         "--due-date",
         "2030-06-15T00:00:00Z",
     ])
-    .assert_ok("gea raw issue edit-issue-deadline");
+    .assert_ok(concat!(tool!(), " raw issue edit-issue-deadline"));
 
     let after = read_issue(&repo, index);
     let due =
@@ -1898,6 +2007,47 @@ fn setting_an_issue_deadline_stores_the_date_it_was_given() {
         due.starts_with("2030-06-15"),
         "the deadline came back as {due}, not the date it was given — the timestamp encoding is \
          wrong by at least a timezone"
+    );
+}
+
+/// Locking is new in Forgejo v17: a `PUT` to the issue's `lock` sub-resource with an optional
+/// reason, undone by a `DELETE` of it. Both answer an empty `204`, so the only proof either did
+/// anything is the issue's own `is_locked`, read back out of band after each.
+#[cfg(feature = "forgejo")]
+#[test]
+fn locking_an_issue_sets_is_locked_and_unlocking_clears_it() {
+    let inst = instance_or_skip!();
+    cover!(raw: ["lockIssue", "unlockIssue"]);
+    let repo = TestRepo::create(inst, "lock");
+    let index = seed_issue(&repo, "getting heated");
+    let idx = index.to_string();
+
+    let before = read_issue(&repo, index);
+    assert_eq!(before["is_locked"], false, "a fresh issue is already locked: {before}");
+
+    inst.cli([
+        "raw",
+        "issue",
+        "lock-issue",
+        &repo.owner,
+        &repo.name,
+        &idx,
+        "--reason",
+        "Too heated",
+    ])
+    .assert_ok("fjo raw issue lock-issue");
+    let locked = read_issue(&repo, index);
+    assert_eq!(
+        locked["is_locked"], true,
+        "lock-issue reported success and locked nothing: {locked}"
+    );
+
+    inst.cli(["raw", "issue", "unlock-issue", &repo.owner, &repo.name, &idx])
+        .assert_ok("fjo raw issue unlock-issue");
+    let unlocked = read_issue(&repo, index);
+    assert_eq!(
+        unlocked["is_locked"], false,
+        "unlock-issue reported success and the issue is still locked: {unlocked}"
     );
 }
 
@@ -1938,7 +2088,7 @@ fn the_issue_porcelain_drives_a_whole_issue_from_body_file_to_deletion() {
     }
 
     // `-F` reads the body from disk; `-a @me` resolves the caller's own login.
-    inst.gea_in(
+    inst.cli_in(
         scratch.path(),
         [
             "issue",
@@ -1953,7 +2103,7 @@ fn the_issue_porcelain_drives_a_whole_issue_from_body_file_to_deletion() {
             &repo.slug(),
         ],
     )
-    .assert_ok("gea issue create -F --assignee @me");
+    .assert_ok(concat!(tool!(), " issue create -F --assignee @me"));
 
     let (code, body) = repo.api("GET", "issues?state=all", None);
     assert_eq!(code, 200, "{body}");
@@ -1976,21 +2126,21 @@ fn the_issue_porcelain_drives_a_whole_issue_from_body_file_to_deletion() {
     );
 
     let listed = inst
-        .gea(["issue", "list", "-R", &repo.slug(), "--json", "number,title"])
-        .assert_ok("gea issue list")
+        .cli(["issue", "list", "-R", &repo.slug(), "--json", "number,title"])
+        .assert_ok(concat!(tool!(), " issue list"))
         .json();
     assert!(
         listed.as_array().is_some_and(|a| a.iter().any(|i| i["number"].as_i64() == Some(index))),
-        "gea issue list did not find the issue: {listed}"
+        "{TOOL} issue list did not find the issue: {listed}"
     );
 
-    let viewed = inst.gea(["issue", "view", &idx, "-R", &repo.slug()]);
-    viewed.assert_ok("gea issue view");
+    let viewed = inst.cli(["issue", "view", &idx, "-R", &repo.slug()]);
+    viewed.assert_ok(concat!(tool!(), " issue view"));
     viewed.assert_says("from a file");
 
     // `--add-label` twice then `--remove-label` once. A `PUT /labels` implementation would pass
     // the first assertion and fail the second by dropping the label it was not given.
-    inst.gea([
+    inst.cli([
         "issue",
         "edit",
         &idx,
@@ -2003,13 +2153,13 @@ fn the_issue_porcelain_drives_a_whole_issue_from_body_file_to_deletion() {
         "-R",
         &repo.slug(),
     ])
-    .assert_ok("gea issue edit --add-label");
+    .assert_ok(concat!(tool!(), " issue edit --add-label"));
     let issue = read_issue(&repo, index);
     assert_eq!(issue["title"], "renamed by edit", "the title patch never landed: {issue}");
     assert_eq!(names(&issue["labels"], "name"), ["bug", "chore"], "both labels should be attached");
 
-    inst.gea(["issue", "edit", &idx, "--remove-label", "bug", "-R", &repo.slug()])
-        .assert_ok("gea issue edit --remove-label");
+    inst.cli(["issue", "edit", &idx, "--remove-label", "bug", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " issue edit --remove-label"));
     assert_eq!(
         names(&read_issue(&repo, index)["labels"], "name"),
         ["chore"],
@@ -2018,10 +2168,10 @@ fn the_issue_porcelain_drives_a_whole_issue_from_body_file_to_deletion() {
 
     // `close -c` comments first and closes second, because closing and then failing to explain
     // why is the worse order. Both halves are checked.
-    inst.gea(["issue", "close", &idx, "-c", "not reproducible", "-R", &repo.slug()])
-        .assert_ok("gea issue close -c");
+    inst.cli(["issue", "close", &idx, "-c", "not reproducible", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " issue close -c"));
     let issue = read_issue(&repo, index);
-    assert_eq!(issue["state"], "closed", "gea issue close did not close the issue: {issue}");
+    assert_eq!(issue["state"], "closed", "{TOOL} issue close did not close the issue: {issue}");
     let (code, body) = repo.api("GET", &format!("issues/{index}/comments"), None);
     assert_eq!(code, 200, "{body}");
     let comments: serde_json::Value = serde_json::from_str(&body).expect("a comment list");
@@ -2032,14 +2182,15 @@ fn the_issue_porcelain_drives_a_whole_issue_from_body_file_to_deletion() {
     );
     let comment_id = comments[0]["id"].as_i64().expect("the comment has an id");
 
-    inst.gea(["issue", "reopen", &idx, "-R", &repo.slug()]).assert_ok("gea issue reopen");
-    assert_eq!(read_issue(&repo, index)["state"], "open", "gea issue reopen did not reopen it");
+    inst.cli(["issue", "reopen", &idx, "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " issue reopen"));
+    assert_eq!(read_issue(&repo, index)["state"], "open", "{TOOL} issue reopen did not reopen it");
 
-    inst.gea(["issue", "comment", &idx, "-b", "a second thought", "-R", &repo.slug()])
-        .assert_ok("gea issue comment");
+    inst.cli(["issue", "comment", &idx, "-b", "a second thought", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " issue comment"));
     // `--edit` takes a *comment id*, not an issue index: `/issues/comments/{id}` is a different
     // route, and passing one where the other belongs edits a real comment on another issue.
-    inst.gea([
+    inst.cli([
         "issue",
         "comment",
         &idx,
@@ -2050,7 +2201,7 @@ fn the_issue_porcelain_drives_a_whole_issue_from_body_file_to_deletion() {
         "-R",
         &repo.slug(),
     ])
-    .assert_ok("gea issue comment --edit");
+    .assert_ok(concat!(tool!(), " issue comment --edit"));
     let (code, body) = repo.api("GET", &format!("issues/{index}/comments"), None);
     assert_eq!(code, 200, "{body}");
     let comments: serde_json::Value = serde_json::from_str(&body).expect("a comment list");
@@ -2061,14 +2212,14 @@ fn the_issue_porcelain_drives_a_whole_issue_from_body_file_to_deletion() {
     );
 
     // `issue view -c` fetches the issue and its comments together; both must reach the output.
-    let with_comments = inst.gea(["issue", "view", &idx, "-c", "-R", &repo.slug()]);
-    with_comments.assert_ok("gea issue view -c");
+    let with_comments = inst.cli(["issue", "view", &idx, "-c", "-R", &repo.slug()]);
+    with_comments.assert_ok(concat!(tool!(), " issue view -c"));
     with_comments.assert_says("amended by --edit");
 
-    inst.gea(["issue", "delete", &idx, "--yes", "-R", &repo.slug()])
-        .assert_ok("gea issue delete --yes");
+    inst.cli(["issue", "delete", &idx, "--yes", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " issue delete --yes"));
     let (code, body) = repo.api("GET", &format!("issues/{index}"), None);
-    assert_eq!(code, 404, "the issue survived `gea issue delete`: HTTP {code}: {body}");
+    assert_eq!(code, 404, "the issue survived `{TOOL} issue delete`: HTTP {code}: {body}");
 }
 
 /// Assignees through their own routes, and locking.
@@ -2078,6 +2229,7 @@ fn the_issue_porcelain_drives_a_whole_issue_from_body_file_to_deletion() {
 /// check routes answer `204` for "may be assigned" with no body, which is what they assert.
 ///
 /// A lock is only visible as `is_locked` on the issue, so it is read back out of band both ways.
+#[cfg(feature = "gitea")]
 #[test]
 fn assignees_are_added_checked_and_removed_and_an_issue_locks_and_unlocks() {
     let inst = instance_or_skip!();
@@ -2094,20 +2246,20 @@ fn assignees_are_added_checked_and_removed_and_an_issue_locks_and_unlocks() {
     let idx = index.to_string();
     let me = inst.user.as_str();
 
-    inst.gea(["raw", "repo", "check-assignee", &repo.owner, &repo.name, me])
+    inst.cli(["raw", "repo", "check-assignee", &repo.owner, &repo.name, me])
         .assert_ok("gea raw repo check-assignee, for the owner");
     // On Gitea this answers whether the user *may be* assigned to the issue — 204 before any
     // assignment too (measured, 1.27.3) — so it is the issue itself that shows the assignment.
-    inst.gea(["raw", "issue", "check-assignee", &repo.owner, &repo.name, &idx, me])
+    inst.cli(["raw", "issue", "check-assignee", &repo.owner, &repo.name, &idx, me])
         .assert_ok("gea raw issue check-assignee before assigning");
 
-    inst.gea(["raw", "issue", "add-assignees", &repo.owner, &repo.name, &idx, "--assignees", me])
+    inst.cli(["raw", "issue", "add-assignees", &repo.owner, &repo.name, &idx, "--assignees", me])
         .assert_ok("gea raw issue add-assignees");
     assert_eq!(names(&read_issue(&repo, index)["assignees"], "login"), [me]);
-    inst.gea(["raw", "issue", "check-assignee", &repo.owner, &repo.name, &idx, me])
+    inst.cli(["raw", "issue", "check-assignee", &repo.owner, &repo.name, &idx, me])
         .assert_ok("gea raw issue check-assignee after assigning");
 
-    inst.gea([
+    inst.cli([
         "raw",
         "issue",
         "remove-assignees",
@@ -2120,7 +2272,7 @@ fn assignees_are_added_checked_and_removed_and_an_issue_locks_and_unlocks() {
     .assert_ok("gea raw issue remove-assignees");
     assert_eq!(count(&read_issue(&repo, index)["assignees"]), 0, "the assignee survived removal");
 
-    inst.gea([
+    inst.cli([
         "raw",
         "issue",
         "lock-issue",
@@ -2132,7 +2284,7 @@ fn assignees_are_added_checked_and_removed_and_an_issue_locks_and_unlocks() {
     ])
     .assert_ok("gea raw issue lock-issue");
     assert_eq!(read_issue(&repo, index)["is_locked"], true, "the lock did not land");
-    inst.gea(["raw", "issue", "unlock-issue", &repo.owner, &repo.name, &idx])
+    inst.cli(["raw", "issue", "unlock-issue", &repo.owner, &repo.name, &idx])
         .assert_ok("gea raw issue unlock-issue");
     assert_eq!(read_issue(&repo, index)["is_locked"], false, "the unlock did not land");
 }

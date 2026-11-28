@@ -11,7 +11,16 @@
 //! obvious conclusion is that it cannot be driven from a test. It can. Two things make it easy,
 //! and both were established by trying it rather than by reading templates:
 //!
+//! On Forgejo:
+//!
 //! * Forgejo 16.0.4's sign-in form carries **no CSRF token**, so a session is one form POST.
+//! * The grant form carries no CSRF token either, and every field it does carry — `client_id`,
+//!   `state`, `scope`, `nonce`, `redirect_uri` — is a value that was in the authorize URL. So the
+//!   consent can be posted without parsing a single byte of HTML.
+//!
+//! On Gitea:
+//!
+//! * Forgejo 16.0.4 (measured for fjo, which gea was ported from)'s sign-in form carries **no CSRF token**, so a session is one form POST.
 //! * The grant form carries no CSRF token either, and every field it does carry — `client_id`,
 //!   `state`, `scope`, `nonce`, `redirect_uri` — is a value that was in the authorize URL. So the
 //!   consent can be posted without parsing a single byte of HTML.
@@ -24,18 +33,36 @@
 //! by pointing `$BROWSER` at a script that completes the consent and then fetches the redirect,
 //! which is exactly what a browser would do.
 
+#[cfg(feature = "forgejo")]
+use fjo_itest as itest;
+use forge_core::identity::{FORGE, TOOL};
+use forge_core::{forge_upper, tool, tool_upper};
+#[cfg(feature = "gitea")]
+use gea_itest as itest;
+
 use std::path::PathBuf;
 use std::process::Command;
 
-use fjo_itest::{Instance, cover, fjo_bin, instance_or_skip};
+use itest::{Instance, cli_bin, cover, instance_or_skip};
 
 /// The two endpoint paths, which are the ones `Endpoints::fixed` falls back to.
 ///
 /// Note the token endpoint is `/login/oauth/access_token`, not the conventional `/token`. A
 /// reasonable guess gets a 404 that says nothing about why, which is exactly the kind of thing
 /// worth pinning against a real server so a Forgejo release cannot move it quietly.
+#[cfg(feature = "forgejo")]
 #[test]
 fn the_instance_publishes_an_openid_configuration_naming_the_forgejo_paths() {
+    the_instance_publishes_an_openid_configuration_naming_the_the_forge_paths();
+}
+
+#[cfg(feature = "gitea")]
+#[test]
+fn the_instance_publishes_an_openid_configuration_naming_the_gitea_paths() {
+    the_instance_publishes_an_openid_configuration_naming_the_the_forge_paths();
+}
+
+fn the_instance_publishes_an_openid_configuration_naming_the_the_forge_paths() {
     let inst = instance_or_skip!();
     cover!(porcelain: ["auth login"], hits: ["userGetCurrent"]);
 
@@ -58,7 +85,7 @@ fn the_instance_publishes_an_openid_configuration_naming_the_forgejo_paths() {
     // pastes a URL back instead of showing a device code.
     assert!(
         !doc.contains("device_authorization_endpoint"),
-        "Forgejo grew a device grant; --no-browser could now be a real device flow: {doc}"
+        "{FORGE} grew a device grant; --no-browser could now be a real device flow: {doc}"
     );
 }
 
@@ -70,7 +97,7 @@ struct Scratch {
 impl Scratch {
     fn new(tag: &str) -> Self {
         let dir =
-            std::env::temp_dir().join(format!("fjo-itest-oauth-{}-{tag}", std::process::id()));
+            std::env::temp_dir().join(format!("{TOOL}-itest-oauth-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a scratch configuration directory");
         Self { dir }
@@ -104,7 +131,7 @@ trap 'rm -f "$JAR"' EXIT
 
 curl -sS -c "$JAR" -b "$JAR" -o /dev/null -X POST   -d "user_name={user}&password={pass}" "{base}/user/login"
 
-# Visiting the consent page is what makes Forgejo validate redirect_uri and the PKCE challenge.
+# Visiting the consent page is what makes {FORGE} validate redirect_uri and the PKCE challenge.
 curl -sS -c "$JAR" -b "$JAR" -o /dev/null "$URL"
 
 # Every field the grant form carries was in the URL we were handed, so no HTML is parsed. The
@@ -115,7 +142,7 @@ field() {{ printf '%s' "$qs" | tr '&' '
 
 LOC=$(curl -sS -c "$JAR" -b "$JAR" -o /dev/null -D - -X POST   -d "client_id=$(field client_id)&state=$(field state)&scope=&nonce=&redirect_uri=$(field redirect_uri)&granted=true"   "{base}/login/oauth/grant" | sed -n 's/^[Ll]ocation: *//p' | tr -d '\r')
 
-# Hand the redirect to fjo's listener, which is the whole point.
+# Hand the redirect to {TOOL}'s listener, which is the whole point.
 curl -sS -o /dev/null "$LOC" || true
 "#
     );
@@ -167,28 +194,29 @@ fn a_browser_login_stores_a_session_that_authenticates_the_api() {
 
     let scratch = Scratch::new("login");
     let browser = write_fake_browser(&scratch, &inst.base_url, &inst.user, pass);
-    let client_id = register_public_app(inst, &inst.unique_repo_name("fjo-web-login"));
+    let client_id =
+        register_public_app(inst, &inst.unique_repo_name(concat!(tool!(), "-web-login")));
 
     let run = |args: &[&str]| -> (Option<i32>, String, String) {
-        let out = Command::new(fjo_bin())
+        let out = Command::new(cli_bin())
             .args(args)
-            // The environment is built from scratch rather than through `Instance::fjo_env`,
+            // The environment is built from scratch rather than through `Instance::cli_env`,
             // which supplies FJO_TOKEN. An environment token would satisfy every command below
             // without the stored session being consulted at all, so the test would pass with the
             // feature broken.
-            .env("FJO_CONFIG_DIR", &scratch.dir)
-            .env("FJO_CREDENTIAL_STORE", "file")
-            .env("FJO_PROMPT_DISABLED", "1")
+            .env(concat!(tool_upper!(), "_CONFIG_DIR"), &scratch.dir)
+            .env(concat!(tool_upper!(), "_CREDENTIAL_STORE"), "file")
+            .env(concat!(tool_upper!(), "_PROMPT_DISABLED"), "1")
             .env("NO_COLOR", "1")
             // fjo only opens a browser for a terminal; piped, it prints the URL and waits.
-            .env("FJO_FORCE_TTY", "80")
+            .env(concat!(tool_upper!(), "_FORCE_TTY"), "80")
             .env("BROWSER", &browser)
-            .env_remove("FJO_TOKEN")
-            .env_remove("FORGEJO_TOKEN")
-            .env_remove("FJO_HOST")
-            .env_remove("FORGEJO_HOST")
+            .env_remove(concat!(tool_upper!(), "_TOKEN"))
+            .env_remove(concat!(forge_upper!(), "_TOKEN"))
+            .env_remove(concat!(tool_upper!(), "_HOST"))
+            .env_remove(concat!(forge_upper!(), "_HOST"))
             .output()
-            .expect("the fjo binary should be executable");
+            .expect(concat!("the ", tool!(), " binary should be executable"));
         (
             out.status.code(),
             String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -273,7 +301,8 @@ fn a_loopback_redirect_uri_is_accepted_with_a_port_and_refused_with_a_path() {
 
     let scratch = Scratch::new("redirect");
     let jar = scratch.dir.join("cookies.txt");
-    let client_id = register_public_app(inst, &inst.unique_repo_name("fjo-redirect"));
+    let client_id =
+        register_public_app(inst, &inst.unique_repo_name(concat!(tool!(), "-redirect")));
 
     let ok = Command::new("curl")
         .args(["-sS", "-c"])
@@ -312,7 +341,7 @@ fn a_loopback_redirect_uri_is_accepted_with_a_port_and_refused_with_a_path() {
     assert_eq!(
         authorize("http://127.0.0.1:45231/callback"),
         400,
-        "a PATH on a loopback redirect URI must be refused. If this is ever 200, Forgejo has \
+        "a PATH on a loopback redirect URI must be refused. If this is ever 200, {FORGE} has \
          changed ContainsRedirectURI and cmd/auth/callback.rs can stop being careful about it."
     );
 }
@@ -345,6 +374,6 @@ fn the_token_endpoint_refuses_a_bogus_code_with_a_described_error() {
     assert!(body.contains("\"error\""), "an OAuth failure is RFC 6749 shaped: {body}");
     assert!(
         body.contains("error_description"),
-        "the description is the half written for a human, and fjo quotes it: {body}"
+        "the description is the half written for a human, and {TOOL} quotes it: {body}"
     );
 }

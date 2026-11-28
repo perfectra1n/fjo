@@ -1,5 +1,5 @@
 //! Repository contents, git plumbing, releases, wikis, webhooks, deploy keys and git hooks,
-//! driven against a real Gitea.
+//! driven against a real Forgejo.
 //!
 //! # Why this file exists rather than more mock tests
 //!
@@ -14,21 +14,29 @@
 //!   pull request for this commit"; the server means "the pull request this *merge commit*
 //!   closed", and answers 404 for the head commit of an open one. The spec says neither.
 //! * **Whether an operation is reachable at all.** The git-hook endpoints are behind
-//!   `DISABLE_GIT_HOOKS`, which Gitea ships switched on. A mock would show four working
+//!   `DISABLE_GIT_HOOKS`, which Forgejo ships switched on. A mock would show four working
 //!   commands; the server shows four 403s.
 //!
 //! # Byte-producing operations
 //!
 //! `repoGetArchive`, `repoGetRawFile` and `repoGetRawFileOrLFS` are `Produces::Bytes`: streamed,
-//! and refused to a terminal without `--output` (`gea::output::guard_binary`). The refusal is
+//! and refused to a terminal without `--output` (`fjo::output::guard_binary`). The refusal is
 //! keyed on the response's media type *and* on there being a terminal, so a test asserting it
-//! has to ask for one with `GEA_FORCE_TTY` — under plain `cargo test` stdout is a pipe and
+//! has to ask for one with `FJO_FORCE_TTY` — under plain `cargo test` stdout is a pipe and
 //! nothing is refused.
 
+#[cfg(feature = "forgejo")]
+use fjo_itest as itest;
+use forge_core::identity::{FORGE, TOOL};
+use forge_core::{forge_lower, tool, tool_upper};
+#[cfg(feature = "gitea")]
+use gea_itest as itest;
+
 use std::path::{Path, PathBuf};
+#[cfg(feature = "gitea")]
 use std::process::Command;
 
-use gea_itest::{TestRepo, cover, instance_or_skip};
+use itest::{TestRepo, cover, instance_or_skip};
 
 // ------------------------------------------------------------------------------- fixtures
 
@@ -40,7 +48,7 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let d = std::env::temp_dir().join(format!("gea-itest-cg-{}-{tag}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("{TOOL}-itest-cg-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).expect("create the scratch directory");
         Self(d)
@@ -58,9 +66,9 @@ impl Drop for Scratch {
 
 /// Standard, padded base64 — what `contents`, `git/blobs` and `wiki` all speak.
 ///
-/// Hand-rolled because `gea-itest` has no base64 dependency and cannot grow one: this file is
+/// Hand-rolled because `fjo-itest` has no base64 dependency and cannot grow one: this file is
 /// written under an isolation rule that forbids touching `Cargo.toml`. Fourteen lines is a
-/// cheaper price than a dependency, and `gitea-core` reached the same conclusion for the
+/// cheaper price than a dependency, and `forgejo-core` reached the same conclusion for the
 /// same reason.
 fn b64(input: &[u8]) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -81,24 +89,23 @@ fn b64(input: &[u8]) -> String {
 
 /// A deploy key generated once for this file.
 ///
-/// A literal rather than a call to `ssh-keygen`: Gitea only has to accept the armored text,
+/// A literal rather than a call to `ssh-keygen`: Forgejo only has to accept the armored text,
 /// the private half is worthless (it opens a throwaway container's private repository and
 /// nothing else), and not shelling out keeps the test independent of what the CI image ships.
-const DEPLOY_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII4biqlvq1jAyhaWDAhkslndl15r0e2xcWbjK6h5CPrj \
-     gea-itest-content-git";
+const DEPLOY_KEY: &str = concat!(
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII4biqlvq1jAyhaWDAhkslndl15r0e2xcWbjK6h5CPrj \
+     ",
+    tool!(),
+    "-itest-content-git"
+);
 
 /// Commit `contents` at `path` on the default branch, returning the commit sha.
 ///
-/// Goes through `gea raw repo create-file` rather than the API so that the operation under
+/// Goes through `fjo raw repo create-file` rather than the API so that the operation under
 /// test is the one doing the seeding — a fixture that used `curl` would leave `repoCreateFile`
 /// exercised only by the one test that names it.
-fn seed_file(
-    inst: &gea_itest::Instance,
-    repo: &TestRepo<'_>,
-    path: &str,
-    contents: &str,
-) -> String {
-    let run = inst.gea([
+fn seed_file(inst: &itest::Instance, repo: &TestRepo<'_>, path: &str, contents: &str) -> String {
+    let run = inst.cli([
         "raw",
         "repo",
         "create-file",
@@ -112,7 +119,7 @@ fn seed_file(
         "--branch",
         "main",
     ]);
-    run.assert_ok(&format!("gea raw repo create-file {path}"));
+    run.assert_ok(&format!("{TOOL} raw repo create-file {path}"));
     run.json()["commit"]["sha"]
         .as_str()
         .unwrap_or_else(|| panic!("create-file should report a commit sha: {}", run.stdout))
@@ -154,8 +161,8 @@ fn a_nested_file_is_reachable_by_its_slashed_path_through_contents_raw_and_media
     seed_file(inst, &repo, path, body);
 
     // 1. contents/{filepath}: the metadata route.
-    let got = inst.gea(["raw", "repo", "get-contents", &repo.owner, &repo.name, path]);
-    got.assert_ok("gea raw repo get-contents on a nested path");
+    let got = inst.cli(["raw", "repo", "get-contents", &repo.owner, &repo.name, path]);
+    got.assert_ok(concat!(tool!(), " raw repo get-contents on a nested path"));
     let v = got.json();
     assert_eq!(v["path"], path, "the server echoed a different path than we asked for");
     assert_eq!(v["type"], "file");
@@ -169,8 +176,8 @@ fn a_nested_file_is_reachable_by_its_slashed_path_through_contents_raw_and_media
     //    instead of an object. Both depths are asked for, because the listing is one level deep:
     //    `src/deep` must show the directory under it and not the file two levels down.
     let listing = |p: &str| -> Vec<String> {
-        let run = inst.gea(["raw", "repo", "get-contents", &repo.owner, &repo.name, p]);
-        run.assert_ok(&format!("gea raw repo get-contents on the directory {p}"));
+        let run = inst.cli(["raw", "repo", "get-contents", &repo.owner, &repo.name, p]);
+        run.assert_ok(&format!("{TOOL} raw repo get-contents on the directory {p}"));
         run.json()
             .as_array()
             .unwrap_or_else(|| panic!("a directory answers with an array: {}", run.stdout))
@@ -193,7 +200,7 @@ fn a_nested_file_is_reachable_by_its_slashed_path_through_contents_raw_and_media
     //    so both are driven with `--output` and the bytes compared, not the exit code.
     for (op, name) in [("get-raw-file", "raw.txt"), ("get-raw-file-or-lfs", "media.txt")] {
         let out = scratch.join(name);
-        inst.gea([
+        inst.cli([
             "raw",
             "repo",
             op,
@@ -203,7 +210,7 @@ fn a_nested_file_is_reachable_by_its_slashed_path_through_contents_raw_and_media
             "--output",
             &out.to_string_lossy(),
         ])
-        .assert_ok(&format!("gea raw repo {op} --output"));
+        .assert_ok(&format!("{TOOL} raw repo {op} --output"));
         let bytes = std::fs::read(&out).expect("the streamed file should exist");
         assert_eq!(
             String::from_utf8_lossy(&bytes),
@@ -214,8 +221,8 @@ fn a_nested_file_is_reachable_by_its_slashed_path_through_contents_raw_and_media
 
     // 4. The root listing, which takes no filepath at all, so it is the control that proves the
     //    nesting above came from the parameter rather than from the repository being flat.
-    let root = inst.gea(["raw", "repo", "get-contents-list", &repo.owner, &repo.name]);
-    root.assert_ok("gea raw repo get-contents-list");
+    let root = inst.cli(["raw", "repo", "get-contents-list", &repo.owner, &repo.name]);
+    root.assert_ok(concat!(tool!(), " raw repo get-contents-list"));
     let names: Vec<String> = root
         .json()
         .as_array()
@@ -233,7 +240,7 @@ fn a_nested_file_is_reachable_by_its_slashed_path_through_contents_raw_and_media
     //    also the check that `get-contents` handed back a sha the server will accept back.
     let sha = v["sha"].as_str().expect("a file has a sha").to_owned();
     let updated = "fn main() { println!(\"deeper\"); }\n";
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "update-file",
@@ -247,10 +254,10 @@ fn a_nested_file_is_reachable_by_its_slashed_path_through_contents_raw_and_media
         "--message",
         "update the nested file",
     ])
-    .assert_ok("gea raw repo update-file on a nested path");
+    .assert_ok(concat!(tool!(), " raw repo update-file on a nested path"));
 
-    let after = inst.gea(["raw", "repo", "get-contents", &repo.owner, &repo.name, path]);
-    after.assert_ok("gea raw repo get-contents after the update");
+    let after = inst.cli(["raw", "repo", "get-contents", &repo.owner, &repo.name, path]);
+    after.assert_ok(concat!(tool!(), " raw repo get-contents after the update"));
     let after = after.json();
     assert_eq!(
         after["content"].as_str(),
@@ -258,7 +265,7 @@ fn a_nested_file_is_reachable_by_its_slashed_path_through_contents_raw_and_media
         "the update did not reach the nested path"
     );
 
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "delete-file",
@@ -270,7 +277,7 @@ fn a_nested_file_is_reachable_by_its_slashed_path_through_contents_raw_and_media
         "--message",
         "remove the nested file",
     ])
-    .assert_ok("gea raw repo delete-file on a nested path");
+    .assert_ok(concat!(tool!(), " raw repo delete-file on a nested path"));
 
     // Out of band: the command exiting 0 is not evidence the file is gone.
     let (code, body) = repo.api("GET", "contents/src/deep/nested/main.rs", None);
@@ -305,7 +312,7 @@ fn change_files_puts_every_path_in_a_single_commit() {
     let plan_file = scratch.join("change.json");
     std::fs::write(&plan_file, plan.to_string()).expect("write the body file");
 
-    let run = inst.gea([
+    let run = inst.cli([
         "raw",
         "repo",
         "change-files",
@@ -314,7 +321,7 @@ fn change_files_puts_every_path_in_a_single_commit() {
         "--body-file",
         &plan_file.to_string_lossy(),
     ]);
-    run.assert_ok("gea raw repo change-files");
+    run.assert_ok(concat!(tool!(), " raw repo change-files"));
     let v = run.json();
     let files = v["files"].as_array().expect("change-files reports the files it wrote");
     assert_eq!(files.len(), 2, "both files should be reported: {}", run.stdout);
@@ -347,11 +354,11 @@ fn change_files_puts_every_path_in_a_single_commit() {
 /// wrongly — say before the media type is known, or applied to a `--output` destination — the
 /// operation becomes unusable. So this drives the same command twice and asserts each outcome.
 ///
-/// `GEA_FORCE_TTY` is required for the refusal: `guard_binary` only fires when there is a
+/// `FJO_FORCE_TTY` is required for the refusal: `guard_binary` only fires when there is a
 /// terminal, and under `cargo test` stdout is a pipe. It is not a way of making the assertion
 /// convenient — without it the test would pass vacuously against a guard that never ran.
 ///
-/// The archive is used rather than `get-raw-file` deliberately. Gitea serves a `.rs` file as
+/// The archive is used rather than `get-raw-file` deliberately. Forgejo serves a `.rs` file as
 /// text, and the guard lets text through on purpose, so a raw-file refusal is not something the
 /// server would ever produce. `application/zip` is.
 #[test]
@@ -363,7 +370,7 @@ fn an_archive_streams_to_a_file_and_is_refused_to_a_terminal() {
     seed_file(inst, &repo, "src/deep/nested/main.rs", "fn main() {}\n");
 
     let zip = scratch.join("repo.zip");
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "get-archive",
@@ -373,7 +380,7 @@ fn an_archive_streams_to_a_file_and_is_refused_to_a_terminal() {
         "--output",
         &zip.to_string_lossy(),
     ])
-    .assert_ok("gea raw repo get-archive --output");
+    .assert_ok(concat!(tool!(), " raw repo get-archive --output"));
 
     let bytes = std::fs::read(&zip).expect("the archive should have been written");
     assert!(
@@ -384,14 +391,14 @@ fn an_archive_streams_to_a_file_and_is_refused_to_a_terminal() {
     // The nested path is in the archive's central directory as literal text, which is the
     // cheapest way to prove the bytes are this repository's archive and not an error page.
     assert!(
-        bytes.windows(22).any(|w| w == b"src/deep/nested/main.rs"[..22].as_ref()),
+        bytes.windows(22).any(|w| w == &b"src/deep/nested/main.rs"[..22]),
         "the archive does not mention the nested file that was committed to it"
     );
 
     // tar.gz takes the same parameter with a different suffix, and the suffix is part of the
     // path rather than a query parameter — an encoder that treated `.` specially would break it.
     let tgz = scratch.join("repo.tar.gz");
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "get-archive",
@@ -401,14 +408,14 @@ fn an_archive_streams_to_a_file_and_is_refused_to_a_terminal() {
         "--output",
         &tgz.to_string_lossy(),
     ])
-    .assert_ok("gea raw repo get-archive main.tar.gz");
+    .assert_ok(concat!(tool!(), " raw repo get-archive main.tar.gz"));
     let gz = std::fs::read(&tgz).expect("the tarball should have been written");
     assert_eq!(&gz[..2], b"\x1f\x8b", "the tar.gz does not begin with the gzip magic");
 
     // And the refusal, with a terminal and no destination.
-    let refused = inst.gea_env(
+    let refused = inst.cli_env(
         Path::new("."),
-        &[("GEA_FORCE_TTY", "80")],
+        &[(concat!(tool_upper!(), "_FORCE_TTY"), "80")],
         ["raw", "repo", "get-archive", &repo.owner, &repo.name, "main.zip"],
     );
     assert!(!refused.ok(), "a zip should not be written to a terminal: {}", refused.stdout.len());
@@ -430,6 +437,17 @@ fn an_archive_streams_to_a_file_and_is_refused_to_a_terminal() {
 #[test]
 fn a_branch_whose_name_contains_slashes_survives_the_whole_lifecycle() {
     let inst = instance_or_skip!();
+    #[cfg(feature = "forgejo")]
+    cover!(raw: [
+        "repoCreateBranch",
+        "repoListBranches",
+        "repoGetBranch",
+        "repoUpdateBranch",
+        "repoDeleteBranch",
+        "repoListGitRefs",
+        "repoListAllGitRefs"
+    ]);
+    #[cfg(feature = "gitea")]
     cover!(raw: [
         "repoCreateBranch",
         "repoListBranches",
@@ -443,7 +461,7 @@ fn a_branch_whose_name_contains_slashes_survives_the_whole_lifecycle() {
     let branch = "feat/deep/one";
     let renamed = "feat/deep/two";
 
-    let created = inst.gea([
+    let created = inst.cli([
         "raw",
         "repo",
         "create-branch",
@@ -454,11 +472,11 @@ fn a_branch_whose_name_contains_slashes_survives_the_whole_lifecycle() {
         "--old-branch-name",
         "main",
     ]);
-    created.assert_ok("gea raw repo create-branch with a slashed name");
+    created.assert_ok(concat!(tool!(), " raw repo create-branch with a slashed name"));
     assert_eq!(created.json()["name"], branch, "the server named the branch something else");
 
-    let listed = inst.gea(["raw", "repo", "list-branches", &repo.owner, &repo.name]);
-    listed.assert_ok("gea raw repo list-branches");
+    let listed = inst.cli(["raw", "repo", "list-branches", &repo.owner, &repo.name]);
+    listed.assert_ok(concat!(tool!(), " raw repo list-branches"));
     let names: Vec<String> = listed
         .json()
         .as_array()
@@ -468,12 +486,12 @@ fn a_branch_whose_name_contains_slashes_survives_the_whole_lifecycle() {
         .collect();
     assert!(names.contains(&branch.to_owned()), "the slashed branch is missing: {names:?}");
 
-    let one = inst.gea(["raw", "repo", "get-branch", &repo.owner, &repo.name, branch]);
-    one.assert_ok("gea raw repo get-branch with a slashed name");
+    let one = inst.cli(["raw", "repo", "get-branch", &repo.owner, &repo.name, branch]);
+    one.assert_ok(concat!(tool!(), " raw repo get-branch with a slashed name"));
     assert_eq!(one.json()["name"], branch);
 
     // The PathLike `ref` proof. `heads/feat/deep/one` is three separators inside one parameter.
-    let refs = inst.gea([
+    let refs = inst.cli([
         "raw",
         "repo",
         "list-git-refs",
@@ -481,7 +499,7 @@ fn a_branch_whose_name_contains_slashes_survives_the_whole_lifecycle() {
         &repo.name,
         &format!("heads/{branch}"),
     ]);
-    refs.assert_ok("gea raw repo list-git-refs on a slashed ref");
+    refs.assert_ok(concat!(tool!(), " raw repo list-git-refs on a slashed ref"));
     let found: Vec<String> = refs
         .json()
         .as_array()
@@ -495,8 +513,8 @@ fn a_branch_whose_name_contains_slashes_survives_the_whole_lifecycle() {
         "git/refs/{{ref}} did not resolve the slashed ref to exactly one branch"
     );
 
-    let all = inst.gea(["raw", "repo", "list-all-git-refs", &repo.owner, &repo.name]);
-    all.assert_ok("gea raw repo list-all-git-refs");
+    let all = inst.cli(["raw", "repo", "list-all-git-refs", &repo.owner, &repo.name]);
+    all.assert_ok(concat!(tool!(), " raw repo list-all-git-refs"));
     let all_refs: Vec<String> = all
         .json()
         .as_array()
@@ -509,7 +527,12 @@ fn a_branch_whose_name_contains_slashes_survives_the_whole_lifecycle() {
         "the unfiltered ref listing lost the slashed branch: {all_refs:?}"
     );
 
-    inst.gea(["raw", "repo", "rename-branch", &repo.owner, &repo.name, branch, "--name", renamed])
+    #[cfg(feature = "forgejo")]
+    inst.cli(["raw", "repo", "update-branch", &repo.owner, &repo.name, branch, "--name", renamed])
+        .assert_ok("fjo raw repo update-branch (rename)");
+
+    #[cfg(feature = "gitea")]
+    inst.cli(["raw", "repo", "rename-branch", &repo.owner, &repo.name, branch, "--name", renamed])
         .assert_ok("gea raw repo rename-branch");
 
     // 204, so both directions have to be read back out of band.
@@ -518,8 +541,8 @@ fn a_branch_whose_name_contains_slashes_survives_the_whole_lifecycle() {
     let (code, _) = repo.api("GET", &format!("branches/{branch}"), None);
     assert_eq!(code, 404, "the old branch name still resolves, so nothing was renamed");
 
-    inst.gea(["raw", "repo", "delete-branch", &repo.owner, &repo.name, renamed])
-        .assert_ok("gea raw repo delete-branch");
+    inst.cli(["raw", "repo", "delete-branch", &repo.owner, &repo.name, renamed])
+        .assert_ok(concat!(tool!(), " raw repo delete-branch"));
     let (code, _) = repo.api("GET", &format!("branches/{renamed}"), None);
     assert_eq!(code, 404, "the branch survived its own deletion");
 }
@@ -540,7 +563,7 @@ fn an_annotated_tag_is_readable_as_a_tag_and_as_a_git_object() {
     let repo = TestRepo::create_initialized(inst, "tags");
     let message = "annotated by the integration suite";
 
-    let made = inst.gea([
+    let made = inst.cli([
         "raw",
         "repo",
         "create-tag",
@@ -553,11 +576,11 @@ fn an_annotated_tag_is_readable_as_a_tag_and_as_a_git_object() {
         "--target",
         "main",
     ]);
-    made.assert_ok("gea raw repo create-tag");
+    made.assert_ok(concat!(tool!(), " raw repo create-tag"));
     let tag_sha = made.json()["id"].as_str().expect("a tag reports its object id").to_owned();
 
-    let listed = inst.gea(["raw", "repo", "list-tags", &repo.owner, &repo.name]);
-    listed.assert_ok("gea raw repo list-tags");
+    let listed = inst.cli(["raw", "repo", "list-tags", &repo.owner, &repo.name]);
+    listed.assert_ok(concat!(tool!(), " raw repo list-tags"));
     let names: Vec<String> = listed
         .json()
         .as_array()
@@ -567,16 +590,16 @@ fn an_annotated_tag_is_readable_as_a_tag_and_as_a_git_object() {
         .collect();
     assert_eq!(names, vec!["v0.9.0".to_owned()], "the tag listing is wrong: {names:?}");
 
-    let one = inst.gea(["raw", "repo", "get-tag", &repo.owner, &repo.name, "v0.9.0"]);
-    one.assert_ok("gea raw repo get-tag");
+    let one = inst.cli(["raw", "repo", "get-tag", &repo.owner, &repo.name, "v0.9.0"]);
+    one.assert_ok(concat!(tool!(), " raw repo get-tag"));
     assert_eq!(
         one.json()["id"].as_str(),
         Some(tag_sha.as_str()),
         "get-tag and create-tag disagree about the tag object's sha"
     );
 
-    let obj = inst.gea(["raw", "git", "annotated-tag", &repo.owner, &repo.name, &tag_sha]);
-    obj.assert_ok("gea raw git annotated-tag");
+    let obj = inst.cli(["raw", "git", "annotated-tag", &repo.owner, &repo.name, &tag_sha]);
+    obj.assert_ok(concat!(tool!(), " raw git annotated-tag"));
     let obj = obj.json();
     assert_eq!(obj["tag"], "v0.9.0");
     assert!(
@@ -584,8 +607,8 @@ fn an_annotated_tag_is_readable_as_a_tag_and_as_a_git_object() {
         "the annotation message was lost: {obj}"
     );
 
-    inst.gea(["raw", "repo", "delete-tag", &repo.owner, &repo.name, "v0.9.0"])
-        .assert_ok("gea raw repo delete-tag");
+    inst.cli(["raw", "repo", "delete-tag", &repo.owner, &repo.name, "v0.9.0"])
+        .assert_ok(concat!(tool!(), " raw repo delete-tag"));
     let (code, _) = repo.api("GET", "tags/v0.9.0", None);
     assert_eq!(code, 404, "the tag survived its own deletion");
 }
@@ -602,6 +625,16 @@ fn an_annotated_tag_is_readable_as_a_tag_and_as_a_git_object() {
 #[test]
 fn a_commit_leads_to_its_tree_and_its_tree_to_its_blobs() {
     let inst = instance_or_skip!();
+    #[cfg(feature = "forgejo")]
+    cover!(raw: [
+        "repoGetAllCommits",
+        "repoGetSingleCommit",
+        "GetTree",
+        "GetBlob",
+        "GetBlobs",
+        "repoDownloadCommitDiffOrPatch"
+    ]);
+    #[cfg(feature = "gitea")]
     cover!(raw: [
         "repoGetAllCommits",
         "repoGetSingleCommit",
@@ -614,8 +647,8 @@ fn a_commit_leads_to_its_tree_and_its_tree_to_its_blobs() {
     let body = "fn main() { println!(\"plumbing\"); }\n";
     let head = seed_file(inst, &repo, path, body);
 
-    let log = inst.gea(["raw", "repo", "get-all-commits", &repo.owner, &repo.name, "--limit", "5"]);
-    log.assert_ok("gea raw repo get-all-commits");
+    let log = inst.cli(["raw", "repo", "get-all-commits", &repo.owner, &repo.name, "--limit", "5"]);
+    log.assert_ok(concat!(tool!(), " raw repo get-all-commits"));
     let shas: Vec<String> = log
         .json()
         .as_array()
@@ -625,8 +658,8 @@ fn a_commit_leads_to_its_tree_and_its_tree_to_its_blobs() {
         .collect();
     assert_eq!(shas.first().map(String::as_str), Some(head.as_str()), "the log's head is wrong");
 
-    let commit = inst.gea(["raw", "repo", "get-single-commit", &repo.owner, &repo.name, &head]);
-    commit.assert_ok("gea raw repo get-single-commit");
+    let commit = inst.cli(["raw", "repo", "get-single-commit", &repo.owner, &repo.name, &head]);
+    commit.assert_ok(concat!(tool!(), " raw repo get-single-commit"));
     let commit = commit.json();
     assert_eq!(commit["sha"], head);
     let tree_sha =
@@ -634,7 +667,7 @@ fn a_commit_leads_to_its_tree_and_its_tree_to_its_blobs() {
 
     // Recursive, so the nested path appears as a full path rather than as a lone directory
     // entry — which is also the only way to reach the blob without three more round trips.
-    let tree = inst.gea([
+    let tree = inst.cli([
         "raw",
         "git",
         "tree",
@@ -645,7 +678,7 @@ fn a_commit_leads_to_its_tree_and_its_tree_to_its_blobs() {
         "--limit",
         "100",
     ]);
-    tree.assert_ok("gea raw git tree --recursive");
+    tree.assert_ok(concat!(tool!(), " raw git tree --recursive"));
     let entries = tree.json();
     let entries = entries["tree"].as_array().expect("a tree has entries");
     let blob = entries
@@ -654,8 +687,8 @@ fn a_commit_leads_to_its_tree_and_its_tree_to_its_blobs() {
         .unwrap_or_else(|| panic!("the tree does not contain {path}: {entries:?}"));
     let blob_sha = blob["sha"].as_str().expect("a tree entry has a sha").to_owned();
 
-    let one = inst.gea(["raw", "git", "blob", &repo.owner, &repo.name, &blob_sha]);
-    one.assert_ok("gea raw git blob");
+    let one = inst.cli(["raw", "git", "blob", &repo.owner, &repo.name, &blob_sha]);
+    one.assert_ok(concat!(tool!(), " raw git blob"));
     let one = one.json();
     assert_eq!(one["encoding"], "base64");
     assert_eq!(
@@ -664,9 +697,22 @@ fn a_commit_leads_to_its_tree_and_its_tree_to_its_blobs() {
         "the blob reached through the tree is not the file that was committed"
     );
 
+    #[cfg(feature = "forgejo")]
+    let many = inst.cli(["raw", "git", "blobs", &repo.owner, &repo.name, "--shas", &blob_sha]);
+    #[cfg(feature = "forgejo")]
+    many.assert_ok("fjo raw git blobs");
+    #[cfg(feature = "forgejo")]
+    let many = many.json();
+    #[cfg(feature = "forgejo")]
+    let many = many.as_array().expect("git/blobs answers with an array");
+    #[cfg(feature = "forgejo")]
+    assert_eq!(many.len(), 1, "the batch blob fetch returned {} entries", many.len());
+    #[cfg(feature = "forgejo")]
+    assert_eq!(many[0]["sha"].as_str(), Some(blob_sha.as_str()));
+
     // `.{diffType}` is a *path suffix*, not a query parameter, and the response is plain text
     // rather than JSON — so this is also the check that `--jq` is correctly refused for it.
-    let diff = inst.gea([
+    let diff = inst.cli([
         "raw",
         "repo",
         "download-commit-diff-or-patch",
@@ -676,14 +722,14 @@ fn a_commit_leads_to_its_tree_and_its_tree_to_its_blobs() {
         "--diff-type",
         "diff",
     ]);
-    diff.assert_ok("gea raw repo download-commit-diff-or-patch diff");
+    diff.assert_ok(concat!(tool!(), " raw repo download-commit-diff-or-patch diff"));
     assert!(
         diff.stdout.contains(&format!("b/{path}")),
         "the diff does not mention the file the commit added: {}",
         diff.stdout
     );
 
-    let patch = inst.gea([
+    let patch = inst.cli([
         "raw",
         "repo",
         "download-commit-diff-or-patch",
@@ -693,12 +739,46 @@ fn a_commit_leads_to_its_tree_and_its_tree_to_its_blobs() {
         "--diff-type",
         "patch",
     ]);
-    patch.assert_ok("gea raw repo download-commit-diff-or-patch patch");
+    patch.assert_ok(concat!(tool!(), " raw repo download-commit-diff-or-patch patch"));
     assert!(
         patch.stdout.starts_with(&format!("From {head}")),
         "a patch is a mailbox and must open with the commit it is for: {}",
         patch.stdout.lines().next().unwrap_or_default()
     );
+}
+
+/// Git notes are stored in a ref nobody fetches by default, so the only way to know the three
+/// operations agree is to write one and read it back from the server that stored it.
+///
+/// `DELETE` answers 204 and `GET` answers 404 afterwards, which is the pair worth asserting:
+/// a remove that silently did nothing is indistinguishable from a working one on exit code.
+#[cfg(feature = "forgejo")]
+#[test]
+fn a_git_note_round_trips_and_is_gone_after_removal() {
+    let inst = instance_or_skip!();
+    cover!(raw: ["repoSetNote", "repoGetNote", "repoRemoveNote"]);
+    let repo = TestRepo::create_initialized(inst, "notes");
+    let head = seed_file(inst, &repo, "noted.txt", "a file worth annotating\n");
+    let note = "reviewed by the integration suite";
+
+    let set =
+        inst.cli(["raw", "repo", "set-note", &repo.owner, &repo.name, &head, "--message", note]);
+    set.assert_ok("fjo raw repo set-note");
+
+    let got = inst.cli(["raw", "repo", "get-note", &repo.owner, &repo.name, &head]);
+    got.assert_ok("fjo raw repo get-note");
+    assert!(
+        got.json()["message"].as_str().unwrap_or_default().contains(note),
+        "the note did not survive the round trip: {}",
+        got.stdout
+    );
+
+    inst.cli(["raw", "repo", "remove-note", &repo.owner, &repo.name, &head])
+        .assert_ok("fjo raw repo remove-note");
+
+    let gone = inst.cli(["raw", "repo", "get-note", &repo.owner, &repo.name, &head]);
+    assert!(!gone.ok(), "the note is still readable after being removed: {}", gone.stdout);
+    gone.assert_says("404");
 }
 
 /// Commit statuses are readable one by one and as a rollup, and the two shapes differ in a way
@@ -711,7 +791,7 @@ fn a_commit_leads_to_its_tree_and_its_tree_to_its_blobs() {
 /// It also records a real divergence between the vendored specification and the server. Both
 /// operations declare `ref` as `PathEncoding::PathLike`, and `git/refs/{ref}` genuinely honours
 /// that — but `commits/{ref}/status` does not: a branch named `feat/x` produces
-/// `commits/feat/x/status`, which Gitea's router cannot parse, and the answer is 404. The
+/// `commits/feat/x/status`, which Forgejo's router cannot parse, and the answer is 404. The
 /// encoding is right and the server disagrees with its own specification, which is exactly the
 /// class of finding a mock cannot produce.
 #[test]
@@ -728,8 +808,8 @@ fn commit_statuses_are_readable_individually_and_combined() {
     );
     assert!((200..300).contains(&code), "could not seed a commit status: HTTP {code}: {body}");
 
-    let list = inst.gea(["raw", "repo", "list-statuses-by-ref", &repo.owner, &repo.name, &head]);
-    list.assert_ok("gea raw repo list-statuses-by-ref");
+    let list = inst.cli(["raw", "repo", "list-statuses-by-ref", &repo.owner, &repo.name, &head]);
+    list.assert_ok(concat!(tool!(), " raw repo list-statuses-by-ref"));
     let rows = list.json();
     let rows = rows.as_array().expect("statuses are an array");
     assert_eq!(rows.len(), 1, "exactly the seeded status should be listed: {}", list.stdout);
@@ -741,8 +821,8 @@ fn commit_statuses_are_readable_individually_and_combined() {
     );
 
     let combined =
-        inst.gea(["raw", "repo", "get-combined-status-by-ref", &repo.owner, &repo.name, &head]);
-    combined.assert_ok("gea raw repo get-combined-status-by-ref");
+        inst.cli(["raw", "repo", "get-combined-status-by-ref", &repo.owner, &repo.name, &head]);
+    combined.assert_ok(concat!(tool!(), " raw repo get-combined-status-by-ref"));
     let combined = combined.json();
     assert_eq!(combined["state"], "success", "the combined view carries `state`: {combined}");
     assert_eq!(combined["total_count"], 1);
@@ -751,12 +831,12 @@ fn commit_statuses_are_readable_individually_and_combined() {
     // The same route reached by branch name rather than by sha, which is the form the parameter
     // is documented for and the form a caller is most likely to use.
     let by_branch =
-        inst.gea(["raw", "repo", "get-combined-status-by-ref", &repo.owner, &repo.name, "main"]);
-    by_branch.assert_ok("gea raw repo get-combined-status-by-ref by branch name");
+        inst.cli(["raw", "repo", "get-combined-status-by-ref", &repo.owner, &repo.name, "main"]);
+    by_branch.assert_ok(concat!(tool!(), " raw repo get-combined-status-by-ref by branch name"));
     assert_eq!(by_branch.json()["sha"], head, "the branch resolved to a different commit");
 }
 
-/// `GET /commits/{sha}/pull` does not mean "the pull request containing this commit". Gitea
+/// `GET /commits/{sha}/pull` does not mean "the pull request containing this commit". Forgejo
 /// looks the commit up as a **merge commit**, so the head commit of an open pull request — the
 /// obvious thing to pass — answers 404, and only the sha in `merge_commit_sha` works.
 ///
@@ -797,15 +877,20 @@ fn a_commits_pull_request_is_found_from_the_merge_commit_and_not_from_the_head()
     let number = pr["number"].as_u64().expect("a pull request has a number");
 
     // The head commit of an open pull request: the intuitive argument, and a 404.
-    let open = inst.gea(["raw", "repo", "get-commit-pull-request", &repo.owner, &repo.name, &head]);
+    let open = inst.cli(["raw", "repo", "get-commit-pull-request", &repo.owner, &repo.name, &head]);
     assert!(
         !open.ok(),
         "the head commit of an *open* pull request resolved, which contradicts what this route \
-         means; if Gitea changed, this test is the place that records the old behaviour: {}",
+         means; if {FORGE} changed, this test is the place that records the old behaviour: {}",
         open.stdout
     );
     open.assert_says("404");
 
+    #[cfg(feature = "forgejo")]
+    let (code, body) =
+        repo.api("POST", &format!("pulls/{number}/merge"), Some(r#"{"Do":"merge"}"#));
+
+    #[cfg(feature = "gitea")]
     let (code, body) = repo.merge_pull(number, "merge");
     assert!((200..300).contains(&code), "could not merge: HTTP {code}: {body}");
 
@@ -823,8 +908,8 @@ fn a_commits_pull_request_is_found_from_the_merge_commit_and_not_from_the_head()
     assert!(!merge_sha.is_empty(), "the merged pull request never reported a merge commit");
 
     let found =
-        inst.gea(["raw", "repo", "get-commit-pull-request", &repo.owner, &repo.name, &merge_sha]);
-    found.assert_ok("gea raw repo get-commit-pull-request on the merge commit");
+        inst.cli(["raw", "repo", "get-commit-pull-request", &repo.owner, &repo.name, &merge_sha]);
+    found.assert_ok(concat!(tool!(), " raw repo get-commit-pull-request on the merge commit"));
     assert_eq!(
         found.json()["number"].as_u64(),
         Some(number),
@@ -837,13 +922,13 @@ fn a_commits_pull_request_is_found_from_the_merge_commit_and_not_from_the_head()
 
 /// Every way of addressing a release and its assets, in one lifecycle.
 ///
-/// Gitea exposes a release under three keys — its id, its tag, and "latest" — and an asset
+/// Forgejo exposes a release under three keys — its id, its tag, and "latest" — and an asset
 /// under a fourth. A client that mixes them up produces a 404 the user reads as "the release is
 /// gone". `repoGetLatestRelease` is the one worth being careful with: it is not "the most
 /// recently created release", it excludes drafts and prereleases, so the assertion below is
 /// made while the release is still published and repeated after it is marked a prerelease.
 ///
-/// `porcelain.rs` already proves `gea release create` uploads a large asset with its bytes
+/// `porcelain.rs` already proves `fjo release create` uploads a large asset with its bytes
 /// intact. This is the layer-2 half — the addressing and the metadata edits — and deliberately
 /// uses a small asset so it is not a second copy of that test.
 #[test]
@@ -869,7 +954,7 @@ fn a_release_is_reachable_by_id_by_tag_and_as_the_latest_one() {
     let payload = b"raw release asset payload";
     std::fs::write(&asset, payload).expect("write the asset");
 
-    let made = inst.gea([
+    let made = inst.cli([
         "raw",
         "repo",
         "create-release",
@@ -884,27 +969,27 @@ fn a_release_is_reachable_by_id_by_tag_and_as_the_latest_one() {
         "--target-commitish",
         "main",
     ]);
-    made.assert_ok("gea raw repo create-release");
+    made.assert_ok(concat!(tool!(), " raw repo create-release"));
     let id = made.json()["id"].as_u64().expect("a release has an id").to_string();
 
-    let by_id = inst.gea(["raw", "repo", "get-release", &repo.owner, &repo.name, &id]);
-    by_id.assert_ok("gea raw repo get-release by id");
+    let by_id = inst.cli(["raw", "repo", "get-release", &repo.owner, &repo.name, &id]);
+    by_id.assert_ok(concat!(tool!(), " raw repo get-release by id"));
     assert_eq!(by_id.json()["tag_name"], "v1.0.0");
 
-    let by_tag = inst.gea(["raw", "repo", "get-release-by-tag", &repo.owner, &repo.name, "v1.0.0"]);
-    by_tag.assert_ok("gea raw repo get-release-by-tag");
+    let by_tag = inst.cli(["raw", "repo", "get-release-by-tag", &repo.owner, &repo.name, "v1.0.0"]);
+    by_tag.assert_ok(concat!(tool!(), " raw repo get-release-by-tag"));
     assert_eq!(
         by_tag.json()["id"].as_u64().map(|n| n.to_string()),
         Some(id.clone()),
         "the tag and the id name different releases"
     );
 
-    let latest = inst.gea(["raw", "repo", "get-latest-release", &repo.owner, &repo.name]);
-    latest.assert_ok("gea raw repo get-latest-release");
+    let latest = inst.cli(["raw", "repo", "get-latest-release", &repo.owner, &repo.name]);
+    latest.assert_ok(concat!(tool!(), " raw repo get-latest-release"));
     assert_eq!(latest.json()["tag_name"], "v1.0.0");
 
-    let listed = inst.gea(["raw", "repo", "list-releases", &repo.owner, &repo.name]);
-    listed.assert_ok("gea raw repo list-releases");
+    let listed = inst.cli(["raw", "repo", "list-releases", &repo.owner, &repo.name]);
+    listed.assert_ok(concat!(tool!(), " raw repo list-releases"));
     let tags: Vec<String> = listed
         .json()
         .as_array()
@@ -916,7 +1001,7 @@ fn a_release_is_reachable_by_id_by_tag_and_as_the_latest_one() {
 
     // The asset: uploaded as multipart with the name in the *query string*, which is the one
     // place in this group where a parameter does not travel in the path or the body.
-    let attached = inst.gea([
+    let attached = inst.cli([
         "raw",
         "repo",
         "create-release-attachment",
@@ -928,7 +1013,7 @@ fn a_release_is_reachable_by_id_by_tag_and_as_the_latest_one() {
         "--name",
         "notes.txt",
     ]);
-    attached.assert_ok("gea raw repo create-release-attachment");
+    attached.assert_ok(concat!(tool!(), " raw repo create-release-attachment"));
     let attached = attached.json();
     let attachment_id = attached["id"].as_u64().expect("an attachment has an id").to_string();
     assert_eq!(
@@ -938,8 +1023,8 @@ fn a_release_is_reachable_by_id_by_tag_and_as_the_latest_one() {
     );
 
     let assets =
-        inst.gea(["raw", "repo", "list-release-attachments", &repo.owner, &repo.name, &id]);
-    assets.assert_ok("gea raw repo list-release-attachments");
+        inst.cli(["raw", "repo", "list-release-attachments", &repo.owner, &repo.name, &id]);
+    assets.assert_ok(concat!(tool!(), " raw repo list-release-attachments"));
     let names: Vec<String> = assets
         .json()
         .as_array()
@@ -949,7 +1034,7 @@ fn a_release_is_reachable_by_id_by_tag_and_as_the_latest_one() {
         .collect();
     assert_eq!(names, vec!["notes.txt".to_owned()], "the attachment listing is wrong: {names:?}");
 
-    let one = inst.gea([
+    let one = inst.cli([
         "raw",
         "repo",
         "get-release-attachment",
@@ -958,9 +1043,9 @@ fn a_release_is_reachable_by_id_by_tag_and_as_the_latest_one() {
         &id,
         &attachment_id,
     ]);
-    one.assert_ok("gea raw repo get-release-attachment");
+    one.assert_ok(concat!(tool!(), " raw repo get-release-attachment"));
     // This route answers with *metadata*, not bytes — the bytes live under the web root at
-    // `browser_download_url`. `gea release download` is what follows that, and it is covered in
+    // `browser_download_url`. `fjo release download` is what follows that, and it is covered in
     // the porcelain test below; asserting the field is present here is what keeps the two
     // halves honestly separated.
     assert_eq!(one.json()["name"], "notes.txt");
@@ -970,7 +1055,7 @@ fn a_release_is_reachable_by_id_by_tag_and_as_the_latest_one() {
         one.stdout
     );
 
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "edit-release-attachment",
@@ -981,7 +1066,7 @@ fn a_release_is_reachable_by_id_by_tag_and_as_the_latest_one() {
         "--name",
         "release-notes.txt",
     ])
-    .assert_ok("gea raw repo edit-release-attachment");
+    .assert_ok(concat!(tool!(), " raw repo edit-release-attachment"));
     let (code, body) = repo.api("GET", &format!("releases/{id}/assets/{attachment_id}"), None);
     assert_eq!(code, 200, "{body}");
     let renamed: serde_json::Value = serde_json::from_str(&body).expect("an attachment");
@@ -989,7 +1074,7 @@ fn a_release_is_reachable_by_id_by_tag_and_as_the_latest_one() {
 
     // Marking it a prerelease must take it out of `latest`, which is the behaviour most likely
     // to be assumed away.
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "edit-release",
@@ -1000,7 +1085,7 @@ fn a_release_is_reachable_by_id_by_tag_and_as_the_latest_one() {
         "One Point Oh (rc)",
         "--prerelease=true",
     ])
-    .assert_ok("gea raw repo edit-release");
+    .assert_ok(concat!(tool!(), " raw repo edit-release"));
     let (code, body) = repo.api("GET", &format!("releases/{id}"), None);
     assert_eq!(code, 200, "{body}");
     let edited: serde_json::Value = serde_json::from_str(&body).expect("a release");
@@ -1009,7 +1094,7 @@ fn a_release_is_reachable_by_id_by_tag_and_as_the_latest_one() {
     let (code, _) = repo.api("GET", "releases/latest", None);
     assert_eq!(code, 404, "a prerelease must not be served as the latest release");
 
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "delete-release-attachment",
@@ -1018,19 +1103,19 @@ fn a_release_is_reachable_by_id_by_tag_and_as_the_latest_one() {
         &id,
         &attachment_id,
     ])
-    .assert_ok("gea raw repo delete-release-attachment");
+    .assert_ok(concat!(tool!(), " raw repo delete-release-attachment"));
     let (code, _) = repo.api("GET", &format!("releases/{id}/assets/{attachment_id}"), None);
     assert_eq!(code, 404, "the attachment survived its own deletion");
 
-    inst.gea(["raw", "repo", "delete-release", &repo.owner, &repo.name, &id])
-        .assert_ok("gea raw repo delete-release");
+    inst.cli(["raw", "repo", "delete-release", &repo.owner, &repo.name, &id])
+        .assert_ok(concat!(tool!(), " raw repo delete-release"));
     let (code, _) = repo.api("GET", &format!("releases/{id}"), None);
     assert_eq!(code, 404, "the release survived its own deletion");
 }
 
 /// `DELETE /releases/tags/{tag}` removes the release and leaves the git tag standing.
 ///
-/// The two are separate objects and it is easy to believe otherwise — `gea release delete` has
+/// The two are separate objects and it is easy to believe otherwise — `fjo release delete` has
 /// a `--cleanup-tag` flag precisely because deleting the release does not delete the tag. This
 /// asserts the tag is still there afterwards, which is the half a mock has no opinion about.
 #[test]
@@ -1044,8 +1129,8 @@ fn deleting_a_release_by_tag_leaves_the_git_tag_behind() {
     let (code, body) = repo.api("POST", "releases", Some(r#"{"tag_name":"v2.0.0","name":"Two"}"#));
     assert!((200..300).contains(&code), "could not create the release: HTTP {code}: {body}");
 
-    inst.gea(["raw", "repo", "delete-release-by-tag", &repo.owner, &repo.name, "v2.0.0"])
-        .assert_ok("gea raw repo delete-release-by-tag");
+    inst.cli(["raw", "repo", "delete-release-by-tag", &repo.owner, &repo.name, "v2.0.0"])
+        .assert_ok(concat!(tool!(), " raw repo delete-release-by-tag"));
 
     let (code, _) = repo.api("GET", "releases/tags/v2.0.0", None);
     assert_eq!(code, 404, "the release survived deletion by tag");
@@ -1057,7 +1142,7 @@ fn deleting_a_release_by_tag_leaves_the_git_tag_behind() {
     );
 }
 
-/// `gea release` end to end: create with an asset, read it back, edit it, upload another, pull
+/// `fjo release` end to end: create with an asset, read it back, edit it, upload another, pull
 /// them down again, and take both the asset and the release away.
 ///
 /// Every leaf here is several API calls that a mock decides the answers to for itself. The two
@@ -1104,7 +1189,7 @@ fn the_release_porcelain_drives_a_whole_lifecycle_including_the_web_download() {
     std::fs::write(&first, alpha).expect("write alpha");
     std::fs::write(&second, &beta).expect("write beta");
 
-    inst.gea([
+    inst.cli([
         "release",
         "create",
         "v1.0.0",
@@ -1116,20 +1201,20 @@ fn the_release_porcelain_drives_a_whole_lifecycle_including_the_web_download() {
         "first release",
         &first.to_string_lossy(),
     ])
-    .assert_ok("gea release create");
+    .assert_ok(concat!(tool!(), " release create"));
 
-    let listed = inst.gea(["release", "list", "-R", &repo.slug(), "--json", "tag_name,draft"]);
-    listed.assert_ok("gea release list --json");
+    let listed = inst.cli(["release", "list", "-R", &repo.slug(), "--json", "tag_name,draft"]);
+    listed.assert_ok(concat!(tool!(), " release list --json"));
     let rows = listed.json();
     let rows = rows.as_array().expect("release list --json is an array");
     assert_eq!(rows.len(), 1, "exactly one release should be listed: {}", listed.stdout);
     assert_eq!(rows[0]["tag_name"], "v1.0.0");
 
-    let viewed = inst.gea(["release", "view", "v1.0.0", "-R", &repo.slug(), "--json", "name,body"]);
-    viewed.assert_ok("gea release view --json");
+    let viewed = inst.cli(["release", "view", "v1.0.0", "-R", &repo.slug(), "--json", "name,body"]);
+    viewed.assert_ok(concat!(tool!(), " release view --json"));
     assert_eq!(viewed.json()["name"], "One");
 
-    inst.gea([
+    inst.cli([
         "release",
         "edit",
         "v1.0.0",
@@ -1140,7 +1225,7 @@ fn the_release_porcelain_drives_a_whole_lifecycle_including_the_web_download() {
         "--notes",
         "second thoughts",
     ])
-    .assert_ok("gea release edit");
+    .assert_ok(concat!(tool!(), " release edit"));
     // Out of band: `edit` reads by tag and writes by id, so a mismatch between the two would
     // report success having patched a different release.
     let (code, body) = repo.api("GET", "releases/tags/v1.0.0", None);
@@ -1149,12 +1234,12 @@ fn the_release_porcelain_drives_a_whole_lifecycle_including_the_web_download() {
     assert_eq!(rel["name"], "One, revised", "the edit did not reach the release: {body}");
     assert_eq!(rel["body"], "second thoughts");
 
-    inst.gea(["release", "upload", "v1.0.0", &second.to_string_lossy(), "-R", &repo.slug()])
-        .assert_ok("gea release upload");
+    inst.cli(["release", "upload", "v1.0.0", &second.to_string_lossy(), "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " release upload"));
 
     let dir = scratch.join("downloaded");
-    inst.gea(["release", "download", "v1.0.0", "-R", &repo.slug(), "-D", &dir.to_string_lossy()])
-        .assert_ok("gea release download");
+    inst.cli(["release", "download", "v1.0.0", "-R", &repo.slug(), "-D", &dir.to_string_lossy()])
+        .assert_ok(concat!(tool!(), " release download"));
     assert_eq!(
         std::fs::read(dir.join("alpha.txt")).expect("alpha.txt should have been downloaded"),
         alpha,
@@ -1169,7 +1254,7 @@ fn the_release_porcelain_drives_a_whole_lifecycle_including_the_web_download() {
     // `-A` takes the other branch entirely: the source archive, through the API's
     // `repoGetArchive`, rather than an asset through the web root.
     let arc = scratch.join("archive");
-    inst.gea([
+    inst.cli([
         "release",
         "download",
         "v1.0.0",
@@ -1180,12 +1265,12 @@ fn the_release_porcelain_drives_a_whole_lifecycle_including_the_web_download() {
         "-D",
         &arc.to_string_lossy(),
     ])
-    .assert_ok("gea release download -A tar.gz");
+    .assert_ok(concat!(tool!(), " release download -A tar.gz"));
     let tarball = std::fs::read(arc.join("v1.0.0.tar.gz")).expect("the source archive");
     assert_eq!(&tarball[..2], b"\x1f\x8b", "the source archive is not gzip");
 
-    inst.gea(["release", "delete-asset", "v1.0.0", "beta.bin", "-R", &repo.slug(), "--yes"])
-        .assert_ok("gea release delete-asset");
+    inst.cli(["release", "delete-asset", "v1.0.0", "beta.bin", "-R", &repo.slug(), "--yes"])
+        .assert_ok(concat!(tool!(), " release delete-asset"));
     let (code, body) = repo.api("GET", "releases/tags/v1.0.0", None);
     assert_eq!(code, 200, "{body}");
     let rel: serde_json::Value = serde_json::from_str(&body).expect("a release");
@@ -1198,21 +1283,21 @@ fn the_release_porcelain_drives_a_whole_lifecycle_including_the_web_download() {
         .collect();
     assert_eq!(left, vec!["alpha.txt".to_owned()], "the wrong asset was deleted: {left:?}");
 
-    inst.gea(["release", "delete", "v1.0.0", "-R", &repo.slug(), "--yes"])
-        .assert_ok("gea release delete");
+    inst.cli(["release", "delete", "v1.0.0", "-R", &repo.slug(), "--yes"])
+        .assert_ok(concat!(tool!(), " release delete"));
     let (code, _) = repo.api("GET", "releases/tags/v1.0.0", None);
     assert_eq!(code, 404, "the release survived its own deletion");
 }
 
 // ----------------------------------------------------------------------------------- wiki
 
-/// `gea wiki` end to end, with `--title` supplied on the edit.
+/// `fjo wiki` end to end, with `--title` supplied on the edit.
 ///
 /// The title is given even though the page is not being renamed, because omitting it does not
 /// mean "leave it alone" on the server — see the test below. Passing it is what a caller must
 /// do today for the page to keep its name, so this is the lifecycle that actually works.
 ///
-/// Wikis are a second git repository that Gitea creates lazily on the first write, so nothing
+/// Wikis are a second git repository that Forgejo creates lazily on the first write, so nothing
 /// here can be seeded over the API first: the create *is* the fixture. That also makes the
 /// revision count a real assertion — two revisions means create and edit each produced a commit
 /// in that repository rather than one overwriting the other.
@@ -1232,11 +1317,11 @@ fn the_wiki_porcelain_creates_reads_edits_and_deletes_a_page() {
     );
     let repo = TestRepo::create_initialized(inst, "wiki-porc");
 
-    inst.gea(["wiki", "create", "Getting Started", "-b", "first body", "-R", &repo.slug()])
-        .assert_ok("gea wiki create");
+    inst.cli(["wiki", "create", "Getting Started", "-b", "first body", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " wiki create"));
 
-    let listed = inst.gea(["wiki", "list", "-R", &repo.slug(), "--json", "title"]);
-    listed.assert_ok("gea wiki list --json");
+    let listed = inst.cli(["wiki", "list", "-R", &repo.slug(), "--json", "title"]);
+    listed.assert_ok(concat!(tool!(), " wiki list --json"));
     let titles: Vec<String> = listed
         .json()
         .as_array()
@@ -1249,8 +1334,8 @@ fn the_wiki_porcelain_creates_reads_edits_and_deletes_a_page() {
     // A title with a space and its dashed web form must both reach the same page: `wire_name`
     // does that translation, and only the server can say the translation is the one it wants.
     for name in ["Getting Started", "Getting-Started"] {
-        let viewed = inst.gea(["wiki", "view", name, "-R", &repo.slug()]);
-        viewed.assert_ok(&format!("gea wiki view {name:?}"));
+        let viewed = inst.cli(["wiki", "view", name, "-R", &repo.slug()]);
+        viewed.assert_ok(&format!("{TOOL} wiki view {name:?}"));
         assert!(
             viewed.stdout.contains("first body"),
             "viewing {name:?} did not print the page body: {}",
@@ -1258,7 +1343,7 @@ fn the_wiki_porcelain_creates_reads_edits_and_deletes_a_page() {
         );
     }
 
-    inst.gea([
+    inst.cli([
         "wiki",
         "edit",
         "Getting-Started",
@@ -1271,7 +1356,7 @@ fn the_wiki_porcelain_creates_reads_edits_and_deletes_a_page() {
         "-R",
         &repo.slug(),
     ])
-    .assert_ok("gea wiki edit");
+    .assert_ok(concat!(tool!(), " wiki edit"));
 
     let (code, body) = repo.api("GET", "wiki/page/Getting-Started", None);
     assert_eq!(code, 200, "the page is not where it was left: {body}");
@@ -1283,8 +1368,8 @@ fn the_wiki_porcelain_creates_reads_edits_and_deletes_a_page() {
         "the new body did not reach the page: {body}"
     );
 
-    let revs = inst.gea(["wiki", "revisions", "Getting-Started", "-R", &repo.slug()]);
-    revs.assert_ok("gea wiki revisions");
+    let revs = inst.cli(["wiki", "revisions", "Getting-Started", "-R", &repo.slug()]);
+    revs.assert_ok(concat!(tool!(), " wiki revisions"));
     assert!(
         revs.stdout.contains("revise the page"),
         "the history does not mention the edit's commit message: {}",
@@ -1299,10 +1384,121 @@ fn the_wiki_porcelain_creates_reads_edits_and_deletes_a_page() {
         "create and edit should be two commits in the wiki repository: {body}"
     );
 
-    inst.gea(["wiki", "delete", "Getting-Started", "--yes", "-R", &repo.slug()])
-        .assert_ok("gea wiki delete");
+    inst.cli(["wiki", "delete", "Getting-Started", "--yes", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " wiki delete"));
     let (code, _) = repo.api("GET", "wiki/page/Getting-Started", None);
     assert_eq!(code, 404, "the page survived its own deletion");
+}
+
+/// A defect, recorded rather than asserted away: `fjo wiki edit -b <text>` with no `--title`
+/// renames the page to `unnamed`.
+///
+/// `cmd/wiki/mod.rs` builds the PATCH body with `title: args.title.clone()` and a comment
+/// saying "Omitted means keep unchanged". Forgejo does not agree. `EditWikiPage` runs the
+/// submitted title through its web-path normaliser unconditionally, and an absent title
+/// normalises to `unnamed` — so the most ordinary invocation of the command, changing a page's
+/// text, silently destroys its name, prints `Updated unnamed`, and exits 0.
+///
+/// This is precisely the class of bug the live plane exists for: a `FakeTransport` returns the
+/// page the fixture author wrote, so it confirms the comment rather than the server. The fix is
+/// for `edit` to send the current title when the user did not ask for a rename — the command
+/// already fetches the page first, so the value is in hand. Until then this test is the record
+/// of what the server does, and it will fail the moment the fix lands, which is the point: the
+/// person fixing it should be the one to delete it.
+#[cfg(feature = "forgejo")]
+#[test]
+fn editing_a_wiki_page_without_a_title_renames_it_to_unnamed() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["wiki edit"], hits: ["repoEditWikiPage"]);
+    let repo = TestRepo::create_initialized(inst, "wiki-rename");
+
+    inst.cli(["wiki", "create", "Keep My Name", "-b", "v1", "-R", &repo.slug()])
+        .assert_ok("fjo wiki create");
+
+    inst.cli(["wiki", "edit", "Keep-My-Name", "-b", "v2", "-R", &repo.slug()])
+        .assert_ok("fjo wiki edit with no --title");
+
+    let (code, body) = repo.api("GET", "wiki/pages", None);
+    assert_eq!(code, 200, "{body}");
+    let pages: Vec<String> = serde_json::from_str::<serde_json::Value>(&body)
+        .expect("a page listing")
+        .as_array()
+        .expect("pages are an array")
+        .iter()
+        .map(|p| p["title"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(
+        pages,
+        vec!["unnamed".to_owned()],
+        "the page kept its name, which means `fjo wiki edit` now sends the current title. \
+         That is the correct behaviour — delete this test and the defect note above it."
+    );
+}
+
+// ------------------------------------------------------------------------------- webhooks
+
+/// A Slack hook carries its channel, username, icon and colour in `metadata`, which Forgejo sends
+/// as a JSON **object** (a plain `forgejo` hook sends `null` there). Two bugs this prevents:
+///
+/// * `metadata` was generated as a `String`, so any repository with a Slack hook made `webhook
+///   list` and `webhook view` fail to decode the hook at all.
+/// * Forgejo rebuilds a Slack hook's metadata from the four config keys whenever `channel` is in
+///   an edit, blanking any of the four that are missing. `webhook edit -f username=x` must
+///   therefore carry the other three, read from `metadata` now that `config` is deprecated.
+#[cfg(feature = "forgejo")]
+#[test]
+fn a_slack_webhook_lists_views_and_keeps_its_metadata_through_an_edit() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["webhook list", "webhook view", "webhook edit"],
+        hits: ["repoListHooks", "repoGetHook", "repoEditHook"]
+    );
+    let repo = TestRepo::create_initialized(inst, "webhook-slack");
+    let slug = repo.slug();
+    let (code, body) = repo.api(
+        "POST",
+        "hooks",
+        Some(
+            r##"{"type":"slack","active":true,"events":["push"],"config":{
+                "url":"http://example.invalid/slack","content_type":"json","channel":"#ci",
+                "username":"fjo-bot","icon_url":"http://example.invalid/i.png","color":"good"}}"##,
+        ),
+    );
+    assert_eq!(code, 201, "seeding a Slack hook failed: {body}");
+    let id = serde_json::from_str::<serde_json::Value>(&body).expect("a hook")["id"]
+        .as_u64()
+        .expect("a hook id")
+        .to_string();
+
+    let listed = inst.cli(["webhook", "list", "-R", &slug, "--json", "id,metadata"]);
+    listed.assert_ok("fjo webhook list with a Slack hook in the repository");
+    assert_eq!(listed.json()[0]["metadata"]["channel"], "#ci", "{}", listed.stdout);
+
+    inst.cli(["webhook", "view", &id, "-R", &slug])
+        .assert_ok("fjo webhook view of a Slack hook")
+        .assert_says("http://example.invalid/slack")
+        .assert_says("#ci");
+
+    let read = || -> serde_json::Value {
+        let (code, body) = repo.api("GET", &format!("hooks/{id}"), None);
+        assert_eq!(code, 200, "{body}");
+        serde_json::from_str(&body).expect("a hook")
+    };
+
+    inst.cli(["webhook", "edit", &id, "-R", &slug, "-f", "username=renamed"])
+        .assert_ok("fjo webhook edit -f username=…");
+    let hook = read();
+    let meta = &hook["metadata"];
+    assert_eq!(meta["username"], "renamed", "the edit did not reach the hook: {hook}");
+    assert_eq!(meta["channel"], "#ci", "editing the username blanked the channel: {hook}");
+    assert_eq!(meta["icon_url"], "http://example.invalid/i.png", "{hook}");
+    assert_eq!(meta["color"], "good", "{hook}");
+
+    inst.cli(["webhook", "edit", &id, "-R", &slug, "--url", "http://example.invalid/slack2"])
+        .assert_ok("fjo webhook edit --url");
+    let hook = read();
+    assert_eq!(hook["url"], "http://example.invalid/slack2", "{hook}");
+    assert_eq!(hook["metadata"]["username"], "renamed", "a URL edit touched the metadata: {hook}");
 }
 
 /// Bug this prevents: `gea wiki edit -b <text>` with no `--title` destroying the page's name.
@@ -1315,16 +1511,17 @@ fn the_wiki_porcelain_creates_reads_edits_and_deletes_a_page() {
 ///
 /// A `FakeTransport` could not have found either half: it returns the page the fixture author
 /// wrote, so it confirms the author's reading of the spec rather than the server's.
+#[cfg(feature = "gitea")]
 #[test]
 fn editing_a_wiki_page_without_a_title_keeps_its_name() {
     let inst = instance_or_skip!();
     cover!(porcelain: ["wiki edit"], hits: ["repoEditWikiPage"]);
     let repo = TestRepo::create_initialized(inst, "wiki-rename");
 
-    inst.gea(["wiki", "create", "Keep My Name", "-b", "v1", "-R", &repo.slug()])
+    inst.cli(["wiki", "create", "Keep My Name", "-b", "v1", "-R", &repo.slug()])
         .assert_ok("gea wiki create");
 
-    inst.gea(["wiki", "edit", "Keep-My-Name", "-b", "v2", "-R", &repo.slug()])
+    inst.cli(["wiki", "edit", "Keep-My-Name", "-b", "v2", "-R", &repo.slug()])
         .assert_ok("gea wiki edit with no --title");
 
     let (code, body) = repo.api("GET", "wiki/pages", None);
@@ -1344,9 +1541,11 @@ fn editing_a_wiki_page_without_a_title_keeps_its_name() {
     assert_eq!(page["content_base64"], "djI=", "the new content was not committed: {page}");
 }
 
+// On Gitea:
+//
 // ------------------------------------------------------------------------------- webhooks
 
-/// `gea webhook` end to end against a URL that deliberately does not resolve.
+/// `fjo webhook` end to end against a URL that deliberately does not resolve.
 ///
 /// `example.invalid` is reserved and unroutable, which is the point: a webhook's target is never
 /// contacted at create time, and `webhook test` only asks the server to **queue** a delivery. It
@@ -1356,7 +1555,7 @@ fn editing_a_wiki_page_without_a_title_keeps_its_name() {
 ///
 /// `webhook edit --add-event` is read-modify-write: the command fetches the hook, unions the
 /// event set and PATCHes it back. A mock decides for itself what the fetch returns, so it can
-/// never show that Gitea expands a coarse event name (`pull_request`) into the family of
+/// never show that Forgejo expands a coarse event name (`pull_request`) into the family of
 /// fine-grained ones it stores. The assertion below is that the previously-set events survive
 /// that expansion, which is the property a naive replace would break.
 #[test]
@@ -1375,7 +1574,7 @@ fn the_webhook_porcelain_creates_reads_edits_tests_and_deletes_a_hook() {
     );
     let repo = TestRepo::create_initialized(inst, "webhook");
 
-    let made = inst.gea([
+    let made = inst.cli([
         "webhook",
         "create",
         "--url",
@@ -1387,14 +1586,14 @@ fn the_webhook_porcelain_creates_reads_edits_tests_and_deletes_a_hook() {
         "--json",
         "id,type,active",
     ]);
-    made.assert_ok("gea webhook create");
+    made.assert_ok(concat!(tool!(), " webhook create"));
     let made = made.json();
-    assert_eq!(made["type"], "gitea");
+    assert_eq!(made["type"], forge_lower!());
     assert_eq!(made["active"], true, "a hook is created switched on unless --inactive");
     let id = made["id"].as_u64().expect("a hook has an id").to_string();
 
-    let listed = inst.gea(["webhook", "list", "-R", &repo.slug(), "--json", "id"]);
-    listed.assert_ok("gea webhook list --json");
+    let listed = inst.cli(["webhook", "list", "-R", &repo.slug(), "--json", "id"]);
+    listed.assert_ok(concat!(tool!(), " webhook list --json"));
     let ids: Vec<String> = listed
         .json()
         .as_array()
@@ -1405,15 +1604,15 @@ fn the_webhook_porcelain_creates_reads_edits_tests_and_deletes_a_hook() {
         .collect();
     assert_eq!(ids, vec![id.clone()], "the hook listing is wrong: {ids:?}");
 
-    let viewed = inst.gea(["webhook", "view", &id, "-R", &repo.slug()]);
-    viewed.assert_ok("gea webhook view");
+    let viewed = inst.cli(["webhook", "view", &id, "-R", &repo.slug()]);
+    viewed.assert_ok(concat!(tool!(), " webhook view"));
     assert!(
         viewed.stdout.contains("http://example.invalid/hook"),
         "the view does not show the hook's URL, which is the thing it exists to show: {}",
         viewed.stdout
     );
 
-    inst.gea([
+    inst.cli([
         "webhook",
         "edit",
         &id,
@@ -1424,7 +1623,7 @@ fn the_webhook_porcelain_creates_reads_edits_tests_and_deletes_a_hook() {
         "--add-event",
         "issues",
     ])
-    .assert_ok("gea webhook edit");
+    .assert_ok(concat!(tool!(), " webhook edit"));
 
     let (code, body) = repo.api("GET", &format!("hooks/{id}"), None);
     assert_eq!(code, 200, "{body}");
@@ -1445,18 +1644,18 @@ fn the_webhook_porcelain_creates_reads_edits_tests_and_deletes_a_hook() {
 
     // 204 and no body. The target is unroutable and that is deliberate — the server queues the
     // delivery rather than performing it, so this must succeed regardless.
-    inst.gea(["webhook", "test", &id, "-R", &repo.slug()])
-        .assert_ok("gea webhook test against an unroutable URL");
+    inst.cli(["webhook", "test", &id, "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " webhook test against an unroutable URL"));
 
-    inst.gea(["webhook", "delete", &id, "-R", &repo.slug(), "--yes"])
-        .assert_ok("gea webhook delete");
+    inst.cli(["webhook", "delete", &id, "-R", &repo.slug(), "--yes"])
+        .assert_ok(concat!(tool!(), " webhook delete"));
     let (code, _) = repo.api("GET", &format!("hooks/{id}"), None);
     assert_eq!(code, 404, "the hook survived its own deletion");
 }
 
 // ---------------------------------------------------------------------------- deploy keys
 
-/// `gea deploy-key` end to end, including the part the flag names invert.
+/// `fjo deploy-key` end to end, including the part the flag names invert.
 ///
 /// The API field is `read_only` and the flags are `--read-only` / `--allow-write`, so the
 /// command has to send `read_only: false` for `--allow-write`. Getting a negated boolean
@@ -1474,7 +1673,7 @@ fn a_deploy_key_is_added_read_back_and_removed_with_the_access_it_was_given() {
     let pubkey = scratch.join("id_ed25519.pub");
     std::fs::write(&pubkey, format!("{DEPLOY_KEY}\n")).expect("write the public key");
 
-    let added = inst.gea([
+    let added = inst.cli([
         "deploy-key",
         "add",
         &pubkey.to_string_lossy(),
@@ -1485,14 +1684,14 @@ fn a_deploy_key_is_added_read_back_and_removed_with_the_access_it_was_given() {
         "--json",
         "id,title,read_only",
     ]);
-    added.assert_ok("gea deploy-key add");
+    added.assert_ok(concat!(tool!(), " deploy-key add"));
     let added = added.json();
     assert_eq!(added["title"], "itest content-git key");
     assert_eq!(added["read_only"], true, "a deploy key must default to read-only: {added}");
     let id = added["id"].as_u64().expect("a key has an id").to_string();
 
-    let listed = inst.gea(["deploy-key", "list", "-R", &repo.slug(), "--json", "id,title"]);
-    listed.assert_ok("gea deploy-key list --json");
+    let listed = inst.cli(["deploy-key", "list", "-R", &repo.slug(), "--json", "id,title"]);
+    listed.assert_ok(concat!(tool!(), " deploy-key list --json"));
     let ids: Vec<String> = listed
         .json()
         .as_array()
@@ -1503,8 +1702,8 @@ fn a_deploy_key_is_added_read_back_and_removed_with_the_access_it_was_given() {
         .collect();
     assert_eq!(ids, vec![id.clone()], "the key listing is wrong: {ids:?}");
 
-    let viewed = inst.gea(["deploy-key", "view", &id, "-R", &repo.slug()]);
-    viewed.assert_ok("gea deploy-key view");
+    let viewed = inst.cli(["deploy-key", "view", &id, "-R", &repo.slug()]);
+    viewed.assert_ok(concat!(tool!(), " deploy-key view"));
     assert!(
         viewed.stdout.contains("read-only"),
         "the view must say what the key may do: {}",
@@ -1522,8 +1721,8 @@ fn a_deploy_key_is_added_read_back_and_removed_with_the_access_it_was_given() {
         "the armored key did not survive the round trip: {body}"
     );
 
-    inst.gea(["deploy-key", "delete", &id, "-R", &repo.slug(), "--yes"])
-        .assert_ok("gea deploy-key delete");
+    inst.cli(["deploy-key", "delete", &id, "-R", &repo.slug(), "--yes"])
+        .assert_ok(concat!(tool!(), " deploy-key delete"));
     let (code, _) = repo.api("GET", &format!("keys/{id}"), None);
     assert_eq!(code, 404, "the deploy key survived its own deletion");
 }
@@ -1533,13 +1732,14 @@ fn a_deploy_key_is_added_read_back_and_removed_with_the_access_it_was_given() {
 /// A token that is created, listed and stored as read-only, but does not authenticate git, would
 /// pass every out-of-band read. The repository is private, so `git ls-remote` with the token in
 /// the URL succeeding — and without it failing — is the only evidence the token does its job.
+#[cfg(feature = "gitea")]
 #[test]
 fn a_deploy_token_authenticates_git_over_https_to_a_private_repository() {
     let inst = instance_or_skip!();
     cover!(raw: ["repoCreateDeployToken"]);
     let repo = TestRepo::create_initialized(inst, "deploy-token");
 
-    let created = inst.gea([
+    let created = inst.cli([
         "raw",
         "repo",
         "create-deploy-token",
@@ -1581,7 +1781,7 @@ fn a_deploy_token_authenticates_git_over_https_to_a_private_repository() {
 
 /// Every `git-hook` leaf against an instance that ships server-side hooks switched off.
 ///
-/// Gitea gates `/repos/{owner}/{repo}/hooks/git` behind `security.DISABLE_GIT_HOOKS`, which
+/// Forgejo gates `/repos/{owner}/{repo}/hooks/git` behind `security.DISABLE_GIT_HOOKS`, which
 /// defaults to on, so a server-side git hook cannot be read or written even by an instance
 /// admin. The harness does not override it, which makes this the default configuration almost
 /// every user will meet.
@@ -1592,7 +1792,7 @@ fn a_deploy_token_authenticates_git_over_https_to_a_private_repository() {
 /// commands, which is the opposite of the truth for a stock instance. The fifth leaf, `delete`,
 /// is the one that must *not* reach the server; it is asserted at the end.
 ///
-/// The assertion is on the exit code and on `403`, never on Gitea's wording: "must be allowed
+/// The assertion is on the exit code and on `403`, never on Forgejo's wording: "must be allowed
 /// to edit Git hooks" is a string the next release is free to change.
 ///
 /// An instance with `DISABLE_GIT_HOOKS=false` would answer 200 here. If that configuration is
@@ -1639,10 +1839,10 @@ fn git_hook_commands_reach_the_server_and_are_refused_while_git_hooks_are_disabl
 
     for (what, mut args) in attempts {
         args.extend(["-R".to_owned(), repo.slug()]);
-        let run = inst.gea(args);
+        let run = inst.cli(args);
         assert!(
             !run.ok(),
-            "`gea {what}` succeeded against an instance with git hooks disabled, which means \
+            "`{TOOL} {what}` succeeded against an instance with git hooks disabled, which means \
              either the harness now enables them or the command is not reaching the server: {}",
             run.stdout
         );
@@ -1656,13 +1856,13 @@ fn git_hook_commands_reach_the_server_and_are_refused_while_git_hooks_are_disabl
         "the git-hook listing route answered {code}, not the 403 the commands reported: {body}"
     );
 
-    // `git-hook delete` is a hidden fifth leaf that exists only to refuse. Gitea's git hooks
+    // `git-hook delete` is a hidden fifth leaf that exists only to refuse. Forgejo's git hooks
     // are a fixed set, and its `DELETE` route empties a hook's script rather than removing the
     // hook, so the command answers with a usage error naming `disable` instead of repeating the
     // route's name. The evidence that it never reaches the server is that it does *not* report
     // the 403 every other verb here does — on this instance any request to that route would.
-    let refused = inst.gea(["git-hook", "delete", "pre-receive", "-R", &repo.slug()]);
-    refused.assert_code(2, "gea git-hook delete");
+    let refused = inst.cli(["git-hook", "delete", "pre-receive", "-R", &repo.slug()]);
+    refused.assert_code(2, concat!(tool!(), " git-hook delete"));
     refused.assert_says("disable");
     assert!(
         !refused.stderr.contains("403"),
@@ -1681,6 +1881,7 @@ fn git_hook_commands_reach_the_server_and_are_refused_while_git_hooks_are_disabl
 /// `POST` carrying it as a body — and `licenses` is the repository's detected licence list. All
 /// are shapes a mock would have agreed with by construction; only the server shows the content
 /// arrives where the documentation says it does.
+#[cfg(feature = "gitea")]
 #[test]
 fn the_extended_and_batch_content_routes_return_the_file_that_was_committed() {
     let inst = instance_or_skip!();
@@ -1695,9 +1896,9 @@ fn the_extended_and_batch_content_routes_return_the_file_that_was_committed() {
     let body = "the extended content routes\n";
     seed_file(inst, &repo, path, body);
 
-    let bare = inst.gea(["raw", "repo", "get-contents-ext", &repo.owner, &repo.name, path]);
+    let bare = inst.cli(["raw", "repo", "get-contents-ext", &repo.owner, &repo.name, path]);
     bare.assert_ok("gea raw repo get-contents-ext");
-    let with = inst.gea([
+    let with = inst.cli([
         "raw",
         "repo",
         "get-contents-ext",
@@ -1722,9 +1923,9 @@ fn the_extended_and_batch_content_routes_return_the_file_that_was_committed() {
 
     let wanted = format!(r#"{{"files":["{path}"]}}"#);
     let by_get =
-        inst.gea(["raw", "repo", "get-file-contents", &repo.owner, &repo.name, "--body", &wanted]);
+        inst.cli(["raw", "repo", "get-file-contents", &repo.owner, &repo.name, "--body", &wanted]);
     by_get.assert_ok("gea raw repo get-file-contents");
-    let by_post = inst.gea([
+    let by_post = inst.cli([
         "raw",
         "repo",
         "get-file-contents-post",
@@ -1743,7 +1944,7 @@ fn the_extended_and_batch_content_routes_return_the_file_that_was_committed() {
         );
     }
 
-    let licenses = inst.gea(["raw", "repo", "get-licenses", &repo.owner, &repo.name]);
+    let licenses = inst.cli(["raw", "repo", "get-licenses", &repo.owner, &repo.name]);
     licenses.assert_ok("gea raw repo get-licenses");
     assert!(licenses.json().is_array(), "the licence list is an array: {}", licenses.stdout);
 }
@@ -1752,6 +1953,7 @@ fn the_extended_and_batch_content_routes_return_the_file_that_was_committed() {
 /// sent, and guarded by `old_commit_id` when that is. Both the move and the guard are asserted:
 /// a stale `old_commit_id` must be refused, which is the property that makes the route safe to
 /// script.
+#[cfg(feature = "gitea")]
 #[test]
 fn a_branch_is_fast_forwarded_to_a_newer_commit_only_from_the_tip_it_names() {
     let inst = instance_or_skip!();
@@ -1770,7 +1972,7 @@ fn a_branch_is_fast_forwarded_to_a_newer_commit_only_from_the_tip_it_names() {
     let new = seed_file(inst, &repo, "ahead.txt", "a commit `behind` does not have\n");
     assert_ne!(old, new);
 
-    let stale = inst.gea([
+    let stale = inst.cli([
         "raw",
         "repo",
         "update-branch",
@@ -1785,7 +1987,7 @@ fn a_branch_is_fast_forwarded_to_a_newer_commit_only_from_the_tip_it_names() {
     assert!(!stale.ok(), "a stale old_commit_id was accepted:\n{}", stale.stdout);
     assert_eq!(tip("behind"), old, "a refused update still moved the branch");
 
-    inst.gea([
+    inst.cli([
         "raw",
         "repo",
         "update-branch",
@@ -1803,6 +2005,7 @@ fn a_branch_is_fast_forwarded_to_a_newer_commit_only_from_the_tip_it_names() {
 
 /// A git note is readable through the API once one is pushed — and only pushing can make one,
 /// since Gitea has no route that writes notes.
+#[cfg(feature = "gitea")]
 #[test]
 fn a_pushed_git_note_is_readable_by_its_commit() {
     let inst = instance_or_skip!();
@@ -1811,11 +2014,11 @@ fn a_pushed_git_note_is_readable_by_its_commit() {
     let scratch = Scratch::new("note");
     let checkout = scratch.join("clone");
     repo.clone_to(&checkout);
-    let sha = gea_itest::git(&checkout, &["rev-parse", "HEAD"]).trim().to_owned();
-    gea_itest::git(&checkout, &["notes", "add", "-m", "a note from the suite", &sha]);
-    gea_itest::git(&checkout, &["push", "--quiet", "origin", "refs/notes/commits"]);
+    let sha = itest::git(&checkout, &["rev-parse", "HEAD"]).trim().to_owned();
+    itest::git(&checkout, &["notes", "add", "-m", "a note from the suite", &sha]);
+    itest::git(&checkout, &["push", "--quiet", "origin", "refs/notes/commits"]);
 
-    let note = inst.gea(["raw", "repo", "get-note", &repo.owner, &repo.name, &sha]);
+    let note = inst.cli(["raw", "repo", "get-note", &repo.owner, &repo.name, &sha]);
     note.assert_ok("gea raw repo get-note");
     let note = note.json();
     assert_eq!(note["message"].as_str().map(str::trim), Some("a note from the suite"), "{note}");

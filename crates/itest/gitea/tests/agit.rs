@@ -1,19 +1,27 @@
 //! The AGit flow: a pull request with no fork and no branch.
 //!
-//! `gea pr create --agit --topic <t>` pushes to `refs/for/<base>/<topic>`, and Gitea turns
+//! `fjo pr create --agit --topic <t>` pushes to `refs/for/<base>/<topic>`, and Forgejo turns
 //! that push into a pull request. Nothing about it can be faked usefully — the whole mechanism
 //! is a git push interpreted by the server, so a `FakeGit` test proves only that we assembled
 //! the argv we meant to. This is the feature `gh` structurally cannot match, so it is worth
 //! proving against a server rather than against ourselves.
 
+#[cfg(feature = "forgejo")]
+use fjo_itest as itest;
+use forge_core::identity::TOOL;
+use forge_core::tool_upper;
+#[cfg(feature = "gitea")]
+use gea_itest as itest;
+
 use std::path::PathBuf;
 
-use gea_itest::{TestRepo, cover, git, instance_or_skip};
+use itest::{TestRepo, cover, git, instance_or_skip};
 
 struct Scratch(PathBuf);
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let d = std::env::temp_dir().join(format!("gea-itest-agit-{}-{tag}", std::process::id()));
+        let d =
+            std::env::temp_dir().join(format!("{TOOL}-itest-agit-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         Self(d)
     }
@@ -60,7 +68,7 @@ fn agit_creates_a_pull_request_without_a_branch() {
 
     let before = branch_names(&repo);
 
-    let run = inst.gea_in(
+    let run = inst.cli_in(
         scratch.path(),
         [
             "pr",
@@ -119,7 +127,7 @@ fn agit_reuses_the_pull_request_for_the_same_topic() {
         std::fs::write(scratch.path().join("a.txt"), n).expect("write");
         git(scratch.path(), &["add", "-A"]);
         git(scratch.path(), &["commit", "--quiet", "-m", msg]);
-        let run = inst.gea_in(
+        let run = inst.cli_in(
             scratch.path(),
             [
                 "pr",
@@ -155,7 +163,7 @@ fn agit_reuses_the_pull_request_for_the_same_topic() {
 
 /// A dry run that was told the base branch must not need the server to tell it the base branch.
 ///
-/// `gea pr create` opened with an unconditional `GET /repos/{owner}/{repo}`, whose only consumer
+/// `fjo pr create` opened with an unconditional `GET /repos/{owner}/{repo}`, whose only consumer
 /// was `repo.default_branch` as the fallback for `--base`. Supplying `--base` did not save the
 /// request, so a command that changes nothing, prints one line, and had already been given the
 /// one value the request would have supplied still needed the network and a working token — it
@@ -179,9 +187,9 @@ fn a_dry_run_with_an_explicit_base_asks_the_server_nothing() {
     repo.clone_to(scratch.path());
     git(scratch.path(), &["checkout", "--quiet", "-b", "local-only"]);
 
-    let run = inst.gea_env(
+    let run = inst.cli_env(
         scratch.path(),
-        &[("GEA_TOKEN", "definitely-not-a-valid-token")],
+        &[(concat!(tool_upper!(), "_TOKEN"), "definitely-not-a-valid-token")],
         [
             "pr",
             "create",
@@ -240,9 +248,9 @@ fn a_push_the_server_accepted_is_not_reported_as_a_failure() {
     git(scratch.path(), &["add", "-A"]);
     git(scratch.path(), &["commit", "--quiet", "-m", "AGit: read-back"]);
 
-    let run = inst.gea_env(
+    let run = inst.cli_env(
         scratch.path(),
-        &[("GEA_TOKEN", "definitely-not-a-valid-token")],
+        &[(concat!(tool_upper!(), "_TOKEN"), "definitely-not-a-valid-token")],
         [
             "pr",
             "create",

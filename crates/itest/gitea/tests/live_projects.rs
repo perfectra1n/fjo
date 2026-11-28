@@ -1,6 +1,17 @@
-//! Layer 0 and `gea project`, against a real Gitea.
+//! Layer 0 and `fjo project`, against a real Forgejo.
 //!
 //! # Why none of this can be covered by a `FakeTransport`
+//!
+//! On Forgejo:
+//!
+//! Everything layer 0 rests on is a fact about Forgejo that no specification states, because
+//! Projects has no REST API and the routes behind the board UI are not described anywhere. A
+//! mock answers with whatever the test author believed, so it agrees with itself by
+//! construction — and the whole risk of this layer is that the author's belief is wrong. Four
+//! beliefs in particular are load-bearing, and each was wrong at least once while this was being
+//! written:
+//!
+//! On Gitea:
 //!
 //! Everything layer 0 rests on is a fact about Gitea that no specification states, because
 //! the routes behind the board UI are not described anywhere (Projects had no REST API at all
@@ -11,22 +22,22 @@
 //! written:
 //!
 //! * the session cookie is `session` (Gitea's `i_like_gitea`, which most documentation on the
-//!   internet names, matches nothing on Gitea);
+//!   internet names, matches nothing on Forgejo);
 //! * the web forms take lowercase field names, not the capitalised Go struct fields;
-//! * `POST` to a web route with neither `Origin` nor `Sec-Fetch-Site` passes Gitea's
+//! * `POST` to a web route with neither `Origin` nor `Sec-Fetch-Site` passes Forgejo's
 //!   cross-origin protection, so there is no CSRF token to scrape; and
 //! * a `303` to `/user/login` — never a `401` — is the only signal that a session has lapsed.
 //!
-//! These run against the pinned image, which is what turns a Gitea release that changes any of
+//! These run against the pinned image, which is what turns a Forgejo release that changes any of
 //! them into a red test rather than a user's bug report. That pin is layer 0's entire safety
 //! story: see `docs/layers.md`.
 //!
 //! # What these caught, and why the fixture alone was not enough
 //!
 //! These were written before they could run, and the first thing they found was a bug no unit
-//! test could have: `gea` stored the **pre-authentication** session id.
+//! test could have: `fjo` stored the **pre-authentication** session id.
 //!
-//! Gitea's sign-in calls `RegenerateSession`, a session-fixation defence that issues a fresh
+//! Forgejo's sign-in calls `RegenerateSession`, a session-fixation defence that issues a fresh
 //! session id *after* writing the user id, so the response sets the cookie twice — the first
 //! anonymous, the second signed in. Reading the first yielded a session that was perfectly
 //! valid and perfectly anonymous, so every public route worked and every private one answered
@@ -41,15 +52,22 @@
 //!
 //! # The environment is built from scratch, deliberately
 //!
-//! Every command below runs with `GEA_TOKEN` and `GITEA_TOKEN` *removed*. An environment token
+//! Every command below runs with `FJO_TOKEN` and `FORGEJO_TOKEN` *removed*. An environment token
 //! would satisfy the API half of these commands without the stored web session being consulted
 //! at all, and the suite would pass with the feature entirely broken. The same reasoning is
 //! written out in `live_oauth.rs`, which found it first.
 
+#[cfg(feature = "forgejo")]
+use fjo_itest as itest;
+use forge_core::identity::TOOL;
+use forge_core::{forge_upper, tool, tool_upper};
+#[cfg(feature = "gitea")]
+use gea_itest as itest;
+
 use std::path::PathBuf;
 use std::process::Command;
 
-use gea_itest::{Instance, TestRepo, cover, gea_bin, instance_or_skip};
+use itest::{Instance, TestRepo, cli_bin, cover, instance_or_skip};
 
 /// A configuration directory of its own, so a stored session cannot leak between tests.
 struct Scratch {
@@ -58,8 +76,8 @@ struct Scratch {
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("gea-itest-projects-{}-{tag}", std::process::id()));
+        let dir = std::env::temp_dir()
+            .join(format!("{TOOL}-itest-projects-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a scratch configuration directory");
         Self { dir }
@@ -136,25 +154,26 @@ impl Session {
         use std::io::Write;
         use std::process::Stdio;
 
-        let mut cmd = Command::new(gea_bin());
+        let mut cmd = Command::new(cli_bin());
         cmd.args(args)
-            .env("GEA_CONFIG_DIR", &self.scratch.dir)
+            .env(concat!(tool_upper!(), "_CONFIG_DIR"), &self.scratch.dir)
             // The file store, so the test can inspect and corrupt the stored credential. A
             // keyring is not available in CI and would make this test skip silently.
-            .env("GEA_CREDENTIAL_STORE", "file")
-            .env("GEA_PROMPT_DISABLED", "1")
+            .env(concat!(tool_upper!(), "_CREDENTIAL_STORE"), "file")
+            .env(concat!(tool_upper!(), "_PROMPT_DISABLED"), "1")
             .env("NO_COLOR", "1")
             // See the module comment: an environment token would hide a broken session.
-            .env_remove("GEA_TOKEN")
-            .env_remove("GITEA_TOKEN")
-            .env_remove("GEA_WEB_SESSION")
-            .env_remove("GEA_HOST")
-            .env_remove("GITEA_HOST")
+            .env_remove(concat!(tool_upper!(), "_TOKEN"))
+            .env_remove(concat!(forge_upper!(), "_TOKEN"))
+            .env_remove(concat!(tool_upper!(), "_WEB_SESSION"))
+            .env_remove(concat!(tool_upper!(), "_HOST"))
+            .env_remove(concat!(forge_upper!(), "_HOST"))
             .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = cmd.spawn().expect("the gea binary should be executable");
+        let mut child =
+            cmd.spawn().expect(concat!("the ", tool!(), " binary should be executable"));
         if let Some(text) = stdin {
             let pipe = child.stdin.as_mut().expect("a piped stdin");
             pipe.write_all(text.as_bytes()).expect("writable stdin");
@@ -188,6 +207,39 @@ fn password_or_skip(inst: &Instance) -> Option<&'static str> {
     }
 }
 
+/// The whole point of the layer: a credential that reaches a route the API does not have.
+///
+/// Deliberately asserts the *negative* first. If `/api/v1` could serve a board, none of this
+/// code would need to exist, and a future Forgejo that adds the endpoint should make this test
+/// fail loudly so the layer can be retired rather than silently kept.
+#[cfg(feature = "forgejo")]
+#[test]
+fn the_api_has_no_projects_endpoint_but_the_web_session_reaches_one() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["auth login"]);
+    let Some(pass) = password_or_skip(inst) else { return };
+
+    let repo = TestRepo::create_initialized(inst, "web-session");
+    enable_projects(&repo);
+
+    // The premise. If this starts returning 200, upstream shipped the API and layer 0's
+    // project half is retirable -- see the retirement note in docs/layers.md.
+    let (api_code, _) = repo.api("GET", "/projects", None);
+    assert!(
+        !(200..300).contains(&api_code),
+        "the REST API unexpectedly served a projects endpoint ({api_code}); if upstream has \
+         added it, layer 0's project half is retirable -- see docs/layers.md"
+    );
+
+    let s = Session::login(inst, "reaches", pass);
+    let (code, out, err) = s.run(&["web", "GET", &format!("{}/projects", repo.slug()), "-i"]);
+    assert_eq!(code, Some(0), "stdout: {out}\nstderr: {err}");
+    assert!(
+        out.contains("200") && !out.contains("/user/login"),
+        "a signed-in request should render the board page, not bounce to the login form:\n{out}"
+    );
+}
+
 /// The layer's credential: a web session reaches the board page an API token cannot.
 ///
 /// This used to assert the *negative* first — that `/api/v1` served no board — so a Gitea that
@@ -196,6 +248,7 @@ fn password_or_skip(inst: &Instance) -> Option<&'static str> {
 /// is retirable onto layer 2 (`gea raw repo list-projects` and friends, driven in
 /// `projects_are_reachable_through_the_rest_api_at_every_owner`). Until that re-targeting lands,
 /// the session half below is still what `gea project` stands on.
+#[cfg(feature = "gitea")]
 #[test]
 fn the_web_session_reaches_the_board_and_the_api_now_does_too() {
     let inst = instance_or_skip!();
@@ -217,7 +270,7 @@ fn the_web_session_reaches_the_board_and_the_api_now_does_too() {
     );
 }
 
-/// A board, built and read back entirely through `gea project`.
+/// A board, built and read back entirely through `fjo project`.
 ///
 /// This is the test that pins the route shapes and the form field names together: every one of
 /// them was wrong in the first draft of the design, and each would have produced a plausible
@@ -234,6 +287,9 @@ fn a_board_round_trips_through_the_porcelain() {
         "project card move",
         "project delete"
     ]);
+    #[cfg(feature = "forgejo")]
+    let Some(pass) = password_or_skip(inst) else { return };
+
     let repo = TestRepo::create_initialized(inst, "board");
     enable_projects(&repo);
     let (code, body) = repo.api(
@@ -243,13 +299,25 @@ fn a_board_round_trips_through_the_porcelain() {
     );
     assert!((200..300).contains(&code), "seeding an issue failed ({code}): {body}");
 
+    #[cfg(feature = "forgejo")]
+    let s = Session::login(inst, "board", pass);
     let r = repo.flag();
     let repo_flag: [&str; 2] = [r[0].as_str(), r[1].as_str()];
 
+    #[cfg(feature = "forgejo")]
     let run = |args: &[&str]| {
         let mut full = args.to_vec();
         full.extend_from_slice(&repo_flag);
-        let run = inst.gea(&full);
+        let (code, out, err) = s.run(&full);
+        assert_eq!(code, Some(0), "`fjo {}` failed\nstdout: {out}\nstderr: {err}", args.join(" "));
+        out
+    };
+
+    #[cfg(feature = "gitea")]
+    let run = |args: &[&str]| {
+        let mut full = args.to_vec();
+        full.extend_from_slice(&repo_flag);
+        let run = inst.cli(&full);
         run.assert_ok(&format!("gea {}", args.join(" ")));
         run.stdout.clone()
     };
@@ -262,6 +330,14 @@ fn a_board_round_trips_through_the_porcelain() {
     run(&["project", "card", "add", "1", "--project", "Roadmap"]);
     run(&["project", "card", "move", "1", "--to", "Review"]);
 
+    // On Forgejo:
+    //
+    // Read the board back through the parser, and assert on the structure rather than on a
+    // substring: a parser that found nothing would still "contain" very little and pass a
+    // laxer check.
+    //
+    // On Gitea:
+    //
     // Assert on the structure rather than on a substring: a board that came back empty would
     // still "contain" very little and pass a laxer check.
     let json = run(&["project", "view", "Roadmap", "--json"]);
@@ -279,8 +355,16 @@ fn a_board_round_trips_through_the_porcelain() {
 
     let cards = review["cards"].as_array().expect("a cards array");
     assert_eq!(cards.len(), 1, "the card should have moved into Review:\n{json}");
+    // The title is entity-escaped in the markup; a parser that skipped decoding would return
+    // `Fix &lt;script&gt; &amp; &#34;quotes&#34;` and look almost right.
+    #[cfg(feature = "forgejo")]
+    assert_eq!(
+        cards[0]["title"], "Fix <script> & \"quotes\"",
+        "card titles must be entity-decoded"
+    );
     // Markup-hostile on purpose: the board used to be scraped from HTML, where this title is
     // entity-escaped, and it must still arrive exactly as written.
+    #[cfg(feature = "gitea")]
     assert_eq!(cards[0]["title"], "Fix <script> & \"quotes\"", "the card title was mangled");
 
     run(&["project", "delete", "Roadmap", "--yes"]);
@@ -292,6 +376,7 @@ fn a_board_round_trips_through_the_porcelain() {
 /// board B for an issue on board A removes it from A, with a timeline comment saying so. A mock
 /// would have answered `{"ok":true}` to either shape, so only a server shows that `card add`
 /// sends the union — and only a second board, read back, shows the first one survived.
+#[cfg(feature = "gitea")]
 #[test]
 fn adding_a_card_to_a_second_board_leaves_it_on_the_first() {
     let inst = instance_or_skip!();
@@ -305,7 +390,7 @@ fn adding_a_card_to_a_second_board_leaves_it_on_the_first() {
     let run = |args: &[&str]| {
         let mut full = args.to_vec();
         full.extend_from_slice(&[r[0].as_str(), r[1].as_str()]);
-        let run = inst.gea(&full);
+        let run = inst.cli(&full);
         run.assert_ok(&format!("gea {}", args.join(" ")));
         run.stdout.clone()
     };
@@ -331,7 +416,7 @@ fn adding_a_card_to_a_second_board_leaves_it_on_the_first() {
 /// noticing, and without a password.
 ///
 /// The session is corrupted in the stored credential rather than invalidated server-side. Both
-/// produce the same thing — a cookie Gitea does not recognise, answered with `303` to
+/// produce the same thing — a cookie Forgejo does not recognise, answered with `303` to
 /// `/user/login` — and this way needs no surgery on the container's database.
 #[test]
 fn a_dead_session_is_renewed_silently_from_the_remember_token() {
@@ -391,10 +476,10 @@ fn a_dead_remember_token_asks_for_a_password_rather_than_looping() {
     );
 }
 
-/// `gea web` as the escape hatch: the raw JSON move the board's own JavaScript sends.
+/// `fjo web` as the escape hatch: the raw JSON move the board's own JavaScript sends.
 ///
 /// Pins the thing most likely to rot quietly — that a `POST` carrying neither `Origin` nor
-/// `Sec-Fetch-Site` is accepted. If Gitea ever reintroduces a CSRF token, this is the test
+/// `Sec-Fetch-Site` is accepted. If Forgejo ever reintroduces a CSRF token, this is the test
 /// that says so.
 #[test]
 fn a_raw_json_move_is_accepted_without_any_csrf_token() {
@@ -412,17 +497,45 @@ fn a_raw_json_move_is_accepted_without_any_csrf_token() {
     let s = Session::login(inst, "rawmove", pass);
     let r = repo.flag();
 
+    // Build a board through the porcelain, then drive the move through layer 0 directly.
+    #[cfg(feature = "forgejo")]
+    let (code, _, err) = s.run(&[
+        "project",
+        "create",
+        "Raw",
+        "--from-template",
+        "basic-kanban",
+        r[0].as_str(),
+        r[1].as_str(),
+    ]);
+    #[cfg(feature = "forgejo")]
+    assert_eq!(code, Some(0), "creating the board failed: {err}");
+
+    // The issue has to be ON the board before it can be moved between columns: Forgejo's
+    // MoveIssues answers 500, not 4xx, when asked to move an issue the project does not hold.
+    #[cfg(feature = "forgejo")]
+    let (code, _, err) =
+        s.run(&["project", "card", "add", "1", "--project", "Raw", r[0].as_str(), r[1].as_str()]);
+    #[cfg(feature = "forgejo")]
+    assert_eq!(code, Some(0), "putting the issue on the board failed: {err}");
+
+    #[cfg(feature = "forgejo")]
+    let (_, ids, _) = s.run(&["project", "view", "Raw", "--json", r[0].as_str(), r[1].as_str()]);
+
     // Build a board through the porcelain (over the API, with the token), then drive the move
     // through layer 0 with the session.
-    inst.gea(["project", "create", "Raw", "--from-template", "basic-kanban", &r[0], &r[1]])
+    #[cfg(feature = "gitea")]
+    inst.cli(["project", "create", "Raw", "--from-template", "basic-kanban", &r[0], &r[1]])
         .assert_ok("gea project create");
 
     // The issue has to be ON the board before it can be moved between columns: Gitea's
     // MoveIssues answers 500, not 4xx, when asked to move an issue the project does not hold.
-    inst.gea(["project", "card", "add", "1", "--project", "Raw", &r[0], &r[1]])
+    #[cfg(feature = "gitea")]
+    inst.cli(["project", "card", "add", "1", "--project", "Raw", &r[0], &r[1]])
         .assert_ok("gea project card add");
 
-    let ids = inst.gea(["project", "view", "Raw", "--json", &r[0], &r[1]]).stdout.clone();
+    #[cfg(feature = "gitea")]
+    let ids = inst.cli(["project", "view", "Raw", "--json", &r[0], &r[1]]).stdout.clone();
     let board: serde_json::Value = serde_json::from_str(&ids).unwrap_or_default();
     let project_id = board["id"].as_i64().unwrap_or(1);
     let column_id =
@@ -453,14 +566,29 @@ fn a_boards_state_and_its_columns_can_be_changed_and_removed() {
         "project column delete",
         "project list"
     ]);
+    #[cfg(feature = "forgejo")]
+    let Some(pass) = password_or_skip(inst) else { return };
+
     let repo = TestRepo::create_initialized(inst, "lifecycle");
+    #[cfg(feature = "forgejo")]
+    let s = Session::login(inst, "lifecycle", pass);
     let r = repo.flag();
     let repo_flag: [&str; 2] = [r[0].as_str(), r[1].as_str()];
 
+    #[cfg(feature = "forgejo")]
     let run = |args: &[&str]| {
         let mut full = args.to_vec();
         full.extend_from_slice(&repo_flag);
-        let run = inst.gea(&full);
+        let (code, out, err) = s.run(&full);
+        assert_eq!(code, Some(0), "`fjo {}` failed\nstdout: {out}\nstderr: {err}", args.join(" "));
+        out
+    };
+
+    #[cfg(feature = "gitea")]
+    let run = |args: &[&str]| {
+        let mut full = args.to_vec();
+        full.extend_from_slice(&repo_flag);
+        let run = inst.cli(&full);
         run.assert_ok(&format!("gea {}", args.join(" ")));
         run.stdout.clone()
     };
@@ -490,9 +618,10 @@ fn a_boards_state_and_its_columns_can_be_changed_and_removed() {
         .collect();
     assert_eq!(titles.last(), Some(&"Icebox"), "--last should put it at the end: {titles:?}");
 
-    // Icebox is the renamed Backlog, which is the board's DEFAULT column. Gitea will not
-    // delete that one, so gea refuses first and says why.
-    let refused = inst.gea([
+    // Icebox is the renamed Backlog, which is the board's DEFAULT column. Forgejo will not
+    // delete that one, and answers a bare 500 rather than saying so, so fjo refuses first.
+    #[cfg(feature = "forgejo")]
+    let (code, _, err) = s.run(&[
         "project",
         "column",
         "delete",
@@ -502,6 +631,21 @@ fn a_boards_state_and_its_columns_can_be_changed_and_removed() {
         repo_flag[0],
         repo_flag[1],
     ]);
+
+    // Icebox is the renamed Backlog, which is the board's DEFAULT column. Gitea will not
+    // delete that one, so gea refuses first and says why.
+    #[cfg(feature = "gitea")]
+    let refused = inst.cli([
+        "project",
+        "column",
+        "delete",
+        "Ops",
+        "Icebox",
+        "--yes",
+        repo_flag[0],
+        repo_flag[1],
+    ]);
+    #[cfg(feature = "gitea")]
     let (code, err) = (refused.code, refused.stderr.clone());
     assert_ne!(code, Some(0), "deleting the default column must be refused");
     assert!(
@@ -514,7 +658,7 @@ fn a_boards_state_and_its_columns_can_be_changed_and_removed() {
     let json = run(&["project", "view", "Ops", "--json"]);
     assert!(!json.contains("\"Done\""), "the column should be gone:\n{json}");
 
-    // Closing must not make a board unreachable -- the rule `gea milestone` set.
+    // Closing must not make a board unreachable -- the rule `fjo milestone` set.
     run(&["project", "close", "Ops"]);
     let closed = run(&["project", "list", "-s", "closed"]);
     assert!(closed.contains("Ops"), "a closed board should still be listed:\n{closed}");
@@ -529,7 +673,7 @@ fn a_boards_state_and_its_columns_can_be_changed_and_removed() {
 /// A session survives a round trip through `export` and `import`, which is the CI story.
 ///
 /// The interesting assertion is the last one: the imported session must actually *work*, not
-/// merely be stored. An export that produced something `import` accepts but Gitea does not is
+/// merely be stored. An export that produced something `import` accepts but Forgejo does not is
 /// the failure this is for.
 #[test]
 fn a_session_can_be_exported_and_imported_on_another_machine() {
@@ -577,6 +721,7 @@ fn a_session_can_be_exported_and_imported_on_another_machine() {
 /// reads exactly like "no such board". An organization's boards live under `/orgs`, the
 /// signed-in user's under `/user`, and another user's can only be listed — a change to one has
 /// to be refused up front with the reason, not sent to a route that cannot honour it.
+#[cfg(feature = "gitea")]
 #[test]
 fn owner_boards_resolve_to_the_organization_the_user_or_a_read_only_listing() {
     let inst = instance_or_skip!();
@@ -585,8 +730,8 @@ fn owner_boards_resolve_to_the_organization_the_user_or_a_read_only_listing() {
     let org = ScratchOrg::create(inst, "owner-board-org");
     let me = inst.user.clone();
     for (owner, title) in [(org.name.as_str(), "Org board"), (me.as_str(), "My board")] {
-        inst.gea(["project", "create", title, "--owner", owner]).assert_ok("gea project create");
-        let listed = inst.gea(["project", "list", "--owner", owner, "--json", "title"]);
+        inst.cli(["project", "create", title, "--owner", owner]).assert_ok("gea project create");
+        let listed = inst.cli(["project", "list", "--owner", owner, "--json", "title"]);
         listed.assert_ok("gea project list --owner");
         let titles: Vec<String> = listed
             .json()
@@ -596,16 +741,16 @@ fn owner_boards_resolve_to_the_organization_the_user_or_a_read_only_listing() {
             .filter_map(|b| b["title"].as_str().map(str::to_owned))
             .collect();
         assert!(titles.contains(&title.to_owned()), "{owner} does not list {title}: {titles:?}");
-        inst.gea(["project", "close", title, "--owner", owner]).assert_ok("gea project close");
-        inst.gea(["project", "delete", title, "--owner", owner, "--yes"])
+        inst.cli(["project", "close", title, "--owner", owner]).assert_ok("gea project close");
+        inst.cli(["project", "delete", title, "--owner", owner, "--yes"])
             .assert_ok("gea project delete");
     }
 
     // Another user: the public listing works, a change is refused before any request is sent.
     let other = inst.scoped_user("board-other", &["read:user"]).expect("a second user");
     let other_login = other.name.clone();
-    inst.gea(["project", "list", "--owner", &other_login]).assert_ok("listing another's boards");
-    let refused = inst.gea(["project", "create", "Theirs", "--owner", &other_login]);
+    inst.cli(["project", "list", "--owner", &other_login]).assert_ok("listing another's boards");
+    let refused = inst.cli(["project", "create", "Theirs", "--owner", &other_login]);
     assert_ne!(refused.code, Some(0), "creating a board for another user must be refused");
     assert!(
         refused.stderr.contains("only a user manage their own boards"),
@@ -622,6 +767,7 @@ fn owner_boards_resolve_to_the_organization_the_user_or_a_read_only_listing() {
 /// only in group, command prefix and leading path arguments: `gea raw repo create-project O R`,
 /// `gea raw org create-project ORG`, `gea raw user current-create-project`. One driver therefore
 /// covers all three, which is also the strongest check that they really are the same API.
+#[cfg(feature = "gitea")]
 struct Owner {
     group: &'static str,
     prefix: &'static str,
@@ -631,13 +777,14 @@ struct Owner {
     base: String,
 }
 
+#[cfg(feature = "gitea")]
 impl Owner {
-    fn raw(&self, inst: &Instance, command: &str, rest: &[&str]) -> gea_itest::Run {
+    fn raw(&self, inst: &Instance, command: &str, rest: &[&str]) -> itest::Run {
         let command = format!("{}{command}", self.prefix);
         let mut args: Vec<&str> = vec!["raw", self.group, &command];
         args.extend(self.leading.iter().map(String::as_str));
         args.extend_from_slice(rest);
-        inst.gea(args)
+        inst.cli(args)
     }
 
     fn get(&self, inst: &Instance, path: &str) -> (i32, serde_json::Value) {
@@ -648,11 +795,13 @@ impl Owner {
 
 /// A project that deletes itself, so a failed assertion does not leave a board on the shared
 /// admin account — the one owner here that outlives the test.
+#[cfg(feature = "gitea")]
 struct ProjectGuard<'a> {
     inst: &'a Instance,
     path: String,
 }
 
+#[cfg(feature = "gitea")]
 impl Drop for ProjectGuard<'_> {
     fn drop(&mut self) {
         let _ = self.inst.api("DELETE", &self.path, None);
@@ -661,12 +810,14 @@ impl Drop for ProjectGuard<'_> {
 
 /// An organization with one repository, both deleted on drop, repository first because Gitea
 /// refuses to delete an organization that still owns one.
+#[cfg(feature = "gitea")]
 struct ScratchOrg<'a> {
     inst: &'a Instance,
     name: String,
     repo: String,
 }
 
+#[cfg(feature = "gitea")]
 impl<'a> ScratchOrg<'a> {
     fn create(inst: &'a Instance, prefix: &str) -> Self {
         let name = inst.unique_repo_name(prefix);
@@ -683,6 +834,7 @@ impl<'a> ScratchOrg<'a> {
     }
 }
 
+#[cfg(feature = "gitea")]
 impl Drop for ScratchOrg<'_> {
     fn drop(&mut self) {
         let _ = self.inst.api("DELETE", &format!("repos/{}/{}", self.name, self.repo), None);
@@ -695,6 +847,7 @@ impl Drop for ScratchOrg<'_> {
 /// The project routes take the database id, not the `#N` a user sees — the spec says so on
 /// every `issue_id`, and passing the index would silently target whichever issue in the whole
 /// instance happens to have that id.
+#[cfg(feature = "gitea")]
 fn open_issue(inst: &Instance, repo_slug: &str) -> i64 {
     let (code, body) =
         inst.api("POST", &format!("repos/{repo_slug}/issues"), Some(r#"{"title":"card"}"#));
@@ -703,6 +856,7 @@ fn open_issue(inst: &Instance, repo_slug: &str) -> i64 {
     issue["id"].as_i64().unwrap_or_else(|| panic!("no issue id in {issue}"))
 }
 
+#[cfg(feature = "gitea")]
 fn ids(v: &serde_json::Value) -> Vec<i64> {
     v.as_array()
         .unwrap_or_else(|| panic!("expected an array, got {v}"))
@@ -712,6 +866,7 @@ fn ids(v: &serde_json::Value) -> Vec<i64> {
 }
 
 /// Every one of the 16 project commands at one owner, each mutation read back out of band.
+#[cfg(feature = "gitea")]
 fn drive_project_lifecycle(inst: &Instance, owner: &Owner, issue: i64) {
     let issue = issue.to_string();
 
@@ -816,6 +971,7 @@ fn drive_project_lifecycle(inst: &Instance, owner: &Owner, issue: i64) {
 }
 
 /// Gitea 28's projects API, driven through layer 2 at every owner it is served under.
+#[cfg(feature = "gitea")]
 #[test]
 fn projects_are_reachable_through_the_rest_api_at_every_owner() {
     let inst = instance_or_skip!();
@@ -879,7 +1035,7 @@ fn projects_are_reachable_through_the_rest_api_at_every_owner() {
     let pid = created["id"].as_i64().unwrap();
     let _guard = ProjectGuard { inst, path: format!("user/projects/{pid}") };
     let listed = inst
-        .gea(["raw", "user", "list-projects", inst.user.as_str()])
+        .cli(["raw", "user", "list-projects", inst.user.as_str()])
         .assert_ok("gea raw user list-projects")
         .json();
     assert!(ids(&listed).contains(&pid), "{} does not list its own board: {listed}", inst.user);

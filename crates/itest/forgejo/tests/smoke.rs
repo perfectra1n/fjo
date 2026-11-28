@@ -4,9 +4,15 @@
 //! If this fails, every other integration test is meaningless, so it is worth having
 //! separately from the tests that exercise `fjo`.
 
+#[cfg(feature = "forgejo")]
+use fjo_itest as itest;
+use forge_core::identity::FORGE;
+#[cfg(feature = "gitea")]
+use gea_itest as itest;
+
 use std::process::Command;
 
-use fjo_itest::instance_or_skip;
+use itest::instance_or_skip;
 
 /// `curl` rather than reqwest: this test deliberately does not depend on our own HTTP stack,
 /// so a bug in `forgejo-core` cannot make the harness look broken.
@@ -23,8 +29,19 @@ fn get(url: &str, token: &str) -> (i32, String) {
     (code, lines.join("\n"))
 }
 
+#[cfg(feature = "forgejo")]
 #[test]
 fn harness_boots_forgejo_and_mints_a_working_token() {
+    harness_boots_the_forge_and_mints_a_working_token();
+}
+
+#[cfg(feature = "gitea")]
+#[test]
+fn harness_boots_gitea_and_mints_a_working_token() {
+    harness_boots_the_forge_and_mints_a_working_token();
+}
+
+fn harness_boots_the_forge_and_mints_a_working_token() {
     let inst = instance_or_skip!();
 
     // Unauthenticated: proves the server is really Forgejo and reachable.
@@ -49,13 +66,20 @@ fn version_reports_the_release_we_generated_from() {
     let (code, body) = get(&format!("{}/version", inst.api_base()), "");
     assert_eq!(code, 200);
 
+    // On Forgejo:
+    //
     // Not an equality assertion: the point is to make a mismatch *visible* in test output
     // rather than to fail when someone deliberately tests against a newer server. Compared
     // against the pinned image rather than a literal, which went stale on the 16 -> 17 bump.
-    let pinned = fjo_itest::FORGEJO_IMAGE.rsplit(':').next().unwrap_or_default();
+    //
+    // On Gitea:
+    //
+    // Not an equality assertion: the point is to make a mismatch *visible* in test output
+    // rather than to fail when someone deliberately tests against a newer server.
+    let pinned = itest::FORGE_IMAGE.rsplit(':').next().unwrap_or_default();
     if !body.contains(pinned) {
         eprintln!(
-            "note: instance reports {body}, but the vendored spec is Forgejo {pinned}. \
+            "note: instance reports {body}, but the vendored spec is {FORGE} {pinned}. \
              Endpoint differences are expected."
         );
     }
@@ -75,7 +99,7 @@ fn version_reports_the_release_we_generated_from() {
 #[test]
 fn the_clone_url_the_server_hands_back_is_reachable() {
     let inst = instance_or_skip!();
-    let repo = fjo_itest::TestRepo::create_initialized(inst, "root-url");
+    let repo = itest::TestRepo::create_initialized(inst, "root-url");
 
     let (code, body) = get(&format!("{}/repos/{}", inst.api_base(), repo.slug()), &inst.token);
     assert_eq!(code, 200, "could not read the repository back: {body}");

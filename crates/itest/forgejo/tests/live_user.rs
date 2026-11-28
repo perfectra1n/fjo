@@ -15,13 +15,22 @@
 //! * **Routes that refuse a token on purpose.** `/users/{name}/tokens` is `reqBasicAuth()`, so a
 //!   token is answered 401 by design and `fjo` has to fall back to a password. That fallback
 //!   reads stdin when there is no terminal, which the shared harness cannot drive — hence
-//!   [`fjo_stdin`] below.
+//!   [`cli_stdin`] below.
+//!
+//! On Forgejo:
 //!
 //! One test here does not use the shared instance. `/user/activitypub/follow` is gated behind
 //! `[federation] ENABLED`, which the shared instance must not set — with federation on, Forgejo
 //! 16.0.4 answers `PUT /user/starred/{owner}/{repo}` with a 500, which would silently break
 //! starring for every suite in the repository. So that one test asks `fjo_itest::federated()`
 //! for a second container, and records nothing when there is not one.
+
+#[cfg(feature = "forgejo")]
+use fjo_itest as itest;
+use forge_core::identity::{FORGE, TOOL};
+use forge_core::{forge_lower, tool};
+#[cfg(feature = "gitea")]
+use gea_itest as itest;
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -30,7 +39,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use fjo_itest::{Instance, Run, TestRepo, cover, instance_or_skip};
+use itest::{Instance, Run, TestRepo, cover, instance_or_skip};
 
 // --------------------------------------------------------------------------- fixtures
 
@@ -65,6 +74,11 @@ VNbNrAJcH1fNSoEho51VmU7fN13NXgycAmGXc639xS1Ahg==
 ";
 
 /// The address in [`GPG_PUBLIC_KEY`]'s user id. Must be on the account before the key is added.
+///
+/// On Gitea:
+///
+/// It says `fjo` because it is baked into the signed key packet, which was generated for this
+/// suite's predecessor; renaming it here without regenerating the key makes every add a 404.
 const GPG_EMAIL: &str = "fjo-gpg-itest@example.invalid";
 
 /// The long key id Forgejo derives from [`GPG_PUBLIC_KEY`].
@@ -82,7 +96,8 @@ struct Scratch(std::path::PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let d = std::env::temp_dir().join(format!("fjo-itest-user-{}-{tag}", std::process::id()));
+        let d =
+            std::env::temp_dir().join(format!("{TOOL}-itest-user-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).expect("a scratch directory for the key files");
         Self(d)
@@ -115,7 +130,7 @@ fn ssh_public_key(scratch: &Scratch, tag: &str) -> String {
     let base = scratch.0.join(format!("id_{tag}"));
     let out = Command::new("ssh-keygen")
         .args(["-q", "-t", "ed25519", "-N", "", "-C"])
-        .arg(format!("fjo-itest-{tag}@example.invalid"))
+        .arg(format!("{TOOL}-itest-{tag}@example.invalid"))
         .arg("-f")
         .arg(&base)
         .stdin(Stdio::null())
@@ -148,13 +163,13 @@ fn ssh_public_key(scratch: &Scratch, tag: &str) -> String {
 /// error message rather than the server.
 ///
 /// The environment is [`Instance::child_env`] verbatim plus [`Instance::HOSTILE_ENV`] cleared,
-/// so this differs from `inst.fjo(..)` in exactly one respect — the pipe.
-fn fjo_stdin<I, S>(inst: &Instance, stdin: &str, args: I) -> Run
+/// so this differs from `inst.cli(..)` in exactly one respect — the pipe.
+fn cli_stdin<I, S>(inst: &Instance, stdin: &str, args: I) -> Run
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut cmd = Command::new(fjo_itest::fjo_bin());
+    let mut cmd = Command::new(itest::cli_bin());
     cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     for (k, v) in inst.child_env() {
         cmd.env(k, v);
@@ -162,14 +177,13 @@ where
     for k in Instance::HOSTILE_ENV {
         cmd.env_remove(k);
     }
-    let mut child = cmd.spawn().expect("the fjo binary should be executable");
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin was piped")
-        .write_all(stdin.as_bytes())
-        .expect("writing the password to fjo's stdin");
-    let out = child.wait_with_output().expect("fjo should finish");
+    let mut child = cmd.spawn().expect(concat!("the ", tool!(), " binary should be executable"));
+    child.stdin.as_mut().expect("stdin was piped").write_all(stdin.as_bytes()).expect(concat!(
+        "writing the password to ",
+        tool!(),
+        "'s stdin"
+    ));
+    let out = child.wait_with_output().expect(concat!(tool!(), " should finish"));
     Run {
         code: out.status.code(),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -226,8 +240,8 @@ fn viewing_yourself_and_a_named_user_reach_two_different_endpoints() {
         hits: ["userGetCurrent", "userGet", "userSearch"]
     );
 
-    let me = inst.fjo(["user", "view", "--json", "login,id"]);
-    me.assert_ok("fjo user view");
+    let me = inst.cli(["user", "view", "--json", "login,id"]);
+    me.assert_ok(concat!(tool!(), " user view"));
     let me = me.json();
     assert_eq!(me["login"].as_str(), Some(inst.user.as_str()), "user view named somebody else");
 
@@ -238,20 +252,20 @@ fn viewing_yourself_and_a_named_user_reach_two_different_endpoints() {
 
     // The named form goes to `/users/{name}`, and the id has to match — a command that quietly
     // fell back to `/user` would pass every other assertion here.
-    let named = inst.fjo(["user", "view", &inst.user, "--json", "login,id"]);
-    named.assert_ok("fjo user view <name>");
+    let named = inst.cli(["user", "view", &inst.user, "--json", "login,id"]);
+    named.assert_ok(concat!(tool!(), " user view <name>"));
     assert_eq!(named.json()["id"], current["id"], "the named lookup found a different account");
 
-    let listed = inst.fjo(["user", "list", &inst.user, "--json", "login"]);
-    listed.assert_ok("fjo user list");
+    let listed = inst.cli(["user", "list", &inst.user, "--json", "login"]);
+    listed.assert_ok(concat!(tool!(), " user list"));
     assert!(
         logins(&listed.json()).contains(&inst.user),
         "user list did not find the account it was asked for: {}",
         listed.stdout
     );
 
-    let searched = inst.fjo(["search", "users", &inst.user, "--json", "login"]);
-    searched.assert_ok("fjo search users");
+    let searched = inst.cli(["search", "users", &inst.user, "--json", "login"]);
+    searched.assert_ok(concat!(tool!(), " search users"));
     assert!(
         logins(&searched.json()).contains(&inst.user),
         "search users did not find the account it was asked for: {}",
@@ -269,15 +283,15 @@ fn patching_one_profile_setting_leaves_the_others_alone() {
     let inst = instance_or_skip!();
     cover!(raw: ["getUserSettings", "updateUserSettings"]);
 
-    let before = inst.fjo(["raw", "user", "get-user-settings"]);
-    before.assert_ok("fjo raw user get-user-settings");
+    let before = inst.cli(["raw", "user", "get-user-settings"]);
+    before.assert_ok(concat!(tool!(), " raw user get-user-settings"));
     let before = before.json();
     let original_name = before["full_name"].as_str().unwrap_or_default().to_owned();
     let original_desc = before["description"].as_str().unwrap_or_default().to_owned();
 
     let marker = format!("live-user {}", std::process::id());
-    inst.fjo(["raw", "user", "update-user-settings", "--description", &marker])
-        .assert_ok("fjo raw user update-user-settings");
+    inst.cli(["raw", "user", "update-user-settings", "--description", &marker])
+        .assert_ok(concat!(tool!(), " raw user update-user-settings"));
 
     // Read back out of band. The command echoes the server's reply, so asserting on its own
     // stdout would only prove the server echoed what we sent.
@@ -294,7 +308,7 @@ fn patching_one_profile_setting_leaves_the_others_alone() {
          merges and every other field is being silently blanked"
     );
 
-    inst.fjo(["raw", "user", "update-user-settings", "--description", &original_desc])
+    inst.cli(["raw", "user", "update-user-settings", "--description", &original_desc])
         .assert_ok("restoring the description");
 }
 
@@ -303,6 +317,7 @@ fn patching_one_profile_setting_leaves_the_others_alone() {
 /// `POST /user/avatar` answers `204`, so "it worked" is unobservable from the response. Forgejo
 /// serves the default avatar from a hash of the email and a custom one from a hash of the file,
 /// which makes `avatar_url` the out-of-band witness.
+#[cfg(feature = "forgejo")]
 #[test]
 fn uploading_an_avatar_changes_the_url_and_deleting_it_restores_the_default() {
     let inst = instance_or_skip!();
@@ -316,12 +331,58 @@ fn uploading_an_avatar_changes_the_url_and_deleting_it_restores_the_default() {
     };
     let default_url = url_now();
 
-    inst.fjo(["raw", "user", "update-avatar", "--image", TINY_PNG])
+    inst.cli(["raw", "user", "update-avatar", "--image", TINY_PNG])
         .assert_ok("fjo raw user update-avatar");
     let uploaded = url_now();
     assert_ne!(uploaded, default_url, "avatar_url did not move, so nothing was stored");
 
-    inst.fjo(["raw", "user", "delete-avatar"]).assert_ok("fjo raw user delete-avatar");
+    inst.cli(["raw", "user", "delete-avatar"]).assert_ok("fjo raw user delete-avatar");
+    assert_eq!(url_now(), default_url, "deleting the avatar did not restore the default");
+}
+
+/// Uploading an avatar and deleting it again must move `avatar_url`, and move it back.
+///
+/// `POST /user/avatar` answers `204`, so "it worked" is unobservable from the response. Gitea
+/// serves the default avatar from a hash of the email and a custom one from a hash of the file,
+/// which makes `avatar_url` the out-of-band witness.
+///
+/// # Why this runs as an account of its own
+///
+/// It used to run as the shared admin, and failed about one run in five when the rest of this
+/// file ran beside it, with `avatar_url` unchanged after a successful upload. The cause is in
+/// Gitea, not gea. With Gravatar disabled, Gitea makes a user's default avatar lazily, inside
+/// `AvatarLink` — the function that renders a user into *any* API response — and
+/// `GenerateRandomAvatar` writes only the `avatar` column from whatever user object that request
+/// loaded. On a fresh instance the admin starts with no avatar, and every parallel test renders
+/// the admin into its responses (as a repository owner, an issue poster, …). A request that
+/// loaded the admin before the default existed and rendered it after this test's upload wrote
+/// the default hash back over the uploaded one, leaving `use_custom_avatar` set on the default
+/// image: the URL read exactly as it had before the upload. A dedicated account is rendered by
+/// nothing else, so there is no stale copy of it left to write back.
+#[cfg(feature = "gitea")]
+#[test]
+fn uploading_an_avatar_changes_the_url_and_deleting_it_restores_the_default() {
+    let inst = instance_or_skip!();
+    cover!(raw: ["userUpdateAvatar", "userDeleteAvatar"]);
+    let user = inst
+        .scoped_user("avatar", &["write:user", "read:user"])
+        .unwrap_or_else(|e| panic!("could not create the avatar test's own account: {e}"));
+
+    let url_now = || {
+        expect_json("GET /user", inst.api_as(&user.token, "GET", "user", None))["avatar_url"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let default_url = url_now();
+
+    inst.cli_as(&user.token, ["raw", "user", "update-avatar", "--image", TINY_PNG])
+        .assert_ok("gea raw user update-avatar");
+    let uploaded = url_now();
+    assert_ne!(uploaded, default_url, "avatar_url did not move, so nothing was stored");
+
+    inst.cli_as(&user.token, ["raw", "user", "delete-avatar"])
+        .assert_ok("gea raw user delete-avatar");
     assert_eq!(url_now(), default_url, "deleting the avatar did not restore the default");
 }
 
@@ -332,8 +393,19 @@ fn uploading_an_avatar_changes_the_url_and_deleting_it_restores_the_default() {
 ///
 /// A mock cannot tell those apart, and it cannot tell that the delete worked — `DELETE
 /// /user/keys/{id}` answers `204`, so the only evidence is the key being gone from a fresh read.
+#[cfg(feature = "forgejo")]
 #[test]
 fn an_ssh_key_added_by_fjo_appears_in_both_listings_and_is_gone_after_delete() {
+    an_ssh_key_added_by_the_cli_appears_in_both_listings_and_is_gone_after_delete();
+}
+
+#[cfg(feature = "gitea")]
+#[test]
+fn an_ssh_key_added_by_gea_appears_in_both_listings_and_is_gone_after_delete() {
+    an_ssh_key_added_by_the_cli_appears_in_both_listings_and_is_gone_after_delete();
+}
+
+fn an_ssh_key_added_by_the_cli_appears_in_both_listings_and_is_gone_after_delete() {
     let inst = instance_or_skip!();
     cover!(
         porcelain: ["user ssh-key add", "user ssh-key list", "user ssh-key delete"],
@@ -352,8 +424,8 @@ fn an_ssh_key_added_by_fjo_appears_in_both_listings_and_is_gone_after_delete() {
     let title = format!("live-user-{}", std::process::id());
 
     let created =
-        inst.fjo(["user", "ssh-key", "add", &path, "--title", &title, "--json", "id,key"]);
-    created.assert_ok("fjo user ssh-key add");
+        inst.cli(["user", "ssh-key", "add", &path, "--title", &title, "--json", "id,key"]);
+    created.assert_ok(concat!(tool!(), " user ssh-key add"));
     let id = created.json()["id"].as_i64().expect("the server assigned the key an id");
 
     // Out of band, and comparing the *key material*: a title round trip would still pass if the
@@ -375,12 +447,12 @@ fn an_ssh_key_added_by_fjo_appears_in_both_listings_and_is_gone_after_delete() {
             .unwrap_or_default()
     };
 
-    let mine = inst.fjo(["user", "ssh-key", "list", "--json", "id,title"]);
-    mine.assert_ok("fjo user ssh-key list");
+    let mine = inst.cli(["user", "ssh-key", "list", "--json", "id,title"]);
+    mine.assert_ok(concat!(tool!(), " user ssh-key list"));
     assert!(ids(&mine).contains(&id), "the new key is missing from /user/keys: {}", mine.stdout);
 
-    let public = inst.fjo(["user", "ssh-key", "list", &inst.user, "--json", "id,title"]);
-    public.assert_ok("fjo user ssh-key list <user>");
+    let public = inst.cli(["user", "ssh-key", "list", &inst.user, "--json", "id,title"]);
+    public.assert_ok(concat!(tool!(), " user ssh-key list <user>"));
     assert!(
         ids(&public).contains(&id),
         "the new key is missing from /users/{}/keys, so the named form is reading the wrong \
@@ -389,11 +461,11 @@ fn an_ssh_key_added_by_fjo_appears_in_both_listings_and_is_gone_after_delete() {
         public.stdout
     );
 
-    inst.fjo(["raw", "user", "current-get-key", &id.to_string()])
-        .assert_ok("fjo raw user current-get-key");
+    inst.cli(["raw", "user", "current-get-key", &id.to_string()])
+        .assert_ok(concat!(tool!(), " raw user current-get-key"));
 
-    inst.fjo(["user", "ssh-key", "delete", &id.to_string(), "--yes"])
-        .assert_ok("fjo user ssh-key delete");
+    inst.cli(["user", "ssh-key", "delete", &id.to_string(), "--yes"])
+        .assert_ok(concat!(tool!(), " user ssh-key delete"));
     let (code, body) = inst.api("GET", &format!("user/keys/{id}"), None);
     assert_eq!(code, 404, "the key survived a delete that reported success: {body}");
 }
@@ -450,10 +522,10 @@ fn a_gpg_key_is_only_accepted_once_its_user_id_email_is_on_the_account() {
     // failure `CONTRIBUTING.md` names as tea's worst UX bug, reproduced here — and it is why
     // this asserts on the exit code plus an out-of-band read rather than on the message: there
     // is no message left to assert on.
-    let refused = inst.fjo(["user", "gpg-key", "add", &key_path]);
+    let refused = inst.cli(["user", "gpg-key", "add", &key_path]);
     refused.assert_code(
         5,
-        "fjo user gpg-key add, for a key whose user-id email is not on the account",
+        concat!(tool!(), " user gpg-key add, for a key whose user-id email is not on the account"),
     );
     let after_refusal = expect_json("GET /user/gpg_keys", inst.api("GET", "user/gpg_keys", None));
     assert!(
@@ -461,10 +533,10 @@ fn a_gpg_key_is_only_accepted_once_its_user_id_email_is_on_the_account() {
         "the command failed but the key was stored anyway: {after_refusal}"
     );
 
-    inst.fjo(["raw", "user", "add-email", "--emails", GPG_EMAIL])
-        .assert_ok("fjo raw user add-email");
-    let emails = inst.fjo(["raw", "user", "list-emails"]);
-    emails.assert_ok("fjo raw user list-emails");
+    inst.cli(["raw", "user", "add-email", "--emails", GPG_EMAIL])
+        .assert_ok(concat!(tool!(), " raw user add-email"));
+    let emails = inst.cli(["raw", "user", "list-emails"]);
+    emails.assert_ok(concat!(tool!(), " raw user list-emails"));
     let listed: BTreeSet<String> = emails
         .json()
         .as_array()
@@ -472,8 +544,8 @@ fn a_gpg_key_is_only_accepted_once_its_user_id_email_is_on_the_account() {
         .unwrap_or_default();
     assert!(listed.contains(GPG_EMAIL), "the added email is not in the listing: {}", emails.stdout);
 
-    let created = inst.fjo(["user", "gpg-key", "add", &key_path, "--json", "id,key_id"]);
-    created.assert_ok("fjo user gpg-key add, once the email is on the account");
+    let created = inst.cli(["user", "gpg-key", "add", &key_path, "--json", "id,key_id"]);
+    created.assert_ok(concat!(tool!(), " user gpg-key add, once the email is on the account"));
     let created = created.json();
     let id = created["id"].as_i64().expect("the server assigned the key an id");
     assert_eq!(
@@ -483,28 +555,29 @@ fn a_gpg_key_is_only_accepted_once_its_user_id_email_is_on_the_account() {
          are not the bytes in this file"
     );
 
-    let mine = inst.fjo(["user", "gpg-key", "list", "--json", "id,key_id"]);
-    mine.assert_ok("fjo user gpg-key list");
+    let mine = inst.cli(["user", "gpg-key", "list", "--json", "id,key_id"]);
+    mine.assert_ok(concat!(tool!(), " user gpg-key list"));
     mine.assert_says(GPG_KEY_ID);
 
-    let public = inst.fjo(["raw", "user", "list-gpg-keys", &inst.user]);
-    public.assert_ok("fjo raw user list-gpg-keys");
+    let public = inst.cli(["raw", "user", "list-gpg-keys", &inst.user]);
+    public.assert_ok(concat!(tool!(), " raw user list-gpg-keys"));
     public.assert_says(GPG_KEY_ID);
 
-    inst.fjo(["raw", "user", "current-get-gpg-key", &id.to_string()])
-        .assert_ok("fjo raw user current-get-gpg-key")
+    inst.cli(["raw", "user", "current-get-gpg-key", &id.to_string()])
+        .assert_ok(concat!(tool!(), " raw user current-get-gpg-key"))
         .assert_says(GPG_KEY_ID);
 
     // The token the server wants signed. Only its shape can be asserted — it is random per call.
-    let token = inst.fjo(["raw", "user", "get-verification-token"]);
-    token.assert_ok("fjo raw user get-verification-token");
+    let token = inst.cli(["raw", "user", "get-verification-token"]);
+    token.assert_ok(concat!(tool!(), " raw user get-verification-token"));
     assert!(
         token.stdout.trim().len() >= 32,
         "the verification token looks too short to be one: {:?}",
         token.stdout
     );
 
-    let bogus = inst.fjo([
+    #[cfg(feature = "forgejo")]
+    let bogus = inst.cli([
         "raw",
         "user",
         "verify-gpg-key",
@@ -513,6 +586,22 @@ fn a_gpg_key_is_only_accepted_once_its_user_id_email_is_on_the_account() {
         "--armored-signature",
         "-----BEGIN PGP SIGNATURE-----\n\nnot-a-signature\n-----END PGP SIGNATURE-----",
     ]);
+
+    // Gitea's spec declares no body for this route, so `gea raw` has no flags for it and the
+    // body travels whole through `--body-file` — the escape hatch this case is what it is for.
+    #[cfg(feature = "gitea")]
+    let verify = scratch.file(
+        "verify.json",
+        serde_json::json!({
+            "key_id": GPG_KEY_ID,
+            "armored_signature":
+                "-----BEGIN PGP SIGNATURE-----\n\nnot-a-signature\n-----END PGP SIGNATURE-----",
+        })
+        .to_string()
+        .as_str(),
+    );
+    #[cfg(feature = "gitea")]
+    let bogus = inst.cli(["raw", "user", "verify-gpg-key", "--body-file", verify.as_str()]);
     assert!(
         !bogus.ok(),
         "an invalid signature must not verify a key:\n{}\n{}",
@@ -521,13 +610,13 @@ fn a_gpg_key_is_only_accepted_once_its_user_id_email_is_on_the_account() {
     );
     bogus.assert_says("signature");
 
-    inst.fjo(["user", "gpg-key", "delete", &id.to_string(), "--yes"])
-        .assert_ok("fjo user gpg-key delete");
+    inst.cli(["user", "gpg-key", "delete", &id.to_string(), "--yes"])
+        .assert_ok(concat!(tool!(), " user gpg-key delete"));
     let (code, body) = inst.api("GET", &format!("user/gpg_keys/{id}"), None);
     assert_eq!(code, 404, "the GPG key survived a delete that reported success: {body}");
 
-    inst.fjo(["raw", "user", "delete-email", "--emails", GPG_EMAIL])
-        .assert_ok("fjo raw user delete-email");
+    inst.cli(["raw", "user", "delete-email", "--emails", GPG_EMAIL])
+        .assert_ok(concat!(tool!(), " raw user delete-email"));
     let after = expect_json("GET /user/emails", inst.api("GET", "user/emails", None));
     let left: BTreeSet<String> = after
         .as_array()
@@ -543,9 +632,17 @@ fn a_gpg_key_is_only_accepted_once_its_user_id_email_is_on_the_account() {
 
 /// `user token list` and `user token delete`, against the routes that refuse a token by design.
 ///
+/// On Forgejo:
+///
 /// `/users/{name}/tokens` is `reqBasicAuth()`: the `GET` happens to accept a token on Forgejo
 /// 16.0.4 while the `DELETE` answers `401`, so `fjo` has to notice and fall back to a password.
 /// That asymmetry is invisible to a mock, and it is the whole reason `needs_basic_auth` exists.
+///
+/// On Gitea:
+///
+/// `/users/{name}/tokens` is `reqBasicAuth()`: on Gitea 1.27.3 both the `GET` and the `DELETE`
+/// answer a token with `401`, so `gea` has to notice and fall back to a password. That refusal is
+/// invisible to a mock, and it is the whole reason `needs_basic_auth` exists.
 ///
 /// A dedicated account is created here so the password is one this test chose, rather than a
 /// constant borrowed from the harness's private internals.
@@ -558,7 +655,7 @@ fn deleting_a_token_falls_back_to_a_password_when_the_route_refuses_the_token() 
     );
 
     let name = format!("tokuser{}", std::process::id());
-    let password = "fjo-itest-token-owner-1";
+    let password = concat!(tool!(), "-itest-token-owner-1");
     let (code, body) = inst.api(
         "POST",
         "admin/users",
@@ -568,8 +665,15 @@ fn deleting_a_token_falls_back_to_a_password_when_the_route_refuses_the_token() 
     );
     assert!((200..300).contains(&code) || code == 422, "could not create {name}: {code}: {body}");
 
+    // On Forgejo:
+    //
     // Minted out of band with Basic auth, so this test of `list` and `delete` does not also
     // depend on `create`, which `a_token_created_through_fjo_authenticates_as_its_account` drives.
+    //
+    // On Gitea:
+    //
+    // Minted out of band with Basic auth, so that this test is about list and delete alone;
+    // `creating_a_token_through_gea_hands_back_a_secret_that_authenticates` covers the create.
     let token_name = "doomed";
     let out = Command::new("curl")
         .args(["-sS", "-w", "\n%{http_code}", "--max-time", "30"])
@@ -585,8 +689,16 @@ fn deleting_a_token_falls_back_to_a_password_when_the_route_refuses_the_token() 
         "could not mint a token to delete, so this test would prove nothing: {minted}"
     );
 
-    let listed = inst.fjo(["user", "token", "list", "--username", &name, "--json", "name"]);
+    #[cfg(feature = "forgejo")]
+    let listed = inst.cli(["user", "token", "list", "--username", &name, "--json", "name"]);
+    #[cfg(feature = "forgejo")]
     listed.assert_ok("fjo user token list --username");
+
+    #[cfg(feature = "gitea")]
+    let listed =
+        cli_stdin(inst, password, ["user", "token", "list", "--username", &name, "--json", "name"]);
+    #[cfg(feature = "gitea")]
+    listed.assert_ok("gea user token list --username, with the password on stdin");
     let names: BTreeSet<String> = listed
         .json()
         .as_array()
@@ -598,18 +710,31 @@ fn deleting_a_token_falls_back_to_a_password_when_the_route_refuses_the_token() 
         listed.stdout
     );
 
-    fjo_stdin(
+    cli_stdin(
         inst,
         password,
         ["user", "token", "delete", token_name, "--username", &name, "--yes"],
     )
-    .assert_ok("fjo user token delete, with the password on stdin");
+    .assert_ok(concat!(tool!(), " user token delete, with the password on stdin"));
 
     // Out of band, as the admin: the `DELETE` answers 204, so a fresh listing is the only proof.
+    #[cfg(feature = "forgejo")]
     let left = expect_json(
         &format!("GET /users/{name}/tokens"),
         inst.api("GET", &format!("users/{name}/tokens"), None),
     );
+
+    // Out of band, with the account's password — Gitea refuses any token on this route, the
+    // admin's included. The `DELETE` answers 204, so a fresh listing is the only proof.
+    #[cfg(feature = "gitea")]
+    let out = Command::new("curl")
+        .args(["-sS", "--max-time", "30", "-u", &format!("{name}:{password}")])
+        .arg(format!("{}/users/{name}/tokens", inst.api_base()))
+        .output()
+        .expect("curl should run");
+    #[cfg(feature = "gitea")]
+    let left: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("the token listing is JSON");
     let left: BTreeSet<String> = left
         .as_array()
         .map(|a| a.iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect())
@@ -630,6 +755,7 @@ fn deleting_a_token_falls_back_to_a_password_when_the_route_refuses_the_token() 
 /// specified repositories must have at least one repository`, so it could not create a token on
 /// any server. A mock had been told the call succeeded, so nothing else noticed. The token is
 /// proved by using it, because a 201 with an unusable secret would look the same on stdout.
+#[cfg(feature = "forgejo")]
 #[test]
 fn a_token_created_through_fjo_authenticates_as_its_account() {
     let inst = instance_or_skip!();
@@ -646,7 +772,7 @@ fn a_token_created_through_fjo_authenticates_as_its_account() {
     );
     assert!((200..300).contains(&code) || code == 422, "could not create {name}: {code}: {body}");
 
-    let run = fjo_stdin(
+    let run = cli_stdin(
         inst,
         password,
         [
@@ -673,6 +799,50 @@ fn a_token_created_through_fjo_authenticates_as_its_account() {
     assert_eq!(code, 200, "the printed token does not authenticate: {body}");
     let me: serde_json::Value = serde_json::from_str(&body).expect("a user");
     assert_eq!(me["login"], name.as_str(), "the token belongs to someone else: {body}");
+
+    inst.api("DELETE", &format!("admin/users/{name}"), None);
+}
+
+/// `gea user token create`, read back by using the secret it printed.
+///
+/// Token creation is another `reqBasicAuth()` route, so the password travels on stdin. The only
+/// proof that the create worked is the secret authenticating as the account it was minted for —
+/// a mock would hand back whatever string the fixture held. (Forgejo refused this call outright
+/// while `gea` sent `"repositories": []`; Gitea's options have no such field.)
+#[cfg(feature = "gitea")]
+#[test]
+fn creating_a_token_through_gea_hands_back_a_secret_that_authenticates() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["user token create"], hits: ["userCreateToken"]);
+
+    let name = format!("mktokuser{}", std::process::id());
+    let password = "gea-itest-token-owner-2";
+    let (code, body) = inst.api(
+        "POST",
+        "admin/users",
+        Some(&format!(
+            r#"{{"username":"{name}","email":"{name}@example.invalid","password":"{password}","must_change_password":false}}"#
+        )),
+    );
+    assert!((200..300).contains(&code) || code == 422, "could not create {name}: {code}: {body}");
+
+    let run = cli_stdin(
+        inst,
+        password,
+        ["user", "token", "create", "wanted", "--scope", "read:user", "--username", &name],
+    );
+    run.assert_ok("gea user token create, with the password on stdin");
+    let secret = run
+        .stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("token\t"))
+        .unwrap_or_else(|| panic!("no token line in the output:\n{}", run.stdout))
+        .trim()
+        .to_owned();
+
+    let who = inst.cli_as(&secret, ["api", "user", "--jq", ".login"]);
+    who.assert_ok("gea api user, with the freshly minted token");
+    assert_eq!(who.stdout.trim(), name, "the token authenticates as somebody else");
 
     inst.api("DELETE", &format!("admin/users/{name}"), None);
 }
@@ -706,10 +876,11 @@ fn following_is_visible_from_both_sides_and_the_check_routes_answer_204_then_404
         ]
     );
 
-    inst.fjo(["user", "follow", &other.name]).assert_ok("fjo user follow");
+    inst.cli(["user", "follow", &other.name]).assert_ok(concat!(tool!(), " user follow"));
     // And the other way, so the *followers* listings have something in them too. Without this
     // they are empty on both sides and their assertions would be vacuous.
-    inst.fjo_as(&other.token, ["user", "follow", &inst.user]).assert_ok("fjo user follow, as them");
+    inst.cli_as(&other.token, ["user", "follow", &inst.user])
+        .assert_ok(concat!(tool!(), " user follow, as them"));
 
     // Out of band first: the command answers 204, so its exit code says nothing.
     let following = expect_json("GET /user/following", inst.api("GET", "user/following", None));
@@ -731,18 +902,18 @@ fn following_is_visible_from_both_sides_and_the_check_routes_answer_204_then_404
         vec!["raw", "user", "current-list-following"],
         vec!["raw", "user", "current-list-followers"],
     ] {
-        let run = inst.fjo(&args);
-        run.assert_ok(&format!("fjo {}", args.join(" ")));
+        let run = inst.cli(&args);
+        run.assert_ok(&format!("{TOOL} {}", args.join(" ")));
     }
-    let listed = inst.fjo(["raw", "user", "list-following", &inst.user]);
-    listed.assert_ok("fjo raw user list-following <user>");
+    let listed = inst.cli(["raw", "user", "list-following", &inst.user]);
+    listed.assert_ok(concat!(tool!(), " raw user list-following <user>"));
     assert!(
         logins(&listed.json()).contains(&other.name),
         "the public following list disagrees with /user/following: {}",
         listed.stdout
     );
-    let followers = inst.fjo(["raw", "user", "list-followers", &inst.user]);
-    followers.assert_ok("fjo raw user list-followers <user>");
+    let followers = inst.cli(["raw", "user", "list-followers", &inst.user]);
+    followers.assert_ok(concat!(tool!(), " raw user list-followers <user>"));
     assert!(
         logins(&followers.json()).contains(&other.name),
         "the public followers list is missing the account that followed us: {}",
@@ -750,12 +921,12 @@ fn following_is_visible_from_both_sides_and_the_check_routes_answer_204_then_404
     );
 
     // The yes branch of the boolean-by-status-code protocol.
-    inst.fjo(["raw", "user", "current-check-following", &other.name])
-        .assert_ok("fjo raw user current-check-following, while following");
-    inst.fjo(["raw", "user", "check-following", &inst.user, &other.name])
-        .assert_ok("fjo raw user check-following, while following");
+    inst.cli(["raw", "user", "current-check-following", &other.name])
+        .assert_ok(concat!(tool!(), " raw user current-check-following, while following"));
+    inst.cli(["raw", "user", "check-following", &inst.user, &other.name])
+        .assert_ok(concat!(tool!(), " raw user check-following, while following"));
 
-    inst.fjo(["user", "unfollow", &other.name]).assert_ok("fjo user unfollow");
+    inst.cli(["user", "unfollow", &other.name]).assert_ok(concat!(tool!(), " user unfollow"));
     let following = expect_json("GET /user/following", inst.api("GET", "user/following", None));
     assert!(
         !logins(&following).contains(&other.name),
@@ -764,8 +935,8 @@ fn following_is_visible_from_both_sides_and_the_check_routes_answer_204_then_404
 
     // The no branch. Exit 5 is fjo's "no such resource", which is how the 404 arrives; asserting
     // on it is what pins the mapping, since the server sends no body to read.
-    let gone = inst.fjo(["raw", "user", "current-check-following", &other.name]);
-    gone.assert_code(5, "fjo raw user current-check-following, after unfollowing");
+    let gone = inst.cli(["raw", "user", "current-check-following", &other.name]);
+    gone.assert_code(5, concat!(tool!(), " raw user current-check-following, after unfollowing"));
 }
 
 /// Blocking is two `PUT`s with no bodies and one listing that reports *ids*, not logins — so
@@ -773,6 +944,7 @@ fn following_is_visible_from_both_sides_and_the_check_routes_answer_204_then_404
 ///
 /// The resolution is the part worth testing live: a mock would return whatever login it was
 /// told to, including for an id the server never issued.
+#[cfg(feature = "forgejo")]
 #[test]
 fn blocking_an_account_lists_it_by_login_and_unblocking_removes_it() {
     let inst = instance_or_skip!();
@@ -791,7 +963,7 @@ fn blocking_an_account_lists_it_by_login_and_unblocking_removes_it() {
         .as_i64()
         .expect("the second account has an id");
 
-    inst.fjo(["block", "add", &target.name]).assert_ok("fjo block add");
+    inst.cli(["block", "add", &target.name]).assert_ok("fjo block add");
 
     let blocked = expect_json("GET /user/list_blocked", inst.api("GET", "user/list_blocked", None));
     let ids: BTreeSet<i64> = blocked
@@ -802,11 +974,11 @@ fn blocking_an_account_lists_it_by_login_and_unblocking_removes_it() {
 
     // The listing must show the login, not the bare id — that resolution is the only reason
     // `block list` makes more than one call.
-    let listed = inst.fjo(["block", "list"]);
+    let listed = inst.cli(["block", "list"]);
     listed.assert_ok("fjo block list");
     listed.assert_says(&target.name);
 
-    inst.fjo(["block", "remove", &target.name]).assert_ok("fjo block remove");
+    inst.cli(["block", "remove", &target.name]).assert_ok("fjo block remove");
     let blocked = expect_json("GET /user/list_blocked", inst.api("GET", "user/list_blocked", None));
     let ids: BTreeSet<i64> = blocked
         .as_array()
@@ -815,6 +987,42 @@ fn blocking_an_account_lists_it_by_login_and_unblocking_removes_it() {
     assert!(
         !ids.contains(&their_id),
         "the unblock reported success and changed nothing: {blocked}"
+    );
+}
+
+/// Blocking and unblocking, checked against the server's own blocklist rather than `gea`'s
+/// rendering of it, and `block list` showing the account by login.
+#[cfg(feature = "gitea")]
+#[test]
+fn blocking_an_account_lists_it_by_login_and_unblocking_removes_it() {
+    let inst = instance_or_skip!();
+    let target = inst
+        .scoped_user("blocked", &["read:user"])
+        .unwrap_or_else(|e| panic!("a second account is needed to block: {e}"));
+    cover!(
+        porcelain: ["block add", "block list", "block remove"],
+        hits: ["userBlockUser", "userUnblockUser", "userListBlocks"]
+    );
+
+    let blocked_logins = || -> BTreeSet<String> {
+        let blocked = expect_json("GET /user/blocks", inst.api("GET", "user/blocks", None));
+        blocked
+            .as_array()
+            .map(|a| a.iter().filter_map(|u| u["login"].as_str().map(str::to_owned)).collect())
+            .unwrap_or_default()
+    };
+
+    inst.cli(["block", "add", &target.name, "--note", "itest"]).assert_ok("gea block add");
+    assert!(blocked_logins().contains(&target.name), "the block did not land on the server");
+
+    let listed = inst.cli(["block", "list"]);
+    listed.assert_ok("gea block list");
+    listed.assert_says(&target.name);
+
+    inst.cli(["block", "remove", &target.name]).assert_ok("gea block remove");
+    assert!(
+        !blocked_logins().contains(&target.name),
+        "the unblock reported success and changed nothing"
     );
 }
 
@@ -840,7 +1048,7 @@ fn starring_a_repository_shows_up_in_both_star_listings_until_it_is_unstarred() 
         ]
     );
 
-    inst.fjo(["user", "star", &repo.slug()]).assert_ok("fjo user star");
+    inst.cli(["user", "star", &repo.slug()]).assert_ok(concat!(tool!(), " user star"));
 
     let starred = expect_json("GET /user/starred", inst.api("GET", "user/starred", None));
     let names: BTreeSet<String> = starred
@@ -849,18 +1057,18 @@ fn starring_a_repository_shows_up_in_both_star_listings_until_it_is_unstarred() 
         .unwrap_or_default();
     assert!(names.contains(&repo.slug()), "the star did not land on the server: {starred}");
 
-    let mine = inst.fjo(["user", "stars", "--json", "full_name"]);
-    mine.assert_ok("fjo user stars");
+    let mine = inst.cli(["user", "stars", "--json", "full_name"]);
+    mine.assert_ok(concat!(tool!(), " user stars"));
     mine.assert_says(&repo.slug());
 
-    let theirs = inst.fjo(["raw", "user", "list-starred", &inst.user, "--limit", "200"]);
-    theirs.assert_ok("fjo raw user list-starred <user>");
+    let theirs = inst.cli(["raw", "user", "list-starred", &inst.user, "--limit", "200"]);
+    theirs.assert_ok(concat!(tool!(), " raw user list-starred <user>"));
     theirs.assert_says(&repo.name);
 
-    inst.fjo(["raw", "user", "current-check-starring", &repo.owner, &repo.name])
-        .assert_ok("fjo raw user current-check-starring, while starred");
+    inst.cli(["raw", "user", "current-check-starring", &repo.owner, &repo.name])
+        .assert_ok(concat!(tool!(), " raw user current-check-starring, while starred"));
 
-    inst.fjo(["user", "unstar", &repo.slug()]).assert_ok("fjo user unstar");
+    inst.cli(["user", "unstar", &repo.slug()]).assert_ok(concat!(tool!(), " user unstar"));
     let starred = expect_json("GET /user/starred", inst.api("GET", "user/starred", None));
     let names: BTreeSet<String> = starred
         .as_array()
@@ -871,8 +1079,8 @@ fn starring_a_repository_shows_up_in_both_star_listings_until_it_is_unstarred() 
         "the unstar reported success and changed nothing: {starred}"
     );
 
-    inst.fjo(["raw", "user", "current-check-starring", &repo.owner, &repo.name])
-        .assert_code(5, "fjo raw user current-check-starring, after unstarring");
+    inst.cli(["raw", "user", "current-check-starring", &repo.owner, &repo.name])
+        .assert_code(5, concat!(tool!(), " raw user current-check-starring, after unstarring"));
 }
 
 /// Watching, which Forgejo calls a subscription and hangs off the *repository* rather than the
@@ -897,14 +1105,15 @@ fn unwatching_and_rewatching_a_repository_moves_the_subscription_both_ways() {
     );
 
     // The owner is subscribed on creation, which is the state this test has to undo first.
-    inst.fjo(["raw", "user", "current-check-subscription", &repo.owner, &repo.name])
-        .assert_ok("fjo raw user current-check-subscription, on a freshly created repository");
+    inst.cli(["raw", "user", "current-check-subscription", &repo.owner, &repo.name]).assert_ok(
+        concat!(tool!(), " raw user current-check-subscription, on a freshly created repository"),
+    );
 
-    inst.fjo(["user", "unwatch", &repo.slug()]).assert_ok("fjo user unwatch");
-    inst.fjo(["raw", "user", "current-check-subscription", &repo.owner, &repo.name])
-        .assert_code(5, "fjo raw user current-check-subscription, after unwatching");
+    inst.cli(["user", "unwatch", &repo.slug()]).assert_ok(concat!(tool!(), " user unwatch"));
+    inst.cli(["raw", "user", "current-check-subscription", &repo.owner, &repo.name])
+        .assert_code(5, concat!(tool!(), " raw user current-check-subscription, after unwatching"));
 
-    inst.fjo(["user", "watch", &repo.slug()]).assert_ok("fjo user watch");
+    inst.cli(["user", "watch", &repo.slug()]).assert_ok(concat!(tool!(), " user watch"));
     let sub = expect_json("GET /repos/<slug>/subscription", repo.api("GET", "subscription", None));
     assert_eq!(
         sub["subscribed"],
@@ -912,12 +1121,12 @@ fn unwatching_and_rewatching_a_repository_moves_the_subscription_both_ways() {
         "watch reported success but did not subscribe: {sub}"
     );
 
-    let mine = inst.fjo(["raw", "user", "current-list-subscriptions", "--limit", "200"]);
-    mine.assert_ok("fjo raw user current-list-subscriptions");
+    let mine = inst.cli(["raw", "user", "current-list-subscriptions", "--limit", "200"]);
+    mine.assert_ok(concat!(tool!(), " raw user current-list-subscriptions"));
     mine.assert_says(&repo.name);
 
-    let public = inst.fjo(["raw", "user", "list-subscriptions", &inst.user, "--limit", "200"]);
-    public.assert_ok("fjo raw user list-subscriptions <user>");
+    let public = inst.cli(["raw", "user", "list-subscriptions", &inst.user, "--limit", "200"]);
+    public.assert_ok(concat!(tool!(), " raw user list-subscriptions <user>"));
     public.assert_says(&repo.name);
 }
 
@@ -961,7 +1170,7 @@ fn a_notification_thread_walks_unread_read_pinned_and_back() {
     assert!((200..300).contains(&code), "seeding the issue failed: HTTP {code}: {body}");
 
     let listed_ids = || -> Vec<i64> {
-        let run = inst.fjo(["notification", "list", "-R", &repo.slug(), "--json", "id"]);
+        let run = inst.cli(["notification", "list", "-R", &repo.slug(), "--json", "id"]);
         run.json()
             .as_array()
             .map(|a| a.iter().filter_map(|n| n["id"].as_i64()).collect())
@@ -987,21 +1196,23 @@ fn a_notification_thread_walks_unread_read_pinned_and_back() {
     };
     assert_eq!(thread("unread"), serde_json::json!(true), "a fresh thread should be unread");
 
-    inst.fjo(["notification", "read", &id_s]).assert_ok("fjo notification read <id>");
+    inst.cli(["notification", "read", &id_s])
+        .assert_ok(concat!(tool!(), " notification read <id>"));
     assert_eq!(
         thread("unread"),
         serde_json::json!(false),
         "read reported success and changed nothing"
     );
 
-    inst.fjo(["notification", "unread", &id_s]).assert_ok("fjo notification unread <id>");
+    inst.cli(["notification", "unread", &id_s])
+        .assert_ok(concat!(tool!(), " notification unread <id>"));
     assert_eq!(
         thread("unread"),
         serde_json::json!(true),
         "unread reported success and changed nothing"
     );
 
-    inst.fjo(["notification", "pin", &id_s]).assert_ok("fjo notification pin <id>");
+    inst.cli(["notification", "pin", &id_s]).assert_ok(concat!(tool!(), " notification pin <id>"));
     assert_eq!(
         thread("pinned"),
         serde_json::json!(true),
@@ -1011,8 +1222,8 @@ fn a_notification_thread_walks_unread_read_pinned_and_back() {
     // `notification list` with no `-R` is a different endpoint (`/notifications`, not
     // `/repos/{o}/{r}/notifications`), so the pinned thread has to be findable through it too.
     let pinned =
-        inst.fjo(["notification", "list", "-s", "pinned", "--limit", "100", "--json", "id"]);
-    pinned.assert_ok("fjo notification list -s pinned");
+        inst.cli(["notification", "list", "-s", "pinned", "--limit", "100", "--json", "id"]);
+    pinned.assert_ok(concat!(tool!(), " notification list -s pinned"));
     let pinned_ids: BTreeSet<i64> = pinned
         .json()
         .as_array()
@@ -1025,14 +1236,16 @@ fn a_notification_thread_walks_unread_read_pinned_and_back() {
         pinned.stdout
     );
 
-    inst.fjo(["notification", "unpin", &id_s]).assert_ok("fjo notification unpin <id>");
+    inst.cli(["notification", "unpin", &id_s])
+        .assert_ok(concat!(tool!(), " notification unpin <id>"));
     assert_eq!(
         thread("pinned"),
         serde_json::json!(false),
         "unpin reported success and changed nothing"
     );
 
-    inst.fjo(["raw", "notify", "get-thread", &id_s]).assert_ok("fjo raw notify get-thread");
+    inst.cli(["raw", "notify", "get-thread", &id_s])
+        .assert_ok(concat!(tool!(), " raw notify get-thread"));
 }
 
 // --------------------------------------------------------------------------- search
@@ -1056,7 +1269,7 @@ fn searching_finds_a_repository_by_owner_and_an_issue_by_title() {
     assert!((200..300).contains(&code), "seeding the issue failed: HTTP {code}: {body}");
 
     let found_repo = || {
-        let run = inst.fjo(["search", "repos", &repo.name, "--json", "full_name"]);
+        let run = inst.cli(["search", "repos", &repo.name, "--json", "full_name"]);
         run.ok() && run.stdout.contains(&repo.slug())
     };
     assert!(found_repo(), "a repository that exists was not findable by name");
@@ -1064,12 +1277,12 @@ fn searching_finds_a_repository_by_owner_and_an_issue_by_title() {
     // The `--owner` form is the one with the extra lookup. A wrong uid returns an empty list
     // rather than an error, which is why this asserts on the contents and not the exit code.
     let owned =
-        inst.fjo(["search", "repos", &repo.name, "--owner", &inst.user, "--json", "full_name"]);
-    owned.assert_ok("fjo search repos --owner");
+        inst.cli(["search", "repos", &repo.name, "--owner", &inst.user, "--json", "full_name"]);
+    owned.assert_ok(concat!(tool!(), " search repos --owner"));
     owned.assert_says(&repo.slug());
 
     let found_issue = || {
-        let run = inst.fjo(["search", "issues", &needle, "--json", "title"]);
+        let run = inst.cli(["search", "issues", &needle, "--json", "title"]);
         run.ok() && run.stdout.contains(&needle)
     };
     assert!(
@@ -1089,6 +1302,7 @@ fn searching_finds_a_repository_by_owner_and_an_issue_by_title() {
 #[test]
 fn a_user_variable_and_secret_survive_a_full_create_update_delete_cycle() {
     let inst = instance_or_skip!();
+    #[cfg(feature = "forgejo")]
     cover!(raw: [
         "createUserVariable",
         "getUserVariable",
@@ -1099,21 +1313,31 @@ fn a_user_variable_and_secret_survive_a_full_create_update_delete_cycle() {
         "userListActionsSecrets",
         "deleteUserSecret"
     ]);
+    #[cfg(feature = "gitea")]
+    cover!(raw: [
+        "createUserVariable",
+        "getUserVariable",
+        "updateUserVariable",
+        "getUserVariablesList",
+        "deleteUserVariable",
+        "updateUserSecret",
+        "deleteUserSecret"
+    ]);
 
     let var = format!("live_user_var_{}", std::process::id());
     let secret = format!("LIVE_USER_SECRET_{}", std::process::id());
 
-    inst.fjo(["raw", "user", "create-user-variable", &var, "--value", "first"])
-        .assert_ok("fjo raw user create-user-variable");
+    inst.cli(["raw", "user", "create-user-variable", &var, "--value", "first"])
+        .assert_ok(concat!(tool!(), " raw user create-user-variable"));
 
-    let stored = inst.fjo(["raw", "user", "get-user-variable", &var]);
-    stored.assert_ok("fjo raw user get-user-variable");
+    let stored = inst.cli(["raw", "user", "get-user-variable", &var]);
+    stored.assert_ok(concat!(tool!(), " raw user get-user-variable"));
     assert_eq!(stored.json()["data"].as_str(), Some("first"), "the value did not round trip");
 
-    inst.fjo(["raw", "user", "update-user-variable", &var, "--name", &var, "--value", "second"])
-        .assert_ok("fjo raw user update-user-variable");
-    let stored = inst.fjo(["raw", "user", "get-user-variable", &var]);
-    stored.assert_ok("fjo raw user get-user-variable, after the update");
+    inst.cli(["raw", "user", "update-user-variable", &var, "--name", &var, "--value", "second"])
+        .assert_ok(concat!(tool!(), " raw user update-user-variable"));
+    let stored = inst.cli(["raw", "user", "get-user-variable", &var]);
+    stored.assert_ok(concat!(tool!(), " raw user get-user-variable, after the update"));
     assert_eq!(
         stored.json()["data"].as_str(),
         Some("second"),
@@ -1121,34 +1345,49 @@ fn a_user_variable_and_secret_survive_a_full_create_update_delete_cycle() {
     );
 
     // Contains, never equals: another test in this binary may own variables of its own.
-    let listed = inst.fjo(["raw", "user", "get-user-variables-list", "--limit", "200"]);
-    listed.assert_ok("fjo raw user get-user-variables-list");
+    let listed = inst.cli(["raw", "user", "get-user-variables-list", "--limit", "200"]);
+    listed.assert_ok(concat!(tool!(), " raw user get-user-variables-list"));
     listed.assert_says(&var.to_uppercase());
 
-    inst.fjo(["raw", "user", "delete-user-variable", &var])
-        .assert_ok("fjo raw user delete-user-variable");
+    inst.cli(["raw", "user", "delete-user-variable", &var])
+        .assert_ok(concat!(tool!(), " raw user delete-user-variable"));
     let (code, body) = inst.api("GET", &format!("user/actions/variables/{var}"), None);
     assert_eq!(code, 404, "the variable survived a delete that reported success: {body}");
 
+    // On Forgejo:
+    //
     // A secret has no read-back route by design. Since v17 the account's secrets can at least be
     // *listed* — names only, never values — so the listing proves it exists and the delete
     // proves it is gone.
-    inst.fjo(["raw", "user", "update-user-secret", &secret, "--data", "s3cret-value"])
-        .assert_ok("fjo raw user update-user-secret");
-    let listed = inst.fjo(["raw", "user", "list-actions-secrets", "--limit", "50"]);
+    //
+    // On Gitea:
+    //
+    // A secret has no read-back route by design, so the delete is the only proof it existed.
+    inst.cli(["raw", "user", "update-user-secret", &secret, "--data", "s3cret-value"])
+        .assert_ok(concat!(tool!(), " raw user update-user-secret"));
+    #[cfg(feature = "forgejo")]
+    let listed = inst.cli(["raw", "user", "list-actions-secrets", "--limit", "50"]);
+    #[cfg(feature = "forgejo")]
     listed.assert_ok("fjo raw user list-actions-secrets");
+    #[cfg(feature = "forgejo")]
     listed.assert_says(&secret);
+    #[cfg(feature = "forgejo")]
     assert!(
         !listed.stdout.contains("s3cret-value"),
         "listing the account's secrets returned a secret's value:\n{}",
         listed.stdout
     );
-    inst.fjo(["raw", "user", "delete-user-secret", &secret])
-        .assert_ok("fjo raw user delete-user-secret, which can only succeed if the secret existed");
+    inst.cli(["raw", "user", "delete-user-secret", &secret]).assert_ok(concat!(
+        tool!(),
+        " raw user delete-user-secret, which can only succeed if the secret existed"
+    ));
     let (code, body) = inst.api("DELETE", &format!("user/actions/secrets/{secret}"), None);
     assert_eq!(code, 404, "the secret survived a delete that reported success: {body}");
-    let listed = inst.fjo(["raw", "user", "list-actions-secrets", "--limit", "50"]);
+    #[cfg(feature = "forgejo")]
+    let listed = inst.cli(["raw", "user", "list-actions-secrets", "--limit", "50"]);
+    #[cfg(feature = "forgejo")]
     listed.assert_ok("fjo raw user list-actions-secrets, after the delete");
+    #[cfg(feature = "forgejo")]
     assert!(
         !listed.stdout.contains(&secret),
         "a deleted secret is still listed:\n{}",
@@ -1161,6 +1400,7 @@ fn a_user_variable_and_secret_survive_a_full_create_update_delete_cycle() {
 /// The registration token is a `GET` that mints a credential, which is worth driving on its own:
 /// a mock returns a plausible string for it and the real route is the only thing that can say
 /// whether the path is right. The runner's own token is never asserted on — it authenticates.
+#[cfg(feature = "forgejo")]
 #[test]
 fn a_registered_user_runner_is_listed_until_it_is_deleted() {
     let inst = instance_or_skip!();
@@ -1173,7 +1413,7 @@ fn a_registered_user_runner_is_listed_until_it_is_deleted() {
         "userSearchRunJobs"
     ]);
 
-    let reg = inst.fjo(["raw", "user", "get-runner-registration-token", "--json", "token"]);
+    let reg = inst.cli(["raw", "user", "get-runner-registration-token", "--json", "token"]);
     reg.assert_ok("fjo raw user get-runner-registration-token");
     assert!(
         reg.json()["token"].as_str().is_some_and(|t| !t.is_empty()),
@@ -1182,15 +1422,15 @@ fn a_registered_user_runner_is_listed_until_it_is_deleted() {
 
     let name = format!("live-user-runner-{}", std::process::id());
     let created =
-        inst.fjo(["raw", "user", "register-user-runner", "--name", &name, "--json", "id,uuid"]);
+        inst.cli(["raw", "user", "register-user-runner", "--name", &name, "--json", "id,uuid"]);
     created.assert_ok("fjo raw user register-user-runner");
     let id = created.json()["id"].as_i64().expect("the server assigned the runner an id");
 
-    let listed = inst.fjo(["raw", "user", "get-user-runners", "--limit", "200"]);
+    let listed = inst.cli(["raw", "user", "get-user-runners", "--limit", "200"]);
     listed.assert_ok("fjo raw user get-user-runners");
     listed.assert_says(&name);
 
-    let one = inst.fjo(["raw", "user", "get-user-runner", &id.to_string()]);
+    let one = inst.cli(["raw", "user", "get-user-runner", &id.to_string()]);
     one.assert_ok("fjo raw user get-user-runner");
     assert_eq!(
         one.json()["name"].as_str(),
@@ -1200,12 +1440,43 @@ fn a_registered_user_runner_is_listed_until_it_is_deleted() {
 
     // Empty on this instance, which is fine: the assertion is that the route exists and the
     // query encoding is accepted, not that a job ran.
-    inst.fjo(["raw", "user", "search-run-jobs"]).assert_ok("fjo raw user search-run-jobs");
+    inst.cli(["raw", "user", "search-run-jobs"]).assert_ok("fjo raw user search-run-jobs");
 
-    inst.fjo(["raw", "user", "delete-user-runner", &id.to_string()])
+    inst.cli(["raw", "user", "delete-user-runner", &id.to_string()])
         .assert_ok("fjo raw user delete-user-runner");
     let (code, body) = inst.api("GET", &format!("user/actions/runners/{id}"), None);
     assert_eq!(code, 404, "the runner survived a delete that reported success: {body}");
+}
+
+/// The user runner lifecycle, which needs no runner process: the registration token is minted
+/// through `gea raw`, redeemed the way `act_runner register` would, and the runner is then read,
+/// disabled, filtered for and deleted — see [`gea_itest::Instance::drive_runner_lifecycle`].
+///
+/// Bug this prevents: a `{runner_id}` rendered into the wrong slot, which against a real server
+/// is a 404 and against a mock is whatever the fixture says. The job and run listings ride along
+/// because an empty answer is a wrapper object with a zero count, not `null` and not a 404.
+#[cfg(feature = "gitea")]
+#[test]
+fn a_registered_user_runner_is_listed_until_it_is_deleted() {
+    let inst = instance_or_skip!();
+    cover!(raw: [
+        "userCreateRunnerRegistrationToken", "getUserRunners", "getUserRunner", "updateUserRunner",
+        "deleteUserRunner", "getUserWorkflowJobs", "getUserWorkflowRuns",
+    ]);
+
+    inst.drive_runner_lifecycle("user", "user", &[]);
+
+    // The harness admin owns every other test binary's repositories, some of which dispatch
+    // workflows, so only the shape is asserted: a count beside a list, never `null`.
+    for (cmd, key) in
+        [("get-user-workflow-jobs", "jobs"), ("get-user-workflow-runs", "workflow_runs")]
+    {
+        let listed = inst.cli(["raw", "user", cmd]);
+        listed.assert_ok(&format!("gea raw user {cmd}"));
+        let listed = listed.json();
+        assert!(listed["total_count"].is_u64(), "no count in {listed}");
+        assert!(listed[key].is_array() || listed[key].is_null(), "no {key} in {listed}");
+    }
 }
 
 // --------------------------------------------------------------------------- hooks and apps
@@ -1223,19 +1494,19 @@ fn a_user_webhook_keeps_its_config_through_create_edit_and_delete() {
     let url = format!("http://hook-{}.example.invalid/endpoint", std::process::id());
     let config = format!(r#"{{"url":"{url}","content_type":"json"}}"#);
 
-    let created = inst.fjo([
+    let created = inst.cli([
         "raw",
         "user",
         "create-hook",
         "--type",
-        "forgejo",
+        forge_lower!(),
         "--config",
         &config,
         "--events",
         "push",
         "--active",
     ]);
-    created.assert_ok("fjo raw user create-hook");
+    created.assert_ok(concat!(tool!(), " raw user create-hook"));
     let created = created.json();
     let id = created["id"].as_i64().expect("the server assigned the hook an id");
     assert_eq!(
@@ -1244,20 +1515,20 @@ fn a_user_webhook_keeps_its_config_through_create_edit_and_delete() {
         "the hook's config did not survive encoding: {created}"
     );
 
-    let listed = inst.fjo(["raw", "user", "list-hooks", "--limit", "200"]);
-    listed.assert_ok("fjo raw user list-hooks");
+    let listed = inst.cli(["raw", "user", "list-hooks", "--limit", "200"]);
+    listed.assert_ok(concat!(tool!(), " raw user list-hooks"));
     listed.assert_says(&url);
 
-    let one = inst.fjo(["raw", "user", "get-hook", &id.to_string()]);
-    one.assert_ok("fjo raw user get-hook");
+    let one = inst.cli(["raw", "user", "get-hook", &id.to_string()]);
+    one.assert_ok(concat!(tool!(), " raw user get-hook"));
     assert_eq!(
         one.json()["active"],
         serde_json::json!(true),
         "the hook should have been created active"
     );
 
-    inst.fjo(["raw", "user", "edit-hook", &id.to_string(), "--active=false"])
-        .assert_ok("fjo raw user edit-hook");
+    inst.cli(["raw", "user", "edit-hook", &id.to_string(), "--active=false"])
+        .assert_ok(concat!(tool!(), " raw user edit-hook"));
     let after = expect_json(
         &format!("GET /user/hooks/{id}"),
         inst.api("GET", &format!("user/hooks/{id}"), None),
@@ -1268,7 +1539,8 @@ fn a_user_webhook_keeps_its_config_through_create_edit_and_delete() {
         "the edit reported success and changed nothing"
     );
 
-    inst.fjo(["raw", "user", "delete-hook", &id.to_string()]).assert_ok("fjo raw user delete-hook");
+    inst.cli(["raw", "user", "delete-hook", &id.to_string()])
+        .assert_ok(concat!(tool!(), " raw user delete-hook"));
     let (code, body) = inst.api("GET", &format!("user/hooks/{id}"), None);
     assert_eq!(code, 404, "the hook survived a delete that reported success: {body}");
 }
@@ -1281,6 +1553,7 @@ fn a_user_webhook_keeps_its_config_through_create_edit_and_delete() {
 #[test]
 fn an_oauth2_application_returns_its_secret_only_when_it_is_written() {
     let inst = instance_or_skip!();
+    #[cfg(feature = "forgejo")]
     cover!(raw: [
         "userCreateOAuth2Application",
         "userGetOAuth2Applications",
@@ -1288,9 +1561,17 @@ fn an_oauth2_application_returns_its_secret_only_when_it_is_written() {
         "userUpdateOAuth2Application",
         "userDeleteOAuth2Application"
     ]);
+    #[cfg(feature = "gitea")]
+    cover!(raw: [
+        "userCreateOAuth2Application",
+        "userGetOauth2Application",
+        "userGetOAuth2Application",
+        "userUpdateOAuth2Application",
+        "userDeleteOAuth2Application"
+    ]);
 
     let name = format!("live-user-app-{}", std::process::id());
-    let created = inst.fjo([
+    let created = inst.cli([
         "raw",
         "user",
         "create-oauth2-application",
@@ -1300,7 +1581,7 @@ fn an_oauth2_application_returns_its_secret_only_when_it_is_written() {
         "http://app.example.invalid/callback",
         "--confidential-client",
     ]);
-    created.assert_ok("fjo raw user create-oauth2-application");
+    created.assert_ok(concat!(tool!(), " raw user create-oauth2-application"));
     let created = created.json();
     let id = created["id"].as_i64().expect("the server assigned the application an id");
     assert!(
@@ -1308,22 +1589,22 @@ fn an_oauth2_application_returns_its_secret_only_when_it_is_written() {
         "create must return the client secret; it is the only time it is shown: {created}"
     );
 
-    let one = inst.fjo(["raw", "user", "get-oauth2-application", &id.to_string()]);
-    one.assert_ok("fjo raw user get-oauth2-application");
+    let one = inst.cli(["raw", "user", "get-oauth2-application", &id.to_string()]);
+    one.assert_ok(concat!(tool!(), " raw user get-oauth2-application"));
     let one = one.json();
     assert_eq!(one["name"].as_str(), Some(name.as_str()), "get returned another application");
     assert_eq!(
         one["client_secret"].as_str(),
         Some(""),
-        "a read returned a client secret, which contradicts Forgejo storing only its hash: {one}"
+        "a read returned a client secret, which contradicts {FORGE} storing only its hash: {one}"
     );
 
-    let listed = inst.fjo(["raw", "user", "list-oauth2-applications", "--limit", "200"]);
-    listed.assert_ok("fjo raw user list-oauth2-applications");
+    let listed = inst.cli(["raw", "user", "list-oauth2-applications", "--limit", "200"]);
+    listed.assert_ok(concat!(tool!(), " raw user list-oauth2-applications"));
     listed.assert_says(&name);
 
     let renamed = format!("{name}-renamed");
-    inst.fjo([
+    inst.cli([
         "raw",
         "user",
         "update-oauth2-application",
@@ -1333,7 +1614,7 @@ fn an_oauth2_application_returns_its_secret_only_when_it_is_written() {
         "--redirect-uris",
         "http://app.example.invalid/callback2",
     ])
-    .assert_ok("fjo raw user update-oauth2-application");
+    .assert_ok(concat!(tool!(), " raw user update-oauth2-application"));
     let after = expect_json(
         &format!("GET /user/applications/oauth2/{id}"),
         inst.api("GET", &format!("user/applications/oauth2/{id}"), None),
@@ -1344,8 +1625,8 @@ fn an_oauth2_application_returns_its_secret_only_when_it_is_written() {
         "the update reported success and changed nothing"
     );
 
-    inst.fjo(["raw", "user", "delete-oauth2-application", &id.to_string()])
-        .assert_ok("fjo raw user delete-oauth2-application");
+    inst.cli(["raw", "user", "delete-oauth2-application", &id.to_string()])
+        .assert_ok(concat!(tool!(), " raw user delete-oauth2-application"));
     let (code, body) = inst.api("GET", &format!("user/applications/oauth2/{id}"), None);
     assert_eq!(code, 404, "the application survived a delete that reported success: {body}");
 }
@@ -1380,25 +1661,25 @@ fn the_read_only_account_reports_all_answer_and_parse() {
         vec!["raw", "user", "get-stop-watches"],
         vec!["raw", "user", "current-tracked-times"],
     ] {
-        let run = inst.fjo(&args);
-        run.assert_ok(&format!("fjo {}", args.join(" ")));
+        let run = inst.cli(&args);
+        run.assert_ok(&format!("{TOOL} {}", args.join(" ")));
         // Parsed, not merely exited 0: a body we cannot decode is the failure mode that matters
         // for a generated client, and it is invisible to an exit-code check.
         run.json();
     }
 
-    inst.fjo(["raw", "user", "tracked-times", &repo.owner, &repo.name, &inst.user])
-        .assert_ok("fjo raw user tracked-times")
+    inst.cli(["raw", "user", "tracked-times", &repo.owner, &repo.name, &inst.user])
+        .assert_ok(concat!(tool!(), " raw user tracked-times"))
         .json();
 
     // The two repository listings are different endpoints; both must see a repository this
     // account definitely owns.
-    let mine = inst.fjo(["raw", "user", "current-list-repos", "--limit", "200"]);
-    mine.assert_ok("fjo raw user current-list-repos");
+    let mine = inst.cli(["raw", "user", "current-list-repos", "--limit", "200"]);
+    mine.assert_ok(concat!(tool!(), " raw user current-list-repos"));
     mine.assert_says(&repo.name);
 
-    let public = inst.fjo(["raw", "user", "list-repos", &inst.user, "--limit", "200"]);
-    public.assert_ok("fjo raw user list-repos <user>");
+    let public = inst.cli(["raw", "user", "list-repos", &inst.user, "--limit", "200"]);
+    public.assert_ok(concat!(tool!(), " raw user list-repos <user>"));
     public.assert_says(&repo.name);
 }
 
@@ -1415,8 +1696,8 @@ fn an_explicit_slug_wins_over_git_context_outside_a_checkout() {
 
     let scratch = Scratch::new("nogit");
     let outside: &Path = &scratch.0;
-    inst.fjo_in(outside, ["user", "star", &repo.slug()])
-        .assert_ok("fjo user star <slug>, from a directory with no git repository");
+    inst.cli_in(outside, ["user", "star", &repo.slug()])
+        .assert_ok(concat!(tool!(), " user star <slug>, from a directory with no git repository"));
 
     let starred = expect_json("GET /user/starred", inst.api("GET", "user/starred", None));
     let names: BTreeSet<String> = starred
@@ -1435,12 +1716,14 @@ fn an_explicit_slug_wins_over_git_context_outside_a_checkout() {
 /// [`TestRepo`] always creates as the harness's own account, and the quota tests need a
 /// repository whose *bytes are billed to a fresh user* — so this is the same idea with the
 /// owner's token. `Drop` rather than an explicit call, so a failed assertion still tears down.
+#[cfg(feature = "forgejo")]
 struct OwnedRepo<'a> {
     inst: &'a Instance,
     token: String,
     slug: String,
 }
 
+#[cfg(feature = "forgejo")]
 impl<'a> OwnedRepo<'a> {
     fn create(inst: &'a Instance, token: &str, owner: &str, name: &str) -> Self {
         let (code, body) = inst.api_as(
@@ -1456,6 +1739,7 @@ impl<'a> OwnedRepo<'a> {
     }
 }
 
+#[cfg(feature = "forgejo")]
 impl Drop for OwnedRepo<'_> {
     fn drop(&mut self) {
         let _ = self.inst.api_as(&self.token, "DELETE", &format!("repos/{}", self.slug), None);
@@ -1467,6 +1751,7 @@ impl Drop for OwnedRepo<'_> {
 ///
 /// `curl` rather than [`Instance::api`] because this route is `multipart/form-data` and the
 /// harness's helper only sends JSON. Out of band either way, which is the point.
+#[cfg(feature = "forgejo")]
 fn upload_issue_attachment(inst: &Instance, token: &str, slug: &str, index: u64, file: &str) {
     let out = Command::new("curl")
         .args(["-sS", "-w", "\n%{http_code}", "--max-time", "30"])
@@ -1485,6 +1770,7 @@ fn upload_issue_attachment(inst: &Instance, token: &str, slug: &str, index: u64,
 
 /// Every leaf byte count under `used.size`, so "all zero" can be asserted without naming each
 /// one and silently missing the one that was not.
+#[cfg(feature = "forgejo")]
 fn size_leaves(quota: &serde_json::Value) -> Vec<(String, u64)> {
     fn walk(prefix: &str, v: &serde_json::Value, out: &mut Vec<(String, u64)>) {
         match v {
@@ -1518,6 +1804,7 @@ fn size_leaves(quota: &serde_json::Value) -> Vec<(String, u64)> {
 /// It also pins the empty-collection shape. Forgejo hands back `[]` here, not `null` — a
 /// distinction that matters because another suite found empty reaction collections arriving as
 /// `null`, which decodes to a different thing entirely.
+#[cfg(feature = "forgejo")]
 #[test]
 fn a_fresh_accounts_quota_starts_at_zero_and_then_counts_exactly_what_it_stores() {
     let inst = instance_or_skip!();
@@ -1532,7 +1819,7 @@ fn a_fresh_accounts_quota_starts_at_zero_and_then_counts_exactly_what_it_stores(
     ]);
 
     let quota = || -> serde_json::Value {
-        let run = inst.fjo_as(&owner.token, ["raw", "user", "get-quota"]);
+        let run = inst.cli_as(&owner.token, ["raw", "user", "get-quota"]);
         run.assert_ok("fjo raw user get-quota");
         run.json()
     };
@@ -1551,7 +1838,7 @@ fn a_fresh_accounts_quota_starts_at_zero_and_then_counts_exactly_what_it_stores(
 
     // Empty listings, before anything exists: `[]` and not `null`.
     for op in ["list-quota-artifacts", "list-quota-attachments", "list-quota-packages"] {
-        let run = inst.fjo_as(&owner.token, ["raw", "user", op]);
+        let run = inst.cli_as(&owner.token, ["raw", "user", op]);
         run.assert_ok(&format!("fjo raw user {op}"));
         let v = run.json();
         assert!(
@@ -1607,7 +1894,7 @@ fn a_fresh_accounts_quota_starts_at_zero_and_then_counts_exactly_what_it_stores(
     );
 
     // And now the listing has an element, which is the only way to learn that its shape decodes.
-    let listed = inst.fjo_as(&owner.token, ["raw", "user", "list-quota-attachments"]);
+    let listed = inst.cli_as(&owner.token, ["raw", "user", "list-quota-attachments"]);
     listed.assert_ok("fjo raw user list-quota-attachments, with one attachment");
     let listed = listed.json();
     let first = listed
@@ -1629,12 +1916,13 @@ fn a_fresh_accounts_quota_starts_at_zero_and_then_counts_exactly_what_it_stores(
 /// subject is driven too, because a `true` on its own cannot show that `subject` was transported
 /// at all — the server naming the value back is what proves the query parameter arrived under
 /// its wire name.
+#[cfg(feature = "forgejo")]
 #[test]
 fn checking_a_quota_subject_answers_a_bare_boolean_and_names_an_unknown_one_back() {
     let inst = instance_or_skip!();
     cover!(raw: ["userCheckQuota"]);
 
-    let ok = inst.fjo(["raw", "user", "check-quota", "--subject", "size:all"]);
+    let ok = inst.cli(["raw", "user", "check-quota", "--subject", "size:all"]);
     ok.assert_ok("fjo raw user check-quota --subject size:all");
     let answer = ok.json();
     assert!(
@@ -1643,7 +1931,7 @@ fn checking_a_quota_subject_answers_a_bare_boolean_and_names_an_unknown_one_back
          expected an object here would fail to decode every successful call."
     );
 
-    let bogus = inst.fjo(["raw", "user", "check-quota", "--subject", "not-a-quota-subject"]);
+    let bogus = inst.cli(["raw", "user", "check-quota", "--subject", "not-a-quota-subject"]);
     bogus.assert_code(1, "fjo raw user check-quota, with a subject the server does not know");
     bogus.assert_says("not-a-quota-subject");
 }
@@ -1657,11 +1945,12 @@ fn checking_a_quota_subject_answers_a_bare_boolean_and_names_an_unknown_one_back
 /// with federation on, Forgejo 16.0.4 answers `PUT /user/starred/{owner}/{repo}` with a 500
 /// (`StarRepo: client: invalid host for HostMatcher: nil client host(s)`), which would break
 /// starring for every suite. So federation gets its own container and this gets its own skip.
+#[cfg(feature = "forgejo")]
 fn federated_or_skip() -> Option<&'static Instance> {
-    match fjo_itest::federated() {
+    match itest::federated() {
         Ok(Some(i)) => Some(i),
         Ok(None) => {
-            let reason = fjo_itest::unavailable_reason();
+            let reason = itest::unavailable_reason();
             if std::env::var_os("FJO_ITEST_REQUIRE").is_some() {
                 panic!(
                     "FJO_ITEST_REQUIRE is set but no federating instance is available: {reason}"
@@ -1692,6 +1981,7 @@ fn federated_or_skip() -> Option<&'static Instance> {
 /// so it never resolves and never routes; Forgejo's outbound allowlist refuses it at dial time
 /// without a DNS lookup or a connection attempt, which makes the refusal instant and identical
 /// on every machine. A hostname would make this test depend on the resolver.
+#[cfg(feature = "forgejo")]
 #[test]
 fn the_activitypub_follow_route_reaches_a_handler_and_quotes_the_target_back() {
     let Some(fed) = federated_or_skip() else { return };
@@ -1714,7 +2004,7 @@ fn the_activitypub_follow_route_reaches_a_handler_and_quotes_the_target_back() {
     cover!(raw: ["userCurrentActivityPubFollow"]);
 
     let target = "http://192.0.2.10:3000/api/v1/activitypub/user-id/1";
-    let run = fed.fjo(["raw", "user", "current-activity-pub-follow", "--target", target]);
+    let run = fed.cli(["raw", "user", "current-activity-pub-follow", "--target", target]);
 
     // Exit 1 (the server refused) rather than 5 (no such resource, which is how a router 404
     // surfaces). That difference *is* the assertion: it separates "the route exists and

@@ -6,14 +6,22 @@
 //! the argv we meant to. This is the feature `gh` structurally cannot match, so it is worth
 //! proving against a server rather than against ourselves.
 
+#[cfg(feature = "forgejo")]
+use fjo_itest as itest;
+use forge_core::identity::TOOL;
+use forge_core::tool_upper;
+#[cfg(feature = "gitea")]
+use gea_itest as itest;
+
 use std::path::PathBuf;
 
-use fjo_itest::{TestRepo, cover, git, instance_or_skip};
+use itest::{TestRepo, cover, git, instance_or_skip};
 
 struct Scratch(PathBuf);
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let d = std::env::temp_dir().join(format!("fjo-itest-agit-{}-{tag}", std::process::id()));
+        let d =
+            std::env::temp_dir().join(format!("{TOOL}-itest-agit-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         Self(d)
     }
@@ -60,7 +68,7 @@ fn agit_creates_a_pull_request_without_a_branch() {
 
     let before = branch_names(&repo);
 
-    let run = inst.fjo_in(
+    let run = inst.cli_in(
         scratch.path(),
         [
             "pr",
@@ -119,7 +127,7 @@ fn agit_reuses_the_pull_request_for_the_same_topic() {
         std::fs::write(scratch.path().join("a.txt"), n).expect("write");
         git(scratch.path(), &["add", "-A"]);
         git(scratch.path(), &["commit", "--quiet", "-m", msg]);
-        let run = inst.fjo_in(
+        let run = inst.cli_in(
             scratch.path(),
             [
                 "pr",
@@ -179,9 +187,9 @@ fn a_dry_run_with_an_explicit_base_asks_the_server_nothing() {
     repo.clone_to(scratch.path());
     git(scratch.path(), &["checkout", "--quiet", "-b", "local-only"]);
 
-    let run = inst.fjo_env(
+    let run = inst.cli_env(
         scratch.path(),
-        &[("FJO_TOKEN", "definitely-not-a-valid-token")],
+        &[(concat!(tool_upper!(), "_TOKEN"), "definitely-not-a-valid-token")],
         [
             "pr",
             "create",
@@ -240,9 +248,9 @@ fn a_push_the_server_accepted_is_not_reported_as_a_failure() {
     git(scratch.path(), &["add", "-A"]);
     git(scratch.path(), &["commit", "--quiet", "-m", "AGit: read-back"]);
 
-    let run = inst.fjo_env(
+    let run = inst.cli_env(
         scratch.path(),
-        &[("FJO_TOKEN", "definitely-not-a-valid-token")],
+        &[(concat!(tool_upper!(), "_TOKEN"), "definitely-not-a-valid-token")],
         [
             "pr",
             "create",

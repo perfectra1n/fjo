@@ -2,14 +2,20 @@
 //! minted is accepted by the API.
 //!
 //! If this fails, every other integration test is meaningless, so it is worth having
-//! separately from the tests that exercise `gea`.
+//! separately from the tests that exercise `fjo`.
+
+#[cfg(feature = "forgejo")]
+use fjo_itest as itest;
+use forge_core::identity::FORGE;
+#[cfg(feature = "gitea")]
+use gea_itest as itest;
 
 use std::process::Command;
 
-use gea_itest::instance_or_skip;
+use itest::instance_or_skip;
 
 /// `curl` rather than reqwest: this test deliberately does not depend on our own HTTP stack,
-/// so a bug in `gitea-core` cannot make the harness look broken.
+/// so a bug in `forgejo-core` cannot make the harness look broken.
 fn get(url: &str, token: &str) -> (i32, String) {
     let out = Command::new("curl")
         .args(["-sS", "-w", "\n%{http_code}", "--max-time", "10"])
@@ -23,17 +29,28 @@ fn get(url: &str, token: &str) -> (i32, String) {
     (code, lines.join("\n"))
 }
 
+#[cfg(feature = "forgejo")]
+#[test]
+fn harness_boots_forgejo_and_mints_a_working_token() {
+    harness_boots_the_forge_and_mints_a_working_token();
+}
+
+#[cfg(feature = "gitea")]
 #[test]
 fn harness_boots_gitea_and_mints_a_working_token() {
+    harness_boots_the_forge_and_mints_a_working_token();
+}
+
+fn harness_boots_the_forge_and_mints_a_working_token() {
     let inst = instance_or_skip!();
 
-    // Unauthenticated: proves the server is really Gitea and reachable.
+    // Unauthenticated: proves the server is really Forgejo and reachable.
     let (code, body) = get(&format!("{}/version", inst.api_base()), "");
     assert_eq!(code, 200, "GET /version failed: {body}\nlogs:\n{}", inst.logs());
     assert!(body.contains("version"), "unexpected /version body: {body}");
 
     // Authenticated: proves the minted token is accepted, which is the part most likely to
-    // break if Gitea changes its admin CLI.
+    // break if Forgejo changes its admin CLI.
     let (code, body) = get(&format!("{}/user", inst.api_base()), &inst.token);
     assert_eq!(code, 200, "GET /user with our token failed: {body}");
     assert!(body.contains(&inst.user), "token belongs to someone unexpected: {body}");
@@ -49,12 +66,20 @@ fn version_reports_the_release_we_generated_from() {
     let (code, body) = get(&format!("{}/version", inst.api_base()), "");
     assert_eq!(code, 200);
 
+    // On Forgejo:
+    //
+    // Not an equality assertion: the point is to make a mismatch *visible* in test output
+    // rather than to fail when someone deliberately tests against a newer server. Compared
+    // against the pinned image rather than a literal, which went stale on the 16 -> 17 bump.
+    //
+    // On Gitea:
+    //
     // Not an equality assertion: the point is to make a mismatch *visible* in test output
     // rather than to fail when someone deliberately tests against a newer server.
-    let pinned = gea_itest::GITEA_IMAGE.rsplit(':').next().unwrap_or_default();
+    let pinned = itest::FORGE_IMAGE.rsplit(':').next().unwrap_or_default();
     if !body.contains(pinned) {
         eprintln!(
-            "note: instance reports {body}, but the vendored spec is Gitea {pinned}. \
+            "note: instance reports {body}, but the vendored spec is {FORGE} {pinned}. \
              Endpoint differences are expected."
         );
     }
@@ -62,11 +87,11 @@ fn version_reports_the_release_we_generated_from() {
 
 /// The URL the *server* hands back has to name the address the tests can actually reach.
 ///
-/// Gitea builds `clone_url` out of `ROOT_URL`, which the harness has to decide before there is
+/// Forgejo builds `clone_url` out of `ROOT_URL`, which the harness has to decide before there is
 /// a container to ask where it is reachable (see `Instance::boot`). When that guess is wrong —
 /// a remote `DOCKER_HOST`, or a sibling container where the daemon answers on the bridge gateway
 /// — every URL the API returns points somewhere that does not resolve from here, and the first
-/// symptom is `gea repo clone` hanging a long way from the cause.
+/// symptom is `fjo repo clone` hanging a long way from the cause.
 ///
 /// This is the test that would have caught that: it takes the server's own `clone_url` and makes
 /// git talk to it. Nothing else in the suite does — `TestRepo::push_url` builds its URL from
@@ -74,7 +99,7 @@ fn version_reports_the_release_we_generated_from() {
 #[test]
 fn the_clone_url_the_server_hands_back_is_reachable() {
     let inst = instance_or_skip!();
-    let repo = gea_itest::TestRepo::create_initialized(inst, "root-url");
+    let repo = itest::TestRepo::create_initialized(inst, "root-url");
 
     let (code, body) = get(&format!("{}/repos/{}", inst.api_base(), repo.slug()), &inst.token);
     assert_eq!(code, 200, "could not read the repository back: {body}");

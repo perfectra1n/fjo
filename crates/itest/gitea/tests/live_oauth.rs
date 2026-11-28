@@ -1,6 +1,6 @@
-//! Gitea's OAuth2 provider, measured rather than assumed.
+//! Forgejo's OAuth2 provider, measured rather than assumed.
 //!
-//! Everything `gea auth login --web` does rests on a handful of facts about Gitea that are not
+//! Everything `fjo auth login --web` does rests on a handful of facts about Forgejo that are not
 //! in the Swagger document, because the OAuth2 endpoints live under the web root rather than
 //! `/api/v1`. A `FakeTransport` cannot check any of them: it answers with whatever the test
 //! author believed, so it agrees with itself by construction. These run against a real instance.
@@ -11,6 +11,15 @@
 //! obvious conclusion is that it cannot be driven from a test. It can. Two things make it easy,
 //! and both were established by trying it rather than by reading templates:
 //!
+//! On Forgejo:
+//!
+//! * Forgejo 16.0.4's sign-in form carries **no CSRF token**, so a session is one form POST.
+//! * The grant form carries no CSRF token either, and every field it does carry — `client_id`,
+//!   `state`, `scope`, `nonce`, `redirect_uri` — is a value that was in the authorize URL. So the
+//!   consent can be posted without parsing a single byte of HTML.
+//!
+//! On Gitea:
+//!
 //! * Forgejo 16.0.4 (measured for fjo, which gea was ported from)'s sign-in form carries **no CSRF token**, so a session is one form POST.
 //! * The grant form carries no CSRF token either, and every field it does carry — `client_id`,
 //!   `state`, `scope`, `nonce`, `redirect_uri` — is a value that was in the authorize URL. So the
@@ -19,23 +28,41 @@
 //! That removes the reason to avoid this: there is no markup dependency to rot. What remains is
 //! the field names, which are OAuth's own plus `granted`, against a pinned image.
 //!
-//! So [`a_browser_login_stores_a_session_that_authenticates_the_api`] drives **gea's real code
+//! So [`a_browser_login_stores_a_session_that_authenticates_the_api`] drives **fjo's real code
 //! path** — its PKCE, its loopback listener, its state check, its token exchange, its storage —
 //! by pointing `$BROWSER` at a script that completes the consent and then fetches the redirect,
 //! which is exactly what a browser would do.
 
+#[cfg(feature = "forgejo")]
+use fjo_itest as itest;
+use forge_core::identity::{FORGE, TOOL};
+use forge_core::{forge_upper, tool, tool_upper};
+#[cfg(feature = "gitea")]
+use gea_itest as itest;
+
 use std::path::PathBuf;
 use std::process::Command;
 
-use gea_itest::{Instance, cover, gea_bin, instance_or_skip};
+use itest::{Instance, cli_bin, cover, instance_or_skip};
 
 /// The two endpoint paths, which are the ones `Endpoints::fixed` falls back to.
 ///
 /// Note the token endpoint is `/login/oauth/access_token`, not the conventional `/token`. A
 /// reasonable guess gets a 404 that says nothing about why, which is exactly the kind of thing
-/// worth pinning against a real server so a Gitea release cannot move it quietly.
+/// worth pinning against a real server so a Forgejo release cannot move it quietly.
+#[cfg(feature = "forgejo")]
+#[test]
+fn the_instance_publishes_an_openid_configuration_naming_the_forgejo_paths() {
+    the_instance_publishes_an_openid_configuration_naming_the_the_forge_paths();
+}
+
+#[cfg(feature = "gitea")]
 #[test]
 fn the_instance_publishes_an_openid_configuration_naming_the_gitea_paths() {
+    the_instance_publishes_an_openid_configuration_naming_the_the_forge_paths();
+}
+
+fn the_instance_publishes_an_openid_configuration_naming_the_the_forge_paths() {
     let inst = instance_or_skip!();
     cover!(porcelain: ["auth login"], hits: ["userGetCurrent"]);
 
@@ -54,11 +81,11 @@ fn the_instance_publishes_an_openid_configuration_naming_the_gitea_paths() {
         doc.contains("/login/oauth/access_token"),
         "the token endpoint is access_token, not /token: {doc}"
     );
-    // No device_authorization_endpoint: Gitea has no device grant, which is why --no-browser
+    // No device_authorization_endpoint: Forgejo has no device grant, which is why --no-browser
     // pastes a URL back instead of showing a device code.
     assert!(
         !doc.contains("device_authorization_endpoint"),
-        "Gitea grew a device grant; --no-browser could now be a real device flow: {doc}"
+        "{FORGE} grew a device grant; --no-browser could now be a real device flow: {doc}"
     );
 }
 
@@ -70,7 +97,7 @@ struct Scratch {
 impl Scratch {
     fn new(tag: &str) -> Self {
         let dir =
-            std::env::temp_dir().join(format!("gea-itest-oauth-{}-{tag}", std::process::id()));
+            std::env::temp_dir().join(format!("{TOOL}-itest-oauth-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a scratch configuration directory");
         Self { dir }
@@ -89,7 +116,7 @@ impl Drop for Scratch {
 
 /// Write the stand-in browser and return its path.
 ///
-/// `gea auth login --web` hands a URL to whatever `$BROWSER` names and then waits on its loopback
+/// `fjo auth login --web` hands a URL to whatever `$BROWSER` names and then waits on its loopback
 /// socket. This does what a browser and a user would: sign in, open the consent page, click
 /// Authorize, and follow the redirect back to 127.0.0.1. It parses no HTML — see the module
 /// comment for why it does not have to.
@@ -104,7 +131,7 @@ trap 'rm -f "$JAR"' EXIT
 
 curl -sS -c "$JAR" -b "$JAR" -o /dev/null -X POST   -d "user_name={user}&password={pass}" "{base}/user/login"
 
-# Visiting the consent page is what makes Gitea validate redirect_uri and the PKCE challenge.
+# Visiting the consent page is what makes {FORGE} validate redirect_uri and the PKCE challenge.
 curl -sS -c "$JAR" -b "$JAR" -o /dev/null "$URL"
 
 # Every field the grant form carries was in the URL we were handed, so no HTML is parsed. The
@@ -115,7 +142,7 @@ field() {{ printf '%s' "$qs" | tr '&' '
 
 LOC=$(curl -sS -c "$JAR" -b "$JAR" -o /dev/null -D - -X POST   -d "client_id=$(field client_id)&state=$(field state)&scope=&nonce=&redirect_uri=$(field redirect_uri)&granted=true"   "{base}/login/oauth/grant" | sed -n 's/^[Ll]ocation: *//p' | tr -d '\r')
 
-# Hand the redirect to gea's listener, which is the whole point.
+# Hand the redirect to {TOOL}'s listener, which is the whole point.
 curl -sS -o /dev/null "$LOC" || true
 "#
     );
@@ -146,15 +173,15 @@ fn register_public_app(inst: &Instance, name: &str) -> String {
         .unwrap_or_else(|| panic!("the created application carries a client_id: {body}"))
 }
 
-/// The whole feature, end to end, through gea's own code.
+/// The whole feature, end to end, through fjo's own code.
 ///
-/// This is the only test that proves `--web` works at all. Everything it exercises is gea's:
+/// This is the only test that proves `--web` works at all. Everything it exercises is fjo's:
 /// the PKCE verifier and challenge, the authorize URL, the loopback listener and its request
 /// parser, the `state` check, the token exchange, and writing the session to the credential
 /// store. The stand-in browser only does what a browser does.
 ///
 /// It then spends the stored session on a real API call, which is the part a mock can never
-/// check: that Gitea accepts gea's OAuth access token as `Authorization: Bearer` on `/api/v1`.
+/// check: that Forgejo accepts fjo's OAuth access token as `Authorization: Bearer` on `/api/v1`.
 #[test]
 fn a_browser_login_stores_a_session_that_authenticates_the_api() {
     let inst = instance_or_skip!();
@@ -167,28 +194,29 @@ fn a_browser_login_stores_a_session_that_authenticates_the_api() {
 
     let scratch = Scratch::new("login");
     let browser = write_fake_browser(&scratch, &inst.base_url, &inst.user, pass);
-    let client_id = register_public_app(inst, &inst.unique_repo_name("gea-web-login"));
+    let client_id =
+        register_public_app(inst, &inst.unique_repo_name(concat!(tool!(), "-web-login")));
 
     let run = |args: &[&str]| -> (Option<i32>, String, String) {
-        let out = Command::new(gea_bin())
+        let out = Command::new(cli_bin())
             .args(args)
-            // The environment is built from scratch rather than through `Instance::gea_env`,
-            // which supplies GEA_TOKEN. An environment token would satisfy every command below
+            // The environment is built from scratch rather than through `Instance::cli_env`,
+            // which supplies FJO_TOKEN. An environment token would satisfy every command below
             // without the stored session being consulted at all, so the test would pass with the
             // feature broken.
-            .env("GEA_CONFIG_DIR", &scratch.dir)
-            .env("GEA_CREDENTIAL_STORE", "file")
-            .env("GEA_PROMPT_DISABLED", "1")
+            .env(concat!(tool_upper!(), "_CONFIG_DIR"), &scratch.dir)
+            .env(concat!(tool_upper!(), "_CREDENTIAL_STORE"), "file")
+            .env(concat!(tool_upper!(), "_PROMPT_DISABLED"), "1")
             .env("NO_COLOR", "1")
-            // gea only opens a browser for a terminal; piped, it prints the URL and waits.
-            .env("GEA_FORCE_TTY", "80")
+            // fjo only opens a browser for a terminal; piped, it prints the URL and waits.
+            .env(concat!(tool_upper!(), "_FORCE_TTY"), "80")
             .env("BROWSER", &browser)
-            .env_remove("GEA_TOKEN")
-            .env_remove("GITEA_TOKEN")
-            .env_remove("GEA_HOST")
-            .env_remove("GITEA_HOST")
+            .env_remove(concat!(tool_upper!(), "_TOKEN"))
+            .env_remove(concat!(forge_upper!(), "_TOKEN"))
+            .env_remove(concat!(tool_upper!(), "_HOST"))
+            .env_remove(concat!(forge_upper!(), "_HOST"))
             .output()
-            .expect("the gea binary should be executable");
+            .expect(concat!("the ", tool!(), " binary should be executable"));
         (
             out.status.code(),
             String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -219,7 +247,7 @@ fn a_browser_login_stores_a_session_that_authenticates_the_api() {
     assert!(hosts.contains("kind = \"oauth2\""), "{hosts}");
     assert!(hosts.contains("\"v\":1"), "the stored document should be the credential: {hosts}");
 
-    // The claim a mock cannot check: Gitea accepts this token as Bearer on /api/v1.
+    // The claim a mock cannot check: Forgejo accepts this token as Bearer on /api/v1.
     let (code, stdout, stderr) = run(&["auth", "status"]);
     assert_eq!(code, Some(0), "auth status\nstdout: {stdout}\nstderr: {stderr}");
     assert!(stdout.contains("Logged in to"), "{stdout}");
@@ -249,7 +277,7 @@ fn a_browser_login_stores_a_session_that_authenticates_the_api() {
 
 /// **The single most fragile fact in the whole design**, pinned against a real server.
 ///
-/// Gitea compares redirect URIs by exact string after uppercasing and trimming one trailing
+/// Forgejo compares redirect URIs by exact string after uppercasing and trimming one trailing
 /// slash. For a public client on `http` at a loopback IP it first strips the *port* and compares
 /// again — but not the path. The built-in applications register `http://127.0.0.1`, so an
 /// ephemeral port is forgiven and a path is not.
@@ -273,7 +301,8 @@ fn a_loopback_redirect_uri_is_accepted_with_a_port_and_refused_with_a_path() {
 
     let scratch = Scratch::new("redirect");
     let jar = scratch.dir.join("cookies.txt");
-    let client_id = register_public_app(inst, &inst.unique_repo_name("gea-redirect"));
+    let client_id =
+        register_public_app(inst, &inst.unique_repo_name(concat!(tool!(), "-redirect")));
 
     let ok = Command::new("curl")
         .args(["-sS", "-c"])
@@ -312,7 +341,7 @@ fn a_loopback_redirect_uri_is_accepted_with_a_port_and_refused_with_a_path() {
     assert_eq!(
         authorize("http://127.0.0.1:45231/callback"),
         400,
-        "a PATH on a loopback redirect URI must be refused. If this is ever 200, Gitea has \
+        "a PATH on a loopback redirect URI must be refused. If this is ever 200, {FORGE} has \
          changed ContainsRedirectURI and cmd/auth/callback.rs can stop being careful about it."
     );
 }
@@ -345,6 +374,6 @@ fn the_token_endpoint_refuses_a_bogus_code_with_a_described_error() {
     assert!(body.contains("\"error\""), "an OAuth failure is RFC 6749 shaped: {body}");
     assert!(
         body.contains("error_description"),
-        "the description is the half written for a human, and gea quotes it: {body}"
+        "the description is the half written for a human, and {TOOL} quotes it: {body}"
     );
 }

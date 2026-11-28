@@ -8,7 +8,14 @@
 //! `FakeTransport` cannot find any of this, because the canned responses are written by the
 //! same reading of the specification that produced the types.
 
-use fjo_itest::{TestRepo, commit_and_push, cover, instance_or_skip};
+#[cfg(feature = "forgejo")]
+use fjo_itest as itest;
+use forge_core::identity::{FORGE, TOOL};
+use forge_core::{forge_lower, tool};
+#[cfg(feature = "gitea")]
+use gea_itest as itest;
+
+use itest::{TestRepo, commit_and_push, cover, instance_or_skip};
 
 /// Collect the keys a JSON object sends as `null`, so a failure names them.
 fn null_keys(body: &str) -> Vec<String> {
@@ -32,14 +39,14 @@ fn null_slice_decodes_as_empty() {
     let (_, raw) = repo.api("GET", "issues/1", None);
     assert!(
         null_keys(&raw).contains(&"assignees".to_owned()),
-        "this test is pointless unless Forgejo really sends a null assignees; it sent: {raw}"
+        "this test is pointless unless {FORGE} really sends a null assignees; it sent: {raw}"
     );
 
     // The typed path: `issue view` decodes a full `Issue`.
-    inst.fjo(["issue", "view", "1", "-R", &repo.slug()]).assert_ok("fjo issue view");
+    inst.cli(["issue", "view", "1", "-R", &repo.slug()]).assert_ok(concat!(tool!(), " issue view"));
 
-    let run = inst.fjo(["issue", "list", "-R", &repo.slug(), "--json", "number,assignees"]);
-    run.assert_ok("fjo issue list --json assignees");
+    let run = inst.cli(["issue", "list", "-R", &repo.slug(), "--json", "number,assignees"]);
+    run.assert_ok(concat!(tool!(), " issue list --json assignees"));
     assert_eq!(
         run.json()[0]["assignees"],
         serde_json::json!([]),
@@ -67,7 +74,7 @@ fn open_pull_request_decodes() {
         hits: ["repoListPullRequests", "repoGetPullRequest"],
     );
     let repo = TestRepo::create_initialized(inst, "null-pr");
-    let dir = std::env::temp_dir().join(format!("fjo-itest-{}-pr", repo.name));
+    let dir = std::env::temp_dir().join(format!("{TOOL}-itest-{}-pr", repo.name));
     let _ = std::fs::remove_dir_all(&dir);
     repo.clone_to(&dir);
     commit_and_push(&dir, "feature", "f.txt", "one\n", "Add f.txt");
@@ -80,8 +87,10 @@ fn open_pull_request_decodes() {
         "this test is pointless unless an open PR really sends a null merge_commit_sha: {body}"
     );
 
-    inst.fjo(["pr", "list", "-R", &repo.slug()]).assert_ok("fjo pr list with an open PR");
-    inst.fjo(["pr", "view", "1", "-R", &repo.slug()]).assert_ok("fjo pr view on an open PR");
+    inst.cli(["pr", "list", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " pr list with an open PR"));
+    inst.cli(["pr", "view", "1", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " pr view on an open PR"));
 }
 
 /// The same field, once it holds a string, decodes fine — proving the failure above is the null
@@ -93,7 +102,7 @@ fn merged_pull_request_decodes() {
     let inst = instance_or_skip!();
     cover!(porcelain: ["pr view"], hits: ["repoGetPullRequest"]);
     let repo = TestRepo::create_initialized(inst, "merged-pr");
-    let dir = std::env::temp_dir().join(format!("fjo-itest-{}-mpr", repo.name));
+    let dir = std::env::temp_dir().join(format!("{TOOL}-itest-{}-mpr", repo.name));
     let _ = std::fs::remove_dir_all(&dir);
     repo.clone_to(&dir);
     commit_and_push(&dir, "feature", "f.txt", "one\n", "Add f.txt");
@@ -101,7 +110,10 @@ fn merged_pull_request_decodes() {
     let (code, _) =
         repo.api("POST", "pulls", Some(r#"{"title":"to merge","head":"feature","base":"main"}"#));
     assert!((200..300).contains(&code));
+    #[cfg(feature = "forgejo")]
     let (code, body) = repo.api("POST", "pulls/1/merge", Some(r#"{"Do":"squash"}"#));
+    #[cfg(feature = "gitea")]
+    let (code, body) = repo.merge_pull(1, "squash");
     assert!((200..300).contains(&code), "merge failed: HTTP {code}: {body}");
 
     let (_, pr) = repo.api("GET", "pulls/1", None);
@@ -109,7 +121,8 @@ fn merged_pull_request_decodes() {
         !null_keys(&pr).contains(&"merge_commit_sha".to_owned()),
         "a merged pull request should carry a real merge_commit_sha: {pr}"
     );
-    inst.fjo(["pr", "view", "1", "-R", &repo.slug()]).assert_ok("fjo pr view on a merged PR");
+    inst.cli(["pr", "view", "1", "-R", &repo.slug()])
+        .assert_ok(concat!(tool!(), " pr view on a merged PR"));
 }
 
 /// A directory listing sends `encoding`, `content`, `target` and `submodule_git_url` as `null`
@@ -133,27 +146,27 @@ fn directory_listing_decodes() {
     let inst = instance_or_skip!();
     cover!(porcelain: ["workflow list"], hits: ["repoGetContents", "repoGetRawFile"]);
     let repo = TestRepo::create_initialized(inst, "null-contents");
-    let dir = std::env::temp_dir().join(format!("fjo-itest-{}-c", repo.name));
+    let dir = std::env::temp_dir().join(format!("{TOOL}-itest-{}-c", repo.name));
     let _ = std::fs::remove_dir_all(&dir);
     repo.clone_to(&dir);
-    std::fs::create_dir_all(dir.join(".forgejo/workflows")).expect("mkdir");
+    std::fs::create_dir_all(dir.join(concat!(".", forge_lower!(), "/workflows"))).expect("mkdir");
     commit_and_push(
         &dir,
         "main",
-        ".forgejo/workflows/ci.yml",
+        concat!(".", forge_lower!(), "/workflows/ci.yml"),
         "name: CI\non: [push]\njobs:\n  build:\n    runs-on: docker\n    steps:\n      - run: echo hi\n",
         "Add a workflow",
     );
 
-    let (code, body) = repo.api("GET", "contents/.forgejo/workflows", None);
+    let (code, body) = repo.api("GET", concat!("contents/.", forge_lower!(), "/workflows"), None);
     assert_eq!(code, 200, "{body}");
     assert!(body.contains("ci.yml"), "the API should list the workflow: {body}");
 
-    let run = inst.fjo(["workflow", "list", "-R", &repo.slug()]);
-    run.assert_ok("fjo workflow list");
+    let run = inst.cli(["workflow", "list", "-R", &repo.slug()]);
+    run.assert_ok(concat!(tool!(), " workflow list"));
     assert!(
         run.stdout.contains("ci.yml"),
-        "the API lists ci.yml but `fjo workflow list` reported nothing. Its exit status was 0, \
+        "the API lists ci.yml but `{TOOL} workflow list` reported nothing. Its exit status was 0, \
          so this is a silently wrong answer rather than an error.\n--- stdout ---\n{}\n\
          --- server said ---\n{body}",
         run.stdout
