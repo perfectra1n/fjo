@@ -1,4 +1,4 @@
-//! `gea repo list` — repositories for you, a user, or an organization.
+//! `fjo repo list` — repositories for you, a user, or an organization.
 //!
 //! The context inference is the whole of it: no argument means *your* repositories, including the
 //! private ones, which is `GET /user/repos` rather than `GET /users/{me}/repos` — the latter shows
@@ -26,16 +26,16 @@ use crate::output::template::funcs::timeago;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 List repositories.
 
 Without an owner, lists your repositories, including private ones. With a user
 or organization, lists their repositories that you can access.
 Columns: name, description, visibility, and last update. Piped output is TSV.
 
-  gea repo list
-  gea repo list gitea --source -L 100
-  gea repo list | cut -f1")]
+  ", forge_core::tool!(), " repo list
+  ", forge_core::tool!(), " repo list ", forge_core::forge_lower!(), " --source -L 100
+  ", forge_core::tool!(), " repo list | cut -f1"))]
 pub struct Args {
     /// User or organization. Defaults to you
     #[arg(value_name = "OWNER")]
@@ -263,16 +263,16 @@ mod tests {
         let hidden = repo("c", false, true, false);
         let old = repo("d", false, false, true);
 
-        assert!(keep(&plain, &args(&["gea"])));
-        assert!(!keep(&plain, &args(&["gea", "--fork"])));
-        assert!(keep(&forked, &args(&["gea", "--fork"])));
-        assert!(!keep(&forked, &args(&["gea", "--source"])));
-        assert!(keep(&hidden, &args(&["gea", "--private"])));
-        assert!(!keep(&hidden, &args(&["gea", "--public"])));
-        assert!(!keep(&old, &args(&["gea", "--no-archived"])));
-        assert!(keep(&old, &args(&["gea", "--archived"])));
-        assert!(keep(&plain, &args(&["gea", "--topic", "CLI"])), "topics match case-insensitively");
-        assert!(!keep(&plain, &args(&["gea", "--topic", "python"])));
+        assert!(keep(&plain, &args(&["fjo"])));
+        assert!(!keep(&plain, &args(&["fjo", "--fork"])));
+        assert!(keep(&forked, &args(&["fjo", "--fork"])));
+        assert!(!keep(&forked, &args(&["fjo", "--source"])));
+        assert!(keep(&hidden, &args(&["fjo", "--private"])));
+        assert!(!keep(&hidden, &args(&["fjo", "--public"])));
+        assert!(!keep(&old, &args(&["fjo", "--no-archived"])));
+        assert!(keep(&old, &args(&["fjo", "--archived"])));
+        assert!(keep(&plain, &args(&["fjo", "--topic", "CLI"])), "topics match case-insensitively");
+        assert!(!keep(&plain, &args(&["fjo", "--topic", "python"])));
     }
 
     /// Bug this prevents: an archived repository shown as merely `public`, so the reason a push

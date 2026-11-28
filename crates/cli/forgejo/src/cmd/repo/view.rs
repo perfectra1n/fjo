@@ -21,16 +21,16 @@ use crate::output::{Term, table::Table};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Show repository details.
 
 In a terminal, includes the README. Piped output omits it.
 Use --json to select repository fields.
 
-  fjo repo view
-  fjo repo view forgejo/forgejo
-  fjo repo view -w
-  fjo repo view --json full_name,stars_count,default_branch")]
+  ", forge_core::tool!(), " repo view
+  ", forge_core::tool!(), " repo view ", forge_core::forge_lower!(), "/", forge_core::forge_lower!(), "
+  ", forge_core::tool!(), " repo view -w
+  ", forge_core::tool!(), " repo view --json full_name,stars_count,default_branch"))]
 pub struct Args {
     /// `owner/name`, a bare name in your own account, or a URL
     #[arg(value_name = "REPOSITORY")]
@@ -360,7 +360,7 @@ mod tests {
             open_issues_count: 4,
             has_pull_requests: true,
             open_pr_counter: 1,
-            topics: vec!["cli".to_owned(), "forgejo".to_owned()],
+            topics: vec!["cli".to_owned(), forge_core::forge_lower!().to_owned()],
             html_url: "https://git.example.org/them/proj".to_owned(),
             ..Repository::default()
         }

@@ -29,24 +29,24 @@ use forge_core::{Error, ErrorKind, Result};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
+use forge_core::identity::TOOL;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Set the default repository for this checkout.
 
 Overrides automatic remote selection. Without an argument, prompts for a
 repository. The picker also lets you disable automatic selection for this checkout.
 
-  fjo repo set-default --view
-  fjo repo set-default forgejo/forgejo
-  fjo repo set-default --unset")]
+  ", forge_core::tool!(), " repo set-default --view
+  ", forge_core::tool!(), " repo set-default ", forge_core::forge_lower!(), "/", forge_core::forge_lower!(), "
+  ", forge_core::tool!(), " repo set-default --unset"))]
 pub struct Args {
     /// The repository to record. It should be one this checkout has a remote for
     #[arg(value_name = "REPOSITORY")]
     pub repo: Option<String>,
 
-    /// Print what fjo currently resolves, and why
-    #[arg(long, conflicts_with_all = ["unset", "repo"])]
+    #[arg(long, conflicts_with_all = ["unset", "repo"], help = concat!("Print what ", forge_core::tool!(), " currently resolves, and why"))]
     pub view: bool,
 
     /// Forget every recorded choice in this checkout
@@ -186,9 +186,13 @@ pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) ->
 fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
     if !support::can_prompt(rt) {
         return Err(Error::new(ErrorKind::Usage(
-            "there is no terminal to show a picker on; name the repository \
-             (`fjo repo set-default owner/name`), or use --view / --unset"
-                .to_owned(),
+            concat!(
+                "there is no terminal to show a picker on; name the repository \
+             (`",
+                forge_core::tool!(),
+                " repo set-default owner/name`), or use --view / --unset"
+            )
+            .to_owned(),
         )));
     }
     if candidates.is_empty() {
@@ -198,8 +202,10 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
     let mut labels: Vec<String> = candidates.iter().map(Candidate::label).collect();
     labels.push("none (disable automatic repository selection)".to_owned());
 
-    let chosen =
-        support::interact::select("Which repository should fjo commands act on?", &labels)?;
+    let chosen = support::interact::select(
+        concat!("Which repository should ", forge_core::tool!(), " commands act on?"),
+        &labels,
+    )?;
     if chosen == candidates.len() {
         // On the best-scoring remote, because that is the first one the resolver looks at, and an
         // opt-out the resolver reaches only after scoring would not stop anything.
@@ -207,7 +213,7 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
         support::note(
             rt.term(),
             &format!(
-                "recorded {RESOLVED_NONE} on remote {}; fjo will stop guessing here",
+                "recorded {RESOLVED_NONE} on remote {}; {TOOL} will stop guessing here",
                 candidates[0].remote
             ),
         );
@@ -216,7 +222,7 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
     match &candidates[chosen].slug {
         Some(slug) => record(rt, candidates, slug),
         None => Err(Error::new(ErrorKind::Usage(format!(
-            "remote {} ({}) does not identify a repository on {}. Run `fjo repo set-default owner/name`.",
+            "remote {} ({}) does not identify a repository on {}. Run `{TOOL} repo set-default owner/name`.",
             candidates[chosen].remote,
             candidates[chosen].url,
             rt.host()

@@ -1,24 +1,38 @@
-//! `fjo project` — Forgejo's kanban boards.
+//! `fjo project` — the forge's kanban boards.
 //!
-//! These are layer 0 commands: Projects has no REST API, so every one of them speaks to
-//! Forgejo's web routes with a session cookie. See `docs/layers.md`.
+//! How the boards are reached is the one thing the two forges do not share:
 //!
-//! What this adds over `fjo web`, which can reach the same routes: **everything is named by
-//! title.** Forgejo's project routes are all `/projects/{id}/{columnID}`, and nobody knows that
-//! a board called `Roadmap` is id 3 or that its `Done` column is id 12. The same reasoning put
-//! `milestone_by_title` behind `fjo milestone`, and the same corollary applies — an ambiguous
-//! title is refused with the matches listed, never guessed, because Forgejo is perfectly happy
-//! to hold two boards called `Roadmap`.
+//! * **Forgejo** has no REST API for projects, so these are layer 0 commands: every one of them
+//!   speaks to Forgejo's web routes with a session cookie, and all markup knowledge lives in
+//!   `parse`. Nothing here names a tag, a class or an attribute.
+//! * **Gitea** has a REST projects API since 28 (`raw repo list-projects` and friends), and the
+//!   commands are built on it with an ordinary token. What they print is defined in `model`.
+//!   Before 28 there was no such API and these drove the board UI's web routes too.
 //!
-//! All markup knowledge lives in [`parse`]. Nothing here names a tag, a class or an attribute.
+//! See `docs/layers.md`.
+//!
+//! What this adds over the raw routes: **everything is named by title.** The project routes are
+//! all `/projects/{id}/…/{column id}`, and nobody knows that a board called `Roadmap` is id 3 or
+//! that its `Done` column is id 12. The same reasoning put `milestone_by_title` behind
+//! `fjo milestone`, and the same corollary applies — an ambiguous title is refused with the
+//! matches listed, never guessed, because the forge is perfectly happy to hold two boards called
+//! `Roadmap`.
 
+#[cfg(feature = "gitea")]
+pub mod model;
 pub mod ops;
+#[cfg(feature = "forgejo")]
 pub mod parse;
 
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 
+#[cfg(feature = "gitea")]
+use forge_client::Api;
 use forge_core::error::{Error, ErrorKind, Result};
 
+#[cfg(feature = "gitea")]
+pub use model::{Board, Card, Column, ProjectRef};
+#[cfg(feature = "forgejo")]
 pub use parse::{Board, Card, Column, ProjectRef, parse_board, parse_index, parse_issue_id};
 
 use crate::global::GlobalOpts;
@@ -33,6 +47,7 @@ pub struct Args {
     pub cmd: Cmd,
 }
 
+#[cfg(feature = "forgejo")]
 const LONG_ABOUT: &str = "\
 Manage project boards (kanban).
 
@@ -47,6 +62,21 @@ need a session rather than a token. Sign in with
   fjo project list
   fjo project view Roadmap
   fjo project card move 42 --to Done";
+
+#[cfg(feature = "gitea")]
+const LONG_ABOUT: &str = "\
+Manage project boards (kanban).
+
+Boards are named by title, not by id, and an ambiguous title is refused
+rather than guessed. Closed boards are searched too, so closing one does
+not make it unreachable.
+
+These use Gitea's projects API, which needs Gitea 28 or later, and an
+ordinary token: no web session is involved.
+
+  gea project list
+  gea project view Roadmap
+  gea project card move 42 --to Done";
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -94,14 +124,15 @@ pub enum Template {
     None,
     /// Backlog, To Do, In Progress, Done
     BasicKanban,
-    /// Forgejo's bug-triage layout
+    #[value(help = concat!(forge_core::forge!(), "'s bug-triage layout"))]
     BugTriage,
 }
 
 impl Template {
-    /// The `template_type` form value. Forgejo 17 reads it as a string, validated against these
-    /// three names (`modules/project` `APITemplateType`); 16 read the bare enum number, and a
-    /// number sent to 17 fails validation and comes back as a 500.
+    /// The name the forge knows the template by. Forgejo takes it as the `template_type` form
+    /// value: 17 reads it as a string, validated against these three names (`modules/project`
+    /// `APITemplateType`); 16 read the bare enum number, and a number sent to 17 fails
+    /// validation and comes back as a 500. Gitea's API takes the same three names.
     fn wire(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -308,11 +339,15 @@ pub struct CardMoveArgs {
     pub scope: ScopeArgs,
 }
 
+// ------------------------------------------------------------------ Forgejo: the web routes
+
+#[cfg(feature = "forgejo")]
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let mut rt = Runtime::new(globals)?;
     crate::runtime::block_on(dispatch(&mut rt, globals, args))
 }
 
+#[cfg(feature = "forgejo")]
 async fn dispatch(rt: &mut Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> {
     match &args.cmd {
         Cmd::List(a) => cmd_list(rt, globals, a).await,
@@ -331,27 +366,15 @@ async fn dispatch(rt: &mut Runtime, globals: &GlobalOpts, args: &Args) -> Result
     }
 }
 
+#[cfg(feature = "forgejo")]
 async fn cmd_list(rt: &mut Runtime, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
     let boards = ops::list(rt, &scope, a.state.as_str()).await?;
 
-    if globals.json.is_some() || globals.jq.is_some() || globals.template.is_some() {
-        return emit(rt, globals, &boards);
-    }
-    let term = *rt.term();
-    let mut table = Table::new(&term);
-    table.headers(["TITLE", "STATE", "ID"]);
-    for b in &boards {
-        table.row([
-            b.title.clone(),
-            if b.closed { "closed" } else { "open" }.to_owned(),
-            b.id.to_string(),
-        ]);
-    }
-    let mut out = std::io::stdout();
-    table.render(&mut out).map_err(|e| usage(format!("could not write the table: {e}")))
+    print_boards(rt, globals, &boards)
 }
 
+#[cfg(feature = "forgejo")]
 async fn cmd_view(rt: &mut Runtime, globals: &GlobalOpts, a: &ViewArgs) -> Result<()> {
     let scope = Scope::resolve(rt, globals, a.name.scope.owner.as_deref())?;
     let found = ops::find(rt, &scope, &a.name.title, a.name.id).await?;
@@ -364,27 +387,10 @@ async fn cmd_view(rt: &mut Runtime, globals: &GlobalOpts, a: &ViewArgs) -> Resul
     }
 
     let board = ops::view(rt, &scope, found.id).await?;
-    if globals.json.is_some() || globals.jq.is_some() || globals.template.is_some() {
-        return emit(rt, globals, &board);
-    }
-
-    let term = *rt.term();
-    let mut table = Table::new(&term);
-    table.headers(["COLUMN", "ISSUE", "TITLE"]);
-    for column in &board.columns {
-        if column.cards.is_empty() {
-            table.row([column.title.clone(), "-".to_owned(), "(empty)".to_owned()]);
-            continue;
-        }
-        for card in &column.cards {
-            table.row([column.title.clone(), format!("#{}", card.number), card.title.clone()]);
-        }
-    }
-    table.banner(format!("{} — {} columns", board.title, board.columns.len()));
-    let mut out = std::io::stdout();
-    table.render(&mut out).map_err(|e| usage(format!("could not write the table: {e}")))
+    print_board(rt, globals, &board)
 }
 
+#[cfg(feature = "forgejo")]
 async fn set_state(
     rt: &mut Runtime,
     globals: &GlobalOpts,
@@ -399,6 +405,7 @@ async fn set_state(
     Ok(())
 }
 
+#[cfg(feature = "forgejo")]
 async fn cmd_delete(rt: &mut Runtime, globals: &GlobalOpts, a: &DeleteArgs) -> Result<()> {
     let scope = Scope::resolve(rt, globals, a.name.scope.owner.as_deref())?;
     let found = ops::find(rt, &scope, &a.name.title, a.name.id).await?;
@@ -410,6 +417,7 @@ async fn cmd_delete(rt: &mut Runtime, globals: &GlobalOpts, a: &DeleteArgs) -> R
     Ok(())
 }
 
+#[cfg(feature = "forgejo")]
 async fn cmd_column(rt: &mut Runtime, globals: &GlobalOpts, c: &ColumnCmd) -> Result<()> {
     match c {
         ColumnCmd::Add(a) => {
@@ -482,6 +490,7 @@ async fn cmd_column(rt: &mut Runtime, globals: &GlobalOpts, c: &ColumnCmd) -> Re
     }
 }
 
+#[cfg(feature = "forgejo")]
 async fn cmd_card(rt: &mut Runtime, globals: &GlobalOpts, c: &CardCmd) -> Result<()> {
     match c {
         CardCmd::Add(a) => {
@@ -513,6 +522,7 @@ async fn cmd_card(rt: &mut Runtime, globals: &GlobalOpts, c: &CardCmd) -> Result
 }
 
 /// The board an issue is already on, or the one the user named.
+#[cfg(feature = "forgejo")]
 async fn locate(
     rt: &mut Runtime,
     scope: &Scope,
@@ -530,16 +540,19 @@ async fn locate(
             return Ok((found, board));
         }
     }
-    Err(usage(
-        "that issue is not on any open board. Put it on one with `fjo project card add`, or \
-         name the board with --project.",
-    ))
+    Err(usage(concat!(
+        "that issue is not on any open board. Put it on one with `",
+        forge_core::tool!(),
+        " project card add`, or \
+         name the board with --project."
+    )))
 }
 
 /// The issue's internal database id, which the move endpoint wants and the user never sees.
 ///
 /// Read over the web session rather than the API, so a card command needs one credential and not
 /// two. See `parse::parse_issue_id`.
+#[cfg(feature = "forgejo")]
 async fn internal_id(rt: &mut Runtime, globals: &GlobalOpts, number: i64) -> Result<i64> {
     let (owner, name) = {
         let repo = rt.repo(globals)?;
@@ -554,6 +567,272 @@ async fn internal_id(rt: &mut Runtime, globals: &GlobalOpts, number: i64) -> Res
     )
     .await?;
     parse::parse_issue_id(&resp.text())
+}
+
+// --------------------------------------------------------------------- Gitea: the REST API
+
+#[cfg(feature = "gitea")]
+pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    let rt = Runtime::new(globals)?;
+    let api = Api::new(rt.client().clone());
+    crate::runtime::block_on(dispatch(&rt, globals, &api, args))
+}
+
+#[cfg(feature = "gitea")]
+async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> Result<()> {
+    match &args.cmd {
+        Cmd::List(a) => cmd_list(rt, globals, api, a).await,
+        Cmd::View(a) => cmd_view(rt, globals, api, a).await,
+        Cmd::Create(a) => {
+            let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
+            let made =
+                ops::create(api, &scope, &a.title, &a.description, a.template.wire()).await?;
+            println!("✓ created board {:?} (id {})", made.title, made.id);
+            Ok(())
+        }
+        Cmd::Close(a) => set_state(rt, globals, api, a, true, "closed").await,
+        Cmd::Reopen(a) => set_state(rt, globals, api, a, false, "reopened").await,
+        Cmd::Delete(a) => cmd_delete(rt, globals, api, a).await,
+        Cmd::Column(c) => cmd_column(rt, globals, api, c).await,
+        Cmd::Card(c) => cmd_card(rt, globals, api, c).await,
+    }
+}
+
+#[cfg(feature = "gitea")]
+async fn cmd_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, a: &ListArgs) -> Result<()> {
+    let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
+    let boards = ops::list(api, &scope, a.state.as_str()).await?;
+
+    print_boards(rt, globals, &boards)
+}
+
+#[cfg(feature = "gitea")]
+async fn cmd_view(rt: &Runtime, globals: &GlobalOpts, api: &Api, a: &ViewArgs) -> Result<()> {
+    let scope = Scope::resolve(rt, globals, api, a.name.scope.owner.as_deref()).await?;
+    let found = ops::find(api, &scope, &a.name.title, a.name.id).await?;
+
+    if a.web {
+        // The server's own link to the board, so there is no second way to build the URL.
+        return open::that(&found.html_url)
+            .map_err(|e| usage(format!("could not open a browser: {e}")));
+    }
+
+    let board = ops::view(api, &scope, &found).await?;
+    print_board(rt, globals, &board)
+}
+
+#[cfg(feature = "gitea")]
+async fn set_state(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    api: &Api,
+    a: &NameArgs,
+    closed: bool,
+    said: &str,
+) -> Result<()> {
+    let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
+    let found = ops::find(api, &scope, &a.title, a.id).await?;
+    ops::set_state(api, &scope, found.id, closed).await?;
+    println!("✓ {said} board {:?}", found.title);
+    Ok(())
+}
+
+#[cfg(feature = "gitea")]
+async fn cmd_delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, a: &DeleteArgs) -> Result<()> {
+    let scope = Scope::resolve(rt, globals, api, a.name.scope.owner.as_deref()).await?;
+    let found = ops::find(api, &scope, &a.name.title, a.name.id).await?;
+    // Deleting a board destroys its columns and its cards' placement. Confirming is the house
+    // rule for a destructive verb, and `--yes` is how a script says it meant it.
+    confirm(a.yes, &format!("delete board {:?} and its columns?", found.title))?;
+    ops::delete(api, &scope, found.id).await?;
+    println!("✓ deleted board {:?}", found.title);
+    Ok(())
+}
+
+/// The board a column command names, read whole.
+#[cfg(feature = "gitea")]
+async fn board_of(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    api: &Api,
+    owner: Option<&str>,
+    project: &str,
+) -> Result<(Scope, Board)> {
+    let scope = Scope::resolve(rt, globals, api, owner).await?;
+    let found = ops::find(api, &scope, project, None).await?;
+    let board = ops::view(api, &scope, &found).await?;
+    Ok((scope, board))
+}
+
+#[cfg(feature = "gitea")]
+async fn cmd_column(rt: &Runtime, globals: &GlobalOpts, api: &Api, c: &ColumnCmd) -> Result<()> {
+    match c {
+        ColumnCmd::Add(a) => {
+            let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
+            let found = ops::find(api, &scope, &a.project, None).await?;
+            ops::add_column(api, &scope, found.id, &a.title, &a.color).await?;
+            println!("✓ added column {:?} to {:?}", a.title, found.title);
+            Ok(())
+        }
+        ColumnCmd::Edit(a) => {
+            // Nothing to change is a usage error before any request, the rule every other edit
+            // command here follows (see `gea milestone edit`).
+            if a.title.is_none() && a.color.is_none() {
+                return Err(usage("nothing to change: pass --title, --hex, or both"));
+            }
+            let (scope, board) =
+                board_of(rt, globals, api, a.scope.owner.as_deref(), &a.project).await?;
+            let column = ops::column_of(&board, &a.column)?;
+            let (title, color) = (a.title.as_deref(), a.color.as_deref());
+            ops::edit_column(api, &scope, board.id, column, title, color).await?;
+            println!("✓ updated column {:?} on {:?}", a.column, board.title);
+            Ok(())
+        }
+        ColumnCmd::Move(a) => {
+            let (scope, board) =
+                board_of(rt, globals, api, a.scope.owner.as_deref(), &a.project).await?;
+            let moving = ops::column_of(&board, &a.column)?;
+            let to = match (&a.before, &a.after, a.first, a.last) {
+                (Some(x), _, _, _) => ops::Move::Before(x),
+                (_, Some(x), _, _) => ops::Move::After(x),
+                (_, _, true, _) => ops::Move::First,
+                (_, _, _, true) => ops::Move::Last,
+                // clap's ArgGroup is `required`, so this cannot be reached; an error beats a
+                // panic for a shape clap has not thought of.
+                _ => return Err(usage("say where: --before, --after, --first or --last")),
+            };
+            let ordered = ops::reordered(&board.columns, moving, to)?;
+            ops::reorder_columns(api, &scope, board.id, &ordered).await?;
+            println!("✓ moved column {:?} on {:?}", a.column, board.title);
+            Ok(())
+        }
+        ColumnCmd::Delete(a) => {
+            let (scope, board) =
+                board_of(rt, globals, api, a.scope.owner.as_deref(), &a.project).await?;
+            let column_id = ops::column_of(&board, &a.column)?;
+            let column = board
+                .columns
+                .iter()
+                .find(|c| c.id == column_id)
+                .ok_or_else(|| usage("that column vanished from the board"))?;
+            confirm(a.yes, &format!("delete column {:?} from {:?}?", a.column, board.title))?;
+            ops::delete_column(api, &scope, board.id, column).await?;
+            println!("✓ deleted column {:?}", a.column);
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "gitea")]
+async fn cmd_card(rt: &Runtime, globals: &GlobalOpts, api: &Api, c: &CardCmd) -> Result<()> {
+    match c {
+        CardCmd::Add(a) => {
+            let (scope, board) =
+                board_of(rt, globals, api, a.scope.owner.as_deref(), &a.project).await?;
+            let issue = issue_id(rt, globals, api, a.issue).await?;
+            let column = match &a.column {
+                Some(name) => ops::column_of(&board, name)?,
+                None => ops::default_column(&board)?,
+            };
+            ops::add_card(api, &scope, board.id, column, issue).await?;
+            println!("✓ put #{} on {:?}", a.issue, board.title);
+            Ok(())
+        }
+        CardCmd::Move(a) => {
+            let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
+            let issue = issue_id(rt, globals, api, a.issue).await?;
+            // Naming the board is unnecessary when the issue is on exactly one, which is what
+            // makes `gea project card move 42 --to Done` a one-liner in CI.
+            let board = locate(api, &scope, a.project.as_deref(), issue).await?;
+            let column = ops::column_of(&board, &a.to)?;
+            ops::move_card(api, &scope, board.id, column, issue).await?;
+            println!("✓ moved #{} to {:?} on {:?}", a.issue, a.to, board.title);
+            Ok(())
+        }
+    }
+}
+
+/// The board an issue is already on, or the one the user named.
+#[cfg(feature = "gitea")]
+async fn locate(api: &Api, scope: &Scope, named: Option<&str>, issue: i64) -> Result<Board> {
+    if let Some(title) = named {
+        let found = ops::find(api, scope, title, None).await?;
+        return ops::view(api, scope, &found).await;
+    }
+    // Gitea lets an issue sit on several boards, so every open board is read and more than
+    // one hit is refused rather than resolved to whichever the listing returned first.
+    let mut hits = Vec::new();
+    for found in ops::list(api, scope, "open").await? {
+        let board = ops::view(api, scope, &found).await?;
+        if board.columns.iter().any(|c| c.cards.iter().any(|card| card.id == issue)) {
+            hits.push(board);
+        }
+    }
+    match hits.len() {
+        0 => Err(usage(concat!(
+            "that issue is not on any open board. Put it on one with `",
+            forge_core::tool!(),
+            " project card add`, or \
+             name the board with --project."
+        ))),
+        1 => Ok(hits.remove(0)),
+        _ => Err(usage(format!(
+            "that issue is on {} open boards ({}); name the one you mean with --project",
+            hits.len(),
+            hits.iter().map(|b| format!("{:?}", b.title)).collect::<Vec<_>>().join(", ")
+        ))),
+    }
+}
+
+/// The global id of issue `#number` in the current repository — the id every project route
+/// takes, which differs from the number the user typed as soon as an issue is transferred.
+#[cfg(feature = "gitea")]
+async fn issue_id(rt: &Runtime, globals: &GlobalOpts, api: &Api, number: i64) -> Result<i64> {
+    let repo = rt.repo(globals)?;
+    let issue = api.issue().get_issue(&repo.slug.owner, &repo.slug.name, number).await?;
+    Ok(issue.id.get())
+}
+
+// ----------------------------------------------------------------------------------- shared
+
+fn print_boards(rt: &Runtime, globals: &GlobalOpts, boards: &[ProjectRef]) -> Result<()> {
+    if globals.json.is_some() || globals.jq.is_some() || globals.template.is_some() {
+        return emit(rt, globals, &boards);
+    }
+    let term = *rt.term();
+    let mut table = Table::new(&term);
+    table.headers(["TITLE", "STATE", "ID"]);
+    for b in boards {
+        table.row([
+            b.title.clone(),
+            if b.closed { "closed" } else { "open" }.to_owned(),
+            b.id.to_string(),
+        ]);
+    }
+    let mut out = std::io::stdout();
+    table.render(&mut out).map_err(|e| usage(format!("could not write the table: {e}")))
+}
+
+fn print_board(rt: &Runtime, globals: &GlobalOpts, board: &Board) -> Result<()> {
+    if globals.json.is_some() || globals.jq.is_some() || globals.template.is_some() {
+        return emit(rt, globals, board);
+    }
+
+    let term = *rt.term();
+    let mut table = Table::new(&term);
+    table.headers(["COLUMN", "ISSUE", "TITLE"]);
+    for column in &board.columns {
+        if column.cards.is_empty() {
+            table.row([column.title.clone(), "-".to_owned(), "(empty)".to_owned()]);
+            continue;
+        }
+        for card in &column.cards {
+            table.row([column.title.clone(), format!("#{}", card.number), card.title.clone()]);
+        }
+    }
+    table.banner(format!("{} — {} columns", board.title, board.columns.len()));
+    let mut out = std::io::stdout();
+    table.render(&mut out).map_err(|e| usage(format!("could not write the table: {e}")))
 }
 
 fn emit<T: serde::Serialize>(rt: &Runtime, globals: &GlobalOpts, value: &T) -> Result<()> {

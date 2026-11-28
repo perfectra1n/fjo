@@ -22,18 +22,19 @@ use forge_model::Repository;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
+use forge_core::identity::TOOL;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Clone a repository.
 
 Accepts owner/name, a name in your account, or a URL. For forks, adds the parent
 as `upstream` and uses it as the default base for pull requests.
 Arguments after -- are passed to git clone.
 
-  fjo repo clone forgejo/forgejo
-  fjo repo clone my-thing ~/src/my-thing
-  fjo repo clone forgejo/forgejo -- --depth 1 --filter=blob:none")]
+  ", forge_core::tool!(), " repo clone ", forge_core::forge_lower!(), "/", forge_core::forge_lower!(), "
+  ", forge_core::tool!(), " repo clone my-thing ~/src/my-thing
+  ", forge_core::tool!(), " repo clone ", forge_core::forge_lower!(), "/", forge_core::forge_lower!(), " -- --depth 1 --filter=blob:none"))]
 pub struct Args {
     /// `owner/name`, a bare name in your own account, or a URL
     #[arg(value_name = "REPOSITORY")]
@@ -109,7 +110,7 @@ fn clone(rt: &Runtime, args: &Args, slug: &RepoSlug, repo: &Repository) -> Resul
     support::note(
         rt.term(),
         &format!(
-            "{} added as {upstream}, and set as the base repository for fjo commands",
+            "{} added as {upstream}, and set as the base repository for {TOOL} commands",
             parent.full_name
         ),
     );

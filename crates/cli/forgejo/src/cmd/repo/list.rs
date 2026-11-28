@@ -26,16 +26,16 @@ use crate::output::template::funcs::timeago;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 List repositories.
 
 Without an owner, lists your repositories, including private ones. With a user
 or organization, lists their repositories that you can access.
 Columns: name, description, visibility, and last update. Piped output is TSV.
 
-  fjo repo list
-  fjo repo list forgejo --source -L 100
-  fjo repo list | cut -f1")]
+  ", forge_core::tool!(), " repo list
+  ", forge_core::tool!(), " repo list ", forge_core::forge_lower!(), " --source -L 100
+  ", forge_core::tool!(), " repo list | cut -f1"))]
 pub struct Args {
     /// User or organization. Defaults to you
     #[arg(value_name = "OWNER")]

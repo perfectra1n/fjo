@@ -1,9 +1,9 @@
-//! `gea repo edit` and `gea repo rename`.
+//! `fjo repo edit` and `fjo repo rename`.
 //!
 //! # Only what was asked for
 //!
-//! `PATCH /repos/{owner}/{repo}` is documented — by Gitea, and in the generated method's own doc
-//! comment — as *"Only fields that are set will be changed."* In Gitea's Go source those fields
+//! `PATCH /repos/{owner}/{repo}` is documented — by Forgejo, and in the generated method's own doc
+//! comment — as *"Only fields that are set will be changed."* In Forgejo's Go source those fields
 //! are pointers, and an absent key means "leave it alone".
 //!
 //! [`forge_model::EditRepoOption`] says the same thing in Rust: every non-required property of a
@@ -31,17 +31,18 @@ use forge_model::{EditRepoOption, Repository};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
+use forge_core::identity::{FORGE, TOOL};
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Change repository settings.
 
 Only specified settings are changed. Use paired flags such as --enable-issues
 and --disable-issues to turn features on or off.
 
-  gea repo edit --description 'A thing that does things'
-  gea repo edit --default-branch main --delete-branch-on-merge
-  gea repo edit them/proj --visibility private --disable-wiki")]
+  ", forge_core::tool!(), " repo edit --description 'A thing that does things'
+  ", forge_core::tool!(), " repo edit --default-branch main --delete-branch-on-merge
+  ", forge_core::tool!(), " repo edit them/proj --visibility private --disable-wiki"))]
 pub struct Args {
     /// `owner/name`, a bare name in your own account, or a URL
     #[arg(value_name = "REPOSITORY")]
@@ -63,8 +64,7 @@ pub struct Args {
     #[arg(long, value_name = "WHEN", value_parser = ["public", "private"])]
     pub visibility: Option<String>,
 
-    /// Merge style Gitea offers first
-    #[arg(long, value_name = "STYLE", value_parser = MERGE_STYLES.to_vec())]
+    #[arg(long, value_name = "STYLE", value_parser = MERGE_STYLES.to_vec(), help = concat!("Merge style ", forge_core::forge!(), " offers first"))]
     pub default_merge_style: Option<String>,
 
     /// Delete the head branch after a merge, by default
@@ -96,11 +96,9 @@ pub struct Args {
     #[arg(long)]
     pub disable_pull_requests: bool,
 
-    /// Turn Gitea Actions on
-    #[arg(long, conflicts_with = "disable_actions")]
+    #[arg(long, conflicts_with = "disable_actions", help = concat!("Turn ", forge_core::forge!(), " Actions on"))]
     pub enable_actions: bool,
-    /// Turn Gitea Actions off
-    #[arg(long)]
+    #[arg(long, help = concat!("Turn ", forge_core::forge!(), " Actions off"))]
     pub disable_actions: bool,
 
     /// Turn releases on
@@ -136,13 +134,13 @@ const MERGE_STYLES: &[&str] = &[
 ];
 
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+#[command(long_about = concat!("\
 Rename a repository.
 
-Git remotes are not updated. Gitea redirects the old repository path.
+Git remotes are not updated. ", forge_core::forge!(), " redirects the old repository path.
 
-  gea repo rename better-name
-  gea repo rename them/proj new-name")]
+  ", forge_core::tool!(), " repo rename better-name
+  ", forge_core::tool!(), " repo rename them/proj new-name"))]
 pub struct RenameArgs {
     /// The new name. With two arguments, the first is the repository to rename
     #[arg(value_name = "NEW-NAME")]
@@ -183,7 +181,7 @@ pub fn run_rename(globals: &GlobalOpts, args: &RenameArgs) -> Result<()> {
     };
     if name.contains('/') {
         return Err(Error::new(ErrorKind::Usage(format!(
-            "repository name {name:?} cannot contain '/'. To change owners, use `gea transfer`."
+            "repository name {name:?} cannot contain '/'. To change owners, use `{TOOL} transfer`."
         ))));
     }
     crate::runtime::block_on(async move {
@@ -195,7 +193,7 @@ pub fn run_rename(globals: &GlobalOpts, args: &RenameArgs) -> Result<()> {
         support::note(
             rt.term(),
             &format!(
-                "Renamed {slug} to {}; Gitea redirects the old path, so existing clones keep \
+                "Renamed {slug} to {}; {FORGE} redirects the old path, so existing clones keep \
                  working",
                 updated.full_name
             ),
@@ -240,7 +238,12 @@ pub(crate) fn build(args: &Args) -> Result<EditRepoOption> {
 
     if body == EditRepoOption::default() {
         return Err(Error::new(ErrorKind::Usage(
-            "no changes specified; see `gea repo edit --help` for settings".to_owned(),
+            concat!(
+                "no changes specified; see `",
+                forge_core::tool!(),
+                " repo edit --help` for settings"
+            )
+            .to_owned(),
         )));
     }
     Ok(body)
@@ -280,7 +283,7 @@ mod tests {
     /// `skip_serializing_if`, so the archive body below carries `archived` and nothing else.
     ///
     /// Kept as a regression test rather than deleted: if the emitter ever reverts to the
-    /// response `Presence` policy for request bodies, `gea repo archive` starts turning off
+    /// response `Presence` policy for request bodies, `fjo repo archive` starts turning off
     /// the issue tracker, the wiki, and every merge style the repository allows, and nothing
     /// about the call site would look wrong.
     #[test]
@@ -308,9 +311,9 @@ mod tests {
             serde_json::to_value(build(&args(words)).expect("a body")).expect("serialisable")
         };
 
-        assert_eq!(sent(&["gea", "--description", "hi"]), serde_json::json!({"description": "hi"}));
+        assert_eq!(sent(&["fjo", "--description", "hi"]), serde_json::json!({"description": "hi"}));
 
-        let body = sent(&["gea", "--disable-wiki", "--visibility", "private"]);
+        let body = sent(&["fjo", "--disable-wiki", "--visibility", "private"]);
         assert_eq!(body, serde_json::json!({"has_wiki": false, "private": true}));
         assert!(body.get("has_issues").is_none(), "untouched settings must not be sent");
     }
@@ -318,33 +321,33 @@ mod tests {
     /// **Clearing a field and leaving it alone are different requests, and both are reachable.**
     /// This is the distinction the hand-built `serde_json::Map` used to exist to express, and the
     /// proof that removing it lost nothing: `--description ''` sends an empty string, which blanks
-    /// the description, while omitting the flag sends no key at all and Gitea leaves it.
+    /// the description, while omitting the flag sends no key at all and Forgejo leaves it.
     #[test]
     fn clearing_a_field_and_leaving_it_alone_are_different_bodies() {
         let cleared = serde_json::to_value(
-            build(&args(&["gea", "--description", "", "--website", ""])).expect("a body"),
+            build(&args(&["fjo", "--description", "", "--website", ""])).expect("a body"),
         )
         .expect("serialisable");
         assert_eq!(cleared, serde_json::json!({"description": "", "website": ""}));
 
         // The same command without them touches neither — not even to send `""`.
         let untouched =
-            serde_json::to_value(build(&args(&["gea", "--enable-wiki"])).expect("a body"))
+            serde_json::to_value(build(&args(&["fjo", "--enable-wiki"])).expect("a body"))
                 .expect("serialisable");
         assert!(untouched.get("description").is_none(), "{untouched}");
         assert!(untouched.get("website").is_none(), "{untouched}");
 
         // ...and the same three-way distinction on a boolean: on, off, and unmentioned.
-        assert_eq!(build(&args(&["gea", "--enable-wiki"])).unwrap().has_wiki, Some(true));
-        assert_eq!(build(&args(&["gea", "--disable-wiki"])).unwrap().has_wiki, Some(false));
-        assert_eq!(build(&args(&["gea", "--enable-issues"])).unwrap().has_wiki, None);
+        assert_eq!(build(&args(&["fjo", "--enable-wiki"])).unwrap().has_wiki, Some(true));
+        assert_eq!(build(&args(&["fjo", "--disable-wiki"])).unwrap().has_wiki, Some(false));
+        assert_eq!(build(&args(&["fjo", "--enable-issues"])).unwrap().has_wiki, None);
     }
 
-    /// Bug this prevents: `gea repo edit` with no flags reporting success while sending an empty
+    /// Bug this prevents: `fjo repo edit` with no flags reporting success while sending an empty
     /// PATCH — which is exactly what a mistyped flag name would produce if clap were lenient.
     #[test]
     fn an_edit_that_changes_nothing_is_a_usage_error() {
-        let e = build(&args(&["gea"])).unwrap_err();
+        let e = build(&args(&["fjo"])).unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("no changes specified"), "{e}");
     }
@@ -364,19 +367,19 @@ mod tests {
             ["--delete-branch-on-merge", "--keep-branch-on-merge"],
         ] {
             assert!(
-                <Harness as clap::Parser>::try_parse_from(["gea", pair[0], pair[1]]).is_err(),
+                <Harness as clap::Parser>::try_parse_from(["fjo", pair[0], pair[1]]).is_err(),
                 "{pair:?}"
             );
         }
     }
 
-    /// Bug this prevents: `gea repo rename other/thing` being read as a rename *to* `other/thing`,
-    /// which Gitea would reject with a validation error nobody could interpret.
+    /// Bug this prevents: `fjo repo rename other/thing` being read as a rename *to* `other/thing`,
+    /// which Forgejo would reject with a validation error nobody could interpret.
     #[test]
     fn a_new_name_with_a_slash_is_refused_with_the_right_advice() {
         let args = RenameArgs { first: "other/thing".to_owned(), second: None };
         let e = run_rename(&GlobalOpts::default(), &args).unwrap_err();
-        assert!(e.to_string().contains("gea transfer"), "{e}");
+        assert!(e.to_string().contains(concat!(forge_core::tool!(), " transfer")), "{e}");
         assert_eq!(e.exit_code(), 2);
     }
 }
