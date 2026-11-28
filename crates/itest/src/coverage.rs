@@ -42,7 +42,7 @@ use std::sync::{Mutex, OnceLock};
 
 /// Directory for coverage journals. Set by `cargo xtask itest`; unset means record nothing.
 ///
-/// Shared with the hermetic plane: `crates/cli/forgejo/tests/porcelain_inventory.rs` writes the
+/// Shared with the hermetic plane: `crates/cli/tests/porcelain_inventory.rs` writes the
 /// porcelain command inventory into the same directory, so `cargo xtask coverage-check` has one
 /// place to look for both halves of the picture.
 pub const DIR_ENV: &str = concat!(tool_upper!(), "_COVERAGE_DIR");

@@ -2,7 +2,7 @@
 name = "gitea-core"
 version = "0.1.0"
 description = "Runtime for Gitea API clients: HTTP transport, auth, pagination, and errors"
-keywords = ["gitea", "gitea", "api", "client"]
+keywords = ["gitea", "api", "client"]
 categories = ["api-bindings"]
 edition.workspace = true
 rust-version.workspace = true

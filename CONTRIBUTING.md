@@ -25,7 +25,7 @@ crates/cli/forgejo/Cargo.toml   package fjo:  [lib] path = "../src/lib.rs", defa
 crates/cli/gitea/Cargo.toml     package gea:  [lib] path = "../src/lib.rs", default = ["gitea"]
 ```
 
-Both manifests declare both features and turn on exactly one; `lib.rs` (`main.rs` in xtask) refuses to build with both or neither. Because the sources are outside the package directory, Cargo discovers no targets: each manifest names its `[lib]`, its `[[bin]]` and one `[[test]]` per file in `tests/`. **A new file in `crates/cli/tests/` needs a `[[test]]` entry in both manifests**, and a unit test in `crates/cli/src/lib.rs` fails until it has one.
+Both manifests declare both features and turn on exactly one; `lib.rs` (`main.rs` in xtask) refuses to build with both or neither. Because the sources are outside the package directory, Cargo discovers no targets: each manifest names its `[lib]`, its `[[bin]]` and one `[[test]]` per file in `tests/`. **A new file in `crates/cli/tests/` needs a `[[test]]` entry in both manifests**, and a unit test in `crates/cli/src/lib.rs` fails until it has one. `crates/itest`, the live suites, is laid out the same way and has the same rule and the same test.
 
 `env!("CARGO_MANIFEST_DIR")` is the package directory (`crates/cli/forgejo`), one level below the sources and three below the repository root.
 

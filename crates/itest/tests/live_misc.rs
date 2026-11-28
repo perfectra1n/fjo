@@ -555,7 +555,7 @@ fn every_template_catalogue_lists_names_that_can_be_fetched_back_by_name() {
 }
 
 /// `/version`, `/signing-key.gpg` and `/signing-key.ssh` — three operations that between them
-/// exercise every non-JSON exit in `crates/cli/forgejo/src/raw.rs`.
+/// exercise every non-JSON exit in `crates/cli/src/raw.rs`.
 ///
 /// `getSigningKey` is `Produces::Text`, so its output is written through the plain-text path
 /// rather than the JSON one; a default container has no GPG signing key, so the correct answer

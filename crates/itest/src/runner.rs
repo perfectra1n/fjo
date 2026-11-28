@@ -139,11 +139,11 @@
 //!
 //! On Forgejo:
 //!
-//! # Measured on the pinned versions (Forgejo 16.0.5, forgejo-runner 13.2.0, warm image cache)
+//! # Measured on the pinned versions (Forgejo 17.0.2, forgejo-runner 13.2.0, warm image cache)
 //!
 //! On Gitea:
 //!
-//! # Measured on the pinned versions (Gitea 1.27.3, act_runner 0.6.1, warm image cache)
+//! # Measured on the pinned versions (Gitea 28.4.0, act_runner 0.6.1, warm image cache)
 //!
 //! On Forgejo:
 //!

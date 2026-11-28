@@ -2,7 +2,7 @@
 
 A command-line interface for [Gitea](https://about.gitea.com), with commands similar to `gh`.
 
-Use `gea pr`, `gea issue`, and `gea repo` for common tasks. For other API operations, use `gea raw` or `gea api`. The generated `raw` commands cover all 537 operations in the bundled Gitea 28.1.0 API specification, and 532 of them are driven against a real Gitea by the integration suite.
+Use `gea pr`, `gea issue`, and `gea repo` for common tasks. For other API operations, use `gea raw` or `gea api`. The generated `raw` commands cover all 537 operations in the bundled Gitea 28.4.0 API specification, and 532 of them are driven against a real Gitea by the integration suite.
 
 > [!NOTE]
 > gea now lives in the [fjo repository](https://github.com/perfectra1n/fjo), in the `gea/` directory, next to `fjo`, its sibling for Forgejo. It is still a separate tool with its own releases. The install commands from the old `perfectra1n/gea` repository keep working.
@@ -71,13 +71,13 @@ Use `gea --help` to list command groups, or add `--help` to any command.
 
 | Plane | Surface | Covered |
 | --- | --- | --- |
-| Request contract (hermetic) | generated operations | 482 / 482 |
-| Against a real Gitea | generated operations | 471 / 482 |
-| Against a real Gitea | porcelain commands | 231 / 231 |
+| Request contract (hermetic) | generated operations | 537 / 537 |
+| Against a real Gitea | generated operations | 532 / 537 |
+| Against a real Gitea | porcelain commands | 239 / 239 |
 
 The contract plane checks that every generated command composes the request its metadata declares — method, path substitution, per-parameter encoding, query keys, body types. It runs in the ordinary test suite and needs no Docker.
 
-The live plane boots a throwaway Gitea 28.1.0 and drives real lifecycles against it. It is the only thing that can show the server disagreeing with its own published specification, and it regularly does.
+The live plane boots a throwaway Gitea 28.4.0 and drives real lifecycles against it. It is the only thing that can show the server disagreeing with its own published specification, and it regularly does.
 
 No operation is exempted in [`spec/gitea/live-coverage.toml`](../spec/gitea/live-coverage.toml). Five are not yet driven live: cheap routes whose tests are simply not written yet. `.mise/config.toml` names each one, and the budget only goes down.
 
