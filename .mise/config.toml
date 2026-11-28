@@ -1,7 +1,22 @@
-# mise tasks + tooling for fjo. `mise tasks` lists them; `mise run <task>`.
+# mise tasks + tooling for fjo and gea. `mise tasks` lists them; `mise run <task>`.
 # Mise is the source of truth for tools and tasks in developer shells AND in CI:
-# .gitea/workflows/ci.yml invokes `mise run <task>` rather than restating the
+# .github/workflows/ci.yaml invokes `mise run <task>` rather than restating the
 # commands, so the two cannot drift. Change a gate here and CI follows.
+#
+# Two tools, one workspace. fjo (Forgejo) and gea (Gitea) are members of the same
+# Cargo workspace, so there are two kinds of task here:
+#
+#   * workspace-wide -- build, test, test-doc, clippy, fmt, docs, deny, and every
+#     text-scan ratchet. One invocation gates both tools.
+#   * per-forge -- anything that names a binary, a generator or a spec: codegen,
+#     codegen-check, update-spec, spec-diff, itest, coverage-check, build-release,
+#     budget-check and the dist-* tasks. These take the forge from the environment:
+#
+#         FORGE=gitea mise run codegen-check        # forgejo is the default
+#
+#     .mise/forge.sh maps FORGE to the names such a task needs ($TOOL, $XTASK, ...).
+#
+# `mise run ci` runs the per-forge gates once for each forge.
 
 [tools]
 # Kept in lockstep with rust-toolchain.toml, which stays the source of truth for
@@ -42,8 +57,17 @@ description = "Compile the whole workspace (debug, locked deps)"
 run = "cargo build --workspace --locked"
 
 [tasks.build-release]
-description = "Compile the release binary the size/startup budgets are measured against"
-run = "cargo build --release --locked"
+description = "Compile the release binary the size/startup budgets are measured against (FORGE=forgejo|gitea)"
+run = '''
+set -eu
+. .mise/forge.sh
+# `-p`, not the whole workspace: Cargo unifies features across everything it builds
+# in one invocation, so a workspace-wide release build would link the binary against
+# the feature set the test harnesses ask for (testcontainers turns on more of tokio)
+# and the budgets would be measured on a binary nobody ships. This is the same
+# selection `dist-build` makes.
+cargo build --release --locked -p "$TOOL"
+'''
 
 [tasks.test]
 description = "Hermetic unit + golden test suite (no network, no Docker)"
@@ -57,13 +81,13 @@ set -eu
 # kills it. Profiles and timeout values: .config/nextest.toml.
 #
 # This task is now genuinely hermetic, which it was not before: the nextest
-# default profile filters out `fjo-itest`, whose harness shares one Forgejo
+# default profile filters out `fjo-itest` and `gea-itest`, whose harness shares one
 # container per PROCESS (and reaps every other one on boot), so under nextest
 # it would boot — and mutually destroy — one container per test. They did not
 # stop running: `mise run itest` runs them on the process model they were
 # written for, and CI's `integration` job already did exactly that.
 cargo nextest run --workspace --locked
-echo "note: the crates/fjo-itest integration tests are not in this gate; run 'mise run itest' (needs Docker)."
+echo "note: the crates/itest integration tests are not in this gate; run 'mise run itest' with FORGE=forgejo and FORGE=gitea (needs Docker)."
 """
 
 [tasks.test-doc]
@@ -74,10 +98,10 @@ set -eu
 # libtest's doctest runner is a separate, non-JSON path it cannot drive. So
 # switching `test` to nextest would have silently stopped running them.
 #
-# There is exactly one live doctest today — the `no_run`/compile example on
-# `forgejo-client`'s crate root — plus two `ignore`d ones. One is still worth a
-# gate: forgejo-client is a PUBLISHED crate, so that example is the first code
-# a user of the library copies, and a compile-checked example is the only thing
+# There is exactly one live doctest per forge today — the `no_run`/compile example
+# on the crate root of `forgejo-client` and of `gitea-client` — plus two `ignore`d
+# ones. One is still worth a gate: those are PUBLISHED crates, so that example is
+# the first code a user of the library copies, and a compile-checked example is the only thing
 # keeping it honest as the generated client is regenerated under it.
 cargo test --doc --workspace --locked
 """
@@ -101,56 +125,70 @@ run = "cargo deny check"
 [tasks.docs]
 description = "Build the published crates' rustdoc; any warning is an error"
 env = { RUSTDOCFLAGS = "-D warnings" }
-run = "cargo doc --no-deps --locked -p forgejo-core -p forgejo-model -p forgejo-client"
+run = "cargo doc --no-deps --locked -p forgejo-core -p forgejo-model -p forgejo-client -p gitea-core -p gitea-model -p gitea-client"
 
 # ---------------------------------------------------------------------------
 # Codegen
 # ---------------------------------------------------------------------------
 
 [tasks.codegen]
-description = "Regenerate the committed generated trees from the vendored Swagger spec"
-run = "cargo xtask codegen"
-
-[tasks.update-spec]
-description = "Vendor the Forgejo Swagger spec at a release tag into spec/ (args: --version vX.Y.Z)"
-run = "cargo xtask update-spec"
-
-[tasks.spec-diff]
-description = "Markdown report of how an upstream spec differs from another (args: --tag vX | --branch forgejo | --file p, optionally --baseline-tag vY)"
+description = "Regenerate the committed generated trees from the vendored Swagger spec (FORGE=forgejo|gitea)"
 run = '''
 set -eu
+. .mise/forge.sh
+cargo "$XTASK" codegen "$@"
+'''
+
+[tasks.update-spec]
+description = "Vendor the forge's Swagger spec at a release tag into spec/<forge>/ (FORGE=forgejo|gitea; args: --version vX.Y.Z)"
+run = '''
+set -eu
+. .mise/forge.sh
+cargo "$XTASK" update-spec "$@"
+'''
+
+[tasks.spec-diff]
+description = "Markdown report of how an upstream spec differs from another (FORGE=forgejo|gitea; args: --tag vX | --branch <upstream branch> | --file p, optionally --baseline-tag vY)"
+run = '''
+set -eu
+. .mise/forge.sh
 # Exit status 3 means "they differ" — distinct from 1 so that
-# .github/workflows/spec-drift.yaml can branch on drift versus a real failure.
-# Run daily there twice: vendored against the latest release tag (bump PR), and
-# the latest release tag against the `forgejo` branch (tracking issue) — the
-# second is the one that reports only what upstream has NOT released yet.
+# .github/workflows/spec-drift.yaml and spec-drift-gea.yaml can branch on drift
+# versus a real failure. Run daily there twice per forge: vendored against the
+# latest release tag (bump PR), and the latest release tag against upstream's
+# development branch (tracking issue) — the second is the one that reports only
+# what upstream has NOT released yet. The development branch is `forgejo` for
+# Forgejo and `main` for Gitea.
 # Run here to answer "what changed upstream" before a bump, e.g.
 #   mise run spec-diff -- --tag v17.0.1
 #   mise run spec-diff -- --baseline-tag v17.0.1 --branch forgejo
-cargo xtask spec-diff "$@"
+#   FORGE=gitea mise run spec-diff -- --tag v1.26.0
+cargo "$XTASK" spec-diff "$@"
 '''
 
 [tasks.codegen-check]
-description = "Fail if the committed generated trees are stale or hand-edited (CI drift guard)"
+description = "Fail if the committed generated trees are stale or hand-edited (CI drift guard; FORGE=forgejo|gitea)"
 run = '''
 set -eu
+. .mise/forge.sh
 # Regenerates into a temp dir and diffs. This is the entire reason 42k lines of
 # generated code can be committed and still trusted: a hand-edit under
 # `src/generated/` fails the build instead of surviving until the next spec bump
 # silently reverts it.
-cargo xtask codegen --check
+cargo "$XTASK" codegen --check
 '''
 
 [tasks.itest]
-description = "Integration suite against a real Forgejo — boots a throwaway Forgejo container in Docker"
+description = "Integration suite against a real forge — boots a throwaway Forgejo or Gitea container in Docker (FORGE=forgejo|gitea)"
 run = '''
 set -eu
-# Needs a working Docker daemon: xtask boots a disposable Forgejo matching the
+. .mise/forge.sh
+# Needs a working Docker daemon: xtask boots a disposable forge matching the
 # vendored spec's version, runs the suite against it, and tears it down. These
 # are the only tests that prove the SERVER agrees with the spec we generated
 # from; everything else proves we agree with ourselves. No --allow-skip: a run
 # that silently skipped is a green tick that proved nothing.
-cargo xtask itest
+cargo "$XTASK" itest
 '''
 
 # ---------------------------------------------------------------------------
@@ -164,6 +202,13 @@ cargo xtask itest
 #   * under budget PRINTS A NOTE telling you to ratchet the budget down. That
 #     second half is the only thing that stops a ratchet from rotting into a
 #     number nobody has looked at since the day it was written.
+#
+# Two tools, two budgets. Each scan below runs once per forge over the source that
+# forge's tool is compiled from -- its private directories plus every shared one --
+# and each forge keeps its own number. A file both tools share therefore counts in
+# BOTH budgets, which is what keeps them meaningful: "panics in the code fjo is
+# built from" does not change when a file stops being duplicated. The comments
+# below say `fjo`; every one of them holds for gea too. See docs/ratchets.md.
 # ---------------------------------------------------------------------------
 
 [tasks.panic-check]
@@ -186,28 +231,34 @@ set -eu
 # `.mise/scan.py` scrubs comments and string literals first (so a doc-comment
 # example is not counted as code) and excludes `generated/`, `tests/`
 # directories, `#[cfg(test)]` items, `#[cfg(test)] mod x;` file-modules, and the
-# `fjo-itest` crate — a `publish = false` container harness whose unwraps fail a
-# test loudly, which is what you want there. See docs/ratchets.md.
-BUDGET=43
-COUNT=$(python3 .mise/scan.py panic)
-echo "==> panicking constructs in shipping code: $COUNT (budget: $BUDGET)"
-if [ "$COUNT" -gt "$BUDGET" ]; then
-  echo "error: panicking constructs grew ($COUNT > $BUDGET)." >&2
-  echo "Run 'python3 .mise/scan.py panic --list' to locate them." >&2
-  echo "Return an ErrorKind, or make the invalid state unrepresentable." >&2
-  echo "Do not raise BUDGET." >&2
-  exit 1
-fi
-if [ "$COUNT" -lt "$BUDGET" ]; then
-  echo "note: panics dropped below the budget; lower BUDGET to $COUNT in .mise/config.toml"
-fi
+# `crates/itest` harnesses — `publish = false` container harnesses whose unwraps
+# fail a test loudly, which is what you want there. See docs/ratchets.md.
+fail=0
+for forge in forgejo gitea; do
+  case "$forge" in
+    forgejo) BUDGET=43 ;;
+    gitea)   BUDGET=43 ;;
+  esac
+  COUNT=$(python3 .mise/scan.py panic --forge "$forge")
+  echo "==> [$forge] panicking constructs in shipping code: $COUNT (budget: $BUDGET)"
+  if [ "$COUNT" -gt "$BUDGET" ]; then
+    echo "error: [$forge] panicking constructs grew ($COUNT > $BUDGET)." >&2
+    echo "Run 'python3 .mise/scan.py panic --forge $forge --list' to locate them." >&2
+    echo "Return an ErrorKind, or make the invalid state unrepresentable." >&2
+    echo "Do not raise BUDGET." >&2
+    fail=1
+  elif [ "$COUNT" -lt "$BUDGET" ]; then
+    echo "note: [$forge] panics dropped below the budget; lower its BUDGET to $COUNT in .mise/config.toml"
+  fi
+done
+exit "$fail"
 '''
 
 [tasks.exit-check]
 description = "Ratchet gate: fail if std::process::exit is called outside main.rs"
 run = '''
 set -eu
-# RATCHET: calls to `std::process::exit` outside crates/fjo/src/main.rs must
+# RATCHET: calls to `std::process::exit` outside the CLI crate's src/main.rs must
 # never GROW, and the target is zero.
 #
 # main.rs owns the exit code because the ErrorKind exit-code table is a public
@@ -217,29 +268,35 @@ set -eu
 # the one the taxonomy documents — and because it never unwinds, it also skips
 # the pager flush and the grouped unknown-field note on the way out.
 #
-# It reached zero the hard way: crates/fjo/src/cmd/pr/checks.rs (Verdict::Failed)
+# It reached zero the hard way: cmd/pr/checks.rs in crates/cli (Verdict::Failed)
 # was the last such call and is now an ErrorKind, so the budget is 0 and this is
 # a "stays drained" gate rather than a "drain it" one. The exit code for a failed
 # check run is decided in the same table as every other exit code.
-BUDGET=0
-COUNT=$(python3 .mise/scan.py exit)
-echo "==> std::process::exit outside main.rs: $COUNT (budget: $BUDGET)"
-if [ "$COUNT" -gt "$BUDGET" ]; then
-  echo "error: process::exit calls grew ($COUNT > $BUDGET)." >&2
-  echo "Run 'python3 .mise/scan.py exit --list' to locate them." >&2
-  echo "Return an ErrorKind and let main.rs set the exit code. Do not raise BUDGET." >&2
-  exit 1
-fi
-if [ "$COUNT" -lt "$BUDGET" ]; then
-  echo "note: exits dropped below the budget; lower BUDGET to $COUNT in .mise/config.toml"
-fi
+fail=0
+for forge in forgejo gitea; do
+  case "$forge" in
+    forgejo) BUDGET=0 ;;
+    gitea)   BUDGET=0 ;;
+  esac
+  COUNT=$(python3 .mise/scan.py exit --forge "$forge")
+  echo "==> [$forge] std::process::exit outside main.rs: $COUNT (budget: $BUDGET)"
+  if [ "$COUNT" -gt "$BUDGET" ]; then
+    echo "error: [$forge] process::exit calls grew ($COUNT > $BUDGET)." >&2
+    echo "Run 'python3 .mise/scan.py exit --forge $forge --list' to locate them." >&2
+    echo "Return an ErrorKind and let main.rs set the exit code. Do not raise BUDGET." >&2
+    fail=1
+  elif [ "$COUNT" -lt "$BUDGET" ]; then
+    echo "note: [$forge] exits dropped below the budget; lower its BUDGET to $COUNT in .mise/config.toml"
+  fi
+done
+exit "$fail"
 '''
 
 [tasks.support-check]
 description = "Ratchet gate: fail if more non-admin modules reach into cmd/admin/support"
 run = '''
 set -eu
-# RATCHET: files outside crates/fjo/src/cmd/admin/ that import
+# RATCHET: files outside the CLI crate's src/cmd/admin/ that import
 # `crate::cmd::admin::support` must never GROW, and the target is ZERO.
 #
 # `support` is general-purpose output plumbing (Emit/Json and the test helpers)
@@ -252,21 +309,27 @@ set -eu
 # The cause was mechanical, not a design choice: cmd/mod.rs was frozen while six
 # agents worked in parallel, so nobody could add a shared module without
 # colliding, and the nearest already-existing home won. Eleven modules ended up
-# reaching in; the plumbing now lives at crates/fjo/src/cmd/support/ and the
+# reaching in; the plumbing now lives at src/cmd/support/ in crates/cli and the
 # count is 0. This gate exists so the next frozen-file scramble cannot quietly
 # recreate the same edge.
-BUDGET=0
-COUNT=$(python3 .mise/scan.py support)
-echo "==> non-admin modules importing cmd::admin::support: $COUNT (budget: $BUDGET)"
-if [ "$COUNT" -gt "$BUDGET" ]; then
-  echo "error: reach-ins to cmd::admin::support grew ($COUNT > $BUDGET)." >&2
-  echo "Run 'python3 .mise/scan.py support --list' to locate them." >&2
-  echo "Move shared helpers to cmd/support/ and update the imports. Do not raise BUDGET." >&2
-  exit 1
-fi
-if [ "$COUNT" -lt "$BUDGET" ]; then
-  echo "note: reach-ins dropped below the budget; lower BUDGET to $COUNT in .mise/config.toml"
-fi
+fail=0
+for forge in forgejo gitea; do
+  case "$forge" in
+    forgejo) BUDGET=0 ;;
+    gitea)   BUDGET=0 ;;
+  esac
+  COUNT=$(python3 .mise/scan.py support --forge "$forge")
+  echo "==> [$forge] non-admin modules importing cmd::admin::support: $COUNT (budget: $BUDGET)"
+  if [ "$COUNT" -gt "$BUDGET" ]; then
+    echo "error: [$forge] reach-ins to cmd::admin::support grew ($COUNT > $BUDGET)." >&2
+    echo "Run 'python3 .mise/scan.py support --forge $forge --list' to locate them." >&2
+    echo "Move shared helpers to cmd/support/ and update the imports. Do not raise BUDGET." >&2
+    fail=1
+  elif [ "$COUNT" -lt "$BUDGET" ]; then
+    echo "note: [$forge] reach-ins dropped below the budget; lower its BUDGET to $COUNT in .mise/config.toml"
+  fi
+done
+exit "$fail"
 '''
 
 [tasks.zero-check]
@@ -310,21 +373,28 @@ set -eu
 # fixture are scrubbed rather than counted, and proof that the scan still fires
 # on a planted defect in that same file. A classifier nobody has seen fail is
 # not known to work.
-BUDGET=0
-python3 .mise/scan.py selftest
-COUNT=$(python3 .mise/scan.py zero)
-echo "==> zero values in omittable request-body fields: $COUNT (budget: $BUDGET)"
-if [ "$COUNT" -gt "$BUDGET" ]; then
-  echo "error: zero-valued request-body fields grew ($COUNT > $BUDGET)." >&2
-  echo "Run 'python3 .mise/scan.py zero --list' to locate them." >&2
-  echo "Pass optional fields through unchanged so unset values are omitted." >&2
-  echo "If a fallback is required, use the current or intended value, not a zero default." >&2
-  echo "Do not raise BUDGET." >&2
-  exit 1
-fi
-if [ "$COUNT" -lt "$BUDGET" ]; then
-  echo "note: zero-valued body fields dropped below the budget; lower BUDGET to $COUNT in .mise/config.toml"
-fi
+fail=0
+for forge in forgejo gitea; do
+  case "$forge" in
+    forgejo) BUDGET=0 ;;
+    gitea)   BUDGET=0 ;;
+  esac
+  # Per forge, because the field set is derived from that forge's generated models.
+  python3 .mise/scan.py selftest --forge "$forge"
+  COUNT=$(python3 .mise/scan.py zero --forge "$forge")
+  echo "==> [$forge] zero values in omittable request-body fields: $COUNT (budget: $BUDGET)"
+  if [ "$COUNT" -gt "$BUDGET" ]; then
+    echo "error: [$forge] zero-valued request-body fields grew ($COUNT > $BUDGET)." >&2
+    echo "Run 'python3 .mise/scan.py zero --forge $forge --list' to locate them." >&2
+    echo "Pass optional fields through unchanged so unset values are omitted." >&2
+    echo "If a fallback is required, use the current or intended value, not a zero default." >&2
+    echo "Do not raise BUDGET." >&2
+    fail=1
+  elif [ "$COUNT" -lt "$BUDGET" ]; then
+    echo "note: [$forge] zero-valued body fields dropped below the budget; lower its BUDGET to $COUNT in .mise/config.toml"
+  fi
+done
+exit "$fail"
 '''
 
 [tasks.complexity]
@@ -348,26 +418,43 @@ set -eu
 # the worst offender — so a NEW overly-complex function fails immediately
 # even while the legacy offenders are still being paid down. Refactored one
 # under the threshold? Lower BUDGET to match (the task reminds you).
-BUDGET=1
-COUNT=$(cargo clippy --workspace --all-targets --locked -q -- -W clippy::cognitive_complexity 2>&1 \
-  | grep -A1 'cognitive complexity of' | grep -oE '[-]{2}> [^ ]+' | sort -u | wc -l)
-echo "==> functions above the cognitive-complexity threshold: $COUNT (budget: $BUDGET)"
-if [ "$COUNT" -gt "$BUDGET" ]; then
-  echo "error: cognitive-complexity offenders grew ($COUNT > $BUDGET)." >&2
-  echo "Run 'mise run complexity' to locate them." >&2
-  echo "Simplify the functions or extract testable helpers. Do not raise BUDGET." >&2
-  exit 1
-fi
-if [ "$COUNT" -lt "$BUDGET" ]; then
-  echo "note: offenders dropped below the budget; lower BUDGET to $COUNT in .mise/config.toml"
-fi
+#
+# Counted per forge, over the packages that forge's tool is built from, for the
+# same reason the text scans are: a function in a file both tools share is one
+# offender in each tool's budget, not half an offender in a combined one.
+fail=0
+for forge in forgejo gitea; do
+  case "$forge" in
+    forgejo) BUDGET=1 ;;
+    gitea)   BUDGET=1 ;;
+  esac
+  FORGE=$forge
+  . .mise/forge.sh
+  # shellcheck disable=SC2086 # PACKAGE_FLAGS is a list of `-p <name>` words
+  COUNT=$(cargo clippy $PACKAGE_FLAGS --all-targets --locked -q -- -W clippy::cognitive_complexity 2>&1 \
+    | grep -A1 'cognitive complexity of' | grep -oE '[-]{2}> [^ ]+' | sort -u | wc -l)
+  echo "==> [$forge] functions above the cognitive-complexity threshold: $COUNT (budget: $BUDGET)"
+  if [ "$COUNT" -gt "$BUDGET" ]; then
+    echo "error: [$forge] cognitive-complexity offenders grew ($COUNT > $BUDGET)." >&2
+    echo "Run 'mise run complexity' to locate them." >&2
+    echo "Simplify the functions or extract testable helpers. Do not raise BUDGET." >&2
+    fail=1
+  elif [ "$COUNT" -lt "$BUDGET" ]; then
+    echo "note: [$forge] offenders dropped below the budget; lower its BUDGET to $COUNT in .mise/config.toml"
+  fi
+done
+exit "$fail"
 '''
 
 [tasks.budget-check]
-description = "Ratchet gate: fail if startup latency or release binary size regresses"
-depends = ["build-release"]
+description = "Ratchet gate: fail if startup latency or release binary size regresses (FORGE=forgejo|gitea)"
 run = '''
 set -eu
+. .mise/forge.sh
+# Not `depends`: the binary to build is chosen by FORGE, and running the task from
+# here keeps that choice in one environment instead of relying on how a dependency
+# inherits it.
+mise run build-release
 # RATCHET: three numbers that encode a design decision, not a preference.
 #
 # Layer 2 binds ~506 operations with clap's BUILDER api over a `const` table and
@@ -427,9 +514,11 @@ set -eu
 #     honest additions (raise the budget, and record the measurement here).
 VERSION_BUDGET_MS=25
 HELP_BUDGET_MS=40
-SIZE_BUDGET=14680064   # 14 MiB; measured 12652544 (2026-10-10), ~2 MiB of headroom
+# One budget for both tools, on purpose: they are the same program over two specs,
+# and a budget that let one of them be a megabyte fatter would be hiding something.
+SIZE_BUDGET=14680064   # 14 MiB; measured fjo 12789904, gea 12841872 (2026-11-28), ~2 MiB of headroom
 
-BIN=target/release/fjo
+BIN=target/release/$TOOL
 CSV=$(mktemp)
 trap 'rm -f "$CSV"' EXIT
 fail=0
@@ -452,8 +541,8 @@ bench() { # <label> <budget-ms> <command line>
   fi
 }
 
-bench 'fjo --version'      "$VERSION_BUDGET_MS" "$BIN --version"
-bench 'fjo raw ... --help' "$HELP_BUDGET_MS"    "$BIN raw repo create-pull-request --help"
+bench "$TOOL --version"      "$VERSION_BUDGET_MS" "$BIN --version"
+bench "$TOOL raw ... --help" "$HELP_BUDGET_MS"    "$BIN raw repo create-pull-request --help"
 
 # The release profile, checked setting by setting. Each line is the
 # `key = value` as Cargo.toml spells it inside [profile.release].
@@ -489,10 +578,11 @@ exit "$fail"
 # ---------------------------------------------------------------------------
 
 [tasks.coverage-check]
-description = "Ratchet gate: fail if untested raw operations or porcelain commands grow"
+description = "Ratchet gate: fail if untested raw operations or porcelain commands grow (FORGE=forgejo|gitea; needs Docker)"
 run = '''
 set -eu
-# RATCHET: the number of commands NEVER driven against a real Forgejo must not
+. .mise/forge.sh
+# RATCHET: the number of commands NEVER driven against a real forge must not
 # GROW, and the target for both numbers is zero.
 #
 # Why this gate exists at all: CONTRIBUTING.md's "Verification is uneven" note
@@ -502,52 +592,72 @@ set -eu
 # could measure. This measures it.
 #
 # Two planes, deliberately gated differently:
-#   * contract -- every one of the 512 operations had its composed request
-#     checked against its own metadata (crates/fjo/tests/raw_contract.rs). That
+#   * contract -- every one of the operations (512 for Forgejo, 506 for Gitea)
+#     had its composed request checked against its own metadata
+#     (tests/raw_contract.rs in crates/cli). That
 #     test is a LOOP over OPS, so coverage is complete by construction and any
 #     gap means an operation was added to a skip list. Hard failure at one.
-#   * live -- the operation was driven against a real Forgejo. Genuine debt, so
+#   * live -- the operation was driven against a real forge. Genuine debt, so
 #     a count budget that drains.
 #
 # The numbers are counted from journals the tests write AS THEY RUN, not from a
 # grep over the sources. That is the whole design: `instance_or_skip!` makes a
 # test return early and PASS when Docker is missing, so a source scan would
 # report full coverage over a suite that executed nothing. See
-# crates/fjo-itest/src/coverage.rs.
+# src/coverage.rs in crates/itest.
 #
-# To drain one: `cargo xtask coverage-check --list` names what is uncovered.
-# Both numbers are ZERO. They were one each, for a single fjo defect: `fjo
-# user token create` sent `"repositories": []` and Forgejo answered 400. That
-# was drained the only way a ratchet should be, by fixing the bug, and
-# live_user.rs now drives the token it creates. Every operation the harness
-# can reach and every porcelain leaf is driven live; a new one without a live
-# test fails here.
-RAW_BUDGET=0
-PORCELAIN_BUDGET=0
+# To drain one: `cargo xtask coverage-check --list` (`cargo xtask-gea ...` for
+# Gitea) names what is uncovered.
+case "$FORGE" in
+  forgejo)
+    # Both numbers are ZERO. They were one each, for a single fjo defect: `fjo
+    # user token create` sent `"repositories": []` and Forgejo answered 400. That
+    # was drained the only way a ratchet should be, by fixing the bug, and
+    # live_user.rs now drives the token it creates. Every operation the harness
+    # can reach and every porcelain leaf is driven live; a new one without a live
+    # test fails here.
+    RAW_BUDGET=0
+    PORCELAIN_BUDGET=0
+    ;;
+  gitea)
+    # Every porcelain leaf is driven live. The raw budget is the 5 operations the
+    # Gitea port has not yet written live tests for, all cheap and just unwritten:
+    # getCurrentToken, deleteCurrentToken, orgDeleteRepos,
+    # repoUpdateBranchProtectionPriories, userCheckUserBlock. (The Actions
+    # reruns/attempts/job and workflow reads that needed a run that actually
+    # executed are driven by crates/itest/gitea/tests/live_ci.rs against the
+    # harness's real runner.)
+    #
+    # This budget drains to zero by writing those tests, never by raising it.
+    RAW_BUDGET=5
+    PORCELAIN_BUDGET=0
+    ;;
+esac
 # Start from an empty directory. A journal is named after the pid that wrote
 # it, so stale ones from an earlier run would ACCUMULATE rather than be
 # overwritten -- and a stale contract journal would keep crediting an operation
 # that a spec bump has since removed. `xtask itest` clears only `live-*` (it
 # must not delete the hermetic half's output), so the full wipe belongs here.
-rm -rf target/fjo-coverage
+rm -rf "target/$TOOL-coverage"
 # The hermetic half first -- it writes the porcelain inventory and the contract
-# journal that the ratchet reads, and it needs no Docker.
-FJO_COVERAGE_DIR="$PWD/target/fjo-coverage" cargo test --locked -p fjo \
+# journal that the ratchet reads, and it needs no Docker. The variable is
+# FJO_COVERAGE_DIR or GEA_COVERAGE_DIR, hence `env`.
+env "${TOOL_UPPER}_COVERAGE_DIR=$PWD/target/$TOOL-coverage" cargo test --locked -p "$TOOL" \
   --test porcelain_inventory --test raw_contract
 # Then the live half, which records what it drove.
-cargo xtask itest
-cargo xtask coverage-check --raw-budget "$RAW_BUDGET" --porcelain-budget "$PORCELAIN_BUDGET"
+cargo "$XTASK" itest
+cargo "$XTASK" coverage-check --raw-budget "$RAW_BUDGET" --porcelain-budget "$PORCELAIN_BUDGET"
 '''
 
 [tasks.ratchets]
-description = "Every ratchet gate, in one go"
+description = "Every ratchet gate, in one go, for both tools"
 # coverage-check is deliberately NOT here: it needs Docker, and `mise run
 # ratchets` is the fast text-scan gate a developer runs constantly. CI runs it
 # as part of the integration job instead.
 depends = ["panic-check", "exit-check", "support-check", "zero-check", "complexity-check"]
 
 [tasks.ci]
-description = "The full local gate, in CI's order: format, ratchets, lint, build, test, drift, docs, audit, budgets"
+description = "The full local gate for both tools, in CI's order: format, ratchets, lint, build, test, drift, docs, audit, budgets"
 # Sequential `mise run` steps rather than `depends`, which mise would schedule in
 # parallel: every one of these is a cargo invocation and they would spend the run
 # queueing on the package-cache lock anyway. Ordered cheapest-and-loudest first,
@@ -563,16 +673,21 @@ run = [
   "mise run build",
   "mise run test",
   "mise run test-doc",
-  "mise run codegen-check",
+  # The per-forge gates, once each. Everything above and `docs`/`deny` below is
+  # workspace-wide and already covered both tools in a single run.
+  "FORGE=forgejo mise run codegen-check",
+  "FORGE=gitea mise run codegen-check",
   "mise run docs",
   "mise run deny",
-  "mise run budget-check",
+  "FORGE=forgejo mise run budget-check",
+  "FORGE=gitea mise run budget-check",
 ]
 
 # ---------------------------------------------------------------------------
 # Distribution
 # ---------------------------------------------------------------------------
-# release.yaml drives these instead of calling cargo itself. It previously called
+# release.yaml (fjo) and release-gea.yaml (gea, with FORGE=gitea) drive these instead
+# of calling cargo itself. It previously called
 # cargo directly, arguing that a release is "plain cargo build" and that adding
 # mise would put a third name on the 1.98.1 pin. But .mise/config.toml already
 # pins 1.98.1 alongside rust-toolchain.toml, so mise was never a third name -- and
@@ -581,7 +696,7 @@ run = [
 # both places.
 
 [tasks.dist-build]
-description = "Release-build one distribution target (TARGET=<rustc triple>)"
+description = "Release-build one distribution target (TARGET=<rustc triple>, FORGE=forgejo|gitea)"
 # bash, not the platform default. mise runs a task body in the OS's default
 # shell, which on Windows is cmd.exe -- where `set -eu` parses as "print the
 # variable -eu" and the task dies with "Environment variable -eu not defined".
@@ -592,6 +707,7 @@ description = "Release-build one distribution target (TARGET=<rustc triple>)"
 shell = "bash -c"
 run = '''
 set -eu
+. .mise/forge.sh
 : "${TARGET:?set TARGET to a rustc target triple, e.g. x86_64-unknown-linux-musl}"
 
 rustup target add "$TARGET"
@@ -627,17 +743,18 @@ case "$TARGET" in
     ;;
 esac
 
-cargo build --release --locked -p fjo --target "$TARGET"
+cargo build --release --locked -p "$TOOL" --target "$TARGET"
 '''
 
 [tasks.dist-verify]
-description = "Assert a built dist artifact is linked the way its target promises (TARGET=<triple>)"
+description = "Assert a built dist artifact is linked the way its target promises (TARGET=<triple>, FORGE=forgejo|gitea)"
 # See tasks.dist-build for why this is not the platform default shell.
 shell = "bash -c"
 run = '''
 set -eu
+. .mise/forge.sh
 : "${TARGET:?set TARGET to a rustc target triple}"
-bin="target/$TARGET/release/fjo"
+bin="target/$TARGET/release/$TOOL"
 [ -f "$bin" ] || { echo "error: $bin not found; run dist-build first" >&2; exit 1; }
 
 case "$TARGET" in
@@ -661,11 +778,12 @@ esac
 '''
 
 [tasks.glibc-floor-check]
-description = "Ratchet gate: fail if a gnu dist build requires a newer glibc than the floor"
+description = "Ratchet gate: fail if a gnu dist build requires a newer glibc than the floor (TARGET=<triple>, FORGE=forgejo|gitea)"
 # See tasks.dist-build for why this is not the platform default shell.
 shell = "bash -c"
 run = '''
 set -eu
+. .mise/forge.sh
 : "${TARGET:?set TARGET to a rustc target triple}"
 
 # RATCHET: the floor is a distribution promise, not a preference.
@@ -690,8 +808,8 @@ set -eu
 # Lowering this is therefore not possible today. Raising it by accident is, and
 # that is what this gate is for.
 #
-# install.sh hardcodes the same two numbers to decide gnu vs musl. They must move
-# together or the installer will hand gnu binaries to hosts that cannot run them.
+# install.sh and gea/install.sh hardcode the same two numbers to decide gnu vs musl.
+# They must move together or the installer will hand gnu binaries to hosts that cannot run them.
 FLOOR_MAJOR=2
 FLOOR_MINOR=35
 
@@ -700,7 +818,7 @@ case "$TARGET" in
   *) echo "glibc-floor-check: $TARGET is not a gnu target, nothing to check"; exit 0 ;;
 esac
 
-bin="target/$TARGET/release/fjo"
+bin="target/$TARGET/release/$TOOL"
 [ -f "$bin" ] || { echo "error: $bin not found; run dist-build first" >&2; exit 1; }
 
 highest=$(objdump -T "$bin" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -V -u | tail -1)
@@ -712,17 +830,18 @@ echo "glibc-floor-check: $bin requires at most $highest (floor ${FLOOR_MAJOR}.${
 if [ "$maj" -gt "$FLOOR_MAJOR" ] || { [ "$maj" -eq "$FLOOR_MAJOR" ] && [ "$min" -gt "$FLOOR_MINOR" ]; }; then
   echo "error: $bin requires $highest, above the ${FLOOR_MAJOR}.${FLOOR_MINOR} floor." >&2
   echo "       The build runner's glibc is newer than the floor this project promises." >&2
-  echo "       Build on an older runner, or raise the floor here AND in install.sh." >&2
+  echo "       Build on an older runner, or raise the floor here AND in both install.sh files." >&2
   exit 1
 fi
 '''
 
 [tasks.dist-completions]
-description = "Generate the shell completions bundled into every release archive"
+description = "Generate the shell completions bundled into every release archive (FORGE=forgejo|gitea)"
 # See tasks.dist-build for why this is not the platform default shell.
 shell = "bash -c"
 run = '''
 set -eu
+. .mise/forge.sh
 out="${OUT_DIR:-dist/completions}"
 mkdir -p "$out"
 # Generated once, not once per target: completions are plain text and identical
@@ -730,7 +849,7 @@ mkdir -p "$out"
 # the binary it just produced, which it could not do for x86_64-apple-darwin
 # (built on an arm64 runner) or for either musl target on a glibc runner.
 for shell in bash zsh fish powershell elvish; do
-  cargo run --locked -q -p fjo -- completion "$shell" > "$out/fjo.$shell"
+  cargo run --locked -q -p "$TOOL" -- completion "$shell" > "$out/$TOOL.$shell"
 done
 ls -la "$out"
 '''

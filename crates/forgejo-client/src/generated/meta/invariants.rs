@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// filename baked in here, so a version bump does not silently turn this test into a
 /// no-op — a missing file panics instead.
 fn spec_operation_ids() -> BTreeSet<String> {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec");
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/forgejo");
     let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
         .unwrap_or_else(|e| panic!("cannot read the vendored spec directory {dir}: {e}"))
         .map(|e| e.expect("directory entry").path())

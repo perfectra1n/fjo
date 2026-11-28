@@ -97,9 +97,9 @@ jobs:
             echo "::error::latest release tag '$latest' is not a vX.Y.Z tag"; exit 1
           fi
 
-          vendored="$(sed -n 's/^tag = "\(.*\)"$/\1/p' spec/lock.toml)"
+          vendored="$(sed -n 's/^tag = "\(.*\)"$/\1/p' spec/forgejo/lock.toml)"
           if [ -z "$vendored" ]; then
-            echo "::error::could not read tag from spec/lock.toml"; exit 1
+            echo "::error::could not read tag from spec/forgejo/lock.toml"; exit 1
           fi
 
           latest_major="${latest#v}"; latest_major="${latest_major%%.*}"
@@ -358,8 +358,8 @@ jobs:
           # behind tests the new spec against the old server.
           version="${TAG#v}"
           sed -i -E "/^pub const FORGEJO_IMAGE/ s|:[0-9]+\.[0-9]+\.[0-9]+\"|:${version}\"|" \
-            crates/fjo-itest/src/lib.rs
-          grep -n '^pub const FORGEJO_IMAGE' crates/fjo-itest/src/lib.rs
+            crates/itest/forgejo/src/lib.rs
+          grep -n '^pub const FORGEJO_IMAGE' crates/itest/forgejo/src/lib.rs
 
           # EXPECTED_VERSION only. The counts beside it are an independent oracle —
           # "if the numbers disagree, the loader is wrong, not the expectations" — so
@@ -371,8 +371,8 @@ jobs:
           # WITH verification is the proof, and the job fails if it does not agree.
           if [ "$DRIFT" = false ]; then
             sed -i -E "s/^(pub const EXPECTED_VERSION: &str = )\"[0-9.]+\";/\1\"${version}\";/" \
-              crates/xtask/src/stats.rs
-            grep -n '^pub const EXPECTED_VERSION' crates/xtask/src/stats.rs
+              crates/xtask/forgejo/src/stats.rs
+            grep -n '^pub const EXPECTED_VERSION' crates/xtask/forgejo/src/stats.rs
             cargo xtask spec-stats > stats.txt 2>&1
           else
             cargo xtask spec-stats --no-verify > stats.txt 2>&1 || true
@@ -422,8 +422,8 @@ jobs:
               echo ">"
               echo "> That makes this a version-only bump, and this is the whole of it:"
               echo ">"
-              echo "> - \`spec/lock.toml\`, the canonical spec's file name, and its sha256 — which moves because \`info.version\` is inside the hashed bytes."
-              echo "> - Two lines of ordinary source: \`FORGEJO_IMAGE\` in \`crates/fjo-itest/src/lib.rs\` and \`EXPECTED_VERSION\` in \`crates/xtask/src/stats.rs\`."
+              echo "> - \`spec/forgejo/lock.toml\`, the canonical spec's file name, and its sha256 — which moves because \`info.version\` is inside the hashed bytes."
+              echo "> - Two lines of ordinary source: \`FORGEJO_IMAGE\` in \`crates/itest/forgejo/src/lib.rs\` and \`EXPECTED_VERSION\` in \`crates/xtask/forgejo/src/stats.rs\`."
               echo "> - Every generated file, each changed by the same two header lines naming the spec it came from, and nothing else."
               echo ">"
               echo "> So expect a few hundred changed files with no substance in them. \`.gitattributes\` marks them \`-diff\` and \`linguist-generated\`, so GitHub collapses them and \`git diff\` calls them binary; \`git diff --text\` shows the two header lines."
@@ -433,19 +433,19 @@ jobs:
             echo
             if [ "$BREAKING" = true ]; then
               echo "> [!WARNING]"
-              echo "> \`cargo xtask codegen\` refused this spec because a command name moved or an endpoint disappeared. It was re-run with \`--accept-renames --accept-removals\`; the changelog-ready report is below. **Review \`spec/name-lock.toml\` before merging.**"
+              echo "> \`cargo xtask codegen\` refused this spec because a command name moved or an endpoint disappeared. It was re-run with \`--accept-renames --accept-removals\`; the changelog-ready report is below. **Review \`spec/forgejo/name-lock.toml\` before merging.**"
               echo
             fi
             echo "## Before merging"
             echo
             if [ "$DRIFT" = true ]; then
-              echo "- [ ] Update \`EXPECTED_VERSION\` and the counts in \`crates/xtask/src/stats.rs\` from the table below, then run \`cargo xtask spec-stats\` — it must pass. Those counts are the loader's independent self-test and are the one thing this workflow will not write for you."
+              echo "- [ ] Update \`EXPECTED_VERSION\` and the counts in \`crates/xtask/forgejo/src/stats.rs\` from the table below, then run \`cargo xtask spec-stats\` — it must pass. Those counts are the loader's independent self-test and are the one thing this workflow will not write for you."
               echo "- [ ] Read the diff under \`crates/\`: it is the API changelog for this release."
             else
-              echo "- [ ] Nothing to re-derive in \`crates/xtask/src/stats.rs\`. The API is unchanged, so every independently-verified count still holds; only \`EXPECTED_VERSION\` — the label saying which version they were verified against — moved, and this run already moved it. \`cargo xtask spec-stats\` passed **with** verification below; that is the proof, and the job fails if it does not."
+              echo "- [ ] Nothing to re-derive in \`crates/xtask/forgejo/src/stats.rs\`. The API is unchanged, so every independently-verified count still holds; only \`EXPECTED_VERSION\` — the label saying which version they were verified against — moved, and this run already moved it. \`cargo xtask spec-stats\` passed **with** verification below; that is the proof, and the job fails if it does not."
               echo "- [ ] Skim \`git diff -- crates/ ':!*/generated/*'\` — it should be empty apart from \`FORGEJO_IMAGE\` and \`EXPECTED_VERSION\`."
             fi
-            echo "- [ ] Confirm the \`Integration\` job booted \`codeberg.org/forgejo/forgejo:${TAG#v}\` (the constant in \`crates/fjo-itest/src/lib.rs\` was updated here)."
+            echo "- [ ] Confirm the \`Integration\` job booted \`codeberg.org/forgejo/forgejo:${TAG#v}\` (the constant in \`crates/itest/forgejo/src/lib.rs\` was updated here)."
             if [ "$BREAKING" = true ]; then
               echo "- [ ] Retitle this PR with a \`!\` (e.g. \`feat(spec)!: …\`) so release-please cuts a major, and copy the rename report into the changelog."
             fi
@@ -495,6 +495,6 @@ jobs:
             ${{ steps.regen.outputs.breaking == 'true' && 'breaking' || '' }}
           # Never leave the workflow's scratch files in the commit.
           add-paths: |
-            spec/
+            spec/forgejo/
             crates/
             Cargo.lock

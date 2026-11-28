@@ -6,9 +6,26 @@ name: Release Please
 # build anything — release.yaml still does that, and this workflow hands off to it
 # (see "Handing off" below).
 #
-# Two components live here: fjo at the repository root (tags vX.Y.Z) and gea under gea/
-# (tags gea-vX.Y.Z). Each gets its own release pull request (`separate-pull-requests`),
-# and the root package excludes gea/ so a gea commit never bumps fjo.
+# Two tools are released from here: fjo (tags vX.Y.Z, CHANGELOG.md) and gea (tags
+# gea-vX.Y.Z, gea/CHANGELOG.md). Each has its own release pull request.
+#
+# They are two release-please CONFIGURATIONS, not two packages in one, and that is
+# forced. Both tools are built from one Cargo workspace, so "which commits belong to
+# gea" is not a directory: it is crates/cli/gitea and crates/gitea-*, but also every
+# shared crate, the root Cargo.toml and the one Cargo.lock. release-please (17.6.0, the
+# version this action bundles) gives a non-root package only the commits that touch a
+# file under its own path, and has no option to add paths to it. The root package `.`
+# is the one that receives every commit, minus `exclude-paths`. So each tool is the
+# root package of its own config:
+#
+#   release-please-config.json      + .release-please-manifest.json      fjo
+#   release-please-config-gea.json  + .release-please-manifest-gea.json  gea
+#
+# and each config excludes the other forge's private directories. The result: a commit
+# under crates/cli/gitea releases only gea, one under crates/cli/forgejo only fjo, and a
+# shared crate or a dependency bump releases both. One imprecision is accepted:
+# `exclude-paths` matches directories, never single files, so a `fix:` that touches only
+# a root-level fjo file (install.sh, Dockerfile) is also counted for gea.
 #
 # release-type is `simple`, not `rust`, and that is deliberate. release-please's
 # Rust strategy calls CargoToml on the workspace root, which throws outright on a
@@ -18,14 +35,15 @@ name: Release Please
 # leaves every crate at its own version — the same arrangement kopiur uses.
 #
 # The one crate that must agree is fjo, because `fjo --version` prints its
-# CARGO_PKG_VERSION. release-please-config.json lists crates/fjo/Cargo.toml and
-# fjo's Cargo.lock entry under `extra-files`, so the release PR bumps both. Both
+# CARGO_PKG_VERSION. release-please-config.json lists crates/cli/forgejo/Cargo.toml
+# and fjo's Cargo.lock entry under `extra-files`, so the release PR bumps both (and
+# release-please-config-gea.json does the same for crates/cli/gitea and gea's entry). Both
 # are needed because every build runs with --locked. The Cargo.lock jsonpath
 # compares `@.name.value`, not `@.name`, because release-please's TOML parser
 # wraps every value as {start, end, value}. Without `.value` the filter matches
 # nothing and only logs a warning. The other crates keep their own versions, and
-# fjo's unit test `the_crate_version_is_the_release_version` fails a release PR
-# that forgets the bump.
+# each tool's unit test `the_crate_version_is_the_release_version` fails a release
+# PR that forgets the bump.
 
 on:
   push:
@@ -50,12 +68,48 @@ jobs:
       # Required by the handoff below: createWorkflowDispatch is an Actions write.
       actions: write
     steps:
-      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+      # Four runs of the action, and the order is load-bearing: both tools' releases
+      # first, then both tools' pull requests.
+      #
+      # Before it opens or updates any release pull request, release-please looks for a
+      # merged one that is still labelled `autorelease: pending` and, if it finds one,
+      # stops ("untagged, merged release PRs outstanding"). That check does not ask
+      # whose pull request it is. So if fjo's run did everything before gea's run had
+      # tagged a just-merged gea release, fjo's pull request would silently not be
+      # updated on that push. Tagging both first leaves nothing pending.
+      - name: Tag a merged fjo release
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         id: release
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+          skip-github-pull-request: true
+
+      - name: Tag a merged gea release
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        id: release_gea
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          config-file: release-please-config-gea.json
+          manifest-file: .release-please-manifest-gea.json
+          skip-github-pull-request: true
+
+      - name: Open or update the fjo release pull request
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          skip-github-release: true
+
+      - name: Open or update the gea release pull request
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          config-file: release-please-config-gea.json
+          manifest-file: .release-please-manifest-gea.json
+          skip-github-release: true
 
       # Handing off to release.yaml.
       #
@@ -88,11 +142,11 @@ jobs:
               ref: '${{ steps.release.outputs.tag_name }}',
             });
 
-      # gea (the Gitea CLI, a nested workspace under gea/) is the second release-please
-      # component. Its outputs are prefixed with the package path, its tag is gea-vX.Y.Z,
-      # and it has its own build workflow. Same hand-off, same reason as above.
+      # gea (the Gitea CLI) has its own release-please run above, so its outputs are on
+      # that step. Its tag is gea-vX.Y.Z and it has its own build workflow. Same
+      # hand-off, same reason as above.
       - name: Trigger the gea release build
-        if: ${{ steps.release.outputs['gea--release_created'] }}
+        if: ${{ steps.release_gea.outputs.release_created }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
@@ -100,7 +154,7 @@ jobs:
               owner: context.repo.owner,
               repo: context.repo.repo,
               workflow_id: 'release-gea.yaml',
-              ref: '${{ steps.release.outputs['gea--tag_name'] }}',
+              ref: '${{ steps.release_gea.outputs.tag_name }}',
             });
 
       # GitHub marks a newly created release "Latest" unless told otherwise, and
@@ -110,7 +164,7 @@ jobs:
       # no longer depend on this; it protects copies of the old install.sh.
       - name: Keep "Latest" on the newest fjo release
         # always(): this must still run if the dispatch above failed.
-        if: ${{ always() && steps.release.outputs['gea--release_created'] }}
+        if: ${{ always() && steps.release_gea.outputs.release_created }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}

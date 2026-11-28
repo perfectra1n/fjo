@@ -1,13 +1,22 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/forgejo-core",
+    # Forgejo (`fjo`)
+    "crates/forge-core/forgejo",
     "crates/forgejo-model",
     "crates/forgejo-client",
-    "crates/fjo-raw",
-    "crates/fjo",
-    "crates/fjo-itest",
-    "crates/xtask",
+    "crates/forge-raw/forgejo",
+    "crates/cli/forgejo",
+    "crates/itest/forgejo",
+    "crates/xtask/forgejo",
+    # Gitea (`gea`)
+    "crates/forge-core/gitea",
+    "crates/gitea-model",
+    "crates/gitea-client",
+    "crates/forge-raw/gitea",
+    "crates/cli/gitea",
+    "crates/itest/gitea",
+    "crates/xtask/gitea",
 ]
 
 [workspace.package]
@@ -19,10 +28,14 @@ authors = ["perf3ct"]
 
 [workspace.dependencies]
 # --- internal ---
-forgejo-core = { version = "0.1.0", path = "crates/forgejo-core" }
+forgejo-core = { version = "0.1.0", path = "crates/forge-core/forgejo" }
 forgejo-model = { version = "0.1.0", path = "crates/forgejo-model" }
 forgejo-client = { version = "0.1.0", path = "crates/forgejo-client" }
-fjo-raw = { version = "0.1.0", path = "crates/fjo-raw" }
+fjo-raw = { version = "0.1.0", path = "crates/forge-raw/forgejo" }
+gitea-core = { version = "0.1.0", path = "crates/forge-core/gitea" }
+gitea-model = { version = "0.1.0", path = "crates/gitea-model" }
+gitea-client = { version = "0.1.0", path = "crates/gitea-client" }
+gea-raw = { version = "0.1.0", path = "crates/forge-raw/gitea" }
 
 # --- serde / data ---
 serde = { version = "1", features = ["derive"] }
@@ -103,7 +116,7 @@ heck = "0.5"
 
 # --- dev / test ---
 # Pinned exactly: the itest harness depends on how `get_host()` resolves the daemon address
-# (see crates/fjo-itest/src/lib.rs), which is behaviour, not API, and a minor bump could
+# (see crates/itest/*/src/lib.rs), which is behaviour, not API, and a minor bump could
 # change it without changing the signature. `blocking` provides the synchronous `Container`
 # the harness uses; the `http_wait` feature is deliberately off — our own probe loop reports
 # *why* a health check failed, which `HttpWaitStrategy` does not.
@@ -117,6 +130,12 @@ tempfile = "3"
 debug = false
 
 [profile.dev.package.forgejo-client]
+debug = false
+
+[profile.dev.package.gitea-model]
+debug = false
+
+[profile.dev.package.gitea-client]
 debug = false
 
 # Every setting here was measured against `mise run budget-check`'s three numbers, not

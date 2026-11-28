@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Source-scanning primitives for the fjo ratchets (`mise run panic-check` etc.).
+"""Source-scanning primitives for the fjo and gea ratchets (`mise run panic-check` etc.).
 
-This is the fjo analogue of kopiur's `crates/xtask/src/scan.rs`, and it makes the
+This is the analogue of kopiur's `crates/xtask/src/scan.rs`, and it makes the
 same trade deliberately: it reads the workspace's `.rs` files as *text* and never
 parses Rust. A parser is a dependency, a build-time cost, and a new way for a gate
 to fail on valid source. Text scanning can only ever be conservative, which is the
@@ -18,6 +18,15 @@ Three scrubbing passes, matching scan.rs:
                       fixtures do not count as shipping code.
   sources()        -- the `.rs` walker, excluding `generated/` and `tests/`.
 
+One workspace, two tools. Every check answers its question about ONE forge's
+tree -- the source that tool is compiled from -- selected with `--forge
+forgejo|gitea` (or the FORGE environment variable; default forgejo). That tree is
+the forge's private directories plus every shared one (see `walk`), and a
+`#[cfg(feature = "<the other forge>")]` item inside a shared file is stripped the
+way `#[cfg(test)]` is. So a shared file counts once PER TOOL, each tool keeps its
+own budget, and moving a file from the two private trees into the shared one
+changes neither number. docs/ratchets.md has the reasoning.
+
 Run any check with `--list` to print the offending file:line rows instead of just
 the count; that is how you drain one.
 
@@ -33,15 +42,58 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CRATES = os.path.join(ROOT, "crates")
 
-# Crates that are test infrastructure rather than shipping code. `fjo-itest` is
-# `publish = false` and its `src/lib.rs` is, by its own doc comment, "Harness for
-# tests that run against a real Forgejo": it boots a container, bootstraps a
-# token and tears it down. An unwrap there fails a test loudly, which is the
-# behaviour you want — the same reason `tests/` directories are excluded. It is
-# named here rather than silently skipped so the carve-out is reviewable; only
-# the panic check honours it (see `check_panic`), because the other two checks
-# ask questions that are still meaningful about a harness.
-TEST_CRATES = ("fjo-itest",)
+FORGES = ("forgejo", "gitea")
+# The forge whose tree is being scanned. `main` sets it from `--forge` or $FORGE.
+FORGE = "forgejo"
+
+
+def other_forge() -> str:
+    return FORGES[1 - FORGES.index(FORGE)]
+
+
+# Crate directories that are test infrastructure rather than shipping code.
+# `crates/itest` holds `fjo-itest` and `gea-itest`, both `publish = false`, whose
+# `src/lib.rs` is, by its own doc comment, "Harness for tests that run against a
+# real Forgejo": it boots a container, bootstraps a token and tears it down. An
+# unwrap there fails a test loudly, which is the behaviour you want — the same
+# reason `tests/` directories are excluded. It is named here rather than silently
+# skipped so the carve-out is reviewable; only the panic check honours it (see
+# `check_panic`), because the other two checks ask questions that are still
+# meaningful about a harness.
+TEST_CRATES = ("itest",)
+
+
+def walk():
+    """`os.walk` over the selected forge's tree under crates/.
+
+    The layout this encodes:
+
+        crates/<forge>-model, crates/<forge>-client   one forge only
+        crates/<crate>/<forge>/                       one forge's package (its
+                                                      manifest, and its private
+                                                      source until the crate is
+                                                      shared)
+        crates/<crate>/src, crates/<crate>/tests      shared by both forges
+
+    Only the OTHER forge's private directories are pruned, so a shared
+    directory is walked for both forges. Callers may still edit `dirs` in place.
+    """
+    other = other_forge()
+    for base, dirs, files in os.walk(CRATES):
+        depth = 0 if base == CRATES else os.path.relpath(base, CRATES).count(os.sep) + 1
+        if depth == 0:
+            dirs[:] = [d for d in dirs if not d.startswith(other + "-")]
+        elif depth == 1:
+            dirs[:] = [d for d in dirs if d != other]
+        yield base, dirs, files
+
+
+def owned(*parts: str):
+    """Where `crates/cli/.../<parts>` can live for this forge: private, or shared."""
+    return (
+        os.path.join(CRATES, "cli", FORGE, *parts),
+        os.path.join(CRATES, "cli", *parts),
+    )
 
 
 # --- scrubbing -------------------------------------------------------------
@@ -132,20 +184,15 @@ def scrub(src: str, keep_quotes: bool = False) -> str:
     return "".join(out)
 
 
-def strip_cfg_test(src: str) -> str:
-    """Blank out `#[cfg(test)]`-annotated items by brace matching.
-
-    Line numbers survive, so a caller can still report file:line against the
-    original. `mod tests { ... }` without the attribute is left alone on purpose:
-    the attribute is the thing that means "not shipped".
-    """
+def _blank_items(src: str, spans) -> str:
+    """Blank the brace-delimited item following each `(start, end)` attribute span."""
     out = list(src)
-    for m in re.finditer(r"#\[cfg\(test\)\]", src):
-        i = src.find("{", m.end())
+    for start, end in spans:
+        i = src.find("{", end)
         if i < 0:
             continue
         # Nothing but an item header may sit between the attribute and the brace.
-        if "}" in src[m.end():i] or ";" in src[m.end():i]:
+        if "}" in src[end:i] or ";" in src[end:i]:
             continue
         depth, j = 0, i
         while j < len(src):
@@ -157,10 +204,54 @@ def strip_cfg_test(src: str) -> str:
                     j += 1
                     break
             j += 1
-        for k in range(m.start(), min(j, len(src))):
+        for k in range(start, min(j, len(src))):
             if out[k] != "\n":
                 out[k] = " "
     return "".join(out)
+
+
+def strip_cfg_test(src: str) -> str:
+    """Blank out `#[cfg(test)]`-annotated items by brace matching.
+
+    Line numbers survive, so a caller can still report file:line against the
+    original. `mod tests { ... }` without the attribute is left alone on purpose:
+    the attribute is the thing that means "not shipped".
+    """
+    return _blank_items(src, [m.span() for m in re.finditer(r"#\[cfg\(test\)\]", src)])
+
+
+def _other_forge_attrs(raw: str, scrubbed: str):
+    """Spans of the attributes that compile an item for the OTHER forge only.
+
+    `#[cfg(feature = "gitea")]` and `#[cfg(not(feature = "forgejo"))]` both mean
+    "not in the Forgejo build" (exactly one of the two features is ever on; each
+    shared crate's lib.rs has a `compile_error!` saying so).
+
+    The feature name is a string literal, which `scrub` blanks, so the attribute
+    is matched in the RAW text and then checked against the scrubbed text: if its
+    `#[` did not survive scrubbing, it was inside a comment or a string and is
+    prose. `scrub` preserves offsets, which is what makes the two comparable.
+    """
+    only = r'#\[cfg\(\s*feature\s*=\s*"%s"\s*\)\]' % other_forge()
+    unless = r'#\[cfg\(\s*not\(\s*feature\s*=\s*"%s"\s*\)\s*\)\]' % FORGE
+    return [
+        m.span()
+        for m in re.finditer("%s|%s" % (only, unless), raw)
+        if scrubbed.startswith("#[", m.start())
+    ]
+
+
+def strip_cfg_other_forge(raw: str, scrubbed: str) -> str:
+    """Blank out items compiled only for the other forge, in a shared file.
+
+    Same mechanism and the same limits as `strip_cfg_test`: an attribute on a
+    brace-delimited item (fn, impl, mod, a block, a match arm with a block). A
+    gated statement or expression without braces is left standing and therefore
+    counts for BOTH tools -- the one place this scan errs high rather than low.
+    That is the right side to err on for code that was deliberately forked by
+    forge: it stays visible in both budgets until it is given braces or removed.
+    """
+    return _blank_items(scrubbed, _other_forge_attrs(raw, scrubbed))
 
 
 def _cfg_test_modules():
@@ -174,16 +265,25 @@ def _cfg_test_modules():
     would, and drop the whole subtree.
     """
     decl = re.compile(r"#\[cfg\(test\)\]\s*(?:pub\s+)?mod\s+(\w+)\s*;")
+    # The same thing one level up: `#[cfg(feature = "gitea")] mod only_gitea;` in
+    # a shared file names a module the Forgejo build never compiles.
+    other_decl = re.compile(r"\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
     out = set()
-    for base, dirs, files in os.walk(CRATES):
+    for base, dirs, files in walk():
         dirs[:] = [d for d in dirs if d != "generated"]
         for f in files:
             if not f.endswith(".rs"):
                 continue
             path = os.path.join(base, f)
             with open(path, encoding="utf-8", errors="replace") as fh:
-                src = scrub(fh.read())
-            for name in decl.findall(src):
+                raw = fh.read()
+            src = scrub(raw)
+            names = decl.findall(src)
+            for _, end in _other_forge_attrs(raw, src):
+                m = other_decl.match(src, end)
+                if m:
+                    names.append(m.group(1))
+            for name in names:
                 owner = base if f in ("mod.rs", "lib.rs", "main.rs") else os.path.join(base, f[:-3])
                 out.add(os.path.join(owner, name + ".rs"))
                 out.add(os.path.join(owner, name))
@@ -191,7 +291,7 @@ def _cfg_test_modules():
 
 
 def sources(skip_tests_dirs: bool = True, skip_test_crates: bool = False):
-    """Every `.rs` file under crates/, minus generated output and test trees.
+    """Every `.rs` file in the selected forge's tree, minus generated output and test trees.
 
     `generated/` is excluded because it is machine-written: a ratchet over it
     would be a ratchet over the code generator's taste, and the drift guard
@@ -201,7 +301,7 @@ def sources(skip_tests_dirs: bool = True, skip_test_crates: bool = False):
     """
     cfg_test = _cfg_test_modules()
     excluded = tuple(os.path.join(CRATES, c) + os.sep for c in TEST_CRATES)
-    for base, dirs, files in os.walk(CRATES):
+    for base, dirs, files in walk():
         if skip_test_crates and (base + os.sep).startswith(excluded):
             dirs[:] = []
             continue
@@ -227,8 +327,8 @@ def rel(path: str) -> str:
 
 def read(path: str, cfg_test: bool = True, keep_quotes: bool = False) -> str:
     with open(path, encoding="utf-8", errors="replace") as fh:
-        src = fh.read()
-    src = scrub(src, keep_quotes=keep_quotes)
+        raw = fh.read()
+    src = strip_cfg_other_forge(raw, scrub(raw, keep_quotes=keep_quotes))
     if cfg_test:
         src = strip_cfg_test(src)
     return src
@@ -252,10 +352,10 @@ def check_panic():
 
 def check_exit():
     """Count `std::process::exit` calls outside the one place that owns them."""
-    owner = os.path.join(CRATES, "fjo", "src", "main.rs")
+    owner = owned("src", "main.rs")
     hits = []
     for path in sources():
-        if os.path.abspath(path) == owner:
+        if os.path.abspath(path) in owner:
             continue
         src = read(path)
         for lineno, line in enumerate(src.splitlines(), 1):
@@ -266,7 +366,7 @@ def check_exit():
 
 def check_support():
     """Count files outside cmd/admin/ that import the admin group's support module."""
-    admin = os.path.join(CRATES, "fjo", "src", "cmd", "admin") + os.sep
+    admin = tuple(p + os.sep for p in owned("src", "cmd", "admin"))
     hits = []
     for path in sources(skip_tests_dirs=False):
         if os.path.abspath(path).startswith(admin):
@@ -348,14 +448,14 @@ def request_body_fields():
     * the HAND-WRITTEN patch bodies qualify too -- `IssuePatch`, `LabelPatch`,
       `MilestonePatch`, `ReleasePatch` in `cmd/issue/shared.rs` are sparse PATCH
       bodies with the identical contract, and they are where the overwrite bug
-      would hurt most. Scoping to `forgejo-model/src/generated/` would have left
+      would hurt most. Scoping to `<forge>-model/src/generated/` would have left
       them uncovered.
     """
     out = {}
     # Its own walk, not `sources()`: that one skips `generated/`, which is
     # correct for call sites and exactly wrong here -- the generated models are
     # most of what defines the contract.
-    for base, dirs, files in os.walk(CRATES):
+    for base, dirs, files in walk():
         dirs[:] = sorted(dirs)
         for f in sorted(files):
             if not f.endswith(".rs"):
@@ -892,10 +992,23 @@ def selftest() -> int:
 
 
 def main(argv):
+    global FORGE
+    argv = list(argv)
+    FORGE = os.environ.get("FORGE") or FORGE
+    if "--forge" in argv:
+        i = argv.index("--forge")
+        FORGE = argv[i + 1] if i + 1 < len(argv) else ""
+        del argv[i:i + 2]
+    if FORGE not in FORGES:
+        sys.stderr.write("scan.py: FORGE must be one of %s, not %r\n" % ("|".join(FORGES), FORGE))
+        return 2
     if len(argv) > 1 and argv[1] == "selftest":
         return selftest()
     if len(argv) < 2 or argv[1] not in CHECKS:
-        sys.stderr.write("usage: scan.py {%s|selftest} [--list]\n" % "|".join(CHECKS))
+        sys.stderr.write(
+            "usage: scan.py {%s|selftest} [--forge %s] [--list]\n"
+            % ("|".join(CHECKS), "|".join(FORGES))
+        )
         return 2
     hits = CHECKS[argv[1]]()
     if "--list" in argv[2:]:
