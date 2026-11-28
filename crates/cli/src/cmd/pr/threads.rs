@@ -56,6 +56,7 @@ use clap::Args as ClapArgs;
 use forge_client::Api;
 #[cfg(feature = "forgejo")]
 use forge_core::http::Method;
+use forge_core::identity::TOOL;
 use forge_core::types::RepoSlug;
 use forge_core::types::ids::{CommentId, IssueIndex};
 #[cfg(feature = "forgejo")]
@@ -580,7 +581,7 @@ pub(crate) fn targets(
     }
     if refs.is_empty() {
         return Err(support::usage(format!(
-            "name the comment with {flag}, or pass a comment URL; `gea pr threads` lists the ids"
+            "name the comment with {flag}, or pass a comment URL; `{TOOL} pr threads` lists the ids"
         )));
     }
 
@@ -769,6 +770,21 @@ mod tests {
         assert_eq!((pr, ids(&refs)), (None, vec![123]));
         let e = targets(Some("42"), &[], "--to").unwrap_err();
         assert!(e.to_string().contains("--to"), "{e}");
+    }
+
+    /// Bug this prevents: `fjo pr reply` telling its user to run `gea pr threads`. The hint
+    /// names the tool that printed it, and the names are spelled out here so the test does not
+    /// simply repeat the code.
+    #[test]
+    fn the_missing_comment_hint_names_the_running_tool() {
+        let hint = targets(Some("42"), &[], "--to").unwrap_err().to_string();
+        let (own, other) = if cfg!(feature = "forgejo") {
+            ("`fjo pr threads`", "gea pr threads")
+        } else {
+            ("`gea pr threads`", "fjo pr threads")
+        };
+        assert!(hint.contains(own), "{hint}");
+        assert!(!hint.contains(other), "{hint}");
     }
 
     /// A pasted comment URL is both arguments at once, in either slot.
