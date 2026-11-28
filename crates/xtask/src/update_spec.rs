@@ -47,7 +47,7 @@ use std::process::Command;
 use serde_json::Value;
 
 use crate::Result;
-use crate::forge::{FORGE, FORGE_LOWER, XTASK, XTASK_SRC};
+use crate::forge::{FORGE, FORGE_LOWER, STATS_PATH, XTASK};
 use crate::spec::{self, EXAMPLE_TAG, Lock, sha256_hex};
 
 /// The template's placeholder for the instance's version, as a literal.
@@ -170,7 +170,7 @@ pub fn run(root: &Path, version: &str, dry_run: bool, verify: bool) -> Result<()
         // by design until a human re-derives them. The spec-drift workflow passes
         // --no-verify to get the files written and leaves that step in the PR checklist;
         // the counts it printed above are the input to it.
-        eprintln!("note: --no-verify given; update the expected counts in {XTASK_SRC}/stats.rs");
+        eprintln!("note: --no-verify given; update the expected counts in {STATS_PATH}");
         return Ok(());
     }
     stats.verify(&bare)

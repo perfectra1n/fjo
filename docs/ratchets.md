@@ -24,6 +24,7 @@ What a forge's count is taken over is **the source that forge's tool is compiled
 crates/<forge>-model, crates/<forge>-client    that forge only (generated)
 crates/<crate>/src, crates/<crate>/tests       shared: compiled into both tools
 crates/<crate>/<forge>/Cargo.toml              the package manifest; no source
+crates/<crate>/src/<forge>/                    that forge only: the values a spec bump edits
 ```
 
 `forge-core`, `forge-raw`, `cli`, `xtask` and `itest` are shared, which is all of the hand-written code.

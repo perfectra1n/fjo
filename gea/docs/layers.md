@@ -17,7 +17,7 @@ Layers 1 and 2 are complete by construction, over the surface the vendored spec 
 
 This is the story for layers 1 through 3 — everything downstream of the generator. Layer 0 has no generator to be downstream of; its own coverage story is next.
 
-The generator (`cargo xtask codegen`) reads `spec/gitea/gitea-v28.1.0.json` — a canonicalized, key-sorted copy of Gitea's Swagger 2.0 document, vendored at git tag `v28.1.0` — and emits four things:
+The generator (`cargo xtask codegen`) reads `spec/gitea/gitea-v28.4.0.json` — a canonicalized, key-sorted copy of Gitea's Swagger 2.0 document, vendored at git tag `v28.4.0` — and emits four things:
 
 | Emitter | Output | Feeds |
 | --- | --- | --- |
@@ -40,7 +40,7 @@ Projects — the per-repository and per-organisation kanban boards — are what 
 
 This is a difference in kind, not degree, and it should be said plainly rather than softened: layers 1 through 3 are pinned to the vendored spec — the JSON file this repository vendors and diffs on every bump, named above. Layer 0 is pinned to Gitea's *source* at the same tag — undocumented, unversioned web routes that no spec describes and that Gitea is free to change in any release, including a patch release, without telling anyone. There is nothing to diff.
 
-That pin is nevertheless enforced, which is what makes it acceptable rather than reckless: the live integration suite boots `docker.io/gitea/gitea:28.1.0`, the same version this layer is written against, so a Gitea release that changes a route or a template this layer reads turns the suite red before it reaches a user. This is the same mechanism in spirit as `ops_is_a_bijection_with_the_specs_operation_ids` enforcing the spec for layer 2 — coverage and correctness are test failures here too, not judgement calls — and the `coverage-check` ratchet refuses a new porcelain leaf that was never actually driven against a real server.
+That pin is nevertheless enforced, which is what makes it acceptable rather than reckless: the live integration suite boots `docker.io/gitea/gitea:28.4.0`, the version of the vendored spec (this layer was written against 28.1.0), so a Gitea release that changes a route or a template this layer reads turns the suite red before it reaches a user. This is the same mechanism in spirit as `ops_is_a_bijection_with_the_specs_operation_ids` enforcing the spec for layer 2 — coverage and correctness are test failures here too, not judgement calls — and the `coverage-check` ratchet refuses a new porcelain leaf that was never actually driven against a real server.
 
 ```bash
 gea web POST AtvikSecurity/VulnCorp/projects/3/12/move --input cards.json

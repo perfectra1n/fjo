@@ -2,7 +2,7 @@
 name = "gitea-client"
 version = "0.1.0"
 description = "Complete Gitea API client, generated from the Gitea OpenAPI specification"
-keywords = ["gitea", "gitea", "api", "client", "sdk"]
+keywords = ["gitea", "api", "client", "sdk"]
 categories = ["api-bindings"]
 edition.workspace = true
 rust-version.workspace = true
