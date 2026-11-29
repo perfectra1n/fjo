@@ -48,10 +48,6 @@
 
 * **codegen:** regenerate headers for the moved spec and generator ([10a8227](https://github.com/perfectra1n/fjo/commit/10a8227d08d19c9884db6a7513974c246b921cb2))
 * **gea:** verify loader counts against Gitea v28.4.0 ([5b6dd31](https://github.com/perfectra1n/fjo/commit/5b6dd315204e2c2096bbc3b1bd61d84b161731ea))
-* **release:** 0.3.2 ([5c4667f](https://github.com/perfectra1n/fjo/commit/5c4667f42dd0f62cbc28ab80a229ccf168fac736))
-* **release:** 0.3.2 ([22664b7](https://github.com/perfectra1n/fjo/commit/22664b7c5a73c1578c75582b39cf0aace62e8a25))
-* **spec:** bump vendored Forgejo spec to v17.0.2 (no API change) ([9375347](https://github.com/perfectra1n/fjo/commit/937534789fb818c10b5327b4547c532bbbc821fd))
-* **spec:** bump vendored Forgejo spec to v17.0.2 (no API change) ([3891a4f](https://github.com/perfectra1n/fjo/commit/3891a4f41b1f0219049fdcd81d8cb8ba4058f021))
 
 ## [0.2.3](https://github.com/perfectra1n/fjo/compare/gea-v0.2.2...gea-v0.2.3) (2026-11-27)
 
