@@ -1,5 +1,58 @@
 # Changelog
 
+## [0.2.4](https://github.com/perfectra1n/fjo/compare/gea-v0.2.3...gea-v0.2.4) (2026-11-29)
+
+
+### Features
+
+* **spec:** update Gitea API spec to v28.4.0 ([a4dca9e](https://github.com/perfectra1n/fjo/commit/a4dca9ea6df1de9d97881a023a32637068b5d2a6))
+* **spec:** update Gitea API spec to v28.4.0 ([dac0125](https://github.com/perfectra1n/fjo/commit/dac012546076d81eca62af42a21df16dac100862))
+
+
+### Bug Fixes
+
+* **cli:** name the running tool in the missing-comment hint ([fc572e3](https://github.com/perfectra1n/fjo/commit/fc572e30cdc26fa0ecf183e810d20c9fe00b11ef))
+* **ratchets:** keep shared code in view after a forge-gated parameter ([2904f13](https://github.com/perfectra1n/fjo/commit/2904f139afe8bc81fced2f5277d40c7788c3eb5b))
+* **release:** stop one tool's release from releasing the other ([31c0ac4](https://github.com/perfectra1n/fjo/commit/31c0ac4582232cef64f391c7d829b078b7d36615))
+
+
+### Code Refactoring
+
+* build fjo and gea from one Cargo workspace ([c440f6d](https://github.com/perfectra1n/fjo/commit/c440f6d60c2d87ae055e7a00655a1656eaf45bc5))
+* build fjo and gea from one shared source tree ([6cc89a2](https://github.com/perfectra1n/fjo/commit/6cc89a21869a4c6f9ee2b4bf46e279c7a5c9288d))
+* **cli,xtask:** build fjo and gea from one source tree ([7231c69](https://github.com/perfectra1n/fjo/commit/7231c69f428ba0f52cac1794a6a3b7372ee63650))
+* **cli:** build the ci commands for both forges from one source ([37ebc46](https://github.com/perfectra1n/fjo/commit/37ebc46d504e65a69b5b9ee77944956759dcf264))
+* **cli:** build the pr and issue commands for both forges from one source ([db88b49](https://github.com/perfectra1n/fjo/commit/db88b4955fd4f94a86cae95be3f40904b5820f09))
+* **cli:** share cmd modules nodeinfo through workflow between fjo and gea ([0c36927](https://github.com/perfectra1n/fjo/commit/0c3692713e1432825da1def6f1245f001d493988))
+* **cli:** share the a-m command modules between fjo and gea ([8209d8a](https://github.com/perfectra1n/fjo/commit/8209d8a8b0566b393a0d821ae1fb77e4550751d6))
+* **cli:** share the admin and support command sources between fjo and gea ([76a0320](https://github.com/perfectra1n/fjo/commit/76a0320b86ab1f6c91e82de1c479ac61d6812f04))
+* **cli:** share the auth, times, wiki and workflow command sources between fjo and gea ([d58d9d7](https://github.com/perfectra1n/fjo/commit/d58d9d7a819fc50ca4e928e272a1de19b5b31896))
+* **cli:** share the entry point, api, output and integration tests between fjo and gea ([1eb6123](https://github.com/perfectra1n/fjo/commit/1eb6123ee645142f11e425c1eecc2072ac6c301b))
+* **cli:** share the repo, project and quota command sources between fjo and gea ([e0dcc61](https://github.com/perfectra1n/fjo/commit/e0dcc617f9abf2f8d9028bff73a03748999f127f))
+* **core:** compile forge-core and forge-raw once per forge from one source ([e5f5a6f](https://github.com/perfectra1n/fjo/commit/e5f5a6f331b82cc07f2243ab03cf20b0384664cf))
+* **itest:** build fjo-itest and gea-itest from one source tree ([3843583](https://github.com/perfectra1n/fjo/commit/3843583987d6704b1bf9c29f5d6f39eb16383b54))
+* **itest:** converge the Forgejo and Gitea integration suites into one source ([895359a](https://github.com/perfectra1n/fjo/commit/895359a69bd3239db08d453c173e592385c373dd))
+* **spec:** keep what a spec bump edits in per-forge files ([288b651](https://github.com/perfectra1n/fjo/commit/288b651a6d35966c56e044246005c139f84c66c6))
+* **xtask:** one generator source for both forges ([21be096](https://github.com/perfectra1n/fjo/commit/21be096d972acc4d639af3e1ac9e77873c79822f))
+
+
+### Documentation
+
+* correct paths, versions and coverage numbers left stale ([3dafbe3](https://github.com/perfectra1n/fjo/commit/3dafbe31eec7761a12dbe64008627a43ff70e245))
+* describe the single source tree both tools are built from ([7252da1](https://github.com/perfectra1n/fjo/commit/7252da17414de653360f58ac1b6dea895ca3b88d))
+* name the vendored spec versions; drop a duplicated crate keyword ([bdad7c5](https://github.com/perfectra1n/fjo/commit/bdad7c550ace1eaaafad4286585948c7d5ffd801))
+* **spec:** point the live-coverage lists at the moved generator and harness ([2c8ce8f](https://github.com/perfectra1n/fjo/commit/2c8ce8f234e04eed106924cc231d6a56a1e7bfbe))
+
+
+### Miscellaneous Chores
+
+* **codegen:** regenerate headers for the moved spec and generator ([10a8227](https://github.com/perfectra1n/fjo/commit/10a8227d08d19c9884db6a7513974c246b921cb2))
+* **gea:** verify loader counts against Gitea v28.4.0 ([5b6dd31](https://github.com/perfectra1n/fjo/commit/5b6dd315204e2c2096bbc3b1bd61d84b161731ea))
+* **release:** 0.3.2 ([5c4667f](https://github.com/perfectra1n/fjo/commit/5c4667f42dd0f62cbc28ab80a229ccf168fac736))
+* **release:** 0.3.2 ([22664b7](https://github.com/perfectra1n/fjo/commit/22664b7c5a73c1578c75582b39cf0aace62e8a25))
+* **spec:** bump vendored Forgejo spec to v17.0.2 (no API change) ([9375347](https://github.com/perfectra1n/fjo/commit/937534789fb818c10b5327b4547c532bbbc821fd))
+* **spec:** bump vendored Forgejo spec to v17.0.2 (no API change) ([3891a4f](https://github.com/perfectra1n/fjo/commit/3891a4f41b1f0219049fdcd81d8cb8ba4058f021))
+
 ## [0.2.3](https://github.com/perfectra1n/fjo/compare/gea-v0.2.2...gea-v0.2.3) (2026-11-27)
 
 
