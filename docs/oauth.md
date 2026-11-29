@@ -68,7 +68,7 @@ Sessions are renewed automatically, five minutes before the access token lapses,
 
 ## What is tested, and what is not
 
-`crates/fjo-itest/tests/live_oauth.rs` drives the whole flow against a real Forgejo, including the consent click. A stand-in browser signs in, posts the grant, and fetches the redirect, so fjo's own PKCE, loopback listener, state check, token exchange and storage all run for real; the stored session is then spent on live API calls to prove Forgejo accepts it as `Bearer`.
+`crates/itest/tests/live_oauth.rs` drives the whole flow against a real Forgejo, including the consent click. A stand-in browser signs in, posts the grant, and fetches the redirect, so fjo's own PKCE, loopback listener, state check, token exchange and storage all run for real; the stored session is then spent on live API calls to prove Forgejo accepts it as `Bearer`.
 
 This needs no HTML parsing, which is why it is worth having. Forgejo 16.0.4's sign-in form carries no CSRF token, and neither does the grant form — every field the grant form submits is a value that was already in the authorize URL. So there is no markup dependency to rot.
 

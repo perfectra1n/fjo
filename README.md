@@ -2,7 +2,7 @@
 
 A command-line interface for [Forgejo](https://forgejo.org), with commands similar to `gh`.
 
-Use `fjo pr`, `fjo issue`, and `fjo repo` for common tasks. For other API operations, use `fjo raw` or `fjo api`. The generated `raw` commands cover all 512 operations in the bundled Forgejo 17.0.1 API specification, and every one that a single test instance can reach (502 of them) is driven against a real Forgejo by the integration suite.
+Use `fjo pr`, `fjo issue`, and `fjo repo` for common tasks. For other API operations, use `fjo raw` or `fjo api`. The generated `raw` commands cover all 512 operations in the bundled Forgejo 17.0.2 API specification, and every one that a single test instance can reach (502 of them) is driven against a real Forgejo by the integration suite.
 
 ## Install
 
@@ -74,9 +74,9 @@ Use `fjo --help` to list command groups, or add `--help` to any command.
 
 The contract plane checks that every generated command composes the request its metadata declares — method, path substitution, per-parameter encoding, query keys, body types. It runs in the ordinary test suite and needs no Docker.
 
-The live plane boots a throwaway Forgejo 17.0.1 and drives real lifecycles against it. It is the only thing that can show the server disagreeing with its own published specification, and it regularly does.
+The live plane boots a throwaway Forgejo 17.0.2 and drives real lifecycles against it. It is the only thing that can show the server disagreeing with its own published specification, and it regularly does.
 
-Ten operations are held unreachable in [`spec/live-coverage.toml`](spec/live-coverage.toml), each with a reason and what would unblock it: all ten are ActivityPub routes that need a second federating instance and HTTP-signed requests. No gap remains on either plane, and the coverage ratchet keeps it that way: a new command without a live test fails CI.
+Ten operations are held unreachable in [`spec/forgejo/live-coverage.toml`](spec/forgejo/live-coverage.toml), each with a reason and what would unblock it: all ten are ActivityPub routes that need a second federating instance and HTTP-signed requests. No gap remains on either plane, and the coverage ratchet keeps it that way: a new command without a live test fails CI.
 
 ```bash
 mise run test             # hermetic: contract plane included, no Docker
@@ -84,7 +84,7 @@ mise run itest            # the live plane (needs Docker)
 mise run coverage-check   # both, then the ratchet that prints the table above
 ```
 
-See [`crates/fjo-itest/tests/`](crates/fjo-itest/tests/) for the cases covered.
+See [`crates/itest/tests/`](crates/itest/tests/) for the cases covered.
 
 One known limitation: permission advice for `fjo api` infers the required token scope from the URL. It can differ from the scope recorded for the equivalent generated command.
 
@@ -231,13 +231,20 @@ mise run itest            # integration tests; requires Docker
 mise run ci               # all CI checks
 ```
 
+These build and check `fjo`. The workspace also builds `gea`: `test`, `test-doc` and `ci` cover both tools, and a task that is about one tool takes `FORGE=gitea` for gea (`FORGE=forgejo` is the default):
+
+```bash
+FORGE=gitea mise run build-release
+FORGE=gitea mise run codegen-check
+```
+
 `mise tasks` lists available tasks. To run Cargo directly:
 
 ```bash
-cargo build --release
+cargo build --release -p fjo
 cargo nextest run --workspace --locked
 cargo test --workspace --doc --locked
-cargo xtask codegen --check
+cargo xtask codegen --check       # `cargo xtask-gea` is the same generator built for Gitea
 cargo xtask itest
 ```
 
@@ -247,15 +254,28 @@ CI also checks code-quality counts, startup time, and binary size. When a count 
 
 ## Project layout
 
-| Crate | Contents |
-| --- | --- |
-| `forgejo-core` | HTTP, authentication, pagination, errors, configuration, and Git context |
-| `forgejo-model` | Generated API types and deserializers |
-| `forgejo-client` | Generated client methods and metadata |
-| `fjo-raw` | Generated-command CLI built from metadata |
-| `fjo` | CLI commands and output formatting |
-| `xtask` | Code generation and development tasks |
-| `fjo-itest` | Integration tests against Forgejo |
+`fjo` and [`gea`](gea/README.md) are built from one source tree. Each shared directory holds the source once and a package manifest per forge, so the same code is compiled as a Forgejo package and as a Gitea package.
+
+| Directory | Package for fjo | Package for gea | Contents |
+| --- | --- | --- | --- |
+| `crates/forge-core` | `forgejo-core` | `gitea-core` | HTTP, authentication, pagination, errors, configuration, and Git context |
+| `crates/forgejo-model`, `crates/gitea-model` | `forgejo-model` | `gitea-model` | Generated API types and deserializers |
+| `crates/forgejo-client`, `crates/gitea-client` | `forgejo-client` | `gitea-client` | Generated client methods and metadata |
+| `crates/forge-raw` | `fjo-raw` | `gea-raw` | Generated-command CLI built from metadata |
+| `crates/cli` | `fjo` | `gea` | CLI commands and output formatting |
+| `crates/xtask` | `xtask` | `xtask-gea` | Code generation and development tasks |
+| `crates/itest` | `fjo-itest` | `gea-itest` | Integration tests against a real server |
+
+```
+crates/cli/src/                 source for both tools
+crates/cli/tests/               integration tests for both tools
+crates/cli/forgejo/Cargo.toml   package fjo
+crates/cli/gitea/Cargo.toml     package gea
+spec/forgejo/  spec/gitea/      the vendored API descriptions
+gea/                            gea's README, changelog, installers, Dockerfile and docs
+```
+
+Code that differs between the forges is marked `#[cfg(feature = "forgejo")]` or `#[cfg(feature = "gitea")]`. The generated crates are the only code that exists once per forge. See [Contributing](CONTRIBUTING.md) for the rules.
 
 `forgejo-core`, `forgejo-model`, and `forgejo-client` can also be used as a Rust SDK.
 
@@ -271,7 +291,7 @@ CI also checks code-quality counts, startup time, and binary size. When a count 
 
 ## gea, for Gitea
 
-This repository is also the home of [`gea`](gea/README.md), the same kind of CLI for [Gitea](https://about.gitea.com). It is a separate tool: its own binary, its own releases (tagged `gea-vX.Y.Z`), its own installer and its own container image, `ghcr.io/perfectra1n/gea`. It lives in the `gea/` directory as a Cargo workspace of its own. Nothing about `fjo` changes because of it.
+This repository is also the home of [`gea`](gea/README.md), the same kind of CLI for [Gitea](https://about.gitea.com). It is a separate tool: its own binary, its own releases (tagged `gea-vX.Y.Z`), its own installer and its own container image, `ghcr.io/perfectra1n/gea`. The two are built from one Cargo workspace and one source tree; gea's README, installers and docs live in the `gea/` directory. Nothing about `fjo` changes because of it.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/perfectra1n/fjo/main/gea/install.sh | sh

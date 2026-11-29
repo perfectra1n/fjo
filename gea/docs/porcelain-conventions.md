@@ -26,7 +26,7 @@ If a command does none of these, leave it to `gea raw` and say so in the group's
 
 ## Addressing by title, not id
 
-`gea project` follows a convention `gea milestone` already set: **the user names things by title, never by numeric id.** Gitea's project routes are all `/projects/{id}/columns/{column_id}`, and nobody knows that a board called `Roadmap` is id 3 — the same reasoning that put `milestone_by_title` in `crates/gea/src/cmd/issue/shared.rs` and is written out in full in `crates/gea/src/cmd/milestone.rs`'s module doc.
+`gea project` follows a convention `gea milestone` already set: **the user names things by title, never by numeric id.** Gitea's project routes are all `/projects/{id}/columns/{column_id}`, and nobody knows that a board called `Roadmap` is id 3 — the same reasoning that put `milestone_by_title` in `crates/cli/src/cmd/issue/shared.rs` and is written out in full in `crates/cli/src/cmd/milestone.rs`'s module doc.
 
 The corollary `gea milestone` established holds here too: an **ambiguous** title is refused, not guessed. Gitea does not require titles to be unique — real testing found two milestones called `1.0` on the same repository — and `gea milestone` answers that by listing the colliding ids and telling the user to rename or delete one; it will not guess which was meant. `gea project` lists the matches the same way, and adds the one thing `gea milestone` does not have: `--id` is accepted as a single escape hatch, so an ambiguous project or column can be pinned to one of the ids the error just listed instead of requiring a rename.
 
@@ -36,7 +36,7 @@ Inherited from `GlobalOpts`; **do not redeclare them**:
 
 `-R/--repo`, `--host`, `--login`, `--json`, `--jq`, `--template`, `--color`, `--sudo`, `--otp`, `--debug`, `--paginate`, `--limit`, `--output`, `--force`, `--no-retry`, `--max-retries`, `--insecure-skip-tls-verify`.
 
-This is not a style rule. **clap answers a duplicate long name with a panic, not an error**, so a command redeclaring one of these crashes on an ordinary command line instead of printing usage. Pick a different name: `repo edit --as-template` and `repo create --from-template` both exist for exactly this reason, and [gh-differences.md](gh-differences.md) records why. Do not reach for clap's `global` suppression instead — it is tree-wide, so one command suppressing `--limit` deletes the global `--limit` everywhere else in the tool. `crates/gea/tests/porcelain_cli.rs` walks the whole tree through clap's own consistency checks and is what catches this.
+This is not a style rule. **clap answers a duplicate long name with a panic, not an error**, so a command redeclaring one of these crashes on an ordinary command line instead of printing usage. Pick a different name: `repo edit --as-template` and `repo create --from-template` both exist for exactly this reason, and [gh-differences.md](gh-differences.md) records why. Do not reach for clap's `global` suppression instead — it is tree-wide, so one command suppressing `--limit` deletes the global `--limit` everywhere else in the tool. `crates/cli/tests/porcelain_cli.rs` walks the whole tree through clap's own consistency checks and is what catches this.
 
 ## Flags with fixed meanings
 
@@ -100,7 +100,7 @@ Per command, at minimum:
 
 - A `FakeTransport` unit test for the request it builds — method, path, query, body.
 - An `insta` snapshot of human output, and one of `--json` output.
-- An integration test in `crates/gea-itest` for anything with more than one API call.
+- An integration test in `crates/itest/tests` for anything with more than one API call.
 - A test naming any bug the command's logic exists to prevent.
 
 Golden rule for test names: `merges_with_squash_when_asked`, not `test_merge_2`.

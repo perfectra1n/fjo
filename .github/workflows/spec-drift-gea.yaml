@@ -33,14 +33,15 @@ name: Spec drift (gea)
 # A tag whose spec is byte-identical to the vendored one is still a bump: lock.toml, the
 # canonical file name and the itest image all carry the version. That pull request is
 # labelled version-only, because otherwise its ~250-file diff — every generated file's
-# `@generated ... from spec/gitea-X.Y.Z.json` header line, and nothing else — reads as
+# `@generated ... from spec/gitea/gitea-vX.Y.Z.json` header line, and nothing else — reads as
 # a large API change when no type, field or command moved.
 #
-# Both use `cargo xtask spec-diff`, whose exit status is the branch point: 0 is
+# Both use `cargo xtask-gea spec-diff`, whose exit status is the branch point: 0 is
 # "identical", 3 is "drift", anything else is a real failure and fails the job.
 #
-# The `mise run` steps follow ci-gea.yaml's rule: commands live in .mise/config.toml,
-# so `mise run spec-diff -- --branch main` on a laptop is the same invocation.
+# The `mise run` steps follow ci.yaml's rule: commands live in .mise/config.toml,
+# so `FORGE=gitea mise run spec-diff -- --branch main` on a laptop is the same
+# invocation. FORGE is set once, for the whole workflow, in `env` below.
 #
 # Tokens. Everything below works with GITHUB_TOKEN, with one well-known catch:
 # GitHub does not start workflows for a pull request GITHUB_TOKEN created, so the
@@ -65,13 +66,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
-
-# gea is a nested Cargo workspace under gea/ in this repository, so every `run:` step
-# starts there. Action inputs (`path:`, `context:`) are NOT affected by this default and
-# are written out with the gea/ prefix where they appear.
-defaults:
-  run:
-    working-directory: gea
+  # Every `mise run` below is a per-forge task shared with spec-drift.yaml; this is what
+  # points them at Gitea (see .mise/forge.sh). Direct generator calls use `cargo xtask-gea`.
+  FORGE: gitea
 
 jobs:
   resolve:
@@ -106,9 +103,9 @@ jobs:
             echo "::error::latest release tag '$latest' is not a vX.Y.Z tag"; exit 1
           fi
 
-          vendored="$(sed -n 's/^tag = "\(.*\)"$/\1/p' spec/lock.toml)"
+          vendored="$(sed -n 's/^tag = "\(.*\)"$/\1/p' spec/gitea/lock.toml)"
           if [ -z "$vendored" ]; then
-            echo "::error::could not read tag from spec/lock.toml"; exit 1
+            echo "::error::could not read tag from spec/gitea/lock.toml"; exit 1
           fi
 
           newest="$(printf '%s\n%s\n' "${latest#v}" "${vendored#v}" | sort -V | tail -n 1)"
@@ -140,12 +137,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
-        with:
-          working_directory: gea
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: gea-ci
-          workspaces: gea
+          shared-key: ci
 
       # Two diffs, because the pair of them is the answer to "is this main or a release".
       #
@@ -291,7 +285,7 @@ jobs:
                 + 'nothing to vendor. It is here because a response shape that moves on main is the '
                 + 'deserialization failure of the next release, and this is the notice.',
               '',
-              nest('gea/unreleased.md'),
+              nest('unreleased.md'),
             ].join('\n');
 
             const cap = 60000; // issue bodies are capped at 65536 characters
@@ -317,12 +311,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
-        with:
-          working_directory: gea
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: gea-ci
-          workspaces: gea
+          shared-key: ci
 
       - name: Diff the vendored spec against the latest release
         id: diff
@@ -353,9 +344,9 @@ jobs:
           echo "drift=$drift bump=$bump"
 
       # The same three commands CONTRIBUTING.md gives a human, with two differences.
-      # `--no-verify`: the counts in stats.rs are for one version, so on a bump
-      # spec-stats fails by design until a human re-derives them — that step goes in
-      # the PR checklist instead. And if codegen refuses because a command name
+      # `--no-verify`: the counts in crates/xtask/src/gitea/stats.rs are for one
+      # version, so on a bump spec-stats fails by design until a human re-derives them
+      # — that step goes in the PR checklist instead. And if codegen refuses because a command name
       # moved or an endpoint vanished, it is retried with the accept flags and the
       # PR is marked breaking, because a PR with the rename report in it is more
       # useful than a red job with the rename report in a log.
@@ -369,12 +360,32 @@ jobs:
           set -euo pipefail
           mise run update-spec -- --version "$TAG" --no-verify
 
+          version="${TAG#v}"
+
+          # The two constants a bump moves each have a file that is Gitea's alone, in a
+          # directory the other tool's release configuration excludes: one line to
+          # rewrite, no other forge's line to miss, and a bump that releases only this
+          # tool. `sed` exits 0 when it matches nothing, so every edit is checked: exactly
+          # one line of the file changed, and the file now holds the line asked for.
+          bump_line() { # <file> <sed script> <the whole line expected afterwards>
+            local before changed
+            before="$(mktemp)"
+            cp "$1" "$before"
+            sed -i -E "$2" "$1"
+            changed="$(diff "$before" "$1" | grep -c '^>' || true)"
+            rm -f "$before"
+            if [ "$changed" != 1 ] || ! grep -qFx -- "$3" "$1"; then
+              echo "::error file=$1::the bump changed $changed line(s), not exactly one to: $3"
+              exit 1
+            fi
+            grep -nFx -- "$3" "$1"
+          }
+
           # The integration job boots the image named here; a bump that leaves it
           # behind tests the new spec against the old server.
-          version="${TAG#v}"
-          sed -i -E "/^pub const GITEA_IMAGE/ s|:[0-9]+\.[0-9]+\.[0-9]+\"|:${version}\"|" \
-            crates/gea-itest/src/lib.rs
-          grep -n '^pub const GITEA_IMAGE' crates/gea-itest/src/lib.rs
+          bump_line crates/itest/src/gitea/image.rs \
+            "s|^(pub const FORGE_IMAGE: &str = \"[^\":]+):[0-9]+\.[0-9]+\.[0-9]+\";\$|\1:${version}\";|" \
+            "pub const FORGE_IMAGE: &str = \"docker.io/gitea/gitea:${version}\";"
 
           # EXPECTED_VERSION only. The counts beside it are an independent oracle —
           # "if the numbers disagree, the loader is wrong, not the expectations" — so
@@ -385,12 +396,12 @@ jobs:
           # verified them is stale. Bump that and the PR arrives green. `spec-stats`
           # WITH verification is the proof, and the job fails if it does not agree.
           if [ "$DRIFT" = false ]; then
-            sed -i -E "s/^(pub const EXPECTED_VERSION: &str = )\"[0-9.]+\";/\1\"${version}\";/" \
-              crates/xtask/src/stats.rs
-            grep -n '^pub const EXPECTED_VERSION' crates/xtask/src/stats.rs
-            cargo xtask spec-stats > stats.txt 2>&1
+            bump_line crates/xtask/src/gitea/stats.rs \
+              "s/^(pub const EXPECTED_VERSION: &str = )\"[0-9.]+\";\$/\1\"${version}\";/" \
+              "pub const EXPECTED_VERSION: &str = \"${version}\";"
+            cargo xtask-gea spec-stats > stats.txt 2>&1
           else
-            cargo xtask spec-stats --no-verify > stats.txt 2>&1 || true
+            cargo xtask-gea spec-stats --no-verify > stats.txt 2>&1 || true
           fi
 
           breaking=false
@@ -398,7 +409,7 @@ jobs:
             echo "::warning::codegen refused the new spec (renames or removals); retrying with the accept flags"
             cat codegen.log
             breaking=true
-            cargo xtask codegen --accept-renames --accept-removals 2>&1 | tee renames.txt
+            cargo xtask-gea codegen --accept-renames --accept-removals 2>&1 | tee renames.txt
           fi
           echo "breaking=${breaking}" >> "$GITHUB_OUTPUT"
 
@@ -437,8 +448,8 @@ jobs:
               echo ">"
               echo "> That makes this a version-only bump, and this is the whole of it:"
               echo ">"
-              echo "> - \`spec/lock.toml\`, the canonical spec's file name, and its sha256 — which moves because \`info.version\` is inside the hashed bytes."
-              echo "> - Two lines of ordinary source: \`GITEA_IMAGE\` in \`crates/gea-itest/src/lib.rs\` and \`EXPECTED_VERSION\` in \`crates/xtask/src/stats.rs\`."
+              echo "> - \`spec/gitea/lock.toml\`, the canonical spec's file name, and its sha256 — which moves because \`info.version\` is inside the hashed bytes."
+              echo "> - Two lines of ordinary source: \`FORGE_IMAGE\` in \`crates/itest/src/gitea/image.rs\` and \`EXPECTED_VERSION\` in \`crates/xtask/src/gitea/stats.rs\`."
               echo "> - Every generated file, each changed by the same two header lines naming the spec it came from, and nothing else."
               echo ">"
               echo "> So expect a few hundred changed files with no substance in them. \`.gitattributes\` marks them \`-diff\` and \`linguist-generated\`, so GitHub collapses them and \`git diff\` calls them binary; \`git diff --text\` shows the two header lines."
@@ -448,19 +459,19 @@ jobs:
             echo
             if [ "$BREAKING" = true ]; then
               echo "> [!WARNING]"
-              echo "> \`cargo xtask codegen\` refused this spec because a command name moved or an endpoint disappeared. It was re-run with \`--accept-renames --accept-removals\`; the changelog-ready report is below. **Review \`spec/name-lock.toml\` before merging.**"
+              echo "> \`cargo xtask-gea codegen\` refused this spec because a command name moved or an endpoint disappeared. It was re-run with \`--accept-renames --accept-removals\`; the changelog-ready report is below. **Review \`spec/gitea/name-lock.toml\` before merging.**"
               echo
             fi
             echo "## Before merging"
             echo
             if [ "$DRIFT" = true ]; then
-              echo "- [ ] Update \`EXPECTED_VERSION\` and the counts in \`crates/xtask/src/stats.rs\` from the table below, then run \`cargo xtask spec-stats\` — it must pass. Those counts are the loader's independent self-test and are the one thing this workflow will not write for you."
+              echo "- [ ] Update \`EXPECTED_VERSION\`, the counts and \`GOLDEN\` in \`crates/xtask/src/gitea/stats.rs\` from the table below, then run \`cargo xtask-gea spec-stats\` — it must pass. Those counts are the loader's independent self-test and are the one thing this workflow will not write for you."
               echo "- [ ] Read the diff under \`crates/\`: it is the API changelog for this release."
             else
-              echo "- [ ] Nothing to re-derive in \`crates/xtask/src/stats.rs\`. The API is unchanged, so every independently-verified count still holds; only \`EXPECTED_VERSION\` — the label saying which version they were verified against — moved, and this run already moved it. \`cargo xtask spec-stats\` passed **with** verification below; that is the proof, and the job fails if it does not."
-              echo "- [ ] Skim \`git diff -- crates/ ':!*/generated/*'\` — it should be empty apart from \`GITEA_IMAGE\` and \`EXPECTED_VERSION\`."
+              echo "- [ ] Nothing to re-derive in \`crates/xtask/src/gitea/stats.rs\`. The API is unchanged, so every independently-verified count still holds; only \`EXPECTED_VERSION\` — the label saying which version they were verified against — moved, and this run already moved it. \`cargo xtask-gea spec-stats\` passed **with** verification below; that is the proof, and the job fails if it does not."
+              echo "- [ ] Skim \`git diff -- crates/ ':!*/generated/*'\` — it should be empty apart from \`FORGE_IMAGE\` and \`EXPECTED_VERSION\`."
             fi
-            echo "- [ ] Confirm the \`Integration\` job booted \`docker.io/gitea/gitea:${TAG#v}\` (the constant in \`crates/gea-itest/src/lib.rs\` was updated here)."
+            echo "- [ ] Confirm the \`Integration\` job booted \`docker.io/gitea/gitea:${TAG#v}\` (\`FORGE_IMAGE\` in \`crates/itest/src/gitea/image.rs\` was updated here)."
             if [ "$BREAKING" = true ]; then
               echo "- [ ] Retitle this PR with a \`!\` (e.g. \`feat(spec)!: …\`) so release-please cuts a major, and copy the rename report into the changelog."
             fi
@@ -476,9 +487,9 @@ jobs:
               echo
             fi
             if [ "$DRIFT" = true ]; then
-              echo "## \`cargo xtask spec-stats --no-verify\`"
+              echo "## \`cargo xtask-gea spec-stats --no-verify\`"
             else
-              echo "## \`cargo xtask spec-stats\` (verified against the bumped \`EXPECTED_VERSION\`)"
+              echo "## \`cargo xtask-gea spec-stats\` (verified against the bumped \`EXPECTED_VERSION\`)"
             fi
             echo
             echo '```'
@@ -500,10 +511,10 @@ jobs:
           commit-message: |
             ${{ steps.pr.outputs.title }}
 
-            Vendored by the spec-drift workflow: `cargo xtask update-spec --version
-            ${{ needs.resolve.outputs.latest }}` followed by `cargo xtask codegen`.
+            Vendored by the spec-drift workflow: `cargo xtask-gea update-spec --version
+            ${{ needs.resolve.outputs.latest }}` followed by `cargo xtask-gea codegen`.
           title: ${{ steps.pr.outputs.title }}
-          body-path: gea/pr-body.md
+          body-path: pr-body.md
           labels: |
             spec-bump
             gea
@@ -511,6 +522,6 @@ jobs:
             ${{ steps.regen.outputs.breaking == 'true' && 'breaking' || '' }}
           # Never leave the workflow's scratch files in the commit.
           add-paths: |
-            gea/spec/
-            gea/crates/
-            gea/Cargo.lock
+            spec/gitea/
+            crates/
+            Cargo.lock

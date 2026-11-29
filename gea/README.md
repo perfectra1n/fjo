@@ -2,7 +2,7 @@
 
 A command-line interface for [Gitea](https://about.gitea.com), with commands similar to `gh`.
 
-Use `gea pr`, `gea issue`, and `gea repo` for common tasks. For other API operations, use `gea raw` or `gea api`. The generated `raw` commands cover all 537 operations in the bundled Gitea 28.1.0 API specification, and 532 of them are driven against a real Gitea by the integration suite.
+Use `gea pr`, `gea issue`, and `gea repo` for common tasks. For other API operations, use `gea raw` or `gea api`. The generated `raw` commands cover all 537 operations in the bundled Gitea 28.4.0 API specification, and 532 of them are driven against a real Gitea by the integration suite.
 
 > [!NOTE]
 > gea now lives in the [fjo repository](https://github.com/perfectra1n/fjo), in the `gea/` directory, next to `fjo`, its sibling for Forgejo. It is still a separate tool with its own releases. The install commands from the old `perfectra1n/gea` repository keep working.
@@ -71,15 +71,15 @@ Use `gea --help` to list command groups, or add `--help` to any command.
 
 | Plane | Surface | Covered |
 | --- | --- | --- |
-| Request contract (hermetic) | generated operations | 482 / 482 |
-| Against a real Gitea | generated operations | 471 / 482 |
-| Against a real Gitea | porcelain commands | 231 / 231 |
+| Request contract (hermetic) | generated operations | 537 / 537 |
+| Against a real Gitea | generated operations | 532 / 537 |
+| Against a real Gitea | porcelain commands | 239 / 239 |
 
 The contract plane checks that every generated command composes the request its metadata declares — method, path substitution, per-parameter encoding, query keys, body types. It runs in the ordinary test suite and needs no Docker.
 
-The live plane boots a throwaway Gitea 28.1.0 and drives real lifecycles against it. It is the only thing that can show the server disagreeing with its own published specification, and it regularly does.
+The live plane boots a throwaway Gitea 28.4.0 and drives real lifecycles against it. It is the only thing that can show the server disagreeing with its own published specification, and it regularly does.
 
-No operation is exempted in [`spec/live-coverage.toml`](spec/live-coverage.toml). Five are not yet driven live: cheap routes whose tests are simply not written yet. `.mise/config.toml` names each one, and the budget only goes down.
+No operation is exempted in [`spec/gitea/live-coverage.toml`](../spec/gitea/live-coverage.toml). Five are not yet driven live: cheap routes whose tests are simply not written yet. `.mise/config.toml` names each one, and the budget only goes down.
 
 ```bash
 mise run test             # hermetic: contract plane included, no Docker
@@ -87,7 +87,7 @@ mise run itest            # the live plane (needs Docker)
 mise run coverage-check   # both, then the ratchet that prints the table above
 ```
 
-See [`crates/gea-itest/tests/`](crates/gea-itest/tests/) for the cases covered.
+See [`crates/itest/tests/`](../crates/itest/tests/) for the cases covered.
 
 One known limitation: permission advice for `gea api` infers the required token scope from the URL. It can differ from the scope recorded for the equivalent generated command.
 
@@ -221,42 +221,44 @@ For repository-related 404 responses, `gea` checks whether the repository is acc
 
 ## Development
 
-[mise](https://mise.jdx.dev) installs the pinned toolchain and tools from `.mise/config.toml`. Local checks and CI use the same tasks:
+gea is built from the Cargo workspace at the root of this repository, and from the same source as `fjo`: one tree, compiled once per forge. Run everything from the root. [mise](https://mise.jdx.dev) installs the pinned toolchain and tools from `.mise/config.toml`. Local checks and CI use the same tasks, and the ones that are about one tool take `FORGE=gitea`:
 
 ```bash
-mise run build-release
-mise run test             # unit and snapshot tests; no Docker required
+FORGE=gitea mise run build-release
+mise run test                         # unit and snapshot tests for both tools; no Docker required
 mise run test-doc
-mise run codegen-check    # check generated code against the bundled specification
-mise run itest            # integration tests; requires Docker
-mise run ci               # all CI checks
+FORGE=gitea mise run codegen-check    # check generated code against the bundled specification
+FORGE=gitea mise run itest            # integration tests; requires Docker
+mise run ci                           # all CI checks, for both tools
 ```
 
 `mise tasks` lists available tasks. To run Cargo directly:
 
 ```bash
-cargo build --release
+cargo build --release -p gea
 cargo nextest run --workspace --locked
 cargo test --workspace --doc --locked
-cargo xtask codegen --check
-cargo xtask itest
+cargo xtask-gea codegen --check
+cargo xtask-gea itest
 ```
 
-`rust-toolchain.toml` pins the Rust version for Cargo users. The nextest configuration excludes Docker integration tests from the default run; `cargo xtask itest` builds the CLI and runs them against a temporary Gitea instance.
+`rust-toolchain.toml` pins the Rust version for Cargo users. The nextest configuration excludes Docker integration tests from the default run; `cargo xtask-gea itest` builds the CLI and runs them against a temporary Gitea instance.
 
-CI also checks code-quality counts, startup time, and binary size. When a count drops, lower its budget in the same change. See [Ratchets](docs/ratchets.md).
+CI also checks code-quality counts, startup time, and binary size. When a count drops, lower its budget in the same change. See [Ratchets](../docs/ratchets.md).
 
 ## Project layout
 
-| Crate | Contents |
-| --- | --- |
-| `gitea-core` | HTTP, authentication, pagination, errors, configuration, and Git context |
-| `gitea-model` | Generated API types and deserializers |
-| `gitea-client` | Generated client methods and metadata |
-| `gea-raw` | Generated-command CLI built from metadata |
-| `gea` | CLI commands and output formatting |
-| `xtask` | Code generation and development tasks |
-| `gea-itest` | Integration tests against Gitea |
+| Package | Source | Contents |
+| --- | --- | --- |
+| `gitea-core` | `crates/forge-core` | HTTP, authentication, pagination, errors, configuration, and Git context |
+| `gitea-model` | `crates/gitea-model` | Generated API types and deserializers |
+| `gitea-client` | `crates/gitea-client` | Generated client methods and metadata |
+| `gea-raw` | `crates/forge-raw` | Generated-command CLI built from metadata |
+| `gea` | `crates/cli` | CLI commands and output formatting |
+| `xtask-gea` | `crates/xtask` | Code generation and development tasks |
+| `gea-itest` | `crates/itest` | Integration tests against Gitea |
+
+Every source directory except the two generated crates is shared with `fjo` and compiled with the `gitea` feature for gea. The [repository README](../README.md#project-layout) shows the layout.
 
 `gitea-core`, `gitea-model`, and `gitea-client` can also be used as a Rust SDK.
 
@@ -267,7 +269,7 @@ CI also checks code-quality counts, startup time, and binary size. When a count 
 - [Output and exit codes](docs/output.md)
 - [Differences from gh](docs/gh-differences.md)
 - [Command conventions](docs/porcelain-conventions.md)
-- [CI budgets](docs/ratchets.md)
+- [CI budgets](../docs/ratchets.md)
 - [Contributing](CONTRIBUTING.md)
 
 ## Related tools

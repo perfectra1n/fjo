@@ -259,7 +259,7 @@ impl Ir {
     /// asking "what did lowering decide about this operation".
     ///
     /// JSON rather than `Debug` because it can be piped through `jq`, which is what someone
-    /// staring at 506 operations actually wants to do.
+    /// staring at hundreds of operations actually wants to do.
     pub fn dump(&self) -> String {
         let mut s = serde_json::to_string_pretty(self)
             .unwrap_or_else(|e| format!("{{\"error\": \"IR is not serializable: {e}\"}}"));
