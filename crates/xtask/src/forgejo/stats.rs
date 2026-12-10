@@ -7,7 +7,7 @@
 use super::Expected;
 
 /// The version these expectations were verified against.
-pub const EXPECTED_VERSION: &str = "17.0.2";
+pub const EXPECTED_VERSION: &str = "17.0.3";
 
 /// The independently verified counts for [`EXPECTED_VERSION`].
 pub(super) const EXPECTED: Expected = Expected {

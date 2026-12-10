@@ -3,4 +3,4 @@
 //! built from.
 
 /// The Forgejo release these tests — and the vendored specification — target.
-pub const FORGE_IMAGE: &str = "codeberg.org/forgejo/forgejo:17.0.2";
+pub const FORGE_IMAGE: &str = "codeberg.org/forgejo/forgejo:17.0.3";
