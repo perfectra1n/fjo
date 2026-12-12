@@ -4,9 +4,9 @@
 //!
 //! ```no_run
 //! # async fn f() -> forgejo_client::Result<()> {
-//! use forgejo_client::{Api, forge_core::http::Auth};
+//! use forgejo_client::{Api, forgejo_core::http::Auth};
 //!
-//! let api = Api::new(forge_core::http::Client::new("https://codeberg.org", Auth::token("…"))?);
+//! let api = Api::new(forgejo_core::http::Client::new("https://codeberg.org", Auth::token("…"))?);
 //! let pr = api.repo().get_pull_request("forgejo", "forgejo", 1).await?;
 //! println!("{}", pr.title);
 //! # Ok(()) }
@@ -19,9 +19,9 @@
 //! # What the generated surface promises
 //!
 //! **Every generated method is concrete.** No type parameters, no `impl Trait` arguments, no
-//! macros with logic. A body is `&forge_model::CreateIssueOption`; a paginated collection is
+//! macros with logic. A body is `&forgejo_model::CreateIssueOption`; a paginated collection is
 //! `ItemStream<T>`; a download is `(Mime, ByteStream)`. All polymorphism lives in hand-written
-//! [`forge_core::http`]. With 506 operations, one generic parameter would monomorphise per
+//! [`forgejo_core::http`]. With 506 operations, one generic parameter would monomorphise per
 //! operation *and* per call site and make this crate's compile time superlinear in how much code
 //! uses it.
 #![forbid(unsafe_code)]
@@ -31,14 +31,14 @@
 // over. The fix, if one is ever wanted, belongs in `ir/doc.rs` rather than here.
 #![allow(rustdoc::broken_intra_doc_links, rustdoc::bare_urls)]
 
-use forge_core::http::{Client, Paging, Request};
+use forgejo_core::http::{Client, Paging, Request};
 use futures::StreamExt;
 
-pub use forge_core::{Error, Result};
+pub use forgejo_core::{Error, Result};
 // Re-exported so that one dependency on `forgejo-client` is enough: every method signature names
-// a `forge_model` type, and a caller who cannot spell it cannot use the method.
-pub use forge_core;
-pub use forge_model;
+// a `forgejo_model` type, and a caller who cannot spell it cannot use the method.
+pub use forgejo_core;
+pub use forgejo_model;
 
 pub mod meta_types;
 

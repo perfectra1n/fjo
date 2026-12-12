@@ -47,9 +47,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Reads .release-please-manifest.json, not crates/cli/forgejo/Cargo.toml. release-please
+      # Reads .release-please-manifest.json, not crates/fjo/Cargo.toml. release-please
       # runs as release-type `simple` (the Rust strategy throws on this repo's virtual
-      # workspace manifest), so the version lives in that JSON file. Only crates/cli/forgejo is
+      # workspace manifest), so the version lives in that JSON file. Only crates/fjo is
       # bumped alongside it (via extra-files), and the manifest is the source of truth.
       - name: Tag matches .release-please-manifest.json
         run: |
@@ -68,7 +68,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: release-assets
@@ -149,7 +149,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq musl-tools musl-dev file
 
-      - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -300,7 +300,7 @@ jobs:
       - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           files: dist/*
-          # This repository also publishes gea releases (tags gea-v*, release-gea.yaml).
-          # "Latest" stays on fjo, because `releases/latest` is what older copies of
-          # install.sh resolve.
+          # Say it rather than rely on the default: `releases/latest` is what older
+          # copies of install.sh resolve, and this repository also holds releases of gea
+          # (tags gea-v*) from the time it was developed here.
           make_latest: true

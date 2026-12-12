@@ -1,9 +1,9 @@
-//! The `models` emitter: [`Ir::models`] → `crates/<forge>-model/src/generated/**`.
+//! The `models` emitter: [`Ir::models`] → `crates/forgejo-model/src/generated/**`.
 //!
 //! ## One type per file
 //!
 //! 244 files of 20–120 lines rather than one 9,000-line module. The point is `git log
-//! crates/<forge>-model/src/generated/models/pull_request.rs`: when a spec bump adds a field to
+//! crates/forgejo-model/src/generated/models/pull_request.rs`: when a spec bump adds a field to
 //! `PullRequest`, the diff is three lines in a file whose whole history is about `PullRequest`.
 //! In a single module the same change is three lines lost inside a file whose blame is useless
 //! and whose diff review is a scroll.
@@ -47,13 +47,12 @@ use quote::quote;
 
 use super::{GeneratedFile, render};
 use crate::Result;
-use crate::forge::{FORGE, FORGE_LOWER, OVERRIDES_PATH};
 use crate::ir::doc::Doc;
 use crate::ir::types::{Presence, RustType};
 use crate::ir::{Field, Ir, Model, ModelKind, OpenEnum};
 
 /// The tree this emitter owns, workspace-relative.
-const ROOT: &str = super::MODEL_ROOT;
+const ROOT: &str = "crates/forgejo-model/src/generated";
 
 /// Names this emitter imports into model files. A generated type spelled the same way would
 /// shadow the import and produce an error pointing at a `use` line nobody wrote, so
@@ -156,7 +155,7 @@ impl<'a> Ctx<'a> {
                     m.wire
                 )
             }
-            _ => format!(" `{}`, as declared in the {FORGE} API specification.", m.wire),
+            _ => format!(" `{}`, as declared in the Forgejo API specification.", m.wire),
         };
         let imports =
             needs.imports(matches!(m.kind, ModelKind::Struct(_) | ModelKind::OneOrMany(_)));
@@ -381,7 +380,14 @@ impl<'a> Ctx<'a> {
         let serde = (!args.is_empty()).then(|| quote! { #[serde(#(#args),*)] });
 
         let doc = doc_attrs(&f.doc);
-        let deprecated = f.deprecated.then(deprecated_field_attr);
+        let deprecated = f.deprecated.then(|| {
+            quote! {
+                #[deprecated(
+                    note = "marked deprecated by the Forgejo API specification; \
+                            it is still deserialized, but do not build on it"
+                )]
+            }
+        });
 
         Ok(quote! {
             #doc
@@ -482,11 +488,7 @@ impl<'a> Ctx<'a> {
             "//! Each of these is a string that the specification — or `overrides.toml`, for the\n",
             "//! six Go named string types whose values the spec omits — lists known values for.\n",
             "//! They are *open*: an unlisted value deserializes into `Unknown` and re-serializes\n",
-            "//! verbatim, so pointing `",
-            tool!(),
-            "` at a newer ",
-            forge!(),
-            " cannot turn a listing into a\n",
+            "//! verbatim, so pointing `fjo` at a newer Forgejo cannot turn a listing into a\n",
             "//! decode error. See `crate::open_enum` for the four properties that buys.\n",
         ));
 
@@ -505,7 +507,7 @@ impl<'a> Ctx<'a> {
         if e.variants.is_empty() {
             bail!(
                 "has no known values, so there is no `default` variant to name. Add its values \
-                 under `[enum_values]` in {OVERRIDES_PATH} (the list may be \
+                 under `[enum_values]` in crates/xtask/src/overrides.toml (the list may be \
                  incomplete — an open enum accepts anything)."
             );
         }
@@ -517,7 +519,7 @@ impl<'a> Ctx<'a> {
             bail!(
                 "lists the value {:?}, which mangles to the variant `Unknown` — the same name \
                  `open_enum!` gives its catch-all arm. Remove it from `[enum_values]` in \
-                 {OVERRIDES_PATH}; the open-enum arm already covers it and \
+                 crates/xtask/src/overrides.toml; the open-enum arm already covers it and \
                  round-trips it verbatim.",
                 v.wire
             );
@@ -562,12 +564,11 @@ impl<'a> Ctx<'a> {
             })
             .collect();
 
-        let path_doc = concat!(" `", forge_lower!(), "_model::PullRequest` is the path to use.");
         quote! {
             #![doc = " One module per type, so that `git log` on a model is about that model."]
             #![doc = ""]
             #![doc = " Everything here is re-exported from the crate root;"]
-            #![doc = #path_doc]
+            #![doc = " `forgejo_model::PullRequest` is the path to use."]
 
             #(#mods)*
         }
@@ -597,16 +598,10 @@ impl<'a> Ctx<'a> {
             })
             .collect();
 
-        let about = concat!(" Generated types for the ", forge!(), " API.");
-        let flat_doc = concat!(
-            " Everything is re-exported flat, so `",
-            forge_lower!(),
-            "_model::PullRequest` works and"
-        );
         quote! {
-            #![doc = #about]
+            #![doc = " Generated types for the Forgejo API."]
             #![doc = ""]
-            #![doc = #flat_doc]
+            #![doc = " Everything is re-exported flat, so `forgejo_model::PullRequest` works and"]
             #![doc = " the module layout stays an implementation detail. The `pub use` lines are"]
             #![doc = " explicit rather than a glob so that a spec bump adding a type shows up as a"]
             #![doc = " line in the diff."]
@@ -635,32 +630,6 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// The attribute a field the spec marks deprecated carries.
-///
-/// Written out once per forge rather than with the name spliced in: `quote!` copies the
-/// literal into the output exactly as it is spelled here, line continuation included, and a
-/// string built at run time would be re-spelled on one line.
-#[cfg(feature = "forgejo")]
-fn deprecated_field_attr() -> TokenStream {
-    quote! {
-        #[deprecated(
-            note = "marked deprecated by the Forgejo API specification; \
-                            it is still deserialized, but do not build on it"
-        )]
-    }
-}
-
-/// The attribute a field the spec marks deprecated carries.
-#[cfg(feature = "gitea")]
-fn deprecated_field_attr() -> TokenStream {
-    quote! {
-        #[deprecated(
-            note = "marked deprecated by the Gitea API specification; \
-                            it is still deserialized, but do not build on it"
-        )]
-    }
-}
-
 /// Which `deserialize_with` a field needs, if any.
 ///
 /// Every entry here exists because Forgejo is written in Go and Go's `encoding/json` has habits
@@ -674,7 +643,7 @@ fn deserialize_with(ty: &RustType, presence: Presence) -> Result<Option<&'static
         // Go's zero time, `"0001-01-01T00:00:00Z"`, is what Forgejo sends for an unset
         // `merged_at`. Parsed literally it renders as "2025 years ago" in a table.
         (RustType::Timestamp, Presence::Optional | Presence::OptionalBoxed) => {
-            Ok(Some("forge_core::types::opt_timestamp"))
+            Ok(Some("forgejo_core::types::opt_timestamp"))
         }
         (RustType::Timestamp, Presence::Required | Presence::DefaultPlain) => {
             Ok(Some("crate::de::lenient_timestamp"))
@@ -686,7 +655,7 @@ fn deserialize_with(ty: &RustType, presence: Presence) -> Result<Option<&'static
         }
         (RustType::U64, Presence::Optional | Presence::OptionalBoxed) => bail!(
             "an `Option<u64>` field appeared. `crate::de::lenient_u64` deserializes a bare \
-             `u64`; add an `Option` flavour to crates/{FORGE_LOWER}-model/src/de.rs and map it here."
+             `u64`; add an `Option` flavour to crates/forgejo-model/src/de.rs and map it here."
         ),
         // A `Vec<Timestamp>` or `BTreeMap<_, Timestamp>` would silently skip the zero-time
         // handling, which is exactly the bug `opt_timestamp` exists to prevent.
@@ -777,7 +746,7 @@ fn ident(name: &str) -> Result<proc_macro2::Ident> {
 struct Needs {
     /// Types from `crate::generated`, excluding the file's own.
     generated: BTreeSet<String>,
-    /// ID newtypes from `forge_core::types::ids`.
+    /// ID newtypes from `forgejo_core::types::ids`.
     ids: BTreeSet<String>,
     timestamp: bool,
     map: bool,
@@ -793,9 +762,9 @@ impl Needs {
         let mut ts = TokenStream::new();
         ts.extend(use_path(quote! { crate::generated }, &self.generated));
         if self.timestamp {
-            ts.extend(quote! { use forge_core::types::Timestamp; });
+            ts.extend(quote! { use forgejo_core::types::Timestamp; });
         }
-        ts.extend(use_path(quote! { forge_core::types::ids }, &self.ids));
+        ts.extend(use_path(quote! { forgejo_core::types::ids }, &self.ids));
         if is_struct {
             ts.extend(quote! { use serde::{Deserialize, Serialize}; });
         }
@@ -919,7 +888,7 @@ mod vendored {
             .count();
         let emitted: usize = files()
             .iter()
-            .map(|f| f.contents.matches("forge_core::types::opt_timestamp").count())
+            .map(|f| f.contents.matches("forgejo_core::types::opt_timestamp").count())
             .sum();
         assert_eq!(emitted, optional_timestamps);
         assert!(optional_timestamps > 90, "expected ~93, got {optional_timestamps}");
@@ -1086,13 +1055,10 @@ mod vendored {
     }
 
     #[test]
-    fn the_open_enums_are_all_emitted() {
+    fn the_nineteen_open_enums_are_all_emitted() {
         let c = &file("generated/enums.rs").contents;
         assert_eq!(c.matches("crate::open_enum! {").count(), ir().open_enums.len());
-        #[cfg(feature = "forgejo")]
         assert_eq!(ir().open_enums.len(), 19);
-        #[cfg(feature = "gitea")]
-        assert_eq!(ir().open_enums.len(), 22);
     }
 }
 
@@ -1237,8 +1203,8 @@ mod tests {
             Vec::new(),
         );
         let out = render_one(&ir, "Pr");
-        assert!(out.contains("deserialize_with = \"forge_core::types::opt_timestamp\""), "{out}");
-        assert!(out.contains("use forge_core::types::Timestamp;"), "{out}");
+        assert!(out.contains("deserialize_with = \"forgejo_core::types::opt_timestamp\""), "{out}");
+        assert!(out.contains("use forgejo_core::types::Timestamp;"), "{out}");
     }
 
     #[test]

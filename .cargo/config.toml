@@ -1,7 +1,3 @@
 [alias]
-# One generator per forge: `cargo xtask` tools Forgejo (fjo), `cargo xtask-gea` tools
-# Gitea (gea). The mise tasks pick between them with FORGE=forgejo|gitea.
 xtask = "run --quiet --package xtask --"
-xtask-gea = "run --quiet --package xtask-gea --"
 codegen = "run --quiet --package xtask -- codegen"
-codegen-gea = "run --quiet --package xtask-gea -- codegen"

@@ -14,7 +14,7 @@
 //!    read-modify-write through `fjo` cannot corrupt a value it did not understand. This is
 //!    why `#[serde(other)]` is deliberately *not* used — that discards the original value.
 //! 3. **It is observable.** Deserializing an unknown value records a note via
-//!    [`forge_core::error::compat`], which the binary drains into one grouped message at
+//!    [`forgejo_core::error::compat`], which the binary drains into one grouped message at
 //!    exit. Tolerant parsing must not mean silent parsing.
 //! 4. **Adding a variant is not a breaking change.** `#[non_exhaustive]` forces downstream
 //!    matches to carry a `_` arm, so a spec bump that adds a state does not break callers of
@@ -132,7 +132,7 @@ macro_rules! open_enum {
                 let v = Self::from(s.as_str());
                 if let Self::Unknown(ref u) = v {
                     // Tolerant, but not silent: the binary reports these once at exit.
-                    ::forge_core::error::compat::note_unknown_enum(
+                    ::forgejo_core::error::compat::note_unknown_enum(
                         ::std::stringify!($name),
                         u,
                     );
@@ -180,13 +180,13 @@ mod tests {
 
     #[test]
     fn unknown_is_reported_to_the_compat_collector() {
-        forge_core::error::compat::drain(); // clear anything from other tests
+        forgejo_core::error::compat::drain(); // clear anything from other tests
         let _: StateType = serde_json::from_str(r#""quantum""#).unwrap();
-        let notes = forge_core::error::compat::drain();
+        let notes = forgejo_core::error::compat::drain();
         assert!(
             notes.iter().any(|n| matches!(
                 n,
-                forge_core::error::compat::Note::UnknownEnum { type_name: "StateType", value }
+                forgejo_core::error::compat::Note::UnknownEnum { type_name: "StateType", value }
                     if value == "quantum"
             )),
             "unknown value should be recorded, got {notes:?}"
