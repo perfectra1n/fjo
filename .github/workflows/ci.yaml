@@ -7,11 +7,6 @@ name: CI
 # tasks in developer shells and in CI alike, so `mise run ci` locally runs the
 # same gates this file runs. A gate spelled out in both places drifts, and the
 # copy people run locally is always the one that loses.
-#
-# One workflow for both tools. fjo (Forgejo) and gea (Gitea) are members of the same
-# Cargo workspace, so Check, Ratchets and Deny each gate both in a single run. The two
-# jobs that are about one tool's binary or one forge's server -- Budgets and
-# Integration -- run once per forge, selected with FORGE (see .mise/forge.sh).
 
 on:
   push:
@@ -79,24 +74,15 @@ jobs:
 
       # nextest cannot run doctests (nextest-rs/nextest#16), so they are their own
       # gate. Without this step, switching `test` to nextest would have silently
-      # stopped compile-checking the published crate-root examples of forgejo-client
-      # and gitea-client.
+      # stopped compile-checking forgejo-client's published crate-root example.
       - name: Doctests
         run: mise run test-doc
 
       # The generated tree must always agree with the vendored spec. The task
       # regenerates into a temp dir and diffs; a hand-edit under src/generated/
       # fails here, which is the whole reason we can commit 42k lines of
-      # generated code per forge and still trust them. Each forge has its own
-      # generator and its own spec, so this is two steps.
-      - name: Codegen is not stale (Forgejo)
-        env:
-          FORGE: forgejo
-        run: mise run codegen-check
-
-      - name: Codegen is not stale (Gitea)
-        env:
-          FORGE: gitea
+      # generated code and still trust them.
+      - name: Codegen is not stale
         run: mise run codegen-check
 
       # Generated crates are published, so their docs are part of the product.
@@ -144,53 +130,40 @@ jobs:
       - run: mise run deny
 
   budgets:
-    name: Budgets (${{ matrix.forge }})
+    name: Budgets
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        forge: [forgejo, gitea]
-    env:
-      FORGE: ${{ matrix.forge }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # hyperfine comes pinned from .mise/config.toml, same reasoning.
       - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: release-${{ matrix.forge }}
+          shared-key: release
 
-      # Startup and size budgets. The generated layer holds about 500 commands; if
-      # it ever starts being constructed eagerly, `fjo --version` (or `gea
-      # --version`) is where that shows up first. The task builds the release
-      # binary itself.
+      # Startup and size budgets. The generated layer holds 512 commands; if it
+      # ever starts being constructed eagerly, `fjo --version` is where that
+      # shows up first. The task builds the release binary itself (`depends`).
       - name: Startup and size budgets
         run: mise run budget-check
 
   integration:
-    name: Integration (${{ matrix.forge }})
+    name: Integration
     runs-on: ubuntu-24.04
-    # Boots a throwaway Forgejo (or Gitea) and runs the real thing against it. The only
-    # tests that prove the server agrees with the spec we generated from.
-    strategy:
-      fail-fast: false
-      matrix:
-        forge: [forgejo, gitea]
-    env:
-      FORGE: ${{ matrix.forge }}
+    # Boots a throwaway Forgejo and runs the real thing against it. The only tests that prove
+    # the server agrees with the spec we generated from.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: ci
-      # Deliberately NOT nextest: the harness shares one forge container per
+      # Deliberately NOT nextest: the harness shares one Forgejo container per
       # process, and nextest runs every test in its own process, so it would boot
       # 24 containers. `mise run itest` -> `cargo xtask itest` -> `cargo test`.
       # This job is what covers the tests the nextest default profile filters out.
       #
       # `coverage-check` rather than `itest`: it runs the hermetic contract tests (which
-      # write the porcelain inventory and the per-operation contract journal), then
+      # write the porcelain inventory and the 512-operation contract journal), then
       # `cargo xtask itest` exactly as before, then the ratchet over what both actually
       # drove. The integration suite is therefore run once, not twice, and the run ends
       # with a number instead of only a tick.

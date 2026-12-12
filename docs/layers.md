@@ -11,25 +11,11 @@ fjo web <path>           layer 0   web-root, cookie-authenticated     any route 
 
 Layers 1 and 2 are complete by construction, over the surface the vendored spec describes. Layer 3 is deliberately partial and always will be. Layer 0 is neither: there is no spec for it to be complete or partial against — see below.
 
-## Where each layer lives
-
-Both tools, `fjo` for Forgejo and `gea` for Gitea, are built from the same source. Each directory below is compiled once per forge; only the generated crates exist twice.
-
-| What | Source | Forgejo package | Gitea package |
-| --- | --- | --- | --- |
-| Layer 3 (porcelain), layer 1 (`api`), layer 0 (`web`), output | `crates/cli/src` | `fjo` | `gea` |
-| Layer 2 (`raw`): the engine that builds commands from metadata | `crates/forge-raw/src` | `fjo-raw` | `gea-raw` |
-| The generated models, client and metadata tables | `crates/<forge>-model`, `crates/<forge>-client` | `forgejo-model`, `forgejo-client` | `gitea-model`, `gitea-client` |
-| The runtime under every layer: HTTP, auth, errors, config | `crates/forge-core/src` | `forgejo-core` | `gitea-core` |
-| The generator | `crates/xtask/src` | `xtask` | `xtask-gea` |
-
-Where the two forges differ, the shared source says so with `#[cfg(feature = "forgejo")]` or `#[cfg(feature = "gitea")]`, and a command only one forge has is a module only that build compiles. [CONTRIBUTING.md](../CONTRIBUTING.md) has the rules. This page describes fjo; [gea's version](../gea/docs/layers.md) describes the same layers over Gitea's API.
-
 ## Why coverage is a property of the build
 
 This is the story for layers 1 through 3 — everything downstream of the generator. Layer 0 has no generator to be downstream of; its own coverage story is next.
 
-The generator (`cargo xtask codegen`) reads `spec/forgejo/forgejo-v17.0.2.json` — a de-templated, key-sorted copy of Forgejo's Swagger 2.0 document, vendored at git tag `v17.0.2` — and emits four things:
+The generator (`cargo xtask codegen`) reads `spec/forgejo-v17.0.1.json` — a de-templated, key-sorted copy of Forgejo's Swagger 2.0 document, vendored at git tag `v17.0.1` — and emits four things:
 
 | Emitter | Output | Feeds |
 | --- | --- | --- |
@@ -44,13 +30,13 @@ Nobody writes 512 commands. Nobody has to.
 
 ## Layer 0 — `fjo web <path>`
 
-Forgejo has features with no REST API at all. Projects — the per-repository and per-organisation kanban boards — are the one that forced this layer into existence: the OpenAPI spec Forgejo serves has zero `project` paths on 16.0.5 and still none on 17.0.2, and the web routes that actually back the board UI reject an API token outright, answering `303 → /user/login` instead of `401`. Layers 1 through 3 all descend from the vendored spec — a generated client, a generated command tree, and porcelain hand-written on top of both — so none of them can reach a route the spec never mentions.
+Forgejo has features with no REST API at all. Projects — the per-repository and per-organisation kanban boards — are the one that forced this layer into existence: the OpenAPI spec Forgejo serves has zero `project` paths on 16.0.5 and still none on 17.0.1, and the web routes that actually back the board UI reject an API token outright, answering `303 → /user/login` instead of `401`. Layers 1 through 3 all descend from the vendored spec — a generated client, a generated command tree, and porcelain hand-written on top of both — so none of them can reach a route the spec never mentions.
 
 `fjo web <path>` requests the instance's web root instead of `/api/v1`: the same flags as `fjo api` (`-X`, `-f`, `-F`, `--input`, `-H`, `-i`), the same `{owner}`/`{repo}` substitution, the same `--json`/`--jq`/`--template` pipeline, but authenticated with a session cookie rather than a token, because the web routes only accept the former.
 
 This is a difference in kind, not degree, and it should be said plainly rather than softened: layers 1 through 3 are pinned to the vendored spec — the JSON file this repository vendors and diffs on every bump, named above. Layer 0 is pinned to Forgejo's *source* at the same tag — undocumented, unversioned web routes that no spec describes and that Forgejo is free to change in any release, including a patch release, without telling anyone. There is nothing to diff.
 
-That pin is nevertheless enforced, which is what makes it acceptable rather than reckless: the live integration suite boots `codeberg.org/forgejo/forgejo:17.0.2`, the version of the vendored spec (this layer was written against 17.0.1), so a Forgejo release that changes a route or the board template turns the suite red before it reaches a user. This is the same mechanism in spirit as `ops_is_a_bijection_with_the_specs_operation_ids` enforcing the spec for layer 2 — coverage and correctness are test failures here too, not judgement calls — and the `coverage-check` ratchet refuses a new porcelain leaf, `fjo project` included, that was never actually driven against a real server.
+That pin is nevertheless enforced, which is what makes it acceptable rather than reckless: the live integration suite boots `codeberg.org/forgejo/forgejo:17.0.1`, the same version this layer is written against, so a Forgejo release that changes a route or the board template turns the suite red before it reaches a user. This is the same mechanism in spirit as `ops_is_a_bijection_with_the_specs_operation_ids` enforcing the spec for layer 2 — coverage and correctness are test failures here too, not judgement calls — and the `coverage-check` ratchet refuses a new porcelain leaf, `fjo project` included, that was never actually driven against a real server.
 
 ```bash
 fjo web POST AtvikSecurity/VulnCorp/projects/3/12/move --input cards.json
@@ -178,14 +164,14 @@ This is the property the layering exists to buy, and it is worth being concrete 
 
 ### `fjo admin badge` — the API has no badge route
 
-`spec/forgejo/forgejo-v17.0.2.json` contains the string `badge` zero times:
+`spec/forgejo-v17.0.1.json` contains the string `badge` zero times:
 
 ```console
-$ grep -c badge spec/forgejo/forgejo-v17.0.2.json
+$ grep -c badge spec/forgejo-v17.0.1.json
 0
 ```
 
-There is no endpoint, so there is nothing for any layer to call. `crates/cli/src/cmd/admin/mod.rs` says so in prose. If a future Forgejo adds badge routes, `cargo xtask update-spec` makes them `fjo raw` commands on the day the spec is bumped, and `fjo raw search badge` will find them before any porcelain does.
+There is no endpoint, so there is nothing for any layer to call. `crates/fjo/src/cmd/admin/mod.rs` says so in prose. If a future Forgejo adds badge routes, `cargo xtask update-spec` makes them `fjo raw` commands on the day the spec is bumped, and `fjo raw search badge` will find them before any porcelain does.
 
 ### `fjo git-hook` — a gap that cost nothing, and how it closed
 

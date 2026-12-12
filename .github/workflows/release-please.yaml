@@ -6,73 +6,6 @@ name: Release Please
 # build anything — release.yaml still does that, and this workflow hands off to it
 # (see "Handing off" below).
 #
-# Two tools are released from here: fjo (tags vX.Y.Z, CHANGELOG.md) and gea (tags
-# gea-vX.Y.Z, gea/CHANGELOG.md). Each has its own release pull request.
-#
-# They are two release-please CONFIGURATIONS, not two packages in one, and that is
-# forced. Both tools are built from one Cargo workspace, so "which commits belong to
-# gea" is not a directory: it is crates/gitea-*, spec/gitea and gea/, but also the
-# source both tools are compiled from (crates/cli/src, crates/forge-core/src, ...), the
-# root Cargo.toml and the one Cargo.lock. release-please (17.6.0, the
-# version this action bundles) gives a non-root package only the commits that touch a
-# file under its own path, and has no option to add paths to it. The root package `.`
-# is the one that receives every commit, minus `exclude-paths`. So each tool is the
-# root package of its own config:
-#
-#   release-please-config.json      + .release-please-manifest.json      fjo
-#   release-please-config-gea.json  + .release-please-manifest-gea.json  gea
-#
-# and each config lists the other forge's own directories in `exclude-paths`:
-#
-#   its spec                          spec/<forge>
-#   its generated crates              crates/<forge>-model, crates/<forge>-client
-#   its package manifests             crates/<crate>/<forge>   (a Cargo.toml and nothing else)
-#   its values inside a shared crate  crates/xtask/src/<forge>  (overrides.toml, and the
-#                                     verified spec counts in stats.rs)
-#                                     crates/itest/src/<forge>  (the image the tests boot)
-#   its documentation                 gea/ for gea, docs/ for fjo
-#
-# What releases what. release-please drops a commit for a tool only when EVERY file the
-# commit touches is under one of that tool's excluded directories. `exclude-paths` are
-# directory prefixes: there are no globs and no way to name a single file. So:
-#
-#   - A commit that stays inside one forge's directories above releases only that tool.
-#     A spec bump is the case that matters: everything spec-drift.yaml and
-#     spec-drift-gea.yaml write is in those directories, which is why the version and
-#     counts a bump edits live in crates/xtask/src/<forge> and crates/itest/src/<forge>
-#     and not in the shared files beside them.
-#   - A commit that touches any other file releases BOTH tools, whatever else it touches.
-#     That is right for shared source (crates/*/src, crates/*/tests), the root Cargo.toml,
-#     Cargo.lock and .mise/. It is also what happens, and is accepted, for files that
-#     belong to one tool but sit in a shared directory: fjo's README.md, install.sh,
-#     install.ps1, Dockerfile and CHANGELOG.md at the root; each tool's own workflows
-#     (release.yaml, release-gea.yaml, spec-drift.yaml, spec-drift-gea.yaml) and
-#     release-please files; and one tool's snapshot (`fjo__*.snap`, `gea__*.snap`) in a
-#     shared snapshots/ directory. A `fix:` to install.sh alone releases gea as well.
-#   - docs/ is excluded for gea although docs/ratchets.md describes both tools' gates. It
-#     is a contributor document that neither tool ships, so a commit to it alone has
-#     nothing to release for gea; a commit that moves a budget also edits .mise/, which
-#     releases both.
-#   - A commit whose type is not in `changelog-sections`, or is `hidden` there, never
-#     causes a release by itself.
-#
-# The release commits themselves are the last case, and it is load-bearing. Merging
-# fjo's release pull request changes CHANGELOG.md, .release-please-manifest.json and
-# Cargo.lock, none of which gea can exclude (Cargo.lock is shared). If that commit had a
-# type gea's changelog shows, gea would open a release pull request for it, whose merge
-# would do the same to fjo, forever. So `pull-request-title-pattern` is
-# `release:${component} ${version}` ("release: 0.3.3", "release: gea 0.2.4") and the
-# `release` type is hidden in both configs: neither tool sees the other's release as
-# work. Do not rename it to a visible type such as `chore(release)`.
-#
-# `group-pull-request-title-pattern` holds the previous pattern, `chore(release):...`.
-# With `separate-pull-requests` it is never used to write a title; its one effect here
-# is that release-please accepts it as a second pattern when it tags a merged release
-# pull request. Without it a release pull request merged under its old title would be
-# refused ("Bad pull request title"), stay labelled `autorelease: pending`, and block
-# every later release pull request. It can go once no pull request with the old title
-# is open or pending.
-#
 # release-type is `simple`, not `rust`, and that is deliberate. release-please's
 # Rust strategy calls CargoToml on the workspace root, which throws outright on a
 # manifest with no [package] section ("is not a package manifest (might be a cargo
@@ -81,15 +14,14 @@ name: Release Please
 # leaves every crate at its own version — the same arrangement kopiur uses.
 #
 # The one crate that must agree is fjo, because `fjo --version` prints its
-# CARGO_PKG_VERSION. release-please-config.json lists crates/cli/forgejo/Cargo.toml
-# and fjo's Cargo.lock entry under `extra-files`, so the release PR bumps both (and
-# release-please-config-gea.json does the same for crates/cli/gitea and gea's entry). Both
+# CARGO_PKG_VERSION. release-please-config.json lists crates/fjo/Cargo.toml and
+# fjo's Cargo.lock entry under `extra-files`, so the release PR bumps both. Both
 # are needed because every build runs with --locked. The Cargo.lock jsonpath
 # compares `@.name.value`, not `@.name`, because release-please's TOML parser
 # wraps every value as {start, end, value}. Without `.value` the filter matches
 # nothing and only logs a warning. The other crates keep their own versions, and
-# each tool's unit test `the_crate_version_is_the_release_version` fails a release
-# PR that forgets the bump.
+# fjo's unit test `the_crate_version_is_the_release_version` fails a release PR
+# that forgets the bump.
 
 on:
   push:
@@ -114,48 +46,12 @@ jobs:
       # Required by the handoff below: createWorkflowDispatch is an Actions write.
       actions: write
     steps:
-      # Four runs of the action, and the order is load-bearing: both tools' releases
-      # first, then both tools' pull requests.
-      #
-      # Before it opens or updates any release pull request, release-please looks for a
-      # merged one that is still labelled `autorelease: pending` and, if it finds one,
-      # stops ("untagged, merged release PRs outstanding"). That check does not ask
-      # whose pull request it is. So if fjo's run did everything before gea's run had
-      # tagged a just-merged gea release, fjo's pull request would silently not be
-      # updated on that push. Tagging both first leaves nothing pending.
-      - name: Tag a merged fjo release
-        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         id: release
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
-          skip-github-pull-request: true
-
-      - name: Tag a merged gea release
-        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
-        id: release_gea
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          config-file: release-please-config-gea.json
-          manifest-file: .release-please-manifest-gea.json
-          skip-github-pull-request: true
-
-      - name: Open or update the fjo release pull request
-        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          config-file: release-please-config.json
-          manifest-file: .release-please-manifest.json
-          skip-github-release: true
-
-      - name: Open or update the gea release pull request
-        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          config-file: release-please-config-gea.json
-          manifest-file: .release-please-manifest-gea.json
-          skip-github-release: true
 
       # Handing off to release.yaml.
       #
@@ -187,38 +83,3 @@ jobs:
               workflow_id: 'release.yaml',
               ref: '${{ steps.release.outputs.tag_name }}',
             });
-
-      # gea (the Gitea CLI) has its own release-please run above, so its outputs are on
-      # that step. Its tag is gea-vX.Y.Z and it has its own build workflow. Same
-      # hand-off, same reason as above.
-      - name: Trigger the gea release build
-        if: ${{ steps.release_gea.outputs.release_created }}
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        with:
-          script: |
-            await github.rest.actions.createWorkflowDispatch({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              workflow_id: 'release-gea.yaml',
-              ref: '${{ steps.release_gea.outputs.tag_name }}',
-            });
-
-      # GitHub marks a newly created release "Latest" unless told otherwise, and
-      # release-please does not tell it. A gea release would therefore take the badge,
-      # and `releases/latest` with it, away from fjo. Put it back on the newest fjo
-      # release (a plain vX.Y.Z tag). Both installers resolve their own tag prefix and
-      # no longer depend on this; it protects copies of the old install.sh.
-      - name: Keep "Latest" on the newest fjo release
-        # always(): this must still run if the dispatch above failed.
-        if: ${{ always() && steps.release_gea.outputs.release_created }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          newest="$(gh release list --limit 100 --exclude-drafts --exclude-pre-releases \
-            --json tagName --jq '[.[].tagName | select(test("^v[0-9]"))][0] // empty')"
-          if [ -n "$newest" ]; then
-            gh release edit "$newest" --latest
-            echo "Latest -> $newest"
-          fi

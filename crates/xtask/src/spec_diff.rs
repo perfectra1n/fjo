@@ -1,5 +1,4 @@
-//! `cargo xtask spec-diff --tag v16.0.5` / `--branch forgejo` / `--file path.json`
-//! (the examples are Forgejo's; Gitea's development branch is `main`).
+//! `cargo xtask spec-diff --tag v16.0.5` / `--branch forgejo` / `--file path.json`.
 //!
 //! A *semantic* diff between the vendored spec and an upstream one, rendered as Markdown.
 //!
@@ -12,7 +11,7 @@
 //! `git diff` on two 850 KB JSON files answers "did anything change"; this answers the
 //! question a maintainer actually has — *which operations changed, and did a response shape
 //! move* — because a changed response is what turns into a deserialization failure or a
-//! silently-dropped field in the model crate.
+//! silently-dropped field in `forgejo-model`.
 //!
 //! The upstream document goes through exactly the same [`crate::update_spec::canonicalize`]
 //! step as the vendored one, with the vendored version substituted, so `info.version` and
@@ -42,11 +41,11 @@ pub const DRIFT_EXIT_CODE: u8 = 3;
 /// Where the upstream document comes from.
 #[derive(Debug, Clone)]
 pub enum Source {
-    /// A release tag, e.g. `v16.0.5`.
+    /// A Forgejo release tag, e.g. `v16.0.5`.
     Tag(String),
-    /// A branch, e.g. Forgejo's `forgejo` or Gitea's `main` (the development branches).
+    /// A Forgejo branch, e.g. `forgejo` (the development branch) or `v16.0/forgejo`.
     Branch(String),
-    /// An already-fetched upstream document, or canonical JSON, on disk.
+    /// An already-fetched `v1_json.tmpl` (or canonical JSON) on disk.
     File(PathBuf),
 }
 
@@ -89,7 +88,7 @@ impl Report {
 
     /// The Markdown document. `old` and `new` name the two sides in the header.
     pub fn render(&self, old: &Side, new: &Side) -> String {
-        let mut md = String::from(concat!("# ", forge!(), " API spec drift\n\n"));
+        let mut md = String::from("# Forgejo API spec drift\n\n");
         md.push_str("| side | source | sha256 (canonical) |\n|---|---|---|\n");
         md.push_str(&format!("| {} | {} | `{}` |\n", old.role, old.label, old.sha256));
         md.push_str(&format!("| {} | {} | `{}` |\n\n", new.role, new.label, new.sha256));
@@ -620,11 +619,11 @@ fn fetch_side(source: &Source, role: &str, version: &str) -> Result<(String, Sid
         (_, None) => bail!("{source:?} has neither a URL nor a path"),
     };
 
-    // Either an upstream document or an already-canonical JSON document is accepted, so a
-    // report can be reproduced offline from a saved file. Only an upstream document carries
-    // placeholders (or, from Gitea 28, sentinels), and only then does its guard apply.
-    if crate::update_spec::is_upstream(&text) {
-        crate::update_spec::check_upstream(&text)?;
+    // Either the raw Go template or an already-canonical JSON document is accepted, so a
+    // report can be reproduced offline from a saved file. Only the template carries
+    // placeholders, and only then does the placeholder guard apply.
+    if !crate::update_spec::find_placeholders(&text).is_empty() {
+        crate::update_spec::check_placeholders(&text)?;
     }
     let json = crate::update_spec::canonicalize(&text, version)?;
     let sha256 = crate::spec::sha256_hex(json.as_bytes());
@@ -634,7 +633,7 @@ fn fetch_side(source: &Source, role: &str, version: &str) -> Result<(String, Sid
 /// Diffs `source` against `baseline`, or against the vendored spec when `baseline` is `None`.
 ///
 /// A baseline is what makes the three-way question answerable: `--baseline-tag <latest>
-/// --branch <development branch>` reports exactly what exists on the development branch and in no release
+/// --branch forgejo` reports exactly what exists on the development branch and in no release
 /// yet, which is the difference between "wait" and "there is a bump to take".
 pub fn run(
     root: &Path,
@@ -923,28 +922,14 @@ mod tests {
 
     #[test]
     fn source_urls_point_at_tag_or_branch() {
-        #[cfg(feature = "forgejo")]
-        {
-            assert_eq!(
-                Source::Tag("v16.0.5".into()).url().unwrap(),
-                "https://codeberg.org/forgejo/forgejo/raw/tag/v16.0.5/templates/swagger/v1_json.tmpl"
-            );
-            assert_eq!(
-                Source::Branch("forgejo".into()).url().unwrap(),
-                "https://codeberg.org/forgejo/forgejo/raw/branch/forgejo/templates/swagger/v1_json.tmpl"
-            );
-        }
-        #[cfg(feature = "gitea")]
-        {
-            assert_eq!(
-                Source::Tag("v1.27.3".into()).url().unwrap(),
-                "https://raw.githubusercontent.com/go-gitea/gitea/refs/tags/v1.27.3/templates/swagger/v1_json.tmpl"
-            );
-            assert_eq!(
-                Source::Branch("main".into()).url().unwrap(),
-                "https://raw.githubusercontent.com/go-gitea/gitea/refs/heads/main/templates/swagger/v1-swagger.generated.json"
-            );
-        }
+        assert_eq!(
+            Source::Tag("v16.0.5".into()).url().unwrap(),
+            "https://codeberg.org/forgejo/forgejo/raw/tag/v16.0.5/templates/swagger/v1_json.tmpl"
+        );
+        assert_eq!(
+            Source::Branch("forgejo".into()).url().unwrap(),
+            "https://codeberg.org/forgejo/forgejo/raw/branch/forgejo/templates/swagger/v1_json.tmpl"
+        );
         assert!(Source::File("x".into()).url().is_none());
     }
 
@@ -981,7 +966,7 @@ mod tests {
 
     #[test]
     fn run_against_the_vendored_template_itself_reports_no_drift() {
-        // The vendored upstream document is exactly what `update-spec` fetched, so feeding
+        // The vendored `spec/v1_json.tmpl` is exactly what `update-spec` fetched, so feeding
         // it back through `--file` must canonicalize to the committed JSON byte-for-byte.
         let root = crate::workspace_root();
         let dir = tempfile::tempdir().unwrap();

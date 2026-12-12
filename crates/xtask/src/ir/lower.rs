@@ -13,7 +13,7 @@
 //!    overwrite.
 //! 4. **Lower models**, assigning [`crate::ir::types::Presence`] using the sets from passes 2 and 3.
 //! 5. **Lower operations**, which is where names, paths, parameters and bodies are decided.
-//! 6. **Assert the uniqueness invariants.** Every `(module, fn)` and `(group, command)` unique.
+//! 6. **Assert the uniqueness invariants.** 512 unique `(module, fn)` and `(group, command)`.
 //!
 //! Passes 2 and 3 have to come before pass 4 and pass 6 has to come last; the rest is just
 //! reading order.
@@ -105,7 +105,7 @@ struct Lowerer<'a> {
     /// — this is the set whose fields get [`crate::ir::types::Presence::Optional`] instead of `DefaultPlain`.
     request_models: BTreeSet<String>,
     open_enums: BTreeMap<String, OpenEnum>,
-    /// Structs synthesized for anonymous nested objects. One exists in Forgejo v16.0.4
+    /// Structs synthesized for anonymous nested objects. One exists in v16.0.4
     /// (`QuotaUsedAttachment.contained_in`); giving it a name keeps the tight-typing promise
     /// instead of degrading the field to `serde_json::Value`.
     synth_models: BTreeMap<String, Model>,
@@ -301,7 +301,7 @@ impl<'a> Lowerer<'a> {
     ///
     /// ## Why this pass exists
     ///
-    /// [`types::presence`] used to run one policy over all the definitions. That policy is
+    /// [`types::presence`] used to run one policy over all 246 definitions. That policy is
     /// right for a *response* — an absent `description` really is `""` — and catastrophic for a
     /// *request*: with `#[serde(default)]` and no `skip_serializing_if`, a field the caller
     /// never set serializes as its zero value, so `PATCH /issues/42 {"title":"new"}` goes out as
@@ -311,7 +311,7 @@ impl<'a> Lowerer<'a> {
     /// ## The rule
     ///
     /// The seed set is the `$ref` in every `in: body` parameter schema — 124 of the 125 bodies
-    /// in Forgejo v16.0.4 (`renderMarkdownRaw` takes an inline bare `string`), naming 83 distinct
+    /// in v16.0.4 (`renderMarkdownRaw` takes an inline bare `string`), naming 83 distinct
     /// definitions, 123 of which are typed (`ForgeLike` is a free-form object with nothing to
     /// type). From there it is a transitive closure over `$ref` edges, because a nested object
     /// inside a request body is just as much a request body: `CreateFileOptions.author` is an
@@ -322,7 +322,7 @@ impl<'a> Lowerer<'a> {
     ///
     /// ## Definitions used as both
     ///
-    /// Five definitions are in both closures in Forgejo v16.0.4: the open enums `CommitStatusState` and
+    /// Five definitions are in both closures in v16.0.4: the open enums `CommitStatusState` and
     /// `ReviewStateType` (which carry no fields, so the policy does not apply to them), and the
     /// structs `ExternalTracker`, `ExternalWiki` and `InternalTracker` — all three appear on
     /// `Repository` (a response) and on `EditRepoOption` (a request body).
@@ -499,7 +499,7 @@ impl<'a> Lowerer<'a> {
         }
 
         // An anonymous nested object. Naming it keeps the field typed rather than degrading it
-        // to `serde_json::Value`; Forgejo v16.0.4 has exactly one.
+        // to `serde_json::Value`; v16.0.4 has exactly one.
         if s.ty.as_deref() == Some("object") && !s.properties.is_empty() {
             let name = format!("{}{}", ident_pascal(owner), ident_pascal(field));
             // An anonymous object inside a request body is still a request body. Registering it
@@ -581,16 +581,13 @@ impl<'a> Lowerer<'a> {
             named.iter().map(|(id, n)| (id.as_str(), n)).collect();
 
         // An override for an operation the spec no longer has would quietly do nothing.
-        #[cfg(feature = "forgejo")]
+        if let Some(stale) =
+            self.ov.response_model.keys().find(|id| !lookup.contains_key(id.as_str()))
         {
-            if let Some(stale) =
-                self.ov.response_model.keys().find(|id| !lookup.contains_key(id.as_str()))
-            {
-                bail!(
-                    "overrides.toml [response_model] names {stale:?}, which is not an operation \
-                     in the vendored spec. Delete the entry."
-                );
-            }
+            bail!(
+                "overrides.toml [response_model] names {stale:?}, which is not an operation in \
+                 the vendored spec. Delete the entry."
+            );
         }
 
         let mut out = Vec::with_capacity(named.len());
@@ -648,13 +645,13 @@ impl<'a> Lowerer<'a> {
                 }
                 // Header parameters are the security schemes (`Sudo`, `X-FORGEJO-OTP`), which
                 // the runtime injects once in `Client::send`. Exposing them per-operation
-                // would mean hundreds of identical `--sudo` flags.
+                // would mean 506 identical `--sudo` flags.
                 ParamIn::Header => {}
             }
         }
 
         // Positional arguments follow the *path*, not the spec's parameter array. They happen
-        // to agree for all 506 operations in Forgejo v16.0.4, and this check is what will tell us
+        // to agree for all 506 operations in v16.0.4, and this check is what will tell us
         // loudly if a future spec stops agreeing — the alternative is arguments silently
         // swapping places in a published API.
         let declared_names: Vec<&str> = declared
@@ -713,12 +710,9 @@ impl<'a> Lowerer<'a> {
             scope: self.scope(op, method),
             doc: Doc::from_parts(op.summary.as_deref(), op.description.as_deref()),
             deprecated: op.deprecated.then(|| {
-                concat!(
-                    "deprecated by the ",
-                    forge!(),
-                    " API; see the endpoint's documentation for the replacement"
-                )
-                .to_owned()
+                "deprecated by the Forgejo API; see the endpoint's documentation for the \
+                 replacement"
+                    .to_owned()
             }),
             query_struct,
         })
@@ -821,20 +815,6 @@ impl<'a> Lowerer<'a> {
             .filter(|c| (200..300).contains(c))
             .collect();
         codes.sort_unstable();
-
-        // Gitea declares a handful of downloads as *only* a redirect — `downloadArtifact`
-        // answers `302` to a signed blob URL and declares no 2xx at all. The HTTP client
-        // follows redirects, so what the caller actually receives is the target's `200` and
-        // its bytes. Modelling that is more honest than refusing to generate the operation.
-        #[cfg(feature = "gitea")]
-        {
-            if codes.is_empty()
-                && op.responses.keys().any(|k| matches!(k.as_str(), "301" | "302" | "303" | "307"))
-            {
-                return Ok(Success { status: 200, ty: RustType::Bytes, response_name: None });
-            }
-        }
-
         let Some(&status) = codes.first() else {
             bail!(
                 "declares no 2xx response, so there is no success type to generate. \
@@ -857,7 +837,6 @@ impl<'a> Lowerer<'a> {
         // Headers that describe the body rather than the transport. `X-Total-Count` and `Link`
         // are pagination; anything else on a response with no schema is a model's fields
         // published in the wrong place (see `[response_model]`).
-        #[cfg(feature = "forgejo")]
         let body_headers: Vec<&str> = declared
             .headers
             .keys()
@@ -892,10 +871,6 @@ impl<'a> Lowerer<'a> {
             self.schema_type(name, "response", schema.expect("checked above"))?
         };
 
-        // Where the declared response is wrong, `overrides.toml` says what the handler really
-        // answers. Forgejo's lie is a body published as headers (`[response_model]`); Gitea's
-        // are bodies left untyped or declared and never sent (`[response_type]`).
-        #[cfg(feature = "forgejo")]
         let ty = match self.ov.response_model.get(&op.operation_id) {
             Some(def) => self.response_model(def, ty, &body_headers, &op.operation_id)?,
             // Refused rather than lowered to `()`: that is how Forgejo 17's token routes would
@@ -910,22 +885,6 @@ impl<'a> Lowerer<'a> {
                 body_headers.join(", ")
             ),
             None => ty,
-        };
-        #[cfg(feature = "gitea")]
-        let ty = match self.ov.response_type.get(&op.operation_id).map(String::as_str) {
-            None => ty,
-            // Only bytes: a text response needs an `Accept` derived from `produces`, and these
-            // routes' `produces` is the (wrong) JSON default. A log is read fine as bytes.
-            Some("bytes") => RustType::Bytes,
-            // The inverse lie: a schema declared for a route whose handler answers `204`.
-            Some("empty") => RustType::Unit,
-            // And the lie in the other direction: no schema, and a JSON body anyway.
-            Some("json") => RustType::Json,
-            Some(other) => bail!(
-                "overrides.toml [response_type] gives {:?} the type {other:?}; expected \
-                 \"bytes\", \"empty\" or \"json\"",
-                op.operation_id
-            ),
         };
 
         let ty = match self.ov.one_or_many.get(&op.operation_id) {
@@ -944,7 +903,6 @@ impl<'a> Lowerer<'a> {
     /// it was fixed, and no matching headers means the route may now really answer empty, where
     /// decoding a model would fail on every success. An entry that silently agrees, or silently
     /// disagrees, with the spec is the kind nobody ever deletes.
-    #[cfg(feature = "forgejo")]
     fn response_model(
         &self,
         def: &str,
@@ -1100,23 +1058,11 @@ fn pagination(query: &[Param], response_name: Option<&str>) -> Pagination {
 /// tracks the API's own structure rather than an arbitrary alphabetical split, so a new endpoint
 /// lands in the file a reader would look in.
 ///
-/// Gitea 28 added a projects API under `/user`, `/users/{username}`, `/orgs/{org}` and each
-/// repository, about fifteen operations per owner. The `/user` ones are all `userCurrent*`, so a
-/// first-letter split piles every one of them into `ops_user_c.rs`; giving `projects` its own
-/// bucket wherever it appears keeps the board API in one place under each owner. Forgejo has no
-/// such API and no such bucket.
-///
 /// Other groups are one file each. When a group busts the cap, the emitter fails and names this
 /// function; add a rule here rather than raising the cap.
 fn sub_bucket(group: &str, path: &str) -> String {
     if group != "repo" {
-        #[cfg(feature = "forgejo")]
         return "mod".to_owned();
-        #[cfg(feature = "gitea")]
-        {
-            let projects = path.split('/').any(|seg| seg == "projects");
-            return if projects { "projects" } else { "mod" }.to_owned();
-        }
     }
     let Some(rest) = path.strip_prefix("/repos/") else {
         return "misc".to_owned();
@@ -1140,8 +1086,6 @@ fn sub_bucket(group: &str, path: &str) -> String {
             "collaborators"
         }
         "wiki" => "wiki",
-        #[cfg(feature = "gitea")]
-        "projects" => "projects",
         _ => "misc",
     }
     .to_owned()
@@ -1157,7 +1101,7 @@ fn render_default(v: &serde_json::Value) -> String {
 /// Tarjan's strongly-connected components, over a graph keyed by definition name.
 ///
 /// Iterative rather than recursive: the recursion depth is bounded by the number of definitions
-/// (a few hundred) but the shape of the graph is upstream's to change, and a stack overflow inside a
+/// (246 today) but the shape of the graph is upstream's to change, and a stack overflow inside a
 /// code generator is an unpleasant way to learn that.
 fn tarjan(graph: &BTreeMap<&str, BTreeSet<String>>) -> Vec<Vec<String>> {
     struct State {
@@ -1245,12 +1189,6 @@ mod vendored {
     use super::*;
     use std::sync::OnceLock;
 
-    /// How many operations the vendored spec has.
-    #[cfg(feature = "forgejo")]
-    const OPERATIONS: usize = 512;
-    #[cfg(feature = "gitea")]
-    const OPERATIONS: usize = 537;
-
     fn ir() -> &'static Ir {
         static IR: OnceLock<Ir> = OnceLock::new();
         IR.get_or_init(|| {
@@ -1278,14 +1216,9 @@ mod vendored {
         l.classify();
         let request_models = l.find_request_models();
 
-        // The seed set is the `$ref` bodies (Forgejo: 125 of them, naming 84 definitions; Gitea:
-        // 139); the closure adds the nested definitions they reach
-        // (`CreateFileOptions.author: Identity`, `ChangeFilesOptions.files[]`).
-        #[cfg(feature = "forgejo")]
-        let (want_models, want_structs) = (95, 90);
-        #[cfg(feature = "gitea")]
-        let (want_models, want_structs) = (96, 95);
-        assert_eq!(request_models.len(), want_models, "{request_models:?}");
+        // The seed set is 125 `$ref` bodies naming 84 definitions; the closure adds the nested
+        // ones (`CreateFileOptions.author: Identity`, `ChangeFilesOptions.files[]`).
+        assert_eq!(request_models.len(), 95, "{request_models:?}");
 
         let mut structs = 0;
         for name in &request_models {
@@ -1302,7 +1235,7 @@ mod vendored {
                 );
             }
         }
-        assert_eq!(structs, want_structs, "the request-body structs");
+        assert_eq!(structs, 90, "the 90 request-body structs");
     }
 
     /// The other half: the response policy is unchanged, because weakening it would put an
@@ -1366,7 +1299,6 @@ mod vendored {
     /// Forgejo v17 publishes `AccessToken` and `OAuth2Application` with their fields as
     /// response headers and no schema. Without `[response_model]` all five routes lowered to
     /// `()` and the token a user had just created was thrown away unseen.
-    #[cfg(feature = "forgejo")]
     #[test]
     fn header_only_responses_get_the_model_the_server_actually_sends() {
         let ir = ir();
@@ -1388,7 +1320,6 @@ mod vendored {
         );
     }
 
-    #[cfg(feature = "forgejo")]
     #[test]
     fn a_response_model_override_for_a_declared_body_is_refused() {
         let root = crate::workspace_root();
@@ -1402,7 +1333,6 @@ mod vendored {
 
     /// The general guard: a success response that describes its body only as headers is refused
     /// unless `[response_model]` says what the body is, so it cannot quietly lower to `()`.
-    #[cfg(feature = "forgejo")]
     #[test]
     fn a_header_only_response_without_an_override_is_refused() {
         let root = crate::workspace_root();
@@ -1418,7 +1348,6 @@ mod vendored {
     /// `repoDelete` answers a genuine empty `204`. Typing it as a model would make every
     /// successful delete fail to decode, so an entry for a route without the model's fields as
     /// headers is refused.
-    #[cfg(feature = "forgejo")]
     #[test]
     fn a_response_model_override_for_a_really_empty_response_is_refused() {
         let root = crate::workspace_root();
@@ -1429,7 +1358,6 @@ mod vendored {
         assert!(err.contains("no longer lists AccessToken's fields as headers"), "{err}");
     }
 
-    #[cfg(feature = "forgejo")]
     #[test]
     fn a_response_model_override_for_a_missing_operation_is_refused() {
         let root = crate::workspace_root();
@@ -1440,19 +1368,15 @@ mod vendored {
         assert!(err.contains("not an operation in the vendored spec"), "{err}");
     }
 
-    /// The properties the spec leaves untyped are free-form JSON, not strings: Go `interface{}`
-    /// fields the server may fill with anything. Bug this prevents: a Slack hook's `metadata`
-    /// object failing to decode into a `String`, which took `fjo webhook list` down for the
-    /// whole repository. (Gitea's spec types `Hook.metadata`, so it has two such properties.)
+    /// The three properties the spec leaves untyped are free-form JSON, not strings. Bug this
+    /// prevents: a Slack hook's `metadata` object failing to decode into a `String`, which took
+    /// `fjo webhook list` down for the whole repository.
     #[test]
     fn untyped_properties_are_free_form_json() {
         let ir = ir();
-        #[cfg(feature = "forgejo")]
-        let untyped =
-            [("Hook", "metadata"), ("WatchInfo", "reason"), ("FileDeleteResponse", "content")];
-        #[cfg(feature = "gitea")]
-        let untyped = [("WatchInfo", "reason"), ("FileDeleteResponse", "content")];
-        for (model, field) in untyped {
+        for (model, field) in
+            [("Hook", "metadata"), ("WatchInfo", "reason"), ("FileDeleteResponse", "content")]
+        {
             let m = ir.models.iter().find(|m| m.wire == model).unwrap();
             let ModelKind::Struct(fields) = &m.kind else { panic!("{model} is a struct") };
             let f = fields.iter().find(|f| f.wire == field).unwrap();
@@ -1468,12 +1392,12 @@ mod vendored {
     }
 
     #[test]
-    fn every_operation_is_lowered_with_no_name_collisions() {
+    fn five_hundred_and_twelve_operations_with_no_name_collisions() {
         // The M2 exit criterion. A collision found here costs an `overrides.toml` entry; the
         // same collision found after the emitters land costs a renamed public command.
         let ir = ir();
-        assert_eq!(ir.operations.len(), OPERATIONS);
-        assert_eq!(ir.name_counts(), (OPERATIONS, OPERATIONS));
+        assert_eq!(ir.operations.len(), 512);
+        assert_eq!(ir.name_counts(), (512, 512));
     }
 
     #[test]
@@ -1483,11 +1407,11 @@ mod vendored {
         let text =
             std::fs::read_to_string(crate::spec::name_lock_path(&crate::workspace_root())).unwrap();
         let locked: BTreeMap<String, crate::name_lock::Entry> = toml::from_str(&text).unwrap();
-        assert_eq!(locked.len(), OPERATIONS);
+        assert_eq!(locked.len(), 512);
         for op in &ir().operations {
             let e = locked
                 .get(&op.op_id)
-                .unwrap_or_else(|| panic!("{} is missing from the name lock", op.op_id));
+                .unwrap_or_else(|| panic!("{} is missing from spec/name-lock.toml", op.op_id));
             assert_eq!(
                 (e.group.as_str(), e.command.as_str(), e.fn_name.as_str()),
                 (op.group.as_str(), op.command.as_str(), op.fn_name.as_str()),
@@ -1563,9 +1487,8 @@ mod vendored {
         }
     }
 
-    #[cfg(feature = "forgejo")]
     #[test]
-    fn the_pascal_case_operations_are_reachable_under_humane_groups() {
+    fn the_seventeen_pascal_case_operations_are_reachable_under_humane_groups() {
         let ir = ir();
         for (op_id, group, command) in [
             ("ListActionRuns", "run", "list"),
@@ -1586,30 +1509,6 @@ mod vendored {
         assert_eq!(pascal.len(), 17);
         for op in pascal {
             assert_ne!(op.group, "repo", "{} landed in the junk group", op.op_id);
-        }
-    }
-
-    #[cfg(feature = "gitea")]
-    #[test]
-    fn the_pascal_case_operations_are_reachable_under_humane_groups() {
-        let ir = ir();
-        for (op_id, group, command) in [
-            ("GetWorkflowRun", "run", "view"),
-            ("ActionsDispatchWorkflow", "workflow", "dispatch"),
-            ("GetTree", "git", "tree"),
-            ("ListActionTasks", "task", "list"),
-            // Not PascalCase, but the same problem: a verb where the group word should be.
-            ("getWorkflowRuns", "run", "list"),
-            ("getArtifacts", "artifact", "list"),
-        ] {
-            let op = ir.operation(op_id).unwrap();
-            assert_eq!((op.group.as_str(), op.command.as_str()), (group, command));
-        }
-        // ...and none of them ended up buried in the 170-command `repo` group.
-        for op in &ir.operations {
-            if op.op_id.starts_with("Actions") || op.op_id.starts_with("ListAction") {
-                assert_ne!(op.group, "repo", "{} landed in the junk group", op.op_id);
-            }
         }
     }
 
@@ -1651,19 +1550,10 @@ mod vendored {
         //   124  $ref to a definition with typed properties  -> flags
         //     1  $ref to ForgeLike, a free-form object        -> serde_json::Value, no flags
         //     1  inline `type: string` (renderMarkdownRaw)    -> a bare String body
-        // That is Forgejo. Gitea has 139 of the first and none of the second: no body of its is
-        // a free-form object, so none is untyped JSON.
-        #[cfg(feature = "forgejo")]
-        let (want_bodies, want_models, want_json) = (126, 124, 1);
-        #[cfg(feature = "gitea")]
-        let (want_bodies, want_models, want_json) = (140, 139, 0);
         let bodies: Vec<&Body> = ir().operations.iter().filter_map(|o| o.body.as_ref()).collect();
-        assert_eq!(bodies.len(), want_bodies);
-        assert_eq!(
-            bodies.iter().filter(|b| matches!(b.ty, RustType::Model(_))).count(),
-            want_models
-        );
-        assert_eq!(bodies.iter().filter(|b| b.ty == RustType::Json).count(), want_json);
+        assert_eq!(bodies.len(), 126);
+        assert_eq!(bodies.iter().filter(|b| matches!(b.ty, RustType::Model(_))).count(), 124);
+        assert_eq!(bodies.iter().filter(|b| b.ty == RustType::Json).count(), 1);
         assert_eq!(bodies.iter().filter(|b| b.ty == RustType::String).count(), 1);
 
         // And flattening actually produced flags for the typed ones.
@@ -1700,12 +1590,8 @@ mod vendored {
     fn keyword_fields_are_raw_escaped() {
         // Forgejo has fields named `type` and `ref`; without `r#` the models crate does not
         // compile.
-        #[cfg(feature = "forgejo")]
-        let model = "Attachment";
-        #[cfg(feature = "gitea")]
-        let model = "Hook";
-        let model = ir().models.iter().find(|m| m.wire == model).unwrap();
-        let ModelKind::Struct(fields) = &model.kind else { panic!("{} is a struct", model.wire) };
+        let attachment = ir().models.iter().find(|m| m.wire == "Attachment").unwrap();
+        let ModelKind::Struct(fields) = &attachment.kind else { panic!("Attachment is a struct") };
         let ty = fields.iter().find(|f| f.wire == "type").unwrap();
         assert_eq!(ty.rust.to_string(), "r#type");
         assert!(!ty.needs_rename, "the wire name and the bare ident agree, so no serde rename");
@@ -1787,16 +1673,8 @@ mod tests {
         assert_eq!(sub_bucket("repo", "/repos/{owner}/{repo}/git/trees/{sha}"), "git");
         assert_eq!(sub_bucket("repo", "/repos/{owner}/{repo}"), "misc");
         assert_eq!(sub_bucket("repo", "/repos/search"), "misc");
-        // Only `repo` is large enough to need splitting today...
+        // Only `repo` is large enough to need splitting today.
         assert_eq!(sub_bucket("user", "/user/keys"), "mod");
-        // ...except that Gitea's projects API is split out wherever it appears.
-        #[cfg(feature = "gitea")]
-        {
-            assert_eq!(sub_bucket("repo", "/repos/{owner}/{repo}/projects/{id}"), "projects");
-            assert_eq!(sub_bucket("user", "/user/projects/{id}/columns"), "projects");
-            assert_eq!(sub_bucket("user", "/users/{username}/projects"), "projects");
-            assert_eq!(sub_bucket("org", "/orgs/{org}/projects"), "projects");
-        }
     }
 
     #[test]

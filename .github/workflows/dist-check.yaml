@@ -2,9 +2,8 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
 name: Dist check
 #
-# A release dry run for both tools. Builds every target release.yaml (fjo) and
-# release-gea.yaml (gea) build and assembles both container images, but publishes
-# nothing.
+# A release dry run. Builds every target release.yaml builds and assembles the
+# container image, but publishes nothing.
 #
 # This exists because of how v0.2.3 failed. Six of seven targets built; the
 # Windows leg died in the first second on `set -eu` (mise runs a task body in
@@ -13,7 +12,7 @@ name: Dist check
 # all. Nothing in CI could have caught it: the release path only ran when a tag
 # was pushed, which is the most expensive possible place to discover it.
 #
-# So the target list below is deliberately a copy of the release workflows', not a subset. A
+# So the matrix below is deliberately a copy of release.yaml's, not a subset. A
 # dry run that skips a target is a dry run that cannot catch the next version of
 # this bug. The paths filter is what keeps it affordable -- it runs when the
 # files that decide whether a release works change, and stays out of the way of
@@ -23,18 +22,12 @@ on:
   pull_request:
     paths:
       - ".mise/config.toml"
-      - ".mise/forge.sh"
       - ".github/workflows/release.yaml"
-      - ".github/workflows/release-gea.yaml"
       - ".github/workflows/dist-check.yaml"
       - "Dockerfile"
       - ".dockerignore"
       - "install.sh"
       - "install.ps1"
-      - "gea/Dockerfile"
-      - "gea/.dockerignore"
-      - "gea/install.sh"
-      - "gea/install.ps1"
       - "scripts/test-installers.sh"
       - "rust-toolchain.toml"
   workflow_dispatch:
@@ -51,28 +44,12 @@ env:
 
 jobs:
   build:
-    name: Dry-run build ${{ matrix.tool }} ${{ matrix.target }}
+    name: Dry-run build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      # forge x target. The `include` entries below add keys to the combinations they
-      # match and create none of their own: one pair names each forge's binary, the
-      # rest describe each target.
       matrix:
-        forge: [forgejo, gitea]
-        target:
-          - x86_64-unknown-linux-gnu
-          - aarch64-unknown-linux-gnu
-          - x86_64-unknown-linux-musl
-          - aarch64-unknown-linux-musl
-          - aarch64-apple-darwin
-          - x86_64-apple-darwin
-          - x86_64-pc-windows-msvc
         include:
-          - forge: forgejo
-            tool: fjo
-          - forge: gitea
-            tool: gea
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
@@ -91,8 +68,6 @@ jobs:
             os: macos-latest
           - target: x86_64-pc-windows-msvc
             os: windows-latest
-    env:
-      FORGE: ${{ matrix.forge }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -107,7 +82,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: release-${{ matrix.tool }}-${{ matrix.target }}
+          shared-key: release-${{ matrix.target }}
 
       - name: Build
         shell: bash
@@ -125,38 +100,25 @@ jobs:
         if: matrix.musl
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: distcheck-${{ matrix.tool }}-bin-${{ matrix.docker_arch }}
-          path: target/${{ matrix.target }}/release/${{ matrix.tool }}
+          name: distcheck-bin-${{ matrix.docker_arch }}
+          path: target/${{ matrix.target }}/release/fjo
           retention-days: 1
 
   image:
-    name: Dry-run image ${{ matrix.tool }}
+    name: Dry-run image
     needs: build
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      # `context` is the docker build context: the directory holding the tool's
-      # Dockerfile and .dockerignore, and where its dist/<arch>/ binaries are staged.
-      matrix:
-        include:
-          - tool: fjo
-            context: .
-          - tool: gea
-            context: gea
-    env:
-      TOOL: ${{ matrix.tool }}
-      CONTEXT: ${{ matrix.context }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: distcheck-${{ matrix.tool }}-bin-amd64
-          path: ${{ matrix.context }}/dist/amd64
+          name: distcheck-bin-amd64
+          path: dist/amd64
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: distcheck-${{ matrix.tool }}-bin-arm64
-          path: ${{ matrix.context }}/dist/arm64
-      - run: chmod 0755 "$CONTEXT/dist/amd64/$TOOL" "$CONTEXT/dist/arm64/$TOOL"
+          name: distcheck-bin-arm64
+          path: dist/arm64
+      - run: chmod 0755 dist/amd64/fjo dist/arm64/fjo
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -164,20 +126,20 @@ jobs:
       # fails here rather than at release time. Cheap: the image only copies an
       # already-built binary, so the arm64 leg compiles nothing.
       - name: Build both platforms (no push)
-        run: docker buildx build --platform linux/amd64,linux/arm64 -t "$TOOL:distcheck" "$CONTEXT"
+        run: docker buildx build --platform linux/amd64,linux/arm64 -t fjo:distcheck .
 
       - name: Load amd64 and smoke test
         run: |
           set -euo pipefail
-          docker buildx build --platform linux/amd64 --load -t "$TOOL:smoke" "$CONTEXT"
+          docker buildx build --platform linux/amd64 --load -t fjo:smoke .
           # Proves the three things the base image has to get right: the binary
           # executes, TLS has a trust store, and git is present for repo context.
-          docker run --rm "$TOOL:smoke" --version
-          docker run --rm --entrypoint sh "$TOOL:smoke" -c 'git --version && ls /etc/ssl/certs/ca-certificates.crt'
+          docker run --rm fjo:smoke --version
+          docker run --rm --entrypoint sh fjo:smoke -c 'git --version && ls /etc/ssl/certs/ca-certificates.crt'
 
-  # Both installers, fjo's and gea's, against real release downloads. They are tested
-  # together and from here because they share one hazard: the two tools are released
-  # from this one repository, so each must pick out its own newest release.
+  # The installer against real release downloads. This repository still holds releases
+  # of gea (tags gea-vX.Y.Z), so "the repository's latest release" is not necessarily
+  # fjo's: the installer has to pick out the newest vX.Y.Z one.
   installers:
     name: Installers
     runs-on: ubuntu-24.04

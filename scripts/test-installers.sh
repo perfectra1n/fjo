@@ -1,14 +1,14 @@
 #!/bin/sh
-# Tests install.sh (fjo) and gea/install.sh against real release downloads.
+# Tests install.sh against real release downloads.
 #
 #   mise run installer-check
 #
 # The one thing faked is GitHub's release *listing*, through a `curl` shim that answers
 # api.github.com/repos/perfectra1n/fjo/releases* from a fixture and passes everything else
 # to the real curl. That is what lets a test put a gea release at the top of the list,
-# which is the situation this file exists for: fjo and gea publish from one repository,
-# so "the repository's latest release" is not "the latest release of this tool". Archives
-# and checksums are downloaded for real, so this needs the network.
+# which is the situation this file exists for: this repository also holds releases of gea
+# (tags gea-vX.Y.Z), so "the repository's latest release" is not "the latest release of
+# fjo". Archives and checksums are downloaded for real, so this needs the network.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -45,8 +45,6 @@ release() {
 # A gea release is the newest thing in the repository, then an fjo prerelease.
 { printf '[\n'; release gea-v9.9.9 false; printf ',\n'; release v9.9.9-rc.1 true; printf ',\n'
   release v0.3.1 false; printf ',\n'; release v0.3.0 false; printf '\n]\n'; } > "$T/mixed.json"
-# The repository before gea has published anything from it.
-{ printf '[\n'; release v0.3.1 false; printf ',\n'; release v0.3.0 false; printf '\n]\n'; } > "$T/nogea.json"
 
 fails=0
 n=0
@@ -58,7 +56,7 @@ run() {
     : > "$log"
     rc=0
     env PATH="$T/bin:$PATH" CURL_LOG="$log" FIXTURE="$T/$fixture" HOME="$T/home-$n" \
-        FJO_INSTALL_DIR="$dir" GEA_INSTALL_DIR="$dir" FJO_NO_COMPLETIONS=1 GEA_NO_COMPLETIONS=1 \
+        FJO_INSTALL_DIR="$dir" FJO_NO_COMPLETIONS=1 \
         "$@" "${RUN_SHELL:-sh}" "$ROOT/$script" > "$out" 2>&1 || rc=$?
 }
 ok()   { printf 'ok    %s\n' "$name"; }
@@ -71,33 +69,12 @@ expect_version() {
         *) fail "wanted '$1 $2 (...)', got '$got' (exit $rc)" ;;
     esac
 }
-expect_requested() {
-    if grep -qxF "$1" "$log"; then ok; else fail "never requested $1"; fi
-}
 
 run "fjo: latest skips a newer gea release and a prerelease" mixed.json install.sh
 expect_version fjo 0.3.1
 
 run "fjo: FJO_VERSION pins a release" mixed.json install.sh FJO_VERSION=v0.3.0
 expect_version fjo 0.3.0
-
-run "gea: GEA_VERSION=v0.2.2 installs from the old repository's release" mixed.json gea/install.sh GEA_VERSION=v0.2.2
-expect_version gea 0.2.2
-expect_requested "https://github.com/perfectra1n/gea/releases/download/v0.2.2/gea-v0.2.2-$(uname -m | sed 's/arm64/aarch64/;s/amd64/x86_64/')-$(grep -o 'unknown-linux-[a-z]*\|apple-darwin' "$out" | head -1).tar.gz"
-
-run "gea: GEA_VERSION accepts the new tag spelling gea-v0.2.2" mixed.json gea/install.sh GEA_VERSION=gea-v0.2.2
-expect_version gea 0.2.2
-
-run "gea: with no gea release in this repository yet, latest is the last standalone release" nogea.json gea/install.sh
-expect_version gea 0.2.2
-
-# gea-v9.9.9 does not exist, so the install fails; what is asserted is where it looked.
-run "gea: latest resolves the newest gea-v* tag and downloads from this repository" mixed.json gea/install.sh
-if grep -q '^https://github.com/perfectra1n/fjo/releases/download/gea-v9.9.9/gea-v9.9.9-.*\.tar\.gz$' "$log"; then
-    ok
-else
-    fail "never requested gea-v9.9.9 from perfectra1n/fjo"
-fi
 
 # `curl ... | bash` is how many people run an installer, and bash outside POSIX mode does
 # not carry `set -e` into a command substitution. A failed listing must stop the install
@@ -111,14 +88,10 @@ expect_refused() {
 }
 if command -v bash >/dev/null 2>&1; then
     RUN_SHELL=bash
-    run "gea: a failed release listing stops the install under bash" api-down.json gea/install.sh
-    expect_refused gea
     run "fjo: a failed release listing stops the install under bash" api-down.json install.sh
     expect_refused fjo
     unset RUN_SHELL
 fi
-run "gea: a failed release listing stops the install under sh" api-down.json gea/install.sh
-expect_refused gea
 run "fjo: a failed release listing stops the install under sh" api-down.json install.sh
 expect_refused fjo
 
