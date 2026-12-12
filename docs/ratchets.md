@@ -133,7 +133,7 @@ The threshold is pinned rather than left implicit so the ratchet is stable acros
 
 Three numbers, all measuring the same design decision.
 
-Layer 2 binds ~506 operations through clap's **builder** API over a `const` table, constructing each subtree lazily, precisely because clap's derive path would build all ~3,000 args on every invocation — including `fjo --version`, which needs none of them. That decision is invisible in the source: nothing stops someone reintroducing an eager build, and nothing would fail except the clock.
+Layer 2 binds every API operation through clap's **builder** API over a `const` table, constructing each subtree lazily, precisely because clap's derive path would build all ~3,000 args on every invocation — including `fjo --version`, which needs none of them. That decision is invisible in the source: nothing stops someone reintroducing an eager build, and nothing would fail except the clock.
 
 * `fjo --version` — the no-subtree case.
 * `fjo raw repo create-pull-request --help` — the one-subtree case. Comparing the two separates "startup got slower" from "subtree construction got slower".

@@ -2,7 +2,7 @@
 
 A command-line interface for [Forgejo](https://forgejo.org), with commands similar to `gh`.
 
-Use `fjo pr`, `fjo issue`, and `fjo repo` for common tasks. For other API operations, use `fjo raw` or `fjo api`. The generated `raw` commands cover all 512 operations in the bundled Forgejo 17.0.1 API specification, and every one that a single test instance can reach (502 of them) is driven against a real Forgejo by the integration suite.
+Use `fjo pr`, `fjo issue`, and `fjo repo` for common tasks. For other API operations, use `fjo raw` or `fjo api`. The generated `raw` commands cover all 512 operations in the bundled Forgejo 17.0.2 API specification, and every one that a single test instance can reach (502 of them) is driven against a real Forgejo by the integration suite.
 
 ## Install
 
@@ -74,7 +74,7 @@ Use `fjo --help` to list command groups, or add `--help` to any command.
 
 The contract plane checks that every generated command composes the request its metadata declares — method, path substitution, per-parameter encoding, query keys, body types. It runs in the ordinary test suite and needs no Docker.
 
-The live plane boots a throwaway Forgejo 17.0.1 and drives real lifecycles against it. It is the only thing that can show the server disagreeing with its own published specification, and it regularly does.
+The live plane boots a throwaway Forgejo 17.0.2 and drives real lifecycles against it. It is the only thing that can show the server disagreeing with its own published specification, and it regularly does.
 
 Ten operations are held unreachable in [`spec/live-coverage.toml`](spec/live-coverage.toml), each with a reason and what would unblock it: all ten are ActivityPub routes that need a second federating instance and HTTP-signed requests. No gap remains on either plane, and the coverage ratchet keeps it that way: a new command without a live test fails CI.
 
@@ -269,17 +269,9 @@ CI also checks code-quality counts, startup time, and binary size. When a count 
 - [CI budgets](docs/ratchets.md)
 - [Contributing](CONTRIBUTING.md)
 
-## gea, for Gitea
-
-This repository is also the home of [`gea`](gea/README.md), the same kind of CLI for [Gitea](https://about.gitea.com). It is a separate tool: its own binary, its own releases (tagged `gea-vX.Y.Z`), its own installer and its own container image, `ghcr.io/perfectra1n/gea`. It lives in the `gea/` directory as a Cargo workspace of its own. Nothing about `fjo` changes because of it.
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/perfectra1n/fjo/main/gea/install.sh | sh
-```
-
 ## Related tools
 
-- [`gea`](gea/README.md): this project's CLI for Gitea, in this repository.
+- [`gea`](https://github.com/perfectra1n/gea): this project's sibling CLI, for Gitea.
 - [`forgejo-cli`](https://codeberg.org/forgejo-contrib/forgejo-cli) (`fj`): another Forgejo CLI.
 - [`tea`](https://gitea.com/gitea/tea): Gitea's CLI, also usable with Forgejo.
 
