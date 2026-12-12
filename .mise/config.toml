@@ -211,8 +211,8 @@ set -eu
 # never GROW, and the target is zero.
 #
 # main.rs owns the exit code because the ErrorKind exit-code table is a public
-# contract: 0/1/2/4 matching gh, plus 5 not-found, 6 network, 7 server,
-# 8 rate-limited, 130 SIGINT. A `process::exit` anywhere else hard-codes a
+# contract: 0/1/2/4 matching gh, plus 3 update-available, 5 not-found,
+# 6 network, 7 server, 8 rate-limited, 130 SIGINT. A `process::exit` anywhere else hard-codes a
 # number beside that table, so the code a calling script observes stops being
 # the one the taxonomy documents — and because it never unwinds, it also skips
 # the pager flush and the grouped unknown-field note on the way out.
@@ -539,6 +539,52 @@ cargo xtask itest
 cargo xtask coverage-check --raw-budget "$RAW_BUDGET" --porcelain-budget "$PORCELAIN_BUDGET"
 '''
 
+[tasks.override-check]
+description = "Gate: fail if the release binary contains the debug-only `fjo upgrade` URL override"
+depends = ["build-release"]
+run = '''
+set -eu
+# `fjo upgrade` downloads a binary and runs it, so where it downloads from is the
+# whole of its security. The end-to-end tests need to point it at a stub server,
+# and they do so through two environment variables that exist ONLY in debug
+# builds: the constants and the code that reads them sit behind
+# `cfg(debug_assertions)` in crates/fjo/src/cmd/upgrade/release.rs.
+#
+# That is a promise about a build nobody tests by hand, so it is checked here on
+# the artifact itself: the names must not occur anywhere in the release binary.
+# If they do, a shipped fjo can be made to install an arbitrary binary by setting
+# an environment variable, silently.
+#
+# The second half keeps the first from rotting. The names are read out of the
+# source rather than written here, so renaming a variable cannot leave this
+# grepping for a string that no longer exists and passing for ever; and finding
+# none at all is a failure, not a pass.
+SRC=crates/fjo/src/cmd/upgrade/release.rs
+BIN=target/release/fjo
+names=$(grep -oE '"FJO_UPGRADE_TEST_[A-Z_]+"' "$SRC" | tr -d '"' | sort -u)
+count=$(printf '%s\n' "$names" | grep -c . || true)
+if [ "$count" -lt 2 ]; then
+  echo "error: expected the two FJO_UPGRADE_TEST_* override names in $SRC, found $count." >&2
+  echo "If the override was renamed or removed, update this check to match." >&2
+  exit 1
+fi
+if ! grep -B3 -E 'pub const (API|DOWNLOAD)_OVERRIDE' "$SRC" | grep -q 'cfg(debug_assertions)'; then
+  echo "error: the override constants in $SRC are no longer behind cfg(debug_assertions)." >&2
+  exit 1
+fi
+fail=0
+for name in $names; do
+  if grep -qa -- "$name" "$BIN"; then
+    echo "error: $BIN contains $name." >&2
+    echo "The fjo upgrade URL override must be compiled out of release builds:" >&2
+    echo "keep every use of it behind cfg(debug_assertions)." >&2
+    fail=1
+  fi
+done
+[ "$fail" -eq 0 ] && echo "==> override-check: $count debug-only override names, none in $BIN"
+exit "$fail"
+'''
+
 [tasks.ratchets]
 description = "Every ratchet gate, in one go"
 # coverage-check is deliberately NOT here: it needs Docker, and `mise run
@@ -547,7 +593,7 @@ description = "Every ratchet gate, in one go"
 depends = ["panic-check", "exit-check", "support-check", "zero-check", "complexity-check"]
 
 [tasks.ci]
-description = "The full local gate, in CI's order: format, ratchets, lint, build, test, drift, docs, audit, budgets"
+description = "The full local gate, in CI's order: format, ratchets, lint, build, test, drift, docs, audit, budgets, release-binary checks"
 # Sequential `mise run` steps rather than `depends`, which mise would schedule in
 # parallel: every one of these is a cargo invocation and they would spend the run
 # queueing on the package-cache lock anyway. Ordered cheapest-and-loudest first,
@@ -567,6 +613,7 @@ run = [
   "mise run docs",
   "mise run deny",
   "mise run budget-check",
+  "mise run override-check",
 ]
 
 # ---------------------------------------------------------------------------

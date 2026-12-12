@@ -30,7 +30,7 @@ Images are published to `ghcr.io/perfectra1n/fjo` for `linux/amd64` and `linux/a
 
 ### Manual download
 
-Archives for every supported target are attached to each [release](https://github.com/perfectra1n/fjo/releases), each with a `.sha256` beside it and shell completions inside.
+Archives for every supported target are attached to each [release](https://github.com/perfectra1n/fjo/releases), each with a `.sha256` beside it and shell completions inside. Releases after v0.3.4 also attach each target's binary on its own, which is what `fjo upgrade` downloads.
 
 Pick `-gnu` on Ubuntu 22.04+, Debian 12+, or Fedora 36+. Pick the statically linked `-musl` on anything older, on Alpine, and on RHEL/Rocky/Alma 9 and Amazon Linux 2023 — those ship glibc 2.34, just below what the `-gnu` build needs. `install.sh` makes this choice for you.
 
@@ -62,6 +62,29 @@ fjo run watch 1234 --exit-status         # wait for an Actions run to finish
 
 Use `fjo --help` to list command groups, or add `--help` to any command.
 
+## Updating
+
+```bash
+fjo upgrade              # install the newest release, if it is newer than this one
+fjo upgrade --check      # only report: exit 0 if current, 3 if a newer release exists
+fjo upgrade v0.3.5       # install exactly that version; an older one rolls back
+fjo upgrade --force      # reinstall even if that version is already installed
+```
+
+`fjo upgrade` downloads the build for the platform the running binary was compiled for (a glibc build stays glibc, a musl build stays musl), checks its SHA-256, runs it once to confirm it starts and reports the right version, and then renames it over the installed binary. If anything fails, the installed binary is left as it was. Completion scripts that `install.sh` installed are regenerated; none are created. A binary you run through a symlink is replaced where the link points.
+
+It only happens when you run it. `fjo` never checks for updates in the background, no other command prints an update notice, and nothing else contacts github.com. The requests are unauthenticated: no Forgejo token and no GitHub token is sent. If the release list cannot be read (GitHub allows 60 unauthenticated API requests an hour per address), that is reported as an error, never as "up to date"; `fjo upgrade v<version>` does not use the API.
+
+The checksum is published in the same release as the binary, so it detects a corrupted or truncated download, not a compromised release. What is trusted is HTTPS to github.com, the same as `install.sh`.
+
+`fjo upgrade` refuses, and says what to do instead, when:
+
+- the binary was installed with `cargo install` (it is under `$CARGO_HOME/bin` or `~/.cargo/bin`): update it with `cargo install`;
+- it is running in the container image, which sets `FJO_CONTAINER=1`: pull a newer image tag;
+- its directory is not writable by you: whatever installed it there should update it. `fjo upgrade` never asks for `sudo`.
+
+Releases up to v0.3.4 have no standalone binary, so `fjo upgrade v0.3.4` prints the `install.sh` command (with `FJO_VERSION`) that installs that version instead. `fjo upgrade --check` works everywhere, including where upgrading is refused.
+
 ## Status
 
 `fjo` is under active development. Coverage is measured rather than described:
@@ -70,7 +93,7 @@ Use `fjo --help` to list command groups, or add `--help` to any command.
 | --- | --- | --- |
 | Request contract (hermetic) | generated operations | 512 / 512 |
 | Against a real Forgejo | generated operations | 502 / 502 |
-| Against a real Forgejo | porcelain commands | 267 / 267 |
+| Against a real Forgejo | porcelain commands | 268 / 268 |
 
 The contract plane checks that every generated command composes the request its metadata declares — method, path substitution, per-parameter encoding, query keys, body types. It runs in the ordinary test suite and needs no Docker.
 

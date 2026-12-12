@@ -36,6 +36,9 @@ jiff.workspace = true
 futures.workspace = true
 tokio.workspace = true
 bytes.workspace = true
+# `fjo upgrade` verifies its download. Already linked through forgejo-core, which uses it for
+# OAuth PKCE, so this names an existing dependency rather than adding one.
+sha2.workspace = true
 
 jaq-core.workspace = true
 jaq-json.workspace = true
