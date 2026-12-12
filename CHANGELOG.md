@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.5](https://github.com/perfectra1n/fjo/compare/v0.3.4...v0.3.5) (2026-12-12)
+
+
+### Features
+
+* add fjo upgrade to update the installed binary ([29f8aac](https://github.com/perfectra1n/fjo/commit/29f8aac68635917d86b482d7ca203d43f9f41caa))
+* **core:** add self-update outcomes to the error taxonomy ([1696aa5](https://github.com/perfectra1n/fjo/commit/1696aa5afa761e722c0e4012bf68ac269eaae87e))
+* **upgrade:** add fjo upgrade to replace the binary with a release ([a1bb0e3](https://github.com/perfectra1n/fjo/commit/a1bb0e35afbe5573e6139b2cf73f1d2b5e0080f7))
+
+
+### Continuous Integration
+
+* **release:** publish a bare binary per target for fjo upgrade ([1e781c7](https://github.com/perfectra1n/fjo/commit/1e781c774ead90046f044e9fda5deb90f916bda1))
+
 ## [0.3.4](https://github.com/perfectra1n/fjo/compare/v0.3.3...v0.3.4) (2026-12-12)
 
 
