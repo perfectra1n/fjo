@@ -480,7 +480,7 @@ pub(crate) fn targets(
     }
     if refs.is_empty() {
         return Err(support::usage(format!(
-            "name the comment with {flag}, or pass a comment URL; `gea pr threads` lists the ids"
+            "name the comment with {flag}, or pass a comment URL; `fjo pr threads` lists the ids"
         )));
     }
 
@@ -668,6 +668,15 @@ mod tests {
         assert_eq!((pr, ids(&refs)), (None, vec![123]));
         let e = targets(Some("42"), &[], "--to").unwrap_err();
         assert!(e.to_string().contains("--to"), "{e}");
+    }
+
+    /// Bug this prevents: `fjo pr reply` telling its user to run `gea pr threads`, the
+    /// command of a different tool.
+    #[test]
+    fn the_missing_comment_hint_names_the_running_tool() {
+        let hint = targets(Some("42"), &[], "--to").unwrap_err().to_string();
+        assert!(hint.contains("`fjo pr threads`"), "{hint}");
+        assert!(!hint.contains("gea pr threads"), "{hint}");
     }
 
     /// A pasted comment URL is both arguments at once, in either slot.
