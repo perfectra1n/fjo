@@ -62,7 +62,7 @@ To drain: `python3 .mise/scan.py panic --list`, then return an `ErrorKind`. If t
 
 Counts calls anywhere but `crates/fjo/src/main.rs`. **Currently at zero**, so this is a "stays drained" gate.
 
-`main.rs` owns the process exit code because the `ErrorKind` exit-code table is a public contract that scripts are invited to depend on: `0`/`1`/`2`/`4` matching `gh`, plus `5` not-found, `6` network, `7` server, `8` rate-limited, `130` SIGINT. A `process::exit` somewhere else hard-codes a number *beside* that table, so the code a calling script observes stops being the one the taxonomy documents. It also never unwinds, so it skips the pager flush and the grouped unknown-field note on the way out.
+`main.rs` owns the process exit code because the `ErrorKind` exit-code table is a public contract that scripts are invited to depend on: `0`/`1`/`2`/`4` matching `gh`, plus `3` update-available, `5` not-found, `6` network, `7` server, `8` rate-limited, `130` SIGINT. A `process::exit` somewhere else hard-codes a number *beside* that table, so the code a calling script observes stops being the one the taxonomy documents. It also never unwinds, so it skips the pager flush and the grouped unknown-field note on the way out.
 
 It reached zero the hard way. `crates/fjo/src/cmd/pr/checks.rs` (`Verdict::Failed`) was the last such call — its own doc comment flagged it as the one thing not yet on the taxonomy — and it is now an `ErrorKind`, so the exit code for a failed check run is decided in the same table as every other exit code.
 

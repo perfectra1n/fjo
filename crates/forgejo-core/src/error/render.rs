@@ -26,7 +26,8 @@ use anstyle::{AnsiColor, Style};
 
 use super::{
     AgitRemedy, Attempt, CallbackFailure, CredentialKind, Error, ErrorKind, FailedCheck, FailedRun,
-    FieldError, KeyringCause, Phase, RemoteCandidate, RequestCtx, TokenSource,
+    FetchFailure, FieldError, KeyringCause, Phase, RemoteCandidate, RequestCtx, TokenSource,
+    UpgradeProblem,
 };
 
 /// Whether to emit ANSI styling.
@@ -371,8 +372,39 @@ pub fn headline(kind: &ErrorKind) -> String {
             format!("Git command failed: {}", first_words(command))
         }
         AgitRefused { refspec, .. } => format!("the AGit push to {refspec} was refused"),
+        UpdateAvailable { current, latest } => {
+            format!("fjo {latest} is available, and this is {current}")
+        }
+        Upgrade(problem) => upgrade_headline(problem),
         Io(e) => format!("a local file operation failed: {e}"),
         Cancelled => "cancelled".to_owned(),
+    }
+}
+
+fn upgrade_headline(problem: &UpgradeProblem) -> String {
+    use UpgradeProblem::*;
+    match problem {
+        ReleaseList { failure: FetchFailure::RateLimited, .. } => {
+            "GitHub rate-limited the request for fjo's release list".to_owned()
+        }
+        ReleaseList { .. } => "could not read fjo's release list".to_owned(),
+        NoRelease { .. } => "the release list holds no release of fjo".to_owned(),
+        Download { .. } => "could not download the release".to_owned(),
+        UnsupportedPlatform { os, arch } => {
+            format!("there is no published build of fjo for {arch} {os}")
+        }
+        PredatesSelfUpdate { tag, .. } => {
+            format!("fjo {tag} was released before `fjo upgrade` existed")
+        }
+        NoSuchRelease { tag, target } => format!("there is no fjo {tag} for {target}"),
+        ChecksumMismatch { .. } => "the download does not match its published checksum".to_owned(),
+        Unusable { .. } => "the downloaded binary failed its test run".to_owned(),
+        NotWritable { dir, .. } => {
+            format!("fjo cannot replace itself: {} is not writable", dir.display())
+        }
+        CargoManaged { .. } => "this fjo was installed with cargo".to_owned(),
+        ContainerImage { .. } => "this fjo is part of a container image".to_owned(),
+        Replace { path, .. } => format!("could not replace {}", path.display()),
     }
 }
 
@@ -1654,6 +1686,17 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             }
         }
 
+        UpdateAvailable { current, latest } => a
+            .fact("installed", current)
+            .fact("available", latest)
+            .todo(Line::text("nothing was changed. To install it:"))
+            .todo(Line::step(1, "fjo upgrade"))
+            .todo(Line::note(
+                "an available update returns exit code 3; 0 means this is the newest release.",
+            )),
+
+        Upgrade(problem) => advise_upgrade(a, problem),
+
         Io(e) => a
             .fact("cause", e.to_string())
             .todo(Line::text("check the local path, permissions, and available disk space."))
@@ -1664,6 +1707,205 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text("check the operation's result before retrying."))
             .todo(Line::step(1, api_command(ctx)).and_text("  (check whether the request went through)"))
             .todo(Line::note("a request already sent may still have completed on the server.")),
+    }
+}
+
+const RELEASES_URL: &str = "https://github.com/perfectra1n/fjo/releases";
+const INSTALL_SH: &str = "https://raw.githubusercontent.com/perfectra1n/fjo/main/install.sh";
+const INSTALL_PS1: &str = "https://raw.githubusercontent.com/perfectra1n/fjo/main/install.ps1";
+
+/// The installer command for one version, replacing the copy in `dir`.
+///
+/// Spelled for the platform this binary was built for, because the advice is read on the machine
+/// that printed it. `dir` is `None` when the installer's own default location is the point.
+fn installer_command(tag: Option<&str>, dir: Option<&std::path::Path>, windows: bool) -> String {
+    if windows {
+        let mut vars = String::new();
+        if let Some(t) = tag {
+            let _ = write!(vars, "$env:FJO_VERSION='{t}'; ");
+        }
+        if let Some(d) = dir {
+            let _ = write!(vars, "$env:FJO_INSTALL_DIR='{}'; ", d.display());
+        }
+        return format!("{vars}irm {INSTALL_PS1} | iex");
+    }
+    let mut vars = String::new();
+    if let Some(t) = tag {
+        let _ = write!(vars, "FJO_VERSION={t} ");
+    }
+    if let Some(d) = dir {
+        let _ = write!(vars, "FJO_INSTALL_DIR={} ", shell_word(&d.display().to_string()));
+    }
+    format!("curl -fsSL {INSTALL_SH} | {vars}sh")
+}
+
+/// Quote a path for a POSIX shell only when it needs it, so the common case stays readable.
+fn shell_word(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+'));
+    if plain { s.to_owned() } else { format!("'{}'", s.replace('\'', "'\\''")) }
+}
+
+/// The remedy for each way `fjo upgrade` can stop.
+///
+/// Two things hold for every arm. None suggests `sudo`: the installer never uses it, and a
+/// binary somebody else's tooling put in place should be updated by that tooling. And none
+/// leaves the reader wondering what state they are in — every failure here happens before the
+/// installed binary is touched, which the `unchanged` note says wherever a download had begun.
+fn advise_upgrade(a: Advice, problem: &UpgradeProblem) -> Advice {
+    use UpgradeProblem::*;
+    let windows = cfg!(windows);
+    let unchanged = || Line::note("the installed binary was not changed.");
+    match problem {
+        ReleaseList { url, cause, failure } => {
+            let a = a.fact("url", url).fact("cause", cause);
+            let a = match failure {
+                FetchFailure::RateLimited => a.todo(Line::text(
+                    "GitHub allows 60 unauthenticated requests an hour per address, and fjo \
+                     sends no token. Wait, or skip the list by naming a version:",
+                )),
+                FetchFailure::Network => a.todo(Line::text(
+                    "check that api.github.com is reachable from here, or skip the list by \
+                     naming a version:",
+                )),
+                _ => a.todo(Line::text(
+                    "the answer was not a list of releases. Try again, or skip the list by \
+                     naming a version:",
+                )),
+            };
+            a.todo(Line::step(1, "fjo upgrade v<version>").and_text("  (asks github.com, not the API)"))
+                .todo(Line::text("2. find the newest version at ").and_url(RELEASES_URL).hang(3))
+                .todo(Line::note("this is a failed check, not an answer: fjo may or may not be current."))
+        }
+
+        NoRelease { url, listed } => a
+            .fact("url", url)
+            .fact("releases listed", listed.to_string())
+            .todo(Line::text(
+                "no entry is tagged vX.Y.Z and published, so there is nothing to compare \
+                 against. Name a version instead:",
+            ))
+            .todo(Line::step(1, "fjo upgrade v<version>"))
+            .todo(Line::text("2. find one at ").and_url(RELEASES_URL).hang(3)),
+
+        Download { url, cause, failure } => {
+            let a = a.fact("url", url).fact("cause", cause);
+            let a = match failure {
+                FetchFailure::RateLimited => a.todo(Line::text("wait a few minutes, then run it again.")),
+                FetchFailure::Network => {
+                    a.todo(Line::text("check that github.com is reachable from here, then run it again."))
+                }
+                _ => a.todo(Line::text("run it again; if it keeps failing, install from the release page.")),
+            };
+            a.todo(Line::step(1, "fjo upgrade"))
+                .todo(Line::text("2. or download by hand from ").and_url(RELEASES_URL).hang(3))
+                .todo(unchanged())
+        }
+
+        UnsupportedPlatform { os, arch } => a
+            .fact("platform", format!("{arch} {os}"))
+            .todo(Line::text(
+                "releases are built for Linux (x86_64, aarch64; glibc and musl), macOS \
+                 (x86_64, aarch64) and Windows (x86_64). Build this one from source:",
+            ))
+            .todo(Line::step(
+                1,
+                "cargo install --git https://github.com/perfectra1n/fjo --locked fjo",
+            )),
+
+        PredatesSelfUpdate { tag, target, install_dir } => a
+            .fact("release", tag)
+            .fact("platform", target)
+            .todo(Line::text(
+                "that release publishes archives only, which `fjo upgrade` does not unpack. \
+                 The installer does:",
+            ))
+            .todo(Line::step(1, installer_command(Some(tag), Some(install_dir), windows)))
+            .todo(Line::note(
+                "FJO_INSTALL_DIR points the installer at this copy; without it the installer \
+                 uses its own default directory.",
+            ))
+            .todo(unchanged()),
+
+        NoSuchRelease { tag, target } => a
+            .fact("release", tag)
+            .fact("platform", target)
+            .todo(Line::text(
+                "either that version was never released or it has no build for this platform.",
+            ))
+            .todo(Line::step(1, "fjo upgrade --check").and_text("  (what the newest release is)"))
+            .todo(Line::text("2. every release is listed at ").and_url(RELEASES_URL).hang(3))
+            .todo(unchanged()),
+
+        ChecksumMismatch { asset, expected, actual } => a
+            .fact("file", asset)
+            .fact("published", expected)
+            .fact("downloaded", actual)
+            .todo(Line::text(
+                "the bytes that arrived are not the bytes that were released, so nothing was \
+                 installed. A truncated or corrupted download is the usual cause:",
+            ))
+            .todo(Line::step(1, "fjo upgrade").and_text("  (download it again)"))
+            .todo(
+                Line::text("2. if it keeps happening, compare against ").and_url(RELEASES_URL).hang(3),
+            )
+            .todo(unchanged()),
+
+        Unusable { asset, expected_version, cause } => a
+            .fact("file", asset)
+            .fact("expected", format!("fjo {expected_version}"))
+            .fact("cause", cause)
+            .todo(Line::text(
+                "the download passed its checksum but `--version` did not answer as that \
+                 release should, so it was not installed.",
+            ))
+            .todo(Line::step(1, "fjo upgrade").and_text("  (try again)"))
+            .todo(Line::text("2. report it at ").and_url("https://github.com/perfectra1n/fjo/issues").hang(3))
+            .todo(unchanged()),
+
+        NotWritable { dir, cause } => a
+            .fact("directory", dir.display().to_string())
+            .fact("cause", cause)
+            .todo(Line::text(
+                "whatever installed fjo there should update it: a system package, a \
+                 configuration manager, an administrator. To have a copy of your own instead:",
+            ))
+            .todo(Line::step(1, installer_command(None, None, windows)).and_text("  (installs for this user only)"))
+            .todo(Line::note(
+                "the installer's directory must come before this one on PATH for the new copy to be used.",
+            )),
+
+        CargoManaged { path } => a
+            .fact("binary", path.display().to_string())
+            .todo(Line::text(
+                "cargo keeps its own record of what it installed, and replacing the file \
+                 underneath it would leave that record wrong. Update through cargo:",
+            ))
+            .todo(Line::step(
+                1,
+                "cargo install --git https://github.com/perfectra1n/fjo --locked fjo",
+            )),
+
+        ContainerImage { path } => a
+            .fact("binary", path.display().to_string())
+            .todo(Line::text(
+                "a change made inside a container is gone when the container exits. Pull a \
+                 newer image instead:",
+            ))
+            .todo(Line::step(1, "docker pull ghcr.io/perfectra1n/fjo:latest"))
+            .todo(Line::note(
+                "the image sets FJO_CONTAINER=1, which is how fjo knows. `fjo upgrade --check` still works here.",
+            )),
+
+        Replace { path, cause } => a
+            .fact("binary", path.display().to_string())
+            .fact("cause", cause)
+            .todo(Line::text(
+                "the new version was downloaded and verified, and the last step — moving it \
+                 into place — failed.",
+            ))
+            .todo(Line::step(1, "fjo --version").and_text("  (confirm which version is installed)"))
+            .todo(Line::step(2, "fjo upgrade").and_text("  (try again)")),
     }
 }
 
@@ -1747,9 +1989,91 @@ mod tests {
             PathNotFound { .. } => "PathNotFound",
             GitFailed { .. } => "GitFailed",
             AgitRefused { .. } => "AgitRefused",
+            UpdateAvailable { .. } => "UpdateAvailable",
+            Upgrade(_) => "Upgrade",
             Io(_) => "Io",
             Cancelled => "Cancelled",
         }
+    }
+
+    /// One of every [`UpgradeProblem`], named. Exhaustive on purpose, for the reason
+    /// `variant_name` is: a new problem fails to compile here until it is added to
+    /// `all_upgrade_problems`, which is what puts it in front of the remedy test.
+    fn upgrade_problem_name(p: &UpgradeProblem) -> &'static str {
+        use UpgradeProblem::*;
+        match p {
+            ReleaseList { .. } => "ReleaseList",
+            NoRelease { .. } => "NoRelease",
+            Download { .. } => "Download",
+            UnsupportedPlatform { .. } => "UnsupportedPlatform",
+            PredatesSelfUpdate { .. } => "PredatesSelfUpdate",
+            NoSuchRelease { .. } => "NoSuchRelease",
+            ChecksumMismatch { .. } => "ChecksumMismatch",
+            Unusable { .. } => "Unusable",
+            NotWritable { .. } => "NotWritable",
+            CargoManaged { .. } => "CargoManaged",
+            ContainerImage { .. } => "ContainerImage",
+            Replace { .. } => "Replace",
+        }
+    }
+
+    fn all_upgrade_problems() -> Vec<UpgradeProblem> {
+        use UpgradeProblem::*;
+        let api = "https://api.github.com/repos/perfectra1n/fjo/releases?per_page=100";
+        let asset = "fjo-v0.3.5-x86_64-unknown-linux-gnu";
+        let url = format!("https://github.com/perfectra1n/fjo/releases/download/v0.3.5/{asset}");
+        vec![
+            ReleaseList {
+                url: api.into(),
+                cause: "cannot resolve hostname api.github.com".into(),
+                failure: FetchFailure::Network,
+            },
+            ReleaseList {
+                url: api.into(),
+                cause: "HTTP 403: API rate limit exceeded".into(),
+                failure: FetchFailure::RateLimited,
+            },
+            ReleaseList {
+                url: api.into(),
+                cause: "the body is not a JSON list of releases".into(),
+                failure: FetchFailure::Other,
+            },
+            NoRelease { url: api.into(), listed: 2 },
+            Download { url: url.clone(), cause: "HTTP 502".into(), failure: FetchFailure::Other },
+            Download {
+                url: url.clone(),
+                cause: "timed out waiting for github.com".into(),
+                failure: FetchFailure::Network,
+            },
+            Download { url, cause: "HTTP 429".into(), failure: FetchFailure::RateLimited },
+            UnsupportedPlatform { os: "freebsd".into(), arch: "x86_64".into() },
+            PredatesSelfUpdate {
+                tag: "v0.3.4".into(),
+                target: "x86_64-unknown-linux-gnu".into(),
+                install_dir: PathBuf::from("/home/perf3ct/.local/bin"),
+            },
+            NoSuchRelease { tag: "v9.9.9".into(), target: "x86_64-unknown-linux-gnu".into() },
+            ChecksumMismatch {
+                asset: asset.into(),
+                expected: "aa".repeat(32),
+                actual: "bb".repeat(32),
+            },
+            Unusable {
+                asset: asset.into(),
+                expected_version: "0.3.5".into(),
+                cause: "it reported `fjo 0.3.4 (Forgejo API 17.0.3)`".into(),
+            },
+            NotWritable {
+                dir: PathBuf::from("/usr/local/bin"),
+                cause: "Permission denied (os error 13)".into(),
+            },
+            CargoManaged { path: PathBuf::from("/home/perf3ct/.cargo/bin/fjo") },
+            ContainerImage { path: PathBuf::from("/usr/local/bin/fjo") },
+            Replace {
+                path: PathBuf::from("/home/perf3ct/.local/bin/fjo"),
+                cause: "Text file busy (os error 26)".into(),
+            },
+        ]
     }
 
     /// Every variant, with plausible data. Keep in step with `variant_name`.
@@ -2129,9 +2453,125 @@ mod tests {
                 remedy: AgitRemedy::Unrecognised,
                 stderr: String::new(),
             },
+            UpdateAvailable { current: "0.3.4".into(), latest: "0.3.5".into() },
             Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied")),
             Cancelled,
         ]
+        .into_iter()
+        .chain(all_upgrade_problems().into_iter().map(Upgrade))
+        .collect()
+    }
+
+    /// Bug this prevents: an [`UpgradeProblem`] added without a fixture. `Upgrade(_)` is one
+    /// `ErrorKind` variant, so the remedy test would stay green having rendered only the
+    /// problems somebody remembered to list.
+    #[test]
+    fn every_upgrade_problem_is_put_in_front_of_the_remedy_test() {
+        let named: std::collections::BTreeSet<&str> =
+            all_upgrade_problems().iter().map(upgrade_problem_name).collect();
+        assert_eq!(named.len(), 12, "a problem has no fixture in all_upgrade_problems: {named:?}");
+    }
+
+    /// Bug this prevents: advice that reaches for root. The installer never uses `sudo`, and a
+    /// binary in a directory this user cannot write was put there by something that should be
+    /// the one to update it.
+    #[test]
+    fn no_upgrade_advice_suggests_sudo() {
+        for problem in all_upgrade_problems() {
+            let name = upgrade_problem_name(&problem);
+            let text = snap(ErrorKind::Upgrade(problem), RequestCtx::default());
+            assert!(!text.contains("sudo"), "{name}: {text}");
+        }
+    }
+
+    /// Bug this prevents: a failed check being read as an answer. Whatever stopped the release
+    /// list from being read, the message has to offer the route that does not need the list.
+    #[test]
+    fn a_failed_release_list_always_offers_an_explicit_version() {
+        for problem in all_upgrade_problems() {
+            if !matches!(
+                problem,
+                UpgradeProblem::ReleaseList { .. } | UpgradeProblem::NoRelease { .. }
+            ) {
+                continue;
+            }
+            let text = snap(ErrorKind::Upgrade(problem), RequestCtx::default());
+            assert!(text.contains("fjo upgrade v<version>"), "{text}");
+            assert!(!text.contains("up to date"), "{text}");
+        }
+    }
+
+    /// The installer line has to replace the copy that is running, which is not necessarily in
+    /// the installer's default directory, and has to survive a directory with a space in it.
+    #[test]
+    fn the_installer_command_pins_the_version_and_the_directory() {
+        let dir = PathBuf::from("/opt/my tools/bin");
+        assert_eq!(
+            installer_command(Some("v0.3.4"), Some(&dir), false),
+            format!(
+                "curl -fsSL {INSTALL_SH} | FJO_VERSION=v0.3.4 FJO_INSTALL_DIR='/opt/my tools/bin' sh"
+            )
+        );
+        assert_eq!(installer_command(None, None, false), format!("curl -fsSL {INSTALL_SH} | sh"));
+        let win = installer_command(Some("v0.3.4"), None, true);
+        assert_eq!(win, format!("$env:FJO_VERSION='v0.3.4'; irm {INSTALL_PS1} | iex"));
+    }
+
+    #[test]
+    fn snapshot_update_available() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::UpdateAvailable { current: "0.3.4".into(), latest: "0.3.5".into() },
+            RequestCtx::default()
+        ));
+    }
+
+    #[test]
+    fn snapshot_upgrade_release_list_rate_limited() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::Upgrade(UpgradeProblem::ReleaseList {
+                url: "https://api.github.com/repos/perfectra1n/fjo/releases?per_page=100".into(),
+                cause: "HTTP 403: API rate limit exceeded for 203.0.113.7".into(),
+                failure: FetchFailure::RateLimited,
+            }),
+            RequestCtx::default()
+        ));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn snapshot_upgrade_predates_self_update() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::Upgrade(UpgradeProblem::PredatesSelfUpdate {
+                tag: "v0.3.4".into(),
+                target: "x86_64-unknown-linux-gnu".into(),
+                install_dir: PathBuf::from("/home/perf3ct/.local/bin"),
+            }),
+            RequestCtx::default()
+        ));
+    }
+
+    #[test]
+    fn snapshot_upgrade_checksum_mismatch() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::Upgrade(UpgradeProblem::ChecksumMismatch {
+                asset: "fjo-v0.3.5-x86_64-unknown-linux-gnu".into(),
+                expected: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".into(),
+                actual: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+            }),
+            RequestCtx::default()
+        ));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn snapshot_upgrade_not_writable() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::Upgrade(UpgradeProblem::NotWritable {
+                dir: PathBuf::from("/usr/local/bin"),
+                cause: "Permission denied (os error 13)".into(),
+            }),
+            RequestCtx::default()
+        ));
     }
 
     /// **The test that stops a variant shipping without a remedy.**

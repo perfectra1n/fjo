@@ -1,0 +1,16 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "snap(ErrorKind::Upgrade(UpgradeProblem::ReleaseList\n{\n    url:\n    \"https://api.github.com/repos/perfectra1n/fjo/releases?per_page=100\".into(),\n    cause: \"HTTP 403: API rate limit exceeded for 203.0.113.7\".into(),\n    failure: FetchFailure::RateLimited,\n}), RequestCtx::default())"
+---
+error: GitHub rate-limited the request for fjo's release list
+
+  url:   https://api.github.com/repos/perfectra1n/fjo/releases?per_page=100
+  cause: HTTP 403: API rate limit exceeded for 203.0.113.7
+
+what to do:
+  GitHub allows 60 unauthenticated requests an hour per address, and fjo sends
+  no token. Wait, or skip the list by naming a version:
+  1. fjo upgrade v<version>  (asks github.com, not the API)
+  2. find the newest version at https://github.com/perfectra1n/fjo/releases
+  note: this is a failed check, not an answer: fjo may or may not be
+        current.

@@ -1,0 +1,14 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "snap(ErrorKind::UpdateAvailable\n{ current: \"0.3.4\".into(), latest: \"0.3.5\".into() }, RequestCtx::default())"
+---
+error: fjo 0.3.5 is available, and this is 0.3.4
+
+  installed: 0.3.4
+  available: 0.3.5
+
+what to do:
+  nothing was changed. To install it:
+  1. fjo upgrade
+  note: an available update returns exit code 3; 0 means this is the
+        newest release.

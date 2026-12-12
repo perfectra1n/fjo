@@ -1,0 +1,16 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "snap(ErrorKind::Upgrade(UpgradeProblem::PredatesSelfUpdate\n{\n    tag: \"v0.3.4\".into(), target: \"x86_64-unknown-linux-gnu\".into(),\n    install_dir: PathBuf::from(\"/home/perf3ct/.local/bin\"),\n}), RequestCtx::default())"
+---
+error: fjo v0.3.4 was released before `fjo upgrade` existed
+
+  release:  v0.3.4
+  platform: x86_64-unknown-linux-gnu
+
+what to do:
+  that release publishes archives only, which `fjo upgrade` does not unpack. The
+  installer does:
+  1. curl -fsSL https://raw.githubusercontent.com/perfectra1n/fjo/main/install.sh | FJO_VERSION=v0.3.4 FJO_INSTALL_DIR=/home/perf3ct/.local/bin sh
+  note: FJO_INSTALL_DIR points the installer at this copy; without it the
+        installer uses its own default directory.
+  note: the installed binary was not changed.

@@ -4,6 +4,9 @@ name: Release
 #
 # Builds the seven supported targets, attaches them to a GitHub Release that
 # release-please has already created, and publishes a container image to GHCR.
+# Each target is attached twice: as an archive (binary, README, LICENSE and shell
+# completions) for the installers, and as the bare binary for `fjo upgrade`, each
+# with a .sha256 beside it.
 #
 # Normally this is not started by a tag push. release-please owns the version and
 # cuts the release, then dispatches this workflow at the new tag, because GitHub
@@ -108,18 +111,14 @@ jobs:
           #         host, so nobody has to know which they need.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
-            archive: tar.gz
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
-            archive: tar.gz
           - target: x86_64-unknown-linux-musl
             os: ubuntu-22.04
-            archive: tar.gz
             musl: true
             docker_arch: amd64
           - target: aarch64-unknown-linux-musl
             os: ubuntu-22.04-arm
-            archive: tar.gz
             musl: true
             docker_arch: arm64
           # Both macOS slices build on the arm64 runner. GitHub is winding the
@@ -127,13 +126,10 @@ jobs:
           # x86_64 natively, so this avoids depending on a deprecated runner.
           - target: aarch64-apple-darwin
             os: macos-latest
-            archive: tar.gz
           - target: x86_64-apple-darwin
             os: macos-latest
-            archive: tar.gz
           - target: x86_64-pc-windows-msvc
             os: windows-latest
-            archive: zip
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -176,49 +172,37 @@ jobs:
           name: completions
           path: completions
 
-      # [profile.release] already strips symbols, so the binary needs no further
-      # processing here.
-      - name: Stage
+      # Four files per target land in dist/release/: the archive install.sh and
+      # install.ps1 fetch, the bare binary `fjo upgrade` fetches, and a checksum
+      # beside each. The staging is a mise task rather than steps here for the same
+      # reason the build is: dist-check.yaml runs the identical command on every
+      # pull request that touches the release path, so a release cannot be the first
+      # time it executes. [profile.release] already strips symbols, so the binary
+      # needs no further processing.
+      - name: Stage release assets
         shell: bash
-        run: |
-          set -euo pipefail
-          stage="fjo-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir -p "$stage"
-          if [ "${{ matrix.archive }}" = "zip" ]; then
-            cp "target/${{ matrix.target }}/release/fjo.exe" "$stage/"
-          else
-            cp "target/${{ matrix.target }}/release/fjo" "$stage/"
-          fi
-          cp README.md LICENSE "$stage/"
-          cp -r completions "$stage/completions"
-          echo "STAGE=$stage" >> "$GITHUB_ENV"
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ github.ref_name }}
+          COMPLETIONS_DIR: completions
+        run: mise run dist-stage
 
-      - name: Archive (tar.gz)
-        if: matrix.archive == 'tar.gz'
+      # A release missing its bare binary still installs fine through install.sh,
+      # so nothing would notice until `fjo upgrade` told users the release
+      # "predates self-update". This is what notices: both files, both checksums,
+      # and that the bare binary is the one inside the archive.
+      - name: Verify staged assets
         shell: bash
-        run: |
-          set -euo pipefail
-          tar czf "$STAGE.tar.gz" "$STAGE"
-          shasum -a 256 "$STAGE.tar.gz" > "$STAGE.tar.gz.sha256"
-
-      - name: Archive (zip)
-        if: matrix.archive == 'zip'
-        shell: bash
-        run: |
-          set -euo pipefail
-          7z a "$STAGE.zip" "$STAGE" > /dev/null
-          certutil -hashfile "$STAGE.zip" SHA256 | sed -n 2p \
-            | tr -d ' \r' > "$STAGE.zip.sha256"
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ github.ref_name }}
+        run: mise run dist-stage-verify
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-${{ matrix.target }}
-          path: |
-            ${{ env.STAGE }}.tar.gz
-            ${{ env.STAGE }}.tar.gz.sha256
-            ${{ env.STAGE }}.zip
-            ${{ env.STAGE }}.zip.sha256
-          if-no-files-found: ignore
+          path: dist/release/
+          if-no-files-found: error
           retention-days: 5
 
       # The bare binary, for the image build. Uploading it separately rather than

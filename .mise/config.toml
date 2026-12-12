@@ -211,8 +211,8 @@ set -eu
 # never GROW, and the target is zero.
 #
 # main.rs owns the exit code because the ErrorKind exit-code table is a public
-# contract: 0/1/2/4 matching gh, plus 5 not-found, 6 network, 7 server,
-# 8 rate-limited, 130 SIGINT. A `process::exit` anywhere else hard-codes a
+# contract: 0/1/2/4 matching gh, plus 3 update-available, 5 not-found,
+# 6 network, 7 server, 8 rate-limited, 130 SIGINT. A `process::exit` anywhere else hard-codes a
 # number beside that table, so the code a calling script observes stops being
 # the one the taxonomy documents — and because it never unwinds, it also skips
 # the pager flush and the grouped unknown-field note on the way out.
@@ -539,6 +539,52 @@ cargo xtask itest
 cargo xtask coverage-check --raw-budget "$RAW_BUDGET" --porcelain-budget "$PORCELAIN_BUDGET"
 '''
 
+[tasks.override-check]
+description = "Gate: fail if the release binary contains the debug-only `fjo upgrade` URL override"
+depends = ["build-release"]
+run = '''
+set -eu
+# `fjo upgrade` downloads a binary and runs it, so where it downloads from is the
+# whole of its security. The end-to-end tests need to point it at a stub server,
+# and they do so through two environment variables that exist ONLY in debug
+# builds: the constants and the code that reads them sit behind
+# `cfg(debug_assertions)` in crates/fjo/src/cmd/upgrade/release.rs.
+#
+# That is a promise about a build nobody tests by hand, so it is checked here on
+# the artifact itself: the names must not occur anywhere in the release binary.
+# If they do, a shipped fjo can be made to install an arbitrary binary by setting
+# an environment variable, silently.
+#
+# The second half keeps the first from rotting. The names are read out of the
+# source rather than written here, so renaming a variable cannot leave this
+# grepping for a string that no longer exists and passing for ever; and finding
+# none at all is a failure, not a pass.
+SRC=crates/fjo/src/cmd/upgrade/release.rs
+BIN=target/release/fjo
+names=$(grep -oE '"FJO_UPGRADE_TEST_[A-Z_]+"' "$SRC" | tr -d '"' | sort -u)
+count=$(printf '%s\n' "$names" | grep -c . || true)
+if [ "$count" -lt 2 ]; then
+  echo "error: expected the two FJO_UPGRADE_TEST_* override names in $SRC, found $count." >&2
+  echo "If the override was renamed or removed, update this check to match." >&2
+  exit 1
+fi
+if ! grep -B3 -E 'pub const (API|DOWNLOAD)_OVERRIDE' "$SRC" | grep -q 'cfg(debug_assertions)'; then
+  echo "error: the override constants in $SRC are no longer behind cfg(debug_assertions)." >&2
+  exit 1
+fi
+fail=0
+for name in $names; do
+  if grep -qa -- "$name" "$BIN"; then
+    echo "error: $BIN contains $name." >&2
+    echo "The fjo upgrade URL override must be compiled out of release builds:" >&2
+    echo "keep every use of it behind cfg(debug_assertions)." >&2
+    fail=1
+  fi
+done
+[ "$fail" -eq 0 ] && echo "==> override-check: $count debug-only override names, none in $BIN"
+exit "$fail"
+'''
+
 [tasks.ratchets]
 description = "Every ratchet gate, in one go"
 # coverage-check is deliberately NOT here: it needs Docker, and `mise run
@@ -547,7 +593,7 @@ description = "Every ratchet gate, in one go"
 depends = ["panic-check", "exit-check", "support-check", "zero-check", "complexity-check"]
 
 [tasks.ci]
-description = "The full local gate, in CI's order: format, ratchets, lint, build, test, drift, docs, audit, budgets"
+description = "The full local gate, in CI's order: format, ratchets, lint, build, test, drift, docs, audit, budgets, release-binary checks"
 # Sequential `mise run` steps rather than `depends`, which mise would schedule in
 # parallel: every one of these is a cargo invocation and they would spend the run
 # queueing on the package-cache lock anyway. Ordered cheapest-and-loudest first,
@@ -567,6 +613,7 @@ run = [
   "mise run docs",
   "mise run deny",
   "mise run budget-check",
+  "mise run override-check",
 ]
 
 # ---------------------------------------------------------------------------
@@ -715,6 +762,157 @@ if [ "$maj" -gt "$FLOOR_MAJOR" ] || { [ "$maj" -eq "$FLOOR_MAJOR" ] && [ "$min" 
   echo "       Build on an older runner, or raise the floor here AND in install.sh." >&2
   exit 1
 fi
+'''
+
+[tasks.dist-stage]
+description = "Assemble one target's release assets: archive, bare binary, and a checksum for each (TARGET=<triple>, TAG=<tag>)"
+# See tasks.dist-build for why this is not the platform default shell.
+shell = "bash -c"
+run = '''
+set -euo pipefail
+: "${TARGET:?set TARGET to a rustc target triple}"
+: "${TAG:?set TAG to the release tag, e.g. v0.3.5}"
+out="${OUT_DIR:-dist/release}"
+completions="${COMPLETIONS_DIR:-dist/completions}"
+
+# Four files per target, and release.yaml and dist-check.yaml both get them from
+# here so the dry run stages exactly what a release would:
+#
+#   fjo-<tag>-<target>.tar.gz   (.zip on Windows)   what install.sh / install.ps1 fetch
+#   fjo-<tag>-<target>.tar.gz.sha256
+#   fjo-<tag>-<target>          (.exe on Windows)   what `fjo upgrade` fetches
+#   fjo-<tag>-<target>.sha256
+#
+# The bare binary is the same file that is inside the archive. It is published a
+# second time so that `fjo upgrade` does not need tar and zip libraries linked
+# into every build just to unpack one file; `mise run dist-stage-verify` is what
+# holds the two copies to being the same bytes.
+#
+# The archive is laid out as it always has been -- one top-level directory named
+# like the archive, holding the binary, README.md, LICENSE and completions/ --
+# because install.sh and install.ps1 read that layout. It is assembled in a
+# scratch directory rather than in place: on Linux and macOS the directory inside
+# the archive and the bare binary beside it have the same name.
+case "$TARGET" in
+  *-windows-*) exe=.exe; archive=zip ;;
+  *)           exe=;     archive=tar.gz ;;
+esac
+stage="fjo-$TAG-$TARGET"
+bin="target/$TARGET/release/fjo$exe"
+[ -f "$bin" ] || { echo "error: $bin not found; run dist-build first" >&2; exit 1; }
+[ -d "$completions" ] || {
+  echo "error: $completions not found; run dist-completions first (or set COMPLETIONS_DIR)" >&2
+  exit 1
+}
+
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+mkdir "$work/$stage"
+cp "$bin" "$work/$stage/"
+cp README.md LICENSE "$work/$stage/"
+cp -r "$completions" "$work/$stage/completions"
+
+rm -f "$out/$stage$exe" "$out/$stage$exe.sha256" "$out/$stage.$archive" "$out/$stage.$archive.sha256"
+cp "$bin" "$out/$stage$exe"
+
+# Each checksum is written by the tool the platform has, run in the directory
+# the file is in so that only the bare file name is recorded: `shasum` prints
+# "<hash>  <name>", and certutil's second line, stripped, is the bare hash.
+# `fjo upgrade` and both installers read the first word, which is the hash in
+# either form.
+if [ "$archive" = zip ]; then
+  (cd "$work" && 7z a "$out/$stage.zip" "$stage" > /dev/null)
+  cd "$out"
+  for f in "$stage.zip" "$stage$exe"; do
+    certutil -hashfile "$f" SHA256 | sed -n 2p | tr -d ' \r' > "$f.sha256"
+  done
+else
+  tar czf "$out/$stage.tar.gz" -C "$work" "$stage"
+  cd "$out"
+  for f in "$stage.tar.gz" "$stage"; do
+    shasum -a 256 "$f" > "$f.sha256"
+  done
+fi
+ls -la "$out"
+'''
+
+[tasks.dist-stage-verify]
+description = "Assert a target's staged release assets are complete and consistent (TARGET=<triple>, TAG=<tag>)"
+# See tasks.dist-build for why this is not the platform default shell.
+shell = "bash -c"
+run = '''
+set -euo pipefail
+: "${TARGET:?set TARGET to a rustc target triple}"
+: "${TAG:?set TAG to the release tag, e.g. v0.3.5}"
+out="${OUT_DIR:-dist/release}"
+
+# What a release is trusted to contain, checked on the staged files themselves.
+# Every one of these is invisible in a green build and is found out by a user:
+#
+#   * a missing bare binary -- `fjo upgrade` then tells everyone the release
+#     "predates self-update", for a release that was meant to support it;
+#   * a missing or malformed checksum -- install.sh skips verification with a
+#     warning, and `fjo upgrade` refuses the release outright;
+#   * a checksum that does not match its file;
+#   * a bare binary that is not the binary in the archive -- two installs of
+#     "the same version" that are different programs.
+case "$TARGET" in
+  *-windows-*) exe=.exe; archive=zip ;;
+  *)           exe=;     archive=tar.gz ;;
+esac
+stage="fjo-$TAG-$TARGET"
+cd "$out"
+
+sum() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@" | cut -d' ' -f1
+  else shasum -a 256 "$@" | cut -d' ' -f1
+  fi
+}
+
+fail=0
+for f in "$stage.$archive" "$stage$exe"; do
+  if [ ! -s "$f" ]; then
+    echo "error: release asset $f is missing or empty in $out." >&2
+    echo "Every target must stage both the archive and the bare binary; see tasks.dist-stage." >&2
+    fail=1
+    continue
+  fi
+  if [ ! -s "$f.sha256" ]; then
+    echo "error: $f has no checksum file ($f.sha256)." >&2
+    fail=1
+    continue
+  fi
+  # The first whitespace-separated word, which is the hash in both published forms.
+  recorded=$(tr -d '\r' < "$f.sha256" | awk 'NR==1 {print tolower($1)}')
+  if ! printf '%s' "$recorded" | grep -qE '^[0-9a-f]{64}$'; then
+    echo "error: $f.sha256 does not start with a SHA-256: $(head -c 100 "$f.sha256")" >&2
+    fail=1
+    continue
+  fi
+  actual=$(sum "$f")
+  if [ "$recorded" != "$actual" ]; then
+    echo "error: $f.sha256 records $recorded but $f hashes to $actual." >&2
+    fail=1
+  fi
+done
+[ "$fail" -eq 0 ] || exit 1
+
+if [ "$archive" = zip ]; then
+  inside=$(7z e -so "$stage.zip" "$stage/fjo.exe" | sum)
+else
+  inside=$(tar xzf "$stage.tar.gz" -O "$stage/fjo" | sum)
+fi
+bare=$(sum "$stage$exe")
+if [ "$inside" != "$bare" ]; then
+  echo "error: the bare binary $stage$exe is not the binary inside $stage.$archive." >&2
+  echo "       archive: $inside" >&2
+  echo "       bare:    $bare" >&2
+  exit 1
+fi
+echo "dist-stage-verify: $stage -- archive, bare binary and both checksums agree"
 '''
 
 [tasks.dist-completions]

@@ -676,7 +676,7 @@ fn completion_covers_layers_one_and_three_and_admits_what_it_omits() {
         let out = cmd(dir.path()).args(["completion", shell]).output().expect("fjo runs");
         assert!(out.status.success(), "{shell}: {}", String::from_utf8_lossy(&out.stderr));
         let script = String::from_utf8_lossy(&out.stdout);
-        for word in ["auth", "config", "alias", "status", "api", "raw"] {
+        for word in ["auth", "config", "alias", "status", "upgrade", "api", "raw"] {
             assert!(script.contains(word), "{shell} script omits {word}");
         }
     }

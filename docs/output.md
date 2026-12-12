@@ -131,6 +131,7 @@ Two of those are subtle enough to be worth stating, because each was a real bug:
 | 0 | success — **including an empty result set** |
 | 1 | generic failure, including a failed check (`pr checks`) or failed CI (`ci`) |
 | 2 | usage error |
+| 3 | a newer release is available (`upgrade --check`) — nothing failed |
 | 4 | authentication or authorization required |
 | 5 | not found |
 | 6 | network or transport failure |
@@ -138,6 +139,14 @@ Two of those are subtle enough to be worth stating, because each was a real bug:
 | 8 | rate limited, or checks/CI still pending (`pr checks`, `ci`) — both mean "wait and retry" |
 | 130 | interrupted |
 
-0–4 match `gh`. An empty list is success: `fjo pr list --json number` on a repository with no open pull requests prints `[]` and exits 0, so `if fjo pr list ...` tests reachability rather than emptiness.
+0, 1, 2 and 4 match `gh`, which gives 3 no meaning. An empty list is success: `fjo pr list --json number` on a repository with no open pull requests prints `[]` and exits 0, so `if fjo pr list ...` tests reachability rather than emptiness.
+
+3 is the one code that is neither success nor failure. `fjo upgrade --check` exits 0 when the running binary is the newest release and 3 when a newer one exists, and it needs a code of its own for that: 1 is also what an unreadable release list exits with, so a script that took 1 to mean "there is an update" would act on a broken check as though it were an answer. With 3, the three outcomes stay apart:
+
+```bash
+fjo upgrade --check; case $? in 0) ;; 3) fjo upgrade ;; *) echo "could not check" >&2 ;; esac
+```
+
+A check that fails keeps the ordinary codes — 6 when github.com could not be reached, 8 when GitHub rate-limited the request, 1 otherwise — and is never reported as "up to date".
 
 `SIGPIPE` is restored to its default disposition at startup, so `fjo pr list | head -1` exits 0 silently instead of panicking with "failed printing to stdout".
