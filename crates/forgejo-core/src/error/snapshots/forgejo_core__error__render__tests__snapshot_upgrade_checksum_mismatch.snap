@@ -1,0 +1,16 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "snap(ErrorKind::Upgrade(UpgradeProblem::ChecksumMismatch\n{\n    asset: \"fjo-v0.3.5-x86_64-unknown-linux-gnu\".into(), expected:\n    \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\".into(),\n    actual:\n    \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\".into(),\n}), RequestCtx::default())"
+---
+error: the download does not match its published checksum
+
+  file:       fjo-v0.3.5-x86_64-unknown-linux-gnu
+  published:  9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+  downloaded: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+
+what to do:
+  the bytes that arrived are not the bytes that were released, so nothing was
+  installed. A truncated or corrupted download is the usual cause:
+  1. fjo upgrade  (download it again)
+  2. if it keeps happening, compare against https://github.com/perfectra1n/fjo/releases
+  note: the installed binary was not changed.

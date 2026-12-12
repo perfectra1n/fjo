@@ -2,8 +2,8 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
 name: Dist check
 #
-# A release dry run. Builds every target release.yaml builds and assembles the
-# container image, but publishes nothing.
+# A release dry run. Builds every target release.yaml builds, stages the assets a
+# release would attach, and assembles the container image, but publishes nothing.
 #
 # This exists because of how v0.2.3 failed. Six of seven targets built; the
 # Windows leg died in the first second on `set -eu` (mise runs a task body in
@@ -45,8 +45,27 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # The same job release.yaml has, for the same reason: completions are generated
+  # once on a host that can run the binary, not once per target.
+  assets:
+    name: Generate completions
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: release-assets
+      - run: mise run dist-completions
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: distcheck-completions
+          path: dist/completions/
+          retention-days: 1
+
   build:
     name: Dry-run build ${{ matrix.target }}
+    needs: assets
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -98,6 +117,33 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: mise run dist-verify
 
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: distcheck-completions
+          path: completions
+
+      # Stages exactly what release.yaml would attach -- the archive, the bare
+      # binary `fjo upgrade` downloads, and a checksum for each -- under a tag no
+      # release will ever have, and uploads none of it. The Windows leg is the one
+      # this matters most for: its archive and checksum tools (7z, certutil) are
+      # not the ones the other six legs use, and no developer machine runs them.
+      - name: Stage release assets
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: v0.0.0-distcheck
+          COMPLETIONS_DIR: completions
+        run: mise run dist-stage
+
+      # Fails the dry run if either file or either checksum is missing, if a
+      # checksum does not match, or if the bare binary is not the one in the archive.
+      - name: Verify staged assets
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: v0.0.0-distcheck
+        run: mise run dist-stage-verify
+
       - name: Upload binary for image
         if: matrix.musl
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -138,6 +184,15 @@ jobs:
           # executes, TLS has a trust store, and git is present for repo context.
           docker run --rm fjo:smoke --version
           docker run --rm --entrypoint sh fjo:smoke -c 'git --version && ls /etc/ssl/certs/ca-certificates.crt'
+          # The image marks itself (ENV FJO_CONTAINER=1), and `fjo upgrade` must refuse
+          # there: a binary replaced inside a container is gone when the container
+          # exits. The refusal comes before any request, so this needs no network.
+          if out=$(docker run --rm fjo:smoke upgrade 2>&1); then
+            echo "::error::fjo upgrade did not refuse to run inside the image"
+            exit 1
+          fi
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q 'part of a container image'
 
   # The installer against real release downloads. This repository still holds releases
   # of gea (tags gea-vX.Y.Z), so "the repository's latest release" is not necessarily

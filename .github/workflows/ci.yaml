@@ -146,6 +146,12 @@ jobs:
       - name: Startup and size budgets
         run: mise run budget-check
 
+      # `fjo upgrade` can be pointed at a stub release server by its tests, through
+      # environment variables that are compiled into debug builds only. This looks
+      # for them in the release binary the step above just built.
+      - name: No test-only override in the release binary
+        run: mise run override-check
+
   integration:
     name: Integration
     runs-on: ubuntu-24.04

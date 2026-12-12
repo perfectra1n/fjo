@@ -1,5 +1,5 @@
 //! The setup surface, driven against a real server: `auth`, `config`, `alias`, `browse`,
-//! `completion`, `status`, `search` and `run runners`.
+//! `completion`, `upgrade`, `status`, `search` and `run runners`.
 //!
 //! # Why these need a live instance at all
 //!
@@ -936,6 +936,217 @@ fn every_supported_shell_gets_its_own_non_empty_completion_script() {
     // Generating them must need no configuration at all — no host, no token, no files written.
     assert!(!cfg.exists("hosts.toml"), "completion wrote a credential file");
     assert!(!cfg.exists("config.toml"), "completion wrote a configuration file");
+}
+
+// ----------------------------------------------------------------------------------- upgrade
+
+/// A release server on loopback for `fjo upgrade`: fixed responses by path, and a record of
+/// every request head it was sent.
+///
+/// `crates/fjo/tests/upgrade.rs` has the full version of this and the full set of cases. This
+/// one exists because the coverage ratchet counts what the **live** suite drove, and because the
+/// live suite is the only place a real credential for a real server is in the environment.
+#[cfg(all(unix, debug_assertions))]
+mod release_stub {
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct State {
+        routes: BTreeMap<String, Vec<u8>>,
+        heads: Vec<String>,
+    }
+
+    pub struct Stub {
+        pub base: String,
+        state: Arc<Mutex<State>>,
+    }
+
+    impl Stub {
+        pub fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let base = format!("http://{}", listener.local_addr().expect("a bound address"));
+            let state = Arc::new(Mutex::new(State::default()));
+            let shared = Arc::clone(&state);
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let _ = answer(stream, &shared);
+                }
+            });
+            Self { base, state }
+        }
+
+        pub fn serve(&self, path: &str, body: impl Into<Vec<u8>>) {
+            self.state.lock().expect("stub state").routes.insert(path.to_owned(), body.into());
+        }
+
+        /// Every request head received so far, lowercased.
+        pub fn heads(&self) -> Vec<String> {
+            self.state.lock().expect("stub state").heads.clone()
+        }
+    }
+
+    fn answer(mut stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut head = String::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+                break;
+            }
+            head.push_str(&line);
+        }
+        let target = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
+        let path = target.split('?').next().unwrap_or("/");
+        let body = {
+            let mut state = state.lock().expect("stub state");
+            state.heads.push(head.to_ascii_lowercase());
+            state.routes.get(path).cloned()
+        };
+        let (status, body) = match body {
+            Some(b) => (200, b),
+            None => (404, b"Not Found".to_vec()),
+        };
+        let head = format!(
+            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(&body)?;
+        stream.flush()
+    }
+}
+
+/// The stand-in for a released binary, and its SHA-256.
+///
+/// A constant pair rather than a hash computed here, so this crate needs no digest dependency.
+/// They must move together: after editing the script, recompute with `sha256sum`. A stale hash
+/// cannot pass — `fjo upgrade` would refuse the download with a checksum mismatch.
+#[cfg(all(unix, debug_assertions))]
+const RELEASED_BINARY: &str = "#!/bin/sh\ncase \"$1\" in\n  --version) echo \"fjo 9.9.9 (Forgejo API 0.0.0)\" ;;\n  completion) echo \"# fjo 9.9.9 completions for $2\" ;;\nesac\n";
+#[cfg(all(unix, debug_assertions))]
+const RELEASED_SHA256: &str = "f44e09d3f876aa857285d001a9b801fda310723a92fe34dc3381f44c8ec58c6f";
+
+/// `fjo upgrade` replacing the real binary, with a live instance's token in its environment.
+///
+/// Two things are checked here that the hermetic suite cannot check as well. The first is the
+/// command end to end through the same executable every other live test drives. The second is
+/// the one that matters: the harness's environment holds a **working** token for a real Forgejo,
+/// and `fjo upgrade` talks to a different server entirely, so nothing it sends may carry it.
+///
+/// The binary reaches the stub through an override that exists only in debug builds — which is
+/// what `cargo xtask itest` builds — hence the `cfg`. A release build has no such override, and
+/// this test must not be allowed to run there against github.com.
+#[test]
+#[cfg(all(unix, debug_assertions))]
+fn upgrade_replaces_the_binary_and_keeps_the_instance_token_to_itself() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["upgrade"]);
+
+    // A copy, in a directory of its own beside the build: the shared binary must survive this
+    // test, and it is too large to put in a temporary directory that may be memory.
+    let built = fjo_itest::fjo_bin();
+    let dir = built
+        .parent()
+        .expect("the binary has a directory")
+        .join(format!("fjo-itest-upgrade-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("bin")).expect("a scratch install directory");
+    std::fs::create_dir_all(dir.join("home")).expect("a scratch home directory");
+    let exe = dir.join("bin").join("fjo");
+    std::fs::copy(&built, &exe).expect("copy the built fjo");
+
+    let stub = release_stub::Stub::start();
+    stub.serve(
+        "/api/releases",
+        r#"[{"tag_name":"gea-v99.0.0","draft":false,"prerelease":false},
+            {"tag_name":"v9.9.9","draft":false,"prerelease":false},
+            {"tag_name":"v10.0.0","draft":true,"prerelease":false}]"#,
+    );
+    let api = format!("{}/api/releases?per_page=100", stub.base);
+    let download = format!("{}/dl", stub.base);
+    let home = dir.join("home");
+    let run = |args: &[&str]| -> Run {
+        let mut cmd = Command::new(&exe);
+        cmd.args(args)
+            .current_dir(&dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        // Everything every other live test hands fjo, the instance's token included.
+        for (key, value) in inst.child_env() {
+            cmd.env(key, value);
+        }
+        cmd.env("HOME", &home)
+            .env("FJO_UPGRADE_TEST_API_URL", &api)
+            .env("FJO_UPGRADE_TEST_DOWNLOAD_URL", &download);
+        let out = cmd.output().expect("the copied fjo runs");
+        Run {
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    };
+
+    // `--check`: there is a newer release (not gea's, not the draft), nothing is changed, and
+    // the exit code says so. The same run reports which build this is, which names the asset.
+    let check = run(&["upgrade", "--check", "--json", "current_version,target_version,platform"]);
+    check.assert_code(3, "fjo upgrade --check with a newer release");
+    let report = check.json();
+    assert_eq!(report["target_version"], "9.9.9", "the newest release of fjo: {report}");
+    let platform = report["platform"].as_str().expect("a target triple").to_owned();
+    let current = report["current_version"].as_str().expect("a version").to_owned();
+    assert_eq!(
+        std::fs::metadata(&exe).expect("stat").len(),
+        std::fs::metadata(&built).expect("stat").len(),
+        "--check changed the binary"
+    );
+
+    let asset = format!("fjo-v9.9.9-{platform}");
+    stub.serve(&format!("/dl/v9.9.9/{asset}"), RELEASED_BINARY);
+    stub.serve(&format!("/dl/v9.9.9/{asset}.sha256"), format!("{RELEASED_SHA256}  {asset}\n"));
+
+    let upgrade = run(&["upgrade"]);
+    upgrade.assert_ok("fjo upgrade");
+    assert_eq!(
+        upgrade.stdout.trim_end(),
+        format!("upgraded fjo {current} -> 9.9.9 at {}", exe.display())
+    );
+    assert_eq!(std::fs::read(&exe).expect("read the binary"), RELEASED_BINARY.as_bytes());
+    assert_eq!(std::fs::metadata(&exe).expect("stat").permissions().mode() & 0o777, 0o755);
+    let left: Vec<String> = std::fs::read_dir(dir.join("bin"))
+        .expect("list")
+        .map(|e| e.expect("an entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(left, ["fjo"], "a staging file was left beside the binary");
+
+    // The token is a live credential for `inst`. It was in the environment of both runs, and
+    // neither it nor the host it belongs to may appear in anything sent to the release server.
+    let env = inst.child_env();
+    let secret = |key: &str| {
+        env.iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.to_ascii_lowercase())
+            .expect("set by the harness")
+    };
+    let (token, host) = (secret("FJO_TOKEN"), secret("FJO_HOST"));
+    let heads = stub.heads();
+    assert_eq!(heads.len(), 4, "list, list, checksum, binary");
+    for head in &heads {
+        // Never print `head` or the token: an assertion about a leak must not be one.
+        assert!(!head.contains(&token), "the instance token was sent to the release server");
+        assert!(!head.contains("authorization:"), "an Authorization header was sent");
+        assert!(!head.contains(&host), "the instance's address was sent to the release server");
+        assert!(
+            head.contains(&format!("user-agent: fjo/{current}\r\n")),
+            "an unexpected User-Agent"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ------------------------------------------------------------------------------------ search

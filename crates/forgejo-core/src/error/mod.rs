@@ -279,6 +279,63 @@ impl AgitRemedy {
     }
 }
 
+/// Why a fetch made by `fjo upgrade` failed, coarsely: the one distinction a script can act on.
+///
+/// It exists so that [`ErrorKind::exit_code`] can keep its promise for this command too — 6 is
+/// "the network", 8 is "wait and retry" — without `fjo upgrade` handing back the transport's
+/// own variants, whose advice is written for a Forgejo instance and would send someone to
+/// `fjo auth status` over a failed download from github.com.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FetchFailure {
+    /// DNS, connect, TLS, proxy or timeout: nothing was received.
+    Network,
+    /// The server said to slow down — for the release list, GitHub's unauthenticated limit of
+    /// 60 requests an hour per address.
+    RateLimited,
+    /// Anything else: an unexpected status, a body that is not what was asked for.
+    Other,
+}
+
+/// What stopped `fjo upgrade` from replacing the running binary.
+///
+/// One enum under one [`ErrorKind`] variant, in the manner of [`AgitRemedy`], because these
+/// share a subject (this binary, on this machine) and differ only in the remedy. Every arm is
+/// either a refusal made before anything was touched or a failure that left the installed
+/// binary exactly as it was, and the renderer says so for the second kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UpgradeProblem {
+    /// The list of releases could not be fetched or read, so there is no newest version to
+    /// compare against. Never reported as "up to date".
+    ReleaseList { url: String, cause: String, failure: FetchFailure },
+    /// The list was read and holds no release of fjo: nothing tagged `vX.Y.Z` that is neither
+    /// a draft nor a prerelease.
+    NoRelease { url: String, listed: usize },
+    /// A release asset could not be downloaded, or arrived the wrong size.
+    Download { url: String, cause: String, failure: FetchFailure },
+    /// There is no published build for the platform this binary was compiled for.
+    UnsupportedPlatform { os: String, arch: String },
+    /// The release exists but was published before releases carried a bare binary, so there is
+    /// nothing for `fjo upgrade` to download. `install_dir` is where the running binary lives,
+    /// so the installer command in the advice replaces *this* copy.
+    PredatesSelfUpdate { tag: String, target: String, install_dir: PathBuf },
+    /// Neither the bare binary nor the archive exists under that tag for this target.
+    NoSuchRelease { tag: String, target: String },
+    /// The downloaded bytes do not hash to the published checksum.
+    ChecksumMismatch { asset: String, expected: String, actual: String },
+    /// The downloaded binary did not run, or reported a version other than the one asked for.
+    Unusable { asset: String, expected_version: String, cause: String },
+    /// The directory holding the binary cannot be written by this user.
+    NotWritable { dir: PathBuf, cause: String },
+    /// The binary lives in a Cargo bin directory, so `cargo install` owns it.
+    CargoManaged { path: PathBuf },
+    /// The binary is running inside the official container image.
+    ContainerImage { path: PathBuf },
+    /// Everything was verified and the final rename failed.
+    Replace { path: PathBuf, cause: String },
+}
+
 /// `#[non_exhaustive]` because this crate is published: adding a variant on a spec bump
 /// must not be a breaking change for downstream matches.
 #[derive(Debug)]
@@ -722,6 +779,18 @@ pub enum ErrorKind {
         /// git's stderr, scrubbed but otherwise verbatim. Forgejo's whole reply is in here.
         stderr: String,
     },
+    /// `fjo upgrade --check` found a release newer than the running binary.
+    ///
+    /// Nothing failed, in the same sense that nothing has failed for
+    /// [`ErrorKind::ChecksPending`]: this is a state a script wants to branch on, carried as an
+    /// error so that its exit code comes from [`ErrorKind::exit_code`] like every other status.
+    /// Versions are bare (`0.3.5`), without the tag's `v`.
+    UpdateAvailable {
+        current: String,
+        latest: String,
+    },
+    /// `fjo upgrade` could not, or would not, replace the running binary.
+    Upgrade(UpgradeProblem),
     Io(std::io::Error),
     Cancelled,
 }
@@ -736,7 +805,7 @@ pub struct RemoteCandidate {
 impl ErrorKind {
     /// Exit codes follow `gh` where `gh` has a convention, so wrapper scripts written
     /// against `gh` keep working: 0 success, 1 generic, 2 usage, 4 auth. Beyond that:
-    /// 5 not found, 6 network, 7 server, 8 rate limited, 130 interrupted.
+    /// 3 update available, 5 not found, 6 network, 7 server, 8 rate limited, 130 interrupted.
     ///
     /// Four of these deserve their reasoning written down.
     ///
@@ -779,6 +848,21 @@ impl ErrorKind {
     /// conditions call for the *same* action — wait and try again — so a script that branches on
     /// 8 does the right thing under either. Anything that must tell them apart has
     /// [`Error::kind`].
+    /// [`ErrorKind::UpdateAvailable`] is **3, a code nothing else uses**. It is what
+    /// `fjo upgrade --check` returns when a newer release exists, and the two existing candidates
+    /// are both wrong for it. 8 means "wait and try again", and waiting does not make an update
+    /// go away. 1 is shared with every unclassified failure — a release list that would not
+    /// parse exits 1 — so a script reading 1 as "there is an update" would act on a broken check
+    /// as though it were an answer. With its own code the three outcomes stay apart:
+    /// `case $? in 0) current;; 3) fjo upgrade;; *) the check itself failed;; esac`. `gh` assigns
+    /// no meaning to 3, so nothing ported from it is disturbed, and `cargo xtask spec-diff` in
+    /// this repository already uses 3 for the same idea: "they differ", distinct from failure.
+    ///
+    /// [`ErrorKind::Upgrade`] takes its code from **why** it failed rather than having one of its
+    /// own: 6 when a fetch never reached the server, 8 when the server said to slow down, and 1
+    /// for everything else, refusals included. Those are the same meanings 6 and 8 have for a
+    /// Forgejo request; the variant exists only because the *advice* differs.
+    ///
     /// [`ErrorKind::CiFailed`] and [`ErrorKind::CiPending`] are **1 and 8**, the same pair as
     /// [`ErrorKind::ChecksFailed`] and [`ErrorKind::ChecksPending`], so a script written against
     /// `fjo pr checks` reads `fjo ci` the same way: 1 means look at a log, 8 means wait.
@@ -811,6 +895,17 @@ impl ErrorKind {
             Dns { .. } | Connect { .. } | Tls { .. } | Timeout { .. } | Proxy { .. } => 6,
 
             ServerError { .. } | PaginationDidNotTerminate { .. } => 7,
+
+            UpdateAvailable { .. } => 3,
+
+            Upgrade(
+                UpgradeProblem::ReleaseList { failure, .. }
+                | UpgradeProblem::Download { failure, .. },
+            ) => match failure {
+                FetchFailure::Network => 6,
+                FetchFailure::RateLimited => 8,
+                FetchFailure::Other => 1,
+            },
 
             RateLimited { .. } | ChecksPending { .. } | CiPending { .. } => 8,
 
@@ -878,6 +973,31 @@ mod tests {
         };
         assert_eq!(local.exit_code(), 2);
         assert_eq!(remote.exit_code(), 5);
+    }
+
+    /// Bug this prevents: `fjo upgrade --check` being unscriptable. "There is an update" has to
+    /// be told apart from "up to date" (0) *and* from "the check failed" — which exits 1 for an
+    /// unreadable release list, 6 for no network and 8 for GitHub's rate limit — so it needs a
+    /// code none of those can produce.
+    #[test]
+    fn an_available_update_has_an_exit_code_no_failure_shares() {
+        let available =
+            ErrorKind::UpdateAvailable { current: "0.3.4".into(), latest: "0.3.5".into() };
+        assert_eq!(available.exit_code(), 3);
+
+        let list = |failure| {
+            ErrorKind::Upgrade(UpgradeProblem::ReleaseList {
+                url: "https://api.github.com/repos/perfectra1n/fjo/releases".into(),
+                cause: "x".into(),
+                failure,
+            })
+        };
+        assert_eq!(list(FetchFailure::Network).exit_code(), 6);
+        assert_eq!(list(FetchFailure::RateLimited).exit_code(), 8);
+        assert_eq!(list(FetchFailure::Other).exit_code(), 1);
+        // A refusal is not a usage error: the command line was fine, the install is not ours.
+        let refused = ErrorKind::Upgrade(UpgradeProblem::CargoManaged { path: "/x/fjo".into() });
+        assert_eq!(refused.exit_code(), 1);
     }
 
     /// Matches `gh pr checks`, and the overlap with `RateLimited` is the documented intent —
