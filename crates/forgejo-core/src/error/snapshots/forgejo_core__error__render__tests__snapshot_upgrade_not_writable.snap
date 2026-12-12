@@ -1,0 +1,15 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "snap(ErrorKind::Upgrade(UpgradeProblem::NotWritable\n{\n    dir: PathBuf::from(\"/usr/local/bin\"), cause:\n    \"Permission denied (os error 13)\".into(),\n}), RequestCtx::default())"
+---
+error: fjo cannot replace itself: /usr/local/bin is not writable
+
+  directory: /usr/local/bin
+  cause:     Permission denied (os error 13)
+
+what to do:
+  whatever installed fjo there should update it: a system package, a
+  configuration manager, an administrator. To have a copy of your own instead:
+  1. curl -fsSL https://raw.githubusercontent.com/perfectra1n/fjo/main/install.sh | sh  (installs for this user only)
+  note: the installer's directory must come before this one on PATH for
+        the new copy to be used.
