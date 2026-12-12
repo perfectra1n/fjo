@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.3.4](https://github.com/perfectra1n/fjo/compare/v0.3.3...v0.3.4) (2026-12-12)
+
+
+### Bug Fixes
+
+* **deps:** update serde, serde_json and pin-project-lite ([ce132bb](https://github.com/perfectra1n/fjo/commit/ce132bb40a3db13e7e95260a25cef049f7395f52))
+
+
+### Code Refactoring
+
+* **cli:** keep the missing-comment hint naming fjo ([9eb8e35](https://github.com/perfectra1n/fjo/commit/9eb8e35d3b76290028ab26505a8e6c8d9ee1371c))
+* make this repository Forgejo-only again ([6db8f26](https://github.com/perfectra1n/fjo/commit/6db8f263b68c6d4eb3186fdf60aa2e4ef84dd00c))
+* make this repository Forgejo-only again ([165073d](https://github.com/perfectra1n/fjo/commit/165073d7da6e2dc49c7485b02efc645c4ce5425e))
+
+
+### Documentation
+
+* describe one tool, and point to gea's repository ([9796433](https://github.com/perfectra1n/fjo/commit/9796433f83232729f20c12737d71efa3175daf8e))
+
+
+### Continuous Integration
+
+* update mise-action to v5.3.0 ([939327f](https://github.com/perfectra1n/fjo/commit/939327f3e0537be2b1458aed8bf23b5696c0d6a1))
+* use one mise-action version in every workflow ([c6e6bd3](https://github.com/perfectra1n/fjo/commit/c6e6bd3c508310e87c19d11ed275d0167ca75c7d))
+
+
+### Miscellaneous Chores
+
+* **gea:** forward gea's old install address to its repository ([a1b85ee](https://github.com/perfectra1n/fjo/commit/a1b85eeadd2dbce230a58b9fd874b758d6d53633))
+* **spec:** bump vendored Forgejo spec to v17.0.3 (no API change) ([766261a](https://github.com/perfectra1n/fjo/commit/766261a69927af752b4fc856cbc440df97e8a108))
+* **spec:** bump vendored Forgejo spec to v17.0.3 (no API change) ([9e36a71](https://github.com/perfectra1n/fjo/commit/9e36a71c7c31156a35694c0a2d1b4a6837118d0c))
+
 ## [0.3.3](https://github.com/perfectra1n/fjo/compare/v0.3.2...v0.3.3) (2026-11-29)
 
 
