@@ -28,6 +28,8 @@ on:
       - ".dockerignore"
       - "install.sh"
       - "install.ps1"
+      - "gea/install.sh"
+      - "gea/install.ps1"
       - "scripts/test-installers.sh"
       - "rust-toolchain.toml"
   workflow_dispatch:
@@ -139,7 +141,8 @@ jobs:
 
   # The installer against real release downloads. This repository still holds releases
   # of gea (tags gea-vX.Y.Z), so "the repository's latest release" is not necessarily
-  # fjo's: the installer has to pick out the newest vX.Y.Z one.
+  # fjo's: the installer has to pick out the newest vX.Y.Z one. The same task checks
+  # gea/install.sh, which forwards to the installer in gea's own repository.
   installers:
     name: Installers
     runs-on: ubuntu-24.04

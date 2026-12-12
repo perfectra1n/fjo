@@ -736,9 +736,10 @@ ls -la "$out"
 '''
 
 [tasks.installer-check]
-description = "Run install.sh against real releases (needs the network)"
+description = "Run install.sh against real releases, and the gea/install.sh forwarder (needs the network)"
 # Not part of `mise run ci`: it downloads release archives. dist-check.yaml runs it
 # whenever an installer changes. What it guards is in scripts/test-installers.sh --
 # chiefly that the installer resolves the newest release of fjo, because this
-# repository also holds releases of gea (tags gea-vX.Y.Z).
+# repository also holds releases of gea (tags gea-vX.Y.Z), and that gea/install.sh
+# still reaches gea's installer in the repository gea moved to.
 run = "sh scripts/test-installers.sh"
