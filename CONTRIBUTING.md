@@ -199,7 +199,7 @@ The budget job exists because layer 2 holds 512 commands. They are built lazily 
 
 Releases are cut by release-please, which reads commit subjects. A commit that is not `type(scope): subject` is invisible to it — no changelog line, and if it is the only commit since the last release, no release at all. This fails silently, which is the whole trap: nothing errors, the release PR simply never appears.
 
-Merging to `main` opens (or updates) a `chore(release): x.y.z` pull request holding the version bump and the `CHANGELOG.md` entry. Merging *that* tags the commit and creates the GitHub Release; `release.yaml` then builds the five archives and attaches them.
+Merging to `main` opens (or updates) a `chore(release): x.y.z` pull request holding the version bump and the `CHANGELOG.md` entry. Merging *that* tags the commit and creates the GitHub Release; `release.yaml` then builds the seven targets and attaches each one twice — as an archive for the installers and as a bare binary for `fjo upgrade`, with a `.sha256` beside each. `mise run dist-stage` assembles those files and `mise run dist-stage-verify` checks them; `dist-check.yaml` runs both as a dry run whenever the release path changes.
 
 Two details are worth knowing before they surprise you.
 

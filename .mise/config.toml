@@ -764,6 +764,157 @@ if [ "$maj" -gt "$FLOOR_MAJOR" ] || { [ "$maj" -eq "$FLOOR_MAJOR" ] && [ "$min" 
 fi
 '''
 
+[tasks.dist-stage]
+description = "Assemble one target's release assets: archive, bare binary, and a checksum for each (TARGET=<triple>, TAG=<tag>)"
+# See tasks.dist-build for why this is not the platform default shell.
+shell = "bash -c"
+run = '''
+set -euo pipefail
+: "${TARGET:?set TARGET to a rustc target triple}"
+: "${TAG:?set TAG to the release tag, e.g. v0.3.5}"
+out="${OUT_DIR:-dist/release}"
+completions="${COMPLETIONS_DIR:-dist/completions}"
+
+# Four files per target, and release.yaml and dist-check.yaml both get them from
+# here so the dry run stages exactly what a release would:
+#
+#   fjo-<tag>-<target>.tar.gz   (.zip on Windows)   what install.sh / install.ps1 fetch
+#   fjo-<tag>-<target>.tar.gz.sha256
+#   fjo-<tag>-<target>          (.exe on Windows)   what `fjo upgrade` fetches
+#   fjo-<tag>-<target>.sha256
+#
+# The bare binary is the same file that is inside the archive. It is published a
+# second time so that `fjo upgrade` does not need tar and zip libraries linked
+# into every build just to unpack one file; `mise run dist-stage-verify` is what
+# holds the two copies to being the same bytes.
+#
+# The archive is laid out as it always has been -- one top-level directory named
+# like the archive, holding the binary, README.md, LICENSE and completions/ --
+# because install.sh and install.ps1 read that layout. It is assembled in a
+# scratch directory rather than in place: on Linux and macOS the directory inside
+# the archive and the bare binary beside it have the same name.
+case "$TARGET" in
+  *-windows-*) exe=.exe; archive=zip ;;
+  *)           exe=;     archive=tar.gz ;;
+esac
+stage="fjo-$TAG-$TARGET"
+bin="target/$TARGET/release/fjo$exe"
+[ -f "$bin" ] || { echo "error: $bin not found; run dist-build first" >&2; exit 1; }
+[ -d "$completions" ] || {
+  echo "error: $completions not found; run dist-completions first (or set COMPLETIONS_DIR)" >&2
+  exit 1
+}
+
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+mkdir "$work/$stage"
+cp "$bin" "$work/$stage/"
+cp README.md LICENSE "$work/$stage/"
+cp -r "$completions" "$work/$stage/completions"
+
+rm -f "$out/$stage$exe" "$out/$stage$exe.sha256" "$out/$stage.$archive" "$out/$stage.$archive.sha256"
+cp "$bin" "$out/$stage$exe"
+
+# Each checksum is written by the tool the platform has, run in the directory
+# the file is in so that only the bare file name is recorded: `shasum` prints
+# "<hash>  <name>", and certutil's second line, stripped, is the bare hash.
+# `fjo upgrade` and both installers read the first word, which is the hash in
+# either form.
+if [ "$archive" = zip ]; then
+  (cd "$work" && 7z a "$out/$stage.zip" "$stage" > /dev/null)
+  cd "$out"
+  for f in "$stage.zip" "$stage$exe"; do
+    certutil -hashfile "$f" SHA256 | sed -n 2p | tr -d ' \r' > "$f.sha256"
+  done
+else
+  tar czf "$out/$stage.tar.gz" -C "$work" "$stage"
+  cd "$out"
+  for f in "$stage.tar.gz" "$stage"; do
+    shasum -a 256 "$f" > "$f.sha256"
+  done
+fi
+ls -la "$out"
+'''
+
+[tasks.dist-stage-verify]
+description = "Assert a target's staged release assets are complete and consistent (TARGET=<triple>, TAG=<tag>)"
+# See tasks.dist-build for why this is not the platform default shell.
+shell = "bash -c"
+run = '''
+set -euo pipefail
+: "${TARGET:?set TARGET to a rustc target triple}"
+: "${TAG:?set TAG to the release tag, e.g. v0.3.5}"
+out="${OUT_DIR:-dist/release}"
+
+# What a release is trusted to contain, checked on the staged files themselves.
+# Every one of these is invisible in a green build and is found out by a user:
+#
+#   * a missing bare binary -- `fjo upgrade` then tells everyone the release
+#     "predates self-update", for a release that was meant to support it;
+#   * a missing or malformed checksum -- install.sh skips verification with a
+#     warning, and `fjo upgrade` refuses the release outright;
+#   * a checksum that does not match its file;
+#   * a bare binary that is not the binary in the archive -- two installs of
+#     "the same version" that are different programs.
+case "$TARGET" in
+  *-windows-*) exe=.exe; archive=zip ;;
+  *)           exe=;     archive=tar.gz ;;
+esac
+stage="fjo-$TAG-$TARGET"
+cd "$out"
+
+sum() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@" | cut -d' ' -f1
+  else shasum -a 256 "$@" | cut -d' ' -f1
+  fi
+}
+
+fail=0
+for f in "$stage.$archive" "$stage$exe"; do
+  if [ ! -s "$f" ]; then
+    echo "error: release asset $f is missing or empty in $out." >&2
+    echo "Every target must stage both the archive and the bare binary; see tasks.dist-stage." >&2
+    fail=1
+    continue
+  fi
+  if [ ! -s "$f.sha256" ]; then
+    echo "error: $f has no checksum file ($f.sha256)." >&2
+    fail=1
+    continue
+  fi
+  # The first whitespace-separated word, which is the hash in both published forms.
+  recorded=$(tr -d '\r' < "$f.sha256" | awk 'NR==1 {print tolower($1)}')
+  if ! printf '%s' "$recorded" | grep -qE '^[0-9a-f]{64}$'; then
+    echo "error: $f.sha256 does not start with a SHA-256: $(head -c 100 "$f.sha256")" >&2
+    fail=1
+    continue
+  fi
+  actual=$(sum "$f")
+  if [ "$recorded" != "$actual" ]; then
+    echo "error: $f.sha256 records $recorded but $f hashes to $actual." >&2
+    fail=1
+  fi
+done
+[ "$fail" -eq 0 ] || exit 1
+
+if [ "$archive" = zip ]; then
+  inside=$(7z e -so "$stage.zip" "$stage/fjo.exe" | sum)
+else
+  inside=$(tar xzf "$stage.tar.gz" -O "$stage/fjo" | sum)
+fi
+bare=$(sum "$stage$exe")
+if [ "$inside" != "$bare" ]; then
+  echo "error: the bare binary $stage$exe is not the binary inside $stage.$archive." >&2
+  echo "       archive: $inside" >&2
+  echo "       bare:    $bare" >&2
+  exit 1
+fi
+echo "dist-stage-verify: $stage -- archive, bare binary and both checksums agree"
+'''
+
 [tasks.dist-completions]
 description = "Generate the shell completions bundled into every release archive"
 # See tasks.dist-build for why this is not the platform default shell.
