@@ -116,12 +116,13 @@ pub fn warn(kind: &ErrorKind) {
 /// whole difference between "your token was rejected" and "the token in your keyring under
 /// `fjo:me@git.example.org` was rejected".
 pub fn client_for(
+    hosts: &Hosts,
     entry: &HostEntry,
     token: &str,
     source: TokenSource,
     tls: TlsPolicy,
 ) -> Result<Client> {
-    crate::runtime::client_builder(&entry.url, HttpCredentials::new(Auth::token(token)), tls)
+    crate::runtime::client_builder(hosts, &entry.url, HttpCredentials::new(Auth::token(token)), tls)
         .token_source(source)
         .build()
 }
@@ -132,6 +133,7 @@ pub fn client_for(
 /// happens to accept that today because its parser tries a JWT parse first, so the mistake would
 /// not show up until the day it stopped being true.
 pub fn client_for_kind(
+    hosts: &Hosts,
     entry: &HostEntry,
     credential: &Credential,
     source: TokenSource,
@@ -141,7 +143,7 @@ pub fn client_for_kind(
         Credential::Pat(_) => Auth::token(credential.expose()),
         Credential::Oauth(_) => Auth::bearer(credential.expose()),
     };
-    crate::runtime::client_builder(&entry.url, HttpCredentials::new(auth), tls)
+    crate::runtime::client_builder(hosts, &entry.url, HttpCredentials::new(auth), tls)
         .token_source(source)
         .build()
 }

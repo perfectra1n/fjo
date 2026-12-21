@@ -166,7 +166,7 @@ pub fn resolve<'a>(input: &str, known: &'a [HostKey]) -> Resolution<'a> {
     // an SSH remote's port is not the API port, so `RemoteUrl::matches` compares hostnames
     // for SSH and `host:port` for HTTP(S). The prefix walk itself is shared, so the two
     // callers cannot drift apart.
-    let candidates = known.iter().filter(|k| url.matches(k));
+    let candidates = known.iter().filter(|k| url.matches(k)).map(|k| (k, k.subpath()));
 
     let Some((host, skip)) = hosts::longest_subpath_prefix(candidates, &segments) else {
         return Resolution::UnknownHost { host: url.authority() };

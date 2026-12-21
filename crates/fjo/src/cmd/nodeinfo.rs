@@ -34,7 +34,7 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
-use forgejo_core::config::HostEntry;
+use forgejo_core::config::{HostEntry, Hosts};
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::http::{Auth, Client};
 use forgejo_model::{GeneralApiSettings, NodeInfo};
@@ -125,7 +125,9 @@ fn connect(globals: &GlobalOpts) -> Result<(Client, Term, String)> {
             // `HostEntry::from_input` owns the "did they mean http or https" decision, and it has
             // a test table behind it. Re-deriving the scheme here would be a second, worse copy.
             let entry = HostEntry::from_input(given)?;
+            // With no credential to keep from anyone, the hosts fjo knows do not matter.
             let client = crate::runtime::client_builder(
+                &Hosts::empty_at(std::path::Path::new("")),
                 &entry.url,
                 Auth::None,
                 crate::runtime::tls_policy(globals),

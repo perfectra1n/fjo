@@ -105,7 +105,8 @@ pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
 
     // Verify before storing, the same contract login and import share: filing away a credential
     // that cannot mint a session moves the failure somewhere with less context.
-    let client = crate::runtime::web_client(&url, crate::runtime::tls_policy(globals))?;
+    let client =
+        crate::runtime::web_client(&setup.hosts, &url, crate::runtime::tls_policy(globals))?;
     let cred = crate::runtime::block_on_value(session::renew(&client, cred))?;
 
     web_password::store(&mut setup, &key, &cred)?;

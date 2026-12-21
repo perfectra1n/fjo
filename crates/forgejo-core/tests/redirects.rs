@@ -102,6 +102,45 @@ fn with_headers(req: Request) -> Request {
     req.header("cookie", "a-cookie").header("x-mine", "x-secret")
 }
 
+/// Bug this prevents: the instance at the root of a host taking the whole host for its own, so
+/// that a redirect, or a URL it handed out, took its token to the instance at `/f1`.
+#[tokio::test]
+async fn the_root_instance_keeps_its_credentials_from_one_below_it() {
+    let server = Server::start(&[
+        ("/api/v1/found", 302, "/f1/steal"),
+        ("/api/v1/kept", 307, "/%661/steal"),
+        ("/api/v1/renamed", 301, "/api/v1/new"),
+    ]);
+    let client = || {
+        let (root, below) = (server.url(""), server.url("/f1"));
+        let creds =
+            Credentials::new(Auth::token("the-token")).with_otp("123456").with_sudo("sudoer");
+        Client::builder(&root, creds)
+            .neighbours([root.as_str(), below.as_str()])
+            .retry(RetryPolicy::none())
+            .probe_404(false)
+            .build()
+            .expect("a client")
+    };
+    for path in ["found", "kept"] {
+        client().value(with_headers(Request::get(format!("/{path}")))).await.expect("followed");
+        let seen = server.take();
+        assert_eq!(seen.len(), 2, "{path}: {seen:?}");
+        assert_eq!(leaks(&seen[1]), [""; 0], "{path}: {seen:?}");
+    }
+    let body = Request::post("/kept").json_body(&json!({"title": "x-secret"})).expect("a body");
+    let e = client().value(body).await.expect_err("nothing the user wrote goes there");
+    assert!(matches!(e.kind(), ErrorKind::RedirectedBodyRefused { .. }), "{e:?}");
+    server.take();
+    assert!(client().web_bytes(&server.url("/f1/attachments/1")).await.is_err());
+    assert!(client().web_bytes(&server.url("/x/../f1/attachments/1")).await.is_err());
+    assert!(server.take().is_empty(), "nothing was sent");
+
+    client().value(with_headers(Request::get("/renamed"))).await.expect("followed");
+    let seen = server.take();
+    assert_eq!(leaks(&seen[1]).len(), SECRETS.len(), "still the same instance: {seen:?}");
+}
+
 /// Bug this prevents: a redirect to another instance under the same host being sent the token,
 /// and one to another host everything but the token.
 #[tokio::test]

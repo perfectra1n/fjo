@@ -430,6 +430,7 @@ impl fmt::Debug for Client {
 /// Builder for [`Client`].
 pub struct ClientBuilder {
     base: String,
+    neighbours: Vec<String>,
     creds: Credentials,
     transport: Option<Arc<dyn Transport>>,
     retry: RetryPolicy,
@@ -455,6 +456,7 @@ impl Client {
     pub fn builder(base_url: &str, auth: impl Into<Credentials>) -> ClientBuilder {
         ClientBuilder {
             base: base_url.to_owned(),
+            neighbours: Vec::new(),
             creds: auth.into(),
             transport: None,
             retry: RetryPolicy::default(),
@@ -1144,6 +1146,16 @@ impl ClientBuilder {
         self
     }
 
+    /// The addresses of every instance the caller knows, this one among them or not.
+    ///
+    /// Instances can share a host and differ in the path prefix alone, and then the one at the
+    /// root cannot tell another's URL from its own. Those of the others are never sent this one's
+    /// credentials; see [`InstanceRoot`].
+    pub fn neighbours<'a>(mut self, urls: impl IntoIterator<Item = &'a str>) -> Self {
+        self.neighbours = urls.into_iter().map(str::to_owned).collect();
+        self
+    }
+
     pub fn retry(mut self, policy: RetryPolicy) -> Self {
         self.retry = policy;
         self
@@ -1209,7 +1221,8 @@ impl ClientBuilder {
     pub fn build(self) -> Result<Client> {
         let (api_base, web_base) = normalize_base(&self.base)?;
         let host = authority_of(&web_base);
-        let root = InstanceRoot::parse(&web_base)?;
+        let root = InstanceRoot::parse(&web_base)?
+            .with_neighbours(self.neighbours.iter().map(String::as_str));
         let transport: Arc<dyn Transport> = match self.transport {
             Some(t) => t,
             None => Arc::new(ReqwestTransport::with_tls(&self.user_agent, self.tls)?),

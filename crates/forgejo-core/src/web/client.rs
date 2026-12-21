@@ -170,6 +170,7 @@ pub struct WebClient {
     transport: Arc<dyn Transport>,
     /// `https://host[/subpath]`, no trailing slash. Never ends in `/api/v1`.
     web_base: String,
+    neighbours: Vec<String>,
     headers: HeaderMap,
 }
 
@@ -218,8 +219,21 @@ impl WebClient {
         Self {
             transport: Arc::new(transport),
             web_base: web_base.trim_end_matches('/').trim_end_matches("/api/v1").to_owned(),
+            neighbours: Vec::new(),
             headers,
         }
+    }
+
+    /// As [`crate::http::ClientBuilder::neighbours`]: a session cookie goes to none of these.
+    #[must_use]
+    pub fn neighbours<'a>(mut self, urls: impl IntoIterator<Item = &'a str>) -> Self {
+        self.neighbours = urls.into_iter().map(str::to_owned).collect();
+        self
+    }
+
+    fn root(&self) -> Result<InstanceRoot> {
+        let neighbours = self.neighbours.iter().map(String::as_str);
+        Ok(InstanceRoot::parse(&self.web_base)?.with_neighbours(neighbours))
     }
 
     /// Send reads, and withhold every write into `log` instead of sending it: the web-route half
@@ -251,11 +265,15 @@ impl WebClient {
         // As the URL parser reads it: `%2e%2e` is `..`, and `\` separates like `/`.
         let only_path = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
         let url = format!("{}/{trimmed}", self.web_base);
-        if only_path.split(['/', '\\']).any(is_dot_segment)
-            || InstanceRoot::parse(&self.web_base)?.admit(&url).is_none()
-        {
+        if only_path.split(['/', '\\']).any(is_dot_segment) {
             return Err(Error::new(ErrorKind::Usage(format!(
                 "a web path may not climb out of the instance with `..`: {path}"
+            ))));
+        }
+        if self.root()?.admit(&url).is_none() {
+            return Err(Error::new(ErrorKind::Usage(format!(
+                "{path} is not on {}, and its session goes nowhere else",
+                self.web_base
             ))));
         }
         Ok(url)
@@ -327,7 +345,7 @@ impl WebClient {
             headers,
             body: out,
             timeout: None,
-            instance: Some(InstanceRoot::parse(&self.web_base)?),
+            instance: Some(self.root()?),
         };
         let resp = self.transport.execute(req).await?;
         let status = resp.status;
@@ -367,5 +385,11 @@ mod tests {
         ] {
             assert_eq!(client.url_for(path).unwrap(), url);
         }
+        // A session of the instance at the root stays off the ones fjo knows below it.
+        let root = WebClient::with_transport("https://h.example", FakeTransport::new());
+        assert!(root.url_for("/f1/x").is_ok());
+        let root = root.neighbours(["https://h.example", "https://h.example/f1"]);
+        assert!(root.url_for("/f1/x").is_err());
+        assert!(root.url_for("/f10/x").is_ok());
     }
 }

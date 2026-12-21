@@ -427,8 +427,9 @@ fn plan_host(setup: &mut Setup, key: &HostKey, which: &Which<'_>, tls: TlsPolicy
                 let session = credential.session();
                 let kind = Some(if session.is_some() { "oauth2" } else { "pat" });
                 let expires_at = session.map(|s| s.expires_at.to_string());
-                let check = HostEntry::from_input(&url)
-                    .and_then(|e| common::client_for_kind(&e, &credential, source.clone(), tls));
+                let check = HostEntry::from_input(&url).and_then(|e| {
+                    common::client_for_kind(&setup.hosts, &e, &credential, source.clone(), tls)
+                });
                 (Some(source), kind, expires_at, check)
             }
         };

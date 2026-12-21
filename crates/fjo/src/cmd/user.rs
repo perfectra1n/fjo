@@ -746,9 +746,7 @@ fn basic_api(rt: &Runtime, globals: &GlobalOpts, username: &str, then: Then) -> 
         // "two-factor authentication required".
         creds = creds.with_otp(code);
     }
-    let client = crate::runtime::client_builder(rt.client().web_base(), creds, rt.tls())
-        .retry(RetryPolicy::none())
-        .build()?;
+    let client = rt.client_with(creds).retry(RetryPolicy::none()).build()?;
     Ok(Api::new(client))
 }
 

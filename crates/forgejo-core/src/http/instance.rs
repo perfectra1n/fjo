@@ -9,15 +9,22 @@
 //! The URL is parsed first and compared afterwards. The other way round, a string that starts
 //! with the instance's address and then climbs out of it (`https://host/f1/../f2/x`) passes, and
 //! the HTTP client resolves the `..` on its way out.
+//!
+//! An instance at the root of a host owns every path on it, except those of the other instances
+//! it was told of ([`InstanceRoot::with_neighbours`]). With only the root configured it owns the
+//! whole address: nothing says that `https://host/f1` is somebody else's.
 
 use reqwest::Url;
 
+use crate::config::hosts::{longest_subpath_prefix, split_segments};
 use crate::error::{Error, ErrorKind, Result};
 
 /// The root of one instance: `https://host[:port][/prefix]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceRoot {
     url: Url,
+    /// The instances below this one on the same host.
+    neighbours: Vec<Url>,
 }
 
 impl InstanceRoot {
@@ -25,7 +32,21 @@ impl InstanceRoot {
         let url = Url::parse(base).ok().filter(Url::has_host).ok_or_else(|| {
             Error::new(ErrorKind::Usage(format!("{base:?} is not the address of an instance")))
         })?;
-        Ok(Self { url })
+        Ok(Self { url, neighbours: Vec::new() })
+    }
+
+    /// Told of the other instances fjo knows, by their addresses: what is on one of those is not
+    /// on this one, although its path is below this one's.
+    #[must_use]
+    pub fn with_neighbours<'a>(mut self, urls: impl IntoIterator<Item = &'a str>) -> Self {
+        let own = split_segments(self.url.path()).len();
+        self.neighbours = urls
+            .into_iter()
+            .filter_map(|url| Url::parse(url).ok())
+            .filter(|url| url.host_str() == self.url.host_str())
+            .filter(|url| split_segments(url.path()).len() > own)
+            .collect();
+        self
     }
 
     /// Everything on the origin of `url`: the root of a request that names no instance.
@@ -34,12 +55,12 @@ impl InstanceRoot {
         url.set_path("/");
         url.set_query(None);
         url.set_fragment(None);
-        Self { url }
+        Self { url, neighbours: Vec::new() }
     }
 
     /// Whether `url`, as the HTTP client will send it, is on this instance.
     pub fn contains(&self, url: &Url) -> bool {
-        origin_of(url) == origin_of(&self.url) && self.has_path(url)
+        origin_of(url) == origin_of(&self.url) && self.has_path(url) && !self.is_a_neighbours(url)
     }
 
     /// `text` parsed, if it is a URL on this instance.
@@ -53,14 +74,27 @@ impl InstanceRoot {
         if self.contains(next) {
             return Some(self.clone());
         }
-        if !is_upgrade(&self.url, next) || !self.has_path(next) {
+        if !is_upgrade(&self.url, next) || !self.has_path(next) || self.is_a_neighbours(next) {
             return None;
         }
         let mut upgraded = next.clone();
         upgraded.set_path(self.url.path());
         upgraded.set_query(None);
         upgraded.set_fragment(None);
-        Some(Self { url: upgraded })
+        Some(Self { url: upgraded, neighbours: self.neighbours.clone() })
+    }
+
+    /// Whether `url` is on an instance below this one, by the longest prefix as everywhere. The
+    /// path is read the way whatever routes it may: decoded, and over `http` and `https` alike,
+    /// since one usually redirects to the other.
+    fn is_a_neighbours(&self, url: &Url) -> bool {
+        let same_place =
+            |n: &&Url| origin_of(n) == origin_of(url) || is_upgrade(n, url) || is_upgrade(url, n);
+        let neighbours = self.neighbours.iter().filter(same_place).map(|n| (false, n.path()));
+        let path = decoded(url.path());
+        let segments: Vec<&str> = split_segments(&path).into_iter().filter(|s| *s != ".").collect();
+        longest_subpath_prefix([(true, self.url.path())].into_iter().chain(neighbours), &segments)
+            .is_some_and(|(own, _)| !own)
     }
 
     /// Whether `url`'s path is this root or below it. The parser has resolved every `.` and `..`
@@ -78,6 +112,28 @@ impl InstanceRoot {
             && url.password().is_none()
             && !url.path().split('/').any(hides_a_climb)
     }
+}
+
+/// `path` with its percent-encoding undone, and `\\` read as `/`.
+fn decoded(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let hex = |at: usize| bytes.get(at).and_then(|b| char::from(*b).to_digit(16));
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        let escaped = (byte == b'%').then(|| Some(hex(at + 1)? * 16 + hex(at + 2)?)).flatten();
+        match escaped.and_then(|b| u8::try_from(b).ok()) {
+            Some(b) => {
+                out.push(b);
+                at += 3;
+            }
+            None => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).replace('\\', "/")
 }
 
 /// Whether one path segment holds a `..` behind an encoded separator.
@@ -146,6 +202,48 @@ mod tests {
         ] {
             assert!(root.admit(off).is_none(), "{off}");
         }
+    }
+
+    /// Bug this prevents: the token of the instance at the root of a host sent to the one beside
+    /// it at `/f1`, whose paths all look like the root's own.
+    #[test]
+    fn what_is_on_an_instance_below_is_not_on_this_one() {
+        let known = ["http://h", "http://h/f1", "http://h/a/b", "http://h:81/f9", "http://i/f8"];
+        let root = InstanceRoot::parse("http://h").unwrap().with_neighbours(known);
+        for on in [
+            "http://h/",
+            "http://h/f10/x",
+            "http://h/a/x",
+            "http://h/x/f1/y",
+            "http://h/f8/x",
+            "http://h/f9/x",
+            "http://h/o/r/raw/a%2Fb",
+        ] {
+            assert!(root.admit(on).is_some(), "{on}");
+        }
+        for off in [
+            "http://h/f1",
+            "http://h/f1/x",
+            "http://h/x/../f1/y",
+            "http://h/%661/x",
+            "http://h//f1/x",
+            "http://h/%2E%2Ff1/x",
+            "http://h/f1%2Fx",
+            "http://h/f1%5Cx",
+            "http://h/a/b/x",
+        ] {
+            assert!(root.admit(off).is_none(), "{off}");
+            let next = Url::parse(off).unwrap();
+            assert!(root.follow(&next).is_none(), "{off}");
+            let next = Url::parse(&off.replace("http:", "https:")).unwrap();
+            assert!(root.follow(&next).is_none(), "{next}");
+        }
+        let upgraded = root.follow(&Url::parse("https://h/x").unwrap()).expect("the same one");
+        assert!(upgraded.admit("https://h/f1/x").is_none(), "still known after the upgrade");
+        let below = InstanceRoot::parse("http://h/f1").unwrap().with_neighbours(known);
+        assert!(below.admit("http://h/f1/x").is_some());
+        // Nothing says that this is another instance's.
+        assert!(InstanceRoot::parse("http://h").unwrap().admit("http://h/f1/x").is_some());
     }
 
     #[test]

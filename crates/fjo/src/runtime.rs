@@ -192,8 +192,11 @@ impl Runtime {
             http_creds = http_creds.with_otp(code);
         }
 
+        // Before the client, which has to know of every other instance. `locate` raised the error
+        // already, unless `--host` made the job's instance irrelevant.
+        let job = job_host(&mut hosts, env).ok().flatten();
         let entry = hosts.get(&host).ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
-        let mut builder = client_builder(&entry.url, http_creds, tls)
+        let mut builder = client_builder(&hosts, &entry.url, http_creds, tls)
             .retry(retry_policy(globals))
             // A wait nobody announced reads as a hang, and the user reaches for Ctrl-C in the
             // middle of a retry that was about to succeed.
@@ -222,9 +225,6 @@ impl Runtime {
             resolver.with_trusted_roots(trusted.clone()).without_prompts(!git_prompts),
             None,
         );
-        // `locate` raised the error already, unless `--host` made the job's instance irrelevant.
-        let job = job_host(&mut hosts, env).ok().flatten();
-
         let term = term_for(globals, &config, &host);
         let rt = Self {
             config,
@@ -387,6 +387,11 @@ impl Runtime {
         self.debug
     }
 
+    /// A [`client_builder`] for this instance, sending `creds` in place of the token.
+    pub fn client_with(&self, creds: HttpCredentials) -> ClientBuilder {
+        client_builder(&self.hosts, self.client.web_base(), creds, self.tls)
+    }
+
     /// A client for the undocumented web routes, sharing the resolved host but none of
     /// [`Client`]'s state: [`WebClient`] speaks cookies, not `Authorization`, and follows no
     /// redirects, because a redirect to `/user/login` is the signal that the session lapsed
@@ -398,7 +403,7 @@ impl Runtime {
         if let Some(seam) = testing::installed() {
             return Ok(withholding(WebClient::with_transport(&entry.url, seam.transport)));
         }
-        web_client(&entry.url, self.tls)
+        web_client(&self.hosts, &entry.url, self.tls)
     }
 
     /// The login `fjo web` stores and looks up its session under. Web credentials are
@@ -1050,12 +1055,16 @@ pub fn tls_policy(globals: &GlobalOpts) -> TlsPolicy {
 /// An API client builder with fjo's user agent and `tls`, and during a dry run the session's
 /// log, so that no client a command makes can send a write under `--dry-run`. The one place a
 /// [`Client`] for a command starts.
+///
+/// `hosts` is every instance fjo knows, for the client to keep `creds` from those beside its own
+/// on the same address.
 pub fn client_builder(
+    hosts: &Hosts,
     url: &str,
     creds: impl Into<HttpCredentials>,
     tls: TlsPolicy,
 ) -> ClientBuilder {
-    let builder = upkeep_client_builder(url, creds, tls);
+    let builder = upkeep_client_builder(hosts, url, creds, tls);
     match crate::session::dry_run() {
         Some(dry_run) => builder.dry_run(dry_run.log()),
         None => builder,
@@ -1066,11 +1075,13 @@ pub fn client_builder(
 /// OAuth token (`crate::oauth_refresh`) is something any read-only command does, and a dry run's
 /// own reads need the token it renews. Nothing that changes what a command acts on may use it.
 pub fn upkeep_client_builder(
+    hosts: &Hosts,
     url: &str,
     creds: impl Into<HttpCredentials>,
     tls: TlsPolicy,
 ) -> ClientBuilder {
     Client::builder(url, creds)
+        .neighbours(hosts.urls())
         .user_agent(user_agent())
         .danger_accept_invalid_certs(tls == TlsPolicy::AcceptInvalidCerts)
 }
@@ -1081,8 +1092,8 @@ pub fn upkeep_client_builder(
 ///
 /// Credential upkeep needs no exception here, unlike an OAuth token's: a lapsed session is
 /// renewed by `GET /user/login`, which a dry run sends.
-pub fn web_client(url: &str, tls: TlsPolicy) -> Result<WebClient> {
-    Ok(withholding(WebClient::with_tls(url, &user_agent(), tls)?))
+pub fn web_client(hosts: &Hosts, url: &str, tls: TlsPolicy) -> Result<WebClient> {
+    Ok(withholding(WebClient::with_tls(url, &user_agent(), tls)?.neighbours(hosts.urls())))
 }
 
 /// `client`, withholding its writes if this is a dry run.
@@ -1170,11 +1181,12 @@ pub mod testing {
         let (config, hosts) = config()?;
         let host =
             hosts.active().cloned().ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
-        let client = client_builder(BASE, Credentials::new(Auth::token("t")), TlsPolicy::Verify)
-            .transport(seam.transport)
-            .retry(RetryPolicy::none())
-            .probe_404(false)
-            .build()?;
+        let client =
+            client_builder(&hosts, BASE, Credentials::new(Auth::token("t")), TlsPolicy::Verify)
+                .transport(seam.transport)
+                .retry(RetryPolicy::none())
+                .probe_404(false)
+                .build()?;
         let git: Box<dyn GitCtx> = match crate::session::dry_run() {
             Some(dry_run) => Box::new(DryRunGit::new((seam.git)(), dry_run.log(), None)),
             None => Box::new((seam.git)()),

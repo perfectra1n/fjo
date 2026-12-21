@@ -45,11 +45,16 @@ impl Server {
                     .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
                     .map_or(String::new(), |(_, v)| v.trim().to_owned());
                 // Before the answer, so it is here by the time the command that asked has exited.
-                let _ = log.send((path, auth));
+                let _ = log.send((path.clone(), auth));
                 let body = r#"{"id":1,"login":"me"}"#;
+                // `…/to/f1/x` sends whoever asks on to `/f1/x`.
+                let (status, location) = match path.split_once("/to/") {
+                    Some((_, to)) => ("302 Found", format!("location: /{to}\r\n")),
+                    None => ("200 OK", String::new()),
+                };
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                    "HTTP/1.1 {status}\r\n{location}content-type: application/json\r\ncontent-length: {}\r\n\
                      connection: close\r\n\r\n{body}",
                     body.len()
                 );
@@ -414,6 +419,25 @@ fn every_way_is_right(layout: Layout, stores: &[Option<&str>]) {
     // `file` and `keyring` read that store alone for an account that has a login recorded.
     check("a login with no readable token", &world.unreadable, &[None, Some("env")]);
     assert!(wrong.is_empty(), "{layout:?}, {} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Bug this prevents: every path of an address taken for the instance at its root, so a redirect
+/// to another instance fjo knows there took the token along.
+#[test]
+fn a_redirect_to_another_instance_on_the_address_goes_without_the_token() {
+    let world = World::new(Layout::OneAddress);
+    for (way, from) in [(Way::ActiveHost, On::Active), (Way::HostFlag, On::Other)] {
+        for to in ["to/f1/api/v1/user", "to/f2/api/v1/user", "to/api/v1/user"] {
+            // The job's instance is one fjo knows only because this is a job.
+            let job = to.contains("f1");
+            let mut c = world.command(&world.hosts, way, job, None, Whose::Users);
+            if job && from == On::Active {
+                c.args(["--host", &world.active.url()]);
+            }
+            c.args(["api", to]).assert().success();
+            assert_eq!(world.receivers(), [from], "{way:?} {to}");
+        }
+    }
 }
 
 /// The refusal says what to do, whether fjo knows the host or not, and a login stored for it is

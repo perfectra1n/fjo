@@ -35,7 +35,7 @@ pub struct Ctx<'a> {
 }
 
 pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
-    let client = crate::runtime::web_client(&ctx.url, ctx.tls)?;
+    let client = crate::runtime::web_client(&setup.hosts, &ctx.url, ctx.tls)?;
     let user = ask_user(&ctx)?;
 
     let cred = crate::runtime::block_on_value(sign_in(&client, &user, &ctx));

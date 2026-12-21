@@ -174,6 +174,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let entry = HostEntry::from_input(&url)?;
         let client = common::client_for(
+            &setup.hosts,
             &entry,
             &token,
             TokenSource::Flag,

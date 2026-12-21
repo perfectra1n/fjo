@@ -657,6 +657,12 @@ impl Hosts {
         &self.data.hosts
     }
 
+    /// The address of every known host: what a client is told so that it can tell its own
+    /// instance's from another's ([`crate::http::ClientBuilder::neighbours`]).
+    pub fn urls(&self) -> impl Iterator<Item = &str> {
+        self.data.hosts.iter().map(|h| h.url.as_str())
+    }
+
     pub fn keys(&self) -> Vec<HostKey> {
         self.data.hosts.iter().map(|h| h.name.clone()).collect()
     }
@@ -991,8 +997,8 @@ impl Hosts {
     ) -> Option<(&'a HostEntry, String)> {
         let authority = authority.to_ascii_lowercase();
         let segments: Vec<&str> = split_segments(path);
-        let candidates =
-            self.data.hosts.iter().filter(|h| h.name.authority() == authority).map(|h| &h.name);
+        let candidates = self.data.hosts.iter().filter(|h| h.name.authority() == authority);
+        let candidates = candidates.map(|h| (&h.name, h.name.subpath()));
 
         let (key, skip) = longest_subpath_prefix(candidates, &segments)?;
         Some((self.get(key)?, segments[skip..].join("/")))
@@ -1018,7 +1024,7 @@ impl Hosts {
         let mut segments = split_segments(named.key.subpath());
         segments.extend([repo.slug.owner.as_str(), repo.slug.name.as_str()]);
         let there = |entry: &&HostEntry| named.reaches(entry);
-        let candidates = self.data.hosts.iter().filter(there).map(|h| &h.name);
+        let candidates = self.data.hosts.iter().filter(there).map(|h| (&h.name, h.name.subpath()));
         match longest_subpath_prefix(candidates, &segments) {
             Some((key, skip)) if segments.len() == skip + 2 => Ok(Some(key.clone())),
             Some((key, skip)) => Err(Error::new(ErrorKind::Usage(format!(
@@ -1073,29 +1079,27 @@ pub fn split_segments(path: &str) -> Vec<&str> {
 ///
 /// Longest, not first: one authority can serve several Forgejo instances at different path
 /// prefixes, and matching `example.org` ahead of `example.org/forgejo` would silently route
-/// requests to the wrong instance. Shared by [`Hosts::match_prefix`] and
-/// [`crate::context::remote_url::resolve`] so the two cannot drift — they differ only in how
-/// they filter candidates by authority, which is the SSH-port question, not this one.
+/// requests to the wrong instance. Shared by [`Hosts::match_prefix`],
+/// [`crate::context::remote_url::resolve`] and [`crate::http::InstanceRoot`] so they cannot
+/// drift — they differ only in how they filter candidates by authority. Each candidate comes with
+/// its path prefix.
 ///
 /// A path with a `.` or `..` in it matches nothing: `forgejo/../other/o/r` starts with `forgejo`
 /// and is on the instance at `other`.
-pub fn longest_subpath_prefix<'a, I>(
-    candidates: I,
+pub fn longest_subpath_prefix<'a, T>(
+    candidates: impl IntoIterator<Item = (T, &'a str)>,
     segments: &[&str],
-) -> Option<(&'a HostKey, usize)>
-where
-    I: IntoIterator<Item = &'a HostKey>,
-{
+) -> Option<(T, usize)> {
     if segments.iter().any(|s| is_dot_segment(s)) {
         return None;
     }
-    let mut best: Option<(&HostKey, usize)> = None;
-    for key in candidates {
-        let prefix = split_segments(key.subpath());
+    let mut best: Option<(T, usize)> = None;
+    for (key, subpath) in candidates {
+        let prefix = split_segments(subpath);
         if segments.len() < prefix.len() || segments[..prefix.len()] != prefix[..] {
             continue;
         }
-        if best.is_none_or(|(_, n)| prefix.len() > n) {
+        if best.as_ref().is_none_or(|(_, n)| prefix.len() > *n) {
             best = Some((key, prefix.len()));
         }
     }

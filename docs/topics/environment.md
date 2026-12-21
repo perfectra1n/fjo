@@ -100,9 +100,11 @@ token only to the host the environment names: steps 1, 3 and 6, and never a host
 from hosts.toml. When several instances share an address, it answers only if git says
 which path it is asking about; `fjo auth setup-git` sets that up.
 
-A token goes to the instance's own address and path prefix only. A redirect that leaves
-them is followed without the token and any `-H` header, and not at all when it would send
-the contents of your request again.
+A token goes to the instance's own address and path prefix only. An instance at the root
+of an address owns every path there except those of the other instances in hosts.toml;
+with only the root configured it owns the whole address, so add each of several
+instances that share one. A redirect that leaves them is followed without the token and
+any `-H` header, and not at all when it would send the contents of your request again.
 
 ## Environment variables
 
