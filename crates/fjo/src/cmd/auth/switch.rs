@@ -47,6 +47,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
             HostKey::parse(&chosen)?
         }
     };
+    common::same_host(globals, &key)?;
 
     let logins: Vec<String> = setup
         .hosts

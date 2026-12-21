@@ -812,8 +812,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("configured", if known.is_empty() { "(none)".to_owned() } else { known.join(", ") })
             .todo(Line::step(1, format!("fjo auth login --host {given}")).and_text("  (add it)"))
             .todo(Line::step(2, "fjo auth status").and_text("  (list configured hosts)"))
+            .todo(Line::step(3, format!("fjo ... --host {given}")).and_text(
+                "  (use the token in FJO_TOKEN or FORGEJO_TOKEN there, just this once)",
+            ))
             .todo(Line::note(
-                "git.example.org and www.git.example.org are separate hosts.",
+                "git.example.org and www.git.example.org are separate hosts. A host named only by \
+                 -R or a pasted URL is never sent the token in the environment.",
             )),
 
         NotAuthenticated { host } => a

@@ -11,7 +11,7 @@ use clap::Args as ClapArgs;
 use forgejo_core::dry_run::{Withheld, WithheldCommand};
 use forgejo_core::error::Result;
 
-use super::common::{self, Setup};
+use super::common::Setup;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 
@@ -31,8 +31,7 @@ appear in .git/config and git remote -v output.
 
 pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let mut setup = Setup::load()?;
-    let key =
-        crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
+    let key = setup.choose(globals)?.host;
     let entry = setup
         .hosts
         .get(&key)

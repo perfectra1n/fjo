@@ -774,7 +774,7 @@ impl Hosts {
         if self.contains(&key) {
             return Ok(None);
         }
-        if !super::secrets::TOKEN_VARS.iter().any(|v| env.get(v).is_some_and(|t| !t.is_empty())) {
+        if !super::secrets::env_holds_token(env) {
             return Ok(None);
         }
 

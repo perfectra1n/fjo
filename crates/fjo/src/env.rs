@@ -13,11 +13,16 @@ use forgejo_core::config::{Env, Presence, SystemEnv};
 /// The real environment. What every part of fjo reads.
 pub static PROCESS: SystemEnv = SystemEnv;
 
+/// Whether this process is part of a Forgejo Actions job, by the variable the runner sets.
+pub fn in_actions(env: &dyn Env) -> bool {
+    env.get("FORGEJO_ACTIONS").as_deref() == Some("true")
+}
+
 /// The instance the Forgejo Actions job this process is part of runs on: `FORGEJO_SERVER_URL`,
 /// which the runner sets, and only when `FORGEJO_ACTIONS=true`. Outside Actions the name is too
 /// generic to trust on a developer machine.
 pub fn actions_server(env: &dyn Env) -> Option<String> {
-    (env.get("FORGEJO_ACTIONS").as_deref() == Some("true"))
+    in_actions(env)
         .then(|| env.get("FORGEJO_SERVER_URL"))
         .flatten()
         .and_then(|url| usable_host("FORGEJO_SERVER_URL", url))

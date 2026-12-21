@@ -572,18 +572,25 @@ impl CredStore for FileStore {
 
 /// `FJO_TOKEN`, then `FORGEJO_TOKEN`.
 ///
-/// An environment token is **not host-scoped**: it is used for whichever host the command
-/// targets. That is exactly what CI wants and exactly what surprises someone who exported a
-/// token for one instance and then talked to another — which is why the resulting
-/// [`TokenSource::Env`] names the variable, so the 401 can say so.
+/// A variable does not say which instance its secret is for, so the store is told, and answers for
+/// that host alone: no caller can read the secret without saying whose it is. The resulting
+/// [`TokenSource::Env`] names the variable, so a 401 can say which token was wrong.
 pub struct EnvStore<'a> {
     env: &'a dyn Env,
+    only_for: Option<&'a HostKey>,
 }
 
 impl<'a> EnvStore<'a> {
-    pub fn new(env: &'a dyn Env) -> Self {
-        Self { env }
+    /// The environment's secrets, for `only_for` and no other host; `None` is for no host at all.
+    pub fn new(env: &'a dyn Env, only_for: Option<&'a HostKey>) -> Self {
+        Self { env, only_for }
     }
+}
+
+/// Whether a token is in the environment at all. Whose it is, is the caller's to decide before
+/// [`EnvStore`] gives it out.
+pub fn env_holds_token(env: &dyn Env) -> bool {
+    TOKEN_VARS.iter().any(|var| env.get(var).is_some())
 }
 
 impl CredStore for EnvStore<'_> {
@@ -593,11 +600,14 @@ impl CredStore for EnvStore<'_> {
 
     fn get(
         &self,
-        _host: &HostKey,
+        host: &HostKey,
         _login: &str,
         slot: Slot,
         _hosts: &Hosts,
     ) -> Result<Option<Token>> {
+        if self.only_for != Some(host) {
+            return Ok(None);
+        }
         let vars = match slot {
             Slot::Api => TOKEN_VARS,
             Slot::Web => WEB_SESSION_VARS,
@@ -647,6 +657,7 @@ pub struct Credentials<'a> {
     forced: Option<CredentialStore>,
     preference: CredentialStore,
     insecure: bool,
+    env_secrets_for: Option<HostKey>,
     warnings: Vec<ErrorKind>,
 }
 
@@ -676,6 +687,7 @@ impl<'a> Credentials<'a> {
             forced,
             preference: CredentialStore::default(),
             insecure: false,
+            env_secrets_for: None,
             warnings,
         }
     }
@@ -695,6 +707,14 @@ impl<'a> Credentials<'a> {
         self
     }
 
+    /// The one host the secrets in the environment are for. Without this they are for none, so a
+    /// caller that has not decided cannot send them anywhere.
+    #[must_use]
+    pub fn with_env_secrets_for(mut self, host: Option<HostKey>) -> Self {
+        self.env_secrets_for = host;
+        self
+    }
+
     /// Swaps the keyring implementation. The test seam that keeps every test in this crate
     /// away from the developer's real login keyring.
     #[must_use]
@@ -711,15 +731,6 @@ impl<'a> Credentials<'a> {
 
     pub fn take_warnings(&mut self) -> Vec<ErrorKind> {
         std::mem::take(&mut self.warnings)
-    }
-
-    /// Whether an environment token is read for an account that has one stored: not when
-    /// `FJO_CREDENTIAL_STORE` names another store.
-    pub fn reads_env(env: &dyn Env) -> bool {
-        match env.get(STORE_VAR).and_then(|v| v.parse::<CredentialStore>().ok()) {
-            Some(forced) => forced == CredentialStore::Env,
-            None => true,
-        }
     }
 
     /// The store this host will read from first, for `fjo auth status`.
@@ -744,6 +755,10 @@ impl<'a> Credentials<'a> {
         }
     }
 
+    fn env_store(&self) -> EnvStore<'_> {
+        EnvStore::new(self.env, self.env_secrets_for.as_ref())
+    }
+
     /// Dispatches to one backend. Three tiny helpers rather than a `Box<dyn CredStore>`
     /// factory, because a boxed view borrowing `&self` would collide with the `&mut
     /// self.warnings` push that follows every failure.
@@ -758,7 +773,7 @@ impl<'a> Credentials<'a> {
         match kind {
             CredentialStore::Keyring => self.keyring.get(host, login, slot, hosts),
             CredentialStore::File => self.file.get(host, login, slot, hosts),
-            CredentialStore::Env => EnvStore::new(self.env).get(host, login, slot, hosts),
+            CredentialStore::Env => self.env_store().get(host, login, slot, hosts),
         }
     }
 
@@ -774,7 +789,7 @@ impl<'a> Credentials<'a> {
         match kind {
             CredentialStore::Keyring => self.keyring.set(host, login, slot, token, hosts),
             CredentialStore::File => self.file.set(host, login, slot, token, hosts),
-            CredentialStore::Env => EnvStore::new(self.env).set(host, login, slot, token, hosts),
+            CredentialStore::Env => self.env_store().set(host, login, slot, token, hosts),
         }
     }
 
@@ -789,7 +804,7 @@ impl<'a> Credentials<'a> {
         match kind {
             CredentialStore::Keyring => self.keyring.delete(host, login, slot, hosts),
             CredentialStore::File => self.file.delete(host, login, slot, hosts),
-            CredentialStore::Env => EnvStore::new(self.env).delete(host, login, slot, hosts),
+            CredentialStore::Env => self.env_store().delete(host, login, slot, hosts),
         }
     }
 
@@ -806,6 +821,14 @@ impl<'a> Credentials<'a> {
         login: &str,
     ) -> Result<Option<Token>> {
         self.secret(hosts, host, login, Slot::Api)
+    }
+
+    /// The environment's token for `host`, whichever store [`STORE_VAR`] asks for: that chooses
+    /// where stored tokens are kept, and this is for a host with no account recorded, where none
+    /// can be. The other stores are not asked: a keyring with nothing to find would only add its
+    /// "no keyring" warning to a command that needs no credential.
+    pub fn env_token(&self, hosts: &Hosts, host: &HostKey) -> Result<Option<Token>> {
+        self.env_store().get(host, "", Slot::Api, hosts)
     }
 
     /// [`Credentials::token`], for any slot.
@@ -1042,7 +1065,9 @@ mod tests {
         .expect("serialises");
 
         let env = MapEnv::new().with("FJO_WEB_SESSION", doc.expose_secret());
-        let mut creds = Credentials::new(&env).with_keyring(Box::new(FakeKeyring::new()));
+        let mut creds = Credentials::new(&env)
+            .with_env_secrets_for(Some(key.clone()))
+            .with_keyring(Box::new(FakeKeyring::new()));
 
         let got = creds
             .secret(&mut hosts, &key, "perf3ct", Slot::Web)
@@ -1062,7 +1087,9 @@ mod tests {
     fn the_api_and_web_environment_variables_are_not_interchangeable() {
         let (_d, mut hosts, key) = fixture();
         let env = MapEnv::new().with("FJO_TOKEN", "a-personal-access-token");
-        let mut creds = Credentials::new(&env).with_keyring(Box::new(FakeKeyring::new()));
+        let mut creds = Credentials::new(&env)
+            .with_env_secrets_for(Some(key.clone()))
+            .with_keyring(Box::new(FakeKeyring::new()));
 
         assert!(
             creds.secret(&mut hosts, &key, "perf3ct", Slot::Web).unwrap().is_none(),
@@ -1075,7 +1102,9 @@ mod tests {
     fn keyring_round_trip() {
         let (_d, mut hosts, key) = fixture();
         let env = MapEnv::new();
-        let mut creds = Credentials::new(&env).with_keyring(Box::new(FakeKeyring::new()));
+        let mut creds = Credentials::new(&env)
+            .with_env_secrets_for(Some(key.clone()))
+            .with_keyring(Box::new(FakeKeyring::new()));
 
         let source = creds
             .store(
@@ -1124,6 +1153,7 @@ mod tests {
         let (_d, mut hosts, key) = fixture();
         let env = MapEnv::new().with("FORGEJO_TOKEN", "env-tok");
         let mut creds = Credentials::new(&env)
+            .with_env_secrets_for(Some(key.clone()))
             .with_keyring(Box::new(FakeKeyring::unavailable(KeyringCause::Timeout)));
 
         let got = creds.token(&mut hosts, &key, "perf3ct").unwrap().unwrap();
@@ -1150,9 +1180,34 @@ mod tests {
     fn fjo_token_beats_forgejo_token() {
         let (_d, hosts, key) = fixture();
         let env = MapEnv::new().with("FJO_TOKEN", "a").with("FORGEJO_TOKEN", "b");
-        let got = EnvStore::new(&env).get(&key, "perf3ct", Slot::Api, &hosts).unwrap().unwrap();
+        let got = EnvStore::new(&env, Some(&key))
+            .get(&key, "perf3ct", Slot::Api, &hosts)
+            .unwrap()
+            .unwrap();
         assert_eq!(got.expose(), "a");
         assert_eq!(got.source(), &TokenSource::Env { var: "FJO_TOKEN".into() });
+    }
+
+    /// Bug this prevents: the environment's token given out for a host nobody said it is for.
+    /// Undecided means nobody, in every way a token is read.
+    #[test]
+    fn the_environments_secrets_are_for_the_host_they_are_said_to_be_for() {
+        let (_d, mut hosts, key) = fixture();
+        let other = hosts.add_host("https://other.example").unwrap().name.clone();
+        hosts.set_cached_store(&key, CredentialStore::File);
+        hosts.set_cached_store(&other, CredentialStore::File);
+        let env = MapEnv::new().with("FJO_TOKEN", "t").with("FJO_WEB_SESSION", "w");
+        for (only_for, asked, given) in
+            [(None, &key, false), (Some(&other), &key, false), (Some(&key), &key, true)]
+        {
+            let mut creds = Credentials::new(&env).with_env_secrets_for(only_for.cloned());
+            let what = format!("for {only_for:?}, asked about {asked}");
+            assert_eq!(creds.env_token(&hosts, asked).unwrap().is_some(), given, "{what}");
+            for slot in Slot::ALL {
+                let got = creds.secret(&mut hosts, asked, "perf3ct", slot).unwrap();
+                assert_eq!(got.is_some(), given, "{what}, {slot:?}");
+            }
+        }
     }
 
     #[test]
@@ -1189,7 +1244,9 @@ mod tests {
         let before = hosts.cached_store(&key);
 
         let env = MapEnv::new().with(STORE_VAR, "env").with("FORGEJO_TOKEN", "envtok");
-        let mut creds = Credentials::new(&env).with_keyring(Box::new(FakeKeyring::new()));
+        let mut creds = Credentials::new(&env)
+            .with_env_secrets_for(Some(key.clone()))
+            .with_keyring(Box::new(FakeKeyring::new()));
         let got = creds.token(&mut hosts, &key, "perf3ct").unwrap().unwrap();
         assert_eq!(got.expose(), "envtok", "the override should be honoured for this run");
 

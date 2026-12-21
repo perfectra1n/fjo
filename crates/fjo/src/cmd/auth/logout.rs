@@ -28,8 +28,7 @@ in your shell if needed.
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let mut setup = Setup::load()?;
-    let key =
-        crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
+    let key = setup.choose(globals)?.host;
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
 
     support::confirm_question(
@@ -38,7 +37,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         &format!("Log {login} out of {key}?"),
     )?;
 
-    let mut creds = setup.credentials(Some(&key));
+    let mut creds = setup.credentials(&key, None);
     // `forget` before `remove_login`, not after: the file store finds the token *through* the
     // login entry, so deleting the entry first would leave the token behind in `hosts.toml` —
     // a logout that leaves the secret on disk.
@@ -58,7 +57,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         common::warn(&kind);
     }
 
-    if forgejo_core::config::secrets::TOKEN_VARS.iter().any(|v| common::env().get(v).is_some()) {
+    if forgejo_core::config::secrets::env_holds_token(common::env()) {
         common::warn(&forgejo_core::ErrorKind::Usage(format!(
             "a token is still exported in your environment ({}), and no process can unset a \
              variable in its parent shell; unset it yourself or fjo will keep using it",

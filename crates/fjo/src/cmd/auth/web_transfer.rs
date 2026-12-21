@@ -23,13 +23,14 @@
 //! never stdout, so `| gh secret set` stays a clean pipe.
 
 use clap::Args as ClapArgs;
-use forgejo_core::config::{HostKey, Slot};
+use forgejo_core::config::Slot;
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::web::{WebCredential, session};
 
-use crate::cmd::auth::common::{self, Setup, warn};
+use crate::cmd::auth::common::{Setup, warn};
 use crate::cmd::auth::web_password;
 use crate::global::GlobalOpts;
+use crate::runtime::Chosen;
 
 #[derive(Debug, ClapArgs)]
 pub struct ExportArgs {
@@ -48,9 +49,9 @@ pub struct ImportArgs {
 pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
     require_web(args.web, "export")?;
     let mut setup = Setup::load()?;
-    let (key, login) = resolve(&mut setup, globals)?;
+    let (Chosen { host: key, env_secrets_for }, login) = resolve(&mut setup, globals)?;
 
-    let mut creds = setup.credentials(Some(&key));
+    let mut creds = setup.credentials(&key, env_secrets_for);
     let found = creds.secret(&mut setup.hosts, &key, &login, Slot::Web)?;
     for kind in creds.take_warnings() {
         warn(&kind);
@@ -87,7 +88,7 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
 pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
     require_web(args.web, "import")?;
     let mut setup = Setup::load()?;
-    let (key, _) = resolve(&mut setup, globals)?;
+    let (Chosen { host: key, .. }, _) = resolve(&mut setup, globals)?;
     let url = setup.hosts.get(&key).map(|e| e.url.clone()).ok_or_else(|| {
         Error::new(ErrorKind::UnknownHost { given: key.to_string(), known: setup.hosts.known() })
     })?;
@@ -131,11 +132,10 @@ fn require_web(web: bool, verb: &str) -> Result<()> {
 
 /// Host and login exactly as every other `auth` subcommand resolves them, so that
 /// `--host`/`--login` mean here what they mean in `fjo auth token`.
-fn resolve(setup: &mut Setup, globals: &GlobalOpts) -> Result<(HostKey, String)> {
-    let key =
-        crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
-    let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
-    Ok((key, login))
+fn resolve(setup: &mut Setup, globals: &GlobalOpts) -> Result<(Chosen, String)> {
+    let chosen = setup.choose(globals)?;
+    let login = setup.hosts.resolve_login(&chosen.host, globals.login.as_deref())?;
+    Ok((chosen, login))
 }
 
 fn usage(msg: impl Into<String>) -> Error {

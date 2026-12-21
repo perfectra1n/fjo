@@ -56,14 +56,25 @@ The first of these that says:
 5. hosts.toml: the active host, or the only one.
 6. `FJ_FALLBACK_HOST`, then a job's `FORGEJO_SERVER_URL`.
 
-A host that is not in hosts.toml is used only with a token in the environment, and is
-never saved. That goes for the last two variables as well: with no token and no such
-host in hosts.toml they are passed over. A value that is not a host is passed over with
-a warning.
+A host that is not in hosts.toml is used only with a token in the environment, only when
+step 1, 3 or 6 names it, and is never saved. With no token the last-resort variables are
+passed over, and a value that is not a host is passed over with a warning.
 
-A token in the environment does not say which instance it is for. `fjo auth
-git-credential`, which git asks about every remote it meets, gives it only to the host
-the environment names: steps 1, 3 and 6, and never a host taken from hosts.toml.
+A host that only step 2 names has to be in hosts.toml, token or no token: `-R` takes a
+pasted URL, and a link somebody sent you must not be able to collect your token. Name
+the host with `--host` to use it anyway.
+
+The `fjo auth` commands are about an instance, not a repository. They read no checkout,
+and refuse a `-R` or `FJO_REPO` that names a different instance from the one they are
+about.
+
+A token in the environment does not say which instance it is for. fjo sends it to one:
+the host the command talks to, by the steps above. In a Forgejo Actions job that is the
+job's own instance unless you name another in step 1 or 2. `FJO_CREDENTIAL_STORE` makes
+no difference to this. `fjo auth status` checks the other hosts with their stored tokens
+only. `fjo auth git-credential`, which git asks about every remote it meets, gives it
+only to the host the environment names: steps 1, 3 and 6, and never a host taken from
+hosts.toml.
 
 ## Environment variables
 

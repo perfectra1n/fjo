@@ -38,7 +38,7 @@ use std::cell::OnceCell;
 use std::path::Path;
 use std::time::Duration;
 
-use forgejo_core::config::secrets::{CredStore, EnvStore, Slot, TOKEN_VARS, Token};
+use forgejo_core::config::secrets::{Slot, Token, env_holds_token};
 use forgejo_core::config::{ColorPref, Config, Env, HostEntry, HostKey, Hosts};
 use forgejo_core::context::git::TrustedRoots;
 use forgejo_core::context::{GitCli, GitCtx, RepoContext, ResolveOptions, resolve_repo};
@@ -86,6 +86,8 @@ pub struct Runtime {
     git_prompts: bool,
     /// [`job_host`]'s answer, worked out while `hosts.toml` could still adopt it.
     job: Option<HostKey>,
+    /// The one host the environment's token and web session may be sent to; see [`Chosen`].
+    env_secrets_for: Option<HostKey>,
     /// Pre-filled by [`Runtime::new`] when resolution succeeded — it had to resolve the
     /// repository to know which host to build the client for — and resolved on first use
     /// otherwise. Still a cell rather than a plain field because resolution legitimately fails
@@ -114,7 +116,8 @@ impl Runtime {
         // only reads, so the plain context is enough here; the one commands get is built below,
         // once the TLS policy's trusted roots are known.
         let resolver = checkout_git(crate::session::checkout_path(None).as_ref());
-        let (host, resolved) = locate(globals, &mut hosts, &resolver, env)?;
+        let (Chosen { host, env_secrets_for }, resolved) =
+            locate(globals, &mut hosts, &resolver, env)?;
 
         // An explicitly named login that does not exist is a usage error. An *absent* default
         // is not: `fjo api version` needs no credential, and a 401 from the server carries a
@@ -125,8 +128,9 @@ impl Runtime {
         };
 
         let mut creds = forgejo_core::config::Credentials::new(env)
-            .with_preference(config.credential_store(Some(host.as_str())));
-        let token = read_token(&mut creds, &mut hosts, &host, login.as_deref(), env)?;
+            .with_preference(config.credential_store(Some(host.as_str())))
+            .with_env_secrets_for(env_secrets_for.clone());
+        let token = read_token(&mut creds, &mut hosts, &host, login.as_deref())?;
         warnings.extend(creds.take_warnings());
         remember_store(&mut hosts);
 
@@ -226,6 +230,7 @@ impl Runtime {
             trusted,
             git_prompts,
             job,
+            env_secrets_for,
             repo: seeded(resolved),
         };
 
@@ -396,7 +401,8 @@ impl Runtime {
             return Ok(Some(testing::web_credential(&login)));
         }
         let mut creds = forgejo_core::config::Credentials::new(SYS_ENV)
-            .with_preference(self.config.credential_store(Some(self.host.as_str())));
+            .with_preference(self.config.credential_store(Some(self.host.as_str())))
+            .with_env_secrets_for(self.env_secrets_for.clone());
         let token = creds.secret(&mut self.hosts, &self.host, &login, Slot::Web)?;
         for kind in creds.take_warnings() {
             exit::warn(&kind, exit::color());
@@ -455,7 +461,7 @@ impl Located {
         let git = checkout_git(crate::session::checkout_path(None).as_ref());
         // The same resolution `Runtime::new` runs, so this names the instance the real command
         // would contact.
-        let (host, resolved) = match locate(globals, &mut hosts, &git, env) {
+        let (Chosen { host, .. }, resolved) = match locate(globals, &mut hosts, &git, env) {
             Ok(found) => found,
             // Asking what a request would be before `auth login` is the point of a dry run.
             Err(e) if matches!(e.kind(), ErrorKind::NoHostConfigured) => {
@@ -552,7 +558,7 @@ pub fn locate(
     hosts: &mut Hosts,
     git: &dyn GitCtx,
     env: &dyn Env,
-) -> Result<(HostKey, Option<RepoContext>)> {
+) -> Result<(Chosen, Option<RepoContext>)> {
     // An explicit `--host`/`$FJO_HOST`/`$FORGEJO_HOST` outranks anything resolution could find,
     // so there is nothing to learn from `git` — and no reason to spend three subprocesses on a
     // CI invocation that already named its host.
@@ -563,7 +569,9 @@ pub fn locate(
     match find_repo(globals, hosts, job.as_ref(), git, env) {
         Ok(ctx) => {
             let ctx = stay_on_the_job(globals, ctx, job.as_ref(), env)?;
-            Ok((ctx.host.clone(), Some(ctx)))
+            let from =
+                if repo_names_host(globals, env) { HostFrom::Repo } else { HostFrom::Checkout };
+            Ok((Chosen::new(ctx.host.clone(), from, env), Some(ctx)))
         }
         // The command named a host fjo does not know. Going on to another one is what nobody
         // asked for.
@@ -636,13 +644,73 @@ fn stay_on_the_job(
     }
 }
 
-/// Where [`resolve_host`]'s answer came from.
+/// How a host was chosen, for [`Chosen`] to say whether the environment's token may go there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostFrom {
-    /// `--host`, or `hosts.toml`.
-    User,
-    /// `$FJO_HOST`/`$FORGEJO_HOST`, the job's instance, or a last-resort variable.
-    Environment,
+    /// `--host`.
+    Flag,
+    /// `$FJO_HOST` or `$FORGEJO_HOST`.
+    Variable,
+    /// The host in `-R host/owner/name`, `$FJO_REPO` or `$FORGEJO_REPO`.
+    Repo,
+    /// The instance the job runs on.
+    Job,
+    /// The checkout's remote, or the host its bare `owner/name` was taken to be on.
+    Checkout,
+    /// `hosts.toml`.
+    Config,
+    /// `$FJ_FALLBACK_HOST`, or a job's instance with no token.
+    LastResort,
+}
+
+/// The host a command is about, and the one host the secrets in the environment may be sent to.
+///
+/// One value, because they are one decision: a token read from the environment says nothing about
+/// whose it is, so [`forgejo_core::config::Credentials`] gives it out only for
+/// [`Chosen::env_secrets_for`], and a `Chosen` is the only thing that says what that is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chosen {
+    pub host: HostKey,
+    /// Usually `host`. In a job it is the job's own instance unless the user named another, and
+    /// `None` when that instance is not known.
+    pub env_secrets_for: Option<HostKey>,
+}
+
+impl Chosen {
+    fn new(host: HostKey, from: HostFrom, env: &dyn Env) -> Self {
+        let named = match from {
+            HostFrom::Flag | HostFrom::Variable | HostFrom::Repo => true,
+            HostFrom::Job | HostFrom::Checkout | HostFrom::Config | HostFrom::LastResort => false,
+        };
+        let env_secrets_for = match env_token(env) {
+            EnvToken::Job { instance } if !named => {
+                instance.and_then(|url| HostKey::parse(&url).ok())
+            }
+            EnvToken::Job { .. } | EnvToken::Unbound | EnvToken::Absent => Some(host.clone()),
+        };
+        Self { host, env_secrets_for }
+    }
+}
+
+/// Whether there is a token in the environment, and whose it is. The one place either is asked.
+enum EnvToken {
+    Absent,
+    /// The one the runner made for this job, good on the job's instance and nowhere else.
+    Job {
+        instance: Option<String>,
+    },
+    /// One a person exported, for the host their command is about.
+    Unbound,
+}
+
+fn env_token(env: &dyn Env) -> EnvToken {
+    if !env_holds_token(env) {
+        EnvToken::Absent
+    } else if crate::env::in_actions(env) {
+        EnvToken::Job { instance: crate::env::actions_server(env) }
+    } else {
+        EnvToken::Unbound
+    }
 }
 
 /// The host without a checkout: [`locate`]'s order less the steps about a repository. `flag`,
@@ -652,8 +720,8 @@ enum HostFrom {
 /// can be adopted because a token is in the environment. Otherwise the answer stays "no host is
 /// set up", which says what to do, rather than a host nothing can authenticate to. Commands that
 /// read no checkout (`auth token`, `auth setup-git`, …) call this directly.
-pub fn resolve_host(flag: Option<&str>, hosts: &mut Hosts, env: &dyn Env) -> Result<HostKey> {
-    resolve_host_from(flag, hosts, env).map(|(host, _)| host)
+pub fn resolve_host(flag: Option<&str>, hosts: &mut Hosts, env: &dyn Env) -> Result<Chosen> {
+    resolve_host_from(flag, hosts, env).map(|(host, from)| Chosen::new(host, from, env))
 }
 
 fn resolve_host_from(
@@ -663,44 +731,47 @@ fn resolve_host_from(
 ) -> Result<(HostKey, HostFrom)> {
     hosts.adopt_env_host(flag, env)?;
     if flag.is_some() {
-        return Ok((hosts.resolve_host(flag, env)?, HostFrom::User));
+        return Ok((hosts.resolve_host(flag, env)?, HostFrom::Flag));
     }
     if env_names_host(env) {
-        return Ok((hosts.resolve_host(None, env)?, HostFrom::Environment));
+        return Ok((hosts.resolve_host(None, env)?, HostFrom::Variable));
     }
     if let Some(job) = job_host(hosts, env) {
-        return Ok((job, HostFrom::Environment));
+        return Ok((job, HostFrom::Job));
     }
     match hosts.resolve_host(None, env) {
         Err(e) if matches!(e.kind(), ErrorKind::NoHostConfigured) => {
             let fallback =
                 crate::env::fallback_hosts(env).iter().find_map(|url| usable(url, hosts, env));
-            fallback.map(|key| (key, HostFrom::Environment)).ok_or(e)
+            fallback.map(|key| (key, HostFrom::LastResort)).ok_or(e)
         }
-        other => other.map(|key| (key, HostFrom::User)),
+        other => other.map(|key| (key, HostFrom::Config)),
     }
 }
 
-/// The instance the environment's token is for: the host the environment itself names, if it
-/// names one. An environment token carries no host, so this is the only host that anything acting
-/// without the user at hand — git's credential helper — may give it to.
+/// The host the environment's token is for by the environment's own word, if it names one. What
+/// acts without the user at hand, git's credential helper, may give the token to no other: a host
+/// from `hosts.toml` is not enough, since nothing says the token is for it.
 pub fn environment_host(hosts: &mut Hosts, env: &dyn Env) -> Option<HostKey> {
-    match resolve_host_from(None, hosts, env) {
-        Ok((key, HostFrom::Environment)) => Some(key),
-        Ok((_, HostFrom::User)) | Err(_) => None,
+    let (host, from) = resolve_host_from(None, hosts, env).ok()?;
+    match from {
+        HostFrom::Variable | HostFrom::Job | HostFrom::LastResort => {
+            Chosen::new(host, from, env).env_secrets_for
+        }
+        HostFrom::Flag | HostFrom::Repo | HostFrom::Checkout | HostFrom::Config => None,
     }
 }
 
 /// The instance this Forgejo Actions job runs on, when the job's token is in the environment.
 ///
 /// The runner puts both there, and the token is good nowhere else, so together they are the
-/// answer ahead of anything `hosts.toml` on a self-hosted runner happens to say. `None` outside
-/// Actions, or when no environment token would be read.
+/// answer ahead of anything `hosts.toml` on a self-hosted runner happens to say, whichever store
+/// `$FJO_CREDENTIAL_STORE` keeps stored tokens in. `None` outside Actions, and with no token.
 pub fn job_host(hosts: &mut Hosts, env: &dyn Env) -> Option<HostKey> {
-    let url = crate::env::actions_server(env)?;
-    let has_token = forgejo_core::config::Credentials::reads_env(env)
-        && TOKEN_VARS.iter().any(|v| env.get(v).is_some());
-    if has_token { usable(&url, hosts, env) } else { None }
+    match env_token(env) {
+        EnvToken::Job { instance: Some(url) } => usable(&url, hosts, env),
+        EnvToken::Job { instance: None } | EnvToken::Unbound | EnvToken::Absent => None,
+    }
 }
 
 /// The host `url` names, if `hosts.toml` knows it or it can be adopted.
@@ -721,34 +792,38 @@ fn host_named_explicitly(globals: &GlobalOpts, env: &dyn Env) -> bool {
     globals.host.is_some() || env_names_host(env)
 }
 
-/// Whether the repository was named with its host: `-R host/owner/name`, or the same in
+/// The host the repository was named with, and by what: `-R host/owner/name`, or the same in
 /// `$FJO_REPO`/`$FORGEJO_REPO`. The first of the three that is given is the one that counts, as
 /// in [`resolve_repo`].
-fn repo_names_host(globals: &GlobalOpts, env: &dyn Env) -> bool {
+pub fn repo_host(globals: &GlobalOpts, env: &dyn Env) -> Option<(&'static str, String)> {
     if let Some(repo) = &globals.repo {
-        return repo.host.is_some();
+        return repo.host.clone().map(|host| ("-R", host));
     }
-    env.get("FJO_REPO")
-        .or_else(|| env.get("FORGEJO_REPO"))
-        .and_then(|v| v.parse::<forgejo_core::types::RepoRef>().ok())
-        .is_some_and(|r| r.host.is_some())
+    ["FJO_REPO", "FORGEJO_REPO"]
+        .into_iter()
+        .find_map(|var| {
+            // The first that is set decides, whatever it says.
+            env.get(var).map(|v| (var, v.parse::<forgejo_core::types::RepoRef>().ok()))
+        })
+        .and_then(|(var, repo)| repo?.host.map(|host| (var, host)))
 }
 
-/// The token for `login` on `host`, or, with no login recorded there, the environment's: with
-/// nothing in the keyring or in `hosts.toml` to find, probing the keyring anyway would emit a "no
-/// keyring" warning on a command that needs no credential. An environment token is not
-/// login-scoped, so it is all there can be, whichever store `$FJO_CREDENTIAL_STORE` asks for: that
-/// chooses where stored tokens are kept, and here none is. The one way a command reads the API token.
+fn repo_names_host(globals: &GlobalOpts, env: &dyn Env) -> bool {
+    repo_host(globals, env).is_some()
+}
+
+/// The token for `login` on `host`, or, with no login recorded there, the environment's. Either
+/// way the environment's is given only for the host `creds` was told it is for ([`Chosen`]). The
+/// one way a command reads the API token.
 pub fn read_token(
     creds: &mut forgejo_core::config::Credentials<'_>,
     hosts: &mut Hosts,
     host: &HostKey,
     login: Option<&str>,
-    env: &dyn Env,
 ) -> Result<Option<Token>> {
     match login {
         Some(login) => creds.token(hosts, host, login),
-        None => EnvStore::new(env).get(host, "", Slot::Api, hosts),
+        None => creds.env_token(hosts, host),
     }
 }
 
@@ -1025,6 +1100,7 @@ pub mod testing {
             trusted: TrustedRoots::default(),
             git_prompts: false,
             job: None,
+            env_secrets_for: None,
             repo: OnceCell::new(),
         })
     }
@@ -1048,13 +1124,13 @@ mod tests {
         assert!(matches!(e.kind(), ErrorKind::NoHostConfigured), "{e:?}");
 
         let token = MapEnv::new().with("FJ_FALLBACK_HOST", url).with("FORGEJO_TOKEN", "t");
-        assert_eq!(resolve_host(None, &mut empty(), &token).unwrap().as_str(), "ci.example");
+        assert_eq!(resolve_host(None, &mut empty(), &token).unwrap().host.as_str(), "ci.example");
 
         let mut known = empty();
         known.add_host(url).unwrap();
         // hosts.toml knows it but has no `active` and two hosts, so it names none itself.
         known.add_host("https://other.example").unwrap();
-        assert_eq!(resolve_host(None, &mut known, &no_token).unwrap().as_str(), "ci.example");
+        assert_eq!(resolve_host(None, &mut known, &no_token).unwrap().host.as_str(), "ci.example");
     }
 
     /// Bug this prevents: a typo in `FJ_FALLBACK_HOST` hiding `FORGEJO_SERVER_URL` behind it.
@@ -1069,9 +1145,10 @@ mod tests {
         let e = resolve_host(None, &mut hosts, &env).expect_err("a fallback needs a token");
         assert!(matches!(e.kind(), ErrorKind::NoHostConfigured), "{e:?}");
         let env = env.with("FORGEJO_TOKEN", "t");
-        assert_eq!(resolve_host(None, &mut hosts, &env).unwrap().as_str(), "ci.example");
+        assert_eq!(resolve_host(None, &mut hosts, &env).unwrap().host.as_str(), "ci.example");
         let env = env.with("FJO_CREDENTIAL_STORE", "keyring");
-        assert_eq!(job_host(&mut hosts, &env), None, "that token is never read");
+        let job = job_host(&mut hosts, &env);
+        assert_eq!(job.as_ref().map(HostKey::as_str), Some("ci.example"), "read all the same");
     }
 
     /// Where a job's token goes. Bug this prevents: a self-hosted runner whose `hosts.toml` has an
@@ -1094,7 +1171,8 @@ mod tests {
             .with("FORGEJO_TOKEN", "t");
         let on = |remote: &str| FakeGit::repo().with_remote("origin", remote);
         let find = |globals: &GlobalOpts, git: &FakeGit, env: &MapEnv| {
-            locate(globals, &mut hosts(), git, env).map(|(host, ctx)| {
+            locate(globals, &mut hosts(), git, env).map(|(chosen, ctx)| {
+                let host = chosen.host;
                 if let Some(ctx) = ctx {
                     assert_eq!(ctx.host, host);
                 }

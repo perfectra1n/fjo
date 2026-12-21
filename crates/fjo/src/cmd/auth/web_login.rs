@@ -129,7 +129,7 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
         .build()?;
         let me = common::whoami(&authed).await?;
 
-        let mut creds = setup.credentials(Some(&ctx.key)).insecure_storage(ctx.insecure_storage);
+        let mut creds = setup.credentials(&ctx.key, None).insecure_storage(ctx.insecure_storage);
         // No scopes recorded: Forgejo does not enforce scopes on an OAuth token, so a list here
         // would make `InsufficientScope` print a restriction that was never applied.
         let source = creds.store(

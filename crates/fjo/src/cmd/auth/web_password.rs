@@ -124,8 +124,7 @@ fn read_password(ctx: &Ctx<'_>) -> Result<String> {
 }
 
 pub(crate) fn store(setup: &mut Setup, key: &HostKey, cred: &WebCredential) -> Result<()> {
-    let mut creds = forgejo_core::config::Credentials::new(crate::cmd::auth::common::env())
-        .with_preference(setup.config.credential_store(Some(key.as_str())));
+    let mut creds = setup.credentials(key, None);
     let doc = cred.to_json()?;
     creds.store_in(&mut setup.hosts, key, &cred.user, Slot::Web, &doc, Vec::new(), None)?;
     for kind in creds.take_warnings() {

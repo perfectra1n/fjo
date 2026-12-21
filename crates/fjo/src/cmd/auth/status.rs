@@ -173,19 +173,25 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
 
     // Resolved first because that is what makes a host only the environment names (a job's
     // instance, `FORGEJO_HOST`) a known one, listed like the rest. No default host is no error.
-    let default = crate::runtime::resolve_host(None, &mut setup.hosts, common::env()).ok();
-    let selected: Vec<HostKey> = match globals.host.as_deref() {
-        Some(h) => vec![crate::runtime::resolve_host(Some(h), &mut setup.hosts, common::env())?],
-        None => setup.hosts.keys(),
+    let chosen = match globals.host {
+        Some(_) => Some(setup.choose(globals)?),
+        None => crate::runtime::resolve_host(None, &mut setup.hosts, common::env()).ok(),
+    };
+    if let Some(chosen) = &chosen {
+        common::same_host(globals, &chosen.host)?;
+    }
+    let default = match &globals.host {
+        Some(_) => crate::runtime::resolve_host(None, &mut setup.hosts, common::env()).ok(),
+        None => chosen.clone(),
+    };
+    let selected: Vec<HostKey> = match (&globals.host, &chosen) {
+        (Some(_), Some(chosen)) => vec![chosen.host.clone()],
+        _ => setup.hosts.keys(),
     };
     let which = Which {
         login: globals.login.as_deref(),
-        default,
-        // A job's token goes to its own instance and nowhere else, unless asked.
-        token_only_for: match globals.host {
-            Some(_) => None,
-            None => crate::runtime::job_host(&mut setup.hosts, common::env()),
-        },
+        default: default.map(|chosen| chosen.host),
+        env_secrets_for: chosen.and_then(|chosen| chosen.env_secrets_for),
     };
     let mut out = support::writer(globals)?;
 
@@ -347,8 +353,9 @@ struct Which<'a> {
     login: Option<&'a str>,
     /// The host a command with no `--host` would use.
     default: Option<HostKey>,
-    /// The only host the environment's token may be sent to, when there is such a limit.
-    token_only_for: Option<HostKey>,
+    /// The only host the environment's token may be sent to: the one this command would use.
+    /// Every other host is checked with what is stored for it.
+    env_secrets_for: Option<HostKey>,
 }
 
 /// Every login on one host, resolved down to "which client would check this row".
@@ -374,28 +381,16 @@ fn plan_host(setup: &mut Setup, key: &HostKey, which: &Which<'_>, tls: TlsPolicy
 
     let mut rows = Vec::new();
     for (login, scopes) in logins {
-        let mut creds = setup.credentials(Some(key));
+        let mut creds = setup.credentials(key, which.env_secrets_for.clone());
         let store = creds.effective_store(&setup.hosts, key);
-        let token = crate::runtime::read_token(
-            &mut creds,
-            &mut setup.hosts,
-            key,
-            login.as_deref(),
-            common::env(),
-        )
-        .map(|token| {
-            token.filter(|t| {
-                let from_env = matches!(t.source(), TokenSource::Env { .. });
-                !(from_env && which.token_only_for.as_ref().is_some_and(|only| only != key))
-            })
-        });
+        let token = crate::runtime::read_token(&mut creds, &mut setup.hosts, key, login.as_deref());
         for kind in creds.take_warnings() {
             common::warn(&kind);
         }
 
         // Deliberately read after the API token, and deliberately not network-checked; see the
         // field's comment on `Pending`.
-        let mut web_creds = setup.credentials(Some(key));
+        let mut web_creds = setup.credentials(key, which.env_secrets_for.clone());
         let web = web_creds
             .secret(
                 &mut setup.hosts,

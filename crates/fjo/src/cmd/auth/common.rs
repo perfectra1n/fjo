@@ -23,6 +23,9 @@ use forgejo_core::error::{ErrorKind, Result, TokenSource};
 use forgejo_core::http::{Auth, Client, Credentials as HttpCredentials, TlsPolicy};
 use forgejo_core::oauth::StoredOauth;
 
+use crate::global::GlobalOpts;
+use crate::runtime::{Chosen, resolve_host};
+
 /// The process environment as a `'static`, so [`Credentials`] can borrow it for the life of the
 /// command. The same one [`crate::runtime`] reads, fallbacks included.
 pub fn env() -> &'static dyn Env {
@@ -63,11 +66,43 @@ impl Setup {
         }
     }
 
-    /// A fresh [`Credentials`] honouring the stored `credential_store` preference for `host`.
-    pub fn credentials(&self, host: Option<&HostKey>) -> Credentials<'static> {
-        Credentials::new(env())
-            .with_preference(self.config.credential_store(host.map(HostKey::as_str)))
+    /// The host this command is about: the one a command that reads no checkout would use.
+    ///
+    /// `-R` and `$FJO_REPO` name repositories, and these commands are about an instance, so one
+    /// that names another instance is refused. Going on would answer for a host the command line
+    /// does not say, which for `auth token` prints the wrong server's token.
+    pub fn choose(&mut self, globals: &GlobalOpts) -> Result<Chosen> {
+        let chosen = resolve_host(globals.host.as_deref(), &mut self.hosts, env())?;
+        same_host(globals, &chosen.host)?;
+        Ok(chosen)
     }
+
+    /// A fresh [`Credentials`] for `host`, honouring its stored `credential_store` preference.
+    /// The environment's token is in it only when it is said to be for a host.
+    pub fn credentials(
+        &self,
+        host: &HostKey,
+        env_secrets_for: Option<HostKey>,
+    ) -> Credentials<'static> {
+        Credentials::new(env())
+            .with_preference(self.config.credential_store(Some(host.as_str())))
+            .with_env_secrets_for(env_secrets_for)
+    }
+}
+
+/// Refuses a `-R` or `$FJO_REPO` that names an instance other than `host`, the one an `auth`
+/// command is about.
+///
+/// Compared without the subpath, which a repository's URL does not separate from the owner.
+pub fn same_host(globals: &GlobalOpts, host: &HostKey) -> Result<()> {
+    let Some((label, named)) = crate::runtime::repo_host(globals, env()) else { return Ok(()) };
+    if HostKey::parse(&named)?.authority() == host.authority() {
+        return Ok(());
+    }
+    Err(crate::cmd::support::usage(format!(
+        "{label} names a repository on {named}, but this command is about {host}; pass --host \
+         {named} to act on that instance, or drop {label}"
+    )))
 }
 
 /// Report a survivable problem on stderr, keeping the remedy the renderer attaches to it.

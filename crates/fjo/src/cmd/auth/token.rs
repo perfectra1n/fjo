@@ -15,6 +15,7 @@ use super::common::{self, Setup};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
+use crate::runtime::Chosen;
 
 #[derive(Debug, ClapArgs)]
 #[command(after_long_help = LONG_HELP)]
@@ -33,18 +34,11 @@ or recordings. Piped output has no trailing newline.
 
 pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let mut setup = Setup::load()?;
-    let key =
-        crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
+    let Chosen { host: key, env_secrets_for } = setup.choose(globals)?;
     let login = setup.login(&key, globals.login.as_deref())?;
 
-    let mut creds = setup.credentials(Some(&key));
-    let token = crate::runtime::read_token(
-        &mut creds,
-        &mut setup.hosts,
-        &key,
-        login.as_deref(),
-        common::env(),
-    )?;
+    let mut creds = setup.credentials(&key, env_secrets_for);
+    let token = crate::runtime::read_token(&mut creds, &mut setup.hosts, &key, login.as_deref())?;
     for kind in creds.take_warnings() {
         common::warn(&kind);
     }

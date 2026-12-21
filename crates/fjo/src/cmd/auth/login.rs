@@ -114,6 +114,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         }
     };
     let key = HostKey::parse(&host_input)?;
+    common::same_host(globals, &key)?;
 
     // Registering the host now gives us its canonical URL for the token-creation hint. Nothing
     // reaches disk until the token verifies: `Hosts` is only ever saved on the success path.
@@ -194,7 +195,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             )));
         }
 
-        let mut creds = setup.credentials(Some(&key)).insecure_storage(args.insecure_storage);
+        let mut creds = setup.credentials(&key, None).insecure_storage(args.insecure_storage);
         let source = creds.store(
             &mut setup.hosts,
             &key,
