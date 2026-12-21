@@ -2,9 +2,11 @@
 //!
 //! `FJO_TOKEN`/`FORGEJO_TOKEN` say nothing about the instance they are for, so every way a host
 //! can be chosen is crossed here with every place a token can be read from, inside a Forgejo
-//! Actions job and outside one, and the servers themselves say what they were sent.
+//! Actions job and outside one, with the instances at the root of an address, under a path prefix
+//! and sharing one address, and the servers themselves say what they were sent.
 
 use std::io::{Read, Write};
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 use assert_cmd::Command;
@@ -12,20 +14,19 @@ use assert_cmd::Command;
 /// The environment's token, which no server but the expected one may see.
 const TOKEN: &str = "env-token";
 
-/// A loopback server that answers every request as Forgejo's `GET /user` would, and keeps the
-/// `Authorization` header of each.
+/// A loopback server that answers every request, under any path prefix, as Forgejo's `GET /user`
+/// would, and keeps the path and the `Authorization` header of each.
 struct Server {
     /// `127.0.0.1:PORT`.
     authority: String,
-    seen: Arc<Mutex<Vec<String>>>,
+    seen: Mutex<Receiver<(String, String)>>,
 }
 
 impl Server {
-    fn start() -> Self {
+    fn start() -> Arc<Self> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let authority = listener.local_addr().expect("an address").to_string();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&seen);
+        let (log, seen) = channel();
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 let mut head = Vec::new();
@@ -37,12 +38,14 @@ impl Server {
                     }
                 }
                 let head = String::from_utf8_lossy(&head).into_owned();
+                let path = head.split_whitespace().nth(1).unwrap_or_default().to_owned();
                 let auth = head
                     .lines()
                     .filter_map(|l| l.split_once(':'))
                     .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
                     .map_or(String::new(), |(_, v)| v.trim().to_owned());
-                log.lock().expect("the log").push(auth);
+                // Before the answer, so it is here by the time the command that asked has exited.
+                let _ = log.send((path, auth));
                 let body = r#"{"id":1,"login":"me"}"#;
                 let _ = write!(
                     stream,
@@ -52,18 +55,48 @@ impl Server {
                 );
             }
         });
-        Self { authority, seen }
+        Arc::new(Self { authority, seen: Mutex::new(seen) })
+    }
+}
+
+/// One Forgejo: the root of a server, or a path prefix (`/f1`) on it.
+struct Instance {
+    server: Arc<Server>,
+    prefix: &'static str,
+}
+
+impl Instance {
+    /// As `hosts.toml` names it: `127.0.0.1:PORT/f1`.
+    fn name(&self) -> String {
+        format!("{}{}", self.server.authority, self.prefix)
     }
 
     fn url(&self) -> String {
-        format!("http://{}", self.authority)
+        format!("http://{}", self.name())
     }
+}
 
-    /// Whether the environment's token arrived since the last call.
-    fn got_the_token(&self) -> bool {
-        let seen = std::mem::take(&mut *self.seen.lock().expect("the log"));
-        seen.iter().any(|auth| auth.contains(TOKEN))
-    }
+/// Where the three instances are.
+#[derive(Debug, Clone, Copy)]
+enum Layout {
+    /// Each at the root of its own address.
+    OwnAddress,
+    /// Each under a path prefix on its own address.
+    Prefixed,
+    /// All on one address: `hosts.toml`'s active one at the root, the job's under `/f1` and the
+    /// other under `/f2`.
+    OneAddress,
+}
+
+/// Whose the token in the environment is, which is what says where it may go.
+#[derive(Debug, Clone, Copy)]
+enum Whose {
+    /// The workflow, or a shell, set `FORGEJO_TOKEN`.
+    Users,
+    /// The one the runner made: `GITHUB_TOKEN` is the same.
+    TheJobs,
+    /// `FJO_TOKEN`, beside the one the runner made.
+    FjoToken,
 }
 
 /// The three instances: the one the job runs on, `hosts.toml`'s active one, and another.
@@ -132,10 +165,34 @@ fn ways() -> Vec<(Way, bool, Outcome)> {
     ]
 }
 
+/// [`ways`] for the token the runner made for the job. Naming another instance does not make it
+/// that instance's: nothing is sent there, and git still gets it for the job's own.
+fn ways_for_the_jobs_own() -> Vec<(Way, bool, Outcome)> {
+    ways()
+        .into_iter()
+        .map(|(way, job, expected)| {
+            let withheld = |status: &[On]| Outcome {
+                api: vec![],
+                status: status.to_vec(),
+                auth_token: false,
+                git: vec![On::Job],
+            };
+            let expected = match way {
+                _ if !job => expected,
+                Way::Fallback | Way::ActiveHost | Way::Remote => expected,
+                // `auth status` with no `--host` goes through every host, the job's included.
+                Way::ForgejoHost | Way::FjoHost => withheld(&[On::Job]),
+                Way::HostFlag | Way::RepoFlag => withheld(&[]),
+            };
+            (way, job, expected)
+        })
+        .collect()
+}
+
 struct World {
-    job: Server,
-    active: Server,
-    other: Server,
+    job: Instance,
+    active: Instance,
+    other: Instance,
     /// `hosts.toml` with nothing in it.
     empty: tempfile::TempDir,
     /// Two hosts, no login recorded on either.
@@ -153,15 +210,24 @@ fn tmp() -> tempfile::TempDir {
 }
 
 impl World {
-    fn new() -> Self {
-        let (job, active, other) = (Server::start(), Server::start(), Server::start());
+    fn new(layout: Layout) -> Self {
+        let own = |prefix| Instance { server: Server::start(), prefix };
+        let (job, active, other) = match layout {
+            Layout::OwnAddress => (own(""), own(""), own("")),
+            Layout::Prefixed => (own("/f1"), own("/f1"), own("/f1")),
+            Layout::OneAddress => {
+                let server = Server::start();
+                let on = |prefix| Instance { server: Arc::clone(&server), prefix };
+                (on("/f1"), on(""), on("/f2"))
+            }
+        };
         let configured = |login: &str| {
             let dir = tmp();
-            let host = |s: &Server| {
-                format!("[[hosts]]\nname = \"{}\"\nurl = \"{}\"\n{login}\n", s.authority, s.url())
+            let host = |i: &Instance| {
+                format!("[[hosts]]\nname = \"{}\"\nurl = \"{}\"\n{login}\n", i.name(), i.url())
             };
             let text =
-                format!("active = \"{}\"\n\n{}{}", active.authority, host(&active), host(&other));
+                format!("active = \"{}\"\n\n{}{}", active.name(), host(&active), host(&other));
             std::fs::write(dir.path().join("hosts.toml"), text).expect("write hosts.toml");
             dir
         };
@@ -190,6 +256,7 @@ impl World {
         way: Way,
         job: bool,
         store: Option<&str>,
+        whose: Whose,
     ) -> Command {
         let mut c = Command::cargo_bin("fjo").expect("the fjo binary is built for its own tests");
         for (var, _) in std::env::vars_os() {
@@ -198,7 +265,15 @@ impl World {
                 c.env_remove(&var);
             }
         }
-        c.env("FJO_CONFIG_DIR", config.path()).env("FORGEJO_TOKEN", TOKEN);
+        c.env("FJO_CONFIG_DIR", config.path());
+        match whose {
+            Whose::Users => c.env("FORGEJO_TOKEN", TOKEN).env("GITHUB_TOKEN", "the-runners"),
+            Whose::TheJobs => c.env("FORGEJO_TOKEN", TOKEN).env("GITHUB_TOKEN", TOKEN),
+            Whose::FjoToken => c
+                .env("FJO_TOKEN", TOKEN)
+                .env("FORGEJO_TOKEN", "the-runners")
+                .env("GITHUB_TOKEN", "the-runners"),
+        };
         if let Some(store) = store {
             c.env("FJO_CREDENTIAL_STORE", store);
         }
@@ -221,13 +296,32 @@ impl World {
         c
     }
 
-    fn servers(&self) -> [(On, &Server); 3] {
+    fn instances(&self) -> [(On, &Instance); 3] {
         [(On::Job, &self.job), (On::Active, &self.active), (On::Other, &self.other)]
     }
 
     /// The instances that were sent the token since the last call.
     fn receivers(&self) -> Vec<On> {
-        self.servers().into_iter().filter(|(_, s)| s.got_the_token()).map(|(on, _)| on).collect()
+        let mut out = Vec::new();
+        for (_, asked) in self.instances() {
+            let seen = asked.server.seen.lock().expect("the log");
+            for (path, auth) in seen.try_iter() {
+                if !auth.contains(TOKEN) {
+                    continue;
+                }
+                let on = self
+                    .instances()
+                    .into_iter()
+                    .filter(|(_, i)| Arc::ptr_eq(&i.server, &asked.server))
+                    .filter(|(_, i)| path.starts_with(&format!("{}/", i.prefix)))
+                    .max_by_key(|(_, i)| i.prefix.len());
+                let (on, _) = on.unwrap_or_else(|| panic!("{path} is on no instance"));
+                if !out.contains(&on) {
+                    out.push(on);
+                }
+            }
+        }
+        out
     }
 
     fn observe(
@@ -236,9 +330,10 @@ impl World {
         way: Way,
         job: bool,
         store: Option<&str>,
+        whose: Whose,
     ) -> Outcome {
         let run = |args: &[&str], input: String| {
-            self.command(config, way, job, store)
+            self.command(config, way, job, store, whose)
                 .args(args)
                 .write_stdin(input)
                 .output()
@@ -251,10 +346,15 @@ impl World {
         let printed = run(&["auth", "token"], String::new());
         let auth_token = String::from_utf8_lossy(&printed.stdout).contains(TOKEN);
         let git = self
-            .servers()
+            .instances()
             .into_iter()
-            .filter_map(|(on, server)| {
-                let request = format!("protocol=http\nhost={}\n\n", server.authority);
+            .filter_map(|(on, Instance { server, prefix })| {
+                // The path is what tells instances on one address apart; `setup-git` has git send it.
+                let request = format!(
+                    "protocol=http\nhost={}\npath={}/o/r.git\n\n",
+                    server.authority,
+                    prefix.trim_start_matches('/')
+                );
                 let out = run(&["auth", "git-credential", "get"], request);
                 assert!(out.status.success(), "a helper never fails");
                 String::from_utf8_lossy(&out.stdout).contains(TOKEN).then_some(on)
@@ -270,35 +370,128 @@ impl World {
 /// token of the host `FORGEJO_HOST` names to every other one.
 #[test]
 fn the_environments_token_reaches_the_host_it_is_for_and_no_other() {
-    let world = World::new();
+    every_way_is_right(Layout::OwnAddress, &[None, Some("file"), Some("keyring"), Some("env")]);
+}
+
+/// Bug this prevents: the path prefix dropped from `-R` or a server URL, so the token went to
+/// whatever is at the root of the address.
+#[test]
+fn a_token_for_an_instance_under_a_prefix_stays_there() {
+    every_way_is_right(Layout::Prefixed, &[None, Some("file")]);
+}
+
+/// Bug this prevents: of several instances on one address, one getting the token of another.
+#[test]
+fn a_token_for_one_of_several_instances_on_an_address_stays_with_it() {
+    every_way_is_right(Layout::OneAddress, &[None, Some("file")]);
+}
+
+fn every_way_is_right(layout: Layout, stores: &[Option<&str>]) {
+    let world = World::new(layout);
     let mut wrong = Vec::new();
     let mut check = |what: &str, config: &tempfile::TempDir, stores: &[Option<&str>]| {
-        for (way, job, expected) in ways() {
-            // A last resort is one only while nothing is configured.
-            let config = if matches!(way, Way::Fallback) { &world.empty } else { config };
-            for &store in stores {
-                let got = world.observe(config, way, job, store);
-                if got != expected {
-                    wrong.push(format!(
-                        "{what}, {way:?}, in a job: {job}, store {store:?}:\n  expected \
-                         {expected:?}\n       got {got:?}"
-                    ));
+        for (whose, ways) in [
+            (Whose::Users, ways()),
+            (Whose::TheJobs, ways_for_the_jobs_own()),
+            (Whose::FjoToken, ways()),
+        ] {
+            for (way, job, expected) in ways {
+                // A last resort is one only while nothing is configured.
+                let config = if matches!(way, Way::Fallback) { &world.empty } else { config };
+                for &store in stores {
+                    let got = world.observe(config, way, job, store, whose);
+                    if got != expected {
+                        wrong.push(format!(
+                            "{what}, {whose:?}, {way:?}, in a job: {job}, store {store:?}:\n  \
+                             expected {expected:?}\n       got {got:?}"
+                        ));
+                    }
                 }
             }
         }
     };
-    let every_store = [None, Some("file"), Some("keyring"), Some("env")];
-    check("no login recorded", &world.hosts, &every_store);
+    check("no login recorded", &world.hosts, stores);
     // `file` and `keyring` read that store alone for an account that has a login recorded.
     check("a login with no readable token", &world.unreadable, &[None, Some("env")]);
-    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(wrong.is_empty(), "{layout:?}, {} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The refusal says what to do, whether fjo knows the host or not, and a login stored for it is
+/// used as always.
+#[test]
+fn a_job_with_only_its_own_token_is_told_to_pass_another_for_another_instance() {
+    let world = World::new(Layout::OwnAddress);
+    let name = world.other.name();
+    for config in [&world.hosts, &world.empty] {
+        for args in [&["api", "user"][..], &["auth", "token"]] {
+            for way in [Way::HostFlag, Way::FjoHost, Way::ForgejoHost] {
+                let out = world
+                    .command(config, way, true, None, Whose::TheJobs)
+                    .args(args)
+                    .output()
+                    .expect("runs");
+                let said = String::from_utf8_lossy(&out.stderr).into_owned();
+                assert_eq!(out.status.code(), Some(4), "{way:?} {args:?}: {said}");
+                assert!(said.contains("FJO_TOKEN") && said.contains(&name), "{said}");
+                assert!(said.contains(&world.job.url()), "{said}");
+            }
+        }
+    }
+    // One that needs no token goes on without.
+    let mut anonymous = world.command(&world.empty, Way::HostFlag, true, None, Whose::TheJobs);
+    let out = anonymous.args(["nodeinfo", "--json", "version"]).output().expect("runs");
+    assert_ne!(out.status.code(), Some(4), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(world.receivers(), []);
+
+    let stored = tmp();
+    let text = format!(
+        "[[hosts]]\nname = \"{name}\"\nurl = \"http://{name}\"\nactive_login = \"me\"\n\
+         [[hosts.logins]]\nuser = \"me\"\ntoken = \"stored\"\n"
+    );
+    std::fs::write(stored.path().join("hosts.toml"), text).expect("write hosts.toml");
+    world
+        .command(&stored, Way::HostFlag, true, Some("file"), Whose::TheJobs)
+        .args(["auth", "token"])
+        .assert()
+        .success()
+        .stdout("stored");
+    // The job's own instance, named, is no other.
+    let mut own = world.command(&world.hosts, Way::ActiveHost, true, None, Whose::TheJobs);
+    own.args(["auth", "token", "--host", &world.job.url()]).assert().success().stdout(TOKEN);
+}
+
+/// Bug this prevents: a job's `FJO_WEB_SESSION` used on the active host of a self-hosted runner,
+/// or on the host of a checkout, when nobody named it.
+#[test]
+fn a_web_session_in_a_job_is_for_the_jobs_instance_unless_another_is_named() {
+    let world = World::new(Layout::OwnAddress);
+    let session = r#"{"v":1,"kind":"web-session","user":"me","remember":"env-session","remember_expires_at":"2099-01-01T00:00:00Z"}"#;
+    let given = |way: Way, job: bool, whose: Option<Whose>| {
+        let mut c =
+            world.command(&world.unreadable, way, job, Some("env"), whose.unwrap_or(Whose::Users));
+        if whose.is_none() {
+            c.env_remove("FORGEJO_TOKEN").env_remove("GITHUB_TOKEN");
+        }
+        let out = c
+            .env("FJO_WEB_SESSION", session)
+            .args(["auth", "export", "--web"])
+            .output()
+            .expect("runs");
+        String::from_utf8_lossy(&out.stdout).contains("env-session")
+    };
+    assert!(given(Way::ActiveHost, false, None), "outside a job it is for the active host");
+    assert!(!given(Way::ActiveHost, true, None), "in one, nobody named the active host");
+    assert!(given(Way::HostFlag, true, None), "named");
+    assert!(given(Way::FjoHost, true, None), "named");
+    // The person's session goes where the job's own token does not.
+    assert!(given(Way::HostFlag, true, Some(Whose::TheJobs)));
 }
 
 /// Bug this prevents: `fjo auth token -R other/o/r` printing the token of the host it did resolve,
 /// for a script that then sends it to the one it named.
 #[test]
 fn an_auth_command_refuses_a_repository_on_another_instance() {
-    let world = World::new();
+    let world = World::new(Layout::OwnAddress);
     let named = format!("{}/o/r", world.other.url());
     let commands: &[&[&str]] = &[
         &["auth", "token"],
@@ -312,10 +505,11 @@ fn an_auth_command_refuses_a_repository_on_another_instance() {
         let said = String::from_utf8_lossy(&out.stderr).into_owned();
         assert_eq!(out.status.code(), Some(2), "{said}");
         assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
-        assert!(said.contains(&world.other.authority) && said.contains("--host"), "{said}");
+        assert!(said.contains(&world.other.name()) && said.contains("--host"), "{said}");
     };
     for args in commands {
-        let command = || world.command(&world.unreadable, Way::ActiveHost, false, Some("env"));
+        let command =
+            || world.command(&world.unreadable, Way::ActiveHost, false, Some("env"), Whose::Users);
         let mut flag = command();
         flag.args(*args).args(["-R", &named]);
         refused(flag);
@@ -325,7 +519,8 @@ fn an_auth_command_refuses_a_repository_on_another_instance() {
     }
     // The same instance is no contradiction, and neither is a repository that names none.
     for repo in [format!("{}/o/r", world.active.url()), "o/r".to_owned()] {
-        let mut c = world.command(&world.unreadable, Way::ActiveHost, false, Some("env"));
+        let mut c =
+            world.command(&world.unreadable, Way::ActiveHost, false, Some("env"), Whose::Users);
         c.args(["auth", "token", "-R", &repo]).assert().success().stdout(TOKEN);
     }
 }
@@ -334,16 +529,16 @@ fn an_auth_command_refuses_a_repository_on_another_instance() {
 /// a host `hosts.toml` does not know, and the refusal says so.
 #[test]
 fn a_pasted_repository_on_an_unknown_host_is_refused_even_with_a_token() {
-    let world = World::new();
+    let world = World::new(Layout::OwnAddress);
     let pasted = format!("{}/o/r", world.other.url());
     let out = world
-        .command(&world.empty, Way::ActiveHost, false, None)
+        .command(&world.empty, Way::ActiveHost, false, None, Whose::Users)
         .args(["api", "user", "-R", &pasted])
         .output()
         .expect("runs");
     let said = String::from_utf8_lossy(&out.stderr).into_owned();
     assert_eq!(out.status.code(), Some(4), "{said}");
-    assert!(said.contains(&format!("--host {}", world.other.authority)), "{said}");
+    assert!(said.contains(&format!("--host {}", world.other.name())), "{said}");
     assert!(said.contains("FJO_TOKEN"), "{said}");
     assert_eq!(world.receivers(), []);
 }

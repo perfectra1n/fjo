@@ -393,6 +393,12 @@ pub enum ErrorKind {
     NotAuthenticated {
         host: String,
     },
+    /// A Forgejo Actions job named another instance than the one it runs on, and has only the
+    /// token the runner made for the job, which is for that one.
+    JobTokenElsewhere {
+        host: String,
+        instance: Option<String>,
+    },
     /// No web session is filed for this host, and one is required: the route being asked for is
     /// not in the API, so an API token cannot substitute.
     WebSessionMissing {
@@ -904,6 +910,7 @@ impl ErrorKind {
             | PathNotFound { .. } => 2,
 
             NotAuthenticated { .. }
+            | JobTokenElsewhere { .. }
             | TokenRejected { .. }
             | InsufficientScope { .. }
             | TwoFactorRequired { .. }

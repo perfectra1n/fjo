@@ -45,7 +45,9 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     crate::runtime::remember_store(&mut setup.hosts);
 
     let Some(token) = token else {
-        return Err(Error::new(ErrorKind::NotAuthenticated { host: key.to_string() }));
+        let none = || Error::new(ErrorKind::NotAuthenticated { host: key.to_string() });
+        return Err(crate::runtime::job_token_elsewhere(&key, &setup.hosts, common::env())
+            .unwrap_or_else(none));
     };
 
     // The bug this prevents: printing the stored value verbatim. For an OAuth session that

@@ -1,8 +1,8 @@
 //! The process environment as fjo reads it, and the last-resort host it may name.
 //!
 //! The runner sets every variable of a Forgejo Actions job twice, as `FORGEJO_X` and, for
-//! workflows written for GitHub, as `GITHUB_X`; fjo reads the Forgejo name only, since the other
-//! never says anything more.
+//! workflows written for GitHub, as `GITHUB_X`; fjo reads the Forgejo name only, except to tell
+//! whose token `FORGEJO_TOKEN` is ([`holds_the_jobs_own_token`]).
 //!
 //! `FJ_FALLBACK_HOST` and, inside Forgejo Actions, `FORGEJO_SERVER_URL` name an instance, but not
 //! the way `FORGEJO_HOST` does: that one outranks the checkout and `hosts.toml`. What each may do
@@ -16,6 +16,17 @@ pub static PROCESS: SystemEnv = SystemEnv;
 /// Whether this process is part of a Forgejo Actions job, by the variable the runner sets.
 pub fn in_actions(env: &dyn Env) -> bool {
     env.get("FORGEJO_ACTIONS").as_deref() == Some("true")
+}
+
+/// Whether the environment's token is the one the runner made for this job.
+///
+/// The runner exports that one as `FORGEJO_TOKEN` and `GITHUB_TOKEN` alike, in every step; a
+/// workflow that sets `FORGEJO_TOKEN` for a step leaves the two different. `FJO_TOKEN` is never
+/// the runner's, and is the one used when both are set.
+pub fn holds_the_jobs_own_token(env: &dyn Env) -> bool {
+    in_actions(env)
+        && env.get("FJO_TOKEN").is_none()
+        && env.get("FORGEJO_TOKEN").is_some_and(|t| env.get("GITHUB_TOKEN") == Some(t))
 }
 
 /// The instance the Forgejo Actions job this process is part of runs on: `FORGEJO_SERVER_URL`,

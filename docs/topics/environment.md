@@ -48,10 +48,10 @@ The first of these that says:
 
 1. `--host`, then `FJO_HOST`, then `FORGEJO_HOST`.
 2. The host in `-R host/owner/name`, or in `FJO_REPO` or `FORGEJO_REPO`.
-3. In a Forgejo Actions job (`FORGEJO_ACTIONS=true`) with the token in the environment:
-   `FORGEJO_SERVER_URL`, the instance the job runs on. The job's token is for that
-   instance only, so in a checkout whose remote is another instance fjo knows, fjo stops
-   and asks for `--host` rather than send the token there.
+3. In a Forgejo Actions job (`FORGEJO_ACTIONS=true`) with a token in the environment:
+   `FORGEJO_SERVER_URL`, the instance the job runs on. In a checkout whose remote is
+   another instance fjo knows, fjo stops and asks for `--host` rather than send the token
+   there.
 4. The checkout's remote, if it is on a host in hosts.toml.
 5. hosts.toml: the active host, or the only one.
 6. `FJ_FALLBACK_HOST`, then a job's `FORGEJO_SERVER_URL`.
@@ -64,17 +64,45 @@ A host that only step 2 names has to be in hosts.toml, token or no token: `-R` t
 pasted URL, and a link somebody sent you must not be able to collect your token. Name
 the host with `--host` to use it anyway.
 
+A host is named as `HOST`, `HOST:PORT`, `HOST/PREFIX` for an instance under a path, or
+its full URL. In a repository's address, what comes before owner/name is matched against
+the instances fjo knows, the longest prefix first; `-R https://example.org/git/o/r` is
+never `o/r` on the instance at the root of example.org. A host named with `https://` is
+not used over http because hosts.toml has it that way, nor the reverse: fjo stops, and
+`fjo auth login --host https://HOST` changes what hosts.toml has.
+
 The `fjo auth` commands are about an instance, not a repository. They read no checkout,
 and refuse a `-R` or `FJO_REPO` that names a different instance from the one they are
 about.
 
-A token in the environment does not say which instance it is for. fjo sends it to one:
-the host the command talks to, by the steps above. In a Forgejo Actions job that is the
-job's own instance unless you name another in step 1 or 2. `FJO_CREDENTIAL_STORE` makes
-no difference to this. `fjo auth status` checks the other hosts with their stored tokens
-only. `fjo auth git-credential`, which git asks about every remote it meets, gives it
-only to the host the environment names: steps 1, 3 and 6, and never a host taken from
-hosts.toml.
+## Where a token in the environment is sent
+
+It does not say which instance it is for. fjo sends it to one: the host the command
+talks to, by the steps above. In a Forgejo Actions job that is the job's own instance
+unless you name another in step 1 or 2. `FJO_CREDENTIAL_STORE` makes no difference to
+this. `FJO_WEB_SESSION` follows the same rule.
+
+The token the runner makes for each job is for the job's instance only, and naming
+another does not send it there: fjo uses a login stored for that host, or stops and asks
+for `FJO_TOKEN`. The runner exports that token as `FORGEJO_TOKEN` and `GITHUB_TOKEN`
+alike, which is how fjo knows it; a `FORGEJO_TOKEN` your workflow sets to something else
+is yours, and so is any `FJO_TOKEN`. A step that sets `GITHUB_TOKEN` alone, to a token for
+github.com say, makes the two differ as well, so give such a step no other host, or set
+`FJO_TOKEN`:
+
+    - run: fjo --host codeberg.org release create v1.0 -R owner/name
+      env:
+        FJO_TOKEN: ${{ secrets.CODEBERG_TOKEN }}
+
+`fjo auth status` checks the other hosts with their stored tokens only. `fjo auth
+git-credential`, which git asks about every remote it meets, gives the environment's
+token only to the host the environment names: steps 1, 3 and 6, and never a host taken
+from hosts.toml. When several instances share an address, it answers only if git says
+which path it is asking about; `fjo auth setup-git` sets that up.
+
+A token goes to the instance's own address and path prefix only. A redirect that leaves
+them is followed without the token and any `-H` header, and not at all when it would send
+the contents of your request again.
 
 ## Environment variables
 
@@ -94,7 +122,10 @@ Two kinds of variable are the exception, because for them empty is an answer:
                              a token (the `fj` client reads it too)
     FORGEJO_SERVER_URL       inside Forgejo Actions (FORGEJO_ACTIONS=true) only: the instance
                              the job runs on, and where the job's token goes
-    FJO_TOKEN, FORGEJO_TOKEN an access token, used when none is stored for the account
+    FJO_TOKEN, FORGEJO_TOKEN an access token, used when none is stored for the account; see
+                             "Where a token in the environment is sent" above
+    GITHUB_TOKEN             never used as a token; equal to FORGEJO_TOKEN in a Forgejo
+                             Actions job, it says that one is the job's own
     FJO_USER, FORGEJO_USER   the account, like --login
     FJO_REPO, FORGEJO_REPO   the repository, like --repo
     FJO_CONFIG_DIR           where config.toml and hosts.toml live

@@ -14,7 +14,7 @@
 //! the prompt (or stdin) straight into [`forgejo_core::web::password`] and is dropped. Nothing
 //! in this file should ever read `let password = ...`.
 
-use forgejo_core::config::{HostKey, Slot};
+use forgejo_core::config::{EnvSecrets, HostKey, Slot};
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::http::TlsPolicy;
 use forgejo_core::web::{LoginStep, WebClient, WebCredential, login, session};
@@ -129,7 +129,7 @@ fn read_password(ctx: &Ctx<'_>) -> Result<String> {
 }
 
 pub(crate) fn store(setup: &mut Setup, key: &HostKey, cred: &WebCredential) -> Result<()> {
-    let mut creds = setup.credentials(key, None);
+    let mut creds = setup.credentials(key, EnvSecrets::default());
     let doc = cred.to_json()?;
     creds.store_in(&mut setup.hosts, key, &cred.user, Slot::Web, &doc, Vec::new(), None)?;
     for kind in creds.take_warnings() {

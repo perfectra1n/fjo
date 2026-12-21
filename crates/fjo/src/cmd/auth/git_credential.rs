@@ -26,7 +26,7 @@ use clap::Args as ClapArgs;
 use forgejo_core::ErrorKind;
 use forgejo_core::Result;
 use forgejo_core::config::hosts::split_segments;
-use forgejo_core::config::{HostEntry, HostKey, Hosts};
+use forgejo_core::config::{EnvSecrets, HostEntry, HostKey, Hosts};
 use forgejo_core::http::TlsPolicy;
 
 use super::common::{self, Setup};
@@ -177,7 +177,8 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     // First, because it is what makes a host only the environment names a known one. git asks
     // about whatever a remote or a submodule points at, so the environment's token is given only
     // for the host the environment itself names, and not for the active host in `hosts.toml`.
-    let env_host = crate::runtime::environment_host(&mut setup.hosts, common::env());
+    let token = crate::runtime::environment_host(&mut setup.hosts, common::env());
+    let env_secrets_for = EnvSecrets { token, web_session: None };
 
     let entry = instance(&setup.hosts, &asked, path)?;
     let (key, url) = (entry.name.clone(), entry.url.clone());
@@ -186,7 +187,7 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     }
 
     let login = setup.login(&key, globals.login.as_deref()).ok()?;
-    let mut creds = setup.credentials(&key, env_host);
+    let mut creds = setup.credentials(&key, env_secrets_for);
     let token =
         crate::runtime::read_token(&mut creds, &mut setup.hosts, &key, login.as_deref()).ok()??;
     // Forgejo identifies a token by itself and ignores the name beside it, but git insists on

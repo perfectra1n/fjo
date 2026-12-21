@@ -18,7 +18,7 @@
 //! no local binding for a `grep` to find or a `Debug` to print.
 
 use forgejo_core::config::secrets::{CredentialStore, Token};
-use forgejo_core::config::{Config, Credentials, Env, HostEntry, HostKey, Hosts};
+use forgejo_core::config::{Config, Credentials, Env, EnvSecrets, HostEntry, HostKey, Hosts};
 use forgejo_core::error::{ErrorKind, Result, TokenSource};
 use forgejo_core::http::{Auth, Client, Credentials as HttpCredentials, TlsPolicy};
 use forgejo_core::oauth::StoredOauth;
@@ -79,11 +79,7 @@ impl Setup {
 
     /// A fresh [`Credentials`] for `host`, honouring its stored `credential_store` preference.
     /// The environment's token is in it only when it is said to be for a host.
-    pub fn credentials(
-        &self,
-        host: &HostKey,
-        env_secrets_for: Option<HostKey>,
-    ) -> Credentials<'static> {
+    pub fn credentials(&self, host: &HostKey, env_secrets_for: EnvSecrets) -> Credentials<'static> {
         Credentials::new(env())
             .with_preference(self.config.credential_store(Some(host.as_str())))
             .with_env_secrets_for(env_secrets_for)

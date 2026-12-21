@@ -23,7 +23,7 @@ use std::io::Write;
 use std::time::Duration;
 
 use forgejo_core::ErrorKind;
-use forgejo_core::config::{HostEntry, HostKey};
+use forgejo_core::config::{EnvSecrets, HostEntry, HostKey};
 use forgejo_core::error::{Error, Result, TokenSource};
 use forgejo_core::http::{Auth, Client, Credentials as HttpCredentials, TlsPolicy};
 use forgejo_core::oauth::{self, AuthorizeParams, Endpoints, Pkce, StoredOauth};
@@ -129,7 +129,9 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
         .build()?;
         let me = common::whoami(&authed).await?;
 
-        let mut creds = setup.credentials(&ctx.key, None).insecure_storage(ctx.insecure_storage);
+        let mut creds = setup
+            .credentials(&ctx.key, EnvSecrets::default())
+            .insecure_storage(ctx.insecure_storage);
         // No scopes recorded: Forgejo does not enforce scopes on an OAuth token, so a list here
         // would make `InsufficientScope` print a restriction that was never applied.
         let source = creds.store(

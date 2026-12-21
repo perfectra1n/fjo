@@ -646,6 +646,22 @@ impl CredStore for EnvStore<'_> {
 
 // -------------------------------------------------------------------------- Credentials
 
+/// The one host each kind of secret in the environment may be sent to, or `None` for nowhere.
+///
+/// They are two answers: in a CI job the token can be the job's own, good on one instance only,
+/// beside a web session a person exported for another.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvSecrets {
+    pub token: Option<HostKey>,
+    pub web_session: Option<HostKey>,
+}
+
+impl EnvSecrets {
+    pub fn all_for(host: &HostKey) -> Self {
+        Self { token: Some(host.clone()), web_session: Some(host.clone()) }
+    }
+}
+
 /// Chooses among the backends and degrades gracefully.
 ///
 /// Read order is **keyring → file → env**, minus any head the cache or the configured
@@ -657,7 +673,7 @@ pub struct Credentials<'a> {
     forced: Option<CredentialStore>,
     preference: CredentialStore,
     insecure: bool,
-    env_secrets_for: Option<HostKey>,
+    env_secrets_for: EnvSecrets,
     warnings: Vec<ErrorKind>,
 }
 
@@ -687,7 +703,7 @@ impl<'a> Credentials<'a> {
             forced,
             preference: CredentialStore::default(),
             insecure: false,
-            env_secrets_for: None,
+            env_secrets_for: EnvSecrets::default(),
             warnings,
         }
     }
@@ -707,11 +723,11 @@ impl<'a> Credentials<'a> {
         self
     }
 
-    /// The one host the secrets in the environment are for. Without this they are for none, so a
+    /// Which host the secrets in the environment are for. Without this they are for none, so a
     /// caller that has not decided cannot send them anywhere.
     #[must_use]
-    pub fn with_env_secrets_for(mut self, host: Option<HostKey>) -> Self {
-        self.env_secrets_for = host;
+    pub fn with_env_secrets_for(mut self, hosts: EnvSecrets) -> Self {
+        self.env_secrets_for = hosts;
         self
     }
 
@@ -755,8 +771,12 @@ impl<'a> Credentials<'a> {
         }
     }
 
-    fn env_store(&self) -> EnvStore<'_> {
-        EnvStore::new(self.env, self.env_secrets_for.as_ref())
+    fn env_store(&self, slot: Slot) -> EnvStore<'_> {
+        let only_for = match slot {
+            Slot::Api => &self.env_secrets_for.token,
+            Slot::Web => &self.env_secrets_for.web_session,
+        };
+        EnvStore::new(self.env, only_for.as_ref())
     }
 
     /// Dispatches to one backend. Three tiny helpers rather than a `Box<dyn CredStore>`
@@ -773,7 +793,7 @@ impl<'a> Credentials<'a> {
         match kind {
             CredentialStore::Keyring => self.keyring.get(host, login, slot, hosts),
             CredentialStore::File => self.file.get(host, login, slot, hosts),
-            CredentialStore::Env => self.env_store().get(host, login, slot, hosts),
+            CredentialStore::Env => self.env_store(slot).get(host, login, slot, hosts),
         }
     }
 
@@ -789,7 +809,7 @@ impl<'a> Credentials<'a> {
         match kind {
             CredentialStore::Keyring => self.keyring.set(host, login, slot, token, hosts),
             CredentialStore::File => self.file.set(host, login, slot, token, hosts),
-            CredentialStore::Env => self.env_store().set(host, login, slot, token, hosts),
+            CredentialStore::Env => self.env_store(slot).set(host, login, slot, token, hosts),
         }
     }
 
@@ -804,7 +824,7 @@ impl<'a> Credentials<'a> {
         match kind {
             CredentialStore::Keyring => self.keyring.delete(host, login, slot, hosts),
             CredentialStore::File => self.file.delete(host, login, slot, hosts),
-            CredentialStore::Env => self.env_store().delete(host, login, slot, hosts),
+            CredentialStore::Env => self.env_store(slot).delete(host, login, slot, hosts),
         }
     }
 
@@ -828,7 +848,7 @@ impl<'a> Credentials<'a> {
     /// can be. The other stores are not asked: a keyring with nothing to find would only add its
     /// "no keyring" warning to a command that needs no credential.
     pub fn env_token(&self, hosts: &Hosts, host: &HostKey) -> Result<Option<Token>> {
-        self.env_store().get(host, "", Slot::Api, hosts)
+        self.env_store(Slot::Api).get(host, "", Slot::Api, hosts)
     }
 
     /// [`Credentials::token`], for any slot.
@@ -1066,7 +1086,7 @@ mod tests {
 
         let env = MapEnv::new().with("FJO_WEB_SESSION", doc.expose_secret());
         let mut creds = Credentials::new(&env)
-            .with_env_secrets_for(Some(key.clone()))
+            .with_env_secrets_for(EnvSecrets::all_for(&key))
             .with_keyring(Box::new(FakeKeyring::new()));
 
         let got = creds
@@ -1088,7 +1108,7 @@ mod tests {
         let (_d, mut hosts, key) = fixture();
         let env = MapEnv::new().with("FJO_TOKEN", "a-personal-access-token");
         let mut creds = Credentials::new(&env)
-            .with_env_secrets_for(Some(key.clone()))
+            .with_env_secrets_for(EnvSecrets::all_for(&key))
             .with_keyring(Box::new(FakeKeyring::new()));
 
         assert!(
@@ -1103,7 +1123,7 @@ mod tests {
         let (_d, mut hosts, key) = fixture();
         let env = MapEnv::new();
         let mut creds = Credentials::new(&env)
-            .with_env_secrets_for(Some(key.clone()))
+            .with_env_secrets_for(EnvSecrets::all_for(&key))
             .with_keyring(Box::new(FakeKeyring::new()));
 
         let source = creds
@@ -1153,7 +1173,7 @@ mod tests {
         let (_d, mut hosts, key) = fixture();
         let env = MapEnv::new().with("FORGEJO_TOKEN", "env-tok");
         let mut creds = Credentials::new(&env)
-            .with_env_secrets_for(Some(key.clone()))
+            .with_env_secrets_for(EnvSecrets::all_for(&key))
             .with_keyring(Box::new(FakeKeyring::unavailable(KeyringCause::Timeout)));
 
         let got = creds.token(&mut hosts, &key, "perf3ct").unwrap().unwrap();
@@ -1171,7 +1191,7 @@ mod tests {
             let (_d, mut hosts, key) = fixture();
             let secret = |hosts: &mut Hosts, env: &MapEnv, slot| {
                 Credentials::new(env)
-                    .with_env_secrets_for(Some(key.clone()))
+                    .with_env_secrets_for(EnvSecrets::all_for(&key))
                     .with_keyring(Box::new(FakeKeyring::unavailable(KeyringCause::NoBackend)))
                     .secret(hosts, &key, "perf3ct", slot)
                     .unwrap()
@@ -1246,7 +1266,8 @@ mod tests {
         for (only_for, asked, given) in
             [(None, &key, false), (Some(&other), &key, false), (Some(&key), &key, true)]
         {
-            let mut creds = Credentials::new(&env).with_env_secrets_for(only_for.cloned());
+            let mut creds = Credentials::new(&env)
+                .with_env_secrets_for(only_for.map(EnvSecrets::all_for).unwrap_or_default());
             let what = format!("for {only_for:?}, asked about {asked}");
             assert_eq!(creds.env_token(&hosts, asked).unwrap().is_some(), given, "{what}");
             for slot in Slot::ALL {
@@ -1291,7 +1312,7 @@ mod tests {
 
         let env = MapEnv::new().with(STORE_VAR, "env").with("FORGEJO_TOKEN", "envtok");
         let mut creds = Credentials::new(&env)
-            .with_env_secrets_for(Some(key.clone()))
+            .with_env_secrets_for(EnvSecrets::all_for(&key))
             .with_keyring(Box::new(FakeKeyring::new()));
         let got = creds.token(&mut hosts, &key, "perf3ct").unwrap().unwrap();
         assert_eq!(got.expose(), "envtok", "the override should be honoured for this run");

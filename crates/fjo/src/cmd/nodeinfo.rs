@@ -113,8 +113,12 @@ fn connect(globals: &GlobalOpts) -> Result<(Client, Term, String)> {
             Ok((rt.client().clone(), *rt.term(), host))
         }
         Err(e) => {
-            let unconfigured =
-                matches!(&*e.kind, ErrorKind::NoHostConfigured | ErrorKind::UnknownHost { .. });
+            let unconfigured = matches!(
+                &*e.kind,
+                ErrorKind::NoHostConfigured
+                    | ErrorKind::UnknownHost { .. }
+                    | ErrorKind::JobTokenElsewhere { .. }
+            );
             let Some(given) = globals.host.as_deref().filter(|_| unconfigured) else {
                 return Err(e);
             };

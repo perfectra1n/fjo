@@ -39,7 +39,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use forgejo_core::config::secrets::{Slot, Token, env_holds_token};
-use forgejo_core::config::{ColorPref, Config, Env, HostEntry, HostKey, Hosts, NamedHost};
+use forgejo_core::config::{
+    ColorPref, Config, Env, EnvSecrets, HostEntry, HostKey, Hosts, NamedHost,
+};
 use forgejo_core::context::git::TrustedRoots;
 use forgejo_core::context::{GitCli, GitCtx, RepoContext, ResolveOptions, resolve_repo};
 use forgejo_core::dry_run::DryRunGit;
@@ -88,7 +90,7 @@ pub struct Runtime {
     /// [`job_host`]'s answer, worked out while `hosts.toml` could still adopt it.
     job: Option<HostKey>,
     /// The one host the environment's token and web session may be sent to; see [`Chosen`].
-    env_secrets_for: Option<HostKey>,
+    env_secrets_for: EnvSecrets,
     /// Pre-filled by [`Runtime::new`] when resolution succeeded — it had to resolve the
     /// repository to know which host to build the client for — and resolved on first use
     /// otherwise. Still a cell rather than a plain field because resolution legitimately fails
@@ -134,6 +136,11 @@ impl Runtime {
         let token = read_token(&mut creds, &mut hosts, &host, login.as_deref())?;
         warnings.extend(creds.take_warnings());
         remember_store(&mut hosts);
+        if token.is_none()
+            && let Some(e) = job_token_elsewhere(&host, &hosts, env)
+        {
+            return Err(e);
+        }
 
         // A personal access token parses as `None` here and nothing below runs: one byte
         // comparison, no I/O, on the overwhelmingly common path.
@@ -215,7 +222,8 @@ impl Runtime {
             resolver.with_trusted_roots(trusted.clone()).without_prompts(!git_prompts),
             None,
         );
-        let job = job_host(&mut hosts, env)?;
+        // `locate` raised the error already, unless `--host` made the job's instance irrelevant.
+        let job = job_host(&mut hosts, env).ok().flatten();
 
         let term = term_for(globals, &config, &host);
         let rt = Self {
@@ -487,7 +495,7 @@ impl Located {
         let resolved = match resolved {
             Some(ctx) => Some(ctx),
             None if want_repo || flagged.is_some() => {
-                let job = job_host(&mut hosts, env)?;
+                let job = job_host(&mut hosts, env).ok().flatten();
                 match repo_for(globals, &hosts, job.as_ref(), &git, env) {
                     Ok(ctx) => Some(ctx),
                     // `-R` that disagrees with `--host`, say; without one, a checkout that says
@@ -586,7 +594,7 @@ pub fn locate(
             let ctx = stay_on_the_job(globals, ctx, job.as_ref(), env)?;
             let from =
                 if repo_names_host(globals, env) { HostFrom::Repo } else { HostFrom::Checkout };
-            Ok((Chosen::new(ctx.host.clone(), from, env), Some(ctx)))
+            Ok((Chosen::new(ctx.host.clone(), from, hosts, env), Some(ctx)))
         }
         // The command named a host fjo does not know. Going on to another one is what nobody
         // asked for.
@@ -648,11 +656,15 @@ fn stay_on_the_job(
                 && !repo_names_host(globals, env) =>
         {
             let remote = &ctx.host;
+            let to_remote = if crate::env::holds_the_jobs_own_token(env) {
+                format!("To work on {remote}, set FJO_TOKEN to a token for it and")
+            } else {
+                format!("To send the token in the environment to {remote},")
+            };
             Err(Error::new(ErrorKind::Usage(format!(
                 "this checkout's remote is on {remote}, but this Forgejo Actions job runs on \
-                 {job} and its token is for that instance only. To send the token in the \
-                 environment to {remote}, pass --host {remote}; to work on this instance, pass \
-                 --host {job} -R owner/name"
+                 {job} and its token is for that instance only. {to_remote} pass --host {remote}; \
+                 to work on this instance, pass --host {job} -R owner/name"
             ))))
         }
         _ => Ok(ctx),
@@ -678,7 +690,7 @@ enum HostFrom {
     LastResort,
 }
 
-/// The host a command is about, and the one host the secrets in the environment may be sent to.
+/// The host a command is about, and where the secrets in the environment may be sent.
 ///
 /// One value, because they are one decision: a token read from the environment says nothing about
 /// whose it is, so [`forgejo_core::config::Credentials`] gives it out only for
@@ -687,21 +699,29 @@ enum HostFrom {
 pub struct Chosen {
     pub host: HostKey,
     /// Usually `host`. In a job it is the job's own instance unless the user named another, and
-    /// `None` when that instance is not known.
-    pub env_secrets_for: Option<HostKey>,
+    /// nowhere when that instance is not known. The token the runner made for the job is for that
+    /// instance whatever the user named.
+    pub env_secrets_for: EnvSecrets,
 }
 
 impl Chosen {
-    fn new(host: HostKey, from: HostFrom, env: &dyn Env) -> Self {
+    fn new(host: HostKey, from: HostFrom, hosts: &Hosts, env: &dyn Env) -> Self {
         let named = match from {
             HostFrom::Flag | HostFrom::Variable | HostFrom::Repo => true,
             HostFrom::Job | HostFrom::Checkout | HostFrom::Config | HostFrom::LastResort => false,
         };
+        let by_the_user = if crate::env::in_actions(env) && !named {
+            jobs_instance(hosts, env)
+        } else {
+            Some(host.clone())
+        };
         let env_secrets_for = match env_token(env) {
-            EnvToken::Job { instance } if !named => {
-                instance.and_then(|url| HostKey::parse(&url).ok())
+            EnvToken::JobsOwn { .. } => {
+                EnvSecrets { token: jobs_instance(hosts, env), web_session: by_the_user }
             }
-            EnvToken::Job { .. } | EnvToken::Unbound | EnvToken::Absent => Some(host.clone()),
+            EnvToken::Job { .. } | EnvToken::Unbound | EnvToken::Absent => {
+                EnvSecrets { token: by_the_user.clone(), web_session: by_the_user }
+            }
         };
         Self { host, env_secrets_for }
     }
@@ -711,6 +731,10 @@ impl Chosen {
 enum EnvToken {
     Absent,
     /// The one the runner made for this job, good on the job's instance and nowhere else.
+    JobsOwn {
+        instance: Option<String>,
+    },
+    /// One the workflow set, for the job's instance unless the user names another.
     Job {
         instance: Option<String>,
     },
@@ -721,6 +745,8 @@ enum EnvToken {
 fn env_token(env: &dyn Env) -> EnvToken {
     if !env_holds_token(env) {
         EnvToken::Absent
+    } else if crate::env::holds_the_jobs_own_token(env) {
+        EnvToken::JobsOwn { instance: crate::env::actions_server(env) }
     } else if crate::env::in_actions(env) {
         EnvToken::Job { instance: crate::env::actions_server(env) }
     } else {
@@ -736,7 +762,7 @@ fn env_token(env: &dyn Env) -> EnvToken {
 /// set up", which says what to do, rather than a host nothing can authenticate to. Commands that
 /// read no checkout (`auth token`, `auth setup-git`, …) call this directly.
 pub fn resolve_host(flag: Option<&str>, hosts: &mut Hosts, env: &dyn Env) -> Result<Chosen> {
-    resolve_host_from(flag, hosts, env).map(|(host, from)| Chosen::new(host, from, env))
+    resolve_host_from(flag, hosts, env).map(|(host, from)| Chosen::new(host, from, hosts, env))
 }
 
 fn resolve_host_from(
@@ -744,12 +770,9 @@ fn resolve_host_from(
     hosts: &mut Hosts,
     env: &dyn Env,
 ) -> Result<(HostKey, HostFrom)> {
-    hosts.adopt_env_host(flag, env)?;
-    if flag.is_some() {
-        return Ok((hosts.resolve_host(flag, env)?, HostFrom::Flag));
-    }
-    if env_names_host(env) {
-        return Ok((hosts.resolve_host(None, env)?, HostFrom::Variable));
+    if flag.is_some() || env_names_host(env) {
+        let from = if flag.is_some() { HostFrom::Flag } else { HostFrom::Variable };
+        return Ok((resolve_named(flag, hosts, env)?, from));
     }
     if let Some(job) = job_host(hosts, env)? {
         return Ok((job, HostFrom::Job));
@@ -767,14 +790,45 @@ fn resolve_host_from(
     }
 }
 
+/// The host `flag`, `$FJO_HOST` or `$FORGEJO_HOST` names, adopted when a token for it is at hand.
+/// The job's own token is one for the job's instance alone.
+fn resolve_named(flag: Option<&str>, hosts: &mut Hosts, env: &dyn Env) -> Result<HostKey> {
+    let EnvToken::JobsOwn { instance } = env_token(env) else {
+        hosts.adopt_env_host(flag, env)?;
+        return hosts.resolve_host(flag, env);
+    };
+    // Known first, so that a name for it is told from a name for another. If `hosts.toml` reaches
+    // it over another scheme it has no token, which is for the command to say if it needs one.
+    let _ = job_host(hosts, env);
+    hosts.resolve_host(flag, env).map_err(|e| match *e.kind {
+        ErrorKind::UnknownHost { given, .. } => {
+            Error::new(ErrorKind::JobTokenElsewhere { host: given, instance })
+        }
+        _ => e,
+    })
+}
+
+/// Why there is no token for `host`, when the reason is that the only one at hand is the job's own
+/// and `host` is not the instance the job runs on.
+pub fn job_token_elsewhere(host: &HostKey, hosts: &Hosts, env: &dyn Env) -> Option<Error> {
+    let EnvToken::JobsOwn { instance } = env_token(env) else { return None };
+    if jobs_instance(hosts, env).as_ref() == Some(host) {
+        return None;
+    }
+    Some(Error::new(ErrorKind::JobTokenElsewhere { host: host.to_string(), instance }))
+}
+
 /// The host the environment's token is for by the environment's own word, if it names one. What
 /// acts without the user at hand, git's credential helper, may give the token to no other: a host
 /// from `hosts.toml` is not enough, since nothing says the token is for it.
 pub fn environment_host(hosts: &mut Hosts, env: &dyn Env) -> Option<HostKey> {
+    if let EnvToken::JobsOwn { .. } = env_token(env) {
+        return job_host(hosts, env).ok()?;
+    }
     let (host, from) = resolve_host_from(None, hosts, env).ok()?;
     match from {
         HostFrom::Variable | HostFrom::Job | HostFrom::LastResort => {
-            Chosen::new(host, from, env).env_secrets_for
+            Chosen::new(host, from, hosts, env).env_secrets_for.token
         }
         HostFrom::Flag | HostFrom::Repo | HostFrom::Checkout | HostFrom::Config => None,
     }
@@ -787,18 +841,39 @@ pub fn environment_host(hosts: &mut Hosts, env: &dyn Env) -> Option<HostKey> {
 /// `$FJO_CREDENTIAL_STORE` keeps stored tokens in. `None` outside Actions, and with no token.
 pub fn job_host(hosts: &mut Hosts, env: &dyn Env) -> Result<Option<HostKey>> {
     match env_token(env) {
-        EnvToken::Job { instance: Some(url) } => usable(&url, hosts, env),
-        EnvToken::Job { instance: None } | EnvToken::Unbound | EnvToken::Absent => Ok(None),
+        EnvToken::JobsOwn { instance: Some(url) } | EnvToken::Job { instance: Some(url) } => {
+            usable(&url, hosts, env)
+        }
+        EnvToken::JobsOwn { instance: None }
+        | EnvToken::Job { instance: None }
+        | EnvToken::Unbound
+        | EnvToken::Absent => Ok(None),
     }
 }
 
-/// The host `url` names, if `hosts.toml` knows it or it can be adopted. An error when `hosts.toml`
-/// reaches it over the other of http and https.
+/// The host `url` names, if `hosts.toml` knows it or it can be adopted: the job's own token does
+/// that for the job's instance alone. An error when `hosts.toml` reaches it over the other of http
+/// and https.
 fn usable(url: &str, hosts: &mut Hosts, env: &dyn Env) -> Result<Option<HostKey>> {
-    if let Some(adopted) = hosts.adopt_env_host(Some(url), env)? {
+    let has_token = match env_token(env) {
+        EnvToken::JobsOwn { instance } => instance.as_deref() == Some(url),
+        EnvToken::Job { .. } | EnvToken::Unbound => true,
+        EnvToken::Absent => false,
+    };
+    if has_token && let Some(adopted) = hosts.adopt_env_host(Some(url), env)? {
         return Ok(Some(adopted));
     }
-    Ok(hosts.resolve(&NamedHost::parse(url)?).ok())
+    match hosts.resolve(&NamedHost::parse(url)?) {
+        Ok(key) => Ok(Some(key)),
+        Err(e) if matches!(e.kind(), ErrorKind::UnknownHost { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// `$FORGEJO_SERVER_URL` in a job, if it is a host fjo knows by now.
+fn jobs_instance(hosts: &Hosts, env: &dyn Env) -> Option<HostKey> {
+    let url = crate::env::actions_server(env)?;
+    hosts.resolve(&NamedHost::parse(&url).ok()?).ok()
 }
 
 fn env_names_host(env: &dyn Env) -> bool {
@@ -1117,7 +1192,7 @@ pub mod testing {
             trusted: TrustedRoots::default(),
             git_prompts: false,
             job: None,
-            env_secrets_for: None,
+            env_secrets_for: EnvSecrets::default(),
             repo: OnceCell::new(),
         })
     }

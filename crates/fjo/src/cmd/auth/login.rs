@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 
 use clap::Args as ClapArgs;
-use forgejo_core::config::HostEntry;
+use forgejo_core::config::{EnvSecrets, HostEntry};
 use forgejo_core::error::{Result, TokenSource};
 use forgejo_core::types::Scope;
 
@@ -194,7 +194,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             )));
         }
 
-        let mut creds = setup.credentials(&key, None).insecure_storage(args.insecure_storage);
+        let mut creds =
+            setup.credentials(&key, EnvSecrets::default()).insecure_storage(args.insecure_storage);
         let source = creds.store(
             &mut setup.hosts,
             &key,

@@ -13,7 +13,7 @@ use std::io::Write;
 
 use clap::Args as ClapArgs;
 use forgejo_core::config::secrets::CredentialStore;
-use forgejo_core::config::{HostEntry, HostKey};
+use forgejo_core::config::{EnvSecrets, HostEntry, HostKey};
 use forgejo_core::error::{Error, ErrorKind, Result, TokenSource, render};
 use forgejo_core::http::{Client, TlsPolicy};
 use serde_json::{Value, json};
@@ -191,7 +191,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let which = Which {
         login: globals.login.as_deref(),
         default: default.map(|chosen| chosen.host),
-        env_secrets_for: chosen.and_then(|chosen| chosen.env_secrets_for),
+        env_secrets_for: chosen.map(|chosen| chosen.env_secrets_for).unwrap_or_default(),
     };
     let mut out = support::writer(globals)?;
 
@@ -355,7 +355,7 @@ struct Which<'a> {
     default: Option<HostKey>,
     /// The only host the environment's token may be sent to: the one this command would use.
     /// Every other host is checked with what is stored for it.
-    env_secrets_for: Option<HostKey>,
+    env_secrets_for: EnvSecrets,
 }
 
 /// Every login on one host, resolved down to "which client would check this row".

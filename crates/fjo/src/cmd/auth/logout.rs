@@ -37,7 +37,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         &format!("Log {login} out of {key}?"),
     )?;
 
-    let mut creds = setup.credentials(&key, None);
+    let mut creds = setup.credentials(&key, forgejo_core::config::EnvSecrets::default());
     // `forget` before `remove_login`, not after: the file store finds the token *through* the
     // login entry, so deleting the entry first would leave the token behind in `hosts.toml` —
     // a logout that leaves the secret on disk.
