@@ -453,6 +453,12 @@ pub enum ErrorKind {
         from: String,
         to: String,
     },
+    /// The server redirected a request that carries a body to somewhere outside the instance, and
+    /// asked for the body to be sent again: what the user wrote is for their instance only.
+    RedirectedBodyRefused {
+        from: String,
+        to: String,
+    },
 
     // ------------------------------------------------------------------- OAuth2
     /// The instance answers nothing at the OAuth2 endpoints. Usually an older Forgejo, or an

@@ -25,6 +25,7 @@
 pub mod auth;
 pub mod base64;
 pub mod encode;
+pub mod instance;
 pub mod multipart;
 pub mod paginate;
 pub mod redact;
@@ -64,6 +65,7 @@ use crate::error::{CredentialKind, Error, ErrorKind, RequestCtx, Result, TokenSo
 pub use http::Method;
 
 pub use auth::{Auth, Credentials, SudoStyle};
+pub use instance::InstanceRoot;
 pub use multipart::{Part, Progress};
 pub use paginate::{PageInfo, Paginator, StopReason};
 pub use retry::{RetryPolicy, WaitNotice};
@@ -390,6 +392,8 @@ struct Inner {
     api_base: String,
     /// `https://host[/subpath]`, no trailing slash. Used for the human-facing settings URL.
     web_base: String,
+    /// `web_base`, as the thing every URL a credential goes to has to be on.
+    root: InstanceRoot,
     /// Authority only, for messages.
     host: String,
     login: Option<String>,
@@ -564,12 +568,10 @@ impl Client {
     ///
     /// # The host check is the point
     ///
-    /// `url` must be under [`Client::web_base`], and is refused otherwise. Forgejo supports
-    /// *external* attachments whose URL points anywhere the uploader likes, so following one
-    /// blindly would let a server aim an `Authorization`-bearing client at a host of its
-    /// choosing and harvest the token. A prefix match is not enough on its own — `https://host`
-    /// prefixes `https://host.evil.example` — so the character after the prefix must be a `/`,
-    /// a `?`, a `#`, or nothing at all.
+    /// `url` must be on this instance ([`InstanceRoot`]), and is refused otherwise. Forgejo
+    /// supports *external* attachments whose URL points anywhere the uploader likes, so following
+    /// one blindly would let a server aim an `Authorization`-bearing client at a host of its
+    /// choosing and harvest the token.
     ///
     /// Without this, callers reached the same place by asking for `/../..` and relying on RFC
     /// 3986 dot-segment removal to climb out of `/api/v1`. That works, and it is not something a
@@ -674,6 +676,7 @@ impl Client {
             inner: Arc::new(Inner {
                 api_base: self.inner.api_base.clone(),
                 web_base: self.inner.web_base.clone(),
+                root: self.inner.root.clone(),
                 host: self.inner.host.clone(),
                 login: self.inner.login.clone(),
                 creds: Credentials::default(),
@@ -695,20 +698,42 @@ impl Client {
     /// and `--debug` trace show. The request is dispatched with `url` as an override, so the
     /// path is never used to build the URL and cannot reintroduce the `/api/v1` prefix.
     fn web_request(&self, method: Method, url: &str) -> Result<Request> {
-        let base = &self.inner.web_base;
-        let rest = url.strip_prefix(base.as_str()).filter(|rest| {
-            // `https://forge.test` must not be treated as a prefix of
-            // `https://forge.test.evil.example/...`.
-            rest.is_empty() || rest.starts_with(['/', '?', '#'])
-        });
-        let Some(rest) = rest else {
-            return Err(Error::new(ErrorKind::Usage(format!(
-                "{url} is outside {base}. fjo will not send your token to this external URL. Download it separately with curl or a browser."
-            ))));
+        let Some(on) = self.inner.root.admit(url) else {
+            return Err(self.outside(url));
         };
-        let mut req = Request::new(method, if rest.is_empty() { "/" } else { rest });
+        let root = path_of(&self.inner.web_base);
+        let mut rest = on.path().get(root.len()..).unwrap_or_default().to_owned();
+        if let Some(query) = on.query() {
+            rest = format!("{rest}?{query}");
+        }
+        let mut req = Request::new(method, if rest.is_empty() { "/".to_owned() } else { rest });
         req.accept = Accept::Any;
         Ok(req)
+    }
+
+    fn outside(&self, url: &str) -> Error {
+        let base = &self.inner.web_base;
+        Error::new(ErrorKind::Usage(format!(
+            "{url} is outside {base}. fjo will not send your token to this external URL. Download it separately with curl or a browser."
+        )))
+    }
+
+    /// The page a `Link: rel="next"` names, at an address the token may be sent to.
+    ///
+    /// Verbatim when it is on this instance. An instance reached by an address other than its own
+    /// `ROOT_URL` (an internal name, a tunnel) writes the other one in its links; the token goes
+    /// only where the user said, so the same page is asked for there, by the link's query.
+    fn next_page_url(&self, req: &Request, link: &str) -> String {
+        if self.is_on_instance(link) {
+            return link.to_owned();
+        }
+        let query = link.split_once('?').map_or("", |(_, q)| q.split('#').next().unwrap_or(q));
+        format!("{}{}?{query}", self.inner.api_base, req.path)
+    }
+
+    /// Whether `url` is on this instance, and so may be sent its credentials.
+    pub fn is_on_instance(&self, url: &str) -> bool {
+        self.inner.root.admit(url).is_some()
     }
 
     /// Every item of a paginated collection, as a stream.
@@ -902,6 +927,11 @@ impl Client {
             Some(u) => u.to_owned(),
             None => self.url_for(req, &extra_query),
         };
+        // Whoever made the URL, a user's `..` included: nothing goes out for an address that is
+        // not on the instance the headers above are for.
+        if self.inner.root.admit(&url).is_none() {
+            return Err(self.outside(&url));
+        }
 
         let body = match &req.body {
             Body::None => OutBody::Empty,
@@ -929,7 +959,14 @@ impl Client {
             }
         };
 
-        Ok(HttpRequest { method: req.method.clone(), url, headers, body, timeout: req.timeout })
+        Ok(HttpRequest {
+            method: req.method.clone(),
+            url,
+            headers,
+            body,
+            timeout: req.timeout,
+            instance: Some(self.inner.root.clone()),
+        })
     }
 
     fn url_for(&self, req: &Request, extra_query: &[(&'static str, String)]) -> String {
@@ -1172,6 +1209,7 @@ impl ClientBuilder {
     pub fn build(self) -> Result<Client> {
         let (api_base, web_base) = normalize_base(&self.base)?;
         let host = authority_of(&web_base);
+        let root = InstanceRoot::parse(&web_base)?;
         let transport: Arc<dyn Transport> = match self.transport {
             Some(t) => t,
             None => Arc::new(ReqwestTransport::with_tls(&self.user_agent, self.tls)?),
@@ -1184,6 +1222,7 @@ impl ClientBuilder {
             inner: Arc::new(Inner {
                 api_base,
                 web_base,
+                root,
                 host,
                 login: self.login,
                 creds: self.creds,
@@ -1227,6 +1266,12 @@ fn normalize_base(base: &str) -> Result<(String, String)> {
         .trim_end_matches('/')
         .to_owned();
     Ok((format!("{web}/api/v1"), web))
+}
+
+/// The path of `web_base`, empty for an instance at the root of its host.
+fn path_of(web_base: &str) -> &str {
+    let rest = web_base.split_once("://").map_or(web_base, |(_, r)| r);
+    rest.find('/').and_then(|i| rest.get(i..)).unwrap_or_default()
 }
 
 fn authority_of(url: &str) -> String {
@@ -1380,12 +1425,12 @@ impl<T: DeserializeOwned> PageWalk<T> {
             return Ok(());
         }
 
+        let mut req = self.req.clone();
         let url = match &self.next {
-            Some(paginate::Next::Url(u)) => Some(u.clone()),
+            Some(paginate::Next::Url(u)) => Some(self.client.next_page_url(&req, u)),
             _ => None,
         };
 
-        let mut req = self.req.clone();
         if url.is_none() {
             if !self.per_page_resolved {
                 // One capabilities probe per stream, and only when we are constructing the URL

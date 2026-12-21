@@ -36,7 +36,9 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use secrecy::{ExposeSecret, SecretString};
 
+use crate::config::hosts::is_dot_segment;
 use crate::error::{Error, ErrorKind, Result};
+use crate::http::InstanceRoot;
 use crate::http::transport::{HttpRequest, OutBody, ReqwestTransport, TlsPolicy, Transport};
 
 /// One cookie to present. The value is secret: a session cookie is a bearer credential.
@@ -246,12 +248,17 @@ impl WebClient {
                 "a web path must be relative to the instance, but {path} names a host"
             ))));
         }
-        if trimmed.split('/').any(|seg| seg == "..") {
+        // As the URL parser reads it: `%2e%2e` is `..`, and `\` separates like `/`.
+        let only_path = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        let url = format!("{}/{trimmed}", self.web_base);
+        if only_path.split(['/', '\\']).any(is_dot_segment)
+            || InstanceRoot::parse(&self.web_base)?.admit(&url).is_none()
+        {
             return Err(Error::new(ErrorKind::Usage(format!(
                 "a web path may not climb out of the instance with `..`: {path}"
             ))));
         }
-        Ok(format!("{}/{trimmed}", self.web_base))
+        Ok(url)
     }
 
     /// Send one request. No redirect is followed and no retry is made here; both are decisions
@@ -314,11 +321,51 @@ impl WebClient {
             }
         };
 
-        let req = HttpRequest { method, url: url.to_owned(), headers, body: out, timeout: None };
+        let req = HttpRequest {
+            method,
+            url: url.to_owned(),
+            headers,
+            body: out,
+            timeout: None,
+            instance: Some(InstanceRoot::parse(&self.web_base)?),
+        };
         let resp = self.transport.execute(req).await?;
         let status = resp.status;
         let headers = resp.headers.clone();
         let body = resp.bytes().await?;
         Ok(WebResponse { status, headers, body })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::FakeTransport;
+
+    /// Bug this prevents: a path that climbs out of the instance in a spelling only the URL
+    /// parser recognises, taking the session cookie to another instance on the host.
+    #[test]
+    fn a_path_cannot_climb_out_of_the_instance_however_it_is_spelled() {
+        let client = WebClient::with_transport("https://h.example/f1", FakeTransport::new());
+        for climbs in [
+            "../f2/x",
+            "/a/../../f2/x",
+            "/%2e%2e/f2/x",
+            "/.%2E/f2/x",
+            r"/..\f2/x",
+            r"\..\f2/x",
+            "/..%2ff2/x",
+            "/.\t./f2/x",
+            "//evil.example/x",
+            "https://evil.example/x",
+        ] {
+            assert!(client.url_for(climbs).is_err(), "{climbs}");
+        }
+        for (path, url) in [
+            ("/o/r/projects?q=a/../b", "https://h.example/f1/o/r/projects?q=a/../b"),
+            ("o/r/src/v1..v2", "https://h.example/f1/o/r/src/v1..v2"),
+        ] {
+            assert_eq!(client.url_for(path).unwrap(), url);
+        }
     }
 }

@@ -263,6 +263,9 @@ pub fn headline(kind: &ErrorKind) -> String {
         InsecureRedirectRefused { to, .. } => {
             format!("refused to follow a redirect to {to} with certificate verification off")
         }
+        RedirectedBodyRefused { .. } => {
+            "refused to send this request on to an address outside the instance".to_owned()
+        }
         TlsVerificationDisabled => {
             "TLS certificate verification is off for this command".to_owned()
         }
@@ -1102,6 +1105,16 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "if that address is the instance itself, confirm it with whoever runs the \
                  instance before using it: this answer was not verified.",
             )),
+
+        RedirectedBodyRefused { from, to } => a
+            .fact("from", from)
+            .fact("to", to)
+            .todo(Line::text(
+                "the server answered with a redirect that asks for the request's contents to be \
+                 sent to another address. If that address is the instance itself, log in to it by \
+                 that name:",
+            ))
+            .todo(Line::step(1, "fjo auth login --host <the address in `to`>")),
 
         TlsVerificationDisabled => a
             .fact("risk", "anything on the network path can read your token")
@@ -2036,6 +2049,7 @@ mod tests {
             CredFilePermissions { .. } => "CredFilePermissions",
             TlsVerificationDisabled => "TlsVerificationDisabled",
             InsecureRedirectRefused { .. } => "InsecureRedirectRefused",
+            RedirectedBodyRefused { .. } => "RedirectedBodyRefused",
             NotAGitRepo => "NotAGitRepo",
             RepoNotResolved { .. } => "RepoNotResolved",
             AmbiguousRemote { .. } => "AmbiguousRemote",
@@ -2287,6 +2301,10 @@ mod tests {
             InsecureRedirectRefused {
                 from: "https://git.example.org:443".into(),
                 to: "https://elsewhere.example:443".into(),
+            },
+            RedirectedBodyRefused {
+                from: "https://git.example.org/api/v1/repos/o/r/issues".into(),
+                to: "https://elsewhere.example/api/v1/repos/o/r/issues".into(),
             },
             NotAGitRepo,
             RepoNotResolved {
@@ -3505,6 +3523,17 @@ mod tests {
             ErrorKind::InsecureRedirectRefused {
                 from: "https://git.example.org:443".into(),
                 to: "https://elsewhere.example:443".into(),
+            },
+            RequestCtx::default()
+        ));
+    }
+
+    #[test]
+    fn snapshot_redirected_body_refused() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::RedirectedBodyRefused {
+                from: "https://git.example.org/api/v1/repos/o/r/issues".into(),
+                to: "https://elsewhere.example/api/v1/repos/o/r/issues".into(),
             },
             RequestCtx::default()
         ));

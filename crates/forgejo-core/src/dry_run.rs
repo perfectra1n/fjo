@@ -880,7 +880,14 @@ mod tests {
     }
 
     fn req(method: Method, url: &str, body: OutBody) -> HttpRequest {
-        HttpRequest { method, url: url.to_owned(), headers: HeaderMap::new(), body, timeout: None }
+        HttpRequest {
+            method,
+            url: url.to_owned(),
+            headers: HeaderMap::new(),
+            body,
+            timeout: None,
+            instance: None,
+        }
     }
 
     fn json(v: &str) -> OutBody {

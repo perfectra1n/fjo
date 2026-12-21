@@ -23,6 +23,7 @@ use futures::future::BoxFuture;
 use futures::{Stream, StreamExt, TryStreamExt};
 use http::{HeaderMap, Method, StatusCode};
 
+use super::instance::{InstanceRoot, is_upgrade, origin_of};
 use super::multipart::{self, Part, Progress};
 use super::{Source, redact};
 use crate::error::{Error, ErrorKind, Phase, Result};
@@ -63,6 +64,9 @@ pub struct HttpRequest {
     /// Whole-request deadline. `None` means "use the transport's default", which is what
     /// downloads want, since a 2 GB asset legitimately takes minutes.
     pub timeout: Option<Duration>,
+    /// The instance the headers are for. A redirect that leaves it is followed without them and
+    /// never with the body. `None` means the whole origin of `url`.
+    pub instance: Option<InstanceRoot>,
 }
 
 impl fmt::Debug for HttpRequest {
@@ -252,8 +256,16 @@ pub enum TlsPolicy {
 }
 
 /// Production transport.
+///
+/// Redirects are followed here rather than by reqwest, which drops credentials only when the
+/// *host* changes, and only the headers it knows to be credentials: another instance under the
+/// same host would be sent the token, and another host a two-factor code, a `Sudo` or whatever
+/// the user added with `-H`.
 pub struct ReqwestTransport {
+    /// Follows no redirect itself.
     inner: reqwest::Client,
+    /// The policy redirects are followed under, or `None` to hand every one back.
+    follow: Option<TlsPolicy>,
 }
 
 impl fmt::Debug for ReqwestTransport {
@@ -282,130 +294,165 @@ impl ReqwestTransport {
             .connect_timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(30))
             .danger_accept_invalid_certs(tls == TlsPolicy::AcceptInvalidCerts)
-            .redirect(redirect_policy(tls))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| {
                 Error::new(ErrorKind::Usage(format!("could not initialise the HTTP client: {e}")))
             })?;
-        Ok(Self { inner })
+        Ok(Self { inner, follow: Some(tls) })
     }
 
+    /// A transport over a client of the caller's own making, under whose redirect policy it is.
     pub fn from_client(inner: reqwest::Client) -> Self {
-        Self { inner }
+        Self { inner, follow: None }
+    }
+
+    /// Send one request and take whatever comes back, a redirect included.
+    async fn send(&self, req: HttpRequest) -> Result<Response> {
+        let host = host_of(&req.url);
+        let scheme = scheme_of(&req.url);
+        let mut rb = self.inner.request(req.method.clone(), &req.url).headers(req.headers);
+        if let Some(t) = req.timeout {
+            rb = rb.timeout(t);
+        }
+        rb = match req.body {
+            OutBody::Empty => rb,
+            OutBody::Bytes { mime, data } => rb.header(http::header::CONTENT_TYPE, mime).body(data),
+            OutBody::Stream { mime, src, progress } => {
+                let (stream, len) = multipart::source_stream(&src, &progress).await?;
+                let mut rb = rb.header(http::header::CONTENT_TYPE, mime);
+                if let Some(n) = len {
+                    rb = rb.header(http::header::CONTENT_LENGTH, n);
+                }
+                rb.body(reqwest::Body::wrap_stream(stream))
+            }
+            OutBody::Multipart { parts, progress } => {
+                rb.multipart(multipart::build_form(&parts, &progress).await?)
+            }
+        };
+
+        let resp = rb.send().await.map_err(|e| classify_reqwest(&e, &host, &scheme))?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        // `bytes_stream` keeps large downloads out of RAM. A mid-body failure becomes a
+        // `Timeout { phase: Body }` rather than a connect error, which matters because the
+        // retry policy treats them differently: bytes already delivered means the request
+        // *was* processed.
+        let body = resp.bytes_stream().map_err(move |e| classify_reqwest_body(&e, &host)).boxed();
+        Ok(Response::new(status, headers, body))
     }
 }
 
 /// How many redirects one request follows, the same as reqwest's own default.
 const MAX_REDIRECTS: usize = 10;
 
-/// Redirects under `tls`.
+/// The request that follows `req`'s redirect, or `None` when the response is the answer.
 ///
-/// With verification on, reqwest's default: up to [`MAX_REDIRECTS`], anywhere. With it off, a
-/// redirect is followed only where [`may_follow`] allows: the origin the request started at, or
-/// that host upgraded from `http` to `https`. `--insecure-skip-tls-verify` is a statement about
-/// one instance's certificate; following a redirect elsewhere with checks still off would extend
-/// it — and the token sent with the request — to a host nobody vouched for.
-fn redirect_policy(tls: TlsPolicy) -> reqwest::redirect::Policy {
-    match tls {
-        TlsPolicy::Verify => reqwest::redirect::Policy::limited(MAX_REDIRECTS),
-        TlsPolicy::AcceptInvalidCerts => reqwest::redirect::Policy::custom(|attempt| {
-            // Exactly `Policy::limited`'s test (reqwest 0.13.1, `redirect.rs`): `previous` starts
-            // with the original URL, which is not a redirect, so the limit is `> max`.
-            if attempt.previous().len() > MAX_REDIRECTS {
-                return attempt.error(format!("more than {MAX_REDIRECTS} redirects"));
-            }
-            match attempt.previous().first() {
-                Some(start) if !may_follow(start, attempt.url()) => {
-                    let refused = CrossOriginRedirect {
-                        from: origin_of(start),
-                        to: origin_of(attempt.url()),
-                    };
-                    attempt.error(refused)
-                }
-                _ => attempt.follow(),
-            }
-        }),
+/// Within the instance the request goes on as it was: a renamed repository, an upgrade to
+/// `https`. Anywhere else it goes on with nothing of the user's but what it accepts — a release
+/// asset served by object storage is downloaded, and object storage learns no token. A body is
+/// never sent there.
+///
+/// With verification off, a redirect is followed only where [`may_follow`] allows.
+/// `--insecure-skip-tls-verify` is a statement about one instance's certificate; following a
+/// redirect elsewhere with checks still off would extend it to a host nobody vouched for.
+fn next_hop(
+    req: &HttpRequest,
+    start: &reqwest::Url,
+    status: StatusCode,
+    location: Option<&http::HeaderValue>,
+    tls: TlsPolicy,
+) -> Result<Option<HttpRequest>> {
+    // Which requests go on as a GET without a body, as browsers have it. A 301 or 302 does that to
+    // a POST only: Forgejo answers one for a renamed repository, and a DELETE that arrived there
+    // as a GET would report a success that never happened.
+    let as_get = match status {
+        StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND => req.method == Method::POST,
+        StatusCode::SEE_OTHER => req.method != Method::HEAD,
+        StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => false,
+        _ => return Ok(None),
+    };
+    let Ok(current) = reqwest::Url::parse(&req.url) else { return Ok(None) };
+    let Some(next) = location
+        .and_then(|v| v.to_str().ok())
+        .and_then(|l| current.join(l).ok())
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+    else {
+        return Ok(None);
+    };
+    if tls == TlsPolicy::AcceptInvalidCerts && !may_follow(start, &next) {
+        return Err(Error::new(ErrorKind::InsecureRedirectRefused {
+            from: origin_of(start),
+            to: origin_of(&next),
+        }));
     }
+
+    let (method, body) =
+        if as_get { (Method::GET, OutBody::Empty) } else { (req.method.clone(), req.body.clone()) };
+    // The bytes are gone: the redirect itself is all there is to report.
+    if !body.is_replayable() {
+        return Ok(None);
+    }
+
+    let on = req.instance.clone().unwrap_or_else(|| InstanceRoot::of_origin(&current));
+    let (headers, instance) = match on.follow(&next) {
+        Some(on) => (req.headers.clone(), on),
+        None if !matches!(body, OutBody::Empty) => {
+            return Err(Error::new(ErrorKind::RedirectedBodyRefused {
+                from: redact::url(&req.url).into_owned(),
+                to: redact::url(next.as_str()).into_owned(),
+            }));
+        }
+        // What to keep is listed, not what to drop: a header nobody thought of stays here. Once
+        // out, nothing comes back, even if the chain returns.
+        None => {
+            let accept = req.headers.get(http::header::ACCEPT).cloned();
+            let headers = accept.into_iter().map(|v| (http::header::ACCEPT, v)).collect();
+            (headers, InstanceRoot::of_origin(&next))
+        }
+    };
+    Ok(Some(HttpRequest {
+        method,
+        url: next.into(),
+        headers,
+        body,
+        timeout: req.timeout,
+        instance: Some(instance),
+    }))
 }
 
-/// Whether a redirect from `start` to `next` stays on the instance: the same origin, or the
-/// same host moving from `http` to `https` — on the default https port, or on the port it was
-/// already on. Any other port on that host is another service.
+/// Whether a redirect from `start` to `next` stays on the host whose certificate is not checked:
+/// the same origin, or the same host moving from `http` to `https`.
 fn may_follow(start: &reqwest::Url, next: &reqwest::Url) -> bool {
-    let upgrade = start.scheme() == "http"
-        && next.scheme() == "https"
-        && start.host_str() == next.host_str()
-        && (next.port_or_known_default() == Some(443) || next.port() == start.port());
-    origin_of(start) == origin_of(next) || upgrade
+    origin_of(start) == origin_of(next) || is_upgrade(start, next)
 }
-
-/// `scheme://host:port`, with the port made explicit so `https://h` and `https://h:443` agree.
-fn origin_of(url: &reqwest::Url) -> String {
-    format!(
-        "{}://{}:{}",
-        url.scheme(),
-        url.host_str().unwrap_or_default(),
-        url.port_or_known_default().unwrap_or_default()
-    )
-}
-
-/// A redirect refused by [`redirect_policy`]; found again in the error chain by
-/// [`classify_reqwest`], which turns it into [`ErrorKind::InsecureRedirectRefused`].
-#[derive(Debug)]
-struct CrossOriginRedirect {
-    from: String,
-    to: String,
-}
-
-impl fmt::Display for CrossOriginRedirect {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "refused a redirect from {} to {} with certificate checks off",
-            self.from, self.to
-        )
-    }
-}
-
-impl std::error::Error for CrossOriginRedirect {}
 
 impl Transport for ReqwestTransport {
     fn execute(&self, req: HttpRequest) -> BoxFuture<'_, Result<Response>> {
         Box::pin(async move {
-            let host = host_of(&req.url);
-            let scheme = scheme_of(&req.url);
-            let mut rb = self.inner.request(req.method.clone(), &req.url).headers(req.headers);
-            if let Some(t) = req.timeout {
-                rb = rb.timeout(t);
+            let Some(tls) = self.follow else { return self.send(req).await };
+            // An unusable URL is reqwest's to report.
+            let Ok(start) = reqwest::Url::parse(&req.url) else { return self.send(req).await };
+            let deadline = req.timeout.map(|t| std::time::Instant::now() + t);
+            let mut req = req;
+            for _ in 0..=MAX_REDIRECTS {
+                req.timeout =
+                    deadline.map(|d| d.saturating_duration_since(std::time::Instant::now()));
+                let resp = self.send(req.clone()).await?;
+                let location = resp.headers.get(http::header::LOCATION);
+                match next_hop(&req, &start, resp.status, location, tls)? {
+                    Some(next) => req = next,
+                    None => return Ok(resp),
+                }
             }
-            rb = match req.body {
-                OutBody::Empty => rb,
-                OutBody::Bytes { mime, data } => {
-                    rb.header(http::header::CONTENT_TYPE, mime).body(data)
-                }
-                OutBody::Stream { mime, src, progress } => {
-                    let (stream, len) = multipart::source_stream(&src, &progress).await?;
-                    let mut rb = rb.header(http::header::CONTENT_TYPE, mime);
-                    if let Some(n) = len {
-                        rb = rb.header(http::header::CONTENT_LENGTH, n);
-                    }
-                    rb.body(reqwest::Body::wrap_stream(stream))
-                }
-                OutBody::Multipart { parts, progress } => {
-                    rb.multipart(multipart::build_form(&parts, &progress).await?)
-                }
-            };
-
-            let resp = rb.send().await.map_err(|e| classify_reqwest(&e, &host, &scheme))?;
-            let status = resp.status();
-            let headers = resp.headers().clone();
-            // `bytes_stream` keeps large downloads out of RAM. A mid-body failure becomes a
-            // `Timeout { phase: Body }` rather than a connect error, which matters because the
-            // retry policy treats them differently: bytes already delivered means the request
-            // *was* processed.
-            let body =
-                resp.bytes_stream().map_err(move |e| classify_reqwest_body(&e, &host)).boxed();
-            Ok(Response::new(status, headers, body))
+            let (host, port) = split_port(&host_of(&req.url));
+            Err(Error::new(ErrorKind::Connect {
+                host,
+                port,
+                cause: format!("more than {MAX_REDIRECTS} redirects"),
+                looks_like_plaintext: false,
+                scheme: scheme_of(&req.url),
+            }))
         })
     }
 
@@ -439,17 +486,6 @@ fn host_of(url: &str) -> String {
 /// a user behind a corporate CA "connection failed", which sends them to debug their network
 /// instead of their trust store.
 fn classify_reqwest(e: &reqwest::Error, host: &str, scheme: &str) -> Error {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(e);
-    while let Some(err) = source {
-        if let Some(refused) = err.downcast_ref::<CrossOriginRedirect>() {
-            return Error::new(ErrorKind::InsecureRedirectRefused {
-                from: refused.from.clone(),
-                to: refused.to.clone(),
-            });
-        }
-        source = err.source();
-    }
-
     let chain = error_chain(e);
     let lower = chain.to_ascii_lowercase();
 
@@ -950,6 +986,7 @@ mod tests {
             headers: HeaderMap::new(),
             body: OutBody::Empty,
             timeout: None,
+            instance: None,
         }
     }
 
@@ -1015,6 +1052,7 @@ mod tests {
                 data: Bytes::from_static(b"{}"),
             },
             timeout: None,
+            instance: None,
         };
         let d = format!("{req:?}");
         assert!(!d.contains("s3cret"), "{d}");
