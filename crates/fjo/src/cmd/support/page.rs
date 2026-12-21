@@ -155,8 +155,10 @@ impl Window {
     /// `fetch` is that method, given `page` and `limit`, and returns the page's items with the
     /// collection's size if the envelope holds one. Also returns that size.
     ///
-    /// The stopping rules are [`Paginator`]'s. A page shorter than was asked for also ends the
-    /// walk when the instance has said what it allows, which saves a request for an empty page.
+    /// The stopping rules are [`Paginator`]'s. A page shorter than was asked for is not one of
+    /// them, whatever the instance says it allows: an endpoint may have a page size of its own, as
+    /// wiki revisions do (`[git] COMMITS_RANGE_SIZE`), and the rest of the list would be lost. A
+    /// collection of one page whose envelope has no total costs a second request instead.
     pub async fn pages<T, F, Fut>(self, client: &Client, fetch: F) -> Result<(Vec<T>, Option<u64>)>
     where
         T: PartialEq,
@@ -189,10 +191,8 @@ impl Window {
                 PageInfo { links: Default::default(), total_count: total, returned: found.len() };
             before = items.len();
             items.extend(found);
-            let short = allowed.is_some() && per_page.is_some_and(|n| info.returned < n);
             match paginator.advance(&info)? {
                 Next::Stop(_) => break,
-                Next::Url(_) | Next::Page(_) if short => break,
                 Next::Url(_) | Next::Page(_) => page += 1,
             }
         }

@@ -20,6 +20,10 @@ use crate::runtime::testing::{self, Seam};
 const TOTAL: usize = 7;
 /// The most the server answers at once.
 const SERVER_PAGE: usize = 2;
+/// The most it says it answers at once. Not the same, because some of Forgejo's endpoints have a
+/// page size of their own (wiki revisions go by `[git] COMMITS_RANGE_SIZE`): a page shorter than
+/// this one is not the last.
+const ADVERTISED_PAGE: usize = 3;
 
 /// Read-only leaves that show one thing, or a fixed summary, and so have no pages.
 const NOT_LISTS: &[(&str, &str)] = &[
@@ -296,7 +300,7 @@ fn server(l: &'static List) -> FakeTransport {
             Canned::json(
                 200,
                 format!(
-                    r#"{{"max_response_items":{SERVER_PAGE},"default_paging_num":{SERVER_PAGE}}}"#
+                    r#"{{"max_response_items":{ADVERTISED_PAGE},"default_paging_num":{SERVER_PAGE}}}"#
                 ),
             ),
         );

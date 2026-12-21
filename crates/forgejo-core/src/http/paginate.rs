@@ -33,7 +33,7 @@
 //! terminate when ANY of:
 //!   a. a Link header WAS present but has no rel="next"                (authoritative)
 //!   b. returned == 0                                                  (always safe)
-//!   c. no Link header at all AND returned < OBSERVED first-page size
+//!   c. neither a Link header nor a total AND returned < OBSERVED first-page size
 //!   d. total_count known AND cumulative >= total_count
 //!   e. cumulative >= the user's --limit N
 //! follow Link rel="next" verbatim when present; else increment `page`
@@ -204,7 +204,8 @@ pub enum StopReason {
     LinkExhausted,
     /// Rule (b): the page was empty.
     EmptyPage,
-    /// Rule (c): no `Link` header, and this page was shorter than the observed first page.
+    /// Rule (c): no `Link` header or total, and this page was shorter than the observed first
+    /// page.
     ShortPageWithoutLink,
     /// Rule (d): `x-total-count` says we have them all.
     TotalReached,
@@ -218,7 +219,7 @@ impl fmt::Display for StopReason {
             StopReason::LinkExhausted => "the Link header offered no next page",
             StopReason::EmptyPage => "the page was empty",
             StopReason::ShortPageWithoutLink => {
-                "no Link header, and the page was shorter than the first page"
+                "no Link header or total, and the page was shorter than the first page"
             }
             StopReason::TotalReached => "x-total-count was reached",
             StopReason::UserLimit => "the requested limit was reached",
@@ -355,8 +356,13 @@ impl Paginator {
         }
         // (c) No Link header at all. Compare against the OBSERVED first-page size — never the
         //     limit we requested, because the server silently clamps that to
-        //     max_response_items and a clamped page would look like the last one.
-        if !info.links.present && observed_first.is_some_and(|first| info.returned < first) {
+        //     max_response_items and a clamped page would look like the last one. A total that is
+        //     not reached yet outranks this: some endpoints drop entries from a page after
+        //     cutting it (a wiki's list of pages skips directories).
+        if self.total_count.is_none()
+            && !info.links.present
+            && observed_first.is_some_and(|first| info.returned < first)
+        {
             return Ok(Next::Stop(StopReason::ShortPageWithoutLink));
         }
 
@@ -510,6 +516,19 @@ mod tests {
             Next::Stop(StopReason::ShortPageWithoutLink)
         );
         assert_eq!(p.cumulative, 117);
+    }
+
+    /// Bug this prevents: a wiki with a directory in it losing every page after the first listing
+    /// page that held one. Forgejo cuts the page first and skips the directory second, so a short
+    /// page in the middle is normal there, and the total says there is more.
+    #[test]
+    fn rule_c_gives_way_to_a_total_that_is_not_reached() {
+        let mut p = Paginator::new(None);
+        assert_eq!(p.advance(&info(30, None, Some(90))).unwrap(), Next::Page(2));
+        assert_eq!(p.advance(&info(29, None, Some(90))).unwrap(), Next::Page(3));
+        assert_eq!(p.advance(&info(30, None, Some(90))).unwrap(), Next::Page(4));
+        // One short of the total for good: the empty page ends it.
+        assert_eq!(p.advance(&info(0, None, Some(90))).unwrap(), Next::Stop(StopReason::EmptyPage));
     }
 
     #[test]
