@@ -192,7 +192,7 @@ Layer 3 has since caught up, and the shape of what it added is the argument for 
 ```bash
 fjo git-hook list                            # which hooks are active, in the current repo
 fjo git-hook view pre-receive > hook.sh      # the script, verbatim — a table would flatten it
-fjo git-hook edit pre-receive -F hook.sh     # or -F - for stdin, or -e for $EDITOR
+fjo git-hook edit pre-receive -F hook.sh     # or -F - for stdin, or -e for the editor
 fjo git-hook disable pre-receive
 ```
 
