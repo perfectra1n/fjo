@@ -19,7 +19,15 @@ pub struct GitCli {
     /// The instance roots git skips certificate checks for under `--insecure-skip-tls-verify`;
     /// empty verifies everything. See [`TrustedRoots`].
     trusted: TrustedRoots,
+    /// Whether git, and the ssh and askpass programs it runs, may ask for a password.
+    silent: bool,
+    /// Whether the user has configured an ssh command of their own, asked of git at most once.
+    custom_ssh: std::sync::OnceLock<bool>,
 }
+
+/// The git subcommands that may talk to a remote, and so may authenticate.
+const NETWORK_COMMANDS: &[&str] =
+    &["clone", "fetch", "ls-remote", "pull", "push", "remote", "submodule"];
 
 impl GitCli {
     pub fn new() -> Self {
@@ -28,7 +36,7 @@ impl GitCli {
 
     /// Runs in `dir` instead of the current directory.
     pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
-        Self { cwd: Some(dir.into()), trusted: TrustedRoots::default() }
+        Self { cwd: Some(dir.into()), ..Self::default() }
     }
 
     /// Run every command under `trusted`: each git process carries
@@ -37,6 +45,17 @@ impl GitCli {
     /// file.
     pub fn with_trusted_roots(mut self, trusted: TrustedRoots) -> Self {
         self.trusted = trusted;
+        self
+    }
+
+    /// Never let git ask for a password or a passphrase.
+    ///
+    /// git does not ask on stdin, which is closed to it here: it opens `/dev/tty`, or runs an
+    /// askpass program, so a command that promised not to prompt would still hang on one. With
+    /// this it fails instead. Credential helpers still run — fjo's own among them — since they
+    /// answer without asking.
+    pub fn without_prompts(mut self, silent: bool) -> Self {
+        self.silent = silent;
         self
     }
 
@@ -58,7 +77,40 @@ impl GitCli {
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_PAGER", "cat")
             .stdin(Stdio::null());
+        if self.silent {
+            self.silence(&mut cmd, argv);
+        }
         cmd
+    }
+
+    fn silence(&self, cmd: &mut Command, argv: &[OsString]) {
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
+            // Set and empty: git then runs no askpass program at all. Unset, it would go on to
+            // `core.askPass` and `SSH_ASKPASS`.
+            .env("GIT_ASKPASS", "")
+            // For ssh, which has a passphrase dialog of its own, and Git Credential Manager.
+            .env_remove("SSH_ASKPASS")
+            .env("SSH_ASKPASS_REQUIRE", "never")
+            .env("GCM_INTERACTIVE", "never");
+        // ssh asks on the terminal unless it is told not to. Only the plain `ssh` git would have
+        // run is told: a command the user chose may be a wrapper, or not OpenSSH at all.
+        let networked = argv.iter().any(|a| NETWORK_COMMANDS.iter().any(|n| a == n));
+        if networked && !self.has_custom_ssh(argv) {
+            cmd.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
+        }
+    }
+
+    /// Whether git would run an ssh command the user chose: `GIT_SSH_COMMAND`, `GIT_SSH`, or
+    /// `core.sshCommand` from the configuration or from this very command line.
+    fn has_custom_ssh(&self, argv: &[OsString]) -> bool {
+        let given = argv
+            .iter()
+            .any(|a| a.to_string_lossy().to_ascii_lowercase().contains("core.sshcommand"));
+        given
+            || *self.custom_ssh.get_or_init(|| {
+                ["GIT_SSH_COMMAND", "GIT_SSH"].iter().any(|v| std::env::var_os(v).is_some())
+                    || self.config_get("core.sshCommand").ok().flatten().is_some()
+            })
     }
 }
 
@@ -312,5 +364,106 @@ mod tests {
         assert!(unverified(&on, &["ls-remote", "./missing"]));
         assert!(!unverified(&on, &["rev-parse", "missing"]), "no remote involved");
         assert!(!unverified(&GitCli::in_dir(dir.path()), &["ls-remote", "./missing"]));
+    }
+
+    /// What a git child process would see: `alias.x='!env'` prints the environment git itself was
+    /// given and passes on to ssh, askpass and the credential helpers.
+    #[cfg(unix)]
+    fn environment(git: &GitCli, extra: &[&str]) -> BTreeMap<String, String> {
+        let mut argv = vec!["-c", "alias.show-env=!env"];
+        argv.extend(extra);
+        // A word the network check looks for, as an unused positional of the alias's `env`.
+        argv.extend(["show-env", "-u", "push"]);
+        let out = git.try_run(&argv).unwrap();
+        assert!(out.ok, "{}", out.stderr);
+        out.stdout
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect()
+    }
+
+    /// Bug this prevents: `fjo repo clone --no-input` hanging on git's own `Username for
+    /// 'https://…':`, which git asks on /dev/tty however closed its stdin is.
+    #[cfg(unix)]
+    #[test]
+    fn without_prompts_git_and_what_it_runs_are_told_not_to_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let silent = || GitCli::in_dir(dir.path()).without_prompts(true);
+        let env = environment(&silent(), &[]);
+        assert_eq!(env.get("GIT_TERMINAL_PROMPT").map(String::as_str), Some("0"));
+        assert_eq!(env.get("GIT_ASKPASS").map(String::as_str), Some(""), "set, and empty");
+        assert_eq!(env.get("SSH_ASKPASS"), None);
+        assert_eq!(env.get("SSH_ASKPASS_REQUIRE").map(String::as_str), Some("never"));
+
+        let asks = environment(&GitCli::in_dir(dir.path()), &[]);
+        assert_eq!(
+            asks.get("GIT_TERMINAL_PROMPT"),
+            std::env::var("GIT_TERMINAL_PROMPT").ok().as_ref()
+        );
+
+        // The user's own ssh command is left alone, wherever it is set.
+        let own = ["-c", "core.sshCommand=my-ssh"];
+        let batch = Some("ssh -oBatchMode=yes".to_owned());
+        assert_ne!(environment(&silent(), &own).get("GIT_SSH_COMMAND").cloned(), batch);
+        assert!(silent().try_run(&["init", "-q"]).unwrap().ok);
+        silent().config_set_local("core.sshCommand", "my-ssh").unwrap();
+        assert_ne!(environment(&silent(), &[]).get("GIT_SSH_COMMAND").cloned(), batch);
+        silent().config_unset_local("core.sshCommand").unwrap();
+        // Only when this process has neither variable is the plain `ssh` git's choice.
+        if std::env::var_os("GIT_SSH_COMMAND").is_none()
+            && std::env::var_os("GIT_SSH").is_none()
+            && silent().config_get("core.sshCommand").unwrap().is_none()
+        {
+            assert_eq!(environment(&silent(), &[]).get("GIT_SSH_COMMAND").cloned(), batch);
+        }
+    }
+
+    /// Silencing the prompts must not silence the credential helper `auth setup-git` installs:
+    /// git still runs it and sends what it answers, and without one it fails instead of asking.
+    #[cfg(unix)]
+    #[test]
+    fn without_prompts_a_credential_helper_still_answers() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/o/r.git", server.local_addr().unwrap());
+        // Asks for a password until it gets one, then says there is no such repository.
+        let answers = std::thread::spawn(move || {
+            for stream in server.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let request = String::from_utf8_lossy(&request).into_owned();
+                let authorized = request.to_lowercase().contains("authorization: basic");
+                let reply = if authorized {
+                    "HTTP/1.1 404 Not Found\r\n"
+                } else {
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"t\"\r\n"
+                };
+                let _ = write!(stream, "{reply}Content-Length: 0\r\nConnection: close\r\n\r\n");
+                if authorized {
+                    return request;
+                }
+            }
+            String::new()
+        });
+        let git = GitCli::new().without_prompts(true);
+        let no_helper = git.try_run(&["-c", "credential.helper=", "ls-remote", &url]).unwrap();
+        assert!(!no_helper.ok);
+        assert!(no_helper.stderr.contains("terminal prompts disabled"), "{}", no_helper.stderr);
+
+        let helper = "credential.helper=!f() { echo username=u; echo password=p; }; f";
+        let out =
+            git.try_run(&["-c", "credential.helper=", "-c", helper, "ls-remote", &url]).unwrap();
+        assert!(!out.ok, "the server says 404 in the end");
+        // `u:p` in base64.
+        assert!(answers.join().unwrap().contains("Basic dTpw"), "{}", out.stderr);
     }
 }

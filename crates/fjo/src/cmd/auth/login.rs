@@ -93,6 +93,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // or an unusable host is a usage error rather than a confusing 401.
     let mut setup = Setup::load()?;
     let term = Term::detect();
+    // `FJO_PROMPT_DISABLED` alone does not refuse it: that switches off fjo's questions, and here
+    // the browser asks, within `--timeout`. `--no-input` promises that nobody is needed.
+    if args.web && crate::session::no_input() {
+        return Err(support::usage(
+            "--web needs you to authorize fjo in a browser, and --no-input was given; create a \
+             token in the web UI and pipe it in with `fjo auth login --with-token` instead",
+        ));
+    }
     let interactive = support::interact::may_prompt_for(&setup.config, globals.host.as_deref());
 
     let host_input = match globals.host.clone() {

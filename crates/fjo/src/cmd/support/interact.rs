@@ -98,14 +98,32 @@ pub enum Asking {
 pub fn refusal(asking: Asking, config_disabled: bool) -> Option<Why> {
     if crate::session::previews_writes() {
         Some(Why::DryRun)
-    } else if crate::session::no_input() {
+    } else if let Some(why) = switched_off(config_disabled) {
+        Some(why)
+    } else if asking == Asking::Question && !streams_are_terminals() {
+        Some(Why::NotATerminal)
+    } else {
+        None
+    }
+}
+
+/// Whether git may ask for a password or a passphrase, which it does on `/dev/tty` rather than
+/// through fjo: not once prompting has been switched off (`--no-input`, `FJO_PROMPT_DISABLED`,
+/// `prompt = "disabled"`), and not in a dry run. A redirected stdin or stdout does not stop it, as
+/// it does not stop git itself.
+pub fn git_may_prompt(config_disabled: bool) -> bool {
+    crate::session::dry_run().is_none() && switched_off(config_disabled).is_none()
+}
+
+/// Why prompting has been switched off, if it has: `--no-input`, `FJO_PROMPT_DISABLED`, or the
+/// host's `prompt = "disabled"`. Not whether a question could be asked; see [`refusal`].
+pub fn switched_off(config_disabled: bool) -> Option<Why> {
+    if crate::session::no_input() {
         Some(Why::NoInput)
     } else if prompting_disabled() {
         Some(Why::Env)
     } else if config_disabled {
         Some(Why::Config)
-    } else if asking == Asking::Question && !streams_are_terminals() {
-        Some(Why::NotATerminal)
     } else {
         None
     }
@@ -579,10 +597,21 @@ pub enum Piped {
 /// The first line piped into stdin, without its line ending; a usage error saying `missing`
 /// when stdin is a terminal.
 fn piped_line(missing: &str) -> Result<String> {
-    if std::io::stdin().is_terminal() {
-        return Err(usage(missing));
-    }
-    first_line(&mut std::io::stdin().lock())
+    first_line(&mut piped_input().ok_or_else(|| usage(missing))?)
+}
+
+/// What is piped into this process, or `None` when stdin is a terminal and nothing is.
+#[cfg(not(test))]
+fn piped_input() -> Option<impl std::io::BufRead> {
+    let stdin = std::io::stdin();
+    (!stdin.is_terminal()).then(|| stdin.lock())
+}
+
+/// In a unit test, what the test pipes in ([`tests::PIPED`]), nothing by default: never the test
+/// runner's own stdin, which may be an open pipe that never ends, or somebody's terminal.
+#[cfg(test)]
+fn piped_input() -> Option<impl std::io::BufRead> {
+    tests::PIPED.with(|piped| piped.take()).map(std::io::Cursor::new)
 }
 
 /// The first line of `input`, every trailing `\r` and `\n` removed.
@@ -595,11 +624,9 @@ fn first_line(input: &mut impl std::io::BufRead) -> Result<String> {
 /// Everything piped into stdin, or a usage error saying `missing` when stdin is a terminal (so
 /// nobody is left waiting on a read that only Ctrl-D would end).
 pub fn piped_stdin(missing: &str) -> Result<String> {
-    if std::io::stdin().is_terminal() {
-        return Err(usage(missing));
-    }
+    let mut input = piped_input().ok_or_else(|| usage(missing))?;
     let mut buf = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)
+    std::io::Read::read_to_end(&mut input, &mut buf)
         .map_err(|e| usage(format!("could not read stdin: {e}")))?;
     String::from_utf8(buf).map_err(|_| usage("stdin is not UTF-8 text"))
 }
@@ -613,6 +640,12 @@ pub fn strip_one_newline(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// What [`piped_input`] reads in this test; `None` is a terminal.
+        pub(super) static PIPED: std::cell::RefCell<Option<String>> =
+            const { std::cell::RefCell::new(None) };
+    }
 
     /// Bug this prevents: hanging on a confirmation prompt in CI. With nobody to ask, the
     /// refusal has to name `--yes` rather than wait for a keystroke nobody will type.
@@ -886,27 +919,47 @@ mod tests {
     }
 
     /// Bug this prevents: `--no-input` or `--dry-run` making a command that needs a secret read
-    /// a terminal's stdin to EOF, which looks like a hang. Under `cargo nextest` stdin is not a
-    /// terminal, so this checks the prompt is never shown and an empty pipe is a usage error
-    /// naming the way to supply the value.
+    /// a terminal's stdin to EOF, which looks like a hang. The prompt is never shown; a terminal
+    /// and an empty pipe are both a usage error naming the way to supply the value.
     #[test]
     fn a_missing_secret_with_no_prompt_is_read_from_a_pipe_or_refused() {
         crate::session::begin(&crate::global::GlobalOpts { no_input: true, ..Default::default() });
-        let e = secret_or_stdin(
-            true,
-            Needed::Flag("--password"),
-            "Password",
-            "pass --password or pipe it",
-            Piped::Line,
-        )
-        .unwrap_err();
-        assert!(e.to_string().contains("pass --password or pipe it"), "{e}");
+        let read = |stdin: Option<&str>, piped: Piped| {
+            PIPED.with(|p| p.replace(stdin.map(str::to_owned)));
+            let missing = "pass --password or pipe it";
+            secret_or_stdin(true, Needed::Flag("--password"), "Password", missing, piped)
+        };
+        for stdin in [None, Some("")] {
+            for piped in [Piped::Line, Piped::Whole] {
+                let e = read(stdin, piped).unwrap_err();
+                assert!(e.to_string().contains("pass --password or pipe it"), "{e}");
+            }
+        }
+        assert_eq!(read(Some("hunter2\nmore\n"), Piped::Line).unwrap(), "hunter2");
+        assert_eq!(read(Some("a\nkey\n"), Piped::Whole).unwrap(), "a\nkey");
         crate::session::begin(&crate::global::GlobalOpts::default());
         assert_eq!(strip_one_newline("hunter2\r\n"), "hunter2");
         // A password is one line: what follows it, and any line ending, is not the password.
         let mut piped = std::io::Cursor::new("hunter2\r\n\nnext input\n");
         assert_eq!(first_line(&mut piped).unwrap(), "hunter2");
         assert_eq!(strip_one_newline("a\n\n"), "a\n");
+    }
+
+    /// git may not ask in any dry run, a read's included, nor once prompting is switched off.
+    #[test]
+    fn git_asks_only_where_fjo_could() {
+        use crate::global::GlobalOpts;
+        let after = |globals: GlobalOpts, config_disabled: bool| {
+            crate::session::begin(&globals);
+            let may = git_may_prompt(config_disabled);
+            crate::session::begin(&GlobalOpts::default());
+            may
+        };
+        assert_eq!(after(GlobalOpts::default(), false), !prompting_disabled());
+        assert!(!after(GlobalOpts::default(), true));
+        assert!(!after(GlobalOpts { no_input: true, ..GlobalOpts::default() }, false));
+        let effect = crate::global::Effect::ReadOnly;
+        assert!(!after(GlobalOpts { dry_run: true, effect, ..GlobalOpts::default() }, false));
     }
 
     /// `--no-input` and `--dry-run` turn prompting off with a reason a refusal can quote, and a
