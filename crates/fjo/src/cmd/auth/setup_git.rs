@@ -8,6 +8,7 @@ use std::io::Write;
 use std::process::Command;
 
 use clap::Args as ClapArgs;
+use forgejo_core::config::{HostEntry, Hosts};
 use forgejo_core::dry_run::{Withheld, WithheldCommand};
 use forgejo_core::error::Result;
 
@@ -66,14 +67,11 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
         ],
     ];
 
-    // A subpath install shares its authority with anything else behind the same proxy, and git
-    // only sends the path to a helper when asked to. Without this, two Forgejo instances at
-    // example.org/a and example.org/b are indistinguishable to the helper.
-    if !key.subpath().is_empty() {
+    for url in needing_the_path(&setup.hosts, entry) {
         steps.push(vec![
             "config".to_owned(),
             "--global".to_owned(),
-            format!("credential.{}.useHttpPath", entry.url.trim_end_matches('/')),
+            format!("credential.{}.useHttpPath", url.trim_end_matches('/')),
             "true".to_owned(),
         ]);
     }
@@ -100,6 +98,22 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     writeln!(out, "Helper: {helper}")?;
     out.flush()?;
     Ok(())
+}
+
+/// The instances git has to send a repository's path about when it uses `entry`.
+///
+/// A subpath install shares its authority with anything else behind the same proxy, and git only
+/// sends the path to a helper when asked to. Without it, instances at `example.org/a` and
+/// `example.org/b` are indistinguishable to the helper, which then answers nothing. The one at
+/// the root needs it as much as the others once there are others, whichever was set up first.
+fn needing_the_path<'a>(hosts: &'a Hosts, entry: &'a HostEntry) -> Vec<&'a str> {
+    let mut sharing = hosts.hosts().iter().filter(|h| h.name.authority() == entry.name.authority());
+    let is_root = |h: &HostEntry| h.name.subpath().is_empty();
+    if is_root(entry) {
+        return if sharing.count() > 1 { vec![&entry.url] } else { Vec::new() };
+    }
+    let root = sharing.find(|h| is_root(h));
+    [Some(entry), root].into_iter().flatten().map(|h| h.url.as_str()).collect()
 }
 
 /// The value git stores, e.g. `!/usr/local/bin/fjo auth git-credential`.

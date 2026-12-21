@@ -493,9 +493,84 @@ fn a_stored_token_is_for_its_own_scheme_port_and_path() {
         ("protocol=https\nhost=sub.test\npath=forgejo/../other/o/r.git", None),
         ("protocol=https\nhost=sub.test\npath=forgejo/%2E%2e/other/o/r.git", None),
         ("protocol=https\nhost=sub.test\npath=other/o/r.git", None),
+        // `host` is a host and a port. One with a path in it names an instance git did not.
+        ("protocol=https\nhost=sub.test/forgejo", None),
+        ("protocol=https\nhost=tls.test/", None),
+        ("protocol=https\nhost=tls.test?.evil.test", None),
+        ("protocol=https\nhost=tls.test#.evil.test", None),
+        ("protocol=https\nhost=evil.test@tls.test", None),
+        ("protocol=https\nhost=tls.test\\.evil.test", None),
+        // An instance fjo does not know, below one it does.
+        ("protocol=https\nhost=tls.test\npath=o/r.git", Some("tls-t")),
+        ("protocol=https\nhost=tls.test\npath=o/r.git/info/lfs", Some("tls-t")),
+        ("protocol=https\nhost=tls.test\npath=forgejo/o/r.git", None),
     ] {
         assert_eq!(answer(request).as_deref(), token, "{request}");
     }
+}
+
+/// Bug this prevents: of two instances behind one address, the one at the root answering for the
+/// other. git leaves the path out unless `setup-git` asked for it, on the root one as well.
+#[test]
+fn instances_that_share_an_address_are_told_apart_by_the_path_or_not_at_all() {
+    let dir = tmp();
+    let host = |name: &str, token: &str| {
+        format!(
+            "[[hosts]]\nname = \"{name}\"\nurl = \"https://{name}\"\nactive_login = \"me\"\n\
+             [[hosts.logins]]\nuser = \"me\"\ntoken = \"{token}\"\n"
+        )
+    };
+    let hosts = host("h.test", "root-t") + &host("h.test/f1", "f1-t") + &host("one.test", "one-t");
+    std::fs::write(dir.path().join("hosts.toml"), hosts).expect("write hosts.toml");
+    let fjo = || {
+        let mut c = cmd(dir.path());
+        c.env("FJO_CREDENTIAL_STORE", "file");
+        c
+    };
+    let without = fjo()
+        .args(["auth", "git-credential", "get"])
+        .write_stdin("protocol=https\nhost=h.test\n\n")
+        .output()
+        .expect("runs");
+    assert!(without.status.success() && without.stdout.is_empty(), "{without:?}");
+    let said = String::from_utf8_lossy(&without.stderr).into_owned();
+    let hint = said.lines().filter(|l| l.contains("setup-git"));
+    assert_eq!(hint.count(), 1, "{said}");
+
+    // git itself, configured in either order, asks in a way that is answered.
+    for order in [["h.test", "h.test/f1"], ["h.test/f1", "h.test"], ["h.test/f1", "h.test/f1"]] {
+        let home = tmp();
+        let config = home.path().join("gitconfig");
+        for host in order {
+            fjo()
+                .env("GIT_CONFIG_GLOBAL", &config)
+                .args(["auth", "setup-git", "--host", host])
+                .assert()
+                .success();
+        }
+        for (path, token) in [("o/r.git", "root-t"), ("f1/o/r.git", "f1-t")] {
+            let mut git = Command::new("git");
+            git.env("GIT_CONFIG_GLOBAL", &config).env("GIT_CONFIG_NOSYSTEM", "1");
+            git.env("GIT_TERMINAL_PROMPT", "0").env("FJO_CONFIG_DIR", dir.path());
+            git.env("FJO_CREDENTIAL_STORE", "file").current_dir(home.path());
+            let out = git
+                .args(["credential", "fill"])
+                .write_stdin(format!("url=https://h.test/{path}\n\n"))
+                .output()
+                .expect("git runs");
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            // The root's own helper is only there once it was set up.
+            let set_up = path.starts_with("f1") || order.contains(&"h.test");
+            let answered = said.contains(&format!("password={token}\n"));
+            assert_eq!(answered, set_up, "{order:?} {path}: {out:?}");
+        }
+    }
+    // One instance on an address needs no path.
+    fjo()
+        .args(["auth", "setup-git", "--host", "one.test", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(contains("useHttpPath").not());
 }
 
 /// Bug this prevents: a typo in `FJ_FALLBACK_HOST` silently leaving no host at all.
