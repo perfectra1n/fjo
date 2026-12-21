@@ -15,14 +15,19 @@
 pub mod ops;
 pub mod parse;
 
+use std::io::Write as _;
+
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 
 use forgejo_core::error::{Error, ErrorKind, Result};
 
 pub use parse::{Board, Card, Column, ProjectRef, parse_board, parse_index, parse_issue_id};
 
+use crate::cmd::support::machine::{self, Triad};
+use crate::cmd::support::{self, Window};
 use crate::global::GlobalOpts;
 use crate::output::Table;
+use crate::output::project::{FieldKind, FieldSpec};
 use crate::runtime::Runtime;
 use ops::Scope;
 
@@ -308,19 +313,54 @@ pub struct CardMoveArgs {
     pub scope: ScopeArgs,
 }
 
+/// The `--json` fields of `project list`: [`ProjectRef`]'s keys.
+///
+/// Declared here because the boards are read out of web pages, so there is no API operation to
+/// take names from. A test holds both tables to what the types serialise.
+pub const LIST_FIELDS: &[FieldSpec] = &[
+    FieldSpec { name: "id", kind: FieldKind::Int, doc: "the board's id, as in its URL" },
+    FieldSpec { name: "title", kind: FieldKind::Str, doc: "the board's title" },
+    FieldSpec { name: "closed", kind: FieldKind::Bool, doc: "whether the board is closed" },
+];
+
+/// The `--json` fields of `project view`: [`Board`]'s keys.
+pub const BOARD_FIELDS: &[FieldSpec] = &[
+    FieldSpec { name: "id", kind: FieldKind::Int, doc: "the board's id, as in its URL" },
+    FieldSpec { name: "title", kind: FieldKind::Str, doc: "the board's title" },
+    FieldSpec {
+        name: "columns",
+        kind: FieldKind::Array(&FieldKind::Json),
+        doc: "the columns in order, each with its id, title, color, sorting, default and cards",
+    },
+];
+
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    // The output flags are checked before anything is sent: several of these commands write and
-    // then print what they wrote, and a bare `--csv` refused after the write would be a change
-    // made by a command that then exits 2.
-    crate::cmd::support::machine::Triad::untabled(globals)?;
+    // The output flags are checked before anything is sent, and a bare `--json` is answered
+    // here: listing fields needs neither a session nor a network.
+    let triad = match &args.cmd {
+        Cmd::List(_) => Triad::for_local_table(globals, LIST_FIELDS)?,
+        Cmd::View(_) => Triad::for_local_table(globals, BOARD_FIELDS)?,
+        Cmd::Create(_)
+        | Cmd::Close(_)
+        | Cmd::Reopen(_)
+        | Cmd::Delete(_)
+        | Cmd::Column(_)
+        | Cmd::Card(_) => Some(Triad::untabled(globals)?),
+    };
+    let Some(triad) = triad else { return Ok(()) };
     let mut rt = Runtime::new(globals)?;
-    crate::runtime::block_on(dispatch(&mut rt, globals, args))
+    crate::runtime::block_on(dispatch(&mut rt, globals, &triad, args))
 }
 
-async fn dispatch(rt: &mut Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> {
+async fn dispatch(
+    rt: &mut Runtime,
+    globals: &GlobalOpts,
+    triad: &Triad,
+    args: &Args,
+) -> Result<()> {
     match &args.cmd {
-        Cmd::List(a) => cmd_list(rt, globals, a).await,
-        Cmd::View(a) => cmd_view(rt, globals, a).await,
+        Cmd::List(a) => cmd_list(rt, globals, triad, a).await,
+        Cmd::View(a) => cmd_view(rt, globals, triad, a).await,
         Cmd::Create(a) => {
             let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
             ops::create(rt, &scope, &a.title, &a.description, a.template.wire()).await?;
@@ -335,12 +375,20 @@ async fn dispatch(rt: &mut Runtime, globals: &GlobalOpts, args: &Args) -> Result
     }
 }
 
-async fn cmd_list(rt: &mut Runtime, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
+async fn cmd_list(
+    rt: &mut Runtime,
+    globals: &GlobalOpts,
+    triad: &Triad,
+    a: &ListArgs,
+) -> Result<()> {
     let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
-    let boards = ops::list(rt, &scope, a.state.as_str()).await?;
+    let mut boards = ops::list(rt, &scope, a.state.as_str()).await?;
+    let total = boards.len();
+    let window = Window::whole(globals);
+    window.apply_vec(&mut boards);
 
-    if globals.json.is_some() || globals.jq.is_some() || globals.template.is_some() {
-        return emit(rt, globals, &boards);
+    if triad.is_explicit() {
+        return machine::emit(rt, globals, triad, support::to_value(&boards)?);
     }
     let term = *rt.term();
     let mut table = Table::new(&term);
@@ -352,11 +400,21 @@ async fn cmd_list(rt: &mut Runtime, globals: &GlobalOpts, a: &ListArgs) -> Resul
             b.id.to_string(),
         ]);
     }
-    let mut out = std::io::stdout();
-    table.render(&mut out).map_err(|e| usage(format!("could not write the table: {e}")))
+    if boards.is_empty() {
+        support::note(&term, &window.empty_note(Some(total as u64), "no boards".to_owned()));
+    }
+    if let Some(banner) = support::truncation_banner(boards.len(), Some(total), "boards") {
+        table.banner(banner);
+    }
+    print_table(globals, &table)
 }
 
-async fn cmd_view(rt: &mut Runtime, globals: &GlobalOpts, a: &ViewArgs) -> Result<()> {
+async fn cmd_view(
+    rt: &mut Runtime,
+    globals: &GlobalOpts,
+    triad: &Triad,
+    a: &ViewArgs,
+) -> Result<()> {
     let scope = Scope::resolve(rt, globals, a.name.scope.owner.as_deref())?;
     let found = ops::find(rt, &scope, &a.name.title, a.name.id).await?;
 
@@ -368,8 +426,8 @@ async fn cmd_view(rt: &mut Runtime, globals: &GlobalOpts, a: &ViewArgs) -> Resul
     }
 
     let board = ops::view(rt, &scope, found.id).await?;
-    if globals.json.is_some() || globals.jq.is_some() || globals.template.is_some() {
-        return emit(rt, globals, &board);
+    if triad.is_explicit() {
+        return machine::emit(rt, globals, triad, support::to_value(&board)?);
     }
 
     let term = *rt.term();
@@ -385,8 +443,15 @@ async fn cmd_view(rt: &mut Runtime, globals: &GlobalOpts, a: &ViewArgs) -> Resul
         }
     }
     table.banner(format!("{} — {} columns", board.title, board.columns.len()));
-    let mut out = std::io::stdout();
-    table.render(&mut out).map_err(|e| usage(format!("could not write the table: {e}")))
+    print_table(globals, &table)
+}
+
+/// Write a table to wherever `--output` points.
+fn print_table(globals: &GlobalOpts, table: &Table) -> Result<()> {
+    let mut out = support::writer(globals)?;
+    table.render(&mut out)?;
+    out.flush()?;
+    Ok(())
 }
 
 async fn set_state(
@@ -568,16 +633,30 @@ async fn internal_id(rt: &mut Runtime, globals: &GlobalOpts, number: i64) -> Res
     parse::parse_issue_id(&resp.text())
 }
 
-fn emit<T: serde::Serialize>(rt: &Runtime, globals: &GlobalOpts, value: &T) -> Result<()> {
-    let json = serde_json::to_value(value)
-        .map_err(|e| usage(format!("could not render that as JSON: {e}")))?;
-    // A bare `--json` must mean "the whole document" and not "project nothing" -- the latter
-    // renders `{}`, which looks like an empty board. `Triad::untabled` is that rule.
-    let triad = crate::cmd::support::machine::Triad::untabled(globals)?;
-    let mut out = std::io::stdout();
-    triad.render(json, rt.term(), &mut out)
-}
-
 fn usage(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::Usage(msg.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bug this prevents: a hand-written field table that lists a key the output does not have,
+    /// so `--json` on it selects nothing, or misses one it has.
+    #[test]
+    fn the_field_tables_are_the_keys_the_types_serialise() {
+        let board = ProjectRef { id: 1, title: "t".to_owned(), closed: false };
+        let view = Board { id: 1, title: "t".to_owned(), columns: Vec::new() };
+        for (table, value) in [
+            (LIST_FIELDS, support::to_value(&board).expect("serialises")),
+            (BOARD_FIELDS, support::to_value(&view).expect("serialises")),
+        ] {
+            let mut names: Vec<&str> = table.iter().map(|f| f.name).collect();
+            names.sort_unstable();
+            let mut keys: Vec<&str> =
+                value.as_object().expect("an object").keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(names, keys);
+        }
+    }
 }

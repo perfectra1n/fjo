@@ -37,10 +37,10 @@
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_client::forgejo_model::BlockedUser;
+use forgejo_client::query::{OrgListBlockedUsersQuery, UserListBlockedUsersQuery};
 use forgejo_core::error::Result;
-use forgejo_core::http::Paging;
 
-use crate::cmd::support::{self, Emit, Json};
+use crate::cmd::support::{self, Emit, Json, Window};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -134,42 +134,38 @@ async fn list(
 ) -> Result<()> {
     use futures::StreamExt;
 
-    let cap = support::item_cap(globals);
-    let (blocked, total) = match (org, globals.paginate) {
-        (Some(org), true) => {
-            let q = forgejo_client::query::OrgListBlockedUsersQuery::default();
-            let v = support::drain(api.org().list_blocked_users(org, &q), cap).await?;
-            let n = v.len() as u64;
-            (v, Some(n))
-        }
-        (Some(org), false) => {
-            let q = forgejo_client::query::OrgListBlockedUsersQuery::default();
-            let (v, info) = api
-                .org()
-                .list_blocked_users_page(org, &q, Paging { limit: cap, per_page: None })
-                .await?;
-            (v, info.total_count)
-        }
-        (None, true) => {
-            let q = forgejo_client::query::UserListBlockedUsersQuery::default();
-            let v = support::drain(api.user().list_blocked_users(&q), cap).await?;
-            let n = v.len() as u64;
-            (v, Some(n))
-        }
-        (None, false) => {
-            let q = forgejo_client::query::UserListBlockedUsersQuery::default();
-            let (v, info) = api
-                .user()
-                .list_blocked_users_page(&q, Paging { limit: cap, per_page: None })
-                .await?;
-            (v, info.total_count)
-        }
+    let window = Window::new(None, globals);
+    let user_query = UserListBlockedUsersQuery::default();
+    let org_query = OrgListBlockedUsersQuery::default();
+    let user_api = api.user();
+    let org_api = api.org();
+    let blocked = match org {
+        Some(org) => window.drain(org_api.list_blocked_users(org, &org_query)).await?,
+        None => window.drain(user_api.list_blocked_users(&user_query)).await?,
     };
 
     // Under `--json`/`--jq`/`--template` the API's own shape is what the caller asked for, and
     // resolving names would neither be visible nor honest.
     if emit.machine() {
         return emit.json(&blocked);
+    }
+    let total = match org {
+        Some(org) => {
+            support::total_if_truncated(blocked.len(), window, |p| {
+                org_api.list_blocked_users_page(org, &org_query, p)
+            })
+            .await
+        }
+        None => {
+            support::total_if_truncated(blocked.len(), window, |p| {
+                user_api.list_blocked_users_page(&user_query, p)
+            })
+            .await
+        }
+    };
+    if blocked.is_empty() {
+        support::note(emit.term(), &window.empty_note(total, "no blocked accounts".to_owned()));
+        return Ok(());
     }
 
     // `buffered`, never `buffer_unordered`: the rows are consumed positionally just below, so the
@@ -275,7 +271,7 @@ mod tests {
             FakeTransport::new(),
             "GET",
             "/api/v1/user/list_blocked",
-            Canned::json(200, BLOCKED),
+            testing::one_page(BLOCKED),
         );
         let fake = Arc::new(resolver(fake));
         let api = testing::api(fake);
@@ -325,7 +321,7 @@ mod tests {
             FakeTransport::new(),
             "GET",
             "/api/v1/user/list_blocked",
-            Canned::json(200, listing),
+            testing::one_page(&listing),
         );
         let fake = Arc::new(testing::on_fn(fake, "GET", "/api/v1/users/search", |call| {
             let uid: u64 = call.query_param("uid").expect("a uid").parse().expect("a number");
@@ -345,7 +341,8 @@ mod tests {
         assert_eq!(printed, expected, "rows must follow the listing, not the lookups:\n{out}");
         // Still exactly one lookup per blocked account: concurrency changed the waiting, not the
         // request count the module doc justifies.
-        assert_eq!(fake.call_count(), 1 + UIDS.len());
+        assert_eq!(testing::calls(&fake, "GET", "/api/v1/users/search").len(), UIDS.len());
+        assert_eq!(testing::calls(&fake, "GET", "/api/v1/user/list_blocked").len(), 1);
     }
 
     /// Bug this prevents: inventing a `login` key in `--json` output. `--json` promises the API's
@@ -356,7 +353,7 @@ mod tests {
             FakeTransport::new(),
             "GET",
             "/api/v1/user/list_blocked",
-            Canned::json(200, BLOCKED),
+            testing::one_page(BLOCKED),
         ));
         let api = testing::api(fake.clone());
         let globals = GlobalOpts { json: Some("block_id".to_owned()), ..GlobalOpts::default() };
@@ -372,6 +369,39 @@ mod tests {
             list(&api, None, &globals, &mut emit).await.unwrap();
         }
         assert_eq!(String::from_utf8(buf).unwrap(), "[{\"block_id\":4},{\"block_id\":9}]\n");
-        assert_eq!(fake.calls().len(), 1, "no id lookups under --json: {:?}", fake.calls());
+        let lookups = testing::calls(&fake, "GET", "/api/v1/users/search");
+        assert!(lookups.is_empty(), "no id lookups under --json: {lookups:?}");
+        assert_eq!(testing::calls(&fake, "GET", "/api/v1/user/list_blocked").len(), 1);
+    }
+
+    /// Bug this prevents: `--page 2` printing the first page, or an empty page past the end
+    /// reading as an empty blocklist.
+    #[tokio::test]
+    async fn a_page_skips_the_accounts_before_it() {
+        let globals = |page: u32| GlobalOpts {
+            json: Some("block_id".to_owned()),
+            limit: Some(1),
+            page: page.to_string().parse().ok(),
+            ..GlobalOpts::default()
+        };
+        for (page, expected) in
+            [(1, "[{\"block_id\":4}]\n"), (2, "[{\"block_id\":9}]\n"), (3, "[]\n")]
+        {
+            let fake = Arc::new(testing::on(
+                FakeTransport::new(),
+                "GET",
+                "/api/v1/user/list_blocked",
+                testing::one_page(BLOCKED),
+            ));
+            let globals = globals(page);
+            let mut buf: Vec<u8> = Vec::new();
+            {
+                let fields = Some(vec!["block_id".to_owned()]);
+                let term = crate::output::Term::piped();
+                let mut emit = Emit::new(&globals, fields, &term, &mut buf).unwrap();
+                list(&testing::api(fake), None, &globals, &mut emit).await.unwrap();
+            }
+            assert_eq!(String::from_utf8(buf).unwrap(), expected, "page {page}");
+        }
     }
 }

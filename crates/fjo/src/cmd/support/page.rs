@@ -81,6 +81,17 @@ impl Window {
         Self { page: globals.page, skip, take }
     }
 
+    /// The window for a list the server always answers whole, in one unpaginated response (quota
+    /// rules, project boards). Nothing is cut unless `--limit` or `--page` asks for it: the
+    /// default limit exists to save requests, and here there are none to save.
+    pub fn whole(globals: &GlobalOpts) -> Self {
+        if globals.limit.is_none() && globals.page.is_none() {
+            Self { page: None, skip: 0, take: None }
+        } else {
+            Self::new(None, globals)
+        }
+    }
+
     /// Whether this window starts past the first item, so a short result says nothing about
     /// the collection's size.
     pub fn skips(self) -> bool {
@@ -232,6 +243,27 @@ mod tests {
         assert_eq!(item_cap(&g), None, "--paginate with no --limit means everything");
         let g = GlobalOpts { paginate: true, limit: Some(5), ..GlobalOpts::default() };
         assert_eq!(item_cap(&g), Some(5));
+    }
+
+    /// A list that arrives whole is cut only when asked: 30 of 40 quota rules shown for want of
+    /// a `--limit` would hide ten for no request saved.
+    #[test]
+    fn a_whole_list_is_cut_only_by_a_limit_or_a_page() {
+        let cut = |g: &GlobalOpts| {
+            let mut items: Vec<u32> = (1..=40).collect();
+            Window::whole(g).apply_vec(&mut items);
+            (items.first().copied(), items.len())
+        };
+        assert_eq!(cut(&GlobalOpts::default()), (Some(1), 40));
+        assert_eq!(cut(&GlobalOpts { limit: Some(3), ..GlobalOpts::default() }), (Some(1), 3));
+        let page_2 = GlobalOpts { page: "2".parse().ok(), ..GlobalOpts::default() };
+        assert_eq!(cut(&page_2), (Some(31), 10));
+        let page_9 = GlobalOpts { page: "9".parse().ok(), ..GlobalOpts::default() };
+        assert_eq!(cut(&page_9), (None, 0));
+        assert_eq!(
+            Window::whole(&page_9).empty_note(Some(40), "no rules".into()),
+            "page 9 is empty (40 total)"
+        );
     }
 
     #[test]

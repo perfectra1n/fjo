@@ -282,12 +282,20 @@ impl Effect {
 /// Leaves that honour `--page`. Anything else refuses it, because a list that ignored it would
 /// print page 1 and let a script believe it had page 3.
 pub const PAGED: &[&str] = &[
+    "admin quota group list",
+    "admin quota group users",
+    "admin quota rule list",
+    "block list",
     "issue list",
     "label list",
     "milestone issues",
     "milestone list",
     "org list",
     "org member list",
+    "project list",
+    "quota groups list",
+    "quota groups users",
+    "quota rules list",
     "release list",
 ];
 

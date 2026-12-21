@@ -117,6 +117,8 @@ pub const SCHEMA: &[(&str, Fields)] = &[
     ("pr status", Fields::Table(f::FIELDS_PULL_REQUEST)),
     ("pr threads", Fields::Table(f::FIELDS_PULL_REVIEW_COMMENT)),
     ("pr view", Fields::Table(f::FIELDS_PULL_REQUEST)),
+    ("project list", Fields::Custom(super::project::LIST_FIELDS)),
+    ("project view", Fields::Custom(super::project::BOARD_FIELDS)),
     ("quota groups create", Fields::Table(f::FIELDS_QUOTA_GROUP)),
     ("quota groups list", Fields::Table(f::FIELDS_QUOTA_GROUP)),
     ("quota groups users", Fields::Table(f::FIELDS_USER)),
