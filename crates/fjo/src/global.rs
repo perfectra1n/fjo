@@ -135,9 +135,12 @@ impl FromStr for Page {
     type Err = String;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        s.parse::<NonZeroU32>()
-            .map(Self)
-            .map_err(|_| format!("{s:?} is not a page number; pages start at 1"))
+        s.parse::<NonZeroU32>().map(Self).map_err(|e| match e.kind() {
+            std::num::IntErrorKind::PosOverflow => {
+                format!("{s} is too large for a page number; the largest is {}", u32::MAX)
+            }
+            _ => format!("{s:?} is not a page number; pages start at 1"),
+        })
     }
 }
 
@@ -863,6 +866,9 @@ mod tests {
         assert_eq!(page("1").items_before(30), 0);
         assert_eq!(page("3").items_before(30), 60);
         assert!(Page::from_str("0").is_err());
+        // "pages start at 1" is no answer to a number that is simply too big.
+        let e = Page::from_str("4294967296").unwrap_err();
+        assert!(e.contains("too large") && !e.contains("start at 1"), "{e}");
     }
 
     /// Every spelling of a global flag that takes a value — long, alias, short — on the real

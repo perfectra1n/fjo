@@ -16,6 +16,7 @@
 //!   Guessing from `Content-Type` instead would put a zip file on someone's terminal the first
 //!   time an instance mislabelled one.
 
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 
@@ -55,6 +56,32 @@ pub fn root(group: Option<&str>, leaf: Option<&str>) -> clap::Command {
         &taken,
     )
     .subcommand(raw)
+}
+
+/// Parse a layer-2 command line with [`root`].
+///
+/// An operation that answers in pages has a `--page` of its own, the server's, which takes the
+/// name from fjo's global flag. `fjo --page 2 raw …` is then an argument clap has never heard of,
+/// so the answer says where the flag goes instead.
+pub fn parse(
+    argv: &[OsString],
+    group: Option<&str>,
+    leaf: Option<&str>,
+) -> std::result::Result<ArgMatches, crate::exit::Fail> {
+    let refused = match root(group, leaf).try_get_matches_from(argv) {
+        Ok(m) => return Ok(m),
+        Err(e) => e,
+    };
+    match (group, leaf) {
+        (Some(group), Some(leaf)) if crate::cli::is_unknown(&refused, "--page") => {
+            Err(Error::new(ErrorKind::Usage(format!(
+                "`fjo raw {group} {leaf}` has its own --page, the server's page number, so it \
+                 goes after the operation: `fjo raw {group} {leaf} --page 2`"
+            )))
+            .into())
+        }
+        _ => Err(refused.into()),
+    }
 }
 
 /// Run one layer-2 operation.

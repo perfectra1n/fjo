@@ -325,6 +325,10 @@ pub fn check(leaf: &str, matches: &ArgMatches, globals: &GlobalOpts) -> Result<(
              --body-file instead",
         ));
     }
+    if globals.page.is_some() && leaf.starts_with("raw ") {
+        // An operation that has pages has its own `--page`, which clap gives it instead.
+        return Err(usage(format!("`fjo {leaf}` has no --page; it does not answer in pages")));
+    }
     if globals.page.is_some() && !PAGED.contains(&leaf) {
         return Err(usage(format!(
             "`fjo {leaf}` does not take --page; use --limit to choose how many items to show"

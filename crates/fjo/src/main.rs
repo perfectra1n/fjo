@@ -99,7 +99,7 @@ fn dispatch(argv: &[OsString]) -> Result<(), Fail> {
 fn layer2(argv: &[OsString], group: Option<&str>, leaf: Option<&str>) -> Result<(), Fail> {
     // The root is built by `fjo::raw::root` so that the 506-operation smoke test builds exactly
     // what runs here — see the comment there on why a duplicate flag name would be a panic.
-    let matches = fjo::raw::root(group, leaf).try_get_matches_from(argv)?;
+    let matches = fjo::raw::parse(argv, group, leaf)?;
     let raw_matches = matches
         .subcommand_matches("raw")
         .or_else(|| matches.subcommand_matches("x"))

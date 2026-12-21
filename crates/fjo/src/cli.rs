@@ -88,7 +88,7 @@ impl Parsed {
             Ok(m) => m,
             // `fjo pr list --remote origin`: `--remote` is not an argument of *that* command, so
             // clap refuses it before the root's hidden copy is ever consulted.
-            Err(e) if is_unknown_remote(&e) => return Err(remote_nudge(None).into()),
+            Err(e) if is_unknown(&e, "--remote") => return Err(remote_nudge(None).into()),
             Err(e) => return Err(e.into()),
         };
         // `fjo --remote origin pr list`: parsed, and never run.
@@ -217,7 +217,7 @@ const REMOTE_NUDGE: &str = "fjo:remote-nudge";
 ///
 /// A **non-global** root argument has none of that exposure: it is not propagated, so it is
 /// invisible to every subcommand and cannot collide with anything. It catches
-/// `fjo --remote origin pr list`, and [`is_unknown_remote`] catches the flag appearing after a
+/// `fjo --remote origin pr list`, and [`is_unknown`] catches the flag appearing after a
 /// command, which is where `tea` users actually put it. Neither path can ever reach a command that
 /// has a real `--remote`, because clap accepts it there and never errors.
 fn remote_nudge_arg() -> clap::Arg {
@@ -242,11 +242,12 @@ fn remote_nudge(given: Option<&str>) -> forgejo_core::Error {
     )))
 }
 
-/// True when clap refused the command line because of a `--remote` the command does not have.
+/// True when clap refused the command line because of a `flag` the command does not have: the
+/// `--remote` above, and `--page` before a raw operation.
 ///
 /// Narrow on purpose. It fires only where clap already produced an error, so a command that
-/// genuinely takes `--remote` never reaches it, and only for that one flag name.
-fn is_unknown_remote(e: &clap::Error) -> bool {
+/// genuinely takes the flag never reaches it, and only for that one name.
+pub(crate) fn is_unknown(e: &clap::Error, flag: &str) -> bool {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
     if e.kind() != ErrorKind::UnknownArgument {
         return false;
@@ -254,7 +255,7 @@ fn is_unknown_remote(e: &clap::Error) -> bool {
     matches!(
         e.get(ContextKind::InvalidArg),
         Some(ContextValue::String(s))
-            if s == "--remote" || s.starts_with("--remote=") || s.starts_with("--remote ")
+            if s.strip_prefix(flag).is_some_and(|rest| rest.is_empty() || rest.starts_with(['=', ' ']))
     )
 }
 
@@ -315,18 +316,18 @@ mod tests {
             &["fjo", "repo", "view", "--remote", "upstream"][..],
         ] {
             let e = root().try_get_matches_from(argv).expect_err("clap must refuse it");
-            assert!(is_unknown_remote(&e), "{argv:?} was not recognised as a --remote: {e}");
+            assert!(is_unknown(&e, "--remote"), "{argv:?} was not recognised as a --remote: {e}");
         }
 
         // ...and nothing else is mistaken for it.
         let e = root()
             .try_get_matches_from(["fjo", "pr", "list", "--remotely"])
             .expect_err("clap must refuse it");
-        assert!(!is_unknown_remote(&e), "{e}");
+        assert!(!is_unknown(&e, "--remote"), "{e}");
         let e = root()
             .try_get_matches_from(["fjo", "pr", "list", "--nosuchflag"])
             .expect_err("clap must refuse it");
-        assert!(!is_unknown_remote(&e), "{e}");
+        assert!(!is_unknown(&e, "--remote"), "{e}");
     }
 
     /// The nudge must never fire for a command that really does take `--remote`: those never

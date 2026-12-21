@@ -124,14 +124,23 @@ Assembles the request and prints it without sending. It needs no token and no ne
 ```console
 $ fjo raw repo create-pull-request myorg myrepo \
     --title "Fix typo" --head fix --base main --dry-run
-POST /repos/myorg/myrepo/pulls
-content-type: application/json
-{
-  "base": "main",
-  "head": "fix",
-  "title": "Fix typo"
-}
+Dry run: would send POST /repos/myorg/myrepo/pulls
+  {
+    "base": "main",
+    "head": "fix",
+    "title": "Fix typo"
+  }
 ```
+
+### `--page` is the server's
+
+An operation that answers in pages has a `--page` of its own, sent as `?page=N`. It goes after the operation:
+
+```bash
+fjo raw issue list-issues --page 2 -R myorg/myrepo
+```
+
+The global `--page N`, which shows the Nth slice of `--limit` items whatever the instance's page size, belongs to the porcelain lists. `fjo --page 2 raw …` is refused with a pointer to the form above. `--paginate` reads every page.
 
 ### Path encoding is per-parameter
 
