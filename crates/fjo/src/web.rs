@@ -488,11 +488,6 @@ fn write_response(
     triad: &crate::cmd::support::machine::Triad,
     resp: &WebResponse,
 ) -> Result<()> {
-    let mut out = crate::cmd::support::Sink::new(globals);
-    if args.include {
-        write_head(resp, &mut out)?;
-    }
-
     let looks_json = resp
         .headers
         .get("content-type")
@@ -510,13 +505,19 @@ fn write_response(
         )));
     }
 
+    let mut emit = crate::cmd::support::Emit::plain(globals).bind(rt.term());
+    let term = *emit.term();
+    let mut out = emit.writer()?;
+    if args.include {
+        write_head(resp, &mut out)?;
+    }
     if looks_json {
         let value: serde_json::Value = serde_json::from_slice(&resp.body)
             .map_err(|e| usage(format!("the response is not valid JSON: {e}")))?;
-        triad.render(value, rt.term(), &mut out)?;
+        triad.render(value, &term, &mut out)?;
     } else {
         // As it came: a page need not be UTF-8.
-        crate::output::server_text(Box::new(&mut out), rt.term()).write_all(&resp.body)?;
+        crate::output::server_text(Box::new(&mut out), &term).write_all(&resp.body)?;
     }
     Ok(out.flush()?)
 }

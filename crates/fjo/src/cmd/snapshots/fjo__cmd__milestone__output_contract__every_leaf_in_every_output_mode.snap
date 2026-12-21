@@ -1,0 +1,149 @@
+---
+source: crates/fjo/src/cmd/milestone.rs
+expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
+---
+$ fjo milestone list
+1.0	open	2	3	2026-12-31	—
+2.0	open	0	0	—	—
+-> ok
+
+$ fjo milestone list --json title,open_issues
+[{"title":"1.0","open_issues":2},{"title":"2.0","open_issues":0}]
+-> ok
+
+$ fjo milestone list --jq .[].title
+1.0
+2.0
+-> ok
+
+$ fjo milestone list --json
+closed_at
+closed_issues
+created_at
+description
+due_on
+id
+open_issues
+state
+title
+updated_at
+-> ok
+
+$ fjo milestone list -R o/empty
+-> ok
+
+$ fjo milestone list -R o/empty --json title
+[]
+-> ok
+
+$ fjo milestone create 1.0
+Created milestone "1.0" (closed, due 2026-12-31)
+-> ok
+
+$ fjo milestone create 1.0 --json id,title
+{"id":7,"title":"1.0"}
+-> ok
+
+$ fjo milestone create 1.0 --jq .due_on
+2026-12-31T00:00:00Z
+-> ok
+
+$ fjo milestone edit 1.0 --description x
+Updated milestone "1.0" (closed, due 2026-12-31)
+-> ok
+
+$ fjo milestone edit 1.0 --description x --json state
+{"state":"closed"}
+-> ok
+
+$ fjo milestone close 1.0
+Closed milestone "1.0" (closed, due 2026-12-31)
+-> ok
+
+$ fjo milestone close 1.0 --json state
+{"state":"closed"}
+-> ok
+
+$ fjo milestone close 1.0 --jq .state
+closed
+-> ok
+
+$ fjo milestone reopen 1.0
+Reopened milestone "1.0" (closed, due 2026-12-31)
+-> ok
+
+$ fjo milestone reopen 1.0 --json title
+{"title":"1.0"}
+-> ok
+
+$ fjo milestone delete 1.0 --yes
+Deleted milestone "1.0"
+-> ok
+
+$ fjo milestone delete 1.0 --yes --json title
+{"title":"1.0"}
+-> ok
+
+$ fjo milestone delete 1.0 --yes --jq .id
+7
+-> ok
+
+$ fjo milestone delete 1.0 --json
+closed_at
+closed_issues
+created_at
+description
+due_on
+id
+open_issues
+state
+title
+updated_at
+-> ok
+
+$ fjo milestone issues 1.0
+#42	open	It broke	bug	—
+-> ok
+
+$ fjo milestone issues 1.0 --json number,title
+[{"number":42,"title":"It broke"}]
+-> ok
+
+$ fjo milestone issues 1.0 --jq .[].number
+42
+-> ok
+
+$ fjo milestone issues 1.0 --json
+assets
+assignee
+assignees
+body
+closed_at
+comments
+created_at
+due_date
+html_url
+id
+is_locked
+labels
+milestone
+number
+original_author
+original_author_id
+pin_order
+pull_request
+ref
+repository
+state
+title
+updated_at
+url
+user
+-> ok
+
+$ fjo milestone issues 2.0
+-> ok
+
+$ fjo milestone issues 2.0 --json number
+[]
+-> ok

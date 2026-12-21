@@ -633,23 +633,20 @@ fn a_stored_configuration_value_survives_the_file_and_reaches_a_live_command() {
     bad.assert_code(2, "fjo config get with an unknown key");
     bad.assert_says("credential_store");
 
-    // The live consequence: `browse` reads `browser` out of the file just written.
+    // The live consequence: `browse` reads `browser` out of the file just written. With no
+    // terminal there is no browser to start, so the address is the answer, on stdout.
     let repo = TestRepo::create(inst, "config-browser");
     let elsewhere = Scratch::new("config-browse");
     inst.fjo_env(Path::new("."), &env, ["config", "set", "browser", "fjo-itest-no-such-browser"])
         .assert_ok("fjo config set browser");
 
     let opened = inst.fjo_env(elsewhere.path(), &env, ["browse", "-R", &repo.slug()]);
+    opened.assert_ok("fjo browse in a pipe prints the address instead of starting a browser");
     assert!(
-        !opened.ok(),
-        "the configured browser does not exist, so opening it must fail rather than silently \
-         doing nothing:\n{}\n{}",
-        opened.stdout,
-        opened.stderr
+        opened.stdout.contains(&format!("{}/{}", inst.base_url, repo.slug())),
+        "the address is printed:\n{}",
+        opened.stdout
     );
-    opened.assert_says("could not open a browser");
-    // The URL survives the failure, which is what makes `-n` a remedy rather than a riddle.
-    opened.assert_says(&format!("{}/{}", inst.base_url, repo.slug()));
 }
 
 // ------------------------------------------------------------------------------------- alias

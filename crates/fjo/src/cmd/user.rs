@@ -37,12 +37,13 @@ use forgejo_core::http::{Auth, Credentials, RetryPolicy};
 use forgejo_core::types::RepoSlug;
 use forgejo_model::{
     AccessToken, CreateAccessTokenOption, CreateGpgKeyOption, CreateKeyOption, GpgKey, PublicKey,
-    Repository,
+    Repository, User,
 };
 
 use crate::args::{DefaultOwner, RepoArg, UserArg, YesArg};
 use crate::cmd::support;
-use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::render::{Blank, YesNo};
+use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -217,68 +218,74 @@ pub struct StarsArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if emit::discover(globals, fields_for(&args.command))? {
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
-    }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+    };
+    support::in_runtime(globals, emit, async |rt, emit| {
         let api = Api::new(rt.client().clone());
         match &args.command {
-            Cmd::View(a) => view(&rt, globals, &api, a).await,
-            Cmd::List(a) => list(&rt, globals, &api, a).await,
+            Cmd::View(a) => view(emit, &api, a).await,
+            Cmd::List(a) => list(emit, globals, &api, a).await,
 
-            Cmd::SshKey(KeyCmd::List(a)) => ssh_list(&rt, globals, &api, a).await,
-            Cmd::SshKey(KeyCmd::Add(a)) => ssh_add(&rt, globals, &api, a).await,
-            Cmd::SshKey(KeyCmd::Delete(a)) => ssh_delete(&rt, &api, a).await,
+            Cmd::SshKey(KeyCmd::List(a)) => ssh_list(emit, globals, &api, a).await,
+            Cmd::SshKey(KeyCmd::Add(a)) => ssh_add(rt, emit, globals, &api, a).await,
+            Cmd::SshKey(KeyCmd::Delete(a)) => ssh_delete(rt, &api, a).await,
 
-            Cmd::GpgKey(GpgCmd::List(a)) => gpg_list(&rt, globals, &api, a).await,
-            Cmd::GpgKey(GpgCmd::Add(a)) => gpg_add(&rt, globals, &api, a).await,
-            Cmd::GpgKey(GpgCmd::Delete(a)) => gpg_delete(&rt, &api, a).await,
+            Cmd::GpgKey(GpgCmd::List(a)) => gpg_list(emit, globals, &api, a).await,
+            Cmd::GpgKey(GpgCmd::Add(a)) => gpg_add(rt, emit, &api, a).await,
+            Cmd::GpgKey(GpgCmd::Delete(a)) => gpg_delete(rt, &api, a).await,
 
-            Cmd::Token(TokenCmd::List(a)) => token_list(&rt, globals, &api, a).await,
-            Cmd::Token(TokenCmd::Create(a)) => token_create(&rt, globals, &api, a).await,
-            Cmd::Token(TokenCmd::Delete(a)) => token_delete(&rt, globals, &api, a).await,
+            Cmd::Token(TokenCmd::List(a)) => token_list(rt, emit, globals, &api, a).await,
+            Cmd::Token(TokenCmd::Create(a)) => token_create(rt, emit, globals, &api, a).await,
+            Cmd::Token(TokenCmd::Delete(a)) => token_delete(rt, globals, &api, a).await,
 
-            Cmd::Follow(a) => follow(&rt, &api, a, true).await,
-            Cmd::Unfollow(a) => follow(&rt, &api, a, false).await,
+            Cmd::Follow(a) => follow(rt, &api, a, true).await,
+            Cmd::Unfollow(a) => follow(rt, &api, a, false).await,
 
-            Cmd::Star(a) => star(&rt, globals, &api, a, true).await,
-            Cmd::Unstar(a) => star(&rt, globals, &api, a, false).await,
-            Cmd::Stars(a) => stars(&rt, globals, &api, a).await,
+            Cmd::Star(a) => star(rt, globals, &api, a, true).await,
+            Cmd::Unstar(a) => star(rt, globals, &api, a, false).await,
+            Cmd::Stars(a) => stars(emit, globals, &api, a).await,
 
-            Cmd::Watch(a) => watch(&rt, globals, &api, a, true).await,
-            Cmd::Unwatch(a) => watch(&rt, globals, &api, a, false).await,
+            Cmd::Watch(a) => watch(rt, globals, &api, a, true).await,
+            Cmd::Unwatch(a) => watch(rt, globals, &api, a, false).await,
         }
     })
 }
 
-fn fields_for(cmd: &Cmd) -> Fields {
+fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::View(_) | Cmd::List(_) => Fields::Op("userGet"),
+        Cmd::View(_) | Cmd::List(_) => FieldTable::Op("userGet"),
         Cmd::SshKey(KeyCmd::List(_)) | Cmd::SshKey(KeyCmd::Add(_)) => {
-            Fields::Op("userCurrentListKeys")
+            FieldTable::Op("userCurrentListKeys")
         }
         Cmd::GpgKey(GpgCmd::List(_)) | Cmd::GpgKey(GpgCmd::Add(_)) => {
-            Fields::Op("userCurrentListGPGKeys")
+            FieldTable::Op("userCurrentListGPGKeys")
         }
-        Cmd::Token(TokenCmd::List(_)) => Fields::Op("userGetTokens"),
-        Cmd::Token(TokenCmd::Create(_)) => Fields::Op("userCreateToken"),
-        Cmd::Stars(_) => Fields::Op("userCurrentListStarred"),
-        _ => Fields::None,
+        Cmd::Token(TokenCmd::List(_)) => FieldTable::Op("userGetTokens"),
+        Cmd::Token(TokenCmd::Create(_)) => FieldTable::Op("userCreateToken"),
+        Cmd::Stars(_) => FieldTable::Op("userCurrentListStarred"),
+        Cmd::SshKey(KeyCmd::Delete(_))
+        | Cmd::GpgKey(GpgCmd::Delete(_))
+        | Cmd::Token(TokenCmd::Delete(_))
+        | Cmd::Follow(_)
+        | Cmd::Unfollow(_)
+        | Cmd::Star(_)
+        | Cmd::Unstar(_)
+        | Cmd::Watch(_)
+        | Cmd::Unwatch(_) => FieldTable::Prose(
+            "this command reports what it changed on stderr and prints no document",
+        ),
     }
 }
 
 // ------------------------------------------------------------------------------ view / list
 
-async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) -> Result<()> {
+async fn view(emit: &mut Emit, api: &Api, args: &ViewArgs) -> Result<()> {
     let user = match args.user.as_ref().and_then(UserArg::login) {
         Some(u) => api.user().get(u).await?,
         _ => api.user().get_current().await?,
     };
-    emit::detail(
-        rt,
-        globals,
-        Fields::Op("userGet"),
+    emit.detail(
         support::to_value(&user)?,
         vec![
             ("login".to_owned(), user.login.clone()),
@@ -292,18 +299,21 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
             ("followers".to_owned(), user.followers_count.to_string()),
             ("following".to_owned(), user.following_count.to_string()),
             ("starred".to_owned(), user.starred_repos_count.to_string()),
-            ("admin".to_owned(), yes_no(user.is_admin)),
-            ("visibility".to_owned(), user.visibility.clone()),
-            ("created".to_owned(), support::ago(user.created.as_ref())),
-            ("last login".to_owned(), support::ago(user.last_login.as_ref())),
+            (
+                "admin".to_owned(),
+                support::render::yes_no(user.is_admin, YesNo::YesBlank).to_owned(),
+            ),
+            ("visibility".to_owned(), user.visibility.to_string()),
+            ("created".to_owned(), support::render::ago(user.created.as_ref(), Blank::Empty)),
+            ("last login".to_owned(), support::render::ago(user.last_login.as_ref(), Blank::Empty)),
             ("url".to_owned(), user.html_url.clone()),
         ],
     )
 }
 
-async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
+async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
     let window = support::Window::new(globals);
-    let (users, _) = window
+    let (users, _): (Vec<User>, _) = window
         .pages(api.client(), async |page, limit| {
             let q = query::UserSearchQuery {
                 q: args.query.clone(),
@@ -315,23 +325,16 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         })
         .await?;
 
-    let listing = Listing {
-        fields: Fields::Op("userGet"),
-        value: support::to_value(&users)?,
-        count: users.len(),
-        total: None,
-        window,
-        noun: "users",
-    };
-    emit::list(rt, globals, listing, |t| {
+    let shown = Shown::truncated("users").window(window);
+    emit.list_value(support::to_value(&users)?, users.len(), shown, |t| {
         t.headers(["LOGIN", "NAME", "EMAIL", "ADMIN", "CREATED"]);
         for u in &users {
             t.row([
                 u.login.clone(),
                 u.full_name.clone(),
                 u.email.clone(),
-                yes_no(u.is_admin),
-                support::ago(u.created.as_ref()),
+                support::render::yes_no(u.is_admin, YesNo::YesBlank).to_owned(),
+                support::render::ago(u.created.as_ref(), Blank::Empty),
             ]);
         }
     })
@@ -339,7 +342,12 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 
 // -------------------------------------------------------------------------------- ssh keys
 
-async fn ssh_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyListArgs) -> Result<()> {
+async fn ssh_list(
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &KeyListArgs,
+) -> Result<()> {
     let window = support::Window::new(globals);
     let keys: Vec<PublicKey> = match args.user.as_ref().and_then(UserArg::login) {
         // Another user's keys are public information and need no token; your own come from
@@ -354,15 +362,8 @@ async fn ssh_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyListA
         }
     };
 
-    let listing = Listing {
-        fields: Fields::Op("userCurrentListKeys"),
-        value: support::to_value(&keys)?,
-        count: keys.len(),
-        total: None,
-        window,
-        noun: "SSH keys",
-    };
-    emit::list(rt, globals, listing, |t| {
+    let shown = Shown::truncated("SSH keys").window(window);
+    emit.list_value(support::to_value(&keys)?, keys.len(), shown, |t| {
         t.headers(["ID", "TITLE", "TYPE", "FINGERPRINT", "ADDED"]);
         for k in &keys {
             t.row([
@@ -370,13 +371,19 @@ async fn ssh_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyListA
                 k.title.clone(),
                 key_type(&k.key),
                 k.fingerprint.clone(),
-                support::ago(k.created_at.as_ref()),
+                support::render::ago(k.created_at.as_ref(), Blank::Empty),
             ]);
         }
     })
 }
 
-async fn ssh_add(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyAddArgs) -> Result<()> {
+async fn ssh_add(
+    rt: &Runtime,
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &KeyAddArgs,
+) -> Result<()> {
     let material = read_key(&args.file)?;
     let key = ssh_key_body(&material, args.title.as_deref())?;
     let created = match api.user().current_post_key(&key).await {
@@ -397,10 +404,7 @@ async fn ssh_add(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyAddArg
         other => other?,
     };
     support::note(rt.term(), &format!("added SSH key {} ({})", created.id, created.title));
-    emit::detail(
-        rt,
-        globals,
-        Fields::Op("userCurrentListKeys"),
+    emit.detail(
         support::to_value(&created)?,
         vec![
             ("id".to_owned(), created.id.to_string()),
@@ -461,7 +465,7 @@ fn ssh_key_body(material: &str, title: Option<&str>) -> Result<CreateKeyOption> 
 }
 
 async fn ssh_delete(rt: &Runtime, api: &Api, args: &KeyDeleteArgs) -> Result<()> {
-    support::confirm_runtime(rt, args.yes.given(), &format!("delete SSH key {}", args.id))?;
+    support::confirm(args.yes, support::Action::Fragment(&format!("delete SSH key {}", args.id)))?;
     api.user().current_delete_key(args.id).await?;
     support::note(rt.term(), &format!("deleted SSH key {}", args.id));
     Ok(())
@@ -469,7 +473,12 @@ async fn ssh_delete(rt: &Runtime, api: &Api, args: &KeyDeleteArgs) -> Result<()>
 
 // -------------------------------------------------------------------------------- gpg keys
 
-async fn gpg_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyListArgs) -> Result<()> {
+async fn gpg_list(
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &KeyListArgs,
+) -> Result<()> {
     let window = support::Window::new(globals);
     let keys: Vec<GpgKey> = match args.user.as_ref().and_then(UserArg::login) {
         Some(u) => {
@@ -482,30 +491,23 @@ async fn gpg_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyListA
         }
     };
 
-    let listing = Listing {
-        fields: Fields::Op("userCurrentListGPGKeys"),
-        value: support::to_value(&keys)?,
-        count: keys.len(),
-        total: None,
-        window,
-        noun: "GPG keys",
-    };
-    emit::list(rt, globals, listing, |t| {
+    let shown = Shown::truncated("GPG keys").window(window);
+    emit.list_value(support::to_value(&keys)?, keys.len(), shown, |t| {
         t.headers(["ID", "KEY ID", "EMAILS", "CAN SIGN", "VERIFIED", "EXPIRES"]);
         for k in &keys {
             t.row([
                 k.id.to_string(),
                 k.key_id.clone(),
                 k.emails.iter().map(|e| e.email.clone()).collect::<Vec<_>>().join(", "),
-                yes_no(k.can_sign),
-                yes_no(k.verified),
-                support::ago(k.expires_at.as_ref()),
+                support::render::yes_no(k.can_sign, YesNo::YesBlank).to_owned(),
+                support::render::yes_no(k.verified, YesNo::YesBlank).to_owned(),
+                support::render::ago(k.expires_at.as_ref(), Blank::Empty),
             ]);
         }
     })
 }
 
-async fn gpg_add(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &GpgAddArgs) -> Result<()> {
+async fn gpg_add(rt: &Runtime, emit: &mut Emit, api: &Api, args: &GpgAddArgs) -> Result<()> {
     let armored = read_key(&args.file)?;
     if !armored.contains("BEGIN PGP PUBLIC KEY BLOCK") {
         return Err(support::usage(
@@ -526,21 +528,21 @@ async fn gpg_add(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &GpgAddArg
         })
         .await?;
     support::note(rt.term(), &format!("added GPG key {} ({})", created.id, created.key_id));
-    emit::detail(
-        rt,
-        globals,
-        Fields::Op("userCurrentListGPGKeys"),
+    emit.detail(
         support::to_value(&created)?,
         vec![
             ("id".to_owned(), created.id.to_string()),
             ("key id".to_owned(), created.key_id.clone()),
-            ("verified".to_owned(), yes_no(created.verified)),
+            (
+                "verified".to_owned(),
+                support::render::yes_no(created.verified, YesNo::YesBlank).to_owned(),
+            ),
         ],
     )
 }
 
 async fn gpg_delete(rt: &Runtime, api: &Api, args: &KeyDeleteArgs) -> Result<()> {
-    support::confirm_runtime(rt, args.yes.given(), &format!("delete GPG key {}", args.id))?;
+    support::confirm(args.yes, support::Action::Fragment(&format!("delete GPG key {}", args.id)))?;
     api.user().current_delete_gpg_key(args.id).await?;
     support::note(rt.term(), &format!("deleted GPG key {}", args.id));
     Ok(())
@@ -550,6 +552,7 @@ async fn gpg_delete(rt: &Runtime, api: &Api, args: &KeyDeleteArgs) -> Result<()>
 
 async fn token_list(
     rt: &Runtime,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &TokenListArgs,
@@ -575,15 +578,8 @@ async fn token_list(
         Err(e) => return Err(e),
     };
 
-    let listing = Listing {
-        fields: Fields::Op("userGetTokens"),
-        value: support::to_value(&tokens)?,
-        count: tokens.len(),
-        total: None,
-        window,
-        noun: "tokens",
-    };
-    emit::list(rt, globals, listing, |t| {
+    let shown = Shown::truncated("tokens").window(window);
+    emit.list_value(support::to_value(&tokens)?, tokens.len(), shown, |t| {
         t.headers(["ID", "NAME", "SCOPES", "LAST EIGHT", "CREATED"]);
         for tok in &tokens {
             t.row([
@@ -593,7 +589,7 @@ async fn token_list(
                 // The last eight characters are all Forgejo keeps of the value, and they are what
                 // lets you tell two tokens apart. Not a secret: they cannot be used to authenticate.
                 tok.token_last_eight.clone(),
-                support::ago(tok.created_at.as_ref()),
+                support::render::ago(tok.created_at.as_ref(), Blank::Empty),
             ]);
         }
     })
@@ -601,6 +597,7 @@ async fn token_list(
 
 async fn token_create(
     rt: &Runtime,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &TokenCreateArgs,
@@ -642,10 +639,7 @@ async fn token_create(
             "note: no --scope was specified. Token access is limited, and scopes cannot be changed later.",
         );
     }
-    emit::detail(
-        rt,
-        globals,
-        Fields::Op("userCreateToken"),
+    emit.detail(
         support::to_value(&created)?,
         vec![
             ("name".to_owned(), created.name.clone()),
@@ -663,10 +657,12 @@ async fn token_delete(
     args: &TokenDeleteArgs,
 ) -> Result<()> {
     let username = UserArg::resolve_or_me(args.username.as_ref(), api).await?;
-    support::confirm_runtime(
-        rt,
-        args.yes.given(),
-        &format!("delete the token {} from {}'s account", args.token, username),
+    support::confirm(
+        args.yes,
+        support::Action::Fragment(&format!(
+            "delete the token {} from {}'s account",
+            args.token, username
+        )),
     )?;
     // Same fallback as `list`: the route may or may not accept a token depending on the instance.
     match api.user().delete_access_token(&username, &args.token).await {
@@ -784,7 +780,7 @@ async fn star(
     Ok(())
 }
 
-async fn stars(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &StarsArgs) -> Result<()> {
+async fn stars(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &StarsArgs) -> Result<()> {
     let window = support::Window::new(globals);
     let repos: Vec<Repository> = match args.user.as_ref().and_then(UserArg::login) {
         Some(u) => {
@@ -797,22 +793,15 @@ async fn stars(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &StarsArgs) 
         }
     };
 
-    let listing = Listing {
-        fields: Fields::Op("userCurrentListStarred"),
-        value: support::to_value(&repos)?,
-        count: repos.len(),
-        total: None,
-        window,
-        noun: "starred repositories",
-    };
-    emit::list(rt, globals, listing, |t| {
+    let shown = Shown::truncated("starred repositories").window(window);
+    emit.list_value(support::to_value(&repos)?, repos.len(), shown, |t| {
         t.headers(["REPOSITORY", "STARS", "DESCRIPTION", "UPDATED"]);
         for r in &repos {
             t.row([
                 r.full_name.clone(),
                 r.stars_count.to_string(),
                 r.description.clone(),
-                support::ago(r.updated_at.as_ref()),
+                support::render::ago(r.updated_at.as_ref(), Blank::Empty),
             ]);
         }
     })
@@ -862,10 +851,6 @@ async fn target_repo(
 /// The type prefix of an OpenSSH public key, for the listing's TYPE column.
 fn key_type(key: &str) -> String {
     key.split_whitespace().next().unwrap_or_default().to_owned()
-}
-
-fn yes_no(v: bool) -> String {
-    if v { "yes".to_owned() } else { String::new() }
 }
 
 fn read_key(path: &str) -> Result<String> {
@@ -999,33 +984,29 @@ mod tests {
             scopes: vec!["write:repository".into()],
             ..Default::default()
         };
-        let mut buf = Vec::new();
-        emit::detail_to(
-            &mut buf,
-            &Term::piped(),
+        let out = crate::cmd::support::testing::emitted(
             &GlobalOpts::default(),
-            Fields::Op("userCreateToken"),
-            serde_json::to_value(&created).unwrap(),
-            vec![
-                ("name".to_owned(), created.name.clone()),
-                ("token".to_owned(), created.sha1.clone()),
-            ],
-        )
-        .unwrap();
-        let out = String::from_utf8(buf).unwrap();
+            FieldTable::Op("userCreateToken"),
+            &Term::piped(),
+            |e| {
+                e.detail(
+                    serde_json::to_value(&created).unwrap(),
+                    vec![
+                        ("name".to_owned(), created.name.clone()),
+                        ("token".to_owned(), created.sha1.clone()),
+                    ],
+                )
+            },
+        );
         assert!(out.contains("0123456789abcdef"), "{out}");
         // And `--jq .sha1` is the scriptable form, which requires the field to survive projection.
-        let mut buf = Vec::new();
-        emit::detail_to(
-            &mut buf,
-            &Term::piped(),
+        let out = crate::cmd::support::testing::emitted(
             &GlobalOpts { jq: Some(".sha1".into()), ..Default::default() },
-            Fields::Op("userCreateToken"),
-            serde_json::to_value(&created).unwrap(),
-            vec![],
-        )
-        .unwrap();
-        assert_eq!(String::from_utf8(buf).unwrap(), "0123456789abcdef\n");
+            FieldTable::Op("userCreateToken"),
+            &Term::piped(),
+            |e| e.detail(serde_json::to_value(&created).unwrap(), vec![]),
+        );
+        assert_eq!(out, "0123456789abcdef\n");
     }
 
     #[test]
@@ -1056,30 +1037,99 @@ mod tests {
                 GlobalOpts { json: Some("id,title,fingerprint".into()), ..Default::default() },
             ),
         ] {
-            let listing = Listing {
-                fields: Fields::Op("userCurrentListKeys"),
-                value: serde_json::to_value(&keys).unwrap(),
-                count: keys.len(),
-                total: None,
-                window: support::Window::ALL,
-                noun: "SSH keys",
-            };
-            let mut buf = Vec::new();
-            emit::list_to(&mut buf, &term, &globals, listing, |t| {
-                t.headers(["ID", "TITLE", "TYPE", "FINGERPRINT", "ADDED"]);
-                for k in &keys {
-                    t.row([
-                        k.id.to_string(),
-                        k.title.clone(),
-                        key_type(&k.key),
-                        k.fingerprint.clone(),
-                        String::new(),
-                    ]);
-                }
-            })
-            .unwrap();
-            report.push_str(&format!("== {label}\n{}", String::from_utf8(buf).unwrap()));
+            let out = crate::cmd::support::testing::emitted(
+                &globals,
+                FieldTable::Op("userCurrentListKeys"),
+                &term,
+                |e| {
+                    e.list_value(
+                        serde_json::to_value(&keys).unwrap(),
+                        keys.len(),
+                        Shown::truncated("SSH keys"),
+                        |t| {
+                            t.headers(["ID", "TITLE", "TYPE", "FINGERPRINT", "ADDED"]);
+                            for k in &keys {
+                                t.row([
+                                    k.id.to_string(),
+                                    k.title.clone(),
+                                    key_type(&k.key),
+                                    k.fingerprint.clone(),
+                                    String::new(),
+                                ]);
+                            }
+                        },
+                    )
+                },
+            );
+            report.push_str(&format!("== {label}\n{}", out));
         }
         insta::assert_snapshot!(report);
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use forgejo_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const ADA: &str = r#"{"id":1,"login":"ada","full_name":"Ada L","email":"ada@forge.test","description":"","location":"London","website":"","followers_count":2,"following_count":3,"starred_repos_count":4,"is_admin":false,"visibility":"public","html_url":"https://forge.test/ada"}"#;
+    const KEYS: &str = r#"[{"id":5,"title":"laptop","key":"ssh-ed25519 AAAA ada@laptop","fingerprint":"SHA256:abc"}]"#;
+    const GPG: &str = r#"[{"id":6,"key_id":"ABCDEF","emails":[{"email":"ada@forge.test","verified":true}],"can_sign":true,"verified":true}]"#;
+    const TOKENS: &str =
+        r#"[{"id":8,"name":"ci","scopes":["read:repository"],"token_last_eight":"deadbeef"}]"#;
+    const STARRED: &str = r#"[{"id":9,"full_name":"o/r","stars_count":12,"description":"A repo"}]"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, and the leaves
+    /// that print no document.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/user", Canned::json(200, ADA));
+        let fake = t::on(fake, "GET", "/api/v1/users/ada", Canned::json(200, ADA));
+        let found = format!(r#"{{"ok":true,"data":[{ADA}]}}"#);
+        let fake = t::on_fn(fake, "GET", "/api/v1/users/search", move |c| {
+            t::numbered(c, &found, r#"{"ok":true,"data":[]}"#)
+        });
+        let fake = t::on(fake, "GET", "/api/v1/user/keys", t::one_page(KEYS));
+        let fake = t::on(fake, "GET", "/api/v1/users/bob/keys", t::one_page("[]"));
+        let fake = t::on(fake, "DELETE", "/api/v1/user/keys/5", t::empty());
+        let fake = t::on(fake, "GET", "/api/v1/user/gpg_keys", t::one_page(GPG));
+        let fake = t::on(fake, "GET", "/api/v1/users/ada/tokens", t::one_page(TOKENS));
+        let fake = t::on(fake, "GET", "/api/v1/user/starred", t::one_page(STARRED));
+        let fake = t::on(fake, "PUT", "/api/v1/user/following/bob", t::empty());
+
+        let runs: [&[&str]; 22] = [
+            &["user", "view"],
+            &["user", "view", "ada", "--json", "login,email"],
+            &["user", "view", "--jq", ".location"],
+            &["user", "view", "--json"],
+            &["user", "list", "ad"],
+            &["user", "list", "ad", "--json", "login"],
+            &["user", "ssh-key", "list"],
+            &["user", "ssh-key", "list", "--json", "id,title"],
+            &["user", "ssh-key", "list", "bob"],
+            &["user", "ssh-key", "list", "bob", "--json", "id"],
+            &["user", "ssh-key", "delete", "5", "--yes"],
+            &["user", "ssh-key", "delete", "5", "--yes", "--json", "id"],
+            &["user", "gpg-key", "list"],
+            &["user", "gpg-key", "list", "--jq", ".[].key_id"],
+            &["user", "token", "list", "--username", "ada"],
+            &["user", "token", "list", "--username", "ada", "--json", "name"],
+            &["user", "stars"],
+            &["user", "stars", "--json", "full_name"],
+            &["user", "follow", "bob"],
+            &["user", "follow", "bob", "--json"],
+            &["user", "follow", "bob", "--jq", "."],
+            &["user", "stars", "--json"],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
     }
 }

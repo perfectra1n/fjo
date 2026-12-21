@@ -1,0 +1,51 @@
+---
+source: crates/fjo/src/cmd/browse.rs
+expression: "t::output_report(runs, &fake, t::checkout)"
+---
+$ fjo browse --settings
+https://forge.test/o/r/settings
+-> ok
+
+$ fjo browse src/main.rs:12 --branch feat/a b
+https://forge.test/o/r/src/branch/feat%2Fa%20b/src/main.rs#L12
+-> ok
+
+$ fjo browse src/a b#c.rs --commit abc123
+https://forge.test/o/r/src/commit/abc123/src/a%20b%23c.rs
+-> ok
+
+$ fjo issue create --web --title a title & more -b x#y
+https://forge.test/o/r/issues/new?title=a%20title%20%26%20more&body=x%23y
+-> ok
+
+$ fjo issue create --web
+https://forge.test/o/r/issues/new
+-> ok
+
+$ fjo issue list --web -s closed
+https://forge.test/o/r/issues?state=closed
+-> ok
+
+$ fjo pr list --web -s merged
+https://forge.test/o/r/pulls?state=closed
+-> ok
+
+$ fjo pr create --web -B main -H feat/x --title t -b b
+https://forge.test/o/r/compare/main...feat/x
+-> ok
+
+$ fjo repo view --web
+https://forge.test/o/r
+-> ok
+
+$ fjo repo list acme --web
+https://forge.test/acme?tab=repositories
+-> ok
+
+$ fjo repo list --web
+https://forge.test/me?tab=repositories
+-> ok
+
+$ fjo search code c++ & go --web
+https://forge.test/explore/code?q=c%2B%2B%20%26%20go
+-> ok

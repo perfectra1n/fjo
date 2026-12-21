@@ -92,7 +92,7 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
         Some(raw) => match resolve_fields(op, raw)? {
             Selection::Discover => {
                 let fields = fields_for(op);
-                crate::cmd::support::fields::print_list(&fields)?;
+                crate::cmd::support::fields::print_list(globals, &fields)?;
                 return Ok(());
             }
             Selection::Fields(f) => Some(f),
@@ -228,7 +228,7 @@ async fn execute(
 fn render(rt: &Runtime, globals: &GlobalOpts, pipeline: &Pipeline<'_>, value: Value) -> Result<()> {
     let dest = output::dest_for(globals.output.as_deref());
     let mut out = output::open_dest(&dest)?;
-    pipeline.render(value, rt.term(), &mut out)?;
+    pipeline.render(value, &dest.drawn_for(rt.term()), &mut out)?;
     out.flush()?;
     Ok(())
 }

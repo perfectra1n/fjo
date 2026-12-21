@@ -12,7 +12,7 @@ use forgejo_core::Result;
 use forgejo_core::types::RepoSlug;
 
 use super::edit::patch_repo;
-use crate::args::RepoArg;
+use crate::args::{RepoArg, YesArg};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -30,9 +30,8 @@ pub struct Args {
     #[arg(value_name = "REPOSITORY")]
     pub repo: Option<RepoArg>,
 
-    /// Do not ask for confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -47,46 +46,39 @@ pub struct DeleteArgs {
     #[arg(value_name = "REPOSITORY")]
     pub repo: Option<RepoArg>,
 
-    /// Do not ask for confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args, archived: bool) -> Result<()> {
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let slug = super::target(&rt, globals, &api, args.repo.as_ref()).await?;
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, archived: bool) -> Result<()> {
+    let api = support::api(rt);
+    let slug = super::target(rt, globals, &api, args.repo.as_ref()).await?;
 
-        let (verb, question) = if archived {
-            ("Archived", format!("Archive {slug}? It becomes read-only."))
-        } else {
-            ("Un-archived", format!("Un-archive {slug}?"))
-        };
-        support::confirm_question(support::can_prompt(&rt), args.yes, &question)?;
+    let (verb, question) = if archived {
+        ("Archived", format!("Archive {slug}? It becomes read-only."))
+    } else {
+        ("Un-archived", format!("Un-archive {slug}?"))
+    };
+    support::confirm(args.yes, support::Action::Question(&question))?;
 
-        // `archived` and nothing else: every other field of `EditRepoOption` stays `None` and is
-        // skipped on serialisation, so the two dozen settings nobody mentioned are not rewritten.
-        let body = forgejo_model::EditRepoOption {
-            archived: Some(archived),
-            ..forgejo_model::EditRepoOption::default()
-        };
-        patch_repo(&rt, &api, &slug, &body).await?;
-        support::note(rt.term(), &format!("{verb} {slug}"));
-        Ok(())
-    })
+    // `archived` and nothing else: every other field of `EditRepoOption` stays `None` and is
+    // skipped on serialisation, so the two dozen settings nobody mentioned are not rewritten.
+    let body = forgejo_model::EditRepoOption {
+        archived: Some(archived),
+        ..forgejo_model::EditRepoOption::default()
+    };
+    patch_repo(rt, &api, &slug, &body).await?;
+    support::note(rt.term(), &format!("{verb} {slug}"));
+    Ok(())
 }
 
-pub fn run_delete(globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let slug = super::target(&rt, globals, &api, args.repo.as_ref()).await?;
-        confirm_delete(&rt, &slug, args.yes)?;
-        api.repo().delete(&slug.owner, &slug.name).await?;
-        support::note(rt.term(), &format!("Deleted {slug}"));
-        Ok(())
-    })
+pub async fn run_delete(rt: &Runtime, globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
+    let api = support::api(rt);
+    let slug = super::target(rt, globals, &api, args.repo.as_ref()).await?;
+    confirm_delete(&slug, args.yes)?;
+    api.repo().delete(&slug.owner, &slug.name).await?;
+    support::note(rt.term(), &format!("Deleted {slug}"));
+    Ok(())
 }
 
 /// The delete confirmation, which asks for the repository's **name** rather than a yes.
@@ -94,15 +86,14 @@ pub fn run_delete(globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
 /// A `y/N` prompt is muscle memory and gets a reflexive `y`; typing `owner/name` cannot be done by
 /// reflex, and this is the one command in the group with no undo. `gh repo delete` does the same,
 /// and for the same reason.
-fn confirm_delete(rt: &Runtime, slug: &RepoSlug, yes: bool) -> Result<()> {
+fn confirm_delete(slug: &RepoSlug, yes: YesArg) -> Result<()> {
     support::interact::confirm_typed(
-        support::can_prompt(rt),
         yes,
         &slug.to_string(),
         format!(
             "deleting {slug} cannot be undone, and fjo cannot ask you to confirm it ({}); pass \
              --yes",
-            support::interact::why_not_asked_rt(rt)
+            support::interact::why_not_asked(None)
         ),
     )
 }

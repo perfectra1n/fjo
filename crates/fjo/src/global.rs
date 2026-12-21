@@ -968,6 +968,31 @@ mod tests {
         assert!(args.iter().all(|a| a.get_id() != COLOR));
     }
 
+    /// Bug this prevents: a hint naming the repository with a value that starts with `-`
+    /// pasting as `-R` with no value and some other flag. `flag_value` prints `-R=-o/r`, and clap
+    /// hands `-R`'s value back without the `=` exactly as it does `--repo=-o/r`'s, so the short
+    /// name the hint prints stays; the long one, which a leaf with a `--repo` of its own lacks, is
+    /// not needed.
+    #[test]
+    fn a_hints_dash_leading_repo_parses_back_as_given_short_or_long() {
+        use crate::cmd::support::testing::{leaf_values, parse_back};
+        use forgejo_core::error::render::command_with;
+        for flag in ["-R", "--repo"] {
+            for repo in ["o/r", "-o/r", "--o/r", "-o/-r", "--state/all"] {
+                let line = command_with("issue list", &[], Some("h"), None).flag_value(flag, repo);
+                let m = parse_back(&line.to_string()).unwrap_or_else(|e| panic!("{line}: {e}"));
+                assert_eq!(leaf_values(&m, &[], REPO), [repo], "{line}");
+            }
+            // A value that is no repository at all still reaches `-R` whole, to be refused there
+            // by name rather than read as a flag `-x`.
+            let line = command_with("issue list", &[], None, None).flag_value(flag, "-x");
+            assert_eq!(line.to_string(), format!("fjo issue list {flag}=-x"));
+            let e = parse_back(&line.to_string()).expect_err("-x is not a repository");
+            assert_eq!(e.kind(), clap::error::ErrorKind::ValueValidation, "{line}: {e}");
+            assert!(e.to_string().contains("invalid value '-x'"), "{line}: {e}");
+        }
+    }
+
     /// Bug this prevents: `fjo api user --jq .login` silently ignoring `--jq` because the value
     /// landed on the subcommand's matches while the caller read the root's (or the reverse).
     #[test]

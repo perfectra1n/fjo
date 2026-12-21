@@ -340,12 +340,18 @@ pub fn timefmt_in(layout: &str, value: &str, tz: &TimeZone, line: usize) -> Resu
     Ok(ts.as_jiff().to_zoned(tz.clone()).strftime(fmt).to_string())
 }
 
-/// `gh`-style relative time. See [`timeago_between`].
+/// `gh`-style relative time of an RFC 3339 string, or `""` when it is not one (or is unset).
+/// See [`timeago_between`].
 pub fn timeago(value: &str) -> String {
-    match parse_timestamp(value) {
-        Some(ts) => timeago_between(jiff::Timestamp::now(), ts.as_jiff()),
-        None => String::new(),
-    }
+    parse_timestamp(value).map(|ts| timeago_ts(&ts)).unwrap_or_default()
+}
+
+/// [`timeago`] for a typed timestamp, measured from now.
+///
+/// The template function and the table renderers share this, so a column and
+/// `--template '{{timeago .updated_at}}'` print the same words without a text round trip.
+pub fn timeago_ts(ts: &Timestamp) -> String {
+    timeago_between(jiff::Timestamp::now(), ts.as_jiff())
 }
 
 /// The buckets, chosen to produce `gh`'s phrasings:

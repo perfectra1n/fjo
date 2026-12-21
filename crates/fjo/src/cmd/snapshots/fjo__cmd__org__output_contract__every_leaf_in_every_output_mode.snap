@@ -1,0 +1,102 @@
+---
+source: crates/fjo/src/cmd/org.rs
+expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
+---
+$ fjo org list
+acme	Acme Inc	public	Anvils
+-> ok
+
+$ fjo org list --json username,visibility
+[{"username":"acme","visibility":"public"}]
+-> ok
+
+$ fjo org list --jq .[].username
+acme
+-> ok
+
+$ fjo org list --json
+avatar_url
+created
+description
+email
+full_name
+id
+location
+name
+repo_admin_change_team_access
+username
+visibility
+website
+-> ok
+
+$ fjo org list --user nobody
+-> ok
+
+$ fjo org list --user nobody --json id
+[]
+-> ok
+
+$ fjo org view acme
+name	acme
+full name	Acme Inc
+description	Anvils
+visibility	public
+website	https://acme.test
+location	Desert
+email	ops@acme.test
+id	7
+-> ok
+
+$ fjo org view acme --json username,email
+{"username":"acme","email":"ops@acme.test"}
+-> ok
+
+$ fjo org view acme --jq .website
+https://acme.test
+-> ok
+
+$ fjo org create acme
+name	acme
+full name	Acme Inc
+description	Anvils
+visibility	public
+website	https://acme.test
+location	Desert
+email	ops@acme.test
+id	7
+-> ok
+
+$ fjo org create acme --json id
+{"id":7}
+-> ok
+
+$ fjo org edit acme -d Anvils
+name	acme
+full name	Acme Inc
+description	Anvils
+visibility	public
+website	https://acme.test
+location	Desert
+email	ops@acme.test
+id	7
+-> ok
+
+$ fjo org delete acme --yes
+-> ok
+
+$ fjo org delete acme --yes --json id
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
+
+$ fjo org member list acme
+ada	Ada L	ada@acme.test	yes
+-> ok
+
+$ fjo org member list acme --json login
+[{"login":"ada"}]
+-> ok
+
+$ fjo org member list acme --public
+-> ok
+
+$ fjo org member remove acme ada --yes --jq .
+-> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop it

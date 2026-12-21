@@ -13,8 +13,10 @@
 //! the same field the same way.
 
 use forgejo_client::meta_types::{self, FieldSpec as GenSpec};
+use forgejo_core::Result;
 
-use crate::output::project;
+use crate::global::GlobalOpts;
+use crate::output::{self, Term, project};
 
 /// The generated field table for an operation id, e.g. `"repoListHooks"`.
 ///
@@ -40,10 +42,11 @@ pub fn for_table(table: &'static [GenSpec]) -> Vec<project::FieldSpec> {
 }
 
 /// Answer a bare `--json` or `--csv`: the names it can select, as the command's output.
-pub fn print_list(fields: &[project::FieldSpec]) -> forgejo_core::error::Result<()> {
-    let mut out = super::Sink::of_session();
-    project::write_field_list(fields, &crate::output::Term::detect(), &mut out)?;
-    Ok(std::io::Write::flush(&mut out)?)
+pub fn print_list(globals: &GlobalOpts, fields: &[project::FieldSpec]) -> Result<()> {
+    let dest = output::dest_for(globals.output.as_deref());
+    let mut out = output::open_dest(&dest)?;
+    project::write_field_list(fields, &dest.drawn_for(&Term::detect()), &mut out)?;
+    Ok(out.flush()?)
 }
 
 fn kind_of(kind: &'static meta_types::FieldKind) -> project::FieldKind {

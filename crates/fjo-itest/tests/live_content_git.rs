@@ -1531,6 +1531,51 @@ fn the_webhook_porcelain_creates_reads_edits_tests_and_deletes_a_hook() {
         .collect();
     assert_eq!(ids, vec![id.clone()], "the hook listing is wrong: {ids:?}");
 
+    // `--page` walks the listing one hook at a time: with a second hook, pages 1 and 2 of one
+    // each are the two hooks, and page 3 is empty.
+    let second = inst.fjo([
+        "webhook",
+        "create",
+        "--url",
+        "http://example.invalid/second",
+        "-R",
+        &repo.slug(),
+        "--json",
+        "id",
+    ]);
+    second.assert_ok("fjo webhook create, a second hook");
+    let second = second.json()["id"].as_u64().expect("a hook has an id").to_string();
+    let page = |n: &str| {
+        let run = inst.fjo([
+            "webhook",
+            "list",
+            "-R",
+            &repo.slug(),
+            "--limit",
+            "1",
+            "--page",
+            n,
+            "--json",
+            "id",
+        ]);
+        run.assert_ok("fjo webhook list --page");
+        run.json()
+            .as_array()
+            .expect("hooks are an array")
+            .iter()
+            .filter_map(|h| h["id"].as_u64())
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+    };
+    let mut paged = [page("1"), page("2")].concat();
+    paged.sort_unstable();
+    let mut both = vec![id.clone(), second.clone()];
+    both.sort_unstable();
+    assert_eq!(paged, both, "pages 1 and 2 of one hook each are the two hooks");
+    assert!(page("3").is_empty(), "page 3 of two hooks is empty");
+    inst.fjo(["webhook", "delete", &second, "-R", &repo.slug(), "--yes"])
+        .assert_ok("fjo webhook delete, the second hook");
+
     let viewed = inst.fjo(["webhook", "view", &id, "-R", &repo.slug()]);
     viewed.assert_ok("fjo webhook view");
     assert!(

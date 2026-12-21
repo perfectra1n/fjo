@@ -41,9 +41,10 @@ use std::collections::BTreeMap;
 
 use crate::args::{DefaultOwner, RepoArg, UserArg, YesArg, known_enum};
 use crate::cmd::support;
-use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::render::YesNo;
 use crate::cmd::support::resolve;
 use crate::cmd::support::resolve::same_name_ci;
+use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -205,35 +206,38 @@ pub struct TeamRepoArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if emit::discover(globals, fields_for(&args.command))? {
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
-    }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+    };
+    support::in_runtime(globals, emit, async |rt, emit| {
         let api = Api::new(rt.client().clone());
         match &args.command {
-            Cmd::List(a) => list(&rt, globals, &api, a).await,
-            Cmd::View(a) => view(&rt, globals, &api, a).await,
-            Cmd::Create(a) => create(&rt, globals, &api, a).await,
-            Cmd::Edit(a) => edit(&rt, globals, &api, a).await,
-            Cmd::Delete(a) => delete(&rt, &api, a).await,
-            Cmd::Member(MemberCmd::List(a)) => member_list(&rt, globals, &api, a).await,
-            Cmd::Member(MemberCmd::Add(a)) => member_change(&rt, &api, a, true).await,
-            Cmd::Member(MemberCmd::Remove(a)) => member_change(&rt, &api, a, false).await,
-            Cmd::Repo(RepoCmd::List(a)) => repo_list(&rt, globals, &api, a).await,
-            Cmd::Repo(RepoCmd::Add(a)) => repo_change(&rt, &api, a, true).await,
-            Cmd::Repo(RepoCmd::Remove(a)) => repo_change(&rt, &api, a, false).await,
+            Cmd::List(a) => list(emit, globals, &api, a).await,
+            Cmd::View(a) => view(emit, &api, a).await,
+            Cmd::Create(a) => create(rt, emit, &api, a).await,
+            Cmd::Edit(a) => edit(emit, &api, a).await,
+            Cmd::Delete(a) => delete(rt, &api, a).await,
+            Cmd::Member(MemberCmd::List(a)) => member_list(emit, globals, &api, a).await,
+            Cmd::Member(MemberCmd::Add(a)) => member_change(rt, &api, a, true).await,
+            Cmd::Member(MemberCmd::Remove(a)) => member_change(rt, &api, a, false).await,
+            Cmd::Repo(RepoCmd::List(a)) => repo_list(emit, globals, &api, a).await,
+            Cmd::Repo(RepoCmd::Add(a)) => repo_change(rt, &api, a, true).await,
+            Cmd::Repo(RepoCmd::Remove(a)) => repo_change(rt, &api, a, false).await,
         }
     })
 }
 
-fn fields_for(cmd: &Cmd) -> Fields {
+fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List(_) => Fields::Op("orgListTeams"),
-        Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => Fields::Op("orgGetTeam"),
-        Cmd::Member(MemberCmd::List(_)) => Fields::Op("orgListTeamMembers"),
-        Cmd::Repo(RepoCmd::List(_)) => Fields::Op("orgListTeamRepos"),
-        Cmd::Delete(_) | Cmd::Member(_) | Cmd::Repo(_) => Fields::None,
+        Cmd::List(_) => FieldTable::Op("orgListTeams"),
+        Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => FieldTable::Op("orgGetTeam"),
+        Cmd::Member(MemberCmd::List(_)) => FieldTable::Op("orgListTeamMembers"),
+        Cmd::Repo(RepoCmd::List(_)) => FieldTable::Op("orgListTeamRepos"),
+        Cmd::Delete(_)
+        | Cmd::Member(MemberCmd::Add(_) | MemberCmd::Remove(_))
+        | Cmd::Repo(RepoCmd::Add(_) | RepoCmd::Remove(_)) => FieldTable::Prose(
+            "this command reports what it changed on stderr and prints no document",
+        ),
     }
 }
 
@@ -241,7 +245,7 @@ fn fields_for(cmd: &Cmd) -> Fields {
 
 // ------------------------------------------------------------------------------------- list
 
-async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
+async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
     let window = support::Window::new(globals);
     // `teamSearch` is the only way to filter server-side, and it wraps its results in an envelope;
     // the plain listing is used otherwise so that no query means no envelope to unwrap.
@@ -264,15 +268,8 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         }
     };
 
-    let listing = Listing {
-        fields: Fields::Op("orgListTeams"),
-        value: support::to_value(&teams)?,
-        count: teams.len(),
-        total: None,
-        window,
-        noun: "teams",
-    };
-    emit::list(rt, globals, listing, |t| {
+    let shown = Shown::truncated("teams").window(window);
+    emit.list_value(support::to_value(&teams)?, teams.len(), shown, |t| {
         t.headers(["ID", "NAME", "PERMISSION", "UNITS", "ALL REPOS", "DESCRIPTION"]);
         for team in &teams {
             t.row([
@@ -280,19 +277,19 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
                 team.name.clone(),
                 team.permission.as_str().to_owned(),
                 unit_names(team),
-                if team.includes_all_repositories { "yes".to_owned() } else { String::new() },
+                support::render::yes_no(team.includes_all_repositories, YesNo::YesBlank).to_owned(),
                 team.description.clone(),
             ]);
         }
     })
 }
 
-async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamArgs) -> Result<()> {
+async fn view(emit: &mut Emit, api: &Api, args: &TeamArgs) -> Result<()> {
     let team = resolve::team(api, &args.org, &args.team).await?;
-    detail(rt, globals, &team)
+    detail(emit, &team)
 }
 
-fn detail(rt: &Runtime, globals: &GlobalOpts, team: &Team) -> Result<()> {
+fn detail(emit: &mut Emit, team: &Team) -> Result<()> {
     let mut rows = vec![
         ("name".to_owned(), team.name.clone()),
         ("id".to_owned(), team.id.to_string()),
@@ -301,11 +298,11 @@ fn detail(rt: &Runtime, globals: &GlobalOpts, team: &Team) -> Result<()> {
         ("units".to_owned(), unit_names(team)),
         (
             "all repositories".to_owned(),
-            if team.includes_all_repositories { "yes".to_owned() } else { "no".to_owned() },
+            support::render::yes_no(team.includes_all_repositories, YesNo::YesNo).to_owned(),
         ),
         (
             "can create repos".to_owned(),
-            if team.can_create_org_repo { "yes".to_owned() } else { "no".to_owned() },
+            support::render::yes_no(team.can_create_org_repo, YesNo::YesNo).to_owned(),
         ),
     ];
     // The per-unit access map is the part people actually need when debugging permissions; the
@@ -313,12 +310,12 @@ fn detail(rt: &Runtime, globals: &GlobalOpts, team: &Team) -> Result<()> {
     for (unit, access) in &team.units_map {
         rows.push((format!("unit {unit}"), access.clone()));
     }
-    emit::detail(rt, globals, Fields::Op("orgGetTeam"), support::to_value(&team)?, rows)
+    emit.detail(support::to_value(&team)?, rows)
 }
 
 // ----------------------------------------------------------------------------- create / edit
 
-async fn create(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &CreateArgs) -> Result<()> {
+async fn create(rt: &Runtime, emit: &mut Emit, api: &Api, args: &CreateArgs) -> Result<()> {
     let units_map = if args.units.is_empty() {
         None
     } else {
@@ -343,13 +340,13 @@ async fn create(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &CreateArgs
         rt.term(),
         &format!("created the team {} (id {}) in {}", team.name, team.id, args.org),
     );
-    detail(rt, globals, &team)
+    detail(emit, &team)
 }
 
-async fn edit(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &EditArgs) -> Result<()> {
+async fn edit(emit: &mut Emit, api: &Api, args: &EditArgs) -> Result<()> {
     let current = resolve::team(api, &args.org, &args.team).await?;
     let team = api.org().edit_team(current.id.get(), &merge_edit(args, &current)?).await?;
-    detail(rt, globals, &team)
+    detail(emit, &team)
 }
 
 /// The named changes on top of the team as it is.
@@ -443,10 +440,12 @@ fn unit_names(team: &Team) -> String {
 
 async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {
     let team = resolve::team(api, &args.org, &args.team).await?;
-    support::confirm_runtime(
-        rt,
-        args.yes.given(),
-        &format!("delete the team {} (id {}) from {}", team.name, team.id, args.org),
+    support::confirm(
+        args.yes,
+        support::Action::Fragment(&format!(
+            "delete the team {} (id {}) from {}",
+            team.name, team.id, args.org
+        )),
     )?;
     api.org().delete_team(team.id.get()).await?;
     support::note(rt.term(), &format!("deleted the team {}", team.name));
@@ -455,21 +454,19 @@ async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {
 
 // ----------------------------------------------------------------------------------- members
 
-async fn member_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamArgs) -> Result<()> {
+async fn member_list(
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &TeamArgs,
+) -> Result<()> {
     let team = resolve::team(api, &args.org, &args.team).await?;
     let window = support::Window::new(globals);
     let q = query::OrgListTeamMembersQuery::default();
     let members: Vec<User> = window.drain(api.org().list_team_members(team.id.get(), &q)).await?;
 
-    let listing = Listing {
-        fields: Fields::Op("orgListTeamMembers"),
-        value: support::to_value(&members)?,
-        count: members.len(),
-        total: None,
-        window,
-        noun: "members",
-    };
-    emit::list(rt, globals, listing, |t| {
+    let shown = Shown::truncated("members").window(window);
+    emit.list_value(support::to_value(&members)?, members.len(), shown, |t| {
         t.headers(["LOGIN", "NAME", "EMAIL"]);
         for u in &members {
             t.row([u.login.clone(), u.full_name.clone(), u.email.clone()]);
@@ -492,22 +489,20 @@ async fn member_change(rt: &Runtime, api: &Api, args: &MemberArgs, add: bool) ->
 
 // ------------------------------------------------------------------------------ repositories
 
-async fn repo_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamArgs) -> Result<()> {
+async fn repo_list(
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &TeamArgs,
+) -> Result<()> {
     let team = resolve::team(api, &args.org, &args.team).await?;
     let window = support::Window::new(globals);
     let q = query::OrgListTeamReposQuery::default();
     let repos: Vec<forgejo_model::Repository> =
         window.drain(api.org().list_team_repos(team.id.get(), &q)).await?;
 
-    let listing = Listing {
-        fields: Fields::Op("orgListTeamRepos"),
-        value: support::to_value(&repos)?,
-        count: repos.len(),
-        total: None,
-        window,
-        noun: "repositories",
-    };
-    emit::list(rt, globals, listing, |t| {
+    let shown = Shown::truncated("repositories").window(window);
+    emit.list_value(support::to_value(&repos)?, repos.len(), shown, |t| {
         t.headers(["NAME", "VISIBILITY", "DESCRIPTION"]);
         for r in &repos {
             t.row([
@@ -819,35 +814,100 @@ mod tests {
                 GlobalOpts { json: Some("id,name,permission".into()), ..Default::default() },
             ),
         ] {
-            let listing = Listing {
-                fields: Fields::Op("orgListTeams"),
-                value: serde_json::to_value(&teams).unwrap(),
-                count: teams.len(),
-                total: None,
-                window: support::Window::ALL,
-                noun: "teams",
-            };
-            let mut buf = Vec::new();
-            emit::list_to(&mut buf, &term, &globals, listing, |t| {
-                t.headers(["ID", "NAME", "PERMISSION", "UNITS", "ALL REPOS", "DESCRIPTION"]);
-                for team in &teams {
-                    t.row([
-                        team.id.to_string(),
-                        team.name.clone(),
-                        team.permission.as_str().to_owned(),
-                        unit_names(team),
-                        if team.includes_all_repositories {
-                            "yes".to_owned()
-                        } else {
-                            String::new()
+            let out = crate::cmd::support::testing::emitted(
+                &globals,
+                FieldTable::Op("orgListTeams"),
+                &term,
+                |e| {
+                    e.list_value(
+                        serde_json::to_value(&teams).unwrap(),
+                        teams.len(),
+                        Shown::truncated("teams"),
+                        |t| {
+                            t.headers([
+                                "ID",
+                                "NAME",
+                                "PERMISSION",
+                                "UNITS",
+                                "ALL REPOS",
+                                "DESCRIPTION",
+                            ]);
+                            for team in &teams {
+                                t.row([
+                                    team.id.to_string(),
+                                    team.name.clone(),
+                                    team.permission.as_str().to_owned(),
+                                    unit_names(team),
+                                    if team.includes_all_repositories {
+                                        "yes".to_owned()
+                                    } else {
+                                        String::new()
+                                    },
+                                    team.description.clone(),
+                                ]);
+                            }
                         },
-                        team.description.clone(),
-                    ]);
-                }
-            })
-            .unwrap();
-            report.push_str(&format!("== {label}\n{}", String::from_utf8(buf).unwrap()));
+                    )
+                },
+            );
+            report.push_str(&format!("== {label}\n{}", out));
         }
         insta::assert_snapshot!(report);
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use forgejo_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const CORE: &str = r#"{"id":3,"name":"core","description":"Maintainers","permission":"write","includes_all_repositories":false,"can_create_org_repo":true,"units_map":{"repo.code":"write","repo.wiki":"none"}}"#;
+    const MEMBERS: &str = r#"[{"id":1,"login":"ada","full_name":"Ada L","email":"ada@acme.test"}]"#;
+    const REPOS: &str =
+        r#"[{"id":9,"full_name":"acme/anvil","private":true,"description":"Heavy"}]"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, and the leaves
+    /// that print no document.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/teams", t::one_page(&format!("[{CORE}]")));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/empty/teams", t::one_page("[]"));
+        let fake = t::on(fake, "POST", "/api/v1/orgs/acme/teams", Canned::json(201, CORE));
+        let fake = t::on(fake, "PATCH", "/api/v1/teams/3", Canned::json(200, CORE));
+        let fake = t::on(fake, "DELETE", "/api/v1/teams/3", t::empty());
+        let fake = t::on(fake, "GET", "/api/v1/teams/3/members", t::one_page(MEMBERS));
+        let fake = t::on(fake, "PUT", "/api/v1/teams/3/members/ada", t::empty());
+        let fake = t::on(fake, "GET", "/api/v1/teams/3/repos", t::one_page(REPOS));
+
+        let runs: [&[&str]; 18] = [
+            &["team", "list", "acme"],
+            &["team", "list", "acme", "--json", "id,name"],
+            &["team", "list", "acme", "--jq", ".[].name"],
+            &["team", "list", "acme", "--json"],
+            &["team", "list", "empty"],
+            &["team", "list", "empty", "--json", "id"],
+            &["team", "view", "acme", "core"],
+            &["team", "view", "acme", "core", "--json", "name,permission"],
+            &["team", "create", "acme", "core", "--jq", ".id"],
+            &["team", "edit", "acme", "core", "-d", "Maintainers"],
+            &["team", "delete", "acme", "core", "--yes"],
+            &["team", "delete", "acme", "core", "--yes", "--json", "id"],
+            &["team", "member", "list", "acme", "core"],
+            &["team", "member", "list", "acme", "core", "--json", "login"],
+            &["team", "member", "add", "acme", "core", "ada"],
+            &["team", "member", "add", "acme", "core", "ada", "--jq", "."],
+            &["team", "repo", "list", "acme", "core"],
+            &["team", "repo", "list", "acme", "core", "--jq", ".[].full_name"],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
     }
 }

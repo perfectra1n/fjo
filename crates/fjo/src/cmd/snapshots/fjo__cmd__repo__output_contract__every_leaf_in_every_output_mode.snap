@@ -1,0 +1,448 @@
+---
+source: crates/fjo/src/cmd/repo.rs
+expression: "t::output_report(runs, &fake(), t::checkout)"
+---
+$ fjo repo list
+o/r	The thing	public	
+-> ok
+
+$ fjo repo list --json full_name,private
+[{"full_name":"o/r","private":false}]
+-> ok
+
+$ fjo repo list --jq .[].name
+r
+-> ok
+
+$ fjo repo list --json
+allow_fast_forward_only_merge
+allow_merge_commits
+allow_rebase
+allow_rebase_explicit
+allow_rebase_update
+allow_squash_merge
+archived
+archived_at
+avatar_url
+clone_url
+created_at
+default_allow_maintainer_edit
+default_branch
+default_delete_branch_after_merge
+default_merge_style
+default_update_style
+description
+empty
+external_tracker
+external_wiki
+fork
+forks_count
+full_name
+globally_editable_wiki
+has_actions
+has_issues
+has_packages
+has_projects
+has_pull_requests
+has_releases
+has_wiki
+has_wiki_contents
+html_url
+id
+ignore_whitespace_conflicts
+internal
+internal_tracker
+language
+languages_url
+link
+mirror
+mirror_interval
+mirror_updated
+name
+object_format_name
+open_issues_count
+open_pr_counter
+original_url
+owner
+parent
+permissions
+private
+release_counter
+repo_transfer
+size
+ssh_url
+stars_count
+template
+topics
+updated_at
+url
+watchers_count
+website
+wiki_branch
+wiki_clone_url
+wiki_ssh_url
+-> ok
+
+$ fjo repo list nobody
+-> ok
+
+$ fjo repo list nobody --json name
+[]
+-> ok
+
+$ fjo repo view o/r
+o/r  (public)
+The thing
+
+default branch	main
+stars	3
+forks	1
+
+This repository has no README.
+
+View this repository on the web: https://forge.test/o/r
+-> ok
+
+$ fjo repo view o/r --json full_name,stars_count
+{"full_name":"o/r","stars_count":3}
+-> ok
+
+$ fjo repo view o/r --jq .default_branch
+main
+-> ok
+
+$ fjo repo view o/r --json
+allow_fast_forward_only_merge
+allow_merge_commits
+allow_rebase
+allow_rebase_explicit
+allow_rebase_update
+allow_squash_merge
+archived
+archived_at
+avatar_url
+clone_url
+created_at
+default_allow_maintainer_edit
+default_branch
+default_delete_branch_after_merge
+default_merge_style
+default_update_style
+description
+empty
+external_tracker
+external_wiki
+fork
+forks_count
+full_name
+globally_editable_wiki
+has_actions
+has_issues
+has_packages
+has_projects
+has_pull_requests
+has_releases
+has_wiki
+has_wiki_contents
+html_url
+id
+ignore_whitespace_conflicts
+internal
+internal_tracker
+language
+languages_url
+link
+mirror
+mirror_interval
+mirror_updated
+name
+object_format_name
+open_issues_count
+open_pr_counter
+original_url
+owner
+parent
+permissions
+private
+release_counter
+repo_transfer
+size
+ssh_url
+stars_count
+template
+topics
+updated_at
+url
+watchers_count
+website
+wiki_branch
+wiki_clone_url
+wiki_ssh_url
+-> ok
+
+$ fjo repo create n --private
+https://forge.test/me/n
+-> ok
+
+$ fjo repo create n --private --json full_name
+{"full_name":"me/n"}
+-> ok
+
+$ fjo repo create n --private --jq .clone_url
+https://forge.test/me/n.git
+-> ok
+
+$ fjo repo create n --private --json
+allow_fast_forward_only_merge
+allow_merge_commits
+allow_rebase
+allow_rebase_explicit
+allow_rebase_update
+allow_squash_merge
+archived
+archived_at
+avatar_url
+clone_url
+created_at
+default_allow_maintainer_edit
+default_branch
+default_delete_branch_after_merge
+default_merge_style
+default_update_style
+description
+empty
+external_tracker
+external_wiki
+fork
+forks_count
+full_name
+globally_editable_wiki
+has_actions
+has_issues
+has_packages
+has_projects
+has_pull_requests
+has_releases
+has_wiki
+has_wiki_contents
+html_url
+id
+ignore_whitespace_conflicts
+internal
+internal_tracker
+language
+languages_url
+link
+mirror
+mirror_interval
+mirror_updated
+name
+object_format_name
+open_issues_count
+open_pr_counter
+original_url
+owner
+parent
+permissions
+private
+release_counter
+repo_transfer
+size
+ssh_url
+stars_count
+template
+topics
+updated_at
+url
+watchers_count
+website
+wiki_branch
+wiki_clone_url
+wiki_ssh_url
+-> ok
+
+$ fjo repo fork o/r
+https://forge.test/me/r
+-> ok
+
+$ fjo repo fork o/r --json full_name,fork
+{"full_name":"me/r","fork":true}
+-> ok
+
+$ fjo repo fork o/r --jq .html_url
+https://forge.test/me/r
+-> ok
+
+$ fjo repo fork o/r --json
+allow_fast_forward_only_merge
+allow_merge_commits
+allow_rebase
+allow_rebase_explicit
+allow_rebase_update
+allow_squash_merge
+archived
+archived_at
+avatar_url
+clone_url
+created_at
+default_allow_maintainer_edit
+default_branch
+default_delete_branch_after_merge
+default_merge_style
+default_update_style
+description
+empty
+external_tracker
+external_wiki
+fork
+forks_count
+full_name
+globally_editable_wiki
+has_actions
+has_issues
+has_packages
+has_projects
+has_pull_requests
+has_releases
+has_wiki
+has_wiki_contents
+html_url
+id
+ignore_whitespace_conflicts
+internal
+internal_tracker
+language
+languages_url
+link
+mirror
+mirror_interval
+mirror_updated
+name
+object_format_name
+open_issues_count
+open_pr_counter
+original_url
+owner
+parent
+permissions
+private
+release_counter
+repo_transfer
+size
+ssh_url
+stars_count
+template
+topics
+updated_at
+url
+watchers_count
+website
+wiki_branch
+wiki_clone_url
+wiki_ssh_url
+-> ok
+
+$ fjo repo edit o/r --description The thing
+-> ok
+
+$ fjo repo edit o/r --description The thing --json description
+{"description":"The thing"}
+-> ok
+
+$ fjo repo edit o/r --description The thing --jq .name
+r
+-> ok
+
+$ fjo repo edit o/r --json
+allow_fast_forward_only_merge
+allow_merge_commits
+allow_rebase
+allow_rebase_explicit
+allow_rebase_update
+allow_squash_merge
+archived
+archived_at
+avatar_url
+clone_url
+created_at
+default_allow_maintainer_edit
+default_branch
+default_delete_branch_after_merge
+default_merge_style
+default_update_style
+description
+empty
+external_tracker
+external_wiki
+fork
+forks_count
+full_name
+globally_editable_wiki
+has_actions
+has_issues
+has_packages
+has_projects
+has_pull_requests
+has_releases
+has_wiki
+has_wiki_contents
+html_url
+id
+ignore_whitespace_conflicts
+internal
+internal_tracker
+language
+languages_url
+link
+mirror
+mirror_interval
+mirror_updated
+name
+object_format_name
+open_issues_count
+open_pr_counter
+original_url
+owner
+parent
+permissions
+private
+release_counter
+repo_transfer
+size
+ssh_url
+stars_count
+template
+topics
+updated_at
+url
+watchers_count
+website
+wiki_branch
+wiki_clone_url
+wiki_ssh_url
+-> ok
+
+$ fjo repo rename o/r r2
+https://forge.test/o/r
+-> ok
+
+$ fjo repo rename o/r r2 --json
+https://forge.test/o/r
+-> ok
+
+$ fjo repo set-default --view
+o/r
+-> ok
+
+$ fjo repo set-default --view --json
+o/r
+-> ok
+
+$ fjo repo archive o/r --yes
+-> ok
+
+$ fjo repo unarchive o/r --yes --json
+-> ok
+
+$ fjo repo delete o/r --yes
+-> ok

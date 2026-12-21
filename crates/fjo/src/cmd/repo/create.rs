@@ -22,10 +22,9 @@ use forgejo_model::{
 };
 
 use crate::args::{DefaultOwner, RepoArg, known_enum};
-use crate::cmd::support;
 use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::usage;
-use crate::global::GlobalOpts;
+use crate::cmd::support::{self, Emit};
 use crate::runtime::Runtime;
 
 /// The visibility values the interactive picker offers, in the order it offers them.
@@ -110,20 +109,11 @@ pub struct Args {
     pub default_branch: Option<String>,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    // Before the runtime, so a bad `--json` or `--jq` is a usage error rather than a
-    // configuration complaint, and bare `--json` needs neither token nor network.
-    let wanted = support::machine::plan(globals, forgejo_client::fields::FIELDS_REPOSITORY)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
-        return Ok(());
-    }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let repo = create(&rt, &api, args).await?;
-        after(&rt, args, &repo)?;
-        report(&rt, globals, &wanted, &repo)
-    })
+pub async fn run(rt: &Runtime, args: &Args, emit: &mut Emit) -> Result<()> {
+    let api = support::api(rt);
+    let repo = create(rt, &api, args).await?;
+    after(rt, args, &repo)?;
+    report(emit, &repo)
 }
 
 /// The one API call, and the interaction that has to happen before it.
@@ -315,20 +305,13 @@ fn after(rt: &Runtime, args: &Args, repo: &Repository) -> Result<()> {
     Ok(())
 }
 
-fn report(
-    rt: &Runtime,
-    globals: &GlobalOpts,
-    wanted: &support::machine::Wanted,
-    repo: &Repository,
-) -> Result<()> {
-    match wanted {
-        support::machine::Wanted::Machine(m) => {
-            support::machine::emit(rt, globals, m, support::to_value(repo)?)
-        }
-        // The URL and nothing else, on stdout: it is the one piece of output a script wants to
-        // capture, and `gh repo create` prints the same thing.
-        _ => support::say(&repo.html_url),
+fn report(emit: &mut Emit, repo: &Repository) -> Result<()> {
+    if emit.machine() {
+        return emit.json(repo);
     }
+    // The URL and nothing else, on stdout: it is the one piece of output a script wants to
+    // capture, and `gh repo create` prints the same thing.
+    emit.line(&repo.html_url)
 }
 
 #[cfg(test)]

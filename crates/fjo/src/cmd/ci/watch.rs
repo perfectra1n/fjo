@@ -27,12 +27,13 @@ use super::target::{self, Resolved};
 use super::view::names;
 use super::{WatchArgs, report, select};
 use crate::args::ActionsOutcome;
-use crate::cmd::support;
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
 pub(super) async fn run(
     rt: &Runtime,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &WatchArgs,
@@ -48,7 +49,7 @@ pub(super) async fn run(
         follow(api, &resolved, &poll, tokio::time::sleep, |line| support::note(rt.term(), line))
             .await?;
     let selected = select(&runs, false, poll.workflow);
-    report(rt, globals, api, &resolved, &runs, &selected, poll.workflow).await
+    report(rt, emit, globals, api, &resolved, &runs, &selected, poll.workflow).await
 }
 
 /// How [`follow`] polls.

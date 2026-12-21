@@ -19,7 +19,7 @@
 // broken for the only audience that sees it.
 #![allow(rustdoc::private_intra_doc_links)]
 #![forbid(unsafe_code)]
-// `println!` ignores `--output`; `cmd::support::say` does not. See `output::stdout`.
+// `println!` ignores `--output`; `cmd::support::Emit` does not. See `output::stdout`.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 // `forgejo_core::Error` is 16 bytes but `ErrorKind` behind it is not, and clippy measures the
 // enum rather than the handle on some paths. The right fix is upstream in `error/mod.rs`; the

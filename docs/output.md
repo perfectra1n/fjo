@@ -25,6 +25,8 @@ Control characters in the data are made visible on a terminal: an issue title ho
 
 The piped form is a stable interface. `fjo pr list | cut -f2` works, and empty cells stay empty rather than collapsing, so column positions never shift.
 
+A file named by `--output` always gets the piped form, whatever the terminal and whatever `CLICOLOR_FORCE` or `FJO_FORCE_TTY` say, and colour only with `--color always`: it is read by a program, so `fjo pr diff 5 --output fix.patch` is a patch `git apply` takes and `fjo pr list --output prs.tsv` is the TSV above. Notes and prompts still go to the terminal on stderr.
+
 Environment:
 
 - `NO_COLOR` (any non-empty value) or `CLICOLOR=0` disables colour.

@@ -28,8 +28,9 @@ use forgejo_model::CreateOrUpdateSecretOption;
 
 use crate::args::YesArg;
 use crate::cmd::support;
-use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::render::Blank;
 use crate::cmd::support::usage;
+use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::runtime::Runtime;
@@ -143,29 +144,31 @@ pub struct GetArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if emit::discover(globals, fields_for(&args.command))? {
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
-    }
+    };
     // Refused before the runtime: it needs no host and no network to be wrong.
     if let Cmd::Get(a) = &args.command {
         return Err(cannot_read(&a.name));
     }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+    support::in_runtime(globals, emit, async |rt, emit| {
         let api = Api::new(rt.client().clone());
         match &args.command {
-            Cmd::List(a) => list(&rt, globals, &api, a).await,
-            Cmd::Set(a) => set(&rt, globals, &api, a).await,
-            Cmd::Delete(a) => delete(&rt, globals, &api, a).await,
+            Cmd::List(a) => list(rt, emit, globals, &api, a).await,
+            Cmd::Set(a) => set(rt, globals, &api, a).await,
+            Cmd::Delete(a) => delete(rt, globals, &api, a).await,
             Cmd::Get(a) => Err(cannot_read(&a.name)),
         }
     })
 }
 
-fn fields_for(cmd: &Cmd) -> Fields {
+fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List(_) => Fields::Op("repoListActionsSecrets"),
-        Cmd::Set(_) | Cmd::Delete(_) | Cmd::Get(_) => Fields::None,
+        Cmd::List(_) => FieldTable::Op("repoListActionsSecrets"),
+        Cmd::Set(_) | Cmd::Delete(_) => FieldTable::Prose(
+            "this command reports what it changed on stderr and prints no document",
+        ),
+        Cmd::Get(_) => FieldTable::Prose("a secret cannot be read back"),
     }
 }
 
@@ -177,7 +180,13 @@ fn cannot_read(name: &str) -> Error {
     ))
 }
 
-async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
+async fn list(
+    rt: &Runtime,
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &ListArgs,
+) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
     let window = support::Window::new(globals);
     let secrets: Vec<forgejo_model::Secret> = match &scope {
@@ -195,18 +204,11 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         }
     };
 
-    let listing = Listing {
-        fields: Fields::Op("repoListActionsSecrets"),
-        value: support::to_value(&secrets)?,
-        count: secrets.len(),
-        total: None,
-        window,
-        noun: "secrets",
-    };
-    emit::list(rt, globals, listing, |t| {
+    let shown = Shown::truncated("secrets").window(window);
+    emit.list_value(support::to_value(&secrets)?, secrets.len(), shown, |t| {
         t.headers(["NAME", "UPDATED"]);
         for s in &secrets {
-            t.row([s.name.clone(), support::ago(s.created_at.as_ref())]);
+            t.row([s.name.clone(), support::render::ago(s.created_at.as_ref(), Blank::Empty)]);
         }
     })
 }
@@ -231,10 +233,9 @@ async fn set(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &SetArgs) -> R
 
 async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
-    support::confirm_runtime(
-        rt,
-        args.yes.given(),
-        &format!("delete the secret {} from {scope}", args.name),
+    support::confirm(
+        args.yes,
+        support::Action::Fragment(&format!("delete the secret {} from {scope}", args.name)),
     )?;
     match &scope {
         Scope::Repo(slug) => {
@@ -480,5 +481,49 @@ mod tests {
         let m = Harness::try_parse_from(["fjo", "set", "A", "--org", "acme"]).unwrap();
         let Cmd::Set(s) = m.cmd else { panic!("set") };
         assert_eq!(s.scope.org.as_deref(), Some("acme"));
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use forgejo_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const SECRETS: &str = r#"[{"name":"REGISTRY_TOKEN","created_at":"2020-01-01T00:00:00Z"}]"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, and the leaves
+    /// that print no document.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/actions/secrets", t::one_page(SECRETS));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/actions/secrets", t::one_page("[]"));
+        let fake = t::on(fake, "GET", "/api/v1/user/actions/secrets", t::one_page(SECRETS));
+        let fake = t::on(fake, "PUT", "/api/v1/repos/o/r/actions/secrets/TOKEN", t::empty());
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/actions/secrets/TOKEN", t::empty());
+
+        let runs: [&[&str]; 12] = [
+            &["secret", "list", "--json", "name"],
+            &["secret", "list", "--jq", ".[].name"],
+            &["secret", "list", "--json"],
+            &["secret", "list", "--org", "acme"],
+            &["secret", "list", "--org", "acme", "--json", "name"],
+            &["secret", "list", "--user"],
+            &["secret", "set", "TOKEN", "-b", "v"],
+            &["secret", "set", "TOKEN", "-b", "v", "--json"],
+            &["secret", "set", "TOKEN", "-b", "v", "--json", "name"],
+            &["secret", "set", "TOKEN", "-b", "v", "--jq", "."],
+            &["secret", "delete", "TOKEN", "--yes"],
+            &["secret", "get", "TOKEN"],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
     }
 }

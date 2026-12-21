@@ -12,10 +12,9 @@ use forgejo_model::ChangedFile;
 use super::common;
 use super::diff::Look;
 use crate::args::PrSelector;
-use crate::cmd::support;
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
-use crate::output::color::autocolor;
 use crate::output::table::Table;
 use crate::runtime::Runtime;
 
@@ -39,46 +38,33 @@ pub struct Args {
     pub allow_escape_sequences: bool,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
     if args.allow_escape_sequences {
         crate::session::allow_escapes();
     }
-    let wanted = support::machine::plan(globals, forgejo_client::fields::FIELDS_CHANGED_FILE)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
-        return Ok(());
-    }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
-        // A file list is not a 30-row resource: a large pull request touching 400 files should show
-        // all of them unless asked not to.
-        let window = support::Window::whole(globals);
-        let query = forgejo_client::query::RepoGetPullRequestFilesQuery::default();
-        let files = window
-            .drain(api.repo().get_pull_request_files(
-                &found.slug.owner,
-                &found.slug.name,
-                found.index(),
-                &query,
-            ))
-            .await?;
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    // A file list is not a 30-row resource: a large pull request touching 400 files should show
+    // all of them unless asked not to.
+    let window = support::Window::whole(globals);
+    let query = forgejo_client::query::RepoGetPullRequestFilesQuery::default();
+    let files = window
+        .drain(api.repo().get_pull_request_files(
+            &found.slug.owner,
+            &found.slug.name,
+            found.index(),
+            &query,
+        ))
+        .await?;
 
-        match &wanted {
-            support::machine::Wanted::Machine(m) => {
-                support::machine::emit(&rt, globals, m, support::to_value(&files)?)
-            }
-            _ => {
-                if files.is_empty() {
-                    let note = window.empty_note(None, "no changed files".to_owned());
-                    support::note(rt.term(), &note);
-                }
-                let mut out = support::writer(globals)?;
-                out.write_all(table(&files, rt.term(), args.allow_escape_sequences).as_bytes())?;
-                Ok(out.flush()?)
-            }
-        }
-    })
+    if emit.machine() {
+        return emit.json(&files);
+    }
+    if files.is_empty() {
+        support::note(rt.term(), &window.empty_note(None, "no changed files".to_owned()));
+    }
+    let drawn = *emit.term();
+    emit.text(&table(&files, &drawn, args.allow_escape_sequences))
 }
 
 pub(crate) fn table(files: &[ChangedFile], term: &Term, allow_escapes: bool) -> String {
@@ -91,7 +77,7 @@ pub(crate) fn table(files: &[ChangedFile], term: &Term, allow_escapes: bool) -> 
     for file in files {
         t.row([
             look.text(&display_path(file)).into_owned(),
-            autocolor(term, &file.status),
+            support::render::state_cell(term, &file.status),
             format!("+{}", file.additions),
             format!("-{}", file.deletions),
         ]);

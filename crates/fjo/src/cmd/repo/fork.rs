@@ -25,8 +25,8 @@ use forgejo_model::{CreateForkOption, Repository};
 
 use super::clone::clone_url;
 use crate::args::RepoArg;
-use crate::cmd::support;
 use crate::cmd::support::usage;
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -77,35 +77,26 @@ pub struct Args {
     pub ssh: bool,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, forgejo_client::fields::FIELDS_REPOSITORY)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
-        return Ok(());
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
+    let api = support::api(rt);
+    let source_slug = super::target(rt, globals, &api, args.repo.as_ref()).await?;
+    let Forked { fork, adopted, source } = forked(&api, args, &source_slug).await?;
+    if adopted {
+        support::note(rt.term(), &format!("{} already exists; using it", fork.full_name));
     }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let source_slug = super::target(&rt, globals, &api, args.repo.as_ref()).await?;
-        let Forked { fork, adopted, source } = forked(&api, args, &source_slug).await?;
-        if adopted {
-            support::note(rt.term(), &format!("{} already exists; using it", fork.full_name));
-        }
 
-        // `source` is `Some` exactly when `--clone` was given, which is the only thing that reads
-        // it — so this is the same branch as before, expressed through the value it needs.
-        if let Some(source) = &source {
-            clone_the_fork(&rt, args, &fork, source)?;
-        } else if args.remote {
-            rewire_here(&rt, args, &fork, &source_slug)?;
-        }
+    // `source` is `Some` exactly when `--clone` was given, which is the only thing that reads
+    // it — so this is the same branch as before, expressed through the value it needs.
+    if let Some(source) = &source {
+        clone_the_fork(rt, args, &fork, source)?;
+    } else if args.remote {
+        rewire_here(rt, args, &fork, &source_slug)?;
+    }
 
-        match &wanted {
-            support::machine::Wanted::Machine(m) => {
-                support::machine::emit(&rt, globals, m, support::to_value(&fork)?)
-            }
-            _ => support::say(&fork.html_url),
-        }
-    })
+    if emit.machine() {
+        return emit.json(&fork);
+    }
+    emit.line(&fork.html_url)
 }
 
 /// What the network half of the command produced.
@@ -224,7 +215,7 @@ fn rewire_here(rt: &Runtime, args: &Args, fork: &Repository, source: &RepoSlug) 
                 rt.term(),
                 &format!("no remote in this checkout points at {source}; adding {upstream}"),
             );
-            git.remote_add(upstream, &source_url(rt, source, args.ssh))?;
+            git.remote_add(upstream, &source_url(rt, source, args.ssh)?)?;
         }
     }
 
@@ -241,13 +232,16 @@ fn rewire_here(rt: &Runtime, args: &Args, fork: &Repository, source: &RepoSlug) 
 
 /// A clone URL for the source repository built from the instance's own web base, for the rare
 /// case where this checkout has no remote pointing at it at all.
-fn source_url(rt: &Runtime, source: &RepoSlug, ssh: bool) -> String {
+fn source_url(rt: &Runtime, source: &RepoSlug, ssh: bool) -> Result<String> {
     if ssh {
         // No API field to read here, so this is assembled: `git@<host>:<owner>/<name>.git` is the
         // shape Forgejo advertises, and `insteadOf` rules still get their say.
-        return format!("git@{}:{source}.git", rt.client().host());
+        return Ok(format!("git@{}:{source}.git", rt.client().host()));
     }
-    format!("{}/{source}.git", rt.client().web_base().trim_end_matches('/'))
+    Ok(crate::cmd::support::WebUrl::root(rt)
+        .segment(&source.owner)?
+        .segment(&format!("{}.git", source.name))?
+        .into())
 }
 
 #[cfg(test)]

@@ -27,22 +27,21 @@
 //! 1. **`--json` field discovery answers before any HTTP request.** Bare `--json` prints the
 //!    field list to stdout and exits 0 (`docs/output.md`, divergence 2), and it must work with
 //!    no token, no network, and no configured host. Every entry point that resolves `--json`
-//!    ([`emit::Json::resolve`], [`listing::discover`], [`machine::Triad`]'s callers) is called
+//!    ([`emit::Emit::prepare`] and [`machine::Triad`]'s callers) is called
 //!    *before* the runtime is built.
 //! 2. **A command never decides its own presentation.** The machine-versus-human fork lives in
-//!    one of the facades here, so a group cannot accidentally print a table into a pipe or a
+//!    the facade here, so a group cannot accidentally print a table into a pipe or a
 //!    banner into `head -1`.
 //! 3. **Progress and advice go to stderr, and only for a terminal.** [`note`].
 //! 4. **Prompting needs stdin *and* stdout to be real terminals**, per
 //!    `docs/porcelain-conventions.md`. [`interact`].
 //!
-//! # Two facades, not one
+//! # One facade
 //!
-//! [`emit::Emit`] borrows a writer; [`listing::list`] opens `--output`'s destination itself.
-//! They are not merged because the difference is real — `Emit` is what makes a command testable
-//! without a `Runtime`, and `listing` is what lets a command render into a file. Both sit on the
-//! same [`machine::Triad`] and the same [`fields`] adapter, which is where the duplication that
-//! mattered actually was.
+//! [`emit::Emit`] is the output facade: [`emit::Emit::prepare`] answers `--json` against a
+//! [`emit::FieldTable`] before the runtime exists, and the bound `Emit` decides between the
+//! machine document and the human view, writing to `--output` or stdout (or, in a test, a
+//! buffer).
 
 use std::io::Write;
 
@@ -58,26 +57,27 @@ pub mod emit;
 pub mod fields;
 pub mod fs;
 pub mod interact;
-pub mod listing;
 pub mod machine;
 pub mod page;
+pub mod render;
 pub mod resolve;
 pub mod set_edit;
 #[cfg(test)]
 pub mod testing;
+pub mod web;
 
 pub use editor::{
-    BodyOpts, TitleBody, edit, editor_seed, read_flagged, read_source, split_editor_text,
+    BodyOpts, TitleBody, WHOLE_BUFFER_HELP, editor_seed, read_flagged, read_source,
+    split_editor_text,
 };
-pub use emit::{Emit, Json};
-pub use interact::{
-    can_prompt, confirm_action, confirm_question, confirm_runtime, confirm_term, may_prompt,
-};
-pub use listing::{Fields, Listing};
+pub use emit::{Emit, FieldTable, Prepared, Shown, Sink};
+pub use interact::{Action, Ext, Interact, can_prompt, confirm, may_prompt, open_url};
 pub use page::{
-    DEFAULT_LIMIT, Window, banner, limit, plural_s, total_if_truncated, truncation_banner,
+    DEFAULT_LIMIT, Fetched, Walked, Window, banner, envelope, fetch, limit, plural_s,
+    total_if_truncated, truncation_banner,
 };
 pub use set_edit::{Compare, SetEdit};
+pub use web::WebUrl;
 
 /// A usage error: exit 2, and the message is the whole content.
 pub use forgejo_core::error::usage;
@@ -126,62 +126,22 @@ pub fn not_found(kind: Resource, id: impl std::fmt::Display, slug: &RepoSlug) ->
     })
 }
 
-/// Open the destination `--output` selected, defaulting to stdout.
-pub fn writer(globals: &crate::global::GlobalOpts) -> forgejo_core::error::Result<Box<dyn Write>> {
-    Ok(crate::output::open_dest(&crate::output::dest_for(globals.output.as_deref()))?)
-}
-
-/// [`writer`], opened by the first write or flush instead of at once.
+/// Build the runtime once, give `emit` its terminal, and run `verb` with both.
 ///
-/// For a command that picks its writer before it asks the server anything: a request that fails
-/// then leaves the file `--output` names as it was.
-pub struct Sink {
-    dest: crate::output::Dest,
-    open: Option<Box<dyn Write>>,
-}
-
-impl Sink {
-    pub fn new(globals: &crate::global::GlobalOpts) -> Self {
-        Self { dest: crate::output::dest_for(globals.output.as_deref()), open: None }
-    }
-
-    /// The same destination, for code that is not handed the options.
-    pub fn of_session() -> Self {
-        Self { dest: crate::session::dest(), open: None }
-    }
-
-    fn open(&mut self) -> std::io::Result<&mut Box<dyn Write>> {
-        let opened = match self.open.take() {
-            Some(out) => out,
-            None => crate::output::open_dest(&self.dest)?,
-        };
-        Ok(self.open.insert(opened))
-    }
-}
-
-/// Write `text` as the command's output: to `--output`'s file, or stdout.
-pub fn print(text: &str) -> forgejo_core::error::Result<()> {
-    let mut out = Sink::of_session();
-    out.write_all(text.as_bytes())?;
-    Ok(out.flush()?)
-}
-
-/// [`print()`], one line: the URL of what was made, or what was done.
-///
-/// What `println!` would be. That macro is a compile error in this crate, since it knows nothing
-/// of `--output`.
-pub fn say(line: impl std::fmt::Display) -> forgejo_core::error::Result<()> {
-    print(&format!("{line}\n"))
-}
-
-impl Write for Sink {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.open()?.write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.open()?.flush()
-    }
+/// A group's `run` calls it after [`Emit::prepare`] and after any check of the command line that
+/// needs no runtime, so a bare `--json` needs no host and a contradiction in the flags is refused
+/// without a credential lookup. What a check produced travels into `verb` by capture. The runtime is `&mut`
+/// because a request on the web session may renew the session it holds.
+pub fn in_runtime(
+    globals: &crate::global::GlobalOpts,
+    emit: Emit,
+    verb: impl AsyncFnOnce(&mut crate::runtime::Runtime, &mut Emit) -> forgejo_core::Result<()>,
+) -> forgejo_core::Result<()> {
+    crate::runtime::block_on(async move {
+        let mut rt = crate::runtime::Runtime::new(globals)?;
+        let mut emit = emit.bind(rt.term());
+        verb(&mut rt, &mut emit).await
+    })
 }
 
 /// The typed API surface over the runtime's client.
@@ -216,59 +176,9 @@ pub fn missing(flag: &str, what: &str) -> Error {
     usage(format!("{what} is required; pass {flag} when prompting is unavailable"))
 }
 
-/// Open a URL in the user's browser, honouring `fjo config get browser` and `$BROWSER`.
-///
-/// **Detached**, so `fjo pr view --web` returns immediately instead of blocking until the
-/// browser exits — which for a `firefox` that was not already running is the difference between
-/// a prompt coming back and a hung terminal.
-pub fn open_web(rt: &crate::runtime::Runtime, url: &str) -> forgejo_core::error::Result<()> {
-    let browser = rt.config().resolved_browser(Some(rt.host().as_str()), &crate::env::PROCESS);
-    open_url(rt.term(), browser, url)
-}
-
-/// [`open_web`] without a [`crate::runtime::Runtime`].
-///
-/// `auth login` needs exactly this and cannot have the other: `Runtime::new` fails with "no
-/// Forgejo host is set up yet", which is the very state `auth login` exists to leave. Rather
-/// than let that command reach for `open::` directly and quietly lose the `browser` preference
-/// and the non-TTY behaviour, both callers share this.
-pub fn open_url(
-    term: &Term,
-    browser: Option<String>,
-    url: &str,
-) -> forgejo_core::error::Result<()> {
-    if !term.tty {
-        // The URL is the answer when nobody is watching a browser: `fjo pr view --web | cat`
-        // should still tell you where it would have gone.
-        return say(url);
-    }
-    warn(&format!("Opening {url} in your browser."));
-    let result = match browser {
-        Some(b) => open::with_detached(url, b),
-        None => open::that_detached(url),
-    };
-    result.map_err(|e| {
-        usage(format!(
-            "could not open a browser for {url}: {e}\nset one with `fjo config set browser <cmd>`"
-        ))
-    })
-}
-
 /// The "nothing matched" note. **Emptiness is exit 0**, so this is a note and not an error.
 pub fn empty_note(term: &Term, what: &str) {
     note(term, &format!("no {what} matched"));
-}
-
-/// A timestamp as `gh` shows one in a table: `about 2 hours ago`.
-///
-/// Routed through [`crate::output::template::funcs::timeago`] rather than reimplemented, so a
-/// column and a `--template {{timeago .updated_at}}` agree on the words.
-pub fn ago(ts: Option<&forgejo_core::types::Timestamp>) -> String {
-    match ts {
-        // An unset timestamp is the zero value, which `timeago` would render as "55 years ago".
-        Some(t) if !t.is_unset() => crate::output::template::funcs::timeago(&t.to_string()),
-        _ => String::new(),
-    }
 }
 
 /// A progress or status line. **stderr**, and only when the output terminal is real.

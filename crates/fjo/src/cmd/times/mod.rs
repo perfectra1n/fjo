@@ -23,8 +23,6 @@
 //! * **Totals.** A timesheet's question is "how long did this take", which is a sum the API
 //!   never returns.
 
-pub(crate) mod porcelain;
-
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_core::error::{Error, Result};
@@ -35,12 +33,10 @@ use serde_json::{Value, json};
 
 use crate::args::duration::{self, WorkDuration};
 use crate::args::{EndBound, TimeBound, UserArg, YesArg};
-use crate::cmd::support::Window;
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown, Window};
 use crate::global::GlobalOpts;
-use crate::output::{FieldKind, Term};
+use crate::output::{FieldKind, FieldSpec, Table};
 use crate::runtime::Runtime;
-
-use porcelain::{Fields, LocalField, Machine, local};
 
 const LONG_ABOUT: &str = "\
 Manage time recorded on issues.
@@ -59,11 +55,22 @@ the timer stops. Durations require units: 1h25m, 90m, 2h, 45s, 1.5h, or 3d.
 /// Invented names, which `docs/porcelain-conventions.md` otherwise forbids — permissible only
 /// because this document is `fjo`'s own sum rather than anything the API returns, so there are
 /// no API names to be faithful to.
-static TOTAL_FIELDS: &[LocalField] = &[
-    local("duration", FieldKind::Str, "The total, Go-style: 1h25m"),
-    local("entries", FieldKind::Int, "How many tracked-time entries were summed"),
-    local("seconds", FieldKind::Int, "The total, in seconds — the API's own unit"),
+static TOTAL_FIELDS: &[FieldSpec] = &[
+    FieldSpec { name: "duration", kind: FieldKind::Str, doc: "The total, Go-style: 1h25m" },
+    FieldSpec {
+        name: "entries",
+        kind: FieldKind::Int,
+        doc: "How many tracked-time entries were summed",
+    },
+    FieldSpec {
+        name: "seconds",
+        kind: FieldKind::Int,
+        doc: "The total, in seconds — the API's own unit",
+    },
 ];
+
+/// The fields of one tracked-time entry.
+const TRACKED: FieldTable = FieldTable::Model(forgejo_client::fields::FIELDS_TRACKED_TIME);
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -180,31 +187,29 @@ pub struct ResetArgs {
 
 impl Cmd {
     /// Which field table `--json` validates against, before any request is made.
-    fn fields(&self) -> Option<Fields> {
-        let tracked = Fields::Generated(forgejo_client::fields::FIELDS_TRACKED_TIME);
+    fn fields(&self) -> FieldTable {
         match self {
-            Self::Add(_) => Some(tracked),
-            Self::List(a) if a.total => Some(Fields::Local(TOTAL_FIELDS)),
-            Self::List(_) => Some(tracked),
+            Self::Add(_) => TRACKED,
+            Self::List(a) if a.total => FieldTable::Local(TOTAL_FIELDS),
+            Self::List(_) => TRACKED,
             // Both answer with a 204; there is no document to select from.
-            Self::Delete(_) | Self::Reset(_) => None,
+            Self::Delete(_) | Self::Reset(_) => FieldTable::Ignored,
         }
     }
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Before the runtime, so `fjo times list --json` answers with no token and no network.
-    if let Some(fields) = args.command.fields()
-        && porcelain::discovery(globals, fields)?
-    {
+    let Prepared::Ready(emit) = Emit::prepare(globals, args.command.fields())? else {
         return Ok(());
-    }
+    };
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
+        let mut emit = emit.bind(rt.term());
         match &args.command {
-            Cmd::Add(a) => add(&rt, &api, globals, a).await,
-            Cmd::List(a) => list(&rt, &api, globals, a).await,
+            Cmd::Add(a) => add(&rt, &api, globals, a, &mut emit).await,
+            Cmd::List(a) => list(&rt, &api, globals, a, &mut emit).await,
             Cmd::Delete(a) => delete(&rt, &api, globals, a).await,
             Cmd::Reset(a) => reset(&rt, &api, globals, a).await,
         }
@@ -213,7 +218,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 // ------------------------------------------------------------------------------------- add
 
-async fn add(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &AddArgs) -> Result<()> {
+async fn add(
+    rt: &Runtime,
+    api: &Api,
+    globals: &GlobalOpts,
+    args: &AddArgs,
+    emit: &mut Emit,
+) -> Result<()> {
     let seconds = args.duration.seconds();
     let slug = rt.repo(globals)?.slug.clone();
     // `None`, not `Some(String::new())`: no `--user` means the field is omitted and the entry
@@ -231,26 +242,27 @@ async fn add(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &AddArgs) -> R
         .await
         .map_err(|e| explain_not_found(e, &slug.to_string()))?;
 
-    if let Some(m) =
-        Machine::compile(globals, Fields::Generated(forgejo_client::fields::FIELDS_TRACKED_TIME))?
-    {
-        return m.write(globals, rt.term(), porcelain::json_of(&added)?);
+    if emit.machine() {
+        return emit.json(&added);
     }
-    porcelain::note(
-        rt.term(),
-        &format!(
-            "Recorded {} on {slug}#{} for {}",
-            duration::format(added.time),
-            args.issue,
-            porcelain::dash(&added.user_name)
-        ),
-    );
+    emit.done(&format!(
+        "Recorded {} on {slug}#{} for {}",
+        duration::format(added.time),
+        args.issue,
+        support::render::dash(&added.user_name)
+    ));
     Ok(())
 }
 
 // ------------------------------------------------------------------------------------ list
 
-async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) -> Result<()> {
+async fn list(
+    rt: &Runtime,
+    api: &Api,
+    globals: &GlobalOpts,
+    args: &ListArgs,
+    emit: &mut Emit,
+) -> Result<()> {
     let since = args.from.map(|TimeBound(at)| at);
     let before = args.until.map(|EndBound(at)| at);
 
@@ -295,27 +307,18 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) ->
     };
 
     if args.total {
-        return write_total(rt, globals, &times);
+        return write_total(emit, &times);
     }
 
-    let machine =
-        Machine::compile(globals, Fields::Generated(forgejo_client::fields::FIELDS_TRACKED_TIME))?;
-    if times.is_empty() {
-        return porcelain::empty(
-            globals,
-            rt.term(),
-            machine.as_ref(),
-            &window.empty_note(None, no_results(args)),
-        );
+    let shown = Shown::counted("entries").when_empty(no_results(args)).window(window);
+    emit.list(&times, shown, |t| fill_list(t, &times, args.all))?;
+    if emit.machine() || times.is_empty() {
+        return Ok(());
     }
-    if let Some(m) = machine {
-        return m.write(globals, rt.term(), porcelain::json_of(&times)?);
-    }
-    porcelain::print(globals, &render_list(rt.term(), &times, args.all))?;
     // A timesheet is read for its total, so it is always offered — on stderr, so
     // `fjo times list | cut -f3` still sees only entries.
     let seconds: i64 = times.iter().map(|e| e.time).sum();
-    porcelain::note(rt.term(), &format!("Total: {}", duration::format(seconds)));
+    emit.done(&format!("Total: {}", duration::format(seconds)));
     Ok(())
 }
 
@@ -378,7 +381,7 @@ pub(crate) async fn collect(
     }
 
     let slug = scope.slug.clone().ok_or_else(|| {
-        porcelain::usage("tracked time in one repository needs a repository; pass -R owner/name")
+        support::usage("tracked time in one repository needs a repository; pass -R owner/name")
     })?;
     let found = match scope.issue {
         Some(index) => {
@@ -414,21 +417,15 @@ pub(crate) fn total_value(times: &[TrackedTime]) -> Value {
     })
 }
 
-fn write_total(rt: &Runtime, globals: &GlobalOpts, times: &[TrackedTime]) -> Result<()> {
-    let seconds: i64 = times.iter().map(|t| t.time).sum();
-    if let Some(m) = Machine::compile(globals, Fields::Local(TOTAL_FIELDS))? {
-        return m.write(globals, rt.term(), total_value(times));
+fn write_total(emit: &mut Emit, times: &[TrackedTime]) -> Result<()> {
+    if emit.machine() {
+        return emit.json(&total_value(times));
     }
     // One line on stdout, not stderr: this *is* the answer, and `fjo times list --total`
     // belongs in a `$(…)`.
-    let mut out = porcelain::writer(globals)?;
-    use std::io::Write;
-    writeln!(out, "{}", duration::format(seconds))?;
-    out.flush()?;
-    porcelain::note(
-        rt.term(),
-        &format!("{} entr{}", times.len(), if times.len() == 1 { "y" } else { "ies" }),
-    );
+    let seconds: i64 = times.iter().map(|t| t.time).sum();
+    emit.line(&duration::format(seconds))?;
+    emit.done(&format!("{} entr{}", times.len(), if times.len() == 1 { "y" } else { "ies" }));
     Ok(())
 }
 
@@ -436,19 +433,17 @@ fn write_total(rt: &Runtime, globals: &GlobalOpts, times: &[TrackedTime]) -> Res
 ///
 /// `qualified` prefixes the repository to each issue number, which `--all` needs: `#3` on its own
 /// is meaningless across repositories, and spanning them is that flag's whole purpose.
-pub(crate) fn render_list(term: &Term, times: &[TrackedTime], qualified: bool) -> String {
-    let mut t = porcelain::table(term);
+pub(crate) fn fill_list(t: &mut Table, times: &[TrackedTime], qualified: bool) {
     t.headers(["ID", "ISSUE", "TIME", "USER", "WHEN"]);
     for entry in times {
         t.row([
             entry.id.to_string(),
             issue_label(entry, qualified),
             duration::format_compact(entry.time),
-            porcelain::dash(&entry.user_name),
-            porcelain::when(entry.created),
+            support::render::dash(&entry.user_name),
+            support::render::when(entry.created),
         ]);
     }
-    porcelain::rendered_table(term, t, "entries", None)
 }
 
 /// `#42`, or `owner/repo#42` when the list spans repositories.
@@ -481,34 +476,35 @@ fn no_results(args: &ListArgs) -> String {
 
 async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
-    porcelain::confirm(
-        rt,
-        &format!("Delete tracked-time entry {} on {slug}#{}?", args.id, args.issue),
-        args.yes.given(),
+    support::confirm(
+        args.yes,
+        support::Action::Question(&format!(
+            "Delete tracked-time entry {} on {slug}#{}?",
+            args.id, args.issue
+        )),
     )?;
     api.issue()
         .delete_time(&slug.owner, &slug.name, args.issue.get(), args.id.get())
         .await
         .map_err(|e| explain_not_found(e, &slug.to_string()))?;
-    porcelain::note(rt.term(), &format!("Deleted entry {}", args.id));
+    support::note(rt.term(), &format!("Deleted entry {}", args.id));
     Ok(())
 }
 
 async fn reset(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ResetArgs) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
-    porcelain::confirm(
-        rt,
-        &format!(
+    support::confirm(
+        args.yes,
+        support::Action::Question(&format!(
             "Delete ALL tracked time on {slug}#{} — every user's entries, not just yours?",
             args.issue
-        ),
-        args.yes.given(),
+        )),
     )?;
     api.issue()
         .reset_time(&slug.owner, &slug.name, args.issue.get())
         .await
         .map_err(|e| explain_not_found(e, &slug.to_string()))?;
-    porcelain::note(rt.term(), &format!("Cleared the timesheet on {slug}#{}", args.issue));
+    support::note(rt.term(), &format!("Cleared the timesheet on {slug}#{}", args.issue));
     Ok(())
 }
 
@@ -534,17 +530,17 @@ pub(crate) fn explain_not_found(e: Error, slug: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::support::testing::example as testing;
     use forgejo_core::error::ErrorKind;
     use forgejo_core::http::transport::{Canned, FakeTransport};
-    use porcelain::testing;
     use std::sync::Arc;
 
     /// Two entries with **null** timestamps, deliberately.
     ///
-    /// `porcelain::when` renders in the reader's own zone, so a fixture with a real instant would
+    /// `support::render::when` renders in the reader's own zone, so a fixture with a real instant would
     /// snapshot differently in CI than on a developer's machine — a snapshot people re-accept
     /// without reading is worse than no snapshot. The formatting itself is pinned in UTC by
-    /// `porcelain::tests::a_real_timestamp_is_rendered_to_the_minute`.
+    /// `support::render::tests::a_real_timestamp_is_rendered_to_the_minute`.
     const ENTRIES: &str = r#"[
       {"id":7,"time":5100,"user_name":"alice","created":null,
        "issue":{"number":42,"title":"Make it faster",
@@ -709,11 +705,19 @@ mod tests {
         assert_eq!(sent["time"], 5100);
     }
 
+    /// The table as a list command prints it, banner and all.
+    fn render_list(term: &crate::output::Term, times: &[TrackedTime], qualified: bool) -> String {
+        testing::listed(term, times, Shown::counted("entries"), |t| fill_list(t, times, qualified))
+    }
+
     #[test]
     fn the_list_table_renders_the_same_data_two_ways() {
         let times = entries();
         insta::assert_snapshot!("times_list_human", render_list(&testing::term(), &times, false));
-        insta::assert_snapshot!("times_list_piped", render_list(&Term::piped(), &times, false));
+        insta::assert_snapshot!(
+            "times_list_piped",
+            render_list(&crate::output::Term::piped(), &times, false)
+        );
         // `--all` qualifies the ISSUE column with the repository, because `#42` alone means
         // nothing once the list spans repositories.
         insta::assert_snapshot!("times_list_all", render_list(&testing::term(), &times, true));
@@ -721,14 +725,9 @@ mod tests {
 
     #[test]
     fn the_json_output_uses_the_apis_own_field_names() {
-        let value = porcelain::json_of(&entries()).unwrap();
         insta::assert_snapshot!(
             "times_list_json",
-            testing::as_json(
-                Fields::Generated(forgejo_client::fields::FIELDS_TRACKED_TIME),
-                "id,time,user_name",
-                value
-            )
+            testing::as_json(TRACKED, "id,time,user_name", &entries())
         );
     }
 
@@ -738,9 +737,9 @@ mod tests {
         insta::assert_snapshot!(
             "times_total_json",
             testing::as_json(
-                Fields::Local(TOTAL_FIELDS),
+                FieldTable::Local(TOTAL_FIELDS),
                 "duration,entries,seconds",
-                total_value(&entries())
+                &total_value(&entries())
             )
         );
     }
@@ -793,5 +792,74 @@ mod tests {
             forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
         assert!(msg.contains("time tracking is switched off"), "{msg}");
         assert!(msg.contains("ENABLE_TIMETRACKING"), "{msg}");
+    }
+}
+
+/// The whole output contract of every leaf, as the binary runs it.
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use crate::cmd::support::testing as t;
+
+    const ENTRIES: &str = r#"[
+      {"id":7,"time":5100,"user_name":"alice","created":null,
+       "issue":{"number":42,"title":"Make it faster",
+                "repository":{"full_name":"them/proj","name":"proj","owner":"them","id":1}}},
+      {"id":8,"time":900,"user_name":"bob","created":null,
+       "issue":{"number":42,"title":"Make it faster",
+                "repository":{"full_name":"them/proj","name":"proj","owner":"them","id":1}}}
+    ]"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/them/proj/issues/42/times",
+            t::one_page(ENTRIES),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/repos/them/proj/issues/43/times", t::one_page("[]"));
+        let fake = t::on(fake, "GET", "/api/v1/repos/them/proj/times", t::one_page(ENTRIES));
+        let fake = t::on(
+            fake,
+            "POST",
+            "/api/v1/repos/them/proj/issues/42/times",
+            forgejo_core::http::transport::Canned::json(
+                200,
+                r#"{"id":9,"time":5100,"user_name":"alice","created":null}"#,
+            ),
+        );
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/them/proj/issues/42/times/9", t::empty());
+        let r = ["-R", "them/proj"];
+        let line = |args: &[&'static str]| -> Vec<&'static str> {
+            args.iter().copied().chain(r.iter().copied()).collect()
+        };
+        let runs = [
+            line(&["times", "list", "42"]),
+            line(&["times", "list", "42", "--json", "id,time,user_name"]),
+            line(&["times", "list", "42", "--jq", ".[].user_name"]),
+            line(&["times", "list", "42", "--json"]),
+            line(&["times", "list", "43"]),
+            line(&["times", "list", "43", "--json", "id"]),
+            line(&["times", "list"]),
+            line(&["times", "list", "--total"]),
+            line(&["times", "list", "--total", "--json", "duration,seconds"]),
+            line(&["times", "list", "--total", "--jq", ".entries"]),
+            line(&["times", "list", "--total", "--json"]),
+            line(&["times", "add", "42", "1h25m"]),
+            line(&["times", "add", "42", "1h25m", "--json", "id,time"]),
+            line(&["times", "add", "42", "1h25m", "--jq", ".user_name"]),
+            line(&["times", "add", "42", "1h25m", "--json"]),
+            line(&["times", "delete", "42", "9", "--yes"]),
+            line(&["times", "delete", "42", "9", "--yes", "--json", "id"]),
+        ];
+        let runs: Vec<&[&str]> = runs.iter().map(Vec::as_slice).collect();
+        insta::assert_snapshot!(t::output_report(
+            &runs,
+            &Arc::new(fake),
+            forgejo_core::context::git::FakeGit::not_a_repo
+        ));
     }
 }

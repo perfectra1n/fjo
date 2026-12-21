@@ -27,7 +27,8 @@ use futures::StreamExt;
 
 use crate::args::ThreadState;
 use crate::cmd::support;
-use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::render::Blank;
+use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -82,31 +83,38 @@ pub struct ThreadArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if emit::discover(globals, fields_for(&args.command))? {
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
-    }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+    };
+    support::in_runtime(globals, emit, async |rt, emit| {
         let api = Api::new(rt.client().clone());
         match &args.command {
-            Cmd::List(a) => list(&rt, globals, &api, a).await,
-            Cmd::Read(a) => mark(&rt, globals, &api, a, ThreadState::Read).await,
-            Cmd::Unread(a) => mark(&rt, globals, &api, a, ThreadState::Unread).await,
-            Cmd::Pin(a) => one(&rt, &api, a.id, ThreadState::Pinned).await,
+            Cmd::List(a) => list(rt, emit, globals, &api, a).await,
+            Cmd::Read(a) => mark(rt, globals, &api, a, ThreadState::Read).await,
+            Cmd::Unread(a) => mark(rt, globals, &api, a, ThreadState::Unread).await,
+            Cmd::Pin(a) => one(rt, &api, a.id, ThreadState::Pinned).await,
             // The API has no `unpinned`; see the module docs.
-            Cmd::Unpin(a) => one(&rt, &api, a.id, ThreadState::Unread).await,
+            Cmd::Unpin(a) => one(rt, &api, a.id, ThreadState::Unread).await,
         }
     })
 }
 
-fn fields_for(cmd: &Cmd) -> Fields {
+fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List(_) => Fields::Op("notifyGetList"),
-        _ => Fields::None,
+        Cmd::List(_) => FieldTable::Op("notifyGetList"),
+        Cmd::Read(_) | Cmd::Unread(_) | Cmd::Pin(_) | Cmd::Unpin(_) => FieldTable::Prose(
+            "this command reports what it changed on stderr and prints no document",
+        ),
     }
 }
 
-async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
+async fn list(
+    rt: &Runtime,
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &ListArgs,
+) -> Result<()> {
     let window = support::Window::new(globals);
     let states = status_types(args);
 
@@ -132,27 +140,24 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         }
     };
 
-    let listing = Listing {
-        fields: Fields::Op("notifyGetList"),
-        value: support::to_value(&threads)?,
-        count: threads.len(),
-        total: None,
-        window,
-        noun: "notifications",
-    };
-    emit::list(rt, globals, listing, |t| {
-        t.headers(["ID", "STATE", "REPOSITORY", "TYPE", "SUBJECT", "UPDATED"]);
-        for n in &threads {
-            t.row([
-                n.id.to_string(),
-                ThreadState::from(n).to_string(),
-                n.repository.as_ref().map(|r| r.full_name.clone()).unwrap_or_default(),
-                n.subject.as_ref().map(|s| s.r#type.as_str().to_owned()).unwrap_or_default(),
-                n.subject.as_ref().map(|s| s.title.clone()).unwrap_or_default(),
-                support::ago(n.updated_at.as_ref()),
-            ]);
-        }
-    })?;
+    emit.list_value(
+        support::to_value(&threads)?,
+        threads.len(),
+        Shown::truncated("notifications").window(window),
+        |t| {
+            t.headers(["ID", "STATE", "REPOSITORY", "TYPE", "SUBJECT", "UPDATED"]);
+            for n in &threads {
+                t.row([
+                    n.id.to_string(),
+                    ThreadState::from(n).to_string(),
+                    n.repository.as_ref().map(|r| r.full_name.clone()).unwrap_or_default(),
+                    n.subject.as_ref().map(|s| s.r#type.as_str().to_owned()).unwrap_or_default(),
+                    n.subject.as_ref().map(|s| s.title.clone()).unwrap_or_default(),
+                    support::render::ago(n.updated_at.as_ref(), Blank::Empty),
+                ]);
+            }
+        },
+    )?;
 
     if args.mark_read {
         // After printing, and one thread at a time by id: `PUT /notifications` would also mark
@@ -278,14 +283,13 @@ fn to_status(status: ThreadState) -> query::NotifyReadThreadQuery {
 
 #[cfg(test)]
 mod tests {
-    use futures::TryStreamExt;
-
     use super::*;
     use crate::output::Term;
     use forgejo_core::http::transport::Canned;
     use forgejo_core::http::{Auth, Client, FakeTransport, RetryPolicy};
     use forgejo_core::types::RepoRef;
     use forgejo_model::{NotificationSubject, Repository};
+    use futures::TryStreamExt;
     use std::sync::Arc;
 
     fn api_for(fake: Arc<FakeTransport>) -> Api {
@@ -510,34 +514,84 @@ mod tests {
                 GlobalOpts { json: Some("id,unread,pinned".into()), ..Default::default() },
             ),
         ] {
-            let listing = Listing {
-                fields: Fields::Op("notifyGetList"),
-                value: serde_json::to_value(&threads).unwrap(),
-                count: threads.len(),
-                total: None,
-                window: support::Window::ALL,
-                noun: "notifications",
-            };
-            let mut buf = Vec::new();
-            emit::list_to(&mut buf, &term, &globals, listing, |t| {
-                t.headers(["ID", "STATE", "REPOSITORY", "TYPE", "SUBJECT", "UPDATED"]);
-                for n in &threads {
-                    t.row([
-                        n.id.to_string(),
-                        ThreadState::from(n).to_string(),
-                        n.repository.as_ref().map(|r| r.full_name.clone()).unwrap_or_default(),
-                        n.subject
-                            .as_ref()
-                            .map(|s| s.r#type.as_str().to_owned())
-                            .unwrap_or_default(),
-                        n.subject.as_ref().map(|s| s.title.clone()).unwrap_or_default(),
-                        String::new(),
-                    ]);
-                }
-            })
-            .unwrap();
-            report.push_str(&format!("== {label}\n{}", String::from_utf8(buf).unwrap()));
+            let out = crate::cmd::support::testing::emitted(
+                &globals,
+                FieldTable::Op("notifyGetList"),
+                &term,
+                |e| {
+                    e.list_value(
+                        serde_json::to_value(&threads).unwrap(),
+                        threads.len(),
+                        Shown::truncated("notifications"),
+                        |t| {
+                            t.headers(["ID", "STATE", "REPOSITORY", "TYPE", "SUBJECT", "UPDATED"]);
+                            for n in &threads {
+                                t.row([
+                                    n.id.to_string(),
+                                    ThreadState::from(n).to_string(),
+                                    n.repository
+                                        .as_ref()
+                                        .map(|r| r.full_name.clone())
+                                        .unwrap_or_default(),
+                                    n.subject
+                                        .as_ref()
+                                        .map(|s| s.r#type.as_str().to_owned())
+                                        .unwrap_or_default(),
+                                    n.subject.as_ref().map(|s| s.title.clone()).unwrap_or_default(),
+                                    String::new(),
+                                ]);
+                            }
+                        },
+                    )
+                },
+            );
+            report.push_str(&format!("== {label}\n{}", out));
         }
         insta::assert_snapshot!(report);
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use forgejo_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const THREADS: &str = r#"[{"id":11,"unread":true,"pinned":false,"repository":{"id":1,"full_name":"o/r"},"subject":{"title":"Fix the build","type":"Issue","state":"open"}}]"#;
+    const THREAD: &str = r#"{"id":11,"unread":false,"pinned":false}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, and the leaves
+    /// that print no document.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/notifications", t::one_page(THREADS));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/empty/notifications", t::one_page("[]"));
+        let fake =
+            t::on(fake, "PATCH", "/api/v1/notifications/threads/11", Canned::json(205, THREAD));
+        let fake = t::on(fake, "PUT", "/api/v1/notifications", Canned::json(205, "[]"));
+
+        let runs: [&[&str]; 12] = [
+            &["notification", "list"],
+            &["notification", "list", "--json", "id,unread"],
+            &["notification", "list", "--jq", ".[].subject.title"],
+            &["notification", "list", "--json"],
+            &["notification", "list", "-R", "o/empty"],
+            &["notification", "list", "-R", "o/empty", "--json", "id"],
+            &["notification", "list", "--mark-read"],
+            &["notification", "read", "11"],
+            &["notification", "read", "11", "--json"],
+            &["notification", "read", "11", "--jq", "."],
+            &["notification", "read"],
+            &["notification", "pin", "11", "--json", "id"],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
     }
 }

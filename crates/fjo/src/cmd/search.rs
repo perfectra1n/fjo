@@ -17,14 +17,16 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
+use forgejo_core::error::render::command_with;
 use forgejo_core::error::{Error, Result};
-use forgejo_model::{Issue, Repository};
+use forgejo_model::{Issue, Repository, TopicResponse, User};
 
 use crate::args::{RepoSort, UserArg, open_enum};
 use crate::args::{SortOrder, StateFilter};
 use crate::cmd::support;
-use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::render::Blank;
 use crate::cmd::support::usage;
+use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::output::project::{FieldKind, FieldSpec};
 use crate::runtime::Runtime;
@@ -133,32 +135,31 @@ pub struct CodeArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if emit::discover(globals, fields_for(&args.command))? {
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
-    }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+    };
+    support::in_runtime(globals, emit, async |rt, emit| {
         let api = Api::new(rt.client().clone());
         match &args.command {
-            Cmd::Repos(a) => repos(&rt, globals, &api, a).await,
-            Cmd::Issues(a) => issues(&rt, globals, &api, a, false).await,
-            Cmd::Prs(a) => issues(&rt, globals, &api, a, true).await,
-            Cmd::Users(a) => users(&rt, globals, &api, a).await,
-            Cmd::Topics(a) => topics(&rt, globals, &api, a).await,
-            Cmd::Code(a) => code(&rt, a),
+            Cmd::Repos(a) => repos(emit, globals, &api, a).await,
+            Cmd::Issues(a) => issues(emit, globals, &api, a, false).await,
+            Cmd::Prs(a) => issues(emit, globals, &api, a, true).await,
+            Cmd::Users(a) => users(emit, globals, &api, a).await,
+            Cmd::Topics(a) => topics(emit, globals, &api, a).await,
+            Cmd::Code(a) => code(rt, a),
         }
     })
 }
 
-fn fields_for(cmd: &Cmd) -> Fields {
+fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
         // `repoSearch`'s own table is the `{ok, data}` envelope, and this command unwraps it — so
         // the field table is `Repository`'s, which is what the rows actually are.
-        Cmd::Repos(_) => Fields::Op("repoGet"),
-        Cmd::Issues(_) | Cmd::Prs(_) => Fields::Op("issueSearchIssues"),
-        Cmd::Users(_) => Fields::Op("userGet"),
-        Cmd::Topics(_) => Fields::Custom(TOPIC_FIELDS),
-        Cmd::Code(_) => Fields::None,
+        Cmd::Repos(_) => FieldTable::Op("repoGet"),
+        Cmd::Issues(_) | Cmd::Prs(_) => FieldTable::Op("issueSearchIssues"),
+        Cmd::Users(_) => FieldTable::Op("userGet"),
+        Cmd::Topics(_) => FieldTable::Local(TOPIC_FIELDS),
+        Cmd::Code(_) => FieldTable::Prose("Forgejo's code search is a web page, not a document"),
     }
 }
 
@@ -172,7 +173,7 @@ fn terms(words: &[String]) -> Option<String> {
     (!joined.trim().is_empty()).then_some(joined)
 }
 
-async fn repos(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ReposArgs) -> Result<()> {
+async fn repos(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ReposArgs) -> Result<()> {
     let window = support::Window::new(globals);
     let mut q = query::RepoSearchQuery {
         q: terms(&args.query),
@@ -188,22 +189,15 @@ async fn repos(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ReposArgs) 
     if let Some(owner) = UserArg::resolve_opt(args.owner.as_ref(), api).await? {
         q.uid = Some(api.user().get(&owner).await?.id.get());
     }
-    let (repos, _) = window
+    let (repos, _): (Vec<Repository>, _) = window
         .pages(api.client(), async |page, limit| {
             let q = query::RepoSearchQuery { page: Some(page), limit, ..q.clone() };
             Ok((api.repo().search(&q).await?.data, None))
         })
         .await?;
 
-    let listing = Listing {
-        fields: Fields::Op("repoGet"),
-        value: support::to_value(&repos)?,
-        count: repos.len(),
-        total: None,
-        window,
-        noun: "repositories",
-    };
-    emit::list(rt, globals, listing, |t| {
+    let shown = Shown::truncated("repositories").window(window);
+    emit.list_value(support::to_value(&repos)?, repos.len(), shown, |t| {
         t.headers(["REPOSITORY", "VISIBILITY", "STARS", "DESCRIPTION", "UPDATED"]);
         for r in &repos {
             t.row([
@@ -211,14 +205,14 @@ async fn repos(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ReposArgs) 
                 visibility(r),
                 r.stars_count.to_string(),
                 r.description.clone(),
-                support::ago(r.updated_at.as_ref()),
+                support::render::ago(r.updated_at.as_ref(), Blank::Empty),
             ]);
         }
     })
 }
 
 async fn issues(
-    rt: &Runtime,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &IssuesArgs,
@@ -244,32 +238,26 @@ async fn issues(
     let found: Vec<Issue> = window.drain(api.issue().search_issues(&q)).await?;
 
     let noun = if pulls { "pull requests" } else { "issues" };
-    let listing = Listing {
-        fields: Fields::Op("issueSearchIssues"),
-        value: support::to_value(&found)?,
-        count: found.len(),
-        total: None,
-        window,
-        noun,
-    };
-    emit::list(rt, globals, listing, |t| {
+    let drawn = *emit.term();
+    let shown = Shown::truncated(noun).window(window);
+    emit.list_value(support::to_value(&found)?, found.len(), shown, |t| {
         t.headers(["REPOSITORY", "#", "STATE", "TITLE", "LABELS", "UPDATED"]);
         for i in &found {
             t.row([
                 i.repository.as_ref().map(|r| r.full_name.clone()).unwrap_or_default(),
                 i.number.to_string(),
-                crate::output::color::autocolor(rt.term(), i.state.as_str()),
+                support::render::state_cell(&drawn, i.state.as_str()),
                 i.title.clone(),
                 i.labels.iter().map(|l| l.name.clone()).collect::<Vec<_>>().join(", "),
-                support::ago(i.updated_at.as_ref()),
+                support::render::ago(i.updated_at.as_ref(), Blank::Empty),
             ]);
         }
     })
 }
 
-async fn users(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &QueryArgs) -> Result<()> {
+async fn users(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &QueryArgs) -> Result<()> {
     let window = support::Window::new(globals);
-    let (found, _) = window
+    let (found, _): (Vec<User>, _) = window
         .pages(api.client(), async |page, limit| {
             let q = query::UserSearchQuery {
                 q: terms(&args.query),
@@ -281,15 +269,8 @@ async fn users(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &QueryArgs) 
         })
         .await?;
 
-    let listing = Listing {
-        fields: Fields::Op("userGet"),
-        value: support::to_value(&found)?,
-        count: found.len(),
-        total: None,
-        window,
-        noun: "users",
-    };
-    emit::list(rt, globals, listing, |t| {
+    let shown = Shown::truncated("users").window(window);
+    emit.list_value(support::to_value(&found)?, found.len(), shown, |t| {
         t.headers(["LOGIN", "NAME", "LOCATION", "FOLLOWERS"]);
         for u in &found {
             t.row([
@@ -302,30 +283,23 @@ async fn users(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &QueryArgs) 
     })
 }
 
-async fn topics(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &QueryArgs) -> Result<()> {
+async fn topics(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &QueryArgs) -> Result<()> {
     let window = support::Window::new(globals);
-    let (found, _) = window
+    let (found, _): (Vec<TopicResponse>, _) = window
         .pages(api.client(), async |page, limit| {
             let q = query::TopicSearchQuery { q: terms(&args.query), page: Some(page), limit };
             Ok((api.topic().search(&q).await?.topics, None))
         })
         .await?;
 
-    let listing = Listing {
-        fields: Fields::Custom(TOPIC_FIELDS),
-        value: support::to_value(&found)?,
-        count: found.len(),
-        total: None,
-        window,
-        noun: "topics",
-    };
-    emit::list(rt, globals, listing, |t| {
+    let shown = Shown::truncated("topics").window(window);
+    emit.list_value(support::to_value(&found)?, found.len(), shown, |t| {
         t.headers(["TOPIC", "REPOSITORIES", "UPDATED"]);
         for topic in &found {
             t.row([
                 topic.topic_name.clone(),
                 topic.repo_count.to_string(),
-                support::ago(topic.updated.as_ref()),
+                support::render::ago(topic.updated.as_ref(), Blank::Empty),
             ]);
         }
     })
@@ -333,23 +307,22 @@ async fn topics(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &QueryArgs)
 
 /// Code search: explain the gap, and open the web UI if asked.
 fn code(rt: &Runtime, args: &CodeArgs) -> Result<()> {
-    let query = terms(&args.query).unwrap_or_default();
     if args.web {
-        let url = format!(
-            "{}/explore/code?q={}",
-            rt.client().web_base(),
-            forgejo_core::http::encode::query(&query)
-        );
-        return crate::cmd::browse::open_or_print(rt, &url, false);
+        let query = terms(&args.query).unwrap_or_default();
+        let url = support::WebUrl::root(rt).path("explore/code").query(&[("q", &query)]);
+        return support::Interact::of(rt).open(&url);
     }
-    Err(no_code_api(&query))
+    Err(no_code_api(&args.query, crate::session::instance().as_deref()))
 }
 
-/// Why `search code` cannot search.
-fn no_code_api(query: &str) -> Error {
-    let query = forgejo_core::dry_run::shell_word(query);
+/// Why `search code` cannot search, with the two commands that can, for the same `words` on
+/// `host`: each word one quoted operand, behind `--` when one starts with `-`.
+fn no_code_api(words: &[String], host: Option<&str>) -> Error {
+    let operands: Vec<&str> = words.iter().map(String::as_str).collect();
+    let web = command_with("search code", &operands, host, None).flag("--web");
+    let repos = command_with("search repos", &operands, host, None);
     usage(format!(
-        "Forgejo code search is only available in the web interface. Open it with:\n  fjo search code {query} --web\nor search repository names and descriptions:\n  fjo search repos {query}"
+        "Forgejo code search is only available in the web interface. Open it with:\n  {web}\nor search repository names and descriptions:\n  {repos}"
     ))
 }
 
@@ -365,12 +338,11 @@ fn visibility(r: &Repository) -> String {
 
 #[cfg(test)]
 mod tests {
-    use futures::TryStreamExt;
-
     use super::*;
     use crate::output::Term;
     use forgejo_core::http::transport::Canned;
     use forgejo_core::http::{Auth, Client, FakeTransport, RetryPolicy};
+    use futures::TryStreamExt;
     use std::sync::Arc;
 
     fn api_for(fake: Arc<FakeTransport>) -> Api {
@@ -452,17 +424,118 @@ mod tests {
         );
     }
 
+    /// Bug this prevents: a limit above one page that stops at the first page. `-L 5` asks for no
+    /// more than it needs; `-L 60` reads on until a page comes back empty or the limit is met.
+    #[tokio::test]
+    async fn a_limit_stops_the_walk_and_not_before() {
+        use crate::cmd::support::testing;
+        // Fifty users, all on page 1.
+        let fifty = || {
+            Arc::new(FakeTransport::new().on_fn(
+                "GET".parse().unwrap(),
+                "/api/v1/users/search",
+                |call| {
+                    let first = matches!(call.query_param("page"), None | Some("1"));
+                    let users: Vec<String> = (1..=50)
+                        .filter(|_| first)
+                        .map(|n| format!(r#"{{"login":"u{n}"}}"#))
+                        .collect();
+                    Canned::json(200, format!(r#"{{"ok":true,"data":[{}]}}"#, users.join(",")))
+                },
+            ))
+        };
+        for (limit, rows, asked) in
+            [(5, 5, &["page=1 limit=5"][..]), (60, 50, &["page=1 limit=60", "page=2 limit=60"][..])]
+        {
+            let fake = fifty();
+            let globals = GlobalOpts { limit: Some(limit), ..GlobalOpts::default() };
+            let out = testing::emitted(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::piped(),
+                |e| {
+                    futures::executor::block_on(users(
+                        e,
+                        &globals,
+                        &api_for(fake.clone()),
+                        &QueryArgs { query: vec!["u".into()] },
+                    ))
+                },
+            );
+            assert_eq!(out.lines().count(), rows, "-L {limit}: {out}");
+            assert_eq!(testing::page_requests(&fake, "/api/v1/users/search"), asked, "-L {limit}");
+        }
+    }
+
+    /// Bug this prevents: `search users --paginate` printing the first page and stopping, because
+    /// the search routes answer an envelope the `Link`-following paginator never sees.
+    #[tokio::test]
+    async fn paginate_walks_a_search_route_page_by_page() {
+        let fake = Arc::new(FakeTransport::new().on_fn(
+            "GET".parse().unwrap(),
+            "/api/v1/users/search",
+            |call| {
+                let page: u32 = call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+                let data =
+                    if page <= 2 { format!(r#"[{{"login":"u{page}"}}]"#) } else { "[]".into() };
+                Canned::json(200, format!(r#"{{"ok":true,"data":{data}}}"#))
+            },
+        ));
+        let globals = GlobalOpts { paginate: true, ..GlobalOpts::default() };
+        let out = crate::cmd::support::testing::emitted(
+            &globals,
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            |e| {
+                futures::executor::block_on(users(
+                    e,
+                    &globals,
+                    &api_for(fake.clone()),
+                    &QueryArgs { query: vec!["u".into()] },
+                ))
+            },
+        );
+        assert_eq!(
+            out.lines().map(|l| l.split('\t').next().unwrap()).collect::<Vec<_>>(),
+            ["u1", "u2"]
+        );
+        let pages: Vec<String> =
+            fake.calls().iter().filter_map(|c| c.query_param("page").map(str::to_owned)).collect();
+        assert_eq!(pages, ["1", "2", "3"]);
+    }
+
     /// Code search has no endpoint, and the refusal has to name the two things that do work.
     #[test]
     fn code_search_explains_the_missing_api() {
-        let e = no_code_api("anvil");
+        let e = no_code_api(&["anvil".to_owned()], None);
         assert_eq!(e.exit_code(), 2);
         let msg = e.to_string();
         assert!(msg.contains("code search is only available in the web interface"), "{msg}");
         assert!(msg.contains("--web"), "{msg}");
         assert!(msg.contains("fjo search repos anvil"), "{msg}");
-        let typed = no_code_api("a && b").to_string();
+        let typed = no_code_api(&["a && b".to_owned()], None).to_string();
         assert!(typed.contains("fjo search code 'a && b' --web"), "{typed}");
+    }
+
+    /// Bug this prevents: `fjo search code -- -x 'a b'` advising `fjo search code -x a b --web`,
+    /// where `-x` is read as a flag and `a b` as two words. Each suggestion, pasted, searches
+    /// for exactly what was asked.
+    #[test]
+    fn code_search_suggestions_parse_back_to_the_same_query() {
+        let words = vec!["-x".to_owned(), "a b".to_owned(), "it's".to_owned()];
+        let msg = no_code_api(&words, Some("h.example")).to_string();
+        let suggested: Vec<&str> =
+            msg.lines().map(str::trim).filter(|l| l.starts_with("fjo ")).collect();
+        assert_eq!(suggested.len(), 2, "{msg}");
+        for (line, leaf) in suggested.into_iter().zip(["code", "repos"]) {
+            let m = crate::cmd::support::testing::parse_back(line)
+                .unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert_eq!(
+                crate::cmd::support::testing::leaf_values(&m, &["search", leaf], "query"),
+                words,
+                "{line}"
+            );
+        }
     }
 
     #[test]
@@ -486,30 +559,95 @@ mod tests {
                 GlobalOpts { json: Some("full_name,private".into()), ..Default::default() },
             ),
         ] {
-            let listing = Listing {
-                fields: Fields::Op("repoGet"),
-                value: serde_json::to_value(&repos).unwrap(),
-                count: repos.len(),
-                total: None,
-                window: support::Window::ALL,
-                noun: "repositories",
-            };
-            let mut buf = Vec::new();
-            emit::list_to(&mut buf, &term, &globals, listing, |t| {
-                t.headers(["REPOSITORY", "VISIBILITY", "STARS", "DESCRIPTION", "UPDATED"]);
-                for r in &repos {
-                    t.row([
-                        r.full_name.clone(),
-                        visibility(r),
-                        r.stars_count.to_string(),
-                        r.description.clone(),
-                        String::new(),
-                    ]);
-                }
-            })
-            .unwrap();
-            report.push_str(&format!("== {label}\n{}", String::from_utf8(buf).unwrap()));
+            let out = crate::cmd::support::testing::emitted(
+                &globals,
+                FieldTable::Op("repoGet"),
+                &term,
+                |e| {
+                    e.list_value(
+                        serde_json::to_value(&repos).unwrap(),
+                        repos.len(),
+                        Shown::truncated("repositories"),
+                        |t| {
+                            t.headers([
+                                "REPOSITORY",
+                                "VISIBILITY",
+                                "STARS",
+                                "DESCRIPTION",
+                                "UPDATED",
+                            ]);
+                            for r in &repos {
+                                t.row([
+                                    r.full_name.clone(),
+                                    visibility(r),
+                                    r.stars_count.to_string(),
+                                    r.description.clone(),
+                                    String::new(),
+                                ]);
+                            }
+                        },
+                    )
+                },
+            );
+            report.push_str(&format!("== {label}\n{}", out));
         }
         insta::assert_snapshot!(report);
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use forgejo_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const REPO: &str = r#"{"id":9,"full_name":"acme/anvil","private":false,"internal":false,"stars_count":3,"description":"Heavy"}"#;
+    const ISSUE: &str = r#"[{"id":1,"number":4,"title":"Too heavy","state":"open","labels":[{"id":2,"name":"bug"}],"repository":{"id":9,"full_name":"acme/anvil"}}]"#;
+    const USER: &str =
+        r#"{"id":1,"login":"ada","full_name":"Ada L","location":"London","followers_count":2}"#;
+    const TOPICS: &str = r#"{"topics":[{"id":1,"topic_name":"rust","repo_count":5}]}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, and the leaf
+    /// that prints no document.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let repos = format!(r#"{{"ok":true,"data":[{REPO}]}}"#);
+        let fake = t::on_fn(fake, "GET", "/api/v1/repos/search", move |c| {
+            t::numbered(c, &repos, r#"{"ok":true,"data":[]}"#)
+        });
+        let fake = t::on(fake, "GET", "/api/v1/repos/issues/search", t::one_page(ISSUE));
+        let users = format!(r#"{{"ok":true,"data":[{USER}]}}"#);
+        let fake = t::on_fn(fake, "GET", "/api/v1/users/search", move |c| {
+            t::numbered(c, &users, r#"{"ok":true,"data":[]}"#)
+        });
+        let fake = t::on_fn(fake, "GET", "/api/v1/topics/search", |c| {
+            t::numbered(c, TOPICS, r#"{"topics":[]}"#)
+        });
+
+        let runs: [&[&str]; 14] = [
+            &["search", "repos", "anvil"],
+            &["search", "repos", "anvil", "--json", "full_name,stars_count"],
+            &["search", "repos", "--json"],
+            &["search", "issues", "heavy"],
+            &["search", "issues", "heavy", "--jq", ".[].title"],
+            &["search", "prs", "heavy", "--json", "number"],
+            &["search", "users", "ada"],
+            &["search", "users", "ada", "--json", "login"],
+            &["search", "topics", "rust"],
+            &["search", "topics", "rust", "--json", "topic_name,repo_count"],
+            &["search", "topics", "--json"],
+            &["search", "code", "fn"],
+            &["search", "code", "fn", "--json"],
+            &["search", "code", "fn", "--jq", "."],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
     }
 }

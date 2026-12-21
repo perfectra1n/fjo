@@ -13,9 +13,10 @@
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_core::error::Result;
-use futures::StreamExt;
+use futures::TryStreamExt;
 
-use crate::cmd::support::{self, Emit};
+use crate::args::YesArg;
+use crate::cmd::support::{self, Emit, FieldTable};
 use crate::global::GlobalOpts;
 
 pub const OP_CRON: &str = "adminCronList";
@@ -38,16 +39,15 @@ pub struct Run {
     #[arg(value_name = "TASK")]
     pub task: String,
 
-    /// Do not confirm before running the task
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
-pub fn op(cmd: &Cmd) -> &'static str {
+pub fn fields(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List => OP_CRON,
+        Cmd::List => FieldTable::Op(OP_CRON),
         // Triggering a task answers 204.
-        Cmd::Run(_) => "",
+        Cmd::Run(_) => FieldTable::Ignored,
     }
 }
 
@@ -55,24 +55,27 @@ pub fn writes(cmd: &Cmd) -> bool {
     matches!(cmd, Cmd::Run(_))
 }
 
-pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
+pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) -> Result<()> {
     match cmd {
         Cmd::List => {
             let q = forgejo_client::query::AdminCronListQuery::default();
-            let window = support::Window::new(globals);
             let ops = api.admin();
-            let (tasks, total) = window
-                .counted(ops.cron_list(&q), emit.machine(), |p| ops.cron_list_page(&q, p))
+            let tasks =
+                support::fetch(globals, support::Window::new(globals), ops.cron_list(&q), |p| {
+                    ops.cron_list_page(&q, p)
+                })
                 .await?;
-            emit.many(&tasks, total, window, "scheduled tasks", |table, tasks| {
+            let shown = tasks.counted("scheduled tasks");
+            let tasks = tasks.items;
+            emit.list(&tasks, shown, |table| {
                 table.headers(["TASK", "SCHEDULE", "RUNS", "LAST", "NEXT"]);
-                for c in tasks {
+                for c in &tasks {
                     table.row([
                         c.name.clone(),
                         c.schedule.clone(),
                         c.exec_times.to_string(),
-                        stamp(&c.prev),
-                        stamp(&c.next),
+                        support::render::rfc3339(c.prev.as_ref()),
+                        support::render::rfc3339(c.next.as_ref()),
                     ]);
                 }
             })
@@ -87,10 +90,12 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
                     known.join(", ")
                 )));
             }
-            support::confirm_term(
-                emit.term(),
+            support::confirm(
                 a.yes,
-                &format!("run the scheduled task {} on this instance now", a.task),
+                support::Action::Fragment(&format!(
+                    "run the scheduled task {} on this instance now",
+                    a.task
+                )),
             )?;
             api.admin().cron_run(&a.task).await?;
             emit.done(&format!("queued {}. Check the server log for the result.", a.task));
@@ -105,16 +110,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
 /// on page two, which is a worse failure than not checking at all.
 async fn task_names(api: &Api) -> Result<Vec<String>> {
     let q = forgejo_client::query::AdminCronListQuery::default();
-    let mut stream = std::pin::pin!(api.admin().cron_list(&q));
-    let mut names = Vec::new();
-    while let Some(task) = stream.next().await {
-        names.push(task?.name);
-    }
-    Ok(names)
-}
-
-fn stamp(t: &Option<forgejo_core::types::Timestamp>) -> String {
-    t.as_ref().map(ToString::to_string).unwrap_or_default()
+    api.admin().cron_list(&q).map_ok(|task| task.name).try_collect().await
 }
 
 #[cfg(test)]
@@ -155,13 +151,17 @@ mod tests {
     async fn list_shows_the_schedule_and_the_last_run() {
         let api = testing::api(instance());
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::tty(100), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::tty(100),
+                &buf,
+            );
             run(&api, &globals, &mut emit, &Cmd::List).await.unwrap();
         }
-        insta::assert_snapshot!(String::from_utf8(buf).unwrap());
+        insta::assert_snapshot!(buf.text());
     }
 
     /// The bug this exists to prevent: `POST /admin/cron/nosuchtask` answers `204`, so a mistyped
@@ -172,9 +172,14 @@ mod tests {
         let fake = instance();
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
-        let cmd = Cmd::Run(Run { task: "update_mirror".into(), yes: true });
+        let buf = crate::output::capture::Buffer::default();
+        let mut emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            &buf,
+        );
+        let cmd = Cmd::Run(Run { task: "update_mirror".into(), yes: YesArg { yes: true } });
         let e = run(&api, &globals, &mut emit, &cmd).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("update_mirrors"), "{e}");
@@ -190,9 +195,14 @@ mod tests {
         let fake = instance();
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
-        let cmd = Cmd::Run(Run { task: "update_mirrors".into(), yes: true });
+        let buf = crate::output::capture::Buffer::default();
+        let mut emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            &buf,
+        );
+        let cmd = Cmd::Run(Run { task: "update_mirrors".into(), yes: YesArg { yes: true } });
         run(&api, &globals, &mut emit, &cmd).await.unwrap();
         assert!(
             fake.calls()

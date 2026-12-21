@@ -1,0 +1,187 @@
+---
+source: crates/fjo/src/cmd/user.rs
+expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
+---
+$ fjo user view
+login	ada
+name	Ada L
+id	1
+email	ada@forge.test
+pronouns	
+bio	
+location	London
+website	
+followers	2
+following	3
+starred	4
+admin	
+visibility	public
+created	
+last login	
+url	https://forge.test/ada
+-> ok
+
+$ fjo user view ada --json login,email
+{"login":"ada","email":"ada@forge.test"}
+-> ok
+
+$ fjo user view --jq .location
+London
+-> ok
+
+$ fjo user view --json
+active
+avatar_url
+created
+description
+email
+followers_count
+following_count
+full_name
+html_url
+id
+is_admin
+language
+last_login
+location
+login
+login_name
+prohibit_login
+pronouns
+restricted
+source_id
+starred_repos_count
+visibility
+website
+-> ok
+
+$ fjo user list ad
+ada	Ada L	ada@forge.test		
+-> ok
+
+$ fjo user list ad --json login
+[{"login":"ada"}]
+-> ok
+
+$ fjo user ssh-key list
+5	laptop	ssh-ed25519	SHA256:abc	
+-> ok
+
+$ fjo user ssh-key list --json id,title
+[{"id":5,"title":"laptop"}]
+-> ok
+
+$ fjo user ssh-key list bob
+-> ok
+
+$ fjo user ssh-key list bob --json id
+[]
+-> ok
+
+$ fjo user ssh-key delete 5 --yes
+-> ok
+
+$ fjo user ssh-key delete 5 --yes --json id
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
+
+$ fjo user gpg-key list
+6	ABCDEF	ada@forge.test	yes	yes	
+-> ok
+
+$ fjo user gpg-key list --jq .[].key_id
+ABCDEF
+-> ok
+
+$ fjo user token list --username ada
+8	ci	read:repository	deadbeef	
+-> ok
+
+$ fjo user token list --username ada --json name
+[{"name":"ci"}]
+-> ok
+
+$ fjo user stars
+o/r	12	A repo	
+-> ok
+
+$ fjo user stars --json full_name
+[{"full_name":"o/r"}]
+-> ok
+
+$ fjo user follow bob
+-> ok
+
+$ fjo user follow bob --json
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
+
+$ fjo user follow bob --jq .
+-> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop it
+
+$ fjo user stars --json
+allow_fast_forward_only_merge
+allow_merge_commits
+allow_rebase
+allow_rebase_explicit
+allow_rebase_update
+allow_squash_merge
+archived
+archived_at
+avatar_url
+clone_url
+created_at
+default_allow_maintainer_edit
+default_branch
+default_delete_branch_after_merge
+default_merge_style
+default_update_style
+description
+empty
+external_tracker
+external_wiki
+fork
+forks_count
+full_name
+globally_editable_wiki
+has_actions
+has_issues
+has_packages
+has_projects
+has_pull_requests
+has_releases
+has_wiki
+has_wiki_contents
+html_url
+id
+ignore_whitespace_conflicts
+internal
+internal_tracker
+language
+languages_url
+link
+mirror
+mirror_interval
+mirror_updated
+name
+object_format_name
+open_issues_count
+open_pr_counter
+original_url
+owner
+parent
+permissions
+private
+release_counter
+repo_transfer
+size
+ssh_url
+stars_count
+template
+topics
+updated_at
+url
+watchers_count
+website
+wiki_branch
+wiki_clone_url
+wiki_ssh_url
+-> ok

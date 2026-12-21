@@ -21,12 +21,15 @@
 //! `fjo` has to be able to tell "the user said no" from "the command broke", so the
 //! classification lives in exactly one function here.
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write as _};
 
 use forgejo_core::config::{Config, Prompt};
+use forgejo_core::context::GitCtx;
 use forgejo_core::error::{Error, ErrorKind, Result};
 
 use super::usage;
+use crate::args::YesArg;
+use crate::output::Term;
 use crate::output::escape::visible;
 use crate::runtime::Runtime;
 
@@ -77,6 +80,10 @@ impl std::fmt::Display for Why {
 
 /// Decide, from the session, the environment, the terminal and (when there is one) the
 /// configuration for `host`.
+///
+/// Once a [`Runtime`] exists the session already carries its host's `prompt` setting (see
+/// [`crate::session::adopt_host_prompt`]), so `config` matters only to a command that has a
+/// configuration and no runtime yet (`auth`'s).
 pub fn prompting(config: Option<(&Config, Option<&str>)>) -> Prompting {
     let disabled = config.is_some_and(|(c, host)| c.prompt(host) == Prompt::Disabled);
     refusal(Asking::Question, disabled).map_or(Prompting::Allowed, Prompting::Disabled)
@@ -94,8 +101,8 @@ pub enum Asking {
 /// The one decision behind every prompt and every editor: why the person may not be asked, if
 /// they may not. A dry run of a write, `--no-input`, `FJO_PROMPT_DISABLED` and a host's
 /// `prompt = "disabled"` stop both alike, as the docs promise; only a question also needs the
-/// streams to be terminals. `config_disabled` is that host setting, read by the caller that has
-/// the configuration.
+/// streams to be terminals. `config_disabled` is that host setting, read by a caller that has
+/// the configuration; once a runtime has adopted its host's setting the session carries it too.
 pub fn refusal(asking: Asking, config_disabled: bool) -> Option<Why> {
     if crate::session::previews_writes() {
         Some(Why::DryRun)
@@ -123,7 +130,7 @@ pub fn switched_off(config_disabled: bool) -> Option<Why> {
         Some(Why::NoInput)
     } else if prompting_disabled() {
         Some(Why::Env)
-    } else if config_disabled {
+    } else if config_disabled || crate::session::host_prompt_disabled() {
         Some(Why::Config)
     } else {
         None
@@ -217,75 +224,66 @@ pub fn prompt_error(needed: Needed<'_>, e: inquire::InquireError) -> Error {
     }
 }
 
-/// The core confirmation.
+/// What a confirmation names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action<'a> {
+    /// A fragment, `"delete webhook 4"`: the question mark and the refusal sentence are supplied
+    /// here. Five waves each wrote their own wording for that refusal — "is destructive",
+    /// "cannot be undone", "pass --yes to confirm it non-interactively" — and a tool that phrases
+    /// the same refusal five ways reads like five tools.
+    Fragment(&'a str),
+    /// A whole question, `"Log ada out of git.example.org?"`, asked as written.
+    Question(&'a str),
+}
+
+impl Action<'_> {
+    fn question(self) -> String {
+        match self {
+            Self::Fragment(action) => format!("{action}?"),
+            Self::Question(question) => question.to_owned(),
+        }
+    }
+
+    /// The usage error's message when there is nobody to ask. It must **name `--yes`**: "this is
+    /// destructive" with no way forward sends the reader to the manual.
+    fn refusal(self) -> String {
+        match self {
+            Self::Fragment(action) => format!("{action} is destructive; pass --yes to confirm"),
+            Self::Question(question) => format!("{question} Pass --yes to confirm."),
+        }
+    }
+}
+
+/// The one confirmation, for every destructive command.
 ///
-/// `yes` skips it. When there is nobody to ask, `refusal` is returned as a usage error — it must
-/// **name `--yes`**, because "this is destructive" with no way forward sends the reader to the
-/// manual. Answering "no" is [`ErrorKind::Cancelled`], not an error about the action.
-///
-/// `may_prompt` is passed in rather than computed: the callers hold four different things that
-/// can answer the question (a `Term`, a `Config`, a `Runtime`, a command context), and threading
-/// any one of them through here would make the rest reach for it artificially.
+/// `--yes` skips it. When there is nobody to ask — `--no-input`, `FJO_PROMPT_DISABLED`,
+/// `prompt = "disabled"` for the host, or no terminal on stdin and stdout — it is a usage error
+/// naming `--yes`. Answering "no" (or Ctrl-C) is [`ErrorKind::Cancelled`], not an error about
+/// the action.
 ///
 /// A dry run is answered yes without asking: nothing it confirms will be sent, and the point of
 /// the preview is to show the request the confirmation guards.
-pub fn confirm(may_prompt: bool, yes: bool, question: &str, refusal: String) -> Result<()> {
-    if yes || crate::session::previews_writes() {
+pub fn confirm(yes: YesArg, action: Action<'_>) -> Result<()> {
+    if yes.given() || crate::session::previews_writes() {
         return Ok(());
     }
-    // The caller's gate and the process-wide one: a caller that computed `may_prompt` from a
-    // terminal description alone cannot make this ask under `--no-input`.
-    if !may_prompt || !prompting(None).allowed() {
-        return Err(usage(refusal));
+    if !prompting(None).allowed() {
+        return Err(usage(action.refusal()));
     }
     let answered = prompted(
         CONFIRMATION,
-        inquire::Confirm::new(&visible(question)).with_default(false).prompt(),
+        inquire::Confirm::new(&visible(&action.question())).with_default(false).prompt(),
     )?;
     if answered { Ok(()) } else { Err(Error::new(ErrorKind::Cancelled)) }
-}
-
-/// Confirm something named as a **fragment**: `"delete webhook 4"`, `"purge ada"`.
-///
-/// The question mark and the refusal sentence are supplied here, which is the whole reason this
-/// exists separately from [`confirm_question`]. Five waves each wrote their own wording for this
-/// — "is destructive", "cannot be undone", "pass --yes to confirm it non-interactively" — and a
-/// tool that phrases the same refusal five ways reads like five tools.
-pub fn confirm_action(may_prompt: bool, yes: bool, action: &str) -> Result<()> {
-    confirm(
-        may_prompt,
-        yes,
-        &format!("{action}?"),
-        format!("{action} is destructive; pass --yes to confirm"),
-    )
-}
-
-/// Confirm something already phrased as a **whole question**: `"Log ada out of git.example.org?"`.
-pub fn confirm_question(may_prompt: bool, yes: bool, question: &str) -> Result<()> {
-    confirm(may_prompt, yes, question, format!("{question} Pass --yes to confirm."))
-}
-
-/// [`confirm_action`] for a command that has only a terminal description to hand.
-///
-/// The gate is [`may_prompt`] **and** a real output terminal: the wave this came from checked
-/// only `term.tty`, which meant `fjo webhook delete 4 < /dev/null` on a TTY-allocating CI runner
-/// would sit on a prompt nobody could answer — the exact failure the conventions' two-stream rule
-/// exists to prevent.
-pub fn confirm_term(term: &crate::output::Term, yes: bool, action: &str) -> Result<()> {
-    confirm_action(term.tty && may_prompt(), yes, action)
-}
-
-/// [`confirm_action`] for a command that has a [`Runtime`].
-pub fn confirm_runtime(rt: &Runtime, yes: bool, action: &str) -> Result<()> {
-    confirm_action(can_prompt(rt), yes, action)
 }
 
 /// Refuse to ask when prompting is off, naming why — the backstop behind every asking helper
 /// here, so a caller that forgot to check the gate fails with a usage error instead of reading
 /// a terminal that `--no-input` or a dry run promised would not be read.
 ///
-/// Only the process-wide reasons are checked (`--no-input`, a dry run, the environment, the
-/// terminal); a caller holding a configuration still checks [`may_prompt_for`] first.
+/// The session's reasons are checked (`--no-input`, a dry run, the environment, the host's
+/// `prompt` setting once a runtime has adopted it, the terminal); a command with a
+/// configuration and no runtime yet checks [`may_prompt_for`] first.
 fn ensure_allowed(needed: Needed<'_>) -> Result<()> {
     match prompting(None) {
         Prompting::Allowed => Ok(()),
@@ -330,10 +328,11 @@ pub fn ask_with_help(
 /// Whether an editor may be opened: the one rule every `-e/--editor` and every editor fallback
 /// shares, [`refusal`] for an [`Asking::Editor`]. Everything that stops a prompt stops it —
 /// a dry run of a write, `--no-input`, `FJO_PROMPT_DISABLED`, the host's `prompt = "disabled"`
-/// (`config_disabled`) — except the lack of a terminal: a GUI editor (`code --wait`) needs none.
-/// Where the editor's streams go is [`editor_stdio`]'s question.
-pub fn editor_allowed(config_disabled: bool) -> Result<()> {
-    match refusal(Asking::Editor, config_disabled) {
+/// (which the session carries once a runtime has adopted it) — except the lack of a terminal: a
+/// GUI editor (`code --wait`) needs none. Where the editor's streams go is [`editor_stdio`]'s
+/// question.
+pub fn editor_allowed() -> Result<()> {
+    match refusal(Asking::Editor, false) {
         None => Ok(()),
         Some(why) => Err(usage(format!("an editor cannot be opened: {why}"))),
     }
@@ -356,7 +355,7 @@ enum EditorStdio {
 ///    JSON dry-run report, which points stdout at stderr) still gets a working editor.
 /// 3. otherwise, if stdin is a terminal (Windows with stdout redirected) or the editor was chosen
 ///    for fjo or git (`FJO_EDITOR`, `editor` in config.toml, `GIT_EDITOR`, `core.editor`; see
-///    [`super::editor::EditorSource::is_chosen`]): the editor inherits fjo's streams and runs. A
+///    [`EditorSource::is_chosen`]): the editor inherits fjo's streams and runs. A
 ///    chosen editor may be a GUI one (`code --wait`) that needs no terminal.
 /// 4. otherwise — no terminal at all, and only `VISUAL`, `EDITOR` or the platform default to run,
 ///    which CI images export without meaning anything by it — a usage error naming `-b/--body`
@@ -368,7 +367,7 @@ fn editor_stdio(
     stdin_tty: bool,
     stdout_tty: bool,
     open_tty: impl FnOnce() -> Option<std::fs::File>,
-    source: super::editor::EditorSource,
+    source: EditorSource,
 ) -> Result<EditorStdio> {
     if stdin_tty && stdout_tty {
         return Ok(EditorStdio::Inherit);
@@ -459,21 +458,23 @@ fn split_windows_command(s: &str) -> Vec<String> {
     words
 }
 
-/// Run `command` on a private temporary file holding `seed`, and return what the user saved.
+/// Open `editor` (a command, with its arguments) on a temporary file holding `seed`, and return
+/// what came back. The one editor launcher, reached through [`Interact::edit`], so the rules
+/// above, the private temporary file, and the streams the editor runs on cannot differ between
+/// `-e/--editor`, the editor fallbacks, `git-hook edit` and the `times` notes.
 ///
-/// The single editor launcher: `-e/--editor`, the editor fallbacks, `git-hook edit` and the
-/// `times` notes all come through here, so the rules above, the private temporary file, and the
-/// streams the editor runs on cannot differ between them. `ext` gives the file a suffix so the
-/// editor picks the right syntax.
-pub fn edit_text(editor: &super::editor::Editor, seed: &str, ext: &str) -> Result<String> {
-    editor_allowed(editor.prompt_disabled())?;
+/// An editor that exits non-zero usually means the user aborted (`:cq`), and
+/// sending whatever was in the buffer would publish something they rejected, so that is a usage
+/// error saying nothing was sent.
+fn edit_text(editor: &Editor, seed: &str, ext: Ext) -> Result<String> {
+    editor_allowed()?;
     let stdio = editor_stdio(
         std::io::stdin().is_terminal(),
         crate::output::tty::stdout_is_terminal(),
         controlling_tty,
         editor.source(),
     )?;
-    edit_on(&stdio, editor.command(), seed, ext)
+    edit_on(&stdio, editor.command(), seed, ext.extension())
 }
 
 fn edit_on(stdio: &EditorStdio, command: &str, seed: &str, ext: &str) -> Result<String> {
@@ -499,16 +500,236 @@ fn edit_on(stdio: &EditorStdio, command: &str, seed: &str, ext: &str) -> Result<
     Ok(text?)
 }
 
+/// What an editor buffer holds. The temporary file's extension says so, which is how an editor
+/// picks its highlighting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ext {
+    /// A body, a comment, a wiki page: `.md`.
+    Markdown,
+    /// A git hook's script: `.sh`.
+    Shell,
+}
+
+impl Ext {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Markdown => "md",
+            Self::Shell => "sh",
+        }
+    }
+}
+
+/// Where the editor command came from, one link of the chain on [`EditorCmd`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorSource {
+    FjoEditor,
+    /// `editor` in `config.toml`.
+    Config,
+    GitEditor,
+    /// `git config core.editor`.
+    CoreEditor,
+    Visual,
+    Editor,
+    /// Nothing named one: `vi`, or `notepad` on Windows.
+    PlatformDefault,
+}
+
+impl EditorSource {
+    /// Whether someone chose this editor for fjo or for git, deliberately enough to run it with
+    /// no terminal at all (it may be `code --wait`).
+    ///
+    /// `FJO_EDITOR`, `editor` in config.toml and `GIT_EDITOR` are each set for this purpose.
+    /// `core.editor` counts too: it lives in a git config file someone wrote by hand or with
+    /// `git config`, for exactly this job, and CI images do not ship one. `VISUAL` and `EDITOR`
+    /// do not count: they are exported wholesale by shell profiles and CI images, usually naming
+    /// a terminal editor, so finding them says nothing about whether a terminal-less run is
+    /// wanted. The platform default never counts: `vi` with no terminal can only hang or fail
+    /// obscurely.
+    pub fn is_chosen(self) -> bool {
+        match self {
+            Self::FjoEditor | Self::Config | Self::GitEditor | Self::CoreEditor => true,
+            Self::Visual | Self::Editor | Self::PlatformDefault => false,
+        }
+    }
+}
+
+/// An editor to open: the command, and where it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Editor {
+    command: String,
+    source: EditorSource,
+}
+
+impl Editor {
+    /// The command, with its arguments, as the user wrote it.
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
+    /// Which link of the chain named it.
+    pub fn source(&self) -> EditorSource {
+        self.source
+    }
+
+    /// A chosen editor (`FJO_EDITOR`), for tests.
+    #[cfg(test)]
+    pub fn plain(command: &str) -> Self {
+        Self { command: command.to_owned(), source: EditorSource::FjoEditor }
+    }
+}
+
+/// The editor to run, by the one order every editor in fjo uses: fjo's own settings, then git's
+/// documented order (`git help var`, `GIT_EDITOR`):
+///
+/// `FJO_EDITOR` → `fjo config get editor` → `GIT_EDITOR` → `git config core.editor` → `VISUAL`
+/// → `EDITOR` → `vi` (`notepad` on Windows).
+///
+/// Split so the `git` half runs only when an editor is really opened: building one costs no
+/// subprocess, which matters to a command (`issue list`) that carries one in case it needs it
+/// and almost never does. `core.editor` is consulted here rather than in `forgejo_core::config`
+/// because it is the one link in the chain that needs a `GitCtx`, and `Config` deliberately does
+/// not depend on git.
+#[derive(Debug, Clone)]
+pub struct EditorCmd {
+    /// `FJO_EDITOR`, the configured editor, `GIT_EDITOR`: what outranks `core.editor`.
+    explicit: Option<(String, EditorSource)>,
+    /// `VISUAL` → `EDITOR` → the platform default: what `core.editor` outranks.
+    fallback: (String, EditorSource),
+}
+
+impl EditorCmd {
+    /// The chain for the runtime's host and the process environment.
+    pub fn of(rt: &Runtime) -> Self {
+        Self::from_env(&crate::env::PROCESS, rt.config().editor(Some(rt.host().as_str())))
+    }
+
+    /// The chain from an environment and the configured editor, minus the `core.editor` link
+    /// [`EditorCmd::resolve`] adds.
+    fn from_env(env: &dyn forgejo_core::config::Env, configured: Option<String>) -> Self {
+        let set = |name: &str, source| {
+            env.get(name).filter(|e| !e.trim().is_empty()).map(|e| (e, source))
+        };
+        let explicit = set("FJO_EDITOR", EditorSource::FjoEditor)
+            .or(configured.filter(|e| !e.trim().is_empty()).map(|e| (e, EditorSource::Config)))
+            .or_else(|| set("GIT_EDITOR", EditorSource::GitEditor));
+        let fallback = set("VISUAL", EditorSource::Visual)
+            .or_else(|| set("EDITOR", EditorSource::Editor))
+            .unwrap_or_else(|| {
+                let default = if cfg!(windows) { "notepad" } else { "vi" };
+                (default.to_owned(), EditorSource::PlatformDefault)
+            });
+        Self { explicit, fallback }
+    }
+
+    /// A fixed, chosen editor, for tests.
+    #[cfg(test)]
+    fn fixed(command: &str) -> Self {
+        Self {
+            explicit: Some((command.to_owned(), EditorSource::FjoEditor)),
+            fallback: (command.to_owned(), EditorSource::FjoEditor),
+        }
+    }
+
+    /// The editor to run, reading `core.editor` from `git` only if nothing outranks it.
+    pub fn resolve(&self, git: &dyn GitCtx) -> Result<Editor> {
+        let (command, source) = match &self.explicit {
+            Some(e) => e.clone(),
+            None => match git.config_get("core.editor")? {
+                Some(e) if !e.trim().is_empty() => (e, EditorSource::CoreEditor),
+                _ => self.fallback.clone(),
+            },
+        };
+        Ok(Editor { command, source })
+    }
+}
+
+/// What a command needs to hand the user something to do: the editor (with the checkout whose
+/// `core.editor` it may read) and the browser (with the terminal that decides whether to open
+/// one). Built once per command from the runtime; questions and confirmations need nothing from
+/// it, because the session already holds their gate.
+pub struct Interact {
+    editor: EditorCmd,
+    /// For the `core.editor` read: `--cwd`'s checkout, or the current directory's.
+    git: Box<dyn GitCtx>,
+    /// `browser` in the configuration, then `$BROWSER`; `None` is the platform's default.
+    browser: Option<String>,
+    term: Term,
+}
+
+impl Interact {
+    /// For a command with a runtime: its host's editor and browser settings, its terminal, and
+    /// the checkout `--cwd` names (or the current directory's). Building one runs nothing.
+    pub fn of(rt: &Runtime) -> Self {
+        Self {
+            editor: EditorCmd::of(rt),
+            git: rt.git_here(),
+            browser: rt.config().resolved_browser(Some(rt.host().as_str()), &crate::env::PROCESS),
+            term: *rt.term(),
+        }
+    }
+
+    /// An `Interact` whose editor is `editor`, outside any checkout and any terminal, for unit
+    /// tests: [`Interact::open`] prints the address rather than launching anything.
+    #[cfg(test)]
+    pub fn for_test(editor: &str) -> Self {
+        Self {
+            editor: EditorCmd::fixed(editor),
+            git: Box::new(forgejo_core::context::git::FakeGit::not_a_repo()),
+            browser: None,
+            term: Term::piped(),
+        }
+    }
+
+    /// Open a page of the instance in the browser. See [`open_url`].
+    pub fn open(&self, url: &super::WebUrl) -> Result<()> {
+        open_url(&self.term, self.browser.as_deref(), url.as_str())
+    }
+
+    /// Open the editor on `seed`, as an `ext` file, and return what came back.
+    pub fn edit(&self, seed: &str, ext: Ext) -> Result<String> {
+        edit_text(&self.editor.resolve(self.git.as_ref())?, seed, ext)
+    }
+}
+
+/// Open a URL in the user's browser — `browser` is the configured one, `None` the platform's
+/// default — or print it (on stdout, or into `--output`'s file) when nobody is watching. The one
+/// way every `-w/--web` opens a page; [`Interact::open`] for a command with a runtime, this for one
+/// without (`auth login`, which runs before a host is set up).
+///
+/// **Detached**, so `fjo pr view --web` returns immediately instead of blocking until the
+/// browser exits — which for a `firefox` that was not already running is the difference between
+/// a prompt coming back and a hung terminal.
+pub fn open_url(term: &Term, browser: Option<&str>, url: &str) -> Result<()> {
+    if !term.tty {
+        // The URL is the answer when nobody is watching a browser: `fjo pr view --web | cat`
+        // should still tell you where it would have gone, and `--output` where to write it.
+        let mut out = crate::output::open_dest(&crate::session::dest())?;
+        writeln!(out, "{url}")?;
+        out.flush()?;
+        return Ok(());
+    }
+    super::warn(&format!("Opening {url} in your browser."));
+    let result = match browser {
+        Some(b) => open::with_detached(url, b),
+        None => open::that_detached(url),
+    };
+    result.map_err(|e| {
+        usage(format!(
+            "could not open a browser for {url}: {e}\nset one with `fjo config set browser <cmd>`"
+        ))
+    })
+}
+
 /// Confirm by having the user type `expected` back, for the one action with no undo.
 ///
 /// A `y/N` prompt is muscle memory and gets a reflexive `y`; typing `owner/name` cannot be done
 /// by reflex. Same rules as [`confirm`]: `--yes` and a dry run skip it, and with nobody to ask
 /// `refusal` is the usage error.
-pub fn confirm_typed(may_prompt: bool, yes: bool, expected: &str, refusal: String) -> Result<()> {
-    if yes || crate::session::previews_writes() {
+pub fn confirm_typed(yes: YesArg, expected: &str, refusal: String) -> Result<()> {
+    if yes.given() || crate::session::previews_writes() {
         return Ok(());
     }
-    if !may_prompt || !prompting(None).allowed() {
+    if !prompting(None).allowed() {
         return Err(usage(refusal));
     }
     let typed = ask(CONFIRMATION, &format!("Type {expected} to confirm"), None)?;
@@ -660,22 +881,112 @@ mod tests {
             const { std::cell::RefCell::new(None) };
     }
 
+    /// Bug this prevents: a configured browser that does not exist being passed over in silence.
+    /// On a terminal it is what gets started, and the address survives the failure, so the user
+    /// can still open the page by hand.
+    #[test]
+    fn a_configured_browser_that_cannot_start_is_an_error_naming_the_address() {
+        let url = "https://git.example.org/o/r";
+        let e = open_url(&Term::tty(80), Some("fjo-test-no-such-browser"), url).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        let said = e.to_string();
+        assert!(said.contains(&format!("could not open a browser for {url}")), "{said}");
+        assert!(said.contains("fjo config set browser"), "{said}");
+    }
+
     /// Bug this prevents: hanging on a confirmation prompt in CI. With nobody to ask, the
     /// refusal has to name `--yes` rather than wait for a keystroke nobody will type.
     #[test]
     fn a_destructive_action_with_nobody_to_ask_names_the_flag_instead_of_prompting() {
-        let e = confirm_action(false, false, "delete webhook 4").unwrap_err();
+        let no = YesArg::default();
+        let e = confirm(no, Action::Fragment("delete webhook 4")).unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("--yes"), "{e}");
         assert!(e.to_string().contains("delete webhook 4"), "{e}");
 
-        let e = confirm_question(false, false, "Log ada out of git.example.org?").unwrap_err();
+        let e = confirm(no, Action::Question("Log ada out of git.example.org?")).unwrap_err();
         assert_eq!(e.exit_code(), 2);
-        assert!(e.to_string().contains("--yes"), "{e}");
+        assert_eq!(e.to_string(), "Log ada out of git.example.org? Pass --yes to confirm.");
 
         // `--yes` never prompts, whatever the gate says.
-        assert!(confirm_action(false, true, "delete webhook 4").is_ok());
-        assert!(confirm_action(true, true, "delete webhook 4").is_ok());
+        assert!(confirm(YesArg { yes: true }, Action::Fragment("delete webhook 4")).is_ok());
+    }
+
+    /// Bug this prevents: `prompt = "disabled"` for a host being honoured by the commands that
+    /// held a configuration and ignored by the ones that confirmed with only a terminal to hand
+    /// (`webhook delete`, `deploy-key delete`, `admin user delete`, …), so on a terminal they
+    /// asked anyway. Once the runtime has adopted the host's setting, every gate reports it.
+    #[test]
+    fn the_hosts_prompt_setting_reaches_every_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::empty_at(dir.path());
+        config.set(None, "prompt", "disabled").unwrap();
+        crate::session::begin(&crate::global::GlobalOpts::default());
+        crate::session::adopt_host_prompt(config.prompt(Some("git.example.org")));
+        let gate = prompting(None);
+        let e = confirm(YesArg::default(), Action::Fragment("delete webhook 4")).unwrap_err();
+        crate::session::begin(&crate::global::GlobalOpts::default());
+        assert_eq!(gate, Prompting::Disabled(Why::Config));
+        assert!(e.to_string().contains("--yes"), "{e}");
+        assert_ne!(prompting(None), Prompting::Disabled(Why::Config), "a new command starts over");
+    }
+
+    /// Bug this prevents: every command that might edit spawning `git config core.editor` up
+    /// front. The git half of the resolution runs only when an editor is opened, and not at all
+    /// when `FJO_EDITOR` or the configuration already decided.
+    #[test]
+    fn the_editor_asks_git_only_when_it_must() {
+        use forgejo_core::context::git::FakeGit;
+        let git = FakeGit::repo().with_config("core.editor", "hx");
+        let explicit = EditorCmd {
+            explicit: Some(("nano".into(), EditorSource::FjoEditor)),
+            fallback: ("vi".into(), EditorSource::PlatformDefault),
+        };
+        assert_eq!(explicit.resolve(&git).unwrap().command(), "nano");
+        let open =
+            EditorCmd { explicit: None, fallback: ("vi".into(), EditorSource::PlatformDefault) };
+        assert_eq!(open.resolve(&git).unwrap().command(), "hx");
+        assert_eq!(open.resolve(&git).unwrap().source(), EditorSource::CoreEditor);
+        let default = open.resolve(&FakeGit::repo()).unwrap();
+        assert_eq!((default.command(), default.source()), ("vi", EditorSource::PlatformDefault));
+        assert!(!default.source().is_chosen(), "the default is nobody's choice");
+    }
+
+    /// The one order, link by link, for every command that opens an editor (`issue`, `pr`,
+    /// `wiki`, `git-hook`, …): each source wins over everything after it.
+    #[test]
+    fn the_editor_order_is_fjo_then_git_then_the_environment() {
+        use forgejo_core::config::MapEnv;
+        use forgejo_core::context::git::FakeGit;
+        let git = FakeGit::repo().with_config("core.editor", "core");
+        let all = MapEnv::new()
+            .with("FJO_EDITOR", "fjo-env")
+            .with("GIT_EDITOR", "git-env")
+            .with("VISUAL", "visual")
+            .with("EDITOR", "editor");
+        let pick = |env: &MapEnv, configured: Option<&str>, git: &FakeGit| {
+            EditorCmd::from_env(env, configured.map(str::to_owned))
+                .resolve(git)
+                .unwrap()
+                .command()
+                .to_owned()
+        };
+        let no_fjo = all.clone().with("FJO_EDITOR", "");
+        let no_git_env = no_fjo.clone().with("GIT_EDITOR", "");
+        let no_visual = no_git_env.clone().with("VISUAL", "");
+        let platform = if cfg!(windows) { "notepad" } else { "vi" };
+        let table: &[(&str, &MapEnv, Option<&str>, &FakeGit, &str)] = &[
+            ("FJO_EDITOR first", &all, Some("config"), &git, "fjo-env"),
+            ("then the configured editor", &no_fjo, Some("config"), &git, "config"),
+            ("then GIT_EDITOR", &no_fjo, None, &git, "git-env"),
+            ("then core.editor", &no_git_env, None, &git, "core"),
+            ("then VISUAL", &no_git_env, None, &FakeGit::repo(), "visual"),
+            ("then EDITOR", &no_visual, None, &FakeGit::repo(), "editor"),
+            ("then the platform's", &MapEnv::new(), None, &FakeGit::repo(), platform),
+        ];
+        for (case, env, configured, git, want) in table {
+            assert_eq!(pick(env, *configured, git), *want, "{case}");
+        }
     }
 
     /// Ctrl-C is a cancellation (exit 130), not a failure of the command.
@@ -728,7 +1039,7 @@ mod tests {
     /// for a chosen editor when there is no terminal at all; refused for the platform default.
     #[test]
     fn the_editor_s_streams_follow_the_one_rule() {
-        use super::super::editor::EditorSource::{
+        use super::EditorSource::{
             Config, CoreEditor, Editor, FjoEditor, GitEditor, PlatformDefault, Visual,
         };
         let file = || tempfile::tempfile().ok();
@@ -826,8 +1137,10 @@ mod tests {
         }
         assert_eq!(refusal(Asking::Editor, true), Some(Why::Config));
         assert_eq!(refusal(Asking::Question, true), Some(Why::Config));
-        let e = editor_allowed(true).unwrap_err();
+        crate::session::adopt_host_prompt(Prompt::Disabled);
+        let e = editor_allowed().unwrap_err();
         assert!(e.to_string().contains("prompt = \"disabled\""), "{e}");
+        crate::session::begin(&crate::global::GlobalOpts::default());
         if !streams_are_terminals() {
             assert_eq!(refusal(Asking::Question, false), Some(Why::NotATerminal));
             assert_eq!(refusal(Asking::Editor, false), None, "an editor needs no terminal");
@@ -853,12 +1166,9 @@ mod tests {
             ("secret_with_help", secret_with_help(n, "q", Some("h")).map(drop)),
             ("select", select(n, "q", &two).map(drop)),
             ("choose", choose(true, "q", "--x", two.clone()).map(drop)),
-            ("confirm", confirm(true, false, "q", "pass --yes".into())),
-            ("confirm_typed", confirm_typed(true, false, "o/r", "pass --yes".into())),
-            (
-                "edit_text",
-                edit_text(&super::super::editor::Editor::plain("true"), "", "md").map(drop),
-            ),
+            ("confirm", confirm(YesArg::default(), Action::Question("q"))),
+            ("confirm_typed", confirm_typed(YesArg::default(), "o/r", "pass --yes".into())),
+            ("edit_text", edit_text(&Editor::plain("true"), "", Ext::Markdown).map(drop)),
         ];
         crate::session::begin(&crate::global::GlobalOpts::default());
         // The confirmations and `choose` answer with their own refusal (naming `--yes`, or the
@@ -895,7 +1205,8 @@ mod tests {
         assert!(ungated.is_empty(), "prompts without the gate: {ungated:?}");
     }
 
-    /// Bug this prevents: a command asking a question through `inquire` itself, or deciding on
+    /// Bug this prevents: a command asking a question through `inquire` itself, opening a browser
+    /// through `open` itself (and so blocking on it, or launching one into a pipe), or deciding on
     /// its own that a terminal is attached, and so prompting under `--no-input` or a dry run.
     /// `fjo project delete` and `fjo repo delete` both did. Every question goes through this
     /// module; the only other places that look at a terminal decide how output is drawn.
@@ -922,13 +1233,19 @@ mod tests {
                     let terminal = (code.contains(".is_terminal(")
                         || code.contains("::is_terminal("))
                         && !MAY_LOOK_AT_A_TERMINAL.contains(&rel.as_str());
-                    if code.contains("inquire::") || terminal {
+                    if code.contains("inquire::") || opens_a_browser(code) || terminal {
                         offenders.push(format!("{rel}:{}: {}", n + 1, line.trim()));
                     }
                 }
             }
         }
         assert!(offenders.is_empty(), "ask through support::interact:\n{}", offenders.join("\n"));
+    }
+
+    /// `open::` as a path of its own, not the tail of another name (`reopen::`).
+    fn opens_a_browser(code: &str) -> bool {
+        code.match_indices("open::")
+            .any(|(i, _)| !code[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
     }
 
     /// Bug this prevents: `--no-input` or `--dry-run` making a command that needs a secret read
@@ -982,16 +1299,13 @@ mod tests {
         use crate::global::GlobalOpts;
         crate::session::begin(&GlobalOpts { no_input: true, ..GlobalOpts::default() });
         assert_eq!(prompting(None), Prompting::Disabled(Why::NoInput));
-        assert!(confirm_action(false, false, "delete webhook 4").is_err());
-
-        // A caller that believed it could prompt is still refused, with the `--yes` advice.
-        let e = confirm_action(true, false, "delete webhook 4").unwrap_err();
+        let e = confirm(YesArg::default(), Action::Fragment("delete webhook 4")).unwrap_err();
         assert!(e.to_string().contains("--yes"), "{e}");
-        assert!(confirm_typed(true, false, "o/r", "pass --yes".into()).is_err());
+        assert!(confirm_typed(YesArg::default(), "o/r", "pass --yes".into()).is_err());
         let refused = ask(Needed::Flag("--title"), "Title", None).unwrap_err().to_string();
         assert!(refused.contains("--no-input") && refused.contains("--title"), "{refused}");
         assert!(
-            edit_text(&super::super::editor::Editor::plain("true"), "", "md")
+            edit_text(&Editor::plain("true"), "", Ext::Markdown)
                 .unwrap_err()
                 .to_string()
                 .contains("--no-input")
@@ -1009,8 +1323,8 @@ mod tests {
         });
         assert_ne!(prompting(None), Prompting::Disabled(Why::DryRun));
         crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
-        assert!(confirm_action(false, false, "delete webhook 4").is_ok());
-        assert!(confirm_typed(false, false, "o/r", "pass --yes".into()).is_ok());
+        assert!(confirm(YesArg::default(), Action::Fragment("delete webhook 4")).is_ok());
+        assert!(confirm_typed(YesArg::default(), "o/r", "pass --yes".into()).is_ok());
 
         crate::session::begin(&GlobalOpts::default());
     }

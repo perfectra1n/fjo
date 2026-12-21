@@ -1,0 +1,74 @@
+---
+source: crates/fjo/src/cmd/mirror.rs
+expression: "t::output_report(&runs, &Arc::new(fake),\nforgejo_core::context::git::FakeGit::not_a_repo)"
+---
+$ fjo mirror list -R them/proj
+remote_mirror_abc123	https://github.com/me/proj.git	(all, --mirror)	8h0m0s	yes	-	-
+remote_mirror_def456	https://codeberg.org/me/proj.git	(all, --mirror)	10m0s	no	-	authentication required
+-> ok
+
+$ fjo mirror list --json remote_name,interval -R them/proj
+[{"remote_name":"remote_mirror_abc123","interval":"8h0m0s"},{"remote_name":"remote_mirror_def456","interval":"10m0s"}]
+-> ok
+
+$ fjo mirror list --jq .[].remote_address -R them/proj
+https://github.com/me/proj.git
+https://codeberg.org/me/proj.git
+-> ok
+
+$ fjo mirror list --json -R them/proj
+branch_filter
+created
+interval
+last_error
+last_update
+public_key
+remote_address
+remote_name
+repo_name
+sync_on_commit
+-> ok
+
+$ fjo mirror list -R them/empty
+-> ok
+
+$ fjo mirror list -R them/empty --json remote_name
+[]
+-> ok
+
+$ fjo mirror status -R them/proj
+push	remote_mirror_abc123	https://github.com/me/proj.git		8h0m0s	
+push	remote_mirror_def456	https://codeberg.org/me/proj.git		10m0s	authentication required
+-> ok
+
+$ fjo mirror status --json remote_name -R them/proj
+[{"remote_name":"remote_mirror_abc123"},{"remote_name":"remote_mirror_def456"}]
+-> ok
+
+$ fjo mirror status --jq length -R them/proj
+2
+-> ok
+
+$ fjo mirror status --json -R them/proj
+branch_filter
+created
+interval
+last_error
+last_update
+public_key
+remote_address
+remote_name
+repo_name
+sync_on_commit
+-> ok
+
+$ fjo mirror add https://elsewhere.test/r.git -R them/proj
+-> ok
+
+$ fjo mirror add https://elsewhere.test/r.git --json remote_name -R them/proj
+{"remote_name":"remote_mirror_new"}
+-> ok
+
+$ fjo mirror add https://elsewhere.test/r.git --jq .interval -R them/proj
+8h0m0s
+-> ok

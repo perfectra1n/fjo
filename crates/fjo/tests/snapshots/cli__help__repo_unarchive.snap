@@ -12,7 +12,7 @@ Arguments:
 
 Options:
       --yes
-          Do not ask for confirmation
+          Skip the confirmation
 
   -h, --help
           Print help (see a summary with '-h')

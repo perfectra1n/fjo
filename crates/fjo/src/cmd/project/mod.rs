@@ -15,8 +15,6 @@
 pub mod ops;
 pub mod parse;
 
-use std::io::Write as _;
-
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 
 use forgejo_core::error::{Result, usage};
@@ -25,10 +23,8 @@ use forgejo_core::types::ids::{IssueId, IssueIndex, ProjectId};
 pub use parse::{Board, Card, Column, ProjectRef, parse_board, parse_index, parse_issue_id};
 
 use crate::args::{ColorEdit, StateFilter, YesArg};
-use crate::cmd::support::machine::{self, Triad};
-use crate::cmd::support::{self, Window};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, Window};
 use crate::global::GlobalOpts;
-use crate::output::Table;
 use crate::output::project::{FieldKind, FieldSpec};
 use crate::runtime::Runtime;
 use ops::Scope;
@@ -319,85 +315,78 @@ pub const BOARD_FIELDS: &[FieldSpec] = &[
     },
 ];
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    // The output flags are checked before anything is sent, and a bare `--json` is answered
-    // here: listing fields needs neither a session nor a network.
-    let triad = match &args.cmd {
-        Cmd::List(_) => Triad::for_local_table(globals, LIST_FIELDS)?,
-        Cmd::View(_) => Triad::for_local_table(globals, BOARD_FIELDS)?,
+/// The field table `--json` resolves against.
+fn fields_for(cmd: &Cmd) -> FieldTable {
+    match cmd {
+        Cmd::List(_) => FieldTable::Local(LIST_FIELDS),
+        Cmd::View(_) => FieldTable::Local(BOARD_FIELDS),
         Cmd::Create(_)
         | Cmd::Close(_)
         | Cmd::Reopen(_)
         | Cmd::Delete(_)
         | Cmd::Column(_)
-        | Cmd::Card(_) => Some(Triad::untabled(globals)?),
+        | Cmd::Card(_) => FieldTable::Prose("this command prints a confirmation, not a document"),
+    }
+}
+
+pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    // Before the runtime, so a bare `fjo project list --json` lists the fields with no host,
+    // no session and no request.
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.cmd))? else {
+        return Ok(());
     };
-    let Some(triad) = triad else { return Ok(()) };
-    let mut rt = Runtime::new(globals)?;
-    crate::runtime::block_on(dispatch(&mut rt, globals, &triad, args))
+    support::in_runtime(globals, emit, async |rt, emit| dispatch(rt, globals, args, emit).await)
 }
 
 async fn dispatch(
     rt: &mut Runtime,
     globals: &GlobalOpts,
-    triad: &Triad,
     args: &Args,
+    emit: &mut Emit,
 ) -> Result<()> {
     match &args.cmd {
-        Cmd::List(a) => cmd_list(rt, globals, triad, a).await,
-        Cmd::View(a) => cmd_view(rt, globals, triad, a).await,
+        Cmd::List(a) => cmd_list(rt, globals, a, emit).await,
+        Cmd::View(a) => cmd_view(rt, globals, a, emit).await,
         Cmd::Create(a) => {
             let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
             ops::create(rt, &scope, &a.title, &a.description, a.template.wire()).await?;
-            support::say(format!("✓ created board {:?}", a.title))
+            emit.line(&format!("✓ created board {:?}", a.title))
         }
-        Cmd::Close(a) => set_state(rt, globals, a, "close", "closed").await,
-        Cmd::Reopen(a) => set_state(rt, globals, a, "open", "reopened").await,
-        Cmd::Delete(a) => cmd_delete(rt, globals, a).await,
-        Cmd::Column(c) => cmd_column(rt, globals, c).await,
-        Cmd::Card(c) => cmd_card(rt, globals, c).await,
+        Cmd::Close(a) => set_state(rt, globals, a, "close", "closed", emit).await,
+        Cmd::Reopen(a) => set_state(rt, globals, a, "open", "reopened", emit).await,
+        Cmd::Delete(a) => cmd_delete(rt, globals, a, emit).await,
+        Cmd::Column(c) => cmd_column(rt, globals, c, emit).await,
+        Cmd::Card(c) => cmd_card(rt, globals, c, emit).await,
     }
 }
 
 async fn cmd_list(
     rt: &mut Runtime,
     globals: &GlobalOpts,
-    triad: &Triad,
     a: &ListArgs,
+    emit: &mut Emit,
 ) -> Result<()> {
     let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
-    let mut boards = ops::list(rt, &scope, a.state).await?;
-    let total = boards.len();
-    let window = Window::whole(globals);
-    window.apply_vec(&mut boards);
-
-    if triad.is_explicit() {
-        return machine::emit(rt, globals, triad, support::to_value(&boards)?);
-    }
-    let term = *rt.term();
-    let mut table = Table::new(&term);
-    table.headers(["TITLE", "STATE", "ID"]);
-    for b in &boards {
-        table.row([
-            b.title.clone(),
-            if b.closed { "closed" } else { "open" }.to_owned(),
-            b.id.to_string(),
-        ]);
-    }
-    if boards.is_empty() {
-        support::note(&term, &window.empty_note(Some(total as u64), "no boards".to_owned()));
-    }
-    if let Some(banner) = support::truncation_banner(boards.len(), Some(total), "boards") {
-        table.banner(banner);
-    }
-    print_table(globals, &table)
+    let boards = Window::whole(globals).of_whole(ops::list(rt, &scope, a.state).await?);
+    let shown = boards.counted("boards");
+    let boards = boards.items;
+    emit.list(&boards, shown, |table| {
+        table.headers(["TITLE", "STATE", "ID"]);
+        for b in &boards {
+            table.row([
+                b.title.clone(),
+                if b.closed { "closed" } else { "open" }.to_owned(),
+                b.id.to_string(),
+            ]);
+        }
+    })
 }
 
 async fn cmd_view(
     rt: &mut Runtime,
     globals: &GlobalOpts,
-    triad: &Triad,
     a: &ViewArgs,
+    emit: &mut Emit,
 ) -> Result<()> {
     let scope = Scope::resolve(rt, globals, a.name.scope.owner.as_deref())?;
     let found = ops::find(rt, &scope, &a.name.title, a.name.id).await?;
@@ -406,36 +395,23 @@ async fn cmd_view(
         // The WebClient already knows the instance's web root and has validated it; asking it
         // avoids a second way to build the same URL, which is a second way to get it wrong.
         let url = rt.web_client()?.url_for(&scope.board(found.id))?;
-        return open::that(&url).map_err(|e| usage(format!("could not open a browser: {e}")));
+        return support::Interact::of(rt).open(&support::WebUrl::from_server(&url));
     }
 
     let board = ops::view(rt, &scope, found.id).await?;
-    if triad.is_explicit() {
-        return machine::emit(rt, globals, triad, support::to_value(&board)?);
-    }
-
-    let term = *rt.term();
-    let mut table = Table::new(&term);
-    table.headers(["COLUMN", "ISSUE", "TITLE"]);
-    for column in &board.columns {
-        if column.cards.is_empty() {
-            table.row([column.title.clone(), "-".to_owned(), "(empty)".to_owned()]);
-            continue;
+    emit.one(&board, |table| {
+        table.headers(["COLUMN", "ISSUE", "TITLE"]);
+        for column in &board.columns {
+            if column.cards.is_empty() {
+                table.row([column.title.clone(), "-".to_owned(), "(empty)".to_owned()]);
+                continue;
+            }
+            for card in &column.cards {
+                table.row([column.title.clone(), format!("#{}", card.number), card.title.clone()]);
+            }
         }
-        for card in &column.cards {
-            table.row([column.title.clone(), format!("#{}", card.number), card.title.clone()]);
-        }
-    }
-    table.banner(format!("{} — {} columns", board.title, board.columns.len()));
-    print_table(globals, &table)
-}
-
-/// Write a table to wherever `--output` points.
-fn print_table(globals: &GlobalOpts, table: &Table) -> Result<()> {
-    let mut out = support::writer(globals)?;
-    table.render(&mut out)?;
-    out.flush()?;
-    Ok(())
+        table.banner(format!("{} — {} columns", board.title, board.columns.len()));
+    })
 }
 
 async fn set_state(
@@ -444,35 +420,45 @@ async fn set_state(
     a: &NameArgs,
     action: &str,
     said: &str,
+    emit: &mut Emit,
 ) -> Result<()> {
     let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
     let found = ops::find(rt, &scope, &a.title, a.id).await?;
     ops::set_state(rt, &scope, found.id, action).await?;
-    support::say(format!("✓ {said} board {:?}", found.title))
+    emit.line(&format!("✓ {said} board {:?}", found.title))
 }
 
-async fn cmd_delete(rt: &mut Runtime, globals: &GlobalOpts, a: &DeleteArgs) -> Result<()> {
+async fn cmd_delete(
+    rt: &mut Runtime,
+    globals: &GlobalOpts,
+    a: &DeleteArgs,
+    emit: &mut Emit,
+) -> Result<()> {
     let scope = Scope::resolve(rt, globals, a.name.scope.owner.as_deref())?;
     let found = ops::find(rt, &scope, &a.name.title, a.name.id).await?;
     // Deleting a board destroys its columns and its cards' placement. Confirming is the house
     // rule for a destructive verb, and `--yes` is how a script says it meant it.
-    crate::cmd::support::confirm_runtime(
-        rt,
-        a.yes.given(),
-        &format!("delete board {:?} and its columns", found.title),
+    support::confirm(
+        a.yes,
+        support::Action::Fragment(&format!("delete board {:?} and its columns", found.title)),
     )?;
     ops::set_state(rt, &scope, found.id, "delete").await?;
-    support::say(format!("✓ deleted board {:?}", found.title))
+    emit.line(&format!("✓ deleted board {:?}", found.title))
 }
 
-async fn cmd_column(rt: &mut Runtime, globals: &GlobalOpts, c: &ColumnCmd) -> Result<()> {
+async fn cmd_column(
+    rt: &mut Runtime,
+    globals: &GlobalOpts,
+    c: &ColumnCmd,
+    emit: &mut Emit,
+) -> Result<()> {
     match c {
         ColumnCmd::Add(a) => {
             let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
             let found = ops::find(rt, &scope, &a.project, None).await?;
             let color = a.color.as_ref().map_or("", ColorEdit::as_api);
             ops::add_column(rt, &scope, found.id, &a.title, color).await?;
-            support::say(format!("✓ added column {:?} to {:?}", a.title, found.title))
+            emit.line(&format!("✓ added column {:?} to {:?}", a.title, found.title))
         }
         ColumnCmd::Edit(a) => {
             // Nothing to change is a usage error before any request, the rule every other edit
@@ -492,7 +478,7 @@ async fn cmd_column(rt: &mut Runtime, globals: &GlobalOpts, c: &ColumnCmd) -> Re
                 None => column.color.as_deref().unwrap_or_default(),
             };
             ops::edit_column(rt, &scope, found.id, column, &title, color).await?;
-            support::say(format!("✓ updated column {:?} on {:?}", a.column, board.title))
+            emit.line(&format!("✓ updated column {:?} on {:?}", a.column, board.title))
         }
         ColumnCmd::Move(a) => {
             let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
@@ -510,25 +496,32 @@ async fn cmd_column(rt: &mut Runtime, globals: &GlobalOpts, c: &ColumnCmd) -> Re
             };
             let ordered = ops::reordered(&board.columns, moving, to)?;
             ops::reorder_columns(rt, &scope, found.id, &ordered).await?;
-            support::say(format!("✓ moved column {:?} on {:?}", a.column, board.title))
+            emit.line(&format!("✓ moved column {:?} on {:?}", a.column, board.title))
         }
         ColumnCmd::Delete(a) => {
             let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
             let found = ops::find(rt, &scope, &a.project, None).await?;
             let board = ops::view(rt, &scope, found.id).await?;
             let column = ops::column_of(&board, &a.column)?;
-            crate::cmd::support::confirm_runtime(
-                rt,
-                a.yes.given(),
-                &format!("delete column {:?} from {:?}", a.column, board.title),
+            support::confirm(
+                a.yes,
+                support::Action::Fragment(&format!(
+                    "delete column {:?} from {:?}",
+                    a.column, board.title
+                )),
             )?;
             ops::delete_column(rt, &scope, found.id, column).await?;
-            support::say(format!("✓ deleted column {:?}", a.column))
+            emit.line(&format!("✓ deleted column {:?}", a.column))
         }
     }
 }
 
-async fn cmd_card(rt: &mut Runtime, globals: &GlobalOpts, c: &CardCmd) -> Result<()> {
+async fn cmd_card(
+    rt: &mut Runtime,
+    globals: &GlobalOpts,
+    c: &CardCmd,
+    emit: &mut Emit,
+) -> Result<()> {
     match c {
         CardCmd::Add(a) => {
             let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
@@ -540,7 +533,7 @@ async fn cmd_card(rt: &mut Runtime, globals: &GlobalOpts, c: &CardCmd) -> Result
                 let column = ops::column_of(&board, col)?.id;
                 ops::move_cards(rt, &scope, found.id, column, &[internal]).await?;
             }
-            support::say(format!("✓ put #{} on {:?}", a.issue, found.title))
+            emit.line(&format!("✓ put #{} on {:?}", a.issue, found.title))
         }
         CardCmd::Move(a) => {
             let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
@@ -551,7 +544,7 @@ async fn cmd_card(rt: &mut Runtime, globals: &GlobalOpts, c: &CardCmd) -> Result
             let (found, board) = locate(rt, &scope, a.project.as_deref(), internal).await?;
             let column = ops::column_of(&board, &a.to)?.id;
             ops::move_cards(rt, &scope, found.id, column, &[internal]).await?;
-            support::say(format!("✓ moved #{} to {:?} on {:?}", a.issue, a.to, board.title))
+            emit.line(&format!("✓ moved #{} to {:?} on {:?}", a.issue, a.to, board.title))
         }
     }
 }

@@ -33,8 +33,7 @@ Options:
           Read the body from a file; `-` reads stdin
 
   -e, --editor
-          Open the editor (see `fjo help environment`); the first line becomes the title and the
-          rest the body
+          Open the editor; the whole buffer is the body
 
   -h, --help
           Print help (see a summary with '-h')

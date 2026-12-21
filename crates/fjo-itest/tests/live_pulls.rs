@@ -494,6 +494,32 @@ fn listing_pull_requests_separates_merged_from_merely_closed() {
     let mut seen = numbers(&all_rows.json());
     seen.sort_unstable();
     assert_eq!(seen, both, "-s all must show both: {}", all_rows.stdout);
+
+    // `--page` counts the rows that pass the client-side state filter: pages 1 and 2 of one row
+    // each are the two pull requests, and `-s merged` (one match) has no second page.
+    let page = |state: &str, n: &str| {
+        let run = inst.fjo([
+            "pr",
+            "list",
+            "-s",
+            state,
+            "-R",
+            &repo.slug(),
+            "-L",
+            "1",
+            "--page",
+            n,
+            "--json",
+            "number",
+        ]);
+        run.assert_ok("fjo pr list --page");
+        numbers(&run.json())
+    };
+    let mut paged = [page("all", "1"), page("all", "2")].concat();
+    paged.sort_unstable();
+    assert_eq!(paged, both, "pages 1 and 2 of one row each are the two pull requests");
+    assert_eq!(page("merged", "1"), [merged]);
+    assert!(page("merged", "2").is_empty(), "-s merged has one match, so no page 2");
 }
 
 /// The `number` column of a `--json` listing.

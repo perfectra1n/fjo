@@ -40,7 +40,6 @@ pub mod verify;
 pub mod version;
 
 use std::cmp::Ordering;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::Args as ClapArgs;
@@ -49,11 +48,12 @@ use forgejo_core::http::ReqwestTransport;
 use forgejo_core::{Error, ErrorKind, Result};
 use serde_json::{Value, json};
 
-use crate::cmd::support::{self, machine::Triad};
+use crate::cmd::support::{self};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::project::{FieldKind, FieldSpec};
 
+use crate::cmd::support::{Emit, FieldTable, Prepared};
 use release::{Endpoints, Source};
 use version::{Decision, Version};
 
@@ -188,7 +188,9 @@ const INSECURE_FLAG_IGNORED: &str = "note: fjo upgrade always verifies GitHub's 
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Field discovery and a malformed version both answer before anything else is looked at.
-    let Some(machine) = Triad::for_local_table(globals, FIELDS)? else { return Ok(()) };
+    let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Local(FIELDS))? else {
+        return Ok(());
+    };
     let wanted = args.version.as_deref().map(parse_wanted).transpose()?;
     if globals.insecure_skip_tls_verify {
         // Said, not silently ignored: the flag is for a self-hosted instance's certificate, and
@@ -234,12 +236,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let Some(outcome) = outcome else { return Ok(()) };
 
     let via = symlink_used(&job.exe);
-    let mut out = support::writer(globals)?;
-    if machine.is_explicit() {
-        machine.render(document(&job, &outcome, via.as_deref()), &term, &mut out)?;
+    let mut emit = emit.bind(&term);
+    if emit.machine() {
+        emit.json(&document(&job, &outcome, via.as_deref()))?;
     } else {
-        writeln!(out, "{}", summary(&job, &outcome, via.as_deref()))?;
-        out.flush()?;
+        emit.line(&summary(&job, &outcome, via.as_deref()))?;
     }
 
     if outcome.updated {

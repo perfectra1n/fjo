@@ -4,12 +4,11 @@
 //! copy of it: the page a reader finds in the repository and the text `fjo help environment`
 //! prints cannot disagree, because they are the same bytes.
 
-use std::io::Write;
-
 use clap::Args as ClapArgs;
 use forgejo_core::Result;
 
 use super::support;
+use crate::cmd::support::Emit;
 use crate::global::GlobalOpts;
 
 #[derive(Debug, ClapArgs)]
@@ -66,10 +65,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         ));
     }
     let text = render(&args.words)?;
-    let mut out = support::writer(globals)?;
-    out.write_all(text.as_bytes())?;
-    out.flush()?;
-    Ok(())
+    Emit::plain(globals).text(&text)
 }
 
 /// What `fjo help <words>` prints.

@@ -1400,7 +1400,8 @@ fn a_bad_output_flag_on_a_web_write_sends_nothing() {
 }
 
 /// The same rule for the porcelain that prints what it wrote: `project` checks its output flags
-/// before building anything, so a bare `--csv` on a board move sends nothing.
+/// before building anything, so a `--csv` on a board change, which prints a confirmation and no
+/// document, is refused and sends nothing.
 #[test]
 fn a_bare_csv_on_a_project_write_sends_nothing() {
     let (host, seen) = counting_host();
@@ -1411,7 +1412,7 @@ fn a_bare_csv_on_a_project_write_sends_nothing() {
         .args(["project", "close", "3", "-R", "o/r", "--csv"])
         .assert()
         .code(2)
-        .stderr(contains("name the columns"));
+        .stderr(contains("prints a confirmation, not a document").and(contains("drop --csv")));
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was sent");
 }

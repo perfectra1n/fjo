@@ -9,7 +9,7 @@ disallowed-types = [
 # What a command prints has to go where `--output` says, and be safe to show on a terminal.
 # `fjo::output::stdout` is the one place that takes it.
 disallowed-methods = [
-    { path = "std::io::stdout", reason = "it ignores --output: use cmd::support::{say, print, writer, Sink}" },
+    { path = "std::io::stdout", reason = "it ignores --output: print through cmd::support::Emit" },
     { path = "std::io::stderr", reason = "a terminal acts on what it is sent: use fjo::output::stderr, cmd::support::{note, warn}" },
 ]
 

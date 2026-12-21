@@ -1,0 +1,106 @@
+---
+source: crates/fjo/src/cmd/wiki/mod.rs
+expression: "t::output_report(&runs, &Arc::new(fake),\nforgejo_core::context::git::FakeGit::not_a_repo)"
+---
+$ fjo wiki list -R them/proj
+Home	2026-09-10 09:15	alice	Add a home page
+-> ok
+
+$ fjo wiki list --json title,sub_url -R them/proj
+[{"title":"Home","sub_url":"Home"}]
+-> ok
+
+$ fjo wiki list --jq .[].title -R them/proj
+Home
+-> ok
+
+$ fjo wiki list --json -R them/proj
+html_url
+last_commit
+sub_url
+title
+-> ok
+
+$ fjo wiki list -R them/empty
+-> ok
+
+$ fjo wiki list -R them/empty --json title
+[]
+-> ok
+
+$ fjo wiki view Home -R them/proj
+# Wiki
+
+- one
+-> ok
+
+$ fjo wiki view Home --json -R them/proj
+-> exit 2: `wiki view` prints the page's markdown, not a JSON document, so there are no --json fields to select; drop --json to see it
+
+$ fjo wiki view Home --json title -R them/proj
+-> exit 2: `wiki view` prints the page's markdown, not a JSON document, so there are no --json fields to select; drop --json to see it
+
+$ fjo wiki view Home --jq . -R them/proj
+-> exit 2: `wiki view` prints the page's markdown, not a JSON document, so --jq has nothing to work on; drop it
+
+$ fjo wiki view Home --meta -R them/proj
+Home	3	0123456789abcdef	https://git.example.org/them/proj/wiki/Home
+-> ok
+
+$ fjo wiki view Home --meta --json title,commit_count -R them/proj
+{"title":"Home","commit_count":3}
+-> ok
+
+$ fjo wiki view Home --meta --jq .sub_url -R them/proj
+Home
+-> ok
+
+$ fjo wiki view Home --meta --json -R them/proj
+commit_count
+content_base64
+footer
+html_url
+last_commit
+sidebar
+sub_url
+title
+-> ok
+
+$ fjo wiki revisions Home -R them/proj
+01234567	2026-09-10 09:15	alice	Add a home page
+-> ok
+
+$ fjo wiki revisions Home --json sha -R them/proj
+[{"sha":"0123456789abcdef"}]
+-> ok
+
+$ fjo wiki revisions Home --jq .[].message -R them/proj
+Add a home page
+
+more
+-> ok
+
+$ fjo wiki revisions Home --json -R them/proj
+author
+commiter
+message
+sha
+-> ok
+
+$ fjo wiki revisions Empty -R them/proj
+-> ok
+
+$ fjo wiki revisions Empty --json sha -R them/proj
+[]
+-> ok
+
+$ fjo wiki create Home -b x -R them/proj
+-> ok
+
+$ fjo wiki create Home -b x --json title -R them/proj
+{"title":"Home"}
+-> ok
+
+$ fjo wiki create Home -b x --jq .html_url -R them/proj
+https://git.example.org/them/proj/wiki/Home
+-> ok

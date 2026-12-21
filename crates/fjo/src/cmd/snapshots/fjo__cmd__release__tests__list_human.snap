@@ -1,0 +1,8 @@
+---
+source: crates/fjo/src/cmd/release.rs
+expression: text(&buf)
+---
+Showing 1 release in perf3ct/fjo
+
+TAG     TITLE  KIND     ASSETS  PUBLISHED
+v1.0.0  First  release  2       —

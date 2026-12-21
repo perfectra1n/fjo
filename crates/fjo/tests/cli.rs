@@ -788,7 +788,9 @@ const TYPED_LEAVES: &[&[&str]] = &[
     &["webhook", "list"],
     &["webhook", "test"],
     &["webhook", "view"],
+    &["wiki", "create"],
     &["wiki", "delete"],
+    &["wiki", "edit"],
 ];
 
 /// Bug this prevents: retyping a flag changing what `--help` says about it.

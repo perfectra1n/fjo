@@ -4,13 +4,13 @@
 //! to work. Both come from [`clap_mangen`] over [`crate::cli::command`], so a page can never
 //! describe a flag the binary does not have.
 
-use std::io::Write;
 use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
 use forgejo_core::Result;
 
 use super::support;
+use crate::cmd::support::Emit;
 use crate::global::GlobalOpts;
 
 #[derive(Debug, ClapArgs)]
@@ -59,10 +59,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     }
     let page = find(&root, &args.command)?;
-    let mut out = support::writer(globals)?;
-    clap_mangen::Man::new(page).render(&mut out)?;
-    out.flush()?;
-    Ok(())
+    Emit::plain(globals).render_text(|out| clap_mangen::Man::new(page).render(out))
 }
 
 /// The built subcommand at `path`, whose display name (`fjo-pr-create`) titles its page.

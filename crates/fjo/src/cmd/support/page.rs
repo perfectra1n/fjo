@@ -1,10 +1,13 @@
 //! Limits, draining, and the `Showing N of M` banner.
 
+use std::ops::ControlFlow;
+
 use forgejo_core::error::Result;
 use forgejo_core::http::paginate::{Next, Paginator};
-use forgejo_core::http::{Client, PageInfo, Paging};
-use futures::StreamExt;
+use forgejo_core::http::{Client, ItemStream, PageInfo, Paging};
+use futures::{StreamExt, TryStreamExt};
 
+use super::emit::Shown;
 use crate::global::GlobalOpts;
 
 /// `-L/--limit`'s default, from `docs/porcelain-conventions.md`.
@@ -29,7 +32,7 @@ pub fn limit(globals: &GlobalOpts) -> usize {
 /// `--page 3` skips the first `2 × limit` items of the collection rather than asking the server
 /// for `?page=3&limit=…`. Forgejo clamps `limit` to `max_response_items` without saying so, so a
 /// server-side page 3 of "30" can be items 101–150 on one instance and 61–90 on another. Walking
-/// the collection with `ItemStream` (which follows `Link` headers) costs the earlier pages and
+/// the collection with [`ItemStream`] (which follows `Link` headers) costs the earlier pages and
 /// is right everywhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Window {
@@ -121,31 +124,7 @@ impl Window {
     where
         S: futures::Stream<Item = Result<T>>,
     {
-        let mut stream = std::pin::pin!(self.apply(stream));
-        let mut out = Vec::new();
-        while let Some(item) = stream.next().await {
-            out.push(item?);
-        }
-        Ok(out)
-    }
-
-    /// [`Window::drain`], with the collection's size for a list whose table says
-    /// `Showing N of M`. `probe` is what [`total_if_truncated`] asks, and is not called for
-    /// `machine` output, which has no such line.
-    pub async fn counted<T, S, F, Fut>(
-        self,
-        stream: S,
-        machine: bool,
-        probe: F,
-    ) -> Result<(Vec<T>, Option<u64>)>
-    where
-        S: futures::Stream<Item = Result<T>>,
-        F: FnOnce(Paging) -> Fut,
-        Fut: Future<Output = Result<(Vec<T>, PageInfo)>>,
-    {
-        let items = self.drain(stream).await?;
-        let total = if machine { None } else { total_if_truncated(items.len(), self, probe).await };
-        Ok((items, total))
+        self.apply(stream).try_collect().await
     }
 
     /// Walk a search endpoint through the window: one whose typed method answers a single page
@@ -200,10 +179,104 @@ impl Window {
         Ok((items, paginator.total_count))
     }
 
+    /// The items inside the window of a collection the server answers whole, and its size.
+    pub fn of_whole<T>(self, mut items: Vec<T>) -> Fetched<T> {
+        let total = Some(items.len() as u64);
+        self.apply_vec(&mut items);
+        Fetched { items, total, window: self }
+    }
+
     /// Narrow a list already in memory to the window.
     pub fn apply_vec<T>(self, items: &mut Vec<T>) {
         items.drain(..self.skip.min(items.len()));
         items.truncate(self.cap());
+    }
+}
+
+/// A list as [`fetch`] left it: the window's items, and how big the collection is when that is
+/// known.
+#[derive(Debug)]
+pub struct Fetched<T> {
+    /// The items inside the window, in the server's order.
+    pub items: Vec<T>,
+    /// The collection's size: counted when the window held all of it, asked for when the window
+    /// came back full, `None` when the server would not say or the output is machine-readable.
+    pub total: Option<u64>,
+    /// The window the items were drained through, for what an empty page says.
+    pub window: Window,
+}
+
+impl<T> Fetched<T> {
+    /// [`Shown::counted`] for these items: `Showing N of M noun`, and for an empty page past the
+    /// end `page 3 is empty (41 total)` rather than `no noun`.
+    pub fn counted<'a>(&self, noun: &'a str) -> Shown<'a> {
+        Shown::counted(noun).total(self.total).window(self.window)
+    }
+}
+
+/// The one fetch for a list [`ItemStream`] can walk. The collection is walked through `stream`
+/// (which follows the `Link` header, so a server that clamps its page size loses nothing) and
+/// narrowed to `window`; `probe`, the operation's `_page` twin, is asked for the collection's size
+/// only when the window came back full and a person will read the banner. See
+/// [`total_if_truncated`].
+pub async fn fetch<T, P, Fut>(
+    globals: &GlobalOpts,
+    window: Window,
+    stream: ItemStream<T>,
+    probe: P,
+) -> Result<Fetched<T>>
+where
+    P: FnOnce(Paging) -> Fut,
+    Fut: Future<Output = Result<(Vec<T>, PageInfo)>>,
+{
+    let items = window.drain(stream).await?;
+    let total = if globals.wants_machine_output() {
+        None
+    } else {
+        total_if_truncated(items.len(), window, probe).await
+    };
+    Ok(Fetched { items, total, window })
+}
+
+/// How an [`envelope`] walk ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Walked {
+    /// The collection ran out: an empty page, or as many items as its `total_count`.
+    Ended,
+    /// The caller's `visit` stopped it.
+    Stopped,
+    /// `max_pages` pages were read and the collection went on.
+    Capped,
+}
+
+/// Walk an endpoint that wraps each page in `{total_count, <items>}` — the Actions routes —
+/// which [`ItemStream`] cannot follow, from page 1.
+///
+/// `fetch(page)` reads one page and answers its items and `total_count`; the page size is the
+/// caller's, on its query. Each page's items go to `visit`, whose `Break` ends the walk (a match
+/// found, a page past what can match). Otherwise the walk ends on an empty page or once
+/// `total_count` items were seen, and after `max_pages` pages when that is given.
+pub async fn envelope<T>(
+    max_pages: Option<i32>,
+    mut fetch: impl AsyncFnMut(i32) -> Result<(Vec<T>, i64)>,
+    mut visit: impl FnMut(Vec<T>) -> ControlFlow<()>,
+) -> Result<Walked> {
+    let mut seen: i64 = 0;
+    let mut page: i32 = 1;
+    loop {
+        if max_pages.is_some_and(|max| page > max) {
+            return Ok(Walked::Capped);
+        }
+        let (items, total) = fetch(page).await?;
+        let got = items.len();
+        seen = seen.saturating_add(i64::try_from(got).unwrap_or(i64::MAX));
+        if visit(items).is_break() {
+            return Ok(Walked::Stopped);
+        }
+        if got == 0 || seen >= total {
+            return Ok(Walked::Ended);
+        }
+        page = page.saturating_add(1);
     }
 }
 
@@ -238,7 +311,7 @@ pub fn truncation_banner(shown: usize, total: Option<usize>, noun: &str) -> Opti
     }
 }
 
-/// The collection's real size, for a list that was drained from a capped `ItemStream`.
+/// The collection's real size, for a list that was drained from a capped [`ItemStream`].
 ///
 /// A capped stream cannot say how many rows it withheld. It stops at the cap, and the
 /// `x-total-count` its pages carried was consumed by the paginator and dropped — `ItemStream` is
@@ -257,11 +330,11 @@ pub fn truncation_banner(shown: usize, total: Option<usize>, noun: &str) -> Opti
 /// - **Machine output never reaches it.** `--json`/`--jq`/`--template` return before the banner
 ///   is built, so no request is spent on a line nobody prints.
 ///
-/// Note this is *not* the shape `block`/`reaction` use. Those fetch the list itself through the
-/// `_page` twin, which reads `x-total-count` for free but takes `limit` as a page size — and
-/// Forgejo silently clamps that to `max_response_items`, so `-L 100` on a 50-item instance
-/// quietly returns 50. The lists here follow the `Link` header through `ItemStream` precisely to
-/// avoid that, and keeping the total on a separate probe is what lets them keep doing so.
+/// Why not fetch the list itself through the `_page` twin, which reads `x-total-count` for free?
+/// Because that call takes `limit` as a page size, and Forgejo silently clamps it to
+/// `max_response_items`, so `-L 100` on a 50-item instance would quietly return 50. The lists here
+/// follow the `Link` header through `ItemStream` precisely to avoid that, and keeping the total on
+/// a separate probe is what lets them keep doing so. [`fetch`] puts the two together.
 pub async fn total_if_truncated<T, F, Fut>(shown: usize, window: Window, probe: F) -> Option<u64>
 where
     F: FnOnce(Paging) -> Fut,
@@ -383,6 +456,171 @@ mod tests {
         let ok: Vec<Result<u32>> = vec![Ok(1), Ok(2), Ok(3)];
         let got: Vec<u32> = w.apply(futures::stream::iter(ok)).map(|r| r.unwrap()).collect().await;
         assert_eq!(got, vec![3], "page 3 of 1 is the third item");
+    }
+
+    /// A server of `n` labels that honours `limit` up to 50 a page, sends `x-total-count`, and
+    /// ends the collection with an empty page.
+    fn labels_server(n: usize) -> std::sync::Arc<forgejo_core::http::FakeTransport> {
+        use crate::cmd::support::testing;
+        let fake =
+            testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/labels", move |call| {
+                let per: usize =
+                    call.query_param("limit").and_then(|l| l.parse().ok()).unwrap_or(50).min(50);
+                let page: usize =
+                    call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+                let ids: Vec<String> = ((page - 1) * per + 1..=page * per)
+                    .filter(|i| *i <= n)
+                    .map(|i| format!(r#"{{"id":{i}}}"#))
+                    .collect();
+                Canned::json(200, format!("[{}]", ids.join(",")))
+                    .with_header("x-total-count", n.to_string())
+            });
+        std::sync::Arc::new(fake)
+    }
+
+    /// `fetch` over [`labels_server`]: the ids it kept, its total, and whether it spent a request
+    /// on the one-item total probe.
+    async fn fetched(n: usize, g: GlobalOpts) -> (Vec<i64>, Option<u64>, bool) {
+        use crate::cmd::support::testing;
+        let fake = labels_server(n);
+        let api = testing::api(fake.clone());
+        let q = Default::default();
+        let ops = api.issue();
+        let got = fetch(&g, Window::new(&g), ops.list_labels("o", "r", &q), |p| {
+            ops.list_labels_page("o", "r", &q, p)
+        })
+        .await
+        .unwrap();
+        let probed = testing::calls(&fake, "GET", "/api/v1/repos/o/r/labels")
+            .iter()
+            .any(|c| c.query_param("limit") == Some("1"));
+        (got.items.iter().map(|l| l.id.get()).collect(), got.total, probed)
+    }
+
+    /// Bug this prevents: a list fetched as one `?limit=30` page, which a server that clamps its
+    /// page size answers short; and a total claimed for a list that was cut off.
+    #[tokio::test]
+    async fn with_no_flags_fetch_shows_the_first_thirty_and_asks_for_the_total() {
+        let (ids, total, probed) = fetched(100, GlobalOpts::default()).await;
+        assert_eq!(ids, (1..=30).collect::<Vec<i64>>());
+        assert_eq!((total, probed), (Some(100), true));
+
+        let (ids, total, probed) = fetched(7, GlobalOpts::default()).await;
+        assert_eq!(ids.len(), 7);
+        assert_eq!((total, probed), (Some(7), false), "a short list is its own total");
+    }
+
+    /// Bug this prevents: `--paginate` stopping at one page on the lists that used to fetch
+    /// `?limit=30` without it, and reporting the cut-off length as the collection's size.
+    #[tokio::test]
+    async fn paginate_walks_to_the_end_and_a_limit_still_caps_it() {
+        let all = GlobalOpts { paginate: true, ..GlobalOpts::default() };
+        let (ids, total, probed) = fetched(120, all.clone()).await;
+        assert_eq!(ids, (1..=120).collect::<Vec<i64>>(), "every page, past the server's 50");
+        assert_eq!((total, probed), (Some(120), false));
+
+        let (ids, total, probed) = fetched(120, with(70, &all)).await;
+        assert_eq!(ids, (1..=70).collect::<Vec<i64>>());
+        assert_eq!((total, probed), (Some(120), true), "70 of 120, not 70 of 70");
+    }
+
+    #[tokio::test]
+    async fn page_two_is_the_second_window_and_its_total_is_asked_for() {
+        let g = GlobalOpts { page: "2".parse().ok(), ..GlobalOpts::default() };
+        let (ids, total, _) = fetched(100, g.clone()).await;
+        assert_eq!(ids, (31..=60).collect::<Vec<i64>>());
+        assert_eq!(total, Some(100));
+
+        let (ids, total, _) = fetched(20, g).await;
+        assert!(ids.is_empty());
+        assert_eq!(total, Some(20), "a page past the end still knows the collection's size");
+    }
+
+    /// Bug this prevents: spending a request on a banner that machine output never prints.
+    #[tokio::test]
+    async fn machine_output_never_probes_for_a_total() {
+        let g = GlobalOpts { json: Some("id".into()), ..GlobalOpts::default() };
+        let (ids, total, probed) = fetched(100, g).await;
+        assert_eq!(ids.len(), 30);
+        assert_eq!((total, probed), (None, false));
+    }
+
+    #[test]
+    fn an_empty_page_past_the_end_names_the_page_in_the_count_banner() {
+        let fetched = |page: Option<&str>| Fetched::<u8> {
+            items: Vec::new(),
+            total: Some(41),
+            window: Window::new(&GlobalOpts {
+                page: page.and_then(|p| p.parse().ok()),
+                ..GlobalOpts::default()
+            }),
+        };
+        // `Shown` keeps its fields private; its `Debug` is the cheapest honest comparison.
+        assert_eq!(
+            format!("{:?}", fetched(Some("3")).counted("webhooks")),
+            format!(
+                "{:?}",
+                Shown::counted("webhooks").total(Some(41)).when_empty("page 3 is empty (41 total)")
+            )
+        );
+        assert_eq!(
+            format!("{:?}", fetched(None).counted("webhooks")),
+            format!("{:?}", Shown::counted("webhooks").total(Some(41)))
+        );
+    }
+
+    /// Pages of an envelope endpoint: `pages[i]` is page `i + 1`'s items, every page claiming
+    /// `total`. Returns the walk's end and the pages it asked for.
+    async fn walk(
+        pages: &[&[u32]],
+        total: i64,
+        max: Option<i32>,
+        mut visit: impl FnMut(Vec<u32>) -> ControlFlow<()>,
+    ) -> (Walked, Vec<i32>) {
+        let mut asked = Vec::new();
+        let walked = envelope(
+            max,
+            async |page: i32| {
+                asked.push(page);
+                let items = usize::try_from(page - 1)
+                    .ok()
+                    .and_then(|i| pages.get(i))
+                    .map(|p| p.to_vec())
+                    .unwrap_or_default();
+                Ok((items, total))
+            },
+            &mut visit,
+        )
+        .await
+        .unwrap();
+        (walked, asked)
+    }
+
+    #[tokio::test]
+    async fn an_envelope_walk_ends_at_total_count_or_an_empty_page() {
+        let all = |_: Vec<u32>| ControlFlow::Continue(());
+        assert_eq!(walk(&[&[1, 2], &[3]], 3, None, all).await, (Walked::Ended, vec![1, 2]));
+        assert_eq!(
+            walk(&[&[1, 2], &[3]], 99, None, all).await,
+            (Walked::Ended, vec![1, 2, 3]),
+            "a total that overstates ends on the empty page"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_envelope_walk_stops_where_visit_says_and_caps_at_max_pages() {
+        let pages: &[&[u32]] = &[&[1], &[2], &[3], &[4]];
+        let stop_at_two = |items: Vec<u32>| {
+            if items.contains(&2) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        };
+        assert_eq!(walk(pages, 4, None, stop_at_two).await, (Walked::Stopped, vec![1, 2]));
+        let all = |_: Vec<u32>| ControlFlow::Continue(());
+        assert_eq!(walk(pages, 4, Some(3), all).await, (Walked::Capped, vec![1, 2, 3]));
+        assert_eq!(
+            walk(pages, 3, Some(3), all).await,
+            (Walked::Ended, vec![1, 2, 3]),
+            "the last allowed page ending the collection is not a cap"
+        );
     }
 
     #[test]

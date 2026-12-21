@@ -12,4 +12,4 @@ Welcome.
 • one
 • two
 
-3 revisions — `fjo wiki revisions Home`
+3 revisions — `fjo wiki revisions Home --host git.example.org -R o/r`

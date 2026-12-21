@@ -14,13 +14,12 @@
 //! tool teaches users the omitted half does not exist. `fjo raw search <words>` is the discovery
 //! tool for the rest, and it is named in the help text for that reason.
 
-use std::io::Write;
-
 use clap::builder::PossibleValue;
 use clap::{Args as ClapArgs, Command, ValueEnum};
 use forgejo_core::Result;
 
 use crate::cmd::support;
+use crate::cmd::support::Emit;
 use crate::global::GlobalOpts;
 
 #[derive(Debug, ClapArgs)]
@@ -92,10 +91,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         ));
     }
     let mut cmd = root();
-    let mut out = support::writer(globals)?;
-    clap_complete::generate(clap_complete::Shell::from(args.shell), &mut cmd, "fjo", &mut out);
-    out.flush()?;
-    Ok(())
+    Emit::plain(globals).render_text(|out| {
+        clap_complete::generate(clap_complete::Shell::from(args.shell), &mut cmd, "fjo", out);
+        Ok(())
+    })
 }
 
 /// The command tree completions are generated from, and the same tree `alias set` checks a new

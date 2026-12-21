@@ -32,6 +32,7 @@
 //! note says so, because "CI is green" about a commit that is not the one on screen is how
 //! unpushed work gets merged untested.
 
+use std::ops::ControlFlow;
 use std::str::FromStr;
 
 use forgejo_client::{Api, query};
@@ -442,29 +443,33 @@ struct RunScan {
 /// in the common case of a recent commit); [`RUNS_SCAN_PAGES`] pages, reported as `capped`.
 async fn scan_runs_for_sha(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<RunScan> {
     let mut runs: Vec<ActionRun> = Vec::new();
-    let mut listed: i64 = 0;
-    for page in 1..=RUNS_SCAN_PAGES {
-        let q = query::ListActionRunsQuery {
-            head_sha: Some(sha.to_string()),
-            page: Some(page),
-            limit: Some(RUNS_PAGE_SIZE),
-            ..Default::default()
-        };
-        let resp = api.run().list(&slug.owner, &slug.name, &q).await?;
-        let got = resp.workflow_runs.len();
-        listed += got as i64;
-        let before = runs.len();
-        runs.extend(
-            resp.workflow_runs
-                .into_iter()
-                .filter(|r| r.commit_sha.eq_ignore_ascii_case(sha.as_str())),
-        );
-        let matched_here = runs.len() > before;
-        if got == 0 || listed >= resp.total_count || (before > 0 && !matched_here) {
-            return Ok(RunScan { runs, capped: false });
-        }
-    }
-    Ok(RunScan { runs, capped: true })
+    let walked = support::envelope(
+        Some(RUNS_SCAN_PAGES),
+        async |page| {
+            let q = query::ListActionRunsQuery {
+                head_sha: Some(sha.to_string()),
+                page: Some(page),
+                limit: Some(RUNS_PAGE_SIZE),
+                ..Default::default()
+            };
+            let resp = api.run().list(&slug.owner, &slug.name, &q).await?;
+            Ok((resp.workflow_runs, resp.total_count))
+        },
+        |page| {
+            let before = runs.len();
+            runs.extend(
+                page.into_iter().filter(|r| r.commit_sha.eq_ignore_ascii_case(sha.as_str())),
+            );
+            let matched_here = runs.len() > before;
+            if before > 0 && !matched_here {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    )
+    .await?;
+    Ok(RunScan { runs, capped: walked == support::Walked::Capped })
 }
 
 /// The newest run of each workflow, failed first.
@@ -963,7 +968,11 @@ mod tests {
         ));
         let runs = runs_for_sha(&testing::api(fake.clone()), &slug(), &full(SHA)).await.unwrap();
         assert_eq!(runs.iter().map(|r| r.id.get()).collect::<Vec<_>>(), [3, 1]);
-        assert_eq!(fake.call_count(), 2);
+        assert_eq!(
+            testing::page_requests(&fake, "/api/v1/repos/o/r/actions/runs"),
+            ["page=1 limit=50", "page=2 limit=50"],
+            "until total_count runs were listed"
+        );
         assert!(fake.calls()[0].query.contains(&format!("head_sha={SHA}")), "{:?}", fake.calls());
     }
 
@@ -988,7 +997,9 @@ mod tests {
             scan_runs_for_sha(&testing::api(fake.clone()), &slug(), &full(SHA)).await.unwrap();
         assert!(scan.capped);
         assert!(scan.runs.is_empty());
-        assert_eq!(fake.call_count(), RUNS_SCAN_PAGES as usize);
+        let pages: Vec<String> =
+            (1..=RUNS_SCAN_PAGES).map(|p| format!("page={p} limit=50")).collect();
+        assert_eq!(testing::page_requests(&fake, "/api/v1/repos/o/r/actions/runs"), pages);
     }
 
     /// Runs are newest first, so once a commit's runs have been seen, a page without any means
@@ -1014,7 +1025,10 @@ mod tests {
             scan_runs_for_sha(&testing::api(fake.clone()), &slug(), &full(SHA)).await.unwrap();
         assert!(!scan.capped);
         assert_eq!(scan.runs.iter().map(|r| r.id.get()).collect::<Vec<_>>(), [9]);
-        assert_eq!(fake.call_count(), 2);
+        assert_eq!(
+            testing::page_requests(&fake, "/api/v1/repos/o/r/actions/runs"),
+            ["page=1 limit=50", "page=2 limit=50"]
+        );
     }
 
     /// Bug this prevents: a cancelled duplicate or a superseded failure being reported next to

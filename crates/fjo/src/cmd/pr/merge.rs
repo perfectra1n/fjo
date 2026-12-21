@@ -320,73 +320,85 @@ fn explain_refused_commit(e: Error, strategy: &Strategy, pr: &PullRequest) -> Er
     .with_ctx(*e.ctx)
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    // Before the runtime, so a contradiction is refused without a credential lookup or a request.
-    let strategy = match Strategy::resolve(args) {
-        Ok(strategy) => strategy,
-        // How to delete that branch by hand takes the pull request to say.
-        Err(refused) if deletes_a_head_by_hand(args) => {
-            return Err(crate::runtime::block_on_value(async {
-                let Ok(rt) = Runtime::new(globals) else { return refused };
-                let api = support::api(&rt);
-                let found = common::find(&rt, globals, &api, args.pr.as_ref()).await;
-                match found.ok().and_then(|f| delete_head_command(&f.pr, &rt.host().to_string())) {
-                    Some(command) => refused.with_hint(format!("to delete it: `{command}`")),
-                    None => refused,
-                }
-            }));
-        }
-        Err(e) => return Err(e),
-    };
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
-        // Before the merge request: an unknown or ambiguous id is refused with nothing recorded.
-        let strategy = strategy.expand(&api, &found.slug).await?;
-        if let Strategy::ManuallyMerged(commit) = &strategy {
-            rt.trace(&format!("MergeCommitID {commit}"));
-        }
+/// The merge the flags ask for, resolved before the runtime exists, so a contradiction is refused
+/// without a credential lookup or a request.
+pub struct Requested(Strategy<AbbrevSha>);
 
-        // Said before the request, because the server's refusal for a draft is technically correct
-        // and completely unhelpful ("Not mergeable") when the cause is a `WIP:` prefix the user
-        // forgot about. Not for a manual merge: Forgejo skips every check on that path, the draft
-        // one included, so there is no refusal to explain.
-        if found.pr.draft && matches!(strategy, Strategy::Merge { .. }) {
-            support::note(
-                rt.term(),
-                &format!(
-                    "#{} is a draft ({:?}). Mark it ready with `fjo pr ready` before merging.",
-                    found.pr.number, found.pr.title
-                ),
-            );
+impl Requested {
+    /// Resolve the flags into one strategy, or a usage error naming the fix.
+    pub fn check(globals: &GlobalOpts, args: &Args) -> Result<Self> {
+        match Strategy::resolve(args) {
+            Ok(strategy) => Ok(Self(strategy)),
+            // How to delete that branch by hand takes the pull request to say.
+            Err(refused) if deletes_a_head_by_hand(args) => {
+                Err(crate::runtime::block_on_value(async {
+                    let Ok(rt) = Runtime::new(globals) else { return refused };
+                    let api = support::api(&rt);
+                    let found = common::find(&rt, globals, &api, args.pr.as_ref()).await;
+                    let host = rt.host().to_string();
+                    match found.ok().and_then(|f| delete_head_command(&f.pr, &host)) {
+                        Some(command) => refused.with_hint(format!("to delete it: `{command}`")),
+                        None => refused,
+                    }
+                }))
+            }
+            Err(e) => Err(e),
         }
+    }
+}
 
-        let body = merge_body(&strategy);
-        api.repo()
-            .merge_pull_request(&found.slug.owner, &found.slug.name, found.index(), &body)
-            .await
-            .map_err(|e| explain_refused_commit(e, &strategy, &found.pr))?;
+pub async fn run(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &Args,
+    Requested(strategy): Requested,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    // Before the merge request: an unknown or ambiguous id is refused with nothing recorded.
+    let strategy = strategy.expand(&api, &found.slug).await?;
+    if let Strategy::ManuallyMerged(commit) = &strategy {
+        rt.trace(&format!("MergeCommitID {commit}"));
+    }
 
-        let number = found.pr.number;
-        match &strategy {
-            Strategy::Merge { style, when: When::ChecksPass, .. } => support::note(
-                rt.term(),
-                &format!("#{number} will be merged with {style} once its checks pass"),
+    // Said before the request, because the server's refusal for a draft is technically correct
+    // and completely unhelpful ("Not mergeable") when the cause is a `WIP:` prefix the user
+    // forgot about. Not for a manual merge: Forgejo skips every check on that path, the draft
+    // one included, so there is no refusal to explain.
+    if found.pr.draft && matches!(strategy, Strategy::Merge { .. }) {
+        support::note(
+            rt.term(),
+            &format!(
+                "#{} is a draft ({:?}). Mark it ready with `fjo pr ready` before merging.",
+                found.pr.number, found.pr.title
             ),
-            Strategy::Merge { style, when: When::Now, delete_head, .. } => {
-                support::note(rt.term(), &format!("Merged #{number} with {style}"));
-                if *delete_head {
-                    let remote = crate::cmd::repo::remote_for(&rt, &found.slug).ok().flatten();
-                    prune_local(rt.git(), rt.term(), &found, remote.as_deref());
-                }
-            }
-            Strategy::ManuallyMerged(commit) => {
-                support::note(rt.term(), &format!("Marked #{number} as merged by {commit}"));
+        );
+    }
+
+    let body = merge_body(&strategy);
+    api.repo()
+        .merge_pull_request(&found.slug.owner, &found.slug.name, found.index(), &body)
+        .await
+        .map_err(|e| explain_refused_commit(e, &strategy, &found.pr))?;
+
+    let number = found.pr.number;
+    match &strategy {
+        Strategy::Merge { style, when: When::ChecksPass, .. } => support::note(
+            rt.term(),
+            &format!("#{number} will be merged with {style} once its checks pass"),
+        ),
+        Strategy::Merge { style, when: When::Now, delete_head, .. } => {
+            support::note(rt.term(), &format!("Merged #{number} with {style}"));
+            if *delete_head {
+                let remote = crate::cmd::repo::remote_for(rt, &found.slug).ok().flatten();
+                prune_local(rt.git(), rt.term(), &found, remote.as_deref());
             }
         }
-        Ok(())
-    })
+        Strategy::ManuallyMerged(commit) => {
+            support::note(rt.term(), &format!("Marked #{number} as merged by {commit}"));
+        }
+    }
+    Ok(())
 }
 
 /// `-s`, or whichever alias was given, or `merge`.

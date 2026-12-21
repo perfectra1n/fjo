@@ -21,7 +21,6 @@ use forgejo_model::Repository;
 
 use crate::args::{DefaultOwner, RepoArg};
 use crate::cmd::support;
-use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -57,14 +56,11 @@ pub struct Args {
     pub git_args: Vec<OsString>,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let slug = args.repo.complete(rt.host(), &api, DefaultOwner::Me).await?;
-        let repo = api.repo().get(&slug.owner, &slug.name).await?;
-        clone(&rt, args, &slug, &repo)
-    })
+pub async fn run(rt: &Runtime, args: &Args) -> Result<()> {
+    let api = support::api(rt);
+    let slug = args.repo.complete(rt.host(), &api, DefaultOwner::Me).await?;
+    let repo = api.repo().get(&slug.owner, &slug.name).await?;
+    clone(rt, args, &slug, &repo)
 }
 
 fn clone(rt: &Runtime, args: &Args, slug: &RepoSlug, repo: &Repository) -> Result<()> {

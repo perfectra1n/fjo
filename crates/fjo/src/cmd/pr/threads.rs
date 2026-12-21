@@ -45,8 +45,6 @@
 //! `--to` on `reply`, a repeatable `--comment` on `resolve` and `unresolve`. A comment URL pasted
 //! from the web UI (`…/pulls/42#issuecomment-7`) names both, so it works in either place.
 
-use std::io::Write;
-
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
 use forgejo_core::config::Instance;
@@ -62,7 +60,8 @@ use futures::StreamExt;
 use super::common;
 use super::diff::Look;
 use crate::args::{PrRef, PrSelector};
-use crate::cmd::support::{self, BodyOpts};
+use crate::cmd::support::render::Blank;
+use crate::cmd::support::{self, BodyOpts, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::{paint, style_by_name};
@@ -94,42 +93,32 @@ pub struct ThreadsArgs {
     pub resolved: bool,
 }
 
-pub fn run_threads(globals: &GlobalOpts, args: &ThreadsArgs) -> Result<()> {
-    let wanted =
-        support::machine::plan(globals, forgejo_client::fields::FIELDS_PULL_REVIEW_COMMENT)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
-        return Ok(());
-    }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
-        let threads: Vec<Thread> = load(&api, &found.slug, found.index())
-            .await?
-            .into_iter()
-            .filter(|t| keep(t, args))
-            .collect();
+pub async fn run_threads(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &ThreadsArgs,
+    emit: &mut Emit,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    let threads: Vec<Thread> = load(&api, &found.slug, found.index())
+        .await?
+        .into_iter()
+        .filter(|t| keep(t, args))
+        .collect();
 
-        match &wanted {
-            // The API's own comment objects, thread by thread: a script groups them by
-            // `pull_request_review_id`, `path` and `position` the same way this file does, and
-            // invented thread fields would be the one shape `--json` promises never to produce.
-            support::machine::Wanted::Machine(m) => {
-                let flat: Vec<&PullReviewComment> =
-                    threads.iter().flat_map(|t| &t.comments).collect();
-                support::machine::emit(&rt, globals, m, support::to_value(&flat)?)
-            }
-            _ => {
-                if threads.is_empty() {
-                    support::empty_note(rt.term(), "review threads");
-                }
-                let mut out = support::Sink::new(globals);
-                out.write_all(render(&threads, rt.term()).as_bytes())?;
-                out.flush()?;
-                Ok(())
-            }
-        }
-    })
+    // The API's own comment objects, thread by thread: a script groups them by
+    // `pull_request_review_id`, `path` and `position` the same way this file does, and
+    // invented thread fields would be the one shape `--json` promises never to produce.
+    if emit.machine() {
+        let flat: Vec<&PullReviewComment> = threads.iter().flat_map(|t| &t.comments).collect();
+        return emit.json(&flat);
+    }
+    if threads.is_empty() {
+        support::empty_note(rt.term(), "review threads");
+    }
+    let drawn = *emit.term();
+    emit.text(&render(&threads, &drawn))
 }
 
 fn keep(thread: &Thread, args: &ThreadsArgs) -> bool {
@@ -151,6 +140,8 @@ which needs a web session: see `fjo auth login --with-password`.
   fjo pr reply --to 123 -b 'fixed in 4f2e1c9'
   fjo pr reply 42 --to 123 --resolve -b 'renamed, as suggested'
   fjo pr reply https://git.example.org/o/r/pulls/42#issuecomment-123 -F reply.md")]
+// No title here: the editor buffer is the body whole, so `-e` says so.
+#[command(mut_arg("editor", |a| a.help(support::WHOLE_BUFFER_HELP)))]
 pub struct ReplyArgs {
     /// Pull request number, URL, or branch, or a comment URL. Defaults to the branch you are on
     // As typed: a comment URL is read from the text itself, and only the masked form is kept.
@@ -169,64 +160,68 @@ pub struct ReplyArgs {
     pub resolve: bool,
 }
 
-pub fn run_reply(globals: &GlobalOpts, args: &ReplyArgs) -> Result<()> {
-    let wanted =
-        support::machine::plan(globals, forgejo_client::fields::FIELDS_PULL_REVIEW_COMMENT)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
-        return Ok(());
+/// The one comment `pr reply` answers, and the pull request named with it, read from the flags
+/// before the runtime exists.
+pub(crate) fn reply_target(args: &ReplyArgs) -> Result<Named> {
+    let named = targets(args.pr.as_deref(), args.to.as_slice(), "--to")?;
+    if named.refs.len() != 1 {
+        return Err(support::usage("a reply answers one comment; pass --to once"));
     }
-    crate::runtime::block_on(async move {
-        let named = targets(args.pr.as_deref(), args.to.as_slice(), "--to")?;
-        // Settled from the command line alone, so before a host is looked for: with none set
-        // up, this is still the answer.
-        let one = || support::usage("a reply answers one comment; pass --to once");
-        if named.refs.len() != 1 {
-            return Err(one());
-        }
-        let mut rt = Runtime::new(globals)?;
-        let checked = named.on(rt.host())?;
-        let [target] = checked.refs.as_slice() else { return Err(one()) };
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, checked.selector.as_ref()).await?;
-        let threads = load(&api, &found.slug, found.index()).await?;
-        let thread =
-            thread_of(&threads, target.id).ok_or_else(|| not_a_thread(target.id, &found))?;
+    Ok(named)
+}
 
-        let supplied = args.body.resolve(&rt, "")?;
-        let body = match supplied.into_text() {
-            Some(b) if !b.trim().is_empty() => b,
-            _ if support::can_prompt(&rt) => {
-                support::interact::ask(support::interact::Needed::Flag("--body"), "Reply", None)?
-            }
-            _ => return Err(support::missing("-b/--body or -F/--body-file", "a reply body")),
-        };
-        if body.trim().is_empty() {
-            return Err(Error::new(ErrorKind::Cancelled));
-        }
+/// Reply to the comment [`reply_target`] read from the flags before the runtime existed, once
+/// its URLs are checked against the instance `rt` talks to.
+pub(crate) async fn run_reply(
+    rt: &mut Runtime,
+    globals: &GlobalOpts,
+    args: &ReplyArgs,
+    named: Named,
+    emit: &mut Emit,
+) -> Result<()> {
+    let mut checked = named.on(rt.host())?;
+    let Ok([target]) = <[CommentRef; 1]>::try_from(std::mem::take(&mut checked.refs)) else {
+        return Err(support::usage("a reply answers one comment; pass --to once"));
+    };
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, checked.selector.as_ref()).await?;
 
-        let root = thread.root();
-        let reply = api
-            .repo()
-            .create_pull_review_comment(
-                &found.slug.owner,
-                &found.slug.name,
-                found.index(),
-                root.pull_request_review_id,
-                &reply_to(root, body),
-            )
-            .await?;
+    // Found before anything is asked for, so a mistyped comment id costs no reply to type again.
+    let threads = load(&api, &found.slug, found.index()).await?;
+    let thread = thread_of(&threads, target.id).ok_or_else(|| not_a_thread(target.id, &found))?;
 
-        if args.resolve {
-            set_resolved(&mut rt, &found.slug, thread, true).await?;
+    // The whole buffer: a reply has no title for an editor's first line to become.
+    let body = match args.body.read(rt, "", support::Ext::Markdown)? {
+        Some(b) if !b.trim().is_empty() => b,
+        _ if support::can_prompt(rt) => {
+            support::interact::ask(support::interact::Needed::Flag("--body"), "Reply", None)?
         }
+        _ => return Err(support::missing("-b/--body or -F/--body-file", "a reply body")),
+    };
+    if body.trim().is_empty() {
+        return Err(Error::new(ErrorKind::Cancelled));
+    }
 
-        match &wanted {
-            support::machine::Wanted::Machine(m) => {
-                support::machine::emit(&rt, globals, m, support::to_value(&reply)?)
-            }
-            _ => support::say(&reply.html_url),
-        }
-    })
+    let root = thread.root();
+    let reply = api
+        .repo()
+        .create_pull_review_comment(
+            &found.slug.owner,
+            &found.slug.name,
+            found.index(),
+            root.pull_request_review_id,
+            &reply_to(root, body),
+        )
+        .await?;
+
+    if args.resolve {
+        set_resolved(rt, &found.slug, thread, true).await?;
+    }
+
+    if emit.machine() {
+        return emit.json(&reply);
+    }
+    emit.line(&reply.html_url)
 }
 
 // ------------------------------------------------------------------------------ resolve/unresolve
@@ -264,44 +259,39 @@ pub struct UnresolveArgs {
     pub inner: ResolveArgs,
 }
 
-pub fn run_resolve(globals: &GlobalOpts, args: &ResolveArgs) -> Result<()> {
-    resolve_all(globals, args, true)
-}
+/// Resolve (or, with `resolve` false, reopen) the threads [`targets`] named, which it read from
+/// the flags before the runtime existed.
+pub(crate) async fn run_resolve(
+    rt: &mut Runtime,
+    globals: &GlobalOpts,
+    named: Named,
+    resolve: bool,
+) -> Result<()> {
+    let checked = named.on(rt.host())?;
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, checked.selector.as_ref()).await?;
+    let targets = checked.refs;
+    let threads = load(&api, &found.slug, found.index()).await?;
 
-pub fn run_unresolve(globals: &GlobalOpts, args: &UnresolveArgs) -> Result<()> {
-    resolve_all(globals, &args.inner, false)
-}
-
-fn resolve_all(globals: &GlobalOpts, args: &ResolveArgs, resolve: bool) -> Result<()> {
-    crate::runtime::block_on(async move {
-        let named = targets(args.pr.as_deref(), &args.comments, "--comment")?;
-        let mut rt = Runtime::new(globals)?;
-        let checked = named.on(rt.host())?;
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, checked.selector.as_ref()).await?;
-        let targets = checked.refs;
-        let threads = load(&api, &found.slug, found.index()).await?;
-
-        // Every id is checked before anything is written, so a typo in the third id does not leave
-        // the first two resolved and the user unsure which were.
-        let mut chosen: Vec<&Thread> = Vec::new();
-        for target in &targets {
-            let thread =
-                thread_of(&threads, target.id).ok_or_else(|| not_a_thread(target.id, &found))?;
-            if !chosen.iter().any(|t| t.root().id == thread.root().id) {
-                chosen.push(thread);
-            }
+    // Every id is checked before anything is written, so a typo in the third id does not leave
+    // the first two resolved and the user unsure which were.
+    let mut chosen: Vec<&Thread> = Vec::new();
+    for target in &targets {
+        let thread =
+            thread_of(&threads, target.id).ok_or_else(|| not_a_thread(target.id, &found))?;
+        if !chosen.iter().any(|t| t.root().id == thread.root().id) {
+            chosen.push(thread);
         }
-        // The threads are independent, so a dry run previews every one of them.
-        let mut withheld = None;
-        for thread in chosen {
-            match set_resolved(&mut rt, &found.slug, thread, resolve).await {
-                Err(e) if forgejo_core::dry_run::withheld(&e) => withheld = withheld.or(Some(e)),
-                other => other?,
-            }
+    }
+    // The threads are independent, so a dry run previews every one of them.
+    let mut withheld = None;
+    for thread in chosen {
+        match set_resolved(rt, &found.slug, thread, resolve).await {
+            Err(e) if forgejo_core::dry_run::withheld(&e) => withheld = withheld.or(Some(e)),
+            other => other?,
         }
-        withheld.map_or(Ok(()), Err)
-    })
+    }
+    withheld.map_or(Ok(()), Err)
 }
 
 /// A reply: a comment in the thread's review, on the thread's line and side.
@@ -619,10 +609,7 @@ pub(crate) fn render(threads: &[Thread], term: &Term) -> String {
         }
         for comment in &thread.comments {
             let who = comment.user.as_ref().map(|u| u.login.as_str()).unwrap_or_default();
-            let when = comment
-                .created_at
-                .map(|ts| crate::output::template::funcs::timeago(&ts.to_string()))
-                .unwrap_or_default();
+            let when = support::render::ago(comment.created_at.as_ref(), Blank::Empty);
             let meta = if when.is_empty() {
                 format!(" • comment {}\n", comment.id)
             } else {
@@ -966,16 +953,6 @@ mod tests {
             assert!(e.to_string().contains("-R names o/r"), "{argv:?}: {e}");
             assert_eq!(fake.call_count(), 0, "{argv:?} sent {:?}", fake.calls());
         }
-    }
-
-    /// Bug this prevents: `-e` losing the first line of a reply, which an editor session splits
-    /// off as a title that a comment has nowhere to put.
-    #[test]
-    fn an_editor_reply_keeps_its_first_line() {
-        let text = support::editor::split_editor_text("Good catch.\n\nFixed in 4f2e1c9.\n");
-        assert_eq!(text.into_text().as_deref(), Some("Good catch.\n\nFixed in 4f2e1c9."));
-        let one = support::editor::split_editor_text("thanks\n");
-        assert_eq!(one.into_text().as_deref(), Some("thanks"));
     }
 
     /// A reply is placed by the thread's first comment: same path, same line, same side. On the

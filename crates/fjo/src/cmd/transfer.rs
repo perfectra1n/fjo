@@ -35,7 +35,7 @@ use forgejo_core::error::Result;
 use forgejo_core::types::RepoSlug;
 
 use crate::args::YesArg;
-use crate::cmd::support::{self, Emit, Json};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
@@ -93,24 +93,24 @@ pub struct Decide {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let fields = match Json::resolve(globals, OP_REPO)? {
-        Json::Listed => return Ok(()),
-        Json::Fields(f) => f,
+    let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Op(OP_REPO))? else {
+        return Ok(());
     };
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
         let slug = rt.repo(globals)?.slug.clone();
-        let mut out = support::Sink::new(globals);
-        let mut emit = Emit::new(globals, fields, rt.term(), &mut out)?;
+        let mut emit = emit.bind(rt.term());
 
         match &args.command {
             Cmd::Start(a) => {
-                support::confirm_term(
-                    emit.term(),
-                    a.yes.given(),
-                    &format!("offer {slug} to {} — they must accept it", a.new_owner),
+                support::confirm(
+                    a.yes,
+                    support::Action::Fragment(&format!(
+                        "offer {slug} to {} — they must accept it",
+                        a.new_owner
+                    )),
                 )?;
                 let body = TransferRepoOption {
                     new_owner: a.new_owner.clone(),
@@ -136,10 +136,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             }
 
             Cmd::Accept(a) => {
-                support::confirm_term(
-                    emit.term(),
-                    a.yes.given(),
-                    &format!("accept ownership of {slug}"),
+                support::confirm(
+                    a.yes,
+                    support::Action::Fragment(&format!("accept ownership of {slug}")),
                 )?;
                 let repo = api.repo().accept_repo_transfer(&slug.owner, &slug.name).await?;
                 emit.done(&format!("accepted transfer of {slug} to {}", repo.full_name));
@@ -147,10 +146,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             }
 
             Cmd::Reject(a) => {
-                support::confirm_term(
-                    emit.term(),
-                    a.yes.given(),
-                    &format!("reject ownership of {slug}"),
+                support::confirm(
+                    a.yes,
+                    support::Action::Fragment(&format!("reject ownership of {slug}")),
                 )?;
                 let repo = api.repo().reject_repo_transfer(&slug.owner, &slug.name).await?;
                 emit.done(&format!("rejected transfer of {slug}; ownership unchanged"));
@@ -160,7 +158,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Status => {
                 let repo = api.repo().get(&slug.owner, &slug.name).await?;
                 if repo.repo_transfer.is_none() {
-                    support::note(emit.term(), &format!("no transfer pending for {slug}"));
+                    emit.done(&format!("no transfer pending for {slug}"));
                 }
                 emit.one(&repo, |t| detail(t, &repo, &slug))
             }
@@ -283,10 +281,12 @@ mod tests {
         ));
         let api = testing::api(fake);
         let repo = api.repo().get("ada", "widget").await.unwrap();
-        let out =
-            testing::captured(&GlobalOpts::default(), None, &crate::output::Term::tty(100), |e| {
-                e.one(&repo, |t| detail(t, &repo, &slug()))
-            });
+        let out = testing::emitted(
+            &GlobalOpts::default(),
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::tty(100),
+            |e| e.one(&repo, |t| detail(t, &repo, &slug())),
+        );
         insta::assert_snapshot!(out);
     }
 
@@ -304,10 +304,57 @@ mod tests {
         let api = testing::api(fake);
         let repo = api.repo().get("ada", "widget").await.unwrap();
         assert!(repo.repo_transfer.is_none());
-        let out =
-            testing::captured(&GlobalOpts::default(), None, &crate::output::Term::piped(), |e| {
-                e.one(&repo, |t| detail(t, &repo, &slug()))
-            });
+        let out = testing::emitted(
+            &GlobalOpts::default(),
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            |e| e.one(&repo, |t| detail(t, &repo, &slug())),
+        );
         assert_eq!(out, "repository\tada/widget\ntransfer\tnone pending\n");
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use forgejo_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const PENDING: &str = r#"{"id":1,"name":"r","full_name":"o/r","repo_transfer":{"doer":{"id":1,"login":"o"},"recipient":{"id":2,"login":"acme"},"teams":[]}}"#;
+    const SETTLED: &str = r#"{"id":1,"name":"r","full_name":"acme/r"}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq` and bare `--json`, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r", Canned::json(200, PENDING));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/done", Canned::json(200, SETTLED));
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/transfer", Canned::json(202, PENDING));
+        let fake =
+            t::on(fake, "POST", "/api/v1/repos/o/r/transfer/accept", Canned::json(202, SETTLED));
+        let fake =
+            t::on(fake, "POST", "/api/v1/repos/o/r/transfer/reject", Canned::json(200, SETTLED));
+
+        let runs: [&[&str]; 11] = [
+            &["transfer", "status"],
+            &["transfer", "status", "--json", "full_name"],
+            &["transfer", "status", "--jq", ".repo_transfer.recipient.login"],
+            &["transfer", "status", "--json"],
+            &["transfer", "status", "-R", "o/done"],
+            &["transfer", "start", "acme", "--yes"],
+            &["transfer", "start", "acme", "--yes", "--json", "full_name"],
+            &["transfer", "accept", "--yes"],
+            &["transfer", "accept", "--yes", "--jq", ".full_name"],
+            &["transfer", "reject", "--yes"],
+            &["transfer", "reject", "--yes", "--json", "full_name"],
+        ];
+        let fake = Arc::new(fake);
+        insta::assert_snapshot!(t::output_report(&runs, &fake, t::checkout));
+
+        // `--output` gets what stdout would have, and stdout gets nothing.
+        let (printed, saved) = t::printed_and_saved(&["transfer", "status"], &fake, t::checkout);
+        assert_eq!(printed, saved);
+        assert!(!saved.is_empty());
     }
 }

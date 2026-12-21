@@ -29,7 +29,7 @@ use forgejo_core::error::Result;
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::{CommentId, IssueIndex};
 
-use crate::cmd::support::{self, Emit, Json, Window};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, Window};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -108,20 +108,13 @@ impl On {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let op = match &args.command {
-        Cmd::List(_) => OP_LIST,
-        Cmd::Add(_) => OP_ONE,
+    let table = match &args.command {
+        Cmd::List(_) => FieldTable::Op(OP_LIST),
+        Cmd::Add(_) => FieldTable::Op(OP_ONE),
         // `remove` answers 200 with no body worth selecting.
-        Cmd::Remove(_) => "",
+        Cmd::Remove(_) => FieldTable::Ignored,
     };
-    let fields = if op.is_empty() {
-        None
-    } else {
-        match Json::resolve(globals, op)? {
-            Json::Listed => return Ok(()),
-            Json::Fields(f) => f,
-        }
-    };
+    let Prepared::Ready(emit) = Emit::prepare(globals, table)? else { return Ok(()) };
 
     let on = match &args.command {
         Cmd::List(t) => On::resolve(t)?,
@@ -132,20 +125,20 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
         let slug = rt.repo(globals)?.slug.clone();
-        let mut out = support::Sink::new(globals);
-        let mut emit = Emit::new(globals, fields, rt.term(), &mut out)?;
+        let mut emit = emit.bind(rt.term());
 
         match &args.command {
             Cmd::List(_) => {
-                let window = Window::new(globals);
-                let (items, total) = list(&api, &slug, on, window, emit.machine()).await?;
-                emit.many(&items, total, window, "reactions", |table, items| {
+                let listed = list(&api, &slug, on, globals).await?;
+                let shown = listed.counted("reactions");
+                let items = listed.items;
+                emit.list(&items, shown, |table| {
                     table.headers(["REACTION", "USER", "WHEN"]);
-                    for r in items {
+                    for r in &items {
                         table.row([
                             r.content.clone(),
                             r.user.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
-                            r.created_at.as_ref().map(ToString::to_string).unwrap_or_default(),
+                            support::render::rfc3339(r.created_at.as_ref()),
                         ]);
                     }
                 })
@@ -177,27 +170,20 @@ async fn list(
     api: &Api,
     slug: &RepoSlug,
     on: On,
-    window: Window,
-    machine: bool,
-) -> Result<(Vec<Reaction>, Option<u64>)> {
-    let ops = api.issue();
+    globals: &GlobalOpts,
+) -> Result<support::Fetched<Reaction>> {
+    let (ops, window) = (api.issue(), Window::new(globals));
     match on {
         On::Issue(index) => {
             let q = forgejo_client::query::IssueGetIssueReactionsQuery::default();
-            let index = index.get();
-            window
-                .counted(
-                    ops.get_issue_reactions(&slug.owner, &slug.name, index, &q),
-                    machine,
-                    |p| ops.get_issue_reactions_page(&slug.owner, &slug.name, index, &q, p),
-                )
+            let (owner, name, index) = (&slug.owner, &slug.name, index.get());
+            let probe = |p| ops.get_issue_reactions_page(owner, name, index, &q, p);
+            support::fetch(globals, window, ops.get_issue_reactions(owner, name, index, &q), probe)
                 .await
         }
         On::Comment(id) => {
-            let mut items = ops.get_comment_reactions(&slug.owner, &slug.name, id.get()).await?;
-            let n = items.len() as u64;
-            window.apply_vec(&mut items);
-            Ok((items, Some(n)))
+            let items = ops.get_comment_reactions(&slug.owner, &slug.name, id.get()).await?;
+            Ok(window.of_whole(items))
         }
     }
 }
@@ -302,12 +288,8 @@ mod tests {
         let api = testing::api(fake.clone());
         let body = EditReactionOption { content: Some("rocket".to_owned()) };
 
-        list(&api, &slug(), On::Issue(IssueIndex::new(7)), crate::cmd::support::Window::ALL, true)
-            .await
-            .unwrap();
-        list(&api, &slug(), On::Comment(CommentId::new(7)), crate::cmd::support::Window::ALL, true)
-            .await
-            .unwrap();
+        list(&api, &slug(), On::Issue(IssueIndex::new(7)), &GlobalOpts::default()).await.unwrap();
+        list(&api, &slug(), On::Comment(CommentId::new(7)), &GlobalOpts::default()).await.unwrap();
         remove(&api, &slug(), On::Issue(IssueIndex::new(7)), &body).await.unwrap();
         remove(&api, &slug(), On::Comment(CommentId::new(7)), &body).await.unwrap();
 
@@ -357,25 +339,77 @@ mod tests {
                 {"content":"rocket","user":{"login":"grace"},"created_at":"2024-05-02T11:30:00Z"}]"#,
         )
         .unwrap();
-        let out =
-            testing::captured(&GlobalOpts::default(), None, &crate::output::Term::tty(60), |e| {
-                e.many(
+        let out = testing::emitted(
+            &GlobalOpts::default(),
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::tty(60),
+            |e| {
+                e.list(
                     &items,
-                    Some(2),
-                    crate::cmd::support::Window::ALL,
-                    "reactions",
-                    |table, items| {
+                    crate::cmd::support::Shown::counted("reactions").total(Some(2)),
+                    |table| {
                         table.headers(["REACTION", "USER", "WHEN"]);
-                        for r in items {
+                        for r in &items {
                             table.row([
                                 r.content.clone(),
                                 r.user.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
-                                r.created_at.as_ref().map(ToString::to_string).unwrap_or_default(),
+                                support::render::rfc3339(r.created_at.as_ref()),
                             ]);
                         }
                     },
                 )
-            });
+            },
+        );
         insta::assert_snapshot!(out);
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use forgejo_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const REACTIONS: &str = r#"[{"content":"+1","user":{"id":1,"login":"ada"}},{"content":"heart","user":{"id":2,"login":"bo"}}]"#;
+    const ONE: &str = r#"{"content":"+1","user":{"id":1,"login":"ada"}}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/issues/4/reactions",
+            t::one_page(REACTIONS),
+        );
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/issues/comments/9/reactions", t::one_page("[]"));
+        let fake =
+            t::on(fake, "POST", "/api/v1/repos/o/r/issues/4/reactions", Canned::json(201, ONE));
+        let fake =
+            t::on(fake, "DELETE", "/api/v1/repos/o/r/issues/4/reactions", Canned::json(200, "{}"));
+
+        let runs: [&[&str]; 10] = [
+            &["reaction", "list", "--issue", "4"],
+            &["reaction", "list", "--issue", "4", "--json", "content"],
+            &["reaction", "list", "--issue", "4", "--jq", ".[].content"],
+            &["reaction", "list", "--issue", "4", "--json"],
+            &["reaction", "list", "--comment", "9"],
+            &["reaction", "list", "--comment", "9", "--json", "content"],
+            &["reaction", "add", "+1", "--issue", "4"],
+            &["reaction", "add", "+1", "--issue", "4", "--json", "content"],
+            &["reaction", "remove", "+1", "--issue", "4"],
+            &["reaction", "remove", "+1", "--issue", "4", "--json", "content"],
+        ];
+        let fake = Arc::new(fake);
+        insta::assert_snapshot!(t::output_report(&runs, &fake, t::checkout));
+
+        // `--output` gets what stdout would have, and stdout gets nothing.
+        let (printed, saved) =
+            t::printed_and_saved(&["reaction", "list", "--issue", "4"], &fake, t::checkout);
+        assert_eq!(printed, saved);
+        assert!(!saved.is_empty());
     }
 }

@@ -1,0 +1,84 @@
+---
+source: crates/fjo/src/cmd/times/mod.rs
+expression: "t::output_report(&runs, &Arc::new(fake),\nforgejo_core::context::git::FakeGit::not_a_repo)"
+---
+$ fjo times list 42 -R them/proj
+7	#42	1h25m	alice	-
+8	#42	15m	bob	-
+-> ok
+
+$ fjo times list 42 --json id,time,user_name -R them/proj
+[{"id":7,"time":5100,"user_name":"alice"},{"id":8,"time":900,"user_name":"bob"}]
+-> ok
+
+$ fjo times list 42 --jq .[].user_name -R them/proj
+alice
+bob
+-> ok
+
+$ fjo times list 42 --json -R them/proj
+created
+id
+issue
+issue_id
+time
+user_id
+user_name
+-> ok
+
+$ fjo times list 43 -R them/proj
+-> ok
+
+$ fjo times list 43 --json id -R them/proj
+[]
+-> ok
+
+$ fjo times list -R them/proj
+7	#42	1h25m	alice	-
+8	#42	15m	bob	-
+-> ok
+
+$ fjo times list --total -R them/proj
+1h 40m
+-> ok
+
+$ fjo times list --total --json duration,seconds -R them/proj
+{"duration":"1h 40m","seconds":6000}
+-> ok
+
+$ fjo times list --total --jq .entries -R them/proj
+2
+-> ok
+
+$ fjo times list --total --json -R them/proj
+duration
+entries
+seconds
+-> ok
+
+$ fjo times add 42 1h25m -R them/proj
+-> ok
+
+$ fjo times add 42 1h25m --json id,time -R them/proj
+{"id":9,"time":5100}
+-> ok
+
+$ fjo times add 42 1h25m --jq .user_name -R them/proj
+alice
+-> ok
+
+$ fjo times add 42 1h25m --json -R them/proj
+created
+id
+issue
+issue_id
+time
+user_id
+user_name
+-> ok
+
+$ fjo times delete 42 9 --yes -R them/proj
+-> ok
+
+$ fjo times delete 42 9 --yes --json id -R them/proj
+-> ok

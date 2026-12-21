@@ -56,9 +56,9 @@ fn main() -> ExitCode {
 #[cfg(unix)]
 fn reset_sigpipe() {
     // `signal(2)` on a constant signal number with `SIG_DFL` has no preconditions to violate;
-    // it is `unsafe` only because it is `extern "C"`. `unsafe` in the binary lives in this file
-    // alone (here and in `StdoutToStderr`): `lib.rs` carries `forbid(unsafe_code)` and is a
-    // separate crate root, so nothing else can follow these precedents by accident.
+    // it is `unsafe` only because it is `extern "C"`. This is the binary's only `unsafe`:
+    // `lib.rs` carries `forbid(unsafe_code)` and is a separate crate root, so nothing else can
+    // follow this precedent by accident.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
@@ -83,7 +83,6 @@ fn dispatch(argv: &[OsString]) -> Result<(), Fail> {
     let parsed = Parsed::from_argv(argv)?;
     let mut globals = parsed.globals();
     fjo::cli::start(&mut globals, &parsed.leaf_path(), parsed.leaf())?;
-    let _stdout = StdoutToStderr::divert_if(fjo::session::report_owns_stdout());
     let leaf = parsed.leaf();
 
     match &parsed.cli.command {
@@ -117,7 +116,7 @@ fn layer2(argv: &[OsString], group: Option<&str>, leaf: Option<&str>) -> Result<
     if group_name == "search" {
         let mut globals = GlobalOpts::from_chain(&[group_matches, raw_matches, &matches]);
         fjo::cli::start(&mut globals, "raw search", group_matches)?;
-        return search(group_matches).map_err(Fail::from);
+        return search(&globals, group_matches).map_err(Fail::from);
     }
     let (command_name, leaf_matches) =
         group_matches.subcommand().expect("each group sets subcommand_required");
@@ -136,107 +135,13 @@ fn layer2(argv: &[OsString], group: Option<&str>, leaf: Option<&str>) -> Result<
     // `fjo raw --host x repo get`, `fjo raw repo --host x get`, `fjo raw repo get --host x`.
     let mut globals = GlobalOpts::from_chain(&[leaf_matches, group_matches, raw_matches, &matches]);
     fjo::cli::start(&mut globals, &format!("raw {group_name} {command_name}"), leaf_matches)?;
-    let _stdout = StdoutToStderr::divert_if(fjo::session::report_owns_stdout());
     fjo::raw::run(&globals, op, leaf_matches).map_err(Fail::from)
 }
 
-/// Stdout pointed at stderr while a command runs, and pointed back when this is dropped.
-///
-/// A dry run of a write with `--json` or `--jq` promises that stdout carries the JSON report and
-/// nothing else, so `fjo … --dry-run --json | jq` always parses. The report is written by
-/// `exit::report` after the command; whatever the command itself prints on the way — a table, a
-/// "nothing to do" line, from any of the many places that write to stdout — goes to stderr, where
-/// a person still sees it. Done here, at the file-descriptor level, because no list of call sites
-/// stays complete, and here because `main` is the one place `unsafe` is allowed.
-///
-/// Best effort: if the descriptors cannot be swapped, output is left where it was.
-struct StdoutToStderr {
-    #[cfg(unix)]
-    saved: libc::c_int,
-    #[cfg(windows)]
-    saved: windows_sys::Win32::Foundation::HANDLE,
-}
-
-impl StdoutToStderr {
-    fn divert_if(on: bool) -> Option<Self> {
-        use std::io::Write;
-        if !on {
-            return None;
-        }
-        // Anything already buffered belongs to the old stdout.
-        let _ = fjo::output::stdout().flush();
-        Self::swap()
-    }
-
-    #[cfg(unix)]
-    fn swap() -> Option<Self> {
-        // SAFETY: `dup` and `dup2` on the process's own standard descriptors, with every return
-        // value checked; no Rust object owns descriptor 1 (std's `Stdout` writes to the number,
-        // not to a handle it holds), so repointing it invalidates nothing.
-        unsafe {
-            let saved = libc::dup(libc::STDOUT_FILENO);
-            if saved < 0 {
-                return None;
-            }
-            if libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) < 0 {
-                libc::close(saved);
-                return None;
-            }
-            Some(Self { saved })
-        }
-    }
-
-    #[cfg(windows)]
-    fn swap() -> Option<Self> {
-        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-        use windows_sys::Win32::System::Console::{
-            GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
-        };
-        // SAFETY: reading and replacing the process's standard handles; std's `Stdout` asks for
-        // the handle on every write, so it follows the swap, and the saved handle is kept open.
-        unsafe {
-            let saved = GetStdHandle(STD_OUTPUT_HANDLE);
-            let err = GetStdHandle(STD_ERROR_HANDLE);
-            if saved == INVALID_HANDLE_VALUE || err == INVALID_HANDLE_VALUE {
-                return None;
-            }
-            if SetStdHandle(STD_OUTPUT_HANDLE, err) == 0 {
-                return None;
-            }
-            Some(Self { saved })
-        }
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    fn swap() -> Option<Self> {
-        None
-    }
-}
-
-impl Drop for StdoutToStderr {
-    fn drop(&mut self) {
-        use std::io::Write;
-        let _ = fjo::output::stdout().flush();
-        // SAFETY: restoring the descriptor/handle saved in `swap`, which nothing else closed.
-        #[cfg(unix)]
-        unsafe {
-            libc::dup2(self.saved, libc::STDOUT_FILENO);
-            libc::close(self.saved);
-        }
-        #[cfg(windows)]
-        unsafe {
-            windows_sys::Win32::System::Console::SetStdHandle(
-                windows_sys::Win32::System::Console::STD_OUTPUT_HANDLE,
-                self.saved,
-            );
-        }
-    }
-}
-
 /// `fjo raw search <words>`: the answer to "506 commands are undiscoverable".
-fn search(m: &clap::ArgMatches) -> Result<(), forgejo_core::Error> {
+fn search(globals: &GlobalOpts, m: &clap::ArgMatches) -> Result<(), forgejo_core::Error> {
     let terms: Vec<String> =
         m.get_many::<String>("terms").map(|v| v.cloned().collect()).unwrap_or_default();
     let hits = fjo_raw::search::search(OPS, &terms, fjo_raw::search::DEFAULT_LIMIT);
-    fjo::cmd::support::print(&fjo_raw::search::render(&hits, &terms))
+    fjo::cmd::support::Emit::plain(globals).text(&fjo_raw::search::render(&hits, &terms))
 }

@@ -13,7 +13,7 @@ use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_core::error::Result;
 
-use crate::cmd::support::{self, Emit};
+use crate::cmd::support::{self, Emit, FieldTable};
 use crate::global::GlobalOpts;
 
 pub const OP_EMAIL: &str = "adminSearchEmails";
@@ -33,36 +33,45 @@ pub struct Search {
     pub query: Option<String>,
 }
 
-pub fn op(cmd: &Cmd) -> &'static str {
+pub fn fields(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::Search(_) => OP_EMAIL,
+        Cmd::Search(_) => FieldTable::Op(OP_EMAIL),
     }
 }
 
-pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
+pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) -> Result<()> {
     let Cmd::Search(args) = cmd;
-    let window = support::Window::new(globals);
-    let (ops, machine) = (api.admin(), emit.machine());
 
     // Two endpoints rather than one with an empty `q`: `/admin/emails/search` with no keyword
     // returns nothing on some releases, which would look like "no such address" for a command that
     // was asked to list everything.
-    let (emails, total) = match &args.query {
+    let emails = match &args.query {
         Some(q) => {
             let query = forgejo_client::query::AdminSearchEmailsQuery::default().with_q(q);
-            let probe = |p| ops.search_emails_page(&query, p);
-            window.counted(ops.search_emails(&query), machine, probe).await?
+            let ops = api.admin();
+            support::fetch(globals, support::Window::new(globals), ops.search_emails(&query), |p| {
+                ops.search_emails_page(&query, p)
+            })
+            .await?
         }
         None => {
             let query = forgejo_client::query::AdminGetAllEmailsQuery::default();
-            let probe = |p| ops.get_all_emails_page(&query, p);
-            window.counted(ops.get_all_emails(&query), machine, probe).await?
+            let ops = api.admin();
+            support::fetch(
+                globals,
+                support::Window::new(globals),
+                ops.get_all_emails(&query),
+                |p| ops.get_all_emails_page(&query, p),
+            )
+            .await?
         }
     };
 
-    emit.many(&emails, total, window, "email addresses", |table, emails| {
+    let shown = emails.counted("email addresses");
+    let emails = emails.items;
+    emit.list(&emails, shown, |table| {
         table.headers(["EMAIL", "ACCOUNT", "PRIMARY", "VERIFIED"]);
-        for e in emails {
+        for e in &emails {
             table.row([
                 e.email.clone(),
                 e.username.clone(),
@@ -101,10 +110,14 @@ mod tests {
         let fake = instance();
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::piped(),
+                &buf,
+            );
             run(&api, &globals, &mut emit, &Cmd::Search(Search { query: Some("ada".into()) }))
                 .await
                 .unwrap();
@@ -123,14 +136,18 @@ mod tests {
     async fn the_view_names_the_account_that_owns_the_address() {
         let api = testing::api(instance());
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::tty(80), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::tty(80),
+                &buf,
+            );
             run(&api, &globals, &mut emit, &Cmd::Search(Search { query: Some("ada".into()) }))
                 .await
                 .unwrap();
         }
-        insta::assert_snapshot!(String::from_utf8(buf).unwrap());
+        insta::assert_snapshot!(buf.text());
     }
 }

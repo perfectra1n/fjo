@@ -7,8 +7,6 @@
 //! `--host` selects a per-host override. Reads prefer the override and fall back to the top-level
 //! value, which is what makes `editor` global while `pager` differs for one slow instance.
 
-use std::io::Write;
-
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_core::config::{Config, HostKey, KEYS};
 use forgejo_core::error::Result;
@@ -16,9 +14,9 @@ use serde_json::{Value, json};
 
 use super::auth::common::{self, Setup};
 use crate::cmd::support;
-use crate::cmd::support::machine::Triad;
+use crate::cmd::support::{Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
-use crate::output::{Table, Term, project::FieldKind, project::FieldSpec};
+use crate::output::{Term, project::FieldKind, project::FieldSpec};
 
 /// `--json` selectable fields for `config list`.
 pub(crate) const FIELDS: &[FieldSpec] = &[
@@ -135,11 +133,9 @@ fn checked_key(key: &str) -> Result<&str> {
 fn get(globals: &GlobalOpts, args: &GetArgs) -> Result<()> {
     let key = checked_key(args.key.trim())?;
     let (config, host) = load(globals)?;
-    let mut out = support::writer(globals)?;
     // An unset key prints an empty line, not the default: see the group's `--help`.
-    writeln!(out, "{}", config.get(host.as_ref().map(HostKey::as_str), key).unwrap_or_default())?;
-    out.flush()?;
-    Ok(())
+    Emit::plain(globals)
+        .line(&config.get(host.as_ref().map(HostKey::as_str), key).unwrap_or_default())
 }
 
 fn set(globals: &GlobalOpts, args: &SetArgs) -> Result<()> {
@@ -175,7 +171,9 @@ fn unset(globals: &GlobalOpts, args: &UnsetArgs) -> Result<()> {
 }
 
 fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
-    let Some(machine) = Triad::for_local_table(globals, FIELDS)? else { return Ok(()) };
+    let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Local(FIELDS))? else {
+        return Ok(());
+    };
     let (config, host) = load(globals)?;
     let term = Term::detect();
 
@@ -194,24 +192,15 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
 
     let mut rows = rows(&config, host.as_ref().map(HostKey::as_str));
     support::Window::whole(globals).apply_vec(&mut rows);
-    let mut out = support::writer(globals)?;
-    if machine.is_explicit() {
-        let payload = Value::Array(
-            rows.iter().map(|(k, v, s)| json!({ "key": k, "value": v, "source": s })).collect(),
-        );
-        machine.pipeline().render(payload, &term, &mut out)?;
-        out.flush()?;
-        return Ok(());
-    }
-
-    let mut table = Table::new(&term);
-    table.headers(["KEY", "VALUE", "SOURCE"]);
-    for (k, v, s) in &rows {
-        table.row([k.as_str(), v.as_str(), s]);
-    }
-    table.render(&mut out)?;
-    out.flush()?;
-    Ok(())
+    let payload = Value::Array(
+        rows.iter().map(|(k, v, s)| json!({ "key": k, "value": v, "source": s })).collect(),
+    );
+    emit.bind(&term).value(payload, |table| {
+        table.headers(["KEY", "VALUE", "SOURCE"]);
+        for (k, v, s) in &rows {
+            table.row([k.as_str(), v.as_str(), s]);
+        }
+    })
 }
 
 /// Every recognized key with its effective value and where that value came from.

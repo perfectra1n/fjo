@@ -1,0 +1,50 @@
+---
+source: crates/fjo/src/cmd/project/mod.rs
+expression: report
+---
+$ fjo project list -R o/r
+Roadmap	open	3
+Old	closed	4
+-> ok
+
+$ fjo project list -R o/r --json id,title
+[{"id":3,"title":"Roadmap"},{"id":4,"title":"Old"}]
+-> ok
+
+$ fjo project list -R o/r --jq .[].title
+Roadmap
+Old
+-> ok
+
+$ fjo project list -R o/r --json
+id
+title
+closed
+-> ok
+
+$ fjo project list -R o/r --state closed
+-> ok
+
+$ fjo project list -R o/r --state closed --json id
+[]
+-> ok
+
+$ fjo project view Roadmap -R o/r
+To Do	#42	add the thing
+Done	-	(empty)
+-> ok
+
+$ fjo project view Roadmap -R o/r --json title,columns
+{"title":"Roadmap","columns":[{"id":11,"title":"To Do","color":null,"sorting":1,"default":true,"cards":[{"number":42,"id":942,"title":"add the thing"}]},{"id":12,"title":"Done","color":null,"sorting":2,"default":false,"cards":[]}]}
+-> ok
+
+$ fjo project view Roadmap -R o/r --jq .columns[].title
+To Do
+Done
+-> ok
+
+$ fjo project view Roadmap -R o/r --json
+id
+title
+columns
+-> ok

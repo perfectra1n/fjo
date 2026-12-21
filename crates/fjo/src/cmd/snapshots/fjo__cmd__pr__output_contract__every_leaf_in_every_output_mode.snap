@@ -1,0 +1,515 @@
+---
+source: crates/fjo/src/cmd/pr.rs
+expression: "t::output_report(runs, &fake(), t::checkout)"
+---
+$ fjo pr list
+#5	Add the thing	feature	open	
+-> ok
+
+$ fjo pr list --json number,title
+[{"number":5,"title":"Add the thing"}]
+-> ok
+
+$ fjo pr list --jq .[].number
+5
+-> ok
+
+$ fjo pr list --json
+additions
+allow_maintainer_edit
+assignee
+assignees
+base
+body
+changed_files
+closed_at
+comments
+created_at
+deletions
+diff_url
+draft
+due_date
+flow
+head
+html_url
+id
+is_locked
+labels
+merge_base
+merge_commit_sha
+mergeable
+merged
+merged_at
+merged_by
+milestone
+number
+patch_url
+pin_order
+requested_reviewers
+requested_reviewers_teams
+review_comments
+state
+title
+updated_at
+url
+user
+-> ok
+
+$ fjo pr list -R o/empty
+-> ok
+
+$ fjo pr list -R o/empty --json number
+[]
+-> ok
+
+$ fjo pr view 5
+Add the thing #5
+open • alice wants to merge into main from feature • +3 -1
+
+  Why it matters.
+
+View this pull request on the web: https://forge.test/o/r/pulls/5
+-> ok
+
+$ fjo pr view 5 -c
+Add the thing #5
+open • alice wants to merge into main from feature • +3 -1
+
+  Why it matters.
+
+View this pull request on the web: https://forge.test/o/r/pulls/5
+
+alice • 
+  hi
+-> ok
+
+$ fjo pr view 5 --json number,state
+{"number":5,"state":"open"}
+-> ok
+
+$ fjo pr view 5 --jq .title
+Add the thing
+-> ok
+
+$ fjo pr view 5 --json
+additions
+allow_maintainer_edit
+assignee
+assignees
+base
+body
+changed_files
+closed_at
+comments
+created_at
+deletions
+diff_url
+draft
+due_date
+flow
+head
+html_url
+id
+is_locked
+labels
+merge_base
+merge_commit_sha
+mergeable
+merged
+merged_at
+merged_by
+milestone
+number
+patch_url
+pin_order
+requested_reviewers
+requested_reviewers_teams
+review_comments
+state
+title
+updated_at
+url
+user
+-> ok
+
+$ fjo pr status 5
+Add the thing #5
+open • alice wants to merge into main from feature • +3 -1
+
+View this pull request on the web: https://forge.test/o/r/pulls/5
+
+mergeable	yes
+checks	all 1 passed
+comments	2
+review comments	1
+-> ok
+
+$ fjo pr status 5 --json state
+{"state":"open"}
+-> ok
+
+$ fjo pr status 5 --jq .mergeable
+true
+-> ok
+
+$ fjo pr status 5 --json
+additions
+allow_maintainer_edit
+assignee
+assignees
+base
+body
+changed_files
+closed_at
+comments
+created_at
+deletions
+diff_url
+draft
+due_date
+flow
+head
+html_url
+id
+is_locked
+labels
+merge_base
+merge_commit_sha
+mergeable
+merged
+merged_at
+merged_by
+milestone
+number
+patch_url
+pin_order
+requested_reviewers
+requested_reviewers_teams
+review_comments
+state
+title
+updated_at
+url
+user
+-> ok
+
+$ fjo pr checks 5
+ci/build	success		https://ci.test/1
+-> ok
+
+$ fjo pr checks 5 --json state,sha
+{"state":"success","sha":"abc"}
+-> ok
+
+$ fjo pr checks 5 --jq .statuses[].context
+ci/build
+-> ok
+
+$ fjo pr checks 5 --json
+commit_url
+repository
+sha
+state
+statuses
+total_count
+url
+-> ok
+
+$ fjo pr files 5
+src/a.rs	modified	+2	-1
+README.md	added	+1	-0
+-> ok
+
+$ fjo pr files 5 --json filename,additions
+[{"filename":"src/a.rs","additions":2},{"filename":"README.md","additions":1}]
+-> ok
+
+$ fjo pr files 5 --jq .[].filename
+src/a.rs
+README.md
+-> ok
+
+$ fjo pr files 5 --json
+additions
+changes
+contents_url
+deletions
+filename
+html_url
+previous_filename
+raw_url
+status
+-> ok
+
+$ fjo pr files 6
+-> ok
+
+$ fjo pr files 6 --json filename
+[]
+-> ok
+
+$ fjo pr threads 5
+src/a.rs:1 · comment 123 · unresolved
+  bob • comment 123
+    Rename this?
+-> ok
+
+$ fjo pr threads 5 --json id,body
+[{"id":123,"body":"Rename this?"}]
+-> ok
+
+$ fjo pr threads 5 --jq .[].path
+src/a.rs
+-> ok
+
+$ fjo pr threads 5 --json
+body
+commit_id
+created_at
+diff_hunk
+extra_lines_count
+html_url
+id
+original_commit_id
+original_position
+path
+position
+pull_request_review_id
+pull_request_url
+resolver
+updated_at
+user
+-> ok
+
+$ fjo pr threads 6
+-> ok
+
+$ fjo pr threads 6 --json id
+[]
+-> ok
+
+$ fjo pr diff 5
+diff --git a/src/a.rs b/src/a.rs
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1 +1 @@
+-old
++new
+-> ok
+
+$ fjo pr diff 5 --name-only
+src/a.rs
+README.md
+-> ok
+
+$ fjo pr diff 5 --json
+diff --git a/src/a.rs b/src/a.rs
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1 +1 @@
+-old
++new
+-> ok
+
+$ fjo pr comment 5 -b hi
+https://forge.test/o/r/pulls/5#issuecomment-77
+-> ok
+
+$ fjo pr comment 5 -b hi --json id
+{"id":77}
+-> ok
+
+$ fjo pr comment 5 -b hi --jq .html_url
+https://forge.test/o/r/pulls/5#issuecomment-77
+-> ok
+
+$ fjo pr comment 5 --json
+assets
+body
+created_at
+html_url
+id
+issue_url
+original_author
+original_author_id
+pull_request_url
+updated_at
+user
+-> ok
+
+$ fjo pr edit 5 --title Add the thing
+https://forge.test/o/r/pulls/5
+-> ok
+
+$ fjo pr edit 5 --title Add the thing --json number
+{"number":5}
+-> ok
+
+$ fjo pr edit 5 --title Add the thing --jq .state
+open
+-> ok
+
+$ fjo pr edit 5 --json
+additions
+allow_maintainer_edit
+assignee
+assignees
+base
+body
+changed_files
+closed_at
+comments
+created_at
+deletions
+diff_url
+draft
+due_date
+flow
+head
+html_url
+id
+is_locked
+labels
+merge_base
+merge_commit_sha
+mergeable
+merged
+merged_at
+merged_by
+milestone
+number
+patch_url
+pin_order
+requested_reviewers
+requested_reviewers_teams
+review_comments
+state
+title
+updated_at
+url
+user
+-> ok
+
+$ fjo pr review 5 --approve
+-> ok
+
+$ fjo pr review 5 --approve --json id,state
+{"id":10,"state":"APPROVED"}
+-> ok
+
+$ fjo pr review 5 --approve --jq .state
+APPROVED
+-> ok
+
+$ fjo pr review 5 --json
+body
+comments_count
+commit_id
+dismissed
+html_url
+id
+official
+pull_request_url
+stale
+state
+submitted_at
+team
+updated_at
+user
+-> ok
+
+$ fjo pr reply 5 --to 123 -b done
+https://forge.test/o/r/pulls/5#issuecomment-124
+-> ok
+
+$ fjo pr reply 5 --to 123 -b done --json id
+{"id":124}
+-> ok
+
+$ fjo pr reply 5 --to 123 -b done --jq .body
+done
+-> ok
+
+$ fjo pr reply 5 --json
+body
+commit_id
+created_at
+diff_hunk
+extra_lines_count
+html_url
+id
+original_commit_id
+original_position
+path
+position
+pull_request_review_id
+pull_request_url
+resolver
+updated_at
+user
+-> ok
+
+$ fjo pr create --title Add the thing -b Why. -B main
+https://forge.test/o/r/pulls/5
+-> ok
+
+$ fjo pr create --title t -b b -B main --json number
+{"number":5}
+-> ok
+
+$ fjo pr create --title t -b b -B main --jq .html_url
+https://forge.test/o/r/pulls/5
+-> ok
+
+$ fjo pr create --json
+additions
+allow_maintainer_edit
+assignee
+assignees
+base
+body
+changed_files
+closed_at
+comments
+created_at
+deletions
+diff_url
+draft
+due_date
+flow
+head
+html_url
+id
+is_locked
+labels
+merge_base
+merge_commit_sha
+mergeable
+merged
+merged_at
+merged_by
+milestone
+number
+patch_url
+pin_order
+requested_reviewers
+requested_reviewers_teams
+review_comments
+state
+title
+updated_at
+url
+user
+-> ok
+
+$ fjo pr close 5
+-> ok
+
+$ fjo pr close 5 --json
+-> ok
+
+$ fjo pr ready 5
+-> ok
+
+$ fjo pr resolve 5 --comment 123
+-> ok

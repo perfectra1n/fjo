@@ -1,0 +1,82 @@
+---
+source: crates/fjo/src/cmd/workflow.rs
+expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
+---
+$ fjo workflow list
+CI	ci.yml	yes	ubuntu-latest	push, workflow_dispatch	build
+-> ok
+
+$ fjo workflow list --json name,dispatch
+[{"name":"ci.yml","dispatch":true}]
+-> ok
+
+$ fjo workflow list --jq .[].path
+.forgejo/workflows/ci.yml
+-> ok
+
+$ fjo workflow list --json
+path
+name
+workflow_name
+dispatch
+events
+runs_on
+jobs
+sha
+html_url
+-> ok
+
+$ fjo workflow list -R o/none
+-> ok
+
+$ fjo workflow list -R o/none --json name
+[]
+-> ok
+
+$ fjo workflow view ci.yml
+name	CI
+path	.forgejo/workflows/ci.yml
+events	push, workflow_dispatch
+runs-on	ubuntu-latest
+jobs	build
+dispatch	yes: `fjo workflow run ci.yml --host forge.test -R o/r`
+input env	choice (staging|prod)
+url	https://forge.test/o/r/src/branch/main/.forgejo/workflows/ci.yml
+-> ok
+
+$ fjo workflow view ci.yml --json name,dispatch
+{"name":"ci.yml","dispatch":true}
+-> ok
+
+$ fjo workflow view ci.yml --yaml
+name: CI
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options: [staging, prod]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+-> ok
+
+$ fjo workflow view ci.yml --yaml --json
+-> exit 2: `--yaml` prints the workflow file, not a JSON document, so there are no --json fields to select; drop --json to see it
+
+$ fjo workflow view ci.yml --yaml --jq .
+-> exit 2: this command returns plain text, so --jq has nothing to work on; drop it
+
+$ fjo workflow run ci.yml --ref main -f env=prod --json id
+{"id":77}
+-> ok
+
+$ fjo workflow disable ci.yml
+-> ok
+
+$ fjo workflow disable ci.yml --json
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
+
+$ fjo workflow disable ci.yml --jq .
+-> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop it

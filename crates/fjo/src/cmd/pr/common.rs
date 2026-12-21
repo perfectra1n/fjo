@@ -36,11 +36,11 @@ use forgejo_model::PullRequest;
 
 use crate::args::{PrRef, PrSelector, PrState, StateFilter};
 use crate::cmd::support;
+use crate::cmd::support::render::Blank;
 use crate::cmd::support::resolve::{self, PrForBranch};
 use crate::global::GlobalOpts;
 use crate::output::Term;
-use crate::output::color::{autocolor, paint, style_by_name};
-use crate::output::template::funcs::timeago;
+use crate::output::color::{paint, style_by_name};
 use crate::runtime::Runtime;
 
 /// Forgejo's default work-in-progress title prefixes.
@@ -215,8 +215,8 @@ pub fn row(pr: &PullRequest, term: &Term) -> Vec<String> {
         format!("#{}", pr.number),
         pr.title.clone(),
         pr.head.as_ref().map(|h| h.label.clone()).unwrap_or_default(),
-        autocolor(term, PrState::from(pr).as_str()),
-        pr.updated_at.map(|ts| timeago(&ts.to_string())).unwrap_or_default(),
+        support::render::state_cell(term, PrState::from(pr)),
+        support::render::ago(pr.updated_at.as_ref(), Blank::Empty),
     ]
 }
 
@@ -297,22 +297,6 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
         &format!("\nView this pull request on the web: {}\n", pr.html_url),
     ));
     out
-}
-
-/// Do not print the human view when `--json`/`--jq`/`--template` asked for machine output.
-pub fn emit_or(
-    rt: &Runtime,
-    globals: &GlobalOpts,
-    wanted: &support::machine::Wanted,
-    pr: &PullRequest,
-    human: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    match wanted {
-        support::machine::Wanted::Machine(m) => {
-            support::machine::emit(rt, globals, m, support::to_value(pr)?)
-        }
-        _ => human(),
-    }
 }
 
 #[cfg(test)]

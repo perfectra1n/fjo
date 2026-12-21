@@ -111,6 +111,19 @@ pub enum Dest {
     File(PathBuf),
 }
 
+impl Dest {
+    /// The terminal what is written here is drawn for, by a command running on `console`:
+    /// `console` itself for stdout, and a pipe for a file. A file is read by a program
+    /// (`git apply`, `cut`, `jq`) as a pipe is, so it gets no padding, banner or pretty-printing,
+    /// whatever terminal wrote it, and colour only when it was asked for (`--color always`).
+    pub fn drawn_for(&self, console: &Term) -> Term {
+        match self {
+            Self::Stdout => *console,
+            Self::File(_) => Term { color: crate::session::color() == Some(true), ..Term::piped() },
+        }
+    }
+}
+
 /// The `--json` / `--jq` / `--template` transform chain.
 ///
 /// Borrows its filter and template so one `Pipeline` can be reused across every page of a
@@ -280,7 +293,7 @@ pub fn open_body(
 ) -> Result<Box<dyn Write>, Error> {
     guard_binary(mime, term, dest, force)?;
     Ok(match dest {
-        Dest::Stdout if !is_text_mime(mime) => Box::new(raw_stdout()),
+        Dest::Stdout if !is_text_mime(mime) => unguarded_stdout(),
         Dest::Stdout => server_text(open_dest(dest)?, term),
         Dest::File(_) => open_dest(dest)?,
     })
@@ -292,14 +305,63 @@ pub fn server_text<'a>(out: Box<dyn Write + 'a>, term: &Term) -> Box<dyn Write +
     if escape::guarded(term) { Box::new(escape::Guard::text_only(out)) } else { out }
 }
 
-/// This process's standard output, for whatever a command prints. On a terminal it shows control
-/// characters rather than sending them; see [`escape`].
+/// Standard output, as a command's primary output reaches it: the one way anything a command
+/// prints gets to stdout, almost always through the output facade (`cmd::support::emit`) built on
+/// it. On a terminal it shows control characters rather than sending them; see [`escape`].
 ///
-/// The one place it is taken: anywhere else, `std::io::stdout` and `println!` are compile errors
-/// (`clippy.toml`, and the lint in `lib.rs`), because output written past this one is output that
-/// `--output` does not catch and that a terminal would act on.
+/// Anywhere else, `std::io::stdout` and `println!` are compile errors (`clippy.toml`, and the lint
+/// in `lib.rs`), because output written past this one is output that `--output` does not catch and
+/// that a terminal would act on.
+///
+/// A dry run of a write with `--json` or `--jq` promises that stdout carries the JSON report and
+/// nothing else, so `fjo … --dry-run --json | jq` always parses (see
+/// [`crate::session::report_owns_stdout`]). The report is written by `crate::exit` after the
+/// command, to [`process_stdout`]; whatever the command prints on the way here (a table, a "nothing
+/// to do" line) goes to stderr instead, where a person still sees it.
+///
+/// Under test, a thread that installed a [`capture::Buffer`] gets that instead, which is how a
+/// whole command run in-process has what it printed asserted on.
 pub fn stdout() -> Box<dyn Write> {
-    if Term::detect().tty {
+    #[cfg(test)]
+    if let Some(buf) = capture::installed() {
+        return Box::new(buf);
+    }
+    match Stream::current() {
+        Stream::Stdout => process_stdout(),
+        Stream::Stderr => stderr(),
+    }
+}
+
+/// [`stdout`] with nothing between the command and the stream: for binary data `--force` sent to
+/// a terminal.
+fn unguarded_stdout() -> Box<dyn Write> {
+    match Stream::current() {
+        Stream::Stdout => Box::new(raw_stdout()),
+        Stream::Stderr => Box::new(raw_stderr()),
+    }
+}
+
+/// The process stream a command's output reaches through [`stdout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stream {
+    /// The process's stdout: the usual case.
+    Stdout,
+    /// stderr, because the dry run's JSON report owns stdout.
+    Stderr,
+}
+
+impl Stream {
+    /// Where [`stdout`] writes in this invocation.
+    pub fn current() -> Self {
+        if crate::session::report_owns_stdout() { Self::Stderr } else { Self::Stdout }
+    }
+}
+
+/// The process's own standard output, whatever [`stdout`] is: for the dry-run report, which comes
+/// after the command and owns stdout in its JSON mode, and for the final flush in
+/// [`crate::exit`]. A command's output never goes here directly.
+pub fn process_stdout() -> Box<dyn Write> {
+    if Term::detect_stdout().tty {
         Box::new(escape::Guard::new(raw_stdout()))
     } else {
         Box::new(raw_stdout())
@@ -330,11 +392,61 @@ fn raw_stderr() -> io::Stderr {
 /// The `--output <file>` destination for a text or JSON payload.
 pub fn open_dest(dest: &Dest) -> io::Result<Box<dyn Write>> {
     match dest {
-        Dest::Stdout => Ok(Box::new(stdout())),
+        Dest::Stdout => Ok(stdout()),
         // `--output` under a JSON dry-run report is the report's: the command's own output goes
         // to stderr, as it does from stdout (see `crate::session::report_owns_stdout`).
         Dest::File(path) if crate::session::report_owns_output(path) => Ok(stderr()),
         Dest::File(path) => Ok(Box::new(create_file(path)?)),
+    }
+}
+
+/// A shared byte buffer standing in for standard output, so tests can read what a command wrote.
+#[cfg(test)]
+pub mod capture {
+    use std::cell::RefCell;
+    use std::io::{self, Write};
+    use std::rc::Rc;
+
+    /// The bytes written so far. Clones share them.
+    #[derive(Debug, Clone, Default)]
+    pub struct Buffer(Rc<RefCell<Vec<u8>>>);
+
+    impl Buffer {
+        /// What was written, as text.
+        pub fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.borrow()).into_owned()
+        }
+    }
+
+    impl Write for Buffer {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    thread_local! {
+        static STDOUT: RefCell<Option<Buffer>> = const { RefCell::new(None) };
+    }
+
+    /// Send this thread's [`super::stdout`] into a fresh buffer until [`release`].
+    pub fn install() -> Buffer {
+        let buf = Buffer::default();
+        STDOUT.with(|s| *s.borrow_mut() = Some(buf.clone()));
+        buf
+    }
+
+    /// Give this thread its real standard output back.
+    pub fn release() {
+        STDOUT.with(|s| *s.borrow_mut() = None);
+    }
+
+    pub(super) fn installed() -> Option<Buffer> {
+        STDOUT.with(|s| s.borrow().clone())
     }
 }
 
@@ -567,5 +679,74 @@ mod tests {
             project::resolve("number,title", FIELDS).unwrap(),
             Selection::Fields(vec!["number".into(), "title".into()])
         );
+    }
+
+    /// Bug this prevents: a command printing with `println!` or a handle of its own from
+    /// `io::stdout()`. Such a write ignores `--output`, lands in the middle of a dry run's JSON
+    /// report (which owns stdout), and is invisible to a test that captures what a command
+    /// printed. Everything a command prints goes through [`stdout`], directly or through the
+    /// output facade (`cmd::support::emit`) built on it; only this module names the process's
+    /// stdout.
+    #[test]
+    fn nothing_outside_the_output_module_writes_to_stdout_itself() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut stack = vec![src.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let rel = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                // Whole files that are test modules (`mod tests;` behind `#[cfg(test)]`).
+                let test_file = rel.ends_with("/tests.rs") || rel.contains("_tests/");
+                if !rel.ends_with(".rs") || test_file || rel.starts_with("output/") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let lines: Vec<&str> = text.lines().collect();
+                for (n, line) in lines.iter().enumerate() {
+                    // A test module may print what it likes, and it comes last; shipping code
+                    // is held to the rule. (A `#[cfg(test)]` on an item is not a test module.)
+                    let next = lines.get(n + 1).map_or("", |l| l.trim());
+                    if line.trim() == "#[cfg(test)]"
+                        && next.starts_with("mod ")
+                        && next.ends_with('{')
+                    {
+                        break;
+                    }
+                    let code = line.split("//").next().unwrap_or("");
+                    if code.contains("io::stdout") || prints(code) {
+                        offenders.push(format!("{rel}:{}: {}", n + 1, line.trim()));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "print through crate::output::stdout or the output facade:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// Whether `code` invokes `print!` or `println!` (and not `eprint!`/`eprintln!`, which write
+    /// to stderr).
+    fn prints(code: &str) -> bool {
+        ["print!", "println!"].iter().any(|mac| {
+            code.match_indices(mac)
+                .any(|(at, _)| !code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+        })
+    }
+
+    #[test]
+    fn the_print_scan_tells_stdout_from_stderr() {
+        assert!(prints("println!(\"{x}\");"));
+        assert!(prints("    print!(\"{}\", body);"));
+        assert!(prints("std::println!();"));
+        assert!(!prints("eprintln!(\"debug\");"));
+        assert!(!prints("eprint!(\"x\");"));
+        assert!(!prints("my_println!(x)"));
     }
 }

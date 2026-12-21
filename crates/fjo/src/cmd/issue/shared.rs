@@ -36,13 +36,12 @@
 //!
 //! # 2. Field discovery runs before the runtime exists
 //!
-//! [`Out::prepare`] is called at the top of a synchronous `run`, before `block_on`, so bare
+//! [`Emit::prepare`] is called at the top of a synchronous `run`, before `block_on`, so bare
 //! `--json` needs no host, no token, and no network. That is a contract; see `docs/output.md`.
 //!
-//! Human output goes to stdout, notes and progress to stderr:
-//!
-//! `Out` owns the destination so that a command never reaches for `println!`, and so that
-//! tests can capture what a command wrote without a subprocess.
+//! Human output goes to stdout (or `--output`) through [`Cx::emit`], notes and progress to
+//! stderr, so a command never reaches for `println!` and a test can capture what it wrote
+//! without a subprocess.
 //!
 //! # 3. `IssueIndex` never becomes an `i64` outside this module
 //!
@@ -50,199 +49,89 @@
 //! wrappers at the bottom of this file take the newtypes, so every call site in layers above
 //! is type-checked, and `.get()` appears in exactly one place per operation.
 
-use std::io::{self, Write};
-#[cfg(test)]
-use std::sync::{Arc, Mutex};
-
 use forgejo_client::Api;
-use forgejo_client::meta_types::FieldSpec as GenSpec;
 use forgejo_core::config::HostKey;
 use forgejo_core::error::{Error, Resource, Result};
 use forgejo_core::http::Request;
 use forgejo_core::types::ids::{
     AttachmentId, CommentId, IssueIndex, LabelId, MilestoneId, ReleaseId,
 };
-use forgejo_core::types::{HexColor, RepoSlug, Timestamp};
+use forgejo_core::types::{RepoSlug, Timestamp};
 use forgejo_model::{Comment, Issue, Label, Milestone, Release};
 use serde::Serialize;
-use serde_json::Value;
 
 use crate::args::OpenClosed;
+use crate::cmd::support;
+use crate::cmd::support::emit::Emit;
+#[cfg(test)]
+use crate::cmd::support::emit::Sink;
 use crate::cmd::support::resolve::LabelScope;
-use crate::cmd::support::{self, machine::Triad};
 use crate::global::GlobalOpts;
-use crate::output::template::funcs::timeago_between;
-use crate::output::{self, Dest, Selection, Table, Term, project};
+use crate::output::Term;
 use crate::runtime::Runtime;
-
-// ------------------------------------------------------------------------------- output
-
-/// Where a command's primary output goes.
-///
-/// `Buffer` exists so that a snapshot test can assert on what a command *wrote* rather than on
-/// what it returned. Without it every rendering test would need a subprocess, and subprocess
-/// tests cannot inject a `FakeTransport`.
-#[derive(Clone)]
-enum Target {
-    Dest(Dest),
-    #[cfg(test)]
-    Buffer(Arc<Mutex<Vec<u8>>>),
-}
-
-#[cfg(test)]
-struct SharedBuf(Arc<Mutex<Vec<u8>>>);
-
-#[cfg(test)]
-impl Write for SharedBuf {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.lock().expect("output buffer").extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// The `--json` / `--jq` / `--template` triad, resolved once, plus the destination.
-pub struct Out {
-    triad: Triad,
-    target: Target,
-}
-
-impl Out {
-    /// Resolve the output flags against a resource's generated field table.
-    ///
-    /// `Ok(None)` means bare `--json` already printed the field list and the command is done —
-    /// on **stdout**, with exit **0**, which is `fjo`'s deliberate divergence from `gh`.
-    pub fn prepare(globals: &GlobalOpts, table: &'static [GenSpec]) -> Result<Option<Self>> {
-        let specs = support::fields::for_table(table);
-        let fields = match globals.json.as_deref() {
-            None => None,
-            Some(raw) => match project::resolve(raw, &specs)? {
-                Selection::Discover => {
-                    support::fields::print_list(&specs)?;
-                    return Ok(None);
-                }
-                Selection::Fields(f) => Some(f),
-            },
-        };
-        Ok(Some(Self {
-            triad: Triad::compile(globals, fields)?,
-            target: Target::Dest(output::dest_for(globals.output.as_deref())),
-        }))
-    }
-
-    /// An `Out` that renders into `buf`. Tests only; `prepare` is the real entry point.
-    #[cfg(test)]
-    pub fn to_buffer(
-        globals: &GlobalOpts,
-        table: &'static [GenSpec],
-        buf: &Arc<Mutex<Vec<u8>>>,
-    ) -> Self {
-        let mut out = Self::prepare(globals, table)
-            .expect("test output flags parse")
-            .expect("test does not use bare --json");
-        out.target = Target::Buffer(Arc::clone(buf));
-        out
-    }
-
-    /// True when the user asked for machine-readable output, so the human renderer must not run.
-    pub fn is_machine(&self) -> bool {
-        self.triad.is_explicit()
-    }
-
-    fn writer(&self) -> Result<Box<dyn Write + '_>> {
-        Ok(match &self.target {
-            Target::Dest(d) => output::open_dest(d)?,
-            #[cfg(test)]
-            Target::Buffer(b) => Box::new(SharedBuf(Arc::clone(b))),
-        })
-    }
-
-    /// Render a value through `--json`/`--jq`/`--template`.
-    pub fn machine(&self, value: Value, term: &Term) -> Result<()> {
-        let mut w = self.writer()?;
-        self.triad.render(value, term, &mut w)
-    }
-
-    /// Render a table (padded on a terminal, TSV when piped).
-    pub fn table(&self, table: &Table) -> Result<()> {
-        let mut w = self.writer()?;
-        table.render(&mut w)?;
-        w.flush()?;
-        Ok(())
-    }
-
-    /// Render pre-formatted human text — a detail view, a created object's URL.
-    pub fn text(&self, text: &str) -> Result<()> {
-        let mut w = self.writer()?;
-        w.write_all(text.as_bytes())?;
-        w.flush()?;
-        Ok(())
-    }
-}
 
 /// Everything a porcelain command in these four groups needs.
 pub struct Cx {
     pub api: Api,
     pub term: Term,
-    pub out: Out,
-    /// The instance's web root, for `-w/--web` and for `html_url` fallbacks.
-    pub web: String,
+    /// The command's output channel, bound to [`Cx::term`].
+    pub emit: Emit,
+    /// The instance's web root, for `-w/--web`.
+    pub web: support::WebUrl,
     /// The instance, as `hosts.toml` names it.
     pub host: HostKey,
     repo: Option<RepoSlug>,
-    prompt: bool,
-    /// Resolved — `git config core.editor` and all — only when an editor is opened.
-    editor: support::editor::EditorChoice,
-    /// For that `core.editor` read: `--cwd`'s checkout, or the current directory's.
-    git: Box<dyn forgejo_core::context::GitCtx>,
-    browser: Option<String>,
+    /// The editor, resolved — `git config core.editor` and all — only when one is opened, and
+    /// the browser for `-w/--web`.
+    pub interact: support::Interact,
     debug: bool,
 }
 
 impl Cx {
     /// For a command that needs a repository. Resolution happens here, once.
-    pub fn in_repo(rt: &Runtime, globals: &GlobalOpts, out: Out) -> Result<Self> {
+    pub fn in_repo(rt: &Runtime, globals: &GlobalOpts, emit: Emit) -> Result<Self> {
         let slug = rt.repo(globals)?.slug.clone();
-        Ok(Self { repo: Some(slug), ..Self::global(rt, globals, out) })
+        Ok(Self { repo: Some(slug), ..Self::global(rt, globals, emit) })
     }
 
     /// For a command that works without one — `fjo label list --org acme`.
-    pub fn global(rt: &Runtime, _globals: &GlobalOpts, out: Out) -> Self {
-        let env = &crate::env::PROCESS;
-        let host = Some(rt.host().as_str());
+    pub fn global(rt: &Runtime, _globals: &GlobalOpts, emit: Emit) -> Self {
         Self {
             api: Api::new(rt.client().clone()),
             term: *rt.term(),
-            out,
-            web: rt.client().web_base().to_owned(),
+            emit: emit.bind(rt.term()),
+            web: support::WebUrl::root(rt),
             host: rt.host().key().clone(),
             repo: None,
-            // The one gate, so --no-input, --dry-run and FJO_PROMPT_DISABLED hold here too.
-            prompt: support::can_prompt(rt),
-            editor: support::editor::EditorChoice::of(rt),
-            git: rt.git_here(),
-            browser: rt.config().resolved_browser(host, env),
+            interact: support::Interact::of(rt),
             debug: rt.is_debug(),
         }
     }
 
-    /// A context wired to a fake transport, for unit tests.
+    /// A context wired to a fake transport, for unit tests, answering the output flags in
+    /// `globals` against `table` and writing what the command prints into `buf`.
     #[cfg(test)]
-    pub fn for_test(api: Api, slug: Option<RepoSlug>, term: Term, out: Out) -> Self {
+    pub fn for_test(
+        api: Api,
+        slug: Option<RepoSlug>,
+        term: Term,
+        globals: &GlobalOpts,
+        table: &'static [forgejo_client::meta_types::FieldSpec],
+        buf: &crate::output::capture::Buffer,
+    ) -> Self {
+        let Ok(crate::cmd::support::emit::Prepared::Ready(emit)) =
+            Emit::prepare(globals, crate::cmd::support::emit::FieldTable::Model(table))
+        else {
+            panic!("a test's output flags resolve, and are not a bare --json")
+        };
         Self {
-            web: "https://git.example.org".to_owned(),
+            web: support::WebUrl::from_server("https://git.example.org"),
             host: HostKey::parse("git.example.org").expect("a host"),
             api,
             term,
-            out,
+            emit: emit.bind(&term).to(Sink::Buffer(buf.clone())),
             repo: slug,
-            prompt: false,
-            editor: support::editor::EditorChoice::fixed("true"),
-            git: Box::new(forgejo_core::context::git::FakeGit::not_a_repo()),
-            browser: None,
+            interact: support::Interact::for_test("true"),
             debug: false,
         }
     }
@@ -263,198 +152,11 @@ impl Cx {
         Ok(self.repo()?.name.as_str())
     }
 
-    /// Whether an interactive prompt is allowed: **both** streams are terminals, and prompting
-    /// has not been switched off. Stdout matters as much as stdin — a prompt written into a
-    /// pipe is invisible, and the command then looks hung.
-    pub fn can_prompt(&self) -> bool {
-        self.prompt
-    }
-
     pub fn trace(&self, message: &str) {
         if self.debug {
             support::warn(&format!("debug: {message}"));
         }
     }
-
-    /// Open a URL in the configured browser, detached, or print it when stdout is not a
-    /// terminal — [`support::open_url`], the one way every `--web` does it.
-    pub fn browse(&self, url: &str) -> Result<()> {
-        support::open_url(&self.term, self.browser.clone(), url)
-    }
-
-    /// The editor on a temporary `.md` file, returning what came back.
-    pub fn edit_text(&self, initial: &str) -> Result<String> {
-        support::interact::edit_text(&self.editor.resolve(self.git.as_ref())?, initial, "md")
-    }
-
-    /// A destructive action's confirmation. `--yes` skips it; a non-terminal requires it.
-    pub fn confirm(&self, what: &str, yes: bool) -> Result<()> {
-        support::confirm_action(self.can_prompt(), yes, what)
-    }
-
-    /// Ask for one line of text, which `flag` supplies otherwise. Callers must check
-    /// [`Cx::can_prompt`] first.
-    pub fn ask(&self, flag: &str, message: &str) -> Result<String> {
-        support::interact::ask(support::interact::Needed::Flag(flag), message, None)
-    }
-}
-
-/// Where a title and a body came from on the command line.
-///
-/// Held as one struct so that the precedence rules — and the "first line is the title" rule —
-/// live in one place instead of being re-derived by `issue create`, `issue comment` and
-/// `release create`.
-#[derive(Debug, Default, Clone)]
-pub struct BodyFlags<'a> {
-    pub body: Option<&'a str>,
-    pub body_file: Option<&'a str>,
-    pub editor: bool,
-}
-
-impl BodyFlags<'_> {
-    /// The body as written on the command line, with no editor involved.
-    ///
-    /// `-F -` reads stdin, which is why this takes the reader: a test must not need a real one.
-    pub fn read(&self, stdin: &mut dyn io::Read) -> Result<Option<String>> {
-        match (self.body, self.body_file) {
-            (Some(_), Some(_)) => Err(support::usage(
-                "-b/--body and -F/--body-file both set the body; use one of them",
-            )),
-            (Some(b), None) => Ok(Some(b.to_owned())),
-            (None, Some("-")) => {
-                let mut buf = String::new();
-                stdin.read_to_string(&mut buf)?;
-                Ok(Some(buf))
-            }
-            (None, Some(path)) => Ok(Some(
-                std::fs::read_to_string(path)
-                    .map_err(|e| support::usage(format!("-F/--body-file {path}: {e}")))?,
-            )),
-            (None, None) => Ok(None),
-        }
-    }
-}
-
-/// `3 minutes ago`, `2 days ago`, `—` for an unset timestamp.
-///
-/// The doc comment this replaces said a second implementation "would disagree in the first
-/// week", and it did. The hand-rolled buckets here said `about 3 minutes ago` where the
-/// documented helper says `3 minutes ago`, `just now` where it says `less than a minute ago`,
-/// and had no future case at all — so a Forgejo whose clock ran a minute ahead of the client's
-/// rendered as `just now` in a column and `in 1 minute` under
-/// `--template '{{timeago .updated_at}}'`, for the same field of the same response.
-///
-/// [`timeago_between`] is the one implementation, so this delegates to it rather than matching
-/// its vocabulary by hand — matching by hand is what failed. Only the unset case stays local:
-/// the template helper renders an absent timestamp as the empty string, which is right in a
-/// template and wrong in a table, where a blank cell is indistinguishable from a missing column.
-pub fn timeago(ts: Option<Timestamp>) -> String {
-    match ts.filter(|t| !t.is_unset()) {
-        Some(t) => timeago_between(jiff::Timestamp::now(), t.as_jiff()),
-        None => "—".to_owned(),
-    }
-}
-
-/// `2026-09-12` for a date-only column, `—` when unset.
-pub fn date(ts: Option<Timestamp>) -> String {
-    match ts.filter(|t| !t.is_unset()) {
-        Some(t) => t.as_jiff().to_zoned(jiff::tz::TimeZone::UTC).strftime("%Y-%m-%d").to_string(),
-        None => "—".to_owned(),
-    }
-}
-
-/// A label's name, painted in the label's own colour on a colour terminal.
-///
-/// Forgejo stores the colour as `RRGGBB` or `RGB` (sometimes with a leading `#`); anything else,
-/// such as a name, leaves the label plain rather than failing. It is applied as a
-/// **foreground** colour: as a background it would be unreadable against half the themes in
-/// use, since Forgejo does not record whether the label was designed for a light or dark one.
-pub fn label_chip(term: &Term, label: &Label) -> String {
-    match (term.color, label.color.parse::<HexColor>()) {
-        (true, Ok(color)) => {
-            let (r, g, b) = color.rgb();
-            let style = anstyle::Style::new()
-                .fg_color(Some(anstyle::Color::Rgb(anstyle::RgbColor(r, g, b))));
-            output::color::paint(term, style, &label.name)
-        }
-        _ => label.name.clone(),
-    }
-}
-
-/// A very small markdown renderer for terminal detail views.
-///
-/// No markdown crate: adding a dependency is out of scope for this change, and the useful
-/// subset is small. Headings become bold, list bullets become `•`, fenced code is indented and
-/// dimmed, and inline emphasis markers are dropped. Everything else is passed through
-/// verbatim, because mangling text nobody asked to be reformatted is worse than leaving a `*`
-/// on screen. When output is not a terminal the text is returned unchanged — a piped body must
-/// stay byte-identical to what the server holds.
-pub fn markdown(term: &Term, text: &str) -> String {
-    if !term.tty {
-        return text.to_owned();
-    }
-    let bold = anstyle::Style::new().bold();
-    let dim = anstyle::Style::new().dimmed();
-    let mut out = String::with_capacity(text.len() + 32);
-    let mut in_code = false;
-    for line in text.lines() {
-        let trimmed = line.trim_end();
-        if trimmed.trim_start().starts_with("```") {
-            in_code = !in_code;
-            continue;
-        }
-        if in_code {
-            out.push_str(&output::color::paint(term, dim, &format!("    {trimmed}")));
-        } else if let Some(rest) = trimmed.trim_start().strip_prefix('#') {
-            let heading = rest.trim_start_matches('#').trim();
-            out.push_str(&output::color::paint(term, bold, heading));
-        } else if let Some(rest) = bullet(trimmed) {
-            out.push_str(&format!("  • {}", inline(rest)));
-        } else {
-            out.push_str(&inline(trimmed));
-        }
-        out.push('\n');
-    }
-    out
-}
-
-fn bullet(line: &str) -> Option<&str> {
-    let t = line.trim_start();
-    ["- ", "* ", "+ "].iter().find_map(|m| t.strip_prefix(m))
-}
-
-/// Drop **paired** `**` and `__` emphasis markers. Single `*`/`_` are left alone, and so are
-/// backticks: in a terminal a backtick is the only signal that `--json` is a literal rather
-/// than prose, and unlike emphasis, removing it destroys the one thing the span was carrying.
-///
-/// # Why the pairing test
-///
-/// This used to replace unconditionally, which ate any line with an ODD number of markers:
-///
-/// | input | was | is |
-/// | --- | --- | --- |
-/// | `capacity is 2 ** 10 bytes` | `capacity is 2  10 bytes` | unchanged |
-/// | `**********` (a rule line) | (empty line) | unchanged |
-/// | `the separator is ***` | `the separator is *` | unchanged |
-/// | `GLOB is a__b` | `GLOB is ab` | unchanged |
-///
-/// The first turns a true statement false, and the second silently deletes a line that was
-/// carrying meaning. Both reach `fjo issue view` and `fjo release view`, on a TTY only.
-///
-/// The rule is `cmd/repo/view.rs::inline`'s, arrived at independently there and correct; this
-/// copy had drifted. It is a heuristic, not a parser, and it is still wrong for an even number
-/// of markers that were never emphasis — `if __name__ == "__main__":` renders as
-/// `if name == "main":` here and in `repo`'s copy alike. A real fix is a markdown parser, which
-/// is a larger decision than either renderer should make on its own.
-fn inline(line: &str) -> String {
-    let mut out = line.to_owned();
-    for marker in ["**", "__"] {
-        let n = out.matches(marker).count();
-        if n >= 2 && n.is_multiple_of(2) {
-            out = out.replace(marker, "");
-        }
-    }
-    out
 }
 
 // ------------------------------------------------------------------ sparse patch bodies
@@ -734,51 +436,28 @@ pub fn comment_id(comment: &Comment) -> CommentId {
 
 #[cfg(test)]
 mod tests {
-
-    /// Found by diffing this against `cmd/repo/view.rs::inline` on the same inputs, after the
-    /// two were noticed to disagree. Every row here was wrong before the pairing test.
-    #[test]
-    fn an_odd_run_of_markers_is_not_emphasis_and_must_survive() {
-        for line in [
-            "capacity is 2 ** 10 bytes",
-            "the separator is ***",
-            "**********",
-            "**Note: this is unclosed",
-            "GLOB is a__b",
-        ] {
-            assert_eq!(inline(line), line, "an odd run of markers was eaten: {line:?}");
-        }
-    }
-
-    /// The pairing test must not stop it doing its job.
-    #[test]
-    fn paired_emphasis_is_still_dropped_and_backticks_are_still_kept() {
-        assert_eq!(inline("a **bold** word"), "a bold word");
-        assert_eq!(inline("an __underlined__ word"), "an underlined word");
-        // A backtick is the only mark that survives, deliberately: without it `--json` reads
-        // as prose rather than as something to type.
-        assert_eq!(inline("pass `--json` to it"), "pass `--json` to it");
-        // Single markers were never touched, despite what the old doc comment claimed.
-        assert_eq!(inline("2 * 3 * 4"), "2 * 3 * 4");
-        assert_eq!(inline("snake_case_name"), "snake_case_name");
-    }
     use super::*;
 
     /// Bug this prevents: `issue view --web | cat` (and release's) starting a browser and
-    /// blocking until it exits, instead of printing the URL like every other `--web`. The
-    /// configured browser here is `false`, which fails if it is ever started.
+    /// blocking until it exits, instead of printing the URL like every other `--web`.
     #[test]
     fn web_in_a_pipe_prints_the_url_instead_of_starting_a_browser() {
-        let api =
-            crate::cmd::support::testing::api(Arc::new(crate::cmd::support::testing::transport()));
-        let out = Out::to_buffer(
-            &GlobalOpts::default(),
+        let api = crate::cmd::support::testing::api(std::sync::Arc::new(
+            crate::cmd::support::testing::transport(),
+        ));
+        let globals = GlobalOpts::default();
+        let buf = crate::output::capture::Buffer::default();
+        let cx = Cx::for_test(
+            api,
+            None,
+            Term::piped(),
+            &globals,
             forgejo_client::fields::FIELDS_ISSUE,
-            &Arc::new(Mutex::new(Vec::new())),
+            &buf,
         );
-        let mut cx = Cx::for_test(api, None, Term::piped(), out);
-        cx.browser = Some("false".to_owned());
-        cx.browse("https://git.example.org/o/r/issues/1").expect("printed, not opened");
+        cx.interact
+            .open(&support::WebUrl::from_server("https://git.example.org/o/r/issues/1"))
+            .expect("printed, not opened");
     }
 
     /// Bug this prevents: a sparse patch that serialises its unset fields. `{"state":""}` on
@@ -837,75 +516,5 @@ mod tests {
         })
         .unwrap();
         assert_eq!(one, r#"{"state":"closed"}"#);
-    }
-
-    #[test]
-    fn a_body_file_of_dash_reads_stdin() {
-        let flags = BodyFlags { body_file: Some("-"), ..BodyFlags::default() };
-        let mut stdin: &[u8] = b"from a pipe";
-        assert_eq!(flags.read(&mut stdin).unwrap().as_deref(), Some("from a pipe"));
-    }
-
-    #[test]
-    fn body_and_body_file_together_are_a_usage_error() {
-        let flags = BodyFlags { body: Some("x"), body_file: Some("y"), editor: false };
-        let e = flags.read(&mut io::empty()).unwrap_err();
-        assert_eq!(e.exit_code(), 2);
-    }
-
-    /// Bug this prevents: a label created with a three-digit colour (`-c f00`, which Forgejo
-    /// accepts) printed uncoloured, because only six digits were read.
-    #[test]
-    fn label_chips_are_painted_in_three_or_six_digit_colours_and_never_panic() {
-        let term = Term { color: true, ..Term::tty(80) };
-        let chip = |color: &str| {
-            let label = Label { name: "bug".into(), color: color.into(), ..Label::default() };
-            label_chip(&term, &label)
-        };
-        assert_eq!(chip("#e11d21"), "\x1b[38;2;225;29;33mbug\x1b[0m");
-        assert_eq!(chip("e11d21"), chip("#e11d21"));
-        assert_eq!(chip("f00"), "\x1b[38;2;255;0;0mbug\x1b[0m");
-        assert_eq!(chip("red"), "bug");
-        assert_eq!(chip(""), "bug");
-        assert_eq!(chip("#12345"), "bug");
-    }
-
-    /// A piped body must be byte-identical to what the server holds: a script doing
-    /// `fjo issue view 1 --json body --jq .body > file` and one doing `fjo issue view 1`
-    /// should not disagree about the text.
-    #[test]
-    fn markdown_is_untouched_when_output_is_not_a_terminal() {
-        let src = "# Title\n\n- one\n- two\n\n```rust\nfn main() {}\n```\n";
-        assert_eq!(markdown(&Term::piped(), src), src);
-        let rendered = markdown(&Term::tty(80), src);
-        assert!(rendered.contains("Title"), "{rendered}");
-        assert!(rendered.contains("• one"), "{rendered}");
-        assert!(!rendered.contains("```"), "{rendered}");
-    }
-
-    #[test]
-    fn timeago_and_date_report_an_unset_timestamp_as_a_dash() {
-        assert_eq!(timeago(None), "—");
-        assert_eq!(timeago(Some(Timestamp::default())), "—");
-        assert_eq!(date(None), "—");
-    }
-
-    /// Bug this prevents: a column and `--template '{{timeago .updated_at}}'` printing
-    /// different words for the same field of the same response.
-    ///
-    /// This file used to carry its own buckets, and they drifted exactly as the doc comment
-    /// predicted: `about 3 minutes ago` against `3 minutes ago`, `just now` against `less than
-    /// a minute ago`, and no future case at all, so a server clock a minute ahead rendered as
-    /// `just now` here and `in 1 minute` there. The two agreed only on the hour buckets — which
-    /// is the single range the `issue` snapshots happen to exercise, which is why nothing caught
-    /// it. The offsets below are chosen to sit in the ranges those snapshots do not reach.
-    #[test]
-    fn the_column_and_the_template_helper_render_the_same_words() {
-        for offset_secs in [0_i64, 30, 60, 180, 2_700, 5_400, 90_000, 3_000_000, -60, -3_600] {
-            let then = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(offset_secs);
-            let column = timeago(Some(Timestamp::from_jiff(then)));
-            let template = crate::output::template::funcs::timeago(&then.to_string());
-            assert_eq!(column, template, "offset {offset_secs}s");
-        }
     }
 }

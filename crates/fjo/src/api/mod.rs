@@ -273,7 +273,7 @@ fn write_response(
                 body_excerpt: String::from_utf8_lossy(&resp.body).chars().take(400).collect(),
             })
         })?;
-        pipeline.render(value, rt.term(), &mut out)?;
+        pipeline.render(value, &dest.drawn_for(rt.term()), &mut out)?;
         return Ok(());
     }
 
@@ -332,19 +332,19 @@ async fn paginated(
     // CSV is one table, so every page's items go under one header — with or without
     // `--slurp`, whose array-of-pages shape has no CSV form.
     if pipeline.encoding == output::Encoding::Csv {
-        pipeline.render(paginate::flatten(walked.pages), rt.term(), &mut out)?;
+        pipeline.render(paginate::flatten(walked.pages), &dest.drawn_for(rt.term()), &mut out)?;
         return Ok(());
     }
     if args.slurp {
         // One document: an array whose elements are the pages. `gh --slurp` does the same, and
         // it is the shape that survives `--jq 'add'`.
-        pipeline.render(Value::Array(walked.pages), rt.term(), &mut out)?;
+        pipeline.render(Value::Array(walked.pages), &dest.drawn_for(rt.term()), &mut out)?;
         return Ok(());
     }
     // One document per page, matching `gh --paginate`. The pipeline is reused, not rebuilt, so
     // a `--jq` expression is compiled once for a hundred pages.
     for page in walked.pages {
-        pipeline.render(page, rt.term(), &mut out)?;
+        pipeline.render(page, &dest.drawn_for(rt.term()), &mut out)?;
     }
     Ok(())
 }
