@@ -476,13 +476,17 @@ pub fn is_sensitive_query(name: &str, value: &str) -> bool {
 /// The auth *scheme* is preserved (`token <redacted>`, `Basic <redacted>`) because it is
 /// diagnostically load-bearing and not itself a secret: the single most common auth bug
 /// against this API is sending a bare token with no `token ` prefix, and a log line that says
-/// `Authorization: <redacted>` cannot tell you whether that happened.
+/// `Authorization: <redacted>` cannot tell you whether that happened. Only the two headers that
+/// have one keep it: what precedes the first space of a cookie is the cookie.
 pub fn header_value<'a>(name: &str, value: &'a str) -> Cow<'a, str> {
     if !is_sensitive_header(name) {
         return Cow::Borrowed(value);
     }
+    let has_scheme = name.to_ascii_lowercase().ends_with("authorization");
     match value.split_once(' ') {
-        Some((scheme, _)) if !scheme.is_empty() => Cow::Owned(format!("{scheme} {MASK}")),
+        Some((scheme, _)) if has_scheme && !scheme.is_empty() => {
+            Cow::Owned(format!("{scheme} {MASK}"))
+        }
         _ => Cow::Borrowed(MASK),
     }
 }
@@ -1003,6 +1007,15 @@ mod tests {
         assert_eq!(header_value("AUTHORIZATION", "Basic Zm9vOmJhcg=="), "Basic <redacted>");
         assert_eq!(header_value("X-Forgejo-OTP", "123456"), MASK);
         assert_eq!(header_value("SUDO", "root"), MASK);
+    }
+
+    /// Bug this prevents: `fjo api -i` and `--debug` printing a session, taken for the scheme of
+    /// a credential because a space follows it.
+    #[test]
+    fn a_cookie_is_masked_whole() {
+        assert_eq!(header_value("Set-Cookie", "session=s3cret; Path=/; HttpOnly"), MASK);
+        assert_eq!(header_value("Cookie", "session=s3cret; persistent=s3cret"), MASK);
+        assert_eq!(header_value("Proxy-Authorization", "Basic Zm9v"), "Basic <redacted>");
     }
 
     #[test]

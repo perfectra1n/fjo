@@ -347,11 +347,7 @@ fn write_response(
 ) -> Result<()> {
     let mut out = crate::cmd::support::Sink::new(globals);
     if args.include {
-        writeln!(out, "HTTP/1.1 {}", resp.status)?;
-        for (name, value) in &resp.headers {
-            writeln!(out, "{name}: {}", value.to_str().unwrap_or("<binary>"))?;
-        }
-        writeln!(out)?;
+        write_head(resp, &mut out)?;
     }
 
     let looks_json = resp
@@ -382,6 +378,16 @@ fn write_response(
     Ok(out.flush()?)
 }
 
+/// The status line and headers for `-i`, with a session the server just issued masked as
+/// `fjo api -i` masks it: the output is made to be pasted into a bug report.
+fn write_head(resp: &WebResponse, out: &mut impl Write) -> Result<()> {
+    writeln!(out, "HTTP/1.1 {}", resp.status)?;
+    for (name, value) in forgejo_core::http::redact::header_map(&resp.headers) {
+        writeln!(out, "{name}: {value}")?;
+    }
+    Ok(writeln!(out)?)
+}
+
 /// Turn a non-success status into a failure, the way `fjo api` does.
 ///
 /// Without this `fjo web` exits 0 on a 404 or a 403, so a script cannot tell a refused write
@@ -408,6 +414,27 @@ fn usage(msg: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `fjo web -i` printing the session cookie a page just issued into a
+    /// terminal, a log or a bug report.
+    #[test]
+    fn a_session_in_the_response_head_is_masked() {
+        let mut resp = WebResponse {
+            status: "200".parse().unwrap(),
+            headers: Default::default(),
+            body: Default::default(),
+        };
+        for cookie in ["session=s3cret; Path=/; HttpOnly", "persistent=s3cret"] {
+            resp.headers.append("set-cookie", cookie.parse().unwrap());
+        }
+        resp.headers.insert("content-type", "text/html".parse().unwrap());
+        let mut out = Vec::new();
+        write_head(&resp, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(!out.contains("s3cret"), "{out}");
+        assert_eq!(out.matches("set-cookie: ").count(), 2, "{out}");
+        assert!(out.contains("content-type: text/html\n"), "{out}");
+    }
 
     fn args(target: &[&str]) -> WebArgs {
         WebArgs {
