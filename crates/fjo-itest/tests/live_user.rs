@@ -351,8 +351,23 @@ fn an_ssh_key_added_by_fjo_appears_in_both_listings_and_is_gone_after_delete() {
     let path = scratch.file("added.pub", &pubkey);
     let title = format!("live-user-{}", std::process::id());
 
-    let created =
-        inst.fjo(["user", "ssh-key", "add", &path, "--title", &title, "--json", "id,key"]);
+    // Since 17.0.4 this route refuses every token, because a key is a way around a token's limits.
+    // fjo then wants the account's password; with none to be had it says so instead of blaming a
+    // token that is fine.
+    let add = ["user", "ssh-key", "add", &path, "--title", &title, "--json", "id,key"];
+    inst.fjo(add)
+        .assert_code(2, "fjo user ssh-key add with a token and no password")
+        .assert_says("a token is refused there by design");
+    // The key itself on stdin leaves nowhere to pipe a password.
+    fjo_stdin(inst, &pubkey, ["user", "ssh-key", "add", "-"])
+        .assert_code(2, "fjo user ssh-key add with the key on stdin")
+        .assert_says("pass the key as a file");
+    // A token that really is bad is still reported as one, without asking for anything.
+    inst.fjo_as("0123456789abcdef0123456789abcdef01234567", add)
+        .assert_code(4, "fjo user ssh-key add with a bad token")
+        .assert_says("refused your token");
+
+    let created = fjo_stdin(inst, inst.web_password().unwrap_or_default(), add);
     created.assert_ok("fjo user ssh-key add");
     let id = created.json()["id"].as_i64().expect("the server assigned the key an id");
 
