@@ -171,9 +171,21 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let term = Term::detect();
     let tls = crate::runtime::tls_policy(globals);
 
+    // Resolved first because that is what makes a host only the environment names (a job's
+    // instance, `FORGEJO_HOST`) a known one, listed like the rest. No default host is no error.
+    let default = crate::runtime::resolve_host(None, &mut setup.hosts, common::env()).ok();
     let selected: Vec<HostKey> = match globals.host.as_deref() {
-        Some(h) => vec![setup.hosts.resolve_host(Some(h), common::env())?],
+        Some(h) => vec![crate::runtime::resolve_host(Some(h), &mut setup.hosts, common::env())?],
         None => setup.hosts.keys(),
+    };
+    let which = Which {
+        login: globals.login.as_deref(),
+        default,
+        // A job's token goes to its own instance and nowhere else, unless asked.
+        token_only_for: match globals.host {
+            Some(_) => None,
+            None => crate::runtime::job_host(&mut setup.hosts, common::env()),
+        },
     };
     let mut out = support::writer(globals)?;
 
@@ -194,7 +206,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     // order-sensitive, and neither touches the network, so there is nothing here to overlap.
     let mut pending: Vec<Pending> = Vec::new();
     for key in &selected {
-        pending.extend(plan_host(&mut setup, key, globals.login.as_deref(), tls));
+        pending.extend(plan_host(&mut setup, key, &which, tls));
     }
 
     // Phase 2, concurrent. This is the only part that talks to a server, and it is the one loop in
@@ -214,9 +226,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
 
     // Records which credential store answered, so the next invocation does not repeat a D-Bus
     // round trip that will not work. Failing the command over it would be absurd.
-    if let Err(e) = setup.hosts.save_if_dirty() {
-        common::warn(&e.kind);
-    }
+    crate::runtime::remember_store(&mut setup.hosts);
 
     if machine.is_explicit() {
         let payload = Value::Array(rows.iter().map(Row::to_json).collect());
@@ -303,9 +313,13 @@ async fn check_all(pending: Vec<Pending>) -> Vec<Row> {
                 web,
                 check,
             } = p;
-            let outcome = match check {
-                Ok(client) => common::whoami(&client).await.map(|u| u.is_admin),
-                Err(e) => Err(e),
+            let (login, outcome) = match check {
+                Ok(client) => match common::whoami(&client).await {
+                    // With no login recorded, the server says whose token it is.
+                    Ok(u) => (if login.is_empty() { u.login } else { login }, Ok(u.is_admin)),
+                    Err(e) => (login, Err(e)),
+                },
+                Err(e) => (login, Err(e)),
             };
             Row {
                 host,
@@ -327,27 +341,54 @@ async fn check_all(pending: Vec<Pending>) -> Vec<Row> {
         .await
 }
 
+/// What [`plan_host`] needs to know beyond the host it plans.
+struct Which<'a> {
+    /// `--login`: only this one.
+    login: Option<&'a str>,
+    /// The host a command with no `--host` would use.
+    default: Option<HostKey>,
+    /// The only host the environment's token may be sent to, when there is such a limit.
+    token_only_for: Option<HostKey>,
+}
+
 /// Every login on one host, resolved down to "which client would check this row".
 ///
 /// Synchronous on purpose — see the phase-1 comment in [`run`]. The network call this used to make
 /// inline is now the `check` field, handed to [`check_all`].
-fn plan_host(setup: &mut Setup, key: &HostKey, only: Option<&str>, tls: TlsPolicy) -> Vec<Pending> {
+fn plan_host(setup: &mut Setup, key: &HostKey, which: &Which<'_>, tls: TlsPolicy) -> Vec<Pending> {
+    let only = which.login;
     let Some(entry) = setup.hosts.get(key) else { return Vec::new() };
     let url = entry.url.clone();
     let active_login = entry.active_login.clone();
-    let active_host = setup.hosts.active() == Some(key);
-    let logins: Vec<(String, Vec<String>)> = entry
+    let active_host = which.default.as_ref() == Some(key);
+    let mut logins: Vec<(Option<String>, Vec<String>)> = entry
         .logins
         .iter()
         .filter(|l| only.is_none_or(|u| u == l.user))
-        .map(|l| (l.user.clone(), l.scopes.iter().map(ToString::to_string).collect()))
+        .map(|l| (Some(l.user.clone()), l.scopes.iter().map(ToString::to_string).collect()))
         .collect();
+    // A host with no login recorded may still be usable, with a token from the environment.
+    if entry.logins.is_empty() && only.is_none() {
+        logins.push((None, Vec::new()));
+    }
 
     let mut rows = Vec::new();
     for (login, scopes) in logins {
         let mut creds = setup.credentials(Some(key));
         let store = creds.effective_store(&setup.hosts, key);
-        let token = creds.token(&mut setup.hosts, key, &login);
+        let token = crate::runtime::read_token(
+            &mut creds,
+            &mut setup.hosts,
+            key,
+            login.as_deref(),
+            common::env(),
+        )
+        .map(|token| {
+            token.filter(|t| {
+                let from_env = matches!(t.source(), TokenSource::Env { .. });
+                !(from_env && which.token_only_for.as_ref().is_some_and(|only| only != key))
+            })
+        });
         for kind in creds.take_warnings() {
             common::warn(&kind);
         }
@@ -356,7 +397,12 @@ fn plan_host(setup: &mut Setup, key: &HostKey, only: Option<&str>, tls: TlsPolic
         // field's comment on `Pending`.
         let mut web_creds = setup.credentials(Some(key));
         let web = web_creds
-            .secret(&mut setup.hosts, key, &login, forgejo_core::config::Slot::Web)
+            .secret(
+                &mut setup.hosts,
+                key,
+                login.as_deref().unwrap_or_default(),
+                forgejo_core::config::Slot::Web,
+            )
             .ok()
             .flatten()
             .and_then(|t| {
@@ -395,8 +441,9 @@ fn plan_host(setup: &mut Setup, key: &HostKey, only: Option<&str>, tls: TlsPolic
         rows.push(Pending {
             host: key.clone(),
             url: url.clone(),
-            login: login.clone(),
-            active: active_login.as_deref() == Some(login.as_str()),
+            // With no login recorded, the one account the token is for is the active one.
+            active: active_login == login,
+            login: login.unwrap_or_default(),
             active_host,
             store,
             source,
@@ -455,8 +502,12 @@ fn write_human(rows: &[Row], term: &Term, out: &mut dyn Write) -> std::io::Resul
             Err(e) => {
                 writeln!(
                     out,
-                    "  {bad_mark} Failed to log in to {} account {}",
-                    row.host, row.login
+                    "  {bad_mark} Failed to log in to {}{}",
+                    row.host,
+                    match row.login.as_str() {
+                        "" => String::new(),
+                        login => format!(" account {login}"),
+                    }
                 )?;
                 writeln!(out, "  - Reason: {}", render::headline(&e.kind))?;
             }

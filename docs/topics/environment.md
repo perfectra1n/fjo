@@ -32,8 +32,38 @@ Every global flag works with every command, before or after the command name:
 
 `--dry-run` sends the requests that only read and stops at the first one that would
 change something, printing it instead (see `fjo help formatting`). An expiring OAuth
-token is still refreshed, and a lapsed web session still signed in, because the dry
-run's own reads need them; nothing else is sent.
+token is still refreshed (and saved), and a lapsed web session still signed in, because
+the dry run's own reads need them; nothing else is sent, or written to fjo's files.
+
+`--no-input`, `FJO_PROMPT_DISABLED`, `prompt = "disabled"` in config.toml and `--dry-run`
+also stop git from asking for a password or a passphrase: a clone or a push that would
+have asked fails instead. Credential helpers still answer, fjo's own included. ssh is
+told to use its batch mode unless you chose the ssh command yourself (`GIT_SSH_COMMAND`,
+`GIT_SSH` or `core.sshCommand`). `fjo auth login --web` needs a person at the browser,
+so `--no-input` refuses it.
+
+## Which instance a command talks to
+
+The first of these that says:
+
+1. `--host`, then `FJO_HOST`, then `FORGEJO_HOST`.
+2. The host in `-R host/owner/name`, or in `FJO_REPO` or `FORGEJO_REPO`.
+3. In a Forgejo Actions job (`FORGEJO_ACTIONS=true`) with the token in the environment:
+   `FORGEJO_SERVER_URL`, the instance the job runs on. The job's token is for that
+   instance only, so in a checkout whose remote is another instance fjo knows, fjo stops
+   and asks for `--host` rather than send the token there.
+4. The checkout's remote, if it is on a host in hosts.toml.
+5. hosts.toml: the active host, or the only one.
+6. `FJ_FALLBACK_HOST`, then a job's `FORGEJO_SERVER_URL`.
+
+A host that is not in hosts.toml is used only with a token in the environment, and is
+never saved. That goes for the last two variables as well: with no token and no such
+host in hosts.toml they are passed over. A value that is not a host is passed over with
+a warning.
+
+A token in the environment does not say which instance it is for. `fjo auth
+git-credential`, which git asks about every remote it meets, gives it only to the host
+the environment names: steps 1, 3 and 6, and never a host taken from hosts.toml.
 
 ## Environment variables
 
@@ -47,13 +77,13 @@ Two kinds of variable are the exception, because for them empty is an answer:
   is consulted. An empty `LESS` (or `LV`) is a choice of no options, and is kept rather
   than replaced with fjo's `FRX`.
 
-    FJO_HOST, FORGEJO_HOST   the instance, overriding the checkout and hosts.toml
-    FJ_FALLBACK_HOST         a last resort: the instance when no flag, FJO_HOST/FORGEJO_HOST,
-                             checkout remote or hosts.toml entry names one (the `fj` client
-                             reads it too)
-    FORGEJO_SERVER_URL       the same last resort after FJ_FALLBACK_HOST, inside Forgejo
-                             Actions (FORGEJO_ACTIONS=true) only: the instance the job runs on
-    FJO_TOKEN, FORGEJO_TOKEN an access token, used instead of stored credentials
+    FJO_HOST, FORGEJO_HOST   the instance, overriding the checkout and hosts.toml; see
+                             "Which instance a command talks to" above
+    FJ_FALLBACK_HOST         a last resort: the instance when nothing else names one; it needs
+                             a token (the `fj` client reads it too)
+    FORGEJO_SERVER_URL       inside Forgejo Actions (FORGEJO_ACTIONS=true) only: the instance
+                             the job runs on, and where the job's token goes
+    FJO_TOKEN, FORGEJO_TOKEN an access token, used when none is stored for the account
     FJO_USER, FORGEJO_USER   the account, like --login
     FJO_REPO, FORGEJO_REPO   the repository, like --repo
     FJO_CONFIG_DIR           where config.toml and hosts.toml live
@@ -61,7 +91,7 @@ Two kinds of variable are the exception, because for them empty is an answer:
     FJO_WEB_SESSION          a web session exported with `fjo auth export --web`, for CI
     FJO_EDITOR               the editor, overriding everything below
     FJO_PAGER                the pager, overriding PAGER and config.toml; empty: no pager
-    FJO_PROMPT_DISABLED      switch: never prompt, like --no-input
+    FJO_PROMPT_DISABLED      switch: never prompt
     FJO_FORCE_TTY            format for a terminal even when piped; a number sets the width
     FJO_ERROR_FORMAT         how failures are reported on stderr: text or json
     FJO_NO_COMPAT_NOTES      switch: hide notes about values newer than this build

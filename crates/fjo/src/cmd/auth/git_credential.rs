@@ -26,6 +26,7 @@ use clap::Args as ClapArgs;
 use forgejo_core::ErrorKind;
 use forgejo_core::Result;
 use forgejo_core::config::HostKey;
+use forgejo_core::error::TokenSource;
 use forgejo_core::http::TlsPolicy;
 
 use super::common::{self, Setup};
@@ -105,6 +106,24 @@ fn read_request(input: &mut dyn BufRead) -> Result<Request> {
     Ok(out)
 }
 
+/// Whether `key` may be given a token from the environment.
+///
+/// Such a token names no host, and git asks this helper about whatever a remote or a submodule
+/// points at, so it goes to exactly one: the host the environment itself names
+/// ([`crate::runtime::environment_host`]) — `FORGEJO_HOST`, a job's own instance, or a last-resort
+/// variable. Not to the active host in `hosts.toml` either: nothing says the token is for it.
+/// And only by the scheme that host is configured with, so a `http://` remote cannot have it
+/// sent in the clear.
+fn env_token_allowed(
+    key: &HostKey,
+    env_host: Option<&HostKey>,
+    url: &str,
+    request: &Request,
+) -> bool {
+    let scheme = url.split_once("://").map(|(scheme, _)| scheme);
+    env_host == Some(key) && request.get("protocol").is_none_or(|asked| Some(asked) == scheme)
+}
+
 /// The credential for the host git is asking about, or `None`.
 ///
 /// Longest-prefix matching through [`forgejo_core::config::Hosts::match_prefix`] rather than a
@@ -131,6 +150,8 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     let host = request.get("host")?;
     let path = request.get("path").unwrap_or("");
     let mut setup = Setup::load().ok()?;
+    // First, because it is what makes a host only the environment names a known one.
+    let env_host = crate::runtime::environment_host(&mut setup.hosts, common::env());
 
     let key = match setup.hosts.match_prefix(host, path) {
         Some((entry, _)) => entry.name.clone(),
@@ -141,9 +162,26 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     };
     let url = setup.hosts.get(&key).map(|e| e.url.clone())?;
 
-    let login = setup.hosts.resolve_login(&key, globals.login.as_deref()).ok()?;
+    let login = setup.login(&key, globals.login.as_deref()).ok()?;
     let mut creds = setup.credentials(Some(&key));
-    let token = creds.token(&mut setup.hosts, &key, &login).ok()??;
+    let token = crate::runtime::read_token(
+        &mut creds,
+        &mut setup.hosts,
+        &key,
+        login.as_deref(),
+        common::env(),
+    )
+    .ok()??;
+    if matches!(token.source(), TokenSource::Env { .. })
+        && !env_token_allowed(&key, env_host.as_ref(), &url, request)
+    {
+        return None;
+    }
+    // Forgejo identifies a token by itself and ignores the name beside it, but git insists on
+    // one: whatever it already has, or a placeholder.
+    let login = login
+        .or_else(|| request.get("username").map(str::to_owned))
+        .unwrap_or_else(|| "fjo".to_owned());
     let credential = common::Credential::new(token);
 
     // Renew before answering, if it is an OAuth session that is about to lapse. A failure is a

@@ -23,6 +23,9 @@ pub struct Args {}
 const LONG_HELP: &str = "\
 Print the token for a host. Treat this output as a secret.
 
+Prints the token a command would use: the stored one, or the one in FJO_TOKEN or
+FORGEJO_TOKEN when nothing is stored for the host.
+
 On a terminal, a warning is printed first because the token may remain in scrollback
 or recordings. Piped output has no trailing newline.
 
@@ -32,16 +35,20 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let mut setup = Setup::load()?;
     let key =
         crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
-    let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
+    let login = setup.login(&key, globals.login.as_deref())?;
 
     let mut creds = setup.credentials(Some(&key));
-    let token = creds.token(&mut setup.hosts, &key, &login)?;
+    let token = crate::runtime::read_token(
+        &mut creds,
+        &mut setup.hosts,
+        &key,
+        login.as_deref(),
+        common::env(),
+    )?;
     for kind in creds.take_warnings() {
         common::warn(&kind);
     }
-    if let Err(e) = setup.hosts.save_if_dirty() {
-        common::warn(&e.kind);
-    }
+    crate::runtime::remember_store(&mut setup.hosts);
 
     let Some(token) = token else {
         return Err(Error::new(ErrorKind::NotAuthenticated { host: key.to_string() }));

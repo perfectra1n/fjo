@@ -305,6 +305,10 @@ pub struct HostEntry {
     /// this host's scalar keys; TOML has no way to express a value after a sub-table.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logins: Vec<Login>,
+    /// Adopted from the environment for this invocation ([`Hosts::adopt_env_host`]): never
+    /// written to disk, whatever else makes `hosts.toml` worth saving.
+    #[serde(skip)]
+    adopted: bool,
 }
 
 impl HostEntry {
@@ -314,7 +318,14 @@ impl HostEntry {
         let name = HostKey::parse(input)?;
         let scheme = scheme_for(input, &name);
         let url = format!("{scheme}://{name}");
-        Ok(Self { name, url, active_login: None, credential_store: None, logins: Vec::new() })
+        Ok(Self {
+            name,
+            url,
+            active_login: None,
+            credential_store: None,
+            logins: Vec::new(),
+            adopted: false,
+        })
     }
 
     /// The REST base, e.g. `https://example.org/forgejo/api/v1`.
@@ -360,8 +371,20 @@ fn scheme_for(input: &str, key: &HostKey) -> &'static str {
 struct HostsFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active: Option<HostKey>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "none_kept", serialize_with = "kept_hosts")]
     hosts: Vec<HostEntry>,
+}
+
+fn none_kept(hosts: &[HostEntry]) -> bool {
+    hosts.iter().all(|h| h.adopted)
+}
+
+/// Every host but those adopted from the environment.
+fn kept_hosts<S: serde::Serializer>(
+    hosts: &[HostEntry],
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    s.collect_seq(hosts.iter().filter(|h| !h.adopted))
 }
 
 /// The parsed `hosts.toml`, plus the warnings gathered while loading it.
@@ -505,6 +528,7 @@ impl Hosts {
             self.data.active = Some(name.clone());
         }
         let pos = self.data.hosts.iter().position(|h| h.name == name).expect("just inserted");
+        self.data.hosts[pos].adopted = false;
         Ok(&mut self.data.hosts[pos])
     }
 
@@ -734,8 +758,9 @@ impl Hosts {
     /// - **A token must already be in the environment.** Adopting a host we have no credential
     ///   for would only convert a clear "not one of your configured hosts" into a confusing
     ///   401 later.
-    /// - **The entry is never persisted.** `dirty` is left untouched, so a one-off `--host`
-    ///   cannot silently accumulate junk in the user's `hosts.toml`.
+    /// - **The entry is never persisted.** It is marked adopted, and a save made for any other
+    ///   reason leaves it out, so a one-off `--host` cannot silently accumulate junk in the
+    ///   user's `hosts.toml`.
     pub fn adopt_env_host(&mut self, flag: Option<&str>, env: &dyn Env) -> Result<Option<HostKey>> {
         let Some(given) = flag
             .map(str::to_owned)
@@ -759,6 +784,7 @@ impl Hosts {
         // The login is unknown until we ask the API; the token carries its own identity.
         entry.active_login = None;
         entry.credential_store = Some(CredentialStore::Env);
+        entry.adopted = true;
         self.data.hosts.push(entry);
         // Deliberately NOT setting `dirty`: ephemeral means ephemeral.
         Ok(Some(key))
@@ -1038,6 +1064,17 @@ mod tests {
         h.save_if_dirty().unwrap();
 
         assert!(!path.exists(), "an ephemeral host must not create hosts.toml");
+
+        // Bug this prevents: the adopted host written out with the first save anything else
+        // caused — another host's cached credential store, say.
+        h.add_host("codeberg.org").unwrap();
+        h.save_if_dirty().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("codeberg.org") && !text.contains("git.example.org"), "{text}");
+        // Logging in to it is a different matter.
+        h.add_host("git.example.org").unwrap();
+        h.save_if_dirty().unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("git.example.org"));
     }
 
     #[test]

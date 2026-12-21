@@ -176,7 +176,7 @@ And several groups have no GitHub counterpart to copy from, so their shape is `f
 - **`--csv FIELDS`** writes the `--json` fields as CSV.
 - **`--no-input`** never prompts and never opens an editor; a missing value is a usage error naming its flag. `FJO_PROMPT_DISABLED` does the same from the environment.
 - **`--cwd DIR`** runs git in DIR: the checkout is found there, and a path that names a checkout (the directory `repo clone` or `repo fork --clone` clones into, `pr checkout --worktree`, `repo create --source`) is relative to it. Files a command reads or writes (`-F file`, `--output`) stay relative to the shell's directory.
-- **`FJO_ERROR_FORMAT=json`** reports a failure as one line of JSON on stderr. `FJ_FALLBACK_HOST` (which the `fj` client reads too), and inside Forgejo Actions `FORGEJO_SERVER_URL`, name the instance as a last resort, when nothing else does: `FJO_HOST`/`FORGEJO_HOST`, the checkout's remote and `hosts.toml` all win over them. See `fjo help environment`.
+- **`FJO_ERROR_FORMAT=json`** reports a failure as one line of JSON on stderr. `FJ_FALLBACK_HOST` (which the `fj` client reads too) names the instance as a last resort, and inside a Forgejo Actions job `FORGEJO_SERVER_URL` is where the job's token goes. See "Which instance a command talks to" in `fjo help environment` for the whole order.
 
 ## 10. The editor follows git's order, `core.editor` included
 

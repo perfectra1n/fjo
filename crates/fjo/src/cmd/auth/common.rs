@@ -53,6 +53,16 @@ impl Setup {
         Ok(Self { config, hosts })
     }
 
+    /// The login to act as on `host`, or `None` when none is recorded there: a host adopted from
+    /// the environment has only a token, which carries its own identity. A login asked for by
+    /// name has to exist.
+    pub fn login(&self, host: &HostKey, asked: Option<&str>) -> Result<Option<String>> {
+        match asked {
+            Some(_) => self.hosts.resolve_login(host, asked).map(Some),
+            None => Ok(self.hosts.resolve_login(host, None).ok()),
+        }
+    }
+
     /// A fresh [`Credentials`] honouring the stored `credential_store` preference for `host`.
     pub fn credentials(&self, host: Option<&HostKey>) -> Credentials<'static> {
         Credentials::new(env())

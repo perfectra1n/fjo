@@ -90,7 +90,7 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
     // and a dry run of one operation promises to send and write nothing. Where the request
     // would go is worked out from the configuration and the checkout alone.
     if let Some(dry_run) = crate::session::dry_run() {
-        let place = crate::runtime::Located::find(globals, needs_context(op));
+        let place = crate::runtime::Located::find(globals, needs_context(op))?;
         let plan = fjo_raw::bind(op, m, place.repo.as_ref(), &mut std::io::stdin())?;
         dry_run.log().withhold(plan.withheld(place.api_base.as_deref().unwrap_or("")));
         return Ok(());

@@ -5,27 +5,56 @@
 //! never says anything more.
 //!
 //! `FJ_FALLBACK_HOST` and, inside Forgejo Actions, `FORGEJO_SERVER_URL` name an instance, but not
-//! the way `FORGEJO_HOST` does: that one outranks the checkout and `hosts.toml`, and these two
-//! must not. They are a last resort, read by [`fallback_host`] only when nothing else names a
-//! host.
+//! the way `FORGEJO_HOST` does: that one outranks the checkout and `hosts.toml`. What each may do
+//! is decided in [`crate::runtime`]; this module only says what the environment holds.
 
 use forgejo_core::config::{Env, Presence, SystemEnv};
 
 /// The real environment. What every part of fjo reads.
 pub static PROCESS: SystemEnv = SystemEnv;
 
-/// The instance to use when the flags, `FJO_HOST`/`FORGEJO_HOST`, the checkout's remote and
-/// `hosts.toml` all named none: `FJ_FALLBACK_HOST` (what the `fj` client reads for the same
-/// purpose), then — only inside Forgejo Actions (`FORGEJO_ACTIONS=true`) — `FORGEJO_SERVER_URL`,
-/// which the runner sets to the instance the job runs on. With the job's `FORGEJO_TOKEN` that is
-/// a complete configuration, so `fjo` works in a workflow step with no setup. Outside Actions
-/// `FORGEJO_SERVER_URL` is ignored: it is too generic a name to trust on a developer machine.
-pub fn fallback_host(env: &dyn Env) -> Option<String> {
-    env.get("FJ_FALLBACK_HOST").or_else(|| {
-        (env.get("FORGEJO_ACTIONS").as_deref() == Some("true"))
-            .then(|| env.get("FORGEJO_SERVER_URL"))
-            .flatten()
-    })
+/// The instance the Forgejo Actions job this process is part of runs on: `FORGEJO_SERVER_URL`,
+/// which the runner sets, and only when `FORGEJO_ACTIONS=true`. Outside Actions the name is too
+/// generic to trust on a developer machine.
+pub fn actions_server(env: &dyn Env) -> Option<String> {
+    (env.get("FORGEJO_ACTIONS").as_deref() == Some("true"))
+        .then(|| env.get("FORGEJO_SERVER_URL"))
+        .flatten()
+        .and_then(|url| usable_host("FORGEJO_SERVER_URL", url))
+}
+
+/// The instances to try, in order, when the flags, `FJO_HOST`/`FORGEJO_HOST`, the checkout's
+/// remote and `hosts.toml` all named none: `FJ_FALLBACK_HOST` (what the `fj` client reads for the
+/// same purpose), then [`actions_server`].
+pub fn fallback_hosts(env: &dyn Env) -> Vec<String> {
+    let fallback =
+        env.get("FJ_FALLBACK_HOST").and_then(|given| usable_host("FJ_FALLBACK_HOST", given));
+    fallback.into_iter().chain(actions_server(env)).collect()
+}
+
+/// `given`, or a warning (once per process and variable) and nothing when it names no host: a
+/// typo in a last resort must not hide the next one, and must not pass unnoticed either.
+fn usable_host(var: &'static str, given: String) -> Option<String> {
+    use std::sync::Mutex;
+    static WARNED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    match forgejo_core::config::HostKey::parse(&given) {
+        Ok(_) => Some(given),
+        Err(e) => {
+            let first = WARNED.lock().is_ok_and(|mut warned| {
+                let new = !warned.contains(&var);
+                if new {
+                    warned.push(var);
+                }
+                new
+            });
+            if first {
+                let why = forgejo_core::error::render::headline(e.kind());
+                let kind = forgejo_core::ErrorKind::Usage(format!("ignoring {var}: {why}"));
+                crate::exit::warn(&kind, crate::exit::color());
+            }
+            None
+        }
+    }
 }
 
 /// One value from the real environment. **An empty variable counts as unset.**
@@ -69,17 +98,22 @@ mod tests {
     }
 
     #[test]
-    fn the_fallback_host_is_fjs_then_the_actions_server() {
+    fn the_fallbacks_are_fjs_then_the_actions_server() {
         let actions = MapEnv::new()
             .with("FORGEJO_ACTIONS", "true")
             .with("FORGEJO_SERVER_URL", "https://ci.example");
-        assert_eq!(fallback_host(&actions).as_deref(), Some("https://ci.example"));
+        assert_eq!(fallback_hosts(&actions), ["https://ci.example"]);
 
         let both = actions.with("FJ_FALLBACK_HOST", "https://i.example");
-        assert_eq!(fallback_host(&both).as_deref(), Some("https://i.example"));
+        assert_eq!(fallback_hosts(&both), ["https://i.example", "https://ci.example"]);
+
+        // Bug this prevents: a typo in FJ_FALLBACK_HOST ending the search, so a job that would
+        // have worked with the variable unset says no host is set up.
+        let typo = both.with("FJ_FALLBACK_HOST", "https://");
+        assert_eq!(fallback_hosts(&typo), ["https://ci.example"]);
 
         // Outside Actions the name is too generic to trust.
         let laptop = MapEnv::new().with("FORGEJO_SERVER_URL", "https://ci.example");
-        assert_eq!(fallback_host(&laptop), None);
+        assert!(fallback_hosts(&laptop).is_empty());
     }
 }

@@ -257,25 +257,22 @@ fn the_last_resort_variables_select_the_host() {
         }
         c.args(["api", "version"]).assert().code(6).stderr(contains("127.0.0.1"));
     }
-    // The other direction: they are a last resort, so a host hosts.toml already names wins
-    // over them, where FORGEJO_HOST would win over hosts.toml.
+    // The other direction: FJ_FALLBACK_HOST is a last resort, so a host hosts.toml already names
+    // wins over it, where FORGEJO_HOST would win over hosts.toml. (A job's own instance is no
+    // last resort for the job's token: see `a_jobs_token_stays_on_the_jobs_instance`.)
     std::fs::write(
         dir.path().join("hosts.toml"),
         "active = \"127.0.0.2:9\"\n\n[[hosts]]\nname = \"127.0.0.2:9\"\nurl = \"http://127.0.0.2:9\"\n",
     )
     .expect("write hosts.toml");
-    for (var, actions) in [("FJ_FALLBACK_HOST", false), ("FORGEJO_SERVER_URL", true)] {
-        let mut c = cmd(dir.path());
-        c.env(var, NOWHERE).env("FORGEJO_TOKEN", "t");
-        if actions {
-            c.env("FORGEJO_ACTIONS", "true");
-        }
-        c.args(["api", "version"])
-            .assert()
-            .code(6)
-            .stderr(contains("127.0.0.2"))
-            .stderr(contains("127.0.0.1").not());
-    }
+    cmd(dir.path())
+        .env("FJ_FALLBACK_HOST", NOWHERE)
+        .env("FORGEJO_TOKEN", "t")
+        .args(["api", "version"])
+        .assert()
+        .code(6)
+        .stderr(contains("127.0.0.2"))
+        .stderr(contains("127.0.0.1").not());
     cmd(dir.path())
         .env("FORGEJO_HOST", NOWHERE)
         .env("FORGEJO_TOKEN", "t")
@@ -291,6 +288,347 @@ fn the_last_resort_variables_select_the_host() {
         .args(["api", "version"])
         .assert()
         .stderr(contains("127.0.0.1").not());
+}
+
+/// `cmd` as a Forgejo Actions job sees it, on the instance at `server`.
+fn job(dir: &std::path::Path, server: &str) -> Command {
+    let mut c = cmd(dir);
+    c.env("FORGEJO_ACTIONS", "true")
+        .env("FORGEJO_SERVER_URL", server)
+        .env("FORGEJO_TOKEN", "job-t");
+    c
+}
+
+/// Two configured hosts, nothing stored for either; the first is active.
+fn two_hosts(dir: &std::path::Path) {
+    std::fs::write(
+        dir.join("hosts.toml"),
+        "active = \"active.test\"\n\n[[hosts]]\nname = \"active.test\"\nurl = \"https://active.test\"\n\
+         \n[[hosts]]\nname = \"other.test\"\nurl = \"https://other.test\"\n",
+    )
+    .expect("write hosts.toml");
+}
+
+/// Bug this prevents: a job's token sent to whatever host a self-hosted runner's `hosts.toml` has
+/// active, or to the host a checked-out mirror came from.
+#[test]
+fn a_jobs_token_stays_on_the_jobs_instance() {
+    let dir = tmp();
+    two_hosts(dir.path());
+    let checkout = tmp();
+    let write = ["api", "-X", "DELETE", "repos/o/r", "--dry-run"];
+    let sends = |mut c: Command, url: &str| {
+        c.current_dir(checkout.path()).args(write).assert().success().stdout(contains(url));
+    };
+    sends(job(dir.path(), "https://ci.test"), "https://ci.test/api/v1/");
+    let mut both = job(dir.path(), "https://ci.test");
+    both.env("FJ_FALLBACK_HOST", "https://fallback.test");
+    sends(both, "https://ci.test/api/v1/");
+    let mut named = job(dir.path(), "https://ci.test");
+    named.env("FORGEJO_HOST", "other.test");
+    sends(named, "https://other.test/api/v1/");
+
+    let git = |args: &[&str]| {
+        let done =
+            std::process::Command::new("git").current_dir(checkout.path()).args(args).output();
+        assert!(done.expect("git runs").status.success());
+    };
+    git(&["init", "-q"]);
+    git(&["remote", "add", "origin", "https://other.test/o/r.git"]);
+    job(dir.path(), "https://ci.test")
+        .current_dir(checkout.path())
+        .args(write)
+        .assert()
+        .code(2)
+        .stderr(contains("other.test").and(contains("ci.test")).and(contains("--host")));
+    let mut named = job(dir.path(), "https://ci.test");
+    named.args(["--host", "other.test"]);
+    sends(named, "https://other.test/api/v1/");
+}
+
+/// What git's credential protocol answers for `url`.
+fn credential(mut c: Command, protocol: &str, host: &str) -> String {
+    let out = c
+        .args(["auth", "git-credential", "get"])
+        .write_stdin(format!("protocol={protocol}\nhost={host}\n\n"))
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "a helper never fails");
+    String::from_utf8(out.stdout).expect("UTF-8")
+}
+
+/// The auth commands agree on the host the environment names. Bug this prevents: `auth setup-git`
+/// configuring git for a job's instance and the helper it installs then answering nothing, while
+/// `auth token` said nobody was logged in — or, the other way, the helper handing the
+/// environment's token to every host a submodule points at.
+#[test]
+fn the_auth_commands_serve_the_environments_token_for_its_own_host_only() {
+    let empty = tmp();
+    let named = |var: &str, value: &str| {
+        let mut c = cmd(empty.path());
+        c.env(var, value).env("FORGEJO_TOKEN", "job-t");
+        c
+    };
+    for (what, env) in [
+        ("a job", &(|| job(empty.path(), "https://ci.test")) as &dyn Fn() -> Command),
+        ("FORGEJO_HOST", &|| named("FORGEJO_HOST", "https://ci.test")),
+        ("FJ_FALLBACK_HOST", &|| named("FJ_FALLBACK_HOST", "https://ci.test")),
+    ] {
+        let answer = credential(env(), "https", "ci.test");
+        assert!(answer.contains("password=job-t\n"), "{what}: {answer:?}");
+        assert!(answer.contains("username="), "{what}: git needs a name: {answer:?}");
+        assert_eq!(credential(env(), "https", "evil.test"), "", "{what}");
+        assert_eq!(credential(env(), "http", "ci.test"), "", "{what}: not in the clear");
+
+        env().args(["auth", "token"]).assert().success().stdout("job-t");
+        env()
+            .args(["auth", "setup-git", "--dry-run"])
+            .assert()
+            .success()
+            .stdout(contains("credential.https://ci.test.helper"));
+    }
+
+    // Configured hosts get nothing the environment did not mean for them, active or not.
+    let configured = tmp();
+    two_hosts(configured.path());
+    let token_only = || {
+        let mut c = cmd(configured.path());
+        c.env("FORGEJO_TOKEN", "job-t");
+        c
+    };
+    for host in ["active.test", "other.test"] {
+        assert_eq!(credential(token_only(), "https", host), "", "{host}");
+        assert_eq!(credential(job(configured.path(), "https://ci.test"), "https", host), "");
+    }
+    let mut c = token_only();
+    c.env("FORGEJO_HOST", "other.test");
+    assert!(credential(c, "https", "other.test").contains("password=job-t"));
+}
+
+/// Bug this prevents: `auth status` in a job saying no host is set up, when every other command
+/// works — and, on a runner with hosts of its own, trying the job's token on each of them.
+#[test]
+fn auth_status_reports_the_environments_host() {
+    let base = stub(&[("/api/v1/user", r#"{"id":1,"login":"ci-bot","is_admin":false}"#)]);
+    let dir = tmp();
+    let status = |dir: &std::path::Path| {
+        let out = job(dir, &base)
+            .args([
+                "auth",
+                "status",
+                "--json",
+                "host,url,login,active_host,authenticated,token_source",
+            ])
+            .output()
+            .expect("runs");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("JSON")
+    };
+    let v = status(dir.path());
+    assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
+    let row = &v[0];
+    assert_eq!(row["url"], base.as_str());
+    assert_eq!(row["login"], "ci-bot", "the server says whose token it is");
+    assert_eq!((&row["authenticated"], &row["active_host"]), (&true.into(), &true.into()));
+    assert_eq!(row["token_source"], "$FORGEJO_TOKEN");
+    job(dir.path(), &base)
+        .args(["auth", "status"])
+        .assert()
+        .success()
+        .stdout(contains("account ci-bot").and(contains("Token kept in: $FORGEJO_TOKEN")));
+
+    // The active host's address answers, so `authenticated` there would mean the token was sent.
+    let other = stub(&[("/api/v1/user", r#"{"id":1,"login":"leaked","is_admin":false}"#)]);
+    let name = other.trim_start_matches("http://");
+    std::fs::write(
+        dir.path().join("hosts.toml"),
+        format!("active = \"{name}\"\n\n[[hosts]]\nname = \"{name}\"\nurl = \"{other}\"\n"),
+    )
+    .expect("write hosts.toml");
+    let v = status(dir.path());
+    for row in v.as_array().expect("rows") {
+        assert_eq!(row["authenticated"] == true, row["url"] == base.as_str(), "{v}");
+        assert_eq!(row["active_host"] == true, row["url"] == base.as_str(), "{v}");
+    }
+}
+
+/// Bug this prevents: a typo in `FJ_FALLBACK_HOST` silently leaving no host at all.
+#[test]
+fn an_invalid_fallback_host_is_warned_about_and_skipped() {
+    let dir = tmp();
+    job(dir.path(), "https://ci.test")
+        .env_remove("FORGEJO_ACTIONS")
+        .env("FJ_FALLBACK_HOST", "https://")
+        .args(["auth", "token"])
+        .assert()
+        .failure()
+        .stderr(contains("ignoring FJ_FALLBACK_HOST"));
+    // Reached past the typo: in a job with no token for it to adopt, `hosts.toml` knows the host.
+    let two = tmp();
+    two_hosts(two.path());
+    let text = std::fs::read_to_string(two.path().join("hosts.toml")).unwrap();
+    std::fs::write(two.path().join("hosts.toml"), text.replace("active = \"active.test\"\n", ""))
+        .unwrap();
+    job(two.path(), "https://other.test")
+        .env_remove("FORGEJO_TOKEN")
+        .env("FJ_FALLBACK_HOST", "https://")
+        .args(["api", "-X", "DELETE", "x", "--dry-run"])
+        .assert()
+        .success()
+        .stderr(contains("ignoring FJ_FALLBACK_HOST").count(1))
+        .stdout(contains("https://other.test/api/v1/x"));
+}
+
+/// Bug this prevents: `fjo raw --dry-run -R unknown.test/o/r` previewing a request to the active
+/// host, when the real command refuses.
+#[test]
+fn a_raw_dry_run_refuses_a_repository_on_an_unknown_host() {
+    let dir = tmp();
+    two_hosts(dir.path());
+    let raw = ["raw", "repo", "delete", "-R"];
+    for extra in [&["--dry-run"][..], &[]] {
+        cmd(dir.path())
+            .args(raw)
+            .arg("unknown.test/o/r")
+            .args(extra)
+            .assert()
+            .code(4)
+            .stdout("")
+            .stderr(contains("unknown.test"));
+    }
+    cmd(dir.path())
+        .args(raw)
+        .args(["other.test/o/r", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(contains("https://other.test/api/v1/repos/o/r"));
+    // The two hosts have to agree.
+    cmd(dir.path())
+        .args(raw)
+        .args(["other.test/o/r", "--host", "active.test", "--dry-run"])
+        .assert()
+        .code(2);
+    // With nothing set up there is still a preview; only the host is missing.
+    cmd(tmp().path())
+        .args(raw)
+        .args(["o/r", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(contains("DELETE").and(contains("repos/o/r")));
+}
+
+/// Bug this prevents: `auth login --web --no-input` opening a browser and waiting two minutes for
+/// a click nobody is there to make.
+#[test]
+fn a_browser_login_is_refused_when_nobody_may_be_asked() {
+    cmd(tmp().path())
+        .args(["auth", "login", "--host", NOWHERE, "--web", "--no-input"])
+        .assert()
+        .code(2)
+        .stderr(contains("--with-token").and(contains("browser")));
+}
+
+/// Bug this prevents: `fjo repo clone --no-input` hanging on git's `Username for …:`, which git
+/// asks on /dev/tty whatever its stdin is. A stand-in `git` records what it was told.
+#[cfg(unix)]
+#[test]
+fn git_may_not_ask_when_fjo_may_not() {
+    let host = stub(&[(
+        "/api/v1/repos/o/r",
+        r#"{"id":1,"name":"r","full_name":"o/r","owner":{"login":"o"},"default_branch":"main",
+            "clone_url":"https://git.test/o/r.git","ssh_url":"git@git.test:o/r.git"}"#,
+    )]);
+    let bin = tmp();
+    let log = bin.path().join("log");
+    // Written by a child process: a script this one had open for writing could still be open in
+    // some other test's child when it is run ("Text file busy").
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$1 prompt=$GIT_TERMINAL_PROMPT askpass=${{GIT_ASKPASS-unset}}\" >> '{}'\nexit 1\n",
+        log.display()
+    );
+    let mut write = Command::new("sh");
+    write.args(["-c", "cat > \"$0\" && chmod +x \"$0\""]).arg(bin.path().join("git"));
+    write.write_stdin(script).assert().success();
+    let path = format!("{}:{}", bin.path().display(), std::env::var("PATH").unwrap_or_default());
+
+    let told = |config: &str, env: &[(&str, &str)], flags: &[&str]| {
+        let dir = tmp();
+        std::fs::write(dir.path().join("config.toml"), config).unwrap();
+        let _ = std::fs::remove_file(&log);
+        let mut c = cmd(dir.path());
+        c.env("PATH", &path).env("FJO_HOST", &host).env("FJO_TOKEN", "t");
+        c.env_remove("GIT_TERMINAL_PROMPT").env("GIT_ASKPASS", "my-askpass");
+        c.envs(env.iter().copied()).env_remove(if env.is_empty() {
+            "FJO_PROMPT_DISABLED"
+        } else {
+            "_"
+        });
+        c.args(["repo", "clone", "o/r"]).args(flags).assert().failure();
+        let log = std::fs::read_to_string(&log).unwrap();
+        log.lines().find(|l| l.starts_with("clone")).map(str::to_owned).unwrap_or(log)
+    };
+    let silent = "clone prompt=0 askpass=";
+    assert_eq!(told("", &[], &["--no-input"]), silent);
+    assert_eq!(told("", &[("FJO_PROMPT_DISABLED", "1")], &[]), silent);
+    assert_eq!(told("prompt = \"disabled\"\n", &[], &[]), silent);
+    assert_eq!(told("", &[], &[]), "clone prompt= askpass=my-askpass", "git may ask by default");
+}
+
+/// Bug this prevents: secrets in a withheld request's query printed because only the body's
+/// fields were masked. `-f` beside `--input` goes to the query.
+#[test]
+fn a_dry_run_masks_secrets_in_the_query() {
+    let dir = tmp();
+    let body = dir.path().join("b.json");
+    std::fs::write(&body, "{}").unwrap();
+    let body = body.to_str().unwrap();
+    for args in [
+        &[
+            "api",
+            "-X",
+            "POST",
+            "x",
+            "--input",
+            body,
+            "-f",
+            "password=LEAK",
+            "-f",
+            "auth_token=LEAK",
+        ][..],
+        &["api", "-X", "DELETE", "x?secret=LEAK&password=LEAK&api_key=LEAK"],
+        &["web", "POST", "o/r?password=LEAK"],
+    ] {
+        cmd(dir.path())
+            .env("FJO_HOST", NOWHERE)
+            .env("FJO_TOKEN", "t")
+            .args(args)
+            .arg("--dry-run")
+            .assert()
+            .success()
+            .stdout(contains("password=<redacted>").and(contains("LEAK").not()));
+    }
+}
+
+/// Bug this prevents: a dry run sending a `GET` that Forgejo answers by replacing the token
+/// runners register with.
+#[test]
+fn a_dry_run_withholds_a_get_that_writes() {
+    let dir = tmp();
+    for args in [
+        &["api", "admin/runners/registration-token"][..],
+        &["api", "repos/o/r/actions/runners/registration-token/?x=1"],
+        &["web", "GET", "o/r/settings/actions/runners/reset_registration_token"],
+        &["raw", "admin", "get-registration-token"],
+    ] {
+        cmd(dir.path())
+            .env("FJO_HOST", NOWHERE)
+            .env("FJO_TOKEN", "t")
+            .args(args)
+            .arg("--dry-run")
+            .assert()
+            .success()
+            .stdout(contains("would send GET").and(contains("registration")));
+    }
 }
 
 #[test]

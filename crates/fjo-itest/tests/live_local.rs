@@ -451,14 +451,22 @@ fn logout_removes_the_token_from_disk_and_says_the_environment_still_has_one() {
         after.len()
     );
 
-    // And the host is gone, so nothing can still report an account there.
-    let status = inst.fjo_env(Path::new("."), &cfg.env(), ["auth", "status"]);
+    // And the host is gone, so without the environment nothing can still report an account there.
+    let mut env = cfg.env();
+    env.push(("FJO_TOKEN", ""));
+    let status = inst.fjo_env(Path::new("."), &env, ["auth", "status"]);
     assert!(
         !status.ok(),
         "auth status should not report a logged-in account after logout:\n{}",
         status.stdout
     );
     no_token_anywhere(&status, &inst.token, "fjo auth status after logout");
+
+    // With the token still exported every command goes on working, and status says why.
+    let status = inst.fjo_env(Path::new("."), &cfg.env(), ["auth", "status"]);
+    status.assert_ok("fjo auth status with a token in the environment");
+    assert!(status.stdout.contains("Token kept in: $FJO_TOKEN"), "{}", status.stdout);
+    no_token_anywhere(&status, &inst.token, "fjo auth status with a token in the environment");
 }
 
 /// The end-to-end claim `auth setup-git` makes: after it, `git` clones a **private** repository

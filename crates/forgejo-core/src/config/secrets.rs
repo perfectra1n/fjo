@@ -713,6 +713,15 @@ impl<'a> Credentials<'a> {
         std::mem::take(&mut self.warnings)
     }
 
+    /// Whether an environment token is read for an account that has one stored: not when
+    /// `FJO_CREDENTIAL_STORE` names another store.
+    pub fn reads_env(env: &dyn Env) -> bool {
+        match env.get(STORE_VAR).and_then(|v| v.parse::<CredentialStore>().ok()) {
+            Some(forced) => forced == CredentialStore::Env,
+            None => true,
+        }
+    }
+
     /// The store this host will read from first, for `fjo auth status`.
     pub fn effective_store(&self, hosts: &Hosts, host: &HostKey) -> CredentialStore {
         *self.read_order(hosts, host).first().unwrap_or(&CredentialStore::Env)
