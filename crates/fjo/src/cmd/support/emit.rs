@@ -43,10 +43,7 @@ impl Json {
         }
         match project::resolve(raw, &fields)? {
             Selection::Discover => {
-                let term = output::Term::detect();
-                let mut out = std::io::stdout().lock();
-                project::write_field_list(&fields, &term, &mut out)?;
-                out.flush()?;
+                fields::print_list(&fields)?;
                 Ok(Self::Listed)
             }
             Selection::Fields(f) => Ok(Self::Fields(Some(f))),

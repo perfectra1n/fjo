@@ -114,10 +114,7 @@ pub fn discovery(globals: &GlobalOpts, fields: Fields) -> Result<bool> {
     let table = fields.resolve(globals.fields_flag())?;
     match project::resolve(raw, &table)? {
         Selection::Discover => {
-            let term = Term::detect();
-            let mut out = std::io::stdout().lock();
-            project::write_field_list(&table, &term, &mut out)?;
-            out.flush()?;
+            crate::cmd::support::fields::print_list(&table)?;
             Ok(true)
         }
         // Validated here so a mistyped field name is reported before a request is sent, with

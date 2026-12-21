@@ -235,10 +235,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         }
 
         request_reviews(&api, args, &slug, &pr).await?;
-        common::emit_or(&rt, globals, &wanted, &pr, || {
-            println!("{}", pr.html_url);
-            Ok(())
-        })
+        common::emit_or(&rt, globals, &wanted, &pr, || support::say(&pr.html_url))
     })
 }
 

@@ -97,6 +97,11 @@ pub fn begin(globals: &GlobalOpts) {
     });
 }
 
+/// Where this invocation's output goes: `--output`'s file, or stdout.
+pub fn dest() -> Dest {
+    CURRENT.with(|s| crate::output::dest_for(s.borrow().output.as_deref()))
+}
+
 /// Record that the command opened `path` for writing. Only `--output`'s own file is
 /// remembered, so the dry-run report knows to append to what the command wrote there rather than
 /// replace it; every other file (a downloaded asset, say) is nobody's concern here.

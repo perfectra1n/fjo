@@ -101,10 +101,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             support::machine::Wanted::Machine(m) => {
                 support::machine::emit(&rt, globals, m, support::to_value(&fork)?)
             }
-            _ => {
-                println!("{}", fork.html_url);
-                Ok(())
-            }
+            _ => support::say(&fork.html_url),
         }
     })
 }

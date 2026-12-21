@@ -364,8 +364,7 @@ async fn dispatch(
         Cmd::Create(a) => {
             let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
             ops::create(rt, &scope, &a.title, &a.description, a.template.wire()).await?;
-            println!("✓ created board {:?}", a.title);
-            Ok(())
+            support::say(format!("✓ created board {:?}", a.title))
         }
         Cmd::Close(a) => set_state(rt, globals, a, "close", "closed").await,
         Cmd::Reopen(a) => set_state(rt, globals, a, "open", "reopened").await,
@@ -464,8 +463,7 @@ async fn set_state(
     let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
     let found = ops::find(rt, &scope, &a.title, a.id).await?;
     ops::set_state(rt, &scope, found.id, action).await?;
-    println!("✓ {said} board {:?}", found.title);
-    Ok(())
+    support::say(format!("✓ {said} board {:?}", found.title))
 }
 
 async fn cmd_delete(rt: &mut Runtime, globals: &GlobalOpts, a: &DeleteArgs) -> Result<()> {
@@ -479,8 +477,7 @@ async fn cmd_delete(rt: &mut Runtime, globals: &GlobalOpts, a: &DeleteArgs) -> R
         &format!("delete board {:?} and its columns", found.title),
     )?;
     ops::set_state(rt, &scope, found.id, "delete").await?;
-    println!("✓ deleted board {:?}", found.title);
-    Ok(())
+    support::say(format!("✓ deleted board {:?}", found.title))
 }
 
 async fn cmd_column(rt: &mut Runtime, globals: &GlobalOpts, c: &ColumnCmd) -> Result<()> {
@@ -489,8 +486,7 @@ async fn cmd_column(rt: &mut Runtime, globals: &GlobalOpts, c: &ColumnCmd) -> Re
             let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
             let found = ops::find(rt, &scope, &a.project, None).await?;
             ops::add_column(rt, &scope, found.id, &a.title, &a.color).await?;
-            println!("✓ added column {:?} to {:?}", a.title, found.title);
-            Ok(())
+            support::say(format!("✓ added column {:?} to {:?}", a.title, found.title))
         }
         ColumnCmd::Edit(a) => {
             // Nothing to change is a usage error before any request, the rule every other edit
@@ -514,8 +510,7 @@ async fn cmd_column(rt: &mut Runtime, globals: &GlobalOpts, c: &ColumnCmd) -> Re
             let title = a.title.clone().unwrap_or_else(|| column.title.clone());
             let color = a.color.clone().or_else(|| column.color.clone()).unwrap_or_default();
             ops::edit_column(rt, &scope, found.id, column, &title, &color).await?;
-            println!("✓ updated column {:?} on {:?}", a.column, board.title);
-            Ok(())
+            support::say(format!("✓ updated column {:?} on {:?}", a.column, board.title))
         }
         ColumnCmd::Move(a) => {
             let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
@@ -533,8 +528,7 @@ async fn cmd_column(rt: &mut Runtime, globals: &GlobalOpts, c: &ColumnCmd) -> Re
             };
             let ordered = ops::reordered(&board.columns, moving, to)?;
             ops::reorder_columns(rt, &scope, found.id, &ordered).await?;
-            println!("✓ moved column {:?} on {:?}", a.column, board.title);
-            Ok(())
+            support::say(format!("✓ moved column {:?} on {:?}", a.column, board.title))
         }
         ColumnCmd::Delete(a) => {
             let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
@@ -553,8 +547,7 @@ async fn cmd_column(rt: &mut Runtime, globals: &GlobalOpts, c: &ColumnCmd) -> Re
                 &format!("delete column {:?} from {:?}", a.column, board.title),
             )?;
             ops::delete_column(rt, &scope, found.id, &column).await?;
-            println!("✓ deleted column {:?}", a.column);
-            Ok(())
+            support::say(format!("✓ deleted column {:?}", a.column))
         }
     }
 }
@@ -571,8 +564,7 @@ async fn cmd_card(rt: &mut Runtime, globals: &GlobalOpts, c: &CardCmd) -> Result
                 let column = ops::column_of(&board, col)?;
                 ops::move_cards(rt, &scope, found.id, column, &[internal]).await?;
             }
-            println!("✓ put #{} on {:?}", a.issue, found.title);
-            Ok(())
+            support::say(format!("✓ put #{} on {:?}", a.issue, found.title))
         }
         CardCmd::Move(a) => {
             let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
@@ -583,8 +575,7 @@ async fn cmd_card(rt: &mut Runtime, globals: &GlobalOpts, c: &CardCmd) -> Result
             let (found, board) = locate(rt, &scope, a.project.as_deref(), internal).await?;
             let column = ops::column_of(&board, &a.to)?;
             ops::move_cards(rt, &scope, found.id, column, &[internal]).await?;
-            println!("✓ moved #{} to {:?} on {:?}", a.issue, a.to, board.title);
-            Ok(())
+            support::say(format!("✓ moved #{} to {:?} on {:?}", a.issue, a.to, board.title))
         }
     }
 }

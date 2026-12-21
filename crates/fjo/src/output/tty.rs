@@ -61,7 +61,7 @@ impl Default for Term {
 /// Whether stdout really is a terminal, ignoring `FJO_FORCE_TTY` — for a decision about where a
 /// secret may be written, where a request for terminal *rendering* must not count.
 pub fn stdout_is_terminal() -> bool {
-    std::io::stdout().is_terminal()
+    super::stdout().is_terminal()
 }
 
 impl Term {

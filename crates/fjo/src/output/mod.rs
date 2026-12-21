@@ -261,27 +261,26 @@ pub fn write_bytes(
     force: bool,
 ) -> Result<u64, Error> {
     guard_binary(mime, term, dest, force)?;
-    match dest {
-        Dest::File(path) => {
-            let mut file = create_file(path)?;
-            let n = io::copy(body, &mut file)?;
-            file.flush()?;
-            Ok(n)
-        }
-        Dest::Stdout => {
-            let stdout = io::stdout();
-            let mut lock = stdout.lock();
-            let n = io::copy(body, &mut lock)?;
-            lock.flush()?;
-            Ok(n)
-        }
-    }
+    let mut out = open_dest(dest)?;
+    let n = io::copy(body, &mut out)?;
+    out.flush()?;
+    Ok(n)
+}
+
+/// This process's standard output, for whatever a command prints.
+///
+/// The one place it is taken: anywhere else, `std::io::stdout` and `println!` are compile errors
+/// (`clippy.toml`, and the lint in `lib.rs`), because output written past this one is output that
+/// `--output` does not catch.
+#[expect(clippy::disallowed_methods, reason = "this is the one place")]
+pub fn stdout() -> io::Stdout {
+    io::stdout()
 }
 
 /// The `--output <file>` destination for a text or JSON payload.
 pub fn open_dest(dest: &Dest) -> io::Result<Box<dyn Write>> {
     match dest {
-        Dest::Stdout => Ok(Box::new(io::stdout())),
+        Dest::Stdout => Ok(Box::new(stdout())),
         // `--output` under a JSON dry-run report is the report's: the command's own output goes
         // to stderr, as it does from stdout (see `crate::session::report_owns_stdout`).
         Dest::File(path) if crate::session::report_owns_output(path) => Ok(Box::new(io::stderr())),

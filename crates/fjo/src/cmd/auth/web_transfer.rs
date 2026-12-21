@@ -81,8 +81,7 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
         key,
         cred.remember_expires_at.strftime("%Y-%m-%d")
     );
-    println!("{}", cred.to_export_json()?);
-    Ok(())
+    crate::cmd::support::say(cred.to_export_json()?)
 }
 
 pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
@@ -110,12 +109,11 @@ pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
     let cred = crate::runtime::block_on_value(session::renew(&client, cred))?;
 
     web_password::store(&mut setup, &key, &cred)?;
-    println!(
+    crate::cmd::support::say(format!(
         "✓ web session for {} on {key} imported; it lapses on {}",
         cred.user,
         cred.remember_expires_at.strftime("%Y-%m-%d")
-    );
-    Ok(())
+    ))
 }
 
 /// `--web` is required rather than defaulted, so that a future second kind cannot silently

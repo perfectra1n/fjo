@@ -241,10 +241,7 @@ pub fn run_comment(globals: &GlobalOpts, args: &CommentArgs) -> Result<()> {
             support::machine::Wanted::Machine(m) => {
                 support::machine::emit(&rt, globals, m, support::to_value(&comment)?)
             }
-            _ => {
-                println!("{}", comment.html_url);
-                Ok(())
-            }
+            _ => support::say(&comment.html_url),
         }
     })
 }
@@ -390,8 +387,7 @@ pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
             }
             _ => {
                 support::note(rt.term(), &format!("Updated #{}", updated.number));
-                println!("{}", updated.html_url);
-                Ok(())
+                support::say(&updated.html_url)
             }
         }
     })

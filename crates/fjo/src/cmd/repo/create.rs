@@ -322,10 +322,7 @@ fn report(
         }
         // The URL and nothing else, on stdout: it is the one piece of output a script wants to
         // capture, and `gh repo create` prints the same thing.
-        _ => {
-            println!("{}", repo.html_url);
-            Ok(())
-        }
+        _ => support::say(&repo.html_url),
     }
 }
 

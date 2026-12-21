@@ -69,8 +69,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                     let note = window.empty_note(None, "no changed files".to_owned());
                     support::note(rt.term(), &note);
                 }
-                print!("{}", table(&files, rt.term(), args.allow_escape_sequences));
-                Ok(())
+                let mut out = support::writer(globals)?;
+                out.write_all(table(&files, rt.term(), args.allow_escape_sequences).as_bytes())?;
+                Ok(out.flush()?)
             }
         }
     })

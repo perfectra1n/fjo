@@ -59,10 +59,7 @@ pub fn discover(globals: &GlobalOpts, fields: Fields) -> Result<bool> {
     }
     match project::resolve(raw, &specs)? {
         Selection::Discover => {
-            let term = Term::detect();
-            let mut out = std::io::stdout().lock();
-            project::write_field_list(&specs, &term, &mut out)?;
-            out.flush()?;
+            fields::print_list(&specs)?;
             Ok(true)
         }
         // Validated here so an unknown field is reported before the request rather than after

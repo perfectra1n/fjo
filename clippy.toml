@@ -6,6 +6,12 @@ disallowed-types = [
     { path = "std::collections::HashSet", reason = "use BTreeSet: generator output must be deterministic" },
 ]
 
+# What a command prints has to go where `--output` says, and be safe to show on a terminal.
+# `fjo::output::stdout` is the one place that takes it.
+disallowed-methods = [
+    { path = "std::io::stdout", reason = "it ignores --output: use cmd::support::{say, print, writer, Sink}" },
+]
+
 # Threshold for clippy::cognitive_complexity (the `mise run complexity` /
 # `complexity-check` tasks). 25 is clippy's default — pinned here so the
 # complexity ratchet is stable across toolchain bumps: without it, a clippy

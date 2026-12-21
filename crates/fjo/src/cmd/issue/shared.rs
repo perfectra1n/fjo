@@ -118,10 +118,7 @@ impl Out {
             None => None,
             Some(raw) => match project::resolve(raw, &specs)? {
                 Selection::Discover => {
-                    let term = Term::detect();
-                    let mut out = io::stdout().lock();
-                    project::write_field_list(&specs, &term, &mut out)?;
-                    out.flush()?;
+                    support::fields::print_list(&specs)?;
                     return Ok(None);
                 }
                 Selection::Fields(f) => Some(f),

@@ -22,6 +22,8 @@
 //! Persisting *before* the retry is the rule [`crate::oauth_refresh`] records for the same
 //! reason: a session used but not written down is one the next invocation has to mint again.
 
+use std::io::Write;
+
 use clap::{ArgMatches, Args as ClapArgs};
 use forgejo_core::ErrorKind;
 use forgejo_core::dry_run::{Withheld, WithheldRequest};
@@ -343,12 +345,13 @@ fn write_response(
     triad: &crate::cmd::support::machine::Triad,
     resp: &WebResponse,
 ) -> Result<()> {
+    let mut out = crate::cmd::support::Sink::new(globals);
     if args.include {
-        println!("HTTP/1.1 {}", resp.status);
+        writeln!(out, "HTTP/1.1 {}", resp.status)?;
         for (name, value) in &resp.headers {
-            println!("{name}: {}", value.to_str().unwrap_or("<binary>"));
+            writeln!(out, "{name}: {}", value.to_str().unwrap_or("<binary>"))?;
         }
-        println!();
+        writeln!(out)?;
     }
 
     let looks_json = resp
@@ -371,12 +374,12 @@ fn write_response(
     if looks_json {
         let value: serde_json::Value = serde_json::from_slice(&resp.body)
             .map_err(|e| usage(format!("the response is not valid JSON: {e}")))?;
-        let mut out = std::io::stdout();
-        return triad.render(value, rt.term(), &mut out);
+        triad.render(value, rt.term(), &mut out)?;
+    } else {
+        // As it came: a page need not be UTF-8.
+        out.write_all(&resp.body)?;
     }
-
-    print!("{}", resp.text());
-    Ok(())
+    Ok(out.flush()?)
 }
 
 /// Turn a non-success status into a failure, the way `fjo api` does.

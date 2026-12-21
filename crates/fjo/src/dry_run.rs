@@ -49,7 +49,7 @@ pub fn write_report_to_dest(dry_run: &DryRun, outcome: Outcome) -> Result<()> {
     }
     match dry_run.dest() {
         Dest::Stdout => {
-            write_report(dry_run, outcome, &Term::detect(), &mut std::io::stdout().lock())
+            write_report(dry_run, outcome, &Term::detect(), &mut crate::output::stdout())
         }
         Dest::File(path) => {
             write_report(dry_run, outcome, &Term::piped(), &mut open_report_file(path)?)

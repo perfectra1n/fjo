@@ -39,7 +39,8 @@ pub struct Args {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    run_with(globals, args, &mut std::io::stdin().lock(), &mut std::io::stdout().lock())
+    // Not `--output`: git reads this process's stdout.
+    run_with(globals, args, &mut std::io::stdin().lock(), &mut crate::output::stdout())
 }
 
 /// The testable core. Streams are parameters so a test never touches the process's real stdin —

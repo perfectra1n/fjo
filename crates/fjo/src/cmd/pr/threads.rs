@@ -215,10 +215,7 @@ pub fn run_reply(globals: &GlobalOpts, args: &ReplyArgs) -> Result<()> {
             support::machine::Wanted::Machine(m) => {
                 support::machine::emit(&rt, globals, m, support::to_value(&reply)?)
             }
-            _ => {
-                println!("{}", reply.html_url);
-                Ok(())
-            }
+            _ => support::say(&reply.html_url),
         }
     })
 }

@@ -93,10 +93,7 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
         Some(raw) => match resolve_fields(op, raw)? {
             Selection::Discover => {
                 let fields = fields_for(op);
-                let term = output::Term::detect();
-                let mut out = std::io::stdout().lock();
-                project::write_field_list(&fields, &term, &mut out)?;
-                out.flush()?;
+                crate::cmd::support::fields::print_list(&fields)?;
                 return Ok(());
             }
             Selection::Fields(f) => Some(f),

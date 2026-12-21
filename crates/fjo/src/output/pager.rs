@@ -163,9 +163,8 @@ impl Pager {
                 r
             }
             None => {
-                let stdout = io::stdout();
-                let mut lock = stdout.lock();
-                write(&mut lock).and_then(|()| lock.flush())
+                let mut out = super::stdout();
+                write(&mut out).and_then(|()| out.flush())
             }
         };
         if let Some(mut child) = self.child.take() {

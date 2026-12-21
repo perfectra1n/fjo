@@ -105,8 +105,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                     let note = window.empty_note(None, "no repositories".to_owned());
                     support::note(rt.term(), &note);
                 }
-                print!("{}", table(&repos, rt.term()));
-                Ok(())
+                let mut out = support::writer(globals)?;
+                out.write_all(table(&repos, rt.term()).as_bytes())?;
+                Ok(out.flush()?)
             }
         }
     })

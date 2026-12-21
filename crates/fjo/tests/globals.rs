@@ -702,8 +702,8 @@ fn no_input_refuses_an_explicit_editor() {
 // ------------------------------------------------------------------------------------------------
 // The JSON report owns stdout, against a stub instance that answers the reads.
 
-/// A loopback instance answering `GET path` with fixed JSON, and 404 for anything else. Only reads
-/// reach it in these tests: a dry run sends no write.
+/// A loopback instance answering a path with fixed JSON, and 404 for anything else. A route is
+/// `/path`, or `METHOD /path` for one that answers a method differently.
 fn stub(routes: &[(&'static str, &'static str)]) -> String {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -724,9 +724,11 @@ fn stub(routes: &[(&'static str, &'static str)]) -> String {
             }
             let target = head.split_whitespace().nth(1).unwrap_or("/");
             let path = target.split('?').next().unwrap_or("/");
+            let exact = format!("{} {path}", head.split(' ').next().unwrap_or("GET"));
             let (status, body) = routes
                 .iter()
-                .find(|(p, _)| *p == path)
+                .find(|(p, _)| *p == exact)
+                .or_else(|| routes.iter().find(|(p, _)| *p == path))
                 .map_or((404, r#"{"message":"not found"}"#), |(_, b)| (200, *b));
             let _ = write!(
                 stream,
@@ -887,6 +889,91 @@ fn output_names_the_file_a_list_is_written_to_and_a_failure_keeps_it() {
         .success()
         .stdout("");
     assert_eq!(std::fs::read_to_string(&file).expect("written"), "[]\n");
+}
+
+/// Every kind of command that prints: a table, a view, a URL after a write, a confirmation, a
+/// list of `--json` field names, a page, a layer-2 answer. What it would say on stdout is what
+/// `--output` puts in the file, and stdout is then empty.
+#[test]
+fn whatever_a_command_prints_goes_to_the_file_output_names() {
+    let pr = r#"{"id":7,"number":7,"title":"change","state":"open","merged":false,
+        "html_url":"https://x/o/r/pulls/7","url":"u","user":{"login":"ada"},
+        "head":{"ref":"topic","label":"topic","sha":"abc"},"base":{"ref":"main","label":"main"}}"#;
+    let prs: &str = format!("[{pr}]").leak();
+    let repo = r#"{"id":1,"name":"r","full_name":"o/r","owner":{"login":"o"},"description":"d",
+        "html_url":"https://x/o/r","default_branch":"main","private":false}"#;
+    let repos: &str = format!("[{repo}]").leak();
+    let host = stub(&[
+        ("/api/v1/repos/o/r", repo),
+        ("/api/v1/repos/o/r/pulls", prs),
+        ("POST /api/v1/repos/o/r/pulls", pr),
+        ("/api/v1/repos/o/r/pulls/7", pr),
+        ("/api/v1/repos/o/r/pulls/7/files", r#"[{"filename":"a.rs","status":"added"}]"#),
+        ("/api/v1/repos/o/r/issues/7", pr),
+        ("/api/v1/repos/o/r/issues/7/comments", r#"{"id":1,"html_url":"https://x/c/1"}"#),
+        ("/api/v1/user/repos", repos),
+        ("/api/v1/user", r#"{"id":1,"login":"ada"}"#),
+        ("/api/v1/orgs/o/repos", repo),
+        ("/o/r/labels", r#"{"page":1}"#),
+    ]);
+    let commands: &[&[&str]] = &[
+        &["pr", "list", "-R", "o/r", "-L", "1"],
+        &["pr", "files", "7", "-R", "o/r", "-L", "1"],
+        &["pr", "view", "7", "-R", "o/r"],
+        &["pr", "comment", "7", "-R", "o/r", "-b", "hello"],
+        &[
+            "pr", "create", "-R", "o/r", "--title", "t", "--body", "b", "--head", "x", "--base",
+            "main",
+        ],
+        &["pr", "list", "--json"],
+        &["pr", "files", "7", "--json"],
+        &["issue", "list", "--json"],
+        &["repo", "list", "-L", "1"],
+        &["repo", "view", "o/r"],
+        &["repo", "create", "o/r", "--private"],
+        &["web", "GET", "/o/r/labels"],
+        &["browse", "-R", "o/r", "--no-browser"],
+        &["raw", "search", "hook"],
+        &["raw", "repo", "get", "o", "r"],
+    ];
+    let dir = tmp();
+    let name = host.trim_start_matches("http://");
+    std::fs::write(
+        dir.path().join("hosts.toml"),
+        format!(
+            "active = \"{name}\"\n\n[[hosts]]\nname = \"{name}\"\nurl = \"{host}\"\n\
+             active_login = \"ada\"\n\n[[hosts.logins]]\nuser = \"ada\"\n"
+        ),
+    )
+    .expect("write hosts.toml");
+    let session = r#"{"v":1,"kind":"web-session","user":"ada","remember":"r","session":"s",
+        "remember_expires_at":"2126-10-22T08:00:00Z"}"#;
+    let run = |args: &[&str]| {
+        let out = cmd(dir.path())
+            .env("FJO_HOST", &host)
+            .env("FJO_TOKEN", "t")
+            .env("FJO_WEB_SESSION", session)
+            .args(args)
+            .output()
+            .expect("runs");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        String::from_utf8(out.stdout).expect("UTF-8")
+    };
+    let file = dir.path().join("out");
+    let path = file.to_str().expect("a UTF-8 path");
+    let mut wrong = Vec::new();
+    for args in commands {
+        let printed = run(args);
+        assert_ne!(printed, "", "{args:?} prints something");
+        std::fs::write(&file, "yesterday").expect("a file");
+        let left = run(&[args, &["--output", path][..]].concat());
+        let written = std::fs::read_to_string(&file).expect("the file");
+        if !left.is_empty() || written != printed {
+            wrong.push(format!("{args:?}: stdout {left:?}, file {written:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// An instance that, like Forgejo since 17.0.4, takes an SSH key only with a password, and what it

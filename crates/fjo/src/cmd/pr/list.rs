@@ -111,8 +111,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                     let otherwise = format!("no {} pull requests", args.state);
                     support::note(rt.term(), &window.empty_note(None, otherwise));
                 }
-                print!("{}", table(&prs, rt.term()));
-                Ok(())
+                let mut out = support::writer(globals)?;
+                out.write_all(table(&prs, rt.term()).as_bytes())?;
+                Ok(out.flush()?)
             }
         }
     })

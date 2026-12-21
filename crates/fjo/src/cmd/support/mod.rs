@@ -99,28 +99,46 @@ pub fn writer(globals: &crate::global::GlobalOpts) -> forgejo_core::error::Resul
 ///
 /// For a command that picks its writer before it asks the server anything: a request that fails
 /// then leaves the file `--output` names as it was.
-pub struct Sink<'a> {
-    globals: &'a crate::global::GlobalOpts,
+pub struct Sink {
+    dest: crate::output::Dest,
     open: Option<Box<dyn Write>>,
 }
 
-impl<'a> Sink<'a> {
-    pub fn new(globals: &'a crate::global::GlobalOpts) -> Self {
-        Self { globals, open: None }
+impl Sink {
+    pub fn new(globals: &crate::global::GlobalOpts) -> Self {
+        Self { dest: crate::output::dest_for(globals.output.as_deref()), open: None }
+    }
+
+    /// The same destination, for code that is not handed the options.
+    pub fn of_session() -> Self {
+        Self { dest: crate::session::dest(), open: None }
     }
 
     fn open(&mut self) -> std::io::Result<&mut Box<dyn Write>> {
         let opened = match self.open.take() {
             Some(out) => out,
-            None => {
-                crate::output::open_dest(&crate::output::dest_for(self.globals.output.as_deref()))?
-            }
+            None => crate::output::open_dest(&self.dest)?,
         };
         Ok(self.open.insert(opened))
     }
 }
 
-impl Write for Sink<'_> {
+/// Write `text` as the command's output: to `--output`'s file, or stdout.
+pub fn print(text: &str) -> forgejo_core::error::Result<()> {
+    let mut out = Sink::of_session();
+    out.write_all(text.as_bytes())?;
+    Ok(out.flush()?)
+}
+
+/// [`print`], one line: the URL of what was made, or what was done.
+///
+/// What `println!` would be. That macro is a compile error in this crate, since it knows nothing
+/// of `--output`.
+pub fn say(line: impl std::fmt::Display) -> forgejo_core::error::Result<()> {
+    print(&format!("{line}\n"))
+}
+
+impl Write for Sink {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.open()?.write(buf)
     }
@@ -205,8 +223,7 @@ pub fn open_url(
     if !term.tty {
         // The URL is the answer when nobody is watching a browser: `fjo pr view --web | cat`
         // should still tell you where it would have gone.
-        println!("{url}");
-        return Ok(());
+        return say(url);
     }
     eprintln!("Opening {url} in your browser.");
     let result = match browser {

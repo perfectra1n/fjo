@@ -39,6 +39,13 @@ pub fn for_table(table: &'static [GenSpec]) -> Vec<project::FieldSpec> {
         .collect()
 }
 
+/// Answer a bare `--json` or `--csv`: the names it can select, as the command's output.
+pub fn print_list(fields: &[project::FieldSpec]) -> forgejo_core::error::Result<()> {
+    let mut out = super::Sink::of_session();
+    project::write_field_list(fields, &crate::output::Term::detect(), &mut out)?;
+    Ok(std::io::Write::flush(&mut out)?)
+}
+
 fn kind_of(kind: &'static meta_types::FieldKind) -> project::FieldKind {
     use meta_types::FieldKind as G;
     use project::FieldKind as O;

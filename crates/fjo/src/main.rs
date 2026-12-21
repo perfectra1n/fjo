@@ -25,6 +25,8 @@
 // -client) do NOT carry this allow: docs.rs renders no private items, so there a link to one is
 // genuinely broken for the only audience that sees it.
 #![allow(rustdoc::private_intra_doc_links)]
+// See `fjo::output::stdout`.
+#![deny(clippy::print_stdout)]
 
 use std::ffi::OsString;
 use std::process::ExitCode;
@@ -112,7 +114,9 @@ fn layer2(argv: &[OsString], group: Option<&str>, leaf: Option<&str>) -> Result<
         .subcommand()
         .expect("`raw` sets subcommand_required, so clap has already refused a bare invocation");
     if group_name == "search" {
-        return search(group_matches);
+        let mut globals = GlobalOpts::from_chain(&[group_matches, raw_matches, &matches]);
+        fjo::cli::start(&mut globals, "raw search", group_matches)?;
+        return search(group_matches).map_err(Fail::from);
     }
     let (command_name, leaf_matches) =
         group_matches.subcommand().expect("each group sets subcommand_required");
@@ -159,7 +163,7 @@ impl StdoutToStderr {
             return None;
         }
         // Anything already buffered belongs to the old stdout.
-        let _ = std::io::stdout().flush();
+        let _ = fjo::output::stdout().flush();
         Self::swap()
     }
 
@@ -211,7 +215,7 @@ impl StdoutToStderr {
 impl Drop for StdoutToStderr {
     fn drop(&mut self) {
         use std::io::Write;
-        let _ = std::io::stdout().flush();
+        let _ = fjo::output::stdout().flush();
         // SAFETY: restoring the descriptor/handle saved in `swap`, which nothing else closed.
         #[cfg(unix)]
         unsafe {
@@ -229,14 +233,9 @@ impl Drop for StdoutToStderr {
 }
 
 /// `fjo raw search <words>`: the answer to "506 commands are undiscoverable".
-fn search(m: &clap::ArgMatches) -> Result<(), Fail> {
-    use std::io::Write;
+fn search(m: &clap::ArgMatches) -> Result<(), forgejo_core::Error> {
     let terms: Vec<String> =
         m.get_many::<String>("terms").map(|v| v.cloned().collect()).unwrap_or_default();
     let hits = fjo_raw::search::search(OPS, &terms, fjo_raw::search::DEFAULT_LIMIT);
-    let text = fjo_raw::search::render(&hits, &terms);
-    let mut out = std::io::stdout().lock();
-    out.write_all(text.as_bytes()).map_err(|e| Fail::from(forgejo_core::Error::from(e)))?;
-    out.flush().map_err(|e| Fail::from(forgejo_core::Error::from(e)))?;
-    Ok(())
+    fjo::cmd::support::print(&fjo_raw::search::render(&hits, &terms))
 }

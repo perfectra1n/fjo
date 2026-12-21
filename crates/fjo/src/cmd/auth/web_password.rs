@@ -49,9 +49,14 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
     store(&mut setup, &ctx.key, &cred)?;
 
     let when = cred.remember_expires_at.strftime("%Y-%m-%d");
-    println!("✓ web session for {} on {} stored; it lapses on {when}", cred.user, ctx.key);
-    println!("  renew it with `fjo auth login --host {} --with-password`", ctx.key);
-    Ok(())
+    crate::cmd::support::say(format!(
+        "✓ web session for {} on {} stored; it lapses on {when}",
+        cred.user, ctx.key
+    ))?;
+    crate::cmd::support::say(format!(
+        "  renew it with `fjo auth login --host {} --with-password`",
+        ctx.key
+    ))
 }
 
 /// The two legs of a sign-in, with the second only when Forgejo asks for it.

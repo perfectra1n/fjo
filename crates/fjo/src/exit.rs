@@ -94,7 +94,7 @@ pub fn report(result: Result<(), Fail>) -> ExitCode {
 
     notes(color);
     // A failed flush here is almost always the same broken pipe; the status is already decided.
-    let _ = io::stdout().flush();
+    let _ = crate::output::stdout().flush();
     ExitCode::from(code)
 }
 

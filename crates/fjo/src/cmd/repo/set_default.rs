@@ -105,7 +105,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// remote-name scoring with the score it won by.
 fn view(rt: &Runtime, globals: &GlobalOpts) -> Result<()> {
     let ctx = rt.repo(globals)?;
-    println!("{}", ctx.slug);
+    support::say(&ctx.slug)?;
     support::note(rt.term(), &format!("resolved from {}", ctx.source));
     Ok(())
 }
