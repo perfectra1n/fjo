@@ -843,6 +843,136 @@ fn output_names_the_file_a_list_is_written_to_and_a_failure_keeps_it() {
     assert_eq!(std::fs::read_to_string(&file).expect("written"), "[]\n");
 }
 
+/// An instance that, like Forgejo since 17.0.4, takes an SSH key only with a password, and what it
+/// was asked: `METHOD path scheme` (`none`, `token`, or a Basic header as sent).
+fn password_only_host() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let base = format!("http://{}", listener.local_addr().expect("an address"));
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let Ok(clone) = stream.try_clone() else { continue };
+            let mut reader = BufReader::new(clone);
+            let (mut request, mut auth, mut length) = (String::new(), String::new(), 0);
+            let _ = reader.read_line(&mut request);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                match line.split_once(':') {
+                    Some((name, v)) if name.eq_ignore_ascii_case("authorization") => {
+                        auth = v.trim().to_owned();
+                    }
+                    Some((name, v)) if name.eq_ignore_ascii_case("content-length") => {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                    _ => {}
+                }
+            }
+            let _ = reader.read_exact(&mut vec![0; length]);
+            let target = request.rsplit_once(' ').map_or("", |(t, _)| t).to_owned();
+            let auth = match auth.split_once(' ') {
+                None => "none".to_owned(),
+                Some(("Basic", _)) => auth,
+                Some(_) => "token".to_owned(),
+            };
+            let (status, body) = match (target.as_str(), auth.as_str()) {
+                ("GET /api/v1/user", _) => (200, r#"{"id":1,"login":"me"}"#),
+                ("POST /api/v1/user/keys", "token") => (401, r#"{"message":"unauthorized"}"#),
+                ("POST /api/v1/user/keys", _) => (201, r#"{"id":7,"title":"laptop"}"#),
+                _ => (404, r#"{"message":"not found"}"#),
+            };
+            if let Ok(mut log) = log.lock() {
+                log.push(format!("{target} {auth}"));
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (base, asked)
+}
+
+/// Bug this prevents: `FJO_CREDENTIAL_STORE=file` with a token in the environment, and nothing
+/// stored for the host, sending requests with no token at all.
+#[test]
+fn an_environment_token_is_sent_whichever_store_is_chosen() {
+    for store in ["env", "file"] {
+        let dir = tmp();
+        let (host, asked) = password_only_host();
+        cmd(dir.path())
+            .env("FJO_CREDENTIAL_STORE", store)
+            .env("FJO_HOST", host)
+            .env("FJO_TOKEN", "t")
+            .args(["api", "user"])
+            .assert()
+            .success();
+        let asked = asked.lock().expect("the log");
+        assert!(asked.contains(&"GET /api/v1/user token".to_owned()), "{store}: {asked:?}");
+    }
+}
+
+/// Bug this prevents: the password `user ssh-key add` falls back to being asked for by a dry run,
+/// which sends nothing it could authenticate, or on a terminal by `--no-input`.
+#[test]
+fn adding_an_ssh_key_with_a_password_honours_dry_run_and_no_input() {
+    let dir = tmp();
+    let key = dir.path().join("id.pub");
+    std::fs::write(&key, "ssh-ed25519 AAAAC3Nz me@laptop\n").expect("a key file");
+    let key = key.to_string_lossy().into_owned();
+    let run = |flags: &[&str], file: &str, stdin: &str| {
+        let (host, asked) = password_only_host();
+        let out = cmd(dir.path())
+            .env("FJO_HOST", host)
+            .env("FJO_TOKEN", "t")
+            .args(["user", "ssh-key", "add", file, "--title", "laptop"])
+            .args(flags)
+            .write_stdin(stdin)
+            .output()
+            .expect("runs");
+        let posts: Vec<String> = asked
+            .lock()
+            .expect("the log")
+            .iter()
+            .filter_map(|r| r.strip_prefix("POST /api/v1/user/keys ").map(str::to_owned))
+            .collect();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (out.status.code(), text(&out.stdout), text(&out.stderr), posts)
+    };
+
+    let (code, stdout, stderr, posts) = run(&["--dry-run"], &key, "");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains("Dry run: would send POST") && stdout.contains("/user/keys"),
+        "{stdout}"
+    );
+    assert!(!stderr.contains("password"), "{stderr}");
+    assert!(posts.is_empty(), "{posts:?}");
+
+    // Nothing to ask and nothing piped: refused, without a request that has an empty password.
+    let (code, _, stderr, posts) = run(&["--no-input"], &key, "");
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("me's password") && stderr.contains("pipe it in"), "{stderr}");
+    assert_eq!(posts, ["token"]);
+
+    // A pipe is not a prompt. `me:pw` in base64.
+    let (code, _, stderr, posts) = run(&["--no-input"], &key, "pw\n");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(posts, ["token", "Basic bWU6cHc="]);
+
+    // The pipe already carried the key, so it cannot carry the password.
+    let (code, _, stderr, posts) = run(&["--no-input"], "-", "ssh-ed25519 AAAAC3Nz me@laptop\n");
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("stdin already carried the key"), "{stderr}");
+    assert_eq!(posts, ["token"]);
+}
+
 /// Bug this prevents: `FJO_PROMPT_DISABLED` stopping every prompt but still opening an editor,
 /// though the docs say it does what `--no-input` does.
 #[test]
