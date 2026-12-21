@@ -62,18 +62,23 @@ pub async fn list(rt: &mut Runtime, scope: &Scope, state: &str) -> Result<Vec<Pr
         // The index is paged by the instance's `ISSUE_PAGING_NUM`, and says nothing usable about
         // how many pages there are: Forgejo builds the pager from the length of the page it is
         // showing (`routers/web/repo/projects.go`), so it never draws one. Pages are therefore
-        // read until one brings no new board.
+        // read until one is empty, or is the page before it again: a server that ignores `page`.
+        // A page that merely brings no new board is not the end, since a board created during the
+        // walk pushes the ones already read onto the next page.
+        let mut previous: Vec<i64> = Vec::new();
         for page in 1.. {
             let path = format!("{}?state={s}&page={page}", scope.index());
             let resp = crate::web::request(rt, Method::GET, &path, WebBody::None).await?;
-            let before = out.len();
-            for board in parse_index(&resp.text())? {
+            let boards = parse_index(&resp.text())?;
+            let ids: Vec<i64> = boards.iter().map(|b| b.id).collect();
+            if ids.is_empty() || ids == previous {
+                break;
+            }
+            previous = ids;
+            for board in boards {
                 if !out.iter().any(|b| b.id == board.id) {
                     out.push(board);
                 }
-            }
-            if out.len() == before {
-                break;
             }
         }
     }
@@ -456,7 +461,8 @@ mod tests {
 
     /// Bug this prevents: a board past the first page of the index being unlistable, and so
     /// unreachable by title. The page itself never says there is another, so the walk goes on
-    /// until a page brings no new board, which also ends it on a server that ignores `page`.
+    /// until a page is empty, or repeats the one before it on a server that ignores `page`. A page
+    /// of boards already seen is not the end: new boards push old ones onto the next page.
     #[test]
     fn every_page_of_the_index_is_read() {
         use crate::runtime::testing;
@@ -482,7 +488,18 @@ mod tests {
             _ => page_of(&[]),
         };
         let ignores_page: Answer = |_| page_of(&[1, 2]);
-        for (answer, ids, requests) in [(paged, vec![1, 2, 3], 3), (ignores_page, vec![1, 2], 2)] {
+        // Two boards were created between the first request and the second.
+        let shifted: Answer = |page| match page {
+            Some("1") => page_of(&[5, 4, 3]),
+            Some("2") => page_of(&[4, 3]),
+            Some("3") => page_of(&[2, 1]),
+            _ => page_of(&[]),
+        };
+        for (answer, ids, requests) in [
+            (paged, vec![1, 2, 3], 3),
+            (ignores_page, vec![1, 2], 2),
+            (shifted, vec![5, 4, 3, 2, 1], 4),
+        ] {
             let fake = std::sync::Arc::new(FakeTransport::new().on_fn(
                 Method::GET,
                 "/o/r/projects",
