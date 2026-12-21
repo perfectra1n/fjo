@@ -163,7 +163,7 @@ impl Serialize for HostKey {
 impl<'de> Deserialize<'de> for HostKey {
     /// Normalizes on the way in, so a hand-edited `hosts.toml` with
     /// `name = "https://Git.Example.Org/"` still matches a remote URL. What depends on the
-    /// scheme is settled by [`HostsFile::settle_ports`], which has the entry's `url` to go by.
+    /// scheme is settled by `HostsFile::settle_ports`, which has the entry's `url` to go by.
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         let s = String::deserialize(d)?;
         let key = Self::parse(&s).map_err(D::Error::custom)?;

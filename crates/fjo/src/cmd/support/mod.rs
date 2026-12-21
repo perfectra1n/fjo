@@ -130,7 +130,7 @@ pub fn print(text: &str) -> forgejo_core::error::Result<()> {
     Ok(out.flush()?)
 }
 
-/// [`print`], one line: the URL of what was made, or what was done.
+/// [`print()`], one line: the URL of what was made, or what was done.
 ///
 /// What `println!` would be. That macro is a compile error in this crate, since it knows nothing
 /// of `--output`.
