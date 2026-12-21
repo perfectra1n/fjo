@@ -97,26 +97,20 @@ const COLUMN_OPEN: &str = r#"<div class="project-column""#;
 const COLUMN_TITLE: &str = r#"project-column-title-label">"#;
 const CARD_ID: &str = r#"data-issue=""#;
 const CARD_TITLE: &str = r#"class="issue-card-title"#;
-const PROJECT_ID: &str = r#"data-project=""#;
 const ISSUE_ID: &str = r#"data-issue-id=""#;
 const INDEX_CARD: &str = r#"<li class="milestone-card">"#;
 const INDEX_LINK: &str = r#"<a class="muted tw-break-anywhere" href=""#;
 
-/// Read a board out of the page Forgejo rendered for it.
-pub fn parse_board(html: &str) -> Result<Board> {
+/// Read the board `id` out of the page Forgejo rendered for it.
+///
+/// The id is the caller's, from the URL it asked for: the page carries it only on its columns, and
+/// a board created without a template has none.
+pub fn parse_board(id: i64, html: &str) -> Result<Board> {
     let title = between(html, TITLE_OPEN, "</h2>")
         .map(|t| decode_entities(t.trim()))
         .ok_or_else(|| rotted("the board's title"))?;
 
     let columns = parse_columns(html)?;
-
-    // The project's own id is on every card container. Falling back to a column's `data-url`
-    // (`…/projects/{id}/{columnID}`) covers a board whose columns are all empty, which renders
-    // no card container at all — an easy case to never see in a fixture.
-    let id = attr_value(html, PROJECT_ID)
-        .and_then(|v| v.parse().ok())
-        .or_else(|| project_id_from_column_url(html))
-        .ok_or_else(|| rotted("the board's id"))?;
 
     Ok(Board { id, title, columns })
 }
@@ -247,12 +241,6 @@ fn cards_in(chunk: &str) -> Result<Vec<Card>> {
     Ok(cards)
 }
 
-fn project_id_from_column_url(html: &str) -> Option<i64> {
-    let url = attr_value(html.split(COLUMN_OPEN).nth(1)?, r#"data-url=""#)?;
-    let after = url.split_once("/projects/")?.1;
-    after.split('/').next()?.parse().ok()
-}
-
 /// The text between two markers, starting after the first.
 fn between<'a>(hay: &'a str, open: &str, close: &str) -> Option<&'a str> {
     let rest = hay.split_once(open)?.1;
@@ -295,7 +283,7 @@ mod tests {
         ))
         .expect("the ground truth is valid JSON");
 
-        let got = parse_board(html).expect("the captured page parses");
+        let got = parse_board(1, html).expect("the captured page parses");
         let want = serde_json::to_value(&got).expect("a board serialises");
 
         assert_eq!(want["id"], facts["project"]["id"]);
@@ -311,7 +299,7 @@ mod tests {
     #[test]
     fn a_card_title_is_entity_decoded() {
         let html = include_str!("../../../tests/fixtures/projects/view-16.0.5.html");
-        let board = parse_board(html).expect("parses");
+        let board = parse_board(1, html).expect("parses");
         let title = board
             .columns
             .iter()
@@ -327,7 +315,7 @@ mod tests {
     #[test]
     fn card_counting_is_not_confused_by_the_prefixed_class_names() {
         let html = include_str!("../../../tests/fixtures/projects/view-16.0.5.html");
-        let board = parse_board(html).expect("parses");
+        let board = parse_board(1, html).expect("parses");
         let total: usize = board.columns.iter().map(|c| c.cards.len()).sum();
         assert_eq!(total, 3, "the fixture has exactly three cards");
         assert!(
@@ -387,7 +375,7 @@ mod tests {
     #[test]
     fn the_default_column_is_the_one_the_template_offers_no_default_action_for() {
         let html = include_str!("../../../tests/fixtures/projects/view-16.0.5.html");
-        let board = parse_board(html).expect("parses");
+        let board = parse_board(1, html).expect("parses");
         let defaults: Vec<&str> =
             board.columns.iter().filter(|c| c.default).map(|c| c.title.as_str()).collect();
         assert_eq!(defaults, ["Backlog"], "exactly one column is the default");
@@ -406,11 +394,21 @@ mod tests {
         assert_eq!(colour_of(r#" style="color: #fff""#), None);
     }
 
+    /// Bug this prevents: `project view` failing on a board just made without `--from-template`,
+    /// for want of an id the page carries only on its columns.
+    #[test]
+    fn a_board_with_no_columns_is_read_as_empty() {
+        let html = format!("{TITLE_OPEN}New board</h2><div id=\"project-board\"></div>");
+        let board = parse_board(7, &html).expect("parses");
+        assert_eq!((board.id, board.title.as_str()), (7, "New board"));
+        assert!(board.columns.is_empty());
+    }
+
     /// A page that is not a board fails with advice, rather than yielding an empty board that a
     /// user would read as "this board has nothing on it".
     #[test]
     fn a_page_that_is_not_a_board_is_an_error_not_an_empty_board() {
-        let err = parse_board("<html><body>signed out</body></html>").expect_err("refuses");
+        let err = parse_board(1, "<html><body>signed out</body></html>").expect_err("refuses");
         let msg = err.to_string();
         let verified = forgejo_core::web::VERIFIED_AGAINST;
         assert!(msg.contains(verified), "the error should name the verified version: {msg}");

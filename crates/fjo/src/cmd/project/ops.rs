@@ -57,11 +57,25 @@ pub async fn list(rt: &mut Runtime, scope: &Scope, state: &str) -> Result<Vec<Pr
     // `all` is two requests rather than a `state=all` guess: the template offers only open and
     // closed, and a query value Forgejo does not understand would silently return one of them.
     let states: &[&str] = if state == "all" { &["open", "closed"] } else { &[state] };
-    let mut out = Vec::new();
+    let mut out: Vec<ProjectRef> = Vec::new();
     for s in states {
-        let path = format!("{}?state={s}", scope.index());
-        let resp = crate::web::request(rt, Method::GET, &path, WebBody::None).await?;
-        out.extend(parse_index(&resp.text())?);
+        // The index is paged by the instance's `ISSUE_PAGING_NUM`, and says nothing usable about
+        // how many pages there are: Forgejo builds the pager from the length of the page it is
+        // showing (`routers/web/repo/projects.go`), so it never draws one. Pages are therefore
+        // read until one brings no new board.
+        for page in 1.. {
+            let path = format!("{}?state={s}&page={page}", scope.index());
+            let resp = crate::web::request(rt, Method::GET, &path, WebBody::None).await?;
+            let before = out.len();
+            for board in parse_index(&resp.text())? {
+                if !out.iter().any(|b| b.id == board.id) {
+                    out.push(board);
+                }
+            }
+            if out.len() == before {
+                break;
+            }
+        }
     }
     Ok(out)
 }
@@ -102,7 +116,7 @@ pub async fn find(
 /// A board's full contents.
 pub async fn view(rt: &mut Runtime, scope: &Scope, id: i64) -> Result<Board> {
     let resp = crate::web::request(rt, Method::GET, &scope.board(id), WebBody::None).await?;
-    parse_board(&resp.text())
+    parse_board(id, &resp.text())
 }
 
 /// A column on a board, by title.
