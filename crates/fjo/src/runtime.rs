@@ -39,9 +39,12 @@ use std::time::Duration;
 
 use forgejo_core::config::secrets::{CredStore, EnvStore, Slot};
 use forgejo_core::config::{ColorPref, Config, Env, HostKey, Hosts, SystemEnv};
+use forgejo_core::context::git::TrustedRoots;
 use forgejo_core::context::{GitCli, GitCtx, RepoContext, ResolveOptions, resolve_repo};
 use forgejo_core::error::{Error, ErrorKind, Result, TokenSource, render};
-use forgejo_core::http::{Auth, Client, Credentials as HttpCredentials, RetryPolicy, WaitNotice};
+use forgejo_core::http::{
+    Auth, Client, Credentials as HttpCredentials, RetryPolicy, TlsPolicy, WaitNotice,
+};
 use forgejo_core::oauth::StoredOauth;
 use forgejo_core::web::{WebClient, WebCredential};
 
@@ -69,6 +72,13 @@ pub struct Runtime {
     term: Term,
     git: GitCli,
     debug: bool,
+    /// Certificate verification for every client this invocation builds — the API client
+    /// above and each [`Runtime::web_client`] — so one flag governs both.
+    tls: TlsPolicy,
+    /// The instance roots git skips certificate checks for, shared by every `GitCli` this
+    /// runtime hands out; empty unless `--insecure-skip-tls-verify`. See
+    /// [`Runtime::learn_instance_root`].
+    trusted: TrustedRoots,
     /// Pre-filled by [`Runtime::new`] when resolution succeeded — it had to resolve the
     /// repository to know which host to build the client for — and resolved on first use
     /// otherwise. Still a cell rather than a plain field because resolution legitimately fails
@@ -83,19 +93,7 @@ impl Runtime {
         let color = exit::color();
         let mut warnings: Vec<ErrorKind> = Vec::new();
 
-        if globals.insecure_skip_tls_verify {
-            // Honest refusal beats silently verifying anyway. `reqwest` is not a dependency of
-            // this crate and `ReqwestTransport` exposes no way to relax verification, so the
-            // flag cannot currently be honoured — and a security flag that is accepted and
-            // ignored is worse than one that is rejected.
-            // One line, because the renderer restates a `Usage` message as both the headline and
-            // the `problem:` fact; a paragraph here would be printed twice.
-            return Err(Error::new(ErrorKind::Usage(
-                "--insecure-skip-tls-verify is not supported by this build; add the instance's \
-                 CA certificate to your operating system trust store instead, which fjo reads"
-                    .to_owned(),
-            )));
-        }
+        let tls = tls_policy(globals);
 
         let config = Config::load(env)?;
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
@@ -155,7 +153,7 @@ impl Runtime {
                                     ) =>
                             {
                                 match oauth_refresh::refresh_blocking(
-                                    &stored, &mut hosts, &host, l, &mut creds, url,
+                                    &stored, &mut hosts, &host, l, &mut creds, url, tls,
                                 ) {
                                     Ok(fresh) => Some(fresh),
                                     // Not fatal. The command proceeds with whatever life the
@@ -189,8 +187,7 @@ impl Runtime {
         }
 
         let entry = hosts.get(&host).ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
-        let mut builder = Client::builder(&entry.url, http_creds)
-            .user_agent(user_agent())
+        let mut builder = client_builder(&entry.url, http_creds, tls)
             .retry(retry_policy(globals))
             // A wait nobody announced reads as a hang, and the user reaches for Ctrl-C in the
             // middle of a retry that was about to succeed.
@@ -205,6 +202,14 @@ impl Runtime {
             builder = builder.login(l.clone());
         }
         let client = builder.build()?;
+        // Only now is the instance known, and git's TLS relaxation is scoped to its root; the
+        // ROOT_URL root joins the same shared set once a repository from the API reveals it.
+        let trusted = if tls == TlsPolicy::AcceptInvalidCerts {
+            TrustedRoots::for_instance(client.web_base())
+        } else {
+            TrustedRoots::default()
+        };
+        let git = git.with_trusted_roots(trusted.clone());
 
         let term = term_for(globals, &config, &host);
         let rt = Self {
@@ -216,6 +221,8 @@ impl Runtime {
             term,
             git,
             debug: globals.debug,
+            tls,
+            trusted,
             repo: seeded(resolved),
         };
 
@@ -244,6 +251,12 @@ impl Runtime {
         &self.client
     }
 
+    /// The TLS policy every client of this invocation is built with. A command that builds a
+    /// second client — with a different credential, say — passes this to [`client_builder`].
+    pub fn tls(&self) -> TlsPolicy {
+        self.tls
+    }
+
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -254,6 +267,29 @@ impl Runtime {
 
     pub fn term(&self) -> &Term {
         &self.term
+    }
+
+    /// Git in `dir` rather than the current directory — a fresh clone, a new worktree — under
+    /// the same TLS policy as [`Runtime::git`]. The one place such a `GitCli` is made, so a git
+    /// call in a new directory cannot forget `--insecure-skip-tls-verify`.
+    pub fn git_in(&self, dir: impl Into<std::path::PathBuf>) -> GitCli {
+        GitCli::in_dir(dir).with_trusted_roots(self.trusted.clone())
+    }
+
+    /// Learn the instance's `ROOT_URL` root from a repository the API returned, so that under
+    /// `--insecure-skip-tls-verify` git reaches repositories by the address the instance names
+    /// them with, which can differ from the configured one in scheme, port or path. Another host
+    /// name is never learned, and is reported on stderr; see [`TrustedRoots`]. A no-op without the flag. Call it with the
+    /// first repository a command gets from the API, before running git.
+    pub fn learn_instance_root(&self, repo: &forgejo_model::Repository) {
+        let other = self.trusted.learn_from_clone_url(&repo.clone_url, &repo.full_name);
+        if let Some(other) = other {
+            crate::cmd::support::warn(&format!(
+                "this instance's clone URLs use {}, not {}, so git still verifies its certificate; \
+                 if that fails, add the CA certificate to the system trust store",
+                other.clone_url, other.configured
+            ));
+        }
     }
 
     pub fn git(&self) -> &dyn GitCtx {
@@ -308,7 +344,7 @@ impl Runtime {
     pub fn web_client(&self) -> Result<WebClient> {
         let entry =
             self.hosts.get(&self.host).ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
-        WebClient::new(&entry.url, &user_agent())
+        web_client(&entry.url, self.tls)
     }
 
     /// The login `fjo web` stores and looks up its session under. Web credentials are
@@ -522,9 +558,55 @@ pub fn diagnostic_color() -> render::Color {
     exit::color()
 }
 
+/// `--insecure-skip-tls-verify` as a policy, warning on stderr the first time it turns
+/// verification off.
+///
+/// The flag is the only way to turn verification off; nothing in the configuration or the
+/// environment does it implicitly. Every client fjo builds for a Forgejo instance takes its policy
+/// from here — the API and web clients and the git subprocesses, through [`Runtime::new`] and
+/// [`Runtime::git_in`], or directly for the commands that run before a runtime can exist (`auth
+/// login`, `auth status`, `nodeinfo` against an unconfigured host) — so the flag is never
+/// accepted and then silently ignored by one of them. The warning is printed once per process
+/// however many of them ask.
+///
+/// The one exception is `fjo upgrade`, which talks to GitHub rather than to an instance and
+/// always verifies; it says so when given the flag.
+pub fn tls_policy(globals: &GlobalOpts) -> TlsPolicy {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    if globals.insecure_skip_tls_verify {
+        WARNED.call_once(|| exit::warn(&ErrorKind::TlsVerificationDisabled, exit::color()));
+        TlsPolicy::AcceptInvalidCerts
+    } else {
+        TlsPolicy::Verify
+    }
+}
+
+/// An API client builder with fjo's user agent and `tls`. The one place a [`Client`] starts.
+pub fn client_builder(
+    url: &str,
+    creds: impl Into<HttpCredentials>,
+    tls: TlsPolicy,
+) -> forgejo_core::http::ClientBuilder {
+    Client::builder(url, creds)
+        .user_agent(user_agent())
+        .danger_accept_invalid_certs(tls == TlsPolicy::AcceptInvalidCerts)
+}
+
+/// A web-route client with fjo's user agent and `tls`. The one place a [`WebClient`] starts.
+pub fn web_client(url: &str, tls: TlsPolicy) -> Result<WebClient> {
+    WebClient::with_tls(url, &user_agent(), tls)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_verification_is_off_only_when_the_flag_is_given() {
+        assert_eq!(tls_policy(&GlobalOpts::default()), TlsPolicy::Verify);
+        let g = GlobalOpts { insecure_skip_tls_verify: true, ..GlobalOpts::default() };
+        assert_eq!(tls_policy(&g), TlsPolicy::AcceptInvalidCerts);
+    }
 
     #[test]
     fn max_retries_counts_retries_not_attempts() {

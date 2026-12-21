@@ -121,9 +121,12 @@ fn connect(globals: &GlobalOpts) -> Result<(Client, Term, String)> {
             // `HostEntry::from_input` owns the "did they mean http or https" decision, and it has
             // a test table behind it. Re-deriving the scheme here would be a second, worse copy.
             let entry = HostEntry::from_input(given)?;
-            let client = Client::builder(&entry.url, Auth::None)
-                .user_agent(crate::runtime::user_agent())
-                .build()?;
+            let client = crate::runtime::client_builder(
+                &entry.url,
+                Auth::None,
+                crate::runtime::tls_policy(globals),
+            )
+            .build()?;
             Ok((client, Term::detect(), entry.name.to_string()))
         }
     }

@@ -1535,6 +1535,26 @@ fn the_webhook_porcelain_creates_reads_edits_tests_and_deletes_a_hook() {
     ])
     .assert_ok("fjo webhook edit");
 
+    // Forgejo applies whatever Authorization header an edit carries, so an edit of something else
+    // has to leave the stored one as it was.
+    let auth = || {
+        let (code, body) = repo.api("GET", &format!("hooks/{id}"), None);
+        assert_eq!(code, 200, "{body}");
+        let hook: serde_json::Value = serde_json::from_str(&body).expect("a hook");
+        hook["authorization_header"].as_str().unwrap_or_default().to_owned()
+    };
+    let edit = |flags: &[&str]| {
+        let mut words = vec!["webhook", "edit", id.as_str(), "-R"];
+        let slug = repo.slug();
+        words.push(&slug);
+        words.extend(flags);
+        inst.fjo(words).assert_ok("fjo webhook edit of the Authorization header");
+    };
+    edit(&["--authorization-header", "Bearer itest"]);
+    assert_eq!(auth(), "Bearer itest");
+    edit(&["--branch-filter", "main"]);
+    assert_eq!(auth(), "Bearer itest", "an unrelated edit dropped the header");
+
     let (code, body) = repo.api("GET", &format!("hooks/{id}"), None);
     assert_eq!(code, 200, "{body}");
     let hook: serde_json::Value = serde_json::from_str(&body).expect("a hook");

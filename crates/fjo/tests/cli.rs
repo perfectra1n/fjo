@@ -513,3 +513,52 @@ fn a_remote_on_an_unconfigured_host_leaves_active_alone() {
         "an unknown remote host must fall back to `active`, not fail:\n{stderr}"
     );
 }
+
+/// Both paths that build a client: through the runtime (`api version`) and before one exists
+/// (`auth login`, which checks a token against a host not yet configured). Each must accept the
+/// flag rather than refuse it, and say once, on stderr only, that verification is off.
+#[test]
+fn insecure_skip_tls_verify_is_accepted_and_warns_on_stderr_only() {
+    let dir = tmp();
+    // Port 9 (discard) refuses the connection, so each command fails fast without a network;
+    // what matters is that it got as far as trying, and said so on stderr only.
+    let runs: [(&[&str], Option<&str>); 2] = [
+        (&["api", "version"], None),
+        (&["auth", "login", "--host", "https://127.0.0.1:9", "--with-token"], Some("tok\n")),
+    ];
+    for (args, stdin) in runs {
+        let mut c = cmd(dir.path());
+        c.args(["--insecure-skip-tls-verify", "--host", "https://127.0.0.1:9"])
+            .args(args)
+            .env("FJO_TOKEN", "x");
+        if let Some(input) = stdin {
+            c.write_stdin(input);
+        }
+        let out = c.output().expect("fjo runs");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("not supported by this build"), "{args:?}: {stderr}");
+        assert_eq!(
+            stderr.matches("certificate verification is off").count(),
+            1,
+            "{args:?}: the warning is printed exactly once: {stderr}"
+        );
+        assert!(out.stdout.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&out.stdout));
+    }
+}
+
+/// `fjo variable` shares its `--org`/`--user` flags with `fjo secret`, so their help must name
+/// neither noun: a variable is not a secret, and help that says otherwise sends people looking
+/// for the wrong thing.
+#[test]
+fn variable_and_secret_scope_help_name_neither_noun_wrongly() {
+    let dir = tmp();
+    for verb in ["list", "set", "get", "delete"] {
+        let out = cmd(dir.path()).args(["variable", verb, "--help"]).output().expect("fjo runs");
+        let help = String::from_utf8_lossy(&out.stdout);
+        assert!(help.contains("--org") && help.contains("--user"), "variable {verb}: {help}");
+        assert!(!help.to_lowercase().contains("secret"), "variable {verb} says secret: {help}");
+    }
+    let out = cmd(dir.path()).args(["secret", "list", "--help"]).output().expect("fjo runs");
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("--org") && help.contains("--user"), "secret list: {help}");
+}

@@ -19,7 +19,7 @@
 use std::path::Path;
 
 use clap::Args as ClapArgs;
-use forgejo_core::context::git::{Checkout, FetchSpec, GitCli, GitCtx};
+use forgejo_core::context::git::{Checkout, FetchSpec, GitCtx};
 use forgejo_core::types::RepoSlug;
 use forgejo_core::{Error, ErrorKind, Result};
 use forgejo_model::PullRequest;
@@ -124,7 +124,7 @@ fn checkout(
     git.checkout(&Checkout::Rev(branch.clone()))?;
 
     // Only for a pull request whose head branch is in the base repository. See the module docs.
-    if same_repo(slug, pr) {
+    if common::head_in_repo(slug, pr) {
         let head = pr.head.as_ref().map(|h| h.r#ref.clone()).unwrap_or_default();
         if !head.is_empty() {
             git.config_set_local(&format!("branch.{branch}.remote"), remote)?;
@@ -147,7 +147,7 @@ fn checkout(
         // why the branch is left where it is and the worktree gets a detached copy of its tip.
         git.worktree_add(Path::new(path), &branch, true)?;
         support::note(rt.term(), &format!("worktree for #{index} at {path}"));
-        return post(rt, &GitCli::in_dir(path), args);
+        return post(rt, &rt.git_in(path), args);
     }
 
     support::note(rt.term(), &format!("checked out #{index} as {branch}"));
@@ -181,21 +181,8 @@ pub(crate) fn local_branch(args: &Args, pr: &PullRequest) -> String {
     }
 }
 
-/// Whether the pull request's head branch lives in the base repository.
-pub(crate) fn same_repo(slug: &RepoSlug, pr: &PullRequest) -> bool {
-    if pr.flow == 1 {
-        return false;
-    }
-    match pr.head.as_ref().and_then(|h| h.repo.as_ref()) {
-        Some(repo) => repo.full_name == slug.to_string(),
-        // No head repository at all means the fork was deleted; treat it as foreign, which is the
-        // conservative direction — we simply do not configure a push that could not work.
-        None => false,
-    }
-}
-
 fn origin_of(pr: &PullRequest) -> String {
-    if pr.flow == 1 {
+    if common::is_agit(pr) {
         return "an AGit push (no branch)".to_owned();
     }
     pr.head
@@ -257,10 +244,10 @@ mod tests {
     #[test]
     fn push_configuration_is_only_written_for_a_same_repository_pull_request() {
         let slug = RepoSlug::new("them", "proj");
-        assert!(same_repo(&slug, &pr("tabs", Some("them/proj"), 0)));
-        assert!(!same_repo(&slug, &pr("tabs", Some("alice/proj"), 0)), "a fork");
-        assert!(!same_repo(&slug, &pr("tabs", None, 0)), "a deleted fork");
-        assert!(!same_repo(&slug, &pr("", None, 1)), "AGit");
+        assert!(common::head_in_repo(&slug, &pr("tabs", Some("them/proj"), 0)));
+        assert!(!common::head_in_repo(&slug, &pr("tabs", Some("alice/proj"), 0)), "a fork");
+        assert!(!common::head_in_repo(&slug, &pr("tabs", None, 0)), "a deleted fork");
+        assert!(!common::head_in_repo(&slug, &pr("", None, 1)), "AGit");
     }
 
     #[test]

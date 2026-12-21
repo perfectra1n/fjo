@@ -16,12 +16,17 @@
 //! * `erase` is ignored, and this one matters most: git erases credentials after a 401. Honouring
 //!   it would mean one expired-token push silently logged the user out of `fjo` itself, and the
 //!   next `fjo pr list` would report "you are not logged in" with no connection to the push.
+//!
+//! Silent on stdout, that is. A failure worth knowing about — an OAuth session that could not be
+//! renewed — is still said on stderr, which git shows the user and does not parse.
 
 use std::io::{BufRead, Write};
 
 use clap::Args as ClapArgs;
+use forgejo_core::ErrorKind;
 use forgejo_core::Result;
 use forgejo_core::config::HostKey;
+use forgejo_core::http::TlsPolicy;
 
 use super::common::{self, Setup};
 use crate::global::GlobalOpts;
@@ -115,12 +120,13 @@ fn read_request(input: &mut dyn BufRead) -> Result<Request> {
 /// this every `git push` after the first would hand git a token the server has already stopped
 /// accepting.
 ///
-/// # Why a failed refresh is still silent
+/// # Why a failed refresh is a warning, not an error
 ///
-/// The module contract above: on `get`, a helper that cannot answer says nothing and exits 0.
-/// Returning an error here would make one lapsed session break `git push` outright instead of
-/// letting git fall through to the next helper or prompt. That is a genuinely different failure
-/// policy from `Runtime::new`'s warn-and-continue, and it is the protocol's, not a choice.
+/// The module contract above: on `get`, a helper that cannot answer says nothing on stdout and
+/// exits 0. Returning an error here would make one lapsed session break `git push` outright
+/// instead of letting git fall through to the next helper or prompt. So the old token is
+/// answered — it may have minutes left — and the failure goes to stderr, where the user sees why
+/// a push is about to be refused.
 fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Credential)> {
     let host = request.get("host")?;
     let path = request.get("path").unwrap_or("");
@@ -133,34 +139,36 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
             setup.hosts.get(&parsed).map(|e| e.name.clone())?
         }
     };
+    let url = setup.hosts.get(&key).map(|e| e.url.clone())?;
 
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref()).ok()?;
     let mut creds = setup.credentials(Some(&key));
     let token = creds.token(&mut setup.hosts, &key, &login).ok()??;
     let credential = common::Credential::new(token);
 
-    // Renew before answering, if it is an OAuth session that is about to lapse. A failure is
-    // swallowed on purpose (see above): the old access token may still have minutes left, and
-    // if it does not, git's own 401 handling is a better outcome than a failed push.
+    // Renew before answering, if it is an OAuth session that is about to lapse. A failure is a
+    // one-line warning on stderr, not an error (see above): the old access token may still have
+    // minutes left, and if it does not, git's own 401 handling beats a failed push.
     let credential = match credential.session() {
         Some(s)
             if s.can_refresh()
                 && s.is_expiring(crate::oauth_refresh::SKEW, jiff::Timestamp::now()) =>
         {
-            let url = setup.hosts.get(&key).map(|e| e.url.clone());
-            match url.and_then(|u| {
-                crate::oauth_refresh::refresh_blocking(
-                    s,
-                    &mut setup.hosts,
-                    &key,
-                    &login,
-                    &mut creds,
-                    &u,
-                )
-                .ok()
-            }) {
-                Some(fresh) => common::Credential::Oauth(Box::new(fresh)),
-                None => credential,
+            // Always verified: see `CERTIFICATE_LIMIT`.
+            match crate::oauth_refresh::refresh_blocking(
+                s,
+                &mut setup.hosts,
+                &key,
+                &login,
+                &mut creds,
+                &url,
+                TlsPolicy::Verify,
+            ) {
+                Ok(fresh) => common::Credential::Oauth(Box::new(fresh)),
+                Err(e) => {
+                    warn_refresh_failed(&e.kind);
+                    credential
+                }
             }
         }
         _ => credential,
@@ -173,9 +181,63 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     Some((login, credential))
 }
 
+/// Said when the helper's OAuth refresh fails on the instance's certificate.
+///
+/// The helper always verifies. git runs it, not fjo, so `--insecure-skip-tls-verify` given to the
+/// fjo command that ran git never reaches it, and there is no channel for that permission that
+/// the environment cannot forge. The old token is still handed to git.
+const CERTIFICATE_LIMIT: &str = "warning: could not renew the OAuth session: the instance's TLS \
+     certificate is not trusted, and certificate verification cannot be relaxed for the git \
+     credential helper. Add the instance's CA certificate to the system trust store, or log in \
+     with a token instead of OAuth (fjo auth login --with-token).";
+
+/// Say once per helper process, on one line, why the session was not renewed. git reads the
+/// helper's stderr straight to the user, in the middle of its own output, so a multi-line
+/// diagnosis — or the same one per request — would bury the push it interrupts.
+fn warn_refresh_failed(kind: &ErrorKind) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| crate::cmd::support::warn(&refresh_failed_line(kind)));
+}
+
+fn refresh_failed_line(kind: &ErrorKind) -> String {
+    match kind {
+        ErrorKind::Tls { .. } => CERTIFICATE_LIMIT.to_owned(),
+        other => format!(
+            "warning: could not renew the OAuth session ({}); git gets the old token",
+            forgejo_core::error::render::headline(other)
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The limit is stated with both ways out, since the flag cannot help here.
+    #[test]
+    fn the_certificate_limit_names_both_remedies() {
+        assert!(CERTIFICATE_LIMIT.contains("trust store"));
+        assert!(CERTIFICATE_LIMIT.contains("--with-token"));
+        let tls = ErrorKind::Tls {
+            host: "git.example.org".into(),
+            cause: "UnknownIssuer".into(),
+            looks_like_private_ca: true,
+        };
+        assert_eq!(refresh_failed_line(&tls), CERTIFICATE_LIMIT);
+        assert!(!CERTIFICATE_LIMIT.contains('\n'), "one line");
+    }
+
+    /// Any other failure is one line too, naming the cause.
+    #[test]
+    fn a_refresh_failure_is_one_line() {
+        let line = refresh_failed_line(&ErrorKind::OauthRefreshFailed {
+            host: "git.example.org".into(),
+            login: "ada".into(),
+            reason: Some("invalid_grant".into()),
+        });
+        assert!(!line.contains('\n'), "{line}");
+        assert!(line.contains("old token"), "{line}");
+    }
 
     #[test]
     fn a_request_is_read_up_to_the_blank_line() {

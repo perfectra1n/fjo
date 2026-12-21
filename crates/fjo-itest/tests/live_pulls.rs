@@ -565,6 +565,162 @@ fn an_auto_merge_leaves_the_pull_request_open_until_the_schedule_is_cancelled() 
     );
 }
 
+/// A change that reached the base branch outside Forgejo is recorded with the commit that landed
+/// it.
+///
+/// `-s manually-merged` is the one style the server cannot carry out itself: it only records the
+/// pull request as merged, by the commit given in `MergeCommitID`. Without that field Forgejo
+/// refuses the request, so before `--commit` existed the style was unusable from `fjo`. The
+/// read-back of `merge_commit_sha` is the proof that the id reached the server, not just the
+/// command line.
+#[test]
+fn a_manually_merged_pull_request_records_the_commit_that_merged_it() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr merge"], hits: ["repoMergePullRequest"]);
+    let repo = TestRepo::create_initialized(inst, "pr-manual");
+    // Off by default, and the server refuses the style without it.
+    let (code, body) = inst.api(
+        "PATCH",
+        &format!("repos/{}", repo.slug()),
+        Some(r#"{"allow_manual_merge":true}"#),
+    );
+    assert_eq!(code, 200, "could not allow manual merges: {body}");
+    let scratch = Scratch::new("manual");
+    // A draft, on purpose: Forgejo's manual path skips every merge check, the work-in-progress one
+    // included, so the merge succeeds and fjo must not warn that the draft would be refused.
+    let index = open_pull_request(&repo, scratch.path(), "manual", "m.txt", "WIP: landed by hand");
+    let head = git(scratch.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+    // The merge, done outside Forgejo: a fast-forward of `main` to the pull request's head.
+    git(scratch.path(), &["push", "--quiet", "origin", "manual:main"]);
+    let number = index.to_string();
+
+    // An id that is not in the repository is refused before the merge request.
+    inst.fjo([
+        "pr",
+        "merge",
+        &number,
+        "-s",
+        "manually-merged",
+        "--commit",
+        "0000000dead",
+        "-R",
+        &repo.slug(),
+    ])
+    .assert_code(2, "an unknown --commit")
+    .assert_says("is not a commit");
+
+    // A commit that exists but is not on the base branch: Forgejo refuses it with an empty reason.
+    git(scratch.path(), &["commit", "--quiet", "--allow-empty", "-m", "elsewhere"]);
+    let elsewhere = git(scratch.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+    git(scratch.path(), &["push", "--quiet", "origin", "HEAD:refs/heads/elsewhere"]);
+    let slug = repo.slug();
+    let off_base = ["pr", "merge", &number, "-s", "manually-merged", "--commit", &elsewhere, "-R"];
+    inst.fjo(off_base.iter().chain([&slug.as_str()]))
+        .assert_code(1, "a --commit that is not on the base branch")
+        .assert_says("is not on main");
+
+    // Refused locally, before any request: the style has nothing to record without a commit,
+    // and nothing to wait for with --auto.
+    inst.fjo(["pr", "merge", &number, "-s", "manually-merged", "-R", &repo.slug()])
+        .assert_code(2, "-s manually-merged without --commit")
+        .assert_says("--commit");
+    inst.fjo([
+        "pr",
+        "merge",
+        &number,
+        "-s",
+        "manually-merged",
+        "--commit",
+        &head,
+        "--auto",
+        "-R",
+        &repo.slug(),
+    ])
+    .assert_code(2, "-s manually-merged --auto")
+    .assert_says("--auto");
+    // And no -d: Forgejo deletes nothing on the manual path, and deleting the head any other way
+    // skips the retargeting of pull requests stacked on it.
+    inst.fjo([
+        "pr",
+        "merge",
+        &number,
+        "-s",
+        "manually-merged",
+        "--commit",
+        &head,
+        "-d",
+        "-R",
+        &repo.slug(),
+    ])
+    .assert_code(2, "-s manually-merged -d")
+    .assert_says("git push origin --delete");
+    let before = pull(&repo, index);
+    assert_eq!(before["merged"], false, "the refusals sent nothing");
+    assert_eq!(before["draft"], true, "the WIP prefix makes it a draft: {before}");
+
+    // An abbreviated id: fjo expands it through the commits route before sending, so the
+    // id on record is always the full one.
+    let merged = inst.fjo([
+        "pr",
+        "merge",
+        &number,
+        "-s",
+        "manually-merged",
+        "--commit",
+        &head[..10],
+        "--debug",
+        "-R",
+        &repo.slug(),
+    ]);
+    merged.assert_ok("fjo pr merge -s manually-merged --commit");
+    assert!(!merged.stderr.contains("is a draft"), "no draft warning: {}", merged.stderr);
+    assert!(
+        merged.stderr.contains(&format!("MergeCommitID {head}")),
+        "the full id is what was sent: {}",
+        merged.stderr
+    );
+
+    let pr = pull(&repo, index);
+    assert_eq!(pr["merged"], true, "the pull request is recorded as merged: {pr}");
+    assert_eq!(pr["merge_commit_sha"], head.as_str(), "by the commit given, in full: {pr}");
+    let (code, body) = repo.api("GET", "branches/manual", None);
+    assert_eq!(code, 200, "a manual merge leaves the head branch where it is: {body}");
+}
+
+/// Why `fjo` refuses `--auto` and `-d` with a manual merge, pinned against the server rather than
+/// remembered: Forgejo's manual path records the merge and returns at once —
+/// before the auto-merge schedule and before the branch deletion — whatever else the request
+/// asks for.
+#[test]
+fn forgejo_records_a_manual_merge_at_once_and_deletes_no_branch_whatever_else_is_asked() {
+    let inst = instance_or_skip!();
+    cover!(raw: ["repoMergePullRequest"]);
+    let repo = TestRepo::create_initialized(inst, "pr-manual-raw");
+    let (code, body) = inst.api(
+        "PATCH",
+        &format!("repos/{}", repo.slug()),
+        Some(r#"{"allow_manual_merge":true}"#),
+    );
+    assert_eq!(code, 200, "could not allow manual merges: {body}");
+    let scratch = Scratch::new("manual-raw");
+    let index = open_pull_request(&repo, scratch.path(), "landed", "l.txt", "landed by hand");
+    let head = git(scratch.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+    git(scratch.path(), &["push", "--quiet", "origin", "landed:main"]);
+
+    let (code, body) = repo.api(
+        "POST",
+        &format!("pulls/{index}/merge"),
+        Some(&format!(
+            r#"{{"Do":"manually-merged","MergeCommitID":"{head}",
+                "merge_when_checks_succeed":true,"delete_branch_after_merge":true}}"#
+        )),
+    );
+    assert_eq!(code, 200, "merged, not scheduled (a schedule answers 201): {body}");
+    assert_eq!(pull(&repo, index)["merged"], true, "recorded at once, no schedule");
+    let (code, body) = repo.api("GET", "branches/landed", None);
+    assert_eq!(code, 200, "the server left the head branch in place: {body}");
+}
+
 // --------------------------------------------------------------------------------------- reviews
 
 /// A review has to come from somebody else, and once it exists it can be taken out of the reckoning

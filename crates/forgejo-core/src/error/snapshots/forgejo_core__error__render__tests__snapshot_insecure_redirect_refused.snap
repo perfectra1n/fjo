@@ -1,0 +1,18 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "snap(ErrorKind::InsecureRedirectRefused\n{\n    from: \"https://git.example.org:443\".into(), to:\n    \"https://elsewhere.example:443\".into(),\n}, RequestCtx::default())"
+---
+error: refused to follow a redirect to https://elsewhere.example:443 with certificate verification off
+
+  from: https://git.example.org:443
+  to:   https://elsewhere.example:443
+
+what to do:
+  the instance sent this request to another host — usually object storage or a
+  CDN serving the file directly (Forgejo's SERVE_DIRECT). Under
+  --insecure-skip-tls-verify that host's certificate cannot be checked, so the
+  redirect is not followed. Add the instance's CA certificate to the system
+  trust store and drop the flag, so every host is verified.
+  1. fjo api version  (check it connects without the flag)
+  note: if that address is the instance itself, confirm it with whoever
+        runs the instance before using it: this answer was not verified.

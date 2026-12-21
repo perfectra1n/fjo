@@ -339,7 +339,15 @@ pub fn args(taken: &BTreeSet<String>) -> Vec<Arg> {
     push(named(
         Arg::new(INSECURE_TLS)
             .action(ArgAction::SetTrue)
-            .help("Do not verify the server's TLS certificate"),
+            .help("Do not verify the server's TLS certificate")
+            .long_help(
+                "Do not verify the Forgejo instance's TLS certificate, for this command only: its \
+                 API and web routes, and git's clone, fetch and push of its repositories. \
+                 Other hosts are still verified, and git follows no redirect unless your git \
+                 configuration turns redirects on for a more specific URL. Not honoured by the \
+                 git credential helper (which git runs, not fjo) or by `fjo upgrade`. Prefer adding the instance's CA \
+                 certificate to the system trust store.",
+            ),
         "insecure-skip-tls-verify",
         None,
         taken,

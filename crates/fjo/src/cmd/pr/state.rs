@@ -120,13 +120,12 @@ pub fn run_reopen(globals: &GlobalOpts, args: &ReopenArgs) -> Result<()> {
 /// An AGit pull request has no branch, and a fork's branch is not ours to delete — so both are
 /// skipped with a note rather than producing a 403 that looks like a failure of the close.
 async fn delete_head_branch(rt: &Runtime, api: &Api, slug: &RepoSlug, pr: &PullRequest) {
-    if pr.flow == 1 {
+    if common::is_agit(pr) {
         support::note(rt.term(), "no head branch to delete: this pull request arrived over AGit");
         return;
     }
     let Some(head) = pr.head.as_ref() else { return };
-    let in_base = head.repo.as_ref().is_some_and(|r| r.full_name == slug.to_string());
-    if !in_base {
+    if !common::head_in_repo(slug, pr) {
         support::note(rt.term(), "the head branch is in another repository, so it was left alone");
         return;
     }

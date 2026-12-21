@@ -129,6 +129,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 interactive,
                 otp: globals.otp.as_deref(),
                 login: globals.login.as_deref(),
+                tls: crate::runtime::tls_policy(globals),
             },
         );
     }
@@ -164,7 +165,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
     crate::runtime::block_on(async move {
         let entry = HostEntry::from_input(&url)?;
-        let client = common::client_for(&entry, &token, TokenSource::Flag)?;
+        let client = common::client_for(
+            &entry,
+            &token,
+            TokenSource::Flag,
+            crate::runtime::tls_policy(globals),
+        )?;
         // The one call that makes this command trustworthy.
         let me = common::whoami(&client).await?;
 

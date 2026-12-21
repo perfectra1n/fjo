@@ -45,10 +45,12 @@ use crate::runtime::Runtime;
 /// laid out identically.
 #[derive(Debug, Clone, ClapArgs)]
 pub struct ScopeArgs {
-    /// The organization's secrets instead of this repository's
+    // The help below is shown by `fjo variable` too, so it names neither secrets nor variables.
+    /// Act on this organization's instead of the repository's
     #[arg(long, value_name = "ORG", conflicts_with = "user")]
     pub org: Option<String>,
-    /// Your own user-level secrets (Forgejo has no GitHub Actions equivalent for these)
+    /// Act on your own user-level ones instead of the repository's (GitHub Actions has no
+    /// equivalent)
     #[arg(long)]
     pub user: bool,
 }

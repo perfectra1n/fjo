@@ -260,6 +260,12 @@ pub fn headline(kind: &ErrorKind) -> String {
         TwoFactorRequired { host } => format!("{host} requires a two-factor code"),
         KeyringUnavailable { .. } => "OS keyring is unavailable".to_owned(),
         CredFilePermissions { .. } => "your credentials file can be read by other users".to_owned(),
+        InsecureRedirectRefused { to, .. } => {
+            format!("refused to follow a redirect to {to} with certificate verification off")
+        }
+        TlsVerificationDisabled => {
+            "TLS certificate verification is off for this command".to_owned()
+        }
 
         OauthNotSupported { host, .. } => format!("{host} does not offer OAuth login"),
         OauthAuthorizationDenied { host, .. } => format!("{host} did not authorize fjo"),
@@ -746,9 +752,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     "check for an expired certificate or a hostname mismatch.",
                 ))
                 .todo(Line::text("1. inspect the server certificate:").hang(3))
-                .todo(Line::text("   ").and_cmd(format!(
-                    "openssl s_client -connect {host}:443 -servername {host} </dev/null | head -20"
-                )))
+                .todo(Line::text("   ").and_cmd(s_client_command(host)))
                 .todo(
                     Line::text(
                         "2. ask the server administrator to renew or correct the certificate",
@@ -1074,6 +1078,33 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text("restrict the token file to your account:"))
             .todo(Line::step(1, format!("chmod 600 {}", path.display())))
             .todo(Line::note("fjo will not read the file until its permissions are restricted.")),
+
+        InsecureRedirectRefused { from, to } => a
+            .fact("from", from)
+            .fact("to", to)
+            .todo(Line::text(
+                "the instance sent this request to another host — usually object storage or a \
+                 CDN serving the file directly (Forgejo's SERVE_DIRECT). Under \
+                 --insecure-skip-tls-verify that host's certificate cannot be checked, so the \
+                 redirect is not followed. Add the instance's CA certificate to the system trust \
+                 store and drop the flag, so every host is verified.",
+            ))
+            .todo(
+                Line::step(1, "fjo api version").and_text("  (check it connects without the flag)"),
+            )
+            .todo(Line::note(
+                "if that address is the instance itself, confirm it with whoever runs the \
+                 instance before using it: this answer was not verified.",
+            )),
+
+        TlsVerificationDisabled => a
+            .fact("risk", "anything on the network path can read your token")
+            .todo(Line::text(
+                "add the instance's CA certificate to your operating system's trust store, then \
+                 drop --insecure-skip-tls-verify.",
+            ))
+            .todo(Line::step(1, "fjo api version").and_text("  (check it connects without the flag)"))
+            .todo(Line::note("fjo reads the operating system's trust store.")),
 
         // ------------------------------------------------------------------ git context
         NotAGitRepo => a
@@ -1607,7 +1638,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // git's stderr goes in whole, one physical line per physical line, rather than being
         // summarised. It is the only account of what happened, and the same rule that forbids
         // discarding a server message forbids discarding this.
-        GitFailed { command, stderr, status } => {
+        GitFailed { command, stderr, status, unverified } => {
             let mut a = a.fact("ran", command).fact(
                 "exit",
                 status.map(|s| s.to_string()).unwrap_or_else(|| "killed by a signal".to_owned()),
@@ -1617,7 +1648,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             {
                 a = if i == 0 { a.fact("git says", line) } else { a.cont(line) };
             }
-            a.todo(Line::text(
+            a = a.todo(Line::text(
                 "check Git's error above. Your Git configuration and credential helpers apply.",
             ))
             .todo(Line::step(1, command.clone()).and_text("  (run Git directly)"))
@@ -1627,7 +1658,20 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 )
                 .hang(3),
             )
-            .todo(Line::note("fjo auth setup-git makes git use the same credential fjo does."))
+            .todo(Line::note("fjo auth setup-git makes git use the same credential fjo does."));
+            if *unverified {
+                a = a
+                    .todo(Line::note(
+                        "certificate checks are off, so git follows no redirects: if the repository \
+                         moved, use its current address.",
+                    ))
+                    .todo(Line::note("git remote set-url <remote> <url> changes a remote's address."))
+                    .todo(Line::note(
+                        "a host other than the instance's is still verified; add its CA \
+                         certificate to the system trust store.",
+                    ));
+            }
+            a
         }
 
         // git worked; the *server* declined. Which is why the remedy is not git advice, and why
@@ -1909,6 +1953,21 @@ fn advise_upgrade(a: Advice, problem: &UpgradeProblem) -> Advice {
     }
 }
 
+/// `openssl s_client` aimed at the server's TLS endpoint. `host` is the authority the request
+/// went to, so it may already carry a port: `localhost:8443` must not become
+/// `localhost:8443:443`, and `-servername` takes the bare name. An IP literal gets no
+/// `-servername` at all: SNI carries host names only, and `-servername [::1]` is not one.
+fn s_client_command(host: &str) -> String {
+    let (name, port) = match crate::config::hosts::split_port(host) {
+        Ok((name, Some(port))) => (name, port),
+        Ok((name, None)) => (name, 443),
+        Err(_) => (host, 443),
+    };
+    let is_ip = name.starts_with('[') || name.parse::<std::net::IpAddr>().is_ok();
+    let sni = if is_ip { String::new() } else { format!(" -servername {name}") };
+    format!("openssl s_client -connect {name}:{port}{sni} </dev/null | head -20")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1959,6 +2018,8 @@ mod tests {
             TwoFactorRequired { .. } => "TwoFactorRequired",
             KeyringUnavailable { .. } => "KeyringUnavailable",
             CredFilePermissions { .. } => "CredFilePermissions",
+            TlsVerificationDisabled => "TlsVerificationDisabled",
+            InsecureRedirectRefused { .. } => "InsecureRedirectRefused",
             NotAGitRepo => "NotAGitRepo",
             RepoNotResolved { .. } => "RepoNotResolved",
             AmbiguousRemote { .. } => "AmbiguousRemote",
@@ -2205,6 +2266,11 @@ mod tests {
                 path: PathBuf::from("/home/u/.config/fjo/hosts.toml"),
                 mode: 0o644,
             },
+            TlsVerificationDisabled,
+            InsecureRedirectRefused {
+                from: "https://git.example.org:443".into(),
+                to: "https://elsewhere.example:443".into(),
+            },
             NotAGitRepo,
             RepoNotResolved {
                 tried: vec![
@@ -2426,11 +2492,13 @@ mod tests {
                 stderr: "remote: Permission to perf3ct/fjo.git denied.\nfatal: unable to access 'https://git.example.org/perf3ct/fjo.git/': The requested URL returned error: 403"
                     .into(),
                 status: Some(128),
+                unverified: false,
             },
             GitFailed {
                 command: "git rev-parse --abbrev-ref HEAD".into(),
                 stderr: String::new(),
                 status: None,
+                unverified: false,
             },
             AgitRefused {
                 refspec: "HEAD:refs/for/main/fix-parser".into(),
@@ -3223,6 +3291,21 @@ mod tests {
                 stderr: "remote: Permission to perf3ct/fjo.git denied.\nfatal: unable to access 'https://git.example.org/perf3ct/fjo.git/': The requested URL returned error: 403"
                     .into(),
                 status: Some(128),
+                unverified: false,
+            },
+            RequestCtx::default()
+        ));
+    }
+
+    /// `fetch` prints straight to the terminal, so there are no words of git's to go with this.
+    #[test]
+    fn snapshot_git_failed_with_certificate_checks_off() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::GitFailed {
+                command: "git fetch origin".into(),
+                stderr: String::new(),
+                status: Some(128),
+                unverified: true,
             },
             RequestCtx::default()
         ));
@@ -3368,6 +3451,50 @@ mod tests {
             ErrorKind::KeyringUnavailable { cause: KeyringCause::NoBackend },
             RequestCtx::default()
         ));
+    }
+
+    /// Bug this prevents: a host with an explicit port rendered as `localhost:8443:443`, a
+    /// command that cannot run.
+    #[test]
+    fn the_s_client_hint_keeps_the_port_and_sends_sni_only_for_a_name() {
+        assert_eq!(
+            s_client_command("localhost:8443"),
+            "openssl s_client -connect localhost:8443 -servername localhost </dev/null | head -20"
+        );
+        assert_eq!(
+            s_client_command("git.example.org"),
+            "openssl s_client -connect git.example.org:443 -servername git.example.org \
+             </dev/null | head -20"
+        );
+        // IP literals, v4 and v6: no SNI name to send.
+        assert_eq!(
+            s_client_command("192.0.2.7:8443"),
+            "openssl s_client -connect 192.0.2.7:8443 </dev/null | head -20"
+        );
+        assert_eq!(
+            s_client_command("[::1]:8443"),
+            "openssl s_client -connect [::1]:8443 </dev/null | head -20"
+        );
+        assert_eq!(
+            s_client_command("[2001:db8::1]"),
+            "openssl s_client -connect [2001:db8::1]:443 </dev/null | head -20"
+        );
+    }
+
+    #[test]
+    fn snapshot_insecure_redirect_refused() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::InsecureRedirectRefused {
+                from: "https://git.example.org:443".into(),
+                to: "https://elsewhere.example:443".into(),
+            },
+            RequestCtx::default()
+        ));
+    }
+
+    #[test]
+    fn snapshot_tls_verification_disabled() {
+        insta::assert_snapshot!(snap(ErrorKind::TlsVerificationDisabled, RequestCtx::default()));
     }
 
     #[test]

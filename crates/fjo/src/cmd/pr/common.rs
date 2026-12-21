@@ -69,7 +69,24 @@ impl Found {
 }
 
 /// Resolve the selector. See the module docs for the four shapes.
+///
+/// The pull request's base repository also tells the runtime the instance's `ROOT_URL` root, so
+/// that the git fetches that commonly follow (`pr checkout`, `pr merge -d`) reach it under
+/// `--insecure-skip-tls-verify`; see [`Runtime::learn_instance_root`].
 pub async fn find(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    api: &Api,
+    selector: Option<&str>,
+) -> Result<Found> {
+    let found = locate(rt, globals, api, selector).await?;
+    if let Some(base) = found.pr.base.as_ref().and_then(|b| b.repo.as_ref()) {
+        rt.learn_instance_root(base);
+    }
+    Ok(found)
+}
+
+async fn locate(
     rt: &Runtime,
     globals: &GlobalOpts,
     api: &Api,
@@ -148,6 +165,29 @@ async fn by_branch(api: &Api, slug: &RepoSlug, branch: &str) -> Result<PullReque
     }
 
     pick_best(candidates, slug, branch)
+}
+
+/// Whether the pull request arrived over AGit, with no branch in any repository.
+///
+/// `flow == 1` is Forgejo's own marker for it (`PullRequestFlowAGit`).
+pub fn is_agit(pr: &PullRequest) -> bool {
+    pr.flow == 1
+}
+
+/// Whether the pull request's head branch lives in `slug`, the repository it targets.
+///
+/// False for AGit, which has no head branch, and for a head repository that is gone: a deleted
+/// fork is foreign, the conservative direction for every caller — configuring a push, or
+/// deleting a branch.
+pub fn head_in_repo(slug: &RepoSlug, pr: &PullRequest) -> bool {
+    if is_agit(pr) {
+        return false;
+    }
+    pr.head
+        .as_ref()
+        .and_then(|h| h.repo.as_ref())
+        .and_then(|repo| repo.full_name.parse::<RepoSlug>().ok())
+        .is_some_and(|head| super::checks::same_repo(&head, slug))
 }
 
 /// Whether a pull request's head is `branch`, in either of the two forms Forgejo reports.
@@ -284,10 +324,9 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
     if let Some(m) = &pr.milestone {
         facts.push(("milestone", m.title.clone()));
     }
-    // `flow` is Forgejo's own marker: 1 means the pull request arrived over AGit, with no branch in
-    // the repository and no fork. Worth saying, because it changes what `pr checkout` and
+    // Worth saying, because it changes what `pr checkout` and
     // `pr merge -d` can do.
-    if pr.flow == 1 {
+    if is_agit(pr) {
         facts.push(("flow", "AGit (no head branch in the repository)".to_owned()));
     }
     if !facts.is_empty() {

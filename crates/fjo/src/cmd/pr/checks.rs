@@ -417,7 +417,7 @@ fn is_own_actions_run(check: &CommitStatus, slug: &RepoSlug) -> bool {
 }
 
 /// Forgejo's owner and repository names are case-insensitive: `Them/Proj` in a URL is `them/proj`.
-fn same_repo(a: &RepoSlug, b: &RepoSlug) -> bool {
+pub(super) fn same_repo(a: &RepoSlug, b: &RepoSlug) -> bool {
     a.owner.eq_ignore_ascii_case(&b.owner) && a.name.eq_ignore_ascii_case(&b.name)
 }
 

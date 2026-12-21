@@ -161,7 +161,9 @@ impl<'de> Deserialize<'de> for HostKey {
 }
 
 /// Splits `host[:port]`, handling bracketed IPv6 literals.
-fn split_port(authority: &str) -> std::result::Result<(&str, Option<u16>), &'static str> {
+pub(crate) fn split_port(
+    authority: &str,
+) -> std::result::Result<(&str, Option<u16>), &'static str> {
     let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
         let end = rest.find(']').ok_or("unterminated IPv6 literal")?;
         let after = &rest[end + 1..];

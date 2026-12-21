@@ -15,7 +15,7 @@ use clap::Args as ClapArgs;
 use forgejo_core::config::secrets::CredentialStore;
 use forgejo_core::config::{HostEntry, HostKey};
 use forgejo_core::error::{Error, ErrorKind, Result, TokenSource, render};
-use forgejo_core::http::Client;
+use forgejo_core::http::{Client, TlsPolicy};
 use serde_json::{Value, json};
 
 use super::common::{self, Setup};
@@ -169,6 +169,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
 
     let mut setup = Setup::load()?;
     let term = Term::detect();
+    let tls = crate::runtime::tls_policy(globals);
 
     let selected: Vec<HostKey> = match globals.host.as_deref() {
         Some(h) => vec![setup.hosts.resolve_host(Some(h), common::env())?],
@@ -193,7 +194,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     // order-sensitive, and neither touches the network, so there is nothing here to overlap.
     let mut pending: Vec<Pending> = Vec::new();
     for key in &selected {
-        pending.extend(plan_host(&mut setup, key, globals.login.as_deref()));
+        pending.extend(plan_host(&mut setup, key, globals.login.as_deref(), tls));
     }
 
     // Phase 2, concurrent. This is the only part that talks to a server, and it is the one loop in
@@ -330,7 +331,7 @@ async fn check_all(pending: Vec<Pending>) -> Vec<Row> {
 ///
 /// Synchronous on purpose — see the phase-1 comment in [`run`]. The network call this used to make
 /// inline is now the `check` field, handed to [`check_all`].
-fn plan_host(setup: &mut Setup, key: &HostKey, only: Option<&str>) -> Vec<Pending> {
+fn plan_host(setup: &mut Setup, key: &HostKey, only: Option<&str>, tls: TlsPolicy) -> Vec<Pending> {
     let Some(entry) = setup.hosts.get(key) else { return Vec::new() };
     let url = entry.url.clone();
     let active_login = entry.active_login.clone();
@@ -386,7 +387,7 @@ fn plan_host(setup: &mut Setup, key: &HostKey, only: Option<&str>) -> Vec<Pendin
                 let kind = Some(if session.is_some() { "oauth2" } else { "pat" });
                 let expires_at = session.map(|s| s.expires_at.to_string());
                 let check = HostEntry::from_input(&url)
-                    .and_then(|e| common::client_for_kind(&e, &credential, source.clone()));
+                    .and_then(|e| common::client_for_kind(&e, &credential, source.clone(), tls));
                 (Some(source), kind, expires_at, check)
             }
         };
