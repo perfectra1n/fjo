@@ -276,8 +276,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
-        let mut stdout = std::io::stdout().lock();
-        let mut emit = Emit::new(globals, fields, rt.term(), &mut stdout)?;
+        let mut out = support::Sink::new(globals);
+        let mut emit = Emit::new(globals, fields, rt.term(), &mut out)?;
 
         match &args.command {
             Cmd::List(a) => {

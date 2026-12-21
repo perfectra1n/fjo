@@ -53,7 +53,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let comments = comments_for(&api, &found, args.comments && !is_machine(&wanted)).await?;
 
         common::emit_or(&rt, globals, &wanted, &found.pr, || {
-            let mut out = std::io::stdout().lock();
+            let mut out = support::Sink::new(globals);
             out.write_all(common::detail(&found.pr, rt.term(), true).as_bytes())?;
             if args.comments {
                 out.write_all(render_comments(&comments, rt.term()).as_bytes())?;

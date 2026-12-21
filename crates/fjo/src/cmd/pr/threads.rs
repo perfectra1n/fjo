@@ -120,7 +120,7 @@ pub fn run_threads(globals: &GlobalOpts, args: &ThreadsArgs) -> Result<()> {
                 if threads.is_empty() {
                     support::empty_note(rt.term(), "review threads");
                 }
-                let mut out = std::io::stdout().lock();
+                let mut out = support::Sink::new(globals);
                 out.write_all(render(&threads, rt.term()).as_bytes())?;
                 out.flush()?;
                 Ok(())

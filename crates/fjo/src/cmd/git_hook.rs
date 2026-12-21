@@ -172,12 +172,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
         let slug = rt.repo(globals)?.slug.clone();
-        let mut stdout = std::io::stdout().lock();
+        let mut out = support::Sink::new(globals);
 
         match &args.command {
             Cmd::List => {
                 let hooks = api.repo().list_git_hooks(&slug.owner, &slug.name).await?;
-                let mut emit = Emit::new(globals, fields, rt.term(), &mut stdout)?;
+                let mut emit = Emit::new(globals, fields, rt.term(), &mut out)?;
                 // Not paginated: the route answers with the whole fixed set in one response, so
                 // there is no total to claim beyond what we were handed.
                 emit.many(&hooks, None, "git hooks", |table, hooks| {
@@ -191,7 +191,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::View(a) => {
                 let hook = api.repo().get_git_hook(&slug.owner, &slug.name, &a.hook).await?;
                 if globals.wants_machine_output() {
-                    let mut emit = Emit::new(globals, fields, rt.term(), &mut stdout)?;
+                    let mut emit = Emit::new(globals, fields, rt.term(), &mut out)?;
                     return emit.one(&hook, |t| detail(t, &hook));
                 }
                 // The human rendering of a script is the script. See the module comment.
@@ -202,7 +202,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                     );
                     return Ok(());
                 }
-                write_verbatim(&mut stdout, &hook.content)
+                write_verbatim(&mut out, &hook.content)
             }
 
             Cmd::Edit(a) => {
@@ -221,13 +221,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 let body = EditGitHookOption { content: Some(content) };
                 let hook =
                     api.repo().edit_git_hook(&slug.owner, &slug.name, &a.hook, &body).await?;
-                let mut emit = Emit::new(globals, fields, rt.term(), &mut stdout)?;
+                let mut emit = Emit::new(globals, fields, rt.term(), &mut out)?;
                 emit.done(&format!("{} is now {} ({})", hook.name, active(&hook), summary(&hook)));
                 emit.one(&hook, |t| detail(t, &hook))
             }
 
             Cmd::Disable(a) => {
-                let emit = Emit::new(globals, fields, rt.term(), &mut stdout)?;
+                let emit = Emit::new(globals, fields, rt.term(), &mut out)?;
                 // Worded as what it is. "delete the pre-receive hook" would be a confirmation
                 // for something that is not about to happen.
                 support::confirm_term(

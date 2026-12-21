@@ -79,7 +79,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             return support::machine::emit(&rt, globals, m, support::to_value(&repo)?);
         }
 
-        let mut out = std::io::stdout().lock();
+        let mut out = support::Sink::new(globals);
         out.write_all(render(&repo, readme.as_deref(), rt.term()).as_bytes())?;
         out.flush()?;
         Ok(())

@@ -80,7 +80,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 found.index(),
                 &query,
             );
-            let mut out = std::io::stdout().lock();
+            let mut out = support::Sink::new(globals);
             while let Some(item) = stream.next().await {
                 let file = item?;
                 // Sanitised as well: a *filename* can carry an escape sequence just as a hunk can,
@@ -107,7 +107,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             )
             .await?;
 
-        let mut out = std::io::stdout().lock();
+        let mut out = support::Sink::new(globals);
         out.write_all(render(&text, rt.term(), args.allow_escape_sequences).as_bytes())?;
         out.flush()?;
         Ok(())

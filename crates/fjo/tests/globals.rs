@@ -793,6 +793,33 @@ fn a_global_value_before_the_command_word_is_skipped_by_aliases_and_raw() {
     }
 }
 
+/// Bug this prevents: `webhook list --output FILE` (and every command built the same way)
+/// printing to stdout and leaving FILE alone, and a failed one emptying FILE.
+#[test]
+fn output_names_the_file_a_list_is_written_to_and_a_failure_keeps_it() {
+    let dir = tmp();
+    let file = dir.path().join("out");
+    std::fs::write(&file, "yesterday").expect("a file");
+    let path = file.to_string_lossy().into_owned();
+    cmd(dir.path())
+        .env("FJO_HOST", NOWHERE)
+        .env("FJO_TOKEN", "t")
+        .args(["--max-retries", "0", "webhook", "list", "-R", "o/r", "--output", &path])
+        .assert()
+        .failure();
+    assert_eq!(std::fs::read_to_string(&file).expect("still there"), "yesterday");
+
+    let host = stub(&[("/api/v1/repos/o/r/hooks", "[]")]);
+    cmd(dir.path())
+        .env("FJO_HOST", host)
+        .env("FJO_TOKEN", "t")
+        .args(["webhook", "list", "-R", "o/r", "--json", "id", "--output", &path])
+        .assert()
+        .success()
+        .stdout("");
+    assert_eq!(std::fs::read_to_string(&file).expect("written"), "[]\n");
+}
+
 /// Bug this prevents: `FJO_PROMPT_DISABLED` stopping every prompt but still opening an editor,
 /// though the docs say it does what `--no-input` does.
 #[test]

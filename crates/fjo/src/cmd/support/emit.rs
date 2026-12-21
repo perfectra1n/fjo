@@ -118,6 +118,8 @@ impl<'a> Emit<'a> {
         }
         if items.is_empty() {
             note(&self.term, &format!("no {noun}"));
+            // So that `--output` names an empty file rather than last week's list.
+            self.out.flush()?;
             return Ok(());
         }
         let mut table = self.table();

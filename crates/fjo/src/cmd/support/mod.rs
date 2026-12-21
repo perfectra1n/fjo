@@ -96,6 +96,41 @@ pub fn writer(globals: &crate::global::GlobalOpts) -> forgejo_core::error::Resul
     Ok(crate::output::open_dest(&crate::output::dest_for(globals.output.as_deref()))?)
 }
 
+/// [`writer`], opened by the first write or flush instead of at once.
+///
+/// For a command that picks its writer before it asks the server anything: a request that fails
+/// then leaves the file `--output` names as it was.
+pub struct Sink<'a> {
+    globals: &'a crate::global::GlobalOpts,
+    open: Option<Box<dyn Write>>,
+}
+
+impl<'a> Sink<'a> {
+    pub fn new(globals: &'a crate::global::GlobalOpts) -> Self {
+        Self { globals, open: None }
+    }
+
+    fn open(&mut self) -> std::io::Result<&mut Box<dyn Write>> {
+        let opened = match self.open.take() {
+            Some(out) => out,
+            None => {
+                crate::output::open_dest(&crate::output::dest_for(self.globals.output.as_deref()))?
+            }
+        };
+        Ok(self.open.insert(opened))
+    }
+}
+
+impl Write for Sink<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.open()?.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.open()?.flush()
+    }
+}
+
 /// The typed API surface over the runtime's client.
 ///
 /// `Api` owns a `Client`, and `Client` is one `Arc`, so this is a refcount bump rather than a
