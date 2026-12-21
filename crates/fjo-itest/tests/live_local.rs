@@ -1355,3 +1355,53 @@ fn a_registered_runner_is_visible_to_the_repository_until_it_is_deleted() {
         gone.stdout
     );
 }
+
+// ------------------------------------------------------------------ help, schema and man pages
+
+/// The three commands about fjo itself, run where a user runs them: from the real binary, with a
+/// real instance configured (which they must not need, or touch).
+///
+/// `fjo schema` is checked against the command it describes: the fields it claims for
+/// `issue list` are the ones `fjo issue list --json` really returns from this server.
+#[test]
+fn help_schema_and_man_describe_the_commands_the_binary_really_has() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["schema", "man"]);
+    let repo = TestRepo::create_initialized(inst, "schema");
+    let (code, _) = repo.api("POST", "issues", Some(r#"{"title":"described"}"#));
+    assert_eq!(code, 201);
+
+    let topic = inst.fjo(["help", "exit-codes"]);
+    topic.assert_ok("fjo help exit-codes");
+    topic.assert_says("130");
+    inst.fjo(["help", "issue", "list"]).assert_ok("fjo help issue list").assert_says("--state");
+    inst.fjo(["help", "nosuchtopic"]).assert_code(2, "an unknown help topic");
+
+    let schema = inst.fjo(["schema", "issue", "list"]);
+    schema.assert_ok("fjo schema issue list");
+    let doc = schema.json();
+    let names: Vec<String> = doc["commands"][0]["fields"]
+        .as_array()
+        .expect("fields")
+        .iter()
+        .filter_map(|f| f["name"].as_str().map(str::to_owned))
+        .collect();
+    let listed = inst.fjo(["issue", "list", "-R", &repo.slug(), "--json", &names.join(",")]);
+    listed.assert_ok("fjo issue list --json <every field fjo schema names>");
+    let issue = &listed.json()[0];
+    for name in &names {
+        assert!(
+            issue.get(name).is_some(),
+            "fjo schema names {name}, which the server did not return"
+        );
+    }
+
+    let page = inst.fjo(["man", "issue", "list"]);
+    page.assert_ok("fjo man issue list");
+    page.assert_says(".TH fjo-issue-list 1");
+    let dir = Scratch::new("man");
+    inst.fjo(["man", "--dir", &dir.path().to_string_lossy()]).assert_ok("fjo man --dir");
+    for page in ["fjo.1", "fjo-issue-list.1", "fjo-schema.1"] {
+        assert!(dir.path().join(page).exists(), "fjo man --dir did not write {page}");
+    }
+}

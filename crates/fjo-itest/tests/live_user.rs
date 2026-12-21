@@ -821,6 +821,15 @@ fn blocking_an_account_lists_it_by_login_and_unblocking_removes_it() {
     listed.assert_ok("fjo block list");
     listed.assert_says(&target.name);
 
+    // Everything fits on page 1 of 1000, so page 2 is empty rather than page 1 again.
+    let page = |n: &str| {
+        let run = inst.fjo(["block", "list", "--limit", "1000", "--page", n, "--json", "block_id"]);
+        run.assert_ok("fjo block list --page");
+        run.json()
+    };
+    assert!(page("1").as_array().is_some_and(|a| a.iter().any(|b| b["block_id"] == their_id)));
+    assert_eq!(page("2"), serde_json::json!([]));
+
     inst.fjo(["block", "remove", &target.name]).assert_ok("fjo block remove");
     let blocked = expect_json("GET /user/list_blocked", inst.api("GET", "user/list_blocked", None));
     let ids: BTreeSet<i64> = blocked
