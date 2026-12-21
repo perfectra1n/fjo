@@ -31,7 +31,7 @@ pub fn argv<S: AsRef<OsStr>>(args: &[S]) -> String {
     args.iter()
         .map(|a| {
             let lossy = a.as_ref().to_string_lossy();
-            text(&lossy).into_owned()
+            redact::url_or_urls_in(&lossy).into_owned()
         })
         .collect::<Vec<_>>()
         .join(" ")

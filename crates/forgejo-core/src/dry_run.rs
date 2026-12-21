@@ -8,7 +8,8 @@
 //! was written before dry runs existed — or one written next year by somebody who never heard of
 //! them — withholds its writes without a line of code to forget.
 //!
-//! - A **read** passes through untouched: `GET`, `HEAD` and `OPTIONS` on the wire; `rev-parse`,
+//! - A **read** passes through untouched: `GET`, `HEAD` and `OPTIONS` on the wire, but for the
+//!   few routes where Forgejo writes on a `GET` ([`is_read`]); `rev-parse`,
 //!   `log`, `config --get` and their kin in git. A dry run that refused to read could not find
 //!   the issue it was about to close, and would preview nothing.
 //! - A **write** is recorded in the shared [`DryRunLog`] and answered with
@@ -165,12 +166,47 @@ fn shell_word(s: &str) -> String {
 
 // ------------------------------------------------------------------------------------ HTTP
 
-/// Whether an HTTP method only reads.
+/// Whether a request only reads: what a dry run sends rather than withholds.
 ///
-/// The three a dry run sends. Everything else — including methods nobody uses against Forgejo —
-/// is a write until proven otherwise, which is the safe direction to be wrong in.
-pub fn is_read(method: &Method) -> bool {
-    *method == Method::GET || *method == Method::HEAD || *method == Method::OPTIONS
+/// `GET`, `HEAD` and `OPTIONS`, except to a route where Forgejo changes something on a `GET`
+/// (`get_writes`). Everything else — including methods nobody uses against Forgejo — is a
+/// write until proven otherwise, which is the safe direction to be wrong in. `target` is the URL
+/// or just its path; a query is ignored.
+pub fn is_read(method: &Method, target: &str) -> bool {
+    (*method == Method::GET || *method == Method::HEAD || *method == Method::OPTIONS)
+        && !get_writes(target)
+}
+
+/// Whether Forgejo writes when `target` is fetched. Two routes do, both about runner
+/// registration tokens:
+///
+/// - the API's `…/runners/registration-token` (a repository's, an organisation's, the user's
+///   and the two under `/admin`) creates a token when there is none or the last one was used;
+/// - the web's `…/runners/reset_registration_token` always replaces the token, so a runner about
+///   to register with the old one no longer can.
+///
+/// Matched on the last two segments of the path as the server will see it — decoded, and with
+/// `.` and `..` resolved, as the HTTP client does before sending. A trailing slash or a query does
+/// not hide the route, and a file that happens to be called `registration-token` is not one.
+fn get_writes(target: &str) -> bool {
+    let path = target.split(['?', '#']).next().unwrap_or("");
+    let mut segments = Vec::new();
+    for raw in path.split('/') {
+        let segment = crate::http::encode::decode_query(raw).unwrap_or(raw.into());
+        match &*segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            _ => segments.push(segment),
+        }
+    }
+    matches!(
+        segments.as_slice(),
+        [.., runners, token]
+            if runners == "runners"
+                && matches!(&**token, "registration-token" | "reset_registration_token")
+    )
 }
 
 /// A transport that sends reads through `inner` and withholds everything else.
@@ -193,7 +229,7 @@ impl fmt::Debug for DryRunTransport {
 
 impl Transport for DryRunTransport {
     fn execute(&self, req: HttpRequest) -> BoxFuture<'_, Result<Response>> {
-        if is_read(&req.method) {
+        if is_read(&req.method, &req.url) {
             return self.inner.execute(req);
         }
         let err = self.log.withhold(Withheld::Request(describe_request(&req)));
@@ -323,7 +359,7 @@ impl<G: GitCtx> DryRunGit<G> {
             // `@` elsewhere (`user.email=a@b`, a ref) is not one to mask.
             args: args
                 .iter()
-                .map(|a| redact::urls_in_text(&a.to_string_lossy()).into_owned())
+                .map(|a| redact::url_or_urls_in(&a.to_string_lossy()).into_owned())
                 .collect(),
         }))
     }
@@ -834,6 +870,43 @@ mod tests {
 
     fn json(v: &str) -> OutBody {
         OutBody::Bytes { mime: "application/json".into(), data: Bytes::from(v.to_owned()) }
+    }
+
+    /// Bug this prevents: `fjo web GET o/r/settings/actions/runners/reset_registration_token
+    /// --dry-run` replacing the token runners register with. Forgejo has five API routes and one
+    /// web route that write when they are fetched.
+    #[tokio::test]
+    async fn a_get_that_forgejo_answers_by_writing_is_withheld() {
+        for path in [
+            "api/v1/repos/o/r/actions/runners/registration-token",
+            "api/v1/orgs/acme/actions/runners/registration-token",
+            "api/v1/user/actions/runners/registration-token",
+            "api/v1/admin/actions/runners/registration-token",
+            "api/v1/admin/runners/registration-token",
+            "o/r/settings/actions/runners/reset_registration_token",
+            "api/v1/admin/runners/registration-token/",
+            "api/v1/admin/runners/registration-token?x=1/2",
+            "api/v1/admin/runners/registration%2Dtoken",
+            "api/v1/admin/runners/x/../registration-token/.",
+        ] {
+            for method in [Method::GET, Method::HEAD] {
+                assert!(!is_read(&method, path), "{path}");
+                let fake = Arc::new(FakeTransport::new());
+                let log = DryRunLog::new();
+                let t = DryRunTransport::new(fake.clone(), log.clone());
+                let e = t.execute(req(method, &format!("https://h/{path}"), OutBody::Empty)).await;
+                assert!(e.is_err_and(|e| withheld(&e)), "{path}");
+                assert_eq!((fake.call_count(), log.entries().len()), (0, 1), "{path}");
+            }
+        }
+        for path in [
+            "api/v1/admin/actions/runners",
+            "api/v1/admin/actions/runners/7",
+            "api/v1/repos/o/r/contents/docs/registration-token",
+            "o/r/settings/actions/runners?q=runners/registration-token",
+        ] {
+            assert!(is_read(&Method::GET, path), "{path}");
+        }
     }
 
     /// The promise the flag makes: a write never reaches the transport underneath, and a read

@@ -17,8 +17,11 @@ use crate::session::{DryRun, Report};
 /// How the command ended, as far as its report is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// It finished, or stopped at a withheld write: the report says what it would have sent.
+    /// It finished: whatever it would have written, the report lists.
     Completed,
+    /// It stopped at a withheld write. What it would have gone on to do depends on the answer to
+    /// that write, so nobody knows, and the report says that more may follow.
+    Stopped,
     /// It failed on its own account (a read that 404ed, a bad argument).
     Failed,
 }
@@ -39,7 +42,7 @@ pub fn write_report_to_dest(dry_run: &DryRun, outcome: Outcome) -> Result<()> {
     let withheld_any = !dry_run.log().entries().is_empty();
     let print = match dry_run.report() {
         Report::Text => withheld_any,
-        Report::Json { .. } => outcome == Outcome::Completed || withheld_any,
+        Report::Json { .. } => outcome != Outcome::Failed || withheld_any,
     };
     if !print {
         return Ok(());
@@ -57,6 +60,10 @@ pub fn write_report_to_dest(dry_run: &DryRun, outcome: Outcome) -> Result<()> {
 /// Write the report for `dry_run` to `out`: as text, one block per withheld write, or as JSON,
 /// which is written even when nothing was withheld and carries `"partial": true` when the
 /// command failed (see [`write_report_to_dest`]).
+///
+/// Either form says when the command stopped at a withheld write, since the steps after one (a
+/// comment on the issue just created, the push after the fork) are not in the list: the text
+/// ends with a line saying so, and the JSON has `"stopped_at_write": true`.
 pub fn write_report(
     dry_run: &DryRun,
     outcome: Outcome,
@@ -66,6 +73,7 @@ pub fn write_report(
     let entries = dry_run.log().entries();
     let document = || {
         let mut v = to_json(&entries);
+        v["stopped_at_write"] = Value::Bool(outcome == Outcome::Stopped);
         if outcome == Outcome::Failed {
             v["partial"] = Value::Bool(true);
         }
@@ -76,6 +84,9 @@ pub fn write_report(
             for entry in &entries {
                 write_text(entry, out)?;
             }
+            if outcome == Outcome::Stopped {
+                writeln!(out, "{}", stopped_line(entries.len()))?;
+            }
         }
         Report::Json { jq: None } => write_json(&document(), term, out)?,
         Report::Json { jq: Some(expr) } => {
@@ -85,6 +96,16 @@ pub fn write_report(
     }
     out.flush()?;
     Ok(())
+}
+
+/// The last line of a text report whose command stopped at a write. A command that works
+/// through several independent targets stops once for each, and lists them all.
+fn stopped_line(writes: usize) -> &'static str {
+    if writes > 1 {
+        "Dry run: stopped at these writes; any later steps that depend on them are not shown"
+    } else {
+        "Dry run: stopped at the first write; any later steps are not shown"
+    }
 }
 
 fn write_text(entry: &Withheld, out: &mut impl Write) -> std::io::Result<()> {
@@ -111,7 +132,7 @@ fn write_text(entry: &Withheld, out: &mut impl Write) -> std::io::Result<()> {
     }
 }
 
-/// `{"dry_run":true,"requests":[…]}`: a request is `{method,url,body?}`, a command is
+/// `{"dry_run":true,"requests":[…]}`, to which [`write_report`] adds how the command ended: a request is `{method,url,body?}`, a command is
 /// `{command}`.
 pub fn to_json(entries: &[Withheld]) -> Value {
     let requests: Vec<Value> = entries
@@ -249,7 +270,7 @@ mod tests {
         let mut buf = Vec::new();
         write_report(&begin(None), Outcome::Completed, &Term::piped(), &mut buf).unwrap();
         let v: Value = serde_json::from_slice(&buf).expect("JSON");
-        assert_eq!(v, json!({"dry_run": true, "requests": []}));
+        assert_eq!(v, json!({"dry_run": true, "requests": [], "stopped_at_write": false}));
 
         let e = write_report(
             &begin(Some(".bad[")),
@@ -259,6 +280,43 @@ mod tests {
         );
         assert!(e.is_err(), "a broken --jq fails even with nothing withheld");
         crate::session::begin(&GlobalOpts::default());
+    }
+
+    /// Bug this prevents: `fjo pr create --dry-run` showing one request and no hint that the real
+    /// command goes on to set labels and reviewers, so a reader takes the first step for the
+    /// whole of it.
+    #[test]
+    fn a_report_that_stops_at_a_write_says_so() {
+        let write = |globals: GlobalOpts, keep: usize| {
+            crate::session::begin(&globals);
+            let dr = crate::session::dry_run().unwrap();
+            for args in ["push", "pull"].iter().take(keep) {
+                dr.log().withhold(Withheld::Command(WithheldCommand {
+                    program: "git".into(),
+                    dir: None,
+                    args: vec![(*args).into()],
+                }));
+            }
+            let mut buf = Vec::new();
+            write_report(&dr, Outcome::Stopped, &Term::piped(), &mut buf).unwrap();
+            crate::session::begin(&GlobalOpts::default());
+            String::from_utf8(buf).unwrap()
+        };
+        let text = GlobalOpts { dry_run: true, ..GlobalOpts::default() };
+        assert_eq!(
+            write(text.clone(), 1),
+            "Dry run: would run git push\n\
+             Dry run: stopped at the first write; any later steps are not shown\n"
+        );
+        assert!(write(text, 2).contains("stopped at these writes"));
+        let json = GlobalOpts {
+            dry_run: true,
+            report: Report::Json { jq: None },
+            ..GlobalOpts::default()
+        };
+        let v: Value = serde_json::from_str(&write(json, 1)).unwrap();
+        assert_eq!(v["stopped_at_write"], true);
+        assert!(v.get("partial").is_none(), "stopping is not failing");
     }
 
     /// Bug this prevents: a command that withheld writes and then failed printing nothing,

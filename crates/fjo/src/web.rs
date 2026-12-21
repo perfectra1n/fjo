@@ -167,8 +167,7 @@ async fn execute(
     args: &WebArgs,
     parsed: Vec<fields::Field>,
 ) -> Result<()> {
-    let (_, raw_path) = args.split()?;
-    let method = method(args)?;
+    let (method, raw_path) = method_and_path(args)?;
     let body = body_for(args, &parsed, &method)?;
     let path = substitute(&raw_path, rt, globals)?;
     // Every output flag is checked before anything is sent — a bare `--csv`, a `--jq` that does
@@ -202,7 +201,7 @@ pub(crate) async fn request(
     // card nor spends a sign-in on finding out it would have. A read still goes through, and
     // still signs in if it has to: credential upkeep is what any read-only command does.
     if let Some(dry_run) = crate::session::dry_run()
-        && !forgejo_core::dry_run::is_read(&method)
+        && !forgejo_core::dry_run::is_read(&method, path)
     {
         let url = client.url_for(path)?;
         return Err(dry_run.log().withhold(Withheld::Request(WithheldRequest {
@@ -284,11 +283,12 @@ fn warn_if_expiring(cred: &WebCredential) {
     }
 }
 
-/// The method this invocation sends: what the request is built with, and what decides whether a
+/// The method and path this invocation sends, the path as it was typed: what the request is built with, and what decides whether a
 /// dry run treats it as a read ([`crate::cmd::policy::Effect::of`]).
-pub fn method(args: &WebArgs) -> Result<String> {
-    let (positional, _) = args.split()?;
-    method_for(args, positional, !args.raw_field.is_empty() || !args.field.is_empty())
+pub fn method_and_path(args: &WebArgs) -> Result<(String, String)> {
+    let (positional, path) = args.split()?;
+    let any_field = !args.raw_field.is_empty() || !args.field.is_empty();
+    Ok((method_for(args, positional, any_field)?, path))
 }
 
 fn method_for(args: &WebArgs, positional: Option<String>, any_field: bool) -> Result<String> {

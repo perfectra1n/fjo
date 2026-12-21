@@ -137,7 +137,7 @@ fn run_with(case: &Case, dry_run: bool) -> Outcome {
     let sent = fake
         .calls()
         .into_iter()
-        .filter(|c| !is_read(&c.method))
+        .filter(|c| !is_read(&c.method, &c.path))
         .map(|c| format!("{} {}", c.method, c.path))
         .collect();
     Outcome { leaf, result, sent, withheld }

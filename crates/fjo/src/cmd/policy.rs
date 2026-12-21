@@ -250,18 +250,19 @@ pub enum Effect {
 impl Effect {
     /// The one classification, from the leaf's path, the flags [`READ_ONLY`] says turn a read
     /// into a write, and, for `api` and `web`, their own arguments: those two are reads or writes
-    /// by their method, which is decided by the very function each uses to send the request
-    /// (`-X`, a positional method, or `-f`/`-F`/`--input` implying POST). A method that does not
-    /// parse counts as a write; the command refuses it.
+    /// by their method and path, which are decided by the very functions each uses to send the
+    /// request (`-X`, a positional method, or `-f`/`-F`/`--input` implying POST) and by the rule
+    /// the transport withholds by. A method that does not parse counts as a write; the command
+    /// refuses it.
     pub fn of(leaf: &str, matches: &ArgMatches, globals: &GlobalOpts) -> Self {
         use clap::FromArgMatches;
-        let method = match leaf {
+        let request = match leaf {
             "api" => crate::api::ApiArgs::from_arg_matches(matches)
                 .ok()
-                .and_then(|a| crate::api::method(&a, globals).ok()),
+                .and_then(|a| Some((crate::api::method(&a, globals).ok()?, a.endpoint))),
             "web" => crate::web::WebArgs::from_arg_matches(matches)
                 .ok()
-                .and_then(|a| crate::web::method(&a).ok()),
+                .and_then(|a| crate::web::method_and_path(&a).ok()),
             _ => {
                 // A read, or a refused leaf whose flag makes it one (`browse -n`).
                 let reads = READ_ONLY
@@ -272,9 +273,11 @@ impl Effect {
                 return if reads { Self::ReadOnly } else { Self::MayWrite };
             }
         };
-        let reads = method
-            .and_then(|m| m.parse::<forgejo_core::http::Method>().ok())
-            .is_some_and(|m| forgejo_core::dry_run::is_read(&m));
+        let reads = request.is_some_and(|(method, path)| {
+            method
+                .parse::<forgejo_core::http::Method>()
+                .is_ok_and(|m| forgejo_core::dry_run::is_read(&m, &path))
+        });
         if reads { Self::ReadOnly } else { Self::MayWrite }
     }
 }
@@ -484,6 +487,20 @@ mod tests {
                 (Report::Json { jq: Some(".".into()) }, None),
                 "{words:?}"
             );
+        }
+        // Fetching a runner registration token creates or replaces one.
+        for words in [
+            &["fjo", "api", "admin/runners/registration-token", "--dry-run", "--jq", "."][..],
+            &[
+                "fjo",
+                "web",
+                "u/r/settings/actions/runners/reset_registration_token",
+                "--dry-run",
+                "--jq",
+                ".",
+            ],
+        ] {
+            assert!(matches!(validated(words).unwrap().report, Report::Json { .. }), "{words:?}");
         }
         let e = validated(&["fjo", "api", "-X", "DELETE", "repos/o/r", "--dry-run", "--csv", "a"])
             .expect_err("a write's report cannot be CSV");

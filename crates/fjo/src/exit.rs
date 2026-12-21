@@ -57,9 +57,7 @@ pub fn report(result: Result<(), Fail>) -> ExitCode {
     // command's failure: exit 0 would claim a preview nobody saw. A broken pipe stays silent.
     let outcome = match &result {
         Ok(()) => crate::dry_run::Outcome::Completed,
-        Err(Fail::Run(e)) if forgejo_core::dry_run::withheld(e) => {
-            crate::dry_run::Outcome::Completed
-        }
+        Err(Fail::Run(e)) if forgejo_core::dry_run::withheld(e) => crate::dry_run::Outcome::Stopped,
         Err(_) => crate::dry_run::Outcome::Failed,
     };
     let report_failed = dry_run.as_ref().and_then(|dr| {

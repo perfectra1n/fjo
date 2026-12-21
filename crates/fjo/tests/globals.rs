@@ -373,7 +373,7 @@ fn the_json_report_is_all_of_stdout_even_when_nothing_is_withheld() {
         .expect("runs");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("only the report");
-    assert_eq!(v, serde_json::json!({"dry_run": true, "requests": []}));
+    assert_eq!(v, serde_json::json!({"dry_run": true, "requests": [], "stopped_at_write": false}));
 
     // A broken --jq on that empty report fails: it always runs.
     cmd(dir.path())

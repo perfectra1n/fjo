@@ -30,7 +30,9 @@ pub const SENSITIVE_HEADERS: &[&str] = &[
     "set-cookie",
 ];
 
-/// Query parameter names whose values must never be printed.
+/// Query parameter names whose values must never be printed, beside every name a request body
+/// would have masked ([`is_sensitive_body_key`]): `?password=` is as leaky as a form field, and
+/// `-f` puts a field in the query when `--input` carries the body. See [`is_sensitive_query`].
 ///
 /// The last four are the OAuth2 flow's. `code` is the non-obvious one and the reason this list
 /// is not just "things called token": an authorization code is single-use, but until it is spent
@@ -61,6 +63,7 @@ pub const SENSITIVE_QUERY: &[&str] = &[
 pub const SENSITIVE_BODY_WORDS: &[&str] = &[
     "password",
     "passwd",
+    "pwd",
     "passphrase",
     "passcode",
     "retype",
@@ -68,6 +71,7 @@ pub const SENSITIVE_BODY_WORDS: &[&str] = &[
     "token",
     "credential",
     "private_key",
+    "privatekey",
     "api_key",
     "apikey",
     "authorization",
@@ -137,14 +141,18 @@ pub fn is_actions_secret_route(url: &str) -> bool {
 /// The one rule for a value in a request body, whatever the encoding:
 ///
 /// 1. masked whole when its key looks like a secret (see [`is_sensitive_body_key`]);
-/// 2. when its key names a URL (`url`, `target_url`, a webhook's `config.url`, …) and the URL
-///    points anywhere but the instance the request goes to, its path and query are masked and
-///    only `scheme://host` is kept. A webhook receiver's URL *is* its credential — Slack's
+/// 2. when its key names a URL (`url`, `target_url`, a webhook's `config.url`, `notify_urls`,
+///    anything with `webhook` in it; see `names_a_url`) and a URL in it points anywhere but the
+///    instance the request goes to, that URL's path and query are masked and only `scheme://host`
+///    is kept. Each URL of a comma-, semicolon- or space-separated list is judged on its own. A webhook receiver's URL *is* its credential — Slack's
 ///    `hooks.slack.com/services/T…/B…/<secret>`, Discord's `/api/webhooks/<id>/<token>`, Teams',
 ///    Matrix's `?access_token=` — and no list of receivers stays complete, so the rule is about
 ///    where the URL points rather than whose service it is. The instance's own URLs are exempt
 ///    because their paths are repositories and users, which the reader needs to check;
 /// 3. otherwise any credential shaped like a URL is redacted (`clone_addr=https://bob:tok@…`).
+///
+/// Free text is *not* searched for anything else: a password written out in an issue body or a
+/// commit message is shown as typed, because nothing distinguishes it from prose.
 ///
 /// [`json_body`] applies it at every depth of a JSON document; [`body_pairs`] to form fields,
 /// whether `application/x-www-form-urlencoded` or multipart.
@@ -153,12 +161,16 @@ pub fn body_value(cx: BodyContext<'_>, key: &str, value: &str) -> String {
     if is_sensitive_body_key(key) && !value.is_empty() {
         return MASK.to_owned();
     }
-    if key.to_ascii_lowercase().ends_with("url")
-        && let Some(masked) = foreign_url_path_masked(cx.instance, value)
-    {
-        return masked;
+    if names_a_url(key) {
+        return foreign_urls_masked(cx.instance, value);
     }
     url_or_urls_in(value).into_owned()
+}
+
+/// Whether a body key says its value is a URL, or a list of them.
+fn names_a_url(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.ends_with("url") || key.ends_with("urls") || key.contains("webhook")
 }
 
 /// Whether `s` is one URL and nothing else: `scheme://…` with no whitespace. A body value that
@@ -169,12 +181,14 @@ pub fn body_value(cx: BodyContext<'_>, key: &str, value: &str) -> String {
 pub fn is_single_url(s: &str) -> bool {
     let Some((scheme, rest)) = s.split_once("://") else { return false };
     !scheme.is_empty()
-        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        && scheme.chars().all(is_scheme_char)
         && !rest.is_empty()
         && !s.chars().any(char::is_whitespace)
 }
 
-fn url_or_urls_in(s: &str) -> Cow<'_, str> {
+/// Redact `s` as one URL when it is one, else every URL inside it. One argument of a command
+/// line is read this way too, so a delimiter inside a password does not end the URL early.
+pub fn url_or_urls_in(s: &str) -> Cow<'_, str> {
     if is_single_url(s) { url(s) } else { urls_in_text(s) }
 }
 
@@ -242,6 +256,47 @@ fn is_right_delim(c: char) -> bool {
     c.is_whitespace() || matches!(c, '\'' | '"' | '>' | ')' | ']')
 }
 
+/// Every URL of a list masked by [`foreign_url_path_masked`], or as any other URL where that
+/// does not apply. The separators, and anything that is not a URL, are kept.
+fn foreign_urls_masked(instance: Option<&str>, value: &str) -> String {
+    let separator = |c: char| c.is_whitespace() || matches!(c, ',' | ';' | '|');
+    let mut out = String::with_capacity(value.len());
+    let mut cursor = 0;
+    while cursor < value.len() {
+        let rest = &value[cursor..];
+        let next = next_scheme(rest, scheme_len(rest)).unwrap_or(rest.len());
+        // A separator ends a URL only where another one follows it: `?ids=1,2` is one URL.
+        let item = if next < rest.len() { rest[..next].trim_end_matches(separator) } else { rest };
+        match foreign_url_path_masked(instance, item) {
+            Some(masked) => out.push_str(&masked),
+            None => out.push_str(&url_or_urls_in(item)),
+        }
+        out.push_str(&rest[item.len()..next]);
+        cursor += next;
+    }
+    out
+}
+
+/// The length of the `scheme://` `s` starts with, or 0.
+fn scheme_len(s: &str) -> usize {
+    match s.find("://") {
+        Some(sep) if s[..sep].chars().all(is_scheme_char) => sep + 3,
+        _ => 0,
+    }
+}
+
+/// Where the next `scheme://` at or after `from` starts, if there is one.
+fn next_scheme(s: &str, from: usize) -> Option<usize> {
+    let sep = from + s[from..].find("://")?;
+    let scheme = s[from..sep].chars().rev().take_while(|c| is_scheme_char(*c)).count();
+    // Scheme characters are ASCII, so a count of them is a count of bytes.
+    Some(sep - scheme)
+}
+
+fn is_scheme_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
+}
+
 /// `scheme://host/<redacted>` for an http(s) URL with a path or query that points somewhere other
 /// than `instance`; `None` for anything else (not a URL, the instance's own, nothing to hide).
 fn foreign_url_path_masked(instance: Option<&str>, value: &str) -> Option<String> {
@@ -265,10 +320,9 @@ fn foreign_url_path_masked(instance: Option<&str>, value: &str) -> Option<String
 /// The `host[:port]` of a URL, without any userinfo.
 fn authority(u: &str) -> Option<&str> {
     let start = u.find("://")? + 3;
-    let rest = &u[start..];
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let auth = &rest[..end];
-    let host = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
+    let host_start = userinfo_end(&u[start..]).map_or(start, |at| start + at + 1);
+    let rest = &u[host_start..];
+    let host = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
     (!host.is_empty()).then_some(host)
 }
 
@@ -285,30 +339,25 @@ pub fn body_pairs<'a>(
 /// A boolean, a null and an empty string are left alone: `must_change_password: true` is a
 /// setting, not a secret, and masking it would hide the one thing the reader wanted to check.
 pub fn json_body(cx: BodyContext<'_>, value: &mut serde_json::Value) {
+    json_under(cx, "", value);
+}
+
+/// [`json_body`] for a value found under `key`. An array's items are judged by the key the array
+/// is under: `{"notify_urls": ["https://hooks…"]}` hides the same URL `{"notify_url": …}` does.
+fn json_under(cx: BodyContext<'_>, key: &str, value: &mut serde_json::Value) {
     use serde_json::Value;
+    let key = cx.key(key);
     match value {
+        Value::String(s) => *s = body_value(cx, key, s),
+        // A non-string under a secret key (a number PIN, a nested credential object) is a
+        // secret too; a boolean or null is a setting, not a secret.
+        Value::Number(_) | Value::Array(_) | Value::Object(_) if is_sensitive_body_key(key) => {
+            *value = Value::String(MASK.to_owned());
+        }
         Value::Object(map) => {
-            for (key, item) in map.iter_mut() {
-                let key = cx.key(key);
-                match item {
-                    Value::String(s) => *s = body_value(cx, key, s),
-                    // A non-string under a secret key (a number PIN, a nested credential object)
-                    // is a secret too; a boolean or null is a setting, not a secret.
-                    Value::Number(_) | Value::Array(_) | Value::Object(_)
-                        if is_sensitive_body_key(key) =>
-                    {
-                        *item = Value::String(MASK.to_owned());
-                    }
-                    other => json_body(cx, other),
-                }
-            }
+            map.iter_mut().for_each(|(key, item)| json_under(cx, key, item));
         }
-        Value::Array(items) => items.iter_mut().for_each(|v| json_body(cx, v)),
-        Value::String(s) => {
-            if let Cow::Owned(scrubbed) = url_or_urls_in(s) {
-                *s = scrubbed;
-            }
-        }
+        Value::Array(items) => items.iter_mut().for_each(|item| json_under(cx, key, item)),
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
@@ -317,8 +366,13 @@ pub fn is_sensitive_header(name: &str) -> bool {
     SENSITIVE_HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name))
 }
 
+/// Whether a query parameter holds a secret: one of [`SENSITIVE_QUERY`], or a name a body field
+/// would be masked under. `name` is as written in the URL, percent-encoding and all, because
+/// `?pass%77ord=` reaches the server as `password`.
 pub fn is_sensitive_query(name: &str) -> bool {
-    SENSITIVE_QUERY.iter().any(|q| q.eq_ignore_ascii_case(name))
+    let decoded = super::encode::decode_query(name).unwrap_or(Cow::Borrowed(name));
+    SENSITIVE_QUERY.iter().any(|q| q.eq_ignore_ascii_case(&decoded))
+        || is_sensitive_body_key(&decoded)
 }
 
 /// Redact a header value if the header is sensitive, otherwise pass it through.
@@ -359,60 +413,81 @@ pub fn header_map(map: &http::HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Redact a URL: embedded userinfo credentials and any sensitive query parameter.
+/// Redact a URL: embedded userinfo credentials and any sensitive query parameter, of the URL
+/// itself and of every other URL written inside it (`https://a:x@h1,https://b:y@h2`,
+/// `https://proxy/https://b:y@h2`, `?next=https://b:y@h2`).
 ///
 /// Parsing is done by hand on the string rather than through a URL type, because this must
 /// also work on malformed input — an error message printing the URL that failed to parse is
 /// exactly the case where a leak would happen.
 pub fn url(u: &str) -> Cow<'_, str> {
-    let has_userinfo = userinfo_span(u).is_some();
-    let has_secret_query = u
-        .split_once('?')
-        .is_some_and(|(_, q)| q.split('&').any(|p| is_sensitive_query(param_name(p))));
-    if !has_userinfo && !has_secret_query {
+    match userinfo_masked(u) {
+        Cow::Borrowed(_) => query_masked(u),
+        Cow::Owned(masked) => Cow::Owned(query_masked(&masked).into_owned()),
+    }
+}
+
+/// `u` with the userinfo of every `scheme://` in it masked.
+///
+/// The whole userinfo, not just a password after a `:`: `https://TOKEN@host` is how a token is
+/// commonly embedded, and from the string alone a user name cannot be told from a token. The one
+/// exception is ssh, where the user part is a login name (`git`) and never a credential, and
+/// hiding it would make a remote unrecognisable.
+fn userinfo_masked(u: &str) -> Cow<'_, str> {
+    let mut out = String::new();
+    let mut emitted = 0;
+    let mut start = next_scheme(u, 0);
+    while let Some(at) = start {
+        let Some(sep) = u[at..].find("://") else { break };
+        let after = at + sep + 3;
+        // The next URL's start ends this one's authority, whatever separates the two.
+        start = next_scheme(u, after);
+        let end = start.unwrap_or(u.len());
+        if let Some(len) = userinfo_end(&u[after..end]) {
+            let userinfo = &u[after..after + len];
+            if !(is_ssh(&u[at..after]) && !userinfo.contains(':')) {
+                out.push_str(&u[emitted..after]);
+                out.push_str(MASK);
+                emitted = after + len;
+            }
+        }
+    }
+    if emitted == 0 {
         return Cow::Borrowed(u);
     }
+    out.push_str(&u[emitted..]);
+    Cow::Owned(out)
+}
 
-    let mut out = String::with_capacity(u.len());
-    let (before_query, query) = match u.split_once('?') {
-        Some((a, b)) => (a, Some(b)),
-        None => (u, None),
-    };
-
-    match userinfo_span(before_query) {
-        // The whole userinfo, not just a password after a `:`: `https://TOKEN@host` is how a
-        // token is commonly embedded, and from the string alone a user name cannot be told
-        // from a token. The one exception is ssh, where the user part is a login name (`git`)
-        // and never a credential, and hiding it would make a remote unrecognisable.
-        Some((start, end)) => {
-            out.push_str(&before_query[..start]);
-            let userinfo = &before_query[start..end];
-            if is_ssh(before_query) && !userinfo.contains(':') {
-                out.push_str(userinfo);
-            } else {
-                out.push_str(MASK);
-            }
-            out.push_str(&before_query[end..]);
+/// `u` with the value of every sensitive query (or fragment) parameter masked. A value runs to
+/// the next `&`; inside one that is not masked, a nested URL's own parameters are looked at too.
+fn query_masked(u: &str) -> Cow<'_, str> {
+    let Some(first) = u.find(['?', '#']) else { return Cow::Borrowed(u) };
+    let mut out = String::new();
+    let mut emitted = 0;
+    let mut cursor = first + 1;
+    loop {
+        let rest = &u[cursor..];
+        let name_len = rest.find(['=', '&', '?', '#', ';']).unwrap_or(rest.len());
+        if rest[name_len..].starts_with('=') && is_sensitive_query(&rest[..name_len]) {
+            let value = cursor + name_len + 1;
+            let end = u[value..].find('&').map_or(u.len(), |i| value + i);
+            out.push_str(&u[emitted..value]);
+            out.push_str(MASK);
+            emitted = end;
+            cursor = end;
+        } else {
+            cursor += name_len;
         }
-        None => out.push_str(before_query),
-    }
-
-    if let Some(q) = query {
-        out.push('?');
-        for (i, pair) in q.split('&').enumerate() {
-            if i > 0 {
-                out.push('&');
-            }
-            let name = param_name(pair);
-            if is_sensitive_query(name) {
-                out.push_str(name);
-                out.push('=');
-                out.push_str(MASK);
-            } else {
-                out.push_str(pair);
-            }
+        match u[cursor..].find(['&', '?', '#', ';']) {
+            Some(next) => cursor += next + 1,
+            None => break,
         }
     }
+    if emitted == 0 {
+        return Cow::Borrowed(u);
+    }
+    out.push_str(&u[emitted..]);
     Cow::Owned(out)
 }
 
@@ -423,21 +498,23 @@ fn is_ssh(u: &str) -> bool {
         || lower.starts_with("ssh+git://")
 }
 
-fn param_name(pair: &str) -> &str {
-    pair.split_once('=').map_or(pair, |(n, _)| n)
-}
-
-/// Byte span of the `userinfo` portion of an authority, if present.
+/// How long the userinfo is in `rest`, the part of a URL after `scheme://`, if there is one: up
+/// to the **last** `@` of the authority. A password may hold an unescaped `@`
+/// (`https://bob:p@ss@host/x.git`), and stopping at the first would print the rest of it.
 ///
-/// The `@` must come before the first `/` of the path, or `https://host/a@b` would be read as
-/// having credentials.
-fn userinfo_span(u: &str) -> Option<(usize, usize)> {
-    let scheme_end = u.find("://").map(|i| i + 3)?;
-    let rest = &u[scheme_end..];
-    // The authority ends at the path — or at whitespace, past which nothing is the URL's.
-    let authority_end = rest.find(|c: char| c == '/' || c.is_whitespace()).unwrap_or(rest.len());
-    let at = rest[..authority_end].find('@')?;
-    Some((scheme_end, scheme_end + at))
+/// The authority ends at the first `/`, `?` or `#`, or `https://host/a@b` would be read as having
+/// credentials — or at whitespace, past which nothing is the URL's. The exception is a "port"
+/// that is not a number: `https://bob:p/ss@host` has no `@` before the slash, but `bob:p` is no
+/// host either, so what follows is still the password and the last `@` ends it.
+fn userinfo_end(rest: &str) -> Option<usize> {
+    let word = &rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())];
+    let authority = &word[..word.find(['/', '?', '#']).unwrap_or(word.len())];
+    if let Some(at) = authority.rfind('@') {
+        return Some(at);
+    }
+    let port = authority.rsplit_once(':')?.1;
+    let is_host = authority.ends_with(']') || port.bytes().all(|b| b.is_ascii_digit());
+    if is_host { None } else { word.rfind('@') }
 }
 
 /// Last-resort scrub of free text that may embed a known secret.
@@ -647,5 +724,113 @@ mod tests {
         );
         // Too short to replace safely; would mangle unrelated text.
         assert_eq!(text("abc happened", &["abc"]), "abc happened");
+    }
+
+    /// Bug this prevents: `fjo api -X DELETE '…?secret=…&password=…&api_key=…' --dry-run` and
+    /// `fjo web POST 'o/r?password=…'` printing the values, because the query had a list of its
+    /// own that knew none of the names the body's did, and a percent-encoded name went unread.
+    #[test]
+    fn a_query_parameter_is_masked_under_every_name_a_body_field_is() {
+        for name in [
+            "secret",
+            "password",
+            "api_key",
+            "auth_token",
+            "pwd",
+            "retype",
+            "otp",
+            "pass%77ord",
+            "PASSWORD",
+            "code",
+        ] {
+            assert_eq!(
+                url(&format!("o/r?a=1&{name}=LEAK&b=2")),
+                format!("o/r?a=1&{name}={MASK}&b=2")
+            );
+        }
+        assert_eq!(url("https://h/x?sort=token&page=2"), "https://h/x?sort=token&page=2");
+        // OAuth's implicit flow puts it in the fragment.
+        assert_eq!(
+            url("https://h/cb#access_token=LEAK"),
+            format!("https://h/cb#access_token={MASK}")
+        );
+        assert_eq!(url("https://h/x?token=a?b#c&d=1"), format!("https://h/x?token={MASK}&d=1"));
+    }
+
+    /// Bug this prevents: `https://bob:p@LEAK@h/x.git` printed as `https://<redacted>@LEAK@h/…`,
+    /// because the userinfo was taken to end at the first `@`.
+    #[test]
+    fn userinfo_runs_to_the_last_at_sign_of_the_authority() {
+        for leaky in [
+            "https://bob:p@LEAK@h/x.git",
+            "https://bob:LEAK@LEAK@LEAK@h/x.git",
+            "https://bob:LEAK/LEAK@h/x.git",
+            "https://bob:LEAK?LEAK@h/x.git",
+            "ssh://bob:p@LEAK@h/x.git",
+        ] {
+            let out = url(leaky);
+            assert!(!out.contains("LEAK"), "{leaky} -> {out}");
+            assert!(out.ends_with(&format!("://{MASK}@h/x.git")), "{out}");
+            assert_eq!(text(&format!("fatal: '{leaky}' x"), &[]), format!("fatal: '{out}' x"));
+        }
+        for clean in
+            ["https://h:3000/a@b", "https://[::1]:3000/a@b", "https://[::1]/a@b", "https://h?x=a@b"]
+        {
+            assert!(matches!(url(clean), Cow::Borrowed(_)), "{clean}");
+        }
+    }
+
+    /// Bug this prevents: only the first of several URLs in one value being redacted.
+    #[test]
+    fn every_url_in_a_list_is_redacted() {
+        let cx = BodyContext::for_request("https://git.example.org/api/v1/x");
+        for (list, expected) in [
+            (
+                "https://a:LEAK@h1/x,https://b:LEAK@h2/y",
+                "https://<redacted>@h1/x,https://<redacted>@h2/y",
+            ),
+            ("https://a:LEAK@h1;https://b:LEAK@h2", "https://<redacted>@h1;https://<redacted>@h2"),
+            ("https://h1/x?next=https://b:LEAK@h2/y", "https://h1/x?next=https://<redacted>@h2/y"),
+            ("https://h1/https://b:LEAK@h2/y", "https://h1/https://<redacted>@h2/y"),
+        ] {
+            assert_eq!(body_value(cx, "clone_addr", list), expected);
+        }
+        // A receiver's URL is its credential, each one of them.
+        let hooks = "https://hooks.slack.test/T/LEAK, https://git.example.org/o/r;https://b:LEAK@d.test/LEAK";
+        let masked = "https://hooks.slack.test/<redacted>, https://git.example.org/o/r;https://d.test/<redacted>";
+        assert_eq!(body_value(cx, "notify_urls", hooks), masked);
+        assert_eq!(body_value(cx, "slack_webhook", hooks), masked);
+        assert_eq!(body_value(cx, "url", "https://h/x?ids=1,2"), "https://h/<redacted>");
+        assert_eq!(body_value(cx, "webhook_note", "none, thanks"), "none, thanks");
+    }
+
+    /// Bug this prevents: `{"notify_urls": ["https://hooks…"]}` printed whole, because an array's
+    /// items lost the key they were under.
+    #[test]
+    fn an_arrays_items_are_judged_by_the_arrays_key() {
+        let cx = BodyContext::for_request("https://git.example.org/api/v1/x");
+        let mut v = serde_json::json!({
+            "target_urls": ["https://hooks.test/LEAK", ["https://hooks.test/LEAK"]],
+            "tokens": ["LEAK"], "pwd": "LEAK", "labels": ["bug", 3],
+        });
+        json_body(cx, &mut v);
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "target_urls": ["https://hooks.test/<redacted>", ["https://hooks.test/<redacted>"]],
+                "tokens": MASK, "pwd": MASK, "labels": ["bug", 3],
+            })
+        );
+    }
+
+    /// The same bound as the free-text scrubber, for one long value with no spaces in it.
+    #[test]
+    fn redacting_a_long_list_of_urls_is_linear() {
+        let list = "https://b:tok@h/x?y=1,".repeat(20_000);
+        let cx = BodyContext::for_request("https://h/");
+        let started = std::time::Instant::now();
+        assert!(!body_value(cx, "clone_addr", &list).contains("tok"));
+        assert!(!body_value(cx, "urls", &list).contains("tok"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
     }
 }

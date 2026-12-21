@@ -51,20 +51,35 @@ take `--page` say so rather than ignoring it.
       {
         "title": "…"
       }
+    Dry run: stopped at the first write; any later steps are not shown
+
+The last line is there because the steps after a write usually need its answer: `fjo pr
+create` sets labels on the pull request it has just created. A command given several
+targets shows the first write for each. The git commands it withholds look like this:
+
     Dry run: would run git push origin HEAD:refs/for/main/topic
 
-Values under secret-looking keys (`password`, `token`, `secret`, …), `?token=` and any
+A `GET` is a read, except to the runner registration token routes, where Forgejo answers
+by creating or replacing the token: those are withheld too.
+
+Values under secret-looking keys (`password`, `token`, `secret`, …), in a body or in a
+query, and any
 `user@` or `user:password@` in URLs are masked, all of it, since a token is often written
 where a user name goes. The one exception is an `ssh://` login name with no password
 (`ssh://git@host/…`), which is not a credential and is kept so the remote stays
-recognisable. A URL under a key ending in `url` (a webhook's target) that
-points anywhere but the instance shows only `scheme://host/<redacted>`: for Slack, Discord
-and the like the path is the secret. With `--json` or `--jq` the report is JSON instead:
+recognisable. A URL, or each URL of a list, under a key ending in `url` or `urls` or
+containing `webhook` that points anywhere but the instance shows only
+`scheme://host/<redacted>`: for Slack, Discord and the like the path is the secret. Free
+text is not searched for anything but URLs: a password written in an issue's body or a
+commit message is shown as typed. With `--json` or `--jq` the report is JSON instead:
 
-    {"dry_run":true,"requests":[{"method":"POST","url":"…","body":{…}},{"command":"git push …"}]}
+    {"dry_run":true,"requests":[{"method":"POST","url":"…","body":{…}},{"command":"git push …"}],
+     "stopped_at_write":true}
 
-and stdout then carries that report and nothing else: it is printed even when nothing would
-be sent (`{"dry_run":true,"requests":[]}`), `--jq` always runs on it, and what the command
+`stopped_at_write` is false when the command would have finished without stopping, and
+`"partial":true` is added when it failed after withholding a write. Stdout
+then carries that report and nothing else: it is printed even when nothing would
+be sent (`"requests":[]`), `--jq` always runs on it, and what the command
 itself prints goes to stderr.
 
 A JSON body is shown as JSON, a form as a list of `[name, value]` pairs (a form can repeat a
