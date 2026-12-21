@@ -281,7 +281,7 @@ pub(crate) fn render_overview(
             let _ = writeln!(
                 o,
                 "  default_max_blob_size       {}  above this, file contents are omitted",
-                crate::cmd::quota::size::human(s.default_max_blob_size)
+                crate::args::bytes::human(s.default_max_blob_size)
             );
         }
         None => {
@@ -327,7 +327,7 @@ pub(crate) fn render_limits(term: &Term, settings: &GeneralApiSettings) -> Strin
     ]);
     t.row([
         "default_max_blob_size".to_owned(),
-        crate::cmd::quota::size::human(settings.default_max_blob_size),
+        crate::args::bytes::human(settings.default_max_blob_size),
         "file contents above this are omitted from responses".to_owned(),
     ]);
     porcelain::rendered_table(term, t, "settings", None)

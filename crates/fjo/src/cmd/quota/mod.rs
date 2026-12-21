@@ -31,7 +31,7 @@ use forgejo_client::Api;
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_model::{QuotaGroup, QuotaInfo, QuotaRuleInfo};
 
-use crate::args::{UserArg, YesArg};
+use crate::args::{ByteLimit, UserArg, YesArg, bytes};
 use crate::cmd::support::Window;
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
@@ -158,8 +158,8 @@ pub struct RuleCreateArgs {
     /// The limit: 1GiB, 500MB, 1048576, or `unlimited` / -1
     ///
     /// `--limit` is reserved for result counts.
-    #[arg(long = "bytes", value_name = "SIZE")]
-    pub limit: String,
+    #[arg(long = "bytes", value_name = "SIZE", allow_hyphen_values = true)]
+    pub limit: ByteLimit,
 
     /// What it covers; repeatable. See `fjo quota --help` for the vocabulary
     #[arg(long, value_name = "SUBJECT", required = true)]
@@ -177,8 +177,8 @@ pub struct RuleEditArgs {
     pub name: String,
 
     /// New limit. `--bytes`, not `--limit`; see `quota rules create`.
-    #[arg(long = "bytes", value_name = "SIZE")]
-    pub limit: Option<String>,
+    #[arg(long = "bytes", value_name = "SIZE", allow_hyphen_values = true)]
+    pub limit: Option<ByteLimit>,
 
     /// Replace the subject list; repeatable
     #[arg(long, value_name = "SUBJECT")]
@@ -327,9 +327,9 @@ pub(crate) fn render_status(term: &Term, host: &str, who: &str, info: &QuotaInfo
     let _ = writeln!(o);
     let _ = writeln!(o, "used");
     for (label, bytes) in used.breakdown() {
-        let _ = writeln!(o, "  {label:<24}{}", size::human(bytes));
+        let _ = writeln!(o, "  {label:<24}{}", bytes::human(bytes));
     }
-    let _ = writeln!(o, "  {:<24}{}", "total", size::human(used.all()));
+    let _ = writeln!(o, "  {:<24}{}", "total", bytes::human(used.all()));
     let _ = writeln!(o);
     let _ = writeln!(o, "  Quotas include Git data, LFS objects, packages, and release assets.");
     let _ = writeln!(o, "  Each rule applies to the storage categories listed under SUBJECT.");
@@ -352,8 +352,8 @@ pub(crate) fn render_status(term: &Term, host: &str, who: &str, info: &QuotaInfo
         t.row([
             porcelain::dash(&r.rule),
             r.subject.clone(),
-            size::human(r.limit),
-            r.used.map(size::human).unwrap_or_else(|| "?".to_owned()),
+            bytes::human(r.limit),
+            r.used.map(bytes::human).unwrap_or_else(|| "?".to_owned()),
             usage_cell(term, r),
         ]);
     }
@@ -475,10 +475,9 @@ async fn rules(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &RulesCmd) ->
             write_rules(rt, globals, std::slice::from_ref(&rule), &Shown::one())
         }
         RulesCmd::Create(a) => {
-            let limit = size::parse(&a.limit)?;
             warn_unknown_subjects(rt, &a.subject);
             let body = forgejo_model::CreateQuotaRuleOptions {
-                limit: Some(limit),
+                limit: Some(a.limit.get()),
                 name: Some(a.name.clone()),
                 subjects: Some(a.subject.clone()),
             };
@@ -488,7 +487,7 @@ async fn rules(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &RulesCmd) ->
                 &format!(
                     "Created rule {} ({} on {}). Apply it with `fjo quota groups add-rule <group> {}`.",
                     rule.name,
-                    size::human(rule.limit),
+                    bytes::human(rule.limit),
                     rule.subjects.join(", "),
                     rule.name
                 ),
@@ -497,13 +496,10 @@ async fn rules(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &RulesCmd) ->
         }
         RulesCmd::Edit(a) => {
             // PATCH replaces both fields, so read first and resend whatever was not named.
-            // Otherwise `--limit 2GiB` alone would silently clear the rule's subjects, and a
+            // Otherwise `--bytes 2GiB` alone would silently clear the rule's subjects, and a
             // rule with no subjects limits nothing.
             let current = api.admin().get_quota_rule(&a.name).await.map_err(explain_admin)?;
-            let limit = match &a.limit {
-                Some(text) => size::parse(text)?,
-                None => current.limit,
-            };
+            let limit = a.limit.map_or(current.limit, ByteLimit::get);
             let subjects =
                 if a.subject.is_empty() { current.subjects.clone() } else { a.subject.clone() };
             warn_unknown_subjects(rt, &subjects);
@@ -517,7 +513,7 @@ async fn rules(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &RulesCmd) ->
                 &format!(
                     "Rule {} is now {} on {}",
                     rule.name,
-                    size::human(rule.limit),
+                    bytes::human(rule.limit),
                     rule.subjects.join(", ")
                 ),
             );
@@ -603,7 +599,7 @@ pub(crate) fn render_rules(term: &Term, rules: &[QuotaRuleInfo], total: u64) -> 
     let mut t = porcelain::table(term);
     t.headers(["NAME", "LIMIT", "SUBJECTS"]);
     for r in rules {
-        t.row([porcelain::dash(&r.name), size::human(r.limit), r.subjects.join(", ")]);
+        t.row([porcelain::dash(&r.name), bytes::human(r.limit), r.subjects.join(", ")]);
     }
     porcelain::rendered_table(term, t, "rules", Some(total))
 }
@@ -769,7 +765,7 @@ pub(crate) fn render_groups(term: &Term, groups: &[QuotaGroup], total: u64) -> S
             g.rules.len().to_string(),
             g.rules
                 .iter()
-                .map(|r| format!("{} on {}", size::human(r.limit), r.subjects.join("+")))
+                .map(|r| format!("{} on {}", bytes::human(r.limit), r.subjects.join("+")))
                 .collect::<Vec<_>>()
                 .join("; "),
         ]);

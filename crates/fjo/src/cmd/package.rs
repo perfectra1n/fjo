@@ -372,10 +372,7 @@ async fn files(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &SelectArgs)
     let total: i64 = files.iter().map(|f| f.size).sum();
     porcelain::note(
         rt.term(),
-        &format!(
-            "{} of quota usage. Check `fjo quota status`.",
-            crate::cmd::quota::size::human(total)
-        ),
+        &format!("{} of quota usage. Check `fjo quota status`.", crate::args::bytes::human(total)),
     );
     Ok(())
 }
@@ -387,7 +384,7 @@ pub(crate) fn render_files(term: &Term, files: &[forgejo_model::PackageFile]) ->
     for f in files {
         t.row([
             f.name.clone(),
-            crate::cmd::quota::size::human(f.size),
+            crate::args::bytes::human(f.size),
             // Twelve characters: enough to recognise, short enough not to eat the terminal. The
             // full digest is one `--json sha256` away.
             f.sha256.chars().take(12).collect::<String>(),

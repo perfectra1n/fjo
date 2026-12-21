@@ -10,6 +10,7 @@
 //! `forgejo_core::types` instead; this module holds the grammar of `fjo`'s own flags.
 
 pub mod actions;
+pub mod bytes;
 pub mod color;
 pub mod duration;
 pub mod open_enum;
@@ -24,6 +25,7 @@ pub mod when;
 pub mod yes;
 
 pub use actions::{ActionsOutcome, RunStatus, RunStatusFilter, Verdict};
+pub use bytes::ByteLimit;
 pub use color::ColorEdit;
 pub use open_enum::{OpenEnumParser, known_enum, open_enum};
 pub use refusal::{Refusal, refusing};

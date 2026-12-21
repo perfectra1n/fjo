@@ -32,7 +32,7 @@ use forgejo_core::error::Result;
 use forgejo_core::http::{Request, encode};
 use serde_json::{Map, Value};
 
-use crate::args::{UserArg, YesArg};
+use crate::args::{ByteLimit, UserArg, YesArg, bytes};
 use crate::cmd::support::{self, Emit, Window};
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -113,11 +113,11 @@ pub struct RuleCreate {
     #[arg(value_name = "NAME")]
     pub name: String,
 
-    /// The limit in bytes. -1 means unlimited; 0 means nothing may be stored.
+    /// The limit: 1GiB, 500MB, 1048576, or `unlimited` / -1. 0 means nothing may be stored
     ///
     /// `--limit` is reserved for result counts.
-    #[arg(long = "bytes", value_name = "BYTES", allow_hyphen_values = true)]
-    pub limit: i64,
+    #[arg(long = "bytes", value_name = "SIZE", allow_hyphen_values = true)]
+    pub limit: ByteLimit,
 
     /// What the limit counts, e.g. size:all or size:assets:packages:all. Repeatable.
     #[arg(long = "subject", value_name = "SUBJECT")]
@@ -129,9 +129,9 @@ pub struct RuleEdit {
     #[arg(value_name = "NAME")]
     pub name: String,
 
-    /// New limit in bytes. Leave it out to keep the current one. See `rule create --bytes`.
-    #[arg(long = "bytes", value_name = "BYTES", allow_hyphen_values = true)]
-    pub limit: Option<i64>,
+    /// New limit. Leave it out to keep the current one. See `rule create --bytes`.
+    #[arg(long = "bytes", value_name = "SIZE", allow_hyphen_values = true)]
+    pub limit: Option<ByteLimit>,
 
     /// Replace the subject list. Repeatable; leave it out to keep the current one.
     #[arg(long = "subject", value_name = "SUBJECT")]
@@ -222,7 +222,7 @@ async fn rule(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Rule) 
 
         Rule::Create(a) => {
             let body = CreateQuotaRuleOptions {
-                limit: Some(a.limit),
+                limit: Some(a.limit.get()),
                 name: Some(a.name.clone()),
                 subjects: Some(a.subject.clone()),
             };
@@ -239,7 +239,7 @@ async fn rule(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Rule) 
         Rule::Edit(a) => {
             let mut patch = Map::new();
             if let Some(limit) = a.limit {
-                patch.insert("limit".to_owned(), Value::from(limit));
+                patch.insert("limit".to_owned(), Value::from(limit.get()));
             }
             if !a.subject.is_empty() {
                 patch.insert(
@@ -379,29 +379,12 @@ async fn group(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Group
 
 // ----------------------------------------------------------------------------- presentation
 
-/// `-1` is Forgejo's "unlimited", and printing it as a number invites somebody to read it as a
-/// negative byte count.
-fn limit_of(bytes: i64) -> String {
-    match bytes {
-        -1 => "unlimited".to_owned(),
+/// A rule's limit, spelling out the one an administrator sets by mistake.
+fn limit_of(limit: i64) -> String {
+    match limit {
         0 => "0 (nothing may be stored)".to_owned(),
-        n => human_bytes(n),
+        n => bytes::human(n),
     }
-}
-
-/// Byte counts in the units an operator sets quotas in.
-///
-/// Binary units, because that is what Forgejo's own UI shows and a quota that reads `1.0 GB` here
-/// and `953.7 MiB` there is a support ticket.
-fn human_bytes(n: i64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = n as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 { format!("{n} B") } else { format!("{value:.1} {}", UNITS[unit]) }
 }
 
 fn rule_detail(table: &mut Table, r: &QuotaRuleInfo) {
