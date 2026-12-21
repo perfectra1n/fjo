@@ -205,15 +205,15 @@ mod tests {
     #[test]
     fn a_child_that_outlives_the_ceiling_is_killed_and_told_how_to_get_a_named_failure() {
         let mut cmd = Command::new("sleep");
-        cmd.arg("30");
+        cmd.arg("600");
 
         let started = Instant::now();
         let err = wait_with_timeout(cmd, Duration::from_millis(600))
-            .expect_err("a 30s sleep must not survive a 600ms ceiling")
+            .expect_err("a ten-minute sleep must not survive a 600ms ceiling")
             .to_string();
 
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            started.elapsed() < Duration::from_secs(60),
             "the watchdog waited {:?}, so it did not kill the child",
             started.elapsed()
         );

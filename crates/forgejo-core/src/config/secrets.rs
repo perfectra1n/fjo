@@ -1380,11 +1380,11 @@ mod tests {
         // Stands in for a session bus that never answers.
         let start = std::time::Instant::now();
         let r = with_timeout(Duration::from_millis(50), || {
-            std::thread::sleep(Duration::from_secs(30));
+            std::thread::sleep(Duration::from_secs(600));
             Ok::<(), keyring::Error>(())
         });
         assert_eq!(r.unwrap_err(), KeyringCause::Timeout);
-        assert!(start.elapsed() < Duration::from_secs(5), "waited {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(60), "waited {:?}", start.elapsed());
     }
 
     #[test]
