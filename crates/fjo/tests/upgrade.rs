@@ -693,3 +693,18 @@ fn the_byte_comparison_helper_really_compares() {
     std::fs::write(&b, &data).expect("rewrite b");
     assert!(!same_bytes(&a, &b), "a difference in the last byte was missed");
 }
+
+/// `--insecure-skip-tls-verify` is for a Forgejo instance's certificate. `fjo upgrade` downloads a
+/// binary it then runs, so it keeps verifying GitHub — and says so rather than ignoring the flag
+/// silently, or printing the "verification is off" warning that would be false here.
+#[test]
+fn upgrade_says_it_keeps_verifying_when_given_the_insecure_flag() {
+    let new = release_binary(NEW);
+    let sandbox = Sandbox::new();
+    let stub = Stub::start(release_routes(&["v9.9.9"], NEW, &new, &sha256(&new)));
+    let out = sandbox.run(&stub, &["--insecure-skip-tls-verify", "upgrade", "--check"]);
+    assert_exit(&out, 3);
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("always verifies GitHub's TLS certificate"), "{stderr}");
+    assert!(!stderr.contains("verification is off"), "{stderr}");
+}

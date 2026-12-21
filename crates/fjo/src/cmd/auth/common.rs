@@ -20,7 +20,7 @@
 use forgejo_core::config::secrets::{CredentialStore, Token};
 use forgejo_core::config::{Config, Credentials, Env, HostEntry, HostKey, Hosts, SystemEnv};
 use forgejo_core::error::{ErrorKind, Result, TokenSource};
-use forgejo_core::http::{Auth, Client, Credentials as HttpCredentials};
+use forgejo_core::http::{Auth, Client, Credentials as HttpCredentials, TlsPolicy};
 use forgejo_core::oauth::StoredOauth;
 
 /// The process environment as a `'static`, so [`Credentials`] can borrow it for the life of the
@@ -72,9 +72,13 @@ pub fn warn(kind: &ErrorKind) {
 /// `source` is threaded through so a 401 can name *where* the rejected token came from — the
 /// whole difference between "your token was rejected" and "the token in your keyring under
 /// `fjo:me@git.example.org` was rejected".
-pub fn client_for(entry: &HostEntry, token: &str, source: TokenSource) -> Result<Client> {
-    Client::builder(&entry.url, HttpCredentials::new(Auth::token(token)))
-        .user_agent(crate::runtime::user_agent())
+pub fn client_for(
+    entry: &HostEntry,
+    token: &str,
+    source: TokenSource,
+    tls: TlsPolicy,
+) -> Result<Client> {
+    crate::runtime::client_builder(&entry.url, HttpCredentials::new(Auth::token(token)), tls)
         .token_source(source)
         .build()
 }
@@ -88,13 +92,13 @@ pub fn client_for_kind(
     entry: &HostEntry,
     credential: &Credential,
     source: TokenSource,
+    tls: TlsPolicy,
 ) -> Result<Client> {
     let auth = match credential {
         Credential::Pat(_) => Auth::token(credential.expose()),
         Credential::Oauth(_) => Auth::bearer(credential.expose()),
     };
-    Client::builder(&entry.url, HttpCredentials::new(auth))
-        .user_agent(crate::runtime::user_agent())
+    crate::runtime::client_builder(&entry.url, HttpCredentials::new(auth), tls)
         .token_source(source)
         .build()
 }

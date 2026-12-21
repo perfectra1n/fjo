@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use forgejo_core::config::{Credentials, HostKey, Hosts};
 use forgejo_core::error::Result;
-use forgejo_core::http::{Client, Credentials as HttpCredentials};
+use forgejo_core::http::{Credentials as HttpCredentials, TlsPolicy};
 use forgejo_core::oauth::{self, StoredOauth};
 
 /// How long before expiry a session is renewed.
@@ -44,6 +44,7 @@ pub fn refresh_blocking(
     login: &str,
     creds: &mut Credentials<'_>,
     base_url: &str,
+    tls: TlsPolicy,
 ) -> Result<StoredOauth> {
     let token_endpoint = stored.token_endpoint.clone();
     let client_id = stored.client_id.clone();
@@ -52,8 +53,7 @@ pub fn refresh_blocking(
 
     let tokens = std::thread::scope(|s| {
         s.spawn(move || {
-            let client = Client::builder(&base_url, HttpCredentials::default())
-                .user_agent(crate::runtime::user_agent())
+            let client = crate::runtime::client_builder(&base_url, HttpCredentials::default(), tls)
                 .build()?;
             crate::runtime::block_on_value(oauth::refresh(
                 &client,

@@ -47,6 +47,7 @@ mod cli;
 mod fake;
 mod scrub;
 mod spec;
+mod trust;
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -57,6 +58,7 @@ pub use agit::{AgitOutcome, AgitPush, AgitRef};
 pub use cli::GitCli;
 pub use fake::{FakeGit, GitAction};
 pub use spec::{Checkout, CloneSpec, CommitMessage, FetchSpec, GitIo, GitOutput, PushSpec};
+pub use trust::{InstanceRoot, TrustedRoots};
 
 /// One git remote. `fetch` and `push` URLs differ whenever `pushInsteadOf` or an explicit
 /// `remote.<name>.pushurl` is configured, and the fetch URL is the one that names the forge

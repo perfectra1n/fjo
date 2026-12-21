@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use super::trust::TrustedRoots;
 use crate::error::{Error, ErrorKind, Result};
 
 use super::spec::{GitIo, GitOutput};
@@ -15,6 +16,9 @@ use super::{GitCtx, Remote};
 pub struct GitCli {
     /// Directory to run in. `None` means the process's current directory.
     cwd: Option<PathBuf>,
+    /// The instance roots git skips certificate checks for under `--insecure-skip-tls-verify`;
+    /// empty verifies everything. See [`TrustedRoots`].
+    trusted: TrustedRoots,
 }
 
 impl GitCli {
@@ -24,7 +28,16 @@ impl GitCli {
 
     /// Runs in `dir` instead of the current directory.
     pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
-        Self { cwd: Some(dir.into()) }
+        Self { cwd: Some(dir.into()), trusted: TrustedRoots::default() }
+    }
+
+    /// Run every command under `trusted`: each git process carries
+    /// `-c http.<root>.sslVerify=false` for each root in it, and nothing else is relaxed. The
+    /// setting lives on that one process's command line and is never written to a configuration
+    /// file.
+    pub fn with_trusted_roots(mut self, trusted: TrustedRoots) -> Self {
+        self.trusted = trusted;
+        self
     }
 
     /// Where this will run. `None` is the process's current directory.
@@ -37,6 +50,7 @@ impl GitCli {
         if let Some(dir) = &self.cwd {
             cmd.current_dir(dir);
         }
+        cmd.args(self.trusted.git_args());
         cmd.args(argv)
             // Do not take index.lock for a read: it races with an editor's background
             // `git status` and can make an `fjo` invocation fail for no reason. Harmless on a
@@ -213,6 +227,33 @@ pub(super) fn parse_remote_v(out: &str) -> Vec<Remote> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args_of(git: &GitCli) -> Vec<String> {
+        git.command(&[OsString::from("fetch"), OsString::from("origin")])
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Bug this prevents: `--insecure-skip-tls-verify` reaching the API client but not the
+    /// `git clone`/`fetch`/`push` the same command runs. The roots precede the subcommand, or
+    /// git reads them as the subcommand's own options; with none, nothing is added.
+    #[test]
+    fn trusted_roots_reach_every_git_invocation_before_the_subcommand() {
+        assert_eq!(args_of(&GitCli::new()), ["fetch", "origin"]);
+        let roots = TrustedRoots::for_instance("https://git.example.org/forgejo/api/v1");
+        assert_eq!(
+            args_of(&GitCli::in_dir("/tmp").with_trusted_roots(roots)),
+            [
+                "-c",
+                "http.https://git.example.org/forgejo/.sslVerify=false",
+                "-c",
+                "http.https://git.example.org/forgejo/.followRedirects=false",
+                "fetch",
+                "origin"
+            ]
+        );
+    }
 
     #[test]
     fn parses_remote_v_with_split_urls() {

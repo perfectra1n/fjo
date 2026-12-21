@@ -14,7 +14,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
-use forgejo_core::context::git::{CloneSpec, FetchSpec, GitCli, GitCtx};
+use forgejo_core::context::git::{CloneSpec, FetchSpec, GitCtx};
 use forgejo_core::context::{RESOLVED_BASE, resolved_key};
 use forgejo_core::{Result, types::RepoSlug};
 use forgejo_model::Repository;
@@ -71,11 +71,13 @@ fn clone(rt: &Runtime, args: &Args, slug: &RepoSlug, repo: &Repository) -> Resul
     // would have chosen anyway. That is what makes the work tree's location *known* rather than
     // guessed: `-- --bare` and `-- --separate-git-dir` move where a clone lands, and wiring
     // remotes into the wrong directory would be worse than not wiring them at all.
-    let spec = CloneSpec::new(clone_url(repo, args.ssh))
+    let url = clone_url(repo, args.ssh);
+    let spec = CloneSpec::new(&url)
         .into_dir(args.directory.clone().unwrap_or_else(|| PathBuf::from(&repo.name)))
         .with_extra(args.git_args.iter().cloned());
+    rt.learn_instance_root(repo);
     let dir = rt.git().clone_repo(&spec)?;
-    let git = GitCli::in_dir(&dir);
+    let git = rt.git_in(&dir);
 
     if !repo.fork {
         return Ok(());

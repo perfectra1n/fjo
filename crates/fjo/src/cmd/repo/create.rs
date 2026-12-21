@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
-use forgejo_core::context::git::{CloneSpec, GitCli, GitCtx, PushSpec};
+use forgejo_core::context::git::{CloneSpec, GitCtx, PushSpec};
 use forgejo_core::types::RepoSlug;
 use forgejo_core::{Error, ErrorKind, Result};
 use forgejo_model::{
@@ -257,8 +257,9 @@ async fn name_for(rt: &Runtime, api: &Api, args: &Args) -> Result<RepoSlug> {
 
 /// `--source`, `--push` and `--clone`, in the only order that works.
 fn after(rt: &Runtime, args: &Args, repo: &Repository) -> Result<()> {
+    rt.learn_instance_root(repo);
     if let Some(source) = &args.source {
-        let git = GitCli::in_dir(source);
+        let git = rt.git_in(source);
         // Refusing here rather than running `git init` ourselves: `git init` in the wrong
         // directory is a mess to undo, and a directory the user believed was a repository not
         // being one is worth knowing about.

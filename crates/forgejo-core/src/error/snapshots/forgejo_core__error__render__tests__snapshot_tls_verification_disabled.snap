@@ -1,0 +1,13 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "snap(ErrorKind::TlsVerificationDisabled, RequestCtx::default())"
+---
+error: TLS certificate verification is off for this command
+
+  risk: anything on the network path can read your token
+
+what to do:
+  add the instance's CA certificate to your operating system's trust store, then
+  drop --insecure-skip-tls-verify.
+  1. fjo api version  (check it connects without the flag)
+  note: fjo reads the operating system's trust store.

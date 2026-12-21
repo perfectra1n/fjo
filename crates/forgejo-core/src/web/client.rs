@@ -37,7 +37,7 @@ use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::http::transport::{HttpRequest, OutBody, ReqwestTransport, Transport};
+use crate::http::transport::{HttpRequest, OutBody, ReqwestTransport, TlsPolicy, Transport};
 
 /// One cookie to present. The value is secret: a session cookie is a bearer credential.
 #[derive(Clone)]
@@ -183,9 +183,17 @@ impl std::fmt::Debug for WebClient {
 impl WebClient {
     /// Build a client with its own redirects-off transport.
     pub fn new(web_base: &str, user_agent: &str) -> Result<Self> {
+        Self::with_tls(web_base, user_agent, TlsPolicy::Verify)
+    }
+
+    /// As [`WebClient::new`], with an explicit TLS verification policy — the same one the API
+    /// client was built with, so `--insecure-skip-tls-verify` reaches the web routes too. See
+    /// [`TlsPolicy`] for why turning verification off is spelled out rather than a `bool`.
+    pub fn with_tls(web_base: &str, user_agent: &str, tls: TlsPolicy) -> Result<Self> {
         let inner = reqwest::Client::builder()
             .user_agent(user_agent)
             .connect_timeout(std::time::Duration::from_secs(10))
+            .danger_accept_invalid_certs(tls == TlsPolicy::AcceptInvalidCerts)
             // The whole point. See the module comment: a followed `303` destroys both the
             // `Set-Cookie` a sign-in returns and the only signal that a session has lapsed.
             .redirect(reqwest::redirect::Policy::none())

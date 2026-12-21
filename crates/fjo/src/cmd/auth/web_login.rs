@@ -25,7 +25,7 @@ use std::time::Duration;
 use forgejo_core::ErrorKind;
 use forgejo_core::config::{HostEntry, HostKey, SystemEnv};
 use forgejo_core::error::{Error, Result, TokenSource};
-use forgejo_core::http::{Auth, Client, Credentials as HttpCredentials};
+use forgejo_core::http::{Auth, Client, Credentials as HttpCredentials, TlsPolicy};
 use forgejo_core::oauth::{self, AuthorizeParams, Endpoints, Pkce, StoredOauth};
 
 use super::callback::{Callback, Params};
@@ -50,7 +50,8 @@ pub struct Ctx<'a> {
 pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
     let client_id = client_id_for(&setup, &ctx);
     let entry = HostEntry::from_input(&ctx.url)?;
-    let client = anonymous_client(&entry)?;
+    let tls = crate::runtime::tls_policy(ctx.globals);
+    let client = anonymous_client(&entry, tls)?;
 
     // 1. Bind first: the port is part of the redirect URI, which is part of the authorize URL.
     let callback = Callback::bind(ctx.key.as_str())?;
@@ -119,11 +120,11 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
 
         // The same invariant the token login has: the session is filed under the account the
         // *server* says it belongs to, never under one the user asserted.
-        let authed = Client::builder(
+        let authed = crate::runtime::client_builder(
             &entry.url,
             HttpCredentials::new(Auth::Bearer(stored.access_token.clone())),
+            tls,
         )
-        .user_agent(crate::runtime::user_agent())
         .token_source(TokenSource::Flag)
         .build()?;
         let me = common::whoami(&authed).await?;
@@ -171,10 +172,8 @@ fn client_id_for(setup: &Setup, ctx: &Ctx<'_>) -> String {
 /// The exchange authenticates by the `client_id` in its body. Presenting a credential as well —
 /// and during `auth login` it would be the one being replaced — invites the server to
 /// authenticate the wrong one of the two.
-fn anonymous_client(entry: &HostEntry) -> Result<Client> {
-    Client::builder(&entry.url, HttpCredentials::default())
-        .user_agent(crate::runtime::user_agent())
-        .build()
+fn anonymous_client(entry: &HostEntry, tls: TlsPolicy) -> Result<Client> {
+    crate::runtime::client_builder(&entry.url, HttpCredentials::default(), tls).build()
 }
 
 /// Open a browser and wait for it to come back to the loopback port.
