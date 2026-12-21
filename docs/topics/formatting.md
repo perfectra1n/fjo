@@ -62,8 +62,10 @@ targets shows the first write for each. The git commands it withholds look like 
 
     Dry run: would run git push origin HEAD:refs/for/main/topic
 
-A `GET` is a read, except to the runner registration token routes, where Forgejo answers
-by creating or replacing the token: those are withheld too.
+A `GET` is a read, except to the runner registration token routes and `/user/activate…`,
+where Forgejo answers by creating a token or confirming an account: those are withheld
+too. Other pages are fetched, and a page is a visit: `fjo web` on an issue, a pull
+request or a repository marks its notifications read, in a dry run too.
 
 Values under secret-looking keys (`password`, `token`, `secret`, …), in a body or in a
 query, and any

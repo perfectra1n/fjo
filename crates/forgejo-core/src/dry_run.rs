@@ -177,23 +177,39 @@ pub fn is_read(method: &Method, target: &str) -> bool {
         && !get_writes(target)
 }
 
-/// Whether Forgejo writes when `target` is fetched. Two routes do, both about runner
-/// registration tokens:
+/// Whether fetching `target` is asking Forgejo to change something. These routes answer a `GET`
+/// by writing, whoever fetches them and why:
 ///
 /// - the API's `…/runners/registration-token` (a repository's, an organisation's, the user's
 ///   and the two under `/admin`) creates a token when there is none or the last one was used;
 /// - the web's `…/runners/reset_registration_token` always replaces the token, so a runner about
-///   to register with the old one no longer can.
+///   to register with the old one no longer can;
+/// - the web's `/user/activate_email` confirms an address, and `/user/activate` an account or
+///   sends the mail for it again.
 ///
-/// Matched on the last two segments of the path as the server will see it — decoded, and with
-/// `.` and `..` resolved, as the HTTP client does before sending. A trailing slash or a query does
-/// not hide the route, and a file that happens to be called `registration-token` is not one.
+/// They are not the only `GET`s with an effect. A page is a visit: opening an issue, a pull
+/// request or a repository through a web route marks its notifications read for the signed-in
+/// account. Those are sent, as the reads they are; `docs/output.md` says so.
+///
+/// The path is judged as the HTTP client will send it — parsed as a URL, which turns `\` into
+/// `/`, drops tabs and line ends and resolves `..` — and then decoded, as the server does. A
+/// trailing slash or a query does not hide a route, and a file that happens to be called
+/// `registration-token` is not one.
 fn get_writes(target: &str) -> bool {
-    let path = target.split(['?', '#']).next().unwrap_or("");
+    let absolute =
+        reqwest::Url::parse(target).ok().filter(|u| target.contains("://") && u.has_host());
+    let parsed = match absolute {
+        Some(url) => Ok(url),
+        None => {
+            reqwest::Url::parse(&format!("http://localhost/{}", target.trim_start_matches('/')))
+        }
+    };
+    // What cannot be judged is not called a read.
+    let Ok(url) = parsed else { return true };
+    let path = form_decode(url.path());
     let mut segments = Vec::new();
-    for raw in path.split('/') {
-        let segment = crate::http::encode::decode_query(raw).unwrap_or(raw.into());
-        match &*segment {
+    for segment in path.split('/') {
+        match segment {
             "" | "." => {}
             ".." => {
                 segments.pop();
@@ -203,9 +219,8 @@ fn get_writes(target: &str) -> bool {
     }
     matches!(
         segments.as_slice(),
-        [.., runners, token]
-            if runners == "runners"
-                && matches!(&**token, "registration-token" | "reset_registration_token")
+        [.., "runners", "registration-token" | "reset_registration_token"]
+            | [.., "user", "activate" | "activate_email"]
     )
 }
 
@@ -873,8 +888,7 @@ mod tests {
     }
 
     /// Bug this prevents: `fjo web GET o/r/settings/actions/runners/reset_registration_token
-    /// --dry-run` replacing the token runners register with. Forgejo has five API routes and one
-    /// web route that write when they are fetched.
+    /// --dry-run` replacing the token runners register with, however the path is spelled.
     #[tokio::test]
     async fn a_get_that_forgejo_answers_by_writing_is_withheld() {
         for path in [
@@ -888,6 +902,15 @@ mod tests {
             "api/v1/admin/runners/registration-token?x=1/2",
             "api/v1/admin/runners/registration%2Dtoken",
             "api/v1/admin/runners/x/../registration-token/.",
+            // What the HTTP client makes of these is the route.
+            r"api/v1/admin/runners\registration-token",
+            r"o\r\settings\actions\runners\reset_registration_token",
+            "api/v1/admin/runners/registration-\ttoken",
+            "api/v1/admin/run\nners/registration-token\r\n",
+            "api/v1/admin/runners/x/%2E%2e/registration-token",
+            "api/v1/admin/runners%2Fregistration-token",
+            "user/activate_email?code=c&email=a@b.example",
+            "user/activate?code=c",
         ] {
             for method in [Method::GET, Method::HEAD] {
                 assert!(!is_read(&method, path), "{path}");
@@ -904,6 +927,10 @@ mod tests {
             "api/v1/admin/actions/runners/7",
             "api/v1/repos/o/r/contents/docs/registration-token",
             "o/r/settings/actions/runners?q=runners/registration-token",
+            "o/r/settings/actions/runners#/runners/registration-token",
+            "user/settings",
+            "",
+            "/",
         ] {
             assert!(is_read(&Method::GET, path), "{path}");
         }
