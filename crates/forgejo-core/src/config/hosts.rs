@@ -599,6 +599,15 @@ impl HostEntry {
         Address { scheme, port: name.port().or_else(|| default_port(scheme)), name }
     }
 
+    /// What a printed `--host` must say for this host, when its saved name will not do: the
+    /// whole address, for a host whose name alone a later run would read with another scheme —
+    /// a plain-http one off localhost, as `FJO_HOST=http://…` adopts or `http://` saves. `None`
+    /// when the name reads back to this scheme, which is every https host and a local one.
+    pub fn host_flag(&self) -> Option<String> {
+        let named = scheme_for(self.name.as_str()).ok();
+        (named != Some(self.scheme())).then(|| self.url.clone())
+    }
+
     /// The REST base, e.g. `https://example.org/forgejo/api/v1`.
     pub fn api_base(&self) -> String {
         format!("{}/api/v1", self.url.trim_end_matches('/'))
@@ -1626,6 +1635,27 @@ mod tests {
             assert_eq!(got.as_str(), *want, "input {input:?}");
             assert!(!got.as_str().contains("tok"), "credentials leaked from {input:?}");
         }
+    }
+
+    /// Bug this prevents: a printed `--host h:3000` for a plain-http host, which a later run
+    /// reads as `https://h:3000`, so the pasted command reconnects over another scheme. Only a
+    /// host whose name alone reads back with another scheme is spelled as its whole address.
+    #[test]
+    fn a_host_is_addressed_by_name_unless_the_name_would_change_its_scheme() {
+        let flag = |input: &str| HostEntry::from_input(input).unwrap().host_flag();
+        assert_eq!(flag("http://h.example:3000").as_deref(), Some("http://h.example:3000"));
+        assert_eq!(flag("http://h.example/forgejo").as_deref(), Some("http://h.example/forgejo"));
+        assert_eq!(flag("https://h.example"), None);
+        assert_eq!(flag("h.example"), None);
+        // A local instance is plain http by default, so its name already says so.
+        assert_eq!(flag("http://localhost:3000"), None);
+        assert_eq!(flag("https://localhost:3000").as_deref(), Some("https://localhost:3000"));
+
+        // The address finds the same saved host the name does.
+        let mut hosts = Hosts::empty_at(Path::new("/nonexistent/hosts.toml"));
+        hosts.add_host("http://h.example:3000").unwrap();
+        let found = hosts.typed("http://h.example:3000").unwrap().map(|e| e.name.to_string());
+        assert_eq!(found.as_deref(), Some("h.example:3000"));
     }
 
     #[test]

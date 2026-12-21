@@ -235,7 +235,20 @@ impl RepoContext {
     /// repository, through [`command`](crate::error::render::command), so it reaches this
     /// repository on this instance from wherever it is pasted.
     pub fn command(&self, words: &str) -> String {
-        crate::error::render::command(words, Some(&self.host.to_string()), Some(&self.slug))
+        self.command_with(words, &[]).to_string()
+    }
+
+    /// [`RepoContext::command`] for a command with operands the user named, which are quoted,
+    /// and put behind `--` when one starts with `-`; see
+    /// [`command_with`](crate::error::render::command_with). A flag to add goes through
+    /// [`Command::flag`](crate::error::render::Command::flag).
+    pub fn command_with(&self, words: &str, operands: &[&str]) -> crate::error::render::Command {
+        crate::error::render::command_with(
+            words,
+            operands,
+            Some(&self.host.to_string()),
+            Some(&self.slug),
+        )
     }
 }
 

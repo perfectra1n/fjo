@@ -1101,7 +1101,7 @@ fn a_workflow_filter_is_carried_into_the_next_command_and_the_advice() {
     let runs = [run(1, "my ci.yml", "failure")];
     let views = red_views(&runs);
     let r = resolved(Some("main"));
-    let want = "fjo ci logs main -W 'my ci.yml' --host git.example.org";
+    let want = "fjo ci logs main --host git.example.org -W 'my ci.yml'";
     assert_eq!(hint("logs", &r, &GlobalOpts::default(), Some("my ci.yml")), want);
     let out = rendered_on(view::verdict(&r, &views, None, Some("my ci.yml")).unwrap_err(), &r);
     assert!(out.contains(&format!("1. {want}  (")), "{out}");

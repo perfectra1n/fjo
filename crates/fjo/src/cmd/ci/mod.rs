@@ -285,6 +285,7 @@ pub(crate) fn hint(
         Some(&resolved.host.to_string()),
         repo.as_ref().map(|r| &r.slug),
     )
+    .to_string()
 }
 
 /// The command a hint or an error's advice names next, for [`repo_flag`].
