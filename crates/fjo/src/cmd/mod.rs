@@ -31,8 +31,10 @@ pub mod deploy_key;
 #[cfg(test)]
 mod dry_run_tests;
 pub mod git_hook;
+pub mod help;
 pub mod issue;
 pub mod label;
+pub mod man;
 pub mod milestone;
 pub mod mirror;
 pub mod nodeinfo;
@@ -190,9 +192,15 @@ pub enum Porcelain {
     /// Instance administration
     #[command(name = "admin")]
     Admin(admin::Args),
+    /// Help for a command, or a topic: environment, exit-codes, formatting
+    #[command(name = "help")]
+    Help(help::Args),
     /// The fields --json and --csv select, for every command, as JSON
     #[command(name = "schema")]
     Schema(schema::Args),
+    /// Manual pages, as roff
+    #[command(name = "man")]
+    Man(man::Args),
 }
 
 impl Porcelain {
@@ -237,7 +245,9 @@ impl Porcelain {
             Self::Block(a) => block::run(globals, a),
             Self::Transfer(a) => transfer::run(globals, a),
             Self::Admin(a) => admin::run(globals, a),
+            Self::Help(a) => help::run(globals, a),
             Self::Schema(a) => schema::run(globals, a),
+            Self::Man(a) => man::run(globals, a),
         }
     }
 }

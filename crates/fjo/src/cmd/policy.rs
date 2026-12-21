@@ -151,10 +151,14 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("git-hook delete"),
     Reads::only("git-hook list"),
     Reads::only("git-hook view"),
+    // `fjo help <topic>`: prints a page.
+    Reads::only("help"),
     Reads::only("issue depends list"),
     Reads::only("issue list"),
     Reads::only("issue view"),
     Reads::only("label list"),
+    // `man --dir` writes files, and refuses a dry run itself; without it, it only prints.
+    Reads { leaf: "man", writes_with: &["dir"] },
     Reads::only("milestone issues"),
     Reads::only("milestone list"),
     Reads::only("mirror list"),
