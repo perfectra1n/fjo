@@ -21,6 +21,8 @@ Projection happens **before** jq, matching `gh`. So `--json state --jq '.[].numb
 | Colour | on unless disabled | off unless forced |
 | Pager | used | never |
 
+Control characters in the data are made visible on a terminal: an issue title holding an escape sequence prints as `^[[2J` instead of clearing the screen. This covers tables, `--csv`, `--jq` and `--template`; `--json` spells them `\u001b`, which is the same string. A pipe and an `--output` file get the bytes unchanged. To write your own colours, use the template functions `color` and `autocolor`, or pipe the `--jq` output.
+
 The piped form is a stable interface. `fjo pr list | cut -f2` works, and empty cells stay empty rather than collapsing, so column positions never shift.
 
 Environment:
@@ -153,7 +155,7 @@ A check that fails keeps the ordinary codes — 6 when github.com could not be r
 
 ## `--csv`
 
-`--csv FIELDS` selects fields exactly as `--json FIELDS` does, against the same field table, and writes them as CSV: a header row of the names in the order given, one row per item, RFC 4180 quoting, `\n` line endings, and a leading `'` on any text cell a spreadsheet would run as a formula: one starting with `=`, `@`, a tab or a carriage return, or with `+` or `-` followed somewhere by `(`, `=`, `!`, `|` or `@` (`+SUM(A1)`, `-cmd|' /C calc'!A0`). A reaction (`+1`, `-1`), a negative number or a branch called `-fix-branch` is written as it is. A string cell is written as is, a number or boolean as its literal, `null` as an empty cell, and an array or object as compact JSON. Bare `--csv` lists the fields, like bare `--json`. It is an encoding of the one pipeline (`output::Encoding`), so every command with `--json` has it. It cannot be combined with `--json`, `--jq` or `--template`, or with `--dry-run` on a command that can write.
+`--csv FIELDS` selects fields exactly as `--json FIELDS` does, against the same field table, and writes them as CSV: a header row of the names in the order given, one row per item, RFC 4180 quoting, `\n` line endings, and a leading `'` on any text cell a spreadsheet would run as a formula: one starting with `=`, `@`, a tab or a line break, or with `+` or `-` followed somewhere by `(`, `=`, `!`, `|` or `@` (`+SUM(A1)`, `-cmd|' /C calc'!A0`). A reaction (`+1`, `-1`), a negative number or a branch called `-fix-branch` is written as it is. A string cell is written as is, a number or boolean as its literal, `null` as an empty cell, and an array or object as compact JSON. A row whose only cell is empty is written as `""`, not as a blank line. Bare `--csv` lists the fields, like bare `--json`. It is an encoding of the one pipeline (`output::Encoding`), so every command with `--json` has it. It cannot be combined with `--json`, `--jq` or `--template`, or with `--dry-run` on a command that can write.
 
 ## `--dry-run`
 

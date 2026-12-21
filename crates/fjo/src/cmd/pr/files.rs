@@ -86,6 +86,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 pub(crate) fn table(files: &[ChangedFile], term: &Term, allow_escapes: bool) -> String {
     let mut t = Table::new(term);
+    if allow_escapes {
+        t.verbatim();
+    }
     t.headers(["FILE", "STATUS", "+", "-"]);
     for file in files {
         t.row([

@@ -91,7 +91,7 @@ pub fn write_report(
         Report::Json { jq: None } => write_json(&document(), term, out)?,
         Report::Json { jq: Some(expr) } => {
             let results = Filter::compile(expr)?.run(&document())?;
-            jq::write_results(&results, out)?;
+            jq::write_results(&results, term, out)?;
         }
     }
     out.flush()?;

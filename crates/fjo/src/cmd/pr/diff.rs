@@ -10,8 +10,8 @@
 //! matches it: control characters are rendered as caret notation (`^[`), and only
 //! `--allow-escape-sequences` turns that off.
 //!
-//! Tabs, newlines and carriage returns are left alone — a diff of a file containing tabs must still
-//! be a diff of a file containing tabs, and those three cannot reprogram a terminal.
+//! Tabs and line ends, Windows ones included, are left alone — a diff of a file containing tabs
+//! must still be a diff of a file containing tabs, and none of them can reprogram a terminal.
 //!
 //! Note that `--color` is the **global** flag: it already means "when to colourise", it is
 //! propagated into every command, and declaring a second `--color` here would be a duplicate long
@@ -29,6 +29,7 @@ use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::{paint, style_by_name};
+use crate::output::escape;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -158,40 +159,10 @@ pub(crate) fn render(diff: &str, term: &Term, allow_escapes: bool) -> String {
     out
 }
 
-/// Replace control characters with caret notation.
-///
-/// `\t`, `\n` and `\r` survive: a diff of a file containing tabs has to remain one, and none of the
-/// three can reprogram a terminal. Everything else in C0, plus DEL and the C1 range, becomes `^X` —
-/// visible, harmless, and reversible by eye.
+/// Control characters made visible ([`escape::visible`]), unless the user allowed them. Unlike a
+/// table, a diff gets this in a pipe too: `fjo pr diff | less -R` is a terminal all the same.
 pub(crate) fn sanitize(text: &str, allow: bool) -> String {
-    if allow || !text.chars().any(is_dangerous) {
-        return text.to_owned();
-    }
-    let mut out = String::with_capacity(text.len() + 8);
-    for c in text.chars() {
-        if !is_dangerous(c) {
-            out.push(c);
-            continue;
-        }
-        match u32::from(c) {
-            // C0 and DEL have the classic caret spelling: ESC is `^[`, DEL is `^?`.
-            n @ 0..=0x1f => {
-                out.push('^');
-                out.push(char::from(b'@' + u8::try_from(n).unwrap_or(0)));
-            }
-            0x7f => out.push_str("^?"),
-            // C1 has no caret spelling; `\u{…}` is unambiguous and still obviously not text.
-            n => out.push_str(&format!("\\u{{{n:x}}}")),
-        }
-    }
-    out
-}
-
-fn is_dangerous(c: char) -> bool {
-    match c {
-        '\t' | '\n' | '\r' => false,
-        c => c.is_control(),
-    }
+    if allow { text.to_owned() } else { escape::visible(text).into_owned() }
 }
 
 #[cfg(test)]
@@ -223,7 +194,7 @@ mod tests {
     /// Bug this prevents: sanitising tabs, which turns every indented line of a diff into `^I` and
     /// makes the output useless for the ordinary case in order to defend against the rare one.
     #[test]
-    fn tabs_newlines_and_carriage_returns_survive() {
+    fn tabs_and_line_ends_survive() {
         let ordinary = "+\tindented\r\n-\tremoved\n";
         assert_eq!(sanitize(ordinary, false), ordinary);
     }

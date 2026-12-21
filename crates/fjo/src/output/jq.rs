@@ -28,6 +28,7 @@
 //! * **multiple results print one per line**, which is what makes `--jq '.[].number'`
 //!   equivalent to a list of numbers.
 
+use std::borrow::Cow;
 use std::io::{self, Write};
 
 use forgejo_core::{Error, ErrorKind};
@@ -37,6 +38,8 @@ use jaq_json::Val;
 use serde_json::Value;
 
 use super::color::display_width;
+use super::escape;
+use super::tty::Term;
 
 /// A compiled `--jq` program.
 ///
@@ -108,11 +111,21 @@ impl Filter {
 }
 
 /// Write jq results using jq's own output rules. See the module docs.
-pub fn write_results(results: &[Value], out: &mut impl Write) -> io::Result<()> {
+///
+/// A raw string is the one result jq's rules do not escape, so on a terminal it goes through
+/// [`super::escape`] like every other text the server sent.
+pub fn write_results(results: &[Value], term: &Term, out: &mut impl Write) -> io::Result<()> {
+    let guarded = escape::guarded(term);
     for value in results {
         match value {
+            Value::String(s) if guarded => writeln!(out, "{}", escape::visible(s))?,
             Value::String(s) => writeln!(out, "{s}")?,
-            other => writeln!(out, "{}", serde_json::to_string(other).expect("JSON is writable"))?,
+            other => {
+                let json = serde_json::to_string(other).map_err(io::Error::other)?;
+                let shown =
+                    if guarded { escape::visible_json(&json) } else { Cow::Borrowed(&*json) };
+                writeln!(out, "{shown}")?;
+            }
         }
     }
     Ok(())
@@ -305,7 +318,7 @@ mod tests {
 
     fn out(expr: &str, input: Value) -> String {
         let mut buf = Vec::new();
-        write_results(&run(expr, input), &mut buf).unwrap();
+        write_results(&run(expr, input), &Term::piped(), &mut buf).unwrap();
         String::from_utf8(buf).unwrap()
     }
 

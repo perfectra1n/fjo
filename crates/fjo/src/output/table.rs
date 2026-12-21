@@ -26,6 +26,7 @@
 use std::io::{self, Write};
 
 use super::color::{display_width, header_style, paint, strip_ansi, truncate_visible};
+use super::escape;
 use super::tty::Term;
 
 /// Gutter between padded columns. Two spaces, like `gh`: one is too tight to scan, and a
@@ -42,11 +43,12 @@ pub struct Table {
     headers: Vec<String>,
     rows: Vec<Vec<String>>,
     banner: Option<String>,
+    verbatim: bool,
 }
 
 impl Table {
     pub fn new(term: &Term) -> Self {
-        Self { term: *term, headers: Vec::new(), rows: Vec::new(), banner: None }
+        Self { term: *term, headers: Vec::new(), rows: Vec::new(), banner: None, verbatim: false }
     }
 
     /// Set the header row.
@@ -83,6 +85,15 @@ impl Table {
         self
     }
 
+    /// Print cells as they are, for a caller that has already dealt with control characters in
+    /// the data (a template, whose own functions write links) or was told not to
+    /// (`--allow-escape-sequences`). Every other table makes them visible on a terminal; see
+    /// [`super::escape`].
+    pub fn verbatim(&mut self) -> &mut Self {
+        self.verbatim = true;
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
@@ -99,7 +110,24 @@ impl Table {
     }
 
     pub fn render(&self, out: &mut impl Write) -> io::Result<()> {
-        if self.term.tty { self.render_padded(out) } else { self.render_tsv(out) }
+        if !self.term.tty {
+            return self.render_tsv(out);
+        }
+        if self.verbatim || !escape::guarded(&self.term) {
+            return self.render_padded(out);
+        }
+        // Before the layout, not after it: the caret form is what takes up the columns.
+        let shown = |cells: &Vec<String>| {
+            cells.iter().map(|c| escape::visible_cell(c, &self.term).into_owned()).collect()
+        };
+        Self {
+            term: self.term,
+            headers: shown(&self.headers),
+            rows: self.rows.iter().map(shown).collect(),
+            banner: self.banner.as_deref().map(|b| escape::visible(b).into_owned()),
+            verbatim: true,
+        }
+        .render_padded(out)
     }
 
     /// The machine-readable form: raw TAB-separated fields, no header, no padding, no

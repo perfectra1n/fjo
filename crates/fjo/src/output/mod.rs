@@ -22,6 +22,7 @@
 //! | [`table`] | the one `Table`, shared by the human view and `tablerender` |
 //! | [`tty`] | TTY / width / color / hyperlink detection |
 //! | [`color`] | styling, and the ANSI-aware width primitives |
+//! | [`escape`] | control characters in server data, made visible on a terminal |
 //! | [`pager`] | `FJO_PAGER` → `PAGER` → config |
 //!
 //! The **Table / TSV** branch is driven by the command layer rather than by [`Pipeline`]:
@@ -31,6 +32,7 @@
 
 pub mod color;
 pub mod csv;
+pub mod escape;
 pub mod jq;
 pub mod pager;
 pub mod project;
@@ -170,22 +172,27 @@ impl<'a> Pipeline<'a> {
     }
 
     /// Transform and render one JSON document.
+    ///
+    /// On a terminal, control characters in the data are made visible (see [`escape`]); a pipe
+    /// and a file get them as they are.
     pub fn render(&self, value: Value, term: &Term, out: &mut impl Write) -> Result<(), Error> {
         let results = self.transform(value)?;
         if let Some(template) = self.template {
             for value in &results {
+                let shown = escape::guarded(term).then(|| escape::visible_value(value));
+                let value = shown.as_ref().unwrap_or(value);
                 out.write_all(template.render(value, term)?.as_bytes())?;
             }
             return Ok(());
         }
         if self.jq.is_some() {
             // jq's own output rules: strings raw, everything else compact JSON, one per line.
-            jq::write_results(&results, out)?;
+            jq::write_results(&results, term, out)?;
             return Ok(());
         }
         if let (Encoding::Csv, Some(fields)) = (self.encoding, self.fields) {
             for value in &results {
-                csv::write(value, fields, out)?;
+                csv::write(value, fields, term, out)?;
             }
             return Ok(());
         }
@@ -203,7 +210,8 @@ impl<'a> Pipeline<'a> {
 /// benefit. `gh` makes the same split, and scripts rely on it.
 pub fn write_json(value: &Value, term: &Term, out: &mut impl Write) -> io::Result<()> {
     if term.tty {
-        serde_json::to_writer_pretty(&mut *out, value).map_err(io::Error::other)?;
+        let pretty = serde_json::to_string_pretty(value).map_err(io::Error::other)?;
+        out.write_all(escape::visible_json(&pretty).as_bytes())?;
     } else {
         serde_json::to_writer(&mut *out, value).map_err(io::Error::other)?;
     }
@@ -358,6 +366,45 @@ mod tests {
         let a: Value = serde_json::from_str(&piped).unwrap();
         let b: Value = serde_json::from_str(&tty).unwrap();
         assert_eq!(a, b);
+    }
+
+    /// Bug this prevents: an issue title that retitles the reader's window, or hides the rows
+    /// around it, because `--json` was the only output that escaped it. A pipe still gets the
+    /// bytes the server sent.
+    #[test]
+    fn control_characters_reach_a_pipe_and_never_a_terminal() {
+        let hostile = "a\x1b]0;x\x07\u{9b}2Jb";
+        let doc = json!([{ "title": hostile, "number": 1 }]);
+        let fields = vec!["title".to_owned()];
+        let (jq, nested) =
+            (Filter::compile(".[].title").unwrap(), Filter::compile("map(.title)").unwrap());
+        let template = Template::parse("{{range .}}{{.title}}{{tablerow .title}}{{end}}").unwrap();
+        let pipelines = [
+            Pipeline::new().fields(Some(&fields)),
+            Pipeline::new().fields(Some(&fields)).encoding(Encoding::Csv),
+            Pipeline::new().jq(Some(&jq)),
+            Pipeline::new().jq(Some(&nested)),
+            Pipeline::new().template(Some(&template)),
+        ];
+        let mut term = Term::tty(80);
+        for color in [false, true] {
+            term.color = color;
+            for p in &pipelines {
+                let mut buf = Vec::new();
+                p.render(doc.clone(), &term, &mut buf).unwrap();
+                let shown = String::from_utf8(buf).unwrap();
+                assert!(!shown.chars().any(|c| c.is_control() && c != '\n'), "{shown:?}");
+                assert!(shown.contains("]0;x"), "still legible: {shown:?}");
+            }
+            let mut table = Table::new(&term);
+            table.headers(["TITLE"]).row([hostile]);
+            assert!(!strip_ansi(&table.render_to_string()).contains(['\x07', '\u{9b}']));
+        }
+        for p in &pipelines[1..3] {
+            let mut buf = Vec::new();
+            p.render(doc.clone(), &Term::piped(), &mut buf).unwrap();
+            assert!(String::from_utf8(buf).unwrap().contains(hostile));
+        }
     }
 
     /// The full triad on one document, both output modes. This is the golden that would catch a

@@ -9,7 +9,7 @@
 //! nested value has no CSV form, and JSON is the one a reader can parse back out of the cell.
 //!
 //! A string cell that a spreadsheet would run as a formula is written with a leading `'`: one
-//! starting with `=`, `@`, a tab or a carriage return, and one starting with `+` or `-` that goes
+//! starting with `=`, `@`, a tab or a line break, and one starting with `+` or `-` that goes
 //! on to call something (see [`defuse`]). Issue titles and branch names come from other people,
 //! and `=HYPERLINK(…)` in a title should be text when the export is opened, not a link someone
 //! else chose (OWASP's "CSV injection"). A reaction (`+1`, `-1`), a negative number or a branch
@@ -20,15 +20,30 @@ use std::io::Write;
 use forgejo_core::{Error, ErrorKind};
 use serde_json::Value;
 
+use super::escape;
+use super::tty::Term;
+
 /// Write `value` — an object, or an array of objects — as CSV with the columns `fields`.
-pub fn write(value: &Value, fields: &[String], out: &mut impl Write) -> Result<(), Error> {
+///
+/// To a terminal, control characters in a cell are made visible; see [`super::escape`].
+pub fn write(
+    value: &Value,
+    fields: &[String],
+    term: &Term,
+    out: &mut impl Write,
+) -> Result<(), Error> {
+    let guarded = escape::guarded(term);
     let rows: Vec<&serde_json::Map<String, Value>> = match value {
         Value::Array(items) => items.iter().map(as_object).collect::<Result<_, _>>()?,
         other => vec![as_object(other)?],
     };
     write_row(out, fields.iter().map(String::as_str))?;
     for row in rows {
-        let cells: Vec<String> = fields.iter().map(|f| cell(row.get(f))).collect();
+        let cells: Vec<String> = fields
+            .iter()
+            .map(|f| cell(row.get(f)))
+            .map(|c| if guarded { escape::visible(&c).into_owned() } else { c })
+            .collect();
         write_row(out, cells.iter().map(String::as_str))?;
     }
     Ok(())
@@ -56,13 +71,13 @@ fn cell(v: Option<&Value>) -> String {
 
 /// A string a spreadsheet would run as a formula, made text with a leading `'`.
 ///
-/// `=`, `@`, a tab and a carriage return always start one. `+` and `-` start arithmetic as often
+/// `=`, `@`, a tab and a line break (`\r` or `\n`) always start one. `+` and `-` start arithmetic as often
 /// as a formula, and the data is full of them — `+1`, `-1`, `-5`, `-fix-branch` — so a cell
 /// starting with one is defused only when the rest could do harm: a call (`+SUM(A1)`), a
 /// comparison or assignment (`=`), a reference to another sheet or a DDE target (`!`, `|`), or
 /// an `@` function. Plain arithmetic on literals runs no code and reaches nothing.
 fn defuse(s: &str) -> String {
-    let always = s.starts_with(['=', '@', '\t', '\r']);
+    let always = s.starts_with(['=', '@', '\t', '\r', '\n']);
     let signed_call =
         s.strip_prefix(['+', '-']).is_some_and(|rest| rest.contains(['(', '=', '!', '|', '@']));
     if always || signed_call { format!("'{s}") } else { s.to_owned() }
@@ -72,8 +87,9 @@ fn write_row<'a>(
     out: &mut impl Write,
     cells: impl Iterator<Item = &'a str>,
 ) -> std::io::Result<()> {
-    let line: Vec<String> = cells.map(quote).collect();
-    writeln!(out, "{}", line.join(","))
+    let line = cells.map(quote).collect::<Vec<_>>().join(",");
+    // A row of one empty cell would be a blank line, which readers skip: the row would be lost.
+    writeln!(out, "{}", if line.is_empty() { "\"\"" } else { &line })
 }
 
 /// Quote a cell only when it must be: it holds a separator, a quote, or a line break.
@@ -93,7 +109,7 @@ mod tests {
     fn csv(v: Value, fields: &[&str]) -> String {
         let fields: Vec<String> = fields.iter().map(|s| (*s).to_owned()).collect();
         let mut buf = Vec::new();
-        write(&v, &fields, &mut buf).unwrap();
+        write(&v, &fields, &Term::piped(), &mut buf).unwrap();
         String::from_utf8(buf).unwrap()
     }
 
@@ -144,16 +160,26 @@ mod tests {
             "@SUM(1)",
             "\t=1",
             "\r=1",
+            "\n=1",
         ] {
             assert_eq!(defuse(formula), format!("'{formula}"), "{formula:?}");
         }
+    }
+
+    /// Bug this prevents: a row whose one cell is empty written as a blank line, which every CSV
+    /// reader skips, so the export has fewer rows than the list.
+    #[test]
+    fn a_row_of_one_empty_cell_is_still_a_row() {
+        let v = json!([{"t": "a"}, {"t": ""}, {"t": null}, {}, {"t": "b"}]);
+        assert_eq!(csv(v, &["t"]), "t\na\n\"\"\n\"\"\n\"\"\nb\n");
+        assert_eq!(csv(json!([{}]), &["a", "b"]), "a,b\n,\n");
     }
 
     #[test]
     fn an_object_is_one_row_and_a_scalar_is_refused() {
         assert_eq!(csv(json!({"login": "ada", "id": 3}), &["id", "login"]), "id,login\n3,ada\n");
         let mut buf = Vec::new();
-        let e = write(&json!("text"), &["x".to_owned()], &mut buf).unwrap_err();
+        let e = write(&json!("text"), &["x".to_owned()], &Term::piped(), &mut buf).unwrap_err();
         assert_eq!(e.exit_code(), 2);
     }
 }
