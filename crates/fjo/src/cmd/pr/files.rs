@@ -10,7 +10,7 @@ use forgejo_core::Result;
 use forgejo_model::ChangedFile;
 
 use super::common;
-use super::diff::sanitize;
+use super::diff::Look;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -22,7 +22,7 @@ use crate::runtime::Runtime;
 #[command(long_about = "\
 List files changed by a pull request.
 
-Filenames are escaped for safe terminal display.
+On a terminal, escape sequences in filenames are displayed as caret notation.
 
   fjo pr files
   fjo pr files 42
@@ -82,13 +82,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 pub(crate) fn table(files: &[ChangedFile], term: &Term, allow_escapes: bool) -> String {
     let mut t = Table::new(term);
+    let look = Look::new(term, allow_escapes);
     if allow_escapes {
         t.verbatim();
     }
     t.headers(["FILE", "STATUS", "+", "-"]);
     for file in files {
         t.row([
-            sanitize(&display_path(file), allow_escapes),
+            look.text(&display_path(file)).into_owned(),
             autocolor(term, &file.status),
             format!("+{}", file.additions),
             format!("-{}", file.deletions),

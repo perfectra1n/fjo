@@ -1475,7 +1475,9 @@ fn an_escape_sequence_in_a_diff_is_neutralised_unless_it_is_asked_for() {
         .as_i64()
         .expect("a number");
 
-    let safe = inst.fjo(["pr", "diff", &index.to_string(), "-R", &repo.slug()]);
+    let args = ["pr", "diff", &index.to_string(), "-R", &repo.slug()];
+    let terminal = [("FJO_FORCE_TTY", "100"), ("NO_COLOR", "1")];
+    let safe = inst.fjo_env(scratch.path(), &terminal, args);
     safe.assert_ok("fjo pr diff");
     assert!(
         safe.stdout.contains("harmless"),
@@ -1494,20 +1496,19 @@ fn an_escape_sequence_in_a_diff_is_neutralised_unless_it_is_asked_for() {
         safe.stdout
     );
 
-    let raw = inst.fjo([
-        "pr",
-        "diff",
-        &index.to_string(),
-        "--allow-escape-sequences",
-        "-R",
-        &repo.slug(),
-    ]);
+    let allowed = args.iter().copied().chain(["--allow-escape-sequences"]);
+    let raw = inst.fjo_env(scratch.path(), &terminal, allowed);
     raw.assert_ok("fjo pr diff --allow-escape-sequences");
     assert!(
         raw.stdout.contains('\u{1b}'),
         "--allow-escape-sequences must actually turn the protection off, or the flag is a lie: {}",
         raw.stdout.escape_debug()
     );
+
+    // A pipe is no terminal: `git apply` needs what git wrote.
+    let piped = inst.fjo(args);
+    piped.assert_ok("fjo pr diff, piped");
+    assert_eq!(piped.stdout, raw.stdout, "a piped diff is the diff");
 }
 
 // ------------------------------------------------------------------------ the rest of the surface

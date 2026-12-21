@@ -58,7 +58,7 @@ use forgejo_model::{CreatePullReviewComment, PullReviewComment, ReviewStateType,
 use futures::StreamExt;
 
 use super::common;
-use super::diff::sanitize;
+use super::diff::Look;
 use crate::cmd::support::{self, BodyOpts};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -424,9 +424,9 @@ pub(crate) fn thread_of(threads: &[Thread], id: CommentId) -> Option<&Thread> {
 
 /// `src/lib.rs:12`, or `src/lib.rs:7 (old)` for a comment on a removed line.
 pub(crate) fn location(comment: &PullReviewComment) -> String {
-    let path = sanitize(&comment.path, false);
+    let path = &comment.path;
     match (comment.position, comment.original_position) {
-        (0, 0) => path,
+        (0, 0) => path.clone(),
         (0, old) => format!("{path}:{old} (old)"),
         (new, _) => format!("{path}:{new}"),
     }
@@ -522,21 +522,22 @@ pub(crate) fn render(threads: &[Thread], term: &Term) -> String {
     let bold = style_by_name("bold").unwrap_or_default();
     let green = style_by_name("green").unwrap_or_default();
     let yellow = style_by_name("yellow").unwrap_or_default();
+    let look = Look::new(term, false);
     let mut out = String::new();
     for (n, thread) in threads.iter().enumerate() {
         if n > 0 {
             out.push('\n');
         }
         let root = thread.root();
-        out.push_str(&paint(term, bold, &location(root)));
+        out.push_str(&paint(term, bold, &look.text(&location(root))));
         out.push_str(&paint(term, dim, &format!(" · comment {} · ", root.id)));
         out.push_str(&match thread.resolver() {
-            Some(who) => paint(term, green, &format!("resolved by {}", who.login)),
+            Some(who) => paint(term, green, &look.text(&format!("resolved by {}", who.login))),
             None => paint(term, yellow, "unresolved"),
         });
         out.push('\n');
         for line in hunk_tail(&root.diff_hunk) {
-            out.push_str(&paint(term, dim, &format!("  │ {}\n", sanitize(line, false))));
+            out.push_str(&paint(term, dim, &format!("  │ {}\n", look.text(line))));
         }
         for comment in &thread.comments {
             let who = comment.user.as_ref().map(|u| u.login.as_str()).unwrap_or_default();
@@ -549,9 +550,9 @@ pub(crate) fn render(threads: &[Thread], term: &Term) -> String {
             } else {
                 format!(" • {when} • comment {}\n", comment.id)
             };
-            out.push_str(&format!("  {}", paint(term, bold, who)));
+            out.push_str(&format!("  {}", paint(term, bold, &look.text(who))));
             out.push_str(&paint(term, dim, &meta));
-            for line in sanitize(&comment.body, false).lines() {
+            for line in look.text(&comment.body).lines() {
                 out.push_str(&format!("    {line}\n"));
             }
         }

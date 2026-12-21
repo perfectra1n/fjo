@@ -14,7 +14,9 @@
 //!    tables, `--csv`, `--jq`, `--template`, JSON, and the detail views ([`shown`]). The caret
 //!    form is then what gets measured, and a colour code in the output is one fjo wrote.
 //!
-//! Only for a terminal: a pipe and `--output`'s file get the bytes the server sent. The layers
+//! Only for a terminal: a pipe and `--output`'s file get the bytes the server sent, except that a
+//! pull request's text in forced colour is treated as if for a terminal, since a pager is where
+//! that goes. The layers
 //! are off when the user says so, with `--allow-escape-sequences` where a command has it.
 
 use std::borrow::Cow;

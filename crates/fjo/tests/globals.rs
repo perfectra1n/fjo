@@ -707,11 +707,11 @@ const NOT_FOUND: &str = r#"{"message":"not\u001b[2J\u009b found"}"#;
 
 /// A loopback instance answering a path with fixed JSON, and 404 for anything else. A route is
 /// `/path`, or `METHOD /path` for one that answers a method differently.
-fn stub(routes: &[(&'static str, &'static str)]) -> String {
+fn stub<B: AsRef<[u8]> + Copy + Send + 'static>(routes: &[(&'static str, B)]) -> String {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let base = format!("http://{}", listener.local_addr().expect("an address"));
-    let routes: Vec<(&str, &str)> = routes.to_vec();
+    let routes: Vec<(&str, B)> = routes.to_vec();
     // Detached: every test is its own process under nextest, and the thread dies with it.
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
@@ -732,14 +732,15 @@ fn stub(routes: &[(&'static str, &'static str)]) -> String {
                 .iter()
                 .find(|(p, _)| *p == exact)
                 .or_else(|| routes.iter().find(|(p, _)| *p == path))
-                .map_or((404, NOT_FOUND), |(_, b)| (200, *b));
+                .map_or((404, NOT_FOUND.as_bytes()), |(_, b)| (200, b.as_ref()));
             let kind = if path.contains("/raw/") { "text/plain" } else { "application/json" };
             let _ = write!(
                 stream,
                 "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Type: {kind}\r\n\
-                 Content-Length: {}\r\n\r\n{body}",
+                 Content-Length: {}\r\n\r\n",
                 body.len()
             );
+            let _ = stream.write_all(body);
         }
     });
     base
@@ -805,7 +806,7 @@ fn a_read_made_a_write_by_its_flag_reports_its_writes() {
 /// and the report's `--jq` is not run on a report that was never produced.
 #[test]
 fn a_dry_run_that_failed_prints_no_json_report() {
-    let host = stub(&[]);
+    let host = stub::<&str>(&[]);
     let dir = tmp();
     for filter in [&["--json"][..], &["--jq", ".bad["]] {
         let out = cmd(dir.path())
@@ -1095,6 +1096,45 @@ fn no_view_sends_the_servers_escapes_to_a_terminal() {
     // And a pipe has the body as it came.
     let (out, ..) = run(&["api", "repos/o/r/raw/README.md"], false);
     assert_eq!(out, raw);
+}
+
+/// Bug this prevents: `fjo pr diff | git apply` failing, or changing the file's text, because the
+/// diff was decoded and its lone carriage returns were spelled out on the way.
+#[test]
+fn a_piped_diff_is_the_bytes_the_server_sent() {
+    const DIFF: &[u8] = b"diff --git a/f b/f\n@@ -1 +1 @@\n-caf\xe9\rold\r\n+caf\xc3\xa9\x1b[2J\n";
+    let host = stub::<&[u8]>(&[
+        ("/api/v1/repos/o/r/pulls/7", br#"{"id":7,"number":7,"title":"t","state":"open"}"#),
+        ("/api/v1/repos/o/r/pulls/7.diff", DIFF),
+        ("/api/v1/repos/o/r/pulls/7.patch", DIFF),
+    ]);
+    let dir = tmp();
+    let run = |args: &[&str], tty: bool| {
+        let mut c = cmd(dir.path());
+        c.env("FJO_HOST", &host).env("FJO_TOKEN", "t").args(["pr", "diff", "7", "-R", "o/r"]);
+        if tty {
+            c.env("FJO_FORCE_TTY", "80");
+        }
+        let out = c.args(args).output().expect("runs");
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    let file = dir.path().join("out");
+    let path = file.to_str().expect("a UTF-8 path");
+    assert_eq!(run(&[], false), DIFF);
+    assert_eq!(run(&["--patch"], false), DIFF);
+    for tty in [false, true] {
+        assert_eq!(run(&["--output", path], tty), b"");
+        assert_eq!(std::fs::read(&file).expect("the file"), DIFF, "from a terminal: {tty}");
+    }
+    assert_eq!(run(&["--allow-escape-sequences", "--color", "never"], true), DIFF);
+
+    // On a terminal, or coloured for one, it is made safe to look at.
+    let shown = "-caf\u{fffd}^Mold\r\n+caf\u{e9}^[[2J\n";
+    let text = String::from_utf8(run(&["--color", "never"], true)).expect("UTF-8");
+    assert!(text.ends_with(shown), "{text:?}");
+    let text = String::from_utf8(run(&["--color", "always"], false)).expect("UTF-8");
+    assert!(text.contains("^[[2J") && text.contains("^Mold") && text.contains("\u{1b}[32m+"));
 }
 
 /// An instance that, like Forgejo since 17.0.4, takes an SSH key only with a password, and what it
