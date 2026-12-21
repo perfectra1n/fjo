@@ -32,7 +32,7 @@ use forgejo_model::{CreateWikiPageOptions, WikiPage, WikiPageMetaData};
 use crate::cmd::support::Window;
 use crate::cmd::times::porcelain::{self, BodyOpts, Fields, Machine};
 use crate::global::GlobalOpts;
-use crate::output::Term;
+use crate::output::{Term, escape};
 use crate::runtime::Runtime;
 
 const PAGE_FIELDS: Fields = Fields::Generated(forgejo_client::fields::FIELDS_WIKI_PAGE);
@@ -315,8 +315,8 @@ async fn view(
 
     let body = render_page(
         rt.term(),
-        &page.title,
-        &content,
+        &escape::visible(&page.title),
+        &escape::visible(&content),
         page.commit_count,
         !args.sidebar && !args.footer,
     );

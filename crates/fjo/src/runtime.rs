@@ -189,7 +189,7 @@ impl Runtime {
             .retry(retry_policy(globals))
             // A wait nobody announced reads as a hang, and the user reaches for Ctrl-C in the
             // middle of a retry that was about to succeed.
-            .on_wait(|n: &WaitNotice| eprintln!("{}", wait_line(n)));
+            .on_wait(|n: &WaitNotice| crate::cmd::support::warn(&wait_line(n)));
         if let Some(source) = token_source.clone() {
             // So a 401 can say *which* token was rejected — the keyring entry, `hosts.toml`,
             // or `$FORGEJO_TOKEN` — which is the whole difference between an actionable auth
@@ -356,7 +356,7 @@ impl Runtime {
     /// masked too.
     pub fn trace(&self, message: &str) {
         if self.debug {
-            eprintln!("debug: {message}");
+            crate::cmd::support::warn(&format!("debug: {message}"));
         }
     }
 
@@ -881,15 +881,14 @@ fn describe_source(source: Option<&TokenSource>) -> String {
 
 /// Terminal detection, then the `--color` flag or the stored preference on top.
 fn term_for(globals: &GlobalOpts, config: &Config, host: &HostKey) -> Term {
-    let mut term = Term::detect();
     let pref = globals.color.unwrap_or_else(|| config.color(Some(host.as_str())));
-    match pref {
-        ColorPref::Always => term.color = true,
-        ColorPref::Never => term.color = false,
-        // `Term::detect` already applied `NO_COLOR`, `CLICOLOR_FORCE`, and TTY-ness.
-        ColorPref::Auto => {}
-    }
-    term
+    crate::session::set_color(match pref {
+        ColorPref::Always => Some(true),
+        ColorPref::Never => Some(false),
+        // `Term::detect` applies `NO_COLOR`, `CLICOLOR_FORCE`, and TTY-ness.
+        ColorPref::Auto => None,
+    });
+    Term::detect()
 }
 
 /// Run one async command body.

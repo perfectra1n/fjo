@@ -30,7 +30,7 @@ use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::http::{Accept, Body, Client, Mime, RawResponse, Request, encode, redact};
 use serde_json::Value;
 
-use crate::cmd::support::machine::Triad;
+use crate::cmd::support::{self, machine::Triad};
 use crate::global::GlobalOpts;
 use crate::output::{self, Pipeline};
 use crate::runtime::Runtime;
@@ -287,8 +287,9 @@ fn write_response(
     if mime.is_text() {
         // Verbatim, with no trailing newline added: `fjo api repos/o/r/raw/README` is how you
         // fetch a file, and "helpfully" appending a byte corrupts it.
+        let mut out = output::server_text(out, rt.term());
         out.write_all(&resp.body)?;
-        return Ok(());
+        return Ok(out.flush()?);
     }
 
     drop(out);
@@ -543,21 +544,25 @@ fn request_line(client: &Client, req: &Request) -> String {
 /// the strongest form of "the token cannot leak into `--verbose` output": there is nothing to
 /// redact because there is nothing to see.
 fn trace_request(client: &Client, req: &Request, headers: &[String]) {
-    eprintln!("> {} {}", req.method, redact::url(&request_line(client, req)));
+    support::warn(&format!("> {} {}", req.method, redact::url(&request_line(client, req))));
     for h in headers {
         if let Some((name, value)) = h.split_once(':') {
-            eprintln!("> {}: {}", name.trim(), redact::header_value(name.trim(), value.trim()));
+            support::warn(&format!(
+                "> {}: {}",
+                name.trim(),
+                redact::header_value(name.trim(), value.trim())
+            ));
         }
     }
-    eprintln!(">");
+    support::warn(">");
 }
 
 fn trace_response(resp: &RawResponse) {
-    eprintln!("< HTTP/1.1 {}", resp.status);
+    support::warn(&format!("< HTTP/1.1 {}", resp.status));
     for (name, value) in &resp.headers {
-        eprintln!("< {name}: {}", redact::header_value(name, value));
+        support::warn(&format!("< {name}: {}", redact::header_value(name, value)));
     }
-    eprintln!("<");
+    support::warn("<");
 }
 
 /// A body whose first non-space byte is `{` or `[` is JSON whatever the header said.

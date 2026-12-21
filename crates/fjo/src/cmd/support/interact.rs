@@ -27,6 +27,7 @@ use forgejo_core::config::{Config, Prompt};
 use forgejo_core::error::{Error, ErrorKind, Result};
 
 use super::usage;
+use crate::output::escape::visible;
 use crate::runtime::Runtime;
 
 /// Whether this invocation may ask a question, and if not, why not.
@@ -237,8 +238,10 @@ pub fn confirm(may_prompt: bool, yes: bool, question: &str, refusal: String) -> 
     if !may_prompt || !prompting(None).allowed() {
         return Err(usage(refusal));
     }
-    let answered =
-        prompted(CONFIRMATION, inquire::Confirm::new(question).with_default(false).prompt())?;
+    let answered = prompted(
+        CONFIRMATION,
+        inquire::Confirm::new(&visible(question)).with_default(false).prompt(),
+    )?;
     if answered { Ok(()) } else { Err(Error::new(ErrorKind::Cancelled)) }
 }
 
@@ -307,14 +310,21 @@ pub fn ask_with_help(
     help: Option<&str>,
 ) -> Result<String> {
     ensure_allowed(needed)?;
-    let mut q = inquire::Text::new(prompt);
-    if let Some(d) = default {
+    let prompt = visible(prompt);
+    let shown = default.map(visible);
+    let mut q = inquire::Text::new(&prompt);
+    if let Some(d) = &shown {
         q = q.with_default(d);
     }
     if let Some(h) = help {
         q = q.with_help_message(h);
     }
-    prompted(needed, q.prompt())
+    let answer = prompted(needed, q.prompt())?;
+    // What is taken as offered is the default itself, not the form it was shown in.
+    Ok(match (default, shown) {
+        (Some(default), Some(shown)) if answer == shown => default.to_owned(),
+        _ => answer,
+    })
 }
 
 /// Whether an editor may be opened: the one rule every `-e/--editor` and every editor fallback
@@ -512,7 +522,8 @@ pub fn confirm_typed(may_prompt: bool, yes: bool, expected: &str, refusal: Strin
 /// two of them rendered the same way.
 pub fn select(needed: Needed<'_>, prompt: &str, options: &[String]) -> Result<usize> {
     ensure_allowed(needed)?;
-    prompted(needed, inquire::Select::new(prompt, options.to_vec()).raw_prompt())
+    let options = options.iter().map(|o| visible(o).into_owned()).collect();
+    prompted(needed, inquire::Select::new(&visible(prompt), options).raw_prompt())
         .map(|chosen| chosen.index)
 }
 
@@ -521,7 +532,7 @@ pub fn choose(
     may_prompt: bool,
     question: &str,
     flag: &str,
-    options: Vec<String>,
+    mut options: Vec<String>,
 ) -> Result<String> {
     match options.len() {
         0 => Err(usage(format!("no choices available for {flag}"))),
@@ -535,7 +546,8 @@ pub fn choose(
                     options.join(", ")
                 )));
             }
-            prompted(Needed::Flag(flag), inquire::Select::new(question, options).prompt())
+            let chosen = select(Needed::Flag(flag), question, &options)?;
+            Ok(options.swap_remove(chosen))
         }
     }
 }
@@ -548,7 +560,8 @@ pub fn secret(needed: Needed<'_>, prompt: &str) -> Result<String> {
 /// [`secret`], with a help line under the question.
 pub fn secret_with_help(needed: Needed<'_>, prompt: &str, help: Option<&str>) -> Result<String> {
     ensure_allowed(needed)?;
-    let mut q = inquire::Password::new(prompt)
+    let prompt = visible(prompt);
+    let mut q = inquire::Password::new(&prompt)
         // The value is being sent to a server, not chosen: a confirmation prompt would ask
         // the user to type a secret they are copy-pasting twice.
         .without_confirmation()
@@ -888,7 +901,7 @@ mod tests {
     /// module; the only other places that look at a terminal decide how output is drawn.
     #[test]
     fn nothing_outside_this_module_asks_a_question_or_tests_for_a_terminal() {
-        const MAY_LOOK_AT_A_TERMINAL: &[&str] = &["output/tty.rs", "exit.rs"];
+        const MAY_LOOK_AT_A_TERMINAL: &[&str] = &["output/tty.rs"];
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut offenders = Vec::new();
         let mut stack = vec![src.clone()];

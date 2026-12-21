@@ -17,6 +17,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use forgejo_core::config::ColorPref;
 use forgejo_core::dry_run::DryRunLog;
 
 use crate::global::GlobalOpts;
@@ -36,6 +37,20 @@ struct Session {
     output: Option<PathBuf>,
     /// Whether the command itself has written to `--output`'s file. See [`note_opened`].
     output_written: bool,
+    /// What a terminal may be sent. See [`Escapes`].
+    color: Option<bool>,
+    links: bool,
+    escapes_allowed: bool,
+}
+
+/// Which escape sequences in the output are fjo's own, and so may reach a terminal. Everything
+/// else is shown rather than sent; see [`crate::output::escape`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Escapes {
+    /// Colour codes: colour is on.
+    pub color: bool,
+    /// Links: fjo has written one.
+    pub links: bool,
 }
 
 /// An active dry run: where its withheld writes go, and how they are reported.
@@ -93,8 +108,47 @@ pub fn begin(globals: &GlobalOpts) {
             work_dir,
             output: globals.output.clone(),
             output_written: false,
+            color: match globals.color {
+                Some(ColorPref::Always) => Some(true),
+                Some(ColorPref::Never) => Some(false),
+                Some(ColorPref::Auto) | None => None,
+            },
+            links: false,
+            escapes_allowed: false,
         }
     });
+}
+
+/// Whether colour was asked for or refused, by `--color` or, once it has been read, by the
+/// configuration. `None` leaves it to the environment and the terminal.
+pub fn color() -> Option<bool> {
+    CURRENT.with(|s| s.borrow().color)
+}
+
+/// Record what the configuration and `--color` came to. See [`color`].
+pub fn set_color(color: Option<bool>) {
+    CURRENT.with(|s| s.borrow_mut().color = color);
+}
+
+/// Record that fjo has written a link of its own.
+pub fn note_link() {
+    CURRENT.with(|s| s.borrow_mut().links = true);
+}
+
+/// `--allow-escape-sequences`: from here on, output reaches the terminal as it is.
+pub fn allow_escapes() {
+    CURRENT.with(|s| s.borrow_mut().escapes_allowed = true);
+}
+
+/// Whether [`allow_escapes`] was called.
+pub fn escapes_allowed() -> bool {
+    CURRENT.with(|s| s.borrow().escapes_allowed)
+}
+
+/// Which escape sequences may reach a terminal now.
+pub fn escapes() -> Escapes {
+    let (color, links) = CURRENT.with(|s| (s.borrow().color, s.borrow().links));
+    Escapes { color: color.unwrap_or_else(|| crate::output::Term::detect().color), links }
 }
 
 /// Where this invocation's output goes: `--output`'s file, or stdout.

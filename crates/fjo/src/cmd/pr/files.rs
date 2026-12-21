@@ -39,6 +39,9 @@ pub struct Args {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    if args.allow_escape_sequences {
+        crate::session::allow_escapes();
+    }
     let wanted = support::machine::plan(globals, forgejo_client::fields::FIELDS_CHANGED_FILE)?;
     if matches!(wanted, support::machine::Wanted::Listed) {
         return Ok(());

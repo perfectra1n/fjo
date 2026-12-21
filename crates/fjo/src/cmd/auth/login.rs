@@ -265,7 +265,7 @@ fn read_token(args: &Args, settings_url: &str, interactive: bool, term: &Term) -
 
     // The hint is the whole reason this path is not just a bare prompt: Forgejo's scope names are
     // not GitHub's, and a user hunting for `repo` will not find it.
-    let mut err = std::io::stderr().lock();
+    let mut err = crate::output::stderr();
     let _ = writeln!(err, "Create a token at {settings_url}");
     let _ = writeln!(
         err,

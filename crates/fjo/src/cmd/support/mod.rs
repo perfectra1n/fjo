@@ -225,7 +225,7 @@ pub fn open_url(
         // should still tell you where it would have gone.
         return say(url);
     }
-    eprintln!("Opening {url} in your browser.");
+    warn(&format!("Opening {url} in your browser."));
     let result = match browser {
         Some(b) => open::with_detached(url, b),
         None => open::that_detached(url),
@@ -264,7 +264,7 @@ pub fn ago(ts: Option<&forgejo_core::types::Timestamp>) -> String {
 /// of printing a table. A note is advisory; failing to deliver it is not worth a crash.
 pub fn note(term: &Term, message: &str) {
     if term.tty {
-        let _ = writeln!(std::io::stderr(), "{message}");
+        let _ = writeln!(crate::output::stderr(), "{message}");
     }
 }
 
@@ -283,5 +283,5 @@ pub fn note(term: &Term, message: &str) {
 ///
 /// Same discarded `writeln!` as `note`, for the same reason: `eprintln!` panics on `EPIPE`.
 pub fn warn(message: &str) {
-    let _ = writeln!(std::io::stderr(), "{message}");
+    let _ = writeln!(crate::output::stderr(), "{message}");
 }

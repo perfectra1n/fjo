@@ -35,7 +35,7 @@ use futures::StreamExt;
 use crate::cmd::issue::shared::{self, BodyFlags, Cx, Out, ReleasePatch};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
-use crate::output::{self, Dest, Table, Term};
+use crate::output::{self, Dest, Table, Term, escape};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -500,6 +500,7 @@ async fn view(cx: &Cx, a: &ViewArgs) -> Result<()> {
     if cx.out.is_machine() {
         return cx.out.machine(support::to_value(&release)?, &cx.term);
     }
+    let release = escape::shown(&cx.term, release)?;
 
     let mut text = String::new();
     text.push_str(&format!("{} — {}\n", release.tag_name, release.name));
@@ -920,8 +921,7 @@ async fn write_stream(
     globals: &GlobalOpts,
     bar: &ProgressBar,
 ) -> Result<u64> {
-    output::guard_binary(mime, &cx.term, dest, globals.force)?;
-    let mut sink = output::open_dest(dest)?;
+    let mut sink = output::open_body(mime, dest, &cx.term, globals.force)?;
     let mut total = 0u64;
     while let Some(chunk) = body.next().await {
         let chunk = chunk?;

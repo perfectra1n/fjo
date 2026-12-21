@@ -157,7 +157,9 @@ impl Pager {
     {
         let result = match self.child.as_mut() {
             Some(child) => {
-                let mut stdin = child.stdin.take().expect("stdin was piped");
+                let stdin = child.stdin.take().expect("stdin was piped");
+                // Told to pass colours through, a pager passes everything else through as well.
+                let mut stdin = super::escape::Guard::new(stdin);
                 let r = write(&mut stdin).and_then(|()| stdin.flush());
                 drop(stdin);
                 r

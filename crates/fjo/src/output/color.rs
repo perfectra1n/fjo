@@ -143,6 +143,7 @@ pub fn hyperlink(term: &Term, url: &str, text: &str) -> String {
     if !term.hyperlinks || url.is_empty() {
         return text.to_string();
     }
+    crate::session::note_link();
     // ESC ] 8 ; params ; URI ST  <text>  ESC ] 8 ; ; ST
     format!("\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\")
 }

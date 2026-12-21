@@ -702,6 +702,9 @@ fn no_input_refuses_an_explicit_editor() {
 // ------------------------------------------------------------------------------------------------
 // The JSON report owns stdout, against a stub instance that answers the reads.
 
+/// What an unknown path is answered with; the message is as untrusted as any other text.
+const NOT_FOUND: &str = r#"{"message":"not\u001b[2J\u009b found"}"#;
+
 /// A loopback instance answering a path with fixed JSON, and 404 for anything else. A route is
 /// `/path`, or `METHOD /path` for one that answers a method differently.
 fn stub(routes: &[(&'static str, &'static str)]) -> String {
@@ -729,10 +732,11 @@ fn stub(routes: &[(&'static str, &'static str)]) -> String {
                 .iter()
                 .find(|(p, _)| *p == exact)
                 .or_else(|| routes.iter().find(|(p, _)| *p == path))
-                .map_or((404, r#"{"message":"not found"}"#), |(_, b)| (200, *b));
+                .map_or((404, NOT_FOUND), |(_, b)| (200, *b));
+            let kind = if path.contains("/raw/") { "text/plain" } else { "application/json" };
             let _ = write!(
                 stream,
-                "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Type: application/json\r\n\
+                "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Type: {kind}\r\n\
                  Content-Length: {}\r\n\r\n{body}",
                 body.len()
             );
@@ -976,6 +980,123 @@ fn whatever_a_command_prints_goes_to_the_file_output_names() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// What a hostile author would put in a title: a screen clear, a window title, a C1 control, a
+/// carriage return, a hidden style, a colour and a link.
+const HOSTILE: &str = "x\\u001b[2J\\u001b]0;owned\\u0007\\u009b2J\\ry\\u001b[8mhid\\u001b[31mred\
+                       \\u001b]8;;http://e\\u001b\\\\z";
+
+/// Whether a terminal shown `text` would act on it, other than by changing a colour: a title may
+/// still colour itself where fjo's own colours are in the same stream, up to the end of its cell
+/// or line.
+fn acts_on(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.find(|c: char| c.is_control() && !matches!(c, '\n' | '\t')) {
+        let style = rest[at..].strip_prefix("\u{1b}[").and_then(|r| r.split_once('m'));
+        match style {
+            Some((n, after)) if n != "8" && n.split(';').all(|n| n.parse::<u8>().is_ok()) => {
+                rest = after;
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Every kind of view, given text that a terminal would act on, shows it instead. In a pipe the
+/// bytes are the server's.
+#[test]
+fn no_view_sends_the_servers_escapes_to_a_terminal() {
+    let leak = |s: String| -> &'static str { s.replace("HOSTILE", HOSTILE).leak() };
+    let user = r#"{"id":1,"login":"HOSTILE","full_name":"HOSTILE"}"#;
+    let issue = format!(
+        r##"{{"id":7,"number":7,"title":"HOSTILE","body":"HOSTILE\n# HOSTILE\n- HOSTILE","state":"open",
+        "html_url":"https://x/HOSTILE","user":{user},"labels":[{{"id":1,"name":"HOSTILE","color":"00ff00"}}],
+        "milestone":{{"id":1,"title":"HOSTILE"}},"assignees":[{user}],
+        "head":{{"ref":"HOSTILE","label":"HOSTILE","sha":"abc"}},"base":{{"ref":"HOSTILE","label":"HOSTILE"}}}}"##
+    );
+    let repo = format!(
+        r#"{{"id":1,"name":"r","full_name":"HOSTILE","owner":{user},"description":"HOSTILE",
+        "html_url":"https://x/HOSTILE","default_branch":"HOSTILE","website":"HOSTILE"}}"#
+    );
+    let release = format!(
+        r#"{{"id":1,"tag_name":"HOSTILE","name":"HOSTILE","body":"HOSTILE","author":{user},
+        "html_url":"HOSTILE","assets":[{{"id":1,"name":"HOSTILE"}}]}}"#
+    );
+    let comments = format!(r#"[{{"id":1,"body":"HOSTILE","user":{user}}}]"#);
+    let package = format!(
+        r#"{{"id":1,"name":"HOSTILE","version":"HOSTILE","type":"HOSTILE","owner":{user},"creator":{user}}}"#
+    );
+    // The same text with the escapes undone, as a body that is not JSON.
+    let raw: String = serde_json::from_str(&format!("\"{HOSTILE}\"")).expect("a JSON string");
+    let raw: &'static str = format!("{raw}\nmore\n").leak();
+    let host = stub(&[
+        ("/api/v1/repos/o/r", leak(repo.clone())),
+        ("/api/v1/repos/o/r/raw/README.md", raw),
+        ("/api/v1/repos/o/r/pulls/7", leak(issue.clone())),
+        ("/api/v1/repos/o/r/pulls/7/files", r#"[{"filename":"a\u001b[2J.rs","status":"added"}]"#),
+        ("/api/v1/repos/o/r/issues/7", leak(issue.clone())),
+        ("/api/v1/repos/o/r/issues/7/comments", leak(comments)),
+        ("/api/v1/repos/o/r/releases/tags/v1", leak(release)),
+        ("/api/v1/packages/o/generic/p/1", leak(package)),
+        ("/api/v1/repos/o/r/issues", leak(format!("[{issue}]"))),
+        ("/api/v1/user/repos", leak(format!("[{repo}]"))),
+        ("/api/v1/gitignore/templates/x", leak(r#"{"message":"HOSTILE"}"#.to_owned())),
+    ]);
+    let dir = tmp();
+    let run = |args: &[&str], tty: bool| {
+        let mut c = cmd(dir.path());
+        c.env("FJO_HOST", &host).env("FJO_TOKEN", "t").env("FORCE_HYPERLINK", "1").args(args);
+        if tty {
+            c.env("FJO_FORCE_TTY", "200").env("PAGER", "cat");
+        }
+        let out = c.output().expect("runs");
+        let text = |b: Vec<u8>| String::from_utf8(b).expect("UTF-8");
+        (text(out.stdout), text(out.stderr), out.status.success())
+    };
+    let views: &[&[&str]] = &[
+        &["pr", "view", "7", "-R", "o/r", "--comments"],
+        &["issue", "view", "7", "-R", "o/r", "--comments"],
+        &["issue", "list", "-R", "o/r", "-L", "1"],
+        &["issue", "list", "-R", "o/r", "-L", "1", "--template", "{{range .}}{{.title}}{{end}}"],
+        &["repo", "view", "o/r"],
+        &["repo", "list", "-L", "1"],
+        &["repo", "edit", "o/r", "--description", "d"],
+        &["release", "view", "v1", "-R", "o/r"],
+        &["package", "view", "p", "1", "--type", "generic", "--owner", "o"],
+        &["api", "repos/o/r/raw/README.md"],
+        &["api", "-i", "repos/o/r/raw/README.md"],
+        &["api", "repos/o/r"],
+        &["raw", "repo", "get-raw-file", "o", "r", "README.md"],
+    ];
+    let mut wrong = Vec::new();
+    for args in views {
+        let (out, err, _) = run(args, true);
+        if !(out.contains("owned") || err.contains("owned")) {
+            wrong.push(format!("{args:?} shows none of it: {out:?} {err}"));
+        }
+        // Text laid out as prose, or printed as it came, does not even keep its colour.
+        let prose =
+            matches!(args, ["pr" | "issue" | "repo" | "release", "view", ..] | ["api" | "raw", ..]);
+        for text in [out, err] {
+            if acts_on(&text) || (prose && text.contains("\u{1b}[31m")) {
+                wrong.push(format!("{args:?}: {text:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+
+    // An error quotes the server too.
+    let (_, err, ok) = run(&["repo", "view", "o/none"], true);
+    assert!(!ok && !acts_on(&err), "{err:?}");
+    // Unless that is what was asked for.
+    let (out, ..) =
+        run(&["pr", "files", "7", "-L", "1", "-R", "o/r", "--allow-escape-sequences"], true);
+    assert!(out.contains("a\u{1b}[2J.rs"), "{out:?}");
+    // And a pipe has the body as it came.
+    let (out, ..) = run(&["api", "repos/o/r/raw/README.md"], false);
+    assert_eq!(out, raw);
+}
+
 /// An instance that, like Forgejo since 17.0.4, takes an SSH key only with a password, and what it
 /// was asked: `METHOD path scheme` (`none`, `token`, or a Basic header as sent).
 fn password_only_host() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
@@ -1016,7 +1137,7 @@ fn password_only_host() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>
                 ("GET /api/v1/user", _) => (200, r#"{"id":1,"login":"me"}"#),
                 ("POST /api/v1/user/keys", "token") => (401, r#"{"message":"unauthorized"}"#),
                 ("POST /api/v1/user/keys", _) => (201, r#"{"id":7,"title":"laptop"}"#),
-                _ => (404, r#"{"message":"not found"}"#),
+                _ => (404, NOT_FOUND),
             };
             if let Ok(mut log) = log.lock() {
                 log.push(format!("{target} {auth}"));

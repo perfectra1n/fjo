@@ -10,12 +10,14 @@
 //!    purpose. Combined with restoring `SIGPIPE` in `main`, this is what makes that idiom
 //!    silent instead of a panic and a non-zero status.
 
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use anstyle::{AnsiColor, Style};
 use forgejo_core::error::{compat, render};
 use forgejo_core::{Error, ErrorKind};
+
+use crate::output::{self, escape, tty};
 
 /// A command failed, either while clap was still parsing or after.
 ///
@@ -43,7 +45,7 @@ impl From<Error> for Fail {
 /// Whether to colour diagnostics, decided from **stderr** rather than stdout: that is where
 /// they go, and `fjo … | jq` should still get a coloured error.
 pub fn color() -> render::Color {
-    render::Color::from_tty(io::stderr().is_terminal())
+    render::Color::from_tty(tty::stderr_is_terminal())
 }
 
 /// Print whatever went wrong, drain the compatibility notes, and produce the process's status.
@@ -94,7 +96,7 @@ pub fn report(result: Result<(), Fail>) -> ExitCode {
 
     notes(color);
     // A failed flush here is almost always the same broken pipe; the status is already decided.
-    let _ = crate::output::stdout().flush();
+    let _ = output::stdout().flush();
     ExitCode::from(code)
 }
 
@@ -125,10 +127,10 @@ fn settle(result: Result<(), Fail>, dry_run: bool) -> Settled {
         Err(Fail::Run(e)) if is_broken_pipe(&e) => Settled::Quiet(0),
         // The dry run reached a write and stopped there; the report is the output.
         Err(Fail::Run(e)) if dry_run && forgejo_core::dry_run::withheld(&e) => {
-            if io::stderr().is_terminal() {
+            if tty::stderr_is_terminal() {
                 // Not "nothing was sent": the reads were, and so was any OAuth token refresh or
                 // web sign-in the reads needed.
-                let _ = writeln!(io::stderr(), "Dry run: no write was sent.");
+                let _ = writeln!(output::stderr(), "Dry run: no write was sent.");
             }
             Settled::Quiet(0)
         }
@@ -148,7 +150,7 @@ fn print_failure(failure: &Printed, format: ErrorFormat, color: render::Color) -
             2
         }
         (Printed::Run(e), ErrorFormat::Text) => {
-            let _ = writeln!(io::stderr(), "{}", render::render(e, color));
+            let _ = writeln!(output::stderr(), "{}", render::render(e, color));
             u8::try_from(e.exit_code()).unwrap_or(1)
         }
         (Printed::Run(e), ErrorFormat::Json) => {
@@ -269,7 +271,9 @@ fn clap_json(e: &clap::Error) -> serde_json::Value {
 }
 
 fn write_json_line(v: &serde_json::Value) {
-    let _ = writeln!(io::stderr(), "{v}");
+    // Spelled so that a terminal can show it and it is still the same JSON.
+    let line = v.to_string();
+    let _ = writeln!(output::stderr(), "{}", escape::visible_json(&line));
 }
 
 /// Report a non-fatal problem: a keyring we could not reach, an unreadable `hosts.toml` entry.
@@ -288,7 +292,7 @@ pub fn warn(kind: &ErrorKind, color: render::Color) {
     };
     let full = render::render(&Error::new(clone_kindless(kind)), color);
     let body = full.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
-    let mut err = io::stderr().lock();
+    let mut err = output::stderr();
     let _ = writeln!(err, "{label} {}", render::headline(kind));
     if !body.trim().is_empty() {
         let _ = writeln!(err, "{}", body.trim_end());
@@ -340,7 +344,7 @@ fn notes(color: render::Color) {
             format!("{}note:{}", s.render(), s.render_reset())
         }
     };
-    let mut err = io::stderr().lock();
+    let mut err = output::stderr();
     let _ = writeln!(
         err,
         "{label} this instance sent {} value{} newer than the API description this build was \

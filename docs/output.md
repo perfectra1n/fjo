@@ -21,7 +21,7 @@ Projection happens **before** jq, matching `gh`. So `--json state --jq '.[].numb
 | Colour | on unless disabled | off unless forced |
 | Pager | used | never |
 
-Control characters in the data are made visible on a terminal: an issue title holding an escape sequence prints as `^[[2J` instead of clearing the screen. This covers tables, `--csv`, `--jq` and `--template`; `--json` spells them `\u001b`, which is the same string. A pipe and an `--output` file get the bytes unchanged. To write your own colours, use the template functions `color` and `autocolor`, or pipe the `--jq` output.
+Control characters in the data are made visible on a terminal: an issue title holding an escape sequence prints as `^[[2J` instead of clearing the screen. This holds for everything fjo prints on a terminal, whether a table, a view, a body from `fjo api` or an error message; `--json` spells them `\u001b`, which is the same string. Colour codes pass while colour is on, so a title can still colour itself. A pipe and an `--output` file get the bytes unchanged. To write your own colours, use the template functions `color` and `autocolor`, or pipe the `--jq` output.
 
 The piped form is a stable interface. `fjo pr list | cut -f2` works, and empty cells stay empty rather than collapsing, so column positions never shift.
 

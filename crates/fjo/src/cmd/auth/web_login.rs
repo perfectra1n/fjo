@@ -180,7 +180,7 @@ fn anonymous_client(entry: &HostEntry, tls: TlsPolicy) -> Result<Client> {
 fn open_and_wait(setup: &Setup, ctx: &Ctx<'_>, callback: &Callback, url: &str) -> Result<Params> {
     // The URL goes out first, and to stderr, whatever happens next. It is the one thing that
     // unblocks a user in every failure mode this function has.
-    let mut err = std::io::stderr().lock();
+    let mut err = crate::output::stderr();
     let _ = writeln!(err, "Open this URL to authorize fjo:\n\n  {url}\n");
     drop(err);
 
@@ -207,7 +207,7 @@ fn paste_back(ctx: &Ctx<'_>, url: &str) -> Result<Params> {
         ));
     }
 
-    let mut err = std::io::stderr().lock();
+    let mut err = crate::output::stderr();
     let _ = writeln!(err, "Open this URL to authorize fjo:\n\n  {url}\n");
     let _ = writeln!(
         err,

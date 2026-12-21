@@ -2,25 +2,62 @@
 //!
 //! A title, a branch name, a username and a diff are text other people chose, and a terminal
 //! *acts* on an escape sequence written to it: it retitles the window, hides or overwrites what
-//! was printed, or in some terminals feeds the input queue. Every renderer that writes such text
-//! to a terminal passes it through here, so the rule is one rule.
+//! was printed, or in some terminals feeds the input queue.
 //!
-//! Only for a terminal ([`guarded`]): a pipe and `--output`'s file get the bytes the server sent.
-//! `fjo pr diff` and `fjo pr files` are stricter and always do it, with a flag to turn it off.
+//! Two layers, so that no command has to remember this:
+//!
+//! 1. [`Guard`] wraps every stream fjo opens on a terminal: standard output, standard error and
+//!    the pager ([`super::stdout`], [`super::stderr`], [`super::pager`]). Nothing but a colour
+//!    code, and a link once fjo has written one itself, gets through it as an escape. This is
+//!    what makes the rule hold for a view nobody thought about.
+//! 2. The renderers that lay text out, or put colour in it, make the server's text visible first:
+//!    tables, `--csv`, `--jq`, `--template`, JSON, and the detail views ([`shown`]). The caret
+//!    form is then what gets measured, and a colour code in the output is one fjo wrote.
+//!
+//! Only for a terminal: a pipe and `--output`'s file get the bytes the server sent. The layers
+//! are off when the user says so, with `--allow-escape-sequences` where a command has it.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::io;
 
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::tty::Term;
 
 /// Whether output now being rendered for `term` goes to a terminal rather than a pipe or a file.
 ///
-/// `term` describes stdout, so a command run at a terminal with `--output` still says `tty`; once
-/// it has opened that file, what it renders is the file's.
+/// `term` describes stdout, so a command run at a terminal with `--output` still says `tty`; what
+/// it renders is the file's.
 pub fn guarded(term: &Term) -> bool {
-    term.tty && !crate::session::output_written()
+    term.tty && crate::session::dest() == super::Dest::Stdout && !crate::session::escapes_allowed()
+}
+
+/// `value` as a view should show it: every string in it [`visible`] when the view goes to a
+/// terminal, and as it came otherwise.
+///
+/// For a view that writes the server's text next to its own colours. Done to the whole model
+/// rather than field by field, so a field added to the view later is covered too.
+pub fn shown<T: Serialize + DeserializeOwned>(term: &Term, value: T) -> forgejo_core::Result<T> {
+    if !guarded(term) {
+        return Ok(value);
+    }
+    let unreadable = |e: serde_json::Error| {
+        forgejo_core::Error::new(forgejo_core::ErrorKind::Decode {
+            pointer: "/".to_owned(),
+            expected: format!("a model that reads back what it writes: {e}"),
+            body_excerpt: String::new(),
+        })
+    };
+    let json = serde_json::to_value(&value).map_err(unreadable)?;
+    serde_json::from_value(visible_value(&json)).map_err(unreadable)
+}
+
+/// `text` for a view that goes to `term`: [`visible`] on a terminal, as it came otherwise.
+pub fn shown_text<'a>(term: &Term, text: &'a str) -> Cow<'a, str> {
+    if guarded(term) { visible(text) } else { Cow::Borrowed(text) }
 }
 
 /// `text` with control characters in caret notation: ESC is `^[`, BEL is `^G`, DEL is `^?`, and
@@ -50,31 +87,15 @@ pub fn visible_json(json: &str) -> Cow<'_, str> {
 /// `text` as [`visible`] leaves it, except that the colours fjo itself writes are kept.
 ///
 /// A table cell mixes the two: `paint` styled it, and the words inside came from the server. Only
-/// the short SGR codes fjo uses pass, and only when colour is on; the worst a hostile title can
-/// then do is colour its own cell, since a reset follows it.
+/// colour codes pass, and only when colour is on; the worst a hostile title can then do is colour
+/// its own cell, since a reset follows it.
 pub fn visible_cell<'a>(cell: &'a str, term: &Term) -> Cow<'a, str> {
     if !term.color || !cell.contains("\x1b[") {
         return visible(cell);
     }
-    let mut out = String::with_capacity(cell.len());
-    let (mut rest, mut open) = (cell, false);
-    while let Some(at) = rest.find("\x1b[") {
-        let (before, tail) = rest.split_at(at);
-        out.push_str(&visible(before));
-        match own_style(tail) {
-            Some(code) => {
-                out.push_str(code);
-                open = code != RESET;
-                rest = &tail[code.len()..];
-            }
-            None => {
-                out.push_str("^[");
-                rest = &tail[1..];
-            }
-        }
-    }
-    out.push_str(&visible(rest));
-    if open {
+    let mut scan = Scan { styles: true, links: false, open: false };
+    let (mut out, _) = scan.run(cell.as_bytes(), true);
+    if scan.open {
         out.push_str(RESET);
     }
     Cow::Owned(out)
@@ -82,12 +103,254 @@ pub fn visible_cell<'a>(cell: &'a str, term: &Term) -> Cow<'a, str> {
 
 const RESET: &str = "\x1b[0m";
 
-/// The SGR sequence `s` starts with, if it is one fjo's own styles are made of: a reset, bold,
-/// dim, italic, underline, or one of the sixteen foreground colours.
-fn own_style(s: &str) -> Option<&str> {
-    let end = s.find('m')?;
-    let code: u8 = s.get(2..end)?.parse().ok()?;
-    matches!(code, 0..=4 | 30..=37 | 90..=97).then(|| &s[..=end])
+/// A terminal stream that shows control characters instead of sending them.
+///
+/// It takes any bytes in any pieces: a sequence split between two writes is recognised whole, and
+/// what is not UTF-8 becomes U+FFFD, since a terminal in a legacy mode may read those bytes as
+/// controls. A style still open at the end of a line is closed there, so that one line cannot
+/// colour the next.
+///
+/// Whether colour codes and links pass is asked of the session at each write, because both are
+/// settled only once the configuration has been read. See [`crate::session::Escapes`].
+pub struct Guard<W: io::Write> {
+    inner: W,
+    /// The start of a sequence, a character or a line end whose rest has not been written yet.
+    held: Vec<u8>,
+    open: bool,
+    keep: Keep,
+}
+
+/// Which of fjo's own escapes a [`Guard`] lets through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// Colour when standard output is coloured, and links once fjo has written one.
+    Session,
+    /// Colour: diagnostics decide on theirs apart from standard output.
+    Colours,
+    /// None: there is nothing of fjo's in it.
+    Nothing,
+}
+
+impl<W: io::Write> Guard<W> {
+    /// A guard for what a command prints.
+    pub fn new(inner: W) -> Self {
+        Self::keeping(Keep::Session, inner)
+    }
+
+    /// A guard for standard error.
+    pub fn diagnostics(inner: W) -> Self {
+        Self::keeping(Keep::Colours, inner)
+    }
+
+    /// A guard for a body the server sent, which has no escapes of fjo's in it.
+    pub fn text_only(inner: W) -> Self {
+        Self::keeping(Keep::Nothing, inner)
+    }
+
+    fn keeping(keep: Keep, inner: W) -> Self {
+        Self { inner, held: Vec::new(), open: false, keep }
+    }
+
+    fn pass(&mut self, last: bool) -> io::Result<()> {
+        let (styles, links) = match self.keep {
+            Keep::Session => {
+                let ours = crate::session::escapes();
+                (ours.color, ours.links)
+            }
+            Keep::Colours => (true, false),
+            Keep::Nothing => (false, false),
+        };
+        let mut scan = Scan { styles, links, open: self.open };
+        let (out, used) = scan.run(&self.held, last);
+        self.open = scan.open;
+        self.held.drain(..used);
+        self.inner.write_all(out.as_bytes())
+    }
+}
+
+impl<W: io::Write> io::Write for Guard<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if crate::session::escapes_allowed() {
+            self.pass(true)?;
+            self.inner.write_all(buf)?;
+        } else {
+            self.held.extend_from_slice(buf);
+            self.pass(false)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.pass(true)?;
+        self.inner.flush()
+    }
+}
+
+impl<W: io::Write> Drop for Guard<W> {
+    fn drop(&mut self) {
+        // The stream may be gone already, and a drop has nobody to tell.
+        let _ = self.pass(true);
+        if self.open {
+            let _ = self.inner.write_all(RESET.as_bytes());
+        }
+    }
+}
+
+/// One pass over some output: what may stay an escape, and whether a style is open.
+struct Scan {
+    styles: bool,
+    links: bool,
+    open: bool,
+}
+
+/// What the bytes at some point are the start of.
+enum Lead<'a> {
+    /// A sequence that may pass, and whether it leaves a style open (`None`: it is no style).
+    Ours(&'a str, Option<bool>),
+    /// Perhaps one, but the bytes end too soon to tell.
+    Unfinished,
+    /// Nothing that may pass.
+    Foreign,
+}
+
+impl Scan {
+    /// `bytes` made safe, and how many of them that covers: all of them if `last`, and otherwise
+    /// not a tail whose meaning depends on what comes next.
+    fn run(&mut self, bytes: &[u8], last: bool) -> (String, usize) {
+        let mut out = String::with_capacity(bytes.len() + bytes.len() / 8);
+        let mut at = 0;
+        while at < bytes.len() {
+            let rest = &bytes[at..];
+            let plain = rest.iter().take_while(|b| matches!(b, 0x20..=0x7e | b'\t')).count();
+            if plain > 0 {
+                out.extend(rest[..plain].iter().map(|b| char::from(*b)));
+                at += plain;
+                continue;
+            }
+            at += match rest {
+                [b'\n', ..] => {
+                    if std::mem::take(&mut self.open) {
+                        out.push_str(RESET);
+                    }
+                    out.push('\n');
+                    1
+                }
+                [b'\r'] if !last => break,
+                [b'\r', b'\n', ..] => {
+                    out.push('\r');
+                    1
+                }
+                [0x1b, ..] => match self.lead(rest) {
+                    Lead::Ours(code, open) => {
+                        out.push_str(code);
+                        self.open = open.unwrap_or(self.open);
+                        code.len()
+                    }
+                    Lead::Unfinished if !last => break,
+                    Lead::Unfinished | Lead::Foreign => {
+                        out.push_str("^[");
+                        1
+                    }
+                },
+                _ => match character(rest) {
+                    Ok(c) => {
+                        out.push_str(&visible(c));
+                        c.len()
+                    }
+                    Err(None) if !last => break,
+                    Err(bad) => {
+                        out.push(char::REPLACEMENT_CHARACTER);
+                        bad.unwrap_or(rest.len())
+                    }
+                },
+            };
+        }
+        (out, at)
+    }
+
+    /// What the ESC that `bytes` begins with is the start of.
+    fn lead<'a>(&self, bytes: &'a [u8]) -> Lead<'a> {
+        const LINK: &[u8] = b"\x1b]8;;";
+        /// Longer than any style, and than any link worth waiting for.
+        const LONGEST_STYLE: usize = 32;
+        const LONGEST_LINK: usize = 8192;
+
+        if self.styles && (bytes.len() < 2 || bytes[1] == b'[') {
+            let params = bytes.iter().skip(2).take_while(|b| matches!(b, b'0'..=b'9' | b';'));
+            let end = 2 + params.count();
+            return match bytes.get(end) {
+                None if end <= LONGEST_STYLE => Lead::Unfinished,
+                Some(b'm') => match std::str::from_utf8(&bytes[..=end]) {
+                    Ok(code) => style_leaves_open(&code[2..end])
+                        .map_or(Lead::Foreign, |open| Lead::Ours(code, Some(open))),
+                    Err(_) => Lead::Foreign,
+                },
+                _ => Lead::Foreign,
+            };
+        }
+        if self.links {
+            if bytes.len() < LINK.len() {
+                return if LINK.starts_with(bytes) { Lead::Unfinished } else { Lead::Foreign };
+            }
+            if bytes.starts_with(LINK) {
+                let url = bytes[LINK.len()..].iter().take_while(|b| !b.is_ascii_control()).count();
+                let end = LINK.len() + url;
+                return match &bytes[end..] {
+                    [] | [0x1b] if url <= LONGEST_LINK => Lead::Unfinished,
+                    [0x1b, b'\\', ..] => std::str::from_utf8(&bytes[..end + 2])
+                        .map_or(Lead::Foreign, |link| Lead::Ours(link, None)),
+                    _ => Lead::Foreign,
+                };
+            }
+        }
+        Lead::Foreign
+    }
+}
+
+/// The character `bytes` starts with. Otherwise how many bytes are not one, or `None` when they
+/// may yet become one.
+fn character(bytes: &[u8]) -> Result<&str, Option<usize>> {
+    // No character is longer than four bytes.
+    let window = &bytes[..bytes.len().min(4)];
+    let (valid, bad) = match std::str::from_utf8(window) {
+        Ok(text) => (text, None),
+        Err(e) => {
+            (std::str::from_utf8(&window[..e.valid_up_to()]).unwrap_or_default(), e.error_len())
+        }
+    };
+    match valid.chars().next() {
+        Some(c) => Ok(&valid[..c.len_utf8()]),
+        None => Err(bad),
+    }
+}
+
+/// Whether an SGR sequence with these parameters leaves a style open, if it only chooses a
+/// colour, bold, dim, italic or underline, or takes one of those back.
+///
+/// Conceal and blink are not in the list.
+fn style_leaves_open(params: &str) -> Option<bool> {
+    let mut open = false;
+    let mut codes = params.split(';').map(|n| if n.is_empty() { Some(0) } else { n.parse().ok() });
+    while let Some(code) = codes.next() {
+        let code: u8 = code?;
+        open = match code {
+            0 => false,
+            1..=4 | 22..=24 | 30..=37 | 39..=47 | 49 | 90..=97 | 100..=107 => true,
+            38 | 48 => {
+                let components = match codes.next()?? {
+                    5 => 1,
+                    2 => 3,
+                    _ => return None,
+                };
+                for _ in 0..components {
+                    codes.next()??;
+                }
+                true
+            }
+            _ => return None,
+        };
+    }
+    Some(open)
 }
 
 /// Every string in `value` made [`visible`]: what a template is given, so that the only escapes
@@ -167,6 +430,72 @@ mod tests {
         // Without colour no escape is fjo's.
         term.color = false;
         assert_eq!(visible_cell("\x1b[32mx", &term), "^[[32mx");
+    }
+
+    /// A label is painted in its own colour, which is a true-colour code.
+    #[test]
+    fn a_cell_keeps_a_labels_own_colour() {
+        let mut term = Term::tty(80);
+        term.color = true;
+        let label = "\x1b[38;2;225;29;33mbug\x1b[0m";
+        assert_eq!(visible_cell(label, &term), label);
+        assert_eq!(visible_cell("\x1b[38;2;1mx", &term), "^[[38;2;1mx");
+    }
+
+    /// What `bytes` come to through a guard, written `size` at a time.
+    fn through(keep: Keep, bytes: &[u8], size: usize) -> String {
+        use io::Write;
+        let mut out = Vec::new();
+        let mut guard = Guard::keeping(keep, &mut out);
+        for piece in bytes.chunks(size) {
+            guard.write_all(piece).unwrap();
+        }
+        drop(guard);
+        String::from_utf8(out).expect("a guard writes UTF-8")
+    }
+
+    /// Bug this prevents: a sequence recognised only when it arrives in one write, so a body
+    /// streamed in pieces, or a `write!` of several arguments, gets half of one through.
+    #[test]
+    fn a_guard_says_the_same_however_the_bytes_are_cut() {
+        let bytes = [
+            HOSTILE.as_bytes(),
+            b"\x1b[36;1mblue\x1b[8mhid\x1b[0m\r\n\x1b[31mopen\nnext \xff\xe6\x97 \r",
+            "日本 \x1b]8;;http://e\x1b\\link\x1b[".as_bytes(),
+        ]
+        .concat();
+        let colours = "a^[]0;owned^Gb^[[2J\\u{9b}2Jc^?^Md\x1b[36;1mblue^[[8mhid\x1b[0m\r\n\
+                       \x1b[31mopen\x1b[0m\nnext \u{fffd}\u{fffd} ^M日本 ^[]8;;http://e^[\\link^[[";
+        let nothing = colours.replace('\x1b', "^[").replace("open^[[0m", "open");
+        for size in 1..=bytes.len() {
+            assert_eq!(through(Keep::Colours, &bytes, size), colours, "by {size}");
+            assert_eq!(through(Keep::Nothing, &bytes, size), nothing, "by {size}");
+        }
+    }
+
+    /// A style left open at the end is closed: the shell's prompt is not the server's to colour.
+    #[test]
+    fn a_guard_closes_the_style_it_was_left_with() {
+        assert_eq!(through(Keep::Colours, b"\x1b[31mred", 1), "\x1b[31mred\x1b[0m");
+    }
+
+    /// Links pass once fjo has written one, colours when colour is on, and everything when the
+    /// user asked for it.
+    #[test]
+    fn a_guard_follows_the_session() {
+        use crate::global::GlobalOpts;
+        let link = "\x1b]8;;http://e/a;b\x1b\\text\x1b]8;;\x1b\\";
+        let all = format!("{link}\x1b[31mx\x1b[0m\x1b[2J");
+        crate::session::begin(&GlobalOpts::default());
+        crate::session::set_color(Some(false));
+        let bytes = all.as_bytes();
+        assert_eq!(through(Keep::Session, bytes, 3), visible(&all));
+        crate::session::set_color(Some(true));
+        crate::session::note_link();
+        assert_eq!(through(Keep::Session, bytes, 3), format!("{link}\x1b[31mx\x1b[0m^[[2J"));
+        crate::session::allow_escapes();
+        assert_eq!(through(Keep::Session, bytes, 3), all);
+        crate::session::begin(&GlobalOpts::default());
     }
 
     #[test]

@@ -61,15 +61,21 @@ impl Default for Term {
 /// Whether stdout really is a terminal, ignoring `FJO_FORCE_TTY` — for a decision about where a
 /// secret may be written, where a request for terminal *rendering* must not count.
 pub fn stdout_is_terminal() -> bool {
-    super::stdout().is_terminal()
+    super::raw_stdout().is_terminal()
+}
+
+/// Whether stderr really is a terminal.
+pub fn stderr_is_terminal() -> bool {
+    super::raw_stderr().is_terminal()
 }
 
 impl Term {
     /// Detect from the real process: stdout's TTY-ness, the real window size, and the real
-    /// environment.
+    /// environment, with the session's say on colour ([`crate::session::color`]) on top.
     pub fn detect() -> Self {
         let real_tty = stdout_is_terminal();
-        Self::detect_with(&crate::env::PROCESS, real_tty, real_width())
+        let term = Self::detect_with(&crate::env::PROCESS, real_tty, real_width());
+        Self { color: crate::session::color().unwrap_or(term.color), ..term }
     }
 
     /// The testable core of [`Term::detect`].

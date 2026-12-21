@@ -26,7 +26,7 @@ use forgejo_model::{Comment, Issue};
 use futures::StreamExt;
 
 use crate::global::GlobalOpts;
-use crate::output::Table;
+use crate::output::{Table, escape};
 use crate::runtime::Runtime;
 
 use super::shared::{self, BodyFlags, Cx, IssuePatch, Out, label_chip, markdown, timeago};
@@ -215,12 +215,12 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
         Err(e) => {
             // Never swallow the server's reason; add the draft path and re-raise.
             if let Some(path) = save_draft(&draft) {
-                eprintln!(
+                support::warn(&format!(
                     "the issue was not created; your draft is at {} — retry with `fjo issue \
                      create --recover {}`",
                     path.display(),
                     path.display()
-                );
+                ));
             }
             return Err(e);
         }
@@ -374,6 +374,8 @@ async fn view(cx: &Cx, a: &ViewArgs) -> Result<()> {
     if cx.out.is_machine() {
         return cx.out.machine(support::to_value(&issue)?, &cx.term);
     }
+    let issue = escape::shown(&cx.term, issue)?;
+    let comments = escape::shown(&cx.term, comments)?;
 
     let mut text = String::new();
     text.push_str(&format!("{} #{}\n", issue.title, issue.number));
@@ -865,7 +867,7 @@ fn not_an_issue(index: IssueIndex) -> Error {
 /// Write a line to stderr. Used for progress, never for results.
 #[allow(dead_code, reason = "kept beside `note` so both spellings live in one place")]
 fn progress(message: &str) {
-    let mut err = std::io::stderr().lock();
+    let mut err = crate::output::stderr();
     let _ = writeln!(err, "{message}");
 }
 

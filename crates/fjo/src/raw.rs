@@ -193,7 +193,7 @@ async fn execute(
             }
             let (_, mut body) = rt.client().bytes(req).await?;
             let dest = output::dest_for(globals.output.as_deref());
-            let mut out = output::open_dest(&dest)?;
+            let mut out = output::server_text(output::open_dest(&dest)?, rt.term());
             while let Some(chunk) = body.next().await {
                 out.write_all(&chunk?)?;
             }
@@ -206,8 +206,7 @@ async fn execute(
             let dest = output::dest_for(globals.output.as_deref());
             // Before a single byte is written: a few kilobytes of a zip file interpreted as
             // terminal input can leave the session needing `reset`.
-            output::guard_binary(mime.as_str(), rt.term(), &dest, globals.force)?;
-            let mut out = output::open_dest(&dest)?;
+            let mut out = output::open_body(mime.as_str(), &dest, rt.term(), globals.force)?;
             let mut total = 0u64;
             // Streamed, not buffered: this is the path a multi-gigabyte release asset takes.
             while let Some(chunk) = body.next().await {

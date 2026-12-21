@@ -17,7 +17,7 @@ use futures::StreamExt;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::color::{paint, style_by_name};
-use crate::output::{Term, table::Table};
+use crate::output::{Term, escape, table::Table};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -79,6 +79,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             return support::machine::emit(&rt, globals, m, support::to_value(&repo)?);
         }
 
+        let repo = escape::shown(rt.term(), repo)?;
+        let readme = readme.map(|text| escape::shown_text(rt.term(), &text).into_owned());
         let mut out = support::Sink::new(globals);
         out.write_all(render(&repo, readme.as_deref(), rt.term()).as_bytes())?;
         out.flush()?;

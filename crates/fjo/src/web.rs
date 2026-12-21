@@ -276,12 +276,12 @@ async fn send(
 /// One line, once, when the only unrecoverable failure is approaching.
 fn warn_if_expiring(cred: &WebCredential) {
     if cred.is_expiring(EXPIRY_WARNING, jiff::Timestamp::now()) {
-        eprintln!(
+        crate::cmd::support::warn(&format!(
             "warning: the web session for {} lapses on {}; renew it with `fjo auth login \
              --with-password`",
             cred.user,
             cred.remember_expires_at.strftime("%Y-%m-%d")
-        );
+        ));
     }
 }
 
@@ -377,7 +377,7 @@ fn write_response(
         triad.render(value, rt.term(), &mut out)?;
     } else {
         // As it came: a page need not be UTF-8.
-        out.write_all(&resp.body)?;
+        crate::output::server_text(Box::new(&mut out), rt.term()).write_all(&resp.body)?;
     }
     Ok(out.flush()?)
 }

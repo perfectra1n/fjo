@@ -67,6 +67,9 @@ pub struct Args {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    if args.allow_escape_sequences {
+        crate::session::allow_escapes();
+    }
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);

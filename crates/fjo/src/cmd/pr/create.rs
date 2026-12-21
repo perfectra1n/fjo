@@ -221,11 +221,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Ok(pr) => pr,
             Err(e) => {
                 if let Some(path) = &recovery {
-                    eprintln!(
+                    support::warn(&format!(
                         "your title and body were saved; re-run with --recover to reuse them \
                          ({})",
                         path.display()
-                    );
+                    ));
                 }
                 return Err(e);
             }
@@ -568,7 +568,7 @@ async fn agit(
     // too, but through the error `push_agit` returns rather than ahead of it, so that its text is
     // redacted first — see "Where a refusal is printed" in the module docs.
     if !outcome.stderr.trim().is_empty() {
-        eprint!("{}", outcome.stderr);
+        let _ = crate::output::stderr().write_all(outcome.stderr.as_bytes());
     }
 
     // Everything past this point is a READ, and the write already succeeded. Nothing here may

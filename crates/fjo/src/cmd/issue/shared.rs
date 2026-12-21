@@ -265,7 +265,7 @@ impl Cx {
 
     pub fn trace(&self, message: &str) {
         if self.debug {
-            eprintln!("debug: {message}");
+            support::warn(&format!("debug: {message}"));
         }
     }
 
@@ -274,7 +274,7 @@ impl Cx {
     /// The announcement is not decoration: on a headless box `open` may silently do nothing,
     /// and the printed URL is then the whole output the user needs.
     pub fn browse(&self, url: &str) -> Result<()> {
-        eprintln!("Opening {url} in your browser.");
+        support::warn(&format!("Opening {url} in your browser."));
         let result = match &self.browser {
             Some(b) => open::with(url, b),
             None => open::that(url),

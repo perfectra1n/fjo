@@ -74,13 +74,13 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
     }
 
     // stderr, so stdout stays a clean pipe.
-    eprintln!(
+    crate::cmd::support::warn(&format!(
         "warning: this is a full-account credential for {} on {}, valid until {}. It cannot be \
          scoped like a token; prefer a dedicated account for CI.",
         cred.user,
         key,
         cred.remember_expires_at.strftime("%Y-%m-%d")
-    );
+    ));
     crate::cmd::support::say(cred.to_export_json()?)
 }
 

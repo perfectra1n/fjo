@@ -260,21 +260,70 @@ pub fn write_bytes(
     term: &Term,
     force: bool,
 ) -> Result<u64, Error> {
-    guard_binary(mime, term, dest, force)?;
-    let mut out = open_dest(dest)?;
+    let mut out = open_body(mime, dest, term, force)?;
     let n = io::copy(body, &mut out)?;
     out.flush()?;
     Ok(n)
 }
 
-/// This process's standard output, for whatever a command prints.
+/// The destination for a body the server sent as it is, once it is known that it may go there:
+/// binary data is refused on a terminal ([`guard_binary`]), and text is shown on one without any
+/// of its escapes.
+///
+/// `--force` is for binary data, which then goes out untouched.
+pub fn open_body(
+    mime: &str,
+    dest: &Dest,
+    term: &Term,
+    force: bool,
+) -> Result<Box<dyn Write>, Error> {
+    guard_binary(mime, term, dest, force)?;
+    Ok(match dest {
+        Dest::Stdout if !is_text_mime(mime) => Box::new(raw_stdout()),
+        Dest::Stdout => server_text(open_dest(dest)?, term),
+        Dest::File(_) => open_dest(dest)?,
+    })
+}
+
+/// `out`, for text the server sent and fjo prints as it is: on a terminal none of its escapes
+/// pass, not even a colour, because none of them is fjo's.
+pub fn server_text<'a>(out: Box<dyn Write + 'a>, term: &Term) -> Box<dyn Write + 'a> {
+    if escape::guarded(term) { Box::new(escape::Guard::text_only(out)) } else { out }
+}
+
+/// This process's standard output, for whatever a command prints. On a terminal it shows control
+/// characters rather than sending them; see [`escape`].
 ///
 /// The one place it is taken: anywhere else, `std::io::stdout` and `println!` are compile errors
 /// (`clippy.toml`, and the lint in `lib.rs`), because output written past this one is output that
-/// `--output` does not catch.
+/// `--output` does not catch and that a terminal would act on.
+pub fn stdout() -> Box<dyn Write> {
+    if Term::detect().tty {
+        Box::new(escape::Guard::new(raw_stdout()))
+    } else {
+        Box::new(raw_stdout())
+    }
+}
+
+/// Standard error, likewise: the one place it is taken, and guarded on a terminal.
+///
+/// `FJO_FORCE_TTY` counts as a terminal here too: someone reads what it is set for.
+pub fn stderr() -> Box<dyn Write> {
+    if tty::stderr_is_terminal() || Term::detect().tty {
+        Box::new(escape::Guard::diagnostics(raw_stderr()))
+    } else {
+        Box::new(raw_stderr())
+    }
+}
+
 #[expect(clippy::disallowed_methods, reason = "this is the one place")]
-pub fn stdout() -> io::Stdout {
+fn raw_stdout() -> io::Stdout {
     io::stdout()
+}
+
+#[expect(clippy::disallowed_methods, reason = "this is the one place")]
+fn raw_stderr() -> io::Stderr {
+    io::stderr()
 }
 
 /// The `--output <file>` destination for a text or JSON payload.
@@ -283,7 +332,7 @@ pub fn open_dest(dest: &Dest) -> io::Result<Box<dyn Write>> {
         Dest::Stdout => Ok(Box::new(stdout())),
         // `--output` under a JSON dry-run report is the report's: the command's own output goes
         // to stderr, as it does from stdout (see `crate::session::report_owns_stdout`).
-        Dest::File(path) if crate::session::report_owns_output(path) => Ok(Box::new(io::stderr())),
+        Dest::File(path) if crate::session::report_owns_output(path) => Ok(stderr()),
         Dest::File(path) => Ok(Box::new(create_file(path)?)),
     }
 }

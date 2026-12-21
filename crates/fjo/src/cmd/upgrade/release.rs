@@ -193,7 +193,7 @@ pub struct Source<'a> {
 impl Source<'_> {
     async fn get(&self, url: &str, timeout: Duration) -> Result<forgejo_core::http::Response> {
         if self.debug {
-            let _ = writeln!(std::io::stderr(), "* GET {url}");
+            let _ = writeln!(crate::output::stderr(), "* GET {url}");
         }
         let mut request = HttpRequest {
             method: Method::GET,
