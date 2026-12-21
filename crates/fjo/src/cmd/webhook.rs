@@ -37,10 +37,9 @@
 use std::collections::BTreeMap;
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
 use forgejo_client::forgejo_model::{CreateHookOption, CreateHookOptionType, EditHookOption, Hook};
+use forgejo_client::{Api, query};
 use forgejo_core::error::Result;
-use forgejo_core::http::Paging;
 use forgejo_core::types::ids::HookId;
 
 use crate::cmd::support::{self, Emit, Json};
@@ -328,52 +327,30 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 // --------------------------------------------------------------------------------- the calls
 
 async fn list(api: &Api, target: &Target, globals: &GlobalOpts, emit: &mut Emit<'_>) -> Result<()> {
-    let cap = support::item_cap(globals);
-    let (hooks, total) = if globals.paginate {
-        let hooks = match target {
-            Target::Repo { owner, name } => {
-                let q = forgejo_client::query::RepoListHooksQuery::default();
-                support::drain(api.repo().list_hooks(owner, name, &q), cap).await?
-            }
-            Target::Org(org) => {
-                let q = forgejo_client::query::OrgListHooksQuery::default();
-                support::drain(api.org().list_hooks(org, &q), cap).await?
-            }
-            Target::User => {
-                let q = forgejo_client::query::UserListHooksQuery::default();
-                support::drain(api.user().list_hooks(&q), cap).await?
-            }
-            Target::Global => {
-                let q = forgejo_client::query::AdminListHooksQuery::default();
-                support::drain(api.admin().list_hooks(&q), cap).await?
-            }
-        };
-        let n = hooks.len() as u64;
-        (hooks, Some(n))
-    } else {
-        let paging = Paging { limit: cap, per_page: None };
-        let (hooks, info) = match target {
-            Target::Repo { owner, name } => {
-                let q = forgejo_client::query::RepoListHooksQuery::default();
-                api.repo().list_hooks_page(owner, name, &q, paging).await?
-            }
-            Target::Org(org) => {
-                let q = forgejo_client::query::OrgListHooksQuery::default();
-                api.org().list_hooks_page(org, &q, paging).await?
-            }
-            Target::User => {
-                let q = forgejo_client::query::UserListHooksQuery::default();
-                api.user().list_hooks_page(&q, paging).await?
-            }
-            Target::Global => {
-                let q = forgejo_client::query::AdminListHooksQuery::default();
-                api.admin().list_hooks_page(&q, paging).await?
-            }
-        };
-        (hooks, info.total_count)
+    let window = support::Window::new(globals);
+    let machine = emit.machine();
+    let (hooks, total) = match target {
+        Target::Repo { owner, name } => {
+            let (q, ops) = (query::RepoListHooksQuery::default(), api.repo());
+            let probe = |p| ops.list_hooks_page(owner, name, &q, p);
+            window.counted(ops.list_hooks(owner, name, &q), machine, probe).await?
+        }
+        Target::Org(org) => {
+            let (q, ops) = (query::OrgListHooksQuery::default(), api.org());
+            let probe = |p| ops.list_hooks_page(org, &q, p);
+            window.counted(ops.list_hooks(org, &q), machine, probe).await?
+        }
+        Target::User => {
+            let (q, ops) = (query::UserListHooksQuery::default(), api.user());
+            window.counted(ops.list_hooks(&q), machine, |p| ops.list_hooks_page(&q, p)).await?
+        }
+        Target::Global => {
+            let (q, ops) = (query::AdminListHooksQuery::default(), api.admin());
+            window.counted(ops.list_hooks(&q), machine, |p| ops.list_hooks_page(&q, p)).await?
+        }
     };
 
-    emit.many(&hooks, total, "webhooks", |table, hooks| {
+    emit.many(&hooks, total, window, "webhooks", |table, hooks| {
         table.headers(["ID", "TYPE", "URL", "EVENTS", "ACTIVE"]);
         for h in hooks {
             table.row([
@@ -614,7 +591,7 @@ mod tests {
                 FakeTransport::new(),
                 "GET",
                 path,
-                Canned::json(200, ONE_HOOK),
+                testing::one_page(ONE_HOOK),
             ));
             let api = testing::api(fake.clone());
             let globals = GlobalOpts::default();
@@ -622,7 +599,7 @@ mod tests {
             let mut emit =
                 Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
             list(&api, &target, &globals, &mut emit).await.unwrap();
-            assert_eq!(fake.calls()[0].path, path, "{target:?}");
+            assert_eq!(testing::calls(&fake, "GET", path).len(), 1, "{target:?}");
             assert_eq!(
                 String::from_utf8(buf).unwrap(),
                 "4\tforgejo\thttps://ci.example/hook\tpush,pull_request\tactive\n"

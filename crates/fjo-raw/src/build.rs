@@ -97,6 +97,7 @@ pub const GLOBAL_VALUE_FLAGS: &[&str] = &[
     "--jq",
     "--json",
     "--limit",
+    "-L",
     "--login",
     "--max-retries",
     "--otp",

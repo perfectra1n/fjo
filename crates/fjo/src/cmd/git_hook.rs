@@ -176,11 +176,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
         match &args.command {
             Cmd::List => {
-                let hooks = api.repo().list_git_hooks(&slug.owner, &slug.name).await?;
+                let mut hooks = api.repo().list_git_hooks(&slug.owner, &slug.name).await?;
                 let mut emit = Emit::new(globals, fields, rt.term(), &mut out)?;
-                // Not paginated: the route answers with the whole fixed set in one response, so
-                // there is no total to claim beyond what we were handed.
-                emit.many(&hooks, None, "git hooks", |table, hooks| {
+                // Not paginated: the route answers with the whole fixed set in one response.
+                let total = hooks.len() as u64;
+                let window = support::Window::whole(globals);
+                window.apply_vec(&mut hooks);
+                emit.many(&hooks, Some(total), window, "git hooks", |table, hooks| {
                     table.headers(["NAME", "ACTIVE", "SCRIPT"]);
                     for h in hooks {
                         table.row([h.name.clone(), active(h).to_owned(), summary(h)]);
@@ -420,12 +422,18 @@ mod tests {
 
         let human =
             testing::captured(&GlobalOpts::default(), None, &crate::output::Term::piped(), |e| {
-                e.many(&hooks, None, "git hooks", |table, hooks| {
-                    table.headers(["NAME", "ACTIVE", "SCRIPT"]);
-                    for h in hooks {
-                        table.row([h.name.clone(), active(h).to_owned(), summary(h)]);
-                    }
-                })
+                e.many(
+                    &hooks,
+                    None,
+                    crate::cmd::support::Window::ALL,
+                    "git hooks",
+                    |table, hooks| {
+                        table.headers(["NAME", "ACTIVE", "SCRIPT"]);
+                        for h in hooks {
+                            table.row([h.name.clone(), active(h).to_owned(), summary(h)]);
+                        }
+                    },
+                )
             });
         assert_eq!(
             human,
@@ -438,7 +446,13 @@ mod tests {
     fn a_repository_with_no_hooks_is_success_not_an_error() {
         let human =
             testing::captured(&GlobalOpts::default(), None, &crate::output::Term::piped(), |e| {
-                e.many::<GitHook>(&[], None, "git hooks", |_, _| unreachable!())
+                e.many::<GitHook>(
+                    &[],
+                    None,
+                    crate::cmd::support::Window::ALL,
+                    "git hooks",
+                    |_, _| unreachable!(),
+                )
             });
         assert_eq!(human, "");
     }

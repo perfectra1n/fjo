@@ -41,8 +41,9 @@ A Go template over the JSON, with gh's helper functions (`tablerow`, `timeago`,
 
 A list shows its first 30 items. `--limit N` (or `-L N`) shows N, across as many pages
 as that takes; `--paginate` follows the list to its end. `--page N` shows the Nth
-slice of `--limit` items: `--page 2 --limit 30` is items 31 to 60. Lists that do not
-take `--page` say so rather than ignoring it. For `fjo raw`, `--page N` goes after the
+slice of `--limit` items: `--page 2 --limit 30` is items 31 to 60. A few short lists,
+such as the files of a pull request, are shown whole unless `--limit` or `--page` is
+given. A command that is not a list refuses `--page`. For `fjo raw`, `--page N` goes after the
 operation and is the server's own page N.
 
 ## The --dry-run report

@@ -40,9 +40,7 @@ use crate::runtime::Runtime;
 /// Everything general this module used to define now lives in [`crate::cmd::support`]; these
 /// re-exports keep the seven groups' call sites reading the same while there is one
 /// implementation behind each name.
-pub use crate::cmd::support::{
-    banner, item_cap as item_limit, note, to_value as json_of, usage, writer,
-};
+pub use crate::cmd::support::{banner, note, to_value as json_of, usage, writer};
 
 // -------------------------------------------------------------------------------- field tables
 

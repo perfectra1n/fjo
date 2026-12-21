@@ -13,7 +13,6 @@
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_core::error::Result;
-use forgejo_core::http::Paging;
 use futures::StreamExt;
 
 use crate::cmd::support::{self, Emit};
@@ -60,17 +59,12 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
     match cmd {
         Cmd::List => {
             let q = forgejo_client::query::AdminCronListQuery::default();
-            let cap = support::item_cap(globals);
-            let (tasks, total) = if globals.paginate {
-                let tasks = support::drain(api.admin().cron_list(&q), cap).await?;
-                let n = tasks.len() as u64;
-                (tasks, Some(n))
-            } else {
-                let (tasks, info) =
-                    api.admin().cron_list_page(&q, Paging { limit: cap, per_page: None }).await?;
-                (tasks, info.total_count)
-            };
-            emit.many(&tasks, total, "scheduled tasks", |table, tasks| {
+            let window = support::Window::new(globals);
+            let ops = api.admin();
+            let (tasks, total) = window
+                .counted(ops.cron_list(&q), emit.machine(), |p| ops.cron_list_page(&q, p))
+                .await?;
+            emit.many(&tasks, total, window, "scheduled tasks", |table, tasks| {
                 table.headers(["TASK", "SCHEDULE", "RUNS", "LAST", "NEXT"]);
                 for c in tasks {
                     table.row([

@@ -10,7 +10,6 @@ use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_client::forgejo_model::{CreateOrgOption, Organization, VisibilityMode};
 use forgejo_core::error::Result;
-use forgejo_core::http::Paging;
 
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
@@ -82,19 +81,12 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
     match cmd {
         Cmd::List => {
             let q = forgejo_client::query::AdminGetAllOrgsQuery::default();
-            let cap = support::item_cap(globals);
-            let (orgs, total) = if globals.paginate {
-                let orgs = support::drain(api.admin().get_all_orgs(&q), cap).await?;
-                let n = orgs.len() as u64;
-                (orgs, Some(n))
-            } else {
-                let (orgs, info) = api
-                    .admin()
-                    .get_all_orgs_page(&q, Paging { limit: cap, per_page: None })
-                    .await?;
-                (orgs, info.total_count)
-            };
-            emit.many(&orgs, total, "organizations", |table, orgs| {
+            let window = support::Window::new(globals);
+            let ops = api.admin();
+            let (orgs, total) = window
+                .counted(ops.get_all_orgs(&q), emit.machine(), |p| ops.get_all_orgs_page(&q, p))
+                .await?;
+            emit.many(&orgs, total, window, "organizations", |table, orgs| {
                 table.headers(["NAME", "FULL NAME", "VISIBILITY", "DESCRIPTION"]);
                 for o in orgs {
                     table.row([
@@ -195,8 +187,7 @@ mod tests {
             FakeTransport::new(),
             "GET",
             "/api/v1/admin/orgs",
-            Canned::json(
-                200,
+            testing::one_page(
                 r#"[{"username":"acme","full_name":"Acme","visibility":"public"},
                     {"username":"secret","visibility":"private"}]"#,
             ),
@@ -212,7 +203,7 @@ mod tests {
             }
             String::from_utf8(buf).unwrap()
         };
-        assert_eq!(fake.calls()[0].path, "/api/v1/admin/orgs");
+        assert_eq!(testing::calls(&fake, "GET", "/api/v1/admin/orgs").len(), 1);
         assert_eq!(out, "acme\tAcme\tpublic\t\nsecret\t\tprivate\t\n");
     }
 }

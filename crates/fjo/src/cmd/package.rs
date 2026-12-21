@@ -36,8 +36,8 @@ use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_model::Package;
-use futures::StreamExt;
 
+use crate::cmd::support::Window;
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -230,7 +230,10 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) ->
     if let Some(t) = &args.r#type {
         warn_unknown_type(rt, t);
     }
-    let mut packages = fetch(api, globals, &owner, args.r#type.as_deref(), args.name.as_deref())
+    let window = Window::new(globals);
+    // `--linked` is applied here, so the window has to come after it.
+    let scan = if args.linked { Window::ALL } else { window };
+    let mut packages = fetch(api, scan, &owner, args.r#type.as_deref(), args.name.as_deref())
         .await
         .map_err(|e| explain(e, &owner))?;
 
@@ -242,11 +245,17 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) ->
         packages.retain(|p| {
             p.repository.as_ref().is_some_and(|r| r.full_name.eq_ignore_ascii_case(&full))
         });
+        window.apply_vec(&mut packages);
     }
 
     let machine = Machine::compile(globals, PACKAGE_FIELDS)?;
     if packages.is_empty() {
-        return porcelain::empty(globals, rt.term(), machine.as_ref(), &nothing(&owner, args));
+        return porcelain::empty(
+            globals,
+            rt.term(),
+            machine.as_ref(),
+            &window.empty_note(None, nothing(&owner, args)),
+        );
     }
     if let Some(m) = machine {
         return m.write(globals, rt.term(), porcelain::json_of(&packages)?);
@@ -299,8 +308,7 @@ fn nothing(owner: &str, args: &ListArgs) -> String {
 async fn view(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &SelectArgs) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_deref()).await?;
     let found =
-        resolve(api, globals, &owner, &args.name, args.version.as_deref(), args.r#type.as_deref())
-            .await?;
+        resolve(api, &owner, &args.name, args.version.as_deref(), args.r#type.as_deref()).await?;
 
     if let Some(m) = Machine::compile(globals, PACKAGE_FIELDS)? {
         return m.write(globals, rt.term(), porcelain::json_of(&found)?);
@@ -353,13 +361,15 @@ pub(crate) fn render_view(term: &Term, p: &Package) -> String {
 async fn files(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &SelectArgs) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_deref()).await?;
     let found =
-        resolve(api, globals, &owner, &args.name, args.version.as_deref(), args.r#type.as_deref())
-            .await?;
-    let files = api
+        resolve(api, &owner, &args.name, args.version.as_deref(), args.r#type.as_deref()).await?;
+    let mut files = api
         .package()
         .list_package_files(&owner, &found.r#type, &found.name, &found.version)
         .await
         .map_err(|e| explain(e, &owner))?;
+    // A version's files arrive whole.
+    let (window, all) = (Window::whole(globals), files.len() as u64);
+    window.apply_vec(&mut files);
 
     let machine = Machine::compile(globals, FILE_FIELDS)?;
     if files.is_empty() {
@@ -367,7 +377,10 @@ async fn files(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &SelectArgs)
             globals,
             rt.term(),
             machine.as_ref(),
-            &format!("{} {} has no files recorded", found.name, found.version),
+            &window.empty_note(
+                Some(all),
+                format!("{} {} has no files recorded", found.name, found.version),
+            ),
         );
     }
     if let Some(m) = machine {
@@ -407,8 +420,7 @@ pub(crate) fn render_files(term: &Term, files: &[forgejo_model::PackageFile]) ->
 async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_deref()).await?;
     let found =
-        resolve(api, globals, &owner, &args.name, args.version.as_deref(), args.r#type.as_deref())
-            .await?;
+        resolve(api, &owner, &args.name, args.version.as_deref(), args.r#type.as_deref()).await?;
     porcelain::confirm(
         rt,
         &format!(
@@ -464,7 +476,7 @@ async fn owner_for(
 
 async fn fetch(
     api: &Api,
-    globals: &GlobalOpts,
+    window: Window,
     owner: &str,
     r#type: Option<&str>,
     name: Option<&str>,
@@ -474,13 +486,7 @@ async fn fetch(
         q: name.map(str::to_owned),
         ..Default::default()
     };
-    let take = porcelain::item_limit(globals).unwrap_or(usize::MAX);
-    let mut stream = api.package().list_packages(owner, &query).take(take);
-    let mut out = Vec::new();
-    while let Some(item) = stream.next().await {
-        out.push(item?);
-    }
-    Ok(out)
+    window.drain(api.package().list_packages(owner, &query)).await
 }
 
 /// Find the one package version the user meant.
@@ -491,7 +497,6 @@ async fn fetch(
 /// wrong version the one time it mattered.
 async fn resolve(
     api: &Api,
-    globals: &GlobalOpts,
     owner: &str,
     name: &str,
     version: Option<&str>,
@@ -507,7 +512,9 @@ async fn resolve(
             .map_err(|e| explain_missing(e, owner, name, Some(v), Some(t)));
     }
 
-    let candidates: Vec<Package> = fetch(api, globals, owner, r#type, Some(name))
+    // Every version there is, whatever `--limit` says: one left out could make an ambiguous name
+    // look unique.
+    let candidates: Vec<Package> = fetch(api, Window::ALL, owner, r#type, Some(name))
         .await
         .map_err(|e| explain(e, owner))?
         .into_iter()
@@ -687,9 +694,10 @@ mod tests {
             testing::one_page(PACKAGES),
         ));
         let api = testing::api(fake.clone());
-        let out = fetch(&api, &GlobalOpts::default(), "acme", Some("cargo"), Some("mycrate"))
-            .await
-            .unwrap();
+        let out =
+            fetch(&api, crate::cmd::support::Window::ALL, "acme", Some("cargo"), Some("mycrate"))
+                .await
+                .unwrap();
         assert_eq!(out.len(), 2, "the fake answers with the whole fixture");
         let call = &fake.calls_to(&testing::method("GET"), "/api/v1/packages/acme")[0];
         assert_eq!(call.query_param("type"), Some("cargo"));
@@ -713,8 +721,7 @@ mod tests {
             testing::one_page(body),
         ));
         let api = testing::api(fake);
-        let found =
-            resolve(&api, &GlobalOpts::default(), "acme", "mycrate", None, None).await.unwrap();
+        let found = resolve(&api, "acme", "mycrate", None, None).await.unwrap();
         assert_eq!(found.name, "mycrate");
         assert_eq!(found.version, "1.2.3");
     }
@@ -729,10 +736,7 @@ mod tests {
             Canned::json(200, r#"{"id":1,"name":"mycrate","version":"1.2.3","type":"cargo"}"#),
         ));
         let api = testing::api(fake.clone());
-        let found =
-            resolve(&api, &GlobalOpts::default(), "acme", "mycrate", Some("1.2.3"), Some("cargo"))
-                .await
-                .unwrap();
+        let found = resolve(&api, "acme", "mycrate", Some("1.2.3"), Some("cargo")).await.unwrap();
         assert_eq!(found.version, "1.2.3");
         assert_eq!(fake.call_count(), 1, "no listing request should have been made");
     }

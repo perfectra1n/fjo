@@ -14,7 +14,7 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | template repo flag | `--template` | `--as-template` / `--from-template` | `--template` is the global output formatter |
 | quota limit flag | n/a | `--bytes` | `--limit` is the global pagination cap |
 | `--title` short | `-t` | none | `-t` is `--template` |
-| list cap | `-L/--limit` | `-L` short, `--limit` global | Same two spellings, different ownership |
+| list cap | `-L/--limit` | `-L/--limit`, global | Every list takes both |
 | tables | padded columns | padded columns | Same, and deliberately no box drawing |
 | exit codes | 0–4 | 0, 1, 2, 4 identical, plus 3 and 5–8 | More failure modes deserve distinct codes |
 | self-update | none (use the package manager) | `fjo upgrade` | `fjo` is installed by a script, so there is no package manager to ask |
@@ -116,7 +116,7 @@ The fix is deliberately a per-command rename rather than suppressing the global 
 Three short flags are reserved by globals for the same reason:
 
 - **no `-t` for `--title`** anywhere. `-t` is `--template`. `fjo pr create --title x`, `fjo issue create --title x`.
-- **`-L` has no long form** on list commands. `fjo pr list -L 50`. The long spelling is the global `--limit`, which means the same thing, so both work: `fjo pr list --limit 50`.
+- **`-L/--limit` is global**: `fjo pr list -L 50` and `fjo -L 50 pr list` are the same command, and every list takes it.
 - **`-f` has no long form** on `repo sync`. `fjo repo sync -f` resets a diverged local branch; the global `--force` means "allow binary output to a terminal", which is a different thing.
 
 `fjo upgrade --force` is the global `--force`, read by that one command as "reinstall even if this version is already installed". `upgrade` writes no response body, so the flag's usual meaning has nothing to apply to there, and `--force` is the word every self-updating tool uses for it. `fjo upgrade --help` says so, because the global's own help line still describes binary output.
@@ -172,7 +172,7 @@ And several groups have no GitHub counterpart to copy from, so their shape is `f
 ## 9. Global flags `gh` does not have
 
 - **`--dry-run` is global and stops at the first write.** `gh` has `--dry-run` on a handful of commands, each implemented separately. In `fjo` the API client and the `git` runner withhold every write, so any command can be previewed; the command stops at its first write, because the steps after it usually depend on the server's answer (the number of the pull request it would have created). The report is printed and the exit code is 0. Commands whose effect is local — `config set`, `auth login`, `upgrade`, `release download`, `browse` — refuse `--dry-run` rather than pretending. For a single `fjo raw` operation, `--dry-run` describes the request and sends nothing at all, reads included.
-- **`--page N`** shows the Nth slice of `--limit` items, counted by items rather than by the server's pages (Forgejo clamps page sizes, so its page 3 is not the same items on every instance). Lists that do not support it refuse it.
+- **`--page N`** shows the Nth slice of `--limit` items, counted by items rather than by the server's pages (Forgejo clamps page sizes, so its page 3 is not the same items on every instance). Every list takes it; a command that is not a list refuses it.
 - **`--csv FIELDS`** writes the `--json` fields as CSV.
 - **`--no-input`** never prompts and never opens an editor; a missing value is a usage error naming its flag. `FJO_PROMPT_DISABLED` does the same from the environment.
 - **`--cwd DIR`** runs git in DIR: the checkout is found there, and a path that names a checkout (the directory `repo clone` or `repo fork --clone` clones into, `pr checkout --worktree`, `repo create --source`) is relative to it. Files a command reads or writes (`-F file`, `--output`) stay relative to the shell's directory.

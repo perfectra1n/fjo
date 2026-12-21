@@ -28,6 +28,7 @@ mod cases_actions;
 mod cases_issue_pr;
 mod cases_misc;
 mod cases_repo;
+mod lists;
 
 /// One write: `argv` after `fjo` (without `--dry-run`, which the harness adds), the reads that
 /// must be answered for it to reach its write, and the `git` it sees.

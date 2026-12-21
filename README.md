@@ -187,7 +187,7 @@ Any command that changes something can be previewed with `--dry-run`: it reads w
 | `--template` | Formats output; use `repo edit --as-template` or `repo create --from-template` for template repositories |
 | `--limit` | Caps result counts; use `quota rules create --bytes` for storage limits |
 
-`-t` is reserved for output templates, so titles use `--title`. The local limit option on `pr list` is `-L`; `repo sync` uses `-f` to force a sync. See [Differences from gh](docs/gh-differences.md) for details.
+`-t` is reserved for output templates, so titles use `--title`. `-L` is short for `--limit`, on every list; `repo sync` uses `-f` to force a sync. See [Differences from gh](docs/gh-differences.md) for details.
 
 ## Accounts and authentication
 

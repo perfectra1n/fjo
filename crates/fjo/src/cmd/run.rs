@@ -283,13 +283,12 @@ fn slug<'a>(rt: &'a Runtime, globals: &GlobalOpts) -> Result<&'a RepoSlug> {
 
 async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
     let slug = slug(rt, globals)?;
-    let limit = support::limit(None, globals);
-    let response = fetch_runs(api, slug, args, limit).await?;
-    let runs = &response.workflow_runs;
+    let window = support::Window::new(globals);
+    let (runs, total) = fetch_runs(api, slug, args, window).await?;
 
     // A repository with Actions switched off answers with an empty list, which reads as "no runs
     // yet" and sends the user looking for a workflow bug that is not there.
-    if runs.is_empty() {
+    if runs.is_empty() && !window.skips() {
         warn_if_actions_disabled(rt, api, slug).await;
         if let Some(note) = empty_ref_note(args) {
             support::warn(&note);
@@ -305,14 +304,15 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 
     let listing = Listing {
         fields: RUN_FIELDS,
-        value: serde_json::to_value(runs).map_err(encode_failed)?,
+        value: serde_json::to_value(&runs).map_err(encode_failed)?,
         count: runs.len(),
-        total: Some(response.total_count),
+        total: total.and_then(|t| i64::try_from(t).ok()),
+        window,
         noun: "runs",
     };
     emit::list(rt, globals, listing, |t| {
         t.headers(["STATUS", "TITLE", "WORKFLOW", "REF", "EVENT", "ID", "INDEX", "AGE"]);
-        for r in runs {
+        for r in &runs {
             t.row([
                 color::autocolor(rt.term(), &r.status),
                 r.title.clone(),
@@ -354,23 +354,23 @@ async fn fetch_runs(
     api: &Api,
     slug: &RepoSlug,
     args: &ListArgs,
-    limit: usize,
-) -> Result<forgejo_model::ListActionRunResponse> {
+    window: support::Window,
+) -> Result<(Vec<ActionRun>, Option<u64>)> {
     let mut q = query::ListActionRunsQuery {
         event: args.event.clone(),
         status: args.status.clone(),
-        limit: Some(i32::try_from(limit).unwrap_or(i32::MAX)),
         ..Default::default()
     };
     q.r#ref = args.git_ref.clone();
     q.head_sha = args.commit.clone();
     q.workflow_id = args.workflow.clone();
-    let mut response = api.run().list(&slug.owner, &slug.name, &q).await?;
-    // The server clamps `limit` to `max_response_items` but never *below* what we asked for, so
-    // this only trims. `total_count` is left alone: it is the size of the collection, and the
-    // banner needs it to say `Showing 30 of 412`.
-    response.workflow_runs.truncate(limit);
-    Ok(response)
+    window
+        .pages(api.client(), async |page, limit| {
+            let q = query::ListActionRunsQuery { page: Some(page), limit, ..q.clone() };
+            let response = api.run().list(&slug.owner, &slug.name, &q).await?;
+            Ok((response.workflow_runs, u64::try_from(response.total_count).ok()))
+        })
+        .await
 }
 
 // ------------------------------------------------------------------------------------- view
@@ -880,12 +880,17 @@ async fn watch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &WatchArgs) 
 
 async fn jobs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &OneArgs) -> Result<()> {
     let slug = slug(rt, globals)?;
-    let (_, jobs) = fetch_view(api, slug, &args.run).await?;
+    let (_, mut jobs) = fetch_view(api, slug, &args.run).await?;
+    let total = i64::try_from(jobs.len()).ok();
+    // A run's jobs arrive whole.
+    let window = support::Window::whole(globals);
+    window.apply_vec(&mut jobs);
     let listing = Listing {
         fields: JOB_FIELDS,
         value: serde_json::to_value(&jobs).map_err(encode_failed)?,
         count: jobs.len(),
-        total: None,
+        total,
+        window,
         noun: "jobs",
     };
     emit::list(rt, globals, listing, |t| {
@@ -918,7 +923,7 @@ async fn artifacts(
     args: &ArtifactsArgs,
 ) -> Result<()> {
     let slug = slug(rt, globals)?;
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(globals);
     let items: Vec<forgejo_model::ActionArtifact> = match &args.run {
         Some(r) => {
             let run = resolve_run(api, slug, r).await?;
@@ -926,16 +931,12 @@ async fn artifacts(
                 name: args.name.clone(),
                 ..Default::default()
             };
-            api.run()
-                .artifacts(&slug.owner, &slug.name, run.id.get(), &q)
-                .take(limit)
-                .try_collect()
-                .await?
+            window.drain(api.run().artifacts(&slug.owner, &slug.name, run.id.get(), &q)).await?
         }
         None => {
             let q =
                 query::ListActionArtifactsQuery { name: args.name.clone(), ..Default::default() };
-            api.artifact().list(&slug.owner, &slug.name, &q).take(limit).try_collect().await?
+            window.drain(api.artifact().list(&slug.owner, &slug.name, &q)).await?
         }
     };
 
@@ -944,6 +945,7 @@ async fn artifacts(
         value: serde_json::to_value(&items).map_err(encode_failed)?,
         count: items.len(),
         total: None,
+        window,
         noun: "artifacts",
     };
     emit::list(rt, globals, listing, |t| {
@@ -964,7 +966,7 @@ async fn artifacts(
 // ---------------------------------------------------------------------------------- runners
 
 async fn runners(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunnersArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(globals);
     // `visible` is the interesting part: a repository's jobs can be picked up by runners
     // registered against the organization or the whole instance, and a listing that hid those
     // would answer "no runners" for a repository whose jobs run fine.
@@ -972,17 +974,17 @@ async fn runners(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunnersAr
 
     let items: Vec<ActionRunner> = if args.admin {
         let q = query::GetAdminRunnersQuery::default();
-        api.admin().get_admin_runners(&q).take(limit).try_collect().await?
+        window.drain(api.admin().get_admin_runners(&q)).await?
     } else if args.user {
         let q = query::GetUserRunnersQuery { visible, ..Default::default() };
-        api.user().get_user_runners(&q).take(limit).try_collect().await?
+        window.drain(api.user().get_user_runners(&q)).await?
     } else if let Some(org) = &args.org {
         let q = query::GetOrgRunnersQuery { visible, ..Default::default() };
-        api.org().get_org_runners(org, &q).take(limit).try_collect().await?
+        window.drain(api.org().get_org_runners(org, &q)).await?
     } else {
         let slug = slug(rt, globals)?;
         let q = query::GetRepoRunnersQuery { visible, ..Default::default() };
-        api.repo().get_repo_runners(&slug.owner, &slug.name, &q).take(limit).try_collect().await?
+        window.drain(api.repo().get_repo_runners(&slug.owner, &slug.name, &q)).await?
     };
 
     let listing = Listing {
@@ -990,6 +992,7 @@ async fn runners(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunnersAr
         value: serde_json::to_value(&items).map_err(encode_failed)?,
         count: items.len(),
         total: None,
+        window,
         noun: "runners",
     };
     emit::list(rt, globals, listing, |t| {
@@ -1221,11 +1224,20 @@ mod tests {
             git_ref: Some("refs/heads/main".into()),
             commit: Some("deadbeef".into()),
         };
-        let out =
-            fetch_runs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &args, 30).await.unwrap();
-        assert_eq!(out.workflow_runs.len(), 1);
+        let out = fetch_runs(
+            &api_for(fake.clone()),
+            &RepoSlug::new("o", "r"),
+            &args,
+            crate::cmd::support::Window::new(&GlobalOpts::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.0.len(), 1);
 
-        let q = fake.calls()[0].query.clone();
+        let q = crate::cmd::support::testing::calls(&fake, "GET", "/api/v1/repos/o/r/actions/runs")
+            [0]
+        .query
+        .clone();
         let has = |pair: &str| q.split('&').any(|p| p == pair);
         assert!(has("workflow_id=ci.yml"), "{q}");
         assert!(has("status=waiting"), "{q}");
@@ -1250,10 +1262,20 @@ mod tests {
         ));
         let args =
             ListArgs { workflow: None, status: vec![], event: vec![], git_ref: None, commit: None };
-        let out = fetch_runs(&api_for(fake), &RepoSlug::new("o", "r"), &args, 2).await.unwrap();
-        assert_eq!(out.workflow_runs.len(), 2);
+        let out = fetch_runs(
+            &api_for(fake),
+            &RepoSlug::new("o", "r"),
+            &args,
+            crate::cmd::support::Window::new(&GlobalOpts {
+                limit: Some(2),
+                ..GlobalOpts::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.0.len(), 2);
         // The banner still needs the real size of the collection.
-        assert_eq!(out.total_count, 9);
+        assert_eq!(out.1, Some(9));
     }
 
     /// The whole point of the group. Bug this prevents: a run that waits forever because no
@@ -1735,6 +1757,7 @@ mod tests {
                 value: serde_json::to_value(&runs).unwrap(),
                 count: runs.len(),
                 total: Some(7),
+                window: support::Window::ALL,
                 noun: "runs",
             };
             let mut buf = Vec::new();

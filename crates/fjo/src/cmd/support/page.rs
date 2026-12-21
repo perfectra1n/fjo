@@ -1,7 +1,8 @@
 //! Limits, draining, and the `Showing N of M` banner.
 
 use forgejo_core::error::Result;
-use forgejo_core::http::{ItemStream, PageInfo, Paging};
+use forgejo_core::http::paginate::{Next, Paginator};
+use forgejo_core::http::{Client, PageInfo, Paging};
 use futures::StreamExt;
 
 use crate::global::GlobalOpts;
@@ -9,38 +10,12 @@ use crate::global::GlobalOpts;
 /// `-L/--limit`'s default, from `docs/porcelain-conventions.md`.
 pub const DEFAULT_LIMIT: usize = 30;
 
-/// `-L N` (subcommand) wins over `--limit N` (global) wins over 30.
+/// `-L N`/`--limit N`, or 30.
 ///
-/// `-L` is declared short-only on each list command: the global `--limit` already claims the
-/// long name, and clap answers a duplicate long name with a **panic**. So both spellings work
-/// and mean the same thing, which is what the conventions ask for.
-///
-/// Clamped to at least 1: `-L 0` is not a request anyone means.
-pub fn limit(local: Option<usize>, globals: &GlobalOpts) -> usize {
-    local.or(globals.limit).unwrap_or(DEFAULT_LIMIT).max(1)
-}
-
-/// How many items a list command should fetch, for the `--paginate`-aware commands.
-///
-/// `--limit` is a cap on **total items across all pages**, and without `--paginate` a list
-/// command deliberately stops at one page's worth. `None` for `--paginate` with no `--limit` is
-/// the "walk it all" case.
-pub fn item_cap(globals: &GlobalOpts) -> Option<usize> {
-    if globals.paginate { globals.limit } else { Some(globals.limit.unwrap_or(DEFAULT_LIMIT)) }
-}
-
-/// Drain an [`ItemStream`] under a cap, for the `--paginate` half of a list command.
-///
-/// `take` rather than letting the stream's own `Paging` do it: the generated stream methods take
-/// no `Paging`, and re-plumbing one through 506 signatures to save a `take` would be a poor
-/// trade.
-pub async fn drain<T>(stream: ItemStream<T>, cap: Option<usize>) -> Result<Vec<T>> {
-    let mut stream = std::pin::pin!(stream.take(cap.unwrap_or(usize::MAX)));
-    let mut out = Vec::new();
-    while let Some(item) = stream.next().await {
-        out.push(item?);
-    }
-    Ok(out)
+/// A global flag, so every list has both spellings without declaring either. Clamped to at least
+/// 1: `-L 0` is not a request anyone means.
+pub fn limit(globals: &GlobalOpts) -> usize {
+    globals.limit.unwrap_or(DEFAULT_LIMIT).max(1)
 }
 
 /// The slice of a collection a list command shows: `--page N` of `--limit` items, or the first
@@ -54,7 +29,7 @@ pub async fn drain<T>(stream: ItemStream<T>, cap: Option<usize>) -> Result<Vec<T
 /// `--page 3` skips the first `2 × limit` items of the collection rather than asking the server
 /// for `?page=3&limit=…`. Forgejo clamps `limit` to `max_response_items` without saying so, so a
 /// server-side page 3 of "30" can be items 101–150 on one instance and 61–90 on another. Walking
-/// the collection with [`ItemStream`] (which follows `Link` headers) costs the earlier pages and
+/// the collection with `ItemStream` (which follows `Link` headers) costs the earlier pages and
 /// is right everywhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Window {
@@ -66,13 +41,13 @@ pub struct Window {
 }
 
 impl Window {
-    /// The window for a list whose own `-L` is `local`.
-    pub fn new(local: Option<usize>, globals: &GlobalOpts) -> Self {
-        let take = if globals.paginate && local.is_none() && globals.limit.is_none() {
-            None
-        } else {
-            Some(limit(local, globals))
-        };
+    /// Every item: for a command that needs the whole collection to answer.
+    pub const ALL: Self = Self { page: None, skip: 0, take: None };
+
+    /// The window the user asked for.
+    pub fn new(globals: &GlobalOpts) -> Self {
+        let take =
+            if globals.paginate && globals.limit.is_none() { None } else { Some(limit(globals)) };
         let skip = match (globals.page, take) {
             (Some(page), Some(per_page)) => page.items_before(per_page),
             // `--page` with `--paginate` is refused before any command runs.
@@ -81,14 +56,14 @@ impl Window {
         Self { page: globals.page, skip, take }
     }
 
-    /// The window for a list the server always answers whole, in one unpaginated response (quota
-    /// rules, project boards). Nothing is cut unless `--limit` or `--page` asks for it: the
-    /// default limit exists to save requests, and here there are none to save.
+    /// The window for a list shown whole by default: one the server answers in a single
+    /// response (quota rules), or one that is wrong when cut unasked (a pull request's files).
+    /// Only `--limit` or `--page` narrows it.
     pub fn whole(globals: &GlobalOpts) -> Self {
         if globals.limit.is_none() && globals.page.is_none() {
-            Self { page: None, skip: 0, take: None }
+            Self::ALL
         } else {
-            Self::new(None, globals)
+            Self::new(globals)
         }
     }
 
@@ -108,6 +83,11 @@ impl Window {
             (Some(page), None) => format!("page {} is empty", page.get()),
             (None, _) => otherwise,
         }
+    }
+
+    /// How many items of the collection come before the end of this window.
+    pub fn end(self) -> usize {
+        self.skip.saturating_add(self.cap())
     }
 
     /// The most items this window holds, for a banner or a truncation probe; `usize::MAX` when it
@@ -137,13 +117,87 @@ impl Window {
     }
 
     /// Drain a stream through the window.
-    pub async fn drain<T>(self, stream: ItemStream<T>) -> Result<Vec<T>> {
+    pub async fn drain<T, S>(self, stream: S) -> Result<Vec<T>>
+    where
+        S: futures::Stream<Item = Result<T>>,
+    {
         let mut stream = std::pin::pin!(self.apply(stream));
         let mut out = Vec::new();
         while let Some(item) = stream.next().await {
             out.push(item?);
         }
         Ok(out)
+    }
+
+    /// [`Window::drain`], with the collection's size for a list whose table says
+    /// `Showing N of M`. `probe` is what [`total_if_truncated`] asks, and is not called for
+    /// `machine` output, which has no such line.
+    pub async fn counted<T, S, F, Fut>(
+        self,
+        stream: S,
+        machine: bool,
+        probe: F,
+    ) -> Result<(Vec<T>, Option<u64>)>
+    where
+        S: futures::Stream<Item = Result<T>>,
+        F: FnOnce(Paging) -> Fut,
+        Fut: Future<Output = Result<(Vec<T>, PageInfo)>>,
+    {
+        let items = self.drain(stream).await?;
+        let total = if machine { None } else { total_if_truncated(items.len(), self, probe).await };
+        Ok((items, total))
+    }
+
+    /// Walk a search endpoint through the window: one whose typed method answers a single page
+    /// inside an envelope (`{"data": [...]}`), for which there is no
+    /// [`ItemStream`](forgejo_core::http::ItemStream).
+    ///
+    /// `fetch` is that method, given `page` and `limit`, and returns the page's items with the
+    /// collection's size if the envelope holds one. Also returns that size.
+    ///
+    /// The stopping rules are [`Paginator`]'s. A page shorter than was asked for also ends the
+    /// walk when the instance has said what it allows, which saves a request for an empty page.
+    pub async fn pages<T, F, Fut>(self, client: &Client, fetch: F) -> Result<(Vec<T>, Option<u64>)>
+    where
+        T: PartialEq,
+        F: Fn(i32, Option<i32>) -> Fut,
+        Fut: Future<Output = Result<(Vec<T>, Option<u64>)>>,
+    {
+        let end = self.take.map(|n| self.skip.saturating_add(n));
+        let allowed = client
+            .capabilities()
+            .await
+            .ok()
+            .filter(|c| c.settings_known)
+            .map(|c| usize::try_from(c.max_response_items).unwrap_or(usize::MAX).max(1));
+        let per_page = match (end, allowed) {
+            (Some(end), Some(allowed)) => Some(end.min(allowed)),
+            (end, allowed) => end.or(allowed),
+        };
+        let mut paginator = Paginator::new(end);
+        let mut items: Vec<T> = Vec::new();
+        let mut before = 0;
+        let mut page = 1;
+        loop {
+            let limit = per_page.map(|n| i32::try_from(n).unwrap_or(i32::MAX));
+            let (found, total) = fetch(page, limit).await?;
+            // An instance that ignores `page` answers the first one for ever.
+            if !found.is_empty() && items[before..] == found[..] {
+                break;
+            }
+            let info =
+                PageInfo { links: Default::default(), total_count: total, returned: found.len() };
+            before = items.len();
+            items.extend(found);
+            let short = allowed.is_some() && per_page.is_some_and(|n| info.returned < n);
+            match paginator.advance(&info)? {
+                Next::Stop(_) => break,
+                Next::Url(_) | Next::Page(_) if short => break,
+                Next::Url(_) | Next::Page(_) => page += 1,
+            }
+        }
+        self.apply_vec(&mut items);
+        Ok((items, paginator.total_count))
     }
 
     /// Narrow a list already in memory to the window.
@@ -184,7 +238,7 @@ pub fn truncation_banner(shown: usize, total: Option<usize>, noun: &str) -> Opti
     }
 }
 
-/// The collection's real size, for a list that was drained from a capped [`ItemStream`].
+/// The collection's real size, for a list that was drained from a capped `ItemStream`.
 ///
 /// A capped stream cannot say how many rows it withheld. It stops at the cap, and the
 /// `x-total-count` its pages carried was consumed by the paginator and dropped — `ItemStream` is
@@ -234,17 +288,6 @@ mod tests {
     use super::*;
     use forgejo_core::http::transport::Canned;
 
-    #[test]
-    fn the_default_limit_is_one_page_and_paginate_lifts_it() {
-        assert_eq!(item_cap(&GlobalOpts::default()), Some(DEFAULT_LIMIT));
-        let g = GlobalOpts { limit: Some(7), ..GlobalOpts::default() };
-        assert_eq!(item_cap(&g), Some(7));
-        let g = GlobalOpts { paginate: true, ..GlobalOpts::default() };
-        assert_eq!(item_cap(&g), None, "--paginate with no --limit means everything");
-        let g = GlobalOpts { paginate: true, limit: Some(5), ..GlobalOpts::default() };
-        assert_eq!(item_cap(&g), Some(5));
-    }
-
     /// A list that arrives whole is cut only when asked: 30 of 40 quota rules shown for want of
     /// a `--limit` would hide ten for no request saved.
     #[test]
@@ -270,27 +313,27 @@ mod tests {
     fn a_window_is_page_n_of_limit_items() {
         use crate::global::Page;
         let page = |n: &str| n.parse::<Page>().ok();
-        let w = Window::new(None, &GlobalOpts::default());
+        let w = Window::new(&GlobalOpts::default());
         assert_eq!((w.skip, w.take), (0, Some(DEFAULT_LIMIT)));
 
         let g = GlobalOpts { page: page("3"), ..GlobalOpts::default() };
-        assert_eq!((Window::new(None, &g).skip, Window::new(None, &g).take), (60, Some(30)));
+        assert_eq!((Window::new(&g).skip, Window::new(&g).take), (60, Some(30)));
         assert_eq!(
-            (Window::new(Some(10), &g).skip, Window::new(Some(10), &g).take),
+            (Window::new(&with(10, &g)).skip, Window::new(&with(10, &g)).take),
             (20, Some(10))
         );
 
         let g = GlobalOpts { paginate: true, ..GlobalOpts::default() };
-        assert_eq!((Window::new(None, &g).skip, Window::new(None, &g).take), (0, None));
-        assert_eq!(Window::new(Some(5), &g).cap(), 5, "-L still caps a --paginate walk");
+        assert_eq!((Window::new(&g).skip, Window::new(&g).take), (0, None));
+        assert_eq!(Window::new(&with(5, &g)).cap(), 5, "-L still caps a --paginate walk");
 
         let mut items: Vec<u32> = (1..=100).collect();
-        Window::new(Some(10), &GlobalOpts { page: page("2"), ..GlobalOpts::default() })
+        Window::new(&GlobalOpts { limit: Some(10), page: page("2"), ..GlobalOpts::default() })
             .apply_vec(&mut items);
         assert_eq!(items, (11..=20).collect::<Vec<_>>());
 
         let mut short = vec![1, 2, 3];
-        Window::new(Some(10), &GlobalOpts { page: page("2"), ..GlobalOpts::default() })
+        Window::new(&GlobalOpts { limit: Some(10), page: page("2"), ..GlobalOpts::default() })
             .apply_vec(&mut short);
         assert!(short.is_empty(), "a page past the end is empty, not an error");
     }
@@ -314,7 +357,7 @@ mod tests {
             });
         let api = testing::api(std::sync::Arc::new(fake));
         let g = GlobalOpts { page: "2".parse().ok(), ..GlobalOpts::default() };
-        let labels = Window::new(None, &g)
+        let labels = Window::new(&g)
             .drain(api.issue().list_labels("o", "r", &Default::default()))
             .await
             .unwrap();
@@ -328,8 +371,11 @@ mod tests {
     async fn an_error_inside_the_skipped_items_is_not_skipped() {
         let items: Vec<Result<u32>> =
             vec![Ok(1), Err(forgejo_core::error::usage("the server refused page 1")), Ok(2), Ok(3)];
-        let w =
-            Window::new(Some(1), &GlobalOpts { page: "3".parse().ok(), ..GlobalOpts::default() });
+        let w = Window::new(&GlobalOpts {
+            limit: Some(1),
+            page: "3".parse().ok(),
+            ..GlobalOpts::default()
+        });
         let got: Vec<Result<u32>> = w.apply(futures::stream::iter(items)).collect().await;
         assert!(got.first().is_some_and(Result::is_err), "the error surfaces first: {got:?}");
 
@@ -339,13 +385,11 @@ mod tests {
     }
 
     #[test]
-    fn the_limit_chain_prefers_the_local_flag() {
-        let g = GlobalOpts { limit: Some(5), ..GlobalOpts::default() };
-        assert_eq!(limit(Some(7), &g), 7);
-        assert_eq!(limit(None, &g), 5);
-        assert_eq!(limit(None, &GlobalOpts::default()), DEFAULT_LIMIT);
+    fn the_limit_is_the_flag_or_thirty_and_never_zero() {
+        assert_eq!(limit(&with(5, &GlobalOpts::default())), 5);
+        assert_eq!(limit(&GlobalOpts::default()), DEFAULT_LIMIT);
         // 0 items is not a request anyone means.
-        assert_eq!(limit(Some(0), &GlobalOpts::default()), 1);
+        assert_eq!(limit(&with(0, &GlobalOpts::default())), 1);
     }
 
     /// Bug this prevents: printing `Showing 2 of 2` for a list that was truncated, or inventing
@@ -379,35 +423,37 @@ mod tests {
         assert_eq!(probed.get(), 1);
 
         // `--paginate` with no `--limit` runs to the end and so never probes.
-        let all = Window::new(None, &GlobalOpts { paginate: true, ..GlobalOpts::default() });
+        let all = Window::new(&GlobalOpts { paginate: true, ..GlobalOpts::default() });
         assert_eq!(total_if_truncated(94, all, probe).await, Some(94));
         assert_eq!(probed.get(), 1);
 
         // Bug this prevents: a short last page reported as the size of the whole collection.
         // Page 3 holding 7 says nothing about the 60 before it, so the collection is asked.
-        let page3 =
-            Window::new(None, &GlobalOpts { page: "3".parse().ok(), ..GlobalOpts::default() });
+        let page3 = Window::new(&GlobalOpts { page: "3".parse().ok(), ..GlobalOpts::default() });
         assert_eq!(total_if_truncated(7, page3, probe).await, Some(61));
         assert_eq!(probed.get(), 2);
     }
 
+    fn with(limit: usize, globals: &GlobalOpts) -> GlobalOpts {
+        GlobalOpts { limit: Some(limit), ..globals.clone() }
+    }
+
     /// A window of `cap` items from the first.
     fn cap_window(cap: usize) -> Window {
-        Window::new(Some(cap), &GlobalOpts::default())
+        Window::new(&with(cap, &GlobalOpts::default()))
     }
 
     #[test]
     fn an_empty_page_past_the_end_says_so_instead_of_calling_the_collection_empty() {
-        let page = |n: &str| {
-            Window::new(None, &GlobalOpts { page: n.parse().ok(), ..GlobalOpts::default() })
-        };
+        let page =
+            |n: &str| Window::new(&GlobalOpts { page: n.parse().ok(), ..GlobalOpts::default() });
         assert_eq!(
             page("3").empty_note(Some(41), "no open issues".into()),
             "page 3 is empty (41 total)"
         );
         assert_eq!(page("3").empty_note(None, "no open issues".into()), "page 3 is empty");
         assert_eq!(page("1").empty_note(Some(0), "no open issues".into()), "no open issues");
-        let plain = Window::new(None, &GlobalOpts::default());
+        let plain = Window::new(&GlobalOpts::default());
         assert_eq!(plain.empty_note(Some(0), "no open issues".into()), "no open issues");
     }
 

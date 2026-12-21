@@ -780,7 +780,8 @@ fn a_global_value_before_the_command_word_is_skipped_by_aliases_and_raw() {
     let cwd = dir.path().to_string_lossy().into_owned();
     cmd(dir.path()).args(["alias", "set", "ls", "config list"]).assert().success();
     cmd(dir.path()).args(["--cwd", &cwd, "ls"]).assert().success().stdout(contains("prompt"));
-    cmd(dir.path()).args(["--page", "2", "ls"]).assert().code(2).stderr(contains("--page"));
+    let page_2 = ["--page", "2", "-L", "1", "ls", "--jq", "length"];
+    cmd(dir.path()).args(page_2).assert().success().stdout("1\n");
     for words in [
         &["--cwd", cwd.as_str(), "raw", "repo", "get", "--help"][..],
         &["raw", "--cwd", cwd.as_str(), "repo", "get", "--help"],
@@ -790,6 +791,28 @@ fn a_global_value_before_the_command_word_is_skipped_by_aliases_and_raw() {
             .assert()
             .success()
             .stdout(contains("GET /repos/{owner}/{repo}"));
+    }
+}
+
+/// The two lists that ask no server take the same flags as the ones that do.
+#[test]
+fn the_local_lists_take_the_flags_of_every_list() {
+    let dir = tmp();
+    for n in 1..=5 {
+        let (name, to) = (format!("a{n}"), "issue list");
+        cmd(dir.path()).args(["alias", "set", &name, to]).assert().success();
+    }
+    let keys = |args: &[&str], jq: &str| -> Vec<String> {
+        let out = cmd(dir.path()).args(args).args(["--jq", jq]).output().expect("runs");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect()
+    };
+    for (list, jq) in [("alias", ".[].name"), ("config", ".[].key")] {
+        let all = keys(&[list, "list"], jq);
+        assert!(all.len() >= 5, "{all:?}");
+        assert_eq!(keys(&[list, "list", "--paginate"], jq), all);
+        assert_eq!(keys(&[list, "list", "-L", "2"], jq), all[..2]);
+        assert_eq!(keys(&[list, "list", "--page", "2", "--limit", "2"], jq), all[2..4]);
     }
 }
 

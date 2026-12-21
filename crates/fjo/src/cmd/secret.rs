@@ -30,7 +30,6 @@ use forgejo_client::{Api, query};
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::types::RepoSlug;
 use forgejo_model::CreateOrUpdateSecretOption;
-use futures::{StreamExt, TryStreamExt};
 
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
@@ -191,19 +190,15 @@ fn user_list_unsupported() -> Error {
 
 async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(globals);
     let secrets: Vec<forgejo_model::Secret> = match &scope {
         Scope::Repo(slug) => {
             let q = query::RepoListActionsSecretsQuery::default();
-            api.repo()
-                .list_actions_secrets(&slug.owner, &slug.name, &q)
-                .take(limit)
-                .try_collect()
-                .await?
+            window.drain(api.repo().list_actions_secrets(&slug.owner, &slug.name, &q)).await?
         }
         Scope::Org(org) => {
             let q = query::OrgListActionsSecretsQuery::default();
-            api.org().list_actions_secrets(org, &q).take(limit).try_collect().await?
+            window.drain(api.org().list_actions_secrets(org, &q)).await?
         }
         // Not an empty list: an empty list would read as "you have no user secrets", which is a
         // claim this API cannot support either way.
@@ -215,6 +210,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         value: serde_json::to_value(&secrets).map_err(encode_failed)?,
         count: secrets.len(),
         total: None,
+        window,
         noun: "secrets",
     };
     emit::list(rt, globals, listing, |t| {

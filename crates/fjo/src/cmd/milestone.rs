@@ -71,10 +71,6 @@ pub struct ListArgs {
     /// Which milestones to show
     #[arg(short = 's', long, value_enum, default_value_t = State::Open)]
     pub state: State,
-
-    /// Maximum number of milestones (also settable as --limit)
-    #[arg(short = 'L', value_name = "N")]
-    pub limit: Option<usize>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -132,10 +128,6 @@ pub struct IssuesArgs {
     /// Which issues to show
     #[arg(short = 's', long, value_enum, default_value_t = State::Open)]
     pub state: State,
-
-    /// Maximum number of issues (also settable as --limit)
-    #[arg(short = 'L', value_name = "N")]
-    pub limit: Option<usize>,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -167,7 +159,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     let query =
         forgejo_client::query::IssueGetMilestonesListQuery::default().with_state(a.state.as_str());
-    let window = support::Window::new(a.limit, globals);
+    let window = support::Window::new(globals);
     let mut stream = std::pin::pin!(window.apply(cx.api.issue().get_milestones_list(
         cx.owner()?,
         cx.name()?,
@@ -301,7 +293,7 @@ async fn issues(cx: &Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()> {
         .with_state(a.state.as_str())
         .with_type("issues")
         .with_milestones(&milestone.title);
-    let window = support::Window::new(a.limit, globals);
+    let window = support::Window::new(globals);
     let mut stream =
         std::pin::pin!(window.apply(cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query)));
 
@@ -536,7 +528,7 @@ mod tests {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
         let cx = cx(fake, &buf, &globals, Term::tty(90), forgejo_client::fields::FIELDS_MILESTONE);
-        let args = ListArgs { state: State::Open, limit: None };
+        let args = ListArgs { state: State::Open };
         list(&cx, &globals, &args).await.unwrap();
         insta::assert_snapshot!("list_human", text(&buf));
     }
@@ -550,7 +542,7 @@ mod tests {
             ..GlobalOpts::default()
         };
         let cx = cx(fake, &buf, &globals, Term::piped(), forgejo_client::fields::FIELDS_MILESTONE);
-        let args = ListArgs { state: State::Open, limit: None };
+        let args = ListArgs { state: State::Open };
         list(&cx, &globals, &args).await.unwrap();
         insta::assert_snapshot!("list_json", text(&buf));
     }
@@ -574,11 +566,7 @@ mod tests {
         let globals = GlobalOpts::default();
         let cx =
             cx(fake.clone(), &buf, &globals, Term::tty(90), forgejo_client::fields::FIELDS_ISSUE);
-        let args = IssuesArgs {
-            target: TitleArgs { title: "1.0".to_owned() },
-            state: State::Open,
-            limit: None,
-        };
+        let args = IssuesArgs { target: TitleArgs { title: "1.0".to_owned() }, state: State::Open };
         issues(&cx, &globals, &args).await.unwrap();
 
         let call = fake

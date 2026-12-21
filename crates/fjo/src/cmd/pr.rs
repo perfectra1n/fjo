@@ -24,8 +24,8 @@
 //!
 //! The flags in [`crate::global`] are clap *globals*: propagated into every subcommand, and a
 //! duplicate long or short name makes clap panic. So `-t/--title` is `--title` (the global
-//! `--template` owns `-t`), `pr diff` uses the global `--color`, `pr checkout --force` is `-f`, and
-//! `-L` is declared per command while `--limit` stays global. Each one says so in its own help.
+//! `--template` owns `-t`), `pr diff` uses the global `--color`, and
+//! `pr checkout --force` is `-f`. Each one says so in its own help.
 
 pub mod checkout;
 pub mod checks;

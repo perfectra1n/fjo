@@ -54,7 +54,7 @@ Copy these exactly. A flag that means something different here than in `gh` is w
 | `-m/--milestone` | By title, not id — resolve it for the user |
 | `-s/--state` | `open` \| `closed` \| `all`, default `open` for list commands |
 | `--owner <ORG>` | Organisation or user board instead of the repository board |
-| `-L <n>` | Maximum items, default 30. **Short only** — the long form is the global `--limit`, which means the same thing |
+| `-L <n>` | Maximum items, default 30. The short form of the global `--limit`; **do not declare it** |
 | `--yes` | Skip a destructive confirmation |
 | `--add-X` / `--remove-X` | Edit commands mutate; they never replace a whole set |
 
@@ -70,7 +70,7 @@ Five global flags change what a command does without the command asking for them
 | --- | --- | --- |
 | `--dry-run` | **Nothing**, if every change it makes is an API request through `Runtime` (or `runtime::client_builder`), a web-route request through `crate::web::request`, or a `git` command through `rt.git()` / `rt.git_in(dir)`. All three seams withhold writes and the command stops at its first one. | `cmd/dry_run_tests`: every porcelain leaf must be a write with a `Case`, listed in `cmd::policy::READ_ONLY`, or refused |
 | `--csv` | **Nothing**, if its JSON output goes through the shared triad (`support::machine::Triad`, `Emit`, `listing`). CSV is an encoding of the `--json` pipeline over the same field table. | `tests/globals.rs`, `output::csv` |
-| `--page` | A list drains through `support::page::Window` (`Window::whole` when the server answers the whole list at once) and is added to `cmd::policy::PAGED`. | `cmd::policy::check` refuses `--page` on every other leaf |
+| `--page` | A list drains through `support::page::Window` (`Window::whole` when the server answers the whole list at once) and is added to `cmd::policy::PAGED`. The same window is what makes `--limit` and `--paginate` right: never send `--limit` as a page size and take one response for the answer. | `cmd::policy::check` refuses `--page` on every other leaf; `cmd/dry_run_tests/lists.rs` runs every list against a server that answers two items at a time, and fails for a read that is in neither `PAGED` nor its `NOT_LISTS` |
 | `--no-input` | Ask whether it may prompt through `support::can_prompt(rt)` / `support::may_prompt()` (both go through `interact::prompting`, which returns a typed `Prompting` with the reason). Never test a TTY yourself. | `interact::prompting`; an explicit `--editor` is refused by `cmd::policy` |
 | `FJO_ERROR_FORMAT` | **Nothing**: return a `forgejo_core::Error`. `exit::report` writes it as text or as one JSON line. | `exit::ErrorFormat` |
 

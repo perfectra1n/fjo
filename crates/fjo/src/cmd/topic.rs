@@ -50,7 +50,7 @@ use forgejo_client::forgejo_model::RepoTopicOptions;
 use forgejo_core::error::Result;
 use forgejo_core::types::RepoSlug;
 
-use crate::cmd::support::{self, Emit, Json};
+use crate::cmd::support::{self, Emit, Json, Window};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -134,22 +134,22 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
         match &args.command {
             Cmd::List => {
-                let topics = fetch(&api, &slug).await?;
-                show(&mut emit, &topics)
+                let window = Window::whole(globals);
+                show(&mut emit, window, &fetch(&api, &slug, window).await?)
             }
             Cmd::Add(_) => {
                 for name in &names {
                     api.repo().add_topic(&slug.owner, &slug.name, name).await?;
                 }
                 emit.done(&plural("added", &names));
-                show(&mut emit, &fetch(&api, &slug).await?)
+                show(&mut emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
             }
             Cmd::Remove(_) => {
                 for name in &names {
                     api.repo().delete_topic(&slug.owner, &slug.name, name).await?;
                 }
                 emit.done(&plural("removed", &names));
-                show(&mut emit, &fetch(&api, &slug).await?)
+                show(&mut emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
             }
             Cmd::Set(a) => {
                 if names.is_empty() {
@@ -162,27 +162,29 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 let body = RepoTopicOptions { topics: Some(names.clone()) };
                 api.repo().update_topics(&slug.owner, &slug.name, &body).await?;
                 emit.done(&format!("{slug} now has {}", plural_count(names.len())));
-                show(&mut emit, &fetch(&api, &slug).await?)
+                show(&mut emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
             }
         }
     })
 }
 
 /// The repository's topics, as the API returns them.
-async fn fetch(api: &Api, slug: &RepoSlug) -> Result<Vec<String>> {
-    let q = forgejo_client::query::RepoListTopicsQuery::default();
-    Ok(api.repo().list_topics(&slug.owner, &slug.name, &q).await?.topics)
+async fn fetch(api: &Api, slug: &RepoSlug, window: Window) -> Result<Vec<String>> {
+    let topics = window.pages(api.client(), async |page, limit| {
+        let q = forgejo_client::query::RepoListTopicsQuery { page: Some(page), limit };
+        Ok((api.repo().list_topics(&slug.owner, &slug.name, &q).await?.topics, None))
+    });
+    Ok(topics.await?.0)
 }
 
 /// Human output is one topic per line; `--json` keeps the API's `{"topics": […]}` envelope so
 /// that `--json topics` and `fjo raw repo list-topics --json topics` agree.
-fn show(emit: &mut Emit<'_>, topics: &[String]) -> Result<()> {
+fn show(emit: &mut Emit<'_>, window: Window, topics: &[String]) -> Result<()> {
     if emit.machine() {
         return emit.json(&serde_json::json!({ "topics": topics }));
     }
     if topics.is_empty() {
-        support::note(emit.term(), "no topics");
-        return Ok(());
+        support::note(emit.term(), &window.empty_note(None, "no topics".to_owned()));
     }
     emit.value(serde_json::json!({ "topics": topics }), |table| {
         for t in topics {
@@ -355,11 +357,11 @@ mod tests {
         ));
         let api = testing::api(fake);
         let slug: RepoSlug = "acme/widget".parse().unwrap();
-        let topics = fetch(&api, &slug).await.unwrap();
+        let topics = fetch(&api, &slug, Window::ALL).await.unwrap();
 
         let human =
             testing::captured(&GlobalOpts::default(), None, &crate::output::Term::piped(), |e| {
-                show(e, &topics)
+                show(e, Window::ALL, &topics)
             });
         assert_eq!(human, "cli\nforgejo\nrust\n");
 
@@ -368,7 +370,7 @@ mod tests {
             &g,
             Some(vec!["topics".into()]),
             &crate::output::Term::piped(),
-            |e| show(e, &topics),
+            |e| show(e, Window::ALL, &topics),
         );
         assert_eq!(json, "{\"topics\":[\"cli\",\"forgejo\",\"rust\"]}\n");
     }

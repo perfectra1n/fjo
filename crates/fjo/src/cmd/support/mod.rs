@@ -71,8 +71,7 @@ pub use interact::{
 };
 pub use listing::{Fields, Listing};
 pub use page::{
-    DEFAULT_LIMIT, Window, banner, drain, item_cap, limit, plural_s, total_if_truncated,
-    truncation_banner,
+    DEFAULT_LIMIT, Window, banner, limit, plural_s, total_if_truncated, truncation_banner,
 };
 
 /// A usage error: exit 2, and the message is the whole content.

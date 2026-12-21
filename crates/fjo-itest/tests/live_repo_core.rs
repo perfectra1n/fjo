@@ -160,8 +160,8 @@ fn creating_a_repository_through_the_porcelain_lands_with_the_options_it_was_giv
     assert_eq!(repo["empty"], serde_json::json!(true), "no seeding was asked for: {repo}");
 
     inst.fjo(["repo", "view", &slug, "--no-readme"]).assert_ok("fjo repo view").assert_says(&slug);
-    // -L rather than the global --limit: `repo list` shadows it, and the default page could
-    // otherwise be filled by repositories the other tests in this binary create in parallel.
+    // The default of 30 could be filled by repositories the other tests in this binary create in
+    // parallel.
     inst.fjo(["repo", "list", "-L", "100"]).assert_ok("fjo repo list").assert_says(&slug);
 
     inst.fjo(["repo", "delete", &slug, "--yes"]).assert_ok("fjo repo delete");

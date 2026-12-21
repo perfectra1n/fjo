@@ -37,7 +37,7 @@ use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_client::forgejo_model::{CreateUserOption, User};
 use forgejo_core::error::Result;
-use forgejo_core::http::{Paging, Request, encode};
+use forgejo_core::http::{Request, encode};
 use serde_json::{Map, Value};
 
 use crate::cmd::support::{self, Emit};
@@ -284,18 +284,13 @@ async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, args: &List)
         q = q.with_sort(s);
     }
 
-    let cap = support::item_cap(globals);
-    let (users, total) = if globals.paginate {
-        let users = support::drain(api.admin().search_users(&q), cap).await?;
-        let n = users.len() as u64;
-        (users, Some(n))
-    } else {
-        let (users, info) =
-            api.admin().search_users_page(&q, Paging { limit: cap, per_page: None }).await?;
-        (users, info.total_count)
-    };
+    let window = support::Window::new(globals);
+    let ops = api.admin();
+    let (users, total) = window
+        .counted(ops.search_users(&q), emit.machine(), |p| ops.search_users_page(&q, p))
+        .await?;
 
-    emit.many(&users, total, "accounts", |table, users| {
+    emit.many(&users, total, window, "accounts", |table, users| {
         table.headers(["LOGIN", "EMAIL", "ROLE", "STATE", "LAST LOGIN"]);
         for u in users {
             table.row([
@@ -727,18 +722,24 @@ mod tests {
         .unwrap();
         let out =
             testing::captured(&GlobalOpts::default(), None, &crate::output::Term::tty(90), |e| {
-                e.many(&users, Some(3), "accounts", |table, users| {
-                    table.headers(["LOGIN", "EMAIL", "ROLE", "STATE", "LAST LOGIN"]);
-                    for u in users {
-                        table.row([
-                            u.login.clone(),
-                            u.email.clone(),
-                            if u.is_admin { "admin" } else { "user" }.to_owned(),
-                            state_of(u),
-                            String::new(),
-                        ]);
-                    }
-                })
+                e.many(
+                    &users,
+                    Some(3),
+                    crate::cmd::support::Window::ALL,
+                    "accounts",
+                    |table, users| {
+                        table.headers(["LOGIN", "EMAIL", "ROLE", "STATE", "LAST LOGIN"]);
+                        for u in users {
+                            table.row([
+                                u.login.clone(),
+                                u.email.clone(),
+                                if u.is_admin { "admin" } else { "user" }.to_owned(),
+                                state_of(u),
+                                String::new(),
+                            ]);
+                        }
+                    },
+                )
             });
         insta::assert_snapshot!(out);
     }

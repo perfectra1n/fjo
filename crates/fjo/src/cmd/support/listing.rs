@@ -11,7 +11,7 @@ use forgejo_core::error::Result;
 use serde_json::Value;
 
 use super::machine::Triad;
-use super::{fields, note, truncation_banner, usage};
+use super::{Window, fields, note, truncation_banner, usage};
 use crate::global::GlobalOpts;
 use crate::output::{self, Selection, Table, Term, project};
 use crate::runtime::Runtime;
@@ -80,6 +80,9 @@ pub struct Listing<'a> {
     pub count: usize,
     /// The collection's total size when the server told us (`total_count`), for the banner.
     pub total: Option<i64>,
+    /// The part of the collection this is. Required, so that a list cannot be written that
+    /// ignores `--limit`, `--page` and `--paginate`.
+    pub window: Window,
     /// Plural noun for the banner and the empty note: `"runs"`, `"organizations"`.
     pub noun: &'a str,
 }
@@ -121,7 +124,8 @@ pub fn list_to(
     }
     table.render(out)?;
     if listing.count == 0 {
-        note(term, &format!("no {} found", listing.noun));
+        let total = listing.total.and_then(|t| u64::try_from(t).ok());
+        note(term, &listing.window.empty_note(total, format!("no {} found", listing.noun)));
     }
     Ok(())
 }
@@ -215,6 +219,7 @@ mod tests {
             value: json!([{"username": "acme", "visibility": "public"}]),
             count: 1,
             total: Some(4),
+            window: Window::ALL,
             noun: "organizations",
         };
         let mut buf = Vec::new();
@@ -295,6 +300,7 @@ mod tests {
             value: json!([]),
             count: 0,
             total: None,
+            window: Window::ALL,
             noun: "organizations",
         };
         list_to(&mut buf, &Term::piped(), &globals(Some("username")), listing, |_| {}).unwrap();

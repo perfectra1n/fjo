@@ -77,10 +77,6 @@ pub struct ListArgs {
     #[command(flatten)]
     pub scope: ScopeArgs,
 
-    /// Maximum number of labels (also settable as --limit)
-    #[arg(short = 'L', value_name = "N")]
-    pub limit: Option<usize>,
-
     /// Also show the organization's labels alongside the repository's
     #[arg(long, conflicts_with = "org")]
     pub include_org: bool,
@@ -247,7 +243,7 @@ async fn list(cx: &Cx, globals: &GlobalOpts, scope: &LabelScope, a: &ListArgs) -
     // Counted before the cap is applied: `all_labels` walks the whole collection, so the total
     // the banner needs is already here and costs no second request.
     let total = rows.len() as u64;
-    let window = support::Window::new(a.limit, globals);
+    let window = support::Window::new(globals);
     window.apply_vec(&mut rows);
 
     if cx.out.is_machine() {
@@ -556,7 +552,7 @@ mod tests {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
         let cx = cx(fake, &buf, &globals, Term::tty(80));
-        let args = ListArgs { scope: ScopeArgs { org: None }, limit: None, include_org: false };
+        let args = ListArgs { scope: ScopeArgs { org: None }, include_org: false };
         list(&cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
         insta::assert_snapshot!("list_human", text(&buf));
     }
@@ -569,9 +565,9 @@ mod tests {
     async fn a_truncated_list_says_how_many_it_withheld() {
         let fake = Arc::new(label_routes());
         let buf = Arc::new(Mutex::new(Vec::new()));
-        let globals = GlobalOpts::default();
+        let globals = GlobalOpts { limit: Some(1), ..GlobalOpts::default() };
         let cx = cx(fake, &buf, &globals, Term::tty(80));
-        let args = ListArgs { scope: ScopeArgs { org: None }, limit: Some(1), include_org: false };
+        let args = ListArgs { scope: ScopeArgs { org: None }, include_org: false };
         list(&cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
 
         let out = text(&buf);
@@ -590,10 +586,9 @@ mod tests {
         ] {
             let fake = Arc::new(label_routes());
             let buf = Arc::new(Mutex::new(Vec::new()));
-            let globals = GlobalOpts::default();
+            let globals = GlobalOpts { limit: Some(cap), ..GlobalOpts::default() };
             let cx = cx(fake, &buf, &globals, Term::tty(80));
-            let args =
-                ListArgs { scope: ScopeArgs { org: None }, limit: Some(cap), include_org: false };
+            let args = ListArgs { scope: ScopeArgs { org: None }, include_org: false };
             list(&cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
             assert!(text(&buf).starts_with(expected), "-L {cap}: {}", text(&buf));
         }
@@ -614,7 +609,7 @@ mod tests {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
         let cx = cx(fake.clone(), &buf, &globals, Term::tty(80));
-        let args = ListArgs { scope: ScopeArgs { org: None }, limit: None, include_org: true };
+        let args = ListArgs { scope: ScopeArgs { org: None }, include_org: true };
 
         list(&cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
 
@@ -636,7 +631,7 @@ mod tests {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts { json: Some("name,color".to_owned()), ..GlobalOpts::default() };
         let cx = cx(fake, &buf, &globals, Term::piped());
-        let args = ListArgs { scope: ScopeArgs { org: None }, limit: None, include_org: false };
+        let args = ListArgs { scope: ScopeArgs { org: None }, include_org: false };
         list(&cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
         insta::assert_snapshot!("list_json", text(&buf));
     }

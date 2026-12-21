@@ -191,11 +191,14 @@ fn fields_for(cmd: &Cmd) -> Fields {
 async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
     let files = discover(api, &slug, args.git_ref.as_deref()).await?;
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(globals);
 
-    // `take(limit)` before any fetching, so `--limit` still caps the number of requests rather
-    // than only the number of rows printed.
-    let entries: Vec<ContentsResponse> = files.into_iter().take(limit).collect();
+    // Before any fetching, so that `--limit` caps the requests and not only the rows printed.
+    // With `--dispatchable` the files have to be read to know which ones count towards it.
+    let mut entries: Vec<ContentsResponse> = files;
+    if !args.dispatchable {
+        window.apply_vec(&mut entries);
+    }
     // One request per file. That is the price of the columns that matter: without reading the
     // file there is no way to know whether it can be dispatched or which labels it needs, and
     // a repository has a handful of workflows, not hundreds. They are read [`READ_CONCURRENCY`]
@@ -204,11 +207,14 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
     // came back anyway.
     let parsed = read_all(api, &slug, &entries, args.git_ref.as_deref()).await?;
 
-    let rows: Vec<(ContentsResponse, yaml::Parsed)> = entries
+    let mut rows: Vec<(ContentsResponse, yaml::Parsed)> = entries
         .into_iter()
         .zip(parsed)
         .filter(|(_, p)| !args.dispatchable || p.dispatchable())
         .collect();
+    if args.dispatchable {
+        window.apply_vec(&mut rows);
+    }
 
     let value = Value::Array(rows.iter().map(|(e, p)| as_json(e, p)).collect());
     let listing = Listing {
@@ -216,6 +222,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         value,
         count: rows.len(),
         total: None,
+        window,
         noun: "workflows",
     };
     emit::list(rt, globals, listing, |t| {
@@ -1059,6 +1066,7 @@ on: push
                 value: Value::Array(vec![as_json(&entry, &parsed)]),
                 count: 1,
                 total: None,
+                window: support::Window::ALL,
                 noun: "workflows",
             };
             let mut buf = Vec::new();

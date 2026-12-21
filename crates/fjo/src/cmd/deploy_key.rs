@@ -27,7 +27,6 @@ use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_client::forgejo_model::{CreateKeyOption, DeployKey};
 use forgejo_core::error::Result;
-use forgejo_core::http::Paging;
 use forgejo_core::types::ids::KeyId;
 
 use crate::cmd::support::{self, Emit, Json};
@@ -126,28 +125,16 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
         match &args.command {
             Cmd::List => {
-                let cap = support::item_cap(globals);
-                let (keys, total) = if globals.paginate {
-                    let q = forgejo_client::query::RepoListKeysQuery::default();
-                    let keys =
-                        support::drain(api.repo().list_keys(&slug.owner, &slug.name, &q), cap)
-                            .await?;
-                    let n = keys.len() as u64;
-                    (keys, Some(n))
-                } else {
-                    let q = forgejo_client::query::RepoListKeysQuery::default();
-                    let (keys, info) = api
-                        .repo()
-                        .list_keys_page(
-                            &slug.owner,
-                            &slug.name,
-                            &q,
-                            Paging { limit: cap, per_page: None },
-                        )
-                        .await?;
-                    (keys, info.total_count)
-                };
-                emit.many(&keys, total, "deploy keys", |table, keys| {
+                let window = support::Window::new(globals);
+                let q = forgejo_client::query::RepoListKeysQuery::default();
+                let ops = api.repo();
+                let stream = ops.list_keys(&slug.owner, &slug.name, &q);
+                let (keys, total) = window
+                    .counted(stream, emit.machine(), |p| {
+                        ops.list_keys_page(&slug.owner, &slug.name, &q, p)
+                    })
+                    .await?;
+                emit.many(&keys, total, window, "deploy keys", |table, keys| {
                     table.headers(["ID", "TITLE", "ACCESS", "FINGERPRINT"]);
                     for k in keys {
                         table.row([
@@ -356,17 +343,23 @@ mod tests {
             None,
             &crate::output::Term::piped(),
             |emit| {
-                emit.many(&keys, Some(2), "deploy keys", |table, keys| {
-                    table.headers(["ID", "TITLE", "ACCESS", "FINGERPRINT"]);
-                    for k in keys {
-                        table.row([
-                            k.id.to_string(),
-                            k.title.clone(),
-                            access(k).to_owned(),
-                            k.fingerprint.clone(),
-                        ]);
-                    }
-                })
+                emit.many(
+                    &keys,
+                    Some(2),
+                    crate::cmd::support::Window::ALL,
+                    "deploy keys",
+                    |table, keys| {
+                        table.headers(["ID", "TITLE", "ACCESS", "FINGERPRINT"]);
+                        for k in keys {
+                            table.row([
+                                k.id.to_string(),
+                                k.title.clone(),
+                                access(k).to_owned(),
+                                k.fingerprint.clone(),
+                            ]);
+                        }
+                    },
+                )
             },
         );
         insta::assert_snapshot!(out);

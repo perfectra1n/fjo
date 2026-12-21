@@ -60,7 +60,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Delete(a) => delete(&cx, a).await,
             Cmd::Pin(a) => pin(&cx, a).await,
             Cmd::Unpin(a) => unpin(&cx, a).await,
-            Cmd::Depends(DependsCmd::List(a)) => depends_list(&cx, a).await,
+            Cmd::Depends(DependsCmd::List(a)) => depends_list(&cx, globals, a).await,
             Cmd::Depends(DependsCmd::Add(a)) => depends_write(&cx, a, true).await,
             Cmd::Depends(DependsCmd::Remove(a)) => depends_write(&cx, a, false).await,
         }
@@ -289,7 +289,7 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
 
     // `--paginate` with no explicit cap means "all of them"; otherwise 30, or `-L`/`--limit`,
     // starting `--page`'s worth in.
-    let window = support::Window::new(a.limit, globals);
+    let window = support::Window::new(globals);
     let cap = window.cap();
 
     // The typed stream, capped with `take`. `ItemStream` follows the collection properly —
@@ -746,7 +746,7 @@ async fn depends_write(cx: &Cx, a: &DependsArgs, add: bool) -> Result<()> {
     })
 }
 
-async fn depends_list(cx: &Cx, a: &TargetArgs) -> Result<()> {
+async fn depends_list(cx: &Cx, globals: &GlobalOpts, a: &TargetArgs) -> Result<()> {
     let index = a.number.get();
     // `/dependencies` and `/blocks` are two independent collections, both keyed by an index that
     // is known before either starts, so they are walked at the same time rather than one after
@@ -773,46 +773,72 @@ async fn depends_list(cx: &Cx, a: &TargetArgs) -> Result<()> {
     // `try_join!` reports whichever request lost the race, so the message would change between
     // runs. This reports the blockers' error — the one the serial version always reported.
     let (blockers, blocked) = futures::join!(walk_blockers, walk_blocked);
-    let blockers = blockers?;
-    let blocked = blocked?;
+    // One list, blockers first, so that `--limit` and `--page` count the same rows in the table
+    // and in the JSON.
+    let mut rows: Vec<(Dependency, Issue)> = blockers?
+        .into_iter()
+        .map(|i| (Dependency::BlockedBy, i))
+        .chain(blocked?.into_iter().map(|i| (Dependency::Blocks, i)))
+        .collect();
+    let total = rows.len() as u64;
+    let window = support::Window::whole(globals);
+    window.apply_vec(&mut rows);
 
     if cx.out.is_machine() {
         // One array, each item tagged with its direction, so `--jq` can split them. Two
         // separate documents would make `--json` on this command mean something different
         // from `--json` on every other list.
         let mut items: Vec<serde_json::Value> = Vec::new();
-        for (direction, list) in [("blocked_by", &blockers), ("blocks", &blocked)] {
-            for issue in list {
-                let mut value = support::to_value(issue)?;
-                if let Some(obj) = value.as_object_mut() {
-                    obj.insert("dependency".to_owned(), serde_json::Value::from(direction));
-                }
-                items.push(value);
+        for (direction, issue) in &rows {
+            let mut value = support::to_value(issue)?;
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("dependency".to_owned(), serde_json::Value::from(direction.key()));
             }
+            items.push(value);
         }
         return cx.out.machine(serde_json::Value::Array(items), &cx.term);
     }
 
-    if blockers.is_empty() && blocked.is_empty() {
-        support::note(&cx.term, &format!("#{} has no dependencies", a.number));
+    if rows.is_empty() {
+        let otherwise = format!("#{} has no dependencies", a.number);
+        support::note(&cx.term, &window.empty_note(Some(total), otherwise));
         return cx.out.table(&Table::new(&cx.term));
     }
     let mut table = Table::new(&cx.term);
     table.headers(["DIRECTION", "NUMBER", "STATE", "TITLE"]);
-    push_dependencies(&mut table, "blocked by", &blockers);
-    push_dependencies(&mut table, "blocks", &blocked);
-    table.banner(format!("Dependencies of #{}", a.number));
-    cx.out.table(&table)
-}
-
-fn push_dependencies(table: &mut Table, direction: &str, issues: &[Issue]) {
-    for issue in issues {
+    for (direction, issue) in &rows {
         table.row([
-            direction.to_owned(),
+            direction.words().to_owned(),
             format!("#{}", issue.number),
             issue.state.to_string(),
             issue.title.clone(),
         ]);
+    }
+    table.banner(format!("Dependencies of #{}", a.number));
+    cx.out.table(&table)
+}
+
+/// Which way a dependency points from the issue asked about.
+#[derive(Debug, Clone, Copy)]
+enum Dependency {
+    BlockedBy,
+    Blocks,
+}
+
+impl Dependency {
+    /// Its value in the JSON's `dependency` field.
+    fn key(self) -> &'static str {
+        match self {
+            Self::BlockedBy => "blocked_by",
+            Self::Blocks => "blocks",
+        }
+    }
+
+    fn words(self) -> &'static str {
+        match self {
+            Self::BlockedBy => "blocked by",
+            Self::Blocks => "blocks",
+        }
     }
 }
 
@@ -1059,7 +1085,6 @@ mod tests {
             author: None,
             label: Vec::from(["bug".to_owned()]),
             milestone: Some("1.0".to_owned()),
-            limit: None,
             search: None,
             web: false,
         };
@@ -1108,7 +1133,7 @@ mod tests {
                 ),
         );
         let buf = Arc::new(Mutex::new(Vec::new()));
-        let globals = GlobalOpts::default();
+        let globals = GlobalOpts { limit: Some(1), ..GlobalOpts::default() };
         let cx = cx(fake.clone(), &buf, &globals, crate::output::Term::tty(100));
         let args = ListArgs {
             state: State::Open,
@@ -1116,7 +1141,6 @@ mod tests {
             author: None,
             label: Vec::new(),
             milestone: None,
-            limit: Some(1),
             search: None,
             web: false,
         };
@@ -1175,7 +1199,6 @@ mod tests {
             author: None,
             label: Vec::new(),
             milestone: None,
-            limit: None,
             search: None,
             web: false,
         };
@@ -1246,7 +1269,7 @@ mod tests {
         let globals = GlobalOpts::default();
         let cx = cx(fake.clone(), &buf, &globals, crate::output::Term::tty(100));
 
-        depends_list(&cx, &TargetArgs { number: IssueIndex::new(42) }).await.unwrap();
+        depends_list(&cx, &globals, &TargetArgs { number: IssueIndex::new(42) }).await.unwrap();
 
         for direction in ["dependencies", "blocks"] {
             let path = format!("/api/v1/repos/perf3ct/fjo/issues/42/{direction}");
@@ -1446,7 +1469,6 @@ mod tests {
             author: None,
             label: Vec::new(),
             milestone: None,
-            limit: None,
             search: None,
             web: false,
         };

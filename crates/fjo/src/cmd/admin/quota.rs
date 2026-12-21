@@ -204,11 +204,7 @@ fn emit_whole<T: serde::Serialize>(
     let window = Window::whole(globals);
     let total = items.len() as u64;
     window.apply_vec(&mut items);
-    if items.is_empty() && window.skips() && !emit.machine() {
-        support::note(emit.term(), &window.empty_note(Some(total), format!("no {noun}")));
-        return Ok(());
-    }
-    emit.many(&items, Some(total), noun, human)
+    emit.many(&items, Some(total), window, noun, human)
 }
 
 async fn rule(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Rule) -> Result<()> {

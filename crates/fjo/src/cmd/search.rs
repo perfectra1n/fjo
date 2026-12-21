@@ -18,8 +18,7 @@
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
 use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_model::{Issue, Repository, TopicResponse, User};
-use futures::{StreamExt, TryStreamExt};
+use forgejo_model::{Issue, Repository};
 
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
@@ -172,7 +171,7 @@ fn terms(words: &[String]) -> Option<String> {
 }
 
 async fn repos(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ReposArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(globals);
     let mut q = query::RepoSearchQuery {
         q: terms(&args.query),
         topic: args.topic.then_some(true),
@@ -180,7 +179,6 @@ async fn repos(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ReposArgs) 
         is_private: args.private.then_some(true),
         sort: args.sort.clone(),
         order: args.order.clone(),
-        limit: Some(i32::try_from(limit).unwrap_or(i32::MAX)),
         ..Default::default()
     };
     // `/repos/search` takes an owner *id*, not a name — so a name has to be resolved first. This
@@ -188,14 +186,19 @@ async fn repos(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ReposArgs) 
     if let Some(owner) = &args.owner {
         q.uid = Some(api.user().get(owner).await?.id.get());
     }
-    let found = api.repo().search(&q).await?;
-    let repos: Vec<Repository> = found.data;
+    let (repos, _) = window
+        .pages(api.client(), async |page, limit| {
+            let q = query::RepoSearchQuery { page: Some(page), limit, ..q.clone() };
+            Ok((api.repo().search(&q).await?.data, None))
+        })
+        .await?;
 
     let listing = Listing {
         fields: Fields::Op("repoGet"),
         value: serde_json::to_value(&repos).map_err(encode_failed)?,
         count: repos.len(),
         total: None,
+        window,
         noun: "repositories",
     };
     emit::list(rt, globals, listing, |t| {
@@ -219,7 +222,7 @@ async fn issues(
     args: &IssuesArgs,
     pulls: bool,
 ) -> Result<()> {
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(globals);
     let q = query::IssueSearchIssuesQuery {
         q: terms(&args.query),
         state: Some(args.state.clone()),
@@ -233,10 +236,9 @@ async fn issues(
         // `prs` and `issues` are one endpoint with a `type` filter, which is why they share these
         // arguments rather than being two half-identical commands.
         r#type: Some(if pulls { "pulls".to_owned() } else { "issues".to_owned() }),
-        limit: Some(i32::try_from(limit).unwrap_or(i32::MAX)),
         ..Default::default()
     };
-    let found: Vec<Issue> = api.issue().search_issues(&q).take(limit).try_collect().await?;
+    let found: Vec<Issue> = window.drain(api.issue().search_issues(&q)).await?;
 
     let noun = if pulls { "pull requests" } else { "issues" };
     let listing = Listing {
@@ -244,6 +246,7 @@ async fn issues(
         value: serde_json::to_value(&found).map_err(encode_failed)?,
         count: found.len(),
         total: None,
+        window,
         noun,
     };
     emit::list(rt, globals, listing, |t| {
@@ -262,19 +265,25 @@ async fn issues(
 }
 
 async fn users(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &QueryArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
-    let q = query::UserSearchQuery {
-        q: terms(&args.query),
-        limit: Some(i32::try_from(limit).unwrap_or(i32::MAX)),
-        ..Default::default()
-    };
-    let found: Vec<User> = api.user().search(&q).await?.data;
+    let window = support::Window::new(globals);
+    let (found, _) = window
+        .pages(api.client(), async |page, limit| {
+            let q = query::UserSearchQuery {
+                q: terms(&args.query),
+                page: Some(page),
+                limit,
+                ..Default::default()
+            };
+            Ok((api.user().search(&q).await?.data, None))
+        })
+        .await?;
 
     let listing = Listing {
         fields: Fields::Op("userGet"),
         value: serde_json::to_value(&found).map_err(encode_failed)?,
         count: found.len(),
         total: None,
+        window,
         noun: "users",
     };
     emit::list(rt, globals, listing, |t| {
@@ -291,19 +300,20 @@ async fn users(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &QueryArgs) 
 }
 
 async fn topics(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &QueryArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
-    let q = query::TopicSearchQuery {
-        q: terms(&args.query),
-        limit: Some(i32::try_from(limit).unwrap_or(i32::MAX)),
-        ..Default::default()
-    };
-    let found: Vec<TopicResponse> = api.topic().search(&q).await?.topics;
+    let window = support::Window::new(globals);
+    let (found, _) = window
+        .pages(api.client(), async |page, limit| {
+            let q = query::TopicSearchQuery { q: terms(&args.query), page: Some(page), limit };
+            Ok((api.topic().search(&q).await?.topics, None))
+        })
+        .await?;
 
     let listing = Listing {
         fields: Fields::Custom(TOPIC_FIELDS),
         value: serde_json::to_value(&found).map_err(encode_failed)?,
         count: found.len(),
         total: None,
+        window,
         noun: "topics",
     };
     emit::list(rt, globals, listing, |t| {
@@ -355,6 +365,8 @@ fn encode_failed(e: serde_json::Error) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use futures::TryStreamExt;
+
     use super::*;
     use crate::output::Term;
     use forgejo_core::http::transport::Canned;
@@ -477,6 +489,7 @@ mod tests {
                 value: serde_json::to_value(&repos).unwrap(),
                 count: repos.len(),
                 total: None,
+                window: support::Window::ALL,
                 noun: "repositories",
             };
             let mut buf = Vec::new();

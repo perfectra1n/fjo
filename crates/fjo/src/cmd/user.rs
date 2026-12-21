@@ -37,9 +37,8 @@ use forgejo_core::http::{Auth, Credentials, RetryPolicy};
 use forgejo_core::types::{RepoRef, RepoSlug};
 use forgejo_model::{
     AccessToken, CreateAccessTokenOption, CreateGpgKeyOption, CreateKeyOption, GpgKey, PublicKey,
-    Repository, User,
+    Repository,
 };
-use futures::{StreamExt, TryStreamExt};
 
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
@@ -317,19 +316,25 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
 }
 
 async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
-    let q = query::UserSearchQuery {
-        q: args.query.clone(),
-        limit: Some(i32::try_from(limit).unwrap_or(i32::MAX)),
-        ..Default::default()
-    };
-    let users: Vec<User> = api.user().search(&q).await?.data;
+    let window = support::Window::new(globals);
+    let (users, _) = window
+        .pages(api.client(), async |page, limit| {
+            let q = query::UserSearchQuery {
+                q: args.query.clone(),
+                page: Some(page),
+                limit,
+                ..Default::default()
+            };
+            Ok((api.user().search(&q).await?.data, None))
+        })
+        .await?;
 
     let listing = Listing {
         fields: Fields::Op("userGet"),
         value: serde_json::to_value(&users).map_err(encode_failed)?,
         count: users.len(),
         total: None,
+        window,
         noun: "users",
     };
     emit::list(rt, globals, listing, |t| {
@@ -349,17 +354,17 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 // -------------------------------------------------------------------------------- ssh keys
 
 async fn ssh_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyListArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(globals);
     let keys: Vec<PublicKey> = match args.user.as_deref() {
         // Another user's keys are public information and need no token; your own come from
         // `/user/keys`, which also reports keys you have not made public.
         Some(u) if u != ME => {
             let q = query::UserListKeysQuery::default();
-            api.user().list_keys(u, &q).take(limit).try_collect().await?
+            window.drain(api.user().list_keys(u, &q)).await?
         }
         _ => {
             let q = query::UserCurrentListKeysQuery::default();
-            api.user().current_list_keys(&q).take(limit).try_collect().await?
+            window.drain(api.user().current_list_keys(&q)).await?
         }
     };
 
@@ -368,6 +373,7 @@ async fn ssh_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyListA
         value: serde_json::to_value(&keys).map_err(encode_failed)?,
         count: keys.len(),
         total: None,
+        window,
         noun: "SSH keys",
     };
     emit::list(rt, globals, listing, |t| {
@@ -478,15 +484,15 @@ async fn ssh_delete(rt: &Runtime, api: &Api, args: &KeyDeleteArgs) -> Result<()>
 // -------------------------------------------------------------------------------- gpg keys
 
 async fn gpg_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyListArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(globals);
     let keys: Vec<GpgKey> = match args.user.as_deref() {
         Some(u) if u != ME => {
             let q = query::UserListGpgKeysQuery::default();
-            api.user().list_gpg_keys(u, &q).take(limit).try_collect().await?
+            window.drain(api.user().list_gpg_keys(u, &q)).await?
         }
         _ => {
             let q = query::UserCurrentListGpgKeysQuery::default();
-            api.user().current_list_gpg_keys(&q).take(limit).try_collect().await?
+            window.drain(api.user().current_list_gpg_keys(&q)).await?
         }
     };
 
@@ -495,6 +501,7 @@ async fn gpg_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyListA
         value: serde_json::to_value(&keys).map_err(encode_failed)?,
         count: keys.len(),
         total: None,
+        window,
         noun: "GPG keys",
     };
     emit::list(rt, globals, listing, |t| {
@@ -562,12 +569,12 @@ async fn token_list(
     args: &TokenListArgs,
 ) -> Result<()> {
     let username = whom(api, args.username.as_deref()).await?;
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(globals);
     let q = query::UserGetTokensQuery::default();
 
     // The token first: if this instance allows it, nobody is asked for a password.
     let attempt: Result<Vec<AccessToken>> =
-        api.user().get_tokens(&username, &q).take(limit).try_collect().await;
+        window.drain(api.user().get_tokens(&username, &q)).await;
     let tokens = match attempt {
         Ok(t) => t,
         Err(e) if needs_basic_auth(&e) => {
@@ -577,7 +584,7 @@ async fn token_list(
                  there, by design)",
             );
             let basic = basic_api(rt, globals, &username, Then::Read)?;
-            basic.user().get_tokens(&username, &q).take(limit).try_collect().await?
+            window.drain(basic.user().get_tokens(&username, &q)).await?
         }
         Err(e) => return Err(e),
     };
@@ -587,6 +594,7 @@ async fn token_list(
         value: serde_json::to_value(&tokens).map_err(encode_failed)?,
         count: tokens.len(),
         total: None,
+        window,
         noun: "tokens",
     };
     emit::list(rt, globals, listing, |t| {
@@ -790,15 +798,15 @@ async fn star(
 }
 
 async fn stars(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &StarsArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(globals);
     let repos: Vec<Repository> = match args.user.as_deref() {
         Some(u) if u != ME => {
             let q = query::UserListStarredQuery::default();
-            api.user().list_starred(u, &q).take(limit).try_collect().await?
+            window.drain(api.user().list_starred(u, &q)).await?
         }
         _ => {
             let q = query::UserCurrentListStarredQuery::default();
-            api.user().current_list_starred(&q).take(limit).try_collect().await?
+            window.drain(api.user().current_list_starred(&q)).await?
         }
     };
 
@@ -807,6 +815,7 @@ async fn stars(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &StarsArgs) 
         value: serde_json::to_value(&repos).map_err(encode_failed)?,
         count: repos.len(),
         total: None,
+        window,
         noun: "starred repositories",
     };
     emit::list(rt, globals, listing, |t| {
@@ -1091,6 +1100,7 @@ mod tests {
                 value: serde_json::to_value(&keys).unwrap(),
                 count: keys.len(),
                 total: None,
+                window: support::Window::ALL,
                 noun: "SSH keys",
             };
             let mut buf = Vec::new();

@@ -18,7 +18,6 @@ use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_model::{ActionVariable, CreateVariableOption, UpdateVariableOption};
-use futures::{StreamExt, TryStreamExt};
 
 use crate::cmd::secret::{Scope, ScopeArgs};
 use crate::cmd::support;
@@ -112,23 +111,19 @@ fn fields_for(cmd: &Cmd) -> Fields {
 
 async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(globals);
     let vars: Vec<ActionVariable> = match &scope {
         Scope::Repo(slug) => {
             let q = query::GetRepoVariablesListQuery::default();
-            api.repo()
-                .get_repo_variables_list(&slug.owner, &slug.name, &q)
-                .take(limit)
-                .try_collect()
-                .await?
+            window.drain(api.repo().get_repo_variables_list(&slug.owner, &slug.name, &q)).await?
         }
         Scope::Org(org) => {
             let q = query::GetOrgVariablesListQuery::default();
-            api.org().get_org_variables_list(org, &q).take(limit).try_collect().await?
+            window.drain(api.org().get_org_variables_list(org, &q)).await?
         }
         Scope::User => {
             let q = query::GetUserVariablesListQuery::default();
-            api.user().get_user_variables_list(&q).take(limit).try_collect().await?
+            window.drain(api.user().get_user_variables_list(&q)).await?
         }
     };
 
@@ -137,6 +132,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         value: serde_json::to_value(&vars).map_err(encode_failed)?,
         count: vars.len(),
         total: None,
+        window,
         noun: "variables",
     };
     emit::list(rt, globals, listing, |t| {
@@ -426,6 +422,7 @@ mod tests {
                 value: serde_json::to_value(&vars).unwrap(),
                 count: vars.len(),
                 total: None,
+                window: support::Window::ALL,
                 noun: "variables",
             };
             let mut buf = Vec::new();

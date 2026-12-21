@@ -86,10 +86,6 @@ pub struct TagArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct ListArgs {
-    /// Maximum number of releases (also settable as --limit)
-    #[arg(short = 'L', value_name = "N")]
-    pub limit: Option<usize>,
-
     /// Only drafts, or only published releases
     #[arg(long, value_name = "BOOL")]
     pub draft: Option<bool>,
@@ -312,7 +308,7 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     if let Some(v) = a.prerelease {
         query = query.with_pre_release(v);
     }
-    let window = support::Window::new(a.limit, globals);
+    let window = support::Window::new(globals);
     let mut stream =
         std::pin::pin!(window.apply(cx.api.repo().list_releases(cx.owner()?, cx.name()?, &query)));
 

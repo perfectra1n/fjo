@@ -190,7 +190,8 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
         )));
     }
 
-    let rows = rows(&config, host.as_deref());
+    let mut rows = rows(&config, host.as_deref());
+    support::Window::whole(globals).apply_vec(&mut rows);
     let mut out = support::writer(globals)?;
     if machine.is_explicit() {
         let payload = Value::Array(

@@ -248,7 +248,10 @@ fn find_cycle(start: &str, table: &BTreeMap<String, String>) -> Option<Vec<Strin
 fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     let Some(machine) = Triad::for_local_table(globals, FIELDS)? else { return Ok(()) };
     let config = Config::load(common::env())?;
-    let aliases = config.aliases();
+    let mut aliases: Vec<_> = config.aliases().into_iter().collect();
+    let window = support::Window::whole(globals);
+    let total = aliases.len() as u64;
+    window.apply_vec(&mut aliases);
     let term = Term::detect();
     let mut out = support::writer(globals)?;
 
@@ -269,7 +272,11 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     if aliases.is_empty() {
         support::note(
             &term,
-            "no aliases configured. Add one with `fjo alias set <name> '<command>'`.",
+            &window.empty_note(
+                Some(total),
+                "no aliases configured. Add one with `fjo alias set <name> '<command>'`."
+                    .to_owned(),
+            ),
         );
     }
     let mut table = Table::new(&term);

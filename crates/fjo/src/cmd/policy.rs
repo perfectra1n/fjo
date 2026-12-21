@@ -287,21 +287,66 @@ impl Effect {
 /// Leaves that honour `--page`. Anything else refuses it, because a list that ignored it would
 /// print page 1 and let a script believe it had page 3.
 pub const PAGED: &[&str] = &[
+    "admin adopt list",
+    "admin cron list",
+    "admin email search",
+    "admin org list",
     "admin quota group list",
     "admin quota group users",
     "admin quota rule list",
+    "admin repo list",
+    "admin runner list",
+    "admin user list",
+    "alias list",
     "block list",
+    "config list",
+    "deploy-key list",
+    "git-hook list",
+    "issue depends list",
     "issue list",
     "label list",
     "milestone issues",
     "milestone list",
+    "mirror list",
+    "notification list",
     "org list",
     "org member list",
+    "package files",
+    "package list",
+    "pr files",
+    "pr list",
     "project list",
     "quota groups list",
     "quota groups users",
     "quota rules list",
+    "reaction list",
     "release list",
+    "repo list",
+    "run artifacts",
+    "run jobs",
+    "run list",
+    "run runners",
+    "search issues",
+    "search prs",
+    "search repos",
+    "search topics",
+    "search users",
+    "secret list",
+    "team list",
+    "team member list",
+    "team repo list",
+    "times list",
+    "topic list",
+    "user gpg-key list",
+    "user list",
+    "user ssh-key list",
+    "user stars",
+    "user token list",
+    "variable list",
+    "webhook list",
+    "wiki list",
+    "wiki revisions",
+    "workflow list",
 ];
 
 /// Refuse what `globals` asks of `leaf` that it cannot do. Called once, before the command runs.
@@ -333,7 +378,7 @@ pub fn check(leaf: &str, matches: &ArgMatches, globals: &GlobalOpts) -> Result<(
     }
     if globals.page.is_some() && !PAGED.contains(&leaf) {
         return Err(usage(format!(
-            "`fjo {leaf}` does not take --page; use --limit to choose how many items to show"
+            "`fjo {leaf}` does not take --page: only a command that prints a list has pages"
         )));
     }
     Ok(())

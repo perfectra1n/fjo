@@ -358,6 +358,7 @@ fn listing<'a>(selected: &[&ActionRun]) -> Result<Listing<'a>> {
         value: support::to_value(selected)?,
         count: selected.len(),
         total: None,
+        window: support::Window::ALL,
         noun: "runs",
     })
 }

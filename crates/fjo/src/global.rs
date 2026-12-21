@@ -555,7 +555,7 @@ pub fn args(taken: &BTreeSet<String>) -> Vec<Arg> {
             .value_parser(value_parser!(u64).range(1..))
             .help("Stop after N items in total, across all pages"),
         "limit",
-        None,
+        Some('L'),
         taken,
     ));
 

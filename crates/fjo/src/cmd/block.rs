@@ -134,7 +134,7 @@ async fn list(
 ) -> Result<()> {
     use futures::StreamExt;
 
-    let window = Window::new(None, globals);
+    let window = Window::new(globals);
     let user_query = UserListBlockedUsersQuery::default();
     let org_query = OrgListBlockedUsersQuery::default();
     let user_api = api.user();
@@ -163,10 +163,6 @@ async fn list(
             .await
         }
     };
-    if blocked.is_empty() {
-        support::note(emit.term(), &window.empty_note(total, "no blocked accounts".to_owned()));
-        return Ok(());
-    }
 
     // `buffered`, never `buffer_unordered`: the rows are consumed positionally just below, so the
     // printed order is the order the server listed the blocklist in. `buffer_unordered` would hand
@@ -177,7 +173,7 @@ async fn list(
         .buffered(LOOKUPS_AT_ONCE)
         .collect()
         .await;
-    emit.many(&blocked, total, "blocked accounts", |table, _| {
+    emit.many(&blocked, total, window, "blocked accounts", |table, _| {
         table.headers(["USER", "SINCE"]);
         for (login, since) in &rows {
             table.row([login.clone(), since.clone()]);

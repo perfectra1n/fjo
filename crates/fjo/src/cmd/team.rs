@@ -282,22 +282,25 @@ pub(crate) async fn names(api: &Api, org: &str) -> Result<Vec<String>> {
 // ------------------------------------------------------------------------------------- list
 
 async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(globals);
     // `teamSearch` is the only way to filter server-side, and it wraps its results in an envelope;
     // the plain listing is used otherwise so that no query means no envelope to unwrap.
     let teams: Vec<Team> = match &args.query {
         Some(q) => {
-            let query = query::TeamSearchQuery {
-                q: Some(q.clone()),
-                include_desc: Some(true),
-                limit: Some(i32::try_from(limit).unwrap_or(i32::MAX)),
-                ..Default::default()
+            let search = async |page, limit| {
+                let query = query::TeamSearchQuery {
+                    q: Some(q.clone()),
+                    include_desc: Some(true),
+                    page: Some(page),
+                    limit,
+                };
+                Ok((api.team().search(&args.org, &query).await?.data, None))
             };
-            api.team().search(&args.org, &query).await?.data
+            window.pages(api.client(), search).await?.0
         }
         None => {
             let q = query::OrgListTeamsQuery::default();
-            api.org().list_teams(&args.org, &q).take(limit).try_collect().await?
+            window.drain(api.org().list_teams(&args.org, &q)).await?
         }
     };
 
@@ -306,6 +309,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         value: serde_json::to_value(&teams).map_err(encode_failed)?,
         count: teams.len(),
         total: None,
+        window,
         noun: "teams",
     };
     emit::list(rt, globals, listing, |t| {
@@ -497,19 +501,16 @@ async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {
 
 async fn member_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamArgs) -> Result<()> {
     let team = resolve(api, &args.org, &args.team).await?;
+    let window = support::Window::new(globals);
     let q = query::OrgListTeamMembersQuery::default();
-    let members: Vec<User> = api
-        .org()
-        .list_team_members(team.id.get(), &q)
-        .take(support::limit(None, globals))
-        .try_collect()
-        .await?;
+    let members: Vec<User> = window.drain(api.org().list_team_members(team.id.get(), &q)).await?;
 
     let listing = Listing {
         fields: Fields::Op("orgListTeamMembers"),
         value: serde_json::to_value(&members).map_err(encode_failed)?,
         count: members.len(),
         total: None,
+        window,
         noun: "members",
     };
     emit::list(rt, globals, listing, |t| {
@@ -536,19 +537,17 @@ async fn member_change(rt: &Runtime, api: &Api, args: &MemberArgs, add: bool) ->
 
 async fn repo_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamArgs) -> Result<()> {
     let team = resolve(api, &args.org, &args.team).await?;
+    let window = support::Window::new(globals);
     let q = query::OrgListTeamReposQuery::default();
-    let repos: Vec<forgejo_model::Repository> = api
-        .org()
-        .list_team_repos(team.id.get(), &q)
-        .take(support::limit(None, globals))
-        .try_collect()
-        .await?;
+    let repos: Vec<forgejo_model::Repository> =
+        window.drain(api.org().list_team_repos(team.id.get(), &q)).await?;
 
     let listing = Listing {
         fields: Fields::Op("orgListTeamRepos"),
         value: serde_json::to_value(&repos).map_err(encode_failed)?,
         count: repos.len(),
         total: None,
+        window,
         noun: "repositories",
     };
     emit::list(rt, globals, listing, |t| {
@@ -865,6 +864,7 @@ mod tests {
                 value: serde_json::to_value(&teams).unwrap(),
                 count: teams.len(),
                 total: None,
+                window: support::Window::ALL,
                 noun: "teams",
             };
             let mut buf = Vec::new();

@@ -157,10 +157,6 @@ pub struct ListArgs {
     #[arg(short = 'm', long, value_name = "TITLE")]
     pub milestone: Option<String>,
 
-    /// Maximum number of issues (also settable as --limit)
-    #[arg(short = 'L', value_name = "N")]
-    pub limit: Option<usize>,
-
     /// Search issue titles and bodies
     #[arg(short = 'S', long, value_name = "QUERY")]
     pub search: Option<String>,
