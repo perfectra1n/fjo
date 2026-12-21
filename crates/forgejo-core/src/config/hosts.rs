@@ -47,8 +47,11 @@ use crate::types::Scope;
 ///   and retaining the credentials would risk them turning up in an error message;
 /// * the authority is lowercased (DNS is case-insensitive) but the subpath is **not**
 ///   (URL paths are case-sensitive);
-/// * ports 80 and 443 are dropped, since `host:443` and `host` are the same instance, while
-///   `host:3000` is a different one and must be kept;
+/// * the default port of the scheme is dropped, since `https://host:443` and `https://host` are
+///   the same instance, while `host:3000` is a different one, and so is `https://host:80`. With
+///   no scheme the one fjo would use is assumed;
+/// * a `.` or `..` path segment is refused: what it names depends on who resolves it, and a
+///   token must not follow that;
 /// * a trailing `api/v1` is dropped, because pasting the API base URL into
 ///   `fjo auth login --host` is the single most common way to get this wrong.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -63,7 +66,10 @@ impl HostKey {
             Error::new(ErrorKind::Usage(format!("{input:?} is not a usable host: {why}")))
         };
 
-        let rest = t.split_once("://").map_or(t, |(_scheme, r)| r);
+        let (scheme, rest) = match t.split_once("://") {
+            Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), rest),
+            None => (None, t),
+        };
         let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
         // Userinfo ends at the last '@' of the authority; a password may contain ':' but
         // not an unescaped '@', so `rsplit_once` is the safe split.
@@ -82,15 +88,18 @@ impl HostKey {
             return Err(bad("contains a space"));
         }
 
-        let mut segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let mut segments = split_segments(path);
+        if segments.iter().any(|s| is_dot_segment(s)) {
+            return Err(bad("its path has a `.` or `..` segment"));
+        }
         if segments.len() >= 2 && segments[segments.len() - 2..] == ["api", "v1"] {
             segments.truncate(segments.len() - 2);
         }
 
         let mut out = String::from(host);
+        let scheme = scheme.as_deref().unwrap_or_else(|| assumed_scheme(host, port));
         if let Some(p) = port
-            && p != 80
-            && p != 443
+            && default_port(scheme) != Some(p)
         {
             out.push(':');
             out.push_str(&p.to_string());
@@ -153,10 +162,39 @@ impl Serialize for HostKey {
 
 impl<'de> Deserialize<'de> for HostKey {
     /// Normalizes on the way in, so a hand-edited `hosts.toml` with
-    /// `name = "https://Git.Example.Org/"` still matches a remote URL.
+    /// `name = "https://Git.Example.Org/"` still matches a remote URL. What depends on the
+    /// scheme is settled by [`HostsFile::settle_ports`], which has the entry's `url` to go by.
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        Self::parse(&s).map_err(D::Error::custom)
+        let key = Self::parse(&s).map_err(D::Error::custom)?;
+        // As written: `host:443` is the default port or not depending on the scheme.
+        let port = match (s.contains("://"), key.port()) {
+            (false, None) => written_port(&s),
+            _ => None,
+        };
+        Ok(match port {
+            Some(port) => {
+                let subpath = key.0.strip_prefix(key.authority()).unwrap_or_default();
+                Self(format!("{}:{port}{subpath}", key.authority()))
+            }
+            None => key,
+        })
+    }
+}
+
+/// The port `HOST` in a scheme-less `[user@]HOST[/subpath]` spells out, default or not.
+fn written_port(input: &str) -> Option<u16> {
+    let authority = input.trim().split('/').next()?;
+    let authority = authority.rsplit_once('@').map_or(authority, |(_creds, a)| a);
+    split_port(authority).ok()?.1
+}
+
+/// The port `scheme` implies when a URL names none.
+pub(crate) fn default_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
     }
 }
 
@@ -316,7 +354,7 @@ impl HostEntry {
     /// `localhost:3000`, `https://example.org/forgejo`.
     pub fn from_input(input: &str) -> Result<Self> {
         let name = HostKey::parse(input)?;
-        let scheme = scheme_for(input, &name);
+        let scheme = scheme_for(input)?;
         let url = format!("{scheme}://{name}");
         Ok(Self {
             name,
@@ -348,19 +386,24 @@ impl HostEntry {
     }
 }
 
-/// Picks a scheme when the input did not carry one.
+/// The scheme of `input`, or the assumed one when it carries none.
+fn scheme_for(input: &str) -> Result<&'static str> {
+    let key = HostKey::parse(input)?;
+    Ok(match input.trim().split_once("://") {
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("http") => "http",
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("https") => "https",
+        Some(_) | None => assumed_scheme(key.host(), written_port(input)),
+    })
+}
+
+/// The scheme of a host given without one.
 ///
-/// `https` everywhere except loopback, where a bare `localhost:3000` is overwhelmingly a
-/// development or test instance served over plain HTTP; guessing `https` there produces a
-/// TLS handshake error that reads like a broken server.
-fn scheme_for(input: &str, key: &HostKey) -> &'static str {
-    if let Some((scheme, _)) = input.trim().split_once("://")
-        && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-    {
-        return if scheme.eq_ignore_ascii_case("http") { "http" } else { "https" };
-    }
-    match key.host() {
-        "localhost" | "127.0.0.1" | "[::1]" => "http",
+/// `https` everywhere except port 80, which is HTTP's own, and loopback, where a bare
+/// `localhost:3000` is overwhelmingly a development or test instance served over plain HTTP;
+/// guessing `https` there produces a TLS handshake error that reads like a broken server.
+fn assumed_scheme(host: &str, port: Option<u16>) -> &'static str {
+    match (host, port) {
+        ("localhost" | "127.0.0.1" | "[::1]", _) | (_, Some(80)) => "http",
         _ => "https",
     }
 }
@@ -373,6 +416,23 @@ struct HostsFile {
     active: Option<HostKey>,
     #[serde(default, skip_serializing_if = "none_kept", serialize_with = "kept_hosts")]
     hosts: Vec<HostEntry>,
+}
+
+impl HostsFile {
+    /// Drop a port that is the default one of the entry's own scheme, which only its `url` says:
+    /// `name = "host:443"` is `host` over https and another instance over http.
+    fn settle_ports(&mut self) {
+        for entry in &mut self.hosts {
+            let Some((scheme, _)) = entry.url.split_once("://") else { continue };
+            let Ok(settled) = HostKey::parse(&format!("{scheme}://{}", entry.name)) else {
+                continue;
+            };
+            if self.active.as_ref() == Some(&entry.name) {
+                self.active = Some(settled.clone());
+            }
+            entry.name = settled;
+        }
+    }
 }
 
 fn none_kept(hosts: &[HostEntry]) -> bool {
@@ -408,7 +468,7 @@ impl Hosts {
     /// is `fjo auth login`, which the [`ErrorKind::NoHostConfigured`] renderer prints.
     pub fn load_at(path: &Path) -> Result<Self> {
         let mut warnings = Vec::new();
-        let data = match std::fs::read_to_string(path) {
+        let mut data = match std::fs::read_to_string(path) {
             Ok(text) => {
                 if let Some(w) = permission_warning(path) {
                     warnings.push(w);
@@ -423,6 +483,7 @@ impl Hosts {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => HostsFile::default(),
             Err(e) => return Err(e.into()),
         };
+        data.settle_ports();
         Ok(Self { path: path.to_owned(), data, warnings, dirty: false })
     }
 
@@ -819,6 +880,11 @@ impl Hosts {
     }
 }
 
+/// Whether a path segment is `.` or `..`, spelled with `%2e` or not: URL parsers resolve both.
+pub fn is_dot_segment(segment: &str) -> bool {
+    matches!(segment.to_ascii_lowercase().replace("%2e", ".").as_str(), "." | "..")
+}
+
 /// Splits a URL path into non-empty segments.
 ///
 /// Dropping empty segments is what makes a trailing slash, a leading slash, and a doubled
@@ -835,6 +901,9 @@ pub fn split_segments(path: &str) -> Vec<&str> {
 /// requests to the wrong instance. Shared by [`Hosts::match_prefix`] and
 /// [`crate::context::remote_url::resolve`] so the two cannot drift — they differ only in how
 /// they filter candidates by authority, which is the SSH-port question, not this one.
+///
+/// A path with a `.` or `..` in it matches nothing: `forgejo/../other/o/r` starts with `forgejo`
+/// and is on the instance at `other`.
 pub fn longest_subpath_prefix<'a, I>(
     candidates: I,
     segments: &[&str],
@@ -842,6 +911,9 @@ pub fn longest_subpath_prefix<'a, I>(
 where
     I: IntoIterator<Item = &'a HostKey>,
 {
+    if segments.iter().any(|s| is_dot_segment(s)) {
+        return None;
+    }
     let mut best: Option<(&HostKey, usize)> = None;
     for key in candidates {
         let prefix = split_segments(key.subpath());
@@ -901,9 +973,16 @@ mod tests {
             ("HTTPS://Git.Example.ORG", "git.example.org"),
             // A non-default port is part of the identity.
             ("http://localhost:3000", "localhost:3000"),
-            // :443 and :80 are not.
+            // The default port of the scheme is not, and the other scheme's is.
             ("https://git.example.org:443", "git.example.org"),
             ("http://git.example.org:80", "git.example.org"),
+            ("https://git.example.org:80", "git.example.org:80"),
+            ("http://git.example.org:443", "git.example.org:443"),
+            // With no scheme, the one fjo would use decides.
+            ("git.example.org:443", "git.example.org"),
+            ("git.example.org:80", "git.example.org"),
+            ("localhost:80", "localhost"),
+            ("localhost:443", "localhost:443"),
             // Subpath installs: the prefix IS the identity.
             ("https://example.org/forgejo", "example.org/forgejo"),
             ("https://example.org/forgejo/", "example.org/forgejo"),
@@ -938,6 +1017,51 @@ mod tests {
         assert!(HostKey::parse("").is_err());
         assert!(HostKey::parse("host:notaport").is_err());
         assert!(HostKey::parse("host name").is_err());
+        for dots in ["h/..", "https://h/forgejo/../other", "h/./x", "h/%2e%2E/x"] {
+            assert!(HostKey::parse(dots).is_err(), "{dots}");
+        }
+    }
+
+    /// Bug this prevents: `https://host:80`, `http://host:443` and `host` being one entry, so a
+    /// token stored for one is sent to another, now or after `hosts.toml` is read back.
+    #[test]
+    fn a_port_that_is_not_the_schemes_default_survives_a_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let mut hosts = Hosts::empty_at(&path);
+        let urls = ["http://a.example:443", "https://a.example", "https://b.example:80"];
+        for url in urls {
+            let key = hosts.add_host(url).unwrap().name.clone();
+            hosts.add_login(&key, url, None, vec![], None).unwrap();
+        }
+        let active = HostKey::parse(urls[0]).unwrap();
+        hosts.set_active(&active).unwrap();
+        hosts.save().unwrap();
+        let read = Hosts::load_at(&path).unwrap();
+        for url in urls {
+            let entry = read.get(&HostKey::parse(url).unwrap()).unwrap();
+            assert_eq!(entry.url, url);
+            assert_eq!(entry.logins[0].user, url);
+        }
+        assert_eq!(read.resolve_host(None, &super::super::MapEnv::new()).unwrap(), active);
+
+        // By hand, with the default port written out: the same host as without it.
+        let by_hand = "active = \"h.example:443\"\n[[hosts]]\nname = \"h.example:443\"\n\
+                       url = \"https://h.example\"\n";
+        std::fs::write(&path, by_hand).unwrap();
+        let read = Hosts::load_at(&path).unwrap();
+        let host = read.resolve_host(None, &super::super::MapEnv::new()).unwrap();
+        assert_eq!(host.as_str(), "h.example");
+    }
+
+    #[test]
+    fn a_path_with_dot_segments_matches_no_host() {
+        let mut hosts = Hosts::empty_at(Path::new("/nonexistent/hosts.toml"));
+        hosts.add_host("https://example.org/forgejo").unwrap();
+        assert!(hosts.match_prefix("example.org", "forgejo/o/r").is_some());
+        for path in ["forgejo/../other/o/r", "forgejo/%2e%2e/other/o/r", "forgejo/./o/r"] {
+            assert!(hosts.match_prefix("example.org", path).is_none(), "{path}");
+        }
     }
 
     #[test]

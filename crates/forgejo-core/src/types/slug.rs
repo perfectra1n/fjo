@@ -84,10 +84,17 @@ impl FromStr for RepoRef {
         // A full URL: strip the scheme and any credentials, then treat the rest as
         // host/path. Credentials are dropped and never retained, so they cannot leak into
         // a log line or an error message.
-        let rest = if let Some((_scheme, r)) = t.split_once("://") {
-            r.split_once('@').map_or(r, |(_creds, after)| after)
-        } else {
-            t
+        let (scheme, rest) = match t.split_once("://") {
+            Some((scheme, r)) => {
+                (Some(scheme), r.split_once('@').map_or(r, |(_creds, after)| after))
+            }
+            None => (None, t),
+        };
+        // Once the scheme is gone nothing says whether its default port was one.
+        let host_of = |host: &str| match scheme {
+            Some(scheme) => crate::config::HostKey::parse(&format!("{scheme}://{host}"))
+                .map_or_else(|_| host.to_owned(), |key| key.to_string()),
+            None => host.to_owned(),
         };
 
         let parts: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
@@ -99,7 +106,7 @@ impl FromStr for RepoRef {
             // between is a subpath install (Forgejo's ROOT_URL may carry a path prefix)
             // and is not part of the slug.
             [host, .., owner, name] if !host.is_empty() => Ok(Self {
-                host: Some((*host).to_owned()),
+                host: Some(host_of(host)),
                 slug: RepoSlug::new(*owner, name.trim_end_matches(".git")),
             }),
             _ => Err(err("expected owner/name or host/owner/name")),
@@ -138,6 +145,18 @@ mod tests {
         let r: RepoRef = "https://example.org/forgejo/perf3ct/fjo".parse().unwrap();
         assert_eq!(r.host.as_deref(), Some("example.org"));
         assert_eq!(r.slug.to_string(), "perf3ct/fjo");
+    }
+
+    #[test]
+    fn a_urls_default_port_is_dropped() {
+        for (url, host) in [
+            ("http://git.example.org:80/o/r", "git.example.org"),
+            ("https://git.example.org:443/o/r", "git.example.org"),
+            ("https://git.example.org:80/o/r", "git.example.org:80"),
+        ] {
+            let r: RepoRef = url.parse().unwrap();
+            assert_eq!(r.host.as_deref(), Some(host), "{url}");
+        }
     }
 
     #[test]

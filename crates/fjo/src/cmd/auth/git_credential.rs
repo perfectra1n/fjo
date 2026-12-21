@@ -105,14 +105,22 @@ fn read_request(input: &mut dyn BufRead) -> Result<Request> {
     Ok(out)
 }
 
-/// Whether git will send what it is given the way fjo itself would send it to `url`.
+/// The instance git is asking about, in the form `hosts.toml` keeps one, with git's scheme: that
+/// is what says which port `host` means when it names none.
 ///
-/// A token stored for `https://host` is not for a `http://host` remote, which would put it on the
-/// wire in the clear, whichever store it came from. git always says the protocol; a request
-/// without one does not say how the answer would travel.
-fn same_scheme(url: &str, request: &Request) -> bool {
-    let scheme = url.split_once("://").map(|(scheme, _)| scheme);
-    request.get("protocol").is_some_and(|asked| Some(asked) == scheme)
+/// `None` when the request does not say how the answer would travel, which git always does.
+fn asked_for(request: &Request) -> Option<(&str, HostKey)> {
+    let protocol = request.get("protocol")?;
+    let host = request.get("host")?;
+    Some((protocol, HostKey::parse(&format!("{protocol}://{host}")).ok()?))
+}
+
+/// Whether git will send what it is given where fjo itself would send it: `url`'s scheme, host and
+/// port. A token stored for `https://host` is not for a `http://host` remote, which would put it
+/// on the wire in the clear, nor for whatever answers on another port.
+fn same_origin(url: &str, protocol: &str, asked: &HostKey) -> bool {
+    url.split_once("://").is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case(protocol))
+        && HostKey::parse(url).is_ok_and(|key| key.authority() == asked.authority())
 }
 
 /// The credential for the host git is asking about, or `None`.
@@ -138,7 +146,7 @@ fn same_scheme(url: &str, request: &Request) -> bool {
 /// answered — it may have minutes left — and the failure goes to stderr, where the user sees why
 /// a push is about to be refused.
 fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Credential)> {
-    let host = request.get("host")?;
+    let (protocol, asked) = asked_for(request)?;
     let path = request.get("path").unwrap_or("");
     let mut setup = Setup::load().ok()?;
     // First, because it is what makes a host only the environment names a known one. git asks
@@ -146,15 +154,9 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     // for the host the environment itself names, and not for the active host in `hosts.toml`.
     let env_host = crate::runtime::environment_host(&mut setup.hosts, common::env());
 
-    let key = match setup.hosts.match_prefix(host, path) {
-        Some((entry, _)) => entry.name.clone(),
-        None => {
-            let parsed = HostKey::parse(host).ok()?;
-            setup.hosts.get(&parsed).map(|e| e.name.clone())?
-        }
-    };
-    let url = setup.hosts.get(&key).map(|e| e.url.clone())?;
-    if !same_scheme(&url, request) {
+    let (entry, _) = setup.hosts.match_prefix(asked.authority(), path)?;
+    let (key, url) = (entry.name.clone(), entry.url.clone());
+    if !same_origin(&url, protocol, &asked) {
         return None;
     }
 

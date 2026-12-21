@@ -59,10 +59,9 @@ impl RemoteUrl {
     /// The host identity: `host[:port]`, with the port kept only when it distinguishes one
     /// instance from another — that is, for HTTP(S) on a non-default port.
     pub fn authority(&self) -> String {
+        let default = self.scheme.as_deref().and_then(hosts::default_port);
         match self.port {
-            Some(p) if !self.is_ssh_like() && p != 80 && p != 443 => {
-                format!("{}:{p}", self.host)
-            }
+            Some(p) if !self.is_ssh_like() && default != Some(p) => format!("{}:{p}", self.host),
             _ => self.host.clone(),
         }
     }

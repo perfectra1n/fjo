@@ -452,6 +452,52 @@ fn auth_status_reports_the_environments_host() {
     }
 }
 
+/// Bug this prevents: a token stored for `https://host` handed to git for an `http://` remote, for
+/// another port, or for a path that only looks like the instance's:
+/// three ways of getting git to send it somewhere fjo never would.
+#[test]
+fn a_stored_token_is_for_its_own_scheme_port_and_path() {
+    let dir = tmp();
+    let host = |name: &str, url: &str, token: &str| {
+        format!(
+            "[[hosts]]\nname = \"{name}\"\nurl = \"{url}\"\nactive_login = \"me\"\n\
+             [[hosts.logins]]\nuser = \"me\"\ntoken = \"{token}\"\n"
+        )
+    };
+    let hosts = host("tls.test", "https://tls.test", "tls-t")
+        + &host("plain.test", "http://plain.test", "plain-t")
+        + &host("sub.test/forgejo", "https://sub.test/forgejo", "sub-t");
+    std::fs::write(dir.path().join("hosts.toml"), hosts).expect("write hosts.toml");
+    let answer = |request: &str| {
+        let out = cmd(dir.path())
+            .env("FJO_CREDENTIAL_STORE", "file")
+            .args(["auth", "git-credential", "get"])
+            .write_stdin(format!("{request}\n\n"))
+            .output()
+            .expect("runs");
+        assert!(out.status.success(), "a helper never fails");
+        let said = String::from_utf8(out.stdout).expect("UTF-8");
+        said.lines().find_map(|l| l.strip_prefix("password=")).map(str::to_owned)
+    };
+    for (request, token) in [
+        ("protocol=https\nhost=tls.test", Some("tls-t")),
+        ("protocol=https\nhost=tls.test:443", Some("tls-t")),
+        ("protocol=https\nhost=tls.test:80", None),
+        ("protocol=http\nhost=tls.test", None),
+        ("protocol=http\nhost=tls.test:443", None),
+        ("host=tls.test", None),
+        ("protocol=http\nhost=plain.test:80", Some("plain-t")),
+        ("protocol=http\nhost=plain.test:443", None),
+        ("protocol=https\nhost=plain.test", None),
+        ("protocol=https\nhost=sub.test\npath=forgejo/o/r.git", Some("sub-t")),
+        ("protocol=https\nhost=sub.test\npath=forgejo/../other/o/r.git", None),
+        ("protocol=https\nhost=sub.test\npath=forgejo/%2E%2e/other/o/r.git", None),
+        ("protocol=https\nhost=sub.test\npath=other/o/r.git", None),
+    ] {
+        assert_eq!(answer(request).as_deref(), token, "{request}");
+    }
+}
+
 /// Bug this prevents: a typo in `FJ_FALLBACK_HOST` silently leaving no host at all.
 #[test]
 fn an_invalid_fallback_host_is_warned_about_and_skipped() {
