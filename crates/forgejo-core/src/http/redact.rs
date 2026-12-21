@@ -7,8 +7,8 @@
 //!
 //! Three things carry credentials, and all three are handled: the `Authorization`, `Sudo`, and
 //! `X-FORGEJO-OTP` headers; the `?token=` / `?access_token=` query parameters that Forgejo
-//! still accepts for compatibility; and `https://user:pass@host` credentials embedded in a
-//! URL. `Sudo` is included even though it is a username rather than a secret — it names a
+//! still accepts for compatibility; and `https://user:pass@host` (or `https://TOKEN@host`)
+//! credentials embedded in a URL. `Sudo` is included even though it is a username rather than a secret — it names a
 //! third party the operator impersonated, which does not belong in a pasted log either.
 
 use std::borrow::Cow;
@@ -47,6 +47,271 @@ pub const SENSITIVE_QUERY: &[&str] = &[
     "client_secret",
     "code_verifier",
 ];
+
+/// Words that mark a JSON or form key as holding a secret, matched case-insensitively as
+/// substrings: `password`, `new_password`, `authorization_header`, `client_secret`, …
+///
+/// A bare `key` is deliberately absent: an SSH or GPG *public* key is not a secret, and masking
+/// it would make the preview of `fjo user ssh-key add` useless.
+///
+/// The list follows Forgejo's own form and API field names: the account form's `old_password`,
+/// `password` and `retype`; the two-factor forms' `passcode` and scratch `token`; OAuth's
+/// `client_secret`, `code_verifier` and `refresh_token`; an authentication source's
+/// `bind_password` and `oauth2_secret`; a webhook's `authorization_header`.
+pub const SENSITIVE_BODY_WORDS: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "passcode",
+    "retype",
+    "secret",
+    "token",
+    "credential",
+    "private_key",
+    "api_key",
+    "apikey",
+    "authorization",
+    "code_verifier",
+    "recovery_code",
+    "scratch",
+];
+
+/// Words too short to match as substrings (`otp` is in `footprint`), so matched only as a whole
+/// segment of a key split on `_`, `-` and `.`: `otp`, `totp_code`, `X-Forgejo-OTP`.
+pub const SENSITIVE_BODY_SEGMENTS: &[&str] = &["otp", "totp"];
+
+/// Whether a request-body key holds a secret. See [`SENSITIVE_BODY_WORDS`] and
+/// [`SENSITIVE_BODY_SEGMENTS`].
+pub fn is_sensitive_body_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    SENSITIVE_BODY_WORDS.iter().any(|w| key.contains(w))
+        || key.split(['_', '-', '.']).any(|segment| SENSITIVE_BODY_SEGMENTS.contains(&segment))
+}
+
+/// Where a request body is going: what [`body_value`] needs beyond a key and a value.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BodyContext<'a> {
+    /// The host (and port) the request is sent to. A URL in the body pointing there is the
+    /// instance's own and is shown whole; see [`body_value`].
+    instance: Option<&'a str>,
+    /// An Actions secret, whose payload sits under the innocuous key `data`.
+    data_is_secret: bool,
+}
+
+impl<'a> BodyContext<'a> {
+    /// For a body sent to `request_url`. An Actions secret is recognised from the URL, so no
+    /// caller has to remember to say so (see [`is_actions_secret_route`]).
+    pub fn for_request(request_url: &'a str) -> Self {
+        Self {
+            instance: authority(request_url),
+            data_is_secret: is_actions_secret_route(request_url),
+        }
+    }
+}
+
+impl BodyContext<'_> {
+    /// `key` as the masking rule should read it: an Actions secret's payload sits under the
+    /// innocuous key `data`, in the API's JSON and in the web form alike.
+    fn key<'k>(&self, key: &'k str) -> &'k str {
+        if self.data_is_secret && key == "data" { "secret" } else { key }
+    }
+}
+
+/// Whether a URL or path addresses Actions secrets: path segments `actions` and `secrets`
+/// adjacent, anywhere in the path. By segment rather than by substring, so the API's
+/// `…/actions/secrets/NAME` and the web form's `…/settings/actions/secrets` (no trailing slash,
+/// perhaps a query) are both caught, and `…/actions/secrets-backup` is not.
+pub fn is_actions_secret_route(url: &str) -> bool {
+    let after_authority = match url.find("://") {
+        Some(i) => {
+            let rest = &url[i + 3..];
+            rest.find('/').map_or("", |j| &rest[j..])
+        }
+        None => url,
+    };
+    let path = after_authority.split(['?', '#']).next().unwrap_or("");
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    segments.windows(2).any(|w| w[0] == "actions" && w[1] == "secrets")
+}
+
+/// The one rule for a value in a request body, whatever the encoding:
+///
+/// 1. masked whole when its key looks like a secret (see [`is_sensitive_body_key`]);
+/// 2. when its key names a URL (`url`, `target_url`, a webhook's `config.url`, …) and the URL
+///    points anywhere but the instance the request goes to, its path and query are masked and
+///    only `scheme://host` is kept. A webhook receiver's URL *is* its credential — Slack's
+///    `hooks.slack.com/services/T…/B…/<secret>`, Discord's `/api/webhooks/<id>/<token>`, Teams',
+///    Matrix's `?access_token=` — and no list of receivers stays complete, so the rule is about
+///    where the URL points rather than whose service it is. The instance's own URLs are exempt
+///    because their paths are repositories and users, which the reader needs to check;
+/// 3. otherwise any credential shaped like a URL is redacted (`clone_addr=https://bob:tok@…`).
+///
+/// [`json_body`] applies it at every depth of a JSON document; [`body_pairs`] to form fields,
+/// whether `application/x-www-form-urlencoded` or multipart.
+pub fn body_value(cx: BodyContext<'_>, key: &str, value: &str) -> String {
+    let key = cx.key(key);
+    if is_sensitive_body_key(key) && !value.is_empty() {
+        return MASK.to_owned();
+    }
+    if key.to_ascii_lowercase().ends_with("url")
+        && let Some(masked) = foreign_url_path_masked(cx.instance, value)
+    {
+        return masked;
+    }
+    url_or_urls_in(value).into_owned()
+}
+
+/// Whether `s` is one URL and nothing else: `scheme://…` with no whitespace. A body value that
+/// is one (`clone_addr`) is redacted as a URL; anything else (an issue comment) only has the
+/// URLs inside it redacted, each on its own ([`urls_in_text`]) — handing prose to [`url`] would
+/// read `https://example.com or email bob@example.com` as having `example.com or email bob`
+/// for its userinfo.
+pub fn is_single_url(s: &str) -> bool {
+    let Some((scheme, rest)) = s.split_once("://") else { return false };
+    !scheme.is_empty()
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        && !rest.is_empty()
+        && !s.chars().any(char::is_whitespace)
+}
+
+fn url_or_urls_in(s: &str) -> Cow<'_, str> {
+    if is_single_url(s) { url(s) } else { urls_in_text(s) }
+}
+
+/// Redact every `scheme://` URL embedded in free text, leaving the rest byte-for-byte alone.
+///
+/// scp-like remotes (`git@host:owner/repo.git`) are deliberately not touched: that syntax has
+/// no place to put a password, so there is nothing to hide and rewriting it would only corrupt
+/// a message.
+pub fn urls_in_text(s: &str) -> Cow<'_, str> {
+    if !s.contains("://") {
+        return Cow::Borrowed(s);
+    }
+
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0usize;
+    let mut rewrote = false;
+
+    while let Some(rel) = s[cursor..].find("://") {
+        let sep = cursor + rel;
+        // Bounded by `cursor`: two URLs can abut with no delimiter between them, and the second
+        // token's start must not rewind into text already emitted.
+        let start = token_start(s, cursor, sep);
+        let end = token_end(s, sep);
+        out.push_str(&s[cursor..start]);
+        let token = &s[start..end];
+        match url(token) {
+            Cow::Borrowed(t) => out.push_str(t),
+            Cow::Owned(t) => {
+                out.push_str(&t);
+                rewrote = true;
+            }
+        }
+        cursor = end;
+    }
+    out.push_str(&s[cursor..]);
+
+    if rewrote { Cow::Owned(out) } else { Cow::Borrowed(s) }
+}
+
+/// Where the token containing a `://` at `at` starts: the character after the nearest left
+/// delimiter before `at`, or `floor` (where the text not yet emitted begins).
+///
+/// Scans backward from `at` and stops at the first delimiter, never past `floor`. Each call
+/// covers only text after the previous token, so [`urls_in_text`] visits every character a
+/// bounded number of times: linear in the body, however many links it holds. (Scanning forward
+/// from the start, as this once did, was quadratic in a comment full of links.)
+fn token_start(s: &str, floor: usize, at: usize) -> usize {
+    s[floor..at]
+        .char_indices()
+        .rev()
+        .find(|(_, c)| is_left_delim(*c))
+        .map_or(floor, |(i, c)| floor + i + c.len_utf8())
+}
+
+/// Where that token ends.
+fn token_end(s: &str, at: usize) -> usize {
+    s[at..].char_indices().find(|(_, c)| is_right_delim(*c)).map_or(s.len(), |(i, _)| at + i)
+}
+
+fn is_left_delim(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '(' | '[' | '=')
+}
+
+fn is_right_delim(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\'' | '"' | '>' | ')' | ']')
+}
+
+/// `scheme://host/<redacted>` for an http(s) URL with a path or query that points somewhere other
+/// than `instance`; `None` for anything else (not a URL, the instance's own, nothing to hide).
+fn foreign_url_path_masked(instance: Option<&str>, value: &str) -> Option<String> {
+    let lower = value.to_ascii_lowercase();
+    if !is_single_url(value) || !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return None;
+    }
+    let host = authority(value)?;
+    if instance.is_some_and(|i| i.eq_ignore_ascii_case(host)) {
+        return None;
+    }
+    let scheme_end = value.find("://")? + 3;
+    let after_authority = &value[scheme_end..];
+    let rest = after_authority.find(['/', '?', '#']).map_or("", |i| &after_authority[i..]);
+    if rest.is_empty() || rest == "/" {
+        return None;
+    }
+    Some(format!("{}{host}/{MASK}", &value[..scheme_end]))
+}
+
+/// The `host[:port]` of a URL, without any userinfo.
+fn authority(u: &str) -> Option<&str> {
+    let start = u.find("://")? + 3;
+    let rest = &u[start..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let auth = &rest[..end];
+    let host = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
+    (!host.is_empty()).then_some(host)
+}
+
+/// [`body_value`] over a body's `(key, value)` fields.
+pub fn body_pairs<'a>(
+    cx: BodyContext<'_>,
+    pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<(String, String)> {
+    pairs.into_iter().map(|(k, v)| (k.to_owned(), body_value(cx, k, v))).collect()
+}
+
+/// [`body_value`] at every depth of a JSON request body, in place.
+///
+/// A boolean, a null and an empty string are left alone: `must_change_password: true` is a
+/// setting, not a secret, and masking it would hide the one thing the reader wanted to check.
+pub fn json_body(cx: BodyContext<'_>, value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                let key = cx.key(key);
+                match item {
+                    Value::String(s) => *s = body_value(cx, key, s),
+                    // A non-string under a secret key (a number PIN, a nested credential object)
+                    // is a secret too; a boolean or null is a setting, not a secret.
+                    Value::Number(_) | Value::Array(_) | Value::Object(_)
+                        if is_sensitive_body_key(key) =>
+                    {
+                        *item = Value::String(MASK.to_owned());
+                    }
+                    other => json_body(cx, other),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| json_body(cx, v)),
+        Value::String(s) => {
+            if let Cow::Owned(scrubbed) = url_or_urls_in(s) {
+                *s = scrubbed;
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
 
 pub fn is_sensitive_header(name: &str) -> bool {
     SENSITIVE_HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name))
@@ -115,18 +380,17 @@ pub fn url(u: &str) -> Cow<'_, str> {
     };
 
     match userinfo_span(before_query) {
-        // Keep the username, drop the password: the username is useful context and the
-        // password is not.
+        // The whole userinfo, not just a password after a `:`: `https://TOKEN@host` is how a
+        // token is commonly embedded, and from the string alone a user name cannot be told
+        // from a token. The one exception is ssh, where the user part is a login name (`git`)
+        // and never a credential, and hiding it would make a remote unrecognisable.
         Some((start, end)) => {
             out.push_str(&before_query[..start]);
             let userinfo = &before_query[start..end];
-            match userinfo.split_once(':') {
-                Some((user, _)) => {
-                    out.push_str(user);
-                    out.push(':');
-                    out.push_str(MASK);
-                }
-                None => out.push_str(userinfo),
+            if is_ssh(before_query) && !userinfo.contains(':') {
+                out.push_str(userinfo);
+            } else {
+                out.push_str(MASK);
             }
             out.push_str(&before_query[end..]);
         }
@@ -152,6 +416,13 @@ pub fn url(u: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+fn is_ssh(u: &str) -> bool {
+    let lower = u.to_ascii_lowercase();
+    lower.starts_with("ssh://")
+        || lower.starts_with("git+ssh://")
+        || lower.starts_with("ssh+git://")
+}
+
 fn param_name(pair: &str) -> &str {
     pair.split_once('=').map_or(pair, |(n, _)| n)
 }
@@ -163,7 +434,8 @@ fn param_name(pair: &str) -> &str {
 fn userinfo_span(u: &str) -> Option<(usize, usize)> {
     let scheme_end = u.find("://").map(|i| i + 3)?;
     let rest = &u[scheme_end..];
-    let authority_end = rest.find('/').unwrap_or(rest.len());
+    // The authority ends at the path — or at whitespace, past which nothing is the URL's.
+    let authority_end = rest.find(|c: char| c == '/' || c.is_whitespace()).unwrap_or(rest.len());
     let at = rest[..authority_end].find('@')?;
     Some((scheme_end, scheme_end + at))
 }
@@ -181,8 +453,8 @@ pub fn text<'a>(s: &'a str, secrets: &[&str]) -> Cow<'a, str> {
             out = Cow::Owned(out.replace(secret, MASK));
         }
     }
-    // A URL inside the message may still carry `?token=`.
-    match url(&out) {
+    // A URL inside the message may still carry `?token=` or a password, each found on its own.
+    match urls_in_text(&out) {
         Cow::Borrowed(_) => out,
         Cow::Owned(scrubbed) => Cow::Owned(scrubbed),
     }
@@ -191,6 +463,119 @@ pub fn text<'a>(s: &'a str, secrets: &[&str]) -> Cow<'a, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: an issue body pasted full of links taking quadratic time to scrub,
+    /// because each URL's start was found by scanning from the beginning of the text. A body of
+    /// twenty thousand links is scrubbed well inside a generous bound, and correctly.
+    #[test]
+    fn scrubbing_a_body_full_of_links_is_linear() {
+        let link = "see https://bob:tok@h/o/r.git and ";
+        let body = link.repeat(20_000);
+        let started = std::time::Instant::now();
+        let out = urls_in_text(&body);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(!out.contains("tok@"));
+        assert_eq!(out.matches("https://<redacted>@h/o/r.git").count(), 20_000);
+        // Separated by any delimiter, adjacent URLs are separate tokens.
+        assert_eq!(
+            urls_in_text("(https://a:x@h/1)(https://b:y@h/2)"),
+            "(https://<redacted>@h/1)(https://<redacted>@h/2)"
+        );
+    }
+
+    /// Bug this prevents: an issue comment's prose handed to the URL redactor whole, which took
+    /// everything from `https://` to the next `@` for a URL's userinfo and masked a sentence.
+    /// A value that is not one URL has only the URLs inside it redacted, each on its own.
+    #[test]
+    fn a_sentence_is_not_a_url_but_the_urls_in_it_are_redacted() {
+        let comment = "Ping me at https://example.com or email bob@example.com please";
+        let cx =
+            BodyContext::for_request("https://git.example.org/api/v1/repos/o/r/issues/1/comments");
+        assert_eq!(body_value(cx, "body", comment), comment, "untouched");
+        let mut json = serde_json::json!({ "body": comment });
+        json_body(cx, &mut json);
+        assert_eq!(json["body"], comment);
+
+        let leaky = "clone from https://bob:tok123secret@h/o/r.git then build";
+        let out = body_value(cx, "body", leaky);
+        assert_eq!(out, "clone from https://<redacted>@h/o/r.git then build");
+
+        assert!(is_single_url("https://bob:tok@h/o/r.git"));
+        assert!(!is_single_url("see https://h/o/r"));
+        assert!(!is_single_url("://nothing"));
+        // userinfo never reaches across whitespace, even when handed prose.
+        assert_eq!(
+            url("https://example.com or bob@example.com"),
+            "https://example.com or bob@example.com"
+        );
+        // The free-text scrubber, which error messages use, follows the same rule.
+        assert_eq!(text(comment, &[]), comment);
+        assert_eq!(text(leaky, &[]), "clone from https://<redacted>@h/o/r.git then build");
+    }
+
+    /// Bug this prevents: the secret's value printed by a dry run of the web form, which posts
+    /// to `…/settings/actions/secrets` with no trailing slash, because only the API's
+    /// `…/actions/secrets/NAME` was recognised.
+    #[test]
+    fn an_actions_secret_is_recognised_on_every_route() {
+        for url in [
+            "https://h/api/v1/repos/o/r/actions/secrets/TOKEN",
+            "https://h/api/v1/orgs/acme/actions/secrets/TOKEN?x=1",
+            "https://h/o/r/settings/actions/secrets",
+            "https://h/o/r/settings/actions/secrets/",
+            "https://h/org/acme/settings/actions/secrets?tab=1",
+            "/repos/o/r/actions/secrets/TOKEN",
+        ] {
+            assert!(is_actions_secret_route(url), "{url}");
+        }
+        for url in [
+            "https://h/o/r/settings/actions/variables",
+            "https://h/o/r/actions/secrets-backup",
+            "https://actions/secrets",
+        ] {
+            assert!(!is_actions_secret_route(url), "{url}");
+        }
+        let web = BodyContext::for_request("https://h/o/r/settings/actions/secrets");
+        let form = body_pairs(web, [("name", "TOKEN"), ("data", "the-secret")]);
+        assert_eq!(form[1].1, MASK, "the web form's value");
+        let mut api = serde_json::json!({"data": "the-secret"});
+        json_body(
+            BodyContext::for_request("https://h/api/v1/repos/o/r/actions/secrets/TOKEN"),
+            &mut api,
+        );
+        assert_eq!(api["data"], MASK, "the API PUT's value");
+    }
+
+    /// Bug this prevents: `fjo web POST user/settings/account -f old_password=… -f password=… -f
+    /// retype=… --dry-run` printing all three, because only `password` was a known word and
+    /// `retype` names none. Every credential-ish field Forgejo's forms and API use is masked; the
+    /// ordinary fields beside them, and a key merely containing `otp`, are not.
+    #[test]
+    fn forgejo_credential_fields_are_masked_and_ordinary_ones_are_not() {
+        let cx = BodyContext::for_request("https://git.example.org/user/settings/account");
+        let form = body_pairs(
+            cx,
+            [
+                ("_csrf", "abc"),
+                ("old_password", "hunter1"),
+                ("password", "hunter2"),
+                ("retype", "hunter2"),
+                ("passcode", "123456"),
+                ("otp", "654321"),
+                ("client_secret", "s"),
+                ("access_token", "t"),
+                ("code_verifier", "v"),
+                ("bind_password", "b"),
+                ("email", "a@example.org"),
+                ("full_name", "Alice"),
+                ("footprint", "kept"),
+            ],
+        );
+        for (key, value) in &form {
+            let secret = !matches!(key.as_str(), "_csrf" | "email" | "full_name" | "footprint");
+            assert_eq!(value == MASK, secret, "{key}={value}");
+        }
+    }
 
     /// The bug: `fjo --debug` printing the full `Authorization` header, which is then pasted
     /// verbatim into a public issue.
@@ -228,9 +613,16 @@ mod tests {
     }
 
     #[test]
-    fn embedded_password_is_scrubbed_username_is_kept() {
+    fn embedded_userinfo_is_scrubbed_whole() {
         let out = url("https://alice:hunter2@git.example.org/api/v1/user");
-        assert_eq!(out, "https://alice:<redacted>@git.example.org/api/v1/user");
+        assert_eq!(out, "https://<redacted>@git.example.org/api/v1/user");
+        // Bug this prevents: `https://TOKEN@host`, the common way to embed a token, printed in
+        // clear because there was no `:` to find a password after.
+        let out = url("https://ghp_aTokenWithNoColon@git.example.org/o/r.git");
+        assert_eq!(out, "https://<redacted>@git.example.org/o/r.git");
+        // An ssh login name is not a credential, and hiding it would hide the remote.
+        assert_eq!(url("ssh://git@git.example.org/o/r.git"), "ssh://git@git.example.org/o/r.git");
+        assert_eq!(url("ssh://git:pw@h/o/r.git"), "ssh://<redacted>@h/o/r.git");
     }
 
     /// `@` after the authority is part of the path, not credentials — redacting there would

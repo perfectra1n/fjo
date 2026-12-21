@@ -220,6 +220,14 @@ impl WebClient {
         }
     }
 
+    /// Send reads, and withhold every write into `log` instead of sending it: the web-route half
+    /// of [`crate::http::ClientBuilder::dry_run`], over whichever transport this client has.
+    #[must_use]
+    pub fn dry_run(mut self, log: Arc<crate::dry_run::DryRunLog>) -> Self {
+        self.transport = Arc::new(crate::dry_run::DryRunTransport::new(self.transport, log));
+        self
+    }
+
     pub fn web_base(&self) -> &str {
         &self.web_base
     }

@@ -367,7 +367,8 @@ pub fn headline(kind: &ErrorKind) -> String {
 
         Usage(msg) => msg.clone(),
         UnknownJsonField { given, .. } => {
-            format!("unknown --json field: {given}")
+            // Not "--json": the same selection is made by --csv, and the message must fit both.
+            format!("unknown output field: {given}")
         }
         JqCompile { .. } => "invalid --jq expression".to_owned(),
         Template { .. } => "invalid --template syntax".to_owned(),
@@ -384,6 +385,7 @@ pub fn headline(kind: &ErrorKind) -> String {
         Upgrade(problem) => upgrade_headline(problem),
         Io(e) => format!("a local file operation failed: {e}"),
         Cancelled => "cancelled".to_owned(),
+        DryRunWithheld { what } => format!("dry run: withheld {what}"),
     }
 }
 
@@ -1751,6 +1753,16 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text("check the operation's result before retrying."))
             .todo(Line::step(1, api_command(ctx)).and_text("  (check whether the request went through)"))
             .todo(Line::note("a request already sent may still have completed on the server.")),
+
+        // The command that would have run, verbatim for git and as its `fjo api` equivalent for
+        // a request: either is what "do it for real" means, one step at a time.
+        DryRunWithheld { what } => a
+            .todo(Line::text("no write was sent. Run the command again without --dry-run, or this step on its own:"))
+            .todo(Line::step(
+                1,
+                if what.starts_with("git ") { what.clone() } else { api_command(ctx) },
+            ))
+            .todo(Line::note("a dry run stops at its first write, because later steps depend on its result.")),
     }
 }
 
@@ -2054,6 +2066,7 @@ mod tests {
             Upgrade(_) => "Upgrade",
             Io(_) => "Io",
             Cancelled => "Cancelled",
+            DryRunWithheld { .. } => "DryRunWithheld",
         }
     }
 
@@ -2524,6 +2537,7 @@ mod tests {
             UpdateAvailable { current: "0.3.4".into(), latest: "0.3.5".into() },
             Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied")),
             Cancelled,
+            DryRunWithheld { what: "POST https://git.example.org/api/v1/repos/o/r/issues".into() },
         ]
         .into_iter()
         .chain(all_upgrade_problems().into_iter().map(Upgrade))

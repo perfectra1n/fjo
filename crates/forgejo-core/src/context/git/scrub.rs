@@ -18,39 +18,9 @@ use std::ffi::OsStr;
 use crate::http::redact;
 
 /// Redact every `scheme://` URL embedded in free text, leaving the rest byte-for-byte alone.
-///
-/// scp-like remotes (`git@host:owner/repo.git`) are deliberately not touched: that syntax has
-/// no place to put a password, so there is nothing to hide and rewriting it would only corrupt
-/// a message.
+/// [`redact::urls_in_text`], under the name this module's callers know.
 pub fn text(s: &str) -> Cow<'_, str> {
-    if !s.contains("://") {
-        return Cow::Borrowed(s);
-    }
-
-    let mut out = String::with_capacity(s.len());
-    let mut cursor = 0usize;
-    let mut rewrote = false;
-
-    while let Some(rel) = s[cursor..].find("://") {
-        let sep = cursor + rel;
-        // `.max(cursor)` because two URLs can abut with no delimiter between them; without it
-        // the second token's start would rewind into text already emitted.
-        let start = token_start(s, sep).max(cursor);
-        let end = token_end(s, sep);
-        out.push_str(&s[cursor..start]);
-        let token = &s[start..end];
-        match redact::url(token) {
-            Cow::Borrowed(t) => out.push_str(t),
-            Cow::Owned(t) => {
-                out.push_str(&t);
-                rewrote = true;
-            }
-        }
-        cursor = end;
-    }
-    out.push_str(&s[cursor..]);
-
-    if rewrote { Cow::Owned(out) } else { Cow::Borrowed(s) }
+    redact::urls_in_text(s)
 }
 
 /// Render an argv for an error message, with every URL in it redacted.
@@ -67,30 +37,6 @@ pub fn argv<S: AsRef<OsStr>>(args: &[S]) -> String {
         .join(" ")
 }
 
-/// Where the token containing a `://` at `at` starts.
-fn token_start(s: &str, at: usize) -> usize {
-    let mut start = 0;
-    for (i, c) in s[..at].char_indices() {
-        if is_left_delim(c) {
-            start = i + c.len_utf8();
-        }
-    }
-    start
-}
-
-/// Where that token ends.
-fn token_end(s: &str, at: usize) -> usize {
-    s[at..].char_indices().find(|(_, c)| is_right_delim(*c)).map_or(s.len(), |(i, _)| at + i)
-}
-
-fn is_left_delim(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '(' | '[' | '=')
-}
-
-fn is_right_delim(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '\'' | '"' | '>' | ')' | ']')
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,7 +48,7 @@ mod tests {
     fn a_password_in_a_clone_url_never_survives_an_error_message() {
         let out = text("fatal: could not read from 'https://me:s3cr3ttoken@forge/o/r.git'");
         assert!(!out.contains("s3cr3ttoken"), "{out}");
-        assert!(out.contains("me:<redacted>@forge"), "{out}");
+        assert!(out.contains("<redacted>@forge"), "{out}");
         // Everything around the URL is untouched, including the quotes.
         assert!(out.starts_with("fatal: could not read from '"), "{out}");
         assert!(out.ends_with("'"), "{out}");
@@ -138,7 +84,7 @@ mod tests {
     #[test]
     fn argv_redacts_each_argument() {
         let line = argv(&["clone", "https://me:tok3nvalue@forge/o/r.git", "dir"]);
-        assert_eq!(line, "clone https://me:<redacted>@forge/o/r.git dir");
+        assert_eq!(line, "clone https://<redacted>@forge/o/r.git dir");
     }
 
     /// `?token=` is still accepted by Forgejo, so a URL carrying one is just as leaky.

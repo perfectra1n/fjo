@@ -435,6 +435,7 @@ pub struct ClientBuilder {
     probe_404: bool,
     on_wait: Option<WaitSink>,
     tls: TlsPolicy,
+    dry_run: Option<Arc<crate::dry_run::DryRunLog>>,
 }
 
 impl Client {
@@ -459,6 +460,7 @@ impl Client {
             probe_404: true,
             on_wait: None,
             tls: TlsPolicy::Verify,
+            dry_run: None,
         }
     }
 
@@ -1157,12 +1159,26 @@ impl ClientBuilder {
         self
     }
 
+    /// Send reads, and withhold every write into `log` instead of sending it.
+    ///
+    /// Wraps whichever transport [`ClientBuilder::build`] ends up with — the default one or one
+    /// supplied with [`ClientBuilder::transport`] — so the TLS policy and a test's fake both
+    /// stay as they were underneath. See [`crate::dry_run`].
+    pub fn dry_run(mut self, log: Arc<crate::dry_run::DryRunLog>) -> Self {
+        self.dry_run = Some(log);
+        self
+    }
+
     pub fn build(self) -> Result<Client> {
         let (api_base, web_base) = normalize_base(&self.base)?;
         let host = authority_of(&web_base);
         let transport: Arc<dyn Transport> = match self.transport {
             Some(t) => t,
             None => Arc::new(ReqwestTransport::with_tls(&self.user_agent, self.tls)?),
+        };
+        let transport: Arc<dyn Transport> = match self.dry_run {
+            Some(log) => Arc::new(crate::dry_run::DryRunTransport::new(transport, log)),
+            None => transport,
         };
         Ok(Client {
             inner: Arc::new(Inner {
@@ -2008,6 +2024,40 @@ mod tests {
             ReqwestTransport::with_tls("forgejo-core/test", tls)
                 .unwrap_or_else(|e| panic!("{tls:?} did not build: {e}"));
         }
+    }
+
+    /// Bug this prevents: a dry run's withheld write being retried, or a write slipping past the
+    /// wrapper because a test supplied its own transport. The fake underneath must see the read
+    /// and nothing else, and the error must name the request as the API sees it.
+    #[tokio::test]
+    async fn a_dry_run_client_reads_and_withholds_writes_without_retrying() {
+        let fake = Arc::new(FakeTransport::new().on(
+            Method::GET,
+            "/api/v1/user",
+            Canned::json(200, r#"{"id":1}"#),
+        ));
+        let log = crate::dry_run::DryRunLog::new();
+        let client = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(fake.clone())
+            .dry_run(log.clone())
+            .build()
+            .unwrap();
+
+        let user: serde_json::Value = client.json(Request::get("/user")).await.unwrap();
+        assert_eq!(user["id"], 1);
+
+        let e = client
+            .empty(Request::new(Method::DELETE, "/repos/o/r"))
+            .await
+            .expect_err("a write is withheld");
+        assert!(crate::dry_run::withheld(&e), "{e:?}");
+        assert_eq!(e.ctx.method.as_deref(), Some("DELETE"));
+        assert_eq!(
+            fake.call_count(),
+            1,
+            "the DELETE never reached the transport, and was not retried"
+        );
+        assert_eq!(log.entries().len(), 1);
     }
 
     // ------------------------------------------------------------------ the scope on a request

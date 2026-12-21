@@ -805,6 +805,15 @@ pub enum ErrorKind {
     Upgrade(UpgradeProblem),
     Io(std::io::Error),
     Cancelled,
+    /// `--dry-run` withheld a write instead of performing it; `what` is the one-line form,
+    /// `POST https://…` or `git push …`.
+    ///
+    /// Not a failure. It is an error only because stopping the command at its first write is
+    /// what keeps a dry run honest (see [`crate::dry_run`]), and an error is how a command is
+    /// stopped. Its exit code is 0.
+    DryRunWithheld {
+        what: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -922,6 +931,8 @@ impl ErrorKind {
             RateLimited { .. } | ChecksPending { .. } | CiPending { .. } => 8,
 
             Cancelled => 130,
+
+            DryRunWithheld { .. } => 0,
 
             // 1 is the honest answer for the rest: something the user asked for did not happen,
             // and no finer-grained code would tell a script anything it could act on.

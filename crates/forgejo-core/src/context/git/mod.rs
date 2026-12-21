@@ -55,6 +55,22 @@ use std::path::{Path, PathBuf};
 use crate::error::{AgitRemedy, Error, ErrorKind, Result};
 
 pub use agit::{AgitOutcome, AgitPush, AgitRef};
+
+/// A git release, major and minor: as much as anything adapting to an older git needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct GitVersion(pub u32, pub u32);
+
+impl GitVersion {
+    /// From `git version`'s line: `git version 2.39.2`, `git version 2.39.2.windows.1`,
+    /// `git version 2.39.3 (Apple Git-146)`.
+    pub fn parse(line: &str) -> Option<Self> {
+        let number = line.trim().strip_prefix("git version ")?.split_whitespace().next()?;
+        let mut parts = number.split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        Some(Self(major, minor))
+    }
+}
 pub use cli::GitCli;
 pub use fake::{FakeGit, GitAction};
 pub use spec::{Checkout, CloneSpec, CommitMessage, FetchSpec, GitIo, GitOutput, PushSpec};
@@ -123,6 +139,13 @@ pub trait GitCtx {
     /// `None` when the ref is absent, which is the common case until someone runs
     /// `git remote set-head`.
     fn remote_head(&self, remote: &str) -> Result<Option<String>>;
+
+    /// The git release underneath, from `git version`; `None` when the answer does not parse.
+    /// Asked only by what adapts to an older git (a dry run's `fetch` and `status`).
+    fn git_version(&self) -> Option<GitVersion> {
+        let out = self.exec(&to_argv(&["version"]), GitIo::Capture).ok()?;
+        GitVersion::parse(&out.stdout)
+    }
 
     // ------------------------------------------------------------------- generic escape hatch
 
@@ -201,6 +224,17 @@ pub trait GitCtx {
 
     fn remote_exists(&self, name: &str) -> Result<bool> {
         Ok(self.remotes()?.iter().any(|r| r.name == name))
+    }
+
+    /// The object id `remote` advertises for exactly `refname` (`git ls-remote REMOTE REF`), or
+    /// `None` when it advertises no such ref. A read: nothing local changes, and no object is
+    /// fetched.
+    fn ls_remote_ref(&self, remote: &str, refname: &str) -> Result<Option<String>> {
+        let out = self.run(&["ls-remote", remote, refname])?;
+        Ok(out.stdout.lines().find_map(|line| {
+            let (id, name) = line.split_once('\t')?;
+            (name.trim() == refname && !id.trim().is_empty()).then(|| id.trim().to_owned())
+        }))
     }
 
     fn remote_add(&self, name: &str, url: &str) -> Result<()> {

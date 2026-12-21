@@ -2,7 +2,7 @@
 source: crates/forgejo-core/src/error/render.rs
 expression: "snap(ErrorKind::UnknownJsonField\n{\n    given: \"titel\".into(), available:\n    vec![\"number\".into(), \"title\".into(), \"state\".into(), \"url\".into()],\n    suggest: Some(\"title\".into()),\n}, RequestCtx::default())"
 ---
-error: unknown --json field: titel
+error: unknown output field: titel
 
   asked for:    titel
   did you mean: title

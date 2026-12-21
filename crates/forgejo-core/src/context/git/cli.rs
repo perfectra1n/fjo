@@ -67,6 +67,16 @@ impl GitCtx for GitCli {
         !self.trusted.is_empty()
     }
 
+    /// Asked of the `git` on `PATH` once per process, and remembered: it is the same program
+    /// for every checkout, and a dry run may build many contexts.
+    fn git_version(&self) -> Option<super::GitVersion> {
+        static VERSION: std::sync::OnceLock<Option<super::GitVersion>> = std::sync::OnceLock::new();
+        *VERSION.get_or_init(|| {
+            let out = self.try_run(&["version"]).ok()?;
+            super::GitVersion::parse(&out.stdout)
+        })
+    }
+
     fn exec(&self, argv: &[OsString], io: GitIo) -> Result<GitOutput> {
         let mut cmd = self.command(argv);
         match io {
