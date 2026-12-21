@@ -445,9 +445,10 @@ async fn create(
 /// user was only renaming. Seeding from the current hook means an unspecified flag genuinely
 /// means "leave it alone".
 ///
-/// `authorization_header` must be sent back as it was read: Forgejo applies the field on every
-/// edit, and an empty value clears the header. The server echoes the stored value (decrypted), so
-/// resending it is what leaves it alone.
+/// `authorization_header` is sent back as it was read. Forgejo's edit applies the field whatever it
+/// holds, meaning an empty one to clear the header. Up to 17.0.4 the emptied column is never
+/// written, so nothing sent here can remove a header and there is no flag that claims to; but
+/// resending the stored value, which the server returns decrypted, is right with or without that.
 ///
 /// `config` is the exception: only the keys being changed are sent. Forgejo's edit reads just
 /// `url` and `content_type` from it (and, for a Slack hook, the four keys in [`SLACK_META`]), each
