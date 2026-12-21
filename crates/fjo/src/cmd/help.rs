@@ -15,7 +15,7 @@ use crate::global::GlobalOpts;
 #[derive(Debug, ClapArgs)]
 pub struct Args {
     /// A topic (environment, exit-codes, formatting) or a command, e.g. `pr create`
-    #[arg(value_name = "TOPIC|COMMAND", num_args = 0.., trailing_var_arg = true)]
+    #[arg(value_name = "TOPIC|COMMAND", num_args = 0..)]
     pub words: Vec<String>,
 }
 

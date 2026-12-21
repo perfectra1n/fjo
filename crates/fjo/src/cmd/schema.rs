@@ -1,4 +1,4 @@
-//! `fjo schema` — the fields `--json` and `--csv` select, for every command at once.
+//! `fjo schema` — the fields `--json` and `--csv` select, for the commands at once.
 //!
 //! Bare `--json` answers the same question for one command. This answers it for all of them, as
 //! one JSON document a program can read without running anything else, and it is what a tool
@@ -26,19 +26,23 @@ pub const SCHEMA_VERSION: u32 = 1;
 #[command(after_long_help = LONG_HELP)]
 pub struct Args {
     /// Only the commands under this one, e.g. `pr` or `issue list`
-    #[arg(value_name = "COMMAND", num_args = 0.., trailing_var_arg = true)]
+    #[arg(value_name = "COMMAND", num_args = 0..)]
     pub command: Vec<String>,
 }
 
 const LONG_HELP: &str = "\
-Print, as JSON, the fields --json and --csv select for every command that has them.
+Print, as JSON, the fields --json and --csv select for each command that has them.
 
   fjo schema
   fjo schema issue list
+  fjo schema pr --jq '.commands[].command'
   fjo schema --jq '.commands[] | select(.command == \"fjo pr view\") | .fields[].name'
 
 Each command lists its fields with a JSON type and a description. The document
-carries a schema_version that changes only when its own layout does.";
+carries a schema_version that changes only when its own layout does.
+
+The operations under `fjo raw` are not in it: give one a bare --json to list its fields,
+as in `fjo raw issue list-issues --json`. `fjo api` and `fjo web` have no field list.";
 
 /// Every command with a `--json` field table, and that table.
 pub const SCHEMA: &[(&str, Fields)] = &[
@@ -61,6 +65,7 @@ pub const SCHEMA: &[(&str, Fields)] = &[
     ("alias list", Fields::Custom(super::alias::FIELDS)),
     ("auth status", Fields::Custom(super::auth::status::FIELDS)),
     ("block list", Fields::Op("userListBlockedUsers")),
+    ("ci", super::run::RUN_FIELDS),
     ("ci status", super::run::RUN_FIELDS),
     ("config list", Fields::Custom(super::config::FIELDS)),
     ("deploy-key add", Fields::Table(f::FIELDS_DEPLOY_KEY)),
@@ -82,6 +87,7 @@ pub const SCHEMA: &[(&str, Fields)] = &[
     ("issue reopen", Fields::Table(f::FIELDS_ISSUE)),
     ("issue unpin", Fields::Table(f::FIELDS_ISSUE)),
     ("issue view", Fields::Table(f::FIELDS_ISSUE)),
+    ("label clone", Fields::Table(f::FIELDS_LABEL)),
     ("label create", Fields::Table(f::FIELDS_LABEL)),
     ("label delete", Fields::Table(f::FIELDS_LABEL)),
     ("label edit", Fields::Table(f::FIELDS_LABEL)),
@@ -96,6 +102,7 @@ pub const SCHEMA: &[(&str, Fields)] = &[
     ("mirror add", Fields::Table(f::FIELDS_PUSH_MIRROR)),
     ("mirror list", Fields::Table(f::FIELDS_PUSH_MIRROR)),
     ("mirror status", Fields::Table(f::FIELDS_PUSH_MIRROR)),
+    ("nodeinfo", Fields::Table(f::FIELDS_NODE_INFO)),
     ("nodeinfo limits", Fields::Table(f::FIELDS_GENERAL_API_SETTINGS)),
     ("notification list", Fields::Table(f::FIELDS_NOTIFICATION_THREAD)),
     ("org create", Fields::Table(f::FIELDS_ORGANIZATION)),
@@ -212,9 +219,20 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     triad.render(doc, &crate::output::Term::detect(), &mut out)
 }
 
-/// The document for every command under `prefix` (all of them when it is empty).
-pub fn document(prefix: &[String]) -> Result<Value> {
-    let prefix = prefix.join(" ");
+/// The document for every command under `words` (all of them when there are none). A leading `fjo`
+/// is dropped, because that is how the document itself names a command.
+pub fn document(words: &[String]) -> Result<Value> {
+    let words = match words {
+        [fjo, rest @ ..] if fjo == "fjo" => rest,
+        all => all,
+    };
+    if matches!(words.first().map(String::as_str), Some("raw" | "x")) {
+        return Err(support::usage(
+            "`fjo schema` does not cover the raw operations; a bare --json on one lists its \
+             fields, as in `fjo raw issue list-issues --json`",
+        ));
+    }
+    let prefix = words.join(" ");
     let commands: Vec<Value> = SCHEMA
         .iter()
         .filter(|(leaf, _)| prefix.is_empty() || *leaf == prefix || leaf.starts_with(&format!("{prefix} ")))
@@ -272,5 +290,12 @@ mod tests {
         let pr = document(&["pr".to_owned()]).unwrap();
         assert!(pr["commands"].as_array().is_some_and(|c| c.len() > 5));
         assert_eq!(document(&["nosuch".to_owned()]).unwrap_err().exit_code(), 2);
+
+        // The document says `fjo pr list`, so that is a name people paste back.
+        let words = |s: &str| s.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(document(&words("fjo pr")).unwrap(), pr);
+        assert_eq!(document(&words("fjo")).unwrap(), document(&[]).unwrap());
+        let e = document(&words("raw issue list-issues")).unwrap_err();
+        assert!(e.to_string().contains("--json"), "{e}");
     }
 }

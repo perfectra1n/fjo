@@ -510,6 +510,10 @@ fn collect(cmd: &clap::Command, path: String, out: &mut Vec<String>) {
         out.push(path);
         return;
     }
+    // A group that does something on its own is a command as well (`fjo ci`).
+    if !cmd.is_subcommand_required_set() {
+        out.push(path.clone());
+    }
     for sub in children {
         collect(sub, format!("{path} {}", sub.get_name()), out);
     }

@@ -139,6 +139,7 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("auth status"),
     Reads::only("auth token"),
     Reads::only("block list"),
+    Reads::only("ci"),
     Reads::only("ci logs"),
     Reads::only("ci status"),
     Reads::only("ci watch"),
@@ -163,6 +164,7 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("milestone list"),
     Reads::only("mirror list"),
     Reads::only("mirror status"),
+    Reads::only("nodeinfo"),
     Reads::only("nodeinfo limits"),
     // `--mark-read` marks the listed threads read, one PATCH each.
     Reads { leaf: "notification list", writes_with: &["mark_read"] },
@@ -373,6 +375,10 @@ mod tests {
         if children.peek().is_none() {
             out.push(path);
             return;
+        }
+        // A group that does something on its own is a command as well (`fjo ci`).
+        if !path.is_empty() && !cmd.is_subcommand_required_set() {
+            out.push(path.clone());
         }
         for sub in children {
             let next = if path.is_empty() {

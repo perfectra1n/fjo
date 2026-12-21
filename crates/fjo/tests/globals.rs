@@ -891,3 +891,82 @@ fn a_mistyped_field_fails_with_and_without_a_dry_run() {
         .code(2)
         .stderr(contains("empty name"));
 }
+
+/// Bug this prevents: `fjo schema issue list --jq .` taking `--jq` and `.` for command words, and
+/// so on for every word that followed the first.
+#[test]
+fn flags_may_follow_the_words_of_help_man_and_schema() {
+    let dir = tmp();
+    cmd(dir.path())
+        .args(["schema", "fjo", "issue", "list", "--jq", ".commands[].command"])
+        .assert()
+        .success()
+        .stdout("fjo issue list\n");
+    for (word, says) in [("man", ".TH fjo-pr-create"), ("help", "Usage: fjo pr create")] {
+        let file = dir.path().join(word);
+        cmd(dir.path())
+            .args([word, "pr", "create", "--output"])
+            .arg(&file)
+            .assert()
+            .success()
+            .stdout("");
+        let text = std::fs::read_to_string(&file).expect("--output was written");
+        assert!(text.contains(says), "{word}: {text}");
+    }
+}
+
+/// `--page` before a raw operation is the server's page in the wrong place, and an operation
+/// without pages has none at all.
+#[test]
+fn a_page_flag_before_a_raw_operation_says_where_it_goes() {
+    let dir = tmp();
+    for argv in [
+        &["--page", "2", "raw", "issue", "list-issues", "-R", "o/r"][..],
+        &["raw", "--page=2", "issue", "list-issues", "-R", "o/r"],
+    ] {
+        cmd(dir.path())
+            .args(argv)
+            .assert()
+            .code(2)
+            .stderr(contains("`fjo raw issue list-issues --page 2`"));
+    }
+    cmd(dir.path())
+        .env("FJO_HOST", NOWHERE)
+        .env("FJO_TOKEN", "t")
+        .args(["raw", "issue", "list-issues", "--page", "2", "-R", "o/r", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(contains("/repos/o/r/issues?page=2"));
+    cmd(dir.path())
+        .args(["--page", "2", "raw", "misc", "get-version"])
+        .assert()
+        .code(2)
+        .stderr(contains("`fjo raw misc get-version` has no --page"));
+}
+
+/// Control characters are made visible for a terminal only: `--output` from a terminal is a
+/// file, and gets the bytes the server sent.
+#[test]
+fn a_file_written_from_a_terminal_keeps_the_servers_bytes() {
+    let dir = tmp();
+    let host = stub(&[("/api/v1/repos/o/r/labels", r#"[{"id":1,"name":"a\u001b[2Jb"}]"#)]);
+    let run = |extra: &[&str]| {
+        let out = cmd(dir.path())
+            .env("FJO_HOST", &host)
+            .env("FJO_TOKEN", "t")
+            .env("FJO_FORCE_TTY", "80")
+            .args(["api", "repos/o/r/labels"])
+            .args(extra)
+            .output()
+            .expect("runs");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).expect("UTF-8")
+    };
+    let file = dir.path().join("out");
+    let path = file.to_str().expect("a UTF-8 path");
+    for flags in [&["--jq", ".[].name"][..], &["--csv", "name"]] {
+        assert!(run(flags).contains("a^[[2Jb"), "{flags:?}");
+        assert_eq!(run(&[flags, &["--output", path]].concat()), "");
+        assert!(std::fs::read_to_string(&file).unwrap().contains("a\u{1b}[2Jb"), "{flags:?}");
+    }
+}

@@ -7,13 +7,17 @@
 
 use std::process::Command;
 
-/// Every porcelain leaf, as the inventory counts them.
+/// Every porcelain leaf, and every group that is a command itself.
 fn leaves() -> Vec<String> {
     fn collect(cmd: &clap::Command, path: String, out: &mut Vec<String>) {
         let mut children = cmd.get_subcommands().filter(|c| c.get_name() != "help").peekable();
         if children.peek().is_none() {
             out.push(path);
             return;
+        }
+        // A group that does something on its own is a command as well (`fjo ci`).
+        if !cmd.is_subcommand_required_set() {
+            out.push(path.clone());
         }
         for sub in children {
             collect(sub, format!("{path} {}", sub.get_name()), out);
@@ -34,6 +38,8 @@ fn leaves() -> Vec<String> {
 /// so that clap accepts the line and the command itself answers `--json`.
 fn required_args(leaf: &str) -> Vec<String> {
     let mut cmd = fjo::cli::command();
+    // A group declared from its arguments (`group = "where"`) has no members until this.
+    cmd.build();
     for word in leaf.split(' ') {
         cmd = cmd.find_subcommand(word).unwrap_or_else(|| panic!("{leaf}")).clone();
     }
@@ -48,10 +54,11 @@ fn required_args(leaf: &str) -> Vec<String> {
     }
     let mut out = Vec::new();
     for arg in required {
-        let value = arg
-            .get_possible_values()
-            .first()
-            .map_or_else(|| "1".to_owned(), |v| v.get_name().to_owned());
+        let repository = arg.get_value_names().is_some_and(|n| n.iter().any(|n| n == "OWNER/NAME"));
+        let value = arg.get_possible_values().first().map_or_else(
+            || if repository { "o/r" } else { "1" }.to_owned(),
+            |v| v.get_name().to_owned(),
+        );
         let takes_value = arg.get_num_args().is_none_or(|n| n.takes_values());
         match arg.get_long() {
             Some(long) if takes_value => out.extend([format!("--{long}"), value]),
@@ -60,6 +67,22 @@ fn required_args(leaf: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Clap must accept the line [`listed`] runs. Otherwise its refusal would read as "this command
+/// lists nothing", and a leaf whose placeholders went stale would drop out of the test unnoticed.
+#[test]
+fn every_commands_placeholder_arguments_parse() {
+    let refused: Vec<String> = leaves()
+        .iter()
+        .filter_map(|leaf| {
+            let argv = ["fjo"].into_iter().chain(leaf.split(' ')).map(str::to_owned);
+            let argv = argv.chain(required_args(leaf)).chain(["--json".to_owned()]);
+            let e = fjo::cli::command().try_get_matches_from(argv).err()?;
+            Some(format!("{leaf}: {}", e.render()))
+        })
+        .collect();
+    assert!(refused.is_empty(), "extend `required_args`:\n{}", refused.join("\n"));
 }
 
 /// What `fjo <leaf> --json` lists, or `None` when it lists nothing (an error, or no table).

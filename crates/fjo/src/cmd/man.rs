@@ -21,7 +21,7 @@ pub struct Args {
     pub dir: Option<PathBuf>,
 
     /// The command whose page to print, e.g. `pr create`; the top-level page when omitted
-    #[arg(value_name = "COMMAND", num_args = 0.., trailing_var_arg = true)]
+    #[arg(value_name = "COMMAND", num_args = 0..)]
     pub command: Vec<String>,
 }
 
