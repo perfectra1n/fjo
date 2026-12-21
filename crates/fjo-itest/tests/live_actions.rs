@@ -141,6 +141,15 @@ fn actions_or_skip(inst: &Instance, repo: &TestRepo<'_>, what: &str) -> bool {
     false
 }
 
+/// Poll until `done`, or fail naming `what`: a push is handled after `git push` has returned.
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let start = std::time::Instant::now();
+    while !done() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(30), "timed out: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
 /// Commit `body` to [`WORKFLOW_PATH`] on `main`, through a real clone and push.
 ///
 /// Through git rather than the contents API on purpose: `workflow list` reads what is actually
@@ -313,28 +322,65 @@ fn secret_get_refuses_locally_rather_than_asking_the_server() {
     run.assert_says("fjo variable");
 }
 
-/// Bug this prevents: `workflow enable`/`disable` pretending to work on Forgejo.
+/// Bug this prevents: `workflow enable`/`disable` reporting success and switching nothing.
 ///
-/// Both are Gitea routes (`PUT …/actions/workflows/{file}/enable`). Forgejo 16.0.4 does not
-/// implement either, so the only honest outcome is a not-found that names the route it tried —
-/// and the command's own help says as much. A unit test cannot tell the difference between
-/// "Forgejo has no such route" and "we built the wrong URL", because it answers its own request.
+/// Neither is in Forgejo's API, so both post the Actions page's own form through a web session,
+/// and the only proof that the server took it is what the next push starts. The disabled push
+/// comes first: once the push after it has its run, the earlier one would have had its own too.
 #[test]
-fn enabling_and_disabling_a_workflow_reports_forgejos_missing_route() {
+fn a_disabled_workflow_starts_no_run_until_it_is_enabled_again() {
     let inst = instance_or_skip!();
-    cover!(porcelain: ["workflow enable", "workflow disable"]);
     let repo = TestRepo::create_initialized(inst, "wf-toggle");
-    let _ = try_enable_actions(inst, &repo);
-    let _scratch = commit_workflow(&repo, "toggle", DISPATCH_ONLY);
-
-    for verb in ["enable", "disable"] {
-        let run = inst.fjo(["workflow", verb, "ci.yml", "-R", &repo.slug()]);
-        run.assert_code(NOT_FOUND, &format!("fjo workflow {verb} on Forgejo"));
-        run.assert_says("404");
-        // The route is the interesting part of the message: it is what tells the reader this is
-        // the server's gap rather than their typo.
-        run.assert_says(&format!("/ci.yml/{verb}"));
+    if !actions_or_skip(inst, &repo, "workflow enable and disable") {
+        return;
     }
+    let config = Scratch::new("web-wf-toggle");
+    if !inst.sign_in_to_the_web(config.path()) {
+        return;
+    }
+    cover!(porcelain: ["workflow enable", "workflow disable"]);
+    let slug = repo.slug();
+    let here = std::env::temp_dir();
+    let config_dir = config.path().to_string_lossy().into_owned();
+    let env = [("FJO_CONFIG_DIR", config_dir.as_str()), ("FJO_CREDENTIAL_STORE", "file")];
+    let signed_in = |args: &[&str]| inst.fjo_env(&here, &env, args);
+    let runs = || {
+        let run = inst.fjo(["run", "list", "-R", &slug, "--json", "commit_sha"]);
+        run.assert_ok("fjo run list");
+        run.json().as_array().expect("an array of runs").len()
+    };
+    // The first push starts one run, which also proves the workflow is one that runs on a push.
+    let on_push =
+        "on: push\njobs:\n  t:\n    runs-on: no-such-runner\n    steps:\n      - run: 'true'\n";
+    let scratch = commit_workflow(&repo, "toggle", on_push);
+    wait_until("the first push starts a run", || runs() == 1);
+
+    // A token alone cannot do it, and the refusal says how to get a session.
+    let no_session = inst.fjo(["workflow", "disable", "ci.yml", "-R", &slug]);
+    assert!(!no_session.ok(), "switching a workflow without a web session cannot succeed");
+    no_session.assert_says("auth login");
+
+    signed_in(&["workflow", "disable", "ci.yml", "-R", &slug, "--dry-run"])
+        .assert_ok("fjo workflow disable --dry-run");
+    commit_and_push(scratch.path(), "main", "a.txt", "a", "After a dry run");
+    wait_until("a dry run disables nothing", || runs() == 2);
+
+    signed_in(&["workflow", "disable", WORKFLOW_PATH, "-R", &slug])
+        .assert_ok("fjo workflow disable");
+    commit_and_push(scratch.path(), "main", "b.txt", "b", "While disabled");
+    // Forgejo handles a push from a queue, so enabling at once could overtake it. The feed entry
+    // is written by the same handler.
+    wait_until("the push while disabled is handled", || {
+        let (_, feed) = inst.api("GET", &format!("repos/{slug}/activities/feeds"), None);
+        feed.contains("While disabled")
+    });
+    signed_in(&["workflow", "enable", "ci.yml", "-R", &slug]).assert_ok("fjo workflow enable");
+    commit_and_push(scratch.path(), "main", "c.txt", "c", "Enabled again");
+    wait_until("the push after enabling starts a run", || runs() >= 3);
+    assert_eq!(runs(), 3, "the push while the workflow was disabled started a run");
+
+    let typo = signed_in(&["workflow", "disable", "cii.yml", "-R", &slug]);
+    typo.assert_code(NOT_FOUND, "fjo workflow disable of a file that does not exist");
 }
 
 // ------------------------------------------------------------------------ needs the Actions unit

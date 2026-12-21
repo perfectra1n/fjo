@@ -12,9 +12,11 @@
 //!   are listed, and each file is read and scanned by [`yaml`]. That is what makes the
 //!   `DISPATCH` and `RUNS-ON` columns possible, and `RUNS-ON` is the column that matters on
 //!   Forgejo, because a label no runner carries means the run waits forever (see [`crate::cmd::run`]).
-//! * **`enable` and `disable` probe the Gitea-compatible route.** They work against Gitea and
-//!   against any Forgejo that gains the route; against Forgejo 16 they report "this instance has
-//!   no such API endpoint", which is the truth and is more useful than refusing locally.
+//! * **`enable` and `disable` go through the web session.** Only the web UI can switch a workflow
+//!   on or off: `POST /{owner}/{repo}/actions/{enable,disable}` with the file's name as
+//!   `workflow`, for an administrator of the repository. Like `fjo project` and `fjo pr resolve`,
+//!   they need `fjo auth login --with-password` once. Nothing answers which workflows are
+//!   disabled, so `list` cannot say.
 //!
 //! # Dispatch takes a *filename*, not an id
 //!
@@ -39,8 +41,9 @@ use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
 use forgejo_core::dry_run::shell_word;
 use forgejo_core::error::{Error, ErrorKind, Resource, Result};
-use forgejo_core::http::Request;
+use forgejo_core::http::Method;
 use forgejo_core::types::RepoSlug;
+use forgejo_core::web::WebBody;
 use forgejo_model::ContentsResponse;
 use futures::{StreamExt, TryStreamExt};
 use serde_json::Value;
@@ -105,9 +108,9 @@ pub enum Cmd {
     View(ViewArgs),
     /// Start a workflow that declares `workflow_dispatch`
     Run(RunArgs),
-    /// Enable a workflow (needs an instance with the Gitea-compatible route)
+    /// Let a disabled workflow run again (needs a web session: see `fjo auth login --help`)
     Enable(ToggleArgs),
-    /// Disable a workflow (needs an instance with the Gitea-compatible route)
+    /// Stop a workflow from running on events (needs a web session: see `fjo auth login --help`)
     Disable(ToggleArgs),
 }
 
@@ -165,14 +168,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     }
     crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+        let mut rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
         match &args.command {
             Cmd::List(a) => list(&rt, globals, &api, a).await,
             Cmd::View(a) => view(&rt, globals, &api, a).await,
             Cmd::Run(a) => dispatch(&rt, globals, &api, a).await,
-            Cmd::Enable(a) => toggle(&rt, globals, &api, a, true).await,
-            Cmd::Disable(a) => toggle(&rt, globals, &api, a, false).await,
+            Cmd::Enable(a) => toggle(&mut rt, globals, &api, a, true).await,
+            Cmd::Disable(a) => toggle(&mut rt, globals, &api, a, false).await,
         }
     })
 }
@@ -506,32 +509,27 @@ fn flag_for(input: &yaml::Input) -> String {
 
 // -------------------------------------------------------------------------- enable / disable
 
-/// `PUT …/actions/workflows/{file}/{enable,disable}`.
+/// `POST /{owner}/{repo}/actions/{enable,disable}`, the web UI's own button.
 ///
-/// Not in Forgejo 16.0.4's specification, so there is no generated method to call and this builds
-/// the request itself. That is a deliberate probe rather than a local refusal: the route exists
-/// on Gitea and on anything that later adopts it, and a 404 is classified into "this instance has
-/// no such API endpoint", which tells the user something true about their server. Refusing
-/// locally would tell them something true about our *spec file*, which is not their problem.
+/// Forgejo stores the name it is given without looking for the file, so a typo would answer
+/// success and change nothing that runs. The file is therefore looked up first, on the default
+/// branch, which is where the page the button is on takes its list from.
 async fn toggle(
-    rt: &Runtime,
+    rt: &mut Runtime,
     globals: &GlobalOpts,
     api: &Api,
     args: &ToggleArgs,
     enable: bool,
 ) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
-    let entry = resolve_file(api, &slug, &args.file, None).await.ok();
-    let filename = entry.map(|e| e.name).unwrap_or_else(|| file_name(&args.file).to_owned());
+    let filename = resolve_file(api, &slug, &args.file, None).await?.name;
     let verb = if enable { "enable" } else { "disable" };
 
-    let path = format!(
-        "/repos/{}/{}/actions/workflows/{}/{verb}",
-        forgejo_core::http::encode::seg(&slug.owner)?,
-        forgejo_core::http::encode::seg(&slug.name)?,
-        forgejo_core::http::encode::seg(&filename)?,
-    );
-    api.client().empty(Request::put(path)).await?;
+    let path = format!("{}/{}/actions/{verb}", slug.owner, slug.name);
+    let form = WebBody::Form(vec![("workflow".to_owned(), filename.clone())]);
+    crate::web::submit(rt, Method::POST, &path, form).await.map_err(|e| {
+        e.with_hint(format!("switching a workflow on or off takes an administrator of {slug}"))
+    })?;
     support::note(rt.term(), &format!("{verb}d {filename}"));
     Ok(())
 }

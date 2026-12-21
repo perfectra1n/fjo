@@ -160,12 +160,12 @@ pub async fn create(
         ("card_type".to_owned(), "images_and_text".to_owned()),
     ];
     let path = format!("{}/new", scope.index());
-    expect_ok(rt, Method::POST, &path, WebBody::Form(form)).await
+    crate::web::submit(rt, Method::POST, &path, WebBody::Form(form)).await
 }
 
 pub async fn set_state(rt: &mut Runtime, scope: &Scope, id: ProjectId, action: &str) -> Result<()> {
     let path = format!("{}/{action}", scope.board(id));
-    expect_ok(rt, Method::POST, &path, WebBody::None).await
+    crate::web::submit(rt, Method::POST, &path, WebBody::None).await
 }
 
 pub async fn add_column(
@@ -180,7 +180,7 @@ pub async fn add_column(
         ("sorting".to_owned(), "0".to_owned()),
         ("color".to_owned(), color.to_owned()),
     ];
-    expect_ok(rt, Method::POST, &scope.board(id), WebBody::Form(form)).await
+    crate::web::submit(rt, Method::POST, &scope.board(id), WebBody::Form(form)).await
 }
 
 pub async fn edit_column(
@@ -199,7 +199,7 @@ pub async fn edit_column(
         ("sorting".to_owned(), column.sorting.to_string()),
         ("color".to_owned(), color.to_owned()),
     ];
-    expect_ok(rt, Method::PUT, &scope.column(id, column.id), WebBody::Form(form)).await
+    crate::web::submit(rt, Method::PUT, &scope.column(id, column.id), WebBody::Form(form)).await
 }
 
 /// Write a new column order for a whole board.
@@ -217,7 +217,7 @@ pub async fn reorder_columns(
     let body = serde_json::to_vec(&serde_json::json!({ "columns": columns }))
         .map_err(|e| usage(format!("could not build the reorder: {e}")))?;
     let path = format!("{}/move", scope.board(id));
-    expect_ok(rt, Method::POST, &path, WebBody::Json(body)).await
+    crate::web::submit(rt, Method::POST, &path, WebBody::Json(body)).await
 }
 
 /// Where a column should end up.
@@ -280,7 +280,8 @@ pub async fn delete_column(
             column.title
         )));
     }
-    let sent = expect_ok(rt, Method::DELETE, &scope.column(id, column.id), WebBody::None).await;
+    let sent =
+        crate::web::submit(rt, Method::DELETE, &scope.column(id, column.id), WebBody::None).await;
     // Forgejo answers this refusal with a 500 carrying no message, so if one arrives anyway --
     // the `default` flag above is read from an absence in the template and may not survive every
     // layout -- say what it almost certainly means rather than relaying "500".
@@ -309,7 +310,13 @@ pub async fn add_cards(
     let joined = issues.iter().map(IssueId::to_string).collect::<Vec<_>>().join(",");
     let base = scope.index().trim_end_matches("/projects");
     let path = format!("{base}/issues/projects?id={project}");
-    expect_ok(rt, Method::POST, &path, WebBody::Form(vec![("issue_ids".to_owned(), joined)])).await
+    crate::web::submit(
+        rt,
+        Method::POST,
+        &path,
+        WebBody::Form(vec![("issue_ids".to_owned(), joined)]),
+    )
+    .await
 }
 
 /// Move issues into a column.
@@ -332,26 +339,7 @@ pub async fn move_cards(
     let body = serde_json::to_vec(&serde_json::json!({ "issues": issues }))
         .map_err(|e| usage(format!("could not build the move: {e}")))?;
     let path = format!("{}/move", scope.column(project, column));
-    expect_ok(rt, Method::POST, &path, WebBody::Json(body)).await
-}
-
-/// Send, and turn anything that is not a success into an error.
-///
-/// Web routes answer a refused write with a JSON `{"message": …}` and a 4xx, or with a redirect
-/// back to the page. Neither is an `Err` from the transport's point of view, so without this a
-/// failed write would look exactly like a successful one.
-async fn expect_ok(rt: &mut Runtime, method: Method, path: &str, body: WebBody) -> Result<()> {
-    let resp = crate::web::request(rt, method, path, body).await?;
-    if resp.status.is_success() || resp.status.is_redirection() {
-        return Ok(());
-    }
-    let said = serde_json::from_slice::<serde_json::Value>(&resp.body)
-        .ok()
-        .and_then(|v| v["message"].as_str().map(str::to_owned));
-    Err(usage(match said {
-        Some(m) => format!("Forgejo refused that: {m}"),
-        None => format!("Forgejo answered {} to {path}", resp.status),
-    }))
+    crate::web::submit(rt, Method::POST, &path, WebBody::Json(body)).await
 }
 
 #[cfg(test)]

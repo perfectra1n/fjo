@@ -169,8 +169,13 @@ fn is_web_write(w: &Withheld) -> bool {
     matches!(w, Withheld::Request(r) if !r.url.contains("/api/v1/"))
 }
 
+/// The commands whose write goes to a web route.
+const WEB_WRITES: &[&[&str]] =
+    &[&["project"], &["pr", "resolve"], &["workflow", "enable"], &["workflow", "disable"]];
+
 /// Writes that go through the signed-in web session, which is a different client from the API's
-/// with a transport of its own, are withheld too: every `project` write, and `pr resolve`.
+/// with a transport of its own, are withheld too: every `project` write, `pr
+/// resolve`, and `workflow enable` and `disable`.
 ///
 /// The control matters as much as the claim. The same cases run again without `--dry-run`, and
 /// each must really send its write to the web route, so "nothing was sent" cannot be true merely
@@ -179,11 +184,11 @@ fn is_web_write(w: &Withheld) -> bool {
 fn every_web_session_write_is_withheld_and_is_really_sent_without_the_flag() {
     let web: Vec<&Case> = all_cases()
         .into_iter()
-        .filter(|c| c.argv[0] == "project" || c.argv.starts_with(&["pr", "resolve"]))
+        .filter(|c| WEB_WRITES.iter().any(|w| c.argv.starts_with(w)))
         .collect();
     let leaves: std::collections::BTreeSet<String> =
         web.iter().map(|c| parse(c.argv).leaf_path()).collect();
-    assert_eq!(leaves.len(), 11, "ten project writes and pr resolve: {leaves:?}");
+    assert_eq!(leaves.len(), 13, "ten project writes and three others: {leaves:?}");
     for case in web {
         let line = case.argv.join(" ");
         let dry = run(case);
@@ -227,6 +232,23 @@ fn a_withheld_web_write_reports_its_route_and_body() {
             "method": "POST",
             "url": "https://forge.test/o/r/projects/1/4/move",
             "body": {"issues": [{"issueID": 4, "sorting": 0}]},
+        }]})
+    );
+}
+
+/// `workflow disable` previews the form the Actions page's own button posts.
+#[test]
+fn a_withheld_workflow_switch_names_the_file_in_a_form() {
+    let case = all_cases()
+        .into_iter()
+        .find(|c| c.argv.starts_with(&["workflow", "disable"]))
+        .expect("a `workflow disable` case");
+    assert_eq!(
+        crate::dry_run::to_json(&run(case).withheld),
+        serde_json::json!({"dry_run": true, "requests": [{
+            "method": "POST",
+            "url": "https://forge.test/o/r/actions/disable",
+            "body": [["workflow", "ci.yml"]],
         }]})
     );
 }

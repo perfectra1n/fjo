@@ -234,6 +234,18 @@ pub(crate) async fn request(
     send(&client, method, path, body, &cred).await
 }
 
+/// [`request`] for a write whose answer holds nothing to read: any refusal is an error in the
+/// server's own words, so a command never reports success for something Forgejo turned down.
+pub(crate) async fn submit(
+    rt: &mut Runtime,
+    method: Method,
+    path: &str,
+    body: WebBody,
+) -> Result<()> {
+    let resp = request(rt, method, path, body).await?;
+    classify(&resp, path)
+}
+
 /// Whether a response is worth one retry with a fresh session.
 ///
 /// `session::is_lapsed` covers the signal Forgejo gives for a *public* resource: a `303` to

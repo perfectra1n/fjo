@@ -536,11 +536,51 @@ impl Instance {
     /// `None` when we attached to a pre-existing instance through `FJO_TEST_HOST`, because then
     /// the account is somebody else's and we only ever had a token for it.
     ///
-    /// Exists for one test: the OAuth browser login, which is the only thing in the suite that
-    /// needs a *web session* rather than an API token. Everything else authenticates with
+    /// For the few tests that need a *web session* rather than an API token: the OAuth browser
+    /// login, and the commands for routes the API lacks. Everything else authenticates with
     /// [`Instance::token`], and should keep doing so — a password is not a better token.
     pub fn web_password(&self) -> Option<&'static str> {
         self.container.as_ref().map(|_| ADMIN_PASS)
+    }
+
+    /// Sign the admin in, with `dir` as fjo's configuration directory, to the API and to the web,
+    /// or say it was skipped and answer `false` when attached to an instance whose password we do
+    /// not have.
+    ///
+    /// Signs in the way a user would, `auth login --with-token` and then `--with-password`, into
+    /// the file store: an invocation with `FJO_CONFIG_DIR` set to `dir` and
+    /// `FJO_CREDENTIAL_STORE=file` then has a token for the API and a web session for the routes
+    /// the API lacks. `live_projects.rs` owns the tests of the session layer itself.
+    pub fn sign_in_to_the_web(&self, dir: &Path) -> bool {
+        use std::io::Write as _;
+        let Some(pass) = self.web_password() else {
+            eprintln!("SKIPPED: attached to a pre-existing instance, so there is no web password");
+            return false;
+        };
+        std::fs::create_dir_all(dir).expect("a scratch configuration directory");
+        for (how, secret) in [("--with-token", self.token.as_str()), ("--with-password", pass)] {
+            let mut child = Command::new(fjo_bin())
+                .args(["auth", "login", "--host", &self.base_url, "--login", &self.user, how])
+                .env("FJO_CONFIG_DIR", dir)
+                .env("FJO_CREDENTIAL_STORE", "file")
+                .env("FJO_PROMPT_DISABLED", "1")
+                .env_remove("FJO_TOKEN")
+                .env_remove("FORGEJO_TOKEN")
+                .env_remove("FJO_WEB_SESSION")
+                .env_remove("FJO_HOST")
+                .env_remove("FORGEJO_HOST")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("the fjo binary should be executable");
+            let stdin = child.stdin.as_mut().expect("a piped stdin");
+            stdin.write_all(secret.as_bytes()).expect("a writable stdin");
+            let out = child.wait_with_output().expect("the sign-in should finish");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "fjo auth login {how} failed:\n{err}");
+        }
+        true
     }
 
     /// A repository name unique within this process, so tests can run in parallel against one

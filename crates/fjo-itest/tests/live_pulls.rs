@@ -16,9 +16,7 @@
 
 use std::path::{Path, PathBuf};
 
-use fjo_itest::{
-    Instance, ScopedUser, TestRepo, commit_and_push, cover, fjo_bin, git, instance_or_skip,
-};
+use fjo_itest::{Instance, ScopedUser, TestRepo, commit_and_push, cover, git, instance_or_skip};
 
 // ---------------------------------------------------------------------------------- the fixtures
 
@@ -1047,49 +1045,6 @@ fn a_pending_review_holds_its_line_comments_until_it_is_submitted() {
     );
 }
 
-/// A configuration directory in which the harness's admin is signed in to the web, or `None`
-/// when attached to an instance whose password we do not have.
-///
-/// Signs in the way a user would — `auth login --with-token` and then `--with-password`, file
-/// store — so an invocation pointed at the directory has a token and a web session for the same
-/// login. Copied in spirit from `live_projects.rs`,
-/// which owns the tests of the session layer itself; this needs only the signed-in state.
-fn signed_in_config(inst: &Instance, tag: &str) -> Option<Scratch> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    let pass = inst.web_password()?;
-    let dir = Scratch::new(&format!("web-{tag}"));
-    std::fs::create_dir_all(dir.path()).expect("a scratch configuration directory");
-    let host = inst.base_url.as_str();
-    // Both halves, the way a user who runs `fjo project` has them: a token for the API, and a
-    // web session (`--with-password` stores nothing else) for the routes the API lacks.
-    let sign_in = |how: &str, secret: &str| {
-        let mut child = Command::new(fjo_bin())
-            .args(["auth", "login", "--host", host, "--login", &inst.user, how])
-            .env("FJO_CONFIG_DIR", dir.path())
-            .env("FJO_CREDENTIAL_STORE", "file")
-            .env("FJO_PROMPT_DISABLED", "1")
-            .env_remove("FJO_TOKEN")
-            .env_remove("FORGEJO_TOKEN")
-            .env_remove("FJO_WEB_SESSION")
-            .env_remove("FJO_HOST")
-            .env_remove("FORGEJO_HOST")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("the fjo binary should be executable");
-        child.stdin.as_mut().expect("a piped stdin").write_all(secret.as_bytes()).expect("stdin");
-        let out = child.wait_with_output().expect("the sign-in should finish");
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "fjo auth login {how} failed:\n{err}");
-    };
-    sign_in("--with-token", &inst.token);
-    sign_in("--with-password", pass);
-    Some(dir)
-}
-
 /// The inline-review loop the porcelain exists for: a reviewer leaves a line comment, the author
 /// replies and resolves, and either side can reopen it — all by the ids `fjo pr threads` prints.
 ///
@@ -1111,10 +1066,10 @@ fn a_line_comment_is_answered_resolved_and_reopened_through_any_comment_in_its_t
             "repoCreatePullReviewComment"
         ]
     );
-    let Some(config) = signed_in_config(inst, "threads") else {
-        eprintln!("SKIPPED: attached to a pre-existing instance, so there is no web password");
+    let config = Scratch::new("web-threads");
+    if !inst.sign_in_to_the_web(config.path()) {
         return;
-    };
+    }
     let repo = TestRepo::create_initialized(inst, "pr-threads");
     let scratch = Scratch::new("threads");
     let index = open_pull_request(&repo, scratch.path(), "feature", "f.txt", "inline notes");

@@ -335,15 +335,11 @@ async fn set_resolved(
     }
     let path = format!("{}/{}/issues/resolve_conversation", slug.owner, slug.name);
     let form = WebBody::Form(resolve_form(root.id, resolve));
-    let resp = crate::web::request(rt, Method::POST, &path, form).await?;
     // Success is the re-rendered conversation, as HTML; a refusal is a 400 or 500 page. A lapsed
-    // session has already been renewed, or reported, by `web::request`.
-    if !resp.status.is_success() {
-        return Err(Error::new(ErrorKind::Usage(format!(
-            "Forgejo answered {} to {path} for comment {}",
-            resp.status, root.id
-        ))));
-    }
+    // session has already been renewed, or reported, by the time this returns.
+    crate::web::submit(rt, Method::POST, &path, form)
+        .await
+        .map_err(|e| e.with_hint(format!("this was about comment {}", root.id)))?;
     let done = if resolve { "Resolved" } else { "Reopened" };
     support::note(rt.term(), &format!("{done} {place} (comment {})", root.id));
     Ok(())
