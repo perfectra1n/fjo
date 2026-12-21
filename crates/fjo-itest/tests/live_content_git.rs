@@ -1207,6 +1207,24 @@ fn the_release_porcelain_drives_a_whole_lifecycle_including_the_web_download() {
         "the binary asset did not come back byte for byte from the web root"
     );
 
+    // The URLs the server gives start with its `ROOT_URL`. Reached by another name for the same
+    // host, as in a job on an internal address, the assets are asked for there.
+    let other_name = if inst.base_url.contains("localhost") {
+        inst.base_url.replace("localhost", "127.0.0.1")
+    } else {
+        inst.base_url.replace("127.0.0.1", "localhost")
+    };
+    let elsewhere = scratch.join("other-name");
+    let to = elsewhere.to_string_lossy();
+    let slug = format!("{}/{}", repo.owner, repo.name);
+    inst.fjo_env(
+        Path::new("."),
+        &[("FJO_HOST", &other_name)],
+        ["release", "download", "v1.0.0", "-R", &slug, "-D", &*to],
+    )
+    .assert_ok("fjo release download by another name than ROOT_URL");
+    assert_eq!(std::fs::read(elsewhere.join("beta.bin")).expect("downloaded"), beta);
+
     // `-A` takes the other branch entirely: the source archive, through the API's
     // `repoGetArchive`, rather than an asset through the web root.
     let arc = scratch.join("archive");

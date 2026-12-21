@@ -141,6 +141,37 @@ async fn the_root_instance_keeps_its_credentials_from_one_below_it() {
     assert_eq!(leaks(&seen[1]).len(), SECRETS.len(), "still the same instance: {seen:?}");
 }
 
+/// A release asset can be a link to anywhere: followed, redirects and all, with nothing of the
+/// user's, wherever it leads.
+#[tokio::test]
+async fn an_external_download_carries_no_credential_anywhere() {
+    let server = Server::start(&[
+        ("/files/x", 302, "http://127.0.0.1:{port}/f1/y"),
+        ("/f1/y", 200, "the bytes"),
+        ("/files/private", 401, "{}"),
+    ]);
+    let elsewhere = |path: &str| format!("http://me:x-secret@localhost:{}{path}", server.port);
+    let (_, body) = server.client().external_bytes(&elsewhere("/files/x")).await.expect("got it");
+    let bytes: Vec<_> = futures::StreamExt::collect::<Vec<_>>(body).await;
+    assert_eq!(bytes.into_iter().map(Result::unwrap).collect::<Vec<_>>().concat(), b"the bytes");
+    let seen = server.take();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    for request in &seen {
+        assert_eq!(leaks(request), [""; 0], "{seen:?}");
+        assert!(!request.head.contains("authorization"), "{seen:?}");
+    }
+
+    // A file behind a login is not a reason to log in there with fjo.
+    let Err(e) = server.client().external_bytes(&elsewhere("/files/private")).await else {
+        panic!("a 401");
+    };
+    let said = e.to_string();
+    assert!(said.contains("no credential") && !said.contains("x-secret"), "{said}");
+    for bad in ["file:///etc/passwd", "ftp://h/x", "/x", ""] {
+        assert!(server.client().external_bytes(bad).await.is_err(), "{bad}");
+    }
+}
+
 /// Bug this prevents: a redirect to another instance under the same host being sent the token,
 /// and one to another host everything but the token.
 #[tokio::test]

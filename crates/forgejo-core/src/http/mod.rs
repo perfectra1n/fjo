@@ -409,6 +409,9 @@ struct Inner {
     /// See [`Client::capabilities`] for the deadlock that conflating the two would cause.
     caps_gate: tokio::sync::Mutex<()>,
     on_wait: Option<WaitSink>,
+    /// The user agent for a client of another host, when `transport` must not be used for one:
+    /// it does not verify certificates, which was asked for this instance alone.
+    verify_elsewhere: Option<String>,
 }
 
 /// The API client. Cheap to clone (one `Arc`), which the paginated streams rely on.
@@ -585,6 +588,41 @@ impl Client {
         Ok((mime, resp.body))
     }
 
+    /// GET a URL that is not the instance's, with none of its credentials: a release asset that
+    /// is a link to somewhere else.
+    ///
+    /// Certificates are verified even where they are not for the instance, and a user name or
+    /// password in `url` is not sent.
+    pub async fn external_bytes(&self, url: &str) -> Result<(Mime, ByteStream)> {
+        let shown = redact::url(url);
+        let mut at = reqwest::Url::parse(url)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+            .ok_or_else(|| {
+                Error::new(ErrorKind::Usage(format!("{shown} is not an address to download from")))
+            })?;
+        // These fail only for a URL without a host.
+        let _ = at.set_username("");
+        let _ = at.set_password(None);
+        let builder = Client::builder(&at.origin().ascii_serialization(), Auth::None)
+            .retry(self.inner.retry)
+            .probe_404(false);
+        let builder = match &self.inner.verify_elsewhere {
+            Some(user_agent) => builder.user_agent(user_agent.clone()),
+            None => builder.transport(Arc::clone(&self.inner.transport)),
+        };
+        builder.build()?.web_bytes(at.as_str()).await.map_err(|e| match e.kind() {
+            // Not a host to log in to.
+            ErrorKind::NotAuthenticated { .. } | ErrorKind::Forbidden { .. } => {
+                Error::new(ErrorKind::Usage(format!(
+                    "{shown} is not on this instance and asks for a login there; fjo sends no \
+                     credential to it. Download it with a browser."
+                )))
+            }
+            _ => e,
+        })
+    }
+
     /// GET a JSON document from the instance's web root.
     ///
     /// Same host check, retry policy and redaction as [`Client::web_bytes`]; the only difference
@@ -689,6 +727,7 @@ impl Client {
                 caps: Mutex::new(None),
                 caps_gate: tokio::sync::Mutex::new(()),
                 on_wait: self.inner.on_wait.clone(),
+                verify_elsewhere: self.inner.verify_elsewhere.clone(),
             }),
         }
     }
@@ -1223,6 +1262,9 @@ impl ClientBuilder {
         let host = authority_of(&web_base);
         let root = InstanceRoot::parse(&web_base)?
             .with_neighbours(self.neighbours.iter().map(String::as_str));
+        let verify_elsewhere = (self.transport.is_none()
+            && self.tls == TlsPolicy::AcceptInvalidCerts)
+            .then(|| self.user_agent.clone());
         let transport: Arc<dyn Transport> = match self.transport {
             Some(t) => t,
             None => Arc::new(ReqwestTransport::with_tls(&self.user_agent, self.tls)?),
@@ -1246,6 +1288,7 @@ impl ClientBuilder {
                 caps: Mutex::new(None),
                 caps_gate: tokio::sync::Mutex::new(()),
                 on_wait: self.on_wait,
+                verify_elsewhere,
             }),
         })
     }
