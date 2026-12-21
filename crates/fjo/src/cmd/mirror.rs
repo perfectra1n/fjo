@@ -38,8 +38,8 @@ use forgejo_core::types::RepoSlug;
 use forgejo_model::{PushMirror, Repository};
 use futures::StreamExt;
 
+use crate::args::{YesArg, duration};
 use crate::cmd::support::Window;
-use crate::cmd::times::duration;
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -139,9 +139,8 @@ pub struct DeleteArgs {
     #[arg(value_name = "REMOTE")]
     pub remote: String,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -319,11 +318,10 @@ async fn add(
 /// Forgejo stores the remote address verbatim, so a password in the URL is persisted server-side
 /// *and* is now in the user's shell history. `--username`/`--password` keep it out of both.
 fn credentials_in_address(address: &str) -> Option<String> {
-    let after_scheme = address.split_once("://").map(|(_, rest)| rest).unwrap_or(address);
-    let authority = after_scheme.split('/').next().unwrap_or("");
     // `git@host:owner/name` is SSH's own syntax and carries no secret; a colon before the `@` is
-    // what makes it a password.
-    let (userinfo, _) = authority.rsplit_once('@')?;
+    // what makes it a password. Read as the masking reads it, so a note is never missing where
+    // the masking would hide something.
+    let userinfo = forgejo_core::http::redact::userinfo(address.trim())?;
     if !userinfo.contains(':') {
         return None;
     }
@@ -356,7 +354,11 @@ fn go_interval(text: &str) -> Result<String> {
 // ------------------------------------------------------------------------------------ delete
 
 async fn delete(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &DeleteArgs) -> Result<()> {
-    porcelain::confirm(rt, &format!("Stop mirroring {slug} to {}?", args.remote), args.yes)?;
+    porcelain::confirm(
+        rt,
+        &format!("Stop mirroring {slug} to {}?", args.remote),
+        args.yes.given(),
+    )?;
     api.repo()
         .delete_push_mirror(&slug.owner, &slug.name, &args.remote)
         .await
@@ -551,21 +553,20 @@ fn first_line(s: &str) -> String {
 /// indistinguishable from a missing repository by status alone.
 fn explain(e: Error) -> Error {
     match &*e.kind {
-        ErrorKind::RouteNotFound { .. } => Error::new(ErrorKind::Usage(
+        ErrorKind::RouteNotFound { .. } => e.with_hint(
             "this instance did not answer the mirror endpoint. Mirroring can be switched off \
              instance-wide with [mirror] ENABLED = false (and push mirrors separately with \
-             ALLOW_PUSH_MIRRORS = false) — ask an administrator, or check `fjo nodeinfo`."
-                .to_owned(),
-        )),
+             ALLOW_PUSH_MIRRORS = false) — ask an administrator, or check `fjo nodeinfo`.",
+        ),
         _ => e,
     }
 }
 
 fn explain_named(e: Error, remote: &str) -> Error {
     match &*e.kind {
-        ErrorKind::ResourceNotFound { .. } => Error::new(ErrorKind::Usage(format!(
+        ErrorKind::ResourceNotFound { .. } => e.with_hint(format!(
             "no push mirror named {remote:?}. Use the generated name from the REMOTE column of `fjo mirror list`."
-        ))),
+        )),
         _ => explain(e),
     }
 }
@@ -600,6 +601,27 @@ mod tests {
             t.calls_to(&get, "/api/v1/repos/them/proj").len(),
             t.calls_to(&get, "/api/v1/repos/them/proj/push_mirrors").len(),
         )
+    }
+
+    /// `fjo mirror delete .. --yes` sent `DELETE repos/o/r/push_mirrors/..`, which a URL parser
+    /// reads as `DELETE repos/o/r`: the repository itself. Every spelling of a dot segment is a
+    /// usage error, and nothing reaches the wire: `%2e%2e` is sent as `%252e%252e`, which a
+    /// proxy that decodes twice reads as `..` all the same.
+    #[test]
+    fn deleting_a_mirror_named_dot_dot_sends_nothing() {
+        for name in ["..", ".", "%2e%2e", ".%2E", "%252e%252e", "..;", "%2e%2e;x"] {
+            let fake = Arc::new(FakeTransport::new().fallback(Canned::json(204, "")));
+            let argv = ["mirror", "delete", name, "--yes", "-R", "them/proj"];
+            let e = crate::cmd::support::testing::run_argv(
+                &argv,
+                fake.clone(),
+                crate::cmd::support::testing::checkout,
+            )
+            .expect_err("a dot segment");
+            assert_eq!(e.exit_code(), 2, "{name}: {e}");
+            assert!(e.to_string().contains(&format!("{name:?}")), "{name}: {e}");
+            assert!(fake.calls().is_empty(), "{name}: {:?}", fake.calls());
+        }
     }
 
     /// Bug this prevents: `sync` deciding which endpoints apply from two *serial* reads, and then
@@ -824,30 +846,45 @@ mod tests {
         assert!(credentials_in_address("https://github.com/me/proj:x.git").is_none());
     }
 
+    fn rendered(e: &Error) -> String {
+        forgejo_core::error::render::render(e, forgejo_core::error::render::Color::Never)
+    }
+
+    fn with_status(e: Error) -> Error {
+        e.with_ctx(forgejo_core::error::RequestCtx { status: Some(404), ..Default::default() })
+    }
+
+    /// Both explanations keep the not-found: exit 5 and the request, so a script that tests for
+    /// "not found" is not handed a usage error instead.
     #[test]
     fn a_missing_remote_name_explains_where_the_name_comes_from() {
         let e = explain_named(
-            Error::new(ErrorKind::ResourceNotFound {
-                kind: "push mirror",
+            with_status(Error::new(ErrorKind::ResourceNotFound {
+                kind: forgejo_core::error::Resource::PushMirror,
                 id: "origin".to_owned(),
                 slug: None,
-                // Discovered locally: there was no server reply to quote.
+                org: None,
                 server_message: None,
-            }),
+            })),
             "origin",
         );
-        assert!(e.to_string().contains("REMOTE column"), "{e}");
+        assert_eq!(e.exit_code(), 5);
+        assert_eq!(e.ctx.status, Some(404));
+        assert!(rendered(&e).contains("REMOTE column"), "{}", rendered(&e));
     }
 
     /// A 404 from an instance with mirroring disabled must name the setting, not the repository.
     #[test]
     fn a_missing_route_blames_the_instance_setting() {
-        let e = explain(Error::new(ErrorKind::RouteNotFound {
+        let e = explain(with_status(Error::new(ErrorKind::RouteNotFound {
             method: "GET".to_owned(),
             path: "/repos/o/r/push_mirrors".to_owned(),
             instance: None,
-        }));
-        let msg = e.to_string();
+        })));
+        assert_eq!(e.exit_code(), 5);
+        assert!(matches!(*e.kind, ErrorKind::RouteNotFound { .. }), "{:?}", e.kind);
+        assert_eq!(e.ctx.status, Some(404));
+        let msg = rendered(&e);
         assert!(msg.contains("[mirror] ENABLED"), "{msg}");
         assert!(msg.contains("ALLOW_PUSH_MIRRORS"), "{msg}");
     }

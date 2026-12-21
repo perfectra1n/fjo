@@ -1,12 +1,11 @@
 ---
 source: crates/forgejo-core/src/error/render.rs
-expression: "snap(ErrorKind::Connect\n{\n    host: \"172.17.0.1\".into(), port: 39683, cause:\n    \"received corrupt message of type InvalidContentType\".into(),\n    looks_like_plaintext: true, scheme: \"https\".into(),\n}, RequestCtx\n{\n    host: Some(\"172.17.0.1\".into()), method: Some(\"GET\".into()), path:\n    Some(\"/api/v1/repos/fjotest/agit\".into()), ..Default::default()\n},)"
+expression: "snap(ErrorKind::Tls\n{\n    host: \"172.17.0.1:39683\".into(), cause:\n    \"received corrupt message of type InvalidContentType\".into(), problem:\n    TlsProblem::Plaintext,\n}, RequestCtx\n{\n    host: Some(\"172.17.0.1\".into()), method: Some(\"GET\".into()), path:\n    Some(\"/api/v1/repos/fjotest/agit\".into()), ..Default::default()\n},)"
 ---
-error: cannot connect to 172.17.0.1
+error: TLS connection to 172.17.0.1:39683 failed
 
   request: GET /api/v1/repos/fjotest/agit
-  host:    172.17.0.1
-  port:    39683
+  host:    172.17.0.1:39683
   cause:   received corrupt message of type InvalidContentType
 
 what to do:

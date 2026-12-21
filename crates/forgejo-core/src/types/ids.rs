@@ -73,7 +73,7 @@ macro_rules! int_id {
                 let t = s.trim().trim_start_matches('#');
                 t.parse::<i64>()
                     .map(Self)
-                    .map_err(|_| ParseIdError { input: s.to_owned() })
+                    .map_err(|_| ParseIdError { input: crate::http::redact::typed(s) })
             }
         }
     };
@@ -124,6 +124,17 @@ int_id!(/// Global database id of a tracked-time entry.
     TrackedTimeId);
 int_id!(/// Global database id of a pull-request review.
     ReviewId);
+int_id!(/// Global database id of a project board.
+    ProjectId);
+int_id!(/// Global database id of a column on a project board.
+    ColumnId);
+int_id!(/// Global database id of a notification thread.
+    NotificationId);
+int_id!(
+    /// Per-repository Actions run number, the `#3623` the web UI shows. **Not** the id the
+    /// run routes take; that is [`RunId`].
+    RunNumber
+);
 
 #[cfg(test)]
 mod tests {
@@ -134,6 +145,15 @@ mod tests {
         assert_eq!("42".parse::<IssueIndex>().unwrap(), IssueIndex::new(42));
         assert_eq!("#42".parse::<IssueIndex>().unwrap(), IssueIndex::new(42));
         assert_eq!(" #42 ".parse::<IssueIndex>().unwrap(), IssueIndex::new(42));
+    }
+
+    #[test]
+    fn project_notification_and_run_number_ids_parse_and_serialize_bare() {
+        assert_eq!("#3623".parse::<RunNumber>().unwrap(), RunNumber::new(3623));
+        assert_eq!(RunNumber::new(3623).to_string(), "3623");
+        assert_eq!("12".parse::<ProjectId>().unwrap().get(), 12);
+        assert_eq!(serde_json::to_string(&ColumnId::new(4)).unwrap(), "4");
+        assert_eq!(serde_json::from_str::<NotificationId>("9").unwrap(), NotificationId::new(9));
     }
 
     #[test]

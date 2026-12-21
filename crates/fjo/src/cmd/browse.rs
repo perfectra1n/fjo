@@ -86,7 +86,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let rt = Runtime::new(globals)?;
         let slug = rt.repo(globals)?.slug.clone();
         let root = format!("{}/{}/{}", rt.client().web_base(), slug.owner, slug.name);
-        let url = build_url(&root, args, &resolve_ref(&rt, globals, args, &slug).await?)?;
+        let url = build_url(&root, args, &resolve_ref(&rt, args, &slug).await?)?;
         open_or_print(&rt, &url, args.no_browser)
     })
 }
@@ -96,12 +96,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// Order: `--commit`, `--branch`, the branch currently checked out, the repository's default
 /// branch. Only the last of these costs a request, and it is reached only when someone browses a
 /// file from outside a checkout — otherwise the command stays offline.
-async fn resolve_ref(
-    rt: &Runtime,
-    globals: &GlobalOpts,
-    args: &Args,
-    slug: &RepoSlug,
-) -> Result<Ref> {
+async fn resolve_ref(rt: &Runtime, args: &Args, slug: &RepoSlug) -> Result<Ref> {
     if let Some(sha) = &args.commit {
         return Ok(Ref::Commit(sha.clone()));
     }
@@ -113,13 +108,9 @@ async fn resolve_ref(
     if !looks_like_path(args.target.as_deref()) {
         return Ok(Ref::None);
     }
-    if let Ok(Some(branch)) = rt.git().current_branch() {
-        return Ok(Ref::Branch(branch));
-    }
-    let api = forgejo_client::Api::new(rt.client().clone());
-    let repo = api.repo().get(&slug.owner, &slug.name).await?;
-    let _ = globals;
-    Ok(Ref::Branch(repo.default_branch))
+    let branch =
+        support::resolve::current_or_default_branch(rt.git(), &support::api(rt), slug).await?;
+    Ok(Ref::Branch(branch))
 }
 
 /// What a file path is anchored to.
@@ -160,11 +151,13 @@ pub(crate) fn build_url(root: &str, args: &Args, at: &Ref) -> Result<String> {
         Some(t) => {
             let (path, line) = split_line(t);
             let anchor = line.map(|l| format!("#L{l}")).unwrap_or_default();
-            let path = encode::path_like(path);
+            let path = tree_path(path)?;
             match at {
-                Ref::Commit(sha) => Ok(format!("{root}/src/commit/{sha}/{path}{anchor}")),
+                Ref::Commit(sha) => {
+                    Ok(format!("{root}/src/commit/{}/{path}{anchor}", encode::seg(sha)?))
+                }
                 Ref::Branch(b) => {
-                    Ok(format!("{root}/src/branch/{}/{path}{anchor}", encode::seg(b)))
+                    Ok(format!("{root}/src/branch/{}/{path}{anchor}", encode::seg(b)?))
                 }
                 // Unreachable from `run`, which always resolves a ref for a path; a direct
                 // caller gets the branchless route rather than a panic.
@@ -172,8 +165,8 @@ pub(crate) fn build_url(root: &str, args: &Args, at: &Ref) -> Result<String> {
             }
         }
         None => match at {
-            Ref::Commit(sha) => Ok(format!("{root}/commit/{sha}")),
-            Ref::Branch(b) => Ok(format!("{root}/src/branch/{}", encode::seg(b))),
+            Ref::Commit(sha) => Ok(format!("{root}/commit/{}", encode::seg(sha)?)),
+            Ref::Branch(b) => Ok(format!("{root}/src/branch/{}", encode::seg(b)?)),
             Ref::None => Ok(root.to_owned()),
         },
     }
@@ -192,6 +185,34 @@ fn split_line(target: &str) -> (&str, Option<&str>) {
         }
         _ => (target, None),
     }
+}
+
+/// A file path as typed, encoded as a path from the repository root: `.` and empty segments
+/// dropped, and each `..` taking away the segment before it. `./README.md` and `docs/./x` name files
+/// as plainly as `README.md` and `docs/x` do, and `browse` sends no request that a dot segment
+/// could redirect, so they are resolved here rather than refused as a request path is.
+///
+/// # Errors
+///
+/// A usage error for a path whose `..` climbs above the repository root, where no file of the
+/// repository is.
+fn tree_path(path: &str) -> Result<String> {
+    let mut kept: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if kept.pop().is_none() {
+                    return Err(support::usage(format!(
+                        "{path:?} climbs above the repository root with `..`; name a file or \
+                         directory inside the repository"
+                    )));
+                }
+            }
+            name => kept.push(name),
+        }
+    }
+    Ok(encode::path_like(&kept.join("/"))?.into_owned())
 }
 
 fn looks_like_path(target: Option<&str>) -> bool {
@@ -316,6 +337,26 @@ mod tests {
         assert_eq!(split_line("a/b.rs:12"), ("a/b.rs", Some("12")));
         assert_eq!(split_line("notes:draft.md"), ("notes:draft.md", None));
         assert_eq!(split_line("a/b.rs:"), ("a/b.rs:", None));
+    }
+
+    /// Bug this prevents: `fjo browse ./README.md`, `.` and `docs/./x` refused as if they were
+    /// request paths. Nothing is sent, so the path is resolved, not refused, unless it leaves
+    /// the repository.
+    #[test]
+    fn a_dot_segment_in_a_path_is_resolved_locally() {
+        let main = Ref::Branch("main".into());
+        let tree = format!("{ROOT}/src/branch/main");
+        assert_eq!(url(&args(Some("./README.md")), &main), format!("{tree}/README.md"));
+        assert_eq!(url(&args(Some("docs/./x")), &main), format!("{tree}/docs/x"));
+        assert_eq!(url(&args(Some("docs//x/")), &main), format!("{tree}/docs/x"));
+        assert_eq!(url(&args(Some("docs/a/../x.md:3")), &main), format!("{tree}/docs/x.md#L3"));
+        assert_eq!(url(&args(Some(".")), &main), format!("{tree}/"));
+        assert_eq!(tree_path("a/b/../../c").unwrap(), "c");
+        for climbs in ["..", "../x", "a/../../x", "./.."] {
+            let e = tree_path(climbs).expect_err(climbs);
+            assert_eq!(e.exit_code(), 2, "{climbs}");
+            assert!(e.to_string().contains("repository root"), "{climbs}: {e}");
+        }
     }
 
     /// Bug this prevents: resolving a branch (a `git` subprocess, or an API call for the default

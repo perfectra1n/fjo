@@ -425,7 +425,7 @@ async fn a_403_names_the_scope_codegen_recorded_not_the_one_inferred_from_the_pa
     );
 }
 
-/// The paginated shape builds its request through `stream_request`, and the `_page` shape through
+/// The paginated shape builds its request through `items`, and the `_page` shape through
 /// `page_request`. Both rebuild the `Request`, so both are places the scope could be dropped.
 #[tokio::test]
 async fn a_paginated_call_site_carries_its_scope_too() {
@@ -491,4 +491,33 @@ async fn a_scope_the_server_names_beats_the_one_the_request_carries() {
         panic!("expected InsufficientScope, got {:?}", e.kind());
     };
     assert_eq!(needed, &["write:issue".to_owned()], "the server's own list must win");
+}
+
+/// `DELETE repos/o/r/push_mirrors/..` is `DELETE repos/o/r` once any URL parser has read it: a
+/// push-mirror name of `..` would delete the repository. Every generated method refuses a dot
+/// segment before a request exists — the `Result` ones through `?`, the streaming ones as the
+/// stream's one item.
+#[tokio::test]
+async fn a_dot_segment_is_refused_before_anything_is_sent() {
+    let fake = Arc::new(FakeTransport::new().fallback(Canned::json(204, "")));
+    let api = api(fake.clone());
+
+    for name in ["..", ".", "%2e%2E", ".%2e", "%252e%252e", "..;", "%2e%2e;x"] {
+        let e = api.repo().delete_push_mirror("o", "r", name).await.expect_err(name);
+        assert!(matches!(e.kind(), ErrorKind::Usage(_)), "{name}: {e:?}");
+        assert!(e.to_string().contains(&format!("{name:?}")), "{name}: {e}");
+    }
+    let q = query::RepoListPushMirrorsQuery::default();
+    let first = api.repo().list_push_mirrors("o", "..", &q).next().await;
+    assert!(
+        matches!(first, Some(Err(ref e)) if matches!(e.kind(), ErrorKind::Usage(_))),
+        "{first:?}"
+    );
+    let e = api
+        .repo()
+        .get_contents("o", "r", "docs/../../..", &query::RepoGetContentsQuery::default())
+        .await
+        .expect_err("a path that climbs");
+    assert!(matches!(e.kind(), ErrorKind::Usage(_)), "{e:?}");
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
 }

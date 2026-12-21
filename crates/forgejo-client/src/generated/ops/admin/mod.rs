@@ -25,8 +25,8 @@ impl<'a> Admin<'a> {
     pub async fn add_rule_to_quota_group(&self, quotagroup: &str, quotarule: &str) -> Result<()> {
         let req = Request::put(format!(
             "/admin/quota/groups/{}/rules/{}",
-            encode::seg(quotagroup),
-            encode::seg(quotarule)
+            encode::seg(quotagroup)?,
+            encode::seg(quotarule)?
         ))
         .scope("write:admin");
         self.client.empty(req).await
@@ -37,8 +37,8 @@ impl<'a> Admin<'a> {
     pub async fn add_user_to_quota_group(&self, quotagroup: &str, username: &str) -> Result<()> {
         let req = Request::put(format!(
             "/admin/quota/groups/{}/users/{}",
-            encode::seg(quotagroup),
-            encode::seg(username)
+            encode::seg(quotagroup)?,
+            encode::seg(username)?
         ))
         .scope("write:admin");
         self.client.empty(req).await
@@ -47,9 +47,12 @@ impl<'a> Admin<'a> {
     ///
     /// `POST /admin/unadopted/{owner}/{repo}` — needs the `write:admin` token scope.
     pub async fn adopt_repository(&self, owner: &str, repo: &str) -> Result<()> {
-        let req =
-            Request::post(format!("/admin/unadopted/{}/{}", encode::seg(owner), encode::seg(repo)))
-                .scope("write:admin");
+        let req = Request::post(format!(
+            "/admin/unadopted/{}/{}",
+            encode::seg(owner)?,
+            encode::seg(repo)?
+        ))
+        .scope("write:admin");
         self.client.empty(req).await
     }
     /// Create a hook
@@ -70,7 +73,7 @@ impl<'a> Admin<'a> {
         username: &str,
         body: &forgejo_model::CreateOrgOption,
     ) -> Result<forgejo_model::Organization> {
-        let req = Request::post(format!("/admin/users/{}/orgs", encode::seg(username)))
+        let req = Request::post(format!("/admin/users/{}/orgs", encode::seg(username)?))
             .scope("write:admin")
             .json_body(body)?;
         self.client.json(req).await
@@ -83,7 +86,7 @@ impl<'a> Admin<'a> {
         username: &str,
         body: &forgejo_model::CreateKeyOption,
     ) -> Result<forgejo_model::PublicKey> {
-        let req = Request::post(format!("/admin/users/{}/keys", encode::seg(username)))
+        let req = Request::post(format!("/admin/users/{}/keys", encode::seg(username)?))
             .scope("write:admin")
             .json_body(body)?;
         self.client.json(req).await
@@ -116,7 +119,7 @@ impl<'a> Admin<'a> {
         username: &str,
         body: &forgejo_model::CreateRepoOption,
     ) -> Result<forgejo_model::Repository> {
-        let req = Request::post(format!("/admin/users/{}/repos", encode::seg(username)))
+        let req = Request::post(format!("/admin/users/{}/repos", encode::seg(username)?))
             .scope("write:admin")
             .json_body(body)?;
         self.client.json(req).await
@@ -139,7 +142,7 @@ impl<'a> Admin<'a> {
         username: &str,
         body: &forgejo_model::CreateAccessTokenOption,
     ) -> Result<forgejo_model::AccessToken> {
-        let req = Request::post(format!("/admin/users/{}/tokens", encode::seg(username)))
+        let req = Request::post(format!("/admin/users/{}/tokens", encode::seg(username)?))
             .scope("write:admin")
             .json_body(body)?;
         self.client.json(req).await
@@ -159,11 +162,9 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::AdminCronListQuery,
     ) -> ItemStream<forgejo_model::Cron> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/admin/cron").scope("read:admin")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/admin/cron").scope("read:admin")))
+        })
     }
     /// List cron tasks
     ///
@@ -187,7 +188,7 @@ impl<'a> Admin<'a> {
     ///
     /// `POST /admin/cron/{task}` — needs the `write:admin` token scope.
     pub async fn cron_run(&self, task: &str) -> Result<()> {
-        let req = Request::post(format!("/admin/cron/{}", encode::seg(task))).scope("write:admin");
+        let req = Request::post(format!("/admin/cron/{}", encode::seg(task)?)).scope("write:admin");
         self.client.empty(req).await
     }
     /// Delete a particular runner, no matter whether it is a global runner or scoped to an
@@ -195,7 +196,7 @@ impl<'a> Admin<'a> {
     ///
     /// `DELETE /admin/actions/runners/{runner_id}` — needs the `write:admin` token scope.
     pub async fn delete_admin_runner(&self, runner_id: &str) -> Result<()> {
-        let req = Request::delete(format!("/admin/actions/runners/{}", encode::seg(runner_id)))
+        let req = Request::delete(format!("/admin/actions/runners/{}", encode::seg(runner_id)?))
             .scope("write:admin");
         self.client.empty(req).await
     }
@@ -210,7 +211,7 @@ impl<'a> Admin<'a> {
     ///
     /// `DELETE /admin/quota/groups/{quotagroup}` — needs the `write:admin` token scope.
     pub async fn delete_quota_group(&self, quotagroup: &str) -> Result<()> {
-        let req = Request::delete(format!("/admin/quota/groups/{}", encode::seg(quotagroup)))
+        let req = Request::delete(format!("/admin/quota/groups/{}", encode::seg(quotagroup)?))
             .scope("write:admin");
         self.client.empty(req).await
     }
@@ -218,7 +219,7 @@ impl<'a> Admin<'a> {
     ///
     /// `DELETE /admin/quota/rules/{quotarule}` — needs the `write:admin` token scope.
     pub async fn delete_quota_rule(&self, quotarule: &str) -> Result<()> {
-        let req = Request::delete(format!("/admin/quota/rules/{}", encode::seg(quotarule)))
+        let req = Request::delete(format!("/admin/quota/rules/{}", encode::seg(quotarule)?))
             .scope("write:admin");
         self.client.empty(req).await
     }
@@ -228,8 +229,8 @@ impl<'a> Admin<'a> {
     pub async fn delete_unadopted_repository(&self, owner: &str, repo: &str) -> Result<()> {
         let req = Request::delete(format!(
             "/admin/unadopted/{}/{}",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("write:admin");
         self.client.empty(req).await
@@ -243,7 +244,8 @@ impl<'a> Admin<'a> {
         query: &crate::query::AdminDeleteUserQuery,
     ) -> Result<()> {
         let req = query.apply(
-            Request::delete(format!("/admin/users/{}", encode::seg(username))).scope("write:admin"),
+            Request::delete(format!("/admin/users/{}", encode::seg(username)?))
+                .scope("write:admin"),
         );
         self.client.empty(req).await
     }
@@ -253,8 +255,8 @@ impl<'a> Admin<'a> {
     pub async fn delete_user_access_token(&self, username: &str, token: &str) -> Result<()> {
         let req = Request::delete(format!(
             "/admin/users/{}/tokens/{}",
-            encode::seg(username),
-            encode::seg(token)
+            encode::seg(username)?,
+            encode::seg(token)?
         ))
         .scope("write:admin");
         self.client.empty(req).await
@@ -267,7 +269,7 @@ impl<'a> Admin<'a> {
         username: &str,
         body: &forgejo_model::DeleteEmailOption,
     ) -> Result<()> {
-        let req = Request::delete(format!("/admin/users/{}/emails", encode::seg(username)))
+        let req = Request::delete(format!("/admin/users/{}/emails", encode::seg(username)?))
             .scope("write:admin")
             .json_body(body)?;
         self.client.empty(req).await
@@ -276,7 +278,7 @@ impl<'a> Admin<'a> {
     ///
     /// `DELETE /admin/users/{username}/keys/{id}` — needs the `write:admin` token scope.
     pub async fn delete_user_public_key(&self, username: &str, id: i64) -> Result<()> {
-        let req = Request::delete(format!("/admin/users/{}/keys/{}", encode::seg(username), id))
+        let req = Request::delete(format!("/admin/users/{}/keys/{}", encode::seg(username)?, id))
             .scope("write:admin");
         self.client.empty(req).await
     }
@@ -300,7 +302,7 @@ impl<'a> Admin<'a> {
         quotarule: &str,
         body: &forgejo_model::EditQuotaRuleOptions,
     ) -> Result<forgejo_model::QuotaRuleInfo> {
-        let req = Request::patch(format!("/admin/quota/rules/{}", encode::seg(quotarule)))
+        let req = Request::patch(format!("/admin/quota/rules/{}", encode::seg(quotarule)?))
             .scope("write:admin")
             .json_body(body)?;
         self.client.json(req).await
@@ -313,7 +315,7 @@ impl<'a> Admin<'a> {
         username: &str,
         body: &forgejo_model::EditUserOption,
     ) -> Result<forgejo_model::User> {
-        let req = Request::patch(format!("/admin/users/{}", encode::seg(username)))
+        let req = Request::patch(format!("/admin/users/{}", encode::seg(username)?))
             .scope("write:admin")
             .json_body(body)?;
         self.client.json(req).await
@@ -337,7 +339,7 @@ impl<'a> Admin<'a> {
     ///
     /// `GET /admin/actions/runners/{runner_id}` — needs the `read:admin` token scope.
     pub async fn get_admin_runner(&self, runner_id: &str) -> Result<forgejo_model::ActionRunner> {
-        let req = Request::get(format!("/admin/actions/runners/{}", encode::seg(runner_id)))
+        let req = Request::get(format!("/admin/actions/runners/{}", encode::seg(runner_id)?))
             .scope("read:admin");
         self.client.json(req).await
     }
@@ -357,11 +359,9 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::GetAdminRunnersQuery,
     ) -> ItemStream<forgejo_model::ActionRunner> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/admin/actions/runners").scope("read:admin")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/admin/actions/runners").scope("read:admin")))
+        })
     }
     /// Get all runners, no matter whether they are global runners or scoped to an organization, user,
     /// or repository
@@ -397,11 +397,9 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::AdminGetAllEmailsQuery,
     ) -> ItemStream<forgejo_model::Email> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/admin/emails").scope("read:admin")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/admin/emails").scope("read:admin")))
+        })
     }
     /// List all users' email addresses
     ///
@@ -436,11 +434,9 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::AdminGetAllOrgsQuery,
     ) -> ItemStream<forgejo_model::Organization> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/admin/orgs").scope("read:admin")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/admin/orgs").scope("read:admin")))
+        })
     }
     /// List all organizations
     ///
@@ -471,7 +467,7 @@ impl<'a> Admin<'a> {
     ///
     /// `GET /admin/quota/groups/{quotagroup}` — needs the `read:admin` token scope.
     pub async fn get_quota_group(&self, quotagroup: &str) -> Result<forgejo_model::QuotaGroup> {
-        let req = Request::get(format!("/admin/quota/groups/{}", encode::seg(quotagroup)))
+        let req = Request::get(format!("/admin/quota/groups/{}", encode::seg(quotagroup)?))
             .scope("read:admin");
         self.client.json(req).await
     }
@@ -479,7 +475,7 @@ impl<'a> Admin<'a> {
     ///
     /// `GET /admin/quota/rules/{quotarule}` — needs the `read:admin` token scope.
     pub async fn get_quota_rule(&self, quotarule: &str) -> Result<forgejo_model::QuotaRuleInfo> {
-        let req = Request::get(format!("/admin/quota/rules/{}", encode::seg(quotarule)))
+        let req = Request::get(format!("/admin/quota/rules/{}", encode::seg(quotarule)?))
             .scope("read:admin");
         self.client.json(req).await
     }
@@ -511,7 +507,7 @@ impl<'a> Admin<'a> {
     ///
     /// `GET /admin/users/{username}/quota` — needs the `read:admin` token scope.
     pub async fn get_user_quota(&self, username: &str) -> Result<forgejo_model::QuotaInfo> {
-        let req = Request::get(format!("/admin/users/{}/quota", encode::seg(username)))
+        let req = Request::get(format!("/admin/users/{}/quota", encode::seg(username)?))
             .scope("read:admin");
         self.client.json(req).await
     }
@@ -530,11 +526,9 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::AdminListHooksQuery,
     ) -> ItemStream<forgejo_model::Hook> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/admin/hooks").scope("read:admin")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/admin/hooks").scope("read:admin")))
+        })
     }
     /// List global (system) webhooks
     ///
@@ -592,14 +586,12 @@ impl<'a> Admin<'a> {
         username: &str,
         query: &crate::query::AdminListUserAccessTokensQuery,
     ) -> ItemStream<forgejo_model::AccessToken> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/admin/users/{}/tokens", encode::seg(username)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/admin/users/{}/tokens", encode::seg(username)?))
                     .scope("read:admin"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List the specified user's access tokens
     ///
@@ -616,7 +608,7 @@ impl<'a> Admin<'a> {
     ) -> Result<(Vec<forgejo_model::AccessToken>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/admin/users/{}/tokens", encode::seg(username)))
+                Request::get(format!("/admin/users/{}/tokens", encode::seg(username)?))
                     .scope("read:admin"),
             ),
             paging,
@@ -627,7 +619,7 @@ impl<'a> Admin<'a> {
     ///
     /// `GET /admin/users/{username}/emails` — needs the `read:admin` token scope.
     pub async fn list_user_emails(&self, username: &str) -> Result<Vec<forgejo_model::Email>> {
-        let req = Request::get(format!("/admin/users/{}/emails", encode::seg(username)))
+        let req = Request::get(format!("/admin/users/{}/emails", encode::seg(username)?))
             .scope("read:admin");
         Ok(self.client.json::<Option<Vec<forgejo_model::Email>>>(req).await?.unwrap_or_default())
     }
@@ -638,7 +630,7 @@ impl<'a> Admin<'a> {
         &self,
         quotagroup: &str,
     ) -> Result<Vec<forgejo_model::User>> {
-        let req = Request::get(format!("/admin/quota/groups/{}/users", encode::seg(quotagroup)))
+        let req = Request::get(format!("/admin/quota/groups/{}/users", encode::seg(quotagroup)?))
             .scope("read:admin");
         Ok(self.client.json::<Option<Vec<forgejo_model::User>>>(req).await?.unwrap_or_default())
     }
@@ -662,8 +654,8 @@ impl<'a> Admin<'a> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/admin/quota/groups/{}/rules/{}",
-            encode::seg(quotagroup),
-            encode::seg(quotarule)
+            encode::seg(quotagroup)?,
+            encode::seg(quotarule)?
         ))
         .scope("write:admin");
         self.client.empty(req).await
@@ -678,8 +670,8 @@ impl<'a> Admin<'a> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/admin/quota/groups/{}/users/{}",
-            encode::seg(quotagroup),
-            encode::seg(username)
+            encode::seg(quotagroup)?,
+            encode::seg(username)?
         ))
         .scope("write:admin");
         self.client.empty(req).await
@@ -692,7 +684,7 @@ impl<'a> Admin<'a> {
         username: &str,
         body: &forgejo_model::RenameUserOption,
     ) -> Result<()> {
-        let req = Request::post(format!("/admin/users/{}/rename", encode::seg(username)))
+        let req = Request::post(format!("/admin/users/{}/rename", encode::seg(username)?))
             .scope("write:admin")
             .json_body(body)?;
         self.client.empty(req).await
@@ -712,11 +704,9 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::AdminSearchEmailsQuery,
     ) -> ItemStream<forgejo_model::Email> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/admin/emails/search").scope("read:admin")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/admin/emails/search").scope("read:admin")))
+        })
     }
     /// Search users' email addresses
     ///
@@ -769,11 +759,9 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::AdminSearchUsersQuery,
     ) -> ItemStream<forgejo_model::User> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/admin/users").scope("read:admin")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/admin/users").scope("read:admin")))
+        })
     }
     /// Search users according filter conditions
     ///
@@ -801,7 +789,7 @@ impl<'a> Admin<'a> {
         username: &str,
         body: &forgejo_model::SetUserQuotaGroupsOptions,
     ) -> Result<()> {
-        let req = Request::post(format!("/admin/users/{}/quota/groups", encode::seg(username)))
+        let req = Request::post(format!("/admin/users/{}/quota/groups", encode::seg(username)?))
             .scope("write:admin")
             .json_body(body)?;
         self.client.empty(req).await
@@ -821,11 +809,9 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::AdminUnadoptedListQuery,
     ) -> ItemStream<String> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/admin/unadopted").scope("read:admin")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/admin/unadopted").scope("read:admin")))
+        })
     }
     /// List unadopted repositories
     ///

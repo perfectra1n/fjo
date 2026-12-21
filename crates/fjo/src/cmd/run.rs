@@ -31,7 +31,9 @@
 //! happens, and accepts three forms:
 //!
 //! * `6442` — an id. **Only** if no run has that id (a 404) is it retried as a run number, and a
-//!   warning on stderr says so; an id that is neither is still the server's 404.
+//!   warning on stderr says so; an id that is neither is still the server's 404. A command that
+//!   changes something (`rerun`, `cancel`, `delete`) takes the 404 as the answer instead, because
+//!   an id and a number that are both valid name two different runs.
 //! * `#3623` — explicitly the run number, found with the listing's `run_number` filter.
 //! * the run's web URL, `…/actions/runs/3623[/jobs/1]` — which on Forgejo carries the run
 //!   **number**, and with `/jobs/<n>` the job at that 0-based position, which `view --log` and
@@ -43,25 +45,23 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
+use forgejo_core::context::RepoContext;
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::types::RepoSlug;
-use forgejo_core::types::ids::JobId;
-use forgejo_model::{ActionRun, ActionRunJob, ActionRunner};
+use forgejo_core::types::ids::{JobId, RunId};
+use forgejo_model::{ActionRun, ActionRunJob, ActionRunner, ActionRunnerStatus};
 use futures::{StreamExt, TryStreamExt};
 
 use crate::global::GlobalOpts;
 use crate::output::color;
 use crate::runtime::Runtime;
 
-use crate::cmd::run_ref::{JobRef, RunRef, job_at, resolve_job, resolve_run};
+use crate::cmd::ci::target::Target;
+use crate::cmd::run_ref::{Fallback, JobRef, RunRef, job_at, resolve_job, resolve_run};
 
+use crate::args::{ActionsOutcome, OwnerScope, RunStatusFilter, Verdict, YesArg};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
-
-/// Statuses Forgejo reports for a run or a job. Not validated as an enum: the server may learn
-/// new ones, and a client that rejects them is a client that breaks on upgrade.
-const STATUSES: &[&str] =
-    &["unknown", "waiting", "running", "success", "failure", "cancelled", "skipped", "blocked"];
 
 /// How many job logs [`print_logs`] fetches at once.
 ///
@@ -123,8 +123,8 @@ pub struct ListArgs {
     #[arg(long, value_name = "FILE")]
     pub workflow: Option<String>,
     /// Only runs with this status; repeatable
-    #[arg(long, value_name = "STATUS", value_parser = STATUSES.to_vec())]
-    pub status: Vec<String>,
+    #[arg(long, value_name = "STATUS", value_enum)]
+    pub status: Vec<RunStatusFilter>,
     /// Only runs triggered by this event, e.g. `push`, `workflow_dispatch`; repeatable
     #[arg(long, value_name = "EVENT")]
     pub event: Vec<String>,
@@ -149,7 +149,7 @@ pub struct ViewArgs {
     /// Only this job: its id, or its name (an unambiguous part of it)
     #[arg(short = 'j', long, value_name = "JOB")]
     pub job: Option<JobRef>,
-    /// Exit non-zero when the run did not succeed
+    /// Exit non-zero unless the run passed (success or skipped)
     #[arg(long = "exit-status")]
     pub exit_status: bool,
     /// Open the run in a browser instead
@@ -180,9 +180,8 @@ pub struct OneArgs {
 pub struct DeleteArgs {
     /// The run: an id (6442), a run number (#3623), or the run's URL
     pub run: RunRef,
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -205,7 +204,7 @@ pub struct WatchArgs {
     #[arg(short = 'i', long, value_name = "SECONDS", default_value_t = 3,
           value_parser = clap::value_parser!(u64).range(1..=3600))]
     pub interval: u64,
-    /// Exit non-zero when the run did not succeed
+    /// Exit non-zero unless the run passed (success or skipped)
     #[arg(long = "exit-status")]
     pub exit_status: bool,
 }
@@ -276,7 +275,13 @@ fn fields_for(cmd: &Cmd) -> Fields {
 }
 
 fn slug<'a>(rt: &'a Runtime, globals: &GlobalOpts) -> Result<&'a RepoSlug> {
-    Ok(&rt.repo(globals)?.slug)
+    Ok(&here(rt, globals)?.slug)
+}
+
+/// The repository the command works in, and the instance it is on, which a run URL is checked
+/// against.
+fn here<'a>(rt: &'a Runtime, globals: &GlobalOpts) -> Result<&'a RepoContext> {
+    rt.repo(globals)
 }
 
 // ------------------------------------------------------------------------------------- list
@@ -290,11 +295,11 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
     // yet" and sends the user looking for a workflow bug that is not there.
     if runs.is_empty() && !window.skips() {
         warn_if_actions_disabled(rt, api, slug).await;
-        if let Some(note) = empty_ref_note(args) {
+        if let Some(note) = empty_ref_note(args, here(rt, globals)?) {
             support::warn(&note);
         }
     }
-    if runs.iter().any(|r| is_queued(&r.status)) {
+    if runs.iter().any(|r| r.run_status().is_queued()) {
         support::note(
             rt.term(),
             "some runs are waiting for a runner. `fjo run view <id>` names the labels each job \
@@ -304,7 +309,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 
     let listing = Listing {
         fields: RUN_FIELDS,
-        value: serde_json::to_value(&runs).map_err(encode_failed)?,
+        value: support::to_value(&runs)?,
         count: runs.len(),
         total: total.and_then(|t| i64::try_from(t).ok()),
         window,
@@ -333,18 +338,36 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 /// * Forgejo compares `ref` against the run's full git reference, so `--ref main` matches
 ///   nothing where `--ref refs/heads/main` matches the push runs.
 /// * A `pull_request` run's ref is the pull request (its `prettyref` reads `#12`), so no branch
-///   ref finds it. `fjo ci <branch>` finds those runs by commit instead.
-fn empty_ref_note(args: &ListArgs) -> Option<String> {
+///   ref finds it. `fjo ci <branch>` finds those runs by commit instead, so the note names it,
+///   unless `fjo ci` would read the branch's name as a pull request number or a commit, which it
+///   tries first: then the note says what to give it instead.
+fn empty_ref_note(args: &ListArgs, here: &RepoContext) -> Option<String> {
     let r = args.git_ref.as_deref()?;
     let branch = r.strip_prefix("refs/heads/").unwrap_or(r);
+    let word = forgejo_core::dry_run::shell_word;
     let short = if r.starts_with("refs/") {
         String::new()
     } else {
-        format!(" `--ref` takes a full reference: did you mean `--ref refs/heads/{r}`?")
+        format!(
+            " `--ref` takes a full reference: did you mean `--ref {}`?",
+            word(&format!("refs/heads/{r}"))
+        )
+    };
+    let by_commit = match branch.parse::<Target>() {
+        Ok(Target::Branch(_)) => {
+            format!("`{}` finds them by commit", here.command(&format!("ci {}", word(branch))))
+        }
+        Ok(Target::Pr(_) | Target::Commit(_)) | Err(_) => {
+            let prs = here.command(&format!("pr list --head {} --state all", word(branch)));
+            format!(
+                "fjo ci finds them by commit, given the branch's pull request number, which \
+                 `{prs}` shows"
+            )
+        }
     };
     Some(format!(
         "note: no run has ref {r}.{short} pull_request runs carry the pull request, not the \
-         branch, as their ref; `fjo ci {branch}` finds them by commit."
+         branch, as their ref; {by_commit}."
     ))
 }
 
@@ -358,7 +381,7 @@ async fn fetch_runs(
 ) -> Result<(Vec<ActionRun>, Option<u64>)> {
     let mut q = query::ListActionRunsQuery {
         event: args.event.clone(),
-        status: args.status.clone(),
+        status: args.status.iter().map(|s| s.as_query().to_owned()).collect(),
         ..Default::default()
     };
     q.r#ref = args.git_ref.clone();
@@ -376,23 +399,24 @@ async fn fetch_runs(
 // ------------------------------------------------------------------------------------- view
 
 async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) -> Result<()> {
-    let slug = slug(rt, globals)?;
+    let here = here(rt, globals)?;
+    let slug = &here.slug;
 
     // `--web` is settled before anything overlaps, because it needs the run's URL and nothing
     // else: opening a browser tab should not also cost a job listing that is never read. Same
     // discipline `repo view` applies to its README.
     if args.web {
-        let run = resolve_run(api, slug, &args.run).await?;
+        let run = resolve_run(api, here, &args.run, Fallback::ToNumber).await?;
         return open_url(rt, &run.html_url);
     }
 
     // Every remaining path needs both.
-    let (run, jobs) = fetch_view(api, slug, &args.run).await?;
+    let (run, jobs) = fetch_view(api, here, &args.run).await?;
 
     if args.log || args.log_failed {
-        let only = chosen_job(&jobs, &args.run, args.job.as_ref())?;
+        let only = chosen_job(here, &jobs, &args.run, args.job.as_ref())?;
         print_logs(rt, globals, api, slug, &jobs, only, args.log_failed).await?;
-        return exit_status(args.exit_status, &run);
+        return exit_status(args.exit_status, here, &run, &jobs);
     }
 
     let mut rows = vec![
@@ -425,72 +449,81 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
         ));
     }
 
-    emit::detail(
-        rt,
-        globals,
-        RUN_FIELDS,
-        serde_json::to_value(&run).map_err(encode_failed)?,
-        rows,
-    )?;
+    emit::detail(rt, globals, RUN_FIELDS, support::to_value(&run)?, rows)?;
 
     // Only when something is actually stuck, because it costs a request.
-    if jobs.iter().any(|j| is_queued(&j.status)) {
+    if jobs.iter().any(|j| j.run_status().is_queued()) {
         for line in diagnose_waiting(api, slug, &jobs).await? {
             support::note(rt.term(), &line);
         }
     }
-    exit_status(args.exit_status, &run)
+    exit_status(args.exit_status, here, &run, &jobs)
 }
 
-/// `--exit-status`.
-///
-/// **Known wart.** A run that finished with `failure` is not an `fjo` error, and the taxonomy in
-/// `forgejo-core` has no variant for "the thing you asked about failed" — so this degrades to
-/// `Usage`, which exits **2** where `gh` exits 1. The message is exact, and scripts testing for
-/// "non-zero" are unaffected, but a `RunFailed` variant (exit 1) belongs in `ErrorKind`; see the
-/// note in this wave's report. It is deliberately *not* mapped onto `Conflict` or `Io`, both of
-/// which would print a headline that is simply untrue.
-fn exit_status(wanted: bool, run: &ActionRun) -> Result<()> {
-    if !wanted || run.status == "success" {
+/// `--exit-status`: [`ErrorKind::RunFailed`] (exit 1, as `gh` exits) for a run whose [`Verdict`]
+/// fails, the rule `fjo ci` exits by, naming the `jobs` that failed. `jobs` may be empty when the
+/// caller did not fetch them; the advice then names the run alone.
+fn exit_status(
+    wanted: bool,
+    here: &RepoContext,
+    run: &ActionRun,
+    jobs: &[ActionRunJob],
+) -> Result<()> {
+    if !wanted {
         return Ok(());
     }
-    if !is_finished(&run.status) {
-        return Err(support::usage(format!(
-            "run {} has not finished yet (status {}); --exit-status reports a conclusion, so \
-             either wait for it with `fjo run watch {} --exit-status` or drop the flag",
-            run.id, run.status, run.id
-        )));
+    match run.verdict() {
+        Verdict::Passed => Ok(()),
+        Verdict::Pending => Err(support::usage(format!(
+            "run {} has not finished yet (status {}); --exit-status reports how it ended, so \
+             either wait for it with `{} --exit-status` or drop the flag",
+            run.id,
+            run.status,
+            here.command(&format!("run watch {}", run.id))
+        ))),
+        Verdict::Failed => Err(Error::new(ErrorKind::RunFailed {
+            repo: Some(here.repo_ref()),
+            run: run.id.to_string(),
+            conclusion: run.status.clone(),
+            failed_jobs: jobs
+                .iter()
+                .filter(|j| j.run_status().is_failure())
+                .map(|j| j.name.clone())
+                .collect(),
+            url: Some(run.html_url.clone()).filter(|u| !u.is_empty()),
+        })),
     }
-    Err(support::usage(format!(
-        "run {} ({}) concluded with {}",
-        run.id, run.workflow_id, run.status
-    )))
 }
 
 // ------------------------------------------------------------------------------------ rerun
 
 async fn rerun(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RerunArgs) -> Result<()> {
-    let slug = slug(rt, globals)?;
-    let run = resolve_run(api, slug, &args.run).await?;
+    let here = here(rt, globals)?;
+    let (run, what) = rerun_run(api, here, args).await?;
+    let watch = here.command(&format!("run watch {run}"));
+    support::note(rt.term(), &format!("requested a rerun of {what}; follow it with `{watch}`"));
+    Ok(())
+}
+
+/// Resolve the run (and the job, when one was named) and ask for the rerun.
+///
+/// [`Fallback::Never`]: a rerun acts, so a bare id that is not a run must not quietly become the
+/// run *numbered* that. Split from [`rerun`] so a `FakeTransport` test can assert that no `POST`
+/// is ever sent for such an id.
+async fn rerun_run(api: &Api, here: &RepoContext, args: &RerunArgs) -> Result<(RunId, String)> {
+    let slug = &here.slug;
+    let run = resolve_run(api, here, &args.run, Fallback::Never).await?;
     // `--failed` is explicit, so it outranks a job URL; `--job` cannot be combined with it.
-    // `--job` wins over a job URL because it is the more deliberate of the two.
     let scope = if args.failed {
         Rerun::Failed
-    } else if let Some(j) = &args.job {
+    } else if args.job.is_some() || args.run.url_job(&here.host)?.is_some() {
         let jobs = api.run().jobs(&slug.owner, &slug.name, run.id.get()).await?;
-        Rerun::Job(resolve_job(&jobs, j)?.id)
-    } else if let Some(pos) = args.run.url_job() {
-        let jobs = api.run().jobs(&slug.owner, &slug.name, run.id.get()).await?;
-        Rerun::Job(job_at(&jobs, pos)?.id)
+        chosen_job(here, &jobs, &args.run, args.job.as_ref())?.map_or(Rerun::All, Rerun::Job)
     } else {
         Rerun::All
     };
-    let what = request_rerun(api, slug, &run, scope).await?;
-    support::note(
-        rt.term(),
-        &format!("requested a rerun of {what}; follow it with `fjo run watch {}`", run.id),
-    );
-    Ok(())
+    let what = request_rerun(api, here, &run, scope).await?;
+    Ok((run.id, what))
 }
 
 /// Which part of a finished run to run again.
@@ -508,10 +541,11 @@ pub(crate) enum Rerun {
 /// Ask for the rerun, and describe what was asked for.
 pub(crate) async fn request_rerun(
     api: &Api,
-    slug: &RepoSlug,
+    here: &RepoContext,
     run: &ActionRun,
     scope: Rerun,
 ) -> Result<String> {
+    let slug = &here.slug;
     Ok(match scope {
         Rerun::All => {
             api.run().rerun(&slug.owner, &slug.name, run.id.get()).await?;
@@ -537,9 +571,11 @@ pub(crate) async fn request_rerun(
             }
             if reran.is_empty() {
                 return Err(support::usage(format!(
-                    "run {} ({}) has no failed or cancelled job to rerun; `fjo run rerun {}` \
-                     reruns every job",
-                    run.id, run.status, run.id
+                    "run {} ({}) has no failed or cancelled job to rerun; `{}` reruns \
+                     every job",
+                    run.id,
+                    run.status,
+                    here.command(&format!("run rerun {}", run.id))
                 )));
             }
             format!("the failed jobs of run {}: {}", run.id, reran.join(", "))
@@ -579,8 +615,7 @@ pub(crate) async fn rerun_failed_jobs(
     run: &ActionRun,
 ) -> Result<FailedRerun> {
     let jobs = api.run().jobs(&slug.owner, &slug.name, run.id.get()).await?;
-    let failed: Vec<&ActionRunJob> =
-        jobs.iter().filter(|j| crate::cmd::ci::job_failed(j)).collect();
+    let failed: Vec<&ActionRunJob> = jobs.iter().filter(|j| j.run_status().is_failure()).collect();
     let mut reran = Vec::new();
     let mut withheld: Option<Error> = None;
     let mut previewed: Vec<&str> = Vec::new();
@@ -591,7 +626,7 @@ pub(crate) async fn rerun_failed_jobs(
         }
         let step = async {
             let now = api.repo().get_action_job(&slug.owner, &slug.name, job.id.get()).await?;
-            if now.attempt != job.attempt || !is_finished(&now.status) {
+            if now.attempt != job.attempt || !now.run_status().is_finished() {
                 return Ok(false);
             }
             api.repo().rerun_action_job(&slug.owner, &slug.name, job.id.get()).await?;
@@ -639,27 +674,54 @@ fn rerun_order(mut pending: Vec<&ActionRunJob>) -> Vec<&ActionRunJob> {
 // -------------------------------------------------------------------------- cancel / delete
 
 async fn cancel(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &OneArgs) -> Result<()> {
-    let slug = slug(rt, globals)?;
-    let run = resolve_run(api, slug, &args.run).await?;
-    api.run().cancel(&slug.owner, &slug.name, run.id.get()).await?;
+    let here = here(rt, globals)?;
+    let slug = &here.slug;
+    let run = cancel_run(api, here, &args.run).await?;
     // The endpoint answers 204 for a run that had already finished, so this deliberately does
     // not claim the run *was* running.
     support::note(
         rt.term(),
-        &format!("asked {} to cancel run {} (#{})", slug, run.id, run.index_in_repo),
+        &format!("asked {slug} to cancel run {} (#{})", run.id, run.index_in_repo),
     );
     Ok(())
 }
 
+/// Resolve the run and ask for it to be cancelled. [`Fallback::Never`], as for [`rerun_run`]: a
+/// bare id that is not a run must not cancel the run *numbered* that.
+async fn cancel_run(api: &Api, here: &RepoContext, r: &RunRef) -> Result<ActionRun> {
+    let slug = &here.slug;
+    let run = resolve_run(api, here, r, Fallback::Never).await?;
+    api.run().cancel(&slug.owner, &slug.name, run.id.get()).await?;
+    Ok(run)
+}
+
 async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs) -> Result<()> {
-    let slug = slug(rt, globals)?;
-    // Resolved before the prompt, so what is confirmed is the run that will go — by its id and
-    // its number, whichever of the two the user typed.
-    let run = resolve_run(api, slug, &args.run).await?;
-    support::confirm_runtime(rt, args.yes, &delete_prompt(&run, slug))?;
-    api.run().delete(&slug.owner, &slug.name, run.id.get()).await?;
+    let run = delete_run(api, here(rt, globals)?, &args.run, |prompt| {
+        support::confirm_runtime(rt, args.yes.given(), prompt)
+    })
+    .await?;
     support::note(rt.term(), &format!("deleted run {} (#{})", run.id, run.index_in_repo));
     Ok(())
+}
+
+/// Resolve the run, confirm, delete it.
+///
+/// Resolved before the prompt, so what is confirmed is the run that will go — by its id and its
+/// number, whichever of the two the user typed. [`Fallback::Never`]: `fjo run delete 6442 --yes`,
+/// run again after 6442 is gone, must stop at the 404 rather than delete the unrelated run
+/// *numbered* #6442, where a warning would be too late. Split from [`delete`] so a
+/// `FakeTransport` test can assert no `DELETE` is ever sent for such an id.
+async fn delete_run(
+    api: &Api,
+    here: &RepoContext,
+    r: &RunRef,
+    confirm: impl FnOnce(&str) -> Result<()>,
+) -> Result<ActionRun> {
+    let slug = &here.slug;
+    let run = resolve_run(api, here, r, Fallback::Never).await?;
+    confirm(&delete_prompt(&run, slug))?;
+    api.run().delete(&slug.owner, &slug.name, run.id.get()).await?;
+    Ok(run)
 }
 
 fn delete_prompt(run: &ActionRun, slug: &RepoSlug) -> String {
@@ -674,20 +736,25 @@ fn delete_prompt(run: &ActionRun, slug: &RepoSlug) -> String {
 ///
 /// `--job` wins over the URL because it is the more deliberate of the two: the URL is whatever
 /// page happened to be open.
-fn chosen_job(jobs: &[ActionRunJob], run: &RunRef, job: Option<&JobRef>) -> Result<Option<JobId>> {
+fn chosen_job(
+    here: &RepoContext,
+    jobs: &[ActionRunJob],
+    run: &RunRef,
+    job: Option<&JobRef>,
+) -> Result<Option<JobId>> {
     if let Some(j) = job {
         return resolve_job(jobs, j).map(|j| Some(j.id));
     }
-    run.url_job().map(|pos| job_at(jobs, pos).map(|j| j.id)).transpose()
+    run.url_job(&here.host)?.map(|pos| job_at(jobs, pos).map(|j| j.id)).transpose()
 }
 
 // ------------------------------------------------------------------------------------- logs
 
 async fn logs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &LogsArgs) -> Result<()> {
-    let slug = slug(rt, globals)?;
-    let (_, jobs) = fetch_view(api, slug, &args.run).await?;
-    let only = chosen_job(&jobs, &args.run, args.job.as_ref())?;
-    print_logs(rt, globals, api, slug, &jobs, only, args.failed).await
+    let here = here(rt, globals)?;
+    let (_, jobs) = fetch_view(api, here, &args.run).await?;
+    let only = chosen_job(here, &jobs, &args.run, args.job.as_ref())?;
+    print_logs(rt, globals, api, &here.slug, &jobs, only, args.failed).await
 }
 
 /// Concatenate the per-job plaintext logs.
@@ -705,12 +772,7 @@ pub(crate) async fn print_logs(
     only: Option<JobId>,
     failed_only: bool,
 ) -> Result<()> {
-    let wanted: Vec<&ActionRunJob> = jobs
-        .iter()
-        .filter(|j| only.is_none_or(|id| j.id == id))
-        .filter(|j| !failed_only || j.status == "failure")
-        .collect();
-
+    let wanted = logged_jobs(jobs, only, failed_only);
     if wanted.is_empty() {
         let why = match (only, failed_only) {
             (Some(id), true) => format!("job {id} did not fail"),
@@ -718,10 +780,13 @@ pub(crate) async fn print_logs(
             (None, true) => "no job in this run failed".to_owned(),
             (None, false) => "this run has no jobs yet".to_owned(),
         };
-        return Err(support::usage(format!(
-            "{why}; `fjo run jobs {}` lists the jobs and their ids",
-            jobs.first().map(|j| j.run_id).unwrap_or_default()
-        )));
+        let run = jobs.first().map(|j| j.run_id).unwrap_or_default();
+        let list = forgejo_core::error::render::command(
+            &format!("run jobs {run}"),
+            Some(&rt.host().to_string()),
+            Some(slug),
+        );
+        return Err(support::usage(format!("{why}; `{list}` lists the jobs and their ids")));
     }
 
     let logs = fetch_logs(api, slug, &wanted).await?;
@@ -734,6 +799,19 @@ pub(crate) async fn print_logs(
         .zip(&logs)
         .map(|(job, text)| (headed.then(|| job_header(job)), text.as_str()));
     emit::text(rt, globals, &concat_logs(sections))
+}
+
+/// The jobs whose logs `run logs` prints: `only` that one, and with `failed_only` just the ones
+/// that ended badly — by the same rule that makes the run itself a failure.
+fn logged_jobs(
+    jobs: &[ActionRunJob],
+    only: Option<JobId>,
+    failed_only: bool,
+) -> Vec<&ActionRunJob> {
+    jobs.iter()
+        .filter(|j| only.is_none_or(|id| j.id == id))
+        .filter(|j| !failed_only || j.run_status().is_failure())
+        .collect()
 }
 
 /// `run logs`' per-job header: `==> build (job 11, failure)`. Prefixed with `==>` like `tail -f`
@@ -780,21 +858,24 @@ pub(crate) fn concat_logs<'a>(
 /// [`Runtime`].
 pub(crate) async fn fetch_view(
     api: &Api,
-    slug: &RepoSlug,
+    here: &RepoContext,
     r: &RunRef,
 ) -> Result<(ActionRun, Vec<ActionRunJob>)> {
+    let slug = &here.slug;
     let RunRef::Bare(guess) = *r else {
-        let run = resolve_run(api, slug, r).await?;
+        let run = resolve_run(api, here, r, Fallback::ToNumber).await?;
         let jobs = api.run().jobs(&slug.owner, &slug.name, run.id.get()).await?;
         return Ok((run, jobs));
     };
     // Bound rather than called inline: `api.run()` returns a borrow of `api`, and a temporary of
     // it does not outlive the `join!` that awaits both futures.
     let runs = api.run();
-    let (run, jobs) =
-        futures::join!(resolve_run(api, slug, r), runs.jobs(&slug.owner, &slug.name, guess));
+    let (run, jobs) = futures::join!(
+        resolve_run(api, here, r, Fallback::ToNumber),
+        runs.jobs(&slug.owner, &slug.name, guess.get())
+    );
     let run = run?;
-    if run.id.get() == guess {
+    if run.id == guess {
         return Ok((run, jobs?));
     }
     let jobs = runs.jobs(&slug.owner, &slug.name, run.id.get()).await?;
@@ -845,25 +926,27 @@ pub(crate) async fn fetch_logs(
 ///   `fjo`-managed handler would need tokio's `signal` feature, which this build does not
 ///   enable; it would also make Ctrl-C wait for the current request to finish, which is worse.)
 async fn watch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &WatchArgs) -> Result<()> {
-    let slug = slug(rt, globals)?;
+    let here = here(rt, globals)?;
+    let slug = &here.slug;
     let interval = std::time::Duration::from_secs(args.interval);
     // The first poll is the resolution itself; every later one is by the resolved id.
-    let mut run = resolve_run(api, slug, &args.run).await?;
+    let mut run = resolve_run(api, here, &args.run, Fallback::ToNumber).await?;
     let id = run.id.get();
     let mut announced_wait = false;
 
     loop {
-        if is_finished(&run.status) {
+        if run.run_status().is_finished() {
             support::note(
                 rt.term(),
                 &format!("run {} ({}) finished: {}", run.id, run.workflow_id, run.status),
             );
-            return exit_status(args.exit_status, &run);
+            // The jobs are not fetched here: a finished watch should cost one request.
+            return exit_status(args.exit_status, here, &run, &[]);
         }
 
         // Diagnose once, not every poll: a run waiting on a label nobody offers will still be
         // waiting on the next poll, and repeating the explanation every three seconds is noise.
-        if !announced_wait && is_queued(&run.status) {
+        if !announced_wait && run.run_status().is_queued() {
             let jobs = api.run().jobs(&slug.owner, &slug.name, id).await?;
             for line in diagnose_waiting(api, slug, &jobs).await? {
                 support::note(rt.term(), &line);
@@ -879,15 +962,16 @@ async fn watch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &WatchArgs) 
 // ------------------------------------------------------------------------------------- jobs
 
 async fn jobs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &OneArgs) -> Result<()> {
-    let slug = slug(rt, globals)?;
-    let (_, mut jobs) = fetch_view(api, slug, &args.run).await?;
+    let here = here(rt, globals)?;
+    let slug = &here.slug;
+    let (_, mut jobs) = fetch_view(api, here, &args.run).await?;
     let total = i64::try_from(jobs.len()).ok();
     // A run's jobs arrive whole.
     let window = support::Window::whole(globals);
     window.apply_vec(&mut jobs);
     let listing = Listing {
         fields: JOB_FIELDS,
-        value: serde_json::to_value(&jobs).map_err(encode_failed)?,
+        value: support::to_value(&jobs)?,
         count: jobs.len(),
         total,
         window,
@@ -906,7 +990,7 @@ async fn jobs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &OneArgs) -> 
             ]);
         }
     })?;
-    if jobs.iter().any(|j| is_queued(&j.status)) {
+    if jobs.iter().any(|j| j.run_status().is_queued()) {
         for line in diagnose_waiting(api, slug, &jobs).await? {
             support::note(rt.term(), &line);
         }
@@ -922,11 +1006,12 @@ async fn artifacts(
     api: &Api,
     args: &ArtifactsArgs,
 ) -> Result<()> {
-    let slug = slug(rt, globals)?;
+    let here = here(rt, globals)?;
+    let slug = &here.slug;
     let window = support::Window::new(globals);
     let items: Vec<forgejo_model::ActionArtifact> = match &args.run {
         Some(r) => {
-            let run = resolve_run(api, slug, r).await?;
+            let run = resolve_run(api, here, r, Fallback::ToNumber).await?;
             let q = query::ListActionRunArtifactsQuery {
                 name: args.name.clone(),
                 ..Default::default()
@@ -942,7 +1027,7 @@ async fn artifacts(
 
     let listing = Listing {
         fields: Fields::Op("ListActionRunArtifacts"),
-        value: serde_json::to_value(&items).map_err(encode_failed)?,
+        value: support::to_value(&items)?,
         count: items.len(),
         total: None,
         window,
@@ -972,24 +1057,31 @@ async fn runners(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunnersAr
     // would answer "no runners" for a repository whose jobs run fine.
     let visible = Some(!args.owned_only);
 
-    let items: Vec<ActionRunner> = if args.admin {
-        let q = query::GetAdminRunnersQuery::default();
-        window.drain(api.admin().get_admin_runners(&q)).await?
-    } else if args.user {
-        let q = query::GetUserRunnersQuery { visible, ..Default::default() };
-        window.drain(api.user().get_user_runners(&q)).await?
-    } else if let Some(org) = &args.org {
-        let q = query::GetOrgRunnersQuery { visible, ..Default::default() };
-        window.drain(api.org().get_org_runners(org, &q)).await?
-    } else {
-        let slug = slug(rt, globals)?;
-        let q = query::GetRepoRunnersQuery { visible, ..Default::default() };
-        window.drain(api.repo().get_repo_runners(&slug.owner, &slug.name, &q)).await?
+    let scope = OwnerScope::from_flags(args.org.as_deref(), args.user, args.admin, || {
+        slug(rt, globals).cloned()
+    })?;
+    let items: Vec<ActionRunner> = match &scope {
+        OwnerScope::Global => {
+            let q = query::GetAdminRunnersQuery::default();
+            window.drain(api.admin().get_admin_runners(&q)).await?
+        }
+        OwnerScope::Me => {
+            let q = query::GetUserRunnersQuery { visible, ..Default::default() };
+            window.drain(api.user().get_user_runners(&q)).await?
+        }
+        OwnerScope::Org(org) => {
+            let q = query::GetOrgRunnersQuery { visible, ..Default::default() };
+            window.drain(api.org().get_org_runners(org, &q)).await?
+        }
+        OwnerScope::Repo(slug) => {
+            let q = query::GetRepoRunnersQuery { visible, ..Default::default() };
+            window.drain(api.repo().get_repo_runners(&slug.owner, &slug.name, &q)).await?
+        }
     };
 
     let listing = Listing {
         fields: Fields::Op("getRepoRunners"),
-        value: serde_json::to_value(&items).map_err(encode_failed)?,
+        value: support::to_value(&items)?,
         count: items.len(),
         total: None,
         window,
@@ -1056,7 +1148,7 @@ pub(crate) async fn diagnose_waiting(
         .unwrap_or_default();
 
     let mut lines = Vec::new();
-    for job in jobs.iter().filter(|j| is_queued(&j.status)) {
+    for job in jobs.iter().filter(|j| j.run_status().is_queued()) {
         lines.push(explain_job(job, &runners));
     }
     Ok(lines)
@@ -1084,7 +1176,7 @@ fn explain_job(job: &ActionRunJob, runners: &[ActionRunner]) -> String {
             labels(wanted),
         );
     }
-    if matching.iter().all(|r| r.status.as_str() == "offline") {
+    if matching.iter().all(|r| r.status == ActionRunnerStatus::Offline) {
         return format!(
             "job {} wants runs-on {}, and the only runner(s) with those labels are offline: {}",
             job.name,
@@ -1114,17 +1206,6 @@ pub(crate) async fn warn_if_actions_disabled(rt: &Runtime, api: &Api, slug: &Rep
 }
 
 // ----------------------------------------------------------------------------------- helpers
-
-/// Statuses that mean "not going to change without something else happening".
-pub(crate) fn is_finished(status: &str) -> bool {
-    matches!(status, "success" | "failure" | "cancelled" | "skipped")
-}
-
-/// Statuses that mean "nothing has picked this up yet" — the state a missing runner label
-/// produces, and the one this module goes out of its way to explain.
-pub(crate) fn is_queued(status: &str) -> bool {
-    matches!(status, "waiting" | "blocked" | "unknown")
-}
 
 /// Labels as `a, b`, or a dash when there are none. A dash rather than an empty cell because in
 /// this table an empty `RUNS-ON` is itself the bug being looked for.
@@ -1164,17 +1245,13 @@ fn open_url(rt: &Runtime, url: &str) -> Result<()> {
     crate::cmd::browse::open_or_print(rt, url, false)
 }
 
-fn encode_failed(e: serde_json::Error) -> Error {
-    Error::new(ErrorKind::Usage(format!("could not serialise the response: {e}")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::output::Term;
     use forgejo_core::http::transport::Canned;
     use forgejo_core::http::{Auth, Client, FakeTransport, Method, RetryPolicy};
-    use forgejo_core::types::ids::RunId;
+    use forgejo_core::types::ids::{RunId, RunNumber};
     use std::sync::Arc;
 
     fn api_for(fake: Arc<FakeTransport>) -> Api {
@@ -1187,6 +1264,10 @@ mod tests {
                 .build()
                 .expect("a well-formed base URL"),
         )
+    }
+
+    fn here() -> RepoContext {
+        crate::cmd::support::testing::here("o", "r")
     }
 
     fn runner(name: &str, labels: &[&str], status: &str) -> ActionRunner {
@@ -1219,7 +1300,7 @@ mod tests {
         ));
         let args = ListArgs {
             workflow: Some("ci.yml".into()),
-            status: vec!["waiting".into()],
+            status: vec![RunStatusFilter::Waiting],
             event: vec!["push".into(), "workflow_dispatch".into()],
             git_ref: Some("refs/heads/main".into()),
             commit: Some("deadbeef".into()),
@@ -1319,21 +1400,79 @@ mod tests {
 
     /// `--exit-status` must be non-zero for a failed run and zero for a successful one, and must
     /// not claim a still-running run failed.
+    ///
+    /// Bug this prevents: a failed run exiting 2, which reads as a usage error. It is 1, as `gh`
+    /// exits, and the advice names the jobs that failed, cancelled ones included.
     #[test]
-    fn exit_status_reflects_the_conclusion() {
-        let failed = ActionRun { status: "failure".into(), ..Default::default() };
-        let err = exit_status(true, &failed).unwrap_err();
-        assert_ne!(err.exit_code(), 0);
+    fn exit_status_reflects_how_the_run_ended() {
+        let slug = here();
+        let ended = |status: &str| ActionRun { status: status.into(), ..Default::default() };
+        let jobs = [
+            job("build", &[], "failure"),
+            job("lint", &[], "success"),
+            job("deploy", &[], "cancelled"),
+        ];
+        let failed = ended("failure");
+        let err = exit_status(true, &slug, &failed, &jobs).unwrap_err();
+        assert_eq!(err.exit_code(), 1, "{err}");
+        match &*err.kind {
+            ErrorKind::RunFailed { failed_jobs, repo, .. } => {
+                assert_eq!(failed_jobs, &["build", "deploy"]);
+                assert_eq!(repo.as_ref(), Some(&slug.repo_ref()));
+            }
+            other => panic!("expected RunFailed, got {other:?}"),
+        }
         assert!(err.to_string().contains("failure"), "{err}");
         // Without the flag, a failed run is still a successful *command*.
-        assert!(exit_status(false, &failed).is_ok());
+        assert!(exit_status(false, &slug, &failed, &jobs).is_ok());
 
-        let ok = ActionRun { status: "success".into(), ..Default::default() };
-        assert!(exit_status(true, &ok).is_ok());
+        // Bug this prevents: a skipped run failing `--exit-status` while `fjo ci` does not count
+        // the same run as failed. Both read the run's verdict.
+        for status in ["success", "skipped"] {
+            assert!(exit_status(true, &slug, &ended(status), &[]).is_ok(), "{status}");
+        }
+        for status in ["failure", "cancelled"] {
+            let err = exit_status(true, &slug, &ended(status), &[]).unwrap_err();
+            assert_eq!(err.exit_code(), 1, "{status}: {err}");
+        }
+        // Still going, and a status this build does not know: neither may read as a pass.
+        for status in ["running", "waiting", "blocked", "stale"] {
+            let err = exit_status(true, &slug, &ended(status), &[]).unwrap_err();
+            assert!(err.to_string().contains("has not finished"), "{status}: {err}");
+        }
+    }
 
-        let running = ActionRun { status: "running".into(), ..Default::default() };
-        let err = exit_status(true, &running).unwrap_err();
-        assert!(err.to_string().contains("has not finished"), "{err}");
+    /// Bug this prevents: `fjo --host other.example run view 6442 -R o/r --exit-status` advising
+    /// `fjo run view 6442 -R o/r --log-failed`, which reaches the default host. The advice names
+    /// the host the run is on, as saved.
+    #[test]
+    fn a_failed_run_advises_its_own_host() {
+        let failed =
+            ActionRun { id: RunId::new(6442), status: "failure".into(), ..Default::default() };
+        let err = exit_status(true, &here(), &failed, &[]).unwrap_err();
+        let out =
+            forgejo_core::error::render::render(&err, forgejo_core::error::render::Color::Never);
+        let scope = format!(" --host {} -R o/r", here().host);
+        assert!(out.contains(&format!("fjo run view 6442{scope} --log-failed")), "{out}");
+        assert!(out.contains(&format!("fjo run logs 6442{scope}")), "{out}");
+    }
+
+    /// Bug this prevents: `run logs --failed` answering "no job in this run failed" for a run
+    /// whose only bad job was cancelled — the very command the failed run's advice tells the user
+    /// to run.
+    #[test]
+    fn failed_logs_include_cancelled_jobs() {
+        let jobs = [
+            job("build", &[], "failure"),
+            job("lint", &[], "success"),
+            job("deploy", &[], "cancelled"),
+            job("docs", &[], "skipped"),
+        ];
+        let names = |picked: Vec<&ActionRunJob>| -> Vec<String> {
+            picked.into_iter().map(|j| j.name.clone()).collect()
+        };
+        assert_eq!(names(logged_jobs(&jobs, None, true)), ["build", "deploy"]);
+        assert_eq!(names(logged_jobs(&jobs, None, false)).len(), jobs.len());
     }
 
     /// Bug this prevents: `run watch --exit-status` returning zero for a failed run, which turns
@@ -1348,9 +1487,8 @@ mod tests {
         ));
         let api = api_for(fake.clone());
         let run = api.run().view("o", "r", 7).await.unwrap();
-        let err = exit_status(true, &run).unwrap_err();
-        assert_ne!(err.exit_code(), 0);
-        assert!(err.to_string().contains("ci.yml"), "{err}");
+        let err = exit_status(true, &here(), &run, &[]).unwrap_err();
+        assert_eq!(err.exit_code(), 1, "{err}");
         // One poll: a finished run must not be polled a second time, let alone spun on.
         assert_eq!(fake.call_count(), 1);
     }
@@ -1394,10 +1532,9 @@ mod tests {
                     Canned::json(200, r#"[{"id":11,"name":"build"}]"#),
                 ),
         );
-        let (run, jobs) =
-            fetch_view(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &RunRef::Bare(7))
-                .await
-                .unwrap();
+        let (run, jobs) = fetch_view(&api_for(fake.clone()), &here(), &RunRef::Bare(RunId::new(7)))
+            .await
+            .unwrap();
         assert_eq!(run.id.get(), 7);
         assert_eq!(jobs.len(), 1);
         assert_eq!(fake.call_count(), 2, "{:?}", fake.calls());
@@ -1529,8 +1666,7 @@ mod tests {
                 ),
         );
         let r: RunRef = "#3623".parse().unwrap();
-        let (run, jobs) =
-            fetch_view(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &r).await.unwrap();
+        let (run, jobs) = fetch_view(&api_for(fake.clone()), &here(), &r).await.unwrap();
         assert_eq!((run.id.get(), run.index_in_repo), (6442, 3623));
         assert_eq!(jobs.len(), 3);
         assert_eq!(
@@ -1554,11 +1690,10 @@ mod tests {
                 ),
         );
         let r: RunRef = "https://git.example.org/o/r/actions/runs/3623/jobs/2".parse().unwrap();
-        let (run, jobs) =
-            fetch_view(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &r).await.unwrap();
+        let (run, jobs) = fetch_view(&api_for(fake.clone()), &here(), &r).await.unwrap();
         assert_eq!(run.id.get(), 6442);
         assert_eq!(fake.call_count(), 2, "{:?}", fake.calls());
-        assert_eq!(chosen_job(&jobs, &r, None).unwrap(), Some(JobId::new(23)));
+        assert_eq!(chosen_job(&here(), &jobs, &r, None).unwrap(), Some(JobId::new(23)));
     }
 
     /// The reported bug: `fjo run view 3623`, typed from the INDEX column, was a bare 404. The id
@@ -1580,7 +1715,7 @@ mod tests {
                 ),
         );
         let (run, jobs) =
-            fetch_view(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &RunRef::Bare(3623))
+            fetch_view(&api_for(fake.clone()), &here(), &RunRef::Bare(RunId::new(3623)))
                 .await
                 .unwrap();
         assert_eq!(run.id.get(), 6442);
@@ -1597,20 +1732,30 @@ mod tests {
     #[test]
     fn logs_job_picks_the_job_by_name() {
         let jobs = jobs_6442();
-        let pick = |s: &str| chosen_job(&jobs, &RunRef::Bare(6442), Some(&s.parse().unwrap()));
+        let pick = |s: &str| {
+            chosen_job(&here(), &jobs, &RunRef::Bare(RunId::new(6442)), Some(&s.parse().unwrap()))
+        };
         assert_eq!(pick("lint").unwrap(), Some(JobId::new(23)));
         assert_eq!(pick("MACOS").unwrap(), Some(JobId::new(22)));
         assert_eq!(pick("21").unwrap(), Some(JobId::new(21)));
         // No `--job` and no job URL: every job.
-        assert_eq!(chosen_job(&jobs, &RunRef::Bare(6442), None).unwrap(), None);
+        assert_eq!(
+            chosen_job(&here(), &jobs, &RunRef::Bare(RunId::new(6442)), None).unwrap(),
+            None
+        );
     }
 
     /// Bug this prevents: `--job build` silently printing one of a matrix's two `build` jobs.
     #[test]
     fn an_ambiguous_job_name_is_refused_naming_the_candidates() {
         let jobs = jobs_6442();
-        let err =
-            chosen_job(&jobs, &RunRef::Bare(6442), Some(&"build".parse().unwrap())).unwrap_err();
+        let err = chosen_job(
+            &here(),
+            &jobs,
+            &RunRef::Bare(RunId::new(6442)),
+            Some(&"build".parse().unwrap()),
+        )
+        .unwrap_err();
         assert_eq!(err.exit_code(), 2, "{err:?}");
         let msg = err.to_string();
         assert!(msg.contains("build (linux) (id 21)"), "{msg}");
@@ -1622,14 +1767,14 @@ mod tests {
     #[test]
     fn job_flag_wins_over_a_job_url() {
         let jobs = jobs_6442();
-        let r: RunRef = "https://h/o/r/actions/runs/3623/jobs/0".parse().unwrap();
-        assert_eq!(chosen_job(&jobs, &r, None).unwrap(), Some(JobId::new(21)));
+        let r: RunRef = "https://git.example.org/o/r/actions/runs/3623/jobs/0".parse().unwrap();
+        assert_eq!(chosen_job(&here(), &jobs, &r, None).unwrap(), Some(JobId::new(21)));
         assert_eq!(
-            chosen_job(&jobs, &r, Some(&"lint".parse().unwrap())).unwrap(),
+            chosen_job(&here(), &jobs, &r, Some(&"lint".parse().unwrap())).unwrap(),
             Some(JobId::new(23))
         );
-        let past: RunRef = "https://h/o/r/actions/runs/3623/jobs/3".parse().unwrap();
-        assert_eq!(chosen_job(&jobs, &past, None).unwrap_err().exit_code(), 5);
+        let past: RunRef = "https://git.example.org/o/r/actions/runs/3623/jobs/3".parse().unwrap();
+        assert_eq!(chosen_job(&here(), &jobs, &past, None).unwrap_err().exit_code(), 5);
     }
 
     fn no_filters() -> ListArgs {
@@ -1642,17 +1787,83 @@ mod tests {
     #[test]
     fn an_empty_ref_listing_points_at_fjo_ci() {
         let full = ListArgs { git_ref: Some("refs/heads/feature".into()), ..no_filters() };
-        let note = empty_ref_note(&full).unwrap();
+        let note = empty_ref_note(&full, &here()).unwrap();
         assert!(note.contains("pull_request runs carry the pull request"), "{note}");
-        assert!(note.contains("`fjo ci feature`"), "{note}");
+        assert!(note.contains("`fjo ci feature --host git.example.org -R o/r`"), "{note}");
         assert!(!note.contains("did you mean"), "{note}");
 
         let short = ListArgs { git_ref: Some("feature".into()), ..no_filters() };
-        let note = empty_ref_note(&short).unwrap();
+        let note = empty_ref_note(&short, &here()).unwrap();
         assert!(note.contains("did you mean `--ref refs/heads/feature`?"), "{note}");
-        assert!(note.contains("`fjo ci feature`"), "{note}");
+        assert!(note.contains("`fjo ci feature --host git.example.org -R o/r`"), "{note}");
 
-        assert_eq!(empty_ref_note(&no_filters()), None);
+        assert_eq!(empty_ref_note(&no_filters(), &here()), None);
+    }
+
+    /// Bug this prevents: `run list --ref refs/heads/2024` suggesting `fjo ci 2024`, which reads
+    /// digits as pull request 2024 and hex as a commit before it reads a branch. A branch `fjo ci`
+    /// would take for something else gets no command, only what to give it instead.
+    #[test]
+    fn an_empty_listing_of_a_branch_fjo_ci_reads_otherwise_names_no_command() {
+        for branch in ["2024", "#7", "deadbeef", "a1b2c3d"] {
+            let args = ListArgs { git_ref: Some(format!("refs/heads/{branch}")), ..no_filters() };
+            let note = empty_ref_note(&args, &here()).unwrap();
+            assert!(note.contains("pull_request runs carry the pull request"), "{branch}: {note}");
+            assert!(!note.contains(&format!("ci {branch}")), "{branch}: {note}");
+            assert!(!note.contains("ci '"), "{branch}: {note}");
+            let pr_list = format!(
+                "`fjo pr list --head {} --state all --host git.example.org -R o/r`",
+                forgejo_core::dry_run::shell_word(branch)
+            );
+            assert!(note.contains(&pr_list), "{branch}: {note}");
+        }
+    }
+
+    /// Bug this prevents: a run URL on another instance shown, rerun, cancelled or deleted as the
+    /// run with its number here, which is some other run. Every route refuses it before any request.
+    #[tokio::test]
+    async fn a_run_url_on_another_instance_sends_nothing() {
+        let fake = Arc::new(FakeTransport::new());
+        let api = api_for(fake.clone());
+        let r: RunRef = "https://other.example/o/r/actions/runs/3623/jobs/2".parse().unwrap();
+        let usage = |e: Error| assert_eq!(e.exit_code(), 2, "{e}");
+        usage(fetch_view(&api, &here(), &r).await.unwrap_err());
+        usage(cancel_run(&api, &here(), &r).await.unwrap_err());
+        usage(delete_run(&api, &here(), &r, |_| Ok(())).await.unwrap_err());
+        for failed in [false, true] {
+            let args = RerunArgs { run: r.clone(), failed, job: None };
+            usage(rerun_run(&api, &here(), &args).await.unwrap_err());
+        }
+        usage(chosen_job(&here(), &jobs_6442(), &r, None).unwrap_err());
+        assert_eq!(fake.call_count(), 0, "{:?}", fake.calls());
+    }
+
+    /// Bug this prevents: `fjo run delete 3623 --yes`, typed again once run 3623 is gone, deleting
+    /// the unrelated run *numbered* 3623 — and the same for `cancel` and `rerun`. The run list is
+    /// there to walk into; not one of the three reads it, and nothing is written.
+    #[tokio::test]
+    async fn a_command_that_acts_never_falls_back_to_a_run_number() {
+        let get = || "GET".parse().unwrap();
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    get(),
+                    "/api/v1/repos/o/r/actions/runs/3623",
+                    Canned::json(404, r#"{"message":"run not found"}"#),
+                )
+                .on(get(), "/api/v1/repos/o/r/actions/runs", Canned::json(200, RUN_6442)),
+        );
+        let api = api_for(fake.clone());
+        let r = RunRef::Bare(RunId::new(3623));
+        let gone = |e: Error| assert_eq!(e.exit_code(), 5, "{e}");
+        gone(delete_run(&api, &here(), &r, |_| panic!("asked to confirm")).await.unwrap_err());
+        gone(cancel_run(&api, &here(), &r).await.unwrap_err());
+        for failed in [false, true] {
+            let args = RerunArgs { run: r.clone(), failed, job: None };
+            gone(rerun_run(&api, &here(), &args).await.unwrap_err());
+        }
+        assert_eq!(fake.call_count(), 4, "{:?}", fake.calls());
+        assert!(fake.calls().iter().all(|c| c.method == Method::GET), "{:?}", fake.calls());
     }
 
     /// The confirmation names the run that will actually be deleted, whichever form was typed.
@@ -1682,10 +1893,11 @@ mod tests {
         }
         let m = Harness::try_parse_from(["fjo", "view", "#3623", "--log", "-j", "lint"]).unwrap();
         let Cmd::View(v) = m.cmd else { panic!("view") };
-        assert_eq!(v.run, RunRef::Number(3623));
+        assert_eq!(v.run, RunRef::Number(RunNumber::new(3623)));
         assert_eq!(v.job, Some(JobRef::Name("lint".into())));
         for sub in ["view", "cancel", "delete", "logs", "watch", "jobs", "artifacts"] {
-            let ok = Harness::try_parse_from(["fjo", sub, "https://h/o/r/actions/runs/7"]);
+            let ok =
+                Harness::try_parse_from(["fjo", sub, "https://git.example.org/o/r/actions/runs/7"]);
             assert!(ok.is_ok(), "{sub}");
             let Err(err) = Harness::try_parse_from(["fjo", sub, "run-seven"]) else {
                 panic!("{sub} accepted a non-run")
@@ -1786,10 +1998,6 @@ mod tests {
 
     const BASE: &str = "/api/v1/repos/o/r/actions";
 
-    fn rerun_slug() -> RepoSlug {
-        "o/r".parse().expect("a slug")
-    }
-
     fn finished_run(status: &str) -> ActionRun {
         serde_json::from_value(serde_json::json!({
             "id": 6442, "index_in_repo": 3623, "workflow_id": "ci.yml", "status": status,
@@ -1839,7 +2047,7 @@ mod tests {
                 ),
         );
         let done =
-            rerun_failed_jobs(&api_for(fake.clone()), &rerun_slug(), &finished_run("failure"))
+            rerun_failed_jobs(&api_for(fake.clone()), &here().slug, &finished_run("failure"))
                 .await
                 .unwrap();
         assert!(done.error.is_none());
@@ -1877,7 +2085,7 @@ mod tests {
                 ),
         );
         let done =
-            rerun_failed_jobs(&api_for(fake.clone()), &rerun_slug(), &finished_run("cancelled"))
+            rerun_failed_jobs(&api_for(fake.clone()), &here().slug, &finished_run("cancelled"))
                 .await
                 .unwrap();
         assert_eq!(done.reran, ["build"]);
@@ -1914,7 +2122,7 @@ mod tests {
                 ),
         );
         let done =
-            rerun_failed_jobs(&api_for(fake.clone()), &rerun_slug(), &finished_run("failure"))
+            rerun_failed_jobs(&api_for(fake.clone()), &here().slug, &finished_run("failure"))
                 .await
                 .unwrap();
         assert_eq!(done.reran, ["a"]);
@@ -1931,14 +2139,10 @@ mod tests {
             &format!("{BASE}/runs/6442/jobs"),
             Canned::json(200, json_of(&listed)),
         ));
-        let err = request_rerun(
-            &api_for(fake.clone()),
-            &rerun_slug(),
-            &finished_run("success"),
-            Rerun::Failed,
-        )
-        .await
-        .unwrap_err();
+        let err =
+            request_rerun(&api_for(fake.clone()), &here(), &finished_run("success"), Rerun::Failed)
+                .await
+                .unwrap_err();
         assert!(matches!(err.kind(), ErrorKind::Usage(_)), "{err:?}");
         assert!(err.to_string().contains("fjo run rerun 6442"), "{err}");
         assert!(fake.calls().iter().all(|c| c.method != Method::POST), "{:?}", fake.calls());
@@ -1954,9 +2158,9 @@ mod tests {
         );
         let api = api_for(fake.clone());
         let run = finished_run("failure");
-        assert_eq!(request_rerun(&api, &rerun_slug(), &run, Rerun::All).await.unwrap(), "run 6442");
+        assert_eq!(request_rerun(&api, &here(), &run, Rerun::All).await.unwrap(), "run 6442");
         assert_eq!(
-            request_rerun(&api, &rerun_slug(), &run, Rerun::Job(JobId::new(11))).await.unwrap(),
+            request_rerun(&api, &here(), &run, Rerun::Job(JobId::new(11))).await.unwrap(),
             "job 11 of run 6442"
         );
         let paths: Vec<String> = fake.calls().into_iter().map(|c| c.path).collect();

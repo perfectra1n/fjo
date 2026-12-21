@@ -24,14 +24,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListActionsSecretsQuery,
     ) -> ItemStream<forgejo_model::Secret> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/actions/secrets", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/actions/secrets", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List actions secrets of an organization
     ///
@@ -48,7 +46,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<forgejo_model::Secret>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/actions/secrets", encode::seg(org)))
+                Request::get(format!("/orgs/{}/actions/secrets", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -71,14 +69,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListActivityFeedsQuery,
     ) -> ItemStream<forgejo_model::Activity> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/activities/feeds", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/activities/feeds", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List an organization's activity feeds
     ///
@@ -95,7 +91,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<forgejo_model::Activity>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/activities/feeds", encode::seg(org)))
+                Request::get(format!("/orgs/{}/activities/feeds", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -118,14 +114,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListBlockedUsersQuery,
     ) -> ItemStream<forgejo_model::BlockedUser> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/list_blocked", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/list_blocked", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List the organization's blocked users
     ///
@@ -142,7 +136,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<forgejo_model::BlockedUser>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/list_blocked", encode::seg(org)))
+                Request::get(format!("/orgs/{}/list_blocked", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -164,11 +158,9 @@ impl super::Org<'_> {
         &self,
         query: &crate::query::OrgListCurrentUserOrgsQuery,
     ) -> ItemStream<forgejo_model::Organization> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/user/orgs").scope("read:organization")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/user/orgs").scope("read:organization")))
+        })
     }
     /// List the current user's organizations
     ///
@@ -204,14 +196,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListHooksQuery,
     ) -> ItemStream<forgejo_model::Hook> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/hooks", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/hooks", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List an organization's webhooks
     ///
@@ -228,7 +218,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<forgejo_model::Hook>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/hooks", encode::seg(org)))
+                Request::get(format!("/orgs/{}/hooks", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -251,14 +241,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListLabelsQuery,
     ) -> ItemStream<forgejo_model::Label> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/labels", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/labels", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List an organization's labels
     ///
@@ -275,7 +263,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<forgejo_model::Label>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/labels", encode::seg(org)))
+                Request::get(format!("/orgs/{}/labels", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -298,14 +286,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListMembersQuery,
     ) -> ItemStream<forgejo_model::User> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/members", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/members", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List an organization's members
     ///
@@ -322,7 +308,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<forgejo_model::User>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/members", encode::seg(org)))
+                Request::get(format!("/orgs/{}/members", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -345,14 +331,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListPublicMembersQuery,
     ) -> ItemStream<forgejo_model::User> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/public_members", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/public_members", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List an organization's public members
     ///
@@ -369,7 +353,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<forgejo_model::User>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/public_members", encode::seg(org)))
+                Request::get(format!("/orgs/{}/public_members", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -392,14 +376,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListQuotaArtifactsQuery,
     ) -> ItemStream<forgejo_model::QuotaUsedArtifact> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/quota/artifacts", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/quota/artifacts", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List the artifacts affecting the organization's quota
     ///
@@ -416,7 +398,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<forgejo_model::QuotaUsedArtifact>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/quota/artifacts", encode::seg(org)))
+                Request::get(format!("/orgs/{}/quota/artifacts", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -439,14 +421,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListQuotaAttachmentsQuery,
     ) -> ItemStream<forgejo_model::QuotaUsedAttachment> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/quota/attachments", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/quota/attachments", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List the attachments affecting the organization's quota
     ///
@@ -463,7 +443,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<forgejo_model::QuotaUsedAttachment>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/quota/attachments", encode::seg(org)))
+                Request::get(format!("/orgs/{}/quota/attachments", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -486,14 +466,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListQuotaPackagesQuery,
     ) -> ItemStream<forgejo_model::QuotaUsedPackage> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/quota/packages", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/quota/packages", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List the packages affecting the organization's quota
     ///
@@ -510,7 +488,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<forgejo_model::QuotaUsedPackage>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/quota/packages", encode::seg(org)))
+                Request::get(format!("/orgs/{}/quota/packages", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -533,14 +511,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListReposQuery,
     ) -> ItemStream<forgejo_model::Repository> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/repos", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/repos", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List an organization's repos
     ///
@@ -557,7 +533,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<forgejo_model::Repository>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/repos", encode::seg(org)))
+                Request::get(format!("/orgs/{}/repos", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -580,13 +556,11 @@ impl super::Org<'_> {
         id: i64,
         query: &crate::query::OrgListTeamActivityFeedsQuery,
     ) -> ItemStream<forgejo_model::Activity> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!("/teams/{}/activities/feeds", id)).scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List a team's activity feeds
     ///
@@ -613,7 +587,7 @@ impl super::Org<'_> {
     ///
     /// `GET /teams/{id}/members/{username}` — needs the `read:organization` token scope.
     pub async fn list_team_member(&self, id: i64, username: &str) -> Result<forgejo_model::User> {
-        let req = Request::get(format!("/teams/{}/members/{}", id, encode::seg(username)))
+        let req = Request::get(format!("/teams/{}/members/{}", id, encode::seg(username)?))
             .scope("read:organization");
         self.client.json(req).await
     }
@@ -633,11 +607,10 @@ impl super::Org<'_> {
         id: i64,
         query: &crate::query::OrgListTeamMembersQuery,
     ) -> ItemStream<forgejo_model::User> {
-        let req = crate::stream_request(
-            query.apply(Request::get(format!("/teams/{}/members", id)).scope("read:organization")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query
+                .apply(Request::get(format!("/teams/{}/members", id)).scope("read:organization")))
+        })
     }
     /// List a team's members
     ///
@@ -667,9 +640,13 @@ impl super::Org<'_> {
         org: &str,
         repo: &str,
     ) -> Result<forgejo_model::Repository> {
-        let req =
-            Request::get(format!("/teams/{}/repos/{}/{}", id, encode::seg(org), encode::seg(repo)))
-                .scope("read:organization");
+        let req = Request::get(format!(
+            "/teams/{}/repos/{}/{}",
+            id,
+            encode::seg(org)?,
+            encode::seg(repo)?
+        ))
+        .scope("read:organization");
         self.client.json(req).await
     }
     /// List a team's repos
@@ -688,11 +665,9 @@ impl super::Org<'_> {
         id: i64,
         query: &crate::query::OrgListTeamReposQuery,
     ) -> ItemStream<forgejo_model::Repository> {
-        let req = crate::stream_request(
-            query.apply(Request::get(format!("/teams/{}/repos", id)).scope("read:organization")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get(format!("/teams/{}/repos", id)).scope("read:organization")))
+        })
     }
     /// List a team's repos
     ///
@@ -729,14 +704,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListTeamsQuery,
     ) -> ItemStream<forgejo_model::Team> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/teams", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/teams", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List an organization's teams
     ///
@@ -753,7 +726,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<forgejo_model::Team>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/teams", encode::seg(org)))
+                Request::get(format!("/orgs/{}/teams", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -776,14 +749,12 @@ impl super::Org<'_> {
         username: &str,
         query: &crate::query::OrgListUserOrgsQuery,
     ) -> ItemStream<forgejo_model::Organization> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/users/{}/orgs", encode::seg(username)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/users/{}/orgs", encode::seg(username)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List a user's organizations
     ///
@@ -800,7 +771,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<forgejo_model::Organization>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/users/{}/orgs", encode::seg(username)))
+                Request::get(format!("/users/{}/orgs", encode::seg(username)?))
                     .scope("read:organization"),
             ),
             paging,

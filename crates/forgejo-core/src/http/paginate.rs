@@ -845,6 +845,133 @@ mod tests {
             assert_eq!(calls.len(), 2, "rule (a): a Link header with no next is authoritative");
         }
 
+        /// Bug this prevents: following a `Link: rel="next"` off the instance with the token. The
+        /// server wrote the URL, so one that is not under the API root is not followed; the walk
+        /// goes on by page number, on this instance, and still yields every item.
+        #[tokio::test]
+        async fn a_next_link_off_the_api_root_falls_back_to_page_numbers() {
+            for next in [
+                "https://evil.example/api/v1/repos/o/r/issues?page=2",
+                "https://git.example.org.evil.example/api/v1/repos/o/r/issues?page=2",
+                "http://git.example.org/api/v1/repos/o/r/issues?page=2",
+                "https://git.example.org:8443/api/v1/repos/o/r/issues?page=2",
+                "https://git.example.org/api/v1/..\\..\\admin?page=2",
+                "https://git.example.org/api/v1/%2e%2e/admin?page=2",
+                "https://git.example.org/api/v1/.%2e/admin?page=2",
+                "https://git.example.org/api/v1/.\t./admin?page=2",
+                "https://git.example.org/admin?page=2",
+            ] {
+                let t = Arc::new(
+                    FakeTransport::new()
+                        .on(Method::GET, "/api/v1/settings/api", Canned::new(404))
+                        .on(Method::GET, "/api/v1/version", Canned::new(404))
+                        .fallback(Canned::json(200, "[]"))
+                        .on_fn(Method::GET, "/api/v1/repos/o/r/issues", move |call| {
+                            match call
+                            .query_param("page")
+                        {
+                            None => Canned::json(200, r#"[{"number":1}]"#)
+                                .with_header("link", format!(r#"<{next}>; rel="next""#)),
+                            Some("2") => Canned::json(200, r#"[{"number":2}]"#).with_header(
+                                "link",
+                                r#"<https://git.example.org/api/v1/repos/o/r/issues>; rel="first""#,
+                            ),
+                            other => panic!("unexpected page {other:?}"),
+                        }
+                        }),
+                );
+                let items: Vec<Issue> = client(t.clone())
+                    .items::<Issue>(Request::get("/repos/o/r/issues"))
+                    .try_collect()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    items.iter().map(|i| i.number).collect::<Vec<_>>(),
+                    vec![1, 2],
+                    "{next}"
+                );
+                for call in t.calls() {
+                    assert!(
+                        call.url.starts_with("https://git.example.org/api/v1/"),
+                        "{next}: sent {}",
+                        call.url
+                    );
+                }
+            }
+        }
+
+        /// Bug this prevents: a relative `Link` target resolved against the API root, so
+        /// `<?cursor=abc>` was followed to `GET /api/v1?cursor=abc` instead of the next page of
+        /// the same collection. RFC 8288 resolves it against the URL that was requested; the
+        /// result is then confined to the API root like any other server-written URL.
+        #[tokio::test]
+        async fn a_relative_next_link_is_resolved_against_the_request() {
+            for next in [
+                "?cursor=abc",
+                "issues?cursor=abc",
+                "/api/v1/repos/o/r/issues?cursor=abc",
+                "//git.example.org/api/v1/repos/o/r/issues?cursor=abc",
+            ] {
+                let t = Arc::new(
+                    FakeTransport::new()
+                        .on(Method::GET, "/api/v1/settings/api", Canned::new(404))
+                        .on(Method::GET, "/api/v1/version", Canned::new(404))
+                        .on_fn(Method::GET, "/api/v1/repos/o/r/issues", move |call| {
+                            match call.query_param("cursor") {
+                                None => Canned::json(200, r#"[{"number":1}]"#)
+                                    .with_header("link", format!(r#"<{next}>; rel="next""#)),
+                                Some("abc") => Canned::json(200, r#"[{"number":2}]"#)
+                                    .with_header("link", r#"<?page=1>; rel="first""#),
+                                other => panic!("unexpected cursor {other:?}"),
+                            }
+                        }),
+                );
+                let items: Vec<Issue> = client(t.clone())
+                    .items::<Issue>(Request::get("/repos/o/r/issues"))
+                    .try_collect()
+                    .await
+                    .unwrap_or_else(|e| panic!("{next}: {e}"));
+                assert_eq!(
+                    items.iter().map(|i| i.number).collect::<Vec<_>>(),
+                    vec![1, 2],
+                    "{next}"
+                );
+                let calls = t.calls_to(&Method::GET, "/api/v1/repos/o/r/issues");
+                assert_eq!(calls.len(), 2, "{next}: {calls:?}");
+                assert_eq!(calls[1].query_param("cursor"), Some("abc"), "{next}");
+            }
+        }
+
+        /// A relative `next` that climbs out of the API root is not followed either: the walk
+        /// goes on by page number.
+        #[tokio::test]
+        async fn a_relative_next_link_off_the_api_root_falls_back_to_page_numbers() {
+            let t = Arc::new(
+                FakeTransport::new()
+                    .on(Method::GET, "/api/v1/settings/api", Canned::new(404))
+                    .on(Method::GET, "/api/v1/version", Canned::new(404))
+                    .fallback(Canned::json(200, "[]"))
+                    .on_fn(Method::GET, "/api/v1/repos/o/r/issues", |call| {
+                        match call.query_param("page") {
+                            None => Canned::json(200, r#"[{"number":1}]"#)
+                                .with_header("link", r#"<../../../../admin?page=2>; rel="next""#),
+                            Some("2") => Canned::json(200, r#"[{"number":2}]"#)
+                                .with_header("link", r#"<?page=1>; rel="first""#),
+                            other => panic!("unexpected page {other:?}"),
+                        }
+                    }),
+            );
+            let items: Vec<Issue> = client(t.clone())
+                .items::<Issue>(Request::get("/repos/o/r/issues"))
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(items.iter().map(|i| i.number).collect::<Vec<_>>(), vec![1, 2]);
+            for call in t.calls() {
+                assert!(call.url.starts_with("https://git.example.org/api/v1/"), "{}", call.url);
+            }
+        }
+
         /// An endpoint that pads `Link` with a `next` it cannot fulfil would otherwise loop
         /// forever. Rule (b) is the backstop.
         #[tokio::test]

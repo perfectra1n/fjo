@@ -14,6 +14,7 @@ use forgejo_core::{Result, http::Mime};
 use forgejo_model::Repository;
 use futures::StreamExt;
 
+use crate::args::RepoArg;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::color::{paint, style_by_name};
@@ -34,7 +35,7 @@ Use --json to select repository fields.
 pub struct Args {
     /// `owner/name`, a bare name in your own account, or a URL
     #[arg(value_name = "REPOSITORY")]
-    pub repo: Option<String>,
+    pub repo: Option<RepoArg>,
 
     /// Open in a browser instead of printing
     #[arg(short = 'w', long)]
@@ -57,7 +58,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let slug = super::target(&rt, globals, &api, args.repo.as_deref()).await?;
+        let slug = super::target(&rt, globals, &api, args.repo.as_ref()).await?;
 
         if args.web {
             // No repository fetch: the web URL is derivable, and `--web` should not fail because

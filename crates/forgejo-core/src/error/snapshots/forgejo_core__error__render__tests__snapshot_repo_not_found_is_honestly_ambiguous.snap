@@ -1,5 +1,6 @@
 ---
 source: crates/forgejo-core/src/error/render.rs
+assertion_line: 3219
 expression: "snap(ErrorKind::RepoNotFound\n{\n    slug: \"perf3ct/fjo\".into(), host: \"git.example.org\".into(), login:\n    Some(\"perf3ct\".into()), probed: true, server_message: None,\n}, c)"
 ---
 error: could not find the repository perf3ct/fjo on git.example.org (HTTP 404)
@@ -18,4 +19,4 @@ what to do:
      if the scope is missing, create a new token at
      https://git.example.org/user/settings/applications
   3. check the configured server: fjo auth status
-  check repository access: fjo api repos/perf3ct/fjo
+  check repository access: fjo api repos/perf3ct/fjo --host git.example.org

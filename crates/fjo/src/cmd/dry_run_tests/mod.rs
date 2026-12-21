@@ -44,7 +44,7 @@ pub struct Case {
 
 /// A checkout of `o/r` on branch `feature`, whose `origin` is the test instance.
 pub fn checkout() -> FakeGit {
-    FakeGit::repo().with_branch("feature").with_remote("origin", "https://forge.test/o/r.git")
+    crate::cmd::support::testing::checkout()
 }
 
 /// No checkout at all, for commands that never look.

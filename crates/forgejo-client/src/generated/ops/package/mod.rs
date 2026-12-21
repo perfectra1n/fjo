@@ -31,10 +31,10 @@ impl<'a> Package<'a> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/packages/{}/{}/{}/{}",
-            encode::seg(owner),
-            encode::seg(r#type),
-            encode::seg(name),
-            encode::seg(version)
+            encode::seg(owner)?,
+            encode::seg(r#type)?,
+            encode::seg(name)?,
+            encode::seg(version)?
         ))
         .scope("write:package");
         self.client.empty(req).await
@@ -51,10 +51,10 @@ impl<'a> Package<'a> {
     ) -> Result<forgejo_model::Package> {
         let req = Request::get(format!(
             "/packages/{}/{}/{}/{}",
-            encode::seg(owner),
-            encode::seg(r#type),
-            encode::seg(name),
-            encode::seg(version)
+            encode::seg(owner)?,
+            encode::seg(r#type)?,
+            encode::seg(name)?,
+            encode::seg(version)?
         ))
         .scope("read:package");
         self.client.json(req).await
@@ -71,10 +71,10 @@ impl<'a> Package<'a> {
     ) -> Result<()> {
         let req = Request::post(format!(
             "/packages/{}/{}/{}/-/link/{}",
-            encode::seg(owner),
-            encode::seg(r#type),
-            encode::seg(name),
-            encode::seg(repo_name)
+            encode::seg(owner)?,
+            encode::seg(r#type)?,
+            encode::seg(name)?,
+            encode::seg(repo_name)?
         ))
         .scope("write:package");
         self.client.empty(req).await
@@ -91,10 +91,10 @@ impl<'a> Package<'a> {
     ) -> Result<Vec<forgejo_model::PackageFile>> {
         let req = Request::get(format!(
             "/packages/{}/{}/{}/{}/files",
-            encode::seg(owner),
-            encode::seg(r#type),
-            encode::seg(name),
-            encode::seg(version)
+            encode::seg(owner)?,
+            encode::seg(r#type)?,
+            encode::seg(name)?,
+            encode::seg(version)?
         ))
         .scope("read:package");
         Ok(self
@@ -119,13 +119,11 @@ impl<'a> Package<'a> {
         owner: &str,
         query: &crate::query::ListPackagesQuery,
     ) -> ItemStream<forgejo_model::Package> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/packages/{}", encode::seg(owner))).scope("read:package"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/packages/{}", encode::seg(owner)?)).scope("read:package"),
+            ))
+        })
     }
     /// Gets all packages of an owner
     ///
@@ -142,7 +140,7 @@ impl<'a> Package<'a> {
     ) -> Result<(Vec<forgejo_model::Package>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/packages/{}", encode::seg(owner))).scope("read:package"),
+                Request::get(format!("/packages/{}", encode::seg(owner)?)).scope("read:package"),
             ),
             paging,
         );
@@ -154,9 +152,9 @@ impl<'a> Package<'a> {
     pub async fn unlink_package(&self, owner: &str, r#type: &str, name: &str) -> Result<()> {
         let req = Request::post(format!(
             "/packages/{}/{}/{}/-/unlink",
-            encode::seg(owner),
-            encode::seg(r#type),
-            encode::seg(name)
+            encode::seg(owner)?,
+            encode::seg(r#type)?,
+            encode::seg(name)?
         ))
         .scope("write:package");
         self.client.empty(req).await

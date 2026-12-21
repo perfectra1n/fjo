@@ -19,6 +19,7 @@ use forgejo_core::context::{RESOLVED_BASE, resolved_key};
 use forgejo_core::{Result, types::RepoSlug};
 use forgejo_model::Repository;
 
+use crate::args::{DefaultOwner, RepoArg};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -37,7 +38,7 @@ Arguments after -- are passed to git clone.
 pub struct Args {
     /// `owner/name`, a bare name in your own account, or a URL
     #[arg(value_name = "REPOSITORY")]
-    pub repo: String,
+    pub repo: RepoArg,
 
     /// Directory to clone into. Defaults to the repository name
     #[arg(value_name = "DIRECTORY")]
@@ -60,7 +61,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let slug = super::slug_from_arg(&rt, &api, &args.repo).await?;
+        let slug = args.repo.complete(rt.host(), &api, DefaultOwner::Me).await?;
         let repo = api.repo().get(&slug.owner, &slug.name).await?;
         clone(&rt, args, &slug, &repo)
     })
@@ -170,7 +171,7 @@ mod tests {
             "--filter=blob:none",
         ])
         .expect("parses");
-        assert_eq!(h.args.repo, "o/r");
+        assert_eq!(h.args.repo.to_string(), "o/r");
         assert_eq!(h.args.directory.as_deref(), Some(std::path::Path::new("dir")));
         assert_eq!(h.args.git_args, ["--depth", "1", "--filter=blob:none"]);
     }

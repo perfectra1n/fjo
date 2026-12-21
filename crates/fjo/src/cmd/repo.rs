@@ -35,11 +35,11 @@ pub mod view;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
+use forgejo_core::Result;
 use forgejo_core::context::git::GitCtx;
-use forgejo_core::types::{RepoRef, RepoSlug};
-use forgejo_core::{Error, ErrorKind, Result};
+use forgejo_core::types::RepoSlug;
 
-use crate::cmd::support;
+use crate::args::{DefaultOwner, RepoArg};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -106,36 +106,12 @@ pub async fn target(
     rt: &Runtime,
     globals: &GlobalOpts,
     api: &Api,
-    arg: Option<&str>,
+    arg: Option<&RepoArg>,
 ) -> Result<RepoSlug> {
-    let Some(arg) = arg else {
-        return Ok(rt.repo(globals)?.slug.clone());
-    };
-    slug_from_arg(rt, api, arg).await
-}
-
-/// Parse a positional repository argument.
-///
-/// Accepts `owner/name`, `host/owner/name`, a URL, or a bare `name`. A host that is not the one
-/// the client is pointed at is a usage error rather than a silent request to the wrong instance:
-/// one `Client` speaks to one host, and quietly using the other one is exactly the class of bug
-/// `RepoContext` exists to prevent.
-pub async fn slug_from_arg(rt: &Runtime, api: &Api, arg: &str) -> Result<RepoSlug> {
-    match arg.parse::<RepoRef>() {
-        Ok(r) => rt.slug_here(&r),
-        // No `/` at all: a bare repository name in the user's own account.
-        Err(_) if !arg.contains('/') && !arg.trim().is_empty() => {
-            Ok(RepoSlug::new(support::me(api).await?, arg.trim()))
-        }
-        Err(e) => Err(Error::new(ErrorKind::Usage(format!("{e}")))),
+    match arg {
+        Some(arg) => arg.complete(rt.host(), api, DefaultOwner::Me).await,
+        None => Ok(rt.repo(globals)?.slug.clone()),
     }
-}
-
-/// Split an `owner/name`, or return `None` for a bare name.
-pub fn split_owner(arg: &str) -> Option<(String, String)> {
-    let (owner, name) = arg.trim().split_once('/')?;
-    (!owner.is_empty() && !name.is_empty() && !name.contains('/'))
-        .then(|| (owner.to_owned(), name.trim_end_matches(".git").to_owned()))
 }
 
 /// The name of the git remote that points at `slug`, if this checkout has one.
@@ -188,14 +164,6 @@ fn remote_in(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn owner_name_splits_and_a_bare_name_does_not() {
-        assert_eq!(split_owner("me/proj"), Some(("me".to_owned(), "proj".to_owned())));
-        assert_eq!(split_owner("me/proj.git"), Some(("me".to_owned(), "proj".to_owned())));
-        assert_eq!(split_owner("proj"), None);
-        assert_eq!(split_owner("a/b/c"), None);
-    }
 
     fn host() -> forgejo_core::config::HostKey {
         forgejo_core::config::HostKey::parse("git.example.com").unwrap()

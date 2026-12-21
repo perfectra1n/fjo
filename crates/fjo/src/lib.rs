@@ -27,6 +27,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod api;
+pub mod args;
 pub mod cli;
 pub mod cmd;
 pub mod dry_run;

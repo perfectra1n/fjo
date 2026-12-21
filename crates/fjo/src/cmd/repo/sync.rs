@@ -22,7 +22,9 @@ use forgejo_core::types::RepoSlug;
 use forgejo_core::{Error, ErrorKind, Result};
 use forgejo_model::SyncForkInfo;
 
+use crate::args::{DefaultOwner, RepoArg};
 use crate::cmd::support;
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -43,7 +45,7 @@ support -f.
 pub struct Args {
     /// Fork to sync on the instance. Omit to sync this checkout instead
     #[arg(value_name = "DESTINATION")]
-    pub destination: Option<String>,
+    pub destination: Option<RepoArg>,
 
     /// Branch to sync. Defaults to the current branch locally, or the default branch on the server
     #[arg(short = 'b', long, value_name = "BRANCH")]
@@ -51,7 +53,7 @@ pub struct Args {
 
     /// Repository to sync *from*, when syncing this checkout
     #[arg(short = 's', long, value_name = "OWNER/NAME")]
-    pub source: Option<String>,
+    pub source: Option<RepoArg>,
 
     /// Reset a diverged local branch instead of refusing. The long form is the global `--force`,
     /// which means something else, so only `-f` is available here
@@ -66,12 +68,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         match &args.destination {
             Some(dest) => {
                 if args.force {
-                    return Err(Error::new(ErrorKind::Usage(
-                        "server-side sync only supports fast-forward updates. Remove -f, or sync locally (omit the destination) and push."
+                    return Err(usage(
+                        "server-side sync only supports fast-forward updates. Remove -f, or sync \
+                         locally (omit the destination) and push."
                             .to_owned(),
-                    )));
+                    ));
                 }
-                let slug = super::slug_from_arg(&rt, &api, dest).await?;
+                let slug = dest.complete(rt.host(), &api, DefaultOwner::Me).await?;
                 remote_sync(&rt, &api, &slug, args.branch.as_deref()).await
             }
             None => local_sync(&rt, globals, &api, args).await,
@@ -142,24 +145,19 @@ async fn local_sync(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) 
     // is — which in a fork clone is `upstream`, thanks to remote-name scoring. That is exactly the
     // repository a `fjo pr create` here would target, so the two commands agree by construction.
     let base = match &args.source {
-        Some(s) => super::slug_from_arg(rt, api, s).await?,
+        Some(s) => s.complete(rt.host(), api, DefaultOwner::Me).await?,
         None => rt.repo(globals)?.slug.clone(),
     };
     let remote = super::remote_for(rt, &base)?.ok_or_else(|| {
-        Error::new(ErrorKind::Usage(format!(
+        usage(format!(
             "no git remote in this checkout points at {base}; add one with \
              `git remote add upstream <url>`, or name the fork to sync on the server instead"
-        )))
+        ))
     })?;
 
     let branch = match &args.branch {
         Some(b) => b.clone(),
-        None => rt.git().current_branch()?.ok_or_else(|| {
-            Error::new(ErrorKind::Usage(
-                "HEAD is detached, so there is no current branch to sync; pass -b <branch>"
-                    .to_owned(),
-            ))
-        })?,
+        None => support::resolve::current_branch(rt.git(), "-b <branch>")?,
     };
 
     let current = rt.git().current_branch()?;
@@ -193,22 +191,22 @@ fn fast_forward(
         return Ok(());
     }
     if !force {
-        return Err(Error::new(ErrorKind::Usage(format!(
+        return Err(usage(format!(
             "{branch} cannot be fast-forwarded to {target}: it has commits {target} does not.\n\
              pass -f to reset {branch} to {target} and lose them, or rebase them yourself with \
              `git rebase {target}`"
-        ))));
+        )));
     }
     // Refusing to throw away *uncommitted* work even under `-f`: the flag is about the branch's
     // history, and nobody types `-f` meaning "and also delete the file I am editing". `git reset
     // --hard` would do exactly that, silently.
     let dirty = git.porcelain_status()?;
     if !dirty.is_empty() {
-        return Err(Error::new(ErrorKind::Usage(format!(
+        return Err(usage(format!(
             "-f would reset {branch} to {target}, but this work tree has uncommitted changes:\n{}\n\
              commit or stash local changes first; -f does not discard uncommitted files",
             dirty
-        ))));
+        )));
     }
     git.reset_hard(&target)?;
     support::note(rt.term(), &format!("Reset {branch} to {target}"));
@@ -255,6 +253,9 @@ mod tests {
         let h =
             <Harness as clap::Parser>::try_parse_from(["fjo", "me/proj", "-f"]).expect("parses");
         assert!(h.args.force);
-        assert_eq!(h.args.destination.as_deref(), Some("me/proj"));
+        assert_eq!(
+            h.args.destination.as_ref().map(ToString::to_string).as_deref(),
+            Some("me/proj")
+        );
     }
 }

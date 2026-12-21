@@ -24,11 +24,13 @@
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
+use forgejo_core::Result;
 use forgejo_core::types::RepoSlug;
-use forgejo_core::{Error, ErrorKind, Result};
 use forgejo_model::{EditRepoOption, Repository};
 
+use crate::args::RepoArg;
 use crate::cmd::support;
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -45,7 +47,7 @@ and --disable-issues to turn features on or off.
 pub struct Args {
     /// `owner/name`, a bare name in your own account, or a URL
     #[arg(value_name = "REPOSITORY")]
-    pub repo: Option<String>,
+    pub repo: Option<RepoArg>,
 
     /// One-line description
     #[arg(long, value_name = "TEXT")]
@@ -60,12 +62,12 @@ pub struct Args {
     pub default_branch: Option<String>,
 
     /// public or private
-    #[arg(long, value_name = "WHEN", value_parser = ["public", "private"])]
-    pub visibility: Option<String>,
+    #[arg(long, value_name = "WHEN", value_enum)]
+    pub visibility: Option<Visibility>,
 
     /// Merge style Forgejo offers first
-    #[arg(long, value_name = "STYLE", value_parser = MERGE_STYLES.to_vec())]
-    pub default_merge_style: Option<String>,
+    #[arg(long, value_name = "STYLE", value_enum)]
+    pub default_merge_style: Option<DefaultMergeStyle>,
 
     /// Delete the head branch after a merge, by default
     #[arg(long, conflicts_with = "keep_branch_on_merge")]
@@ -120,20 +122,43 @@ pub struct Args {
     pub no_template: bool,
 }
 
-/// The merge styles `default_merge_style` accepts.
+/// `--visibility`: whether the repository is private.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Visibility {
+    Public,
+    Private,
+}
+
+/// The merge styles `--default-merge-style` accepts.
 ///
-/// Not `MergeStyle::KNOWN`: `PATCH /repos/{owner}/{repo}` documents two values that the merge
-/// endpoint's enum does not carry — `rebase-update-only`, and `manually-merged` — so the two lists
-/// are genuinely different and sharing them would reject a value the server accepts.
-const MERGE_STYLES: &[&str] = &[
-    "merge",
-    "rebase",
-    "rebase-merge",
-    "squash",
-    "fast-forward-only",
-    "manually-merged",
-    "rebase-update-only",
-];
+/// Not `MergeStyle`: `PATCH /repos/{owner}/{repo}` documents a value the merge endpoint's enum
+/// does not carry (`rebase-update-only`), so the two lists are genuinely different and sharing
+/// them would reject a value the server accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum DefaultMergeStyle {
+    Merge,
+    Rebase,
+    RebaseMerge,
+    Squash,
+    FastForwardOnly,
+    ManuallyMerged,
+    RebaseUpdateOnly,
+}
+
+impl DefaultMergeStyle {
+    /// The wire value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Rebase => "rebase",
+            Self::RebaseMerge => "rebase-merge",
+            Self::Squash => "squash",
+            Self::FastForwardOnly => "fast-forward-only",
+            Self::ManuallyMerged => "manually-merged",
+            Self::RebaseUpdateOnly => "rebase-update-only",
+        }
+    }
+}
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
@@ -162,7 +187,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let slug = super::target(&rt, globals, &api, args.repo.as_deref()).await?;
+        let slug = super::target(&rt, globals, &api, args.repo.as_ref()).await?;
         let repo = patch_repo(&rt, &api, &slug, &body).await?;
         match &wanted {
             support::machine::Wanted::Machine(m) => {
@@ -182,14 +207,17 @@ pub fn run_rename(globals: &GlobalOpts, args: &RenameArgs) -> Result<()> {
         None => (None, args.first.clone()),
     };
     if name.contains('/') {
-        return Err(Error::new(ErrorKind::Usage(format!(
+        return Err(usage(format!(
             "repository name {name:?} cannot contain '/'. To change owners, use `fjo transfer`."
-        ))));
+        )));
     }
+    // Parsed here rather than by clap: which positional names the repository depends on how many
+    // were given.
+    let repo = repo.map(|r| r.parse::<RepoArg>()).transpose()?;
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let slug = super::target(&rt, globals, &api, repo.as_deref()).await?;
+        let slug = super::target(&rt, globals, &api, repo.as_ref()).await?;
         let body = EditRepoOption { name: Some(name.clone()), ..EditRepoOption::default() };
         let updated = patch_repo(&rt, &api, &slug, &body).await?;
         support::note(
@@ -222,8 +250,8 @@ pub(crate) fn build(args: &Args) -> Result<EditRepoOption> {
         description: args.description.clone(),
         website: args.website.clone(),
         default_branch: args.default_branch.clone(),
-        private: args.visibility.as_ref().map(|v| v == "private"),
-        default_merge_style: args.default_merge_style.clone(),
+        private: args.visibility.map(|v| v == Visibility::Private),
+        default_merge_style: args.default_merge_style.map(|s| s.as_str().to_owned()),
         default_delete_branch_after_merge: toggle(
             args.delete_branch_on_merge,
             args.keep_branch_on_merge,
@@ -238,9 +266,9 @@ pub(crate) fn build(args: &Args) -> Result<EditRepoOption> {
     };
 
     if body == EditRepoOption::default() {
-        return Err(Error::new(ErrorKind::Usage(
+        return Err(usage(
             "no changes specified; see `fjo repo edit --help` for settings".to_owned(),
-        )));
+        ));
     }
     Ok(body)
 }
@@ -272,6 +300,40 @@ mod tests {
         <Harness as clap::Parser>::try_parse_from(words)
             .unwrap_or_else(|e| panic!("{words:?}: {e}"))
             .args
+    }
+
+    /// The typed flags accept exactly the words the string lists did, send them verbatim, and
+    /// still reject anything else.
+    #[test]
+    fn visibility_and_merge_style_keep_their_vocabulary() {
+        let styles = [
+            "merge",
+            "rebase",
+            "rebase-merge",
+            "squash",
+            "fast-forward-only",
+            "manually-merged",
+            "rebase-update-only",
+        ];
+        for style in styles {
+            let body = build(&args(&["fjo", "--default-merge-style", style])).unwrap();
+            assert_eq!(body.default_merge_style.as_deref(), Some(style));
+        }
+        let body = build(&args(&["fjo", "--visibility", "private"])).unwrap();
+        assert_eq!(body.private, Some(true));
+        let body = build(&args(&["fjo", "--visibility", "public"])).unwrap();
+        assert_eq!(body.private, Some(false));
+
+        #[derive(Debug, clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            _args: Args,
+        }
+        for bad in [["fjo", "--visibility", "limited"], ["fjo", "--default-merge-style", "octopus"]]
+        {
+            let err = <Harness as clap::Parser>::try_parse_from(bad).map(|_| ()).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue, "{bad:?}");
+        }
     }
 
     /// The body `build` produced by hand used to exist because the generated model sent every

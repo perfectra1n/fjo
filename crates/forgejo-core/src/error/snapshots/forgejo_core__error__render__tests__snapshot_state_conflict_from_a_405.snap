@@ -1,5 +1,6 @@
 ---
 source: crates/forgejo-core/src/error/render.rs
+assertion_line: 3449
 expression: "snap(ErrorKind::StateConflict\n{\n    resource: Some(\"pull request 4212\".into()), state: None, server_message:\n    \"The head branch is behind the base branch\".into(),\n}, c)"
 ---
 error: operation unavailable in the current state of pull request 4212
@@ -10,6 +11,6 @@ error: operation unavailable in the current state of pull request 4212
 
 what to do:
   the current state prevents this operation. Check the server message above.
-  1. fjo api -X POST repos/perf3ct/fjo/pulls/4212/merge  (read the current state)
+  1. fjo api repos/perf3ct/fjo/pulls/4212  (read the current state)
   2. resolve the reported state conflict, then retry
   note: changing token scopes does not resolve a state conflict.

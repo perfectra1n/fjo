@@ -12,11 +12,10 @@
 //! because we know it is a subpath, not because of where it happens to sit in the string.
 //!
 //! **2. `:` in an scp-like URL is not a port.** `git@host:owner/repo.git` has no scheme and
-//! no port; the colon separates host from path. But people do write
-//! `git@host:2222/owner/repo.git`, so the disambiguation is "all digits up to the next `/`
-//! is a port, anything else is a path". Note that `git` itself would read `2222/owner/repo`
-//! as a path; we deviate deliberately, because a numerically-named owner is far less likely
-//! than someone mixing up the two SSH URL syntaxes.
+//! no port; the colon separates host from path, and everything after it is the path, as git
+//! reads it: `git@host:2024/repo.git` is the repository `repo` of the owner `2024`. A port is
+//! written only in the `ssh://` form, which is what Forgejo advertises for an SSH server off port
+//! 22.
 //!
 //! ## Known limitation, deferred on purpose
 //!
@@ -27,8 +26,9 @@
 //! `Match`, `Include`, and token expansion; shelling out to `ssh -G` costs a process spawn on
 //! every invocation. Neither is worth it before someone asks.
 
-use crate::config::{HostKey, hosts};
+use crate::config::{HostKey, HostPart, hosts};
 use crate::types::RepoSlug;
+use crate::types::TypedUrl;
 
 /// A remote URL, decomposed. Credentials are dropped during parsing and never stored, so no
 /// field of this struct can leak a token into a log line or a `--debug` dump.
@@ -38,7 +38,8 @@ pub struct RemoteUrl {
     pub scheme: Option<String>,
     /// Lowercased hostname. Bracketed for IPv6 literals (`[::1]`).
     pub host: String,
-    /// The port exactly as written, before any default-port or SSH filtering.
+    /// The port as written, before any SSH filtering; `None` when none was written or it is the
+    /// scheme's default for HTTP (443, or 80 for `http`), which names no other instance.
     pub port: Option<u16>,
     /// The path with no leading or trailing slash and no trailing `.git`. Still includes any
     /// subpath prefix, because only the configured host list can tell a prefix from an owner.
@@ -66,13 +67,13 @@ impl RemoteUrl {
         }
     }
 
+    /// Whether `key` is this remote's host, read as every host is read
+    /// ([`HostKey::same_host`]), so an scp-style remote's Unicode or IP-address spelling matches
+    /// the saved one.
     fn matches(&self, key: &HostKey) -> bool {
-        if self.is_ssh_like() {
-            // Compare hostnames only: neither side's port is meaningful here.
-            key.host() == self.host
-        } else {
-            key.authority() == self.authority()
-        }
+        // Hostnames only over SSH: neither side's port is meaningful there.
+        let part = if self.is_ssh_like() { HostPart::Hostname } else { HostPart::Authority };
+        key.same_host(&self.authority(), part)
     }
 }
 
@@ -126,14 +127,13 @@ pub fn parse(input: &str) -> Option<RemoteUrl> {
 
     let (host, port, path) = match scheme {
         Some(_) => {
-            // scheme://[user[:pass]@]host[:port]/path
-            let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-            let authority = strip_userinfo(authority);
-            let (host, port) = split_host_port(authority)?;
-            (host, port, path.to_owned())
+            // scheme://[user[:pass]@]host[:port]/path, read by the standard as every parser
+            // reads it; one it reads otherwise than it was typed is not a remote this reads.
+            let site = TypedUrl::parse_site(t).ok()?;
+            (site.host().to_owned(), site.port(), site.path().trim_start_matches('/').to_owned())
         }
         None => {
-            // scp-like: [user@]host:[port/]path
+            // scp-like: [user@]host:path; the path may start with digits (an owner `2024`).
             let after_user = strip_userinfo(rest);
             let (host_part, tail) = split_scp(after_user)?;
             let (host, host_port) = split_host_port(host_part)?;
@@ -142,8 +142,7 @@ pub fn parse(input: &str) -> Option<RemoteUrl> {
             if host_port.is_some() {
                 return None;
             }
-            let (port, path) = split_leading_port(tail);
-            (host, port, path.to_owned())
+            (host.to_owned(), None, tail.to_owned())
         }
     };
 
@@ -166,7 +165,7 @@ pub fn resolve<'a>(input: &str, known: &'a [HostKey]) -> Resolution<'a> {
     // an SSH remote's port is not the API port, so `RemoteUrl::matches` compares hostnames
     // for SSH and `host:port` for HTTP(S). The prefix walk itself is shared, so the two
     // callers cannot drift apart.
-    let candidates = known.iter().filter(|k| url.matches(k)).map(|k| (k, k.subpath()));
+    let candidates = known.iter().filter(|k| url.matches(k)).map(|k| (k, k.read_subpath()));
 
     let Some((host, skip)) = hosts::longest_subpath_prefix(candidates, &segments) else {
         return Resolution::UnknownHost { host: url.authority() };
@@ -213,21 +212,6 @@ fn split_scp(s: &str) -> Option<(&str, &str)> {
     }
     let (host, tail) = s.split_once(':')?;
     Some((host, tail))
-}
-
-/// The scp-like port disambiguation: leading digits followed by `/` are a port, anything
-/// else is the start of the path. `:owner/repo` versus `:2222/owner/repo`.
-fn split_leading_port(tail: &str) -> (Option<u16>, &str) {
-    let Some((head, rest)) = tail.split_once('/') else {
-        return (None, tail);
-    };
-    if !head.is_empty()
-        && head.bytes().all(|b| b.is_ascii_digit())
-        && let Ok(p) = head.parse::<u16>()
-    {
-        return (Some(p), rest);
-    }
-    (None, tail)
 }
 
 /// Normalizes a path: no leading or trailing slashes, no trailing `.git`.
@@ -302,13 +286,13 @@ mod tests {
                 note: "scp-like: no scheme, and ':' separates host from path, not a port",
             },
             Row {
-                input: "git@git.example.org:2222/owner/repo.git",
+                input: "git@git.example.org:2024/repo.git",
                 configured: "git.example.org",
                 host: "git.example.org",
                 subpath: "",
-                owner: "owner",
+                owner: "2024",
                 name: "repo",
-                note: "scp-like WITH a port: all digits up to the next '/'",
+                note: "scp-like: digits after ':' are an owner, as git reads them, never a port",
             },
             Row {
                 input: "https://example.org/forgejo/owner/repo.git",
@@ -357,12 +341,13 @@ mod tests {
         assert!(u.is_ssh_like());
     }
 
+    /// Bug this prevents: an owner named with digits (`2024`) read as an SSH port, so its
+    /// repositories resolve as `repo` alone and every command fails to find them.
     #[test]
-    fn scp_like_port_is_recognised_by_digits_then_slash() {
-        let u = parse("git@git.example.org:2222/owner/repo.git").unwrap();
-        assert_eq!(u.port, Some(2222));
-        assert_eq!(u.path, "owner/repo");
-        // ...and the port does not reach the host identity, because SSH != API.
+    fn an_scp_like_tail_is_always_a_path() {
+        let u = parse("git@git.example.org:2024/repo.git").unwrap();
+        assert_eq!(u.port, None);
+        assert_eq!(u.path, "2024/repo");
         assert_eq!(u.authority(), "git.example.org");
     }
 
@@ -461,6 +446,29 @@ mod tests {
         let u = parse("git@[::1]:o/r.git").unwrap();
         assert_eq!(u.host, "[::1]");
         assert_eq!(u.path, "o/r");
+    }
+
+    /// Bug this prevents: an scp-style remote's host compared as typed, so one spelled in Unicode
+    /// or as another form of an IP address matched no saved host, which holds the standard's
+    /// spelling. Both sides are read by the one reading of a host, `HostKey::same_host`.
+    #[test]
+    fn an_scp_remote_host_is_read_as_a_saved_host_is() {
+        for (remote, saved) in [
+            ("git@bücher.example:o/r.git", "xn--bcher-kva.example"),
+            ("git@BÜCHER.example:o/r.git", "bücher.example"),
+            ("git@0x7f.1:o/r.git", "127.0.0.1"),
+            ("git@0x7f.1:o/r.git", "127.0.0.1:3000"),
+            ("ssh://git@bücher.example:2222/o/r.git", "xn--bcher-kva.example"),
+            ("https://0x7f.1/o/r", "127.0.0.1"),
+        ] {
+            let known = [key(saved)];
+            assert!(
+                matches!(resolve(remote, &known), Resolution::Matched { .. }),
+                "{remote} against {saved}"
+            );
+        }
+        let known = [key("127.0.0.2")];
+        assert!(matches!(resolve("git@0x7f.1:o/r.git", &known), Resolution::UnknownHost { .. }));
     }
 
     #[test]

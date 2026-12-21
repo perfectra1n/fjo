@@ -573,17 +573,13 @@ impl Client {
     ///
     /// # The host check is the point
     ///
-    /// `url` must be on this instance ([`InstanceRoot`]), and is refused otherwise. Forgejo
-    /// supports *external* attachments whose URL points anywhere the uploader likes, so following
-    /// one blindly would let a server aim an `Authorization`-bearing client at a host of its
-    /// choosing and harvest the token.
-    ///
-    /// Without this, callers reached the same place by asking for `/../..` and relying on RFC
-    /// 3986 dot-segment removal to climb out of `/api/v1`. That works, and it is not something a
-    /// reader should have to reconstruct.
+    /// `url` must be on this instance, and is refused otherwise; see [`InstanceRoot::confine`].
+    /// Forgejo supports *external* attachments whose URL points anywhere the uploader likes, so
+    /// following one blindly would let a server aim an `Authorization`-bearing client at a host
+    /// of its choosing and harvest the token.
     pub async fn web_bytes(&self, url: &str) -> Result<(Mime, ByteStream)> {
-        let req = self.web_request(Method::GET, url)?;
-        let resp = self.web_send(&req, url).await?;
+        let (req, url) = self.web_request(Method::GET, url)?;
+        let resp = self.web_send(&req, &url).await?;
         let mime = Mime::new(resp.content_type().unwrap_or("application/octet-stream"));
         Ok((mime, resp.body))
     }
@@ -629,11 +625,11 @@ impl Client {
     /// is that the body is collected and deserialised. Exists for OpenID Connect discovery,
     /// which lives at `/.well-known/openid-configuration` and so is not an API route.
     pub async fn web_json<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
-        let mut req = self.web_request(Method::GET, url)?;
+        let (mut req, url) = self.web_request(Method::GET, url)?;
         req.accept = Accept::Json;
-        let resp = self.web_send(&req, url).await?;
-        let bytes = resp.bytes().await?;
-        self.decode(&req, &bytes)
+        let resp = self.web_send(&req, &url).await?;
+        let bytes = resp.bytes().await.map_err(|e| on_web(&req, e))?;
+        self.decode(&req, &bytes).map_err(|e| on_web(&req, e))
     }
 
     /// POST an `application/x-www-form-urlencoded` body to the instance's web root.
@@ -653,10 +649,10 @@ impl Client {
         url: &str,
         fields: Vec<(String, String)>,
     ) -> Result<T> {
-        let req = self.web_form_request(url, fields)?;
-        let resp = self.web_send(&req, url).await?;
-        let bytes = resp.bytes().await?;
-        self.decode(&req, &bytes)
+        let (req, url) = self.web_form_request(url, fields)?;
+        let resp = self.web_send(&req, &url).await?;
+        let bytes = resp.bytes().await.map_err(|e| on_web(&req, e))?;
+        self.decode(&req, &bytes).map_err(|e| on_web(&req, e))
     }
 
     /// The same form POST, **without** turning a non-2xx status into an `Err`.
@@ -671,36 +667,35 @@ impl Client {
         url: &str,
         fields: Vec<(String, String)>,
     ) -> Result<RawResponse> {
-        let req = self.web_form_request(url, fields)?;
-        let resp = self.dispatch(&req, Some(url)).await.map_err(|mut e| {
-            e.ctx.path = Some(req.path.clone());
-            e
-        })?;
+        let (req, url) = self.web_form_request(url, fields)?;
+        let resp = self.dispatch(&req, Some(url.as_str())).await.map_err(|e| on_web(&req, e))?;
         let (status, headers, body) = resp.into_parts();
         let headers = headers
             .iter()
             .map(|(n, v)| (n.as_str().to_owned(), v.to_str().unwrap_or("<non-utf8>").to_owned()))
             .collect();
-        Ok(RawResponse { status: status.as_u16(), headers, body: collect(body).await? })
+        Ok(RawResponse {
+            status: status.as_u16(),
+            headers,
+            body: collect(body).await.map_err(|e| on_web(&req, e))?,
+        })
     }
 
-    fn web_form_request(&self, url: &str, fields: Vec<(String, String)>) -> Result<Request> {
-        let mut req = self.web_request(Method::POST, url)?;
+    fn web_form_request(
+        &self,
+        url: &str,
+        fields: Vec<(String, String)>,
+    ) -> Result<(Request, url::Url)> {
+        let (mut req, url) = self.web_request(Method::POST, url)?;
         req.accept = Accept::Json;
         req.body = Body::Form(fields);
-        Ok(req)
+        Ok((req, url))
     }
 
-    /// Send a request whose URL is on the web root, correcting the path reported on failure.
-    ///
-    /// `wire_path` prefixes the API subpath, which is right for every other request and wrong
-    /// for these — the URL is on the web root. Correcting it here means the `request:` line
-    /// names what was actually fetched rather than an `/api/v1/…` path that does not exist.
-    async fn web_send(&self, req: &Request, url: &str) -> Result<Response> {
-        self.send(req, Some(url)).await.map_err(|mut e| {
-            e.ctx.path = Some(req.path.clone());
-            e
-        })
+    /// Send a request whose URL is on the web root, correcting the path reported on failure
+    /// ([`on_web`]).
+    async fn web_send(&self, req: &Request, url: &url::Url) -> Result<Response> {
+        self.send(req, Some(url.as_str())).await.map_err(|e| on_web(req, e))
     }
 
     /// The same instance, same transport, same retry policy — with no credential.
@@ -732,45 +727,37 @@ impl Client {
         }
     }
 
-    /// The [`Request`] `web_bytes` sends, separated out so the host check is testable and so a
-    /// caller wanting the bytes collected rather than streamed is not forced to re-derive it.
+    /// The [`Request`] `web_bytes` sends and the URL it is sent to, which is `url` as
+    /// [`InstanceRoot::confine`] normalised it under the web root. Separated out so the check is testable
+    /// and so a caller wanting the bytes collected rather than streamed is not forced to
+    /// re-derive it.
     ///
-    /// Its `path` is the instance-relative remainder of `url`, which is what the error messages
-    /// and `--debug` trace show. The request is dispatched with `url` as an override, so the
-    /// path is never used to build the URL and cannot reintroduce the `/api/v1` prefix.
-    fn web_request(&self, method: Method, url: &str) -> Result<Request> {
-        let Some(on) = self.inner.root.admit(url) else {
-            return Err(self.outside(url));
-        };
-        let root = path_of(&self.inner.web_base);
-        let mut rest = on.path().get(root.len()..).unwrap_or_default().to_owned();
-        if let Some(query) = on.query() {
-            rest = format!("{rest}?{query}");
-        }
-        let mut req = Request::new(method, if rest.is_empty() { "/".to_owned() } else { rest });
+    /// Its `path` is the instance-relative remainder of the URL, which is what the error
+    /// messages and `--debug` trace show. The request is dispatched with the URL as an
+    /// override, so the path is never used to build the URL and cannot reintroduce the
+    /// `/api/v1` prefix.
+    fn web_request(&self, method: Method, url: &str) -> Result<(Request, url::Url)> {
+        let url = self.inner.root.confine(url)?;
+        let mut req = Request::new(method, self.inner.root.path_below(&url));
         req.accept = Accept::Any;
-        Ok(req)
-    }
-
-    fn outside(&self, url: &str) -> Error {
-        let base = &self.inner.web_base;
-        let url = redact::url(url);
-        Error::new(ErrorKind::Usage(format!(
-            "{url} is outside {base}. fjo will not send your token to this external URL. Download it separately with curl or a browser."
-        )))
+        Ok((req, url))
     }
 
     /// The page a `Link: rel="next"` names, at an address the token may be sent to.
     ///
-    /// Verbatim when it is on this instance. An instance reached by an address other than its own
-    /// `ROOT_URL` (an internal name, a tunnel) writes the other one in its links; the token goes
-    /// only where the user said, so the same page is asked for there, by the link's query.
-    fn next_page_url(&self, req: &Request, link: &str) -> String {
-        if self.is_on_instance(link) {
-            return link.to_owned();
+    /// The server wrote it, relative to `requested`, the URL of the page before it, or in full.
+    /// Under this instance's API it is asked for as written. An instance reached by an address other than
+    /// its own `ROOT_URL` (an internal name, a tunnel) writes the other one in its links; the
+    /// token goes only where the user said, so the same page is asked for there, by the link's
+    /// query. `None` when the link has none, which leaves the walk to count pages.
+    fn next_page_url(&self, req: &Request, requested: &str, link: &str) -> Option<String> {
+        let requested = url::Url::parse(requested).ok()?;
+        let api = InstanceRoot::parse(&self.inner.api_base).ok()?;
+        if let Some(url) = api.resolve(link, &requested) {
+            return Some(url.into());
         }
-        let query = link.split_once('?').map_or("", |(_, q)| q.split('#').next().unwrap_or(q));
-        format!("{}{}?{query}", self.inner.api_base, req.path)
+        let query = requested.join(link).ok()?.query().filter(|q| !q.is_empty())?.to_owned();
+        Some(format!("{}{}?{query}", self.inner.api_base, req.path))
     }
 
     /// Whether `url` is on this instance, and so may be sent its credentials.
@@ -858,7 +845,11 @@ impl Client {
     /// The one cheap probe that makes a 404 unambiguous. Public because layer 1 and porcelain
     /// commands sometimes want to ask directly.
     pub async fn probe_repo(&self, owner: &str, repo: &str) -> RepoProbe {
-        let path = format!("/repos/{}/{}", encode::seg(owner), encode::seg(repo));
+        // A slug that cannot be a path says nothing about whether the repository exists.
+        let (Ok(owner), Ok(repo)) = (encode::seg(owner), encode::seg(repo)) else {
+            return RepoProbe::NotAttempted;
+        };
+        let path = format!("/repos/{owner}/{repo}");
         match self.dispatch(&Request::get(path), None).await {
             Ok(r) if r.status.is_success() => RepoProbe::Exists,
             Ok(r) if r.status.as_u16() == 404 => RepoProbe::Missing,
@@ -965,15 +956,14 @@ impl Client {
 
         let url = match url_override {
             // A `Link: rel="next"` URL is followed verbatim. Re-deriving it from parts would
-            // drop parameters the server added and re-add ones it dropped.
-            Some(u) => u.to_owned(),
+            // drop parameters the server added and re-add ones it dropped. The credential's
+            // own query (`sudo` under the query style) still goes with it.
+            Some(u) => with_query(u, &extra_query)?,
             None => self.url_for(req, &extra_query),
         };
         // Whoever made the URL, a user's `..` included: nothing goes out for an address that is
         // not on the instance the headers above are for.
-        if self.inner.root.admit(&url).is_none() {
-            return Err(self.outside(&url));
-        }
+        self.inner.root.confine(&url)?;
 
         let body = match &req.body {
             Body::None => OutBody::Empty,
@@ -1036,13 +1026,23 @@ impl Client {
         format!("{prefix}{}", req.path)
     }
 
+    /// What an error about `req` knows of it. The path carries the request's query, a secret in
+    /// it masked: a remedy that reads the resource back (see
+    /// [`read_back`](crate::error::read_back)) has to ask for what the request asked for, and a
+    /// filtered read without its filter lists something else.
     fn ctx(&self, req: &Request, status: Option<u16>) -> RequestCtx {
-        let path = self.wire_path(req);
+        let wire = self.wire_path(req);
+        let path = if req.query.is_empty() {
+            wire.clone()
+        } else {
+            let qs = encode::query_string(req.query.iter().map(|(k, v)| (k.as_ref(), v.as_str())));
+            redact::url(&format!("{wire}?{qs}")).into_owned()
+        };
         RequestCtx {
             host: Some(self.inner.host.clone()),
             login: self.inner.login.clone(),
             method: Some(req.method.to_string()),
-            repo: classify::repo_slug_of(&path),
+            repo: classify::repo_slug_of(&wire),
             path: Some(path),
             status,
             token_source: self.inner.token_source.clone(),
@@ -1053,7 +1053,25 @@ impl Client {
                 // about them would put a wrong remedy in a 401.
                 Auth::None | Auth::Basic { .. } => None,
             },
+            // Which saved host the command chose is the command's to say, as it leaves.
+            instance: None,
+            // The transport knows what failed, never why: only a command can explain that.
+            hint: None,
+            // A dry run's withheld body is the dry-run transport's to attach, and survives this.
+            withheld_body: None,
+            // `req.path` is under the API root; `web_send` marks a web-root request as it leaves.
+            route: crate::error::Route::Api,
         }
+    }
+
+    /// The context for an error about `req` as a whole, such as a listing that never ended:
+    /// what [`Error::with_ctx`] attaches when the request itself was answered and what failed
+    /// is the command's walk over it. Its path carries the request's query, a secret in it
+    /// masked, so a remedy that repeats the request asks for the same thing — as every error
+    /// about a request does. A pagination walk passes the collection as it was asked for,
+    /// without the `page` and `limit` the walk added.
+    pub fn request_ctx(&self, req: &Request) -> RequestCtx {
+        self.ctx(req, None)
     }
 
     async fn error_from(
@@ -1260,7 +1278,7 @@ impl ClientBuilder {
 
     pub fn build(self) -> Result<Client> {
         let (api_base, web_base) = normalize_base(&self.base)?;
-        let host = authority_of(&web_base);
+        let host = crate::types::typed_url::authority_of(&web_base);
         let root = InstanceRoot::parse(&web_base)?
             .with_neighbours(self.neighbours.iter().map(String::as_str));
         let verify_elsewhere = (self.transport.is_none()
@@ -1295,6 +1313,45 @@ impl ClientBuilder {
     }
 }
 
+/// `e`, an error about `req`, a request on the web root, reported as one: its path the web path
+/// and its route [`Route::Web`](crate::error::Route::Web).
+///
+/// `wire_path` prefixes the API subpath, which is right for every other request and wrong for
+/// these. Correcting it means the `request:` line names what was actually fetched rather than
+/// an `/api/v1/…` path that does not exist, and no remedy offers a `fjo api` that cannot send
+/// it. Every error a web-root request can end in goes through here: its send, reading its body,
+/// and decoding it.
+fn on_web(req: &Request, mut e: Error) -> Error {
+    e.ctx.path = Some(req.path.clone());
+    e.ctx.route = crate::error::Route::Web;
+    e
+}
+
+/// `url` with each of `extra`'s pairs appended to its query, in place of every pair of the same
+/// name the query already has: a `Link` URL the server wrote may echo `sudo` back, and one that
+/// names another user must not switch the request to them. Every other pair is kept as written.
+fn with_query(url: &str, extra: &[(&'static str, String)]) -> Result<String> {
+    if extra.is_empty() {
+        return Ok(url.to_owned());
+    }
+    let mut parsed = base_url(url)?;
+    let names: Vec<&str> = extra.iter().map(|(k, _)| *k).collect();
+    let kept = encode::query_without(parsed.query().unwrap_or_default(), &names);
+    let add = encode::query_string(extra.iter().map(|(k, v)| (*k, v.as_str())));
+    let query = if kept.is_empty() { add } else { format!("{kept}&{add}") };
+    parsed.set_query(Some(&query));
+    Ok(parsed.into())
+}
+
+/// One of [`normalize_base`]'s results, or a URL already confined under one, as a [`url::Url`].
+/// It parsed there, so this does not fail in practice; a failure is reported rather than
+/// assumed away.
+fn base_url(base: &str) -> Result<url::Url> {
+    url::Url::parse(base).map_err(|e| {
+        crate::error::usage(format!("{:?} is not a usable host: {e}", redact::typed(base)))
+    })
+}
+
 /// Split a user-supplied base URL into the API base and the web base.
 ///
 /// Accepts everything a user might paste: `git.example.org`, `https://git.example.org`, a
@@ -1314,30 +1371,20 @@ fn normalize_base(base: &str) -> Result<(String, String)> {
     // `https://https:`, and sails past every subsequent check.
     let with_scheme =
         if trimmed.contains("://") { trimmed.to_owned() } else { format!("https://{trimmed}") };
-    if authority_of(&with_scheme).is_empty() {
-        return Err(Error::new(ErrorKind::Usage(format!(
-            "{:?} has no host",
-            redact::url(&with_scheme)
-        ))));
+    // The credential fjo has for the host is what is sent, not one in its address.
+    let without_userinfo = redact::without_userinfo(&with_scheme);
+    // Read as `HostKey::parse` reads a host: one the standard reads otherwise than it was
+    // typed is refused, rather than sent to whatever host the standard makes of it.
+    if let Err(why) = crate::types::TypedUrl::parse_site(&without_userinfo) {
+        let shown = redact::typed(base);
+        return Err(Error::new(ErrorKind::Usage(format!("{shown:?} is not a usable host: {why}"))));
     }
-    let web = redact::without_userinfo(&with_scheme)
+    let web = without_userinfo
         .trim_end_matches('/')
         .trim_end_matches("/api/v1")
         .trim_end_matches('/')
         .to_owned();
     Ok((format!("{web}/api/v1"), web))
-}
-
-/// The path of `web_base`, empty for an instance at the root of its host.
-fn path_of(web_base: &str) -> &str {
-    let rest = web_base.split_once("://").map_or(web_base, |(_, r)| r);
-    rest.find('/').and_then(|i| rest.get(i..)).unwrap_or_default()
-}
-
-fn authority_of(url: &str) -> String {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    authority.rsplit_once('@').map_or(authority, |(_, host)| host).to_owned()
 }
 
 /// Both ends, because the caller compares the result against a whole literal (`null`) as well
@@ -1464,6 +1511,14 @@ impl<T: DeserializeOwned + Send + 'static> ItemStream<T> {
     }
 }
 
+impl<T: Send + 'static> ItemStream<T> {
+    /// A stream whose only item is `e`: the walk that could not start, because its request
+    /// could not be built (a path value refused by [`encode::seg`], say). Nothing is sent.
+    pub fn failed(e: Error) -> Self {
+        Self { inner: Box::pin(futures::stream::once(async move { Err(e) })) }
+    }
+}
+
 impl<T> Stream for ItemStream<T> {
     type Item = Result<T>;
 
@@ -1485,12 +1540,12 @@ impl<T: DeserializeOwned> PageWalk<T> {
             return Ok(());
         }
 
-        let mut req = self.req.clone();
         let url = match &self.next {
-            Some(paginate::Next::Url(u)) => Some(self.client.next_page_url(&req, u)),
+            Some(paginate::Next::Url(u)) => Some(u.clone()),
             _ => None,
         };
 
+        let mut req = self.req.clone();
         if url.is_none() {
             if !self.per_page_resolved {
                 // One capabilities probe per stream, and only when we are constructing the URL
@@ -1507,6 +1562,8 @@ impl<T: DeserializeOwned> PageWalk<T> {
             }
         }
 
+        // What a relative `Link` target is resolved against: the URL this page was asked for.
+        let requested = url.clone().unwrap_or_else(|| self.client.url_for(&req, &[]));
         let resp = self.client.send(&req, url.as_deref()).await?;
         let (_, headers, body) = resp.into_parts();
         let bytes = collect(body).await?;
@@ -1518,12 +1575,21 @@ impl<T: DeserializeOwned> PageWalk<T> {
 
         // Rule (f) arrives here as an `Err`: the instance never signalled an end and we refuse
         // to keep asking. Context is attached so the message names the collection that ran away
-        // (`request: GET /api/v1/repos/o/r/issues`) rather than leaving the user to guess which
-        // of a command's several streams it was.
-        match self.paginator.advance(&info).map_err(|e| e.with_ctx(self.client.ctx(&req, None)))? {
+        // (`request: GET /api/v1/repos/o/r/issues?state=closed`) rather than leaving the user to
+        // guess which of a command's several streams it was: the collection as it was asked
+        // for, without the `page` and `limit` this walk added.
+        let client = &self.client;
+        let base = &self.req;
+        match self.paginator.advance(&info).map_err(|e| e.with_ctx(client.request_ctx(base)))? {
             paginate::Next::Stop(reason) => {
                 self.done = true;
                 self.stopped = Some(reason);
+            }
+            paginate::Next::Url(link) => {
+                self.next = Some(match self.client.next_page_url(&self.req, &requested, &link) {
+                    Some(url) => paginate::Next::Url(url),
+                    None => paginate::Next::Page(self.paginator.pages_seen + 1),
+                });
             }
             next => self.next = Some(next),
         }
@@ -1831,7 +1897,7 @@ mod tests {
         let ErrorKind::ResourceNotFound { kind, id, .. } = e.kind() else {
             panic!("expected ResourceNotFound, got {:?}", e.kind());
         };
-        assert_eq!((*kind, id.as_str()), ("pull request", "4212"));
+        assert_eq!((*kind, id.as_str()), (crate::error::Resource::PullRequest, "4212"));
         assert_eq!(t.calls_to(&Method::GET, "/api/v1/repos/o/r").len(), 1, "exactly one probe");
     }
 
@@ -1884,7 +1950,138 @@ mod tests {
         assert!(matches!(e.kind(), ErrorKind::NotAuthenticated { .. }));
     }
 
+    /// Bug this prevents: a failed filtered read reporting its path without its query, so the
+    /// remedy's read-back (`fjo api repos/o/r/issues`) listed something other than what failed.
+    /// An answered request and one that never got an answer both carry the query, its secret
+    /// masked.
+    #[tokio::test]
+    async fn an_error_about_a_request_carries_its_query() {
+        let c = client(FakeTransport::new().on(
+            Method::GET,
+            "/api/v1/repos/o/r/issues",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        ));
+        let req =
+            Request::get("/repos/o/r/issues").query("state", "closed").query("token", "s3cret");
+        let e = c.value(req).await.unwrap_err();
+        let path = e.ctx.path.as_deref().unwrap_or_default();
+        assert!(path.starts_with("/api/v1/repos/o/r/issues?state=closed&token="), "{path}");
+        assert!(!path.contains("s3cret"), "{path}");
+        assert_eq!(e.ctx.repo.as_deref(), Some("o/r"));
+
+        struct Down;
+        impl transport::Transport for Down {
+            fn execute(&self, _: HttpRequest) -> futures::future::BoxFuture<'_, Result<Response>> {
+                Box::pin(async { Err(Error::new(ErrorKind::Io(std::io::Error::other("down")))) })
+            }
+        }
+        let c = Client::builder("https://git.example.org", Auth::token("tok"))
+            .transport(Arc::new(Down))
+            .retry(RetryPolicy { max: 1, ..RetryPolicy::default() })
+            .build()
+            .unwrap();
+        let e =
+            c.value(Request::get("/repos/o/r/issues").query("state", "closed")).await.unwrap_err();
+        assert_eq!(e.ctx.path.as_deref(), Some("/api/v1/repos/o/r/issues?state=closed"), "{e:?}");
+    }
+
     // ------------------------------------------------------------------------ web_bytes
+
+    /// Bug this prevents: `--sudo` under the query style dropped from every request sent to a
+    /// URL rather than built from parts — a release asset on the web root, a `Link` page — so
+    /// it ran as the token's own user. The parameter is appended once, and not again when the
+    /// server already echoed it into the URL.
+    #[tokio::test]
+    async fn a_query_style_sudo_reaches_a_url_override_once() {
+        use futures::TryStreamExt as _;
+
+        let creds =
+            Credentials::new(Auth::token("tok")).with_sudo("bob").with_sudo_style(SudoStyle::Query);
+        let t = Arc::new(
+            FakeTransport::new()
+                .on(Method::GET, "/api/v1/settings/api", Canned::new(404))
+                .on(Method::GET, "/api/v1/version", Canned::new(404))
+                .on(Method::GET, "/o/r/releases/download/v1/a.tgz", Canned::new(200))
+                .on_fn(Method::GET, "/api/v1/repos/o/r/issues", |call| {
+                    match call.query_param("cursor") {
+                        None => Canned::json(200, r#"[{"number":1}]"#).with_header(
+                            "link",
+                            r#"<https://git.example.org/api/v1/repos/o/r/issues?cursor=a>; rel="next""#,
+                        ),
+                        Some("a") => Canned::json(200, r#"[{"number":2}]"#).with_header(
+                            "link",
+                            r#"<https://git.example.org/api/v1/repos/o/r/issues?cursor=b&sudo=bob>; rel="next""#,
+                        ),
+                        _ => Canned::json(200, "[]").with_header("link", r#"<?x=1>; rel="first""#),
+                    }
+                }),
+        );
+        let c =
+            Client::builder("https://git.example.org", creds).transport(t.clone()).build().unwrap();
+
+        let (_, body) = c
+            .web_bytes("https://git.example.org/o/r/releases/download/v1/a.tgz?x=1")
+            .await
+            .unwrap();
+        collect(body).await.unwrap();
+        let rows: Vec<serde_json::Value> =
+            c.items(Request::get("/repos/o/r/issues")).try_collect().await.unwrap();
+        assert_eq!(rows.len(), 2);
+
+        let sent: Vec<String> = t
+            .calls()
+            .into_iter()
+            .filter(|c| {
+                // The capability probes, sent once ahead of the walk.
+                !["/settings/", "/version", "/nodeinfo"].iter().any(|probe| c.url.contains(probe))
+            })
+            .map(|c| c.url)
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                "https://git.example.org/o/r/releases/download/v1/a.tgz?x=1&sudo=bob",
+                "https://git.example.org/api/v1/repos/o/r/issues?sudo=bob",
+                "https://git.example.org/api/v1/repos/o/r/issues?cursor=a&sudo=bob",
+                "https://git.example.org/api/v1/repos/o/r/issues?cursor=b&sudo=bob",
+            ]
+        );
+    }
+
+    /// Bug this prevents: a `Link` URL naming another `sudo` user than the credential's kept
+    /// it, so a server (or a proxy rewriting links) switched the rest of a listing to another
+    /// user without a word. The credential's own value replaces it; every other pair stays.
+    #[tokio::test]
+    async fn a_link_cannot_switch_the_sudo_user() {
+        use futures::TryStreamExt as _;
+
+        let creds =
+            Credentials::new(Auth::token("tok")).with_sudo("bob").with_sudo_style(SudoStyle::Query);
+        let t = Arc::new(
+            FakeTransport::new()
+                .on(Method::GET, "/api/v1/settings/api", Canned::new(404))
+                .on(Method::GET, "/api/v1/version", Canned::new(404))
+                .on_fn(Method::GET, "/api/v1/repos/o/r/issues", |call| {
+                    match call.query_param("cursor") {
+                        None => Canned::json(200, r#"[{"number":1}]"#).with_header(
+                            "link",
+                            r#"<https://git.example.org/api/v1/repos/o/r/issues?cursor=a&sudo=eve&SUDO=x&sudo=mallory&x=1>; rel="next""#,
+                        ),
+                        _ => Canned::json(200, "[]"),
+                    }
+                }),
+        );
+        let c =
+            Client::builder("https://git.example.org", creds).transport(t.clone()).build().unwrap();
+        let _: Vec<serde_json::Value> =
+            c.items(Request::get("/repos/o/r/issues")).try_collect().await.unwrap();
+
+        let sent = t.calls_to(&Method::GET, "/api/v1/repos/o/r/issues");
+        assert_eq!(
+            sent[1].url,
+            "https://git.example.org/api/v1/repos/o/r/issues?cursor=a&SUDO=x&x=1&sudo=bob"
+        );
+    }
 
     /// Release assets, raw files and wiki content live on the web root, not under `/api/v1`,
     /// and there is no API route that hands back their bytes.
@@ -1983,14 +2180,55 @@ mod tests {
         assert_eq!(t.call_count(), 0);
         assert!(c.web_bytes("https://git.example.org/a").await.is_ok());
 
-        assert_eq!(authority_of("https://me:p@ss@h:3000/x@y"), "h:3000");
-        assert_eq!(authority_of("https://h/x@y"), "h");
         for base in ["https://me:s3cret@", "me:s3cret@"] {
             let Err(e) = Client::builder(base, Auth::token("tok")).build() else {
                 panic!("an address without a host was taken");
             };
             assert!(!e.to_string().contains("s3cret"), "{e}");
         }
+    }
+
+    /// On a subpath install, `https://example.org/forgejo/../admin` starts with the web root and
+    /// is `https://example.org/admin` once parsed: another application, sent this instance's
+    /// token. A URL with a dot segment in its path is refused; one in its query is not path.
+    #[tokio::test]
+    async fn web_bytes_refuses_a_url_that_climbs_out_of_the_web_root() {
+        let t = Arc::new(FakeTransport::new().fallback(Canned::new(200)));
+        let c = Client::builder("https://example.org/forgejo", Auth::token("tok"))
+            .transport(t.clone())
+            .build()
+            .unwrap();
+        for url in [
+            "https://example.org/forgejo/../admin",
+            "https://example.org/forgejo/a/%2e%2e/%2E%2E/x",
+            "https://example.org/forgejo/..\\..\\admin",
+            "https://example.org/forgejo/.\t./admin",
+            "https://example.org/forgejo/.%2e/admin",
+            "https://example.org/other",
+            "https://example.org/forgejo-other/x",
+        ] {
+            let e = match c.web_bytes(url).await {
+                Ok(_) => panic!("{url} was fetched instead of refused"),
+                Err(e) => e,
+            };
+            assert!(matches!(e.kind(), ErrorKind::Usage(_)), "{url}: {e}");
+        }
+        assert_eq!(t.call_count(), 0, "a refused URL must never reach the network");
+        let (_, body) =
+            c.web_bytes("https://example.org/forgejo/o/r/raw/x?next=../..").await.unwrap();
+        drop(body);
+        // A dot segment that stays under the web root is resolved, and what is sent is the
+        // resolved URL: the one that was checked.
+        let (_, body) = c.web_bytes("https://example.org/forgejo/o/./r/../r/raw/y").await.unwrap();
+        drop(body);
+        let sent: Vec<String> = t.calls().into_iter().map(|c| c.url).collect();
+        assert_eq!(
+            sent,
+            [
+                "https://example.org/forgejo/o/r/raw/x?next=../..",
+                "https://example.org/forgejo/o/r/raw/y"
+            ]
+        );
     }
 
     /// The `request:` line must name what was actually fetched. `wire_path` prefixes the API
@@ -2010,6 +2248,40 @@ mod tests {
             Err(e) => e,
         };
         assert_eq!(e.ctx.path.as_deref(), Some("/o/r/releases/download/v1.0/gone.tgz"));
+        assert_eq!(e.ctx.route, crate::error::Route::Web, "fjo api cannot send it");
+    }
+
+    /// Bug this prevents: a web-root document that would not decode reported against
+    /// `/api/v1/.well-known/…` on the API route, so the `request:` line named a path that was
+    /// never fetched and the remedy offered a `fjo api` that cannot send it. A decode failure
+    /// names the web path, as a failed fetch does.
+    #[tokio::test]
+    async fn a_web_document_that_will_not_decode_reports_the_web_path() {
+        let c = client(
+            FakeTransport::new()
+                .on(Method::GET, "/.well-known/openid-configuration", Canned::json(200, "[1]"))
+                .on(Method::POST, "/login/oauth/access_token", Canned::json(200, "{")),
+        );
+        let e = c
+            .web_json::<std::collections::BTreeMap<String, String>>(
+                "https://git.example.org/.well-known/openid-configuration",
+            )
+            .await
+            .expect_err("an array is not a document");
+        assert!(matches!(e.kind(), ErrorKind::Decode { .. }), "{e:?}");
+        assert_eq!(e.ctx.path.as_deref(), Some("/.well-known/openid-configuration"));
+        assert_eq!(e.ctx.route, crate::error::Route::Web);
+
+        let e = c
+            .web_form::<serde_json::Value>(
+                "https://git.example.org/login/oauth/access_token",
+                vec![("grant_type".into(), "refresh_token".into())],
+            )
+            .await
+            .expect_err("truncated");
+        assert!(matches!(e.kind(), ErrorKind::Decode { .. }), "{e:?}");
+        assert_eq!(e.ctx.path.as_deref(), Some("/login/oauth/access_token"));
+        assert_eq!(e.ctx.route, crate::error::Route::Web);
     }
 
     /// OpenID Connect discovery is not an API route, so it goes through the web root — but it
@@ -2259,5 +2531,24 @@ mod tests {
         assert_eq!(req.clone().scope, Some("read:repository"));
         assert_eq!(req.scope, Some("read:repository"));
         assert_eq!(Request::get("/user").scope, None, "nothing is assumed for a bare request");
+    }
+
+    /// Bug this prevents: a listing that never ended naming its collection without the query it
+    /// was asked with, so the remedy's `fjo api … --paginate --limit 500` listed something else
+    /// (every state where `state=closed` was asked). The error carries the collection's own
+    /// query, a secret in it masked, and not the `page`/`limit` the walk added.
+    #[tokio::test]
+    async fn a_runaway_listing_names_its_collection_with_its_query() {
+        let t = FakeTransport::new()
+            .on(Method::GET, "/api/v1/repos/o/r/issues", Canned::json(200, "[1,2,3]"))
+            .fallback(Canned::json(404, r#"{"message":"no"}"#));
+        let req = Request::get("/repos/o/r/issues").query("state", "closed").query("token", "s3");
+        use futures::TryStreamExt;
+        let err = client(t).items::<u32>(req).try_collect::<Vec<_>>().await.unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::PaginationDidNotTerminate { .. }), "{err:?}");
+        assert_eq!(
+            err.ctx.path.as_deref(),
+            Some("/api/v1/repos/o/r/issues?state=closed&token=<redacted>")
+        );
     }
 }

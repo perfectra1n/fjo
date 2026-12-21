@@ -84,8 +84,7 @@ fn expired(client: &WebClient) -> Error {
 }
 
 pub(crate) fn host_of(web_base: &str) -> String {
-    let rest = web_base.split_once("://").map_or(web_base, |(_, r)| r);
-    rest.split(['/', '?', '#']).next().unwrap_or(rest).to_owned()
+    crate::types::typed_url::authority_of(web_base)
 }
 
 #[cfg(test)]

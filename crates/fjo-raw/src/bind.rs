@@ -212,8 +212,8 @@ fn render_path(op: &'static OpMeta, m: &ArgMatches, ctx: Option<&RepoSlug>) -> R
         })?;
         let value = resolve_path_param(op, p, m, ctx)?;
         out.push_str(&match p.encoding {
-            PathEncoding::Segment => encode::seg(&value),
-            PathEncoding::PathLike => encode::path_like(&value),
+            PathEncoding::Segment => encode::seg(&value)?,
+            PathEncoding::PathLike => encode::path_like(&value)?,
         });
         rest = &rest[close + 1..];
     }

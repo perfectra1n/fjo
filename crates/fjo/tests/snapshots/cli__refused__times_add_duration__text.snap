@@ -1,0 +1,10 @@
+---
+source: crates/fjo/tests/cli.rs
+expression: shown
+---
+exit Some(2)
+error: invalid duration "90": 90 has no unit; write 90m for minutes or 90s for seconds. Use units, such as 1h25m, 90m, 2h, 45s, 1.5h, or 3d. Spaces between parts are allowed.
+
+what to do:
+  1. fjo --help
+  2. fjo raw search <words>  (find the operation you want)

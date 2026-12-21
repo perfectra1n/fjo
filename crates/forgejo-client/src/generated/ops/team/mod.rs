@@ -28,7 +28,7 @@ impl<'a> Team<'a> {
         query: &crate::query::TeamSearchQuery,
     ) -> Result<forgejo_model::TeamSearchResponse> {
         let req = query.apply(
-            Request::get(format!("/orgs/{}/teams/search", encode::seg(org)))
+            Request::get(format!("/orgs/{}/teams/search", encode::seg(org)?))
                 .scope("read:organization"),
         );
         self.client.json(req).await

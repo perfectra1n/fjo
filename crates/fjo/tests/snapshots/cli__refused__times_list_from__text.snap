@@ -1,0 +1,10 @@
+---
+source: crates/fjo/tests/cli.rs
+expression: shown
+---
+exit Some(2)
+error: "7" is not a point in time; write a date (2026-09-01), an RFC 3339 instant (2026-09-01T09:00:00Z), or a duration meaning "ago" (7d, 12h)
+
+what to do:
+  1. fjo --help
+  2. fjo raw search <words>  (find the operation you want)

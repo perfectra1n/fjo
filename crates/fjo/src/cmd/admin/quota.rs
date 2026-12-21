@@ -32,6 +32,7 @@ use forgejo_core::error::Result;
 use forgejo_core::http::{Request, encode};
 use serde_json::{Map, Value};
 
+use crate::args::{UserArg, YesArg};
 use crate::cmd::support::{self, Emit, Window};
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -102,9 +103,8 @@ pub struct Named {
     /// The rule or group name
     #[arg(value_name = "NAME")]
     pub name: String,
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -165,9 +165,9 @@ pub struct GroupUser {
     /// The group
     #[arg(value_name = "GROUP")]
     pub group: String,
-    /// The account
+    /// The account; `@me` is you
     #[arg(value_name = "USERNAME")]
-    pub username: String,
+    pub username: UserArg,
 }
 
 pub fn op(cmd: &Cmd) -> &'static str {
@@ -253,7 +253,7 @@ async fn rule(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Rule) 
                     a.name
                 )));
             }
-            let req = Request::patch(format!("/admin/quota/rules/{}", encode::seg(&a.name)))
+            let req = Request::patch(format!("/admin/quota/rules/{}", encode::seg(&a.name)?))
                 .json_body(&Value::Object(patch))?;
             let updated: QuotaRuleInfo = api.client().json(req).await?;
             emit.done(&format!("updated quota rule {}", updated.name));
@@ -263,7 +263,7 @@ async fn rule(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Rule) 
         Rule::Delete(a) => {
             support::confirm_term(
                 emit.term(),
-                a.yes,
+                a.yes.given(),
                 &format!(
                     "delete quota rule {} and remove it from every group that uses it",
                     a.name
@@ -328,7 +328,7 @@ async fn group(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Group
         Group::Delete(a) => {
             support::confirm_term(
                 emit.term(),
-                a.yes,
+                a.yes.given(),
                 &format!("delete quota group {} — its members lose the quota it applied", a.name),
             )?;
             api.admin().delete_quota_group(&a.name).await?;
@@ -362,14 +362,16 @@ async fn group(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Group
         }
 
         Group::AddUser(a) => {
-            api.admin().add_user_to_quota_group(&a.group, &a.username).await?;
-            emit.done(&format!("{} is now subject to quota group {}", a.username, a.group));
+            let user = a.username.resolve(api).await?;
+            api.admin().add_user_to_quota_group(&a.group, &user).await?;
+            emit.done(&format!("{user} is now subject to quota group {}", a.group));
             Ok(())
         }
 
         Group::RemoveUser(a) => {
-            api.admin().remove_user_from_quota_group(&a.group, &a.username).await?;
-            emit.done(&format!("{} is no longer in quota group {}", a.username, a.group));
+            let user = a.username.resolve(api).await?;
+            api.admin().remove_user_from_quota_group(&a.group, &user).await?;
+            emit.done(&format!("{user} is no longer in quota group {}", a.group));
             Ok(())
         }
     }
@@ -540,7 +542,7 @@ mod tests {
         let mut emit = emit_to(&mut buf, &globals);
 
         let gr = || GroupRule { group: "small".into(), rule: "tight".into() };
-        let gu = || GroupUser { group: "small".into(), username: "ada".into() };
+        let gu = || GroupUser { group: "small".into(), username: UserArg::Login("ada".into()) };
         group(&api, &globals, &mut emit, &Group::AddRule(gr())).await.unwrap();
         group(&api, &globals, &mut emit, &Group::RemoveRule(gr())).await.unwrap();
         group(&api, &globals, &mut emit, &Group::AddUser(gu())).await.unwrap();

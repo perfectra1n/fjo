@@ -40,6 +40,7 @@ use forgejo_client::forgejo_model::BlockedUser;
 use forgejo_client::query::{OrgListBlockedUsersQuery, UserListBlockedUsersQuery};
 use forgejo_core::error::Result;
 
+use crate::args::UserArg;
 use crate::cmd::support::{self, Emit, Json, Window};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -82,7 +83,7 @@ pub struct Scope {
 pub struct Who {
     /// The account to block or unblock
     #[arg(value_name = "USER")]
-    pub user: String,
+    pub user: UserArg,
 
     #[command(flatten)]
     pub scope: Scope,
@@ -107,19 +108,21 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         match &args.command {
             Cmd::List(scope) => list(&api, scope.org.as_deref(), globals, &mut emit).await,
             Cmd::Add(w) => {
+                let user = w.user.resolve(&api).await?;
                 match &w.scope.org {
-                    Some(org) => api.org().block_user(org, &w.user).await?,
-                    None => api.user().block_user(&w.user).await?,
+                    Some(org) => api.org().block_user(org, &user).await?,
+                    None => api.user().block_user(&user).await?,
                 }
-                emit.done(&format!("blocked {} {}", w.user, whose(w.scope.org.as_deref())));
+                emit.done(&format!("blocked {user} {}", whose(w.scope.org.as_deref())));
                 Ok(())
             }
             Cmd::Remove(w) => {
+                let user = w.user.resolve(&api).await?;
                 match &w.scope.org {
-                    Some(org) => api.org().unblock_user(org, &w.user).await?,
-                    None => api.user().unblock_user(&w.user).await?,
+                    Some(org) => api.org().unblock_user(org, &user).await?,
+                    None => api.user().unblock_user(&user).await?,
                 }
-                emit.done(&format!("unblocked {} {}", w.user, whose(w.scope.org.as_deref())));
+                emit.done(&format!("unblocked {user} {}", whose(w.scope.org.as_deref())));
                 Ok(())
             }
         }

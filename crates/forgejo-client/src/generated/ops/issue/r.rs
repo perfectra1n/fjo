@@ -20,8 +20,8 @@ impl super::Issue<'_> {
     ) -> Result<forgejo_model::Issue> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/blocks",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue")
@@ -40,8 +40,8 @@ impl super::Issue<'_> {
     ) -> Result<forgejo_model::Issue> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/dependencies",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue")
@@ -61,10 +61,10 @@ impl super::Issue<'_> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/labels/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index,
-            encode::seg(identifier)
+            encode::seg(identifier)?
         ))
         .scope("write:issue")
         .json_body(body)?;
@@ -82,8 +82,8 @@ impl super::Issue<'_> {
     ) -> Result<Vec<forgejo_model::Label>> {
         let req = Request::put(format!(
             "/repos/{}/{}/issues/{}/labels",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue")
@@ -96,8 +96,8 @@ impl super::Issue<'_> {
     pub async fn reset_time(&self, owner: &str, repo: &str, index: i64) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/times",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue");

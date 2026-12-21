@@ -3,8 +3,9 @@
 //! What is left here is the part that is **about issues, labels, milestones and releases**: the
 //! sparse patch bodies, the newtyped API wrappers, and the name-to-id resolvers. The general
 //! plumbing this file used to carry — the stderr note, `usage`, the editor split, the limit
-//! chain, `@me` — moved to [`crate::cmd::support`] once `cmd/mod.rs` could be edited again. There
-//! is one `@me` resolver, which is what stops `-a @me` from coming to mean two things.
+//! chain — moved to [`crate::cmd::support`] once `cmd/mod.rs` could be edited again, and `@me` is
+//! [`crate::args::UserArg`]. There is one `@me` resolver, which is what stops `-a @me` from coming
+//! to mean two things.
 //!
 //! Three decisions here are worth reading before using any of it.
 //!
@@ -55,17 +56,18 @@ use std::sync::{Arc, Mutex};
 
 use forgejo_client::Api;
 use forgejo_client::meta_types::FieldSpec as GenSpec;
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::{Error, Resource, Result};
 use forgejo_core::http::Request;
 use forgejo_core::types::ids::{
     AttachmentId, CommentId, IssueIndex, LabelId, MilestoneId, ReleaseId,
 };
-use forgejo_core::types::{RepoSlug, Timestamp};
+use forgejo_core::types::{HexColor, RepoSlug, Timestamp};
 use forgejo_model::{Comment, Issue, Label, Milestone, Release};
-use futures::StreamExt;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::args::OpenClosed;
+use crate::cmd::support::resolve::LabelScope;
 use crate::cmd::support::{self, machine::Triad};
 use crate::global::GlobalOpts;
 use crate::output::template::funcs::timeago_between;
@@ -269,19 +271,10 @@ impl Cx {
         }
     }
 
-    /// Open a URL, announcing it on stderr first.
-    ///
-    /// The announcement is not decoration: on a headless box `open` may silently do nothing,
-    /// and the printed URL is then the whole output the user needs.
+    /// Open a URL in the configured browser, detached, or print it when stdout is not a
+    /// terminal — [`support::open_url`], the one way every `--web` does it.
     pub fn browse(&self, url: &str) -> Result<()> {
-        support::warn(&format!("Opening {url} in your browser."));
-        let result = match &self.browser {
-            Some(b) => open::with(url, b),
-            None => open::that(url),
-        };
-        result.map_err(|e| {
-            support::usage(format!("could not open a browser for {url}: {e}; open it yourself, or set `fjo config set browser <cmd>`"))
-        })
+        support::open_url(&self.term, self.browser.clone(), url)
     }
 
     /// The editor on a temporary `.md` file, returning what came back.
@@ -298,18 +291,6 @@ impl Cx {
     /// [`Cx::can_prompt`] first.
     pub fn ask(&self, flag: &str, message: &str) -> Result<String> {
         support::interact::ask(support::interact::Needed::Flag(flag), message, None)
-    }
-
-    /// Resolve `@me` against the authenticated user, for any user-valued flag.
-    pub async fn resolve_user(&self, who: &str) -> Result<String> {
-        if who != "@me" {
-            return Ok(who.to_owned());
-        }
-        support::me(&self.api).await
-    }
-
-    pub async fn resolve_users(&self, who: &[String]) -> Result<Vec<String>> {
-        support::resolve_me(&self.api, who).await
     }
 }
 
@@ -379,29 +360,20 @@ pub fn date(ts: Option<Timestamp>) -> String {
 
 /// A label's name, painted in the label's own colour on a colour terminal.
 ///
-/// Forgejo stores the colour as `RRGGBB` (sometimes with a leading `#`). It is applied as a
+/// Forgejo stores the colour as `RRGGBB` or `RGB` (sometimes with a leading `#`); anything else,
+/// such as a name, leaves the label plain rather than failing. It is applied as a
 /// **foreground** colour: as a background it would be unreadable against half the themes in
 /// use, since Forgejo does not record whether the label was designed for a light or dark one.
 pub fn label_chip(term: &Term, label: &Label) -> String {
-    match (term.color, rgb(&label.color)) {
-        (true, Some((r, g, b))) => {
+    match (term.color, label.color.parse::<HexColor>()) {
+        (true, Ok(color)) => {
+            let (r, g, b) = color.rgb();
             let style = anstyle::Style::new()
                 .fg_color(Some(anstyle::Color::Rgb(anstyle::RgbColor(r, g, b))));
             output::color::paint(term, style, &label.name)
         }
         _ => label.name.clone(),
     }
-}
-
-/// `#e11d21` or `e11d21` into components. `None` for anything else, so a server that starts
-/// sending names instead of hex degrades to plain text rather than to a panic.
-fn rgb(color: &str) -> Option<(u8, u8, u8)> {
-    let hex = color.trim().trim_start_matches('#');
-    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
-    Some((byte(0)?, byte(2)?, byte(4)?))
 }
 
 /// A very small markdown renderer for terminal detail views.
@@ -480,27 +452,6 @@ fn inline(line: &str) -> String {
     out
 }
 
-// --------------------------------------------------------------- limits and state values
-
-/// `open` | `closed` | `all`, defaulting to `open` for list commands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
-pub enum State {
-    #[default]
-    Open,
-    Closed,
-    All,
-}
-
-impl State {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::Closed => "closed",
-            Self::All => "all",
-        }
-    }
-}
-
 // ------------------------------------------------------------------ sparse patch bodies
 
 /// A partial `PATCH /repos/{o}/{r}/issues/{index}` body. See the module docs for why this is
@@ -512,7 +463,7 @@ pub struct IssuePatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub state: Option<String>,
+    pub state: Option<OpenClosed>,
     /// Forgejo replaces the whole set, so a caller that means "add one" must read first.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assignees: Option<Vec<String>>,
@@ -540,7 +491,7 @@ pub struct MilestonePatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub state: Option<String>,
+    pub state: Option<OpenClosed>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due_on: Option<Timestamp>,
 }
@@ -609,11 +560,51 @@ pub async fn get_issue(cx: &Cx, index: IssueIndex) -> Result<Issue> {
 pub async fn patch_issue(cx: &Cx, index: IssueIndex, patch: &IssuePatch) -> Result<Issue> {
     let path = format!(
         "/repos/{}/{}/issues/{}",
-        forgejo_core::http::encode::seg(cx.owner()?),
-        forgejo_core::http::encode::seg(cx.name()?),
+        forgejo_core::http::encode::seg(cx.owner()?)?,
+        forgejo_core::http::encode::seg(cx.name()?)?,
         index
     );
     cx.api.client().json(Request::patch(path).json_body(patch)?).await
+}
+
+/// `POST /repos/{owner}/{repo}/issues/{index}/labels` with label **ids**.
+///
+/// The generated `IssueLabelsOption` carries names only, and a name lets the server choose
+/// between a repository label and an organization label of that name; an id is the label meant.
+pub async fn add_labels(cx: &Cx, index: IssueIndex, ids: &[LabelId]) -> Result<Vec<Label>> {
+    let path = format!(
+        "/repos/{}/{}/issues/{}/labels",
+        forgejo_core::http::encode::seg(cx.owner()?)?,
+        forgejo_core::http::encode::seg(cx.name()?)?,
+        index
+    );
+    let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
+    let body = serde_json::json!({ "labels": ids });
+    cx.api.client().json(Request::post(path).json_body(&body)?).await
+}
+
+/// Take `label` off the issue or pull request.
+///
+/// Forgejo's `DELETE …/labels/{identifier}` reads the identifier as a repository label's name,
+/// then an organization label's name, then a repository label's id. So the id is exact for a
+/// repository's label (two may share a name), and an organization's label is reached only by name.
+pub async fn detach_label(cx: &Cx, index: IssueIndex, label: &Label) -> Result<()> {
+    let identifier =
+        if label.url.contains("/api/v1/orgs/") { label.name.clone() } else { label.id.to_string() };
+    let body = forgejo_model::DeleteLabelsOption::default();
+    cx.api.issue().remove_label(cx.owner()?, cx.name()?, index.get(), &identifier, &body).await
+}
+
+/// A label [`detach_label`] was asked to take off and the issue still carries: Forgejo took the
+/// identifier for another label, and answers a removal of one that is not attached with success.
+pub fn still_attached(cx: &Cx, index: IssueIndex, label: &Label) -> Error {
+    support::usage(format!(
+        "label {:?} is still attached to #{index}: another label of {} has that name or number, \
+         and Forgejo resolves a removal to it. Rename one of the two, or remove the label in a \
+         browser",
+        label.name,
+        cx.repo().map_or_else(|_| "this repository".to_owned(), ToString::to_string),
+    ))
 }
 
 pub async fn patch_milestone(
@@ -623,8 +614,8 @@ pub async fn patch_milestone(
 ) -> Result<Milestone> {
     let path = format!(
         "/repos/{}/{}/milestones/{}",
-        forgejo_core::http::encode::seg(cx.owner()?),
-        forgejo_core::http::encode::seg(cx.name()?),
+        forgejo_core::http::encode::seg(cx.owner()?)?,
+        forgejo_core::http::encode::seg(cx.name()?)?,
         id
     );
     cx.api.client().json(Request::patch(path).json_body(patch)?).await
@@ -633,8 +624,8 @@ pub async fn patch_milestone(
 pub async fn patch_release(cx: &Cx, id: ReleaseId, patch: &ReleasePatch) -> Result<Release> {
     let path = format!(
         "/repos/{}/{}/releases/{}",
-        forgejo_core::http::encode::seg(cx.owner()?),
-        forgejo_core::http::encode::seg(cx.name()?),
+        forgejo_core::http::encode::seg(cx.owner()?)?,
+        forgejo_core::http::encode::seg(cx.name()?)?,
         id
     );
     cx.api.client().json(Request::patch(path).json_body(patch)?).await
@@ -649,158 +640,16 @@ pub async fn patch_label(
 ) -> Result<Label> {
     let path = match scope {
         LabelScope::Org(org) => {
-            format!("/orgs/{}/labels/{}", forgejo_core::http::encode::seg(org), id)
+            format!("/orgs/{}/labels/{}", forgejo_core::http::encode::seg(org)?, id)
         }
         LabelScope::Repo(slug) => format!(
             "/repos/{}/{}/labels/{}",
-            forgejo_core::http::encode::seg(&slug.owner),
-            forgejo_core::http::encode::seg(&slug.name),
+            forgejo_core::http::encode::seg(&slug.owner)?,
+            forgejo_core::http::encode::seg(&slug.name)?,
             id
         ),
     };
     cx.api.client().json(Request::patch(path).json_body(patch)?).await
-}
-
-/// Whether a label lives on a repository or on an organization.
-///
-/// Forgejo has both, and they are different objects with different ids on different routes —
-/// a fact `gh` has no equivalent for, and the reason `--org` exists on every `label`
-/// subcommand.
-#[derive(Debug, Clone)]
-pub enum LabelScope {
-    Repo(RepoSlug),
-    Org(String),
-}
-
-impl std::fmt::Display for LabelScope {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Repo(slug) => write!(f, "{slug}"),
-            Self::Org(org) => write!(f, "organization {org}"),
-        }
-    }
-}
-
-/// Every label in a scope, following pagination to the end.
-pub async fn all_labels(api: &Api, scope: &LabelScope) -> Result<Vec<Label>> {
-    let mut out = Vec::new();
-    match scope {
-        LabelScope::Repo(slug) => {
-            let q = forgejo_client::query::IssueListLabelsQuery::default();
-            let mut stream = api.issue().list_labels(&slug.owner, &slug.name, &q);
-            while let Some(item) = stream.next().await {
-                out.push(item?);
-            }
-        }
-        LabelScope::Org(org) => {
-            let q = forgejo_client::query::OrgListLabelsQuery::default();
-            let mut stream = api.org().list_labels(org, &q);
-            while let Some(item) = stream.next().await {
-                out.push(item?);
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Resolve label **names** to the ids `CreateIssueOption.labels` and
-/// `CreatePullRequestOption.labels` want.
-///
-/// The create endpoint takes ids only, so a porcelain `-l bug` has to look them up; without
-/// this, `fjo issue create -l bug` would be `fjo issue create -l 4`, which nobody can type
-/// from memory. Repository labels are searched first, then the owning organization's, because
-/// that is the order Forgejo's own UI offers them in. The match is case-insensitive: label
-/// names are display strings, and `Bug` vs `bug` is not a distinction worth a 404.
-///
-/// `fjo pr` reaches for this too, which is why it takes an `Api` and a slug rather than a
-/// [`Cx`]. Forgejo models a pull request *as* an issue — same index space, same labels, same
-/// `/issues/{index}` route — so `pr` depending on the issue group's label resolver is the real
-/// shape of the data, not a leftover. The copy `pr` used to carry searched only the repository's
-/// own labels, so `fjo pr create -l <an org label>` failed with "has no label called" for a
-/// label the server would have accepted.
-pub async fn label_ids(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<Vec<i64>> {
-    if names.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut known = all_labels(api, &LabelScope::Repo(slug.clone())).await?;
-    // Only pay for the organization's labels if a name is still unaccounted for: on a
-    // user-owned repository the `/orgs/{owner}` call is a guaranteed 404.
-    if names.iter().any(|n| !known.iter().any(|l| l.name.eq_ignore_ascii_case(n)))
-        && let Ok(org) = all_labels(api, &LabelScope::Org(slug.owner.clone())).await
-    {
-        known.extend(org);
-    }
-
-    let mut ids = Vec::with_capacity(names.len());
-    for name in names {
-        let hit = known
-            .iter()
-            .find(|l| l.name.eq_ignore_ascii_case(name))
-            .ok_or_else(|| label_missing(name, &known, slug))?;
-        ids.push(hit.id.get());
-    }
-    Ok(ids)
-}
-
-/// "there is no label called that, and here are the ones there are".
-///
-/// A `Usage` error rather than `ErrorKind::Validation`: nothing was sent, so a headline of "the
-/// server rejected the values in this request (HTTP 422)" would be a lie about where the problem
-/// is. The taxonomy has no variant for "a name you typed does not exist locally, and here is the
-/// list" — reported alongside this change; `ResourceNotFound` is the right shape but carries no
-/// room for the list, which is the part that makes the message useful.
-fn label_missing(name: &str, known: &[Label], slug: &RepoSlug) -> Error {
-    let mut available: Vec<&str> = known.iter().map(|l| l.name.as_str()).collect();
-    available.sort_unstable();
-    support::usage(format!(
-        "{slug} has no label named {name:?}; it has: {}",
-        if available.is_empty() { "none".to_owned() } else { available.join(", ") }
-    ))
-}
-
-/// Resolve a milestone **title** to its id.
-///
-/// `-m/--milestone` is by title in every porcelain command, by the conventions, because a
-/// milestone id is not something a human has. Both open and closed milestones are searched:
-/// closing a milestone must not stop `fjo issue list -m 1.0` from working.
-///
-/// **Two milestones may share a title.** Forgejo does not enforce uniqueness — creating `1.0`
-/// twice succeeds and yields two ids — so an ambiguous title is refused rather than resolved to
-/// whichever one the server listed first. Silently picking one is the same class of bug as
-/// confusing an `IssueIndex` with an `IssueId`: it succeeds, and it operates on the wrong object.
-pub async fn milestone_by_title(cx: &Cx, title: &str) -> Result<Milestone> {
-    let q = forgejo_client::query::IssueGetMilestonesListQuery::default().with_state("all");
-    let mut stream = cx.api.issue().get_milestones_list(cx.owner()?, cx.name()?, &q);
-    let mut hits: Vec<Milestone> = Vec::new();
-    let mut titles: Vec<String> = Vec::new();
-    while let Some(item) = stream.next().await {
-        let m = item?;
-        if m.title.eq_ignore_ascii_case(title) {
-            hits.push(m);
-        } else {
-            titles.push(m.title);
-        }
-    }
-    match hits.len() {
-        1 => Ok(hits.remove(0)),
-        0 => {
-            titles.sort();
-            // `Usage`, for the reason given on `label_missing`: this is a name the user typed
-            // that does not exist, discovered locally, and the list of what does exist is the
-            // useful part.
-            Err(support::usage(format!(
-                "{} has no milestone titled {title:?}; it has: {}",
-                cx.repo()?,
-                if titles.is_empty() { "none".to_owned() } else { titles.join(", ") }
-            )))
-        }
-        n => Err(support::usage(format!(
-            "{} has {n} milestones titled {title:?} (ids {}); Forgejo does not require titles to \
-             be unique, so rename or delete one — fjo will not guess which you meant",
-            cx.repo()?,
-            hits.iter().map(|m| m.id.to_string()).collect::<Vec<_>>().join(", ")
-        ))),
-    }
 }
 
 /// A release by tag, with a message that says which tag when there is none.
@@ -809,7 +658,7 @@ pub async fn release_by_tag(cx: &Cx, tag: &str) -> Result<Release> {
         .repo()
         .get_release_by_tag(cx.owner()?, cx.name()?, tag)
         .await
-        .map_err(|e| retarget_404(e, "release", tag, cx.repo().ok()))
+        .map_err(|e| e.retarget_not_found(Resource::Release, tag, cx.repo().ok()))
 }
 
 /// An asset of a release, by name.
@@ -826,33 +675,6 @@ pub fn attachment_id(asset: &forgejo_model::Attachment) -> AttachmentId {
 
 pub fn comment_id(comment: &Comment) -> CommentId {
     comment.id
-}
-
-/// Re-point a bare 404 at the thing the user actually named.
-///
-/// The client's classifier only knows the path; it cannot know that `/releases/tags/v9` was a
-/// tag the user typed. Never swallows the server's own message — a non-404 is returned as-is.
-fn retarget_404(e: Error, kind: &'static str, id: &str, slug: Option<&RepoSlug>) -> Error {
-    match &*e.kind {
-        // The server's own words are carried across, not dropped: Forgejo answers some 404s with
-        // a body that is the entire diagnosis, and re-pointing the error at the tag the user
-        // typed must not cost that sentence.
-        ErrorKind::ResourceNotFound { server_message, .. } => {
-            Error::new(ErrorKind::ResourceNotFound {
-                kind,
-                id: id.to_owned(),
-                slug: slug.map(RepoSlug::to_string),
-                server_message: server_message.clone(),
-            })
-        }
-        ErrorKind::RouteNotFound { .. } => Error::new(ErrorKind::ResourceNotFound {
-            kind,
-            id: id.to_owned(),
-            slug: slug.map(RepoSlug::to_string),
-            server_message: None,
-        }),
-        _ => e,
-    }
 }
 
 #[cfg(test)]
@@ -887,6 +709,23 @@ mod tests {
     }
     use super::*;
 
+    /// Bug this prevents: `issue view --web | cat` (and release's) starting a browser and
+    /// blocking until it exits, instead of printing the URL like every other `--web`. The
+    /// configured browser here is `false`, which fails if it is ever started.
+    #[test]
+    fn web_in_a_pipe_prints_the_url_instead_of_starting_a_browser() {
+        let api =
+            crate::cmd::support::testing::api(Arc::new(crate::cmd::support::testing::transport()));
+        let out = Out::to_buffer(
+            &GlobalOpts::default(),
+            forgejo_client::fields::FIELDS_ISSUE,
+            &Arc::new(Mutex::new(Vec::new())),
+        );
+        let mut cx = Cx::for_test(api, None, Term::piped(), out);
+        cx.browser = Some("false".to_owned());
+        cx.browse("https://git.example.org/o/r/issues/1").expect("printed, not opened");
+    }
+
     /// Bug this prevents: a sparse patch that serialises its unset fields. `{"state":""}` on
     /// `PATCH /issues/{index}` **reopens a closed issue**, and `{"body":""}` erases the body.
     #[test]
@@ -894,7 +733,7 @@ mod tests {
         let patch = IssuePatch { title: Some("new".to_owned()), ..IssuePatch::default() };
         assert_eq!(serde_json::to_string(&patch).unwrap(), r#"{"title":"new"}"#);
 
-        let close = IssuePatch { state: Some("closed".to_owned()), ..IssuePatch::default() };
+        let close = IssuePatch { state: Some(OpenClosed::Closed), ..IssuePatch::default() };
         assert_eq!(serde_json::to_string(&close).unwrap(), r#"{"state":"closed"}"#);
 
         // The same property for the other three resources, because the failure mode differs:
@@ -917,7 +756,7 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_string(&MilestonePatch {
-                state: Some("closed".to_owned()),
+                state: Some(OpenClosed::Closed),
                 ..MilestonePatch::default()
             })
             .unwrap(),
@@ -959,13 +798,21 @@ mod tests {
         assert_eq!(e.exit_code(), 2);
     }
 
+    /// Bug this prevents: a label created with a three-digit colour (`-c f00`, which Forgejo
+    /// accepts) printed uncoloured, because only six digits were read.
     #[test]
-    fn label_colours_are_parsed_with_or_without_a_hash_and_never_panic() {
-        assert_eq!(rgb("#e11d21"), Some((0xe1, 0x1d, 0x21)));
-        assert_eq!(rgb("e11d21"), Some((0xe1, 0x1d, 0x21)));
-        assert_eq!(rgb("red"), None);
-        assert_eq!(rgb(""), None);
-        assert_eq!(rgb("#12345"), None);
+    fn label_chips_are_painted_in_three_or_six_digit_colours_and_never_panic() {
+        let term = Term { color: true, ..Term::tty(80) };
+        let chip = |color: &str| {
+            let label = Label { name: "bug".into(), color: color.into(), ..Label::default() };
+            label_chip(&term, &label)
+        };
+        assert_eq!(chip("#e11d21"), "\x1b[38;2;225;29;33mbug\x1b[0m");
+        assert_eq!(chip("e11d21"), chip("#e11d21"));
+        assert_eq!(chip("f00"), "\x1b[38;2;255;0;0mbug\x1b[0m");
+        assert_eq!(chip("red"), "bug");
+        assert_eq!(chip(""), "bug");
+        assert_eq!(chip("#12345"), "bug");
     }
 
     /// A piped body must be byte-identical to what the server holds: a script doing

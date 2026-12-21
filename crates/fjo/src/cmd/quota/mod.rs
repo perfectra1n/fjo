@@ -31,6 +31,7 @@ use forgejo_client::Api;
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_model::{QuotaGroup, QuotaInfo, QuotaRuleInfo};
 
+use crate::args::{UserArg, YesArg};
 use crate::cmd::support::Window;
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
@@ -99,7 +100,7 @@ pub struct StatusArgs {
 
     /// Another user's quota; needs admin. `@me` is you
     #[arg(long, value_name = "USER", conflicts_with = "org")]
-    pub user: Option<String>,
+    pub user: Option<UserArg>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -136,9 +137,8 @@ pub struct DeleteNameArgs {
     #[arg(value_name = "NAME")]
     pub name: String,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -233,7 +233,7 @@ pub struct GroupUserArgs {
 
     /// User login; `@me` is you
     #[arg(value_name = "USER")]
-    pub user: String,
+    pub user: UserArg,
 }
 
 impl Cmd {
@@ -280,7 +280,7 @@ async fn status(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &StatusArgs
     let (who, info) = match (&args.org, &args.user) {
         (Some(org), _) => (org.clone(), api.org().get_quota(org).await.map_err(explain)?),
         (_, Some(user)) => {
-            let user = porcelain::resolve_user(rt, user).await?;
+            let user = user.resolve(api).await?;
             let info = api.admin().get_user_quota(&user).await.map_err(explain)?;
             (user, info)
         }
@@ -530,7 +530,7 @@ async fn rules(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &RulesCmd) ->
                     "Delete quota rule {:?}? Every group it is attached to loses that limit.",
                     a.name
                 ),
-                a.yes,
+                a.yes.given(),
             )?;
             api.admin().delete_quota_rule(&a.name).await.map_err(explain_admin)?;
             porcelain::note(rt.term(), &format!("Deleted rule {}", a.name));
@@ -681,7 +681,7 @@ async fn groups(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &GroupsCmd) 
                     "Delete quota group {:?}? Its members lose the limits it carried.",
                     a.name
                 ),
-                a.yes,
+                a.yes.given(),
             )?;
             api.admin().delete_quota_group(&a.name).await.map_err(explain_admin)?;
             porcelain::note(rt.term(), &format!("Deleted group {}", a.name));
@@ -704,13 +704,13 @@ async fn groups(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &GroupsCmd) 
             Ok(())
         }
         GroupsCmd::AddUser(a) => {
-            let user = porcelain::resolve_user(rt, &a.user).await?;
+            let user = a.user.resolve(api).await?;
             api.admin().add_user_to_quota_group(&a.group, &user).await.map_err(explain_admin)?;
             porcelain::note(rt.term(), &format!("{user} is now in group {}", a.group));
             Ok(())
         }
         GroupsCmd::RemoveUser(a) => {
-            let user = porcelain::resolve_user(rt, &a.user).await?;
+            let user = a.user.resolve(api).await?;
             api.admin()
                 .remove_user_from_quota_group(&a.group, &user)
                 .await

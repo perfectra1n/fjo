@@ -46,7 +46,7 @@
 pub mod git;
 pub mod remote_url;
 
-use crate::config::{Env, HostKey, Hosts, NamedHost};
+use crate::config::{Env, HostKey, Hosts, Instance, NamedHost};
 use crate::error::{Attempt, Error, ErrorKind, RemoteCandidate, Result};
 use crate::types::{RepoRef, RepoSlug};
 
@@ -129,7 +129,7 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
             RESOLVED_BASE => {
                 for url in remote.urls() {
                     if let Resolution::Matched { host, .. } = remote_url::resolve(url, &keys) {
-                        return Ok(Some(host.clone()));
+                        return hosts.lookup_seen(host.as_str()).map(Some);
                     }
                 }
             }
@@ -138,7 +138,11 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
             // is also what keeps this function from recursing back into `host_from_pref`.
             other => {
                 if let Ok(r) = other.parse::<RepoRef>()
-                    && let Ok(Some(key)) = hosts.resolve_repo(&r)
+                    && let Some(key) = match hosts.resolve_repo(&r) {
+                        // On an instance fjo does not know: it says nothing here.
+                        Err(e) if matches!(e.kind(), ErrorKind::UnknownHost { .. }) => None,
+                        on => on?,
+                    }
                 {
                     return Ok(Some(key));
                 }
@@ -149,7 +153,7 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
     for remote in &remotes {
         for url in remote.urls() {
             if let Resolution::Matched { host, .. } = remote_url::resolve(url, &keys) {
-                return Ok(Some(host.clone()));
+                return hosts.lookup_seen(host.as_str()).map(Some);
             }
         }
     }
@@ -187,13 +191,29 @@ impl std::fmt::Display for RepoSource {
 /// The resolved target of a command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoContext {
-    pub host: HostKey,
+    pub host: Instance,
     /// `None` when the host has no login yet. Deliberately not an error here: a missing
     /// credential is the HTTP layer's problem to report, with its own remedy, and failing
     /// during *repository* resolution would print the wrong advice.
     pub login: Option<String>,
     pub slug: RepoSlug,
     pub source: RepoSource,
+}
+
+impl RepoContext {
+    /// This repository as a follow-up command names it: `--host <saved name> -R owner/name`
+    /// through [`command`](crate::error::render::command), so the advice reaches this
+    /// instance from wherever it is pasted.
+    pub fn repo_ref(&self) -> RepoRef {
+        RepoRef { host: Some(NamedHost::from(self.host.key())), slug: self.slug.clone() }
+    }
+
+    /// `fjo <words> --host <saved name> -R owner/name`: a command a hint names next for this
+    /// repository, through [`command`](crate::error::render::command), so it reaches this
+    /// repository on this instance from wherever it is pasted.
+    pub fn command(&self, words: &str) -> String {
+        crate::error::render::command(words, Some(&self.host.to_string()), Some(&self.slug))
+    }
 }
 
 /// Command-line inputs to resolution. All optional; everything else comes from the
@@ -243,11 +263,15 @@ pub fn resolve_repo(
 
     // ---------------------------------------------------------------- 1. -R/--repo
     if let Some(r) = opts.repo {
+        // A host inside `-R` is looked up as typed, as `--host` is ([`Hosts::lookup`]): exactly a
+        // saved name selects that entry, any other spelling of an instance saved twice is refused.
         let host = match (&r.host, &host_pref) {
             (Some(from_flag), Some((from_host, label))) => {
-                let asked = hosts.resolve(&NamedHost::parse(from_host)?)?;
+                let asked = hosts.lookup(from_host)?;
                 match hosts.resolve_repo(r) {
-                    Ok(Some(on)) if on == asked => on,
+                    // One instance: the entry is the one `--host` spells, as the runtime that
+                    // builds the client reads it, so the two share credentials.
+                    Ok(Some(on)) if hosts.same_instance(&on, &asked) => asked,
                     // Silently preferring one would send the request to a host the user did
                     // not name, which for a destructive command is unacceptable.
                     Ok(_) => return Err(disagree(from_flag, label, from_host)),
@@ -485,8 +509,9 @@ fn explicit_or(
     matched: &HostKey,
 ) -> Result<HostKey> {
     match pref {
-        Some((h, _)) => hosts.resolve(&NamedHost::parse(h)?),
-        None => Ok(matched.clone()),
+        Some((h, _)) => hosts.lookup(h),
+        // Matched from a remote, which names the instance: refused when it is saved twice.
+        None => hosts.lookup_seen(matched.as_str()),
     }
 }
 
@@ -505,7 +530,7 @@ fn host_from_pref(
     env: &dyn Env,
 ) -> Result<HostKey> {
     match pref {
-        Some((h, _)) => hosts.resolve(&NamedHost::parse(h)?),
+        Some((h, _)) => hosts.lookup(h),
         None => match host_from_remotes(hosts, git)? {
             Some(key) => Ok(key),
             None => match default_host {
@@ -524,19 +549,15 @@ fn finish(
     slug: RepoSlug,
     source: RepoSource,
 ) -> Result<RepoContext> {
-    if !hosts.contains(&host) {
-        return Err(Error::new(ErrorKind::UnknownHost {
-            given: host.to_string(),
-            known: hosts.known(),
-        }));
-    }
+    // The saved host, under the name its credentials are filed under, however `host` spells it.
+    let host = hosts.lookup(host.as_str())?;
     // An explicitly requested login that does not exist is a usage error; an absent default
     // is not, because the auth layer reports that far better than we can here.
     let login = match login {
         Some(u) => Some(hosts.resolve_login(&host, Some(u))?),
         None => hosts.resolve_login(&host, None).ok(),
     };
-    Ok(RepoContext { host, login, slug, source })
+    Ok(RepoContext { host: Instance::new(host, hosts), login, slug, source })
 }
 
 #[cfg(test)]
@@ -817,6 +838,32 @@ mod tests {
         assert_eq!(ctx.slug.to_string(), "me/proj");
     }
 
+    /// Bug this prevents: `-R` or `$FJO_REPO` naming a repository on a subpath install by its
+    /// URL (`https://example.org/forgejo/o/r`) looked up on `example.org`, which is not saved, so
+    /// the saved `example.org/forgejo` was never found. The prefix is part of the host.
+    #[test]
+    fn a_subpath_install_resolves_through_the_repo_flag_and_variable() {
+        let hosts = hosts_with(&["https://example.org/forgejo", "example.org"]);
+        let outside = FakeGit::not_a_repo();
+        for typed in ["https://example.org/forgejo/them/proj", "example.org/forgejo/them/proj.git"]
+        {
+            let r: RepoRef = typed.parse().unwrap();
+            let opts = ResolveOptions { repo: Some(&r), ..ResolveOptions::default() };
+            let ctx = resolve(&outside, &hosts, &MapEnv::new(), opts).expect(typed);
+            assert_eq!(
+                (ctx.host.as_str(), ctx.slug.to_string().as_str()),
+                ("example.org/forgejo", "them/proj")
+            );
+            let env = MapEnv::new().with("FJO_REPO", typed);
+            let ctx = resolve(&outside, &hosts, &env, ResolveOptions::default()).expect(typed);
+            assert_eq!(ctx.host.as_str(), "example.org/forgejo", "{typed}");
+        }
+        let r: RepoRef = "https://example.org/them/proj".parse().unwrap();
+        let opts = ResolveOptions { repo: Some(&r), ..ResolveOptions::default() };
+        let ctx = resolve(&outside, &hosts, &MapEnv::new(), opts).unwrap();
+        assert_eq!(ctx.host.as_str(), "example.org", "a root install is its own host");
+    }
+
     #[test]
     fn explicit_login_that_does_not_exist_is_a_usage_error() {
         let git = FakeGit::repo().with_remote("origin", "https://git.example.org/me/proj.git");
@@ -1046,5 +1093,81 @@ mod tests {
         assert_eq!(host_from_remotes(&hosts, &git).unwrap(), None);
         let git = FakeGit::repo().with_remote("origin", "https://github.com/me/proj.git");
         assert_eq!(host_from_remotes(&hosts, &git).unwrap(), None);
+    }
+
+    /// Bug this prevents: a host inside `-R`, `$FJO_REPO` or `fjo repo set-default`'s value read
+    /// into its normal spelling before it was looked up, so it selected whichever of two names
+    /// saved for one instance was spelled that way, where the same host typed in `--host` is
+    /// refused naming both. Each is looked up as typed: exactly a saved name selects that entry,
+    /// any other spelling of a host saved twice is refused.
+    #[test]
+    fn a_host_inside_a_repository_is_looked_up_as_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        let mut text = String::new();
+        for n in ["bücher.example", "xn--bcher-kva.example"] {
+            text.push_str(&format!(
+                "[[hosts]]\nname = \"{n}\"\nurl = \"https://{n}\"\nactive_login = \"me\"\n\
+                 [[hosts.logins]]\nuser = \"me\"\n\n"
+            ));
+        }
+        std::fs::write(&path, text).unwrap();
+        let hosts = Hosts::load_at(&path).unwrap();
+        let none = MapEnv::new();
+        let outside = FakeGit::not_a_repo();
+        let refused = |r: Result<RepoContext>, what: &str| {
+            let e = r.expect_err(what).to_string();
+            assert!(e.contains("hosts.toml has both"), "{what}: {e}");
+        };
+
+        let r: RepoRef = "BÜCHER.example/them/proj".parse().unwrap();
+        let opts = ResolveOptions { repo: Some(&r), ..ResolveOptions::default() };
+        refused(resolve(&outside, &hosts, &none, opts), "-R");
+        let env = MapEnv::new().with("FJO_REPO", "https://BÜCHER.example/them/proj");
+        refused(resolve(&outside, &hosts, &env, ResolveOptions::default()), "$FJO_REPO");
+        let git = FakeGit::repo()
+            .with_remote("origin", "https://elsewhere.example/me/proj.git")
+            .with_config(&resolved_key("origin"), "BÜCHER.example/them/proj");
+        refused(resolve(&git, &hosts, &none, ResolveOptions::default()), "fjo-resolved");
+
+        for name in ["bücher.example", "xn--bcher-kva.example"] {
+            let r: RepoRef = format!("{name}/them/proj").parse().unwrap();
+            let opts = ResolveOptions { repo: Some(&r), ..ResolveOptions::default() };
+            let ctx = resolve(&outside, &hosts, &none, opts).expect(name);
+            assert_eq!(ctx.host.as_str(), name);
+            let env = MapEnv::new().with("FJO_REPO", &format!("https://{name}/them/proj"));
+            let ctx = resolve(&outside, &hosts, &env, ResolveOptions::default()).expect(name);
+            assert_eq!(ctx.host.as_str(), name);
+        }
+    }
+
+    /// Bug this prevents: `-R host/o/r` with `--host` (or `$FORGEJO_HOST`) naming the same
+    /// instance under its other saved name looking the host up as `-R` spelled it, so the
+    /// repository was resolved on the entry `-R` named while the client was built for the one
+    /// `--host` named, each with its own credentials. The two agree on the instance, and the
+    /// entry is the one `--host` names, as the runtime that builds the client reads it.
+    #[test]
+    fn with_both_the_host_flag_spells_the_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        let mut text = String::new();
+        for n in ["bücher.example", "xn--bcher-kva.example"] {
+            text.push_str(&format!(
+                "[[hosts]]\nname = \"{n}\"\nurl = \"https://{n}\"\nactive_login = \"me\"\n\
+                 [[hosts.logins]]\nuser = \"me\"\n\n"
+            ));
+        }
+        std::fs::write(&path, text).unwrap();
+        let hosts = Hosts::load_at(&path).unwrap();
+        let outside = FakeGit::not_a_repo();
+        let r: RepoRef = "xn--bcher-kva.example/them/proj".parse().unwrap();
+        let opts =
+            ResolveOptions { repo: Some(&r), host: Some("bücher.example"), ..Default::default() };
+        let ctx = resolve(&outside, &hosts, &MapEnv::new(), opts).unwrap();
+        assert_eq!(ctx.host.as_str(), "bücher.example");
+        let env = MapEnv::new().with("FORGEJO_HOST", "bücher.example");
+        let opts = ResolveOptions { repo: Some(&r), ..Default::default() };
+        let ctx = resolve(&outside, &hosts, &env, opts).unwrap();
+        assert_eq!(ctx.host.as_str(), "bücher.example");
     }
 }

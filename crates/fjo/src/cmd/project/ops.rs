@@ -11,11 +11,14 @@
 //! willing to hold two boards called `Roadmap`, exactly as it holds two milestones called `1.0`
 //! — which real testing found, and which is why `fjo milestone` established this rule first.
 
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::{Result, usage};
 use forgejo_core::http::Method;
+use forgejo_core::types::ids::{ColumnId, IssueId, ProjectId};
 use forgejo_core::web::WebBody;
 
-use super::parse::{Board, ProjectRef, parse_board, parse_index};
+use super::parse::{Board, Column, ProjectRef, parse_board, parse_index};
+use crate::args::{OpenClosed, StateFilter};
+use crate::cmd::support::resolve::{Matching, Miss, pick};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -43,20 +46,24 @@ impl Scope {
         &self.base
     }
 
-    pub fn board(&self, id: i64) -> String {
+    pub fn board(&self, id: ProjectId) -> String {
         format!("{}/{id}", self.base)
     }
 
-    pub fn column(&self, project: i64, column: i64) -> String {
+    pub fn column(&self, project: ProjectId, column: ColumnId) -> String {
         format!("{}/{project}/{column}", self.base)
     }
 }
 
 /// Every board on the index, for one state.
-pub async fn list(rt: &mut Runtime, scope: &Scope, state: &str) -> Result<Vec<ProjectRef>> {
+pub async fn list(rt: &mut Runtime, scope: &Scope, state: StateFilter) -> Result<Vec<ProjectRef>> {
     // `all` is two requests rather than a `state=all` guess: the template offers only open and
     // closed, and a query value Forgejo does not understand would silently return one of them.
-    let states: &[&str] = if state == "all" { &["open", "closed"] } else { &[state] };
+    let states: &[OpenClosed] = match state {
+        StateFilter::Open => &[OpenClosed::Open],
+        StateFilter::Closed => &[OpenClosed::Closed],
+        StateFilter::All => &[OpenClosed::Open, OpenClosed::Closed],
+    };
     let mut out: Vec<ProjectRef> = Vec::new();
     for s in states {
         // The index is paged by the instance's `ISSUE_PAGING_NUM`, and says nothing usable about
@@ -65,12 +72,12 @@ pub async fn list(rt: &mut Runtime, scope: &Scope, state: &str) -> Result<Vec<Pr
         // read until one is empty, or is the page before it again: a server that ignores `page`.
         // A page that merely brings no new board is not the end, since a board created during the
         // walk pushes the ones already read onto the next page.
-        let mut previous: Vec<i64> = Vec::new();
+        let mut previous: Vec<ProjectId> = Vec::new();
         for page in 1.. {
             let path = format!("{}?state={s}&page={page}", scope.index());
             let resp = crate::web::request(rt, Method::GET, &path, WebBody::None).await?;
             let boards = parse_index(&resp.text())?;
-            let ids: Vec<i64> = boards.iter().map(|b| b.id).collect();
+            let ids: Vec<ProjectId> = boards.iter().map(|b| b.id).collect();
             if ids.is_empty() || ids == previous {
                 break;
             }
@@ -90,60 +97,48 @@ pub async fn find(
     rt: &mut Runtime,
     scope: &Scope,
     name: &str,
-    id: Option<i64>,
+    id: Option<ProjectId>,
 ) -> Result<ProjectRef> {
+    // Closed boards are searched too: closing one must not make it unreachable, which is the
+    // rule `fjo milestone list -s all` already follows.
+    let all = list(rt, scope, StateFilter::All).await?;
     if let Some(id) = id {
-        let all = list(rt, scope, "all").await?;
         return all
             .into_iter()
             .find(|p| p.id == id)
-            .ok_or_else(|| not_found(&format!("no board with id {id}")));
+            .ok_or_else(|| usage(format!("no board with id {id}")));
     }
-
-    // Closed boards are searched too: closing one must not make it unreachable, which is the
-    // rule `fjo milestone list -s all` already follows.
-    let all = list(rt, scope, "all").await?;
-    let mut hits: Vec<ProjectRef> = all.into_iter().filter(|p| p.title == name).collect();
-    match hits.len() {
-        1 => Ok(hits.remove(0)),
-        0 => Err(not_found(&format!("no board called {name:?}"))),
-        _ => {
-            let ids: Vec<String> = hits.iter().map(|p| p.id.to_string()).collect();
-            Err(Error::new(ErrorKind::Usage(format!(
-                "{} boards are called {name:?} (ids {}). Name one with --id <ID>.",
-                hits.len(),
-                ids.join(", ")
-            ))))
-        }
-    }
+    pick(&all, name, |p| p.title.as_str(), Matching::Exact).cloned().map_err(|miss| match miss {
+        Miss::None { .. } => usage(format!("no board called {name:?}")),
+        Miss::Ambiguous { hits } => usage(format!(
+            "{} boards are called {name:?} (ids {}). Name one with --id <ID>.",
+            hits.len(),
+            hits.iter().map(|p| p.id.to_string()).collect::<Vec<_>>().join(", ")
+        )),
+    })
 }
 
 /// A board's full contents.
-pub async fn view(rt: &mut Runtime, scope: &Scope, id: i64) -> Result<Board> {
+pub async fn view(rt: &mut Runtime, scope: &Scope, id: ProjectId) -> Result<Board> {
     let resp = crate::web::request(rt, Method::GET, &scope.board(id), WebBody::None).await?;
     parse_board(id, &resp.text())
 }
 
 /// A column on a board, by title.
-pub fn column_of(board: &Board, name: &str) -> Result<i64> {
-    let hits: Vec<&super::parse::Column> =
-        board.columns.iter().filter(|c| c.title == name).collect();
-    match hits.len() {
-        1 => Ok(hits[0].id),
-        0 => {
-            let have: Vec<&str> = board.columns.iter().map(|c| c.title.as_str()).collect();
-            Err(not_found(&format!(
-                "no column called {name:?} on {:?}. It has: {}",
-                board.title,
-                have.join(", ")
-            )))
+pub fn column_of<'b>(board: &'b Board, name: &str) -> Result<&'b Column> {
+    column_named(&board.columns, name, &format!("{:?}", board.title))
+}
+
+/// The column of `columns` titled `name`, on the board a refusal calls `board`.
+fn column_named<'b>(columns: &'b [Column], name: &str, board: &str) -> Result<&'b Column> {
+    pick(columns, name, |c| c.title.as_str(), Matching::Exact).map_err(|miss| match miss {
+        Miss::None { known } => {
+            usage(format!("no column called {name:?} on {board}. It has: {}", known.join(", ")))
         }
-        _ => Err(Error::new(ErrorKind::Usage(format!(
-            "{} columns on {:?} are called {name:?}; rename one",
-            hits.len(),
-            board.title
-        )))),
-    }
+        Miss::Ambiguous { hits } => {
+            usage(format!("{} columns on {board} are called {name:?}; rename one", hits.len()))
+        }
+    })
 }
 
 pub async fn create(
@@ -168,7 +163,7 @@ pub async fn create(
     expect_ok(rt, Method::POST, &path, WebBody::Form(form)).await
 }
 
-pub async fn set_state(rt: &mut Runtime, scope: &Scope, id: i64, action: &str) -> Result<()> {
+pub async fn set_state(rt: &mut Runtime, scope: &Scope, id: ProjectId, action: &str) -> Result<()> {
     let path = format!("{}/{action}", scope.board(id));
     expect_ok(rt, Method::POST, &path, WebBody::None).await
 }
@@ -176,7 +171,7 @@ pub async fn set_state(rt: &mut Runtime, scope: &Scope, id: i64, action: &str) -
 pub async fn add_column(
     rt: &mut Runtime,
     scope: &Scope,
-    id: i64,
+    id: ProjectId,
     title: &str,
     color: &str,
 ) -> Result<()> {
@@ -191,8 +186,8 @@ pub async fn add_column(
 pub async fn edit_column(
     rt: &mut Runtime,
     scope: &Scope,
-    id: i64,
-    column: &super::parse::Column,
+    id: ProjectId,
+    column: &Column,
     title: &str,
     color: &str,
 ) -> Result<()> {
@@ -211,8 +206,8 @@ pub async fn edit_column(
 pub async fn reorder_columns(
     rt: &mut Runtime,
     scope: &Scope,
-    id: i64,
-    ordered: &[i64],
+    id: ProjectId,
+    ordered: &[ColumnId],
 ) -> Result<()> {
     let columns: Vec<serde_json::Value> = ordered
         .iter()
@@ -220,7 +215,7 @@ pub async fn reorder_columns(
         .map(|(i, cid)| serde_json::json!({ "columnID": cid, "sorting": i }))
         .collect();
     let body = serde_json::to_vec(&serde_json::json!({ "columns": columns }))
-        .map_err(|e| Error::new(ErrorKind::Usage(format!("could not build the reorder: {e}"))))?;
+        .map_err(|e| usage(format!("could not build the reorder: {e}")))?;
     let path = format!("{}/move", scope.board(id));
     expect_ok(rt, Method::POST, &path, WebBody::Json(body)).await
 }
@@ -239,29 +234,24 @@ pub enum Move<'a> {
 /// Pure, and separated from the request for exactly that reason: off-by-one is the entire risk
 /// in a reorder, and this is the part a test can pin without a server. Every case below was a
 /// wrong answer in a first draft.
-pub fn reordered(columns: &[super::parse::Column], moving: i64, to: Move<'_>) -> Result<Vec<i64>> {
-    let mut ids: Vec<i64> = columns.iter().map(|c| c.id).collect();
+pub fn reordered(columns: &[Column], moving: ColumnId, to: Move<'_>) -> Result<Vec<ColumnId>> {
+    let mut ids: Vec<ColumnId> = columns.iter().map(|c| c.id).collect();
     let Some(from) = ids.iter().position(|id| *id == moving) else {
-        return Err(not_found("that column is not on this board"));
+        return Err(usage("that column is not on this board"));
     };
     ids.remove(from);
 
     let index_of = |name: &str| -> Result<usize> {
-        let target = columns
-            .iter()
-            .find(|c| c.title == name)
-            .ok_or_else(|| not_found(&format!("no column called {name:?} on this board")))?;
+        let target = column_named(columns, name, "this board")?;
         if target.id == moving {
-            return Err(Error::new(ErrorKind::Usage(
-                "a column cannot be moved relative to itself".to_owned(),
-            )));
+            return Err(usage("a column cannot be moved relative to itself"));
         }
         // Positions are looked up in the list with the moving column ALREADY REMOVED, so the
         // anchor's index is the one that matters after the removal, not before it. Computing it
         // against the original list is off by one whenever the column moves rightwards.
         ids.iter()
             .position(|id| *id == target.id)
-            .ok_or_else(|| not_found("the anchor column vanished from the board"))
+            .ok_or_else(|| usage("the anchor column vanished from the board"))
     };
 
     let at = match to {
@@ -277,18 +267,18 @@ pub fn reordered(columns: &[super::parse::Column], moving: i64, to: Move<'_>) ->
 pub async fn delete_column(
     rt: &mut Runtime,
     scope: &Scope,
-    id: i64,
-    column: &super::parse::Column,
+    id: ProjectId,
+    column: &Column,
 ) -> Result<()> {
     // Checked here rather than left to the server. Forgejo refuses this with a bare
     // `errors.New`, which `ctx.ServerError` renders as a 500 with no message -- so a user who
     // tried it got "500 Internal Server Error" for a mistake they could have fixed instantly.
     if column.default {
-        return Err(Error::new(ErrorKind::Usage(format!(
+        return Err(usage(format!(
             "{:?} is the board's default column, where issues land when no column is given, and \
              Forgejo will not delete it. Make another column the default first.",
             column.title
-        ))));
+        )));
     }
     let sent = expect_ok(rt, Method::DELETE, &scope.column(id, column.id), WebBody::None).await;
     // Forgejo answers this refusal with a 500 carrying no message, so if one arrives anyway --
@@ -297,12 +287,12 @@ pub async fn delete_column(
     sent.map_err(|e| {
         // A dry run's withheld request quotes a URL, whose ids may well contain "500".
         if !forgejo_core::dry_run::withheld(&e) && e.to_string().contains("500") {
-            return Error::new(ErrorKind::Usage(format!(
+            return usage(format!(
                 "Forgejo refused to delete {:?} and gave no reason (it answers a 500 here). The \
                  usual cause is that this is the board's default column, which it will not \
                  delete; make another column the default first.",
                 column.title
-            )));
+            ));
         }
         e
     })
@@ -312,11 +302,11 @@ pub async fn delete_column(
 pub async fn add_cards(
     rt: &mut Runtime,
     scope: &Scope,
-    project: i64,
-    issues: &[i64],
+    project: ProjectId,
+    issues: &[IssueId],
 ) -> Result<()> {
     // A single comma-joined field, not repeated parameters -- verified against a real instance.
-    let joined = issues.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+    let joined = issues.iter().map(IssueId::to_string).collect::<Vec<_>>().join(",");
     let base = scope.index().trim_end_matches("/projects");
     let path = format!("{base}/issues/projects?id={project}");
     expect_ok(rt, Method::POST, &path, WebBody::Form(vec![("issue_ids".to_owned(), joined)])).await
@@ -330,9 +320,9 @@ pub async fn add_cards(
 pub async fn move_cards(
     rt: &mut Runtime,
     scope: &Scope,
-    project: i64,
-    column: i64,
-    ids: &[i64],
+    project: ProjectId,
+    column: ColumnId,
+    ids: &[IssueId],
 ) -> Result<()> {
     let issues: Vec<serde_json::Value> = ids
         .iter()
@@ -340,7 +330,7 @@ pub async fn move_cards(
         .map(|(i, id)| serde_json::json!({ "issueID": id, "sorting": i }))
         .collect();
     let body = serde_json::to_vec(&serde_json::json!({ "issues": issues }))
-        .map_err(|e| Error::new(ErrorKind::Usage(format!("could not build the move: {e}"))))?;
+        .map_err(|e| usage(format!("could not build the move: {e}")))?;
     let path = format!("{}/move", scope.column(project, column));
     expect_ok(rt, Method::POST, &path, WebBody::Json(body)).await
 }
@@ -358,27 +348,22 @@ async fn expect_ok(rt: &mut Runtime, method: Method, path: &str, body: WebBody) 
     let said = serde_json::from_slice::<serde_json::Value>(&resp.body)
         .ok()
         .and_then(|v| v["message"].as_str().map(str::to_owned));
-    Err(Error::new(ErrorKind::Usage(match said {
+    Err(usage(match said {
         Some(m) => format!("Forgejo refused that: {m}"),
         None => format!("Forgejo answered {} to {path}", resp.status),
-    })))
-}
-
-fn not_found(msg: &str) -> Error {
-    Error::new(ErrorKind::Usage(msg.to_owned()))
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::project::parse::Column;
 
     fn board() -> Vec<Column> {
         ["Backlog", "To Do", "Doing", "Done"]
             .iter()
             .enumerate()
             .map(|(i, t)| Column {
-                id: i as i64 + 1,
+                id: ColumnId::new(i as i64 + 1),
                 title: (*t).to_owned(),
                 color: None,
                 sorting: i as i64,
@@ -389,7 +374,8 @@ mod tests {
     }
 
     fn order(moving: i64, to: Move<'_>) -> Vec<i64> {
-        reordered(&board(), moving, to).expect("reorders")
+        let ids = reordered(&board(), ColumnId::new(moving), to).expect("reorders");
+        ids.into_iter().map(ColumnId::get).collect()
     }
 
     #[test]
@@ -427,14 +413,14 @@ mod tests {
                 // its own test; a sweep over every pair necessarily produces those combinations.
                 let anchor = match to {
                     Move::Before(n) | Move::After(n) => {
-                        board().iter().find(|c| c.title == n).map(|c| c.id)
+                        board().iter().find(|c| c.title == n).map(|c| c.id.get())
                     }
                     _ => None,
                 };
                 if anchor == Some(moving) {
                     continue;
                 }
-                let got = reordered(&board(), moving, to).expect("reorders");
+                let got = order(moving, to);
                 let mut sorted = got.clone();
                 sorted.sort_unstable();
                 assert_eq!(sorted, [1, 2, 3, 4], "{to:?} of {moving} lost or duplicated a column");
@@ -447,15 +433,16 @@ mod tests {
     /// silently treated as a no-op — the user meant something, and it was not this.
     #[test]
     fn a_column_cannot_anchor_against_itself() {
-        let err = reordered(&board(), 2, Move::Before("To Do")).expect_err("refuses");
+        let err =
+            reordered(&board(), ColumnId::new(2), Move::Before("To Do")).expect_err("refuses");
         assert!(err.to_string().contains("itself"), "{err}");
     }
 
     #[test]
     fn an_unknown_column_or_anchor_is_named_in_the_error() {
-        let err = reordered(&board(), 99, Move::First).expect_err("refuses");
+        let err = reordered(&board(), ColumnId::new(99), Move::First).expect_err("refuses");
         assert!(err.to_string().contains("not on this board"), "{err}");
-        let err = reordered(&board(), 1, Move::Before("Nope")).expect_err("refuses");
+        let err = reordered(&board(), ColumnId::new(1), Move::Before("Nope")).expect_err("refuses");
         assert!(err.to_string().contains("Nope"), "{err}");
     }
 
@@ -514,7 +501,11 @@ mod tests {
             let done = crate::runtime::block_on(async {
                 let mut rt = Runtime::new(&globals)?;
                 let scope = Scope::resolve(&rt, &globals, None)?;
-                listed = list(&mut rt, &scope, "open").await?.iter().map(|b| b.id).collect();
+                listed = list(&mut rt, &scope, StateFilter::Open)
+                    .await?
+                    .iter()
+                    .map(|b| b.id.get())
+                    .collect();
                 Ok(())
             });
             testing::clear();

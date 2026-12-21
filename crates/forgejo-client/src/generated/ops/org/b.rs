@@ -13,7 +13,7 @@ impl super::Org<'_> {
     /// `PUT /orgs/{org}/block/{username}` — needs the `write:organization` token scope.
     pub async fn block_user(&self, org: &str, username: &str) -> Result<()> {
         let req =
-            Request::put(format!("/orgs/{}/block/{}", encode::seg(org), encode::seg(username)))
+            Request::put(format!("/orgs/{}/block/{}", encode::seg(org)?, encode::seg(username)?))
                 .scope("write:organization");
         self.client.empty(req).await
     }

@@ -19,10 +19,12 @@ use std::io::Write as _;
 
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::{Result, usage};
+use forgejo_core::types::ids::{IssueId, IssueIndex, ProjectId};
 
 pub use parse::{Board, Card, Column, ProjectRef, parse_board, parse_index, parse_issue_id};
 
+use crate::args::{ColorEdit, StateFilter, YesArg};
 use crate::cmd::support::machine::{self, Triad};
 use crate::cmd::support::{self, Window};
 use crate::global::GlobalOpts;
@@ -75,23 +77,6 @@ pub enum Cmd {
     Card(CardCmd),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum State {
-    Open,
-    Closed,
-    All,
-}
-
-impl State {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::Closed => "closed",
-            Self::All => "all",
-        }
-    }
-}
-
 /// Which starter columns a new board gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Template {
@@ -127,8 +112,8 @@ pub struct ScopeArgs {
 #[derive(Debug, ClapArgs)]
 pub struct ListArgs {
     /// Which boards to show
-    #[arg(short = 's', long, value_enum, default_value_t = State::Open)]
-    pub state: State,
+    #[arg(short = 's', long, value_enum, default_value_t = StateFilter::Open)]
+    pub state: StateFilter,
     #[command(flatten)]
     pub scope: ScopeArgs,
 }
@@ -140,8 +125,8 @@ pub struct NameArgs {
     #[arg(value_name = "TITLE")]
     pub title: String,
     /// Pick by id, when a title is ambiguous
-    #[arg(long, value_name = "ID")]
-    pub id: Option<i64>,
+    #[arg(value_parser = crate::args::refusing::<ProjectId>, long, value_name = "ID")]
+    pub id: Option<ProjectId>,
     #[command(flatten)]
     pub scope: ScopeArgs,
 }
@@ -180,9 +165,8 @@ pub struct CreateArgs {
 pub struct DeleteArgs {
     #[command(flatten)]
     pub name: NameArgs,
-    /// Do not ask for confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, Subcommand)]
@@ -208,9 +192,10 @@ pub struct ColumnEditArgs {
     /// New title
     #[arg(long, value_name = "TITLE")]
     pub title: Option<String>,
-    /// New colour, as `#rrggbb` (see `column add --hex` for why it is not `--color`)
+    /// New colour, as `#rrggbb`; an empty value clears it (see `column add --hex` for why it is
+    /// not `--color`)
     #[arg(long = "hex", value_name = "RRGGBB")]
-    pub color: Option<String>,
+    pub color: Option<ColorEdit>,
     #[command(flatten)]
     pub scope: ScopeArgs,
 }
@@ -254,8 +239,9 @@ pub struct ColumnAddArgs {
     /// already owns that name, and a duplicate long name makes clap **panic** rather than error.
     /// `quota rules create --bytes` names the value type for the same reason; see
     /// docs/porcelain-conventions.md.
-    #[arg(long = "hex", value_name = "RRGGBB", default_value = "")]
-    pub color: String,
+    // An empty value means no colour, as it does on `column edit`.
+    #[arg(long = "hex", value_name = "RRGGBB")]
+    pub color: Option<ColorEdit>,
     #[command(flatten)]
     pub scope: ScopeArgs,
 }
@@ -268,9 +254,8 @@ pub struct ColumnRefArgs {
     /// Column title
     #[arg(value_name = "COLUMN")]
     pub column: String,
-    /// Do not ask for confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
     #[command(flatten)]
     pub scope: ScopeArgs,
 }
@@ -286,8 +271,8 @@ pub enum CardCmd {
 #[derive(Debug, ClapArgs)]
 pub struct CardAddArgs {
     /// Issue number
-    #[arg(value_name = "ISSUE")]
-    pub issue: i64,
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, value_name = "ISSUE")]
+    pub issue: IssueIndex,
     /// Board title
     #[arg(long, value_name = "TITLE")]
     pub project: String,
@@ -301,8 +286,8 @@ pub struct CardAddArgs {
 #[derive(Debug, ClapArgs)]
 pub struct CardMoveArgs {
     /// Issue number
-    #[arg(value_name = "ISSUE")]
-    pub issue: i64,
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, value_name = "ISSUE")]
+    pub issue: IssueIndex,
     /// Column to move it into
     #[arg(long, value_name = "COLUMN")]
     pub to: String,
@@ -381,7 +366,7 @@ async fn cmd_list(
     a: &ListArgs,
 ) -> Result<()> {
     let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
-    let mut boards = ops::list(rt, &scope, a.state.as_str()).await?;
+    let mut boards = ops::list(rt, &scope, a.state).await?;
     let total = boards.len();
     let window = Window::whole(globals);
     window.apply_vec(&mut boards);
@@ -473,7 +458,7 @@ async fn cmd_delete(rt: &mut Runtime, globals: &GlobalOpts, a: &DeleteArgs) -> R
     // rule for a destructive verb, and `--yes` is how a script says it meant it.
     crate::cmd::support::confirm_runtime(
         rt,
-        a.yes,
+        a.yes.given(),
         &format!("delete board {:?} and its columns", found.title),
     )?;
     ops::set_state(rt, &scope, found.id, "delete").await?;
@@ -485,7 +470,8 @@ async fn cmd_column(rt: &mut Runtime, globals: &GlobalOpts, c: &ColumnCmd) -> Re
         ColumnCmd::Add(a) => {
             let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
             let found = ops::find(rt, &scope, &a.project, None).await?;
-            ops::add_column(rt, &scope, found.id, &a.title, &a.color).await?;
+            let color = a.color.as_ref().map_or("", ColorEdit::as_api);
+            ops::add_column(rt, &scope, found.id, &a.title, color).await?;
             support::say(format!("✓ added column {:?} to {:?}", a.title, found.title))
         }
         ColumnCmd::Edit(a) => {
@@ -497,26 +483,22 @@ async fn cmd_column(rt: &mut Runtime, globals: &GlobalOpts, c: &ColumnCmd) -> Re
             let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
             let found = ops::find(rt, &scope, &a.project, None).await?;
             let board = ops::view(rt, &scope, found.id).await?;
-            // Resolve the id first: `column_of` is the one place ambiguity is refused, and
-            // calling it inside the closure would both re-run it per column and swallow that.
-            let column_id = ops::column_of(&board, &a.column)?;
-            let column = board
-                .columns
-                .iter()
-                .find(|c| c.id == column_id)
-                .ok_or_else(|| usage("that column vanished from the board"))?;
+            let column = ops::column_of(&board, &a.column)?;
             // Unchanged fields are sent back as they are: the form takes all three, so omitting
             // one clears it.
             let title = a.title.clone().unwrap_or_else(|| column.title.clone());
-            let color = a.color.clone().or_else(|| column.color.clone()).unwrap_or_default();
-            ops::edit_column(rt, &scope, found.id, column, &title, &color).await?;
+            let color = match &a.color {
+                Some(edit) => edit.as_api(),
+                None => column.color.as_deref().unwrap_or_default(),
+            };
+            ops::edit_column(rt, &scope, found.id, column, &title, color).await?;
             support::say(format!("✓ updated column {:?} on {:?}", a.column, board.title))
         }
         ColumnCmd::Move(a) => {
             let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
             let found = ops::find(rt, &scope, &a.project, None).await?;
             let board = ops::view(rt, &scope, found.id).await?;
-            let moving = ops::column_of(&board, &a.column)?;
+            let moving = ops::column_of(&board, &a.column)?.id;
             let to = match (&a.before, &a.after, a.first, a.last) {
                 (Some(x), _, _, _) => ops::Move::Before(x),
                 (_, Some(x), _, _) => ops::Move::After(x),
@@ -534,19 +516,13 @@ async fn cmd_column(rt: &mut Runtime, globals: &GlobalOpts, c: &ColumnCmd) -> Re
             let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
             let found = ops::find(rt, &scope, &a.project, None).await?;
             let board = ops::view(rt, &scope, found.id).await?;
-            let column_id = ops::column_of(&board, &a.column)?;
-            let column = board
-                .columns
-                .iter()
-                .find(|c| c.id == column_id)
-                .ok_or_else(|| usage("that column vanished from the board"))?
-                .clone();
+            let column = ops::column_of(&board, &a.column)?;
             crate::cmd::support::confirm_runtime(
                 rt,
-                a.yes,
+                a.yes.given(),
                 &format!("delete column {:?} from {:?}", a.column, board.title),
             )?;
-            ops::delete_column(rt, &scope, found.id, &column).await?;
+            ops::delete_column(rt, &scope, found.id, column).await?;
             support::say(format!("✓ deleted column {:?}", a.column))
         }
     }
@@ -561,7 +537,7 @@ async fn cmd_card(rt: &mut Runtime, globals: &GlobalOpts, c: &CardCmd) -> Result
             ops::add_cards(rt, &scope, found.id, &[internal]).await?;
             if let Some(col) = &a.column {
                 let board = ops::view(rt, &scope, found.id).await?;
-                let column = ops::column_of(&board, col)?;
+                let column = ops::column_of(&board, col)?.id;
                 ops::move_cards(rt, &scope, found.id, column, &[internal]).await?;
             }
             support::say(format!("✓ put #{} on {:?}", a.issue, found.title))
@@ -573,7 +549,7 @@ async fn cmd_card(rt: &mut Runtime, globals: &GlobalOpts, c: &CardCmd) -> Result
             // unnecessary when it can be found -- which is what makes
             // `fjo project card move 42 --to Done` a one-liner in CI.
             let (found, board) = locate(rt, &scope, a.project.as_deref(), internal).await?;
-            let column = ops::column_of(&board, &a.to)?;
+            let column = ops::column_of(&board, &a.to)?.id;
             ops::move_cards(rt, &scope, found.id, column, &[internal]).await?;
             support::say(format!("✓ moved #{} to {:?} on {:?}", a.issue, a.to, board.title))
         }
@@ -585,14 +561,14 @@ async fn locate(
     rt: &mut Runtime,
     scope: &Scope,
     named: Option<&str>,
-    internal: i64,
+    internal: IssueId,
 ) -> Result<(ProjectRef, Board)> {
     if let Some(title) = named {
         let found = ops::find(rt, scope, title, None).await?;
         let board = ops::view(rt, scope, found.id).await?;
         return Ok((found, board));
     }
-    for found in ops::list(rt, scope, "open").await? {
+    for found in ops::list(rt, scope, StateFilter::Open).await? {
         let board = ops::view(rt, scope, found.id).await?;
         if board.columns.iter().any(|c| c.cards.iter().any(|card| card.id == internal)) {
             return Ok((found, board));
@@ -608,7 +584,11 @@ async fn locate(
 ///
 /// Read over the web session rather than the API, so a card command needs one credential and not
 /// two. See `parse::parse_issue_id`.
-async fn internal_id(rt: &mut Runtime, globals: &GlobalOpts, number: i64) -> Result<i64> {
+async fn internal_id(
+    rt: &mut Runtime,
+    globals: &GlobalOpts,
+    number: IssueIndex,
+) -> Result<IssueId> {
     let (owner, name) = {
         let repo = rt.repo(globals)?;
         (repo.slug.owner.clone(), repo.slug.name.clone())
@@ -624,10 +604,6 @@ async fn internal_id(rt: &mut Runtime, globals: &GlobalOpts, number: i64) -> Res
     parse::parse_issue_id(&resp.text())
 }
 
-fn usage(msg: impl Into<String>) -> Error {
-    Error::new(ErrorKind::Usage(msg.into()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,8 +612,8 @@ mod tests {
     /// so `--json` on it selects nothing, or misses one it has.
     #[test]
     fn the_field_tables_are_the_keys_the_types_serialise() {
-        let board = ProjectRef { id: 1, title: "t".to_owned(), closed: false };
-        let view = Board { id: 1, title: "t".to_owned(), columns: Vec::new() };
+        let board = ProjectRef { id: ProjectId::new(1), title: "t".to_owned(), closed: false };
+        let view = Board { id: ProjectId::new(1), title: "t".to_owned(), columns: Vec::new() };
         for (table, value) in [
             (LIST_FIELDS, support::to_value(&board).expect("serialises")),
             (BOARD_FIELDS, support::to_value(&view).expect("serialises")),

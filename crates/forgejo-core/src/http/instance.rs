@@ -8,7 +8,8 @@
 //!
 //! The URL is parsed first and compared afterwards. The other way round, a string that starts
 //! with the instance's address and then climbs out of it (`https://host/f1/../f2/x`) passes, and
-//! the HTTP client resolves the `..` on its way out.
+//! the HTTP client resolves the `..` on its way out. What is sent is the parsed URL, never the
+//! text, so nothing can differ between what was checked and what goes on the wire.
 //!
 //! An instance at the root of a host owns every path on it, except those of the other instances
 //! it was told of ([`InstanceRoot::with_neighbours`]). With only the root configured it owns the
@@ -16,9 +17,9 @@
 
 use reqwest::Url;
 
-use super::redact;
 use crate::config::hosts::{longest_subpath_prefix, split_segments};
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Result, usage};
+use crate::http::{encode, redact};
 
 /// The root of one instance: `https://host[:port][/prefix]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,10 +32,7 @@ pub struct InstanceRoot {
 impl InstanceRoot {
     pub fn parse(base: &str) -> Result<Self> {
         let url = Url::parse(base).ok().filter(Url::has_host).ok_or_else(|| {
-            Error::new(ErrorKind::Usage(format!(
-                "{:?} is not the address of an instance",
-                redact::url(base)
-            )))
+            usage(format!("{:?} is not the address of an instance", redact::typed(base)))
         })?;
         Ok(Self { url, neighbours: Vec::new() })
     }
@@ -64,12 +62,57 @@ impl InstanceRoot {
 
     /// Whether `url`, as the HTTP client will send it, is on this instance.
     pub fn contains(&self, url: &Url) -> bool {
-        origin_of(url) == origin_of(&self.url) && self.has_path(url) && !self.is_a_neighbours(url)
+        self.outside(url).is_none()
     }
 
     /// `text` parsed, if it is a URL on this instance.
     pub fn admit(&self, text: &str) -> Option<Url> {
-        Url::parse(text).ok().filter(|url| self.contains(url))
+        self.confine(text).ok()
+    }
+
+    /// `text`, normalised as it will be sent, when it is a URL on this instance.
+    ///
+    /// It must be absolute. A server names an endpoint, an asset or a page in full, and an empty
+    /// or relative one resolved against the root would send the credential to whatever path of
+    /// the instance it happened to reach (`""` is the web root itself). A scheme-relative URL
+    /// (`//host/x`) names its host, so it counts as absolute: it takes the root's scheme and is
+    /// then judged like any other. A relative reference the server is entitled to send, a `Link`
+    /// target, goes through [`InstanceRoot::resolve`] instead.
+    ///
+    /// # Errors
+    ///
+    /// A usage error quoting `text` masked, for a URL that does not parse, is not absolute, or is
+    /// not on this instance.
+    pub fn confine(&self, text: &str) -> Result<Url> {
+        let refused = |why: &str| {
+            usage(format!(
+                "{} is outside {}: {why}. fjo will not send your token to this external URL. \
+                 Download it separately with curl or a browser.",
+                redact::url(text),
+                redact::url(self.url.as_str().trim_end_matches('/')),
+            ))
+        };
+        let url = match Url::parse(text) {
+            Ok(url) => url,
+            Err(url::ParseError::RelativeUrlWithoutBase) if is_scheme_relative(text) => {
+                self.url.join(text).map_err(|_| refused("it is not a URL"))?
+            }
+            Err(url::ParseError::RelativeUrlWithoutBase) => {
+                return Err(refused("it is not an absolute URL"));
+            }
+            Err(_) => return Err(refused("it is not a URL")),
+        };
+        match self.outside(&url) {
+            None => Ok(url),
+            Some(why) => Err(refused(why)),
+        }
+    }
+
+    /// `reference`, a `Link` target or similar the server is entitled to write relative, resolved
+    /// against `request` (the URL that was requested, as RFC 8288 §3.2 says), if that is on this
+    /// instance: `<?page=2>` is the requested endpoint with `page=2`.
+    pub fn resolve(&self, reference: &str, request: &Url) -> Option<Url> {
+        request.join(reference).ok().filter(|url| self.contains(url))
     }
 
     /// The instance a redirect to `next` stays on: this one, or this one over `https` when it was
@@ -78,14 +121,15 @@ impl InstanceRoot {
         if self.contains(next) {
             return Some(self.clone());
         }
-        if !is_upgrade(&self.url, next) || !self.has_path(next) || self.is_a_neighbours(next) {
+        if !is_upgrade(&self.url, next) {
             return None;
         }
         let mut upgraded = next.clone();
         upgraded.set_path(self.url.path());
         upgraded.set_query(None);
         upgraded.set_fragment(None);
-        Some(Self { url: upgraded, neighbours: self.neighbours.clone() })
+        let upgraded = Self { url: upgraded, neighbours: self.neighbours.clone() };
+        upgraded.contains(next).then_some(upgraded)
     }
 
     /// Whether `url` is on an instance below this one, by the longest prefix as everywhere. The
@@ -95,55 +139,58 @@ impl InstanceRoot {
         let same_place =
             |n: &&Url| origin_of(n) == origin_of(url) || is_upgrade(n, url) || is_upgrade(url, n);
         let neighbours = self.neighbours.iter().filter(same_place).map(|n| (false, n.path()));
-        let path = decoded(url.path());
+        let path = encode::path_as_routed(url.path());
         let segments: Vec<&str> = split_segments(&path).into_iter().filter(|s| *s != ".").collect();
         longest_subpath_prefix([(true, self.url.path())].into_iter().chain(neighbours), &segments)
             .is_some_and(|(own, _)| !own)
     }
 
-    /// Whether `url`'s path is this root or below it. The parser has resolved every `.` and `..`
-    /// it can see; one spelled with an encoded slash (`..%2ff2`) it leaves for a proxy to resolve,
-    /// so that is on no instance.
-    fn has_path(&self, url: &Url) -> bool {
-        let root = self.url.path().trim_end_matches('/');
-        let below = url
-            .path()
-            .strip_prefix(root)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    /// Why `url` is not on this instance, or `None` when it is.
+    fn outside(&self, url: &Url) -> Option<&'static str> {
+        if origin_of(url) != origin_of(&self.url) {
+            return Some("it is on another host");
+        }
         // Userinfo becomes an `Authorization` header of its own.
-        below
-            && url.username().is_empty()
-            && url.password().is_none()
-            && !url.path().split('/').any(hides_a_climb)
-    }
-}
-
-/// `path` with its percent-encoding undone, and `\\` read as `/`.
-fn decoded(path: &str) -> String {
-    let bytes = path.as_bytes();
-    let hex = |at: usize| bytes.get(at).and_then(|b| char::from(*b).to_digit(16));
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while let Some(&byte) = bytes.get(at) {
-        let escaped = (byte == b'%').then(|| Some(hex(at + 1)? * 16 + hex(at + 2)?)).flatten();
-        match escaped.and_then(|b| u8::try_from(b).ok()) {
-            Some(b) => {
-                out.push(b);
-                at += 3;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Some("it carries credentials of its own");
+        }
+        match self.below(url) {
+            None => Some("it is on another path of the host"),
+            Some(_) if self.is_a_neighbours(url) => {
+                Some("it is on another instance on the same host")
             }
-            None => {
-                out.push(byte);
-                at += 1;
+            Some(path) if path.split('/').any(encode::climbs) => {
+                Some("a `..` in it, escaped or followed by `;`, would climb out of the instance")
             }
+            Some(_) => None,
         }
     }
-    String::from_utf8_lossy(&out).replace('\\', "/")
+
+    /// The path of `url` below this root's, if it is there.
+    fn below<'u>(&self, url: &'u Url) -> Option<&'u str> {
+        let root = self.url.path().trim_end_matches('/');
+        url.path().strip_prefix(root).filter(|rest| rest.is_empty() || rest.starts_with('/'))
+    }
+
+    /// The path and query of `url`, a URL on this instance, below its root: `/` for the root.
+    pub(crate) fn path_below(&self, url: &Url) -> String {
+        let path = self.below(url).filter(|p| !p.is_empty()).unwrap_or("/");
+        match url.query() {
+            Some(query) => format!("{path}?{query}"),
+            None => path.to_owned(),
+        }
+    }
 }
 
-/// Whether one path segment holds a `..` behind an encoded separator.
-fn hides_a_climb(segment: &str) -> bool {
-    let decoded = segment.to_ascii_lowercase().replace("%2e", ".");
-    decoded.replace("%2f", "/").replace("%5c", "/").split('/').any(|s| s == "..")
+/// Whether `text` begins, as the WHATWG parser reads it, with two slashes (a `\` counts as `/`
+/// for an `http` or `https` base): a URL that names its host and borrows only the scheme.
+fn is_scheme_relative(text: &str) -> bool {
+    let mut chars = text
+        .trim_start_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'));
+    let slash = |c: Option<char>| matches!(c, Some('/' | '\\'));
+    slash(chars.next()) && slash(chars.next())
 }
 
 /// The same host moving from `http` to `https`: on the default https port, or on the port it was
@@ -266,5 +313,128 @@ mod tests {
         ] {
             assert!(to(off).is_none(), "{off}");
         }
+    }
+
+    fn base(s: &str) -> InstanceRoot {
+        InstanceRoot::parse(s).expect("a test base")
+    }
+
+    fn ok(url: &str, b: &str) -> String {
+        base(b).confine(url).unwrap_or_else(|e| panic!("{url} under {b}: {e}")).into()
+    }
+
+    fn refused(url: &str, b: &str) -> String {
+        match base(b).confine(url) {
+            Ok(u) => panic!("{url:?} under {b} must be refused, got {u}"),
+            Err(e) => {
+                assert_eq!(e.exit_code(), 2, "{e}");
+                e.to_string()
+            }
+        }
+    }
+
+    #[test]
+    fn a_url_on_the_instance_comes_back_normalised() {
+        let b = "https://forge.test";
+        assert_eq!(ok("https://forge.test/o/r/x.tgz", b), "https://forge.test/o/r/x.tgz");
+        assert_eq!(ok("https://forge.test:443/o/r?a=1", b), "https://forge.test/o/r?a=1");
+        assert_eq!(ok("https://FORGE.test/o", b), "https://forge.test/o");
+        assert_eq!(ok("https://forge.test", b), "https://forge.test/");
+        // Dot segments that stay inside are resolved, not refused.
+        assert_eq!(ok("https://forge.test/a/../o/r", b), "https://forge.test/o/r");
+    }
+
+    /// Bug this prevents: an empty or relative URL resolved against the base, so a server that
+    /// named `""` or `o/r` for an endpoint or an asset had fjo send its credential to whichever
+    /// path of the instance that resolved to. A server-named URL is absolute or refused.
+    #[test]
+    fn an_empty_or_relative_url_is_refused() {
+        for b in ["https://forge.test", "https://h/forgejo/"] {
+            for url in ["", " ", "/o/r", "o/r", "?page=2", "#top", "../x", "\\o\\r"] {
+                let e = refused(url, b);
+                assert!(e.contains("not an absolute URL"), "{url:?}: {e}");
+            }
+        }
+    }
+
+    /// A scheme-relative URL names a host, so it is read as absolute: kept when it resolves to
+    /// the base's own scheme, host and port, refused otherwise.
+    #[test]
+    fn a_scheme_relative_url_is_judged_by_the_host_it_names() {
+        let b = "https://forge.test/forgejo";
+        assert_eq!(ok("//forge.test/forgejo/o/r", b), "https://forge.test/forgejo/o/r");
+        assert_eq!(ok("\t//FORGE.test:443/forgejo/x", b), "https://forge.test/forgejo/x");
+        refused("//evil.example/forgejo/x", b);
+        refused("//forge.test/admin", b);
+        refused("\\\\evil.example\\forgejo", b);
+    }
+
+    #[test]
+    fn a_subpath_install_confines_to_its_subpath() {
+        for b in ["https://h/forgejo", "https://h/forgejo/"] {
+            assert_eq!(ok("https://h/forgejo/o/r", b), "https://h/forgejo/o/r");
+            assert_eq!(ok("https://h/forgejo", b), "https://h/forgejo");
+            refused("https://h/other", b);
+            refused("https://h/forgejo-admin/x", b);
+            refused("https://h/", b);
+            refused("/o/r", b);
+        }
+        assert_eq!(
+            ok("https://h/forgejo/api/v1/x?page=2", "https://h/forgejo/api/v1"),
+            "https://h/forgejo/api/v1/x?page=2"
+        );
+        refused("https://h/forgejo/o/r", "https://h/forgejo/api/v1");
+    }
+
+    /// Every spelling of `..` the WHATWG parser resolves, which `reqwest` would send resolved.
+    #[test]
+    fn a_dot_segment_in_any_spelling_cannot_climb_out() {
+        let b = "https://h/forgejo";
+        for url in [
+            "https://h/forgejo/..\\..\\admin",
+            "https://h/forgejo/../admin",
+            "https://h/forgejo/%2e%2e/admin",
+            "https://h/forgejo/%2E%2E/admin",
+            "https://h/forgejo/.%2e/admin",
+            "https://h/forgejo/%2e./admin",
+            "https://h/forgejo/.\t./admin",
+            "https://h/forgejo/.\n./admin",
+            "https://h/forgejo/o/r/../../../admin",
+            "https://h/forgejo/a%2F..%2F..%2Fadmin",
+            "https://h/forgejo/%252e%252e/admin",
+        ] {
+            refused(url, b);
+        }
+    }
+
+    /// What the parser leaves alone but a proxy reads as `..`: a segment decoded twice, or one
+    /// whose `;` parameters a servlet-style front end drops.
+    #[test]
+    fn a_dot_segment_a_proxy_would_read_is_refused() {
+        let b = "https://h/forgejo";
+        for url in [
+            "https://h/forgejo/..;/admin",
+            "https://h/forgejo/%2e%2e;x/admin",
+            "https://h/forgejo/o/.;/x",
+            "https://h/forgejo/%252e%252e/admin",
+            "https://h/forgejo/..%3B/admin",
+        ] {
+            refused(url, b);
+        }
+    }
+
+    #[test]
+    fn another_host_port_or_scheme_is_refused_and_masked() {
+        let b = "https://forge.test";
+        refused("https://forge.test.evil.example/x", b);
+        refused("https://evil.example/forge.test/x", b);
+        refused("https://forge.test:8443/x", b);
+        refused("http://forge.test/x", b);
+        refused("//evil.example/x", b);
+        refused("https://user:pw@forge.test/x", b);
+        let e = refused("https://evil.example/x?token=s3cret", b);
+        assert!(!e.contains("s3cret"), "{e}");
+        assert!(e.contains("https://evil.example/x?token=<redacted>"), "{e}");
+        refused("not a url\u{0}", "https://forge.test/a");
     }
 }

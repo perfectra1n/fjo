@@ -182,14 +182,7 @@ impl RetryPolicy {
         if attempt >= self.max || !replayable || !is_idempotent(method) {
             return Decision::Fail;
         }
-        let retryable = match kind {
-            ErrorKind::Dns { .. } | ErrorKind::Connect { .. } | ErrorKind::Tls { .. } => true,
-            ErrorKind::Timeout { phase, .. } => {
-                matches!(phase, Phase::Connect | Phase::Headers)
-            }
-            _ => false,
-        };
-        if retryable {
+        if transport_retryable(kind) {
             Decision::Retry {
                 after: self.backoff(attempt, jitter_sample),
                 reason: RetryReason::Transport,
@@ -209,6 +202,95 @@ impl RetryPolicy {
         let base = self.base.saturating_mul(1u32 << exp).min(self.max_backoff);
         let factor = 1.0 + self.jitter * (2.0 * jitter_sample.clamp(0.0, 1.0) - 1.0);
         Duration::from_secs_f64((base.as_secs_f64() * factor).max(0.0)).min(self.max_backoff)
+    }
+}
+
+/// Whether a transport failure of this kind can go differently on a second attempt.
+///
+/// Exhaustive with no catch-all on purpose: a new [`ErrorKind`] does not compile until someone
+/// has decided whether the transport may repeat a request over it.
+fn transport_retryable(kind: &ErrorKind) -> bool {
+    use ErrorKind::*;
+    match kind {
+        // Nothing reached the server: a resolver hiccup or a refused connection can clear.
+        Dns { .. } | Connect { .. } => true,
+        // No response bytes yet, so the request was not answered. A body timeout was: the
+        // server accepted and replied, and repeating it would repeat the side effect.
+        Timeout { phase, .. } => matches!(phase, Phase::Connect | Phase::Headers),
+        // The certificate or the proxy configuration: neither changes between attempts, so a
+        // retry only delays the same answer. Every other handshake failure is not one of these:
+        // the transport classifies it as `Connect`.
+        Tls { .. } | Proxy { .. } => false,
+        // A refused redirect is refused again on every attempt; the warning is not a transport
+        // failure at all.
+        InsecureRedirectRefused { .. }
+        | RedirectedBodyRefused { .. }
+        | RedirectRefused { .. }
+        | TlsVerificationDisabled => false,
+
+        // HTTP answers. `on_status` decides these from the status code, before they are
+        // classified; once classified, the server's answer is settled.
+        RepoNotFound { .. }
+        | ResourceNotFound { .. }
+        | RouteNotFound { .. }
+        | Conflict { .. }
+        | Validation { .. }
+        | QuotaExceeded { .. }
+        | Archived { .. }
+        | StateConflict { .. }
+        | RateLimited { .. }
+        | Forbidden { .. }
+        | ServerError { .. }
+        | UnexpectedStatus { .. }
+        | Decode { .. }
+        | PaginationDidNotTerminate { .. } => false,
+
+        // Configuration and credentials: the same request fails the same way until the user
+        // changes something.
+        NoHostConfigured
+        | UnknownHost { .. }
+        | NotAuthenticated { .. }
+        | JobTokenElsewhere { .. }
+        | WebSessionMissing { .. }
+        | WebSessionExpired { .. }
+        | WebLoginFailed { .. }
+        | WebAuthnRequired { .. }
+        | TokenRejected { .. }
+        | InsufficientScope { .. }
+        | TwoFactorRequired { .. }
+        | KeyringUnavailable { .. }
+        | CredFilePermissions { .. }
+        | SavedHostName { .. }
+        | OauthNotSupported { .. }
+        | OauthAuthorizationDenied { .. }
+        | OauthStateMismatch { .. }
+        | OauthCallbackUnavailable { .. }
+        | OauthTokenExchangeFailed { .. }
+        | OauthEntropyUnavailable { .. }
+        | OauthRefreshFailed { .. } => false,
+
+        // Local: the repository context, the command line, git, the filesystem, a settled
+        // outcome, or a write `--dry-run` withheld. None of them is a request to repeat.
+        NotAGitRepo
+        | RepoNotResolved { .. }
+        | AmbiguousRemote { .. }
+        | RemoteHostUnknown { .. }
+        | ChecksPending { .. }
+        | ChecksFailed { .. }
+        | RunFailed { .. }
+        | CiFailed { .. }
+        | CiPending { .. }
+        | Usage(_)
+        | UnknownJsonField { .. }
+        | JqCompile { .. }
+        | Template { .. }
+        | GitFailed { .. }
+        | AgitRefused { .. }
+        | UpdateAvailable { .. }
+        | Upgrade(_)
+        | Io(_)
+        | Cancelled
+        | DryRunWithheld { .. } => false,
     }
 }
 
@@ -307,7 +389,6 @@ mod tests {
                 host: "h".into(),
                 port: 443,
                 cause: "refused".into(),
-                looks_like_plaintext: false,
                 scheme: "https".into(),
             };
             assert_eq!(p.on_transport(&m, &kind, 1, true, MID), Decision::Fail, "{m} connect");
@@ -353,6 +434,30 @@ mod tests {
         let p = RetryPolicy::default();
         let kind =
             ErrorKind::Timeout { host: "h".into(), after: Duration::ZERO, phase: Phase::Body };
+        assert_eq!(p.on_transport(&Method::GET, &kind, 1, true, MID), Decision::Fail);
+    }
+
+    /// Bug this prevents: a certificate the client does not trust being retried with backoff,
+    /// which only delays the same answer — the certificate will not change between attempts.
+    #[test]
+    fn a_tls_failure_is_not_retried() {
+        let p = RetryPolicy::default();
+        let kind = ErrorKind::Tls {
+            host: "h".into(),
+            cause: "invalid peer certificate: UnknownIssuer".into(),
+            problem: crate::error::TlsProblem::UntrustedIssuer,
+        };
+        assert_eq!(p.on_transport(&Method::GET, &kind, 1, true, MID), Decision::Fail);
+    }
+
+    /// A redirect chain fjo refused is refused again on every attempt.
+    #[test]
+    fn a_refused_redirect_is_not_retried() {
+        let p = RetryPolicy::default();
+        let kind = ErrorKind::RedirectRefused {
+            reason: crate::error::RedirectRefusal::TooMany { limit: 10 },
+            location: "https://h/loop".into(),
+        };
         assert_eq!(p.on_transport(&Method::GET, &kind, 1, true, MID), Decision::Fail);
     }
 

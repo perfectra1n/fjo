@@ -57,11 +57,11 @@ pub enum Cmd {
 #[group(required = true, multiple = false)]
 pub struct Target {
     /// The issue or pull request number, as in `#42`
-    #[arg(long, value_name = "NUMBER")]
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, long, value_name = "NUMBER")]
     pub issue: Option<IssueIndex>,
 
     /// A comment's database id, as shown by `fjo issue view --comments`
-    #[arg(long, value_name = "ID")]
+    #[arg(value_parser = crate::args::refusing::<CommentId>, long, value_name = "ID")]
     pub comment: Option<CommentId>,
 }
 

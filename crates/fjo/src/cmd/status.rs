@@ -36,9 +36,11 @@ use std::io::Write;
 use clap::Args as ClapArgs;
 use forgejo_core::Result;
 use forgejo_core::http::{Client, Request};
+use forgejo_core::types::RepoSlug;
 use serde_json::{Value, json};
 
 use crate::api::paginate;
+use crate::args::{Refusal, StateFilter, UserArg};
 use crate::cmd::support;
 use crate::cmd::support::machine::Triad;
 use crate::global::GlobalOpts;
@@ -80,12 +82,12 @@ const DEFAULT_LIMIT: usize = 30;
 #[command(after_long_help = LONG_HELP)]
 pub struct Args {
     /// Leave a repository out; repeatable
-    #[arg(short = 'e', long = "exclude", value_name = "OWNER/NAME")]
-    pub exclude: Vec<String>,
+    #[arg(short = 'e', long = "exclude", value_name = "OWNER/NAME", value_parser = excluded)]
+    pub exclude: Vec<RepoSlug>,
 
     /// Only look at repositories owned by this user or organization
     #[arg(short = 'o', long = "org", value_name = "OWNER")]
-    pub org: Option<String>,
+    pub org: Option<UserArg>,
 }
 
 const LONG_HELP: &str = "\
@@ -133,7 +135,7 @@ impl Dashboard {
     }
 
     /// Drop everything from an excluded repository, in every section.
-    fn exclude(&mut self, excluded: &[String]) {
+    fn exclude(&mut self, excluded: &[RepoSlug]) {
         for section in [
             &mut self.assigned_issues,
             &mut self.assigned_pulls,
@@ -146,10 +148,8 @@ impl Dashboard {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    // Field discovery answers before any request, and so does a malformed `--exclude`: a typo must
-    // not be reported as a configuration or authentication problem.
+    // Field discovery answers before any request.
     let Some(machine) = Triad::for_local_table(globals, FIELDS)? else { return Ok(()) };
-    let excluded = parse_excludes(&args.exclude)?;
     let limit = globals.limit.unwrap_or(DEFAULT_LIMIT);
 
     let mut board = Dashboard::empty();
@@ -161,11 +161,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async {
         let rt = crate::runtime::Runtime::new(globals)?;
         term = *rt.term();
-        board = fetch(rt.client(), args.org.as_deref(), limit).await?;
+        let org = UserArg::resolve_opt(args.org.as_ref(), &support::api(&rt)).await?;
+        board = fetch(rt.client(), org.as_deref(), limit).await?;
         Ok(())
     })?;
 
-    board.exclude(&excluded);
+    board.exclude(&args.exclude);
 
     let mut out = support::writer(globals)?;
     if machine.is_explicit() {
@@ -203,7 +204,7 @@ async fn fetch(client: &Client, org: Option<&str>, limit: usize) -> Result<Dashb
     use forgejo_client::query::{IssueSearchIssuesQuery, NotifyGetListQuery};
 
     let search = |q: IssueSearchIssuesQuery| {
-        let mut q = q.with_state("open");
+        let mut q = q.with_state(StateFilter::Open.as_query());
         if let Some(owner) = org {
             q = q.with_owner(owner);
         }
@@ -240,33 +241,32 @@ async fn fetch(client: &Client, org: Option<&str>, limit: usize) -> Result<Dashb
     })
 }
 
-/// `-e owner/name`, validated.
+/// `-e owner/name`, validated while the command line is parsed, so a typo is never reported as a
+/// configuration or authentication problem.
 ///
 /// Checked up front rather than compared loosely later: `-e cli` silently matching nothing is the
 /// kind of flag that looks like it worked, and the user then wonders why the repository is still
 /// listed.
-fn parse_excludes(raw: &[String]) -> Result<Vec<String>> {
-    let mut out = Vec::with_capacity(raw.len());
-    for spec in raw {
-        let spec = spec.trim();
-        let ok = spec.split('/').count() == 2 && spec.split('/').all(|p| !p.is_empty());
-        if !ok {
-            return Err(support::usage(format!(
-                "--exclude wants owner/name, and {spec:?} is not that"
-            )));
+fn excluded(raw: &str) -> std::result::Result<RepoSlug, Refusal> {
+    let spec = raw.trim();
+    match spec.split_once('/') {
+        Some((owner, name)) if !owner.is_empty() && !name.is_empty() && !name.contains('/') => {
+            Ok(RepoSlug::new(owner, name))
         }
-        out.push(spec.to_owned());
+        _ => Err(Refusal::new(format!(
+            "--exclude wants owner/name, and {:?} is not that",
+            forgejo_core::http::redact::typed(spec)
+        ))),
     }
-    Ok(out)
 }
 
 /// Whether an item belongs to an excluded repository.
 ///
-/// Compared against `repository.full_name` exactly. A prefix match would make `-e noisy/repo` also
-/// hide `noisy/repo-two`, which is a different repository.
-fn is_excluded(item: &Value, excluded: &[String]) -> bool {
+/// Compared against `repository.full_name` as a whole name, ignoring case as Forgejo does. A prefix
+/// match would make `-e noisy/repo` also hide `noisy/repo-two`, which is a different repository.
+fn is_excluded(item: &Value, excluded: &[RepoSlug]) -> bool {
     match item["repository"]["full_name"].as_str() {
-        Some(name) => excluded.iter().any(|e| e == name),
+        Some(full_name) => excluded.iter().any(|e| e.is_full_name(full_name)),
         None => false,
     }
 }
@@ -354,19 +354,21 @@ mod tests {
     /// looking like it worked, so the user keeps seeing rows they thought they had excluded.
     #[test]
     fn exclude_insists_on_owner_slash_name() {
-        assert_eq!(parse_excludes(&["a/b".to_owned()]).unwrap(), ["a/b"]);
+        assert_eq!(excluded(" a/b ").unwrap(), RepoSlug::new("a", "b"));
         for bad in ["a", "a/", "/b", "a/b/c", ""] {
-            assert!(parse_excludes(&[bad.to_owned()]).is_err(), "{bad:?} should be refused");
+            assert!(excluded(bad).is_err(), "{bad:?} should be refused");
         }
     }
 
     #[test]
     fn exclusion_matches_the_full_name_and_nothing_else() {
-        let excluded = vec!["noisy/repo".to_owned()];
+        let excluded = [RepoSlug::new("noisy", "repo")];
         assert!(is_excluded(&issue("noisy/repo", 1, "x"), &excluded));
         // A prefix must not match: `noisy/repo-two` is a different repository.
         assert!(!is_excluded(&issue("noisy/repo-two", 1, "x"), &excluded));
         assert!(!is_excluded(&issue("other/repo", 1, "x"), &excluded));
+        // Forgejo ignores case in owner and repository names, so `-e noisy/repo` is `Noisy/Repo`.
+        assert!(is_excluded(&issue("Noisy/REPO", 1, "x"), &excluded));
         // An item with no repository at all is never excluded, rather than always excluded.
         assert!(!is_excluded(&json!({ "number": 1 }), &excluded));
     }
@@ -385,7 +387,7 @@ mod tests {
                 "subject": { "type": "issue", "title": "d" },
             })],
         };
-        board.exclude(&["noisy/repo".to_owned()]);
+        board.exclude(&[RepoSlug::new("noisy", "repo")]);
         assert!(board.is_empty(), "{}", board.to_json());
     }
 

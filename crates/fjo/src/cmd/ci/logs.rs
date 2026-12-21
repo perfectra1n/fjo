@@ -8,13 +8,14 @@
 
 use forgejo_client::Api;
 use forgejo_core::error::Result;
-use forgejo_core::types::RepoSlug;
+use forgejo_core::types::{RepoRef, RepoSlug};
 use forgejo_model::{ActionRun, ActionRunJob};
 use futures::{StreamExt, TryStreamExt};
 
-use super::target::{self, CiState, Resolved, ci_state};
-use super::view::{self, RunView, job_failed};
-use super::{LogsArgs, no_runs, select, sha7};
+use super::target::{self, Resolved};
+use super::view::{self, RunView};
+use super::{FollowUp, LogsArgs, no_runs, repo_flag, select};
+use crate::args::{ActionsOutcome, Verdict};
 use crate::cmd::run::{LOG_CONCURRENCY, concat_logs, fetch_logs};
 use crate::cmd::run_ref::{JobRef, pick_job};
 use crate::cmd::support;
@@ -31,7 +32,7 @@ pub(super) async fn run(
     api: &Api,
     args: &LogsArgs,
 ) -> Result<()> {
-    let resolved = target::resolve_target(rt, globals, api, args.target.as_deref()).await?;
+    let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let runs = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await?;
     let selected = select(&runs, false, args.workflow.as_deref());
     if selected.is_empty() {
@@ -40,8 +41,10 @@ pub(super) async fn run(
     }
     let picked = pick(api, &resolved.slug, &selected, args.all, args.job.as_ref()).await?;
     if picked.is_empty() {
-        support::warn(&nothing_to_print(&resolved, &selected, args.all));
-        return view::verdict(&resolved, &bare(&selected), args.workflow.as_deref());
+        let repo = repo_flag(&resolved, globals, FollowUp::Run);
+        support::warn(&nothing_to_print(&resolved, &selected, args.all, repo.as_ref()));
+        let advice = repo_flag(&resolved, globals, FollowUp::Ci);
+        return view::verdict(&resolved, &bare(&selected), advice, args.workflow.as_deref());
     }
     let wanted: Vec<&ActionRunJob> = picked.iter().map(|(_, j)| j).collect();
     let logs = fetch_logs(api, &resolved.slug, &wanted).await?;
@@ -78,8 +81,9 @@ pub(crate) async fn pick<'a>(
     let scope: Vec<&ActionRun> = if all || job.is_some() {
         selected.to_vec()
     } else {
-        selected.iter().copied().filter(|r| ci_state(r) == CiState::Failed).collect()
+        selected.iter().copied().filter(|r| r.verdict() == Verdict::Failed).collect()
     };
+    let searched = scope.len();
     // Bound outside the closure: a borrow of `api`, and a temporary of it would be dropped
     // before the futures the stream holds are polled.
     let runs = api.run();
@@ -94,10 +98,10 @@ pub(crate) async fn pick<'a>(
         .flat_map(|(run, jobs)| jobs.into_iter().map(move |j| (run, j)))
         .collect();
     match job {
-        Some(r) => Ok(vec![pick_job(&pairs, job_of, describe, r)?.clone()]),
+        Some(r) => Ok(vec![pick_job(&pairs, searched, job_of, describe, r)?.clone()]),
         None if all => Ok(pairs),
         None => {
-            pairs.retain(|(_, j)| job_failed(j));
+            pairs.retain(|(_, j)| j.run_status().is_failure());
             Ok(pairs)
         }
     }
@@ -114,20 +118,33 @@ fn describe(p: &Picked<'_>) -> String {
 
 /// Why there is nothing to print. The exit code is [`view::verdict`]'s, so a run that failed
 /// without a failed job (cancelled before any job ran) still exits 1, and a pending one 8.
-fn nothing_to_print(resolved: &Resolved, selected: &[&ActionRun], all: bool) -> String {
-    let sha = sha7(&resolved.sha);
-    let count = |s: CiState| selected.iter().filter(|r| ci_state(r) == s).count();
+///
+/// The `fjo run view` it names always carries `--host` and carries `-R repo` when
+/// [`repo_flag`](super::repo_flag) gives one, so it runs as printed from wherever the user is.
+pub(super) fn nothing_to_print(
+    resolved: &Resolved,
+    selected: &[&ActionRun],
+    all: bool,
+    repo: Option<&RepoRef>,
+) -> String {
+    let sha = resolved.sha.short();
+    let count = |s: Verdict| selected.iter().filter(|r| r.verdict() == s).count();
     if all {
         format!("the runs for {sha} have no jobs yet")
-    } else if let Some(r) = selected.iter().find(|r| ci_state(r) == CiState::Failed) {
+    } else if let Some(r) = selected.iter().find(|r| r.verdict() == Verdict::Failed) {
+        let view = forgejo_core::error::render::command(
+            &format!("run view {}", r.id),
+            Some(&resolved.host.to_string()),
+            repo.map(|r| &r.slug),
+        );
         format!(
-            "{} (run {}) ended {} but no job in it failed; `fjo run view {}` shows why",
-            r.workflow_id, r.id, r.status, r.id
+            "{} (run {}) ended {} but no job in it failed; `{view}` shows why",
+            r.workflow_id, r.id, r.status
         )
-    } else if count(CiState::Pending) > 0 {
+    } else if count(Verdict::Pending) > 0 {
         format!(
             "nothing has failed for {sha} yet; {} run(s) still running",
-            count(CiState::Pending)
+            count(Verdict::Pending)
         )
     } else {
         format!("no job failed for {sha}; --all prints every job")

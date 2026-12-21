@@ -14,8 +14,8 @@ impl super::User<'_> {
     pub async fn delete_access_token(&self, username: &str, token: &str) -> Result<()> {
         let req = Request::delete(format!(
             "/users/{}/tokens/{}",
-            encode::seg(username),
-            encode::seg(token)
+            encode::seg(username)?,
+            encode::seg(token)?
         ))
         .scope("write:user");
         self.client.empty(req).await
@@ -52,7 +52,7 @@ impl super::User<'_> {
     ///
     /// `DELETE /user/actions/runners/{runner_id}` — needs the `write:user` token scope.
     pub async fn delete_user_runner(&self, runner_id: &str) -> Result<()> {
-        let req = Request::delete(format!("/user/actions/runners/{}", encode::seg(runner_id)))
+        let req = Request::delete(format!("/user/actions/runners/{}", encode::seg(runner_id)?))
             .scope("write:user");
         self.client.empty(req).await
     }
@@ -60,7 +60,7 @@ impl super::User<'_> {
     ///
     /// `DELETE /user/actions/secrets/{secretname}` — needs the `write:user` token scope.
     pub async fn delete_user_secret(&self, secretname: &str) -> Result<()> {
-        let req = Request::delete(format!("/user/actions/secrets/{}", encode::seg(secretname)))
+        let req = Request::delete(format!("/user/actions/secrets/{}", encode::seg(secretname)?))
             .scope("write:user");
         self.client.empty(req).await
     }
@@ -68,8 +68,9 @@ impl super::User<'_> {
     ///
     /// `DELETE /user/actions/variables/{variablename}` — needs the `write:user` token scope.
     pub async fn delete_user_variable(&self, variablename: &str) -> Result<()> {
-        let req = Request::delete(format!("/user/actions/variables/{}", encode::seg(variablename)))
-            .scope("write:user");
+        let req =
+            Request::delete(format!("/user/actions/variables/{}", encode::seg(variablename)?))
+                .scope("write:user");
         self.client.empty(req).await
     }
 }

@@ -27,13 +27,13 @@
 //! has somewhere to put it.
 
 use clap::Args as ClapArgs;
-use clap::builder::{PossibleValuesParser, TypedValueParser};
 use forgejo_core::context::git::{Checkout, FetchSpec, GitCtx};
 use forgejo_core::types::{AbbrevSha, CommitSha, RepoSlug};
 use forgejo_core::{Error, ErrorKind, Result};
 use forgejo_model::{MergePullRequestOption, MergeStyle, PullRequest};
 
 use super::common;
+use crate::args::{PrSelector, known_enum};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -58,15 +58,10 @@ must allow it first: fjo raw repo edit --allow-manual-merge
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 
     /// Merge style
-    #[arg(
-        short = 's',
-        long,
-        value_name = "STYLE",
-        value_parser = PossibleValuesParser::new(STYLES).map(|s| MergeStyle::from(s.as_str())),
-    )]
+    #[arg(short = 's', long, value_name = "STYLE", value_parser = known_enum::<MergeStyle>())]
     pub style: Option<MergeStyle>,
 
     /// Alias for `-s merge`
@@ -103,7 +98,7 @@ pub struct Args {
 
     /// The commit on the base branch that already contains this pull request's changes
     /// (required with -s manually-merged)
-    #[arg(long, value_name = "SHA")]
+    #[arg(value_parser = crate::args::refusing::<AbbrevSha>, long, value_name = "SHA")]
     pub commit: Option<AbbrevSha>,
 }
 
@@ -300,19 +295,13 @@ fn explain_refused_commit(e: Error, strategy: &Strategy, pr: &PullRequest) -> Er
     .with_ctx(*e.ctx)
 }
 
-/// The styles `-s` accepts, taken from the generated enum so a spec bump grows the list.
-///
-/// `MergeStyle::KNOWN` rather than a hand-written array: the values are the API's own, and a
-/// hand-written copy is a list that goes stale silently.
-const STYLES: &[&str] = MergeStyle::KNOWN;
-
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Before the runtime, so a contradiction is refused without a credential lookup or a request.
     let strategy = Strategy::resolve(args)?;
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
         // Before the merge request: an unknown or ambiguous id is refused with nothing recorded.
         let strategy = strategy.expand(&api, &found.slug).await?;
         if let Strategy::ManuallyMerged(commit) = &strategy {

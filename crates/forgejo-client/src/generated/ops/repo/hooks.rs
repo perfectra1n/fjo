@@ -18,7 +18,7 @@ impl super::Repo<'_> {
         body: &forgejo_model::CreateHookOption,
     ) -> Result<forgejo_model::Hook> {
         let req =
-            Request::post(format!("/repos/{}/{}/hooks", encode::seg(owner), encode::seg(repo)))
+            Request::post(format!("/repos/{}/{}/hooks", encode::seg(owner)?, encode::seg(repo)?))
                 .scope("write:repository")
                 .json_body(body)?;
         self.client.json(req).await
@@ -29,9 +29,9 @@ impl super::Repo<'_> {
     pub async fn delete_git_hook(&self, owner: &str, repo: &str, id: &str) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/hooks/git/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(id)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(id)?
         ))
         .scope("write:repository");
         self.client.empty(req).await
@@ -42,8 +42,8 @@ impl super::Repo<'_> {
     pub async fn delete_hook(&self, owner: &str, repo: &str, id: i64) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/hooks/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("write:repository");
@@ -61,9 +61,9 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::GitHook> {
         let req = Request::patch(format!(
             "/repos/{}/{}/hooks/git/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(id)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(id)?
         ))
         .scope("write:repository")
         .json_body(body)?;
@@ -81,8 +81,8 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::Hook> {
         let req = Request::patch(format!(
             "/repos/{}/{}/hooks/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("write:repository")
@@ -100,9 +100,9 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::GitHook> {
         let req = Request::get(format!(
             "/repos/{}/{}/hooks/git/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(id)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(id)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -113,8 +113,8 @@ impl super::Repo<'_> {
     pub async fn get_hook(&self, owner: &str, repo: &str, id: i64) -> Result<forgejo_model::Hook> {
         let req = Request::get(format!(
             "/repos/{}/{}/hooks/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("read:repository");
@@ -128,9 +128,12 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
     ) -> Result<Vec<forgejo_model::GitHook>> {
-        let req =
-            Request::get(format!("/repos/{}/{}/hooks/git", encode::seg(owner), encode::seg(repo)))
-                .scope("read:repository");
+        let req = Request::get(format!(
+            "/repos/{}/{}/hooks/git",
+            encode::seg(owner)?,
+            encode::seg(repo)?
+        ))
+        .scope("read:repository");
         Ok(self.client.json::<Option<Vec<forgejo_model::GitHook>>>(req).await?.unwrap_or_default())
     }
     /// List the hooks in a repository
@@ -150,14 +153,16 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListHooksQuery,
     ) -> ItemStream<forgejo_model::Hook> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/repos/{}/{}/hooks", encode::seg(owner), encode::seg(repo)))
-                    .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!(
+                    "/repos/{}/{}/hooks",
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
+                ))
+                .scope("read:repository"),
+            ))
+        })
     }
     /// List the hooks in a repository
     ///
@@ -175,8 +180,12 @@ impl super::Repo<'_> {
     ) -> Result<(Vec<forgejo_model::Hook>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/repos/{}/{}/hooks", encode::seg(owner), encode::seg(repo)))
-                    .scope("read:repository"),
+                Request::get(format!(
+                    "/repos/{}/{}/hooks",
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
+                ))
+                .scope("read:repository"),
             ),
             paging,
         );
@@ -195,8 +204,8 @@ impl super::Repo<'_> {
         let req = query.apply(
             Request::post(format!(
                 "/repos/{}/{}/hooks/{}/tests",
-                encode::seg(owner),
-                encode::seg(repo),
+                encode::seg(owner)?,
+                encode::seg(repo)?,
                 id
             ))
             .scope("write:repository"),

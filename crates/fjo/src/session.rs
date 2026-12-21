@@ -41,6 +41,8 @@ struct Session {
     color: Option<bool>,
     links: bool,
     escapes_allowed: bool,
+    /// The saved name of the host the command ran against. See [`ran_against`].
+    instance: Option<String>,
 }
 
 /// Which escape sequences in the output are fjo's own, and so may reach a terminal. Everything
@@ -115,6 +117,7 @@ pub fn begin(globals: &GlobalOpts) {
             },
             links: false,
             escapes_allowed: false,
+            instance: None,
         }
     });
 }
@@ -166,6 +169,17 @@ pub fn note_opened(path: &Path) {
             s.output_written = true;
         }
     });
+}
+
+/// Record that the command runs against `host`, as saved, so the failure it ends in names it
+/// wherever a remedy names a repository with `-R` ([`instance`]).
+pub fn ran_against(host: &forgejo_core::config::HostKey) {
+    CURRENT.with(|s| s.borrow_mut().instance = Some(host.to_string()));
+}
+
+/// The saved name of the host this invocation runs against, once [`ran_against`] has said.
+pub fn instance() -> Option<String> {
+    CURRENT.with(|s| s.borrow().instance.clone())
 }
 
 /// Whether the command has written to `--output`'s file in this invocation.

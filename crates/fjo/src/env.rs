@@ -65,8 +65,8 @@ fn usable_host(var: &'static str, given: String) -> Option<String> {
             });
             if first {
                 let why = forgejo_core::error::render::headline(e.kind());
-                let kind = forgejo_core::ErrorKind::Usage(format!("ignoring {var}: {why}"));
-                crate::exit::warn(&kind, crate::exit::color());
+                let ignored = forgejo_core::error::usage(format!("ignoring {var}: {why}"));
+                crate::exit::warn(&ignored, crate::exit::color());
             }
             None
         }

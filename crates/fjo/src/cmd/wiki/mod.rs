@@ -25,10 +25,12 @@ pub(crate) mod markdown;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::{Error, Result};
 use forgejo_core::types::RepoSlug;
+use forgejo_core::types::sha::abbreviate;
 use forgejo_model::{CreateWikiPageOptions, WikiPage, WikiPageMetaData};
 
+use crate::args::YesArg;
 use crate::cmd::support::Window;
 use crate::cmd::times::porcelain::{self, BodyOpts, Fields, Machine};
 use crate::global::GlobalOpts;
@@ -157,9 +159,8 @@ pub struct DeleteArgs {
     #[arg(value_name = "PAGE")]
     pub page: String,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -474,7 +475,7 @@ async fn delete(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &DeleteArgs) -> 
     porcelain::confirm(
         rt,
         &format!("Delete the wiki page {:?} from {slug}?", args.page),
-        args.yes,
+        args.yes.given(),
     )?;
     api.repo()
         .delete_wiki_page(&slug.owner, &slug.name, &wire_name(&args.page))
@@ -542,7 +543,7 @@ pub(crate) fn render_revisions(
     for c in commits {
         let author = c.author.as_ref();
         t.row([
-            short_sha(&c.sha),
+            abbreviate(&c.sha, WIKI_SHA_WIDTH).to_owned(),
             porcelain::dash(&short_date(&author.map(|a| a.date.clone()).unwrap_or_default())),
             porcelain::dash(&author.map(|a| a.name.clone()).unwrap_or_default()),
             porcelain::dash(&first_line(&c.message)),
@@ -601,9 +602,9 @@ fn first_line(s: &str) -> String {
     s.lines().next().unwrap_or("").trim().to_owned()
 }
 
-fn short_sha(sha: &str) -> String {
-    sha.chars().take(8).collect()
-}
+/// How many digits of a revision the wiki's table shows: one more than elsewhere, as the
+/// table has always shown them.
+const WIKI_SHA_WIDTH: usize = 8;
 
 /// A git commit date (`2026-09-12T14:03:00+02:00`) trimmed to `2026-09-12 14:03`.
 ///
@@ -635,29 +636,31 @@ fn shell_word(title: &str) -> String {
 /// Forgejo answers 404 both for "no such page" and for "this repository's wiki unit is disabled",
 /// and the remedies are completely different. Guessing one leaves half of all users checking the
 /// wrong thing.
+///
+/// The explanation is a hint on the 404, which stays a not-found (exit 5) with its request.
 fn explain(e: Error, slug: &RepoSlug, page: Option<&str>) -> Error {
-    match &*e.kind {
-        ErrorKind::ResourceNotFound { .. } | ErrorKind::RouteNotFound { .. } => {
-            Error::new(ErrorKind::Usage(match page {
-                Some(p) => format!(
-                    "{slug} has no wiki page {p:?} — check `fjo wiki list`. If the list is also \
-                     empty, the repository's wiki may be switched off (Settings ▸ Units ▸ Wiki), \
-                     or this may be a mirror whose wiki was never cloned."
-                ),
-                None => format!(
-                    "{slug} has no wiki. Enable it in Settings ▸ Units ▸ Wiki, or check \
-                     `fjo repo view --json has_wiki`."
-                ),
-            }))
-        }
-        _ => e,
+    if !e.is_not_found() {
+        return e;
     }
+    let hint = match page {
+        Some(p) => format!(
+            "{slug} has no wiki page {p:?} — check `fjo wiki list`. If the list is also \
+             empty, the repository's wiki may be switched off (Settings ▸ Units ▸ Wiki), \
+             or this may be a mirror whose wiki was never cloned."
+        ),
+        None => format!(
+            "{slug} has no wiki. Enable it in Settings ▸ Units ▸ Wiki, or check \
+             `fjo repo view --json has_wiki`."
+        ),
+    };
+    e.with_hint(hint)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cmd::times::porcelain::testing;
+    use forgejo_core::error::ErrorKind;
     use forgejo_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
 
@@ -848,16 +851,21 @@ mod tests {
     fn a_404_offers_both_explanations() {
         let e = explain(
             Error::new(ErrorKind::ResourceNotFound {
-                kind: "wiki page",
+                kind: forgejo_core::error::Resource::WikiPage,
                 id: "Home".to_owned(),
                 slug: None,
+                org: None,
                 // Discovered locally: there was no server reply to quote.
                 server_message: None,
             }),
             &RepoSlug::new("them", "proj"),
             Some("Home"),
         );
-        let msg = e.to_string();
+        // Still a not-found: exit 5, so a script testing for "not found" sees one.
+        assert_eq!(e.exit_code(), 5);
+        assert!(matches!(*e.kind, ErrorKind::ResourceNotFound { .. }), "{:?}", e.kind);
+        let msg =
+            forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
         assert!(msg.contains("no wiki page"), "{msg}");
         assert!(msg.contains("switched off"), "{msg}");
     }

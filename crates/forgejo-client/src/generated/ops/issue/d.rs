@@ -14,8 +14,8 @@ impl super::Issue<'_> {
     pub async fn delete(&self, owner: &str, repo: &str, index: i64) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue");
@@ -27,8 +27,8 @@ impl super::Issue<'_> {
     pub async fn delete_comment(&self, owner: &str, repo: &str, id: i64) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/comments/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("write:issue");
@@ -49,8 +49,8 @@ impl super::Issue<'_> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/comments/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index,
             id
         ))
@@ -69,8 +69,8 @@ impl super::Issue<'_> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/comments/{}/reactions",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("write:issue")
@@ -89,8 +89,8 @@ impl super::Issue<'_> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/assets/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index,
             attachment_id
         ))
@@ -109,8 +109,8 @@ impl super::Issue<'_> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/comments/{}/assets/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id,
             attachment_id
         ))
@@ -129,8 +129,8 @@ impl super::Issue<'_> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/reactions",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue")
@@ -143,8 +143,8 @@ impl super::Issue<'_> {
     pub async fn delete_label(&self, owner: &str, repo: &str, id: i64) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/labels/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("write:issue");
@@ -156,8 +156,8 @@ impl super::Issue<'_> {
     pub async fn delete_milestone(&self, owner: &str, repo: &str, id: i64) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/milestones/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("write:issue");
@@ -169,8 +169,8 @@ impl super::Issue<'_> {
     pub async fn delete_stop_watch(&self, owner: &str, repo: &str, index: i64) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/stopwatch/delete",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue");
@@ -188,10 +188,10 @@ impl super::Issue<'_> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/subscriptions/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index,
-            encode::seg(user)
+            encode::seg(user)?
         ))
         .scope("write:issue");
         self.client.empty(req).await
@@ -202,8 +202,8 @@ impl super::Issue<'_> {
     pub async fn delete_time(&self, owner: &str, repo: &str, index: i64, id: i64) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/times/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index,
             id
         ))

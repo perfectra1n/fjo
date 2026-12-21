@@ -1,0 +1,6 @@
+---
+source: crates/fjo/tests/cli.rs
+expression: shown
+---
+exit Some(2)
+{"error":{"code":2,"kind":"usage","message":"\"next tuesday\" is not a date; write it as YYYY-MM-DD (e.g. 2026-12-31) or as a full RFC 3339 timestamp","detail":"error: \"next tuesday\" is not a date; write it as YYYY-MM-DD (e.g. 2026-12-31) or as a full RFC 3339 timestamp\n\nwhat to do:\n  1. fjo --help\n  2. fjo raw search <words>  (find the operation you want)"}}

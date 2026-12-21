@@ -5,13 +5,13 @@
 
 use forgejo_client::Api;
 use forgejo_core::error::{Error, ErrorKind, FailedRun, Result};
-use forgejo_core::types::RepoSlug;
+use forgejo_core::types::{RepoRef, RepoSlug};
 use forgejo_model::{ActionRun, ActionRunJob};
 use futures::{StreamExt, TryStreamExt};
 
-use super::sha7;
-use super::target::{CiState, Resolved, ci_state};
-use crate::cmd::run::{LOG_CONCURRENCY, diagnose_waiting, duration, is_queued};
+use super::target::Resolved;
+use crate::args::{ActionsOutcome, Verdict};
+use crate::cmd::run::{LOG_CONCURRENCY, diagnose_waiting, duration};
 use crate::output::Term;
 use crate::output::color::{display_width, paint};
 
@@ -31,11 +31,6 @@ impl<'a> RunView<'a> {
     pub(crate) fn bare(run: &'a ActionRun) -> Self {
         Self { run, failed_jobs: Vec::new(), waiting: Vec::new() }
     }
-}
-
-/// A job that ended badly — the same two statuses that make a run [`CiState::Failed`].
-pub(crate) fn job_failed(job: &ActionRunJob) -> bool {
-    matches!(job.status.as_str(), "failure" | "cancelled")
 }
 
 /// Fetch what the view prints under each run, [`LOG_CONCURRENCY`] runs at a time and in
@@ -63,14 +58,14 @@ async fn detail<'a>(
     diagnose: bool,
 ) -> Result<RunView<'a>> {
     let mut view = RunView::bare(run);
-    match ci_state(run) {
-        CiState::Failed => {
+    match run.verdict() {
+        Verdict::Failed => {
             let jobs = api.run().jobs(&slug.owner, &slug.name, run.id.get()).await?;
-            view.failed_jobs = jobs.into_iter().filter(job_failed).collect();
+            view.failed_jobs = jobs.into_iter().filter(|j| j.run_status().is_failure()).collect();
         }
-        CiState::Pending if diagnose => {
+        Verdict::Pending if diagnose => {
             let jobs = api.run().jobs(&slug.owner, &slug.name, run.id.get()).await?;
-            if jobs.iter().any(|j| is_queued(&j.status)) {
+            if jobs.iter().any(|j| j.run_status().is_queued()) {
                 view.waiting = diagnose_waiting(api, slug, &jobs).await?;
             }
         }
@@ -82,10 +77,10 @@ async fn detail<'a>(
 /// The verb of the next command to suggest: `logs` when something failed, `watch` while
 /// something runs, nothing when all is well.
 pub(crate) fn next_verb(views: &[RunView<'_>]) -> Option<&'static str> {
-    let states = || views.iter().map(|v| ci_state(v.run));
-    if states().any(|s| s == CiState::Failed) {
+    let states = || views.iter().map(|v| v.run.verdict());
+    if states().any(|s| s == Verdict::Failed) {
         Some("logs")
-    } else if states().any(|s| s == CiState::Pending) {
+    } else if states().any(|s| s == Verdict::Pending) {
         Some("watch")
     } else {
         None
@@ -93,20 +88,24 @@ pub(crate) fn next_verb(views: &[RunView<'_>]) -> Option<&'static str> {
 }
 
 /// The exit code, through the taxonomy: a failed run is `CiFailed` (1), else an unfinished one
-/// is `CiPending` (8), else success. `skipped` and unrecognised statuses block nothing.
-/// `workflow` is the `-W` filter the runs were selected with, carried into the error so its
+/// is `CiPending` (8), else success. `skipped` blocks nothing; a status this build does not know
+/// is not a pass ([`Verdict`]).
+///
+/// `repo` is the repository the advice must name with `-R`, `None` when the advice needs none:
+/// [`super::repo_flag`], the same rule the `next:` line follows. `workflow` is the `-W` filter the runs were selected with, carried into the error so its
 /// advice reruns or watches the same runs.
 pub(crate) fn verdict(
     resolved: &Resolved,
     views: &[RunView<'_>],
+    repo: Option<RepoRef>,
     workflow: Option<&str>,
 ) -> Result<()> {
     let failed: Vec<FailedRun> = views
         .iter()
-        .filter(|v| ci_state(v.run) == CiState::Failed)
+        .filter(|v| v.run.verdict() == Verdict::Failed)
         .map(|v| {
             FailedRun::new(
-                v.run.id.get(),
+                v.run.id,
                 v.run.workflow_id.clone(),
                 v.run.status.clone(),
                 v.failed_jobs.iter().map(|j| j.name.clone()).collect(),
@@ -114,19 +113,18 @@ pub(crate) fn verdict(
             )
         })
         .collect();
-    let slug = Some(resolved.slug.to_string());
     let (target, sha) = (resolved.selector.clone(), resolved.sha.clone());
     let workflow = workflow.map(str::to_owned);
     if !failed.is_empty() {
-        return Err(Error::new(ErrorKind::CiFailed { slug, target, sha, failed, workflow }));
+        return Err(Error::new(ErrorKind::CiFailed { repo, target, sha, failed, workflow }));
     }
     let pending: Vec<String> = views
         .iter()
-        .filter(|v| ci_state(v.run) == CiState::Pending)
+        .filter(|v| v.run.verdict() == Verdict::Pending)
         .map(|v| v.run.workflow_id.clone())
         .collect();
     if !pending.is_empty() {
-        return Err(Error::new(ErrorKind::CiPending { slug, target, sha, pending, workflow }));
+        return Err(Error::new(ErrorKind::CiPending { repo, target, sha, pending, workflow }));
     }
     Ok(())
 }
@@ -146,14 +144,13 @@ pub(crate) fn names(runs: &[&ActionRun]) -> Vec<String> {
 }
 
 /// The mark and colour for a state.
-fn mark(state: CiState) -> (&'static str, anstyle::Style) {
+fn mark(state: Verdict) -> (&'static str, anstyle::Style) {
     use anstyle::AnsiColor::{Green, Red, Yellow};
     let fg = |c: anstyle::AnsiColor| anstyle::Style::new().fg_color(Some(c.into()));
     match state {
-        CiState::Failed => ("✗", fg(Red)),
-        CiState::Pending => ("●", fg(Yellow)),
-        CiState::Passed => ("✓", fg(Green)),
-        CiState::Other => ("-", anstyle::Style::new()),
+        Verdict::Failed => ("✗", fg(Red)),
+        Verdict::Pending => ("●", fg(Yellow)),
+        Verdict::Passed => ("✓", fg(Green)),
     }
 }
 
@@ -186,7 +183,7 @@ pub(crate) fn render(
     term: &Term,
     next: Option<&str>,
 ) -> String {
-    let mut out = format!("{} at {}\n", resolved.label, sha7(&resolved.sha));
+    let mut out = format!("{} at {}\n", resolved.label, resolved.sha.short());
     if !views.is_empty() {
         out.push('\n');
         out.push_str(&render_runs(views, term));
@@ -224,7 +221,7 @@ fn render_runs(views: &[RunView<'_>], term: &Term) -> String {
 
     let mut out = String::new();
     for (v, row) in views.iter().zip(&rows) {
-        let (sym, style) = mark(ci_state(v.run));
+        let (sym, style) = mark(v.run.verdict());
         let line = format!(
             "{} {}  {}  {}  {}  {}",
             paint(term, style, sym),
@@ -237,7 +234,7 @@ fn render_runs(views: &[RunView<'_>], term: &Term) -> String {
         out.push_str(line.trim_end());
         out.push('\n');
         for job in &v.failed_jobs {
-            let (sym, style) = mark(CiState::Failed);
+            let (sym, style) = mark(Verdict::Failed);
             let name = cell(term, anstyle::Style::new(), &job.name, job_width);
             out.push_str(&format!("    {} {name}  job {}\n", paint(term, style, sym), job.id));
         }

@@ -36,10 +36,9 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::config::hosts::is_dot_segment;
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Result, local_failure, usage};
 use crate::http::transport::{HttpRequest, OutBody, ReqwestTransport, TlsPolicy, Transport};
-use crate::http::{InstanceRoot, redact};
+use crate::http::{InstanceRoot, encode, redact};
 
 /// One cookie to present. The value is secret: a session cookie is a bearer credential.
 #[derive(Clone)]
@@ -201,9 +200,7 @@ impl WebClient {
             // `Set-Cookie` a sign-in returns and the only signal that a session has lapsed.
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|e| {
-                Error::new(ErrorKind::Usage(format!("could not initialise the web client: {e}")))
-            })?;
+            .map_err(|e| local_failure("could not initialise the web client", e))?;
         Ok(Self::with_transport(web_base, ReqwestTransport::from_client(inner)))
     }
 
@@ -253,34 +250,37 @@ impl WebClient {
 
     /// Resolve an instance-relative path against the web root.
     ///
-    /// Refuses anything that would leave the instance. A caller passes paths built from a
-    /// repository slug, and a slug is user input; without this, `-R '../../evil.example/x'`
-    /// would aim a session cookie at another host. The same reasoning as
-    /// [`crate::http::Client::web_bytes`]'s host check, applied before the request rather than
-    /// after.
+    /// Refuses anything that would leave the instance, by [`InstanceRoot::admit`]:
+    /// a caller passes paths built from a repository slug, and a slug is user input; without
+    /// this, `-R '../../evil.example/x'` on a subpath install would aim a session cookie at
+    /// another application on the host. `path` is always a path, never a URL: it is appended to
+    /// the web root, so `//evil.example/x` is a path on this instance too.
+    ///
+    /// # Errors
+    ///
+    /// A usage error for a path that leaves the web root once normalised.
     pub fn url_for(&self, path: &str) -> Result<String> {
-        let trimmed = path.trim_start_matches('/');
-        let shown = redact::url(path);
-        if trimmed.contains("://") || path.starts_with("//") {
-            return Err(Error::new(ErrorKind::Usage(format!(
+        let shown = redact::typed(path);
+        let below = path.trim_start_matches('/');
+        if below.contains("://") || path.starts_with("//") {
+            return Err(usage(format!(
                 "a web path must be relative to the instance, but {shown} names a host"
-            ))));
+            )));
         }
         // As the URL parser reads it: `%2e%2e` is `..`, and `\` separates like `/`.
-        let only_path = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-        let url = format!("{}/{trimmed}", self.web_base);
-        if only_path.split(['/', '\\']).any(is_dot_segment) {
-            return Err(Error::new(ErrorKind::Usage(format!(
+        let only_path = below.split(['?', '#']).next().unwrap_or(below);
+        if only_path.split(['/', '\\']).any(encode::climbs) {
+            return Err(usage(format!(
                 "a web path may not climb out of the instance with `..`: {shown}"
-            ))));
+            )));
         }
-        if self.root()?.admit(&url).is_none() {
-            return Err(Error::new(ErrorKind::Usage(format!(
+        match self.root()?.admit(&format!("{}/{below}", self.web_base)) {
+            Some(url) => Ok(url.into()),
+            None => Err(usage(format!(
                 "{shown} is not on {}, and its session goes nowhere else",
                 self.web_base
-            ))));
+            ))),
         }
-        Ok(url)
     }
 
     /// Send one request. No redirect is followed and no retry is made here; both are decisions
@@ -311,10 +311,7 @@ impl WebClient {
                 .collect::<Vec<_>>()
                 .join("; ");
             let mut v = HeaderValue::from_str(&joined).map_err(|_| {
-                Error::new(ErrorKind::Usage(
-                    "the stored web session contains characters that cannot be sent as a cookie"
-                        .to_owned(),
-                ))
+                usage("the stored web session contains characters that cannot be sent as a cookie")
             })?;
             // So `--debug` and any panic print `Cookie: <redacted>` rather than the session.
             v.set_sensitive(true);
@@ -362,7 +359,7 @@ impl WebClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::FakeTransport;
+    use crate::http::transport::{Canned, FakeTransport};
 
     /// Bug this prevents: a path that climbs out of the instance in a spelling only the URL
     /// parser recognises, taking the session cookie to another instance on the host.
@@ -397,5 +394,33 @@ mod tests {
         let root = root.neighbours(["https://h.example", "https://h.example/f1"]);
         assert!(root.url_for("/f1/x").is_err());
         assert!(root.url_for("/f10/x").is_ok());
+    }
+
+    fn client(base: &str, t: &Arc<FakeTransport>) -> WebClient {
+        WebClient::with_transport(base, Arc::clone(t))
+    }
+
+    #[test]
+    fn a_path_resolves_under_the_web_root() {
+        let t = Arc::new(FakeTransport::new());
+        let c = client("https://h/forgejo/", &t);
+        assert_eq!(c.url_for("/o/r/projects").unwrap(), "https://h/forgejo/o/r/projects");
+        assert_eq!(c.url_for("o/r/projects?x=1").unwrap(), "https://h/forgejo/o/r/projects?x=1");
+    }
+
+    /// Bug this prevents: a path that climbs out of a subpath install in a spelling other than
+    /// a literal `..`, which the URL parser resolves all the same, so the session cookie went to
+    /// another application on the host.
+    #[tokio::test]
+    async fn a_path_that_climbs_out_of_a_subpath_is_refused_before_a_request() {
+        let t = Arc::new(FakeTransport::new().fallback(Canned::new(200)));
+        let c = client("https://h/forgejo", &t);
+        for path in ["..\\..\\admin", "%2e%2e/admin", ".%2e/admin", ".\t./admin", "o/../../other"] {
+            let e = c.url_for(path).expect_err(path);
+            assert_eq!(e.exit_code(), 2, "{path}: {e}");
+            let sent = c.send(Method::GET, path, WebBody::None, &[]).await;
+            assert!(sent.is_err(), "{path}");
+        }
+        assert_eq!(t.call_count(), 0, "a refused path must never reach the network");
     }
 }

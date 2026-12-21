@@ -19,7 +19,7 @@
 
 use forgejo_core::config::secrets::{CredentialStore, Token};
 use forgejo_core::config::{Config, Credentials, Env, EnvSecrets, HostEntry, HostKey, Hosts};
-use forgejo_core::error::{ErrorKind, Result, TokenSource};
+use forgejo_core::error::{Result, TokenSource};
 use forgejo_core::http::{Auth, Client, Credentials as HttpCredentials, TlsPolicy};
 use forgejo_core::oauth::StoredOauth;
 
@@ -48,10 +48,10 @@ impl Setup {
             let (config, hosts) = crate::runtime::testing::config()?;
             return Ok(Self { config, hosts });
         }
-        let config = Config::load(env())?;
+        let config = Self::load_config()?;
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
         for kind in hosts.take_warnings() {
-            warn(&kind);
+            warn(&forgejo_core::Error::new(kind));
         }
         Ok(Self { config, hosts })
     }
@@ -75,6 +75,16 @@ impl Setup {
         let chosen = resolve_host(globals.host.as_deref(), &mut self.hosts, env())?;
         same_host(globals, &self.hosts, &chosen.host)?;
         Ok(chosen)
+    }
+
+    /// `config.toml` alone, for a command that has no use for `hosts.toml`: one that does not
+    /// load (not TOML, an instance saved twice) is then no reason for it to fail.
+    pub fn load_config() -> Result<Config> {
+        #[cfg(test)]
+        if crate::runtime::testing::active() {
+            return crate::runtime::testing::config().map(|(config, _)| config);
+        }
+        Config::load(env())
     }
 
     /// A fresh [`Credentials`] for `host`, honouring its stored `credential_store` preference.
@@ -104,8 +114,8 @@ pub fn same_host(globals: &GlobalOpts, hosts: &Hosts, host: &HostKey) -> Result<
 }
 
 /// Report a survivable problem on stderr, keeping the remedy the renderer attaches to it.
-pub fn warn(kind: &ErrorKind) {
-    crate::exit::warn(kind, crate::runtime::diagnostic_color());
+pub fn warn(warning: &forgejo_core::Error) {
+    crate::exit::warn(warning, crate::runtime::diagnostic_color());
 }
 
 // ------------------------------------------------------------------------------ token check

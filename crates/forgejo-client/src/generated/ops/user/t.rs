@@ -22,9 +22,9 @@ impl super::User<'_> {
     ) -> Result<Vec<forgejo_model::TrackedTime>> {
         let req = Request::get(format!(
             "/repos/{}/{}/times/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(user)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(user)?
         ))
         .scope("read:repository");
         Ok(self

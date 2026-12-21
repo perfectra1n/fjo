@@ -32,7 +32,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-use crate::error::{CredentialKind, Error, ErrorKind, Result};
+use crate::error::{CredentialKind, Result, local_failure};
 use crate::oauth::TokenResponse;
 
 /// Schema version. Bumped only if the shape changes incompatibly; an unknown version parses as
@@ -121,10 +121,9 @@ impl StoredOauth {
             client_id: self.client_id.clone(),
             token_endpoint: self.token_endpoint.clone(),
         };
-        let json = serde_json::to_string(&w).map_err(|e| {
-            // Serialising our own struct cannot fail on user input, so this is our bug.
-            Error::new(ErrorKind::Usage(format!("could not store the OAuth session: {e}")))
-        })?;
+        // Serialising our own struct cannot fail on user input, so this is our bug.
+        let json = serde_json::to_string(&w)
+            .map_err(|e| local_failure("could not store the OAuth session", e))?;
         Ok(SecretString::from(json))
     }
 

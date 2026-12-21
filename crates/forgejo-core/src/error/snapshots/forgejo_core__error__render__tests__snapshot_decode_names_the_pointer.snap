@@ -11,7 +11,7 @@ error: unexpected API response format
 
 what to do:
   the response does not match the expected API format.
-  1. fjo api repos/perf3ct/fjo/pulls  (inspect the API response)
+  1. fjo api repos/perf3ct/fjo/pulls  (read what the server holds now)
   2. report the error with the field path shown above
   note: a write may have succeeded before response decoding failed. Check
         before retrying.

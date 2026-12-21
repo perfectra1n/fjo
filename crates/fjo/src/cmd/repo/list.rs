@@ -16,6 +16,7 @@ use forgejo_core::{ErrorKind, Result};
 use forgejo_model::Repository;
 use futures::TryStreamExt;
 
+use crate::args::UserArg;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -38,7 +39,7 @@ Columns: name, description, visibility, and last update. Piped output is TSV.
 pub struct Args {
     /// User or organization. Defaults to you
     #[arg(value_name = "OWNER")]
-    pub owner: Option<String>,
+    pub owner: Option<UserArg>,
 
     /// Only forks
     #[arg(long, conflicts_with = "source")]
@@ -81,12 +82,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let owner = args.owner.clone();
+        let owner = UserArg::resolve_opt(args.owner.as_ref(), &api).await?;
 
         if args.web {
             let who = match &owner {
                 Some(o) => o.clone(),
-                None => support::me(&api).await?,
+                None => crate::args::user::me(&api).await?,
             };
             let url =
                 format!("{}/{who}?tab=repositories", rt.client().web_base().trim_end_matches('/'));
@@ -166,7 +167,7 @@ pub(crate) fn keep(repo: &Repository, args: &Args) -> bool {
         return false;
     }
     if let Some(topic) = &args.topic
-        && !repo.topics.iter().any(|t| t.eq_ignore_ascii_case(topic))
+        && !repo.topics.iter().any(|t| crate::cmd::support::resolve::same_name_ci(t, topic))
     {
         return false;
     }

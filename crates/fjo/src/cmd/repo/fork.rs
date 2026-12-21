@@ -20,11 +20,13 @@ use forgejo_client::Api;
 use forgejo_core::context::git::{CloneSpec, FetchSpec};
 use forgejo_core::context::{RESOLVED_BASE, resolved_key};
 use forgejo_core::types::RepoSlug;
-use forgejo_core::{Error, ErrorKind, Result};
+use forgejo_core::{ErrorKind, Result};
 use forgejo_model::{CreateForkOption, Repository};
 
 use super::clone::clone_url;
+use crate::args::RepoArg;
 use crate::cmd::support;
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -44,7 +46,7 @@ to the new fork.
 pub struct Args {
     /// Repository to fork. Defaults to the resolved repository
     #[arg(value_name = "REPOSITORY")]
-    pub repo: Option<String>,
+    pub repo: Option<RepoArg>,
 
     /// Clone the fork after creating it
     #[arg(long)]
@@ -83,7 +85,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let source_slug = super::target(&rt, globals, &api, args.repo.as_deref()).await?;
+        let source_slug = super::target(&rt, globals, &api, args.repo.as_ref()).await?;
         let Forked { fork, adopted, source } = forked(&api, args, &source_slug).await?;
         if adopted {
             support::note(rt.term(), &format!("{} already exists; using it", fork.full_name));
@@ -153,7 +155,7 @@ pub(crate) async fn fork(api: &Api, args: &Args, source: &RepoSlug) -> Result<(R
         Err(e) if matches!(e.kind(), ErrorKind::Conflict { .. }) => {
             let owner = match &args.org {
                 Some(org) => org.clone(),
-                None => support::me(api).await?,
+                None => crate::args::user::me(api).await?,
             };
             let name = args.fork_name.clone().unwrap_or_else(|| source.name.clone());
             let existing = api.repo().get(&owner, &name).await.map_err(|_| e)?;
@@ -208,11 +210,11 @@ fn rewire_here(rt: &Runtime, args: &Args, fork: &Repository, source: &RepoSlug) 
         Some(existing) if existing == *upstream => {}
         Some(existing) => {
             if git.remote_exists(upstream)? {
-                return Err(Error::new(ErrorKind::Usage(format!(
+                return Err(usage(format!(
                     "remote {existing} points at {source} and should become {upstream}, but a \
                      remote called {upstream} already exists; sort the remotes out by hand, or \
                      pass --upstream-name"
-                ))));
+                )));
             }
             git.remote_rename(&existing, upstream)?;
             support::note(rt.term(), &format!("renamed remote {existing} to {upstream}"));

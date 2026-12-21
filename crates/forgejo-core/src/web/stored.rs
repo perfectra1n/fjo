@@ -23,7 +23,7 @@ use jiff::Timestamp;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Result, local_failure};
 
 /// Schema version. An unknown version parses as "not ours", producing the same clean
 /// "log in again" as any other unusable credential rather than a confusing parse error.
@@ -96,7 +96,7 @@ impl WebCredential {
     pub fn to_json(&self) -> Result<SecretString> {
         serde_json::to_string(self)
             .map(SecretString::from)
-            .map_err(|e| Error::new(ErrorKind::Usage(format!("could not store the session: {e}"))))
+            .map_err(|e| local_failure("could not store the session", e))
     }
 
     /// The stored document as a plain `String`, for deliberate export.
@@ -107,8 +107,7 @@ impl WebCredential {
     /// site in a way that `.expose_secret()` on a general accessor would not, so the guards that
     /// must accompany it (refuse a terminal, warn on stderr) are visibly attached to it.
     pub fn to_export_json(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| Error::new(ErrorKind::Usage(format!("could not export the session: {e}"))))
+        serde_json::to_string(self).map_err(|e| local_failure("could not export the session", e))
     }
 
     /// Whether the remember token is within `skew` of lapsing.

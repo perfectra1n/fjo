@@ -13,7 +13,7 @@ impl super::User<'_> {
     /// `PUT /user/block/{username}` — needs the `write:user` token scope.
     pub async fn block_user(&self, username: &str) -> Result<()> {
         let req =
-            Request::put(format!("/user/block/{}", encode::seg(username))).scope("write:user");
+            Request::put(format!("/user/block/{}", encode::seg(username)?)).scope("write:user");
         self.client.empty(req).await
     }
 }

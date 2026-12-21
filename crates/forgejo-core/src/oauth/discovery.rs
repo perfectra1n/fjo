@@ -59,7 +59,8 @@ impl Endpoints {
         }
     }
 
-    /// Accept a discovered endpoint only if it is on this instance.
+    /// Accept a discovered endpoint only if it is an absolute URL on this instance; an empty or
+    /// relative one is not resolved against the web root, it is replaced by the fixed path.
     ///
     /// The document is served by the instance, so a compromised or misconfigured one could name
     /// any host it liked — and the token request that followed would carry an authorization code
@@ -132,5 +133,22 @@ mod tests {
         let e = Endpoints::discover(&c).await;
         assert_eq!(e.authorize, "https://git.example.org/login/oauth/authorize");
         assert_eq!(e.token, "https://git.example.org/o/tok");
+    }
+
+    /// Bug this prevents: an empty or relative endpoint resolved against the web root, so the
+    /// token request went to whatever path on the instance the document named (`""` is the web
+    /// root itself). An endpoint must be an absolute URL; anything else is the fixed path.
+    #[tokio::test]
+    async fn an_empty_or_relative_endpoint_falls_back_to_the_fixed_path() {
+        for (authorize, token) in [("", ""), ("/o/auth", "o/tok"), ("?x=1", "#f")] {
+            let doc =
+                format!(r#"{{"authorization_endpoint":"{authorize}","token_endpoint":"{token}"}}"#);
+            let c = client_returning(Some(Box::leak(doc.into_boxed_str())));
+            assert_eq!(
+                Endpoints::discover(&c).await,
+                Endpoints::fixed("https://git.example.org"),
+                "{authorize:?} {token:?}"
+            );
+        }
     }
 }

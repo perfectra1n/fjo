@@ -6,7 +6,7 @@
 //! add someone to the `Dev` team by hand you first list `/orgs/{org}/teams`, find the id, and then
 //! use it — every single time.
 //!
-//! So the one thing this group really provides is [`resolve`]: a team *name* becomes its id, and a
+//! So the one thing this group really provides is [`resolve::team`]: a team *name* becomes its id, and a
 //! name that does not exist becomes an error listing the ones that do. Everything else follows from
 //! that.
 //!
@@ -28,26 +28,24 @@
 //! populated map, and this command used to send it back beside the list on every edit, which
 //! silently threw away both `--unit` and `--permission`. So `--unit` is translated here: each
 //! named unit gets the `--permission` level, which is what the server itself does with `units`,
-//! and `--permission` alone re-levels the units the team can already reach. The same move gea
-//! made for Gitea 28.
+//! and `--permission` alone re-levels the units the team can already reach.
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
-use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_core::types::RepoRef;
-use forgejo_model::{CreateTeamOption, EditTeamOption, PermissionLevel, Team, User};
-use futures::{StreamExt, TryStreamExt};
+use forgejo_core::error::Result;
+use forgejo_core::types::RepoSlug;
+use forgejo_model::{
+    CreateTeamOption, EditTeamOption, PermissionLevel, Team, TeamPermission, User,
+};
 use std::collections::BTreeMap;
 
+use crate::args::{DefaultOwner, RepoArg, UserArg, YesArg, known_enum};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::resolve;
+use crate::cmd::support::resolve::same_name_ci;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
-
-/// How many teams to walk when resolving a name. An organization with more than this many teams
-/// exists, but a name that is not in the first thousand is better reported as "not found" than
-/// paged for forever.
-const RESOLVE_CAP: usize = 1000;
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {
@@ -127,8 +125,8 @@ pub struct CreateArgs {
     #[arg(short = 'd', long, value_name = "TEXT")]
     pub description: Option<String>,
     /// What members may do in the team's repositories
-    #[arg(long, value_name = "LEVEL", value_parser = PermissionLevel::KNOWN.to_vec())]
-    pub permission: Option<String>,
+    #[arg(long, value_name = "LEVEL", value_parser = known_enum::<PermissionLevel>())]
+    pub permission: Option<PermissionLevel>,
     /// A unit the team can reach, e.g. `repo.code`; repeatable
     #[arg(long = "unit", value_name = "UNIT", value_parser = UNITS)]
     pub units: Vec<String>,
@@ -155,8 +153,8 @@ pub struct EditArgs {
     #[arg(short = 'd', long, value_name = "TEXT")]
     pub description: Option<String>,
     /// What members may do in the team's repositories
-    #[arg(long, value_name = "LEVEL", value_parser = PermissionLevel::KNOWN.to_vec())]
-    pub permission: Option<String>,
+    #[arg(long, value_name = "LEVEL", value_parser = known_enum::<PermissionLevel>())]
+    pub permission: Option<PermissionLevel>,
     /// Replace the team's units, e.g. `--unit repo.code --unit repo.issues`
     #[arg(long = "unit", value_name = "UNIT", value_parser = UNITS)]
     pub units: Vec<String>,
@@ -176,9 +174,8 @@ pub struct DeleteArgs {
     /// The team's name
     #[arg(value_name = "TEAM")]
     pub team: String,
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -191,7 +188,7 @@ pub struct MemberArgs {
     pub team: String,
     /// The user
     #[arg(value_name = "USER")]
-    pub user: String,
+    pub user: UserArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -204,7 +201,7 @@ pub struct TeamRepoArgs {
     pub team: String,
     /// The repository, as `name` or `owner/name`
     #[arg(value_name = "REPO")]
-    pub repo: String,
+    pub repo: RepoArg,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -242,43 +239,6 @@ fn fields_for(cmd: &Cmd) -> Fields {
 
 // -------------------------------------------------------------------------- name → id, once
 
-/// Find a team by name.
-///
-/// Case-insensitive, because Forgejo's own team names are display-cased (`Owners`) while people
-/// type `owners`. An exact match wins over a case-insensitive one so that two teams differing only
-/// in case still resolve deterministically.
-///
-/// This is the function the whole group exists for: every write route below takes a numeric id.
-pub(crate) async fn resolve(api: &Api, org: &str, name: &str) -> Result<Team> {
-    let teams = all(api, org).await?;
-    if let Some(exact) = teams.iter().find(|t| t.name == name) {
-        return Ok(exact.clone());
-    }
-    if let Some(loose) = teams.iter().find(|t| t.name.eq_ignore_ascii_case(name)) {
-        return Ok(loose.clone());
-    }
-    // `ResourceNotFound` rather than a `Usage` string: it exits 5, and its renderer already knows
-    // to suggest `fjo team list`.
-    Err(Error::new(ErrorKind::ResourceNotFound {
-        kind: "team",
-        id: name.to_owned(),
-        slug: Some(org.to_owned()),
-        // Discovered locally: there was no server reply to quote.
-        server_message: None,
-    }))
-}
-
-/// Every team in an organization, capped.
-async fn all(api: &Api, org: &str) -> Result<Vec<Team>> {
-    let q = query::OrgListTeamsQuery::default();
-    api.org().list_teams(org, &q).take(RESOLVE_CAP).try_collect().await
-}
-
-/// Team names, for an error message that lists the options.
-pub(crate) async fn names(api: &Api, org: &str) -> Result<Vec<String>> {
-    Ok(all(api, org).await?.into_iter().map(|t| t.name).collect())
-}
-
 // ------------------------------------------------------------------------------------- list
 
 async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
@@ -306,7 +266,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 
     let listing = Listing {
         fields: Fields::Op("orgListTeams"),
-        value: serde_json::to_value(&teams).map_err(encode_failed)?,
+        value: support::to_value(&teams)?,
         count: teams.len(),
         total: None,
         window,
@@ -328,7 +288,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 }
 
 async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamArgs) -> Result<()> {
-    let team = resolve(api, &args.org, &args.team).await?;
+    let team = resolve::team(api, &args.org, &args.team).await?;
     detail(rt, globals, &team)
 }
 
@@ -353,13 +313,7 @@ fn detail(rt: &Runtime, globals: &GlobalOpts, team: &Team) -> Result<()> {
     for (unit, access) in &team.units_map {
         rows.push((format!("unit {unit}"), access.clone()));
     }
-    emit::detail(
-        rt,
-        globals,
-        Fields::Op("orgGetTeam"),
-        serde_json::to_value(team).map_err(encode_failed)?,
-        rows,
-    )
+    emit::detail(rt, globals, Fields::Op("orgGetTeam"), support::to_value(&team)?, rows)
 }
 
 // ----------------------------------------------------------------------------- create / edit
@@ -368,9 +322,9 @@ async fn create(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &CreateArgs
     let units_map = if args.units.is_empty() {
         None
     } else {
-        let level = args.permission.as_deref().ok_or_else(|| {
-            support::usage(
-                "--unit needs --permission, to say what the team may do in those units".to_owned(),
+        let level = args.permission.as_ref().map(PermissionLevel::as_str).ok_or_else(|| {
+            forgejo_core::error::usage(
+                "--unit needs --permission, to say what the team may do in those units",
             )
         })?;
         Some(units_at(&args.units, level))
@@ -378,7 +332,7 @@ async fn create(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &CreateArgs
     let body = CreateTeamOption {
         name: args.name.clone(),
         description: args.description.clone(),
-        permission: args.permission.as_deref().map(PermissionLevel::from),
+        permission: args.permission.clone(),
         includes_all_repositories: Some(args.all_repositories),
         can_create_org_repo: Some(args.can_create_repos),
         units_map,
@@ -393,7 +347,7 @@ async fn create(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &CreateArgs
 }
 
 async fn edit(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &EditArgs) -> Result<()> {
-    let current = resolve(api, &args.org, &args.team).await?;
+    let current = resolve::team(api, &args.org, &args.team).await?;
     let team = api.org().edit_team(current.id.get(), &merge_edit(args, &current)?).await?;
     detail(rt, globals, &team)
 }
@@ -409,8 +363,10 @@ async fn edit(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &EditArgs) ->
 /// applied by re-levelling the units the team can already reach. Units at `none` stay at `none`:
 /// changing a level must not quietly grant access to a unit the team was kept out of.
 fn merge_edit(args: &EditArgs, current: &Team) -> Result<EditTeamOption> {
-    let team_level = Some(current.permission.as_str()).filter(|p| *p != "none");
-    let level = args.permission.as_deref().or(team_level);
+    let team_level = Some(&current.permission)
+        .filter(|p| **p != TeamPermission::None)
+        .map(TeamPermission::as_str);
+    let level = args.permission.as_ref().map(PermissionLevel::as_str).or(team_level);
     let units_map = if !args.units.is_empty() {
         let level = level.ok_or_else(|| {
             support::usage(format!(
@@ -422,7 +378,7 @@ fn merge_edit(args: &EditArgs, current: &Team) -> Result<EditTeamOption> {
         Some(units_at(&args.units, level))
     } else if current.units_map.is_empty() {
         None
-    } else if let Some(new) = args.permission.as_deref() {
+    } else if let Some(new) = args.permission.as_ref().map(PermissionLevel::as_str) {
         Some(
             current
                 .units_map
@@ -486,10 +442,10 @@ fn unit_names(team: &Team) -> String {
 }
 
 async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {
-    let team = resolve(api, &args.org, &args.team).await?;
+    let team = resolve::team(api, &args.org, &args.team).await?;
     support::confirm_runtime(
         rt,
-        args.yes,
+        args.yes.given(),
         &format!("delete the team {} (id {}) from {}", team.name, team.id, args.org),
     )?;
     api.org().delete_team(team.id.get()).await?;
@@ -500,14 +456,14 @@ async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {
 // ----------------------------------------------------------------------------------- members
 
 async fn member_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamArgs) -> Result<()> {
-    let team = resolve(api, &args.org, &args.team).await?;
+    let team = resolve::team(api, &args.org, &args.team).await?;
     let window = support::Window::new(globals);
     let q = query::OrgListTeamMembersQuery::default();
     let members: Vec<User> = window.drain(api.org().list_team_members(team.id.get(), &q)).await?;
 
     let listing = Listing {
         fields: Fields::Op("orgListTeamMembers"),
-        value: serde_json::to_value(&members).map_err(encode_failed)?,
+        value: support::to_value(&members)?,
         count: members.len(),
         total: None,
         window,
@@ -522,13 +478,14 @@ async fn member_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamA
 }
 
 async fn member_change(rt: &Runtime, api: &Api, args: &MemberArgs, add: bool) -> Result<()> {
-    let team = resolve(api, &args.org, &args.team).await?;
+    let team = resolve::team(api, &args.org, &args.team).await?;
+    let user = args.user.resolve(api).await?;
     if add {
-        api.org().add_team_member(team.id.get(), &args.user).await?;
-        support::note(rt.term(), &format!("added {} to {}", args.user, team.name));
+        api.org().add_team_member(team.id.get(), &user).await?;
+        support::note(rt.term(), &format!("added {user} to {}", team.name));
     } else {
-        api.org().remove_team_member(team.id.get(), &args.user).await?;
-        support::note(rt.term(), &format!("removed {} from {}", args.user, team.name));
+        api.org().remove_team_member(team.id.get(), &user).await?;
+        support::note(rt.term(), &format!("removed {user} from {}", team.name));
     }
     Ok(())
 }
@@ -536,7 +493,7 @@ async fn member_change(rt: &Runtime, api: &Api, args: &MemberArgs, add: bool) ->
 // ------------------------------------------------------------------------------ repositories
 
 async fn repo_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamArgs) -> Result<()> {
-    let team = resolve(api, &args.org, &args.team).await?;
+    let team = resolve::team(api, &args.org, &args.team).await?;
     let window = support::Window::new(globals);
     let q = query::OrgListTeamReposQuery::default();
     let repos: Vec<forgejo_model::Repository> =
@@ -544,7 +501,7 @@ async fn repo_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamArg
 
     let listing = Listing {
         fields: Fields::Op("orgListTeamRepos"),
-        value: serde_json::to_value(&repos).map_err(encode_failed)?,
+        value: support::to_value(&repos)?,
         count: repos.len(),
         total: None,
         window,
@@ -563,14 +520,14 @@ async fn repo_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamArg
 }
 
 async fn repo_change(rt: &Runtime, api: &Api, args: &TeamRepoArgs, add: bool) -> Result<()> {
-    let team = resolve(api, &args.org, &args.team).await?;
     // `PUT /teams/{id}/repos/{org}/{repo}` names the owner separately, and a team can only reach
     // repositories of its *own* organization — so a bare `name` is completed with the org, and an
-    // `owner/name` that disagrees is a mistake worth catching here rather than as a 404.
-    let (owner, name) = split_repo(&args.repo, &args.org)?;
-    if let Ok(given) = args.repo.parse::<RepoRef>() {
-        rt.slug_here(&given)?;
-    }
+    // `owner/name` that disagrees is a mistake worth catching here rather than as a 404. Checked
+    // before the team is looked up, since it needs nothing but the command line.
+    let slug = args.repo.complete(rt.host(), api, DefaultOwner::Owner(&args.org)).await?;
+    in_org(&slug, &args.repo, &args.org)?;
+    let (owner, name) = (slug.owner, slug.name);
+    let team = resolve::team(api, &args.org, &args.team).await?;
     if add {
         api.org().add_team_repository(team.id.get(), &owner, &name).await?;
         support::note(rt.term(), &format!("gave {} access to {}/{}", team.name, owner, name));
@@ -581,24 +538,16 @@ async fn repo_change(rt: &Runtime, api: &Api, args: &TeamRepoArgs, add: bool) ->
     Ok(())
 }
 
-/// `name` or `owner/name`, where the owner must be the organization.
-fn split_repo(given: &str, org: &str) -> Result<(String, String)> {
-    if !given.contains('/') {
-        return Ok((org.to_owned(), given.to_owned()));
+/// Refuse a repository from outside the organization: a team can only be given its own.
+fn in_org(slug: &RepoSlug, given: &RepoArg, org: &str) -> Result<()> {
+    if same_name_ci(&slug.owner, org) {
+        return Ok(());
     }
-    let repo_ref: RepoRef = given.parse().map_err(|e| support::usage(format!("{e}")))?;
-    if !repo_ref.slug.owner.eq_ignore_ascii_case(org) {
-        return Err(support::usage(format!(
-            "{given} belongs to {}, but a team can only be given access to its own \
-             organization's repositories ({org})",
-            repo_ref.slug.owner
-        )));
-    }
-    Ok((repo_ref.slug.owner, repo_ref.slug.name))
-}
-
-fn encode_failed(e: serde_json::Error) -> Error {
-    Error::new(ErrorKind::Usage(format!("could not serialise the response: {e}")))
+    Err(support::usage(format!(
+        "{given} belongs to {}, but a team can only be given access to its own \
+         organization's repositories ({org})",
+        slug.owner
+    )))
 }
 
 #[cfg(test)]
@@ -629,8 +578,8 @@ mod tests {
     ///
     /// `on_fn` keyed on `?page`, not a canned reply: a canned reply ignores the query and
     /// re-serves a full page for ever. With no `Link` header, no `x-total-count`, no empty page
-    /// and no short page, not one of the paginator's termination rules can fire, so [`all`]
-    /// walks until its `RESOLVE_CAP` of 1000 items — about 500 round trips through the fake,
+    /// and no short page, not one of the paginator's termination rules can fire, so
+    /// [`resolve::teams`] walks until its cap of 1000 items — about 500 round trips through the fake,
     /// yielding 500 duplicate copies of every team. The name lookups below still found the right
     /// team, so the bug was invisible; it is the same shape as the one `admin cron` was fixed
     /// for.
@@ -651,18 +600,23 @@ mod tests {
     #[tokio::test]
     async fn a_team_name_resolves_to_its_id() {
         let api = api_for(teams_fake());
-        assert_eq!(resolve(&api, "acme", "Dev").await.unwrap().id, TeamId::new(7));
+        assert_eq!(resolve::team(&api, "acme", "Dev").await.unwrap().id, TeamId::new(7));
         // Forgejo's names are display-cased and people type lower case.
-        assert_eq!(resolve(&api, "acme", "dev").await.unwrap().id, TeamId::new(7));
+        assert_eq!(resolve::team(&api, "acme", "dev").await.unwrap().id, TeamId::new(7));
     }
 
     /// Bug this prevents: a mistyped team name producing a 404 from `/teams/0/members/x` — or
     /// worse, silently acting on whichever team happened to be first.
     #[tokio::test]
     async fn an_unknown_team_is_a_not_found_naming_the_org() {
-        let e = resolve(&api_for(teams_fake()), "acme", "Ops").await.unwrap_err();
+        let e = resolve::team(&api_for(teams_fake()), "acme", "Ops").await.unwrap_err();
         assert_eq!(e.exit_code(), 5, "{e}");
         assert!(e.to_string().contains("Ops"), "{e}");
+        let text =
+            forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
+        assert!(text.contains("Ops in acme"), "{text}");
+        // An organization is not a repository, and must not be reported as one.
+        assert!(!text.contains("repository:"), "{text}");
     }
 
     /// Bug this prevents — the expensive one: `team edit --description x` renaming the team to the
@@ -730,7 +684,7 @@ mod tests {
         assert!(wire.get("units").is_none(), "the deprecated list rode along: {wire}");
 
         // --permission re-levels the reachable units and leaves the excluded one excluded.
-        let relevel = EditArgs { permission: Some("read".into()), ..args };
+        let relevel = EditArgs { permission: Some(PermissionLevel::Read), ..args };
         let body = merge_edit(&relevel, &current).unwrap();
         let map = body.units_map.unwrap();
         assert_eq!(map["repo.code"], "read", "the requested level did not reach the map");
@@ -738,7 +692,7 @@ mod tests {
 
         // --unit replaces the set at the requested level.
         let replace = EditArgs {
-            permission: Some("read".into()),
+            permission: Some(PermissionLevel::Read),
             units: vec!["repo.issues".into()],
             ..relevel
         };
@@ -800,12 +754,15 @@ mod tests {
     /// different owner — which the API would answer with a bare 404.
     #[test]
     fn a_team_repository_must_belong_to_the_teams_organization() {
-        assert_eq!(split_repo("anvil", "acme").unwrap(), ("acme".to_owned(), "anvil".to_owned()));
-        assert_eq!(
-            split_repo("acme/anvil", "acme").unwrap(),
-            ("acme".to_owned(), "anvil".to_owned())
-        );
-        let e = split_repo("other/anvil", "acme").unwrap_err();
+        let check = |given: &str| {
+            let given: RepoArg = given.parse().expect("a repository");
+            // An owner on the command line is used as given, and a bare name takes the org's.
+            let owner = given.owner().unwrap_or("acme");
+            in_org(&RepoSlug::new(owner, given.name()), &given, "acme")
+        };
+        assert!(check("anvil").is_ok());
+        assert!(check("ACME/anvil").is_ok());
+        let e = check("other/anvil").unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("its own"), "{e}");
     }
@@ -821,11 +778,11 @@ mod tests {
                 .on("PUT".parse().unwrap(), "/api/v1/teams/7/members/ada", Canned::new(204)),
         );
         let api = api_for(fake.clone());
-        let team = resolve(&api, "acme", "Dev").await.unwrap();
+        let team = resolve::team(&api, "acme", "Dev").await.unwrap();
         api.org().add_team_member(team.id.get(), "ada").await.unwrap();
         assert_eq!(fake.calls().last().unwrap().path, "/api/v1/teams/7/members/ada");
 
-        // And the walk terminates on the empty second page rather than running to `RESOLVE_CAP`.
+        // And the walk terminates on the empty second page rather than running to its cap.
         // Against the static fixture this used to be ~1000 round trips serving 1000 copies of the
         // same team; the lookups still found it, which is why the waste was invisible.
         let listings = fake.calls().iter().filter(|c| c.path == "/api/v1/orgs/acme/teams").count();

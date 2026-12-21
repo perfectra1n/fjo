@@ -61,7 +61,10 @@ impl DryRunLog {
 
     /// Record a withheld write and return the error that stops the command there.
     pub fn withhold(&self, what: Withheld) -> Error {
-        let err = Error::new(ErrorKind::DryRunWithheld { what: what.to_string() });
+        let mut err = Error::new(ErrorKind::DryRunWithheld { what: what.to_string() });
+        if let Withheld::Request(r) = &what {
+            err.ctx.withheld_body = Some(r.body.clone());
+        }
         if let Ok(mut entries) = self.entries.lock() {
             entries.push(what);
         }
@@ -129,6 +132,25 @@ pub enum WithheldBody {
     Described(String),
 }
 
+impl WithheldBody {
+    /// The body as a dry run's report shows it under the request's line, unindented: the JSON
+    /// pretty-printed, a form's `key=value` pairs, or in parentheses what an upload would have
+    /// been. Nothing for no body. The one rendering of a withheld body, for the report and for
+    /// the error that stops the command.
+    pub fn lines(&self) -> Vec<String> {
+        match self {
+            Self::None => Vec::new(),
+            Self::Json(v) => serde_json::to_string_pretty(v)
+                .unwrap_or_else(|_| v.to_string())
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+            Self::Form(pairs) => pairs.iter().map(|(k, v)| format!("{k}={v}")).collect(),
+            Self::Described(text) => vec![format!("({text})")],
+        }
+    }
+}
+
 /// A local command a dry run withheld.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WithheldCommand {
@@ -153,11 +175,12 @@ impl fmt::Display for WithheldCommand {
 }
 
 /// Quote a word only when a shell would split or expand it, so the common case stays readable
-/// and the uncommon one stays pasteable.
+/// and the uncommon one stays pasteable. The one quoting for every command fjo prints for a
+/// reader to paste.
 ///
 /// zsh counts: `^` is a glob operator there under `extendedglob`, and a word starting with `=`
 /// is replaced by the path of the command it names, so both are quoted.
-fn shell_word(s: &str) -> String {
+pub fn shell_word(s: &str) -> String {
     let plain = !s.is_empty()
         && !s.starts_with('=')
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./:=@,+%".contains(&b));

@@ -46,7 +46,7 @@
 
 use std::io::Write;
 
-use forgejo_core::error::{Error, ErrorKind};
+use forgejo_core::error::{Error, ErrorKind, Resource};
 use forgejo_core::types::RepoSlug;
 
 use crate::output::Term;
@@ -59,6 +59,8 @@ pub mod interact;
 pub mod listing;
 pub mod machine;
 pub mod page;
+pub mod resolve;
+pub mod set_edit;
 #[cfg(test)]
 pub mod testing;
 
@@ -73,18 +75,50 @@ pub use listing::{Fields, Listing};
 pub use page::{
     DEFAULT_LIMIT, Window, banner, limit, plural_s, total_if_truncated, truncation_banner,
 };
+pub use set_edit::{Compare, SetEdit};
 
 /// A usage error: exit 2, and the message is the whole content.
-pub fn usage(message: impl Into<String>) -> Error {
-    Error::new(ErrorKind::Usage(message.into()))
+pub use forgejo_core::error::usage;
+
+/// All of `stdin`, as text, for a flag whose value was `-`.
+///
+/// `flag` is what asked for it, as typed (`--body-file -`), so a failure names the flag; empty
+/// when nothing on the command line did. The reader is a parameter so a test needs no real
+/// stdin.
+pub fn read_stdin(
+    flag: &str,
+    stdin: &mut dyn std::io::Read,
+) -> forgejo_core::error::Result<String> {
+    let mut buf = String::new();
+    stdin.read_to_string(&mut buf).map_err(|e| stdin_failed(flag, &e))?;
+    Ok(buf)
+}
+
+/// [`read_stdin`], as bytes, for a value that need not be text.
+pub fn read_stdin_bytes(
+    flag: &str,
+    stdin: &mut dyn std::io::Read,
+) -> forgejo_core::error::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    stdin.read_to_end(&mut buf).map_err(|e| stdin_failed(flag, &e))?;
+    Ok(buf)
+}
+
+fn stdin_failed(flag: &str, e: &std::io::Error) -> Error {
+    if flag.is_empty() {
+        usage(format!("could not read stdin: {e}"))
+    } else {
+        usage(format!("{flag}: could not read stdin: {e}"))
+    }
 }
 
 /// A local "there is no such thing here" that reads like the server's own 404.
-pub fn not_found(kind: &'static str, id: impl std::fmt::Display, slug: &RepoSlug) -> Error {
+pub fn not_found(kind: Resource, id: impl std::fmt::Display, slug: &RepoSlug) -> Error {
     Error::new(ErrorKind::ResourceNotFound {
         kind,
         id: id.to_string(),
-        slug: Some(slug.to_string()),
+        slug: Some(slug.clone()),
+        org: None,
         // Discovered locally: there was no server reply to quote.
         server_message: None,
     })
@@ -180,25 +214,6 @@ pub fn missing(flag: &str, what: &str) -> Error {
     usage(format!("{what} is required; pass {flag} when prompting is unavailable"))
 }
 
-/// Resolve `@me` for any user-valued flag.
-///
-/// One resolver, deliberately: two of these is exactly how `-a @me` comes to mean two things.
-pub async fn resolve_me(
-    api: &forgejo_client::Api,
-    values: &[String],
-) -> forgejo_core::error::Result<Vec<String>> {
-    if !values.iter().any(|v| v == "@me") {
-        return Ok(values.to_vec());
-    }
-    let login = me(api).await?;
-    Ok(values.iter().map(|v| if v == "@me" { login.clone() } else { v.clone() }).collect())
-}
-
-/// The authenticated user's login, for a default owner or an `@me` in a scalar position.
-pub async fn me(api: &forgejo_client::Api) -> forgejo_core::error::Result<String> {
-    Ok(api.user().get_current().await?.login)
-}
-
 /// Open a URL in the user's browser, honouring `fjo config get browser` and `$BROWSER`.
 ///
 /// **Detached**, so `fjo pr view --web` returns immediately instead of blocking until the
@@ -284,4 +299,28 @@ pub fn note(term: &Term, message: &str) {
 /// Same discarded `writeln!` as `note`, for the same reason: `eprintln!` panics on `EPIPE`.
 pub fn warn(message: &str) {
     let _ = writeln!(crate::output::stderr(), "{message}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stdin_is_read_whole_as_text_or_bytes() {
+        assert_eq!(read_stdin("--body-file -", &mut &b"a\nb\n"[..]).unwrap(), "a\nb\n");
+        assert_eq!(read_stdin_bytes("", &mut &[0xff, 0x00][..]).unwrap(), vec![0xff, 0x00]);
+    }
+
+    /// The flag that asked for stdin is what the reader needs to find the mistake.
+    #[test]
+    fn a_failed_read_names_the_flag_and_is_a_usage_error() {
+        let e = read_stdin("--input -", &mut &[0xff, 0xfe][..]).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        let ErrorKind::Usage(m) = e.kind() else { panic!("{:?}", e.kind()) };
+        assert!(m.starts_with("--input -: could not read stdin: "), "{m}");
+
+        let e = read_stdin("", &mut &[0xff][..]).unwrap_err();
+        let ErrorKind::Usage(m) = e.kind() else { panic!("{:?}", e.kind()) };
+        assert!(m.starts_with("could not read stdin: "), "{m}");
+    }
 }

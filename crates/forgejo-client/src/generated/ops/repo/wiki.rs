@@ -17,10 +17,13 @@ impl super::Repo<'_> {
         repo: &str,
         body: &forgejo_model::CreateWikiPageOptions,
     ) -> Result<forgejo_model::WikiPage> {
-        let req =
-            Request::post(format!("/repos/{}/{}/wiki/new", encode::seg(owner), encode::seg(repo)))
-                .scope("write:repository")
-                .json_body(body)?;
+        let req = Request::post(format!(
+            "/repos/{}/{}/wiki/new",
+            encode::seg(owner)?,
+            encode::seg(repo)?
+        ))
+        .scope("write:repository")
+        .json_body(body)?;
         self.client.json(req).await
     }
     /// Delete a wiki page
@@ -29,9 +32,9 @@ impl super::Repo<'_> {
     pub async fn delete_wiki_page(&self, owner: &str, repo: &str, page_name: &str) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/wiki/page/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(page_name)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(page_name)?
         ))
         .scope("write:repository");
         self.client.empty(req).await
@@ -48,9 +51,9 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::WikiPage> {
         let req = Request::patch(format!(
             "/repos/{}/{}/wiki/page/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(page_name)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(page_name)?
         ))
         .scope("write:repository")
         .json_body(body)?;
@@ -67,9 +70,9 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::WikiPage> {
         let req = Request::get(format!(
             "/repos/{}/{}/wiki/page/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(page_name)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(page_name)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -87,9 +90,9 @@ impl super::Repo<'_> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/wiki/revisions/{}",
-                encode::seg(owner),
-                encode::seg(repo),
-                encode::seg(page_name)
+                encode::seg(owner)?,
+                encode::seg(repo)?,
+                encode::seg(page_name)?
             ))
             .scope("read:repository"),
         );
@@ -112,18 +115,16 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoGetWikiPagesQuery,
     ) -> ItemStream<forgejo_model::WikiPageMetaData> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/wiki/pages",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// Get all wiki pages
     ///
@@ -143,8 +144,8 @@ impl super::Repo<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/wiki/pages",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
             ),

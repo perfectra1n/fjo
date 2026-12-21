@@ -26,7 +26,8 @@ use clap::Args as ClapArgs;
 use forgejo_core::ErrorKind;
 use forgejo_core::Result;
 use forgejo_core::config::hosts::split_segments;
-use forgejo_core::config::{EnvSecrets, HostEntry, HostKey, Hosts};
+use forgejo_core::config::{EnvSecrets, HostEntry, HostKey, HostPart, Hosts};
+use forgejo_core::error::TlsProblem;
 use forgejo_core::http::TlsPolicy;
 
 use super::common::{self, Setup};
@@ -134,7 +135,8 @@ fn same_origin(url: &str, protocol: &str, asked: &HostKey) -> bool {
 /// when it knows more. With the path, what follows the instance has to be a repository, or this
 /// is about an instance fjo does not know. Anything looser hands one instance's token to another.
 fn instance<'a>(hosts: &'a Hosts, asked: &HostKey, path: &str) -> Option<&'a HostEntry> {
-    let sharing = hosts.hosts().iter().filter(|h| h.name.authority() == asked.authority());
+    let sharing = hosts.hosts().iter();
+    let sharing = sharing.filter(|h| h.name.same_host(asked.authority(), HostPart::Authority));
     if split_segments(path).is_empty() && sharing.count() > 1 {
         let host = asked.authority();
         crate::cmd::support::warn(&format!(
@@ -143,7 +145,15 @@ fn instance<'a>(hosts: &'a Hosts, asked: &HostKey, path: &str) -> Option<&'a Hos
         ));
         return None;
     }
-    let (entry, rest) = hosts.match_prefix(asked.authority(), path)?;
+    // One saved under two names is answered with nothing, and the reason goes to stderr, where the
+    // user sees why git is asking for a password.
+    let (entry, rest) = match hosts.match_prefix(asked.authority(), path) {
+        Ok(found) => found?,
+        Err(e) => {
+            common::warn(&e);
+            return None;
+        }
+    };
     let is_repo = match split_segments(&rest).as_slice() {
         // The instance itself.
         [] => true,
@@ -220,7 +230,7 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
             ) {
                 Ok(fresh) => common::Credential::Oauth(Box::new(fresh)),
                 Err(e) => {
-                    warn_refresh_failed(&e.kind);
+                    warn_refresh_failed(&e);
                     credential
                 }
             }
@@ -248,17 +258,19 @@ const CERTIFICATE_LIMIT: &str = "warning: could not renew the OAuth session: the
 /// Say once per helper process, on one line, why the session was not renewed. git reads the
 /// helper's stderr straight to the user, in the middle of its own output, so a multi-line
 /// diagnosis — or the same one per request — would bury the push it interrupts.
-fn warn_refresh_failed(kind: &ErrorKind) {
+fn warn_refresh_failed(e: &forgejo_core::Error) {
     static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| crate::cmd::support::warn(&refresh_failed_line(kind)));
+    SAID.call_once(|| crate::cmd::support::warn(&refresh_failed_line(e)));
 }
 
-fn refresh_failed_line(kind: &ErrorKind) -> String {
-    match kind {
-        ErrorKind::Tls { .. } => CERTIFICATE_LIMIT.to_owned(),
-        other => format!(
+fn refresh_failed_line(e: &forgejo_core::Error) -> String {
+    match e.kind() {
+        ErrorKind::Tls {
+            problem: TlsProblem::UntrustedIssuer | TlsProblem::Certificate, ..
+        } => CERTIFICATE_LIMIT.to_owned(),
+        _ => format!(
             "warning: could not renew the OAuth session ({}); git gets the old token",
-            forgejo_core::error::render::headline(other)
+            forgejo_core::error::render::error_headline(e)
         ),
     }
 }
@@ -275,20 +287,27 @@ mod tests {
         let tls = ErrorKind::Tls {
             host: "git.example.org".into(),
             cause: "UnknownIssuer".into(),
-            looks_like_private_ca: true,
+            problem: TlsProblem::UntrustedIssuer,
         };
-        assert_eq!(refresh_failed_line(&tls), CERTIFICATE_LIMIT);
+        assert_eq!(refresh_failed_line(&tls.into()), CERTIFICATE_LIMIT);
+        // A handshake the two ends cannot agree on is no certificate's fault.
+        let handshake = ErrorKind::Tls {
+            host: "git.example.org".into(),
+            cause: "received fatal alert: ProtocolVersion".into(),
+            problem: TlsProblem::Handshake,
+        };
+        assert!(!refresh_failed_line(&handshake.into()).contains("certificate"));
         assert!(!CERTIFICATE_LIMIT.contains('\n'), "one line");
     }
 
     /// Any other failure is one line too, naming the cause.
     #[test]
     fn a_refresh_failure_is_one_line() {
-        let line = refresh_failed_line(&ErrorKind::OauthRefreshFailed {
+        let line = refresh_failed_line(&forgejo_core::Error::new(ErrorKind::OauthRefreshFailed {
             host: "git.example.org".into(),
             login: "ada".into(),
             reason: Some("invalid_grant".into()),
-        });
+        }));
         assert!(!line.contains('\n'), "{line}");
         assert!(line.contains("old token"), "{line}");
     }

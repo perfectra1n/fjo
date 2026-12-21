@@ -34,19 +34,17 @@ use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::http::{Auth, Credentials, RetryPolicy};
-use forgejo_core::types::{RepoRef, RepoSlug};
+use forgejo_core::types::RepoSlug;
 use forgejo_model::{
     AccessToken, CreateAccessTokenOption, CreateGpgKeyOption, CreateKeyOption, GpgKey, PublicKey,
     Repository,
 };
 
+use crate::args::{DefaultOwner, RepoArg, UserArg, YesArg};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
-
-/// What `@me` means for a user-valued argument, per `docs/porcelain-conventions.md`.
-const ME: &str = "@me";
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {
@@ -119,7 +117,7 @@ pub enum TokenCmd {
 pub struct ViewArgs {
     /// The user, or `@me`
     #[arg(value_name = "USER")]
-    pub user: Option<String>,
+    pub user: Option<UserArg>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -133,7 +131,7 @@ pub struct ListArgs {
 pub struct KeyListArgs {
     /// Whose keys to list; defaults to you
     #[arg(value_name = "USER")]
-    pub user: Option<String>,
+    pub user: Option<UserArg>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -161,16 +159,15 @@ pub struct KeyDeleteArgs {
     /// The key's id, as printed by `list`
     #[arg(value_name = "ID")]
     pub id: i64,
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct TokenListArgs {
     /// Whose tokens; defaults to you
     #[arg(long, value_name = "USER")]
-    pub username: Option<String>,
+    pub username: Option<UserArg>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -183,7 +180,7 @@ pub struct TokenCreateArgs {
     pub scopes: Vec<String>,
     /// Whose account to create it on; defaults to you
     #[arg(long, value_name = "USER")]
-    pub username: Option<String>,
+    pub username: Option<UserArg>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -193,31 +190,30 @@ pub struct TokenDeleteArgs {
     pub token: String,
     /// Whose account; defaults to you
     #[arg(long, value_name = "USER")]
-    pub username: Option<String>,
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    pub username: Option<UserArg>,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct UserArgs {
     /// The user
     #[arg(value_name = "USER")]
-    pub user: String,
+    pub user: UserArg,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct RepoArgs {
     /// The repository as `owner/name`; defaults to the one you are in
     #[arg(value_name = "REPO")]
-    pub repo: Option<RepoRef>,
+    pub repo: Option<RepoArg>,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct StarsArgs {
     /// Whose stars; defaults to you
     #[arg(value_name = "USER")]
-    pub user: Option<String>,
+    pub user: Option<UserArg>,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -272,28 +268,18 @@ fn fields_for(cmd: &Cmd) -> Fields {
     }
 }
 
-/// Resolve a user argument, treating `@me` and an absent value as the authenticated user.
-///
-/// One request, and only when it is needed: `fjo user view ada` asks the server nothing extra.
-async fn whom(api: &Api, given: Option<&str>) -> Result<String> {
-    match given {
-        Some(u) if u != ME => Ok(u.to_owned()),
-        _ => Ok(api.user().get_current().await?.login),
-    }
-}
-
 // ------------------------------------------------------------------------------ view / list
 
 async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) -> Result<()> {
-    let user = match args.user.as_deref() {
-        Some(u) if u != ME => api.user().get(u).await?,
+    let user = match args.user.as_ref().and_then(UserArg::login) {
+        Some(u) => api.user().get(u).await?,
         _ => api.user().get_current().await?,
     };
     emit::detail(
         rt,
         globals,
         Fields::Op("userGet"),
-        serde_json::to_value(&user).map_err(encode_failed)?,
+        support::to_value(&user)?,
         vec![
             ("login".to_owned(), user.login.clone()),
             ("name".to_owned(), user.full_name.clone()),
@@ -331,7 +317,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 
     let listing = Listing {
         fields: Fields::Op("userGet"),
-        value: serde_json::to_value(&users).map_err(encode_failed)?,
+        value: support::to_value(&users)?,
         count: users.len(),
         total: None,
         window,
@@ -355,14 +341,14 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 
 async fn ssh_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyListArgs) -> Result<()> {
     let window = support::Window::new(globals);
-    let keys: Vec<PublicKey> = match args.user.as_deref() {
+    let keys: Vec<PublicKey> = match args.user.as_ref().and_then(UserArg::login) {
         // Another user's keys are public information and need no token; your own come from
         // `/user/keys`, which also reports keys you have not made public.
-        Some(u) if u != ME => {
+        Some(u) => {
             let q = query::UserListKeysQuery::default();
             window.drain(api.user().list_keys(u, &q)).await?
         }
-        _ => {
+        None => {
             let q = query::UserCurrentListKeysQuery::default();
             window.drain(api.user().current_list_keys(&q)).await?
         }
@@ -370,7 +356,7 @@ async fn ssh_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyListA
 
     let listing = Listing {
         fields: Fields::Op("userCurrentListKeys"),
-        value: serde_json::to_value(&keys).map_err(encode_failed)?,
+        value: support::to_value(&keys)?,
         count: keys.len(),
         total: None,
         window,
@@ -398,7 +384,7 @@ async fn ssh_add(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyAddArg
             // Forgejo answers a token this route never accepts exactly as it answers a bad one. A
             // token that can still name its owner is a good one, so only then is a password asked
             // for; otherwise the refusal stands.
-            let Ok(username) = whom(api, None).await else { return Err(e) };
+            let Ok(username) = UserArg::Me.resolve(api).await else { return Err(e) };
             if args.file == "-" && !support::can_prompt(rt) {
                 return Err(support::usage(format!(
                     "this server needs {username}'s password to add an SSH key (a token is refused \
@@ -415,7 +401,7 @@ async fn ssh_add(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyAddArg
         rt,
         globals,
         Fields::Op("userCurrentListKeys"),
-        serde_json::to_value(&created).map_err(encode_failed)?,
+        support::to_value(&created)?,
         vec![
             ("id".to_owned(), created.id.to_string()),
             ("title".to_owned(), created.title.clone()),
@@ -475,7 +461,7 @@ fn ssh_key_body(material: &str, title: Option<&str>) -> Result<CreateKeyOption> 
 }
 
 async fn ssh_delete(rt: &Runtime, api: &Api, args: &KeyDeleteArgs) -> Result<()> {
-    support::confirm_runtime(rt, args.yes, &format!("delete SSH key {}", args.id))?;
+    support::confirm_runtime(rt, args.yes.given(), &format!("delete SSH key {}", args.id))?;
     api.user().current_delete_key(args.id).await?;
     support::note(rt.term(), &format!("deleted SSH key {}", args.id));
     Ok(())
@@ -485,12 +471,12 @@ async fn ssh_delete(rt: &Runtime, api: &Api, args: &KeyDeleteArgs) -> Result<()>
 
 async fn gpg_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyListArgs) -> Result<()> {
     let window = support::Window::new(globals);
-    let keys: Vec<GpgKey> = match args.user.as_deref() {
-        Some(u) if u != ME => {
+    let keys: Vec<GpgKey> = match args.user.as_ref().and_then(UserArg::login) {
+        Some(u) => {
             let q = query::UserListGpgKeysQuery::default();
             window.drain(api.user().list_gpg_keys(u, &q)).await?
         }
-        _ => {
+        None => {
             let q = query::UserCurrentListGpgKeysQuery::default();
             window.drain(api.user().current_list_gpg_keys(&q)).await?
         }
@@ -498,7 +484,7 @@ async fn gpg_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyListA
 
     let listing = Listing {
         fields: Fields::Op("userCurrentListGPGKeys"),
-        value: serde_json::to_value(&keys).map_err(encode_failed)?,
+        value: support::to_value(&keys)?,
         count: keys.len(),
         total: None,
         window,
@@ -544,7 +530,7 @@ async fn gpg_add(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &GpgAddArg
         rt,
         globals,
         Fields::Op("userCurrentListGPGKeys"),
-        serde_json::to_value(&created).map_err(encode_failed)?,
+        support::to_value(&created)?,
         vec![
             ("id".to_owned(), created.id.to_string()),
             ("key id".to_owned(), created.key_id.clone()),
@@ -554,7 +540,7 @@ async fn gpg_add(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &GpgAddArg
 }
 
 async fn gpg_delete(rt: &Runtime, api: &Api, args: &KeyDeleteArgs) -> Result<()> {
-    support::confirm_runtime(rt, args.yes, &format!("delete GPG key {}", args.id))?;
+    support::confirm_runtime(rt, args.yes.given(), &format!("delete GPG key {}", args.id))?;
     api.user().current_delete_gpg_key(args.id).await?;
     support::note(rt.term(), &format!("deleted GPG key {}", args.id));
     Ok(())
@@ -568,7 +554,7 @@ async fn token_list(
     api: &Api,
     args: &TokenListArgs,
 ) -> Result<()> {
-    let username = whom(api, args.username.as_deref()).await?;
+    let username = UserArg::resolve_or_me(args.username.as_ref(), api).await?;
     let window = support::Window::new(globals);
     let q = query::UserGetTokensQuery::default();
 
@@ -591,7 +577,7 @@ async fn token_list(
 
     let listing = Listing {
         fields: Fields::Op("userGetTokens"),
-        value: serde_json::to_value(&tokens).map_err(encode_failed)?,
+        value: support::to_value(&tokens)?,
         count: tokens.len(),
         total: None,
         window,
@@ -620,13 +606,15 @@ async fn token_create(
     args: &TokenCreateArgs,
 ) -> Result<()> {
     // Ask who we are *before* prompting for a password, so the prompt can name the account.
-    let username = match args.username.as_deref() {
+    // `@me`, like leaving --username out, is resolved with the token; creating one is how you
+    // get a working token, so there may be none, and the password prompt needs the account.
+    let username = match args.username.as_ref().and_then(UserArg::login) {
         Some(u) => u.to_owned(),
-        None => whom(api, None).await.map_err(|e| {
+        None => UserArg::Me.resolve(api).await.map_err(|e| {
             if needs_basic_auth(&e) || matches!(e.kind(), ErrorKind::NotAuthenticated { .. }) {
                 support::usage(
                     "creating a token needs the account's name, and there is no working token to \
-                     ask the server with; pass --username <user>"
+                     ask the server who @me is; pass --username <user>"
                         .to_owned(),
                 )
             } else {
@@ -658,7 +646,7 @@ async fn token_create(
         rt,
         globals,
         Fields::Op("userCreateToken"),
-        serde_json::to_value(&created).map_err(encode_failed)?,
+        support::to_value(&created)?,
         vec![
             ("name".to_owned(), created.name.clone()),
             ("id".to_owned(), created.id.to_string()),
@@ -674,10 +662,10 @@ async fn token_delete(
     api: &Api,
     args: &TokenDeleteArgs,
 ) -> Result<()> {
-    let username = whom(api, args.username.as_deref()).await?;
+    let username = UserArg::resolve_or_me(args.username.as_ref(), api).await?;
     support::confirm_runtime(
         rt,
-        args.yes,
+        args.yes.given(),
         &format!("delete the token {} from {}'s account", args.token, username),
     )?;
     // Same fallback as `list`: the route may or may not accept a token depending on the instance.
@@ -767,12 +755,13 @@ fn read_password(rt: &Runtime, username: &str) -> Result<String> {
 // ------------------------------------------------------------------- follow / star / watch
 
 async fn follow(rt: &Runtime, api: &Api, args: &UserArgs, add: bool) -> Result<()> {
+    let user = args.user.resolve(api).await?;
     if add {
-        api.user().current_put_follow(&args.user).await?;
-        support::note(rt.term(), &format!("following {}", args.user));
+        api.user().current_put_follow(&user).await?;
+        support::note(rt.term(), &format!("following {user}"));
     } else {
-        api.user().current_delete_follow(&args.user).await?;
-        support::note(rt.term(), &format!("no longer following {}", args.user));
+        api.user().current_delete_follow(&user).await?;
+        support::note(rt.term(), &format!("no longer following {user}"));
     }
     Ok(())
 }
@@ -784,7 +773,7 @@ async fn star(
     args: &RepoArgs,
     add: bool,
 ) -> Result<()> {
-    let slug = target_repo(rt, globals, args)?;
+    let slug = target_repo(rt, globals, api, args).await?;
     if add {
         api.user().current_put_star(&slug.owner, &slug.name).await?;
         support::note(rt.term(), &format!("starred {slug}"));
@@ -797,12 +786,12 @@ async fn star(
 
 async fn stars(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &StarsArgs) -> Result<()> {
     let window = support::Window::new(globals);
-    let repos: Vec<Repository> = match args.user.as_deref() {
-        Some(u) if u != ME => {
+    let repos: Vec<Repository> = match args.user.as_ref().and_then(UserArg::login) {
+        Some(u) => {
             let q = query::UserListStarredQuery::default();
             window.drain(api.user().list_starred(u, &q)).await?
         }
-        _ => {
+        None => {
             let q = query::UserCurrentListStarredQuery::default();
             window.drain(api.user().current_list_starred(&q)).await?
         }
@@ -810,7 +799,7 @@ async fn stars(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &StarsArgs) 
 
     let listing = Listing {
         fields: Fields::Op("userCurrentListStarred"),
-        value: serde_json::to_value(&repos).map_err(encode_failed)?,
+        value: support::to_value(&repos)?,
         count: repos.len(),
         total: None,
         window,
@@ -836,7 +825,7 @@ async fn watch(
     args: &RepoArgs,
     add: bool,
 ) -> Result<()> {
-    let slug = target_repo(rt, globals, args)?;
+    let slug = target_repo(rt, globals, api, args).await?;
     if add {
         let info = api.user().current_put_subscription(&slug.owner, &slug.name).await?;
         support::note(
@@ -858,9 +847,14 @@ async fn watch(
 }
 
 /// The repository a star/watch acts on: the argument, then `-R`, then the checkout.
-fn target_repo(rt: &Runtime, globals: &GlobalOpts, args: &RepoArgs) -> Result<RepoSlug> {
+async fn target_repo(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &RepoArgs,
+) -> Result<RepoSlug> {
     match &args.repo {
-        Some(r) => rt.slug_here(r),
+        Some(r) => r.complete(rt.host(), api, DefaultOwner::Me).await,
         None => Ok(rt.repo(globals)?.slug.clone()),
     }
 }
@@ -882,10 +876,6 @@ fn read_key(path: &str) -> Result<String> {
         return Ok(buf);
     }
     std::fs::read_to_string(path).map_err(|e| support::usage(format!("{path}: {e}")))
-}
-
-fn encode_failed(e: serde_json::Error) -> Error {
-    Error::new(ErrorKind::Usage(format!("could not serialise the response: {e}")))
 }
 
 #[cfg(test)]
@@ -918,38 +908,10 @@ mod tests {
         testing::clear();
         crate::session::begin(&GlobalOpts::default());
     }
+    use forgejo_core::http::FakeTransport;
     use forgejo_core::http::transport::Canned;
-    use forgejo_core::http::{Auth as HttpAuth, Client as HttpClient, FakeTransport};
     use forgejo_core::types::ids::KeyId;
     use std::sync::Arc;
-
-    fn api_for(fake: Arc<FakeTransport>) -> Api {
-        Api::new(
-            HttpClient::builder("https://git.example.org", HttpAuth::token("t"))
-                .transport(fake)
-                .retry(RetryPolicy { max: 1, ..RetryPolicy::default() })
-                .probe_404(false)
-                .build()
-                .expect("a well-formed base URL"),
-        )
-    }
-
-    /// `@me` and an absent user both mean the authenticated user, and a named user costs no extra
-    /// request. Bug this prevents: `fjo user view @me` looking up a user literally called `@me`.
-    #[tokio::test]
-    async fn at_me_resolves_to_the_authenticated_user() {
-        let fake = Arc::new(FakeTransport::new().on(
-            "GET".parse().unwrap(),
-            "/api/v1/user",
-            Canned::json(200, r#"{"login":"ada"}"#),
-        ));
-        let api = api_for(fake.clone());
-        assert_eq!(whom(&api, Some(ME)).await.unwrap(), "ada");
-        assert_eq!(whom(&api, None).await.unwrap(), "ada");
-        assert_eq!(whom(&api, Some("grace")).await.unwrap(), "grace");
-        // Two lookups for `@me`/None, none for a named user.
-        assert_eq!(fake.call_count(), 2);
-    }
 
     /// Bug this prevents — and the reason this check is worth the lines: pointing `ssh-key add` at
     /// `~/.ssh/id_ed25519` instead of `id_ed25519.pub` and uploading a **private** key.
@@ -997,9 +959,10 @@ mod tests {
         })));
         // A missing user, or a rate limit, is not something a password fixes.
         assert!(!needs_basic_auth(&Error::new(ErrorKind::ResourceNotFound {
-            kind: "token",
+            kind: forgejo_core::error::Resource::Token,
             id: "ci".to_owned(),
             slug: None,
+            org: None,
             // Discovered locally: there was no server reply to quote.
             server_message: None,
         })));

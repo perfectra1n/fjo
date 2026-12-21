@@ -369,7 +369,7 @@ fn flavour_note(name: &str) -> Option<String> {
 
 /// The first line of a rendered error, for a one-line note.
 fn headline(e: &Error) -> String {
-    forgejo_core::error::render::headline(e.kind())
+    forgejo_core::error::render::error_headline(e)
 }
 
 /// `/nodeinfo` missing means this is almost certainly not a Forgejo or Gitea instance.
@@ -377,22 +377,21 @@ fn headline(e: &Error) -> String {
 /// The default 404 message talks about resources and tokens, neither of which is the issue when
 /// the whole discovery document is absent. Naming the likely cause — wrong URL, or a plain web
 /// server — is the difference between one more command and half an hour.
+///
+/// Each explanation is a hint: the error keeps its kind, so a missing route still exits 5 and a
+/// refused credential 4.
 fn explain(e: Error) -> Error {
     match &*e.kind {
-        ErrorKind::RouteNotFound { .. } | ErrorKind::ResourceNotFound { .. } => {
-            Error::new(ErrorKind::Usage(
-                "/api/v1/nodeinfo was not found. This may not be a Forgejo or Gitea server, or the URL may be wrong. Check the browser address, including any subpath such as https://example.org/forgejo."
-                    .to_owned(),
-            ))
-        }
-        ErrorKind::NotAuthenticated { .. } | ErrorKind::TokenRejected { .. } => {
-            Error::new(ErrorKind::Usage(
-                "this instance requires a credential even for its public metadata, which means \
-                 REQUIRE_SIGNIN_VIEW is on. Run `fjo auth login` first, or pass a token in \
-                 $FORGEJO_TOKEN."
-                    .to_owned(),
-            ))
-        }
+        ErrorKind::RouteNotFound { .. } | ErrorKind::ResourceNotFound { .. } => e.with_hint(
+            "/api/v1/nodeinfo was not found. This may not be a Forgejo or Gitea server, or \
+             the URL may be wrong. Check the browser address, including any subpath such as \
+             https://example.org/forgejo.",
+        ),
+        ErrorKind::NotAuthenticated { .. } | ErrorKind::TokenRejected { .. } => e.with_hint(
+            "this instance requires a credential even for its public metadata, which means \
+             REQUIRE_SIGNIN_VIEW is on. Run `fjo auth login` first, or pass a token in \
+             $FORGEJO_TOKEN.",
+        ),
         _ => e,
     }
 }
@@ -645,7 +644,10 @@ mod tests {
             path: "/nodeinfo".to_owned(),
             instance: None,
         }));
-        let msg = e.to_string();
+        // Still a not-found, exit 5: the explanation is a note, not a different error.
+        assert_eq!(e.exit_code(), 5);
+        let msg =
+            forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
         assert!(msg.contains("not be a Forgejo or Gitea"), "{msg}");
         assert!(msg.contains("subpath"), "{msg}");
     }
@@ -656,7 +658,11 @@ mod tests {
     fn a_401_on_public_metadata_names_require_signin_view() {
         let e =
             explain(Error::new(ErrorKind::NotAuthenticated { host: "git.example.org".to_owned() }));
-        assert!(e.to_string().contains("REQUIRE_SIGNIN_VIEW"), "{e}");
+        // Still an authentication failure, exit 4.
+        assert_eq!(e.exit_code(), 4);
+        let msg =
+            forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
+        assert!(msg.contains("REQUIRE_SIGNIN_VIEW"), "{msg}");
     }
 
     /// The command's whole premise, asserted on the help text: it needs no credential, and it

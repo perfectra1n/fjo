@@ -20,6 +20,7 @@ use forgejo_core::http::TlsPolicy;
 use forgejo_core::web::{LoginStep, WebClient, WebCredential, login, session};
 
 use crate::cmd::auth::common::{Setup, warn};
+use crate::cmd::support::usage;
 
 pub struct Ctx<'a> {
     pub key: HostKey,
@@ -78,10 +79,10 @@ async fn sign_in(client: &WebClient, user: &str, ctx: &Ctx<'_>) -> Result<WebCre
                     None,
                 )?,
                 None => {
-                    return Err(Error::new(ErrorKind::Usage(
+                    return Err(usage(
                         "this account needs a two-factor code: pass it with --otp <CODE>"
                             .to_owned(),
-                    )));
+                    ));
                 }
             };
             match login::totp(client, user, code.trim(), &state, now).await? {
@@ -102,12 +103,12 @@ fn ask_user(ctx: &Ctx<'_>) -> Result<String> {
         return Ok(named.to_owned());
     }
     if !ctx.interactive {
-        return Err(Error::new(ErrorKind::Usage(
+        return Err(usage(
             "no username to sign in as: pass --login <USER>, or run this on a terminal. In CI, \
              prefer setting FJO_WEB_SESSION from a session exported with \
              `fjo auth export --web`."
                 .to_owned(),
-        )));
+        ));
     }
     crate::cmd::support::interact::ask(
         crate::cmd::support::interact::Needed::Flag("--login"),
@@ -133,7 +134,7 @@ pub(crate) fn store(setup: &mut Setup, key: &HostKey, cred: &WebCredential) -> R
     let doc = cred.to_json()?;
     creds.store_in(&mut setup.hosts, key, &cred.user, Slot::Web, &doc, Vec::new(), None)?;
     for kind in creds.take_warnings() {
-        warn(&kind);
+        warn(&forgejo_core::Error::new(kind));
     }
     setup.hosts.save_if_dirty()
 }

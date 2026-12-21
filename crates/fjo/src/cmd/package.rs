@@ -34,10 +34,11 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::{Error, ErrorKind, Resource, Result};
 use forgejo_model::Package;
 
-use crate::cmd::support::Window;
+use crate::args::{PackageType, UserArg, YesArg, open_enum};
+use crate::cmd::support::{Window, usage};
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -45,35 +46,6 @@ use crate::runtime::Runtime;
 
 const PACKAGE_FIELDS: Fields = Fields::Generated(forgejo_client::fields::FIELDS_PACKAGE);
 const FILE_FIELDS: Fields = Fields::Generated(forgejo_client::fields::FIELDS_PACKAGE_FILE);
-
-/// The registry types Forgejo 16 implements, for `--type`'s help and for a typo warning.
-///
-/// Not used to reject a value: the list grows with each release and refusing a type a newer
-/// instance supports would make `fjo` the reason a working registry is unreachable.
-const TYPES: &[&str] = &[
-    "alpine",
-    "arch",
-    "cargo",
-    "chef",
-    "composer",
-    "conan",
-    "conda",
-    "container",
-    "cran",
-    "debian",
-    "generic",
-    "go",
-    "helm",
-    "maven",
-    "npm",
-    "nuget",
-    "pub",
-    "pypi",
-    "rpm",
-    "rubygems",
-    "swift",
-    "vagrant",
-];
 
 const LONG_ABOUT: &str = "\
 Manage package versions.
@@ -128,11 +100,11 @@ checkout. The selected owner is reported on stderr.
 pub struct ListArgs {
     /// User or organization; inferred from the repository, or you, when omitted
     #[arg(value_name = "OWNER")]
-    pub owner: Option<String>,
+    pub owner: Option<UserArg>,
 
     /// Only this registry type: cargo, npm, container, generic, …
-    #[arg(long, value_name = "TYPE")]
-    pub r#type: Option<String>,
+    #[arg(long, value_name = "TYPE", value_parser = open_enum::<PackageType>(), hide_possible_values = true)]
+    pub r#type: Option<PackageType>,
 
     /// Only packages whose name contains this
     #[arg(long, value_name = "TEXT")]
@@ -160,11 +132,11 @@ pub struct SelectArgs {
 
     /// User or organization; inferred as for `list`
     #[arg(long, value_name = "OWNER")]
-    pub owner: Option<String>,
+    pub owner: Option<UserArg>,
 
     /// Registry type; inferred when unambiguous
-    #[arg(long, value_name = "TYPE")]
-    pub r#type: Option<String>,
+    #[arg(long, value_name = "TYPE", value_parser = open_enum::<PackageType>(), hide_possible_values = true)]
+    pub r#type: Option<PackageType>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -184,15 +156,14 @@ pub struct DeleteArgs {
 
     /// User or organization; inferred as for `list`
     #[arg(long, value_name = "OWNER")]
-    pub owner: Option<String>,
+    pub owner: Option<UserArg>,
 
     /// Registry type; inferred when unambiguous
-    #[arg(long, value_name = "TYPE")]
-    pub r#type: Option<String>,
+    #[arg(long, value_name = "TYPE", value_parser = open_enum::<PackageType>(), hide_possible_values = true)]
+    pub r#type: Option<PackageType>,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 impl Cmd {
@@ -226,25 +197,23 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 // -------------------------------------------------------------------------------------- list
 
 async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) -> Result<()> {
-    let owner = owner_for(rt, api, globals, args.owner.as_deref()).await?;
+    let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     if let Some(t) = &args.r#type {
         warn_unknown_type(rt, t);
     }
     let window = Window::new(globals);
     // `--linked` is applied here, so the window has to come after it.
     let scan = if args.linked { Window::ALL } else { window };
-    let mut packages = fetch(api, scan, &owner, args.r#type.as_deref(), args.name.as_deref())
+    let kind = args.r#type.as_ref().map(PackageType::as_str);
+    let mut packages = fetch(api, scan, &owner, kind, args.name.as_deref())
         .await
         .map_err(|e| explain(e, &owner))?;
 
     if args.linked {
         // The API has no "linked to this repository" filter, so it is applied here. Named
         // `--linked` rather than `--repo` because `-R/--repo` is a global with a different job.
-        let slug = rt.repo(globals)?.slug.clone();
-        let full = slug.to_string();
-        packages.retain(|p| {
-            p.repository.as_ref().is_some_and(|r| r.full_name.eq_ignore_ascii_case(&full))
-        });
+        let slug = &rt.repo(globals)?.slug;
+        packages.retain(|p| p.repository.as_ref().is_some_and(|r| slug.is_full_name(&r.full_name)));
         window.apply_vec(&mut packages);
     }
 
@@ -306,9 +275,15 @@ fn nothing(owner: &str, args: &ListArgs) -> String {
 // ---------------------------------------------------------------------------- view / files
 
 async fn view(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &SelectArgs) -> Result<()> {
-    let owner = owner_for(rt, api, globals, args.owner.as_deref()).await?;
-    let found =
-        resolve(api, &owner, &args.name, args.version.as_deref(), args.r#type.as_deref()).await?;
+    let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
+    let found = resolve(
+        api,
+        &owner,
+        &args.name,
+        args.version.as_deref(),
+        args.r#type.as_ref().map(PackageType::as_str),
+    )
+    .await?;
 
     if let Some(m) = Machine::compile(globals, PACKAGE_FIELDS)? {
         return m.write(globals, rt.term(), porcelain::json_of(&found)?);
@@ -359,9 +334,15 @@ pub(crate) fn render_view(term: &Term, p: &Package) -> String {
 }
 
 async fn files(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &SelectArgs) -> Result<()> {
-    let owner = owner_for(rt, api, globals, args.owner.as_deref()).await?;
-    let found =
-        resolve(api, &owner, &args.name, args.version.as_deref(), args.r#type.as_deref()).await?;
+    let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
+    let found = resolve(
+        api,
+        &owner,
+        &args.name,
+        args.version.as_deref(),
+        args.r#type.as_ref().map(PackageType::as_str),
+    )
+    .await?;
     let mut files = api
         .package()
         .list_package_files(&owner, &found.r#type, &found.name, &found.version)
@@ -418,9 +399,15 @@ pub(crate) fn render_files(term: &Term, files: &[forgejo_model::PackageFile]) ->
 // ------------------------------------------------------------------------------------ delete
 
 async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
-    let owner = owner_for(rt, api, globals, args.owner.as_deref()).await?;
-    let found =
-        resolve(api, &owner, &args.name, args.version.as_deref(), args.r#type.as_deref()).await?;
+    let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
+    let found = resolve(
+        api,
+        &owner,
+        &args.name,
+        args.version.as_deref(),
+        args.r#type.as_ref().map(PackageType::as_str),
+    )
+    .await?;
     porcelain::confirm(
         rt,
         &format!(
@@ -428,7 +415,7 @@ async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs
              number again.",
             found.name, found.version, found.r#type
         ),
-        args.yes,
+        args.yes.given(),
     )?;
     api.package()
         .delete_package(&owner, &found.r#type, &found.name, &found.version)
@@ -450,10 +437,10 @@ async fn owner_for(
     rt: &Runtime,
     api: &Api,
     globals: &GlobalOpts,
-    explicit: Option<&str>,
+    explicit: Option<&UserArg>,
 ) -> Result<String> {
     if let Some(o) = explicit {
-        return porcelain::resolve_user(rt, o).await;
+        return o.resolve(api).await;
     }
     if let Ok(ctx) = rt.repo(globals) {
         let owner = ctx.slug.owner.clone();
@@ -527,9 +514,10 @@ async fn resolve(
     match candidates.len() {
         0 => Err(explain_missing(
             Error::new(ErrorKind::ResourceNotFound {
-                kind: "package",
+                kind: Resource::Package,
                 id: name.to_owned(),
                 slug: None,
+                org: None,
                 // Discovered locally: there was no server reply to quote.
                 server_message: None,
             }),
@@ -560,11 +548,11 @@ fn ambiguous(name: &str, candidates: &[Package]) -> Error {
     if candidates.len() > 20 {
         lines.push_str(&format!("\n  … and {} more", candidates.len() - 20));
     }
-    Error::new(ErrorKind::Usage(format!(
+    usage(format!(
         "{name:?} matches {} package versions, so it is not clear which one you mean. Name the \
          version (and --type if the name exists in more than one registry):{lines}",
         candidates.len()
-    )))
+    ))
 }
 
 fn explain_missing(
@@ -574,47 +562,44 @@ fn explain_missing(
     version: Option<&str>,
     r#type: Option<&str>,
 ) -> Error {
-    match &*e.kind {
-        ErrorKind::ResourceNotFound { .. } | ErrorKind::RouteNotFound { .. } => {
-            let what = match (version, r#type) {
-                (Some(v), Some(t)) => format!("{name} {v} ({t})"),
-                (Some(v), None) => format!("{name} {v}"),
-                _ => name.to_owned(),
-            };
-            Error::new(ErrorKind::Usage(format!(
-                "{owner} has no package {what}. Check the user or organization name, then run `fjo package list {owner}`."
-            )))
-        }
-        _ => e,
+    if !e.is_not_found() {
+        return e;
     }
+    let what = match (version, r#type) {
+        (Some(v), Some(t)) => format!("{name} {v} ({t})"),
+        (Some(v), None) => format!("{name} {v}"),
+        _ => name.to_owned(),
+    };
+    e.with_hint(format!(
+        "{owner} has no package {what}. Check the user or organization name, then run `fjo package list {owner}`."
+    ))
 }
 
 fn explain(e: Error, owner: &str) -> Error {
     match &*e.kind {
-        ErrorKind::RouteNotFound { .. } => Error::new(ErrorKind::Usage(
+        ErrorKind::RouteNotFound { .. } => e.with_hint(
             "this instance did not answer the package endpoint; the registry can be switched off \
              with [packages] ENABLED = false in app.ini. `fjo nodeinfo` shows what the instance \
-             is running."
-                .to_owned(),
-        )),
-        ErrorKind::ResourceNotFound { .. } => Error::new(ErrorKind::Usage(format!(
+             is running.",
+        ),
+        ErrorKind::ResourceNotFound { .. } => e.with_hint(format!(
             "no such owner {owner:?}, or they have no package registry. Packages belong to a user \
              or an organization, never to a repository."
-        ))),
+        )),
         _ => e,
     }
 }
 
 /// Warn about a `--type` this build does not know, without refusing it.
-fn warn_unknown_type(rt: &Runtime, given: &str) {
-    let t = given.trim().to_ascii_lowercase();
-    if !TYPES.contains(&t.as_str()) {
+fn warn_unknown_type(rt: &Runtime, given: &PackageType) {
+    let given = given.as_str();
+    if !PackageType::from(given.trim().to_ascii_lowercase().as_str()).is_known() {
         porcelain::note(
             rt.term(),
             &format!(
                 "note: {given:?} is not a registry type this build knows; sending it anyway. \
                  Known: {}.",
-                TYPES.join(", ")
+                PackageType::KNOWN.join(", ")
             ),
         );
     }
@@ -791,14 +776,29 @@ mod tests {
         assert!(msg.contains("--type cargo"), "{msg}");
     }
 
+    /// A 404 the server answered, with the request it answered.
+    fn served_404(kind: ErrorKind) -> Error {
+        Error::new(kind).with_ctx(forgejo_core::error::RequestCtx {
+            host: Some("forge.test".to_owned()),
+            status: Some(404),
+            ..Default::default()
+        })
+    }
+
+    fn rendered(e: &Error) -> String {
+        forgejo_core::error::render::render(e, forgejo_core::error::render::Color::Never)
+    }
+
+    /// Bug this prevents: a missing package turning into a usage error (exit 2) that has lost
+    /// the request, so a script testing for "not found" (exit 5) takes the wrong branch.
     #[test]
     fn a_missing_package_says_where_packages_live() {
         let e = explain_missing(
-            Error::new(ErrorKind::ResourceNotFound {
-                kind: "package",
+            served_404(ErrorKind::ResourceNotFound {
+                kind: Resource::Package,
                 id: "x".to_owned(),
                 slug: None,
-                // Discovered locally: there was no server reply to quote.
+                org: None,
                 server_message: None,
             }),
             "acme",
@@ -806,9 +806,44 @@ mod tests {
             Some("1.0.0"),
             Some("cargo"),
         );
-        let msg = e.to_string();
+        assert_eq!(e.exit_code(), 5);
+        assert!(matches!(*e.kind, ErrorKind::ResourceNotFound { .. }), "{:?}", e.kind);
+        assert_eq!(e.ctx.status, Some(404));
+        let msg = rendered(&e);
         assert!(msg.contains("fjo package list acme"), "{msg}");
-        assert!(msg.contains("user or organization"), "{msg}");
+        assert!(msg.contains("organization name"), "{msg}");
+    }
+
+    /// The same bug, for the owner-wide listing: a missing owner and a disabled registry are both
+    /// still a not-found, and still name their likely cause.
+    #[test]
+    fn a_missing_owner_or_registry_stays_a_not_found() {
+        let owner = explain(
+            served_404(ErrorKind::ResourceNotFound {
+                kind: Resource::User,
+                id: "acme".to_owned(),
+                slug: None,
+                org: None,
+                server_message: None,
+            }),
+            "acme",
+        );
+        assert_eq!(owner.exit_code(), 5);
+        assert_eq!(owner.ctx.status, Some(404));
+        assert!(rendered(&owner).contains("never to a repository"), "{}", rendered(&owner));
+
+        let route = explain(
+            served_404(ErrorKind::RouteNotFound {
+                method: "GET".to_owned(),
+                path: "/packages/acme".to_owned(),
+                instance: None,
+            }),
+            "acme",
+        );
+        assert_eq!(route.exit_code(), 5);
+        assert!(matches!(*route.kind, ErrorKind::RouteNotFound { .. }), "{:?}", route.kind);
+        assert_eq!(route.ctx.host.as_deref(), Some("forge.test"));
+        assert!(rendered(&route).contains("[packages] ENABLED"), "{}", rendered(&route));
     }
 
     #[test]
@@ -817,20 +852,5 @@ mod tests {
         assert_eq!(shell_word("v1.0.0-rc.1+build"), "v1.0.0-rc.1+build");
         assert_eq!(shell_word("1.0 beta"), "'1.0 beta'");
         assert_eq!(shell_word(""), "''");
-    }
-
-    /// The 22 types in Forgejo 16 (plus `arch`, added in 12), so `--type` help and the typo
-    /// warning stay truthful. `container` is the one people reach for first and the one most
-    /// often typed as `docker`.
-    #[test]
-    fn the_known_types_cover_what_forgejo_implements() {
-        assert!(TYPES.contains(&"container"));
-        assert!(TYPES.contains(&"cargo"));
-        assert!(TYPES.contains(&"generic"));
-        assert!(!TYPES.contains(&"docker"), "the registry type is `container`, not `docker`");
-        // Sorted, so the warning's list reads predictably.
-        let mut sorted = TYPES.to_vec();
-        sorted.sort_unstable();
-        assert_eq!(sorted, TYPES);
     }
 }

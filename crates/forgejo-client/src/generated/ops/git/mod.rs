@@ -30,9 +30,9 @@ impl<'a> Git<'a> {
     ) -> Result<forgejo_model::AnnotatedTag> {
         let req = Request::get(format!(
             "/repos/{}/{}/git/tags/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(sha)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(sha)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -43,9 +43,9 @@ impl<'a> Git<'a> {
     pub async fn blob(&self, owner: &str, repo: &str, sha: &str) -> Result<forgejo_model::GitBlob> {
         let req = Request::get(format!(
             "/repos/{}/{}/git/blobs/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(sha)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(sha)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -60,8 +60,12 @@ impl<'a> Git<'a> {
         query: &crate::query::GetBlobsQuery,
     ) -> Result<Vec<forgejo_model::GitBlob>> {
         let req = query.apply(
-            Request::get(format!("/repos/{}/{}/git/blobs", encode::seg(owner), encode::seg(repo)))
-                .scope("read:repository"),
+            Request::get(format!(
+                "/repos/{}/{}/git/blobs",
+                encode::seg(owner)?,
+                encode::seg(repo)?
+            ))
+            .scope("read:repository"),
         );
         Ok(self.client.json::<Option<Vec<forgejo_model::GitBlob>>>(req).await?.unwrap_or_default())
     }
@@ -78,9 +82,9 @@ impl<'a> Git<'a> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/git/trees/{}",
-                encode::seg(owner),
-                encode::seg(repo),
-                encode::seg(sha)
+                encode::seg(owner)?,
+                encode::seg(repo)?,
+                encode::seg(sha)?
             ))
             .scope("read:repository"),
         );

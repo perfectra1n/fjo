@@ -27,11 +27,42 @@
 //!   back. A formatter whose output its own parser rejects is a trap for anyone scripting
 //!   `fjo times list --json time` into `fjo times add`.
 
-use forgejo_core::error::{Error, ErrorKind, Result};
+use std::str::FromStr;
+
+use forgejo_core::error::usage;
+use forgejo_core::error::{Error, Result};
+
+use super::Refusal;
 
 /// One second, in nanoseconds — the unit everything below is accumulated in, so that `1.5h` and
 /// `500ms` are both exact before the final rounding.
 const NANOS_PER_SEC: i128 = 1_000_000_000;
+
+/// Why a duration too long for any arithmetic is refused.
+const TOO_LONG: &str = "that is longer than the API can represent";
+
+/// A length of tracked work: a Go-style duration of at least one whole second.
+///
+/// The positional of `fjo times add`, parsed by [`parse_seconds`]'s rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkDuration {
+    seconds: i64,
+}
+
+impl WorkDuration {
+    /// The duration in whole seconds, as the API records it.
+    pub fn seconds(self) -> i64 {
+        self.seconds
+    }
+}
+
+impl FromStr for WorkDuration {
+    type Err = Refusal;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Refusal> {
+        Ok(Self { seconds: parse_seconds(s)? })
+    }
+}
 
 /// Parse a Go-style duration into whole seconds.
 ///
@@ -42,14 +73,15 @@ pub fn parse_seconds(input: &str) -> Result<i64> {
     if nanos == 0 {
         return Err(bad(input, "a duration of zero would record nothing"));
     }
-    let secs = (nanos + NANOS_PER_SEC / 2) / NANOS_PER_SEC;
+    let secs =
+        nanos.checked_add(NANOS_PER_SEC / 2).ok_or_else(|| bad(input, TOO_LONG))? / NANOS_PER_SEC;
     if secs == 0 {
         return Err(bad(
             input,
             "Forgejo records tracked time in whole seconds, and this rounds to zero",
         ));
     }
-    i64::try_from(secs).map_err(|_| bad(input, "that is longer than the API can represent"))
+    i64::try_from(secs).map_err(|_| bad(input, TOO_LONG))
 }
 
 /// Parse a Go-style duration into nanoseconds.
@@ -115,8 +147,10 @@ pub fn parse_nanos(input: &str) -> Result<i128> {
         rest = &rest[unit_len..];
 
         // Multiply in f64 and round *per component*, so `1.5h` is exactly 5_400s rather than
-        // 5_399.999…; the accumulator stays integral.
-        total += (number * nanos_per_unit as f64).round() as i128;
+        // 5_399.999…; the accumulator stays integral. The cast saturates, and the sum is
+        // checked, so a run of nines is refused rather than a panic.
+        let nanos = (number * nanos_per_unit as f64).round() as i128;
+        total = total.checked_add(nanos).ok_or_else(|| bad(input, TOO_LONG))?;
         components += 1;
     }
 
@@ -185,14 +219,40 @@ fn first_word(s: &str) -> &str {
 }
 
 fn bad(input: &str, why: &str) -> Error {
-    Error::new(ErrorKind::Usage(format!(
+    usage(format!(
         "invalid duration {input:?}: {why}. Use units, such as 1h25m, 90m, 2h, 45s, 1.5h, or 3d. Spaces between parts are allowed."
-    )))
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_work_duration_is_whole_seconds_and_refuses_what_parse_seconds_refuses() {
+        assert_eq!("1h25m".parse::<WorkDuration>().unwrap().seconds(), 5_100);
+        let e = forgejo_core::Error::from("90".parse::<WorkDuration>().unwrap_err());
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("write 90m for minutes"), "{e}");
+    }
+
+    /// Bug this prevents: a duration too long to add up panicking on the overflow instead of
+    /// being refused as a usage error.
+    #[test]
+    fn a_duration_too_long_to_count_is_refused_not_a_panic() {
+        let nines = "9".repeat(400);
+        for input in [
+            format!("{nines}w{nines}w"),
+            format!("{nines}w 1s"),
+            format!("{nines}ns"),
+            "170141183460469231731687303715884105727ns".to_owned(),
+            "9223372036854775808s".to_owned(),
+        ] {
+            let e = parse_seconds(&input).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{input}: {e}");
+        }
+        assert_eq!(parse_seconds("1000000000w").unwrap(), 604_800_000_000_000);
+    }
 
     #[test]
     fn the_shapes_people_actually_type_all_parse() {

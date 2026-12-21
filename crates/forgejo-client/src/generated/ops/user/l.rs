@@ -23,11 +23,9 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserListActionsSecretsQuery,
     ) -> ItemStream<forgejo_model::Secret> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/user/actions/secrets").scope("read:user")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/user/actions/secrets").scope("read:user")))
+        })
     }
     /// List actions secrets of the current user
     ///
@@ -63,14 +61,12 @@ impl super::User<'_> {
         username: &str,
         query: &crate::query::UserListActivityFeedsQuery,
     ) -> ItemStream<forgejo_model::Activity> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/users/{}/activities/feeds", encode::seg(username)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/users/{}/activities/feeds", encode::seg(username)?))
                     .scope("read:user"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List a user's activity feeds
     ///
@@ -87,7 +83,7 @@ impl super::User<'_> {
     ) -> Result<(Vec<forgejo_model::Activity>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/users/{}/activities/feeds", encode::seg(username)))
+                Request::get(format!("/users/{}/activities/feeds", encode::seg(username)?))
                     .scope("read:user"),
             ),
             paging,
@@ -109,11 +105,9 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserListBlockedUsersQuery,
     ) -> ItemStream<forgejo_model::BlockedUser> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/user/list_blocked").scope("read:user")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/user/list_blocked").scope("read:user")))
+        })
     }
     /// List the authenticated user's blocked users
     ///
@@ -156,14 +150,12 @@ impl super::User<'_> {
         username: &str,
         query: &crate::query::UserListFollowersQuery,
     ) -> ItemStream<forgejo_model::User> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/users/{}/followers", encode::seg(username)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/users/{}/followers", encode::seg(username)?))
                     .scope("read:user"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List the given user's followers
     ///
@@ -180,7 +172,7 @@ impl super::User<'_> {
     ) -> Result<(Vec<forgejo_model::User>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/users/{}/followers", encode::seg(username)))
+                Request::get(format!("/users/{}/followers", encode::seg(username)?))
                     .scope("read:user"),
             ),
             paging,
@@ -203,14 +195,12 @@ impl super::User<'_> {
         username: &str,
         query: &crate::query::UserListFollowingQuery,
     ) -> ItemStream<forgejo_model::User> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/users/{}/following", encode::seg(username)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/users/{}/following", encode::seg(username)?))
                     .scope("read:user"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List the users that the given user is following
     ///
@@ -227,7 +217,7 @@ impl super::User<'_> {
     ) -> Result<(Vec<forgejo_model::User>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/users/{}/following", encode::seg(username)))
+                Request::get(format!("/users/{}/following", encode::seg(username)?))
                     .scope("read:user"),
             ),
             paging,
@@ -250,14 +240,12 @@ impl super::User<'_> {
         username: &str,
         query: &crate::query::UserListGpgKeysQuery,
     ) -> ItemStream<forgejo_model::GpgKey> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/users/{}/gpg_keys", encode::seg(username)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/users/{}/gpg_keys", encode::seg(username)?))
                     .scope("read:user"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List the given user's GPG keys
     ///
@@ -274,7 +262,7 @@ impl super::User<'_> {
     ) -> Result<(Vec<forgejo_model::GpgKey>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/users/{}/gpg_keys", encode::seg(username)))
+                Request::get(format!("/users/{}/gpg_keys", encode::seg(username)?))
                     .scope("read:user"),
             ),
             paging,
@@ -296,11 +284,9 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserListHooksQuery,
     ) -> ItemStream<forgejo_model::Hook> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/user/hooks").scope("read:user")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/user/hooks").scope("read:user")))
+        })
     }
     /// List the authenticated user's webhooks
     ///
@@ -336,13 +322,11 @@ impl super::User<'_> {
         username: &str,
         query: &crate::query::UserListKeysQuery,
     ) -> ItemStream<forgejo_model::PublicKey> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/users/{}/keys", encode::seg(username))).scope("read:user"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/users/{}/keys", encode::seg(username)?)).scope("read:user"),
+            ))
+        })
     }
     /// List the given user's public keys
     ///
@@ -359,7 +343,7 @@ impl super::User<'_> {
     ) -> Result<(Vec<forgejo_model::PublicKey>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/users/{}/keys", encode::seg(username))).scope("read:user"),
+                Request::get(format!("/users/{}/keys", encode::seg(username)?)).scope("read:user"),
             ),
             paging,
         );
@@ -380,11 +364,9 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserGetOAuth2ApplicationsQuery,
     ) -> ItemStream<forgejo_model::OAuth2Application> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/user/applications/oauth2").scope("read:user")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/user/applications/oauth2").scope("read:user")))
+        })
     }
     /// List the authenticated user's oauth2 applications
     ///
@@ -419,11 +401,9 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserListQuotaArtifactsQuery,
     ) -> ItemStream<forgejo_model::QuotaUsedArtifact> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/user/quota/artifacts").scope("read:user")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/user/quota/artifacts").scope("read:user")))
+        })
     }
     /// List the artifacts affecting the authenticated user's quota
     ///
@@ -458,11 +438,9 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserListQuotaAttachmentsQuery,
     ) -> ItemStream<forgejo_model::QuotaUsedAttachment> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/user/quota/attachments").scope("read:user")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/user/quota/attachments").scope("read:user")))
+        })
     }
     /// List the attachments affecting the authenticated user's quota
     ///
@@ -497,11 +475,9 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserListQuotaPackagesQuery,
     ) -> ItemStream<forgejo_model::QuotaUsedPackage> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/user/quota/packages").scope("read:user")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/user/quota/packages").scope("read:user")))
+        })
     }
     /// List the packages affecting the authenticated user's quota
     ///
@@ -537,13 +513,11 @@ impl super::User<'_> {
         username: &str,
         query: &crate::query::UserListReposQuery,
     ) -> ItemStream<forgejo_model::Repository> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/users/{}/repos", encode::seg(username))).scope("read:user"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/users/{}/repos", encode::seg(username)?)).scope("read:user"),
+            ))
+        })
     }
     /// List the repos owned by the given user
     ///
@@ -560,7 +534,7 @@ impl super::User<'_> {
     ) -> Result<(Vec<forgejo_model::Repository>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/users/{}/repos", encode::seg(username))).scope("read:user"),
+                Request::get(format!("/users/{}/repos", encode::seg(username)?)).scope("read:user"),
             ),
             paging,
         );
@@ -582,14 +556,12 @@ impl super::User<'_> {
         username: &str,
         query: &crate::query::UserListStarredQuery,
     ) -> ItemStream<forgejo_model::Repository> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/users/{}/starred", encode::seg(username)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/users/{}/starred", encode::seg(username)?))
                     .scope("read:user"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// The repos that the given user has starred
     ///
@@ -606,7 +578,7 @@ impl super::User<'_> {
     ) -> Result<(Vec<forgejo_model::Repository>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/users/{}/starred", encode::seg(username)))
+                Request::get(format!("/users/{}/starred", encode::seg(username)?))
                     .scope("read:user"),
             ),
             paging,
@@ -629,14 +601,12 @@ impl super::User<'_> {
         username: &str,
         query: &crate::query::UserListSubscriptionsQuery,
     ) -> ItemStream<forgejo_model::Repository> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/users/{}/subscriptions", encode::seg(username)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/users/{}/subscriptions", encode::seg(username)?))
                     .scope("read:user"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List the repositories watched by a user
     ///
@@ -653,7 +623,7 @@ impl super::User<'_> {
     ) -> Result<(Vec<forgejo_model::Repository>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/users/{}/subscriptions", encode::seg(username)))
+                Request::get(format!("/users/{}/subscriptions", encode::seg(username)?))
                     .scope("read:user"),
             ),
             paging,
@@ -675,11 +645,9 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserListTeamsQuery,
     ) -> ItemStream<forgejo_model::Team> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/user/teams").scope("read:user")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/user/teams").scope("read:user")))
+        })
     }
     /// List all the teams a user belongs to
     ///

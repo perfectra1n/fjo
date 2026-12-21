@@ -11,6 +11,7 @@ use forgejo_client::Api;
 use forgejo_client::forgejo_model::{CreateOrgOption, Organization, VisibilityMode};
 use forgejo_core::error::Result;
 
+use crate::args::{UserArg, open_enum};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -36,15 +37,15 @@ pub struct Create {
 
     /// The account that will own it, and be its first administrator
     #[arg(long, value_name = "USERNAME")]
-    pub owner: String,
+    pub owner: UserArg,
 
     /// Display name
     #[arg(long, value_name = "NAME")]
     pub full_name: Option<String>,
 
     /// Who can see it: public, limited or private
-    #[arg(long, value_name = "MODE", default_value = "public")]
-    pub visibility: String,
+    #[arg(long, value_name = "MODE", default_value = "public", value_parser = open_enum::<VisibilityMode>(), hide_possible_values = true)]
+    pub visibility: VisibilityMode,
 
     /// Contact email shown on the profile
     #[arg(long, value_name = "EMAIL")]
@@ -107,11 +108,12 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
                 location: a.location.clone(),
                 repo_admin_change_team_access: Some(a.repo_admin_change_team_access),
                 username: a.name.clone(),
-                visibility: Some(VisibilityMode::from(a.visibility.as_str())),
+                visibility: Some(a.visibility.clone()),
                 website: a.website.clone(),
             };
-            let org = api.admin().create_org(&a.owner, &body).await?;
-            emit.done(&format!("created organization {}, owned by {}", name_of(&org), a.owner));
+            let owner = a.owner.resolve(api).await?;
+            let org = api.admin().create_org(&owner, &body).await?;
+            emit.done(&format!("created organization {}, owned by {owner}", name_of(&org)));
             emit.one(&org, |t| detail(t, &org))
         }
     }
@@ -159,7 +161,7 @@ mod tests {
         let api = testing::api(fake.clone());
         let args = Create {
             name: "acme".into(),
-            owner: "ada".into(),
+            owner: UserArg::from("ada".to_owned()),
             full_name: None,
             visibility: "limited".into(),
             email: None,

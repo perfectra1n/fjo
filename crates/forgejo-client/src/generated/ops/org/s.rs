@@ -17,7 +17,7 @@ impl super::Org<'_> {
         query: &crate::query::OrgSearchRunJobsQuery,
     ) -> Result<Vec<forgejo_model::ActionRunJob>> {
         let req = query.apply(
-            Request::get(format!("/orgs/{}/actions/runners/jobs", encode::seg(org)))
+            Request::get(format!("/orgs/{}/actions/runners/jobs", encode::seg(org)?))
                 .scope("read:organization"),
         );
         Ok(self

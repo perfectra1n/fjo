@@ -1,0 +1,6 @@
+---
+source: crates/fjo/tests/cli.rs
+expression: shown
+---
+exit Some(2)
+{"error":{"code":2,"kind":"usage","message":"the target is empty; pass a pull request (42), a branch, or a commit SHA — or omit it for the branch you are on","detail":"error: the target is empty; pass a pull request (42), a branch, or a commit SHA — or omit it for the branch you are on\n\nwhat to do:\n  1. fjo --help\n  2. fjo raw search <words>  (find the operation you want)"}}

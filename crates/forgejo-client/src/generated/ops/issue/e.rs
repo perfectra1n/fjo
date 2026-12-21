@@ -20,8 +20,8 @@ impl super::Issue<'_> {
     ) -> Result<forgejo_model::Comment> {
         let req = Request::patch(format!(
             "/repos/{}/{}/issues/comments/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("write:issue")
@@ -44,8 +44,8 @@ impl super::Issue<'_> {
     ) -> Result<forgejo_model::Comment> {
         let req = Request::patch(format!(
             "/repos/{}/{}/issues/{}/comments/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index,
             id
         ))
@@ -66,8 +66,8 @@ impl super::Issue<'_> {
     ) -> Result<forgejo_model::Issue> {
         let req = Request::patch(format!(
             "/repos/{}/{}/issues/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue")
@@ -87,8 +87,8 @@ impl super::Issue<'_> {
     ) -> Result<forgejo_model::Attachment> {
         let req = Request::patch(format!(
             "/repos/{}/{}/issues/{}/assets/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index,
             attachment_id
         ))
@@ -109,8 +109,8 @@ impl super::Issue<'_> {
     ) -> Result<forgejo_model::Attachment> {
         let req = Request::patch(format!(
             "/repos/{}/{}/issues/comments/{}/assets/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id,
             attachment_id
         ))
@@ -131,8 +131,8 @@ impl super::Issue<'_> {
     ) -> Result<forgejo_model::IssueDeadline> {
         let req = Request::post(format!(
             "/repos/{}/{}/issues/{}/deadline",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue")
@@ -151,8 +151,8 @@ impl super::Issue<'_> {
     ) -> Result<forgejo_model::Label> {
         let req = Request::patch(format!(
             "/repos/{}/{}/labels/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("write:issue")
@@ -171,8 +171,8 @@ impl super::Issue<'_> {
     ) -> Result<forgejo_model::Milestone> {
         let req = Request::patch(format!(
             "/repos/{}/{}/milestones/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("write:issue")

@@ -43,7 +43,8 @@ pub mod tty;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use forgejo_core::{Error, ErrorKind};
+use forgejo_core::Error;
+use forgejo_core::error::usage;
 use serde_json::Value;
 
 pub use color::{display_width, strip_ansi, truncate_visible};
@@ -244,10 +245,10 @@ pub fn guard_binary(mime: &str, term: &Term, dest: &Dest, force: bool) -> Result
     if force || matches!(dest, Dest::File(_)) || !term.tty || is_text_mime(mime) {
         return Ok(());
     }
-    Err(Error::new(ErrorKind::Usage(format!(
+    Err(usage(format!(
         "refusing to write {mime} to the terminal; it would likely corrupt your session.\n\
          redirect it with `--output <file>`, pipe it somewhere, or pass --force to override"
-    ))))
+    )))
 }
 
 /// Stream a `Bytes` payload to its destination, returning the byte count.
@@ -367,6 +368,7 @@ pub fn dest_for(output: Option<&Path>) -> Dest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forgejo_core::error::ErrorKind;
     use serde_json::json;
 
     const FIELDS: &[FieldSpec] = &[

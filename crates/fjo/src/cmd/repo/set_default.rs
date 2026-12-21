@@ -20,13 +20,15 @@
 //! that value *verbatim* rather than looking at the URL again.
 
 use clap::Args as ClapArgs;
+use forgejo_core::Result;
 use forgejo_core::context::{
     RESOLVED_BASE, RESOLVED_NONE, RESOLVED_SUFFIX, remote_score, resolved_key,
 };
 use forgejo_core::types::RepoSlug;
-use forgejo_core::{Error, ErrorKind, Result};
 
+use crate::args::{DefaultOwner, RepoArg};
 use crate::cmd::support;
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -43,7 +45,7 @@ repository. The picker also lets you disable automatic selection for this checko
 pub struct Args {
     /// The repository to record. It should be one this checkout has a remote for
     #[arg(value_name = "REPOSITORY")]
-    pub repo: Option<String>,
+    pub repo: Option<RepoArg>,
 
     /// Print what fjo currently resolves, and why
     #[arg(long, conflicts_with_all = ["unset", "repo"])]
@@ -90,7 +92,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         match &args.repo {
             Some(arg) => {
                 let api = support::api(&rt);
-                let slug = super::slug_from_arg(&rt, &api, arg).await?;
+                let slug = arg.complete(rt.host(), &api, DefaultOwner::Me).await?;
                 record(&rt, &candidates, &slug)
             }
             None => pick(&rt, &candidates),
@@ -126,7 +128,7 @@ fn unset(rt: &Runtime) -> Result<()> {
 /// Every remote, with the repository its URL names, best-scoring first.
 fn candidates(rt: &Runtime) -> Result<Vec<Candidate>> {
     use forgejo_core::context::remote_url;
-    let keys = [rt.host().clone()];
+    let keys = [rt.host().key().clone()];
     let mut out: Vec<Candidate> = Vec::new();
     for remote in rt.git().remotes()? {
         let url = remote.fetch.clone().or_else(|| remote.push.clone()).unwrap_or_default();
@@ -161,9 +163,9 @@ pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) ->
     }
 
     let Some(fallback) = candidates.first() else {
-        return Err(Error::new(ErrorKind::Usage(format!(
+        return Err(usage(format!(
             "this checkout has no Git remotes. Add one or pass -R {slug} with each command."
-        ))));
+        )));
     };
     git.config_set_local(&resolved_key(&fallback.remote), &slug.to_string())?;
     support::note(
@@ -185,14 +187,14 @@ pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) ->
 /// re-listing the same candidates.
 fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
     if !support::can_prompt(rt) {
-        return Err(Error::new(ErrorKind::Usage(format!(
+        return Err(usage(format!(
             "fjo cannot show a picker ({}); name the repository \
              (`fjo repo set-default owner/name`), or use --view / --unset",
             support::interact::why_not_asked_rt(rt)
-        ))));
+        )));
     }
     if candidates.is_empty() {
-        return Err(Error::new(ErrorKind::Usage("this checkout has no Git remotes".to_owned())));
+        return Err(usage("this checkout has no Git remotes".to_owned()));
     }
 
     let mut labels: Vec<String> = candidates.iter().map(Candidate::label).collect();
@@ -218,12 +220,12 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
     }
     match &candidates[chosen].slug {
         Some(slug) => record(rt, candidates, slug),
-        None => Err(Error::new(ErrorKind::Usage(format!(
+        None => Err(usage(format!(
             "remote {} ({}) does not identify a repository on {}. Run `fjo repo set-default owner/name`.",
             candidates[chosen].remote,
             candidates[chosen].url,
             rt.host()
-        )))),
+        ))),
     }
 }
 

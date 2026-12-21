@@ -20,9 +20,9 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::post(format!(
             "/repos/{}/{}/actions/variables/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(variablename)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(variablename)?
         ))
         .scope("write:repository")
         .json_body(body)?;
@@ -34,9 +34,9 @@ impl super::Repo<'_> {
     pub async fn delete_repo_runner(&self, owner: &str, repo: &str, runner_id: &str) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/actions/runners/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(runner_id)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(runner_id)?
         ))
         .scope("write:repository");
         self.client.empty(req).await
@@ -52,9 +52,9 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/actions/secrets/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(secretname)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(secretname)?
         ))
         .scope("write:repository");
         self.client.empty(req).await
@@ -70,9 +70,9 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/actions/variables/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(variablename)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(variablename)?
         ))
         .scope("write:repository");
         self.client.empty(req).await
@@ -92,8 +92,8 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::ActionRunJob> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/jobs/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             job_id
         ))
         .scope("read:repository");
@@ -119,8 +119,8 @@ impl super::Repo<'_> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/actions/jobs/{}/logs",
-                encode::seg(owner),
-                encode::seg(repo),
+                encode::seg(owner)?,
+                encode::seg(repo)?,
                 job_id
             ))
             .scope("read:repository")
@@ -139,8 +139,8 @@ impl super::Repo<'_> {
     ) -> Result<(Mime, ByteStream)> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/runs/{}/logs",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             run_id
         ))
         .scope("read:repository")
@@ -158,9 +158,9 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::ActionRunner> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/runners/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(runner_id)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(runner_id)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -182,18 +182,16 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::GetRepoRunnersQuery,
     ) -> ItemStream<forgejo_model::ActionRunner> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/actions/runners",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// Get runners belonging to the repository
     ///
@@ -213,8 +211,8 @@ impl super::Repo<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/actions/runners",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
             ),
@@ -233,9 +231,9 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::ActionVariable> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/variables/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(variablename)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(variablename)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -257,18 +255,16 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::GetRepoVariablesListQuery,
     ) -> ItemStream<forgejo_model::ActionVariable> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/actions/variables",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// Get repo-level variables list
     ///
@@ -288,8 +284,8 @@ impl super::Repo<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/actions/variables",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
             ),
@@ -312,8 +308,8 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::RegistrationToken> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/runners/registration-token",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -335,18 +331,16 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListActionsSecretsQuery,
     ) -> ItemStream<forgejo_model::Secret> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/actions/secrets",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List an repo's actions secrets
     ///
@@ -366,8 +360,8 @@ impl super::Repo<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/actions/secrets",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
             ),
@@ -386,8 +380,8 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::RegisterRunnerResponse> {
         let req = Request::post(format!(
             "/repos/{}/{}/actions/runners",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("write:repository")
         .json_body(body)?;
@@ -401,8 +395,8 @@ impl super::Repo<'_> {
     pub async fn rerun_action_job(&self, owner: &str, repo: &str, job_id: i64) -> Result<()> {
         let req = Request::post(format!(
             "/repos/{}/{}/actions/jobs/{}/rerun",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             job_id
         ))
         .scope("write:repository");
@@ -420,8 +414,8 @@ impl super::Repo<'_> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/actions/runners/jobs",
-                encode::seg(owner),
-                encode::seg(repo)
+                encode::seg(owner)?,
+                encode::seg(repo)?
             ))
             .scope("read:repository"),
         );
@@ -443,9 +437,9 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::put(format!(
             "/repos/{}/{}/actions/secrets/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(secretname)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(secretname)?
         ))
         .scope("write:repository")
         .json_body(body)?;
@@ -463,9 +457,9 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::put(format!(
             "/repos/{}/{}/actions/variables/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(variablename)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(variablename)?
         ))
         .scope("write:repository")
         .json_body(body)?;

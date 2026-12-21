@@ -13,7 +13,7 @@ impl super::Org<'_> {
     /// `PUT /orgs/{org}/unblock/{username}` — needs the `write:organization` token scope.
     pub async fn unblock_user(&self, org: &str, username: &str) -> Result<()> {
         let req =
-            Request::put(format!("/orgs/{}/unblock/{}", encode::seg(org), encode::seg(username)))
+            Request::put(format!("/orgs/{}/unblock/{}", encode::seg(org)?, encode::seg(username)?))
                 .scope("write:organization");
         self.client.empty(req).await
     }
@@ -25,7 +25,7 @@ impl super::Org<'_> {
         org: &str,
         body: &forgejo_model::UpdateUserAvatarOption,
     ) -> Result<()> {
-        let req = Request::post(format!("/orgs/{}/avatar", encode::seg(org)))
+        let req = Request::post(format!("/orgs/{}/avatar", encode::seg(org)?))
             .scope("write:organization")
             .json_body(body)?;
         self.client.empty(req).await
@@ -41,8 +41,8 @@ impl super::Org<'_> {
     ) -> Result<()> {
         let req = Request::put(format!(
             "/orgs/{}/actions/secrets/{}",
-            encode::seg(org),
-            encode::seg(secretname)
+            encode::seg(org)?,
+            encode::seg(secretname)?
         ))
         .scope("write:organization")
         .json_body(body)?;
@@ -59,8 +59,8 @@ impl super::Org<'_> {
     ) -> Result<()> {
         let req = Request::put(format!(
             "/orgs/{}/actions/variables/{}",
-            encode::seg(org),
-            encode::seg(variablename)
+            encode::seg(org)?,
+            encode::seg(variablename)?
         ))
         .scope("write:organization")
         .json_body(body)?;

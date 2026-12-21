@@ -31,8 +31,13 @@ pub enum Fail {
 }
 
 impl From<clap::Error> for Fail {
+    /// A value clap refused, whichever parser refused it, is `fjo`'s usage error; anything else
+    /// clap refused (an unknown flag, a missing argument) keeps clap's rendering.
     fn from(e: clap::Error) -> Self {
-        Fail::Clap(Box::new(e))
+        match crate::args::Refusal::of_clap(&e) {
+            Some(refusal) => Fail::Run(refusal.into()),
+            None => Fail::Clap(Box::new(e)),
+        }
     }
 }
 
@@ -70,7 +75,7 @@ pub fn report(result: Result<(), Fail>) -> ExitCode {
         // The command's own failure is what gets reported and decides the exit code, but a
         // report that could not be written is said too, rather than vanishing behind it.
         (settled, Some(e)) => {
-            warn(e.kind(), color);
+            warn(&e, color);
             settled
         }
         (settled, None) => settled,
@@ -88,7 +93,7 @@ pub fn report(result: Result<(), Fail>) -> ExitCode {
             // A bad value must not hide the failure it was meant to format: say so, then report
             // the failure as text, with its own exit code.
             Err(bad) => {
-                warn(bad.kind(), color);
+                warn(&bad, color);
                 print_failure(&failure, ErrorFormat::Text, color)
             }
         },
@@ -134,7 +139,12 @@ fn settle(result: Result<(), Fail>, dry_run: bool) -> Settled {
             }
             Settled::Quiet(0)
         }
-        Err(Fail::Run(e)) => Settled::Printed(Printed::Run(e)),
+        // Named once, here, rather than by every command: a remedy's `-R` is only as good as
+        // the host it reaches.
+        Err(Fail::Run(e)) => Settled::Printed(Printed::Run(match crate::session::instance() {
+            Some(instance) => e.on_instance(instance),
+            None => e,
+        })),
     }
 }
 
@@ -246,7 +256,7 @@ pub fn error_json(e: &Error) -> serde_json::Value {
     let mut body = serde_json::json!({
         "code": code,
         "kind": ErrorClass::from_exit_code(code).as_str(),
-        "message": render::headline(e.kind()),
+        "message": render::error_headline(e),
         "detail": render::render(e, render::Color::Never),
     });
     if let Some(status) = e.ctx.status {
@@ -282,7 +292,12 @@ fn write_json_line(v: &serde_json::Value) {
 /// `what to do` block — is not lost just because the problem was survivable. Only the headline
 /// label differs, and it is replaced by dropping `render`'s first line and writing our own,
 /// rather than by styling a second copy of the message.
-pub fn warn(kind: &ErrorKind, color: render::Color) {
+pub fn warn(warning: &Error, color: render::Color) {
+    let _ = write!(output::stderr(), "{}", warning_text(warning, color));
+}
+
+/// What [`warn`] prints, each line ended.
+fn warning_text(warning: &Error, color: render::Color) -> String {
     let label = match color {
         render::Color::Never => "warning:".to_owned(),
         render::Color::Always => {
@@ -290,13 +305,20 @@ pub fn warn(kind: &ErrorKind, color: render::Color) {
             format!("{}warning:{}", s.render(), s.render_reset())
         }
     };
-    let full = render::render(&Error::new(clone_kindless(kind)), color);
-    let body = full.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
-    let mut err = output::stderr();
-    let _ = writeln!(err, "{label} {}", render::headline(kind));
-    if !body.trim().is_empty() {
-        let _ = writeln!(err, "{}", body.trim_end());
+    // The copy keeps the command's hint, which the remedy shows as its last note: for a kind
+    // reconstructed only as its headline it may be the one useful detail.
+    let mut copy = Error::new(clone_kindless(warning));
+    if let Some(hint) = &warning.ctx.hint {
+        copy = copy.with_hint(hint.clone());
     }
+    let full = render::render(&copy, color);
+    let body = full.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
+    let mut out = format!("{label} {}\n", render::error_headline(warning));
+    if !body.trim().is_empty() {
+        out.push_str(body.trim_end());
+        out.push('\n');
+    }
+    out
 }
 
 /// `ErrorKind` is deliberately not `Clone` (it holds an `io::Error`), and [`render::render`]
@@ -304,19 +326,22 @@ pub fn warn(kind: &ErrorKind, color: render::Color) {
 /// variant that always survives: for everything else we hand the renderer a `Usage` carrying
 /// the headline, which yields the generic remedy, and for the variants that actually appear as
 /// warnings we would rather have the real advice — so those are reconstructed.
-fn clone_kindless(kind: &ErrorKind) -> ErrorKind {
-    match kind {
+fn clone_kindless(warning: &Error) -> ErrorKind {
+    match warning.kind() {
         ErrorKind::KeyringUnavailable { cause } => {
             ErrorKind::KeyringUnavailable { cause: cause.clone() }
         }
         ErrorKind::CredFilePermissions { path, mode } => {
             ErrorKind::CredFilePermissions { path: path.clone(), mode: *mode }
         }
+        ErrorKind::SavedHostName { problem, fix } => {
+            ErrorKind::SavedHostName { problem: problem.clone(), fix: fix.clone() }
+        }
         ErrorKind::UnknownHost { given, known } => {
             ErrorKind::UnknownHost { given: given.clone(), known: known.clone() }
         }
         ErrorKind::TlsVerificationDisabled => ErrorKind::TlsVerificationDisabled,
-        other => ErrorKind::Usage(render::headline(other)),
+        _ => ErrorKind::Usage(render::error_headline(warning)),
     }
 }
 
@@ -367,6 +392,24 @@ fn notes(color: render::Color) {
 mod tests {
     use super::*;
 
+    /// Bug this prevents: a warning whose kind is re-rendered only as its headline losing the
+    /// command's hint — the remedy that would have shown it is the generic one — when the hint
+    /// held the one useful detail.
+    #[test]
+    fn a_warning_keeps_the_commands_hint() {
+        let e = Error::new(ErrorKind::ResourceNotFound {
+            kind: forgejo_core::error::Resource::Other("job"),
+            id: "deploy".into(),
+            slug: None,
+            org: None,
+            server_message: None,
+        })
+        .with_hint("the jobs are: build (id 11), lint (id 12)");
+        let text = warning_text(&e, render::Color::Never);
+        assert!(text.starts_with("warning: there is no job deploy\n"), "{text}");
+        assert!(text.contains("the jobs are: build (id 11), lint (id 12)"), "{text}");
+    }
+
     /// Bug this prevents: `fjo … | head -1` exiting non-zero, which turns every such pipeline
     /// in a `set -e` script into a failure.
     #[test]
@@ -387,6 +430,35 @@ mod tests {
         assert!(matches!(settle(Ok(()), false), Settled::Quiet(0)));
         let real = forgejo_core::error::usage("nope");
         assert!(matches!(settle(Err(Fail::Run(real)), false), Settled::Printed(_)));
+    }
+
+    /// Bug this prevents: `fjo --host other.example pr view 42 -R o/r` failing on a missing pull
+    /// request and advising `fjo pr list --state all -R o/r`, which reaches the default host. A
+    /// printed failure carries the saved name of the host the command ran against, and a remedy's
+    /// `-R` names it; before any host was chosen there is none to name.
+    #[test]
+    fn a_printed_failure_names_the_host_the_command_ran_against() {
+        let missing = || {
+            Error::new(ErrorKind::ResourceNotFound {
+                kind: forgejo_core::error::Resource::PullRequest,
+                id: "42".into(),
+                slug: Some(forgejo_core::types::RepoSlug::new("o", "r")),
+                org: None,
+                server_message: None,
+            })
+        };
+        let printed = |e| match settle(Err(Fail::Run(e)), false) {
+            Settled::Printed(Printed::Run(e)) => render::render(&e, render::Color::Never),
+            _ => panic!("a failure is printed"),
+        };
+        crate::session::begin(&crate::global::GlobalOpts::default());
+        assert!(printed(missing()).contains("fjo pr list --state all -R o/r"));
+        let host = forgejo_core::config::HostKey::parse("h.example/forgejo").expect("a host");
+        crate::session::ran_against(&host);
+        let text = printed(missing());
+        assert!(text.contains("fjo pr list --state all --host h.example/forgejo -R o/r"), "{text}");
+        crate::session::begin(&crate::global::GlobalOpts::default());
+        assert!(printed(missing()).contains("fjo pr list --state all -R o/r"), "a new invocation");
     }
 
     #[test]
@@ -414,7 +486,7 @@ mod tests {
         assert_eq!(v["error"]["kind"], "not_found");
         assert_eq!(v["error"]["status"], 404);
         assert_eq!(v["error"]["request"], "GET /api/v1/x");
-        assert_eq!(v["error"]["message"], render::headline(e.kind()));
+        assert_eq!(v["error"]["message"], render::error_headline(&e));
         assert!(v["error"]["detail"].as_str().is_some_and(|d| d.contains("what to do")));
 
         let usage = error_json(&forgejo_core::error::usage("nope"));
@@ -434,7 +506,8 @@ mod tests {
     fn a_keyring_warning_keeps_its_advice() {
         let kind =
             ErrorKind::KeyringUnavailable { cause: forgejo_core::error::KeyringCause::NoBackend };
-        let rendered = render::render(&Error::new(clone_kindless(&kind)), render::Color::Never);
+        let rendered =
+            render::render(&Error::new(clone_kindless(&Error::new(kind))), render::Color::Never);
         assert!(rendered.contains("what to do"), "{rendered}");
         assert!(rendered.contains("FJO_CREDENTIAL_STORE"), "{rendered}");
     }

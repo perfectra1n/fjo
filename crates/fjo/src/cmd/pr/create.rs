@@ -57,12 +57,16 @@ use clap::Args as ClapArgs;
 use forgejo_client::Api;
 use forgejo_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx};
 use forgejo_core::types::RepoSlug;
+use forgejo_core::types::ids::LabelId;
 use forgejo_core::{Error, ErrorKind, Result};
 use forgejo_model::{CreatePullRequestOption, PullRequest, PullReviewRequestOptions};
 use futures::StreamExt;
 
 use super::common;
-use crate::cmd::support::{self, BodyOpts};
+use crate::args::{StateFilter, UserArg, resolve_users};
+
+use crate::cmd::support::resolve::IdFallback;
+use crate::cmd::support::{self, BodyOpts, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -119,7 +123,7 @@ pub struct Args {
 
     /// Assign a user. Repeatable; `@me` is you
     #[arg(short = 'a', long, value_name = "USER")]
-    pub assignee: Vec<String>,
+    pub assignee: Vec<UserArg>,
 
     /// Add a label by name. Repeatable
     #[arg(short = 'l', long, value_name = "NAME")]
@@ -131,7 +135,7 @@ pub struct Args {
 
     /// Request a review. Repeatable; `@me` is you
     #[arg(short = 'r', long, value_name = "USER")]
-    pub reviewer: Vec<String>,
+    pub reviewer: Vec<UserArg>,
 
     /// Reuse the title and body saved by a run that failed
     #[arg(long)]
@@ -177,7 +181,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         // integration harness read as "AGit is broken" for a full CI round trip.
         let base = match args.base.clone() {
             Some(base) => base,
-            None => api.repo().get(&slug.owner, &slug.name).await?.default_branch,
+            None => support::resolve::default_branch(&api, &slug).await?,
         };
         // Resolved once: `--fill` needs it to find the base's remote-tracking ref, and `--agit`
         // needs it to know where to push.
@@ -339,14 +343,10 @@ fn recovery_path(rt: &Runtime, slug: &RepoSlug) -> PathBuf {
 fn load(rt: &Runtime, slug: &RepoSlug) -> Result<Draft> {
     let path = recovery_path(rt, slug);
     let text = std::fs::read_to_string(&path).map_err(|e| {
-        Error::new(ErrorKind::Usage(format!(
-            "--recover found nothing saved for {slug} at {}: {e}",
-            path.display()
-        )))
+        usage(format!("--recover found nothing saved for {slug} at {}: {e}", path.display()))
     })?;
-    serde_json::from_str(&text).map_err(|e| {
-        Error::new(ErrorKind::Usage(format!("{} is not a saved draft: {e}", path.display())))
-    })
+    serde_json::from_str(&text)
+        .map_err(|e| usage(format!("{} is not a saved draft: {e}", path.display())))
 }
 
 /// `--fill` / `--fill-first`: a title and body from the commits on this branch.
@@ -376,9 +376,7 @@ struct Filled {
 }
 
 fn empty_range(range: &str) -> Error {
-    Error::new(ErrorKind::Usage(format!(
-        "no commits in {range} to use for --fill. Add a commit or pass --title."
-    )))
+    usage(format!("no commits in {range} to use for --fill. Add a commit or pass --title."))
 }
 
 /// The revision range `--fill` reads: everything on HEAD that the base does not have.
@@ -425,10 +423,10 @@ fn fill_range(
                 return Ok(found);
             }
         }
-        return Err(Error::new(ErrorKind::Usage(format!(
+        return Err(usage(format!(
             "--fill needs {base} as the server has it ({short}) to know which commits are new, \
              and this checkout does not have that commit; fetch {base}, or pass --title"
-        ))));
+        )));
     }
 
     let mut tried = Vec::new();
@@ -441,11 +439,11 @@ fn fill_range(
             return Ok(FillRange { revs: format!("{candidate}..HEAD"), label: candidate.clone() });
         }
     }
-    Err(Error::new(ErrorKind::Usage(format!(
+    Err(usage(format!(
         "--fill needs to know which commits are new, and none of {} exists in this checkout; \
          fetch the base branch, or pass --title",
         tried.join(", ")
-    ))))
+    )))
 }
 
 // ------------------------------------------------------------------------------- the classic path
@@ -474,19 +472,21 @@ async fn classic(
     // `-a nobody -l nope` would report a different problem depending on which response the
     // network delivered first. Unwrapped in the order the requests used to be made in, the
     // command reports exactly what it always reported.
-    let resolve_assignees = support::resolve_me(api, &args.assignee);
-    let resolve_labels = common::label_ids(api, slug, &args.label);
+    let resolve_assignees = resolve_users(api, &args.assignee);
+    let resolve_labels = support::resolve::label_ids(api, slug, &args.label);
     let resolve_milestone = async {
         match &args.milestone {
-            Some(title) => common::milestone_id(api, slug, title).await.map(Some),
+            Some(title) => {
+                support::resolve::milestone_id(api, slug, title, IdFallback::Accept).await.map(Some)
+            }
             None => Ok(None),
         }
     };
     let resolved = futures::join!(resolve_assignees, resolve_labels, resolve_milestone);
     body.assignees = Some(resolved.0?);
-    body.labels = Some(resolved.1?);
+    body.labels = Some(resolved.1?.into_iter().map(LabelId::get).collect());
     if let Some(id) = resolved.2? {
-        body.milestone = Some(id);
+        body.milestone = Some(id.get());
     }
 
     api.repo().create_pull_request(&slug.owner, &slug.name, &body).await
@@ -501,9 +501,7 @@ fn head_for(rt: &Runtime, args: &Args) -> Result<String> {
     if let Some(head) = &args.head {
         return Ok(head.clone());
     }
-    rt.git().current_branch()?.ok_or_else(|| {
-        Error::new(ErrorKind::Usage("HEAD is detached; specify a branch with -H/--head".to_owned()))
-    })
+    support::resolve::current_branch(rt.git(), "-H/--head")
 }
 
 async fn request_reviews(api: &Api, args: &Args, slug: &RepoSlug, pr: &PullRequest) -> Result<()> {
@@ -513,7 +511,7 @@ async fn request_reviews(api: &Api, args: &Args, slug: &RepoSlug, pr: &PullReque
     // A separate endpoint: `CreatePullRequestOption` has no reviewers field, so this is the second
     // call that makes `-r` work at all — the kind of orchestration layer 3 exists for.
     let body = PullReviewRequestOptions {
-        reviewers: Some(support::resolve_me(api, &args.reviewer).await?),
+        reviewers: Some(resolve_users(api, &args.reviewer).await?),
         team_reviewers: Some(Vec::new()),
     };
     api.repo()
@@ -535,10 +533,10 @@ async fn agit(
 ) -> Result<PullRequest> {
     let topic = topic_for(rt, args)?;
     let remote = remote.ok_or_else(|| {
-        Error::new(ErrorKind::Usage(format!(
+        usage(format!(
             "an AGit pull request is created by pushing, and no git remote in this checkout points \
              at {slug}; add one, or pass --remote"
-        )))
+        ))
     })?;
     // The refspec, the push options and the three rules above all live in
     // `forgejo_core::context::git::agit`, so the shape of an AGit push is described in one place
@@ -627,19 +625,18 @@ fn topic_for(rt: &Runtime, args: &Args) -> Result<String> {
     if let Some(topic) = &args.topic {
         let topic = topic.trim();
         if topic.is_empty() {
-            return Err(Error::new(ErrorKind::Usage(
+            return Err(usage(
                 "an AGit topic cannot be empty: Forgejo refuses refs/for/<base> with no topic"
                     .to_owned(),
-            )));
+            ));
         }
         return Ok(topic.to_owned());
     }
-    rt.git().current_branch()?.ok_or_else(|| {
-        Error::new(ErrorKind::Usage(
-            "an AGit pull request needs a topic, and HEAD is detached so there is no branch name \
-             to use as one; pass --topic. Use the same topic again to update the pull request"
-                .to_owned(),
-        ))
+    support::resolve::current_branch(rt.git(), "--topic").map_err(|e| {
+        e.with_hint(
+            "an AGit pull request is named by its topic, which is the branch name unless --topic \
+             says otherwise; use the same topic again to update the pull request",
+        )
     })
 }
 
@@ -660,7 +657,7 @@ async fn locate(
         return api.repo().get_pull_request(&slug.owner, &slug.name, index).await.map(Some);
     }
     let query = forgejo_client::query::RepoListPullRequestsQuery::default()
-        .with_state("open")
+        .with_state(StateFilter::Open.as_query())
         .with_base(base);
     let mut stream = api.repo().list_pull_requests(&slug.owner, &slug.name, &query).take(50);
     let mut best: Option<PullRequest> = None;

@@ -1,0 +1,10 @@
+---
+source: crates/fjo/tests/cli.rs
+expression: shown
+---
+exit Some(2)
+error: "widget" is not an owner/name pair; `fjo admin adopt list` prints them in exactly the form this command wants
+
+what to do:
+  1. fjo --help
+  2. fjo raw search <words>  (find the operation you want)

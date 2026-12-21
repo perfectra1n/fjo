@@ -1,6 +1,6 @@
 ---
 source: crates/fjo/src/cmd/ci/tests.rs
-assertion_line: 372
+assertion_line: 482
 expression: "view::render(&resolved(Some(\"main\")), &views, &testing::term(),\nnext.as_deref())"
 ---
 PR #2626 (renovate/zip-9.x) at f36d1a7
@@ -8,4 +8,4 @@ PR #2626 (renovate/zip-9.x) at f36d1a7
 ● running  lint.yml  run 2  #2
 ✓ success  ci.yml    run 1  #1  1m01s
 
-next: fjo ci watch main
+next: fjo ci watch main --host git.example.org

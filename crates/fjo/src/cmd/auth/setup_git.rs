@@ -8,7 +8,7 @@ use std::io::Write;
 use std::process::Command;
 
 use clap::Args as ClapArgs;
-use forgejo_core::config::{HostEntry, Hosts};
+use forgejo_core::config::{HostEntry, HostPart, Hosts};
 use forgejo_core::dry_run::{Withheld, WithheldCommand};
 use forgejo_core::error::Result;
 
@@ -107,8 +107,11 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
 /// `example.org/b` are indistinguishable to the helper, which then answers nothing. The one at
 /// the root needs it as much as the others once there are others, whichever was set up first.
 fn needing_the_path<'a>(hosts: &'a Hosts, entry: &'a HostEntry) -> Vec<&'a str> {
-    let mut sharing = hosts.hosts().iter().filter(|h| h.name.authority() == entry.name.authority());
-    let is_root = |h: &HostEntry| h.name.subpath().is_empty();
+    let here = entry.name.as_read();
+    let mut sharing =
+        hosts.hosts().iter().filter(|h| h.name.same_host(here.authority(), HostPart::Authority));
+    // As the helper reads a saved name: `https://h.example/` has no subpath.
+    let is_root = |h: &HostEntry| h.name.as_read().subpath().is_empty();
     if is_root(entry) {
         return if sharing.count() > 1 { vec![&entry.url] } else { Vec::new() };
     }

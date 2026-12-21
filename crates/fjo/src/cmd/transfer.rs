@@ -34,6 +34,7 @@ use forgejo_client::forgejo_model::{Repository, TransferRepoOption};
 use forgejo_core::error::Result;
 use forgejo_core::types::RepoSlug;
 
+use crate::args::YesArg;
 use crate::cmd::support::{self, Emit, Json};
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -81,16 +82,14 @@ pub struct Start {
     #[arg(long = "team", value_name = "TEAM-ID")]
     pub team: Vec<i64>,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct Decide {
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -110,7 +109,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Start(a) => {
                 support::confirm_term(
                     emit.term(),
-                    a.yes,
+                    a.yes.given(),
                     &format!("offer {slug} to {} — they must accept it", a.new_owner),
                 )?;
                 let body = TransferRepoOption {
@@ -137,14 +136,22 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             }
 
             Cmd::Accept(a) => {
-                support::confirm_term(emit.term(), a.yes, &format!("accept ownership of {slug}"))?;
+                support::confirm_term(
+                    emit.term(),
+                    a.yes.given(),
+                    &format!("accept ownership of {slug}"),
+                )?;
                 let repo = api.repo().accept_repo_transfer(&slug.owner, &slug.name).await?;
                 emit.done(&format!("accepted transfer of {slug} to {}", repo.full_name));
                 emit.one(&repo, |t| detail(t, &repo, &slug))
             }
 
             Cmd::Reject(a) => {
-                support::confirm_term(emit.term(), a.yes, &format!("reject ownership of {slug}"))?;
+                support::confirm_term(
+                    emit.term(),
+                    a.yes.given(),
+                    &format!("reject ownership of {slug}"),
+                )?;
                 let repo = api.repo().reject_repo_transfer(&slug.owner, &slug.name).await?;
                 emit.done(&format!("rejected transfer of {slug}; ownership unchanged"));
                 emit.one(&repo, |t| detail(t, &repo, &slug))

@@ -40,7 +40,7 @@ use std::time::Duration;
 
 use forgejo_core::config::secrets::{Slot, Token, env_holds_token, env_holds_web_session};
 use forgejo_core::config::{
-    ColorPref, Config, Env, EnvSecrets, HostEntry, HostKey, Hosts, NamedHost,
+    ColorPref, Config, Env, EnvSecrets, HostEntry, HostKey, Hosts, Instance, NamedHost,
 };
 use forgejo_core::context::git::TrustedRoots;
 use forgejo_core::context::{GitCli, GitCtx, RepoContext, ResolveOptions, resolve_repo};
@@ -71,7 +71,7 @@ static SYS_ENV: &forgejo_core::config::SystemEnv = &crate::env::PROCESS;
 pub struct Runtime {
     config: Config,
     hosts: Hosts,
-    host: HostKey,
+    host: Instance,
     login: Option<String>,
     client: Client,
     term: Term,
@@ -110,13 +110,13 @@ impl Runtime {
         }
         let env: &'static dyn Env = SYS_ENV;
         let color = exit::color();
-        let mut warnings: Vec<ErrorKind> = Vec::new();
+        let mut warnings: Vec<Error> = Vec::new();
 
         let tls = tls_policy(globals);
 
         let config = Config::load(env)?;
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
-        warnings.extend(hosts.take_warnings());
+        warnings.extend(hosts.take_warnings().into_iter().map(Error::new));
 
         // `None` is `--cwd`, or the current directory; see `session::checkout_path`. Resolution
         // only reads, so the plain context is enough here; the one commands get is built below,
@@ -137,7 +137,7 @@ impl Runtime {
             .with_preference(config.credential_store(Some(host.as_str())))
             .with_env_secrets_for(env_secrets_for.clone());
         let token = read_token(&mut creds, &mut hosts, &host, login.as_deref())?;
-        warnings.extend(creds.take_warnings());
+        warnings.extend(creds.take_warnings().into_iter().map(Error::new));
         remember_store(&mut hosts);
         let has_session =
             env_holds_web_session(env) && env_secrets_for.web_session.as_ref() == Some(&host);
@@ -177,7 +177,7 @@ impl Runtime {
                                     // request has been made yet. Failing outright would also
                                     // break commands that need no credential at all.
                                     Err(e) => {
-                                        warnings.push(*e.kind);
+                                        warnings.push(e);
                                         None
                                     }
                                 }
@@ -234,10 +234,11 @@ impl Runtime {
             None,
         );
         let term = term_for(globals, &config, &host);
+        crate::session::ran_against(&host);
         let rt = Self {
             config,
+            host: Instance::new(host, &hosts),
             hosts,
-            host,
             login,
             client,
             term,
@@ -252,8 +253,8 @@ impl Runtime {
             repo: seeded(resolved),
         };
 
-        for kind in &warnings {
-            exit::warn(kind, color);
+        for warning in &warnings {
+            exit::warn(warning, color);
         }
         if rt.debug {
             rt.trace(&format!(
@@ -287,7 +288,9 @@ impl Runtime {
         &self.config
     }
 
-    pub fn host(&self) -> &HostKey {
+    /// The instance this command talks to. It is a [`HostKey`] wherever only the name counts, and
+    /// what a URL or `host/owner/name` on the command line is held against.
+    pub fn host(&self) -> &Instance {
         &self.host
     }
 
@@ -356,31 +359,6 @@ impl Runtime {
         Ok(self.repo.get_or_init(|| ctx))
     }
 
-    /// The slug of a repository given as an argument, which has to be on this command's host if it
-    /// names one: a client speaks to one instance, and the same path on it is another repository.
-    pub fn slug_here(&self, given: &RepoRef) -> Result<RepoSlug> {
-        if let Some(named) = &given.host
-            && !self.hosts.resolve_repo(given).is_ok_and(|on| on.as_ref() == Some(&self.host))
-        {
-            return Err(Error::new(ErrorKind::Usage(format!(
-                "{given} names host {named}, but this command is talking to {}; add --host {named}",
-                self.host
-            ))));
-        }
-        Ok(given.slug.clone())
-    }
-
-    /// The current branch, for `{branch}` substitution.
-    pub fn branch(&self) -> Result<String> {
-        self.git.current_branch()?.ok_or_else(|| {
-            Error::new(ErrorKind::Usage(
-                "{branch} needs a checked-out branch, and HEAD is detached (or this is not a \
-                 git repository); name the branch in the path instead"
-                    .to_owned(),
-            ))
-        })
-    }
-
     /// One `--debug` line. Deliberately never prints headers or request bodies: the
     /// `Authorization`, `Sudo`, and `X-FORGEJO-OTP` headers are assembled inside the client,
     /// and a trace that cannot see them cannot leak them. URLs go through
@@ -444,7 +422,7 @@ impl Runtime {
             None => creds.env_secret(&self.hosts, &self.host, Slot::Web)?,
         };
         for kind in creds.take_warnings() {
-            exit::warn(&kind, exit::color());
+            exit::warn(&Error::new(kind), exit::color());
         }
         // `secret` looks but does not write; `hosts.toml` only changes here, once, regardless of
         // whether a credential was found.
@@ -483,7 +461,7 @@ impl Runtime {
         // the method that changes `hosts.toml`'s bookkeeping is the one that flushes it.
         creds.store_in(&mut self.hosts, &self.host, &login, Slot::Web, &doc, Vec::new(), None)?;
         for kind in creds.take_warnings() {
-            exit::warn(&kind, exit::color());
+            exit::warn(&Error::new(kind), exit::color());
         }
         Ok(())
     }
@@ -622,7 +600,7 @@ pub fn locate(
             let ctx = stay_on_the_job(globals, ctx, job.as_ref(), env)?;
             let from =
                 if repo_names_host(globals, env) { HostFrom::Repo } else { HostFrom::Checkout };
-            Ok((Chosen::new(ctx.host.clone(), from, hosts, env), Some(ctx)))
+            Ok((Chosen::new(ctx.host.key().clone(), from, hosts, env), Some(ctx)))
         }
         // The command named a host fjo does not know. Going on to another one is what nobody
         // asked for.
@@ -679,7 +657,7 @@ fn stay_on_the_job(
 ) -> Result<RepoContext> {
     match job {
         Some(job)
-            if ctx.host != *job
+            if ctx.host.key() != job
                 && !host_named_explicitly(globals, env)
                 && !repo_names_host(globals, env) =>
         {
@@ -733,6 +711,8 @@ pub struct Chosen {
 }
 
 impl Chosen {
+    /// `hosts` gives the job's instance the name it is saved under, which is what `host` is too,
+    /// however the runner spells its URL.
     fn new(host: HostKey, from: HostFrom, hosts: &Hosts, env: &dyn Env) -> Self {
         let named = match from {
             HostFrom::Flag | HostFrom::Variable | HostFrom::Repo => true,
@@ -884,9 +864,11 @@ pub fn job_host(hosts: &mut Hosts, env: &dyn Env) -> Result<Option<HostKey>> {
 }
 
 /// The host `url` names, if `hosts.toml` knows it or it can be adopted: the job's own token does
-/// that for the job's instance alone. An error when `hosts.toml` reaches it over the other of http
-/// and https.
+/// that for the job's instance alone. A URL that is not a host names none, so a typo in one
+/// variable does not hide the next. An error when `hosts.toml` reaches it over the other of http
+/// and https, or saves it twice.
 fn usable(url: &str, hosts: &mut Hosts, env: &dyn Env) -> Result<Option<HostKey>> {
+    let Ok(named) = NamedHost::parse(url) else { return Ok(None) };
     let has_secret = match env_token(env) {
         EnvToken::JobsOwn { instance } => instance.as_deref() == Some(url),
         EnvToken::Job { .. } | EnvToken::Unbound => true,
@@ -895,7 +877,7 @@ fn usable(url: &str, hosts: &mut Hosts, env: &dyn Env) -> Result<Option<HostKey>
     if has_secret && let Some(adopted) = hosts.adopt_env_host(Some(url), env)? {
         return Ok(Some(adopted));
     }
-    match hosts.resolve(&NamedHost::parse(url)?) {
+    match hosts.resolve(&named) {
         Ok(key) => Ok(Some(key)),
         Err(e) if matches!(e.kind(), ErrorKind::UnknownHost { .. }) => Ok(None),
         Err(e) => Err(e),
@@ -963,7 +945,7 @@ pub fn remember_store(hosts: &mut Hosts) {
         return;
     }
     if let Err(e) = hosts.save_if_dirty() {
-        exit::warn(e.kind(), exit::color());
+        exit::warn(&e, exit::color());
     }
 }
 
@@ -1022,9 +1004,10 @@ fn term_for(globals: &GlobalOpts, config: &Config, host: &HostKey) -> Term {
 /// needs work-stealing, and the multi-thread flavour spends milliseconds spawning worker
 /// threads that then sit idle — measurable against a 25 ms startup budget.
 pub fn block_on<F: std::future::Future<Output = Result<()>>>(f: F) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| {
-        Error::new(ErrorKind::Usage(format!("could not start the async runtime: {e}")))
-    })?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| forgejo_core::error::local_failure("could not start the async runtime", e))?;
     let out = rt.block_on(f);
     // Do not let a lingering connection pool keep the process alive after the command is done.
     rt.shutdown_timeout(Duration::from_millis(50));
@@ -1072,7 +1055,9 @@ pub fn diagnostic_color() -> render::Color {
 pub fn tls_policy(globals: &GlobalOpts) -> TlsPolicy {
     static WARNED: std::sync::Once = std::sync::Once::new();
     if globals.insecure_skip_tls_verify {
-        WARNED.call_once(|| exit::warn(&ErrorKind::TlsVerificationDisabled, exit::color()));
+        WARNED.call_once(|| {
+            exit::warn(&Error::new(ErrorKind::TlsVerificationDisabled), exit::color())
+        });
         TlsPolicy::AcceptInvalidCerts
     } else {
         TlsPolicy::Verify
@@ -1207,7 +1192,7 @@ pub mod testing {
     pub(super) fn runtime(_globals: &GlobalOpts, seam: Seam) -> Result<Runtime> {
         let (config, hosts) = config()?;
         let host =
-            hosts.active().cloned().ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
+            hosts.active()?.cloned().ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
         let client =
             client_builder(&hosts, BASE, Credentials::new(Auth::token("t")), TlsPolicy::Verify)
                 .transport(seam.transport)
@@ -1220,8 +1205,8 @@ pub mod testing {
         };
         Ok(Runtime {
             config,
+            host: Instance::new(host, &hosts),
             hosts,
-            host,
             login: Some("tester".to_owned()),
             client,
             term: Term::piped(),
@@ -1283,6 +1268,24 @@ mod tests {
         assert_eq!(job.as_ref().map(HostKey::as_str), Some("ci.example"), "read all the same");
     }
 
+    /// Bug this prevents: a job's token withheld from the job's own instance because the runner
+    /// spells its URL otherwise than `hosts.toml` saves it.
+    #[test]
+    fn a_jobs_token_is_for_its_instance_under_the_name_it_is_saved_as() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        let text = "[[hosts]]\nname = \"CI.example\"\nurl = \"https://ci.example\"\n";
+        std::fs::write(&path, text).unwrap();
+        let mut hosts = Hosts::load_at(&path).unwrap();
+        let env = forgejo_core::config::MapEnv::new()
+            .with("FORGEJO_ACTIONS", "true")
+            .with("FORGEJO_SERVER_URL", "https://ci.example")
+            .with("FORGEJO_TOKEN", "t");
+        let chosen = resolve_host(None, &mut hosts, &env).unwrap();
+        assert_eq!(chosen.host.as_str(), "CI.example");
+        assert_eq!(chosen.env_secrets_for.token, Some(chosen.host));
+    }
+
     /// Where a job's token goes. Bug this prevents: a self-hosted runner whose `hosts.toml` has an
     /// active host, or a job that checks out a mirror, sending the token Forgejo made for the job
     /// to some other server.
@@ -1306,7 +1309,7 @@ mod tests {
             locate(globals, &mut hosts(), git, env).map(|(chosen, ctx)| {
                 let host = chosen.host;
                 if let Some(ctx) = ctx {
-                    assert_eq!(ctx.host, host);
+                    assert_eq!(ctx.host.key(), &host);
                 }
                 host.to_string()
             })
@@ -1383,6 +1386,26 @@ mod tests {
         crate::session::begin(&GlobalOpts::default());
         remember_store(&mut hosts);
         assert!(path.exists());
+    }
+
+    /// Bug this prevents: the environment's last-resort instance URL naming an instance
+    /// `hosts.toml` saves twice reported as "no host is set up", hiding the refusal that names
+    /// both entries and how to remove either.
+    #[test]
+    fn the_env_fallback_passes_on_a_refusal() {
+        use forgejo_core::config::MapEnv;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        std::fs::write(
+            &path,
+            "[[hosts]]\nname = \"ci.example\"\nurl = \"https://ci.example\"\n\
+             [[hosts]]\nname = \"CI.Example\"\nurl = \"https://ci.example\"\n",
+        )
+        .unwrap();
+        let mut hosts = Hosts::load_at(&path).unwrap();
+        let env = MapEnv::new().with("FJ_FALLBACK_HOST", "https://ci.example");
+        let e = resolve_host(None, &mut hosts, &env).expect_err("refused");
+        assert!(e.to_string().contains("for the same instance"), "{e}");
     }
 
     /// Bug this prevents: a command handing `git_in` the relative directory git just cloned into

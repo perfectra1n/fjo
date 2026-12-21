@@ -27,7 +27,7 @@ use std::io::Write;
 use clap::{ArgMatches, Args as ClapArgs};
 use forgejo_core::ErrorKind;
 use forgejo_core::dry_run::{Withheld, WithheldRequest};
-use forgejo_core::error::{Error, Result};
+use forgejo_core::error::{Error, Result, usage};
 use forgejo_core::http::Method;
 use forgejo_core::web::session;
 use forgejo_core::web::{Cookie, SESSION_COOKIE, WebBody, WebClient, WebCredential, WebResponse};
@@ -321,10 +321,7 @@ fn body_for(args: &WebArgs, parsed: &[fields::Field], method: &str) -> Result<We
 
 fn read_input(source: &str, stdin: &mut dyn std::io::Read) -> Result<Vec<u8>> {
     if source == "-" {
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(stdin, &mut buf)
-            .map_err(|e| usage(format!("could not read stdin: {e}")))?;
-        return Ok(buf);
+        return crate::cmd::support::read_stdin_bytes("", stdin);
     }
     std::fs::read(source).map_err(|e| usage(format!("could not read {source}: {e}")))
 }
@@ -405,10 +402,6 @@ fn classify(resp: &WebResponse, path: &str) -> Result<()> {
         Some(m) => format!("{} {path}: {m}", resp.status.as_u16()),
         None => format!("{} {path}", resp.status),
     }))
-}
-
-fn usage(msg: impl Into<String>) -> Error {
-    Error::new(ErrorKind::Usage(msg.into()))
 }
 
 #[cfg(test)]

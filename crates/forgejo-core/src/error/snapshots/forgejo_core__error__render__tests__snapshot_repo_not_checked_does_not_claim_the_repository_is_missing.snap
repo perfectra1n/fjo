@@ -1,5 +1,6 @@
 ---
 source: crates/forgejo-core/src/error/render.rs
+assertion_line: 3240
 expression: "snap(ErrorKind::RepoNotFound\n{\n    slug: \"perf3ct/fjo\".into(), host: \"git.example.org\".into(), login:\n    Some(\"perf3ct\".into()), probed: false, server_message: None,\n}, c)"
 ---
 error: repository or resource not found under perf3ct/fjo on git.example.org (HTTP 404)
@@ -13,7 +14,7 @@ error: repository or resource not found under perf3ct/fjo on git.example.org (HT
 what to do:
   the repository check was disabled or failed. The repository or a referenced
   resource may be missing.
-  1. fjo api repos/perf3ct/fjo  (check repository access)
+  1. fjo api repos/perf3ct/fjo --host git.example.org  (check repository access)
   2. another 404 may mean the repository is missing, private with a token
      that lacks read:repository, or on another server. Check: fjo auth status
   3. if it succeeds, check the resources referenced by the request:

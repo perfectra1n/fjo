@@ -23,7 +23,7 @@ use std::path::Path;
 use clap::ArgMatches;
 use fjo_raw::PlannedRequest;
 use forgejo_client::meta_types::{self, OpMeta, Produces};
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::{Result, usage};
 use forgejo_core::http::{Accept, Body, Part, Request};
 use forgejo_core::types::RepoSlug;
 use futures::StreamExt;
@@ -74,10 +74,10 @@ pub fn parse(
     };
     match (group, leaf) {
         (Some(group), Some(leaf)) if crate::cli::is_unknown(&refused, "--page") => {
-            Err(Error::new(ErrorKind::Usage(format!(
+            Err(forgejo_core::error::usage(format!(
                 "`fjo raw {group} {leaf}` has its own --page, the server's page number, so it \
                  goes after the operation: `fjo raw {group} {leaf} --page 2`"
-            )))
+            ))
             .into())
         }
         _ => Err(refused.into()),
@@ -356,10 +356,6 @@ fn inner_of(kind: &'static meta_types::FieldKind) -> &'static project::FieldKind
         G::DateTime => &O::DateTime,
         _ => &O::Json,
     }
-}
-
-fn usage(msg: String) -> Error {
-    Error::new(ErrorKind::Usage(msg))
 }
 
 #[cfg(test)]

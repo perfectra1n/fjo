@@ -12,7 +12,7 @@ impl super::Org<'_> {
     ///
     /// `GET /orgs/{org}` — needs the `read:organization` token scope.
     pub async fn get(&self, org: &str) -> Result<forgejo_model::Organization> {
-        let req = Request::get(format!("/orgs/{}", encode::seg(org))).scope("read:organization");
+        let req = Request::get(format!("/orgs/{}", encode::seg(org)?)).scope("read:organization");
         self.client.json(req).await
     }
     /// List all organizations
@@ -30,11 +30,9 @@ impl super::Org<'_> {
         &self,
         query: &crate::query::OrgGetAllQuery,
     ) -> ItemStream<forgejo_model::Organization> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/orgs").scope("read:organization")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/orgs").scope("read:organization")))
+        })
     }
     /// List all organizations
     ///
@@ -58,7 +56,7 @@ impl super::Org<'_> {
     ///
     /// `GET /orgs/{org}/hooks/{id}` — needs the `read:organization` token scope.
     pub async fn get_hook(&self, org: &str, id: i64) -> Result<forgejo_model::Hook> {
-        let req = Request::get(format!("/orgs/{}/hooks/{}", encode::seg(org), id))
+        let req = Request::get(format!("/orgs/{}/hooks/{}", encode::seg(org)?, id))
             .scope("read:organization");
         self.client.json(req).await
     }
@@ -66,7 +64,7 @@ impl super::Org<'_> {
     ///
     /// `GET /orgs/{org}/labels/{id}` — needs the `read:organization` token scope.
     pub async fn get_label(&self, org: &str, id: i64) -> Result<forgejo_model::Label> {
-        let req = Request::get(format!("/orgs/{}/labels/{}", encode::seg(org), id))
+        let req = Request::get(format!("/orgs/{}/labels/{}", encode::seg(org)?, id))
             .scope("read:organization");
         self.client.json(req).await
     }
@@ -80,8 +78,8 @@ impl super::Org<'_> {
     ) -> Result<forgejo_model::ActionRunner> {
         let req = Request::get(format!(
             "/orgs/{}/actions/runners/{}",
-            encode::seg(org),
-            encode::seg(runner_id)
+            encode::seg(org)?,
+            encode::seg(runner_id)?
         ))
         .scope("read:organization");
         self.client.json(req).await
@@ -102,14 +100,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::GetOrgRunnersQuery,
     ) -> ItemStream<forgejo_model::ActionRunner> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/actions/runners", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/actions/runners", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// Get the organization's runners
     ///
@@ -126,7 +122,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<forgejo_model::ActionRunner>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/actions/runners", encode::seg(org)))
+                Request::get(format!("/orgs/{}/actions/runners", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -143,8 +139,8 @@ impl super::Org<'_> {
     ) -> Result<forgejo_model::ActionVariable> {
         let req = Request::get(format!(
             "/orgs/{}/actions/variables/{}",
-            encode::seg(org),
-            encode::seg(variablename)
+            encode::seg(org)?,
+            encode::seg(variablename)?
         ))
         .scope("read:organization");
         self.client.json(req).await
@@ -165,14 +161,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::GetOrgVariablesListQuery,
     ) -> ItemStream<forgejo_model::ActionVariable> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/actions/variables", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/actions/variables", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List variables of an organization
     ///
@@ -189,7 +183,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<forgejo_model::ActionVariable>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/actions/variables", encode::seg(org)))
+                Request::get(format!("/orgs/{}/actions/variables", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -201,7 +195,7 @@ impl super::Org<'_> {
     /// `GET /orgs/{org}/quota` — needs the `read:organization` token scope.
     pub async fn get_quota(&self, org: &str) -> Result<forgejo_model::QuotaInfo> {
         let req =
-            Request::get(format!("/orgs/{}/quota", encode::seg(org))).scope("read:organization");
+            Request::get(format!("/orgs/{}/quota", encode::seg(org)?)).scope("read:organization");
         self.client.json(req).await
     }
     /// Get the organization's runner registration token This operation has been deprecated in Forgejo
@@ -217,7 +211,7 @@ impl super::Org<'_> {
         org: &str,
     ) -> Result<forgejo_model::RegistrationToken> {
         let req =
-            Request::get(format!("/orgs/{}/actions/runners/registration-token", encode::seg(org)))
+            Request::get(format!("/orgs/{}/actions/runners/registration-token", encode::seg(org)?))
                 .scope("read:organization");
         self.client.json(req).await
     }
@@ -238,8 +232,8 @@ impl super::Org<'_> {
     ) -> Result<forgejo_model::OrganizationPermissions> {
         let req = Request::get(format!(
             "/users/{}/orgs/{}/permissions",
-            encode::seg(username),
-            encode::seg(org)
+            encode::seg(username)?,
+            encode::seg(org)?
         ))
         .scope("read:organization");
         self.client.json(req).await

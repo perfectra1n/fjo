@@ -64,7 +64,9 @@ pub async fn walk(client: &Client, base: &Request, limit: Option<usize>) -> Resu
         // read below — so cloning deep-copies every retained JSON tree to drop the original.
         pages.push(Value::Array(values.into_iter().take(keep).collect()));
 
-        match paginator.advance(&info)? {
+        // A walk that never ended names the collection as it was asked for, so its remedy
+        // repeats that request, not one with this walk's `page` and `limit`.
+        match paginator.advance(&info).map_err(|e| e.with_ctx(client.request_ctx(base)))? {
             Next::Stop(reason) => break reason,
             Next::Url(_) | Next::Page(_) => page = paginator.pages_seen + 1,
         }
@@ -178,5 +180,31 @@ mod tests {
         let out = walk(&client, &Request::get("/repos/o/r/issues"), None).await.unwrap();
         assert_eq!(out.stopped, StopReason::LinkExhausted);
         assert_eq!(out.pages.len(), 1);
+    }
+
+    /// Bug this prevents: `fjo api --paginate` stopping a listing that never ended with an error
+    /// that named no request, so its remedy fell back to `fjo auth status`. The error names the
+    /// collection with the query it was asked with.
+    #[tokio::test]
+    async fn a_runaway_walk_names_its_collection_with_its_query() {
+        let t = Arc::new(
+            FakeTransport::new()
+                .on(method("GET"), "/api/v1/repos/o/r/issues", Canned::json(200, page_of(3, 0)))
+                .fallback(Canned::json(404, r#"{"message":"no"}"#)),
+        );
+        let client = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(t)
+            .build()
+            .unwrap();
+        let req = Request::get("/repos/o/r/issues").query("state", "closed");
+        let Err(err) = walk(&client, &req, None).await else { panic!("a runaway walk ends") };
+        assert_eq!(err.ctx.path.as_deref(), Some("/api/v1/repos/o/r/issues?state=closed"));
+        let text =
+            forgejo_core::error::render::render(&err, forgejo_core::error::render::Color::Never);
+        assert!(
+            text.contains("fjo api 'repos/o/r/issues?state=closed' --paginate --limit 500"),
+            "{text}"
+        );
+        assert!(!text.contains("fjo auth status"), "{text}");
     }
 }

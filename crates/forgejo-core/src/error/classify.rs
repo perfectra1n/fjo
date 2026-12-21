@@ -76,7 +76,8 @@
 
 use http::HeaderMap;
 
-use super::{ErrorKind, FieldError};
+use super::{ErrorKind, FieldError, Resource};
+use crate::types::RepoSlug;
 use crate::types::scope::{Access, Scope};
 
 /// How much of an unparseable body to keep. Enough to recognise a Go panic or an nginx error
@@ -479,11 +480,11 @@ fn validation_message(sb: &ServerBody, msg: &str) -> Option<String> {
     non_empty(msg)
 }
 
-/// `("pull request", "4212")` for `/repos/o/r/pulls/4212/merge`.
+/// `(Resource::PullRequest, "4212")` for `/repos/o/r/pulls/4212/merge`.
 ///
 /// The same walk [`classify_404`] uses to name a missing object, reused to name the object an
 /// operation was refused on. Returns an empty id when the path names no identifiable thing.
-fn named_resource(path: &str) -> (&'static str, String) {
+fn named_resource(path: &str) -> (Resource, String) {
     let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
     let tail =
         if segs.first() == Some(&"repos") && segs.len() >= 3 { &segs[3..] } else { &segs[..] };
@@ -598,7 +599,13 @@ fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
             // demonstrably exist.
             RepoProbe::Exists => {
                 let (kind, id) = resource_of(&segs[3..]);
-                ErrorKind::ResourceNotFound { kind, id, slug: Some(slug), server_message }
+                ErrorKind::ResourceNotFound {
+                    kind,
+                    id,
+                    slug: Some(RepoSlug::new(segs[1], segs[2])),
+                    org: None,
+                    server_message,
+                }
             }
             // The probe 404'd too: the repository really is unreachable, ambiguously between
             // missing, private, and wrong host, and the message names all three.
@@ -637,7 +644,7 @@ fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
             instance: ctx.instance.clone(),
         };
     }
-    ErrorKind::ResourceNotFound { kind, id, slug: None, server_message }
+    ErrorKind::ResourceNotFound { kind, id, slug: None, org: None, server_message }
 }
 
 /// Top-level API path segments that exist in the Forgejo spec.
@@ -695,48 +702,51 @@ enum IdShape {
 
 /// Human names for collection segments, so `ResourceNotFound` can say "pull request #4212"
 /// instead of "pulls 4212".
-const KINDS: &[(&str, &str, IdShape)] = &[
-    ("assets", "release asset", IdShape::Segment),
-    ("attachments", "attachment", IdShape::Segment),
-    ("branch_protections", "branch protection rule", IdShape::Segment),
-    ("branches", "branch", IdShape::Segment),
-    ("collaborators", "collaborator", IdShape::Segment),
-    ("comments", "comment", IdShape::Segment),
-    ("commits", "commit", IdShape::Segment),
+const KINDS: &[(&str, Resource, IdShape)] = &[
+    ("assets", Resource::Asset, IdShape::Segment),
+    ("attachments", Resource::Attachment, IdShape::Segment),
+    ("branch_protections", Resource::BranchProtection, IdShape::Segment),
+    ("branches", Resource::Branch, IdShape::Segment),
+    ("collaborators", Resource::Collaborator, IdShape::Segment),
+    ("comments", Resource::Comment, IdShape::Segment),
+    ("commits", Resource::Commit, IdShape::Segment),
     // `/repos/{owner}/{repo}/contents/{filepath}` and its three siblings, all terminal.
-    ("contents", "file", IdShape::Path),
-    ("editorconfig", "file", IdShape::Path),
-    ("gpg_keys", "GPG key", IdShape::Segment),
-    ("hooks", "webhook", IdShape::Segment),
-    ("issues", "issue", IdShape::Segment),
-    ("jobs", "workflow job", IdShape::Segment),
-    ("keys", "key", IdShape::Segment),
-    ("labels", "label", IdShape::Segment),
-    ("media", "file", IdShape::Path),
-    ("members", "member", IdShape::Segment),
-    ("milestones", "milestone", IdShape::Segment),
-    ("orgs", "organization", IdShape::Segment),
-    ("packages", "package", IdShape::Segment),
-    ("pulls", "pull request", IdShape::Segment),
-    ("raw", "file", IdShape::Path),
+    ("contents", Resource::File, IdShape::Path),
+    ("editorconfig", Resource::File, IdShape::Path),
+    ("gpg_keys", Resource::GpgKey, IdShape::Segment),
+    ("hooks", Resource::Webhook, IdShape::Segment),
+    ("issues", Resource::Issue, IdShape::Segment),
+    ("jobs", Resource::Job, IdShape::Segment),
+    ("keys", Resource::Key, IdShape::Segment),
+    ("labels", Resource::Label, IdShape::Segment),
+    ("media", Resource::File, IdShape::Path),
+    ("members", Resource::Member, IdShape::Segment),
+    ("milestones", Resource::Milestone, IdShape::Segment),
+    ("orgs", Resource::Org, IdShape::Segment),
+    ("packages", Resource::Package, IdShape::Segment),
+    ("pulls", Resource::PullRequest, IdShape::Segment),
+    ("raw", Resource::File, IdShape::Path),
     // `/repos/{owner}/{repo}/git/refs/{ref}`: `refs/heads/main` is three segments, one ref.
-    ("refs", "ref", IdShape::Path),
-    ("releases", "release", IdShape::Segment),
-    ("reviews", "review", IdShape::Segment),
-    ("runners", "runner", IdShape::Segment),
-    ("runs", "workflow run", IdShape::Segment),
-    ("secrets", "secret", IdShape::Segment),
-    ("tags", "tag", IdShape::Segment),
-    ("teams", "team", IdShape::Segment),
-    ("times", "tracked time", IdShape::Segment),
-    ("topics", "topic", IdShape::Segment),
-    ("users", "user", IdShape::Segment),
-    ("variables", "variable", IdShape::Segment),
-    ("wiki", "wiki page", IdShape::Segment),
-    ("workflows", "workflow", IdShape::Segment),
+    ("refs", Resource::Ref, IdShape::Path),
+    ("releases", Resource::Release, IdShape::Segment),
+    ("reviews", Resource::Review, IdShape::Segment),
+    ("runners", Resource::Runner, IdShape::Segment),
+    ("runs", Resource::WorkflowRun, IdShape::Segment),
+    ("secrets", Resource::Secret, IdShape::Segment),
+    ("tags", Resource::Tag, IdShape::Segment),
+    ("teams", Resource::Team, IdShape::Segment),
+    ("times", Resource::TrackedTime, IdShape::Segment),
+    ("topics", Resource::Topic, IdShape::Segment),
+    ("users", Resource::User, IdShape::Segment),
+    ("variables", Resource::Variable, IdShape::Segment),
+    ("wiki", Resource::WikiPage, IdShape::Segment),
+    ("workflows", Resource::Workflow, IdShape::Segment),
 ];
 
-fn kind_of(seg: &str) -> Option<(&'static str, IdShape)> {
+/// What a path names when none of its segments is a collection this module knows.
+const UNNAMED: Resource = Resource::Other("resource");
+
+fn kind_of(seg: &str) -> Option<(Resource, IdShape)> {
     KINDS.iter().find(|(k, _, _)| *k == seg).map(|(_, name, shape)| (*name, *shape))
 }
 
@@ -751,8 +761,8 @@ fn kind_of(seg: &str) -> Option<(&'static str, IdShape)> {
 /// its spec parameter is path-like and terminal — see [`IdShape`]. Taking one segment there
 /// reported `file: src` for `/repos/o/r/contents/src/main.rs`, naming a directory that was never
 /// what 404'd, with the rest of the identifier sitting unused two elements away.
-fn resource_of(tail: &[&str]) -> (&'static str, String) {
-    let mut best: (&'static str, String) = ("resource", String::new());
+fn resource_of(tail: &[&str]) -> (Resource, String) {
+    let mut best: (Resource, String) = (UNNAMED, String::new());
     let mut i = 0;
     while i < tail.len() {
         if let Some((kind, shape)) = kind_of(tail[i]) {
@@ -773,10 +783,10 @@ fn resource_of(tail: &[&str]) -> (&'static str, String) {
         }
         i += 1;
     }
-    if best.1.is_empty() && best.0 == "resource" {
+    if best.1.is_empty() && best.0 == UNNAMED {
         // No recognised collection at all: name the last segment, which is usually the thing.
         if let Some(last) = tail.last() {
-            best = ("resource", (*last).to_owned());
+            best = (UNNAMED, (*last).to_owned());
         }
     }
     best
@@ -1081,13 +1091,13 @@ mod tests {
     fn a_404_under_an_existing_repo_names_the_inner_resource() {
         let mut c = ctx();
         c.repo_probe = RepoProbe::Exists;
-        let ErrorKind::ResourceNotFound { kind, id, slug, server_message } =
+        let ErrorKind::ResourceNotFound { kind, id, slug, org: None, server_message } =
             classify(404, &json(), br#"{"message":"not found"}"#, &c)
         else {
             panic!("expected ResourceNotFound");
         };
-        assert_eq!((kind, id.as_str()), ("pull request", "4212"));
-        assert_eq!(slug.as_deref(), Some("perf3ct/fjo"));
+        assert_eq!((kind, id.as_str()), (Resource::PullRequest, "4212"));
+        assert_eq!(slug.map(|s| s.to_string()).as_deref(), Some("perf3ct/fjo"));
         assert_eq!(server_message, None, "a bare `not found` only restates the status code");
     }
 
@@ -1116,9 +1126,9 @@ mod tests {
         else {
             panic!("expected ResourceNotFound");
         };
-        assert_eq!(kind, "pull request");
+        assert_eq!(kind, Resource::PullRequest);
         assert!(id.is_empty(), "the path named no pull request, so nothing in it can be wrong");
-        assert_eq!(slug.as_deref(), Some("perf3ct/fjo"));
+        assert_eq!(slug.map(|s| s.to_string()).as_deref(), Some("perf3ct/fjo"));
     }
 
     /// **Defect 2.** The body is the entire diagnosis, and the variant had nowhere to put it.
@@ -1296,11 +1306,17 @@ mod tests {
     /// `/issues/5/comments/91` is a missing comment.
     #[test]
     fn the_most_specific_resource_in_the_path_is_named() {
-        assert_eq!(resource_of(&["issues", "5", "comments", "91"]), ("comment", "91".to_owned()));
-        assert_eq!(resource_of(&["pulls", "4212"]), ("pull request", "4212".to_owned()));
-        assert_eq!(resource_of(&["releases", "tags", "v1.0"]), ("tag", "v1.0".to_owned()));
-        assert_eq!(resource_of(&["contents", "src/main.rs"]), ("file", "src/main.rs".to_owned()));
-        assert_eq!(resource_of(&["issues", "5", "comments"]), ("comment", String::new()));
+        assert_eq!(
+            resource_of(&["issues", "5", "comments", "91"]),
+            (Resource::Comment, "91".to_owned())
+        );
+        assert_eq!(resource_of(&["pulls", "4212"]), (Resource::PullRequest, "4212".to_owned()));
+        assert_eq!(resource_of(&["releases", "tags", "v1.0"]), (Resource::Tag, "v1.0".to_owned()));
+        assert_eq!(
+            resource_of(&["contents", "src/main.rs"]),
+            (Resource::File, "src/main.rs".to_owned())
+        );
+        assert_eq!(resource_of(&["issues", "5", "comments"]), (Resource::Comment, String::new()));
     }
 
     /// Bug this prevents: `GET /repos/o/r/contents/src/main.rs` reported as `file: src`. A URL
@@ -1310,30 +1326,36 @@ mod tests {
     fn a_path_like_identifier_keeps_every_segment_of_itself() {
         assert_eq!(
             resource_of(&["contents", "src", "main.rs"]),
-            ("file", "src/main.rs".to_owned())
+            (Resource::File, "src/main.rs".to_owned())
         );
         assert_eq!(
             resource_of(&["raw", "docs", "guide", "index.md"]),
-            ("file", "docs/guide/index.md".to_owned())
+            (Resource::File, "docs/guide/index.md".to_owned())
         );
-        assert_eq!(resource_of(&["media", "img", "logo.png"]), ("file", "img/logo.png".to_owned()));
+        assert_eq!(
+            resource_of(&["media", "img", "logo.png"]),
+            (Resource::File, "img/logo.png".to_owned())
+        );
         assert_eq!(
             resource_of(&["editorconfig", "src", "lib.rs"]),
-            ("file", "src/lib.rs".to_owned())
+            (Resource::File, "src/lib.rs".to_owned())
         );
         // `git/refs/{ref}`: `refs/heads/feature/x` is four segments and one ref.
         assert_eq!(
             resource_of(&["git", "refs", "refs", "heads", "feature", "x"]),
-            ("ref", "refs/heads/feature/x".to_owned())
+            (Resource::Ref, "refs/heads/feature/x".to_owned())
         );
         // Ending on the collection still yields no identifier, which the caller reads as "the
         // path named nothing".
-        assert_eq!(resource_of(&["contents"]), ("file", String::new()));
+        assert_eq!(resource_of(&["contents"]), (Resource::File, String::new()));
 
         // And the qualifier that keeps this safe: `commits` is *not* path-like, because its
         // path-like `{ref}` is followed by more route. Swallowing the tail there would report a
         // missing commit called `abc123/status`.
-        assert_eq!(resource_of(&["commits", "abc123", "status"]), ("commit", "abc123".to_owned()));
+        assert_eq!(
+            resource_of(&["commits", "abc123", "status"]),
+            (Resource::Commit, "abc123".to_owned())
+        );
     }
 
     /// The same thing through the real entry point, since that is where the segments get split.
@@ -1347,7 +1369,7 @@ mod tests {
         else {
             panic!("expected ResourceNotFound");
         };
-        assert_eq!((kind, id.as_str()), ("file", "src/main.rs"));
+        assert_eq!((kind, id.as_str()), (Resource::File, "src/main.rs"));
     }
 
     // -------------------------------------------------------------- the rest of the table

@@ -1,5 +1,6 @@
 ---
 source: crates/forgejo-core/src/error/render.rs
+assertion_line: 3448
 expression: "snap(ErrorKind::Archived\n{ slug: \"perf3ct/fjo\".into(), host: \"git.example.org\".into() }, c)"
 ---
 error: perf3ct/fjo is archived and read-only (HTTP 423)
@@ -11,4 +12,4 @@ what to do:
   archived repositories are read-only.
   1. unarchive it at https://git.example.org/perf3ct/fjo/settings
   2. then run the command again
-  reads still work: fjo issue list -R perf3ct/fjo
+  reads still work: fjo issue list --host git.example.org -R perf3ct/fjo

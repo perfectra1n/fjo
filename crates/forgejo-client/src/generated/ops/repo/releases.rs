@@ -17,10 +17,13 @@ impl super::Repo<'_> {
         repo: &str,
         body: &forgejo_model::CreateReleaseOption,
     ) -> Result<forgejo_model::Release> {
-        let req =
-            Request::post(format!("/repos/{}/{}/releases", encode::seg(owner), encode::seg(repo)))
-                .scope("write:repository")
-                .json_body(body)?;
+        let req = Request::post(format!(
+            "/repos/{}/{}/releases",
+            encode::seg(owner)?,
+            encode::seg(repo)?
+        ))
+        .scope("write:repository")
+        .json_body(body)?;
         self.client.json(req).await
     }
     /// Create a release attachment
@@ -50,8 +53,8 @@ impl super::Repo<'_> {
         let req = query.apply(
             Request::post(format!(
                 "/repos/{}/{}/releases/{}/assets",
-                encode::seg(owner),
-                encode::seg(repo),
+                encode::seg(owner)?,
+                encode::seg(repo)?,
                 id
             ))
             .scope("write:repository")
@@ -70,7 +73,7 @@ impl super::Repo<'_> {
         body: &forgejo_model::CreateTagOption,
     ) -> Result<forgejo_model::Tag> {
         let req =
-            Request::post(format!("/repos/{}/{}/tags", encode::seg(owner), encode::seg(repo)))
+            Request::post(format!("/repos/{}/{}/tags", encode::seg(owner)?, encode::seg(repo)?))
                 .scope("write:repository")
                 .json_body(body)?;
         self.client.json(req).await
@@ -81,8 +84,8 @@ impl super::Repo<'_> {
     pub async fn delete_release(&self, owner: &str, repo: &str, id: i64) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/releases/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("write:repository");
@@ -100,8 +103,8 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/releases/{}/assets/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id,
             attachment_id
         ))
@@ -114,9 +117,9 @@ impl super::Repo<'_> {
     pub async fn delete_release_by_tag(&self, owner: &str, repo: &str, tag: &str) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/releases/tags/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(tag)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(tag)?
         ))
         .scope("write:repository");
         self.client.empty(req).await
@@ -127,9 +130,9 @@ impl super::Repo<'_> {
     pub async fn delete_tag(&self, owner: &str, repo: &str, tag: &str) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/tags/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(tag)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(tag)?
         ))
         .scope("write:repository");
         self.client.empty(req).await
@@ -146,8 +149,8 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::Release> {
         let req = Request::patch(format!(
             "/repos/{}/{}/releases/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("write:repository")
@@ -167,8 +170,8 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::Attachment> {
         let req = Request::patch(format!(
             "/repos/{}/{}/releases/{}/assets/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id,
             attachment_id
         ))
@@ -186,8 +189,8 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::Release> {
         let req = Request::get(format!(
             "/repos/{}/{}/releases/latest",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -203,8 +206,8 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::Release> {
         let req = Request::get(format!(
             "/repos/{}/{}/releases/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("read:repository");
@@ -222,8 +225,8 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::Attachment> {
         let req = Request::get(format!(
             "/repos/{}/{}/releases/{}/assets/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id,
             attachment_id
         ))
@@ -241,9 +244,9 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::Release> {
         let req = Request::get(format!(
             "/repos/{}/{}/releases/tags/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(tag)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(tag)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -254,9 +257,9 @@ impl super::Repo<'_> {
     pub async fn get_tag(&self, owner: &str, repo: &str, tag: &str) -> Result<forgejo_model::Tag> {
         let req = Request::get(format!(
             "/repos/{}/{}/tags/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(tag)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(tag)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -272,8 +275,8 @@ impl super::Repo<'_> {
     ) -> Result<Vec<forgejo_model::Attachment>> {
         let req = Request::get(format!(
             "/repos/{}/{}/releases/{}/assets",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("read:repository");
@@ -300,18 +303,16 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListReleasesQuery,
     ) -> ItemStream<forgejo_model::Release> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/releases",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List a repo's releases
     ///
@@ -331,8 +332,8 @@ impl super::Repo<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/releases",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
             ),
@@ -357,14 +358,12 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListTagsQuery,
     ) -> ItemStream<forgejo_model::Tag> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/repos/{}/{}/tags", encode::seg(owner), encode::seg(repo)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/repos/{}/{}/tags", encode::seg(owner)?, encode::seg(repo)?))
                     .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List a repository's tags
     ///
@@ -382,7 +381,7 @@ impl super::Repo<'_> {
     ) -> Result<(Vec<forgejo_model::Tag>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/repos/{}/{}/tags", encode::seg(owner), encode::seg(repo)))
+                Request::get(format!("/repos/{}/{}/tags", encode::seg(owner)?, encode::seg(repo)?))
                     .scope("read:repository"),
             ),
             paging,

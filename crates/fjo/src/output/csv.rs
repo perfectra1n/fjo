@@ -17,7 +17,8 @@
 
 use std::io::Write;
 
-use forgejo_core::{Error, ErrorKind};
+use forgejo_core::Error;
+use forgejo_core::error::usage;
 use serde_json::Value;
 
 use super::escape;
@@ -51,11 +52,11 @@ pub fn write(
 
 fn as_object(v: &Value) -> Result<&serde_json::Map<String, Value>, Error> {
     v.as_object().ok_or_else(|| {
-        Error::new(ErrorKind::Usage(
+        usage(
             "--csv needs an object or a list of objects, and this command's output is neither; \
              use --json instead"
                 .to_owned(),
-        ))
+        )
     })
 }
 
