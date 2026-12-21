@@ -24,7 +24,8 @@
 //!
 //! git applies `sslVerify` to a request and to every redirect it leads to, on any host. So each
 //! root also gets `followRedirects=false`: git stops with the redirect's status instead of
-//! following it somewhere unverified.
+//! following it somewhere unverified. Only a user's own `followRedirects` for a longer URL beats
+//! this, because git ranks `http.<url>` keys by how specific they are.
 //!
 //! # Never a credential in argv
 //!
@@ -72,6 +73,10 @@ impl InstanceRoot {
         if !matches!(parsed.scheme(), "http" | "https") {
             return None;
         }
+        // git splits `-c key=value` at the first `=`, so one in the URL would set another key.
+        if path_prefix.contains('=') {
+            return None;
+        }
         // `*` is legal in a URL's host, and a wildcard to git's `http.<url>` matching.
         let host = parsed.host_str().filter(|h| !h.contains('*'))?;
         let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
@@ -86,6 +91,13 @@ impl InstanceRoot {
     pub fn as_str(&self) -> &str {
         &self.url
     }
+}
+
+/// The instance builds its clone URLs on a host name other than the configured one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtherHost {
+    pub configured: String,
+    pub clone_url: String,
 }
 
 /// The roots one fjo invocation relaxes git for. Cheap to clone and shared: every [`super::GitCli`]
@@ -123,13 +135,21 @@ impl TrustedRoots {
 
     /// Learn the instance's `ROOT_URL` root from a repository the API returned. A no-op on an
     /// empty set, where verification is on and there is nothing to widen, and for a URL on any
-    /// host but the configured one: see the module docs.
-    pub fn learn_from_clone_url(&self, clone_url: &str, full_name: &str) {
-        let Some(root) = InstanceRoot::from_clone_url(clone_url, full_name) else { return };
-        let same_host = self.lock().iter().any(|known| known.host == root.host);
-        if same_host {
+    /// host but the configured one: see the module docs. That host is returned, because git will
+    /// verify it and the user should know why a flag that turns checks off did not.
+    pub fn learn_from_clone_url(&self, clone_url: &str, full_name: &str) -> Option<OtherHost> {
+        let root = InstanceRoot::from_clone_url(clone_url, full_name)?;
+        let configured = self.lock().first()?.host.clone();
+        if configured == root.host {
             self.add(root);
+            return None;
         }
+        Some(OtherHost { configured, clone_url: root.host })
+    }
+
+    /// Whether every host is verified.
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_empty()
     }
 
     /// The `-c` arguments for a git process: per root, no certificate checks and no redirects.
@@ -207,6 +227,7 @@ mod tests {
         let off = TrustedRoots::default();
         off.learn_from_clone_url("https://git.example.org:3000/them/proj.git", "them/proj");
         assert!(off.git_args().is_empty(), "verification on: nothing learned");
+        assert_eq!(off.learn_from_clone_url("https://codeberg.org/a/b.git", "a/b"), None);
 
         let on = TrustedRoots::for_instance("https://git.example.org/api/v1");
         let shared = on.clone();
@@ -230,13 +251,15 @@ mod tests {
     fn a_clone_url_on_another_host_is_never_trusted() {
         let on = TrustedRoots::for_instance("https://git.example.org");
         let before = on.git_args();
-        for url in [
-            "https://codeberg.org/them/proj.git",
-            "https://*.org/them/proj.git",
-            "https://git.example.org.evil.test/them/proj.git",
-            "https://git.example.org@evil.test/them/proj.git",
+        for (url, other) in [
+            ("https://codeberg.org/them/proj.git", Some("codeberg.org")),
+            ("https://*.org/them/proj.git", None),
+            ("https://git.example.org.evil.test/them/proj.git", Some("git.example.org.evil.test")),
+            ("https://git.example.org@evil.test/them/proj.git", Some("evil.test")),
+            ("https://git.example.org/.proxy=http://evil.test/them/proj.git", None),
         ] {
-            on.learn_from_clone_url(url, "them/proj");
+            let told = on.learn_from_clone_url(url, "them/proj");
+            assert_eq!(told.map(|o| o.clone_url).as_deref(), other, "{url}");
         }
         assert_eq!(on.git_args(), before);
         assert_eq!(root("https://*.org"), None, "nor as the configured instance");

@@ -63,6 +63,10 @@ impl GitCli {
 }
 
 impl GitCtx for GitCli {
+    fn unverified(&self) -> bool {
+        !self.trusted.is_empty()
+    }
+
     fn exec(&self, argv: &[OsString], io: GitIo) -> Result<GitOutput> {
         let mut cmd = self.command(argv);
         match io {
@@ -138,7 +142,7 @@ impl GitCtx for GitCli {
     fn config_set_local(&self, key: &str, value: &str) -> Result<()> {
         let out = self.try_run(&["config", "--local", key, value])?;
         if !out.ok {
-            return Err(super::failed(&["config", "--local", key, value], &out));
+            return Err(super::failed(&["config", "--local", key, value], &out, false));
         }
         Ok(())
     }
@@ -149,7 +153,7 @@ impl GitCtx for GitCli {
         // Matching on the exit code rather than on empty stderr, because a *real* failure with
         // a quiet git would otherwise be swallowed.
         if !out.ok && out.code != Some(5) {
-            return Err(super::failed(&["config", "--local", "--unset", key], &out));
+            return Err(super::failed(&["config", "--local", "--unset", key], &out, false));
         }
         Ok(())
     }
@@ -281,5 +285,22 @@ mod tests {
         let out = "local\t/home/me/my repos/x.git (fetch)\n";
         let remotes = parse_remote_v(out);
         assert_eq!(remotes[0].fetch.as_deref(), Some("/home/me/my repos/x.git"));
+    }
+
+    /// Bug this prevents: `clone` and `fetch` fail on a refused redirect with nothing captured, so
+    /// a hint that looked for git's words would never be shown.
+    #[test]
+    fn a_failed_remote_command_records_that_checks_were_off() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let unverified =
+            |git: &GitCli, args: &[&str]| match git.run(args).expect_err("fails").kind() {
+                ErrorKind::GitFailed { unverified, .. } => *unverified,
+                other => panic!("expected GitFailed, got {other:?}"),
+            };
+        let on = GitCli::in_dir(dir.path())
+            .with_trusted_roots(TrustedRoots::for_instance("https://git.example.org"));
+        assert!(unverified(&on, &["ls-remote", "./missing"]));
+        assert!(!unverified(&on, &["rev-parse", "missing"]), "no remote involved");
+        assert!(!unverified(&GitCli::in_dir(dir.path()), &["ls-remote", "./missing"]));
     }
 }

@@ -1638,7 +1638,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // git's stderr goes in whole, one physical line per physical line, rather than being
         // summarised. It is the only account of what happened, and the same rule that forbids
         // discarding a server message forbids discarding this.
-        GitFailed { command, stderr, status } => {
+        GitFailed { command, stderr, status, unverified } => {
             let mut a = a.fact("ran", command).fact(
                 "exit",
                 status.map(|s| s.to_string()).unwrap_or_else(|| "killed by a signal".to_owned()),
@@ -1648,7 +1648,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             {
                 a = if i == 0 { a.fact("git says", line) } else { a.cont(line) };
             }
-            a.todo(Line::text(
+            a = a.todo(Line::text(
                 "check Git's error above. Your Git configuration and credential helpers apply.",
             ))
             .todo(Line::step(1, command.clone()).and_text("  (run Git directly)"))
@@ -1658,7 +1658,20 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 )
                 .hang(3),
             )
-            .todo(Line::note("fjo auth setup-git makes git use the same credential fjo does."))
+            .todo(Line::note("fjo auth setup-git makes git use the same credential fjo does."));
+            if *unverified {
+                a = a
+                    .todo(Line::note(
+                        "certificate checks are off, so git follows no redirects: if the repository \
+                         moved, use its current address.",
+                    ))
+                    .todo(Line::note("git remote set-url <remote> <url> changes a remote's address."))
+                    .todo(Line::note(
+                        "a host other than the instance's is still verified; add its CA \
+                         certificate to the system trust store.",
+                    ));
+            }
+            a
         }
 
         // git worked; the *server* declined. Which is why the remedy is not git advice, and why
@@ -2479,11 +2492,13 @@ mod tests {
                 stderr: "remote: Permission to perf3ct/fjo.git denied.\nfatal: unable to access 'https://git.example.org/perf3ct/fjo.git/': The requested URL returned error: 403"
                     .into(),
                 status: Some(128),
+                unverified: false,
             },
             GitFailed {
                 command: "git rev-parse --abbrev-ref HEAD".into(),
                 stderr: String::new(),
                 status: None,
+                unverified: false,
             },
             AgitRefused {
                 refspec: "HEAD:refs/for/main/fix-parser".into(),
@@ -3276,6 +3291,21 @@ mod tests {
                 stderr: "remote: Permission to perf3ct/fjo.git denied.\nfatal: unable to access 'https://git.example.org/perf3ct/fjo.git/': The requested URL returned error: 403"
                     .into(),
                 status: Some(128),
+                unverified: false,
+            },
+            RequestCtx::default()
+        ));
+    }
+
+    /// `fetch` prints straight to the terminal, so there are no words of git's to go with this.
+    #[test]
+    fn snapshot_git_failed_with_certificate_checks_off() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::GitFailed {
+                command: "git fetch origin".into(),
+                stderr: String::new(),
+                status: Some(128),
+                unverified: true,
             },
             RequestCtx::default()
         ));

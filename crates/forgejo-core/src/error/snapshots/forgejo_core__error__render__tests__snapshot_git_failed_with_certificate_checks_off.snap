@@ -1,0 +1,19 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "snap(ErrorKind::GitFailed\n{\n    command: \"git fetch origin\".into(), stderr: String::new(), status:\n    Some(128), unverified: true,\n}, RequestCtx::default())"
+---
+error: Git command failed: git fetch origin
+
+  ran:  git fetch origin
+  exit: 128
+
+what to do:
+  check Git's error above. Your Git configuration and credential helpers apply.
+  1. git fetch origin  (run Git directly)
+  2. for authentication failures, check Git's credential configuration
+  note: fjo auth setup-git makes git use the same credential fjo does.
+  note: certificate checks are off, so git follows no redirects: if the
+        repository moved, use its current address.
+  note: git remote set-url <remote> <url> changes a remote's address.
+  note: a host other than the instance's is still verified; add its CA
+        certificate to the system trust store.

@@ -768,6 +768,9 @@ pub enum ErrorKind {
         stderr: String,
         /// The exit status, or `None` when the process was signalled rather than exiting.
         status: Option<i32>,
+        /// The command contacts a remote and ran with certificate checks off, so git also refused
+        /// every redirect and still verified any host but the instance's.
+        unverified: bool,
     },
     /// The server refused an AGit push — `git push <remote> HEAD:refs/for/<base>/<topic>`.
     ///
@@ -1037,6 +1040,7 @@ mod tests {
                 command: "git push".into(),
                 stderr: "permission denied".into(),
                 status: Some(128),
+                unverified: false,
             },
         ] {
             assert_eq!(kind.exit_code(), 1, "{kind:?}");

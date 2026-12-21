@@ -12,7 +12,7 @@ fn lines(git: &FakeGit) -> Vec<String> {
 /// git's stderr each have to survive individually.
 fn git_failed(err: &crate::Error) -> (String, String, Option<i32>) {
     match err.kind() {
-        ErrorKind::GitFailed { command, stderr, status } => {
+        ErrorKind::GitFailed { command, stderr, status, .. } => {
             (command.clone(), stderr.clone(), *status)
         }
         other => panic!("expected ErrorKind::GitFailed, got {other:?}"),

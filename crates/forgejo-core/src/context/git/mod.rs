@@ -58,7 +58,7 @@ pub use agit::{AgitOutcome, AgitPush, AgitRef};
 pub use cli::GitCli;
 pub use fake::{FakeGit, GitAction};
 pub use spec::{Checkout, CloneSpec, CommitMessage, FetchSpec, GitIo, GitOutput, PushSpec};
-pub use trust::{InstanceRoot, TrustedRoots};
+pub use trust::{InstanceRoot, OtherHost, TrustedRoots};
 
 /// One git remote. `fetch` and `push` URLs differ whenever `pushInsteadOf` or an explicit
 /// `remote.<name>.pushurl` is configured, and the fetch URL is the one that names the forge
@@ -135,7 +135,7 @@ pub trait GitCtx {
     fn run(&self, args: &[&str]) -> Result<GitOutput> {
         let out = self.try_run(args)?;
         if !out.ok {
-            return Err(failed(args, &out));
+            return Err(failed(args, &out, self.unverified()));
         }
         Ok(out)
     }
@@ -241,7 +241,7 @@ pub trait GitCtx {
     fn push_or_fail(&self, spec: &PushSpec) -> Result<GitOutput> {
         let out = self.push(spec)?;
         if !out.ok {
-            return Err(failed(&spec.argv(), &out));
+            return Err(failed(&spec.argv(), &out, self.unverified()));
         }
         Ok(out)
     }
@@ -337,6 +337,12 @@ pub trait GitCtx {
             .map(|_| ())
     }
 
+    /// Whether certificate checks are off for the instance's own URLs, and with them redirects:
+    /// see [`TrustedRoots`].
+    fn unverified(&self) -> bool {
+        false
+    }
+
     /// [`GitCtx::exec`] plus "a non-zero exit is an error, carrying git's own words".
     ///
     /// Not part of the public surface anyone should call directly; it exists so the write
@@ -345,7 +351,7 @@ pub trait GitCtx {
     fn checked(&self, argv: &[OsString], io: GitIo) -> Result<GitOutput> {
         let out = self.exec(argv, io)?;
         if !out.ok {
-            return Err(failed(argv, &out));
+            return Err(failed(argv, &out, self.unverified()));
         }
         Ok(out)
     }
@@ -364,12 +370,23 @@ fn to_argv(args: &[&str]) -> Vec<OsString> {
 ///
 /// Both the argv and git's output go through [`scrub`]: a remote URL can carry an embedded
 /// credential, and this string is precisely the one that ends up in a bug report.
-pub(super) fn failed<S: AsRef<OsStr>>(args: &[S], out: &GitOutput) -> Error {
+///
+/// `unverified` says certificate checks were off. It is kept only for a command that contacts a
+/// remote, where it changes what can go wrong.
+pub(super) fn failed<S: AsRef<OsStr>>(args: &[S], out: &GitOutput, unverified: bool) -> Error {
     Error::new(ErrorKind::GitFailed {
         command: format!("git {}", scrub::argv(args)),
         stderr: scrub::text(out.detail()).into_owned(),
         status: out.code,
+        unverified: unverified && contacts_a_remote(args),
     })
+}
+
+/// Decided by subcommand, not by git's words: `clone` and `fetch` print straight to the terminal,
+/// so what they said is not available here.
+fn contacts_a_remote<S: AsRef<OsStr>>(args: &[S]) -> bool {
+    const NETWORK: [&str; 6] = ["clone", "fetch", "ls-remote", "pull", "push", "submodule"];
+    args.first().is_some_and(|first| NETWORK.iter().any(|n| first.as_ref() == *n))
 }
 
 #[cfg(test)]

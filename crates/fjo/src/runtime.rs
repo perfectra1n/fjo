@@ -279,10 +279,17 @@ impl Runtime {
     /// Learn the instance's `ROOT_URL` root from a repository the API returned, so that under
     /// `--insecure-skip-tls-verify` git reaches repositories by the address the instance names
     /// them with, which can differ from the configured one in scheme, port or path. Another host
-    /// name is never learned; see [`TrustedRoots`]. A no-op without the flag. Call it with the
+    /// name is never learned, and is reported on stderr; see [`TrustedRoots`]. A no-op without the flag. Call it with the
     /// first repository a command gets from the API, before running git.
     pub fn learn_instance_root(&self, repo: &forgejo_model::Repository) {
-        self.trusted.learn_from_clone_url(&repo.clone_url, &repo.full_name);
+        let other = self.trusted.learn_from_clone_url(&repo.clone_url, &repo.full_name);
+        if let Some(other) = other {
+            crate::cmd::support::warn(&format!(
+                "this instance's clone URLs use {}, not {}, so git still verifies its certificate; \
+                 if that fails, add the CA certificate to the system trust store",
+                other.clone_url, other.configured
+            ));
+        }
     }
 
     pub fn git(&self) -> &dyn GitCtx {
