@@ -690,12 +690,12 @@ async fn locate(
     let mut best: Option<PullRequest> = None;
     while let Some(item) = stream.next().await {
         let pr = item?;
-        // `flow == 1` is Forgejo's marker for a pull request that arrived over AGit, which is the
-        // only way to tell one apart from an ordinary branch-based one.
-        let agit = pr.flow == 1;
         let matches_topic =
             pr.head.as_ref().is_some_and(|h| h.r#ref.contains(topic) || h.label.contains(topic));
-        if agit && matches_topic && best.as_ref().is_none_or(|b| pr.number.get() > b.number.get()) {
+        if super::common::is_agit(&pr)
+            && matches_topic
+            && best.as_ref().is_none_or(|b| pr.number.get() > b.number.get())
+        {
             best = Some(pr);
         }
     }
