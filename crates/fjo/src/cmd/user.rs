@@ -17,6 +17,10 @@
 //! `list` and `delete` try the ordinary token first and fall back to Basic **only** if the server
 //! refuses — so on an instance that does allow a token, no password is ever asked for.
 //!
+//! `ssh-key add` is under the same rule since Forgejo 17.0.4: an SSH key opens the repositories and,
+//! through signed requests, the whole API, so a token may not add one either. It too tries the token
+//! first, which older servers accept.
+//!
 //! # The `sha1` is shown once, and only once
 //!
 //! Forgejo returns the token's plaintext exactly once, in the creation response; there is no route
@@ -383,7 +387,23 @@ async fn ssh_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyListA
 async fn ssh_add(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyAddArgs) -> Result<()> {
     let material = read_key(&args.file)?;
     let key = ssh_key_body(&material, args.title.as_deref())?;
-    let created = api.user().current_post_key(&key).await?;
+    let created = match api.user().current_post_key(&key).await {
+        Err(e) if token_refused(&e) => {
+            // Forgejo answers a token this route never accepts exactly as it answers a bad one. A
+            // token that can still name its owner is a good one, so only then is a password asked
+            // for; otherwise the refusal stands.
+            let Ok(username) = whom(api, None).await else { return Err(e) };
+            if args.file == "-" && !support::can_prompt(rt) {
+                return Err(support::usage(format!(
+                    "this server needs {username}'s password to add an SSH key (a token is refused \
+                     there by design), and stdin already carried the key; pass the key as a file \
+                     and pipe the password in"
+                )));
+            }
+            basic_api(rt, globals, &username)?.user().current_post_key(&key).await?
+        }
+        other => other?,
+    };
     support::note(rt.term(), &format!("added SSH key {} ({})", created.id, created.title));
     emit::detail(
         rt,
@@ -667,6 +687,14 @@ async fn token_delete(
     Ok(())
 }
 
+/// Whether the server refused the token itself, rather than what the token may do.
+///
+/// Narrower than [`needs_basic_auth`]: a token without the `write:user` scope is a 403, and naming
+/// the missing scope serves its owner better than asking for a password.
+fn token_refused(e: &Error) -> bool {
+    matches!(e.kind(), ErrorKind::TokenRejected { .. } | ErrorKind::NotAuthenticated { .. })
+}
+
 /// Whether the server refused because it wants HTTP Basic rather than a token.
 ///
 /// Forgejo's `reqBasicAuth()` answers 403 (and 401 when no credential was sent at all), so both
@@ -682,7 +710,7 @@ fn needs_basic_auth(e: &Error) -> bool {
     )
 }
 
-/// A second client, authenticated with a password, for the three token routes.
+/// A second client, authenticated with a password, for the routes that refuse a token.
 ///
 /// Same base URL, same user agent, same retry policy — only the credential differs. The password
 /// is read here and dropped with the client: it is never stored, never logged, and never passed as
@@ -714,7 +742,7 @@ fn read_password(rt: &Runtime, username: &str) -> Result<String> {
     if password.is_empty() {
         return Err(support::usage(format!(
             "this endpoint needs {username}'s password (a token is refused there by design), and \
-             there is no terminal to ask on; pipe it in: printf '%s' \"$PASS\" | fjo user token …"
+             there is no terminal to ask on; pipe it in: printf '%s' \"$PASS\" | fjo user …"
         )));
     }
     Ok(password)
@@ -935,6 +963,20 @@ mod tests {
         assert!(!needs_basic_auth(&Error::new(ErrorKind::RateLimited {
             host: "git.example.org".to_owned(),
             retry_after: None,
+        })));
+    }
+
+    /// Bug this prevents: a token that only lacks `write:user` (a 403) turning into a password
+    /// prompt instead of the message naming the scope.
+    #[test]
+    fn adding_a_key_asks_for_a_password_only_when_the_token_itself_was_refused() {
+        assert!(token_refused(&Error::new(ErrorKind::TokenRejected {
+            host: "git.example.org".to_owned(),
+            login: None,
+            settings_url: "https://git.example.org/user/settings/applications".to_owned(),
+        })));
+        assert!(!token_refused(&Error::new(ErrorKind::Forbidden {
+            server_message: "token does not have at least one of required scope(s)".to_owned(),
         })));
     }
 
