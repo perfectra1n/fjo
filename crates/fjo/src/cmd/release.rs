@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::query::RepoCompareDiffQuery;
 use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_core::http::{Accept, Part, Progress, Request};
+use forgejo_core::http::{Part, Progress};
 use forgejo_core::types::ids::ReleaseId;
 use forgejo_model::{Attachment, Release};
 use futures::StreamExt;
