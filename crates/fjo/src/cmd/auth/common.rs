@@ -73,7 +73,7 @@ impl Setup {
     /// does not say, which for `auth token` prints the wrong server's token.
     pub fn choose(&mut self, globals: &GlobalOpts) -> Result<Chosen> {
         let chosen = resolve_host(globals.host.as_deref(), &mut self.hosts, env())?;
-        same_host(globals, &chosen.host)?;
+        same_host(globals, &self.hosts, &chosen.host)?;
         Ok(chosen)
     }
 
@@ -93,12 +93,14 @@ impl Setup {
 /// Refuses a `-R` or `$FJO_REPO` that names an instance other than `host`, the one an `auth`
 /// command is about.
 ///
-/// Compared without the subpath, which a repository's URL does not separate from the owner.
-pub fn same_host(globals: &GlobalOpts, host: &HostKey) -> Result<()> {
-    let Some((label, named)) = crate::runtime::repo_host(globals, env()) else { return Ok(()) };
-    if HostKey::parse(&named)?.authority() == host.authority() {
+/// Which instance it names is asked of `hosts`, like everywhere else: two can share an address and
+/// differ in the path prefix alone.
+pub fn same_host(globals: &GlobalOpts, hosts: &Hosts, host: &HostKey) -> Result<()> {
+    let Some((label, repo)) = crate::runtime::repo_with_host(globals, env()) else { return Ok(()) };
+    if hosts.resolve_repo(&repo).is_ok_and(|on| on.as_ref() == Some(host)) {
         return Ok(());
     }
+    let named = repo.host.map(|h| h.to_string()).unwrap_or_default();
     Err(crate::cmd::support::usage(format!(
         "{label} names a repository on {named}, but this command is about {host}; pass --host \
          {named} to act on that instance, or drop {label}"

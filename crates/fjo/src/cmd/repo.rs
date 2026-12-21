@@ -122,18 +122,7 @@ pub async fn target(
 /// `RepoContext` exists to prevent.
 pub async fn slug_from_arg(rt: &Runtime, api: &Api, arg: &str) -> Result<RepoSlug> {
     match arg.parse::<RepoRef>() {
-        Ok(r) => {
-            if let Some(host) = &r.host
-                && !host.eq_ignore_ascii_case(rt.host().as_str())
-            {
-                return Err(Error::new(ErrorKind::Usage(format!(
-                    "{arg} names host {host}, but this command is talking to {}; add \
-                     --host {host}",
-                    rt.host()
-                ))));
-            }
-            Ok(r.slug)
-        }
+        Ok(r) => rt.slug_here(&r),
         // No `/` at all: a bare repository name in the user's own account.
         Err(_) if !arg.contains('/') && !arg.trim().is_empty() => {
             Ok(RepoSlug::new(support::me(api).await?, arg.trim()))

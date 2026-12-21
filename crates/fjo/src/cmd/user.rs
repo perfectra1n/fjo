@@ -862,7 +862,7 @@ async fn watch(
 /// The repository a star/watch acts on: the argument, then `-R`, then the checkout.
 fn target_repo(rt: &Runtime, globals: &GlobalOpts, args: &RepoArgs) -> Result<RepoSlug> {
     match &args.repo {
-        Some(r) => Ok(r.slug.clone()),
+        Some(r) => rt.slug_here(r),
         None => Ok(rt.repo(globals)?.slug.clone()),
     }
 }

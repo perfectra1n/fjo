@@ -568,6 +568,9 @@ async fn repo_change(rt: &Runtime, api: &Api, args: &TeamRepoArgs, add: bool) ->
     // repositories of its *own* organization — so a bare `name` is completed with the org, and an
     // `owner/name` that disagrees is a mistake worth catching here rather than as a 404.
     let (owner, name) = split_repo(&args.repo, &args.org)?;
+    if let Ok(given) = args.repo.parse::<RepoRef>() {
+        rt.slug_here(&given)?;
+    }
     if add {
         api.org().add_team_repository(team.id.get(), &owner, &name).await?;
         support::note(rt.term(), &format!("gave {} access to {}/{}", team.name, owner, name));

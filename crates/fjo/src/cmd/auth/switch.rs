@@ -28,7 +28,7 @@ or --login to resolve an ambiguous choice. The updated hosts.toml uses 0600 perm
 pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let mut setup = Setup::load()?;
 
-    let hosts = setup.hosts.known();
+    let hosts = setup.hosts.keys();
     if hosts.is_empty() {
         return Err(forgejo_core::Error::new(forgejo_core::ErrorKind::NoHostConfigured));
     }
@@ -42,12 +42,12 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
                 support::interact::may_prompt_for(&setup.config, None),
                 "Which host?",
                 "--host",
-                hosts,
+                hosts.iter().map(ToString::to_string).collect(),
             )?;
-            HostKey::parse(&chosen)?
+            picked(hosts, &chosen)?
         }
     };
-    common::same_host(globals, &key)?;
+    common::same_host(globals, &setup.hosts, &key)?;
 
     let logins: Vec<String> = setup
         .hosts
@@ -78,4 +78,33 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     writeln!(out, "Active account is now {login} on {key}")?;
     out.flush()?;
     Ok(())
+}
+
+/// The host behind a label of the picker: the one of `hosts` it was made from. Read back from the
+/// text, `host:443` of an instance on http would be `host`.
+fn picked(hosts: Vec<HostKey>, label: &str) -> Result<HostKey> {
+    hosts
+        .into_iter()
+        .find(|key| key.as_str() == label)
+        .ok_or_else(|| support::usage(format!("{label} is not one of the configured hosts")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bug this prevents: the picker switching to `h`, over https, when `h:443`, over http, was
+    /// chosen.
+    #[test]
+    fn the_picked_host_is_the_one_on_the_list() {
+        let mut hosts = forgejo_core::config::Hosts::empty_at("/nonexistent/hosts.toml".as_ref());
+        for url in ["https://h.example", "http://h.example:443", "https://h.example:80"] {
+            hosts.add_host(url).unwrap();
+        }
+        let keys = hosts.keys();
+        assert_eq!(keys.len(), 3);
+        for key in &keys {
+            assert_eq!(&picked(keys.clone(), key.as_str()).unwrap(), key);
+        }
+    }
 }

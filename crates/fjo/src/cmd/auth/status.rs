@@ -178,7 +178,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
         None => crate::runtime::resolve_host(None, &mut setup.hosts, common::env()).ok(),
     };
     if let Some(chosen) = &chosen {
-        common::same_host(globals, &chosen.host)?;
+        common::same_host(globals, &setup.hosts, &chosen.host)?;
     }
     let default = match &globals.host {
         Some(_) => crate::runtime::resolve_host(None, &mut setup.hosts, common::env()).ok(),

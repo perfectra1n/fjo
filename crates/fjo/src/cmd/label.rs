@@ -192,7 +192,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Create(a) => create(&cx, &scope, a).await,
             Cmd::Edit(a) => edit(&cx, &scope, a).await,
             Cmd::Delete(a) => delete(&cx, &scope, a).await,
-            Cmd::Clone(a) => clone_from(&cx, &scope, a).await,
+            Cmd::Clone(a) => clone_from(&cx, &scope, &rt.slug_here(&a.source)?, a.overwrite).await,
         }
     })
 }
@@ -373,8 +373,7 @@ async fn delete(cx: &Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
 
 // --------------------------------------------------------------------------------- clone
 
-async fn clone_from(cx: &Cx, scope: &LabelScope, a: &CloneArgs) -> Result<()> {
-    let source = RepoSlug::new(a.source.slug.owner.clone(), a.source.slug.name.clone());
+async fn clone_from(cx: &Cx, scope: &LabelScope, source: &RepoSlug, overwrite: bool) -> Result<()> {
     let from = shared::all_labels(&cx.api, &LabelScope::Repo(source.clone())).await?;
     if from.is_empty() {
         support::note(&cx.term, &format!("{source} has no labels to copy"));
@@ -387,7 +386,7 @@ async fn clone_from(cx: &Cx, scope: &LabelScope, a: &CloneArgs) -> Result<()> {
     let mut updated: Vec<Label> = Vec::new();
     for label in &from {
         let hit = existing.iter().find(|l| l.name.eq_ignore_ascii_case(&label.name));
-        match (hit, a.overwrite) {
+        match (hit, overwrite) {
             // Left alone by default: a label already in use carries meaning that the source
             // repository's colour and description should not silently replace.
             (Some(_), false) => skipped.push(label.name.clone()),
@@ -719,12 +718,8 @@ mod tests {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
         let cx = cx(fake.clone(), &buf, &globals, Term::piped());
-        let args = CloneArgs {
-            source: "forgejo/forgejo".parse().unwrap(),
-            scope: ScopeArgs { org: None },
-            overwrite: false,
-        };
-        clone_from(&cx, &LabelScope::Repo(slug()), &args).await.unwrap();
+        let source: RepoSlug = "forgejo/forgejo".parse().unwrap();
+        clone_from(&cx, &LabelScope::Repo(slug()), &source, false).await.unwrap();
 
         let posts = fake.calls_to(&method!("POST"), "/api/v1/repos/perf3ct/fjo/labels");
         assert_eq!(posts.len(), 1, "only the label that did not already exist");

@@ -39,7 +39,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use forgejo_core::config::secrets::{Slot, Token, env_holds_token};
-use forgejo_core::config::{ColorPref, Config, Env, HostEntry, HostKey, Hosts};
+use forgejo_core::config::{ColorPref, Config, Env, HostEntry, HostKey, Hosts, NamedHost};
 use forgejo_core::context::git::TrustedRoots;
 use forgejo_core::context::{GitCli, GitCtx, RepoContext, ResolveOptions, resolve_repo};
 use forgejo_core::dry_run::DryRunGit;
@@ -48,6 +48,7 @@ use forgejo_core::http::{
     Auth, Client, ClientBuilder, Credentials as HttpCredentials, RetryPolicy, TlsPolicy, WaitNotice,
 };
 use forgejo_core::oauth::StoredOauth;
+use forgejo_core::types::{RepoRef, RepoSlug};
 use forgejo_core::web::{WebClient, WebCredential};
 
 use crate::exit;
@@ -214,7 +215,7 @@ impl Runtime {
             resolver.with_trusted_roots(trusted.clone()).without_prompts(!git_prompts),
             None,
         );
-        let job = job_host(&mut hosts, env);
+        let job = job_host(&mut hosts, env)?;
 
         let term = term_for(globals, &config, &host);
         let rt = Self {
@@ -338,6 +339,20 @@ impl Runtime {
         Ok(self.repo.get_or_init(|| ctx))
     }
 
+    /// The slug of a repository given as an argument, which has to be on this command's host if it
+    /// names one: a client speaks to one instance, and the same path on it is another repository.
+    pub fn slug_here(&self, given: &RepoRef) -> Result<RepoSlug> {
+        if let Some(named) = &given.host
+            && !self.hosts.resolve_repo(given).is_ok_and(|on| on.as_ref() == Some(&self.host))
+        {
+            return Err(Error::new(ErrorKind::Usage(format!(
+                "{given} names host {named}, but this command is talking to {}; add --host {named}",
+                self.host
+            ))));
+        }
+        Ok(given.slug.clone())
+    }
+
     /// The current branch, for `{branch}` substitution.
     pub fn branch(&self) -> Result<String> {
         self.git.current_branch()?.ok_or_else(|| {
@@ -449,7 +464,7 @@ impl Runtime {
 #[derive(Debug, Default)]
 pub struct Located {
     pub api_base: Option<String>,
-    pub repo: Option<forgejo_core::types::RepoSlug>,
+    pub repo: Option<RepoSlug>,
 }
 
 impl Located {
@@ -472,7 +487,7 @@ impl Located {
         let resolved = match resolved {
             Some(ctx) => Some(ctx),
             None if want_repo || flagged.is_some() => {
-                let job = job_host(&mut hosts, env);
+                let job = job_host(&mut hosts, env)?;
                 match repo_for(globals, &hosts, job.as_ref(), &git, env) {
                     Ok(ctx) => Some(ctx),
                     // `-R` that disagrees with `--host`, say; without one, a checkout that says
@@ -565,7 +580,7 @@ pub fn locate(
     if host_named_explicitly(globals, env) {
         return Ok((resolve_host(globals.host.as_deref(), hosts, env)?, None));
     }
-    let job = job_host(hosts, env);
+    let job = job_host(hosts, env)?;
     match find_repo(globals, hosts, job.as_ref(), git, env) {
         Ok(ctx) => {
             let ctx = stay_on_the_job(globals, ctx, job.as_ref(), env)?;
@@ -736,14 +751,17 @@ fn resolve_host_from(
     if env_names_host(env) {
         return Ok((hosts.resolve_host(None, env)?, HostFrom::Variable));
     }
-    if let Some(job) = job_host(hosts, env) {
+    if let Some(job) = job_host(hosts, env)? {
         return Ok((job, HostFrom::Job));
     }
     match hosts.resolve_host(None, env) {
         Err(e) if matches!(e.kind(), ErrorKind::NoHostConfigured) => {
-            let fallback =
-                crate::env::fallback_hosts(env).iter().find_map(|url| usable(url, hosts, env));
-            fallback.map(|key| (key, HostFrom::LastResort)).ok_or(e)
+            for url in crate::env::fallback_hosts(env) {
+                if let Some(key) = usable(&url, hosts, env)? {
+                    return Ok((key, HostFrom::LastResort));
+                }
+            }
+            Err(e)
         }
         other => other.map(|key| (key, HostFrom::Config)),
     }
@@ -767,20 +785,20 @@ pub fn environment_host(hosts: &mut Hosts, env: &dyn Env) -> Option<HostKey> {
 /// The runner puts both there, and the token is good nowhere else, so together they are the
 /// answer ahead of anything `hosts.toml` on a self-hosted runner happens to say, whichever store
 /// `$FJO_CREDENTIAL_STORE` keeps stored tokens in. `None` outside Actions, and with no token.
-pub fn job_host(hosts: &mut Hosts, env: &dyn Env) -> Option<HostKey> {
+pub fn job_host(hosts: &mut Hosts, env: &dyn Env) -> Result<Option<HostKey>> {
     match env_token(env) {
         EnvToken::Job { instance: Some(url) } => usable(&url, hosts, env),
-        EnvToken::Job { instance: None } | EnvToken::Unbound | EnvToken::Absent => None,
+        EnvToken::Job { instance: None } | EnvToken::Unbound | EnvToken::Absent => Ok(None),
     }
 }
 
-/// The host `url` names, if `hosts.toml` knows it or it can be adopted.
-fn usable(url: &str, hosts: &mut Hosts, env: &dyn Env) -> Option<HostKey> {
-    let key = HostKey::parse(url).ok()?;
-    if hosts.contains(&key) {
-        return Some(key);
+/// The host `url` names, if `hosts.toml` knows it or it can be adopted. An error when `hosts.toml`
+/// reaches it over the other of http and https.
+fn usable(url: &str, hosts: &mut Hosts, env: &dyn Env) -> Result<Option<HostKey>> {
+    if let Some(adopted) = hosts.adopt_env_host(Some(url), env)? {
+        return Ok(Some(adopted));
     }
-    hosts.adopt_env_host(Some(url), env).ok().flatten()
+    Ok(hosts.resolve(&NamedHost::parse(url)?).ok())
 }
 
 fn env_names_host(env: &dyn Env) -> bool {
@@ -792,24 +810,24 @@ fn host_named_explicitly(globals: &GlobalOpts, env: &dyn Env) -> bool {
     globals.host.is_some() || env_names_host(env)
 }
 
-/// The host the repository was named with, and by what: `-R host/owner/name`, or the same in
+/// The repository, if it was named with its host, and by what: `-R host/owner/name`, or the same in
 /// `$FJO_REPO`/`$FORGEJO_REPO`. The first of the three that is given is the one that counts, as
 /// in [`resolve_repo`].
-pub fn repo_host(globals: &GlobalOpts, env: &dyn Env) -> Option<(&'static str, String)> {
+pub fn repo_with_host(globals: &GlobalOpts, env: &dyn Env) -> Option<(&'static str, RepoRef)> {
     if let Some(repo) = &globals.repo {
-        return repo.host.clone().map(|host| ("-R", host));
+        return repo.host.is_some().then(|| ("-R", repo.clone()));
     }
     ["FJO_REPO", "FORGEJO_REPO"]
         .into_iter()
         .find_map(|var| {
             // The first that is set decides, whatever it says.
-            env.get(var).map(|v| (var, v.parse::<forgejo_core::types::RepoRef>().ok()))
+            env.get(var).map(|v| (var, v.parse::<RepoRef>().ok()))
         })
-        .and_then(|(var, repo)| repo?.host.map(|host| (var, host)))
+        .and_then(|(var, repo)| Some((var, repo.filter(|r| r.host.is_some())?)))
 }
 
 fn repo_names_host(globals: &GlobalOpts, env: &dyn Env) -> bool {
-    repo_host(globals, env).is_some()
+    repo_with_host(globals, env).is_some()
 }
 
 /// The token for `login` on `host`, or, with no login recorded there, the environment's. Either
@@ -1146,7 +1164,7 @@ mod tests {
         let env = env.with("FORGEJO_TOKEN", "t");
         assert_eq!(resolve_host(None, &mut hosts, &env).unwrap().host.as_str(), "ci.example");
         let env = env.with("FJO_CREDENTIAL_STORE", "keyring");
-        let job = job_host(&mut hosts, &env);
+        let job = job_host(&mut hosts, &env).unwrap();
         assert_eq!(job.as_ref().map(HostKey::as_str), Some("ci.example"), "read all the same");
     }
 

@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 
 use clap::Args as ClapArgs;
-use forgejo_core::config::{HostEntry, HostKey};
+use forgejo_core::config::HostEntry;
 use forgejo_core::error::{Result, TokenSource};
 use forgejo_core::types::Scope;
 
@@ -113,15 +113,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             ));
         }
     };
-    let key = HostKey::parse(&host_input)?;
-    common::same_host(globals, &key)?;
 
     // Registering the host now gives us its canonical URL for the token-creation hint. Nothing
     // reaches disk until the token verifies: `Hosts` is only ever saved on the success path.
-    let (url, settings_url) = {
+    let (key, url, settings_url) = {
         let entry = setup.hosts.add_host(&host_input)?;
-        (entry.url.clone(), entry.token_settings_url())
+        (entry.name.clone(), entry.url.clone(), entry.token_settings_url())
     };
+    common::same_host(globals, &setup.hosts, &key)?;
 
     if args.with_password {
         if !args.scopes.is_empty() {
