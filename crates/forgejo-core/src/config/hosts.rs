@@ -585,6 +585,11 @@ impl Hosts {
             Err(e) => return Err(e.into()),
         };
         data.settle_ports();
+        // Written by an earlier version whenever a token came from the environment, which hid
+        // the stored one from then on. Asking for `env` for good is `config.toml`'s to do.
+        for host in &mut data.hosts {
+            host.credential_store = host.credential_store.filter(|s| *s != CredentialStore::Env);
+        }
         Ok(Self { path: path.to_owned(), data, warnings, dirty: false })
     }
 
@@ -736,8 +741,12 @@ impl Hosts {
 
     /// Records which credential store actually worked for this host, so the next invocation
     /// does not repeat a probe that failed.
+    ///
+    /// The environment is never recorded: a variable set for one command says nothing about the
+    /// next, and a cached `env` would keep the stored credentials from being read at all.
     pub fn set_cached_store(&mut self, key: &HostKey, store: CredentialStore) {
-        if let Some(h) = self.data.hosts.iter_mut().find(|h| &h.name == key)
+        if store != CredentialStore::Env
+            && let Some(h) = self.data.hosts.iter_mut().find(|h| &h.name == key)
             && h.credential_store != Some(store)
         {
             h.credential_store = Some(store);

@@ -1161,6 +1161,52 @@ mod tests {
         assert_eq!(got.source(), &TokenSource::Env { var: "FORGEJO_TOKEN".into() });
     }
 
+    /// Bug this prevents: one command with `FJO_TOKEN` or `FJO_WEB_SESSION` in its environment
+    /// recording `credential_store = "env"`, after which the stored token was never found again.
+    #[test]
+    fn a_secret_from_the_environment_does_not_hide_the_stored_ones() {
+        for (var, slot, other) in
+            [("FJO_TOKEN", Slot::Api, Slot::Web), ("FJO_WEB_SESSION", Slot::Web, Slot::Api)]
+        {
+            let (_d, mut hosts, key) = fixture();
+            let secret = |hosts: &mut Hosts, env: &MapEnv, slot| {
+                Credentials::new(env)
+                    .with_env_secrets_for(Some(key.clone()))
+                    .with_keyring(Box::new(FakeKeyring::unavailable(KeyringCause::NoBackend)))
+                    .secret(hosts, &key, "perf3ct", slot)
+                    .unwrap()
+                    .map(|t| t.expose().to_owned())
+            };
+            FileStore.set(&key, "perf3ct", other, &"stored".into(), &mut hosts).unwrap();
+            let env = MapEnv::new().with(var, "from-env");
+            assert_eq!(secret(&mut hosts, &env, slot).as_deref(), Some("from-env"), "{var}");
+            hosts.save().unwrap();
+            let mut hosts = Hosts::load_at(hosts.path()).unwrap();
+            let found = secret(&mut hosts, &MapEnv::new(), other);
+            assert_eq!(found.as_deref(), Some("stored"), "after {var}");
+        }
+    }
+
+    /// A `hosts.toml` an earlier version left that way works again without being edited.
+    #[test]
+    fn a_recorded_env_store_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        let text = "[[hosts]]\nname = \"h\"\nurl = \"https://h\"\ncredential_store = \"env\"\n\
+                    active_login = \"me\"\n[[hosts.logins]]\nuser = \"me\"\ntoken = \"stored\"\n";
+        std::fs::write(&path, text).unwrap();
+        let mut hosts = Hosts::load_at(&path).unwrap();
+        let key = hosts.keys()[0].clone();
+        let env = MapEnv::new();
+        let got = Credentials::new(&env)
+            .with_keyring(Box::new(FakeKeyring::unavailable(KeyringCause::NoBackend)))
+            .token(&mut hosts, &key, "me")
+            .unwrap();
+        assert_eq!(got.map(|t| t.expose().to_owned()).as_deref(), Some("stored"));
+        hosts.save().unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("env"));
+    }
+
     #[test]
     fn keyring_unavailable_on_store_falls_back_to_the_file() {
         // Losing the login entirely because a server has no keyring would make the tool
