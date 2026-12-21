@@ -669,11 +669,16 @@ fn query_masked(u: &str) -> Cow<'_, str> {
     let mut out = String::new();
     let mut emitted = 0;
     let mut cursor = first + 1;
+    // Where the current value ends. Looked for again only once passed: in a long list of URLs with
+    // no `&` that is the end of the text, and finding it for each of them would be quadratic.
+    let mut end = 0;
     loop {
         let rest = &u[cursor..];
         let name_len = rest.find(['=', '&', '?', '#', ';']).unwrap_or(rest.len());
         let value = (cursor + name_len + 1).min(u.len());
-        let end = u[value..].find('&').map_or(u.len(), |i| value + i);
+        if end < value {
+            end = u[value..].find('&').map_or(u.len(), |i| value + i);
+        }
         if rest[name_len..].starts_with('=')
             && is_sensitive_query(&rest[..name_len], &u[value..end])
         {
@@ -746,16 +751,32 @@ pub fn text<'a>(s: &'a str, secrets: &[&str]) -> Cow<'a, str> {
 mod tests {
     use super::*;
 
+    /// Checks that four times the input takes about four times as long; quadratic code takes
+    /// sixteen. How long either takes says more about the machine than about the code. The best of
+    /// a few runs is what the code needs, without what else the machine was doing meanwhile, and
+    /// `n` has to be large enough for that to be milliseconds.
+    fn assert_linear(what: &str, n: usize, input: impl Fn(usize) -> String, work: impl Fn(&str)) {
+        let inputs = [input(n), input(4 * n)];
+        let mut best = [std::time::Duration::MAX; 2];
+        for _ in 0..3 {
+            for (input, best) in inputs.iter().zip(&mut best) {
+                let started = std::time::Instant::now();
+                work(input);
+                *best = started.elapsed().min(*best);
+            }
+        }
+        let [small, large] = best;
+        assert!(large < small * 9, "{what}: {small:?} for {n}, {large:?} for four times as many");
+    }
+
     /// Bug this prevents: an issue body pasted full of links taking quadratic time to scrub,
-    /// because each URL's start was found by scanning from the beginning of the text. A body of
-    /// twenty thousand links is scrubbed well inside a generous bound, and correctly.
+    /// because each URL's start was found by scanning from the beginning of the text.
     #[test]
     fn scrubbing_a_body_full_of_links_is_linear() {
-        let link = "see https://bob:tok@h/o/r.git and ";
-        let body = link.repeat(20_000);
-        let started = std::time::Instant::now();
+        let body = |n| "see https://bob:tok@h/o/r.git and ".repeat(n);
+        assert_linear("links in a text", 20_000, body, |s| drop(urls_in_text(s)));
+        let body = body(20_000);
         let out = urls_in_text(&body);
-        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
         assert!(!out.contains("tok@"));
         assert_eq!(out.matches("https://<redacted>@h/o/r.git").count(), 20_000);
         // Separated by any delimiter, adjacent URLs are separate tokens.
@@ -1169,17 +1190,19 @@ mod tests {
         );
     }
 
-    /// The same bound as the free-text scrubber, for one long value with no spaces in it.
+    /// As the free-text scrubber, for one long value with no spaces in it.
     #[test]
     fn redacting_a_long_list_of_urls_is_linear() {
-        let list = "https://b:tok@h/x?y=1,".repeat(20_000);
+        let list = |n| "https://b:tok@h/x?y=1,".repeat(n);
         let cx = BodyContext::for_request("https://h/");
-        let started = std::time::Instant::now();
-        assert!(!body_value(cx, "clone_addr", &list).contains("tok"));
-        assert!(!body_value(cx, "urls", &list).contains("tok"));
-        for unit in ["https://b:t)", "//b:t@h/x,", "b:t@h/x,", "x@"] {
-            let _ = text(&format!("{} end", unit.repeat(50_000)), &[]);
+        for key in ["clone_addr", "urls"] {
+            assert_linear(key, 20_000, list, |s| {
+                assert!(!body_value(cx, key, s).contains("tok"));
+            });
         }
-        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        for unit in ["https://b:t)", "//b:t@h/x,", "b:t@h/x,", "x@"] {
+            let input = |n| format!("{} end", unit.repeat(n));
+            assert_linear(unit, 50_000, input, |s| drop(text(s, &[])));
+        }
     }
 }
