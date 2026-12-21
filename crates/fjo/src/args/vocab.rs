@@ -3,7 +3,7 @@
 //! Each is an open enum, like the generated ones: the known values are offered to completion,
 //! and anything else still reaches the server verbatim, because the flags these back have
 //! always accepted any string and a newer instance may accept a value listed nowhere here. Parse
-//! them with [`super::open_enum`].
+//! them with [`super::open_enum()`].
 
 forgejo_model::open_enum! {
     /// A package registry type, as `GET /packages/{owner}?type=` takes it: the types Forgejo

@@ -134,7 +134,7 @@ pub struct ParseShaError {
 
 impl fmt::Display for ParseShaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?} is not {}; `git rev-parse <ref>` prints one", self.input, self.wanted)
+        write!(f, "{:?} is not {}; `git rev-parse REF` prints one", self.input, self.wanted)
     }
 }
 

@@ -779,28 +779,27 @@ pub(crate) fn render_groups(term: &Term, groups: &[QuotaGroup], total: u64) -> S
 /// account is missing.
 ///
 /// `[quota] ENABLED = false` is Forgejo's default, and with it the routes answer 404. Reporting
-/// that as "not found" sends the user looking for a typo in their own username.
+/// that as "not found" alone sends the user looking for a typo in their own username. A hint, so
+/// the error keeps its kind and its exit code.
 fn explain(e: Error) -> Error {
-    match &*e.kind {
-        ErrorKind::RouteNotFound { .. } | ErrorKind::ResourceNotFound { .. } => {
-            Error::new(ErrorKind::Usage(
-                "quota endpoint unavailable. Quotas are off by default and require Forgejo with [quota] ENABLED = true in app.ini (restart required). If enabled, check the account name."
-                    .to_owned(),
-            ))
-        }
-        _ => e,
+    if !e.is_not_found() {
+        return e;
     }
+    e.with_hint(
+        "quotas are off by default, and then every quota endpoint answers this. They need \
+         [quota] ENABLED = true in the server's app.ini and a restart. If they are on, check the \
+         account name.",
+    )
 }
 
 /// The same, plus the fact that the endpoint needs an admin token.
 fn explain_admin(e: Error) -> Error {
     match &*e.kind {
-        ErrorKind::Forbidden { .. } => Error::new(ErrorKind::Usage(
+        ErrorKind::Forbidden { .. } => e.with_hint(
             "that quota endpoint is administrator-only. Without admin you can still see what \
              applies to you: `fjo quota status`, `fjo quota rules list`, \
-             `fjo quota groups list`."
-                .to_owned(),
-        )),
+             `fjo quota groups list`.",
+        ),
         _ => explain(e),
     }
 }
@@ -1012,7 +1011,8 @@ mod tests {
             path: "/user/quota".to_owned(),
             instance: None,
         }));
-        let msg = e.to_string();
+        assert_eq!(e.exit_code(), 5, "the hint must not change what kind of failure it is");
+        let msg = e.ctx.hint.as_deref().unwrap_or_default();
         assert!(msg.contains("off by default"), "{msg}");
         assert!(msg.contains("[quota] ENABLED"), "{msg}");
     }
@@ -1024,7 +1024,8 @@ mod tests {
         let e = explain_admin(Error::new(ErrorKind::Forbidden {
             server_message: "admin only".to_owned(),
         }));
-        let msg = e.to_string();
+        assert_eq!(e.exit_code(), 1);
+        let msg = e.ctx.hint.as_deref().unwrap_or_default();
         assert!(msg.contains("fjo quota status"), "{msg}");
         assert!(msg.contains("rules list"), "{msg}");
     }

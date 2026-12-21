@@ -381,12 +381,14 @@ fn headline(e: &Error) -> String {
 /// Each explanation is a hint: the error keeps its kind, so a missing route still exits 5 and a
 /// refused credential 4.
 fn explain(e: Error) -> Error {
-    match &*e.kind {
-        ErrorKind::RouteNotFound { .. } | ErrorKind::ResourceNotFound { .. } => e.with_hint(
+    if e.is_not_found() {
+        return e.with_hint(
             "/api/v1/nodeinfo was not found. This may not be a Forgejo or Gitea server, or \
              the URL may be wrong. Check the browser address, including any subpath such as \
              https://example.org/forgejo.",
-        ),
+        );
+    }
+    match &*e.kind {
         ErrorKind::NotAuthenticated { .. } | ErrorKind::TokenRejected { .. } => e.with_hint(
             "this instance requires a credential even for its public metadata, which means \
              REQUIRE_SIGNIN_VIEW is on. Run `fjo auth login` first, or pass a token in \

@@ -12,7 +12,8 @@
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
-use forgejo_core::{ErrorKind, Result};
+use forgejo_core::Result;
+use forgejo_core::error::NotFound;
 use forgejo_model::Repository;
 use futures::TryStreamExt;
 
@@ -135,8 +136,8 @@ async fn fetch(
     match wanted(api.user().list_repos(owner, &query)).await {
         Err(e)
             if matches!(
-                e.kind(),
-                ErrorKind::ResourceNotFound { .. } | ErrorKind::RepoNotFound { .. }
+                e.not_found(),
+                Some(NotFound::Object | NotFound::Unprobed | NotFound::Repository)
             ) =>
         {
             let query = forgejo_client::query::OrgListReposQuery::default();

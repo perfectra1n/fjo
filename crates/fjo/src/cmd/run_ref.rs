@@ -226,7 +226,7 @@ pub(crate) async fn resolve_run(
 
     let miss = match api.run().view(&slug.owner, &slug.name, id.get()).await {
         Ok(run) => return Ok(run),
-        Err(e) if is_miss(&e) => e,
+        Err(e) if e.answered_not_found() => e,
         Err(e) => return Err(e),
     };
     if fallback == Fallback::Never {
@@ -245,19 +245,6 @@ pub(crate) async fn resolve_run(
              prints both: pass an ID as it is, or an INDEX as #N."
     ));
     Err(miss)
-}
-
-/// Whether an error is the "no such run" 404, as opposed to anything else.
-///
-/// Two shapes, because `http::classify` names a 404 by what its repository probe found: with the
-/// probe it is `ResourceNotFound` (the repository exists, the run does not), and without one it is
-/// `RepoNotFound { probed: false }`. `RepoNotFound { probed: true }` is excluded on purpose — the
-/// repository itself is gone, and no run number will be found in it either.
-fn is_miss(e: &Error) -> bool {
-    matches!(
-        e.kind(),
-        ErrorKind::ResourceNotFound { .. } | ErrorKind::RepoNotFound { probed: false, .. }
-    )
 }
 
 fn number_not_found(slug: &RepoSlug, n: RunNumber) -> Error {

@@ -38,7 +38,7 @@ use forgejo_client::{Api, query};
 use forgejo_core::config::HostKey;
 use forgejo_core::context::RepoSource;
 use forgejo_core::context::git::GitCtx;
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::Result;
 use forgejo_core::http::redact;
 use forgejo_core::types::{AbbrevSha, CommitSha, RepoSlug, written_as_url};
 use forgejo_model::{ActionRun, PullRequest};
@@ -239,7 +239,7 @@ async fn resolve_branch(
     }
     let found = match api.repo().get_branch(&slug.owner, &slug.name, branch).await {
         Ok(b) => b,
-        Err(e) if is_missing(&e) => {
+        Err(e) if e.answered_not_found() => {
             return Err(support::not_found(forgejo_core::error::Resource::Branch, branch, slug));
         }
         Err(e) => return Err(e),
@@ -275,12 +275,12 @@ async fn resolve_commit(
         Some(full) => full,
         None => match expand_sha(git, api, slug, given).await {
             Ok(full) => full,
-            Err(e) if is_missing(&e) => {
+            Err(e) if e.answered_not_found() => {
                 let branch = given.as_str();
                 return match resolve_branch(api, slug, branch, Some(branch.to_owned())).await {
                     Ok(r) => Ok(r),
                     // Neither: report the commit, which is what the input looked like.
-                    Err(b) if is_missing(&b) => {
+                    Err(b) if b.answered_not_found() => {
                         Err(support::not_found(forgejo_core::error::Resource::Commit, given, slug))
                     }
                     Err(b) => Err(b),
@@ -395,14 +395,6 @@ async fn resolve_here(git: &dyn GitCtx, api: &Api, slug: &RepoSlug, here: Here) 
             selector: None,
         }),
     }
-}
-
-/// A 404 that means "no such branch/commit", in either shape `http::classify` gives it.
-fn is_missing(e: &Error) -> bool {
-    matches!(
-        e.kind(),
-        ErrorKind::ResourceNotFound { .. } | ErrorKind::RepoNotFound { probed: false, .. }
-    )
 }
 
 // ------------------------------------------------------------------------------------- runs
@@ -590,7 +582,7 @@ mod tests {
     #[test]
     fn an_empty_target_is_refused() {
         for raw in ["", "  "] {
-            let err = Error::from(raw.parse::<Target>().unwrap_err());
+            let err = forgejo_core::Error::from(raw.parse::<Target>().unwrap_err());
             assert_eq!(err.exit_code(), 2, "{raw:?}");
         }
     }

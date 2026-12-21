@@ -101,12 +101,34 @@ impl Error {
         self
     }
 
-    /// Whether the server answered that the thing asked for, or its endpoint, is not there.
+    /// What a 404 said is not there, or `None` for any other error: the one place a command
+    /// reads "the server answered not found", matching on the [`NotFound`] cases it means.
+    pub fn not_found(&self) -> Option<NotFound> {
+        match *self.kind {
+            ErrorKind::ResourceNotFound { .. } => Some(NotFound::Object),
+            ErrorKind::RepoNotFound { probed: false, .. } => Some(NotFound::Unprobed),
+            ErrorKind::RepoNotFound { probed: true, .. } => Some(NotFound::Repository),
+            ErrorKind::RouteNotFound { .. } => Some(NotFound::Route),
+            _ => None,
+        }
+    }
+
+    /// Whether the server answered that the thing asked for, or its endpoint, is not there:
+    /// [`NotFound::Object`] or [`NotFound::Route`].
     ///
     /// A missing *repository* is not included: an explanation written for a missing object
     /// would hide that the repository itself could not be reached.
     pub fn is_not_found(&self) -> bool {
-        matches!(*self.kind, ErrorKind::ResourceNotFound { .. } | ErrorKind::RouteNotFound { .. })
+        matches!(self.not_found(), Some(NotFound::Object | NotFound::Route))
+    }
+
+    /// Whether the server answered 404 for the thing asked about, in either shape
+    /// [`classify`] gives one: [`NotFound::Object`], or [`NotFound::Unprobed`] when nothing
+    /// checked the repository. Not a repository the probe found missing (nothing in it will be
+    /// found either), nor a missing route (the server cannot answer the question, which is not
+    /// the same as answering "none").
+    pub fn answered_not_found(&self) -> bool {
+        matches!(self.not_found(), Some(NotFound::Object | NotFound::Unprobed))
     }
 
     pub fn kind(&self) -> &ErrorKind {
@@ -207,6 +229,21 @@ impl std::error::Error for Error {
             | DryRunWithheld { .. } => None,
         }
     }
+}
+
+/// What a 404 said is not there, as [`Error::not_found`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotFound {
+    /// The object asked for: the repository was found, the thing in it was not
+    /// ([`ErrorKind::ResourceNotFound`]).
+    Object,
+    /// A repository-scoped 404 nothing checked the repository for (`RepoNotFound { probed:
+    /// false }`): most often the object, but the repository may be missing too.
+    Unprobed,
+    /// The repository itself, confirmed by the probe (`RepoNotFound { probed: true }`).
+    Repository,
+    /// The endpoint: this server has no such route ([`ErrorKind::RouteNotFound`]).
+    Route,
 }
 
 /// What we know about the request that failed. Every field is optional because errors can
@@ -1413,6 +1450,7 @@ mod tests {
             instance: None,
         });
         assert!(route.is_not_found());
+        assert!(!route.answered_not_found(), "no route is no answer");
         let e = route.retarget_not_found(Resource::Release, "v9", None);
         assert!(matches!(
             e.kind(),
@@ -1428,6 +1466,8 @@ mod tests {
             server_message: None,
         });
         assert!(!repo.is_not_found(), "a missing repository is not a missing object");
+        assert!(!repo.answered_not_found(), "nor an answer about the object");
+        assert_eq!(repo.not_found(), Some(NotFound::Repository));
         let e = repo.retarget_not_found(Resource::Release, "v9", None);
         assert!(matches!(e.kind(), ErrorKind::RepoNotFound { .. }), "{:?}", e.kind());
 
