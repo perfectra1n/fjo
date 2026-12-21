@@ -23,6 +23,8 @@ use crate::runtime::Runtime;
 #[derive(Debug, Default)]
 pub struct Triad {
     fields: Option<Vec<String>>,
+    /// `--csv` or JSON, for whatever `fields` selects.
+    encoding: crate::output::Encoding,
     filter: Option<Filter>,
     template: Option<Template>,
 }
@@ -36,6 +38,7 @@ impl Triad {
     pub fn compile(globals: &GlobalOpts, fields: Option<Vec<String>>) -> Result<Self> {
         Ok(Self {
             fields,
+            encoding: globals.encoding,
             filter: globals.jq.as_deref().map(Filter::compile).transpose()?,
             template: globals.template.as_deref().map(Template::parse).transpose()?,
         })
@@ -74,9 +77,28 @@ impl Triad {
         Self::compile(globals, fields).map(Some)
     }
 
+    /// Compile the triad for output that no field table describes — `fjo api` and `fjo web`
+    /// answer for endpoints this build may not know, and the project board views are assembled
+    /// from web routes. `--json a,b` selects those keys as typed, and a bare `--json` selects
+    /// nothing away: the whole document.
+    ///
+    /// The one place such a list is split, so the three callers cannot disagree about what bare
+    /// `--json` means (they did: one projected everything away and printed `{}`).
+    pub fn untabled(globals: &GlobalOpts) -> Result<Self> {
+        let fields = globals.json.as_deref().map(split_fields).filter(|f| !f.is_empty());
+        if globals.encoding == crate::output::Encoding::Csv && fields.is_none() {
+            return Err(super::usage(
+                "this output has no field list to choose from; name the columns, as in \
+                 --csv id,name",
+            ));
+        }
+        Self::compile(globals, fields)
+    }
+
     pub fn pipeline(&self) -> Pipeline<'_> {
         Pipeline::new()
             .fields(self.fields.as_deref())
+            .encoding(self.encoding)
             .jq(self.filter.as_ref())
             .template(self.template.as_ref())
     }
@@ -95,6 +117,11 @@ impl Triad {
         out.flush()?;
         Ok(())
     }
+}
+
+/// A field list as typed, trimmed, empties dropped: `"id, name,"` is `["id", "name"]`.
+pub fn split_fields(list: &str) -> Vec<String> {
+    list.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
 }
 
 /// What the `--json`/`--jq`/`--template` triad asked for, as three states rather than two.

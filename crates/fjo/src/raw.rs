@@ -29,8 +29,9 @@ use futures::StreamExt;
 use serde_json::Value;
 
 use crate::api::paginate;
+use crate::cmd::support::machine::Triad;
 use crate::global::GlobalOpts;
-use crate::output::{self, Filter, Pipeline, Selection, Template, project};
+use crate::output::{self, Pipeline, Selection, project};
 use crate::runtime::Runtime;
 
 /// The layer-2 root: `fjo` with the global flags and **only** the named subtree.
@@ -75,15 +76,23 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
         },
     };
 
-    // `--dry-run` sends nothing, so it must not demand a configured host either: "show me what
-    // this would send" is exactly the question someone asks *before* running `auth login`, and
-    // answering it with `no Forgejo host is set up yet` would be perverse.
-    if m.try_get_one::<bool>(fjo_raw::build::ID_DRY_RUN).ok().flatten().copied().unwrap_or(false) {
-        let plan =
-            fjo_raw::bind(op, m, best_effort_slug(globals, op).as_ref(), &mut std::io::stdin())?;
-        let mut out = std::io::stdout().lock();
-        out.write_all(plan.describe().as_bytes())?;
-        out.flush()?;
+    // A dry run of one operation describes it and sends nothing at all, reads included: the
+    // operation *is* the request, so there is nothing to look up first. It must not demand a
+    // configured host either: "show me what this would send" is exactly the question someone
+    // asks *before* running `auth login`, and answering it with `no Forgejo host is set up yet`
+    // would be perverse.
+    //
+    // The request goes into the session's log like any other withheld write, so it is masked
+    // and reported (as text, or as JSON with `--json`/`--jq`) by the one report every dry run
+    // shares.
+    //
+    // No `Runtime`: building one reads the credential store and may refresh an OAuth token,
+    // and a dry run of one operation promises to send and write nothing. Where the request
+    // would go is worked out from the configuration and the checkout alone.
+    if let Some(dry_run) = crate::session::dry_run() {
+        let place = crate::runtime::Located::find(globals, needs_context(op));
+        let plan = fjo_raw::bind(op, m, place.repo.as_ref(), &mut std::io::stdin())?;
+        dry_run.log().withhold(plan.withheld(place.api_base.as_deref().unwrap_or("")));
         return Ok(());
     }
 
@@ -106,22 +115,6 @@ fn needs_context(op: &'static OpMeta) -> bool {
     op.params.iter().any(|p| p.ctx_fill.is_some())
 }
 
-/// The repository for a `--dry-run`, without insisting on a working configuration.
-///
-/// `-R owner/name` needs nothing at all. Falling back to full resolution needs config and `git`,
-/// so it is attempted and discarded on failure — `bind` then reports the missing parameter, and
-/// its message already names every way to supply one.
-fn best_effort_slug(globals: &GlobalOpts, op: &'static OpMeta) -> Option<RepoSlug> {
-    if let Some(r) = &globals.repo {
-        return Some(r.slug.clone());
-    }
-    if !needs_context(op) {
-        return None;
-    }
-    let rt = Runtime::new(globals).ok()?;
-    rt.repo(globals).ok().map(|c| c.slug.clone())
-}
-
 async fn execute(
     rt: &Runtime,
     globals: &GlobalOpts,
@@ -131,9 +124,8 @@ async fn execute(
     let req = build_request(plan)?;
     rt.trace(&format!("{} {}", plan.method(), plan.path_and_query()));
 
-    let filter = globals.jq.as_deref().map(Filter::compile).transpose()?;
-    let template = globals.template.as_deref().map(Template::parse).transpose()?;
-    let pipeline = Pipeline::new().fields(fields).jq(filter.as_ref()).template(template.as_ref());
+    let triad = Triad::compile(globals, fields.map(<[String]>::to_vec))?;
+    let pipeline = triad.pipeline();
 
     match plan.op.produces {
         Produces::Json | Produces::LdJson => {
@@ -168,11 +160,11 @@ async fn execute(
         Produces::Text | Produces::Html => {
             if pipeline.is_explicit() {
                 return Err(usage(format!(
-                    "fjo raw {} {} answers with {}, not JSON, so --json/--jq/--template have \
-                     nothing to work on",
+                    "fjo raw {} {} answers with {}, not JSON, so {} has nothing to work on",
                     plan.op.group,
                     plan.op.command,
-                    if plan.op.produces == Produces::Html { "HTML" } else { "plain text" }
+                    if plan.op.produces == Produces::Html { "HTML" } else { "plain text" },
+                    globals.machine_flag()
                 )));
             }
             let (_, mut body) = rt.client().bytes(req).await?;

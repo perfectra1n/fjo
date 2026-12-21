@@ -21,7 +21,7 @@ use crate::global::GlobalOpts;
 use crate::output::{Table, Term, project::FieldKind, project::FieldSpec};
 
 /// `--json` selectable fields for `config list`.
-const FIELDS: &[FieldSpec] = &[
+pub(crate) const FIELDS: &[FieldSpec] = &[
     FieldSpec { name: "key", kind: FieldKind::Str, doc: "preference name" },
     FieldSpec { name: "value", kind: FieldKind::Str, doc: "effective value, default included" },
     FieldSpec {

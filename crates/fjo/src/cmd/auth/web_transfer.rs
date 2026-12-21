@@ -62,7 +62,7 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
 
     // A terminal is not a destination for this. `--force` is the flag that already means
     // "yes, really write that to my terminal" everywhere else in the tool.
-    if std::io::IsTerminal::is_terminal(&std::io::stdout()) && !globals.force {
+    if crate::output::tty::stdout_is_terminal() && !globals.force {
         return Err(Error::new(ErrorKind::Usage(format!(
             "refusing to print a web session to the terminal: it authenticates the whole {} \
              account until {}, and cannot be scoped. Pipe it (`| gh secret set FJO_WEB_SESSION`), \
@@ -92,9 +92,10 @@ pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
         Error::new(ErrorKind::UnknownHost { given: key.to_string(), known: setup.hosts.known() })
     })?;
 
-    let mut raw = String::new();
-    std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut raw)
-        .map_err(|e| usage(format!("could not read the session from stdin: {e}")))?;
+    let raw = crate::cmd::support::interact::piped_stdin(
+        "pipe the session document in: `fjo auth export --web | fjo auth import --web` on the \
+         same machine, or from a file with `< session.json`",
+    )?;
     let cred = WebCredential::parse(raw.trim()).ok_or_else(|| {
         usage(
             "that does not look like a session document. Produce one with \
@@ -131,7 +132,8 @@ fn require_web(web: bool, verb: &str) -> Result<()> {
 /// Host and login exactly as every other `auth` subcommand resolves them, so that
 /// `--host`/`--login` mean here what they mean in `fjo auth token`.
 fn resolve(setup: &mut Setup, globals: &GlobalOpts) -> Result<(HostKey, String)> {
-    let key = setup.hosts.resolve_host(globals.host.as_deref(), common::env())?;
+    let key =
+        crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
     Ok((key, login))
 }

@@ -29,10 +29,9 @@
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use fjo::cli::{Cmd, Parsed};
 use fjo::exit::{self, Fail};
-use fjo::global::{self, GlobalOpts};
-use fjo::{ABOUT, LONG_ABOUT};
+use fjo::global::GlobalOpts;
 use forgejo_client::meta::OPS;
 use forgejo_client::meta_types::lookup;
 
@@ -53,10 +52,10 @@ fn main() -> ExitCode {
 /// `BrokenPipe` as success for the writes that do return an error before the signal lands.
 #[cfg(unix)]
 fn reset_sigpipe() {
-    // The one `unsafe` in the binary. `signal(2)` on a constant signal number with `SIG_DFL` has
-    // no preconditions to violate; it is `unsafe` only because it is `extern "C"`. `lib.rs`
-    // carries `forbid(unsafe_code)` and is a separate crate root, so nothing else can follow
-    // this precedent by accident.
+    // `signal(2)` on a constant signal number with `SIG_DFL` has no preconditions to violate;
+    // it is `unsafe` only because it is `extern "C"`. `unsafe` in the binary lives in this file
+    // alone (here and in `StdoutToStderr`): `lib.rs` carries `forbid(unsafe_code)` and is a
+    // separate crate root, so nothing else can follow these precedents by accident.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
@@ -64,59 +63,6 @@ fn reset_sigpipe() {
 
 #[cfg(not(unix))]
 fn reset_sigpipe() {}
-
-#[derive(Parser)]
-#[command(name = "fjo", about = ABOUT, long_about = LONG_ABOUT, disable_help_subcommand = true)]
-struct Cli {
-    #[command(subcommand)]
-    command: Cmd,
-}
-
-#[derive(Subcommand)]
-enum Cmd {
-    /// Call any Forgejo REST endpoint by path
-    #[command(long_about = API_LONG_ABOUT)]
-    Api(fjo::api::ApiArgs),
-
-    /// Call a route under the instance's web root, with a signed-in session
-    ///
-    /// Layer 0: for the parts of Forgejo that have no REST API at all. Listed after `api`
-    /// because it is the rarer answer -- anything reachable under `/api/v1` should go there.
-    Web(fjo::web::WebArgs),
-
-    /// Call any Forgejo API operation directly
-    ///
-    /// Present so that `fjo --help` lists it. Real `fjo raw …` invocations never reach here:
-    /// `peek` diverts them to the layer-2 root before this tree is built. The variant still
-    /// forwards rather than panicking, so a shape `peek` has not thought of degrades to a
-    /// slightly slower correct answer instead of a crash.
-    #[command(disable_help_flag = true)]
-    Raw {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
-        rest: Vec<OsString>,
-    },
-
-    /// The layer-3 groups, flattened in so that `fjo pr` sits beside `fjo api` rather than
-    /// under a wrapper noun.
-    #[command(flatten)]
-    Porcelain(fjo::cmd::Porcelain),
-}
-
-const API_LONG_ABOUT: &str = "\
-Call any Forgejo REST endpoint by path.
-
-The endpoint is a path relative to /api/v1; a leading slash is optional and an /api/v1 prefix is
-accepted and not doubled. {owner}, {repo}, and {branch} are filled in from the resolved
-repository.
-
--f/--raw-field sends strings. -F/--field sends
-JSON types and reads a file when the value starts with @ (@- is stdin).
-
-  fjo api version
-  fjo api user --jq .login
-  fjo api 'repos/{owner}/{repo}/pulls' --paginate --jq '.[].number'
-  fjo api -X POST -f title=hi -F draft=true 'repos/{owner}/{repo}/issues'
-  fjo api -i repos/o/r";
 
 fn dispatch(argv: &[OsString]) -> Result<(), Fail> {
     // User aliases are expanded **before** either parse phase, because `fjo prs` is not a
@@ -131,134 +77,22 @@ fn dispatch(argv: &[OsString]) -> Result<(), Fail> {
         return layer2(argv, peeked.group, peeked.leaf);
     }
 
-    let root = global::augment(
-        Cli::command().version(fjo::version_string()),
-        &std::collections::BTreeSet::new(),
-    )
-    .arg(remote_nudge_arg());
-    let matches = match root.try_get_matches_from(argv) {
-        Ok(m) => m,
-        // `fjo pr list --remote origin`: `--remote` is not an argument of *that* command, so
-        // clap refuses it before the root's hidden copy is ever consulted. See `remote_nudge`.
-        Err(e) if is_unknown_remote(&e) => return Err(Fail::from(remote_nudge(None))),
-        Err(e) => return Err(Fail::from(e)),
-    };
-    // `fjo --remote origin pr list`: parsed, and never run. Checked before the command is
-    // dispatched, because the answer is the same whatever the command was.
-    if let Ok(Some(name)) = matches.try_get_one::<String>(REMOTE_NUDGE) {
-        return Err(Fail::from(remote_nudge(Some(name.as_str()))));
-    }
-    let cli = Cli::from_arg_matches(&matches).map_err(Fail::from)?;
+    let parsed = Parsed::from_argv(argv)?;
+    let mut globals = parsed.globals();
+    fjo::cli::start(&mut globals, &parsed.leaf_path(), parsed.leaf())?;
+    let _stdout = StdoutToStderr::divert_if(fjo::session::report_owns_stdout());
+    let leaf = parsed.leaf();
 
-    match cli.command {
-        Cmd::Api(args) => {
-            let sub = matches.subcommand_matches("api").expect("clap matched `api`");
-            let globals = GlobalOpts::from_chain(&[sub, &matches]);
-            fjo::api::run(&globals, &args, sub).map_err(Fail::from)
-        }
-        Cmd::Web(args) => {
-            // No `expect`: clap having matched `web` to reach this arm is true but not worth a
-            // panicking construct, and the globals-only chain is a correct fallback rather
-            // than a degraded one -- it simply reads them from the root matches.
-            match matches.subcommand_matches("web") {
-                Some(sub) => {
-                    let globals = GlobalOpts::from_chain(&[sub, &matches]);
-                    fjo::web::run(&globals, &args, sub).map_err(Fail::from)
-                }
-                None => {
-                    let globals = GlobalOpts::from_chain(&[&matches]);
-                    fjo::web::run(&globals, &args, &matches).map_err(Fail::from)
-                }
-            }
-        }
-        Cmd::Porcelain(p) => {
-            // Globals may appear before or after the group, so read them off the whole chain.
-            let globals = match matches.subcommand() {
-                Some((_, sub)) => GlobalOpts::from_chain(&[sub, &matches]),
-                None => GlobalOpts::from_chain(&[&matches]),
-            };
-            p.run(&globals).map_err(Fail::from)
-        }
-
+    match &parsed.cli.command {
+        Cmd::Api(args) => fjo::api::run(&globals, args, leaf).map_err(Fail::from),
+        Cmd::Web(args) => fjo::web::run(&globals, args, leaf).map_err(Fail::from),
+        Cmd::Porcelain(p) => p.run(&globals).map_err(Fail::from),
         // `peek` should have caught this; forward rather than assume it cannot happen.
         Cmd::Raw { .. } => {
             let peeked = fjo_raw::peek(argv).unwrap_or(fjo_raw::Peeked { group: None, leaf: None });
             layer2(argv, peeked.group, peeked.leaf)
         }
     }
-}
-
-// --------------------------------------------------------------------------- the --remote nudge
-
-/// Id of the hidden root-level `--remote`. Prefixed like [`fjo::global`]'s so it cannot collide
-/// with a generated layer-2 id.
-const REMOTE_NUDGE: &str = "fjo:remote-nudge";
-
-/// The hidden `--remote`, **deliberately not `.global(true)`**.
-///
-/// # Why it cannot be a global
-///
-/// `tea`'s `-R` is `--remote` and takes a git remote *name*; `fjo`'s `-R` is `--repo` and takes
-/// `owner/name`. Those are different enough that a `tea` user typing `--remote origin` deserves to
-/// be told so rather than left with clap's "a similar argument exists: --repo".
-///
-/// The obvious implementation — put `--remote` in [`fjo::global::args`] alongside `--repo` — is a
-/// **crash**. Every global there is `.global(true)`, which propagates it into every subcommand, and
-/// clap answers a duplicate long name with a `panic!`, not an error. `--remote` already exists,
-/// with its real meaning of a git remote, on three commands:
-///
-/// ```text
-/// fjo pr create --remote <name>     # the remote to push through
-/// fjo repo create --remote <name>   # the remote to add to --source  (also -r)
-/// fjo repo fork --remote            # a boolean: rewire this checkout
-/// ```
-///
-/// A global copy would crash all three on an ordinary command line — the same failure
-/// `crates/fjo/tests/porcelain_cli.rs` was written to catch after it happened three times in one
-/// commit. Suppressing the global per-command is not available either: clap's suppression is
-/// tree-wide.
-///
-/// A **non-global** root argument has none of that exposure: it is not propagated, so it is
-/// invisible to every subcommand and cannot collide with anything. It catches
-/// `fjo --remote origin pr list`, and [`is_unknown_remote`] catches the flag appearing after a
-/// command, which is where `tea` users actually put it. Neither path can ever reach a command that
-/// has a real `--remote`, because clap accepts it there and never errors.
-fn remote_nudge_arg() -> clap::Arg {
-    clap::Arg::new(REMOTE_NUDGE)
-        .long("remote")
-        .value_name("NAME")
-        .num_args(0..=1)
-        .default_missing_value("")
-        .hide(true)
-        .help("Use -R owner/name to select a repository")
-}
-
-/// What to say to somebody who typed `--remote`.
-fn remote_nudge(given: Option<&str>) -> forgejo_core::Error {
-    let named = given.filter(|g| !g.is_empty());
-    let example = named.map(|g| format!(" (you gave {g:?}, which is a git remote name)"));
-    forgejo_core::Error::new(forgejo_core::ErrorKind::Usage(format!(
-        "--remote is not supported here{}. -R/--repo takes owner/name, for example \
-         `fjo -R myorg/myrepo pr list`. To select a remote for this checkout, run \
-         `fjo repo set-default`. --remote is available on pr create, repo create, and repo fork.",
-        example.unwrap_or_default()
-    )))
-}
-
-/// True when clap refused the command line because of a `--remote` the command does not have.
-///
-/// Narrow on purpose. It fires only where clap already produced an error, so a command that
-/// genuinely takes `--remote` never reaches it, and only for that one flag name.
-fn is_unknown_remote(e: &clap::Error) -> bool {
-    use clap::error::{ContextKind, ContextValue, ErrorKind};
-    if e.kind() != ErrorKind::UnknownArgument {
-        return false;
-    }
-    matches!(
-        e.get(ContextKind::InvalidArg),
-        Some(ContextValue::String(s))
-            if s == "--remote" || s.starts_with("--remote=") || s.starts_with("--remote ")
-    )
 }
 
 /// Build the layer-2 root and run whatever it parsed.
@@ -295,8 +129,103 @@ fn layer2(argv: &[OsString], group: Option<&str>, leaf: Option<&str>) -> Result<
 
     // Globals may appear at any of four depths: `fjo --host x raw repo get`,
     // `fjo raw --host x repo get`, `fjo raw repo --host x get`, `fjo raw repo get --host x`.
-    let globals = GlobalOpts::from_chain(&[leaf_matches, group_matches, raw_matches, &matches]);
+    let mut globals = GlobalOpts::from_chain(&[leaf_matches, group_matches, raw_matches, &matches]);
+    fjo::cli::start(&mut globals, &format!("raw {group_name} {command_name}"), leaf_matches)?;
+    let _stdout = StdoutToStderr::divert_if(fjo::session::report_owns_stdout());
     fjo::raw::run(&globals, op, leaf_matches).map_err(Fail::from)
+}
+
+/// Stdout pointed at stderr while a command runs, and pointed back when this is dropped.
+///
+/// A dry run of a write with `--json` or `--jq` promises that stdout carries the JSON report and
+/// nothing else, so `fjo … --dry-run --json | jq` always parses. The report is written by
+/// `exit::report` after the command; whatever the command itself prints on the way — a table, a
+/// "nothing to do" line, from any of the many places that write to stdout — goes to stderr, where
+/// a person still sees it. Done here, at the file-descriptor level, because no list of call sites
+/// stays complete, and here because `main` is the one place `unsafe` is allowed.
+///
+/// Best effort: if the descriptors cannot be swapped, output is left where it was.
+struct StdoutToStderr {
+    #[cfg(unix)]
+    saved: libc::c_int,
+    #[cfg(windows)]
+    saved: windows_sys::Win32::Foundation::HANDLE,
+}
+
+impl StdoutToStderr {
+    fn divert_if(on: bool) -> Option<Self> {
+        use std::io::Write;
+        if !on {
+            return None;
+        }
+        // Anything already buffered belongs to the old stdout.
+        let _ = std::io::stdout().flush();
+        Self::swap()
+    }
+
+    #[cfg(unix)]
+    fn swap() -> Option<Self> {
+        // SAFETY: `dup` and `dup2` on the process's own standard descriptors, with every return
+        // value checked; no Rust object owns descriptor 1 (std's `Stdout` writes to the number,
+        // not to a handle it holds), so repointing it invalidates nothing.
+        unsafe {
+            let saved = libc::dup(libc::STDOUT_FILENO);
+            if saved < 0 {
+                return None;
+            }
+            if libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) < 0 {
+                libc::close(saved);
+                return None;
+            }
+            Some(Self { saved })
+        }
+    }
+
+    #[cfg(windows)]
+    fn swap() -> Option<Self> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+        };
+        // SAFETY: reading and replacing the process's standard handles; std's `Stdout` asks for
+        // the handle on every write, so it follows the swap, and the saved handle is kept open.
+        unsafe {
+            let saved = GetStdHandle(STD_OUTPUT_HANDLE);
+            let err = GetStdHandle(STD_ERROR_HANDLE);
+            if saved == INVALID_HANDLE_VALUE || err == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            if SetStdHandle(STD_OUTPUT_HANDLE, err) == 0 {
+                return None;
+            }
+            Some(Self { saved })
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn swap() -> Option<Self> {
+        None
+    }
+}
+
+impl Drop for StdoutToStderr {
+    fn drop(&mut self) {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        // SAFETY: restoring the descriptor/handle saved in `swap`, which nothing else closed.
+        #[cfg(unix)]
+        unsafe {
+            libc::dup2(self.saved, libc::STDOUT_FILENO);
+            libc::close(self.saved);
+        }
+        #[cfg(windows)]
+        unsafe {
+            windows_sys::Win32::System::Console::SetStdHandle(
+                windows_sys::Win32::System::Console::STD_OUTPUT_HANDLE,
+                self.saved,
+            );
+        }
+    }
 }
 
 /// `fjo raw search <words>`: the answer to "506 commands are undiscoverable".
@@ -310,114 +239,4 @@ fn search(m: &clap::ArgMatches) -> Result<(), Fail> {
     out.write_all(text.as_bytes()).map_err(|e| Fail::from(forgejo_core::Error::from(e)))?;
     out.flush().map_err(|e| Fail::from(forgejo_core::Error::from(e)))?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn root() -> clap::Command {
-        global::augment(Cli::command(), &std::collections::BTreeSet::new()).arg(remote_nudge_arg())
-    }
-
-    /// The hazard this test exists for. A `--remote` added the obvious way — as one more entry in
-    /// `global::args`, which marks everything `.global(true)` — is propagated into every
-    /// subcommand, and clap answers a duplicate long name with a **panic**. Five commands already
-    /// declare `--remote` with its real meaning, so the naive version crashes all five. This walks
-    /// the whole tree through clap's own consistency checks with the nudge attached, which is the
-    /// same check that would otherwise fire in a user's terminal.
-    #[test]
-    fn the_hidden_remote_nudge_does_not_collide_with_the_real_per_command_remote() {
-        root().debug_assert();
-
-        // Each of these has a genuine `--remote`; it must still parse, untouched.
-        for argv in [
-            &["fjo", "pr", "create", "--remote", "upstream", "--fill"][..],
-            &["fjo", "repo", "create", "widget", "--remote", "origin"][..],
-            &["fjo", "repo", "create", "widget", "-r", "origin"][..],
-            &["fjo", "repo", "fork", "--remote"][..],
-        ] {
-            let m = root().try_get_matches_from(argv);
-            assert!(m.is_ok(), "{argv:?} must parse: {:?}", m.err().map(|e| e.to_string()));
-        }
-    }
-
-    /// `fjo --remote origin pr list` parses — and is then refused with the nudge, before any
-    /// command runs.
-    #[test]
-    fn a_leading_remote_is_answered_with_the_repo_flag_instead_of_silence() {
-        let m = root()
-            .try_get_matches_from(["fjo", "--remote", "origin", "pr", "list"])
-            .expect("the hidden argument accepts it");
-        let given = m.try_get_one::<String>(REMOTE_NUDGE).ok().flatten().cloned();
-        assert_eq!(given.as_deref(), Some("origin"));
-
-        let e = remote_nudge(given.as_deref());
-        assert_eq!(e.exit_code(), 2);
-        let text = e.to_string();
-        assert!(text.contains("-R/--repo takes owner/name"), "{text}");
-        assert!(text.contains("\"origin\""), "the value they typed should be quoted back: {text}");
-    }
-
-    /// `fjo pr list --remote origin` — where a tea user actually puts it. The flag is not an
-    /// argument of that command, so clap refuses it and the refusal is recognised and replaced.
-    #[test]
-    fn a_trailing_remote_on_a_command_that_has_none_is_recognised() {
-        for argv in [
-            &["fjo", "pr", "list", "--remote", "origin"][..],
-            &["fjo", "issue", "list", "--remote=origin"][..],
-            &["fjo", "repo", "view", "--remote", "upstream"][..],
-        ] {
-            let e = root().try_get_matches_from(argv).expect_err("clap must refuse it");
-            assert!(is_unknown_remote(&e), "{argv:?} was not recognised as a --remote: {e}");
-        }
-
-        // ...and nothing else is mistaken for it.
-        let e = root()
-            .try_get_matches_from(["fjo", "pr", "list", "--remotely"])
-            .expect_err("clap must refuse it");
-        assert!(!is_unknown_remote(&e), "{e}");
-        let e = root()
-            .try_get_matches_from(["fjo", "pr", "list", "--nosuchflag"])
-            .expect_err("clap must refuse it");
-        assert!(!is_unknown_remote(&e), "{e}");
-    }
-
-    /// The nudge must never fire for a command that really does take `--remote`: those never
-    /// produce an error for clap to reinterpret.
-    #[test]
-    fn the_nudge_never_fires_where_remote_is_real() {
-        let ok = root().try_get_matches_from(["fjo", "pr", "create", "--remote", "upstream"]);
-        assert!(ok.is_ok(), "{:?}", ok.err().map(|e| e.to_string()));
-    }
-
-    /// The hidden aliases are hidden: they must not show up as subcommands of the real tree, or
-    /// `fjo --help` would grow five entries `gh` does not have.
-    #[test]
-    fn the_tea_aliases_are_not_subcommands_of_the_root() {
-        let root = root();
-        for (name, _) in fjo::cmd::alias::BUILTIN {
-            assert!(
-                !root.get_subcommands().any(|c| c.get_name() == *name),
-                "{name} must stay an argv-level alias, not a clap subcommand"
-            );
-        }
-    }
-
-    /// ...and what they expand to has to parse. This is the end-to-end shape: `expand` rewrites
-    /// argv, and the rewritten argv is what the root then sees.
-    #[test]
-    fn every_tea_alias_expands_to_something_the_root_accepts() {
-        let root = root();
-        for (name, expansion) in fjo::cmd::alias::BUILTIN {
-            let mut argv = vec!["fjo".to_owned()];
-            argv.extend(expansion.split_whitespace().map(str::to_owned));
-            argv.push("--help".to_owned());
-            let e = root.clone().try_get_matches_from(&argv).expect_err("--help is an Err");
-            assert!(
-                !e.use_stderr(),
-                "the built-in alias {name} expands to {expansion:?}, which the root refuses: {e}"
-            );
-        }
-    }
 }

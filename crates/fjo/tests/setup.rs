@@ -517,6 +517,24 @@ fn setup_git_dry_run_shows_a_pasteable_git_config_command() {
     assert!(!stdout.contains("git will now authenticate"), "{stdout}");
 }
 
+/// Bug this prevents: the dry run's `git config` lines printed on stdout while the `--output`
+/// file the user named stayed empty.
+#[test]
+fn setup_git_dry_run_writes_its_report_to_output() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    let file = dir.path().join("setup-git.txt");
+    let out = cmd(dir.path())
+        .args(["auth", "setup-git", "--host", "localhost:1", "--dry-run", "--output"])
+        .arg(&file)
+        .output()
+        .expect("fjo runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(written.contains("credential.http://localhost:1.helper"), "{written}");
+}
+
 // ----------------------------------------------------------------------------------- config
 
 /// Bug this prevents: rejecting a mistyped key without saying what the real ones are.

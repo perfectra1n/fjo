@@ -114,7 +114,7 @@ target_version, tag, update_available, updated, path, symlink, platform.";
 ///
 /// A local table, as for `auth status` and `alias list`: this document describes fjo's own
 /// state, so there is no API response to borrow names from.
-const FIELDS: &[FieldSpec] = &[
+pub(crate) const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         name: "current_version",
         kind: FieldKind::Str,

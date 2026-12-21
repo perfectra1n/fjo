@@ -19,7 +19,6 @@
 //!   issues and pull requests share one numbering sequence.
 
 use clap::Args as ClapArgs;
-use forgejo_core::config::SystemEnv;
 use forgejo_core::error::Result;
 use forgejo_core::http::encode;
 use forgejo_core::types::RepoSlug;
@@ -219,7 +218,7 @@ pub(crate) fn open_or_print(rt: &Runtime, url: &str, no_browser: bool) -> Result
         return Ok(());
     }
     support::note(rt.term(), &format!("opening {url}"));
-    let browser = rt.config().resolved_browser(Some(rt.host().as_str()), &SystemEnv);
+    let browser = rt.config().resolved_browser(Some(rt.host().as_str()), &crate::env::PROCESS);
     let result = match &browser {
         Some(b) => open::with(url, b),
         None => open::that(url),

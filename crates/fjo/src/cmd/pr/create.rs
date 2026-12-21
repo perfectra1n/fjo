@@ -46,7 +46,7 @@
 //!
 //! # `--recover`
 //!
-//! A `create` that fails after the user wrote three paragraphs in `$EDITOR` has destroyed work. So
+//! A `create` that fails after the user wrote three paragraphs in the editor has destroyed work. So
 //! the title and body are written to a recovery file *before* the request goes out, the failure
 //! message names it, and `--recover` replays it. Small feature; it is the difference between
 //! shrugging and swearing.
@@ -133,10 +133,6 @@ pub struct Args {
     #[arg(short = 'r', long, value_name = "USER")]
     pub reviewer: Vec<String>,
 
-    /// Show what would be sent, and send nothing
-    #[arg(long)]
-    pub dry_run: bool,
-
     /// Reuse the title and body saved by a run that failed
     #[arg(long)]
     pub recover: bool,
@@ -209,8 +205,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         }
 
         // Written before anything is sent, so a 422 five lines below cannot destroy an editor
-        // session. Removed again on success.
-        let recovery = draft.save(&rt, &slug);
+        // session. Removed again on success. A dry run sends nothing and so has nothing to lose.
+        let recovery = match crate::session::dry_run() {
+            Some(_) => None,
+            None => draft.save(&rt, &slug),
+        };
 
         let created = if args.agit {
             agit(&rt, &api, args, &slug, &base, &draft, remote.as_deref()).await
@@ -312,7 +311,8 @@ impl Draft {
                     "a pull request title",
                 ));
             }
-            draft.title = support::interact::ask("Title", None)?;
+            draft.title =
+                support::interact::ask(support::interact::Needed::Flag("--title"), "Title", None)?;
         }
         if draft.title.trim().is_empty() {
             return Err(Error::new(ErrorKind::Cancelled));
@@ -325,12 +325,9 @@ impl Draft {
 
     /// Write the recovery file, returning where it went. Failure is not fatal.
     fn save(&self, rt: &Runtime, slug: &RepoSlug) -> Option<PathBuf> {
-        let path = recovery_path(rt, slug);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).ok()?;
-        }
-        std::fs::write(&path, serde_json::to_vec_pretty(self).ok()?).ok()?;
-        Some(path)
+        let json = serde_json::to_vec_pretty(self).ok()?;
+        support::fs::write_private(support::fs::Target::Replace(&recovery_path(rt, slug)), &json)
+            .ok()
     }
 }
 
@@ -495,12 +492,6 @@ async fn classic(
         body.milestone = Some(id);
     }
 
-    if args.dry_run {
-        describe(slug, &body);
-        // A `--dry-run` that then went on to print a pull request URL would be lying, and a
-        // `Default` pull request is the honest shape of "nothing was created".
-        return Ok(PullRequest::default());
-    }
     api.repo().create_pull_request(&slug.owner, &slug.name, &body).await
 }
 
@@ -519,7 +510,7 @@ fn head_for(rt: &Runtime, args: &Args) -> Result<String> {
 }
 
 async fn request_reviews(api: &Api, args: &Args, slug: &RepoSlug, pr: &PullRequest) -> Result<()> {
-    if args.reviewer.is_empty() || args.dry_run || pr.number.get() == 0 {
+    if args.reviewer.is_empty() || pr.number.get() == 0 {
         return Ok(());
     }
     // A separate endpoint: `CreatePullRequestOption` has no reviewers field, so this is the second
@@ -532,14 +523,6 @@ async fn request_reviews(api: &Api, args: &Args, slug: &RepoSlug, pr: &PullReque
         .create_pull_review_requests(&slug.owner, &slug.name, pr.number.get(), &body)
         .await
         .map(|_| ())
-}
-
-fn describe(slug: &RepoSlug, body: &CreatePullRequestOption) {
-    println!("POST /repos/{}/{}/pulls", slug.owner, slug.name);
-    match serde_json::to_string_pretty(body) {
-        Ok(json) => println!("{json}"),
-        Err(e) => println!("(could not render the body: {e})"),
-    }
 }
 
 // ------------------------------------------------------------------------------------------ AGit
@@ -578,12 +561,8 @@ async fn agit(
         );
     }
 
+    // Under `--dry-run` the push below is withheld by `rt.git()` and reported with the rest.
     let argv = render_argv(&push.to_push_spec().argv());
-    if args.dry_run {
-        println!("git -C . {argv}");
-        return Ok(PullRequest::default());
-    }
-
     rt.trace(&format!("agit: git {argv}"));
     let outcome = rt.git().push_agit(&push)?;
     // Relayed verbatim on success. Forgejo's answer to an accepted AGit push — the pull request
@@ -634,7 +613,7 @@ async fn agit(
     }
 }
 
-/// An argv rendered for a human to read, which is all `--dry-run` and `--debug` need.
+/// An argv rendered for a human to read, which is all `--debug` needs.
 ///
 /// Not shell-quoted: nothing here is ever run through a shell, and quoting it would suggest the
 /// line could be pasted into one.
@@ -782,21 +761,6 @@ mod tests {
         let shown = render::render(&err, render::Color::Never);
         assert!(shown.contains("--force-push"), "{shown}");
         assert!(shown.contains("non-fast-forward"), "{shown}");
-    }
-
-    /// Bug this prevents: a `--dry-run` body missing the head or base, which is the one thing a
-    /// dry run is for.
-    #[test]
-    fn a_dry_run_body_carries_the_base_and_head() {
-        let body = CreatePullRequestOption {
-            title: Some("t".to_owned()),
-            base: Some("main".to_owned()),
-            head: Some("me:feature".to_owned()),
-            ..CreatePullRequestOption::default()
-        };
-        let json = serde_json::to_value(&body).expect("serialisable");
-        assert_eq!(json["base"], "main");
-        assert_eq!(json["head"], "me:feature");
     }
 
     /// `--head` and `--agit` are contradictory: AGit has no head branch at all.

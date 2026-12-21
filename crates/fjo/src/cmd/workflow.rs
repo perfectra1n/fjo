@@ -78,7 +78,7 @@ const READ_CONCURRENCY: usize = 6;
 /// named after the keys in the workflow file itself (`name`, `on.workflow_dispatch`, `on`,
 /// `runs-on`, `jobs`). There is no API object for "a workflow" to borrow names from, because
 /// there is no API for workflows.
-const WORKFLOW_FIELDS: &[FieldSpec] = &[
+pub(crate) const WORKFLOW_FIELDS: &[FieldSpec] = &[
     FieldSpec { name: "path", kind: FieldKind::Str, doc: "path of the file in the repository" },
     FieldSpec { name: "name", kind: FieldKind::Str, doc: "the file's name" },
     FieldSpec { name: "workflow_name", kind: FieldKind::Str, doc: "the workflow's `name:`" },

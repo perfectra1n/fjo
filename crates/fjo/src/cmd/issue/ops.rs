@@ -169,7 +169,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
                  line is the title)",
             ));
         }
-        draft.title = cx.ask("Title")?;
+        draft.title = cx.ask("--title", "Title")?;
         if draft.title.trim().is_empty() {
             return Err(support::usage("an issue needs a title"));
         }
@@ -208,25 +208,10 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
         body.milestone = Some(m.id.get());
     }
 
-    if a.dry_run {
-        // Reads happened (labels and the milestone were validated); nothing was written.
-        let mut text = format!("Would create in {}:\n", cx.repo()?);
-        text.push_str(&format!("  title      {}\n", body.title));
-        text.push_str(&format!("  labels     {}\n", or_dash(&draft.labels.join(", "))));
-        text.push_str(&format!("  assignees  {}\n", or_dash(&assignees.join(", "))));
-        text.push_str(&format!(
-            "  milestone  {}\n",
-            or_dash(milestone.as_ref().map(|m| m.title.as_str()).unwrap_or(""))
-        ));
-        text.push_str(&format!(
-            "  body       {} byte(s)\n",
-            body.body.as_deref().unwrap_or_default().len()
-        ));
-        return cx.out.text(&text);
-    }
-
     let issue = match cx.api.issue().create_issue(cx.owner()?, cx.name()?, &body).await {
         Ok(i) => i,
+        // A dry run's withheld request is not a failure: there is no draft to rescue.
+        Err(e) if forgejo_core::dry_run::withheld(&e) => return Err(e),
         Err(e) => {
             // Never swallow the server's reason; add the draft path and re-raise.
             if let Some(path) = save_draft(&draft) {
@@ -243,19 +228,14 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
     emit_issue(cx, &issue, "Created")
 }
 
-fn or_dash(s: &str) -> &str {
-    if s.is_empty() { "—" } else { s }
-}
-
-/// Save a draft next to the temporary directory, returning where.
+/// Save a draft as a new private file in the temporary directory, returning where.
 ///
 /// Best effort: a failure to save is reported by *not* mentioning a path, never by replacing
 /// the server's error with a filesystem one.
 fn save_draft(draft: &Draft) -> Option<std::path::PathBuf> {
-    let path = std::env::temp_dir().join(format!("fjo-issue-draft-{}.json", std::process::id()));
     let json = serde_json::to_vec_pretty(draft).ok()?;
-    std::fs::write(&path, json).ok()?;
-    Some(path)
+    let target = support::fs::Target::Fresh { prefix: "fjo-issue-draft", ext: "json" };
+    support::fs::write_private(target, &json).ok()
 }
 
 async fn pick_template(cx: &Cx, name: &str) -> Result<forgejo_model::IssueTemplate> {
@@ -307,19 +287,18 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
         query = query.with_q(q);
     }
 
-    // `--paginate` with no explicit cap means "all of them"; otherwise 30, or `-L`/`--limit`.
-    let cap = if globals.paginate && a.limit.is_none() && globals.limit.is_none() {
-        usize::MAX
-    } else {
-        support::limit(a.limit, globals)
-    };
+    // `--paginate` with no explicit cap means "all of them"; otherwise 30, or `-L`/`--limit`,
+    // starting `--page`'s worth in.
+    let window = support::Window::new(a.limit, globals);
+    let cap = window.cap();
 
     // The typed stream, capped with `take`. `ItemStream` follows the collection properly —
     // terminating on the `Link` header rather than on a short page — which matters because
     // Forgejo silently clamps `limit` to `max_response_items`, so `-L 100` on an instance whose
     // page size is 50 would otherwise stop at 50 and exit 0. See
     // `forgejo_core::http::paginate`.
-    let mut stream = cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query).take(cap);
+    let mut stream =
+        std::pin::pin!(window.apply(cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query)));
 
     let mut issues: Vec<Issue> = Vec::new();
     while let Some(item) = stream.next().await {
@@ -330,23 +309,23 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     if cx.out.is_machine() {
         return cx.out.machine(support::to_value(&issues)?, &cx.term);
     }
-    if issues.is_empty() {
-        support::note(&cx.term, &format!("no {} issues in {}", a.state.as_str(), cx.repo()?));
-        // Still exit 0 with an empty table: emptiness is not an error.
-        return cx.out.table(&Table::new(&cx.term));
-    }
-
     // The banner's one job is to admit what it withheld, and a capped `ItemStream` cannot say:
     // it stopped at `cap` and never reported how many were behind it. Scoped so the borrow of
     // `cx.api` ends before the table is written.
     let total = {
         let (owner, name) = (cx.owner()?, cx.name()?);
         let ops = cx.api.issue();
-        support::total_if_truncated(issues.len(), cap, |p| {
+        support::total_if_truncated(issues.len(), window, |p| {
             ops.list_issues_page(owner, name, &query, p)
         })
         .await
     };
+    if issues.is_empty() {
+        let otherwise = format!("no {} issues in {}", a.state.as_str(), cx.repo()?);
+        support::note(&cx.term, &window.empty_note(total, otherwise));
+        // Still exit 0 with an empty table: emptiness is not an error.
+        return cx.out.table(&Table::new(&cx.term));
+    }
 
     let mut table = Table::new(&cx.term);
     table.headers(["NUMBER", "STATE", "TITLE", "LABELS", "UPDATED"]);
@@ -520,7 +499,7 @@ async fn comment(cx: &Cx, a: &CommentArgs) -> Result<()> {
                 "a comment needs a body; pass -b/--body, -F/--body-file, or -e/--editor",
             ));
         }
-        body = cx.ask("Comment")?;
+        body = cx.ask("--body", "Comment")?;
         if body.trim().is_empty() {
             return Err(support::usage("a comment needs a body"));
         }

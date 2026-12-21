@@ -54,6 +54,7 @@ use crate::output::Term;
 pub mod editor;
 pub mod emit;
 pub mod fields;
+pub mod fs;
 pub mod interact;
 pub mod listing;
 pub mod machine;
@@ -70,7 +71,8 @@ pub use interact::{
 };
 pub use listing::{Fields, Listing};
 pub use page::{
-    DEFAULT_LIMIT, banner, drain, item_cap, limit, plural_s, total_if_truncated, truncation_banner,
+    DEFAULT_LIMIT, Window, banner, drain, item_cap, limit, plural_s, total_if_truncated,
+    truncation_banner,
 };
 
 /// A usage error: exit 2, and the message is the whole content.
@@ -151,8 +153,7 @@ pub async fn me(api: &forgejo_client::Api) -> forgejo_core::error::Result<String
 /// browser exits — which for a `firefox` that was not already running is the difference between
 /// a prompt coming back and a hung terminal.
 pub fn open_web(rt: &crate::runtime::Runtime, url: &str) -> forgejo_core::error::Result<()> {
-    let browser =
-        rt.config().resolved_browser(Some(rt.host().as_str()), &forgejo_core::config::SystemEnv);
+    let browser = rt.config().resolved_browser(Some(rt.host().as_str()), &crate::env::PROCESS);
     open_url(rt.term(), browser, url)
 }
 

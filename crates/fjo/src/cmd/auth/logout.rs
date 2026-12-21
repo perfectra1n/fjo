@@ -28,7 +28,8 @@ in your shell if needed.
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let mut setup = Setup::load()?;
-    let key = setup.hosts.resolve_host(globals.host.as_deref(), common::env())?;
+    let key =
+        crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
 
     support::confirm_question(

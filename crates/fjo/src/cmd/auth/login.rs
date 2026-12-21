@@ -219,12 +219,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// `codeberg.org` is offered as the default because it is the largest public Forgejo and the
 /// answer for anyone trying `fjo` out; a self-hosted user types over it.
 fn ask_host() -> Result<String> {
-    support::interact::prompted(
-        "--host",
-        inquire::Text::new("Forgejo instance:")
-            .with_default("codeberg.org")
-            .with_help_message("a hostname, host:port, or a URL for a subpath install")
-            .prompt(),
+    support::interact::ask_with_help(
+        support::interact::Needed::Flag("--host"),
+        "Forgejo instance:",
+        Some("codeberg.org"),
+        Some("a hostname, host:port, or a URL for a subpath install"),
     )
 }
 
@@ -248,10 +247,11 @@ fn read_token(args: &Args, settings_url: &str, interactive: bool, term: &Term) -
     }
 
     if !interactive {
-        return Err(support::usage(
+        return Err(support::usage(format!(
             "no token available: pipe one in with `--with-token` (or pass `--token`), because \
-             there is no terminal here to prompt on",
-        ));
+             fjo cannot prompt for one ({})",
+            support::interact::why_not_asked(None)
+        )));
     }
 
     // The hint is the whole reason this path is not just a bare prompt: Forgejo's scope names are
@@ -265,13 +265,10 @@ fn read_token(args: &Args, settings_url: &str, interactive: bool, term: &Term) -
     );
     drop(err);
 
-    let t = support::interact::prompted(
-        "the token",
-        inquire::Password::new("Paste your token:")
-            .without_confirmation()
-            .with_display_mode(inquire::PasswordDisplayMode::Masked)
-            .with_help_message("input is masked")
-            .prompt(),
+    let t = support::interact::secret_with_help(
+        support::interact::Needed::Flag("--token"),
+        "Paste your token:",
+        Some("input is masked"),
     )?;
     let t = t.trim().to_owned();
     if t.is_empty() {

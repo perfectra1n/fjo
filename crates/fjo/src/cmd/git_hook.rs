@@ -46,7 +46,6 @@
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_client::forgejo_model::{EditGitHookOption, GitHook};
-use forgejo_core::config::SystemEnv;
 use forgejo_core::error::Result;
 
 use crate::cmd::support::{self, Emit, Json};
@@ -78,7 +77,7 @@ requires an admin token. `disable` clears a hook's script; the hook remains list
   fjo git-hook view pre-receive > pre-receive.sh
   fjo git-hook edit pre-receive -F pre-receive.sh
   cat hook.sh | fjo git-hook edit update -F -
-  fjo git-hook edit post-receive -e            # opens $EDITOR on what is there now
+  fjo git-hook edit post-receive -e            # opens the editor on what is there now
   fjo git-hook disable pre-receive --yes";
 
 #[derive(Debug, Subcommand)]
@@ -120,7 +119,7 @@ pub struct Edit {
     #[arg(short = 'F', long, value_name = "FILE", conflicts_with = "editor")]
     pub body_file: Option<std::path::PathBuf>,
 
-    /// Open $EDITOR on the hook's current script
+    /// Open the editor (see `fjo help environment`) on the hook's current script
     #[arg(short = 'e', long)]
     pub editor: bool,
 }
@@ -214,9 +213,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                     Source::Editor => {
                         let current =
                             api.repo().get_git_hook(&slug.owner, &slug.name, &a.hook).await?;
-                        let editor =
-                            rt.config().resolved_editor(Some(rt.host().as_str()), &SystemEnv);
-                        open_editor(&editor, &seed(&current))?
+                        // `.sh`, so the editor highlights what is, in fact, a shell script.
+                        let editor = support::editor::command(&rt)?;
+                        support::interact::edit_text(&editor, &seed(&current), "sh")?
                     }
                 };
                 let body = EditGitHookOption { content: Some(content) };
@@ -275,17 +274,14 @@ impl Source {
             return Ok(Self::Text(support::editor::read_source(path, stdin)?));
         }
         if args.editor {
-            if terminals_attached() {
-                return Ok(Self::Editor);
-            }
-            // Kept separate from the message below so that `-e` in a pipe says why `-e` in
-            // particular could not work, rather than listing itself as the remedy.
-            return Err(support::usage(
-                "-e/--editor needs a terminal; pass -b/--body or -F/--body-file instead (`-F -` \
-                 reads stdin)",
-            ));
+            // The one rule for opening an editor: refused only for a dry run of a write or
+            // `--no-input`, each saying why.
+            // The host's `prompt = "disabled"` is checked when the editor opens, once the
+            // configuration is loaded; everything else is known now.
+            support::interact::editor_allowed(false)?;
+            return Ok(Self::Editor);
         }
-        if can_prompt() {
+        if support::may_prompt() {
             return Ok(Self::Editor);
         }
         Err(support::usage(format!(
@@ -301,57 +297,6 @@ impl Source {
 /// between a hook that runs and one the server ignores, and it is not obvious that it matters.
 fn seed(current: &GitHook) -> String {
     if current.content.is_empty() { "#!/bin/sh\n".to_owned() } else { current.content.clone() }
-}
-
-/// `$EDITOR` on a temporary file holding `initial`, returning what came back.
-///
-/// The suffix is `.sh` — not the `.md` the issue and pull-request editors use — so that an editor
-/// applies shell highlighting to what is, in fact, a shell script.
-fn open_editor(editor: &str, initial: &str) -> Result<String> {
-    let path = std::env::temp_dir().join(format!(
-        "fjo-hook-{}-{}.sh",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default()
-    ));
-    std::fs::write(&path, initial)?;
-
-    let mut parts = crate::output::pager::split_command(editor);
-    if parts.is_empty() {
-        return Err(support::usage(
-            "no editor is configured; set $EDITOR or `fjo config set editor <cmd>`",
-        ));
-    }
-    let program = parts.remove(0);
-    let status = std::process::Command::new(&program)
-        .args(&parts)
-        .arg(&path)
-        .status()
-        .map_err(|e| support::usage(format!("could not run the editor {program:?}: {e}")))?;
-    if !status.success() {
-        let _ = std::fs::remove_file(&path);
-        return Err(support::usage(format!(
-            "the editor {program:?} exited with {status}; nothing was sent"
-        )));
-    }
-    let text = std::fs::read_to_string(&path)?;
-    let _ = std::fs::remove_file(&path);
-    Ok(text)
-}
-
-/// Whether an interactive fallback is allowed: both streams are terminals and prompting has not
-/// been switched off.
-fn can_prompt() -> bool {
-    terminals_attached() && std::env::var_os("FJO_PROMPT_DISABLED").is_none()
-}
-
-/// Both stdin and stdout are terminals. Stdout matters as much as stdin: an editor that paints
-/// over a pipe leaves the user staring at a command that looks hung.
-fn terminals_attached() -> bool {
-    use std::io::IsTerminal;
-    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
 /// Write a hook's script to `out` exactly as the server holds it, with a trailing newline added
@@ -576,7 +521,7 @@ mod tests {
     fn edit_with_no_script_fails_from_the_flags_alone_and_names_them() {
         // Under `cargo test` neither stream is a terminal, so the interactive fallback is off —
         // which is exactly the CI case this rule exists for.
-        if terminals_attached() {
+        if support::interact::streams_are_terminals() {
             return;
         }
         let args = Edit { hook: "update".into(), body: None, body_file: None, editor: false };
@@ -586,11 +531,14 @@ mod tests {
             assert!(e.to_string().contains(flag), "{e}");
         }
 
-        // `-e` in a pipe says why `-e` could not work, rather than offering itself as the fix.
+        // An explicit `-e` is honoured without a terminal (a GUI editor needs none), and refused
+        // only for the reasons every editor is, each naming itself.
         let args = Edit { hook: "update".into(), body: None, body_file: None, editor: true };
+        assert!(matches!(Source::read(&args, &mut std::io::empty()), Ok(Source::Editor)));
+        crate::session::begin(&crate::global::GlobalOpts { no_input: true, ..Default::default() });
         let e = Source::read(&args, &mut std::io::empty()).unwrap_err();
-        assert!(e.to_string().contains("needs a terminal"), "{e}");
-        assert!(!e.to_string().contains("or -e/--editor"), "{e}");
+        crate::session::begin(&crate::global::GlobalOpts::default());
+        assert!(e.to_string().contains("--no-input"), "{e}");
     }
 
     /// Bug this prevents: an editor seeded with an empty buffer for an inactive hook, so the

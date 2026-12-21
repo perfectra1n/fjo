@@ -25,7 +25,7 @@ mod git_credential;
 mod login;
 mod logout;
 mod setup_git;
-mod status;
+pub(crate) mod status;
 mod switch;
 mod token;
 mod web_login;

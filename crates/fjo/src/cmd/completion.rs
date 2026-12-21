@@ -17,7 +17,7 @@
 use std::io::Write;
 
 use clap::builder::PossibleValue;
-use clap::{Args as ClapArgs, Command, Subcommand, ValueEnum};
+use clap::{Args as ClapArgs, Command, ValueEnum};
 use forgejo_core::Result;
 
 use crate::cmd::support;
@@ -85,6 +85,12 @@ impl From<Shell> for clap_complete::Shell {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    if globals.wants_machine_output() {
+        return Err(support::usage(
+            "a completion script is shell code, not a JSON document; drop --json, --jq, \
+             --template and --csv",
+        ));
+    }
     let mut cmd = root();
     let mut out = support::writer(globals)?;
     clap_complete::generate(clap_complete::Shell::from(args.shell), &mut cmd, "fjo", &mut out);
@@ -93,26 +99,18 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 }
 
 /// The command tree completions are generated from, and the same tree `alias set` checks a new
-/// alias against.
+/// alias against: the real root, [`crate::cli::command`], so no command can be missing from it
+/// (`fjo web` was, while this was a hand-built copy).
 ///
-/// It is rebuilt here rather than borrowed from `main.rs`: the derive root lives in the *binary*
-/// crate, which the library cannot see, and moving it into the library would mean `main` no longer
-/// owns its own `--help`. The three parts below are exactly what `main::dispatch` can reach —
-/// `api`, the flattened layer-3 groups, and `raw` — so a group added to
-/// [`crate::cmd::Porcelain`] appears here with no further edit.
+/// The one change is under `raw`: the real root forwards everything after `raw` to the layer-2
+/// parse, so for completion the group names are hung off it as stubs.
 pub fn root() -> Command {
-    let cmd = Command::new("fjo")
-        .about(crate::ABOUT)
-        .version(crate::version_string())
-        .subcommand_required(true)
-        .arg_required_else_help(true)
-        .disable_help_subcommand(true)
-        .subcommand(crate::api::ApiArgs::augment_args(
-            Command::new("api").about("Call any Forgejo REST endpoint by path"),
-        ))
-        .subcommand(raw_group_stubs());
-    let cmd = <super::Porcelain as Subcommand>::augment_subcommands(cmd);
-    crate::global::augment(cmd, &std::collections::BTreeSet::new())
+    crate::cli::command().mut_subcommand("raw", |raw| {
+        // `x` is `raw`'s hidden alias, answered by the layer-2 peek rather than by clap.
+        raw.alias("x")
+            .args_conflicts_with_subcommands(true)
+            .subcommands(raw_group_stubs().get_subcommands().cloned())
+    })
 }
 
 /// `fjo raw <group>` with no leaves under it.
@@ -156,6 +154,12 @@ mod tests {
     /// same enum `main` flattens, so the check is that the three top-level pieces are all present.
     #[test]
     fn the_completion_root_carries_all_three_layers() {
+        // Bug this prevents: a hand-built copy of the tree drifting from the real one, so a
+        // command (it was `fjo web`) is neither completed nor protected from `alias set`.
+        let names = command_names();
+        for cmd in crate::cli::command().get_subcommands() {
+            assert!(names.iter().any(|n| n == cmd.get_name()), "{} is missing", cmd.get_name());
+        }
         let names = command_names();
         assert!(names.contains(&"api".to_owned()), "{names:?}");
         assert!(names.contains(&"raw".to_owned()), "{names:?}");

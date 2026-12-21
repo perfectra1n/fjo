@@ -290,7 +290,8 @@ pub async fn delete_column(
     // the `default` flag above is read from an absence in the template and may not survive every
     // layout -- say what it almost certainly means rather than relaying "500".
     sent.map_err(|e| {
-        if e.to_string().contains("500") {
+        // A dry run's withheld request quotes a URL, whose ids may well contain "500".
+        if !forgejo_core::dry_run::withheld(&e) && e.to_string().contains("500") {
             return Error::new(ErrorKind::Usage(format!(
                 "Forgejo refused to delete {:?} and gave no reason (it answers a 500 here). The \
                  usual cause is that this is the board's default column, which it will not \
@@ -451,5 +452,58 @@ mod tests {
         assert!(err.to_string().contains("not on this board"), "{err}");
         let err = reordered(&board(), 1, Move::Before("Nope")).expect_err("refuses");
         assert!(err.to_string().contains("Nope"), "{err}");
+    }
+
+    /// Bug this prevents: a board past the first page of the index being unlistable, and so
+    /// unreachable by title. The page itself never says there is another, so the walk goes on
+    /// until a page brings no new board, which also ends it on a server that ignores `page`.
+    #[test]
+    fn every_page_of_the_index_is_read() {
+        use crate::runtime::testing;
+        use forgejo_core::http::FakeTransport;
+        use forgejo_core::http::transport::Canned;
+
+        fn page_of(ids: &[i64]) -> Canned {
+            let cards: String = ids
+                .iter()
+                .map(|id| {
+                    format!(
+                        "<li class=\"milestone-card\"><a class=\"muted tw-break-anywhere\" \
+                         href=\"/o/r/projects/{id}\">B{id}</a></li>"
+                    )
+                })
+                .collect();
+            Canned::html(200, cards)
+        }
+        type Answer = fn(Option<&str>) -> Canned;
+        let paged: Answer = |page| match page {
+            Some("1") => page_of(&[1, 2]),
+            Some("2") => page_of(&[3]),
+            _ => page_of(&[]),
+        };
+        let ignores_page: Answer = |_| page_of(&[1, 2]);
+        for (answer, ids, requests) in [(paged, vec![1, 2, 3], 3), (ignores_page, vec![1, 2], 2)] {
+            let fake = std::sync::Arc::new(FakeTransport::new().on_fn(
+                Method::GET,
+                "/o/r/projects",
+                move |call| answer(call.query_param("page")),
+            ));
+            testing::install(testing::Seam {
+                transport: fake.clone(),
+                git: forgejo_core::context::git::FakeGit::repo,
+            });
+            let globals = GlobalOpts { repo: "o/r".parse().ok(), ..GlobalOpts::default() };
+            let mut listed: Vec<i64> = Vec::new();
+            let done = crate::runtime::block_on(async {
+                let mut rt = Runtime::new(&globals)?;
+                let scope = Scope::resolve(&rt, &globals, None)?;
+                listed = list(&mut rt, &scope, "open").await?.iter().map(|b| b.id).collect();
+                Ok(())
+            });
+            testing::clear();
+            done.expect("lists");
+            assert_eq!(listed, ids);
+            assert_eq!(fake.call_count(), requests);
+        }
     }
 }

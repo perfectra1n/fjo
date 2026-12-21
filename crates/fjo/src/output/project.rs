@@ -94,7 +94,8 @@ pub enum Selection {
     Fields(Vec<String>),
 }
 
-/// Parse and validate a `--json` value.
+/// Parse and validate a `--json` (or `--csv`) value. The messages name no flag: the same field
+/// list arrives through either, and an error must not name the one the user did not type.
 ///
 /// # This must run before any HTTP request
 ///
@@ -114,7 +115,7 @@ pub fn resolve(raw: &str, available: &[FieldSpec]) -> Result<Selection, Error> {
         if name.is_empty() {
             // `--json title,,number` is a typo, not a request for an empty field.
             return Err(Error::new(ErrorKind::Usage(format!(
-                "--json got an empty field name in {raw:?}; separate names with a single comma"
+                "the field list {raw:?} has an empty name in it; separate names with a single comma"
             ))));
         }
         if !available.iter().any(|f| f.name == name) {
@@ -236,7 +237,7 @@ pub fn project(value: Value, fields: &[String]) -> Result<Value, Error> {
         }
         v @ Value::Object(_) => project_object(v, fields),
         other => Err(Error::new(ErrorKind::Usage(format!(
-            "--json needs an object or an array of objects to select fields from, but the \
+            "fields can only be selected from an object or an array of objects, but the \
              response was {}; use --jq to reach into it instead",
             type_name(&other)
         )))),
@@ -246,7 +247,7 @@ pub fn project(value: Value, fields: &[String]) -> Result<Value, Error> {
 fn project_object(value: Value, fields: &[String]) -> Result<Value, Error> {
     let Value::Object(map) = value else {
         return Err(Error::new(ErrorKind::Usage(format!(
-            "--json selects fields from objects, but an array element was {}; \
+            "fields can only be selected from objects, but an array element was {}; \
              use --jq to reach into it instead",
             type_name(&value)
         ))));
@@ -328,6 +329,19 @@ mod tests {
 
     /// Bug this prevents: an unknown field producing a bare "unknown field" with no list and
     /// no suggestion, leaving the user to guess.
+    /// Bug this prevents: `--csv number,,title` answered with a message about `--json`, a flag
+    /// the user never typed. The field list's messages name no flag.
+    #[test]
+    fn field_selection_errors_name_no_flag() {
+        let empty = resolve("number,,title", FIELDS).unwrap_err().to_string();
+        let scalar = project(serde_json::json!(3), &["number".to_owned()]).unwrap_err().to_string();
+        let element =
+            project(serde_json::json!([3]), &["number".to_owned()]).unwrap_err().to_string();
+        for message in [empty, scalar, element] {
+            assert!(!message.contains("--json") && !message.contains("--csv"), "{message}");
+        }
+    }
+
     #[test]
     fn unknown_field_suggests_and_lists() {
         let err = resolve("titl", FIELDS).unwrap_err();

@@ -31,8 +31,9 @@ use forgejo_core::config::Config;
 use forgejo_core::error::{Error, Result};
 use serde_json::Value;
 
+use crate::cmd::support::machine::Triad;
 use crate::global::GlobalOpts;
-use crate::output::{self, Filter, Pipeline, Selection, Table, Template, Term, project};
+use crate::output::{Pipeline, Selection, Table, Term, project};
 use crate::runtime::Runtime;
 
 /// The default for `-L/--limit`, from `docs/porcelain-conventions.md`.
@@ -90,12 +91,13 @@ pub enum Fields {
 }
 
 impl Fields {
-    fn resolve(self) -> std::result::Result<Vec<project::FieldSpec>, Error> {
+    /// The fields, or why there are none, naming `flag` (`--json` or `--csv`) as typed.
+    fn resolve(self, flag: &str) -> std::result::Result<Vec<project::FieldSpec>, Error> {
         match self {
             Self::Generated(f) => Ok(specs(f)),
             Self::Local(f) => Ok(f.iter().copied().map(LocalField::to_spec).collect()),
             Self::None(why) => Err(usage(format!(
-                "{why}, so there are no --json fields to select; drop --json to see it"
+                "{why}, so there are no {flag} fields to select; drop {flag} to see it"
             ))),
         }
     }
@@ -111,7 +113,7 @@ impl Fields {
 /// would send a user to fix the wrong thing.
 pub fn discovery(globals: &GlobalOpts, fields: Fields) -> Result<bool> {
     let Some(raw) = globals.json.as_deref() else { return Ok(false) };
-    let table = fields.resolve()?;
+    let table = fields.resolve(globals.fields_flag())?;
     match project::resolve(raw, &table)? {
         Selection::Discover => {
             let term = Term::detect();
@@ -132,9 +134,7 @@ pub fn discovery(globals: &GlobalOpts, fields: Fields) -> Result<bool> {
 /// template are reused across pages instead of rebuilt per page.
 #[derive(Debug)]
 pub struct Machine {
-    fields: Option<Vec<String>>,
-    filter: Option<Filter>,
-    template: Option<Template>,
+    triad: Triad,
 }
 
 impl Machine {
@@ -146,7 +146,7 @@ impl Machine {
         }
         let selected = match globals.json.as_deref() {
             None => None,
-            Some(raw) => match project::resolve(raw, &fields.resolve()?)? {
+            Some(raw) => match project::resolve(raw, &fields.resolve(globals.fields_flag())?)? {
                 // `discovery` already handled and printed this; reaching here means a caller
                 // forgot to call it, so behave as if no fields were named rather than
                 // printing the listing a second time from inside the async body.
@@ -154,18 +154,11 @@ impl Machine {
                 Selection::Fields(f) => Some(f),
             },
         };
-        Ok(Some(Self {
-            fields: selected,
-            filter: globals.jq.as_deref().map(Filter::compile).transpose()?,
-            template: globals.template.as_deref().map(Template::parse).transpose()?,
-        }))
+        Ok(Some(Self { triad: Triad::compile(globals, selected)? }))
     }
 
     fn pipeline(&self) -> Pipeline<'_> {
-        Pipeline::new()
-            .fields(self.fields.as_deref())
-            .jq(self.filter.as_ref())
-            .template(self.template.as_ref())
+        self.triad.pipeline()
     }
 
     /// Transform and write one JSON document.
@@ -299,11 +292,8 @@ pub fn ask_secret(rt: &Runtime, question: &str, flag: &str) -> Result<String> {
     if !may_prompt(rt.config(), Some(rt.host().as_str())) {
         return Err(usage(format!("{question}; pass {flag}")));
     }
-    inquire::Password::new(question)
-        .without_confirmation()
-        .with_display_mode(inquire::PasswordDisplayMode::Masked)
-        .prompt()
-        .map_err(|e| usage(format!("{question}: {e}")))
+    use crate::cmd::support::interact::{Needed, secret};
+    secret(Needed::Flag(flag), question)
 }
 
 // --------------------------------------------------------------------------------- pagination
@@ -314,7 +304,7 @@ pub fn ask_secret(rt: &Runtime, question: &str, flag: &str) -> Result<String> {
 ///
 /// The flag meanings are fixed by `docs/porcelain-conventions.md` and copied exactly:
 /// `-b/--body` is inline, `-F/--body-file` reads a file with `-` meaning stdin, and
-/// `-e/--editor` opens `$EDITOR`.
+/// `-e/--editor` opens the editor ([`crate::cmd::support::editor::command`]).
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct BodyOpts {
     /// Body text, inline
@@ -325,7 +315,7 @@ pub struct BodyOpts {
     #[arg(short = 'F', long = "body-file", value_name = "PATH", conflicts_with = "body")]
     pub body_file: Option<String>,
 
-    /// Compose the body in $EDITOR
+    /// Compose the body in the editor (see `fjo help environment`)
     #[arg(short = 'e', long, conflicts_with_all = ["body", "body_file"])]
     pub editor: bool,
 }
@@ -364,79 +354,14 @@ pub fn read_file(path: &str) -> Result<String> {
     std::fs::read_to_string(path).map_err(|e| usage(format!("--body-file {path}: {e}")))
 }
 
-/// Open `$EDITOR` on a temporary file seeded with `initial`, and return what came back.
-///
-/// The suffix matters: editors pick their syntax highlighting and their wrapping from it, and
-/// a wiki page edited as `.md` gets markdown mode.
+/// Open the editor on `initial`, as a `.{ext}` file, and return what came back. The shared
+/// launcher and editor resolution; `ext` picks the editor's highlighting (`md` for a wiki page).
 pub fn edit(rt: &Runtime, initial: &str, ext: &str) -> Result<String> {
-    let argv = editor_argv(rt)?;
-    let dir = std::env::temp_dir();
-    let path = dir.join(format!("fjo-{}-{}.{ext}", std::process::id(), nonce()));
-    std::fs::write(&path, initial)?;
-
-    let status = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .arg(&path)
-        .status()
-        .map_err(|e| usage(format!("could not run the editor {:?}: {e}", argv[0])));
-    let status = match status {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = std::fs::remove_file(&path);
-            return Err(e);
-        }
-    };
-    let out = std::fs::read_to_string(&path);
-    let _ = std::fs::remove_file(&path);
-    if !status.success() {
-        // An editor that exited non-zero usually means the user aborted (`:cq`), and using
-        // whatever happened to be in the buffer would publish something they rejected.
-        return Err(usage(format!(
-            "the editor {:?} exited with {status}; nothing was sent",
-            argv[0]
-        )));
-    }
-    Ok(out?)
-}
-
-/// `FJO_EDITOR` → `fjo config get editor` → `VISUAL` → `EDITOR` → `vi`.
-///
-/// Same precedence as `gh`, and the same fallback: an unset `$EDITOR` is the normal state on a
-/// fresh machine, and refusing there would make `-e` unusable for exactly the people most
-/// likely to reach for it.
-fn editor_argv(rt: &Runtime) -> Result<Vec<String>> {
-    let from_env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    let spec = from_env("FJO_EDITOR")
-        .or_else(|| rt.config().editor(Some(rt.host().as_str())))
-        .or_else(|| from_env("VISUAL"))
-        .or_else(|| from_env("EDITOR"))
-        .unwrap_or_else(|| default_editor().to_owned());
-    let argv = output::pager::split_command(&spec);
-    if argv.is_empty() {
-        return Err(usage(
-            "the configured editor is empty; set $EDITOR or `fjo config set editor`",
-        ));
-    }
-    Ok(argv)
-}
-
-#[cfg(windows)]
-const fn default_editor() -> &'static str {
-    "notepad"
-}
-
-#[cfg(not(windows))]
-const fn default_editor() -> &'static str {
-    "vi"
-}
-
-/// A per-invocation suffix for the temporary file name.
-///
-/// Not security-relevant — the file lives in a directory the user already owns — but two `-e`
-/// invocations in the same second must not collide.
-fn nonce() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos() as u64).unwrap_or(0)
+    crate::cmd::support::interact::edit_text(
+        &crate::cmd::support::editor::command(rt)?,
+        initial,
+        ext,
+    )
 }
 
 // ---------------------------------------------------------------------------------------- @me

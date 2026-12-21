@@ -30,6 +30,7 @@
 //! algorithm.
 
 pub mod color;
+pub mod csv;
 pub mod jq;
 pub mod pager;
 pub mod project;
@@ -48,7 +49,7 @@ pub use jq::Filter;
 pub use project::{FieldKind, FieldSpec, Selection};
 pub use table::Table;
 pub use template::Template;
-pub use tty::{Env, MapEnv, SysEnv, Term};
+pub use tty::{Env, MapEnv, Term};
 
 /// What a command produced.
 ///
@@ -87,6 +88,18 @@ impl std::fmt::Debug for Payload {
     }
 }
 
+/// How a machine-readable document is written once `--json`'s field selection has been applied.
+///
+/// `--json` and `--csv` select fields from the same table and differ only here, which is why CSV
+/// is an encoding of the one pipeline rather than a second output path: a command that supports
+/// `--json` supports `--csv` without knowing it exists.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Encoding {
+    #[default]
+    Json,
+    Csv,
+}
+
 /// Where a payload goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dest {
@@ -102,6 +115,7 @@ pub enum Dest {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Pipeline<'a> {
     pub fields: Option<&'a [String]>,
+    pub encoding: Encoding,
     pub jq: Option<&'a Filter>,
     pub template: Option<&'a Template>,
 }
@@ -114,6 +128,12 @@ impl<'a> Pipeline<'a> {
     #[must_use]
     pub fn fields(mut self, fields: Option<&'a [String]>) -> Self {
         self.fields = fields;
+        self
+    }
+
+    #[must_use]
+    pub fn encoding(mut self, encoding: Encoding) -> Self {
+        self.encoding = encoding;
         self
     }
 
@@ -161,6 +181,12 @@ impl<'a> Pipeline<'a> {
         if self.jq.is_some() {
             // jq's own output rules: strings raw, everything else compact JSON, one per line.
             jq::write_results(&results, out)?;
+            return Ok(());
+        }
+        if let (Encoding::Csv, Some(fields)) = (self.encoding, self.fields) {
+            for value in &results {
+                csv::write(value, fields, out)?;
+            }
             return Ok(());
         }
         for value in &results {
@@ -229,7 +255,7 @@ pub fn write_bytes(
     guard_binary(mime, term, dest, force)?;
     match dest {
         Dest::File(path) => {
-            let mut file = std::fs::File::create(path)?;
+            let mut file = create_file(path)?;
             let n = io::copy(body, &mut file)?;
             file.flush()?;
             Ok(n)
@@ -248,7 +274,29 @@ pub fn write_bytes(
 pub fn open_dest(dest: &Dest) -> io::Result<Box<dyn Write>> {
     match dest {
         Dest::Stdout => Ok(Box::new(io::stdout())),
-        Dest::File(path) => Ok(Box::new(std::fs::File::create(path)?)),
+        // `--output` under a JSON dry-run report is the report's: the command's own output goes
+        // to stderr, as it does from stdout (see `crate::session::report_owns_stdout`).
+        Dest::File(path) if crate::session::report_owns_output(path) => Ok(Box::new(io::stderr())),
+        Dest::File(path) => Ok(Box::new(create_file(path)?)),
+    }
+}
+
+/// A destination file, created or truncated — every time, whatever was opened before. The
+/// opening is noted for the session, which remembers it only if it is `--output`'s file (see
+/// [`crate::session::note_opened`]).
+fn create_file(path: &Path) -> io::Result<std::fs::File> {
+    let file = std::fs::File::create(path)?;
+    crate::session::note_opened(path);
+    Ok(file)
+}
+
+/// `--output`'s file for the dry-run report, which comes after the command: appended to when the
+/// command already wrote there, so neither overwrites the other, and created otherwise.
+pub fn open_report_file(path: &Path) -> io::Result<std::fs::File> {
+    if crate::session::output_written() {
+        std::fs::OpenOptions::new().create(true).append(true).open(path)
+    } else {
+        std::fs::File::create(path)
     }
 }
 

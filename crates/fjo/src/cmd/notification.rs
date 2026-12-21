@@ -203,11 +203,20 @@ async fn mark_each(
     // per item would not outlive the future that reads it.
     let notify = api.notify();
     let q = to_status(status);
-    futures::stream::iter(ids)
-        .map(|id| notify.read_thread(id, &q))
-        .buffered(MARK_CONCURRENCY)
-        .try_collect()
-        .await
+    let mut marked =
+        futures::stream::iter(ids).map(|id| notify.read_thread(id, &q)).buffered(MARK_CONCURRENCY);
+    // A dry run withholds each PATCH; carrying on past them is what puts every one in the report.
+    // A real failure still stops at the first.
+    let mut out = Vec::new();
+    let mut withheld = None;
+    while let Some(result) = marked.next().await {
+        match result {
+            Ok(thread) => out.push(thread),
+            Err(e) if forgejo_core::dry_run::withheld(&e) => withheld = withheld.or(Some(e)),
+            Err(e) => return Err(e),
+        }
+    }
+    withheld.map_or(Ok(out), Err)
 }
 
 /// `-s/--state` wins over `-a/--all`, and `--all` means "every state".

@@ -35,15 +35,17 @@
 //! break the tool in its most common environment.
 
 use std::cell::OnceCell;
+use std::path::Path;
 use std::time::Duration;
 
 use forgejo_core::config::secrets::{CredStore, EnvStore, Slot};
-use forgejo_core::config::{ColorPref, Config, Env, HostKey, Hosts, SystemEnv};
+use forgejo_core::config::{ColorPref, Config, Env, HostEntry, HostKey, Hosts};
 use forgejo_core::context::git::TrustedRoots;
 use forgejo_core::context::{GitCli, GitCtx, RepoContext, ResolveOptions, resolve_repo};
+use forgejo_core::dry_run::DryRunGit;
 use forgejo_core::error::{Error, ErrorKind, Result, TokenSource, render};
 use forgejo_core::http::{
-    Auth, Client, Credentials as HttpCredentials, RetryPolicy, TlsPolicy, WaitNotice,
+    Auth, Client, ClientBuilder, Credentials as HttpCredentials, RetryPolicy, TlsPolicy, WaitNotice,
 };
 use forgejo_core::oauth::StoredOauth;
 use forgejo_core::web::{WebClient, WebCredential};
@@ -60,7 +62,7 @@ use crate::output::Term;
 /// `std::env::set_var` is `unsafe` in Rust 2024, which makes environment-dependent tests in
 /// that crate impossible to write hermetically. The binary is the one place that legitimately
 /// wants the real thing.
-static SYS_ENV: SystemEnv = SystemEnv;
+static SYS_ENV: &forgejo_core::config::SystemEnv = &crate::env::PROCESS;
 
 /// Assembled state for one invocation.
 pub struct Runtime {
@@ -70,7 +72,8 @@ pub struct Runtime {
     login: Option<String>,
     client: Client,
     term: Term,
-    git: GitCli,
+    /// `git` in `--cwd` or the current directory, behind [`DryRunGit`] during a dry run.
+    git: Box<dyn GitCtx>,
     debug: bool,
     /// Certificate verification for every client this invocation builds — the API client
     /// above and each [`Runtime::web_client`] — so one flag governs both.
@@ -89,7 +92,11 @@ pub struct Runtime {
 impl Runtime {
     /// Build the runtime, printing any non-fatal warnings to stderr as it goes.
     pub fn new(globals: &GlobalOpts) -> Result<Self> {
-        let env: &'static dyn Env = &SYS_ENV;
+        #[cfg(test)]
+        if let Some(seam) = testing::installed() {
+            return testing::runtime(globals, seam);
+        }
+        let env: &'static dyn Env = SYS_ENV;
         let color = exit::color();
         let mut warnings: Vec<ErrorKind> = Vec::new();
 
@@ -99,15 +106,11 @@ impl Runtime {
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
         warnings.extend(hosts.take_warnings());
 
-        // Adopt a host named on the command line or in the environment that is not in
-        // `hosts.toml`, provided a token is also in the environment. That is the CI pattern —
-        // `FORGEJO_HOST=… FORGEJO_TOKEN=… fjo api user`, with no config file at all — and
-        // without this it fails with "not one of your configured hosts". The adopted entry is
-        // never persisted; see `Hosts::adopt_env_host`.
-        hosts.adopt_env_host(globals.host.as_deref(), env)?;
-
-        let git = GitCli::default();
-        let (host, resolved) = client_host(globals, &hosts, &git, env)?;
+        // `None` is `--cwd`, or the current directory; see `session::checkout_path`. Resolution
+        // only reads, so the plain context is enough here; the one commands get is built below,
+        // once the TLS policy's trusted roots are known.
+        let resolver = checkout_git(crate::session::checkout_path(None).as_ref());
+        let (host, resolved) = locate(globals, &mut hosts, &resolver, env)?;
 
         // An explicitly named login that does not exist is a usage error. An *absent* default
         // is not: `fjo api version` needs no credential, and a 401 from the server carries a
@@ -209,7 +212,7 @@ impl Runtime {
         } else {
             TrustedRoots::default()
         };
-        let git = git.with_trusted_roots(trusted.clone());
+        let git = guarded(resolver.with_trusted_roots(trusted.clone()), None);
 
         let term = term_for(globals, &config, &host);
         let rt = Self {
@@ -270,10 +273,24 @@ impl Runtime {
     }
 
     /// Git in `dir` rather than the current directory — a fresh clone, a new worktree — under
-    /// the same TLS policy as [`Runtime::git`]. The one place such a `GitCli` is made, so a git
-    /// call in a new directory cannot forget `--insecure-skip-tls-verify`.
-    pub fn git_in(&self, dir: impl Into<std::path::PathBuf>) -> GitCli {
-        GitCli::in_dir(dir).with_trusted_roots(self.trusted.clone())
+    /// the same TLS policy and the same dry run as [`Runtime::git`]. The one place such a context
+    /// is made, so a git call in a new directory can forget neither
+    /// `--insecure-skip-tls-verify` nor `--dry-run`.
+    ///
+    /// A relative `dir` is relative to `--cwd`, where git runs, not to the shell; see
+    /// [`crate::session::checkout_path`].
+    pub fn git_in(&self, dir: impl AsRef<Path>) -> Box<dyn GitCtx> {
+        let dir = crate::session::checkout_path(Some(dir.as_ref()));
+        let cli = checkout_git(dir.as_ref()).with_trusted_roots(self.trusted.clone());
+        guarded(cli, dir)
+    }
+
+    /// A git context of its own for the work directory (`--cwd`, or the current directory),
+    /// under the same TLS policy and dry run as [`Runtime::git`], for something that must own one
+    /// rather than borrow the runtime's. Making one runs nothing.
+    pub fn git_here(&self) -> Box<dyn GitCtx> {
+        let dir = crate::session::checkout_path(None);
+        guarded(checkout_git(dir.as_ref()).with_trusted_roots(self.trusted.clone()), dir)
     }
 
     /// Learn the instance's `ROOT_URL` root from a repository the API returned, so that under
@@ -293,7 +310,7 @@ impl Runtime {
     }
 
     pub fn git(&self) -> &dyn GitCtx {
-        &self.git
+        self.git.as_ref()
     }
 
     /// The resolved repository, worked out on first use.
@@ -304,7 +321,7 @@ impl Runtime {
         if let Some(ctx) = self.repo.get() {
             return Ok(ctx);
         }
-        let ctx = resolve_repo(&resolve_options(globals), &self.hosts, &self.git, &SYS_ENV)?;
+        let ctx = resolve_repo(&resolve_options(globals), &self.hosts, self.git.as_ref(), SYS_ENV)?;
         if self.debug {
             self.trace(&format!("repo {} via {}", ctx.slug, ctx.source));
         }
@@ -344,6 +361,10 @@ impl Runtime {
     pub fn web_client(&self) -> Result<WebClient> {
         let entry =
             self.hosts.get(&self.host).ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
+        #[cfg(test)]
+        if let Some(seam) = testing::installed() {
+            return Ok(withholding(WebClient::with_transport(&entry.url, seam.transport)));
+        }
         web_client(&entry.url, self.tls)
     }
 
@@ -365,7 +386,11 @@ impl Runtime {
         let Some(login) = self.login.clone() else {
             return Ok(None);
         };
-        let mut creds = forgejo_core::config::Credentials::new(&SYS_ENV)
+        #[cfg(test)]
+        if testing::active() {
+            return Ok(Some(testing::web_credential(&login)));
+        }
+        let mut creds = forgejo_core::config::Credentials::new(SYS_ENV)
             .with_preference(self.config.credential_store(Some(self.host.as_str())));
         let token = creds.secret(&mut self.hosts, &self.host, &login, Slot::Web)?;
         for kind in creds.take_warnings() {
@@ -388,7 +413,7 @@ impl Runtime {
         let login = self.login.clone().ok_or_else(|| {
             Error::new(ErrorKind::WebSessionMissing { host: self.host.to_string() })
         })?;
-        let mut creds = forgejo_core::config::Credentials::new(&SYS_ENV)
+        let mut creds = forgejo_core::config::Credentials::new(SYS_ENV)
             .with_preference(self.config.credential_store(Some(self.host.as_str())));
         let doc = cred.to_json()?;
         // `store_in` persists on its own; a second `save_if_dirty` here would be a needless
@@ -402,7 +427,69 @@ impl Runtime {
     }
 }
 
-/// `fjo/0.1.0 (forgejo-api 16.0.4)`, so an instance's logs can attribute the traffic.
+/// Where a command would go, worked out without a credential: the instance's API base and the
+/// repository, from `config.toml`, `hosts.toml` and the checkout.
+///
+/// Reads only — no keyring, no token refresh, nothing written — which is what `fjo raw
+/// --dry-run` promises. Each half is `None` when it cannot be worked out; a dry run then shows a
+/// relative path, or `bind` names the missing parameter.
+#[derive(Debug, Default)]
+pub struct Located {
+    pub api_base: Option<String>,
+    pub repo: Option<forgejo_core::types::RepoSlug>,
+}
+
+impl Located {
+    /// `want_repo` is whether the repository is worth resolving (it costs `git` subprocesses).
+    pub fn find(globals: &GlobalOpts, want_repo: bool) -> Self {
+        let env: &dyn Env = SYS_ENV;
+        let flagged = globals.repo.as_ref().map(|r| r.slug.clone());
+        let hosts = Config::load(env).ok().and_then(|c| Hosts::load_at(&c.hosts_path()).ok());
+        let Some(mut hosts) = hosts else { return Self { api_base: None, repo: flagged } };
+        let git = checkout_git(crate::session::checkout_path(None).as_ref());
+        // The same resolution `Runtime::new` runs, so this names the instance the real command
+        // would contact.
+        let Ok((host, resolved)) = locate(globals, &mut hosts, &git, env) else {
+            return Self { api_base: None, repo: flagged };
+        };
+        let resolved = match resolved {
+            Some(ctx) => Some(ctx),
+            None if want_repo && flagged.is_none() => {
+                resolve_repo(&resolve_options(globals), &hosts, &git, env).ok()
+            }
+            None => None,
+        };
+        Self {
+            api_base: hosts.get(&host).map(HostEntry::api_base),
+            repo: flagged.or(resolved.map(|c| c.slug)),
+        }
+    }
+}
+
+/// `git` in `dir` — or in `--cwd`, or the current directory, when `dir` is `None`. Plain, for
+/// reading: [`guarded`] is what makes one fit to hand to a command.
+fn checkout_git(dir: Option<&crate::session::ResolvedPath>) -> GitCli {
+    match dir {
+        Some(dir) => GitCli::in_dir(dir.as_path()),
+        None => GitCli::default(),
+    }
+}
+
+/// A git context as commands get it: behind [`DryRunGit`] during a dry run, so every write it
+/// would make is withheld — `repo clone` would otherwise clone, and `pr checkout` would check
+/// out, with `--dry-run` on the line. `shown_dir` is what the report names as `git -C`.
+fn guarded(cli: GitCli, shown_dir: Option<crate::session::ResolvedPath>) -> Box<dyn GitCtx> {
+    match crate::session::dry_run() {
+        Some(dry_run) => {
+            let shown = shown_dir.or_else(|| crate::session::checkout_path(None));
+            let shown = shown.map(crate::session::ResolvedPath::into_path_buf);
+            Box::new(DryRunGit::new(cli, dry_run.log(), shown))
+        }
+        None => Box::new(cli),
+    }
+}
+
+/// `fjo/0.1.0 (forgejo-api 17.0.2)`, so an instance's logs can attribute the traffic.
 pub fn user_agent() -> String {
     format!("fjo/{} (forgejo-api {})", env!("CARGO_PKG_VERSION"), crate::spec_version())
 }
@@ -421,36 +508,74 @@ fn retry_policy(globals: &GlobalOpts) -> RetryPolicy {
     }
 }
 
-/// The host the [`Client`] is built for, together with the repository resolution that produced
-/// it.
+/// The host a command talks to, and the repository resolution that chose it — worked out
+/// from the flags, the environment, the checkout and `hosts.toml`, **without touching a
+/// credential**.
+///
+/// The one implementation of host resolution. [`Runtime::new`] calls it before reading a token,
+/// and [`Located::find`] calls it for a `fjo raw --dry-run` that must read nothing more, so the
+/// preview names exactly the instance the real run would contact. The order:
+///
+/// 1. `--host`, `$FJO_HOST`, `$FORGEJO_HOST` (adopted from the environment when `hosts.toml` does
+///    not know it but a token is set — the CI pattern; never persisted);
+/// 2. the repository: the host in `-R host/owner/name`, else the checkout's remote;
+/// 3. `hosts.toml`: `active`, or the only host;
+/// 4. a last resort, [`resolve_host`]'s environment fallback.
 ///
 /// Returned as a pair deliberately. They are one decision, and handing a caller the host without
 /// the context it came from is exactly how the two drifted apart: the client ended up on
 /// `hosts.toml`'s `active` while the repository came from the checkout's remote.
-fn client_host(
+pub fn locate(
     globals: &GlobalOpts,
-    hosts: &Hosts,
+    hosts: &mut Hosts,
     git: &dyn GitCtx,
     env: &dyn Env,
 ) -> Result<(HostKey, Option<RepoContext>)> {
+    hosts.adopt_env_host(globals.host.as_deref(), env)?;
     // An explicit `--host`/`$FJO_HOST`/`$FORGEJO_HOST` outranks anything resolution could find,
     // so there is nothing to learn from `git` — and no reason to spend three subprocesses on a
     // CI invocation that already named its host.
     if host_named_explicitly(globals, env) {
-        return Ok((hosts.resolve_host(globals.host.as_deref(), env)?, None));
+        return Ok((resolve_host(globals.host.as_deref(), hosts, env)?, None));
     }
     match resolve_repo(&resolve_options(globals), hosts, git, env) {
         Ok(ctx) => Ok((ctx.host.clone(), Some(ctx))),
         // No repository here: not a work tree, a remote on a host `hosts.toml` does not know, or
         // two equally plausible remotes. None of those is fatal — `fjo api user` and `fjo repo
-        // list` need no repository at all — so `active` still answers the host question.
+        // list` need no repository at all — so `hosts.toml` still answers the host question.
         //
         // The error is dropped rather than reported because a command that *does* need the
         // repository asks [`Runtime::repo`], which re-runs resolution and renders the full
         // "here is what I tried" list. Raising it here would replace that report with a
         // host complaint on commands that never asked.
-        Err(_) => Ok((hosts.resolve_host(globals.host.as_deref(), env)?, None)),
+        Err(_) => Ok((resolve_host(globals.host.as_deref(), hosts, env)?, None)),
     }
+}
+
+/// The host without a checkout: `flag`, `$FJO_HOST`/`$FORGEJO_HOST`, then `hosts.toml`, then the
+/// environment's last resort — `$FJ_FALLBACK_HOST`, or inside Forgejo Actions
+/// `$FORGEJO_SERVER_URL` (see [`crate::env::fallback_host`]).
+///
+/// The fallback is taken only when it is usable: a host `hosts.toml` already knows, or one that
+/// can be adopted because a token is in the environment. Otherwise the answer stays "no host is
+/// set up", which says what to do, rather than a host nothing can authenticate to. Commands that
+/// read no checkout (`auth token`, `auth setup-git`, …) call this directly.
+pub fn resolve_host(flag: Option<&str>, hosts: &mut Hosts, env: &dyn Env) -> Result<HostKey> {
+    match hosts.resolve_host(flag, env) {
+        Err(e) if matches!(e.kind(), ErrorKind::NoHostConfigured) => {
+            fallback_host(hosts, env).ok_or(e)
+        }
+        other => other,
+    }
+}
+
+fn fallback_host(hosts: &mut Hosts, env: &dyn Env) -> Option<HostKey> {
+    let url = crate::env::fallback_host(env)?;
+    let key = HostKey::parse(&url).ok()?;
+    if hosts.contains(&key) {
+        return Some(key);
+    }
+    hosts.adopt_env_host(Some(&url), env).ok().flatten()
 }
 
 /// Whether the user named a host outright, in either of the three places that count.
@@ -581,25 +706,217 @@ pub fn tls_policy(globals: &GlobalOpts) -> TlsPolicy {
     }
 }
 
-/// An API client builder with fjo's user agent and `tls`. The one place a [`Client`] starts.
+/// An API client builder with fjo's user agent and `tls`, and during a dry run the session's
+/// log, so that no client a command makes can send a write under `--dry-run`. The one place a
+/// [`Client`] for a command starts.
 pub fn client_builder(
     url: &str,
     creds: impl Into<HttpCredentials>,
     tls: TlsPolicy,
-) -> forgejo_core::http::ClientBuilder {
+) -> ClientBuilder {
+    let builder = upkeep_client_builder(url, creds, tls);
+    match crate::session::dry_run() {
+        Some(dry_run) => builder.dry_run(dry_run.log()),
+        None => builder,
+    }
+}
+
+/// [`client_builder`] without the dry run, for credential upkeep only: renewing an expiring
+/// OAuth token (`crate::oauth_refresh`) is something any read-only command does, and a dry run's
+/// own reads need the token it renews. Nothing that changes what a command acts on may use it.
+pub fn upkeep_client_builder(
+    url: &str,
+    creds: impl Into<HttpCredentials>,
+    tls: TlsPolicy,
+) -> ClientBuilder {
     Client::builder(url, creds)
         .user_agent(user_agent())
         .danger_accept_invalid_certs(tls == TlsPolicy::AcceptInvalidCerts)
 }
 
-/// A web-route client with fjo's user agent and `tls`. The one place a [`WebClient`] starts.
+/// A web-route client with fjo's user agent and `tls`, and during a dry run the session's log,
+/// as [`client_builder`] does for the API: a write over a web session is withheld by the client
+/// itself, whoever sends it. The one place a [`WebClient`] starts.
+///
+/// Credential upkeep needs no exception here, unlike an OAuth token's: a lapsed session is
+/// renewed by `GET /user/login`, which a dry run sends.
 pub fn web_client(url: &str, tls: TlsPolicy) -> Result<WebClient> {
-    WebClient::with_tls(url, &user_agent(), tls)
+    Ok(withholding(WebClient::with_tls(url, &user_agent(), tls)?))
+}
+
+/// `client`, withholding its writes if this is a dry run.
+fn withholding(client: WebClient) -> WebClient {
+    match crate::session::dry_run() {
+        Some(dry_run) => client.dry_run(dry_run.log()),
+        None => client,
+    }
+}
+
+/// A test seam: whole porcelain commands, run in-process against a fake transport.
+///
+/// Every command builds its own [`Runtime`] from [`GlobalOpts`], so a test cannot hand it one.
+/// Instead the test installs a seam on its own thread and [`Runtime::new`] builds from that: an
+/// in-memory `https://forge.test` with a token and a web session, one
+/// [`FakeTransport`](forgejo_core::http::FakeTransport) underneath the session's dry run for the
+/// API and the web routes alike, and a fake `git`. Compiled only into tests, so the shipping
+/// binary has no way to be pointed anywhere else.
+#[cfg(test)]
+pub mod testing {
+    use std::cell::RefCell;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use forgejo_core::config::{Config, Hosts};
+    use forgejo_core::context::git::FakeGit;
+    use forgejo_core::http::{Auth, Credentials, RetryPolicy, Transport};
+
+    use super::*;
+
+    /// The host a seam's runtime speaks to.
+    pub const BASE: &str = "https://forge.test";
+
+    #[derive(Clone)]
+    pub struct Seam {
+        pub transport: Arc<dyn Transport>,
+        /// Called for each runtime, because a command may build more than one.
+        pub git: fn() -> FakeGit,
+    }
+
+    thread_local! {
+        static SEAM: RefCell<Option<Seam>> = const { RefCell::new(None) };
+    }
+
+    /// Make every [`Runtime::new`] on this thread use `seam` until [`clear`].
+    pub fn install(seam: Seam) {
+        SEAM.with(|s| *s.borrow_mut() = Some(seam));
+    }
+
+    pub fn clear() {
+        SEAM.with(|s| *s.borrow_mut() = None);
+    }
+
+    pub(super) fn installed() -> Option<Seam> {
+        SEAM.with(|s| s.borrow().clone())
+    }
+
+    /// The configuration a seam stands for: nothing in `config.toml`, and `hosts.toml` holding
+    /// [`BASE`] as the active host. For the commands that read configuration without a
+    /// [`Runtime`] (`auth`'s), so they too run hermetically under a seam.
+    pub fn config() -> Result<(Config, Hosts)> {
+        // Paths that are never written: nothing saves, and a test that tried would fail loudly
+        // on a directory that does not exist rather than litter the real one.
+        let nowhere = Path::new("/nonexistent/fjo-test");
+        let mut hosts = Hosts::empty_at(&nowhere.join("hosts.toml"));
+        let host = hosts.add_host(BASE)?.name.clone();
+        hosts.set_active(&host)?;
+        Ok((Config::empty_at(nowhere), hosts))
+    }
+
+    /// A signed-in web session for `login`, far from expiring.
+    pub(super) fn web_credential(login: &str) -> WebCredential {
+        let expires = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 30);
+        let mut cred = WebCredential::new(login, "remember".to_owned().into(), expires);
+        cred.session = Some("session".to_owned().into());
+        cred
+    }
+
+    /// Whether a seam is installed on this thread.
+    pub fn active() -> bool {
+        installed().is_some()
+    }
+
+    pub(super) fn runtime(_globals: &GlobalOpts, seam: Seam) -> Result<Runtime> {
+        let (config, hosts) = config()?;
+        let host =
+            hosts.active().cloned().ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
+        let client = client_builder(BASE, Credentials::new(Auth::token("t")), TlsPolicy::Verify)
+            .transport(seam.transport)
+            .retry(RetryPolicy::none())
+            .probe_404(false)
+            .build()?;
+        let git: Box<dyn GitCtx> = match crate::session::dry_run() {
+            Some(dry_run) => Box::new(DryRunGit::new((seam.git)(), dry_run.log(), None)),
+            None => Box::new((seam.git)()),
+        };
+        Ok(Runtime {
+            config,
+            hosts,
+            host,
+            login: Some("tester".to_owned()),
+            client,
+            term: Term::piped(),
+            git,
+            debug: false,
+            tls: TlsPolicy::Verify,
+            trusted: TrustedRoots::default(),
+            repo: OnceCell::new(),
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: the environment's last-resort instance URL being taken when nothing
+    /// can authenticate to it, replacing "no host is set up" with a confusing 401 later.
+    #[test]
+    fn the_env_fallback_is_taken_only_when_it_is_usable() {
+        use forgejo_core::config::MapEnv;
+        let empty = || Hosts::empty_at(Path::new("/nonexistent/hosts.toml"));
+        let url = "https://ci.example";
+
+        let no_token = MapEnv::new().with("FJ_FALLBACK_HOST", url);
+        let e =
+            resolve_host(None, &mut empty(), &no_token).expect_err("nothing to authenticate with");
+        assert!(matches!(e.kind(), ErrorKind::NoHostConfigured), "{e:?}");
+
+        let token = MapEnv::new().with("FJ_FALLBACK_HOST", url).with("FORGEJO_TOKEN", "t");
+        assert_eq!(resolve_host(None, &mut empty(), &token).unwrap().as_str(), "ci.example");
+
+        let mut known = empty();
+        known.add_host(url).unwrap();
+        // hosts.toml knows it but has no `active` and two hosts, so it names none itself.
+        known.add_host("https://other.example").unwrap();
+        assert_eq!(resolve_host(None, &mut known, &no_token).unwrap().as_str(), "ci.example");
+    }
+
+    /// Bug this prevents: a command handing `git_in` the relative directory git just cloned into
+    /// under `--cwd`, and the context then running in the shell's directory instead.
+    /// Bug this prevents: a relative `--cwd` (`--cwd ../other`) joined onto a path twice, so
+    /// `git_in("proj")` ran in `../other/../other/proj`. `--cwd` is made absolute when parsed, and
+    /// a checkout path is resolved once, into a type nothing resolves again.
+    #[test]
+    fn a_relative_cwd_is_resolved_once() {
+        let globals = GlobalOpts { cwd: ".".parse().ok(), ..GlobalOpts::default() };
+        // `--cwd` is made absolute, not canonical; compared like with like.
+        let here = std::path::absolute(".").unwrap();
+        assert_eq!(globals.cwd.as_ref().map(|c| c.path().to_path_buf()), Some(here.clone()));
+        crate::session::begin(&globals);
+        let dir = crate::session::checkout_path(Some(Path::new("proj")));
+        assert_eq!(dir.as_ref().map(|d| d.as_path()), Some(here.join("proj").as_path()));
+        assert_eq!(checkout_git(dir.as_ref()).dir(), Some(here.join("proj").as_path()));
+        crate::session::begin(&GlobalOpts::default());
+    }
+
+    #[test]
+    fn git_in_runs_a_relative_directory_under_cwd() {
+        let base = std::env::temp_dir();
+        let globals = GlobalOpts {
+            cwd: base.to_string_lossy().parse().ok(),
+            dry_run: true,
+            ..GlobalOpts::default()
+        };
+        crate::session::begin(&globals);
+        let dir = crate::session::checkout_path(Some(Path::new("clone")));
+        let git = guarded(checkout_git(dir.as_ref()), dir);
+        let e = git.run(&["push"]).expect_err("withheld");
+        assert!(forgejo_core::dry_run::withheld(&e));
+        let log = crate::session::dry_run().map(|d| d.log().entries()).unwrap_or_default();
+        let line = log.first().map(ToString::to_string).unwrap_or_default();
+        assert!(line.contains(&base.join("clone").display().to_string()), "{line}");
+        crate::session::begin(&GlobalOpts::default());
+    }
 
     #[test]
     fn tls_verification_is_off_only_when_the_flag_is_given() {

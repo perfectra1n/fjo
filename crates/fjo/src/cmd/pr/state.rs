@@ -222,7 +222,9 @@ pub fn run_comment(globals: &GlobalOpts, args: &CommentArgs) -> Result<()> {
         let supplied = args.body.resolve(&rt, "")?;
         let body = match supplied.body {
             Some(b) if !b.trim().is_empty() => b,
-            _ if support::can_prompt(&rt) => support::interact::ask("Comment", None)?,
+            _ if support::can_prompt(&rt) => {
+                support::interact::ask(support::interact::Needed::Flag("--body"), "Comment", None)?
+            }
             _ => return Err(support::missing("-b/--body or -F/--body-file", "a comment body")),
         };
         if body.trim().is_empty() {

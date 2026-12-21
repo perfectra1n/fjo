@@ -24,6 +24,7 @@
 
 use clap::{ArgMatches, Args as ClapArgs};
 use forgejo_core::ErrorKind;
+use forgejo_core::dry_run::{Withheld, WithheldRequest};
 use forgejo_core::error::{Error, Result};
 use forgejo_core::http::Method;
 use forgejo_core::web::session;
@@ -31,7 +32,6 @@ use forgejo_core::web::{Cookie, SESSION_COOKIE, WebBody, WebClient, WebCredentia
 
 use crate::api::fields::{self, Typing};
 use crate::global::GlobalOpts;
-use crate::output::{Filter, Pipeline, Template};
 use crate::runtime::Runtime;
 
 const ID_RAW_FIELD: &str = "web-raw-field";
@@ -167,10 +167,13 @@ async fn execute(
     args: &WebArgs,
     parsed: Vec<fields::Field>,
 ) -> Result<()> {
-    let (positional, raw_path) = args.split()?;
-    let method = method_for(args, positional, !parsed.is_empty())?;
+    let (_, raw_path) = args.split()?;
+    let method = method(args)?;
     let body = body_for(args, &parsed, &method)?;
     let path = substitute(&raw_path, rt, globals)?;
+    // Every output flag is checked before anything is sent — a bare `--csv`, a `--jq` that does
+    // not compile — so a usage error never follows a write that already happened.
+    let triad = crate::cmd::support::machine::Triad::untabled(globals)?;
 
     let m: Method = method.parse().map_err(|_| usage(format!("{method} is not an HTTP method")))?;
     let resp = request(rt, m, &path, body).await?;
@@ -178,7 +181,7 @@ async fn execute(
     // the server said rather than only that it said no.
     let shown = args.include || resp.status.is_success() || resp.status.is_redirection();
     if shown {
-        write_response(rt, globals, args, &resp)?;
+        write_response(rt, globals, args, &triad, &resp)?;
     }
     classify(&resp, &path)
 }
@@ -195,6 +198,19 @@ pub(crate) async fn request(
     body: WebBody,
 ) -> Result<WebResponse> {
     let client = rt.web_client()?;
+    // Withheld before the session is touched, so a dry run of a board move neither moves the
+    // card nor spends a sign-in on finding out it would have. A read still goes through, and
+    // still signs in if it has to: credential upkeep is what any read-only command does.
+    if let Some(dry_run) = crate::session::dry_run()
+        && !forgejo_core::dry_run::is_read(&method)
+    {
+        let url = client.url_for(path)?;
+        return Err(dry_run.log().withhold(Withheld::Request(WithheldRequest {
+            method,
+            url: forgejo_core::http::redact::url(&url).into_owned(),
+            body: forgejo_core::dry_run::describe_web_body(&url, &body),
+        })));
+    }
     let mut cred = rt
         .load_web_credential()?
         .ok_or_else(|| Error::new(ErrorKind::WebSessionMissing { host: rt.host().to_string() }))?;
@@ -268,6 +284,13 @@ fn warn_if_expiring(cred: &WebCredential) {
     }
 }
 
+/// The method this invocation sends: what the request is built with, and what decides whether a
+/// dry run treats it as a read ([`crate::cmd::policy::Effect::of`]).
+pub fn method(args: &WebArgs) -> Result<String> {
+    let (positional, _) = args.split()?;
+    method_for(args, positional, !args.raw_field.is_empty() || !args.field.is_empty())
+}
+
 fn method_for(args: &WebArgs, positional: Option<String>, any_field: bool) -> Result<String> {
     match (&args.method, positional) {
         // Both given and disagreeing is a typo worth stopping for, not a precedence puzzle.
@@ -317,6 +340,7 @@ fn write_response(
     rt: &Runtime,
     globals: &GlobalOpts,
     args: &WebArgs,
+    triad: &crate::cmd::support::machine::Triad,
     resp: &WebResponse,
 ) -> Result<()> {
     if args.include {
@@ -333,34 +357,22 @@ fn write_response(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|t| t.contains("json"));
 
-    let wants_pipeline =
-        globals.json.is_some() || globals.jq.is_some() || globals.template.is_some();
-
-    if wants_pipeline && !looks_json {
-        return Err(usage(
-            "this route answered HTML, which --json, --jq and --template cannot filter. Drop \
-             them, or use -i to see the response as it came.",
-        ));
+    // Whether the answer is HTML is known only once it has come back; the request has been
+    // sent by then, and the message says so rather than reading as a refusal to send it.
+    if globals.wants_machine_output() && !looks_json {
+        return Err(usage(format!(
+            "the request was sent ({}), but this route answered HTML, which {} cannot \
+             work on. Drop it, or use -i to see the response as it came.",
+            resp.status,
+            globals.machine_flag()
+        )));
     }
 
     if looks_json {
         let value: serde_json::Value = serde_json::from_slice(&resp.body)
             .map_err(|e| usage(format!("the response is not valid JSON: {e}")))?;
-        let fields = globals.json.as_deref().map(|list| {
-            list.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        });
-        let filter = globals.jq.as_deref().map(Filter::compile).transpose()?;
-        let template = globals.template.as_deref().map(Template::parse).transpose()?;
-        let pipeline = Pipeline::new()
-            .fields(fields.as_deref())
-            .jq(filter.as_ref())
-            .template(template.as_ref());
         let mut out = std::io::stdout();
-        return pipeline.render(value, rt.term(), &mut out);
+        return triad.render(value, rt.term(), &mut out);
     }
 
     print!("{}", resp.text());

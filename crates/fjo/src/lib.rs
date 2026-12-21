@@ -25,13 +25,17 @@
 #![allow(clippy::result_large_err)]
 
 pub mod api;
+pub mod cli;
 pub mod cmd;
+pub mod dry_run;
+pub mod env;
 pub mod exit;
 pub mod global;
 pub mod oauth_refresh;
 pub mod output;
 pub mod raw;
 pub mod runtime;
+pub mod session;
 pub mod web;
 
 /// The one-line description, shared by both parse phases so `fjo --help` and
@@ -44,7 +48,7 @@ A command-line interface for Forgejo.
 Choose a command:
 
   fjo api <endpoint>        any REST endpoint, by path
-  fjo raw <group> <op>      commands generated from the API specification
+  fjo raw GROUP OP          commands generated from the API specification
   fjo <noun> <verb>         common tasks such as pr list and repo clone
 
 `fjo raw search <words>` finds an operation when you do not know its name.";

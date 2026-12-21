@@ -30,7 +30,8 @@ or recordings. Piped output has no trailing newline.
 
 pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let mut setup = Setup::load()?;
-    let key = setup.hosts.resolve_host(globals.host.as_deref(), common::env())?;
+    let key =
+        crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
 
     let mut creds = setup.credentials(Some(&key));

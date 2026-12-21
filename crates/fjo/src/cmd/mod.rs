@@ -28,6 +28,8 @@ pub mod ci;
 pub mod completion;
 pub mod config;
 pub mod deploy_key;
+#[cfg(test)]
+mod dry_run_tests;
 pub mod git_hook;
 pub mod issue;
 pub mod label;
@@ -37,6 +39,7 @@ pub mod nodeinfo;
 pub mod notification;
 pub mod org;
 pub mod package;
+pub mod policy;
 pub mod pr;
 pub mod project;
 pub mod quota;
@@ -45,6 +48,7 @@ pub mod release;
 pub mod repo;
 pub mod run;
 pub mod run_ref;
+pub mod schema;
 pub mod search;
 pub mod secret;
 pub mod status;
@@ -186,6 +190,9 @@ pub enum Porcelain {
     /// Instance administration
     #[command(name = "admin")]
     Admin(admin::Args),
+    /// The fields --json and --csv select, for every command, as JSON
+    #[command(name = "schema")]
+    Schema(schema::Args),
 }
 
 impl Porcelain {
@@ -230,6 +237,7 @@ impl Porcelain {
             Self::Block(a) => block::run(globals, a),
             Self::Transfer(a) => transfer::run(globals, a),
             Self::Admin(a) => admin::run(globals, a),
+            Self::Schema(a) => schema::run(globals, a),
         }
     }
 }

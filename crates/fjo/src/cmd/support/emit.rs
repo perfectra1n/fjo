@@ -37,7 +37,8 @@ impl Json {
         let fields = fields::for_op(op_id);
         if fields.is_empty() {
             return Err(usage(format!(
-                "no selectable --json fields for `{op_id}`. Use --jq to filter the response."
+                "no selectable {} fields for `{op_id}`. Use --jq to filter the response.",
+                globals.fields_flag()
             )));
         }
         match project::resolve(raw, &fields)? {

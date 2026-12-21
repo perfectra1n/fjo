@@ -430,17 +430,19 @@ async fn send_patch(api: &Api, username: &str, patch: Map<String, Value>) -> Res
 // -------------------------------------------------------------------------------- presentation
 
 fn prompt_password(emit: &Emit<'_>) -> Result<String> {
-    if !emit.term().tty {
-        return Err(support::usage(
-            "creating an account needs a password; pass --password, or run this on a terminal to \
-             be prompted for one",
-        ));
+    // The account a dry run would create is withheld, so the password it would carry is never
+    // sent; asking for one would make the preview cost a secret, as with `user token create`.
+    if crate::session::previews_writes() {
+        return Ok(forgejo_core::http::redact::MASK.to_owned());
     }
-    inquire::Password::new("Initial password:")
-        .with_display_toggle_enabled()
-        .without_confirmation()
-        .prompt()
-        .map_err(|_| forgejo_core::Error::new(forgejo_core::ErrorKind::Cancelled))
+    if !emit.term().tty || !support::may_prompt() {
+        return Err(support::usage(format!(
+            "creating an account needs a password, and fjo cannot ask for one ({}); pass \
+             --password",
+            support::interact::why_not_asked(None)
+        )));
+    }
+    support::interact::secret(support::interact::Needed::Flag("--password"), "Initial password:")
 }
 
 /// The words an operator scans for: whether the account can sign in at all.
@@ -700,6 +702,18 @@ mod tests {
         let emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
         let e = prompt_password(&emit).unwrap_err();
         assert!(e.to_string().contains("--password"), "{e}");
+    }
+
+    /// Bug this prevents: `admin user create --dry-run` without `--password` telling the user to
+    /// find a terminal, for a password the dry run would never send.
+    #[test]
+    fn a_dry_run_needs_no_password() {
+        crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
+        let mut buf: Vec<u8> = Vec::new();
+        let globals = GlobalOpts::default();
+        let emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        assert!(prompt_password(&emit).is_ok());
+        crate::session::begin(&GlobalOpts::default());
     }
 
     #[test]

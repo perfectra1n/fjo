@@ -26,16 +26,21 @@ pub enum Fields {
     /// is assembled from the contents API, and `fjo search topics` unwraps a response
     /// envelope. Names are still copied from the model, never invented.
     Custom(&'static [project::FieldSpec]),
+    /// A generated resource table, e.g. `forgejo_client::fields::FIELDS_ISSUE`, for output that is
+    /// a resource but not the whole response of any one operation.
+    Table(&'static [forgejo_client::meta_types::FieldSpec]),
     /// The command produces no JSON document at all (log text, a browser URL). `--json` on one
     /// of these is a usage error rather than an empty listing.
     None,
 }
 
 impl Fields {
-    fn specs(self) -> Vec<project::FieldSpec> {
+    /// The selectable fields, as `--json` lists them.
+    pub fn specs(self) -> Vec<project::FieldSpec> {
         match self {
             Self::Op(op_id) => fields::for_op(op_id),
             Self::Custom(specs) => specs.to_vec(),
+            Self::Table(table) => fields::for_table(table),
             Self::None => Vec::new(),
         }
     }
@@ -49,7 +54,8 @@ pub fn discover(globals: &GlobalOpts, fields: Fields) -> Result<bool> {
     let Some(raw) = globals.json.as_deref() else { return Ok(false) };
     let specs = fields.specs();
     if specs.is_empty() {
-        return Err(usage("this command has no selectable --json fields. Remove --json."));
+        let flag = globals.fields_flag();
+        return Err(usage(format!("this command has no selectable {flag} fields. Remove {flag}.")));
     }
     match project::resolve(raw, &specs)? {
         Selection::Discover => {
@@ -164,9 +170,10 @@ pub fn detail_to(
 /// uses: a filter that silently does nothing is worse than one that says it cannot apply.
 pub fn text(rt: &Runtime, globals: &GlobalOpts, body: &str) -> Result<()> {
     if globals.wants_machine_output() {
-        return Err(usage(
-            "this command returns plain text; --json, --jq, and --template are not supported",
-        ));
+        return Err(usage(format!(
+            "this command returns plain text, so {} has nothing to work on; drop it",
+            globals.machine_flag()
+        )));
     }
     let dest = output::dest_for(globals.output.as_deref());
     let mut out = output::open_dest(&dest)?;

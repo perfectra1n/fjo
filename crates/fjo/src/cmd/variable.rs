@@ -229,22 +229,26 @@ fn read_value(args: &SetArgs) -> Result<String> {
     if let Some(v) = &args.value {
         return Ok(v.clone());
     }
+    let missing = format!(
+        "no value for {}: pass it as an argument, with --body-file <path>, or on stdin",
+        args.name
+    );
     let bytes = match args.body_file.as_deref() {
-        Some("-") | None => {
+        // An explicit `--body-file -` reads stdin whatever it is; an absent value reads it only
+        // when something is piped in, so a terminal is told what to pass instead of waiting.
+        Some("-") => {
             let mut buf = Vec::new();
             std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)
                 .map_err(|e| support::usage(format!("could not read the value from stdin: {e}")))?;
             buf
         }
+        None => support::interact::piped_stdin(&missing)?.into_bytes(),
         Some(path) => {
             std::fs::read(path).map_err(|e| support::usage(format!("--body-file {path}: {e}")))?
         }
     };
     if bytes.is_empty() {
-        return Err(support::usage(format!(
-            "no value for {}: pass it as an argument, with --body-file <path>, or on stdin",
-            args.name
-        )));
+        return Err(support::usage(missing));
     }
     let text = String::from_utf8(bytes)
         .map_err(|_| support::usage("a variable's value must be valid UTF-8".to_owned()))?;

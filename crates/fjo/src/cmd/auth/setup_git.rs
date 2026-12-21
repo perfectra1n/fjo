@@ -8,6 +8,7 @@ use std::io::Write;
 use std::process::Command;
 
 use clap::Args as ClapArgs;
+use forgejo_core::dry_run::{Withheld, WithheldCommand};
 use forgejo_core::error::Result;
 
 use super::common::{self, Setup};
@@ -16,11 +17,7 @@ use crate::global::GlobalOpts;
 
 #[derive(Debug, ClapArgs)]
 #[command(after_long_help = LONG_HELP)]
-pub struct Args {
-    /// Print the `git config` commands instead of running them
-    #[arg(long)]
-    pub dry_run: bool,
-}
+pub struct Args {}
 
 const LONG_HELP: &str = "\
 Configure Git to authenticate over HTTPS using your saved fjo token.
@@ -30,11 +27,12 @@ Other hosts and helpers are unchanged. Avoid tokens in remote URLs: they can
 appear in .git/config and git remote -v output.
 
   fjo auth setup-git --host git.example.org
-  fjo auth setup-git --host git.example.org --dry-run";
+  fjo auth setup-git --host git.example.org --dry-run   # show the git config commands";
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let setup = Setup::load()?;
-    let key = setup.hosts.resolve_host(globals.host.as_deref(), common::env())?;
+pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
+    let mut setup = Setup::load()?;
+    let key =
+        crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
     let entry = setup
         .hosts
         .get(&key)
@@ -81,25 +79,24 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         ]);
     }
 
-    let mut out = support::writer(globals)?;
-    if args.dry_run {
+    // `git config --global` is run directly rather than through a checkout's `GitCtx`, so the
+    // dry run records the steps itself; the report prints them as pasteable `git` lines.
+    if let Some(dry_run) = crate::session::dry_run() {
+        let log = dry_run.log();
         for step in &steps {
-            // Empty and space-bearing arguments are shown quoted, so the printed line is one a
-            // reader can paste. The `--replace-all … ''` step is *entirely* an empty argument, and
-            // printing it bare would look like a truncated command.
-            let shown: Vec<String> = step
-                .iter()
-                .map(|a| if a.is_empty() || a.contains(' ') { format!("'{a}'") } else { a.clone() })
-                .collect();
-            writeln!(out, "git {}", shown.join(" "))?;
+            log.withhold(Withheld::Command(WithheldCommand {
+                program: "git".to_owned(),
+                dir: None,
+                args: step.clone(),
+            }));
         }
-        out.flush()?;
         return Ok(());
     }
 
     for step in &steps {
         run_git(step)?;
     }
+    let mut out = support::writer(globals)?;
     writeln!(out, "git will now authenticate to {key} with your fjo token")?;
     writeln!(out, "Helper: {helper}")?;
     out.flush()?;

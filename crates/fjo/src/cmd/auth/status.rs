@@ -29,7 +29,7 @@ use crate::output::{Term, project::FieldKind, project::FieldSpec};
 /// Hand-written because this command reports *fjo's* state rather than an API resource, so there
 /// is no generated table in `forgejo_client::fields` to borrow. Names are snake_case for the same
 /// reason every other `--json` name is (see `docs/output.md`).
-const FIELDS: &[FieldSpec] = &[
+pub(crate) const FIELDS: &[FieldSpec] = &[
     FieldSpec { name: "host", kind: FieldKind::Str, doc: "host key as fjo stores it" },
     FieldSpec { name: "url", kind: FieldKind::Str, doc: "instance base URL" },
     FieldSpec { name: "login", kind: FieldKind::Str, doc: "account name on that host" },

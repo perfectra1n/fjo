@@ -400,7 +400,7 @@ async fn ssh_add(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyAddArg
                      and pipe the password in"
                 )));
             }
-            basic_api(rt, globals, &username)?.user().current_post_key(&key).await?
+            basic_api(rt, globals, &username, Then::Write)?.user().current_post_key(&key).await?
         }
         other => other?,
     };
@@ -576,7 +576,7 @@ async fn token_list(
                 "this instance requires a password for the token routes (a token is not accepted \
                  there, by design)",
             );
-            let basic = basic_api(rt, globals, &username)?;
+            let basic = basic_api(rt, globals, &username, Then::Read)?;
             basic.user().get_tokens(&username, &q).take(limit).try_collect().await?
         }
         Err(e) => return Err(e),
@@ -627,7 +627,7 @@ async fn token_create(
         })?,
     };
 
-    let basic = basic_api(rt, globals, &username)?;
+    let basic = basic_api(rt, globals, &username, Then::Write)?;
     let body = CreateAccessTokenOption {
         name: args.name.clone(),
         scopes: Some(args.scopes.clone()),
@@ -676,7 +676,7 @@ async fn token_delete(
     match api.user().delete_access_token(&username, &args.token).await {
         Ok(()) => {}
         Err(e) if needs_basic_auth(&e) => {
-            basic_api(rt, globals, &username)?
+            basic_api(rt, globals, &username, Then::Write)?
                 .user()
                 .delete_access_token(&username, &args.token)
                 .await?;
@@ -710,13 +710,28 @@ fn needs_basic_auth(e: &Error) -> bool {
     )
 }
 
+/// What the password-authenticated client is about to do, which decides whether a dry run needs
+/// the password at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Then {
+    Read,
+    Write,
+}
+
 /// A second client, authenticated with a password, for the routes that refuse a token.
 ///
 /// Same base URL, same user agent, same retry policy — only the credential differs. The password
 /// is read here and dropped with the client: it is never stored, never logged, and never passed as
 /// an argument (so it cannot appear in `ps` or in shell history).
-fn basic_api(rt: &Runtime, globals: &GlobalOpts, username: &str) -> Result<Api> {
-    let password = read_password(rt, username)?;
+fn basic_api(rt: &Runtime, globals: &GlobalOpts, username: &str, then: Then) -> Result<Api> {
+    // A dry run withholds a write this password would authenticate, so it does not ask for one:
+    // the preview must not cost the user a secret it was never going to send. A read is really
+    // sent, so it is authenticated for real — an empty password would be a real request with a
+    // wrong credential.
+    let password = match (crate::session::dry_run(), then) {
+        (Some(_), Then::Write) => String::new(),
+        (Some(_) | None, Then::Read) | (None, Then::Write) => read_password(rt, username)?,
+    };
     let mut creds = Credentials::new(Auth::basic(username, password));
     if let Some(code) = &globals.otp {
         // An account with 2FA must send the code here too, or the server answers 401 with
@@ -731,20 +746,16 @@ fn basic_api(rt: &Runtime, globals: &GlobalOpts, username: &str) -> Result<Api> 
 
 /// The password: a hidden prompt, or stdin when there is no terminal.
 fn read_password(rt: &Runtime, username: &str) -> Result<String> {
-    if support::can_prompt(rt) {
-        return support::interact::secret(&format!("Password for {username}"));
-    }
-    let mut buf = String::new();
-    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
-        .map_err(|e| support::usage(format!("could not read a password from stdin: {e}")))?;
-    let password = crate::cmd::secret::strip_one_newline(&buf);
-    if password.is_empty() {
-        return Err(support::usage(format!(
+    support::interact::secret_or_stdin(
+        support::can_prompt(rt),
+        support::interact::Needed::Value("the password"),
+        &format!("Password for {username}"),
+        &format!(
             "this endpoint needs {username}'s password (a token is refused there by design), and \
-             there is no terminal to ask on; pipe it in: printf '%s' \"$PASS\" | fjo user …"
-        )));
-    }
-    Ok(password)
+             fjo cannot ask for it here; pipe it in: printf '%s' \"$PASS\" | fjo user …"
+        ),
+        support::interact::Piped::Line,
+    )
 }
 
 // ------------------------------------------------------------------- follow / star / watch
@@ -874,6 +885,32 @@ fn encode_failed(e: serde_json::Error) -> Error {
 mod tests {
     use super::*;
     use crate::output::Term;
+
+    /// Bug this prevents: `user token list --dry-run` on an instance that wants a password for
+    /// the token routes sending a real `GET` with an empty one. Only a write, which the dry run
+    /// withholds anyway, may skip the password; a read still needs it, and with no terminal and
+    /// nothing on stdin that is a usage error rather than a wrong request.
+    #[test]
+    fn a_dry_run_skips_the_password_only_for_a_write() {
+        use crate::runtime::testing;
+        let fake = Arc::new(FakeTransport::new().fallback(Canned::json(200, "[]")));
+        testing::install(testing::Seam {
+            transport: fake.clone(),
+            git: forgejo_core::context::git::FakeGit::repo,
+        });
+        let globals = GlobalOpts { dry_run: true, ..GlobalOpts::default() };
+        crate::session::begin(&globals);
+        let rt = Runtime::new(&globals).expect("a seam runtime");
+
+        assert!(basic_api(&rt, &globals, "tester", Then::Write).is_ok());
+        let e =
+            basic_api(&rt, &globals, "tester", Then::Read).expect_err("a read needs the password");
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert_eq!(fake.call_count(), 0);
+
+        testing::clear();
+        crate::session::begin(&GlobalOpts::default());
+    }
     use forgejo_core::http::transport::Canned;
     use forgejo_core::http::{Auth as HttpAuth, Client as HttpClient, FakeTransport};
     use forgejo_core::types::ids::KeyId;

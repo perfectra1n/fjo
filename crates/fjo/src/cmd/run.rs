@@ -570,6 +570,9 @@ pub(crate) struct FailedRerun {
 ///
 /// Only the listing's own failure is an `Err`. A refusal partway (a disabled workflow, say) ends
 /// the walk and comes back in [`FailedRerun::error`] beside what had already been rerun.
+///
+/// A dry run's withheld request does not end it: the preview goes on to the other failed jobs,
+/// leaving out those that need one already previewed, which Forgejo would reset by itself.
 pub(crate) async fn rerun_failed_jobs(
     api: &Api,
     slug: &RepoSlug,
@@ -579,7 +582,13 @@ pub(crate) async fn rerun_failed_jobs(
     let failed: Vec<&ActionRunJob> =
         jobs.iter().filter(|j| crate::cmd::ci::job_failed(j)).collect();
     let mut reran = Vec::new();
+    let mut withheld: Option<Error> = None;
+    let mut previewed: Vec<&str> = Vec::new();
     for job in rerun_order(failed) {
+        if job.needs.iter().any(|n| previewed.iter().any(|p| p.eq_ignore_ascii_case(n))) {
+            previewed.push(&job.name);
+            continue;
+        }
         let step = async {
             let now = api.repo().get_action_job(&slug.owner, &slug.name, job.id.get()).await?;
             if now.attempt != job.attempt || !is_finished(&now.status) {
@@ -591,10 +600,14 @@ pub(crate) async fn rerun_failed_jobs(
         match step.await {
             Ok(true) => reran.push(job.name.clone()),
             Ok(false) => {}
+            Err(e) if forgejo_core::dry_run::withheld(&e) => {
+                previewed.push(&job.name);
+                withheld.get_or_insert(e);
+            }
             Err(e) => return Ok(FailedRerun { reran, error: Some(e) }),
         }
     }
-    Ok(FailedRerun { reran, error: None })
+    Ok(FailedRerun { reran, error: withheld })
 }
 
 /// `failed` in an order that puts a job after the failed jobs it needs.

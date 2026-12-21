@@ -180,9 +180,94 @@ fn a_dry_run_shows_the_method_url_and_body_without_a_configured_host() {
         ])
         .assert()
         .success()
-        .stdout(contains("POST /repos/owner/proj/pulls"))
-        .stdout(contains("content-type: application/json"))
+        .stdout(contains("Dry run: would send POST /repos/owner/proj/pulls"))
         .stdout(contains("\"title\": \"hello\""));
+}
+
+/// Bug this prevents: `fjo raw … --dry-run` building a full runtime — reading the credential
+/// store, maybe refreshing a token and writing `hosts.toml` — to describe a request it never
+/// sends. The configured host is still found, from the configuration alone.
+#[test]
+fn a_raw_dry_run_reads_the_configuration_and_writes_nothing() {
+    let dir = tmp();
+    let hosts = "active = \"git.example.org\"\n\n[[hosts]]\nname = \"git.example.org\"\nurl = \"https://git.example.org\"\n";
+    std::fs::write(dir.path().join("hosts.toml"), hosts).unwrap();
+    cmd(dir.path())
+        .env_remove("FJO_CREDENTIAL_STORE")
+        .args(["raw", "repo", "get", "o", "r", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(contains("Dry run: would send GET https://git.example.org/api/v1/repos/o/r"));
+    assert_eq!(std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap(), hosts);
+    let entries: Vec<_> =
+        std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("hosts.toml")], "nothing else was written");
+}
+
+/// Bug this prevents: a raw dry run naming a different instance than the real run would
+/// contact. Both go through one resolution, so the host in `-R`, and the checkout's remote,
+/// win over `active` in the preview exactly as they do for real.
+#[test]
+fn a_raw_dry_run_names_the_instance_the_real_run_would_contact() {
+    let dir = tmp();
+    std::fs::write(
+        dir.path().join("hosts.toml"),
+        "active = \"a.example\"\n\n[[hosts]]\nname = \"a.example\"\nurl = \"https://a.example\"\n\n\
+         [[hosts]]\nname = \"b.example\"\nurl = \"https://b.example\"\n",
+    )
+    .unwrap();
+    cmd(dir.path())
+        .current_dir(dir.path())
+        .args(["raw", "repo", "get", "--dry-run", "-R", "b.example/o/r"])
+        .assert()
+        .success()
+        .stdout(contains("GET https://b.example/api/v1/repos/o/r"));
+
+    let checkout = dir.path().join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    let git = |args: &[&str]| {
+        let ok = StdCommand::new("git").current_dir(&checkout).args(args).status().unwrap();
+        assert!(ok.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["remote", "add", "origin", "https://b.example/o/r.git"]);
+    cmd(dir.path())
+        .current_dir(&checkout)
+        .args(["raw", "repo", "get", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(contains("GET https://b.example/api/v1/repos/o/r"));
+}
+
+/// Bug this prevents: `fjo raw … --dry-run` printing a secret the rest of the dry runs mask,
+/// and ignoring `--json` because it had a report format of its own.
+#[test]
+fn a_raw_dry_run_masks_secrets_and_reports_like_every_other_dry_run() {
+    let dir = tmp();
+    let out = cmd(dir.path())
+        .args([
+            "raw",
+            "admin",
+            "create-user",
+            "--username",
+            "bob",
+            "--email",
+            "bob@example.com",
+            "--password",
+            "hunter2-secret",
+            "--dry-run",
+            "--jq",
+            ".requests[0]",
+        ])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("hunter2-secret"), "{stdout}");
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+    assert_eq!(v["method"], "POST");
+    assert_eq!(v["body"]["username"], "bob");
+    assert_eq!(v["body"]["password"], "<redacted>");
 }
 
 /// The body field flags are typed, so `--dry-run` is where a stringified boolean would show up.

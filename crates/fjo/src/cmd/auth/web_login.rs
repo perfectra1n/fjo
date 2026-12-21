@@ -23,7 +23,7 @@ use std::io::Write;
 use std::time::Duration;
 
 use forgejo_core::ErrorKind;
-use forgejo_core::config::{HostEntry, HostKey, SystemEnv};
+use forgejo_core::config::{HostEntry, HostKey};
 use forgejo_core::error::{Error, Result, TokenSource};
 use forgejo_core::http::{Auth, Client, Credentials as HttpCredentials, TlsPolicy};
 use forgejo_core::oauth::{self, AuthorizeParams, Endpoints, Pkce, StoredOauth};
@@ -184,7 +184,7 @@ fn open_and_wait(setup: &Setup, ctx: &Ctx<'_>, callback: &Callback, url: &str) -
     let _ = writeln!(err, "Open this URL to authorize fjo:\n\n  {url}\n");
     drop(err);
 
-    let browser = setup.config.resolved_browser(Some(ctx.key.as_str()), &SystemEnv);
+    let browser = setup.config.resolved_browser(Some(ctx.key.as_str()), &crate::env::PROCESS);
     if let Err(e) = support::open_url(&ctx.term, browser, url) {
         // Not fatal: the URL is already on screen, so a browser that will not start costs the
         // user a copy and paste rather than the login.
@@ -216,11 +216,11 @@ fn paste_back(ctx: &Ctx<'_>, url: &str) -> Result<Params> {
     );
     drop(err);
 
-    let pasted = support::interact::prompted(
-        "the redirect URL",
-        inquire::Text::new("Redirect URL:")
-            .with_help_message("the whole URL, starting http://127.0.0.1:")
-            .prompt(),
+    let pasted = support::interact::ask_with_help(
+        support::interact::Needed::Value("the redirect URL"),
+        "Redirect URL:",
+        None,
+        Some("the whole URL, starting http://127.0.0.1:"),
     )?;
 
     // Same parser as the listener, so a pasted URL and a real request cannot disagree.

@@ -18,20 +18,15 @@
 //! no local binding for a `grep` to find or a `Debug` to print.
 
 use forgejo_core::config::secrets::{CredentialStore, Token};
-use forgejo_core::config::{Config, Credentials, Env, HostEntry, HostKey, Hosts, SystemEnv};
+use forgejo_core::config::{Config, Credentials, Env, HostEntry, HostKey, Hosts};
 use forgejo_core::error::{ErrorKind, Result, TokenSource};
 use forgejo_core::http::{Auth, Client, Credentials as HttpCredentials, TlsPolicy};
 use forgejo_core::oauth::StoredOauth;
 
 /// The process environment as a `'static`, so [`Credentials`] can borrow it for the life of the
-/// command.
-///
-/// Mirrors [`crate::runtime`]'s own static rather than sharing it: that one is private, and
-/// `SystemEnv` is a zero-sized type, so a second one costs nothing.
-static SYS_ENV: SystemEnv = SystemEnv;
-
+/// command. The same one [`crate::runtime`] reads, fallbacks included.
 pub fn env() -> &'static dyn Env {
-    &SYS_ENV
+    &crate::env::PROCESS
 }
 
 /// `config.toml` plus `hosts.toml`, with `hosts.toml`'s load-time warnings already reported.
@@ -45,6 +40,11 @@ pub struct Setup {
 
 impl Setup {
     pub fn load() -> Result<Self> {
+        #[cfg(test)]
+        if crate::runtime::testing::active() {
+            let (config, hosts) = crate::runtime::testing::config()?;
+            return Ok(Self { config, hosts });
+        }
         let config = Config::load(env())?;
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
         for kind in hosts.take_warnings() {

@@ -30,8 +30,9 @@ use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::http::{Accept, Body, Client, Mime, RawResponse, Request, encode, redact};
 use serde_json::Value;
 
+use crate::cmd::support::machine::Triad;
 use crate::global::GlobalOpts;
-use crate::output::{self, Filter, Pipeline, Template};
+use crate::output::{self, Pipeline};
 use crate::runtime::Runtime;
 
 use fields::Typing;
@@ -96,8 +97,8 @@ pub fn run(globals: &GlobalOpts, args: &ApiArgs, matches: &ArgMatches) -> Result
     // problem for a typo sends the user to fix the wrong thing.
     let mut stdin = std::io::stdin();
     let parsed = fields::parse(&ordered_fields(args, matches), &mut stdin)?;
-    let method = method_for(args, !parsed.is_empty() && !globals.paginate)?;
-    let parts = PipelineParts::compile(globals)?;
+    let method = method(args, globals)?;
+    let parts = compile_output(globals)?;
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
@@ -136,7 +137,7 @@ async fn execute(
     args: &ApiArgs,
     parsed: &[fields::Field],
     method: &str,
-    parts: &PipelineParts,
+    parts: &Triad,
 ) -> Result<()> {
     // Fields cannot be a body when the method has no body, and cannot be a body when `--input`
     // already is one. Both cases send them as query parameters — which is what `gh` does, and
@@ -187,53 +188,21 @@ async fn execute(
     single(rt, globals, args, req, &pipeline).await
 }
 
-/// The compiled `--json`/`--jq`/`--template` triad.
+/// The `--json`/`--jq`/`--template`/`--csv` pipeline for an arbitrary endpoint.
 ///
-/// Owned separately from the borrowed [`Pipeline`] so that one compiled filter and one parsed
-/// template are reused across every page of a `--paginate` run rather than rebuilt per page.
-#[derive(Debug)]
-struct PipelineParts {
-    fields: Option<Vec<String>>,
-    filter: Option<Filter>,
-    template: Option<Template>,
-}
-
-impl PipelineParts {
-    fn compile(globals: &GlobalOpts) -> Result<Self> {
-        let fields = match globals.json.as_deref() {
-            None => None,
-            // Layer 1 talks to endpoints this build may know nothing about, so there is no
-            // field table to list — and inventing one from the first response would answer a
-            // different question than "what can I select?".
-            // One line, because the renderer restates a `Usage` message as both the headline and
-            // the `problem:` fact; a paragraph here would be printed twice.
-            Some("") => {
-                return Err(usage(
-                    "fjo api cannot list fields for arbitrary endpoints. Specify --json id,name, inspect with --jq keys, or list fields with `fjo raw <group> <op> --json`."
-                        .to_owned(),
-                ));
-            }
-            Some(list) => Some(
-                list.split(',')
-                    .map(str::trim)
-                    .map(str::to_owned)
-                    .filter(|s| !s.is_empty())
-                    .collect(),
-            ),
-        };
-        Ok(Self {
-            fields,
-            filter: globals.jq.as_deref().map(Filter::compile).transpose()?,
-            template: globals.template.as_deref().map(Template::parse).transpose()?,
-        })
+/// Layer 1 talks to endpoints this build may know nothing about, so there is no field table to
+/// list — and inventing one from the first response would answer a different question than
+/// "what can I select?". So a bare `--json` is refused here rather than meaning "everything".
+fn compile_output(globals: &GlobalOpts) -> Result<Triad> {
+    if globals.json.as_deref() == Some("") {
+        // One line, because the renderer restates a `Usage` message as both the headline and
+        // the `problem:` fact; a paragraph here would be printed twice.
+        let flag = globals.fields_flag();
+        return Err(usage(format!(
+            "fjo api cannot list fields for arbitrary endpoints. Specify {flag} id,name, inspect with --jq keys, or list fields with `fjo raw GROUP OP {flag}`."
+        )));
     }
-
-    fn pipeline(&self) -> Pipeline<'_> {
-        Pipeline::new()
-            .fields(self.fields.as_deref())
-            .jq(self.filter.as_ref())
-            .template(self.template.as_ref())
-    }
+    Triad::untabled(globals)
 }
 
 // ------------------------------------------------------------------------------ one request
@@ -310,7 +279,8 @@ fn write_response(
 
     if pipeline.is_explicit() {
         return Err(usage(format!(
-            "response is {mime}, not JSON. Remove --json, --jq, and --template to print the body."
+            "response is {mime}, not JSON. Remove {} to print the body.",
+            globals.machine_flag()
         )));
     }
 
@@ -358,6 +328,12 @@ async fn paginated(
         return Ok(());
     }
 
+    // CSV is one table, so every page's items go under one header — with or without
+    // `--slurp`, whose array-of-pages shape has no CSV form.
+    if pipeline.encoding == output::Encoding::Csv {
+        pipeline.render(paginate::flatten(walked.pages), rt.term(), &mut out)?;
+        return Ok(());
+    }
     if args.slurp {
         // One document: an array whose elements are the pages. `gh --slurp` does the same, and
         // it is the shape that survives `--jq 'add'`.
@@ -373,6 +349,13 @@ async fn paginated(
 }
 
 // ------------------------------------------------------------------------ request assembly
+
+/// The method this invocation sends: what the request is built with, and what decides whether a
+/// dry run treats it as a read ([`crate::cmd::policy::Effect::of`]).
+pub fn method(args: &ApiArgs, globals: &GlobalOpts) -> Result<String> {
+    let any_field = !args.raw_field.is_empty() || !args.field.is_empty();
+    method_for(args, any_field && !globals.paginate)
+}
 
 /// GET, or POST once any field was supplied; `-X` wins over both.
 ///
@@ -749,17 +732,35 @@ mod tests {
     #[test]
     fn bare_json_on_layer_one_explains_the_alternatives() {
         let globals = GlobalOpts { json: Some(String::new()), ..GlobalOpts::default() };
-        let e = PipelineParts::compile(&globals).unwrap_err();
+        let e = compile_output(&globals).unwrap_err();
         let msg = e.to_string();
         assert!(msg.contains("--jq"), "{msg}");
         assert!(msg.contains("fjo raw"), "{msg}");
         assert_eq!(e.exit_code(), 2);
     }
 
+    /// Bug this prevents: `fjo api … --paginate --csv` writing a header row per page, and
+    /// `--slurp --csv` failing on its array of arrays.
+    #[test]
+    fn paginated_csv_is_one_table_under_one_header() {
+        let pages = vec![
+            serde_json::json!([{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]),
+            serde_json::json!([{"id": 3, "name": "c"}]),
+        ];
+        let fields = vec!["id".to_owned(), "name".to_owned()];
+        let mut buf = Vec::new();
+        Pipeline::new()
+            .fields(Some(&fields))
+            .encoding(output::Encoding::Csv)
+            .render(paginate::flatten(pages), &output::Term::piped(), &mut buf)
+            .unwrap();
+        assert_eq!(String::from_utf8(buf).unwrap(), "id,name\n1,a\n2,b\n3,c\n");
+    }
+
     #[test]
     fn a_json_field_list_is_split_and_trimmed() {
         let globals = GlobalOpts { json: Some(" id , name ,".to_owned()), ..GlobalOpts::default() };
-        let parts = PipelineParts::compile(&globals).unwrap();
-        assert_eq!(parts.fields.as_deref(), Some(&["id".to_owned(), "name".to_owned()][..]));
+        let parts = compile_output(&globals).unwrap();
+        assert_eq!(parts.pipeline().fields, Some(&["id".to_owned(), "name".to_owned()][..]));
     }
 }

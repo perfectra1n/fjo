@@ -22,7 +22,6 @@
 use std::io::Read;
 use std::path::Path;
 
-use forgejo_core::config::SystemEnv;
 use forgejo_core::error::Result;
 
 use crate::runtime::Runtime;
@@ -121,7 +120,8 @@ pub struct BodyOpts {
     #[arg(short = 'F', long = "body-file", value_name = "FILE", conflicts_with = "body")]
     pub body_file: Option<String>,
 
-    /// Open $EDITOR; the first line becomes the title and the rest the body
+    /// Open the editor (see `fjo help environment`); the first line becomes the title and the
+    /// rest the body
     #[arg(short = 'e', long, conflicts_with_all = ["body", "body_file"])]
     pub editor: bool,
 }
@@ -147,40 +147,213 @@ impl BodyOpts {
     }
 }
 
-/// Open the configured editor on `seed` and return what came back.
-///
-/// The editor is `fjo config get editor` → `$VISUAL` → `$EDITOR` → `git config core.editor` →
-/// `vi`. `core.editor` is consulted here rather than in `forgejo_core::config` because it is the
-/// one link in the chain that needs a `GitCtx`, and `Config` deliberately does not depend on git.
+/// Open the configured editor on `seed` (a markdown body) and return what came back.
 pub fn edit(rt: &Runtime, seed: &str) -> Result<String> {
-    if !super::can_prompt(rt) {
-        return Err(usage("--editor needs a terminal; pass --body or --body-file instead"));
+    super::interact::edit_text(&command(rt)?, seed, "md")
+}
+
+/// The editor to run, by the one order every editor in fjo uses: fjo's own settings, then git's
+/// documented order (`git help var`, `GIT_EDITOR`):
+///
+/// `FJO_EDITOR` → `fjo config get editor` → `GIT_EDITOR` → `git config core.editor` → `VISUAL`
+/// → `EDITOR` → `vi` (`notepad` on Windows).
+pub fn command(rt: &Runtime) -> Result<Editor> {
+    EditorChoice::of(rt).resolve(rt.git())
+}
+
+/// Where the editor command came from, one link of the chain on [`command`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorSource {
+    FjoEditor,
+    /// `editor` in `config.toml`.
+    Config,
+    GitEditor,
+    /// `git config core.editor`.
+    CoreEditor,
+    Visual,
+    Editor,
+    /// Nothing named one: `vi`, or `notepad` on Windows.
+    PlatformDefault,
+}
+
+impl EditorSource {
+    /// Whether someone chose this editor for fjo or for git, deliberately enough to run it with
+    /// no terminal at all (it may be `code --wait`).
+    ///
+    /// `FJO_EDITOR`, `editor` in config.toml and `GIT_EDITOR` are each set for this purpose.
+    /// `core.editor` counts too: it lives in a git config file someone wrote by hand or with
+    /// `git config`, for exactly this job, and CI images do not ship one. `VISUAL` and `EDITOR`
+    /// do not count: they are exported wholesale by shell profiles and CI images, usually naming
+    /// a terminal editor, so finding them says nothing about whether a terminal-less run is
+    /// wanted. The platform default never counts: `vi` with no terminal can only hang or fail
+    /// obscurely.
+    pub fn is_chosen(self) -> bool {
+        match self {
+            Self::FjoEditor | Self::Config | Self::GitEditor | Self::CoreEditor => true,
+            Self::Visual | Self::Editor | Self::PlatformDefault => false,
+        }
     }
-    let host = rt.host().as_str().to_owned();
-    let editor = match rt.config().editor(Some(&host)) {
-        Some(e) => e,
-        None => match rt.git().config_get("core.editor")? {
-            Some(e) if !e.trim().is_empty() => e,
-            _ => rt.config().resolved_editor(Some(&host), &SystemEnv),
-        },
-    };
-    // Bound to a local: `with_editor_command` borrows for the builder's lifetime.
-    let command = std::ffi::OsString::from(editor);
-    super::interact::prompted(
-        "the body",
-        inquire::Editor::new("Body")
-            .with_editor_command(&command)
-            .with_predefined_text(seed)
-            // `.md` so the editor turns on markdown highlighting; a body is markdown everywhere
-            // in Forgejo, and `Fixes #123` linking is a markdown-adjacent habit.
-            .with_file_extension(".md")
-            .prompt(),
-    )
+}
+
+/// An editor to open: the command, where it came from, and whether the host's configuration
+/// turned prompting off — which stops an editor as it stops a prompt
+/// ([`super::interact::editor_allowed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Editor {
+    command: String,
+    source: EditorSource,
+    prompt_disabled: bool,
+}
+
+impl Editor {
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
+    pub fn source(&self) -> EditorSource {
+        self.source
+    }
+
+    pub fn prompt_disabled(&self) -> bool {
+        self.prompt_disabled
+    }
+
+    /// A chosen editor with no configuration behind it, for tests.
+    #[cfg(test)]
+    pub fn plain(command: &str) -> Self {
+        Self {
+            command: command.to_owned(),
+            source: EditorSource::FjoEditor,
+            prompt_disabled: false,
+        }
+    }
+}
+
+/// The editor resolution, split so the `git` half runs only when an editor is really opened:
+/// building one costs no subprocess, which matters to a command (`issue list`) that carries one
+/// in case it needs it and almost never does.
+///
+/// `core.editor` is consulted here rather than in `forgejo_core::config` because it is the one link
+/// in the chain that needs a `GitCtx`, and `Config` deliberately does not depend on git.
+#[derive(Debug, Clone)]
+pub struct EditorChoice {
+    /// `FJO_EDITOR`, the configured editor, `GIT_EDITOR`: what outranks `core.editor`.
+    explicit: Option<(String, EditorSource)>,
+    /// `VISUAL` → `EDITOR` → the platform default: what `core.editor` outranks.
+    fallback: (String, EditorSource),
+    /// The host's `prompt = "disabled"`.
+    prompt_disabled: bool,
+}
+
+impl EditorChoice {
+    pub fn of(rt: &Runtime) -> Self {
+        let host = Some(rt.host().as_str());
+        Self {
+            prompt_disabled: rt.config().prompt(host) == forgejo_core::config::Prompt::Disabled,
+            ..Self::from(&crate::env::PROCESS, rt.config().editor(host))
+        }
+    }
+
+    /// The chain from an environment and the configured editor, minus the `core.editor` link
+    /// [`EditorChoice::resolve`] adds.
+    fn from(env: &dyn forgejo_core::config::Env, configured: Option<String>) -> Self {
+        let set = |name: &str, source| {
+            env.get(name).filter(|e| !e.trim().is_empty()).map(|e| (e, source))
+        };
+        let explicit = set("FJO_EDITOR", EditorSource::FjoEditor)
+            .or(configured.filter(|e| !e.trim().is_empty()).map(|e| (e, EditorSource::Config)))
+            .or_else(|| set("GIT_EDITOR", EditorSource::GitEditor));
+        let fallback = set("VISUAL", EditorSource::Visual)
+            .or_else(|| set("EDITOR", EditorSource::Editor))
+            .unwrap_or_else(|| {
+                let default = if cfg!(windows) { "notepad" } else { "vi" };
+                (default.to_owned(), EditorSource::PlatformDefault)
+            });
+        Self { explicit, fallback, prompt_disabled: false }
+    }
+
+    /// A fixed editor, for tests.
+    #[cfg(test)]
+    pub fn fixed(command: &str) -> Self {
+        Self {
+            explicit: Some((command.to_owned(), EditorSource::FjoEditor)),
+            fallback: (command.to_owned(), EditorSource::FjoEditor),
+            prompt_disabled: false,
+        }
+    }
+
+    /// The command to run, reading `core.editor` from `git` only if nothing outranks it.
+    pub fn resolve(&self, git: &dyn forgejo_core::context::GitCtx) -> Result<Editor> {
+        let (command, source) = match &self.explicit {
+            Some(e) => e.clone(),
+            None => match git.config_get("core.editor")? {
+                Some(e) if !e.trim().is_empty() => (e, EditorSource::CoreEditor),
+                _ => self.fallback.clone(),
+            },
+        };
+        Ok(Editor { command, source, prompt_disabled: self.prompt_disabled })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: every command that might edit spawning `git config core.editor` up
+    /// front. The git half of the resolution runs only when an editor is opened, and not at all
+    /// when `FJO_EDITOR` or the configuration already decided.
+    #[test]
+    fn the_editor_asks_git_only_when_it_must() {
+        use forgejo_core::context::git::FakeGit;
+        let git = FakeGit::repo().with_config("core.editor", "hx");
+        let explicit = EditorChoice {
+            explicit: Some(("nano".into(), EditorSource::FjoEditor)),
+            fallback: ("vi".into(), EditorSource::PlatformDefault),
+            prompt_disabled: false,
+        };
+        assert_eq!(explicit.resolve(&git).unwrap().command(), "nano");
+        let open = EditorChoice {
+            explicit: None,
+            fallback: ("vi".into(), EditorSource::PlatformDefault),
+            prompt_disabled: false,
+        };
+        assert_eq!(open.resolve(&git).unwrap().command(), "hx");
+        assert_eq!(open.resolve(&git).unwrap().source(), EditorSource::CoreEditor);
+        let default = open.resolve(&FakeGit::repo()).unwrap();
+        assert_eq!((default.command(), default.source()), ("vi", EditorSource::PlatformDefault));
+        assert!(!default.source().is_chosen(), "the default is nobody's choice");
+    }
+
+    /// The documented order, link by link: each source wins over everything after it.
+    #[test]
+    fn the_editor_order_is_fjo_then_git_then_the_environment() {
+        use forgejo_core::config::MapEnv;
+        use forgejo_core::context::git::FakeGit;
+        let git = FakeGit::repo().with_config("core.editor", "core");
+        let all = MapEnv::new()
+            .with("FJO_EDITOR", "fjo-env")
+            .with("GIT_EDITOR", "git-env")
+            .with("VISUAL", "visual")
+            .with("EDITOR", "editor");
+        let pick = |env: &MapEnv, configured: Option<&str>, git: &FakeGit| {
+            EditorChoice::from(env, configured.map(str::to_owned))
+                .resolve(git)
+                .unwrap()
+                .command()
+                .to_owned()
+        };
+        assert_eq!(pick(&all, Some("config"), &git), "fjo-env");
+        let no_fjo = all.clone().with("FJO_EDITOR", "");
+        assert_eq!(pick(&no_fjo, Some("config"), &git), "config");
+        assert_eq!(pick(&no_fjo, None, &git), "git-env");
+        let no_git_env = no_fjo.clone().with("GIT_EDITOR", "");
+        assert_eq!(pick(&no_git_env, None, &git), "core");
+        assert_eq!(pick(&no_git_env, None, &FakeGit::repo()), "visual");
+        let no_visual = no_git_env.clone().with("VISUAL", "");
+        assert_eq!(pick(&no_visual, None, &FakeGit::repo()), "editor");
+        let platform = if cfg!(windows) { "notepad" } else { "vi" };
+        assert_eq!(pick(&MapEnv::new(), None, &FakeGit::repo()), platform);
+    }
 
     /// Bug this prevents: treating the whole editor buffer as the title, or as the body. The
     /// convention is fixed — first line is the title — and it is silent when broken.

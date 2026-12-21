@@ -30,7 +30,7 @@ use crate::runtime::Runtime;
 /// `TopicResponse`'s own field names. Hand-written because `topicSearch`'s generated table
 /// describes the *envelope* (`{"topics": […]}`) and this command unwraps it, so the envelope's
 /// single `topics` key would be the only thing `--json` could select.
-const TOPIC_FIELDS: &[FieldSpec] = &[
+pub(crate) const TOPIC_FIELDS: &[FieldSpec] = &[
     FieldSpec { name: "id", kind: FieldKind::Int, doc: "the topic's id" },
     FieldSpec { name: "topic_name", kind: FieldKind::Str, doc: "the topic" },
     FieldSpec { name: "repo_count", kind: FieldKind::Int, doc: "repositories carrying it" },

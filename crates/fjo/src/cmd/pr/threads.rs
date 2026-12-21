@@ -186,7 +186,9 @@ pub fn run_reply(globals: &GlobalOpts, args: &ReplyArgs) -> Result<()> {
         let supplied = args.body.resolve(&rt, "")?;
         let body = match supplied.into_text() {
             Some(b) if !b.trim().is_empty() => b,
-            _ if support::can_prompt(&rt) => support::interact::ask("Reply", None)?,
+            _ if support::can_prompt(&rt) => {
+                support::interact::ask(support::interact::Needed::Flag("--body"), "Reply", None)?
+            }
             _ => return Err(support::missing("-b/--body or -F/--body-file", "a reply body")),
         };
         if body.trim().is_empty() {
@@ -281,10 +283,15 @@ fn resolve_all(globals: &GlobalOpts, args: &ResolveArgs, resolve: bool) -> Resul
                 chosen.push(thread);
             }
         }
+        // The threads are independent, so a dry run previews every one of them.
+        let mut withheld = None;
         for thread in chosen {
-            set_resolved(&mut rt, &found.slug, thread, resolve).await?;
+            match set_resolved(&mut rt, &found.slug, thread, resolve).await {
+                Err(e) if forgejo_core::dry_run::withheld(&e) => withheld = withheld.or(Some(e)),
+                other => other?,
+            }
         }
-        Ok(())
+        withheld.map_or(Ok(()), Err)
     })
 }
 
