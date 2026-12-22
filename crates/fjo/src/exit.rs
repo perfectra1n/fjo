@@ -269,8 +269,18 @@ pub fn error_json(e: &Error) -> serde_json::Value {
     }
     let steps = match (e.kind(), &e.ctx.batch) {
         (ErrorKind::TargetsFailed { failed, .. }, _) => Some((failed, None)),
-        (ErrorKind::PartlyDone { done, failed, .. }, _) => {
-            body["done"] = serde_json::json!(done);
+        (ErrorKind::PartlyDone { what, done, failed, .. }, _) => {
+            body["done"] = std::iter::once(what).chain(done).cloned().collect();
+            // One failure is what the command would have failed with alone, and says so where
+            // that would have.
+            if let [(_, why)] = failed.as_slice() {
+                if let Some(status) = why.status {
+                    body["status"] = status.into();
+                }
+                if let Some(request) = &why.request {
+                    body["request"] = request.as_str().into();
+                }
+            }
             Some((failed, None))
         }
         (_, Some(batch)) => Some((&batch.failed, Some(&batch.not_tried))),
@@ -283,10 +293,14 @@ pub fn error_json(e: &Error) -> serde_json::Value {
     serde_json::json!({ "error": body })
 }
 
-/// `{"target":…,"code":…,"reason":…,"request"?,"server_message"?,"remedy"?}`: one target that
-/// failed, or one step of a command that was partly done, which says what to do about it.
+/// `{"target":…,"code":…,"reason":…,"status"?,"request"?,"server_message"?,"remedy"?}`: one
+/// target that failed, or one step of a command that was partly done, which says what to do
+/// about it.
 fn step_json((target, why): &(String, StepFailure)) -> serde_json::Value {
     let mut step = serde_json::json!({ "target": target, "code": why.exit, "reason": why.reason });
+    if let Some(status) = why.status {
+        step["status"] = status.into();
+    }
     if let Some(request) = &why.request {
         step["request"] = request.as_str().into();
     }
@@ -695,6 +709,7 @@ mod tests {
             reason: "not there".into(),
             server_message: Some("no such issue".into()),
             request: Some("DELETE /x".into()),
+            status: Some(404),
             exit: 5,
             ..StepFailure::from("")
         };
@@ -711,6 +726,7 @@ mod tests {
                 "target": "4",
                 "code": 5,
                 "reason": "not there",
+                "status": 404,
                 "request": "DELETE /x",
                 "server_message": "no such issue",
             },
@@ -722,10 +738,19 @@ mod tests {
 
         let done = vec!["clone it".to_owned()];
         let what = "it was created".to_owned();
-        let e = Error::new(ErrorKind::PartlyDone { what, done, failed, retry: Vec::new() });
-        let v = &error_json(&e)["error"];
+        let partly = |failed| {
+            let (what, done) = (what.clone(), done.clone());
+            let e = Error::new(ErrorKind::PartlyDone { what, done, failed, retry: Vec::new() });
+            error_json(&e)["error"].take()
+        };
+        let v = partly(failed.clone());
         assert_eq!(v["failed"], listed);
-        assert_eq!(v["done"], serde_json::json!(["clone it"]));
+        assert_eq!(v["done"], serde_json::json!(["it was created", "clone it"]));
+        assert!(v.get("status").is_none() && v.get("request").is_none(), "neither is the one: {v}");
+
+        // The only failure is where a command's own is, too, for a program that reads that.
+        let v = partly(failed[..1].to_vec());
+        assert_eq!((&v["status"], &v["request"]), (&404.into(), &"DELETE /x".into()));
 
         // A step says what to do about it, as its error alone does in `detail`.
         let host = "git.example.org".to_owned();
