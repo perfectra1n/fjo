@@ -396,6 +396,27 @@ mod output_contract {
         }
     }
 
+    /// Bug this prevents: `pr diff --name-only --output F` replacing F with the names it had read
+    /// when a later page was refused. On stdout the names still appear as they are read.
+    #[test]
+    fn a_list_of_names_cut_short_leaves_the_output_file_alone() {
+        let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r/pulls/5", Canned::json(200, PR));
+        let files = "/api/v1/repos/o/r/pulls/5/files";
+        let fake = Arc::new(t::on_fn(fake, "GET", files, |call| match call.query_param("page") {
+            None | Some("1") => Canned::json(200, FILES).with_header(
+                "link",
+                "<https://forge.test/api/v1/repos/o/r/pulls/5/files?page=2>; rel=\"next\"",
+            ),
+            Some(_) => Canned::json(500, r#"{"message":"boom"}"#),
+        }));
+        let argv = ["pr", "diff", "5", "--name-only"];
+        let (result, printed) = t::run_captured(&argv, Arc::clone(&fake), t::checkout);
+        assert!(result.is_err());
+        assert_ne!(printed, "", "the first page is printed before the second is asked for");
+        let (e, left) = t::stale_after_failure(&argv, &fake, t::checkout);
+        assert_eq!(left, t::STALE, "{e}");
+    }
+
     /// Bug this prevents: `pr comment -e` (and `review -e`, `reply -e`, `issue comment -e`) sending
     /// the editor buffer without its first line, which was split off as a title none of them has,
     /// or with the byte order mark, carriage returns and final newline the editor saved.

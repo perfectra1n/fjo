@@ -1523,6 +1523,41 @@ fn an_output_that_cannot_be_written_is_refused_before_anything_is_sent() {
     assert_eq!(std::fs::read_to_string(&file).expect("still there"), "yesterday");
 }
 
+/// Bug this prevents: `pr diff --output F` replacing F with the part of the diff that arrived
+/// before the connection broke.
+#[test]
+fn a_diff_cut_short_leaves_the_output_file_alone() {
+    use std::io::{BufRead, BufReader, Write};
+    const PR: &str = r#"{"id":50,"number":5,"title":"t","state":"open","user":{"login":"a"},"head":{"ref":"f","sha":"abc"},"base":{"ref":"main","sha":"def"}}"#;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let host = format!("http://{}", listener.local_addr().expect("an address"));
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut lines = BufReader::new(stream.try_clone().expect("a clone")).lines();
+            let request = lines.next().and_then(Result::ok).unwrap_or_default();
+            while lines.next().and_then(Result::ok).is_some_and(|line| !line.is_empty()) {}
+            let (body, promised) =
+                if request.contains(".diff") { ("diff --git", 4096) } else { (PR, PR.len()) };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 X\r\nConnection: close\r\nContent-Type: application/json\r\n\
+                 Content-Length: {promised}\r\n\r\n{body}"
+            );
+        }
+    });
+    let dir = tmp();
+    let file = dir.path().join("file");
+    std::fs::write(&file, "yesterday").expect("a file");
+    cmd(dir.path())
+        .env("FJO_HOST", &host)
+        .env("FJO_TOKEN", "t")
+        .args(["--max-retries", "0", "pr", "diff", "5", "-R", "o/r", "--output"])
+        .arg(&file)
+        .assert()
+        .failure();
+    assert_eq!(std::fs::read_to_string(&file).expect("still there"), "yesterday");
+}
+
 /// Bug this prevents: a write whose answer could not be printed (a full disk, a `--jq` that fails
 /// on it) reading as a write that failed, so it is run again. The error says it succeeded and
 /// names what it made.
