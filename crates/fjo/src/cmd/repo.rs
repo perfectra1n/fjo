@@ -42,7 +42,7 @@ use forgejo_client::Api;
 use forgejo_core::Result;
 use forgejo_core::config::Instance;
 use forgejo_core::context::git::GitCtx;
-use forgejo_core::context::{Remote, RemoteOn};
+use forgejo_core::context::{Remote, RemoteOn, Way};
 use forgejo_core::types::RepoSlug;
 
 use crate::args::{DefaultOwner, RepoArg};
@@ -220,22 +220,34 @@ pub async fn target(
     }
 }
 
-/// The name of the git remote that points at `slug`, if this checkout has one.
+/// The name of the git remote that fetches from `slug`, if this checkout has one.
 ///
-/// Used by `repo set-default`, `pr create --agit` and `pr checkout`: all three need to talk to the
+/// Used by `repo set-default`, `repo sync` and `pr checkout`: they need to talk to the
 /// *repository the command is about* through git, and guessing `origin` is wrong in exactly the
 /// fork workflow those commands exist for.
 pub fn remote_for(rt: &Runtime, slug: &RepoSlug) -> Result<Option<String>> {
     remote_in(rt.git(), rt.host(), slug)
 }
 
-/// The name of every git remote that points at `slug`, as `git remote` lists them.
+/// [`remote_for`], for a push: `origin` may fetch from `slug` and push to a fork of it.
+pub fn push_remote_for(rt: &Runtime, slug: &RepoSlug) -> Result<Option<String>> {
+    push_remote_in(rt.git(), rt.host(), slug)
+}
+
+/// The name of every git remote that fetches from `slug`, as `git remote` lists them.
 pub(crate) fn remotes_in(
     git: &dyn GitCtx,
     host: &Instance,
     slug: &RepoSlug,
 ) -> Result<Vec<String>> {
-    let names_it = |remote: &Remote| matches!(host.remote_on(remote), RemoteOn::This(Some(there)) if there.same_repo(slug));
+    remotes_of(git, host, slug, Way::Fetch)
+}
+
+fn remotes_of(git: &dyn GitCtx, host: &Instance, slug: &RepoSlug, way: Way) -> Result<Vec<String>> {
+    let names_it = |remote: &Remote| {
+        matches!(host.remote_on_for(remote, way),
+            RemoteOn::This(Some(there)) if there.same_repo(slug))
+    };
     Ok(git.remotes()?.into_iter().filter(names_it).map(|remote| remote.name).collect())
 }
 
@@ -250,13 +262,33 @@ pub(crate) fn remote_in(
     host: &Instance,
     slug: &RepoSlug,
 ) -> Result<Option<String>> {
-    let matching = remotes_in(git, host, slug)?;
+    preferred(git, remotes_in(git, host, slug)?, Way::Fetch)
+}
+
+/// [`push_remote_for`] as [`remote_in`] is [`remote_for`].
+pub(crate) fn push_remote_in(
+    git: &dyn GitCtx,
+    host: &Instance,
+    slug: &RepoSlug,
+) -> Result<Option<String>> {
+    preferred(git, remotes_of(git, host, slug, Way::Push)?, Way::Push)
+}
+
+/// The one of `matching` that git would use for the current branch, or else the first.
+fn preferred(git: &dyn GitCtx, matching: Vec<String>, way: Way) -> Result<Option<String>> {
     if matching.len() > 1
         && let Some(branch) = git.current_branch()?
-        && let Some(upstream) = git.config_get(&format!("branch.{branch}.remote"))?
-        && matching.contains(&upstream)
     {
-        return Ok(Some(upstream));
+        let upstream = format!("branch.{branch}.remote");
+        let for_a_push = [format!("branch.{branch}.pushRemote"), "remote.pushDefault".to_owned()];
+        let keys = for_a_push.into_iter().filter(|_| way == Way::Push).chain([upstream]);
+        for key in keys {
+            if let Some(remote) = git.config_get(&key)?
+                && matching.contains(&remote)
+            {
+                return Ok(Some(remote));
+            }
+        }
     }
     Ok(matching.into_iter().next())
 }
@@ -360,6 +392,32 @@ mod tests {
             .with_branch("topic")
             .with_config("branch.topic.remote", "origin");
         assert_eq!(remote_in(&git, &host(), &slug).unwrap().as_deref(), Some("origin"));
+    }
+
+    /// Bug this prevents: a remote that fetches from the repository and pushes to a fork chosen to
+    /// push to the repository.
+    #[test]
+    fn what_a_remote_is_wanted_for_decides_which_one_it_is() {
+        let (base, fork) =
+            ("https://git.example.com/me/proj.git", "https://git.example.com/you/proj.git");
+        let slug: RepoSlug = "me/proj".parse().unwrap();
+        let fakes = || forgejo_core::context::git::FakeGit::repo().with_branch("topic");
+        let of = |git: &dyn GitCtx| {
+            let fetch = remote_in(git, &host(), &slug).unwrap();
+            (fetch, push_remote_in(git, &host(), &slug).unwrap())
+        };
+        let origin = || Some("origin".to_owned());
+
+        let triangle = fakes().with_split_remote("origin", base, fork);
+        assert_eq!(of(&triangle), (origin(), None));
+        let triangle = triangle.with_split_remote("up", fork, base);
+        assert_eq!(of(&triangle), (origin(), Some("up".to_owned())));
+
+        let two = fakes().with_remote("aaa", base).with_remote("origin", base);
+        let two = two.with_config("branch.topic.remote", "origin");
+        assert_eq!(of(&two), (origin(), origin()));
+        let two = two.with_config("remote.pushDefault", "aaa");
+        assert_eq!(of(&two), (origin(), Some("aaa".to_owned())));
     }
 
     /// An upstream that is some *other* repository — the fork a topic branch is pushed to —

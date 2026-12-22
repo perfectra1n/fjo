@@ -288,8 +288,7 @@ async fn open(
         );
         return open_compare(rt, &slug, &base, head).map(|()| None);
     }
-    // Resolved once: `--fill` needs it to find the base's remote-tracking ref, and `--agit`
-    // needs it to know where to push.
+    // For `--fill`, which needs it to find the base's remote-tracking ref.
     let remote = args.remote.clone().or(crate::cmd::repo::remote_for(rt, &slug)?);
     // `--fill` measures "my commits" against the base *as the server has it*. A local
     // remote-tracking ref can be any amount behind, and every commit it is missing used to
@@ -317,14 +316,14 @@ async fn open(
         recovery.save(&draft);
     }
     let opening = Opening { rt, api: &api, args, slug: &slug, base: &base, head: head.as_deref() };
-    let Opened { mut pr, reviewers, links, unread } =
-        match opening.open(draft, remote, &mut recovery).await {
-            Ok(opened) => opened,
-            Err(e) => {
-                recovery.offer(&e, &repo.command(&replay(args, head.as_deref())));
-                return Err(e);
-            }
-        };
+    let Opened { mut pr, reviewers, links, unread } = match opening.open(draft, &mut recovery).await
+    {
+        Ok(opened) => opened,
+        Err(e) => {
+            recovery.offer(&e, &repo.command(&replay(args, head.as_deref())));
+            return Err(e);
+        }
+    };
     recovery.discard();
 
     let edit = support::Reach::of(globals).in_repo("pr edit", &slug);
@@ -428,12 +427,7 @@ impl Opening<'_> {
     ///
     /// The order matters: whatever can fail without the text fails before the editor opens, and
     /// the text is saved the moment the editor closes, before anything else can fail.
-    async fn open(
-        &self,
-        mut draft: Draft,
-        remote: Option<String>,
-        recovery: &mut Recovery<'_>,
-    ) -> Result<Opened> {
+    async fn open(&self, mut draft: Draft, recovery: &mut Recovery<'_>) -> Result<Opened> {
         let args = self.args;
         // A team that cannot review is refused, and `@me` looked up, before anything is sent.
         let who: Vec<_> = args.reviewer.iter().collect();
@@ -448,7 +442,7 @@ impl Opening<'_> {
         }
         let links = Links::find(self.api, self.slug, None, args.links.links()?).await?;
         let route = match self.head {
-            None => self.agit_route(remote)?,
+            None => self.agit_route()?,
             Some(head) => self.branch_route(head).await?,
         };
         if args.body.editor {
@@ -875,15 +869,17 @@ fn head_for(rt: &Runtime, repo: &RepoContext, args: &Args) -> Result<String> {
 impl Opening<'_> {
     /// Where an AGit push goes: checked before the text is written, since none of it needs the
     /// text.
-    fn agit_route(&self, remote: Option<String>) -> Result<Route> {
+    fn agit_route(&self) -> Result<Route> {
         let topic = topic_for(self.rt, self.args)?;
+        let named = self.args.remote.clone();
+        let remote = named.or(crate::cmd::repo::push_remote_for(self.rt, self.slug)?);
         let remote = remote.ok_or_else(|| {
-        usage(format!(
-            "an AGit pull request is created by pushing, and no git remote in this checkout points \
-             at {}; add one, or pass --remote",
-            self.slug
-        ))
-    })?;
+            usage(format!(
+                "an AGit pull request is created by pushing, and no git remote in this checkout \
+                 pushes to {}; add one, or pass --remote",
+                self.slug
+            ))
+        })?;
         Ok(Route::Agit { remote, to: AgitRef::new(self.base, &topic)?, topic })
     }
 
@@ -1061,6 +1057,20 @@ mod tests {
         assert_eq!(e.exit_code(), 2, "{e}");
     }
     use forgejo_core::context::git::{FakeGit, GitOutput, agit};
+
+    /// Bug this prevents: an AGit pull request for the repository pushed to the fork that `origin`
+    /// pushes to.
+    #[test]
+    fn an_agit_push_needs_a_remote_that_pushes_to_the_repository() {
+        let git = || {
+            let (base, fork) = ("https://forge.test/o/r.git", "https://forge.test/me/r.git");
+            FakeGit::repo().with_branch("topic").with_split_remote("origin", base, fork)
+        };
+        let argv = ["pr", "create", "--agit", "-R", "o/r", "-Bmain", "--title=T", "--body=B"];
+        let fake = std::sync::Arc::new(crate::cmd::support::testing::transport());
+        let e = crate::cmd::support::testing::run_argv(&argv, fake, git).unwrap_err();
+        assert!(e.to_string().contains("no git remote in this checkout pushes to o/r"), "{e}");
+    }
 
     /// Bug this prevents: a retry that opens another pull request than the one that failed,
     /// because a flag was left out of it or its value was read as something else.

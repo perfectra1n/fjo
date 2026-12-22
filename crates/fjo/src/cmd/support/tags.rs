@@ -162,7 +162,7 @@ pub async fn delete(api: &Api, rt: &Runtime, slug: &RepoSlug, tag: &str) -> Resu
 /// The `git push` that deletes the git tag `tag`, through the remote this checkout has for the
 /// repository.
 pub fn by_git(rt: &Runtime, slug: &RepoSlug, tag: &str) -> String {
-    let remote = crate::cmd::repo::remote_for(rt, slug).ok().flatten();
+    let remote = crate::cmd::repo::push_remote_for(rt, slug).ok().flatten();
     let at = if remote.is_some() { String::new() } else { format!("in a clone of {slug}, ") };
     let remote = remote.unwrap_or_else(|| "origin".to_owned());
     format!(

@@ -44,6 +44,13 @@ impl RemoteOn {
     }
 }
 
+/// What git uses a remote for. In a triangular workflow it is two repositories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    Fetch,
+    Push,
+}
+
 /// What a Forgejo Actions job checked out: its own repository, by the address the runner uses.
 ///
 /// That may be an internal one, `http://forgejo:3000`, of an instance the workflow names by its
@@ -70,6 +77,27 @@ impl Instance {
     pub fn remote_on(&self, remote: &Remote) -> RemoteOn {
         let each = remote.urls().map(|url| self.url_on(url));
         each.min_by_key(RemoteOn::rank).unwrap_or(RemoteOn::Unsaid(None))
+    }
+
+    /// [`Instance::remote_on`] for what git uses the remote for: the URL for that decides, as it
+    /// does for git. The other counts where that one does not say which repository it is, such as
+    /// the path of a local mirror or the alias of an SSH host.
+    pub fn remote_on_for(&self, remote: &Remote, way: Way) -> RemoteOn {
+        let (this, other) = match way {
+            Way::Fetch => (&remote.fetch, &remote.push),
+            Way::Push => (&remote.push, &remote.fetch),
+        };
+        let any = self.remote_on(remote);
+        let Some(url) = this.as_ref().or(other.as_ref()) else { return any };
+        match (self.url_on(url), &any) {
+            (RemoteOn::Unsaid(None), _) => any,
+            (RemoteOn::Unsaid(Some(path)), RemoteOn::This(Some(there)))
+                if path.same_repo(there) =>
+            {
+                any
+            }
+            (on, _) => on,
+        }
     }
 
     /// [`Instance::remote_on`] for one URL of a remote, whose others may be elsewhere.
@@ -199,6 +227,38 @@ mod tests {
             let name = "origin".to_owned();
             let remote = Remote { name, fetch: Some(fetch.into()), push: Some(push.into()) };
             assert_eq!(at.remote_on(&remote), expected, "{fetch} and {push} against {asked}");
+        }
+    }
+
+    /// Bug this prevents: a backport or an AGit pull request pushed to the fork that `origin` pushes
+    /// to, because `origin` fetches from the repository.
+    #[test]
+    fn the_url_for_what_a_remote_is_used_for_says_where_it_is() {
+        let (base, fork) = ("https://a.test/them/proj.git", "https://a.test/me/fork.git");
+        let this = |s: &str| RemoteOn::This(Some(slug(s)));
+        let at = instance("a.test b.test", "a.test");
+        for (fetch, push, fetches, pushes) in [
+            (Some(base), Some(fork), this("them/proj"), this("me/fork")),
+            (Some("/srv/cache.git"), Some(base), this("them/proj"), this("them/proj")),
+            (Some(base), Some("git@work:them/proj.git"), this("them/proj"), this("them/proj")),
+            (
+                Some(base),
+                Some("git@work:me/fork.git"),
+                this("them/proj"),
+                RemoteOn::Unsaid(Some(slug("me/fork"))),
+            ),
+            (
+                Some(base),
+                Some("https://b.test/me/fork.git"),
+                this("them/proj"),
+                RemoteOn::Another("b.test".into()),
+            ),
+            (Some(base), None, this("them/proj"), this("them/proj")),
+        ] {
+            let url = |url: Option<&str>| url.map(str::to_owned);
+            let remote = Remote { name: "origin".into(), fetch: url(fetch), push: url(push) };
+            assert_eq!(at.remote_on_for(&remote, Way::Fetch), fetches, "{fetch:?} {push:?}");
+            assert_eq!(at.remote_on_for(&remote, Way::Push), pushes, "{fetch:?} {push:?}");
         }
     }
 
