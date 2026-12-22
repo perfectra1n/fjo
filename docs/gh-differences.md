@@ -23,6 +23,7 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | editor | `GH_EDITOR` → config → `GIT_EDITOR` → `VISUAL` → `EDITOR` → `nano` | `FJO_EDITOR` → config → `GIT_EDITOR` → `core.editor` → `VISUAL` → `EDITOR` → `vi` | git's own order after fjo's settings; see 10 below |
 | `--paginate` | `gh api` only | every list too | One way to say "all of it"; see 11 below |
 | `--web` in a pipe | opens a browser | prints the URL | A script has no browser; see 11 below |
+| updating what exists | `label create --force` | `--update-existing` | `--force` is a global flag; see 12 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
@@ -189,3 +190,10 @@ And several groups have no GitHub counterpart to copy from, so their shape is `f
 In `gh`, `--paginate` belongs to `gh api`, and a list is read in full by giving `-L` a number large enough. In `fjo` it is a global flag: `fjo issue list --paginate` reads to the last page, as `fjo api --paginate` does.
 
 `--web` opens a browser when stdout is a terminal. When it is not, there is nobody to look at one, so `fjo pr view 42 --web | cat` prints the address instead, and `--output FILE` writes it to the file. `gh` opens the browser either way.
+
+## 12. Labels: files, several at once, and no silent duplicates
+
+- **`fjo label export` and `fjo label import FILE`** write and read a label file, one label per line: `#rrggbb name ; description ; exclusive,archived`. Its first two fields are the plain-text format of Forgejo's own label templates and of `tea labels create --file`, so their files import here, and an export of labels with neither flag is a file they read. The flags field and `#` comments come from Gitea's CLI (`gt label import`); Forgejo and `tea` would read a flags field as part of the description. `gh` has `gh label clone` only. Every row is checked before the first label is written, and an error names the line, as does a name given twice. Importing the same file again changes nothing; `--update-existing` updates the labels that are there, in the fields each row sets.
+- **`--update-existing`** updates instead of leaving alone or refusing, on `label create`, `label import` and `label clone` (which called it `--overwrite`, still accepted). Without it, `label create` refuses a name the scope already has, ignoring case. Forgejo would accept the duplicate, and `fjo` addresses labels by name. `gh label create --force` updates in the same way; `--force` is a global flag in `fjo`.
+- **`fjo label list -S/--search TEXT --sort created|name --order asc|desc -w`** filter and sort after reading every label, because Forgejo's label routes have no search and cannot sort by creation. `gh label list` has the same flags.
+- **`fjo label delete a b`** takes several labels. All of them are looked up before the first is deleted.

@@ -92,6 +92,8 @@ pub const SCHEMA: &[(&str, FieldTable)] = &[
     ("label create", FieldTable::Model(f::FIELDS_LABEL)),
     ("label delete", FieldTable::Model(f::FIELDS_LABEL)),
     ("label edit", FieldTable::Model(f::FIELDS_LABEL)),
+    ("label export", FieldTable::Model(f::FIELDS_LABEL)),
+    ("label import", FieldTable::Model(f::FIELDS_LABEL)),
     ("label list", FieldTable::Model(f::FIELDS_LABEL)),
     ("milestone close", FieldTable::Model(f::FIELDS_MILESTONE)),
     ("milestone create", FieldTable::Model(f::FIELDS_MILESTONE)),
