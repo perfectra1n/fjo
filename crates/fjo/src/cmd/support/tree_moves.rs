@@ -97,7 +97,7 @@ pub enum Forwarded {
 /// left behind, a failing hook) is neither: git's own failure is returned as it came.
 pub fn fast_forward_to(git: &dyn GitCtx, branch: &str, target: &str) -> Result<Forwarded> {
     let to = Rev::new(target)?;
-    let argv = ["merge", "--ff-only", "--no-overwrite-ignore", to.as_str()];
+    let argv = forgejo_core::context::git::fast_forward_to(&to);
     let out = git.try_run(&argv)?;
     if out.ok {
         return Ok(Forwarded::Done);
@@ -258,6 +258,39 @@ mod tests {
             .with_status(" M a\n")
             .with_diverged_branch();
         assert_eq!(fast_forward_to(&dirty, "main", "tip").unwrap(), Forwarded::Uncommitted);
+    }
+
+    /// Bug this prevents: `merge.autoStash` and `mergeOptions` counting for a fast-forward of fjo's: a
+    /// stash whose changes came back as conflicts, or a squash that left the branch where it was
+    /// and was reported as done.
+    #[test]
+    fn a_fast_forward_takes_no_option_from_the_users_merges() {
+        use crate::cmd::support::testing::git_in;
+        use forgejo_core::context::git::GitCli;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |args: &[&str]| git_in(dir.path(), args);
+        let write = |text: &str| std::fs::write(dir.path().join("a"), text).unwrap();
+        at(&["init", "-q", "-b", "main"]);
+        write("1\n");
+        at(&["add", "."]);
+        at(&["commit", "-qm", "one"]);
+        at(&["checkout", "-q", "-b", "next"]);
+        write("2\n");
+        at(&["commit", "-qam", "two"]);
+        let tip = at(&["rev-parse", "HEAD"]);
+        at(&["checkout", "-q", "main"]);
+        at(&["config", "merge.autoStash", "true"]);
+        let git = GitCli::in_dir(dir.path());
+
+        write("mine\n");
+        assert_eq!(fast_forward_to(&git, "main", &tip).unwrap(), Forwarded::Uncommitted);
+        assert_eq!(std::fs::read_to_string(dir.path().join("a")).unwrap(), "mine\n");
+        assert_eq!(at(&["stash", "list"]), "");
+
+        write("1\n");
+        at(&["config", "branch.main.mergeOptions", "--squash --no-ff --autostash"]);
+        assert_eq!(fast_forward_to(&git, "main", &tip).unwrap(), Forwarded::Done);
+        assert_eq!(at(&["rev-parse", "main"]), tip);
     }
 
     /// Files git would remove are said as removed, not as overwritten.

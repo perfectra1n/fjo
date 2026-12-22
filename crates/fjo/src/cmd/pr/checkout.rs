@@ -995,7 +995,12 @@ mod tests {
         update_branch(&git, "origin", &pr("feature", None, 0), &branch("feature"), false, AGAIN)
             .unwrap();
         let lines = git.command_lines().join("\n");
-        assert!(lines.contains("merge --ff-only --no-overwrite-ignore fresh^{commit}"), "{lines}");
+        assert!(
+            lines.contains(
+                "merge --ff-only --no-squash --no-autostash --no-overwrite-ignore fresh^{commit}"
+            ),
+            "{lines}"
+        );
         assert!(!lines.contains(":feature"), "no refspec into the checked-out branch: {lines}");
     }
 
@@ -1037,7 +1042,12 @@ mod tests {
         update_branch(&git, "origin", &pr("feature", None, 0), &branch("feature"), false, AGAIN)
             .unwrap();
         let lines = git.command_lines().join("\n");
-        assert!(lines.contains("merge --ff-only --no-overwrite-ignore fresh^{commit}"), "{lines}");
+        assert!(
+            lines.contains(
+                "merge --ff-only --no-squash --no-autostash --no-overwrite-ignore fresh^{commit}"
+            ),
+            "{lines}"
+        );
 
         let refused = current_feature().with_status(" M f.txt\n").with_diverged_branch();
         let e = update_branch(
@@ -1107,11 +1117,9 @@ mod tests {
         let git = current_feature().with_status("?? scratch.txt\n");
         update_branch(&git, "origin", &pr("feature", None, 0), &branch("feature"), false, AGAIN)
             .unwrap();
-        assert!(
-            git.command_lines()
-                .join("\n")
-                .contains("merge --ff-only --no-overwrite-ignore fresh^{commit}")
-        );
+        assert!(git.command_lines().join("\n").contains(
+            "merge --ff-only --no-squash --no-autostash --no-overwrite-ignore fresh^{commit}"
+        ));
         let git = diverged_feature().with_status("?? scratch.txt\n");
         let e =
             update_branch(&git, "origin", &pr("feature", None, 0), &branch("feature"), true, AGAIN)
@@ -1129,7 +1137,12 @@ mod tests {
         update_branch(&git, "origin", &pr("feature", None, 0), &branch("feature"), true, AGAIN)
             .unwrap();
         let lines = git.command_lines().join("\n");
-        assert!(lines.contains("merge --ff-only --no-overwrite-ignore fresh^{commit}"), "{lines}");
+        assert!(
+            lines.contains(
+                "merge --ff-only --no-squash --no-autostash --no-overwrite-ignore fresh^{commit}"
+            ),
+            "{lines}"
+        );
         assert!(!lines.contains("-B feature"), "{lines}");
     }
 

@@ -576,7 +576,8 @@ fn every_command_line_holds_only_the_options_of_its_own() {
     let git = FakeGit::repo();
     let (name, at) = (branch("fix/-f"), rev("main"));
     let own = ["--no-overwrite-ignore", "--detach", "--no-track", "--ff-only", "--force", "--"];
-    let own = [&own[..], &["-b", "-B", "-D", "-d", "-u", "-o"]].concat();
+    let own =
+        [&own[..], &["-b", "-B", "-D", "-d", "-u", "-o", "--no-squash", "--no-autostash"]].concat();
     git.checkout(&Checkout::Branch(name.clone())).unwrap();
     git.checkout(&Checkout::Detach(name.rev())).unwrap();
     let new = Checkout::new_branch(name.clone()).from_point(at.clone());

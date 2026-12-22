@@ -457,9 +457,9 @@ pub trait GitCtx {
         self.succeeds(&["branch", if force { "-D" } else { "-d" }, name.as_str()])
     }
 
-    /// `git merge --ff-only <target>`, reporting "it would not fast-forward" as `false`.
+    /// [`fast_forward_to`], reporting "it would not fast-forward" as `false`.
     fn merge_ff_only(&self, target: &Rev) -> Result<bool> {
-        let args = ["merge", "--ff-only", "--no-overwrite-ignore", target.as_str()];
+        let args = fast_forward_to(target);
         let out = self.try_run(&args)?;
         // Untracked or ignored files in the way, or that the move would remove, are not a
         // divergence: the caller says which.
@@ -568,6 +568,17 @@ pub trait GitCtx {
         }
         Ok(out)
     }
+}
+
+/// `git merge --ff-only <target>`, for a branch that is to be moved and nothing else.
+///
+/// The user's `merge.autoStash` and `branch.<name>.mergeOptions` count here too, and three things
+/// they can ask for are taken back. A stash made around the merge is applied to the files as they
+/// then are, which can leave them in conflict. `--squash` moves no branch and succeeds. And
+/// `--no-overwrite-ignore` keeps an ignored file that the target tracks.
+pub fn fast_forward_to(target: &Rev) -> [&str; 6] {
+    let target = target.as_str();
+    ["merge", "--ff-only", "--no-squash", "--no-autostash", "--no-overwrite-ignore", target]
 }
 
 /// The commits of [`GitCtx::log_messages`]' output, one per NUL-ended record, empty ones kept:

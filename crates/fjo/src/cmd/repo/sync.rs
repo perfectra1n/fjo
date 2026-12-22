@@ -390,7 +390,12 @@ mod tests {
         );
         let lines = git.command_lines().join("\n");
         assert!(lines.contains("ls-remote upstream refs/heads/main"), "{lines}");
-        assert!(lines.contains(&format!("merge --ff-only --no-overwrite-ignore {tip}")), "{lines}");
+        assert!(
+            lines.contains(&format!(
+                "merge --ff-only --no-squash --no-autostash --no-overwrite-ignore {tip}"
+            )),
+            "{lines}"
+        );
         assert!(!lines.contains("upstream/main"), "{lines}");
 
         let git = FakeGit::repo()
@@ -432,8 +437,11 @@ mod tests {
             "Fast-forwarded main to upstream/main"
         );
         let lines = git.command_lines().join("\n");
-        assert!(lines.contains("merge --ff-only --no-overwrite-ignore tip"), "{lines}");
-        assert!(!lines.contains("checkout") && !lines.contains("stash"), "{lines}");
+        assert!(
+            lines.contains("merge --ff-only --no-squash --no-autostash --no-overwrite-ignore tip"),
+            "{lines}"
+        );
+        assert!(!lines.contains("checkout") && !lines.contains("\nstash"), "{lines}");
 
         // Edits git refuses to overwrite: named as such, not as a divergence.
         let git = behind().with_diverged_branch();

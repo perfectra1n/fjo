@@ -427,7 +427,7 @@ impl GitCtx for FakeGit {
                     .pop_front()
                     .unwrap_or_else(GitOutput::success));
             }
-            ["merge", "--ff-only", "--no-overwrite-ignore", _] => {
+            ["merge", "--ff-only", "--no-squash", "--no-autostash", "--no-overwrite-ignore", _] => {
                 if !self.in_the_way.is_empty() || !self.removed_in_the_way.is_empty() {
                     return Ok(self.refused("merge"));
                 }
