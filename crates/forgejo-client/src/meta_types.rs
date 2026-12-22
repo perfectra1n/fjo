@@ -179,6 +179,24 @@ pub struct OpMeta {
     pub deprecated: Option<&'static str>,
 }
 
+/// Whether an operation of `ops` that `method` and `path` (below the API's root, without a query)
+/// ask for answers with a credential.
+pub fn answers_secret(ops: &[OpMeta], method: &str, path: &str) -> bool {
+    // What the server routes by: decoded, and without the slashes that are more than one.
+    let decoded =
+        |s| forgejo_core::http::encode::decode_query(s).unwrap_or(std::borrow::Cow::Borrowed(s));
+    let asked: Vec<_> = path.split('/').filter(|s| !s.is_empty()).map(decoded).collect();
+    let is_it = |op: &OpMeta| {
+        let route: Vec<&str> = op.path.split('/').filter(|s| !s.is_empty()).collect();
+        route.len() == asked.len()
+            && route
+                .iter()
+                .zip(&asked)
+                .all(|(r, a)| r.starts_with('{') || r.eq_ignore_ascii_case(a))
+    };
+    ops.iter().any(|op| op.answers_secret && op.method == method && is_it(op))
+}
+
 impl OpMeta {
     pub fn path_params(&self) -> impl Iterator<Item = &'static ParamMeta> {
         self.params.iter().filter(|p| p.location == In::Path)

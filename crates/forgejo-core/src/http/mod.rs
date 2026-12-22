@@ -368,7 +368,7 @@ impl Request {
     }
 
     /// What an error may quote of the answer to this request.
-    fn quote(&self, body: &[u8]) -> String {
+    pub fn quote(&self, body: &[u8]) -> String {
         if self.answers_secret && !body.is_empty() {
             return classify::WITHHELD.to_owned();
         }

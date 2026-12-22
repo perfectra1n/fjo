@@ -392,6 +392,9 @@ fn as_message(v: &serde_json::Value) -> Option<String> {
 /// What an error says for the body of an answer that can hold a credential.
 pub const WITHHELD: &str = "(not shown: this answer can hold a credential)";
 
+/// The whole answer of a router that has no such route: Go's own words.
+const NO_ROUTE: &str = "404 page not found";
+
 /// The start of a body, for an error that quotes it. Its URLs lose their credentials, and its
 /// fields named for a secret their values, before it is cut: in half a userinfo nothing says that
 /// it is one.
@@ -408,7 +411,7 @@ pub fn excerpt(body: &str) -> String {
 /// Classify a non-2xx response.
 pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx) -> ErrorKind {
     let mut sb = parse_body(headers, body);
-    if ctx.answers_secret && !sb.raw.is_empty() {
+    if ctx.answers_secret && !sb.raw.is_empty() && sb.raw != NO_ROUTE {
         sb.raw = WITHHELD.to_owned();
     }
     let msg = sb.best_message();
@@ -642,7 +645,7 @@ fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
     // different — which is why it must not be reported as a missing resource. The API router says
     // the same of a route it does not have, an optional feature's among them, in Go's own words
     // and in plain text; Forgejo's handlers answer in JSON, or with nothing.
-    if sb.is_html || sb.raw == "404 page not found" {
+    if sb.is_html || sb.raw == NO_ROUTE {
         return ErrorKind::RouteNotFound {
             method: ctx.method.clone(),
             path: redact::url(path).into_owned(),
@@ -1543,8 +1546,11 @@ mod tests {
         let mut c = ctx();
         c.repo_probe = RepoProbe::Exists;
         let plain = headers(&[("content-type", "text/plain; charset=utf-8")]);
-        let kind = classify(404, &plain, b"404 page not found\n", &c);
-        assert!(matches!(kind, ErrorKind::RouteNotFound { .. }), "{kind:?}");
+        for answers_secret in [false, true] {
+            c.answers_secret = answers_secret;
+            let kind = classify(404, &plain, b"404 page not found\n", &c);
+            assert!(matches!(kind, ErrorKind::RouteNotFound { .. }), "{kind:?}");
+        }
     }
 
     /// Bug this prevents: only `{"message":…}` read as Forgejo's 404. It also answers with the
