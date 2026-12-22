@@ -31,6 +31,12 @@ Options:
       --email <EMAIL>
           Contact email
 
+      --repo-admins-change-team-access
+          Let repository admins add and remove teams' access to their repositories
+
+      --no-repo-admins-change-team-access
+          Only organization owners change teams' access to repositories
+
   -h, --help
           Print help (see a summary with '-h')
 

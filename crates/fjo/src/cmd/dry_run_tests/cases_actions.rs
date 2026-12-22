@@ -41,6 +41,17 @@ const RUNS_FOR_SHA: &str = r#"{"total_count":1,"workflow_runs":[{"id":6442,"inde
 
 const PACKAGE: &str = r#"{"id":3,"name":"mycrate","version":"1.0.0","type":"cargo"}"#;
 
+/// The versions of `o`'s cargo package `mycrate`: one, linked to `o/r`.
+const LINKED_VERSIONS: &str = r#"[{"id":3,"name":"mycrate","version":"1.0.0","type":"cargo","repository":{"full_name":"o/r","name":"r"}}]"#;
+
+/// The same package before any link.
+const UNLINKED_VERSIONS: &str =
+    r#"[{"id":3,"name":"mycrate","version":"1.0.0","type":"cargo","repository":null}]"#;
+
+/// A file `package upload` sends; a dry run reports its size and path and never reads it.
+const UPLOAD_FILE: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/src/cmd/dry_run_tests/fixtures/tool.bin");
+
 pub const CASES: &[Case] = &[
     // No value at all: a dry run does not ask for one, and previews it masked.
     Case { argv: &["secret", "set", "TOKEN", "-R", "o/r"], reads: &[], git: checkout },
@@ -130,6 +141,29 @@ pub const CASES: &[Case] = &[
             "/api/v1/packages/o",
             "[{\"id\":3,\"name\":\"mycrate\",\"version\":\"1.0.0\",\"type\":\"cargo\"}]",
         )],
+        git: no_checkout,
+    },
+    Case {
+        argv: &[
+            "package", "delete", "mycrate", "--all", "--owner", "o", "--type", "cargo", "--yes",
+        ],
+        reads: &[("/api/v1/packages/o", UNLINKED_VERSIONS)],
+        git: no_checkout,
+    },
+    Case {
+        argv: &["package", "link", "mycrate", "r", "--owner", "o", "--type", "cargo"],
+        reads: &[("/api/v1/packages/o", UNLINKED_VERSIONS)],
+        git: no_checkout,
+    },
+    Case {
+        argv: &["package", "unlink", "mycrate", "--owner", "o", "--type", "cargo"],
+        reads: &[("/api/v1/packages/o", LINKED_VERSIONS)],
+        git: no_checkout,
+    },
+    // The version does not exist yet: its file listing answers `[]`.
+    Case {
+        argv: &["package", "upload", "tool", "1.0", UPLOAD_FILE, "--owner", "o"],
+        reads: &[("/api/v1/packages/o/generic/tool/1.0/files", "[]")],
         git: no_checkout,
     },
 ];
