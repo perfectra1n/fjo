@@ -636,25 +636,7 @@ async fn apply_edit(cx: &mut Cx, rt: &mut Runtime, a: &EditArgs) -> Result<(Issu
         Rest::after(Steps::default(), cx.command("issue edit").operand(&number.to_string()));
     labels.write(cx.at()?, number, &mut rest).await?;
     let edit = Edit { args: a, patch: &patch };
-    let written = if patch.is_empty() {
-        shared::get_issue(cx, number).await.map_err(|e| (format!("read #{number} back"), e))
-    } else {
-        let sent = shared::patch_issue(cx, number, &patch).await;
-        sent.map_err(|e| (format!("make the other changes to #{number}"), e))
-    };
-    let mut issue = match written {
-        Ok(issue) => Some(issue),
-        // What is left does not need the answer.
-        Err((step, e)) if patch.is_empty() => {
-            let view = cx.command("issue view").operand(&number.to_string());
-            rest.failed_apart(&step, e, Some(view.into()))?;
-            None
-        }
-        Err((step, e)) => {
-            rest.failed(step, e, |cmd| edit.flags(cmd))?;
-            None
-        }
-    };
+    let mut issue = edit.send(cx, number, &mut rest).await?;
     if let Some(issue) = &mut issue {
         if !patch.is_empty() {
             support::interact::delivered();
@@ -718,6 +700,31 @@ struct Edit<'a> {
 }
 
 impl Edit<'_> {
+    /// Send the patch, or without one read the issue. `None` when that failed, as a step of
+    /// `rest` that the later ones do not wait for.
+    async fn send(&self, cx: &Cx, number: IssueIndex, rest: &mut Rest) -> Result<Option<Issue>> {
+        let patch = self.patch;
+        let written = if patch.is_empty() {
+            shared::get_issue(cx, number).await.map_err(|e| (format!("read #{number} back"), e))
+        } else {
+            let sent = shared::patch_issue(cx, number, patch).await;
+            sent.map_err(|e| (format!("make the other changes to #{number}"), e))
+        };
+        match written {
+            Ok(issue) => Ok(Some(issue)),
+            // What is left does not need the answer.
+            Err((step, e)) if patch.is_empty() => {
+                let view = cx.command("issue view").operand(&number.to_string());
+                rest.failed_apart(&step, e, Some(view.into()))?;
+                Ok(None)
+            }
+            Err((step, e)) => {
+                rest.failed(step, e, |cmd| self.flags(cmd))?;
+                Ok(None)
+            }
+        }
+    }
+
     /// `cmd`, an `edit`, with the flags that ask for it.
     fn flags(&self, mut cmd: Command) -> Command {
         let Self { args: a, patch } = *self;
