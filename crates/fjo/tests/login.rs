@@ -1151,6 +1151,9 @@ fn a_token_that_may_have_been_made_is_named_and_never_saved_empty() {
             assert!(!out.status.success() && out.stdout.is_empty(), "{said} {args:?}: {err}");
             let page = format!("{}/user/settings/applications", server.base);
             assert_eq!(err.contains("a token named ci may have been made"), may_be_there, "{err}");
+            assert!(!err.contains("may have arrived"), "said twice: {err}");
+            // Nothing is saved that a command could run with.
+            assert!(args[0] == "user" || !err.contains("fjo api"), "{err}");
             assert_eq!(err.contains(&page), may_be_there, "{err}");
             assert_eq!(err.contains("does not follow a redirect"), said == 303, "{err}");
             assert!(!dir.path().join("hosts.toml").exists(), "{said}");

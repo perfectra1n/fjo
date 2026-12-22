@@ -55,6 +55,7 @@ impl Error {
         let batch = ctx.batch.or_else(|| self.ctx.batch.take());
         let unsent = ctx.unsent || self.ctx.unsent;
         let logging_in = ctx.logging_in || self.ctx.logging_in;
+        let says_arrival = ctx.says_arrival || self.ctx.says_arrival;
         let retry_after = ctx.retry_after.or(self.ctx.retry_after);
         self.ctx = Box::new(RequestCtx {
             hint,
@@ -63,6 +64,7 @@ impl Error {
             batch,
             unsent,
             logging_in,
+            says_arrival,
             retry_after,
             ..ctx
         });
@@ -130,6 +132,14 @@ impl Error {
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.ctx.hint = Some(crate::http::redact::urls_in_text(&hint.into()).into_owned());
         self
+    }
+
+    /// [`Error::with_hint`] for a write that may have been carried out though it failed
+    /// ([`Error::may_have_arrived`]): `hint` says so, and what to look for and where, and stands in
+    /// for the general advice to check.
+    pub fn with_arrival(mut self, hint: impl Into<String>) -> Self {
+        self.ctx.says_arrival = true;
+        self.with_hint(hint)
     }
 
     /// Record the saved name of the instance the command ran against, unless one is already
@@ -553,6 +563,9 @@ pub struct RequestCtx {
     pub unsent: bool,
     /// Whether the command was `auth login`, from [`Error::while_logging_in`].
     pub logging_in: bool,
+    /// Whether the hint says that the write may have been carried out and how to find out, from
+    /// [`Error::with_arrival`], so that it is not said again in general words.
+    pub says_arrival: bool,
     /// How long the server asked to be left alone (`Retry-After`), on any status. Read by
     /// [`Error::retry_after`].
     pub retry_after: Option<Duration>,

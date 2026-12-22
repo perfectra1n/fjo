@@ -596,7 +596,7 @@ async fn explain(
             return e;
         }
         let view = support::command("repo view").operand(&target.to_string());
-        return e.with_hint(format!(
+        return e.with_arrival(format!(
             "Forgejo imports while the request waits, so the import may be running still, or be \
              done: look with `{view}` before importing again, which fails while {target} is there"
         ));

@@ -38,7 +38,7 @@ pub async fn create(
         if !e.may_have_arrived() {
             return e;
         }
-        e.with_hint(format!(
+        e.with_arrival(format!(
             "a token named {} may have been made all the same; if {login} has it at {}, delete it",
             body.name,
             client.settings_url()

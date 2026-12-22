@@ -411,7 +411,8 @@ pub fn remedy(err: &Error) -> Remedy {
 fn advised(err: &Error) -> Advice {
     let advice = advise(&err.kind, &err.ctx);
     // Only a POST does more the second time, and these two say it in words of their own.
-    let quiet = matches!(*err.kind, ErrorKind::Timeout { .. } | ErrorKind::Decode { .. });
+    let quiet = err.ctx.says_arrival
+        || matches!(*err.kind, ErrorKind::Timeout { .. } | ErrorKind::Decode { .. });
     match arrival(err, None) {
         Some(arrival) if !quiet && err.ctx.method.as_deref() == Some("POST") => {
             advice.todo(Line::note(format!("the request {arrival}.")))
@@ -960,6 +961,7 @@ fn api_command(ctx: &RequestCtx) -> Step {
         return Step::Prose("check the resource in the web interface".to_owned());
     };
     match read_back(ctx.method.as_deref(), rel) {
+        _ if ctx.logging_in => Step::Prose("check the account in the web interface".to_owned()),
         ReadBack::Path(rel) => Step::Api(api_words(ctx, &rel, None)),
         ReadBack::Unreadable => Step::Prose("check the resource the request acted on".to_owned()),
     }
@@ -1512,6 +1514,16 @@ fn here(ctx: &RequestCtx, fallback: Option<&str>, words: &str, repo: Option<&Rep
     here_command(ctx, fallback, words, repo).to_string()
 }
 
+/// The command that shows whether the instance answers. An `auth login` that failed left no login
+/// a `fjo` command could run with, so there it is not one.
+fn is_up(ctx: &RequestCtx, fallback: Option<&str>) -> String {
+    if ctx.logging_in {
+        let version = format!("{}/api/v1/version", web_base(ctx, fallback));
+        return format!("curl -sS {}", crate::dry_run::shell_word(&version));
+    }
+    here(ctx, fallback, "api version", None)
+}
+
 /// [`here`] kept in parts, for a remedy that adds a flag to it.
 fn here_command(
     ctx: &RequestCtx,
@@ -1926,7 +1938,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 },
             )
             .todo(Line::text("the request timed out during the phase shown above."))
-            .todo(Line::step(1, here(ctx, Some(host), "api version", None)).and_text("  (check server availability)"))
+            .todo(Line::step(1, is_up(ctx, Some(host))).and_text("  (check server availability)"))
             .todo(
                 Line::text(
                     "2. check the server status before retrying a long-running operation",
@@ -1958,7 +1970,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                  result before retrying a write.",
             ))
             .todo(
-                Line::step(1, here(ctx, Some(host), "api version", None))
+                Line::step(1, is_up(ctx, Some(host)))
                     .and_text("  (check server availability)"),
             )
             .todo(
@@ -2113,7 +2125,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                         "the server failed. Whether anything was changed is not known.",
                     ))
                     .todo(
-                        Line::step(1, here(ctx, None, "api version", None))
+                        Line::step(1, is_up(ctx, None))
                             .and_text("  (is the instance up?)"),
                     )
                     .todo(
@@ -2205,7 +2217,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "this instance answered nothing at its OAuth2 endpoints.",
             ))
             .todo(Line::step(1, sign_in(ctx, host)))
-            .todo(Line::step(2, here(ctx, Some(host), "api version", None)))
+            .todo(Line::step(2, is_up(ctx, Some(host))))
             .todo(Line::note(
                 "an administrator can switch the built-in OAuth applications off with [oauth2] DEFAULT_APPLICATIONS.",
             )),
@@ -2735,7 +2747,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 .hang(3),
             )
             .todo(
-                Line::step(2, here(ctx, None, "api version", None))
+                Line::step(2, is_up(ctx, None))
                     .and_text("  (check the instance answers without one)"),
             )
             .todo(Line::note(
@@ -2771,7 +2783,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                  follows a redirect only to the same path.",
             ))
             .todo(
-                Line::step(1, here(ctx, None, "api version", None))
+                Line::step(1, is_up(ctx, None))
                     .and_text("  (check the instance answers without one)"),
             )
             .todo(
@@ -2825,7 +2837,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "add the instance's CA certificate to your operating system's trust store, then \
                  drop --insecure-skip-tls-verify.",
             ))
-            .todo(Line::step(1, here(ctx, None, "api version", None)).and_text("  (check it connects without the flag)"))
+            .todo(Line::step(1, is_up(ctx, None)).and_text("  (check it connects without the flag)"))
             .todo(Line::note("fjo reads the operating system's trust store.")),
 
         // ------------------------------------------------------------------ git context
@@ -3352,7 +3364,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "the server denied this action. Check the message and your account permissions.",
             ))
-            .todo(Line::step(1, here(ctx, None, "api user --jq .login", None)).and_text("  (confirm who you are)"))
+            .todo(if ctx.logging_in {
+                Line::text("1. check what the account may do on this instance")
+            } else {
+                Line::step(1, here(ctx, None, "api user --jq .login", None))
+                    .and_text("  (confirm who you are)")
+            })
             .todo(
                 Line::text("2. ask for the access you need, or, as an instance admin, act as")
                     .hang(3),
@@ -3363,7 +3380,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("status", status.to_string())
             .fact("server says", quoted(server_message))
             .todo(Line::text("the server returned an error. Check its availability and logs."))
-            .todo(Line::step(1, here(ctx, None, "api version", None)).and_text("  (is the instance up?)"))
+            .todo(Line::step(1, is_up(ctx, None)).and_text("  (is the instance up?)"))
             .todo(
                 Line::text(
                     "2. if the error persists, ask the server administrator to check the logs",
@@ -3398,7 +3415,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             ))
             .todo(Line::step(1, api_command(ctx)).and_text("  (read what the server holds now)"))
             .todo(Line::text("2. report the error with the field path shown above"))
-            .todo(Line::note("a write may have succeeded before response decoding failed. Check before retrying.")),
+            .todos((!ctx.says_arrival).then(|| {
+                Line::note("a write may have succeeded before response decoding failed. Check before retrying.")
+            })),
 
         // No `problem` fact: the message is already the headline, and repeating it verbatim two
         // lines later reads like a bug. And no "that is not a shape fjo accepts" either — it is
@@ -3995,6 +4014,7 @@ mod tests {
             batch: None,
             unsent: false,
             logging_in: false,
+            says_arrival: false,
             retry_after: None,
             route: crate::error::Route::Api,
         }
