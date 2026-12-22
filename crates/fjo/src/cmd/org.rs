@@ -428,6 +428,16 @@ async fn member_remove(rt: &Runtime, api: &Api, args: &MemberRemoveArgs) -> Resu
             args.org
         )),
     )?;
+    // Forgejo answers 204 for somebody who is not a member, too.
+    if let Err(e) = api.org().is_member(&args.org, &user).await {
+        let named = async || {
+            api.org().get(&args.org).await?;
+            api.user().get(&user).await.map(drop)
+        };
+        support::absent(e, named).await?;
+        support::warn(&format!("{user} is not in {}; nothing to remove", args.org));
+        return Ok(());
+    }
     api.org().delete_member(&args.org, &user).await?;
     support::note(rt.term(), &format!("removed {user} from {}", args.org));
     Ok(())
@@ -688,6 +698,25 @@ mod tests {
         assert!(e.to_string().contains("ada is not a member of acme"), "{e}");
     }
 
+    /// Bug this prevents: `removed ada from acme` for somebody who was not in it, or who does not
+    /// exist, or of an organization that does not: Forgejo answers 204 to the first.
+    #[test]
+    fn only_a_member_is_removed() {
+        use crate::cmd::support::testing as t;
+        let gone = || Canned::json(404, r#"{"message":"Not Found"}"#);
+        let there = || Canned::json(200, "{}");
+        for (org, user, code) in [(there(), there(), 0), (there(), gone(), 5), (gone(), there(), 5)]
+        {
+            let fake = t::on(t::transport(), "GET", "/api/v1/orgs/acme/members/ada", gone());
+            let fake = t::on(fake, "GET", "/api/v1/orgs/acme", org);
+            let fake = Arc::new(t::on(fake, "GET", "/api/v1/users/ada", user));
+            let argv = ["org", "member", "remove", "acme", "ada", "--yes"];
+            let (result, _) = t::run_captured(&argv, Arc::clone(&fake), t::checkout);
+            assert_eq!(result.map_or_else(|e| e.exit_code(), |()| 0), code);
+            assert!(fake.calls().iter().all(|c| c.method == "GET"), "{:?}", fake.calls());
+        }
+    }
+
     #[test]
     fn create_sends_the_team_access_flag() {
         use crate::cmd::support::testing as t;
@@ -810,6 +839,7 @@ mod output_contract {
         let fake = t::on(fake, "DELETE", "/api/v1/orgs/acme", t::empty());
         let fake = t::on(fake, "GET", "/api/v1/orgs/acme/members", t::one_page(MEMBERS));
         let fake = t::on(fake, "GET", "/api/v1/orgs/acme/public_members", t::one_page("[]"));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/members/ada", t::empty());
         let fake = t::on(fake, "DELETE", "/api/v1/orgs/acme/members/ada", t::empty());
 
         let runs: [&[&str]; 18] = [

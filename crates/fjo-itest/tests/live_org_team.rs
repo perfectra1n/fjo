@@ -517,6 +517,10 @@ fn org_member_add_puts_the_user_in_the_named_team_and_remove_takes_them_out() {
     let (code, body) =
         inst.api("GET", &format!("orgs/{}/members/{}", org.name(), member.name), None);
     assert_eq!(code, 404, "the member was reported removed but is still there: {body}");
+    // Forgejo answers 204 to a second removal as well.
+    inst.fjo(["org", "member", "remove", org.name(), member.name.as_str(), "--yes"])
+        .assert_ok("fjo org member remove of somebody who is not in it")
+        .assert_says("nothing to remove");
 }
 
 // ------------------------------------------------------------------------------------ teams
@@ -808,6 +812,9 @@ fn team_membership_appears_on_the_member_routes_and_goes_away_on_removal() {
         .assert_ok("fjo team member remove");
     let (code, body) = inst.api("GET", &format!("teams/{id}/members/{}", member.name), None);
     assert_eq!(code, 404, "the member was reported removed but is still in the team: {body}");
+    let remove = |user: &str| inst.fjo(["team", "member", "remove", org.name(), "Dev", user]);
+    remove(&member.name).assert_ok("removing them again").assert_says("nothing to remove");
+    remove("nobody-by-this-name").assert_code(5, "removing a user who does not exist");
 }
 
 // ---------------------------------------------------------------------- team repositories
@@ -910,6 +917,20 @@ fn a_team_reaches_only_the_repositories_it_has_been_given() {
         .assert_ok("fjo team repo remove");
     let (code, body) = inst.api("GET", &format!("teams/{id}/repos/{}/{granted}", org.name()), None);
     assert_eq!(code, 404, "the team still reaches the repository it lost: {body}");
+    let remove = |repo: &str| inst.fjo(["team", "repo", "remove", org.name(), "Dev", repo]);
+    remove(&granted).assert_ok("removing it again").assert_says("nothing to remove");
+    remove("no-such-repository").assert_code(5, "removing a repository that does not exist");
+
+    // A team with every repository cannot lose one, and ending that takes none away.
+    let edit = |flag: &str| inst.fjo(["team", "edit", org.name(), "Dev", flag]);
+    edit("--all-repositories").assert_ok("fjo team edit --all-repositories");
+    remove(&granted)
+        .assert_code(2, "fjo team repo remove from a team with every repository")
+        .assert_says("--no-all-repositories");
+    edit("--no-all-repositories").assert_ok("fjo team edit --no-all-repositories");
+    let (code, body) = inst.api("GET", &format!("teams/{id}/repos/{}/{granted}", org.name()), None);
+    assert_eq!(code, 200, "ending the setting took a repository away: {body}");
+    remove(&granted).assert_ok("fjo team repo remove, once the setting is off");
 
     // Creating those two repositories is an organization activity, so the feed gets something in
     // it — which is the only way to tell a feed route that works from one that always answers

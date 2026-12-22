@@ -40,6 +40,13 @@
 //! finds it by name (so renaming it leaves the organization with no owners team), and it always
 //! reaches every repository. So `edit` of anything but its description, `delete`, and
 //! `repo remove` on it are refused before anything is changed.
+//!
+//! # A removal that has nothing to remove
+//!
+//! Forgejo answers 204 to `DELETE` of a member or a repository the team does not have. Each is
+//! looked up first, so "removed" is only said of what was there. A team with every repository of
+//! the organization cannot lose one: it is refused, since the way out is `--no-all-repositories`,
+//! which itself takes none of them away.
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
@@ -618,6 +625,11 @@ async fn member_change(rt: &Runtime, api: &Api, args: &MemberArgs, add: bool) ->
         api.org().add_team_member(team.id.get(), &user).await?;
         support::note(rt.term(), &format!("added {user} to {}", team.name));
     } else {
+        if let Err(e) = api.org().list_team_member(team.id.get(), &user).await {
+            support::absent(e, async || api.user().get(&user).await.map(drop)).await?;
+            support::warn(&format!("{user} is not in {}; nothing to remove", team.name));
+            return Ok(());
+        }
         api.org().remove_team_member(team.id.get(), &user).await?;
         support::note(rt.term(), &format!("removed {user} from {}", team.name));
     }
@@ -673,6 +685,26 @@ async fn repo_change(
         api.org().add_team_repository(team.id.get(), &owner, &name).await?;
         support::note(rt.term(), &format!("gave {} access to {}/{}", team.name, owner, name));
     } else {
+        if team.includes_all_repositories {
+            return Err(support::usage(format!(
+                "{} has every repository of {owner}, so {name} cannot be taken from it; end that \
+                 with `{}`, then remove the repositories it is not to reach",
+                team.name,
+                reach
+                    .command("team edit")
+                    .operand(&args.org)
+                    .operand(&team.name)
+                    .flag("--no-all-repositories"),
+            )));
+        }
+        if let Err(e) = api.org().list_team_repo(team.id.get(), &owner, &name).await {
+            support::absent(e, async || api.repo().get(&owner, &name).await.map(drop)).await?;
+            support::warn(&format!(
+                "{} has no access to {owner}/{name}; nothing to remove",
+                team.name
+            ));
+            return Ok(());
+        }
         api.org().remove_team_repository(team.id.get(), &owner, &name).await?;
         support::note(rt.term(), &format!("removed {}'s access to {}/{}", team.name, owner, name));
     }
@@ -1155,6 +1187,62 @@ mod tests {
             testing::checkout,
         );
         result.unwrap();
+    }
+
+    /// Bug this prevents: `removed ada from Dev`, exit 0, for somebody who was never in it, and
+    /// the same for a repository: Forgejo answers 204 to both.
+    #[test]
+    fn only_what_a_team_has_is_removed_and_a_typo_is_not_found() {
+        const TEAM: &str = r#"[{"id":7,"name":"Dev","permission":"write"}]"#;
+        let member = ["team", "member", "remove", "acme", "Dev", "ada"];
+        let repo = ["team", "repo", "remove", "acme", "Dev", "anvil"];
+        for (argv, held, itself) in [
+            (member, "/api/v1/teams/7/members/ada", "/api/v1/users/ada"),
+            (repo, "/api/v1/teams/7/repos/acme/anvil", "/api/v1/repos/acme/anvil"),
+        ] {
+            let run = |has: bool, exists: bool| {
+                let answer = |yes| match yes {
+                    true => Canned::json(200, "{}"),
+                    false => Canned::json(404, r#"{"message":"Not Found"}"#),
+                };
+                let page = testing::one_page(TEAM);
+                let fake =
+                    testing::on(testing::transport(), "GET", "/api/v1/orgs/acme/teams", page);
+                let fake = testing::on(fake, "GET", held, answer(has));
+                let fake = testing::on(fake, "GET", itself, answer(exists));
+                let fake = Arc::new(testing::on(fake, "DELETE", held, Canned::new(204)));
+                let (result, _) =
+                    testing::run_captured(&argv, Arc::clone(&fake), testing::checkout);
+                (result, testing::calls(&fake, "DELETE", held).len())
+            };
+            let (result, sent) = run(true, true);
+            result.unwrap();
+            assert_eq!(sent, 1, "{argv:?}");
+            let (result, sent) = run(false, true);
+            result.unwrap();
+            assert_eq!(sent, 0, "{argv:?}: a removal of nothing was sent");
+            let (result, sent) = run(false, false);
+            assert_eq!(result.unwrap_err().exit_code(), 5, "{argv:?}");
+            assert_eq!(sent, 0, "{argv:?}");
+        }
+    }
+
+    /// Bug this prevents: `team repo remove` reporting a repository taken from a team that has
+    /// every one, by a setting the removal does not touch.
+    #[test]
+    fn a_team_with_every_repository_cannot_lose_one() {
+        const ALL: &str =
+            r#"[{"id":7,"name":"Dev","permission":"write","includes_all_repositories":true}]"#;
+        let page = testing::one_page(ALL);
+        let fake =
+            Arc::new(testing::on(testing::transport(), "GET", "/api/v1/orgs/acme/teams", page));
+        let argv = ["team", "repo", "remove", "acme", "Dev", "anvil"];
+        let (result, _) = testing::run_captured(&argv, Arc::clone(&fake), testing::checkout);
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("`fjo team edit acme Dev"), "{e}");
+        assert!(e.to_string().contains("--no-all-repositories`"), "{e}");
+        assert!(fake.calls().iter().all(|c| c.method == "GET"), "{:?}", fake.calls());
     }
 
     /// `team repo add` completes a bare name with the organization, and refuses a name from a

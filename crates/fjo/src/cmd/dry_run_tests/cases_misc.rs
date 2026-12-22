@@ -155,7 +155,11 @@ pub const CASES: &[Case] = &[
         reads: &[("/api/v1/user", ME)],
         git: no_checkout,
     },
-    Case { argv: &["org", "member", "remove", "acme", "u", "--yes"], reads: &[], git: no_checkout },
+    Case {
+        argv: &["org", "member", "remove", "acme", "u", "--yes"],
+        reads: &[("/api/v1/orgs/acme/members/u", "")],
+        git: no_checkout,
+    },
     // team
     Case {
         argv: &["team", "create", "acme", "devs", "--unit", "code=read"],
@@ -179,7 +183,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         argv: &["team", "member", "remove", "acme", "devs", "u"],
-        reads: &[("/api/v1/orgs/acme/teams", TEAM)],
+        reads: &[("/api/v1/orgs/acme/teams", TEAM), ("/api/v1/teams/7/members/u", USER)],
         git: no_checkout,
     },
     Case {
@@ -189,7 +193,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         argv: &["team", "repo", "remove", "acme", "devs", "r"],
-        reads: &[("/api/v1/orgs/acme/teams", TEAM)],
+        reads: &[("/api/v1/orgs/acme/teams", TEAM), ("/api/v1/teams/7/repos/acme/r", "{}")],
         git: no_checkout,
     },
     // user
