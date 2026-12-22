@@ -583,14 +583,27 @@ pub async fn add_labels(cx: &Cx, index: IssueIndex, ids: &[LabelId]) -> Result<V
     cx.api.client().json(Request::post(path).json_body(&body)?).await
 }
 
-/// Take `label` off the issue or pull request.
+/// Take `label` off the issue or pull request that carries `attached`.
 ///
 /// Forgejo's `DELETE …/labels/{identifier}` reads the identifier as a repository label's name,
-/// then an organization label's name, then a repository label's id. So the id is exact for a
-/// repository's label (two may share a name), and an organization's label is reached only by name.
-pub async fn detach_label(cx: &Cx, index: IssueIndex, label: &Label) -> Result<()> {
-    let identifier =
-        if label.url.contains("/api/v1/orgs/") { label.name.clone() } else { label.id.to_string() };
+/// then an organization label's name, and only then as a repository label's id. So the name is
+/// what is sent: the id of `bug` may be the name of another label. The id is for a repository's
+/// label whose name another attached one shares, which the name does not tell apart, and only
+/// while no attached label is named that number.
+pub async fn detach_label(
+    cx: &Cx,
+    index: IssueIndex,
+    label: &Label,
+    attached: &[Label],
+) -> Result<()> {
+    let id = label.id.to_string();
+    let shared = attached
+        .iter()
+        .any(|l| l.id != label.id && forgejo_core::types::same_name_ci(&l.name, &label.name));
+    let by_id = shared
+        && !label.url.contains("/api/v1/orgs/")
+        && !attached.iter().any(|l| forgejo_core::types::same_name_ci(&l.name, &id));
+    let identifier = if by_id { id } else { label.name.clone() };
     let body = forgejo_model::DeleteLabelsOption::default();
     cx.api.issue().remove_label(cx.owner()?, cx.name()?, index.get(), &identifier, &body).await
 }

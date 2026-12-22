@@ -663,7 +663,7 @@ async fn apply_edit(cx: &Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
             shared::add_labels(cx, a.target.number, &change.add).await?;
         }
         for label in attached.iter().filter(|l| change.remove.contains(&l.id)) {
-            shared::detach_label(cx, a.target.number, label).await?;
+            shared::detach_label(cx, a.target.number, label, &attached).await?;
         }
         detached = change.remove;
     }
@@ -1131,14 +1131,15 @@ mod tests {
 
     /// Bug this prevents: `--remove-label` resolving the name against the repository's labels,
     /// which refused a name two labels share and could pick a label the issue does not carry.
-    /// It takes off the attached label of that name, by its id, without listing any labels.
+    /// It takes off the attached label of that name, as the issue spells it, without listing any
+    /// labels.
     #[tokio::test]
-    async fn remove_label_takes_off_the_attached_label_by_its_id() {
+    async fn remove_label_takes_off_the_attached_label() {
         let fake = Arc::new(
             FakeTransport::new()
                 .on(
                     method!("DELETE"),
-                    "/api/v1/repos/perf3ct/fjo/issues/42/labels/4",
+                    "/api/v1/repos/perf3ct/fjo/issues/42/labels/bug",
                     Canned::new(204),
                 )
                 .on_sequence(
@@ -1154,13 +1155,70 @@ mod tests {
         edit(&cx, &args).await.unwrap();
 
         let deletes =
-            fake.calls_to(&method!("DELETE"), "/api/v1/repos/perf3ct/fjo/issues/42/labels/4");
+            fake.calls_to(&method!("DELETE"), "/api/v1/repos/perf3ct/fjo/issues/42/labels/bug");
         assert_eq!(deletes.len(), 1, "{:?}", fake.calls());
         assert!(
             fake.calls().iter().all(|c| !c.path.ends_with("/fjo/labels")),
             "no label listing: {:?}",
             fake.calls()
         );
+    }
+
+    /// Bug this prevents: removing `bug`, whose id is 3, taking off the label *named* `3`.
+    /// Forgejo reads what it is given as a name first, so the server here does too.
+    #[tokio::test]
+    async fn remove_label_takes_off_no_other_label() {
+        type Attached = &'static [(i64, &'static str)];
+        // What the issue carries, what is removed, and the ids left on it.
+        let cases: &[(Attached, &str, &[i64])] = &[
+            (&[(3, "bug"), (9, "3")], "bug", &[9]),
+            (&[(3, "bug"), (9, "3")], "3", &[3]),
+            // Two of one name: each is told apart by its id.
+            (&[(3, "bug"), (4, "bug"), (9, "7")], "bug", &[9]),
+        ];
+        for (attached, name, left) in cases {
+            let labels = Arc::new(Mutex::new(attached.to_vec()));
+            let issue = {
+                let labels = Arc::clone(&labels);
+                move |_: &forgejo_core::http::transport::RecordedCall| {
+                    let mut issue: serde_json::Value = serde_json::from_str(&issue_42()).unwrap();
+                    let of = |(id, name): &(i64, &str)| {
+                        let url = format!("https://git.example.org/api/v1/repos/o/r/labels/{id}");
+                        serde_json::json!({ "id": id, "name": name, "url": url })
+                    };
+                    issue["labels"] = labels.lock().unwrap().iter().map(of).collect();
+                    Canned::json(200, issue.to_string())
+                }
+            };
+            let mut fake = FakeTransport::new().on_fn(
+                method!("GET"),
+                "/api/v1/repos/perf3ct/fjo/issues/42",
+                issue,
+            );
+            for identifier in ["bug", "3", "4"] {
+                let labels = Arc::clone(&labels);
+                let path = format!("/api/v1/repos/perf3ct/fjo/issues/42/labels/{identifier}");
+                fake = fake.on_fn(method!("DELETE"), &path, move |_| {
+                    let mut labels = labels.lock().unwrap();
+                    let named = labels.iter().position(|(_, n)| *n == identifier);
+                    let hit = named
+                        .or_else(|| labels.iter().position(|(id, _)| id.to_string() == identifier));
+                    hit.map_or_else(
+                        || Canned::new(422),
+                        |at| {
+                            labels.remove(at);
+                            Canned::new(204)
+                        },
+                    )
+                });
+            }
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let globals = GlobalOpts::default();
+            let cx = cx(Arc::new(fake), &buf, &globals, crate::output::Term::piped());
+            edit(&cx, &remove_label(name)).await.unwrap();
+            let ids: Vec<i64> = labels.lock().unwrap().iter().map(|(id, _)| *id).collect();
+            assert_eq!(&ids, left, "removing {name} from {attached:?}");
+        }
     }
 
     /// Bug this prevents: closing an issue with the generated `EditIssueOption`, which also
