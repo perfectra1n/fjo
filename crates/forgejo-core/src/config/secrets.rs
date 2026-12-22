@@ -1010,7 +1010,7 @@ impl<'a> Credentials<'a> {
             match wrote {
                 Ok(source) => {
                     hosts.set_cached_store(host, CredentialStore::Keyring);
-                    hosts.save_if_dirty()?;
+                    hosts.save_in_passing()?;
                     return Ok(source);
                 }
                 // Fall through to the file store. Losing the login entirely because the
@@ -1031,7 +1031,7 @@ impl<'a> Credentials<'a> {
         };
         let source = self.set_in(kind, host, login, slot, token, hosts)?;
         hosts.set_cached_store(host, kind);
-        hosts.save_if_dirty()?;
+        hosts.save_in_passing()?;
         Ok(source)
     }
 
@@ -1057,7 +1057,7 @@ impl<'a> Credentials<'a> {
                 }
             }
         }
-        hosts.save_if_dirty()
+        hosts.save_in_passing()
     }
 }
 

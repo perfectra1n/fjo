@@ -135,6 +135,7 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
         let mut creds = setup
             .credentials(&ctx.key, EnvSecrets::default())
             .insecure_storage(ctx.insecure_storage);
+        setup.hosts.logged_in(&ctx.key, &me.login);
         let source = creds.store(
             &mut setup.hosts,
             &ctx.key,

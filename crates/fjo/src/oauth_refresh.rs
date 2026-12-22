@@ -91,6 +91,6 @@ pub fn refresh_blocking(
     // Persist first. See the module comment: using an access token whose refresh token was not
     // recorded trades an hour of working session for a permanent lockout.
     creds.store(hosts, host, login, &fresh.to_json()?, Grant::OAUTH2)?;
-    hosts.save_if_dirty()?;
+    hosts.save_in_passing()?;
     Ok(fresh)
 }

@@ -395,6 +395,7 @@ pub(super) fn store_token(
 
         let mut creds =
             setup.credentials(key, EnvSecrets::default()).insecure_storage(args.insecure_storage);
+        setup.hosts.logged_in(key, &me.login);
         let source = creds.store(&mut setup.hosts, key, &me.login, token, Grant::pat(scopes))?;
 
         setup.hosts.set_active(key)?;

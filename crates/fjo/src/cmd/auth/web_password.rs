@@ -157,6 +157,7 @@ pub(super) fn read_password(
 pub(crate) fn store(setup: &mut Setup, key: &HostKey, cred: &WebCredential) -> Result<()> {
     let mut creds = setup.credentials(key, EnvSecrets::default());
     let doc = cred.to_json()?;
+    setup.hosts.logged_in(key, &cred.user);
     creds.store_in(&mut setup.hosts, key, &cred.user, Slot::Web, &doc, Grant::default())?;
     for kind in creds.take_warnings() {
         warn(&forgejo_core::Error::new(kind));

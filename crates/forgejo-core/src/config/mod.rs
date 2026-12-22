@@ -13,6 +13,7 @@
 
 pub mod hosts;
 mod instance;
+mod save;
 pub mod secrets;
 pub mod settings;
 pub mod signed;
@@ -515,6 +516,8 @@ pub struct Config {
     dir: PathBuf,
     path: PathBuf,
     table: toml::Table,
+    /// `table` as it was read or last saved: what differs is what a save applies.
+    loaded: toml::Table,
     /// The per-host sections [`Config::for_hosts`] found to be about another address than the
     /// host of that name is reached at.
     elsewhere: Vec<String>,
@@ -534,14 +537,17 @@ impl Config {
     /// settings the user believes are in effect.
     pub fn load_from_dir(dir: &Path) -> Result<Self> {
         let path = dir.join(CONFIG_FILE);
-        let table = match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                toml::from_str::<toml::Table>(&text).map_err(|e| invalid_toml(&path, &text, &e))?
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
-            Err(e) => return Err(e.into()),
-        };
-        Ok(Self { dir: dir.to_owned(), path, table, elsewhere: Vec::new() })
+        let table = Self::read(&path)?;
+        let loaded = table.clone();
+        Ok(Self { dir: dir.to_owned(), path, table, loaded, elsewhere: Vec::new() })
+    }
+
+    fn read(path: &Path) -> Result<toml::Table> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).map_err(|e| invalid_toml(path, &text, &e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(toml::Table::new()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// An empty in-memory config rooted at `dir`. Used by tests and by `fjo config init`.
@@ -550,6 +556,7 @@ impl Config {
             dir: dir.to_owned(),
             path: dir.join(CONFIG_FILE),
             table: toml::Table::new(),
+            loaded: toml::Table::new(),
             elsewhere: Vec::new(),
         }
     }
@@ -619,10 +626,17 @@ impl Config {
         self.dir.join(HOSTS_FILE)
     }
 
-    pub fn save(&self) -> Result<()> {
-        let text = toml::to_string_pretty(&self.table)
+    /// Writes `config.toml`: as it is on disk now, with what was changed here since it was read.
+    /// What another fjo saved meanwhile stays.
+    pub fn save(&mut self) -> Result<()> {
+        let _lock = save::lock(&self.path, save::PATIENCE)?;
+        let on_disk = Self::read(&self.path)?;
+        let (table, _) = save::merged(&self.loaded, &self.table, on_disk);
+        let text = toml::to_string_pretty(&table)
             .map_err(|e| local_failure("cannot serialize config", e))?;
-        write_atomic(&self.path, &text, None)
+        write_atomic(&self.path, &text, None)?;
+        self.loaded = self.table.clone();
+        Ok(())
     }
 
     // -------------------------------------------------------------- generic get/set/list

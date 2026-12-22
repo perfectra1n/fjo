@@ -30,7 +30,7 @@ use super::secrets::CredentialStore;
 use super::settings::{
     HeaderSpec, Insecure, InstanceKey, InstanceSettings, PemPath, SshHost, holds_private_key,
 };
-use super::{Env, HOSTS_FILE, invalid_toml, write_atomic};
+use super::{Env, HOSTS_FILE, invalid_toml, save, write_atomic};
 use crate::context::remote_url::RemoteTarget;
 use crate::error::render::{Command, command};
 use crate::error::{Error, ErrorKind, Result, WarningFix, local_failure, usage};
@@ -765,113 +765,30 @@ struct HostsFile {
 }
 
 impl HostsFile {
-    /// Drop a port written out in a saved name that is the default one of the entry's own scheme,
-    /// which only its `url` says: `name = "host:443"` is `host` over https and another instance
-    /// over http. The one part of a saved name that is not kept as written, since the name without
-    /// it is the one fjo saves the same instance under; not when another entry has that name.
-    /// `active` names an entry, so it is read with that entry's scheme, whichever of the two
-    /// spells the port out.
-    fn settle_ports(&mut self) {
-        // `key` without the default port it spells out; `None` when it spells none.
-        let settle = |scheme: &str, key: &HostKey| {
-            if key.holds_credentials() || key.as_str().contains("://") {
-                return None;
-            }
-            let settled = HostKey::parse(&format!("{scheme}://{key}")).ok()?;
-            (key.as_read().port() != settled.port()).then_some(settled)
-        };
-        let written = self.active.clone();
-        let named = written.as_ref().and_then(|a| self.hosts.iter().position(|h| &h.name == a));
-        for i in 0..self.hosts.len() {
-            let scheme = self.hosts[i].scheme();
-            if let Some(settled) = settle(scheme, &self.hosts[i].name)
-                && !self.hosts.iter().any(|h| h.name == settled)
-            {
-                self.hosts[i].name = settled;
-            }
-            let name = &self.hosts[i].name;
-            // An entry spelled exactly like `active` wins over one it merely comes to.
-            let is_active = match named {
-                Some(at) => at == i,
-                None => written.as_ref().and_then(|a| settle(scheme, a)).as_ref() == Some(name),
-            };
-            if is_active {
-                self.active = Some(name.clone());
-            }
-        }
-    }
-}
-
-/// What [`Hosts::save`] writes: [`HostsFile`] without the hosts adopted for one run.
-#[derive(Serialize)]
-struct SavedHosts<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    active: Option<&'a HostKey>,
-    #[serde(flatten)]
-    extra: &'a toml::Table,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    hosts: Vec<&'a HostEntry>,
-}
-
-/// What a [`NamedHost`] is to the hosts fjo knows.
-enum Found<'a> {
-    Known(&'a HostEntry),
-    /// Known, but reached over the other of `http` and `https`.
-    OtherScheme(&'a HostEntry),
-    Unknown,
-}
-
-/// The parsed `hosts.toml`, plus the warnings gathered while loading it.
-pub struct Hosts {
-    path: PathBuf,
-    data: HostsFile,
-    warnings: Vec<ErrorKind>,
-    dirty: bool,
-}
-
-impl Hosts {
-    pub fn load(env: &dyn Env) -> Result<Self> {
-        Self::load_from_dir(&super::config_dir(env)?)
-    }
-
-    pub fn load_from_dir(dir: &Path) -> Result<Self> {
-        Self::load_at(&dir.join(HOSTS_FILE))
-    }
-
-    /// A missing file means "no hosts configured yet", not an error — the remedy for that
-    /// is `fjo auth login`, which the [`ErrorKind::NoHostConfigured`] renderer prints.
-    pub fn load_at(path: &Path) -> Result<Self> {
-        let mut warnings = Vec::new();
-        let mut data = match std::fs::read_to_string(path) {
-            Ok(text) => {
-                if let Some(w) = permission_warning(path) {
-                    warnings.push(w);
+    /// The file at `path` holding `text`, as fjo uses it, with what is wrong with it added to
+    /// `warnings`.
+    fn read(path: &Path, text: &str, warnings: &mut Vec<ErrorKind>) -> Result<Self> {
+        // One bad instance setting must not lock the user out of every command: drop it
+        // with a warning and read the rest. A file that still does not read is reported
+        // as its text reads, which locates and masks what the error quotes.
+        let mut table: toml::Table =
+            toml::from_str(text).map_err(|e| invalid_toml(path, text, &e))?;
+        let dropped = super::settings::repair(&mut table, warnings);
+        let mut data = match table.try_into::<HostsFile>() {
+            Ok(mut file) => {
+                for (at, k) in dropped {
+                    file.hosts[at].dropped.push(k);
                 }
-                // One bad instance setting must not lock the user out of every command: drop it
-                // with a warning and read the rest. A file that still does not read is reported
-                // as its text reads, which locates and masks what the error quotes.
-                let mut table: toml::Table =
-                    toml::from_str(&text).map_err(|e| invalid_toml(path, &text, &e))?;
-                let dropped = super::settings::repair(&mut table, &mut warnings);
-                match table.try_into::<HostsFile>() {
-                    Ok(mut file) => {
-                        for (at, k) in dropped {
-                            file.hosts[at].dropped.push(k);
-                        }
-                        file
-                    }
-                    Err(_) => {
-                        return Err(match toml::from_str::<HostsFile>(&text) {
-                            Err(e) => invalid_toml(path, &text, &e),
-                            // Only dropping settings, the repair cannot be what broke it; said
-                            // without quoting anything all the same.
-                            Ok(_) => usage(format!("{} could not be read", path.display())),
-                        });
-                    }
-                }
+                file
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HostsFile::default(),
-            Err(e) => return Err(e.into()),
+            Err(_) => {
+                return Err(match toml::from_str::<HostsFile>(text) {
+                    Err(e) => invalid_toml(path, text, &e),
+                    // Only dropping settings, the repair cannot be what broke it; said
+                    // without quoting anything all the same.
+                    Ok(_) => usage(format!("{} could not be read", path.display())),
+                });
+            }
         };
         data.settle_ports();
         // Written by an earlier version whenever a token came from the environment, which hid
@@ -954,7 +871,175 @@ impl Hosts {
                 });
             }
         }
-        Ok(Self { path: path.to_owned(), data, warnings, dirty: false })
+        Ok(data)
+    }
+
+    /// What a save writes. Only what came from the file, or was added to it: a host adopted from
+    /// the environment is for this run alone.
+    fn saved(&self) -> SavedHosts<'_> {
+        SavedHosts {
+            active: self.active.as_ref(),
+            extra: &self.extra,
+            hosts: self.hosts.iter().filter(|h| h.origin == Origin::File).collect(),
+        }
+    }
+
+    fn to_text(&self) -> Result<String> {
+        toml::to_string_pretty(&self.saved())
+            .map_err(|e| local_failure("cannot serialize hosts", e))
+    }
+
+    fn to_table(&self) -> Result<toml::Table> {
+        toml::Table::try_from(self.saved()).map_err(|e| local_failure("cannot serialize hosts", e))
+    }
+
+    /// Have `active` and each host's active login name one that is there, after `ours` was put
+    /// together with another run's file: else the first. Returns those that were chosen between
+    /// `base` and `ours` and are gone.
+    fn settle_choices(&mut self, base: &Self, ours: &Self) -> Vec<String> {
+        let mut gone = Vec::new();
+        for host in &mut self.hosts {
+            let Some(active) = &host.active_login else { continue };
+            if host.login(active).is_some() {
+                continue;
+            }
+            let before = |f: &Self| {
+                let h = f.hosts.iter().find(|h| h.name == host.name)?;
+                Some((h.active_login.clone(), h.logins.len()))
+            };
+            // Chosen by a switch, not by a logout, which leaves fewer.
+            if let (Some((was, had)), Some((is, has))) = (before(base), before(ours))
+                && was != is
+                && has >= had
+            {
+                gone.push(format!("{active} on {}", host.name));
+            }
+            host.active_login = host.logins.first().map(|l| l.user.clone());
+        }
+        if let Some(active) = &self.active
+            && !self.hosts.iter().any(|h| h.name.same_host(active.as_str(), HostPart::Site))
+        {
+            if base.active != ours.active && ours.hosts.len() >= base.hosts.len() {
+                gone.push(active.to_string());
+            }
+            self.active = self.hosts.first().map(|h| h.name.clone());
+        }
+        gone
+    }
+
+    /// Drop a port written out in a saved name that is the default one of the entry's own scheme,
+    /// which only its `url` says: `name = "host:443"` is `host` over https and another instance
+    /// over http. The one part of a saved name that is not kept as written, since the name without
+    /// it is the one fjo saves the same instance under; not when another entry has that name.
+    /// `active` names an entry, so it is read with that entry's scheme, whichever of the two
+    /// spells the port out.
+    fn settle_ports(&mut self) {
+        // `key` without the default port it spells out; `None` when it spells none.
+        let settle = |scheme: &str, key: &HostKey| {
+            if key.holds_credentials() || key.as_str().contains("://") {
+                return None;
+            }
+            let settled = HostKey::parse(&format!("{scheme}://{key}")).ok()?;
+            (key.as_read().port() != settled.port()).then_some(settled)
+        };
+        let written = self.active.clone();
+        let named = written.as_ref().and_then(|a| self.hosts.iter().position(|h| &h.name == a));
+        for i in 0..self.hosts.len() {
+            let scheme = self.hosts[i].scheme();
+            if let Some(settled) = settle(scheme, &self.hosts[i].name)
+                && !self.hosts.iter().any(|h| h.name == settled)
+            {
+                self.hosts[i].name = settled;
+            }
+            let name = &self.hosts[i].name;
+            // An entry spelled exactly like `active` wins over one it merely comes to.
+            let is_active = match named {
+                Some(at) => at == i,
+                None => written.as_ref().and_then(|a| settle(scheme, a)).as_ref() == Some(name),
+            };
+            if is_active {
+                self.active = Some(name.clone());
+            }
+        }
+    }
+}
+
+/// What a save does about a change to a host or login that another fjo removed meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gone {
+    /// Save nothing, and say so.
+    Refuse,
+    /// Leave it out.
+    Forget,
+}
+
+/// The text of `hosts.toml` at `path`, and whether there is one: none is no hosts.
+fn on_disk(path: &Path) -> Result<(String, bool)> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok((text, true)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((String::new(), false)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// What [`Hosts::save`] writes: [`HostsFile`] without the hosts adopted for one run.
+#[derive(Serialize)]
+struct SavedHosts<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active: Option<&'a HostKey>,
+    #[serde(flatten)]
+    extra: &'a toml::Table,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    hosts: Vec<&'a HostEntry>,
+}
+
+/// What a [`NamedHost`] is to the hosts fjo knows.
+enum Found<'a> {
+    Known(&'a HostEntry),
+    /// Known, but reached over the other of `http` and `https`.
+    OtherScheme(&'a HostEntry),
+    Unknown,
+}
+
+/// The parsed `hosts.toml`, plus the warnings gathered while loading it.
+pub struct Hosts {
+    path: PathBuf,
+    data: HostsFile,
+    /// The file's text as it was read or last written: what `data` differs in is what a save
+    /// applies. It can hold tokens.
+    loaded: SecretString,
+    /// Logins made in this run: saved even if the file lost them since it was read.
+    made: Vec<(HostKey, String)>,
+    warnings: Vec<ErrorKind>,
+    dirty: bool,
+}
+
+impl Hosts {
+    pub fn load(env: &dyn Env) -> Result<Self> {
+        Self::load_from_dir(&super::config_dir(env)?)
+    }
+
+    pub fn load_from_dir(dir: &Path) -> Result<Self> {
+        Self::load_at(&dir.join(HOSTS_FILE))
+    }
+
+    /// A missing file means "no hosts configured yet", not an error — the remedy for that
+    /// is `fjo auth login`, which the [`ErrorKind::NoHostConfigured`] renderer prints.
+    pub fn load_at(path: &Path) -> Result<Self> {
+        let mut warnings = Vec::new();
+        let (text, there) = on_disk(path)?;
+        if there {
+            warnings.extend(permission_warning(path));
+        }
+        let data = HostsFile::read(path, &text, &mut warnings)?;
+        Ok(Self {
+            path: path.to_owned(),
+            data,
+            loaded: text.into(),
+            made: Vec::new(),
+            warnings,
+            dirty: false,
+        })
     }
 
     /// An empty in-memory set of hosts, for tests and for the first `auth login`.
@@ -962,6 +1047,8 @@ impl Hosts {
         Self {
             path: path.to_owned(),
             data: HostsFile::default(),
+            loaded: String::new().into(),
+            made: Vec::new(),
             warnings: Vec::new(),
             dirty: false,
         }
@@ -991,14 +1078,24 @@ impl Hosts {
     }
 
     pub fn save_if_dirty(&mut self) -> Result<()> {
-        if self.dirty {
-            self.save()?;
-            self.dirty = false;
-        }
-        Ok(())
+        if self.dirty { self.save() } else { Ok(()) }
     }
 
-    /// Writes `hosts.toml` at mode 0600.
+    /// [`Hosts::save_if_dirty`] for what a command writes down on its way, such as a renewed
+    /// token: a host or login another fjo logged out meanwhile stays out, and that is no failure.
+    pub fn save_in_passing(&mut self) -> Result<()> {
+        if self.dirty { self.write(Gone::Forget) } else { Ok(()) }
+    }
+
+    /// Have the next saves keep `login` on `host` even if another fjo removed one or both since
+    /// the file was read: the user just logged in.
+    pub fn logged_in(&mut self, host: &HostKey, login: &str) {
+        self.made.push((host.clone(), login.to_owned()));
+    }
+
+    /// Writes `hosts.toml` at mode 0600: as it is on disk now, with what was changed here since it
+    /// was read. What another fjo saved meanwhile stays. An error, with nothing written, when it
+    /// removed the host or login a change here is about.
     ///
     /// Always 0600, even when no token is stored in the file: whether one *will* be is a
     /// function of a later `--insecure-storage`, and a file that is sometimes 0644 and
@@ -1009,18 +1106,67 @@ impl Hosts {
     /// from [`Hosts::warnings`] has a one-command remedy (`fjo auth switch`, or any command
     /// that touches the file).
     pub fn save(&mut self) -> Result<()> {
-        // Only what came from the file, or was added to it: a host adopted from the environment
-        // is for this run alone.
-        let saved = SavedHosts {
-            active: self.data.active.as_ref(),
-            extra: &self.data.extra,
-            hosts: self.data.hosts.iter().filter(|h| h.origin == Origin::File).collect(),
+        self.write(Gone::Refuse)
+    }
+
+    fn write(&mut self, gone: Gone) -> Result<()> {
+        let ours = self.data.to_text()?;
+        let _lock = save::lock(&self.path, save::PATIENCE)?;
+        let (theirs, _) = on_disk(&self.path)?;
+        let text = match theirs == self.loaded.expose_secret() {
+            true => None,
+            false => Some(self.onto(&ours, &theirs, gone)?),
         };
-        let text = toml::to_string_pretty(&saved)
-            .map_err(|e| local_failure("cannot serialize hosts", e))?;
-        write_atomic(&self.path, &text, Some(0o600))?;
+        write_atomic(&self.path, text.as_deref().unwrap_or(&ours), Some(0o600))?;
+        self.loaded = ours.into();
         self.dirty = false;
         Ok(())
+    }
+
+    /// `theirs`, the file as it is now, with what this run changed to come to `ours`.
+    fn onto(&self, ours: &str, theirs: &str, gone: Gone) -> Result<String> {
+        // Each as fjo reads it, so that what reading alone changes is no difference.
+        let read = |text: &str| HostsFile::read(&self.path, text, &mut Vec::new());
+        let (mut base, mut ours, theirs) =
+            (read(self.loaded.expose_secret())?, read(ours)?, read(theirs)?);
+        for (host, login) in &self.made {
+            let made = |l: &Login| self.made.iter().any(|(h, u)| h == host && *u == l.user);
+            let there = theirs.hosts.iter().find(|h| h.name == *host);
+            if there.is_some_and(|h| h.login(login).is_some()) {
+                continue;
+            }
+            // As if new here, which nothing in the file can have removed.
+            if there.is_none() {
+                base.hosts.retain(|h| h.name != *host);
+                let ours = ours.hosts.iter_mut().filter(|h| h.name == *host);
+                ours.for_each(|h| h.logins.retain(made));
+            }
+            let base = base.hosts.iter_mut().filter(|h| h.name == *host);
+            base.for_each(|h| h.logins.retain(|l| l.user != *login));
+        }
+        let (table, mut lost) =
+            save::merged(&base.to_table()?, &ours.to_table()?, theirs.to_table()?);
+        let mut file: HostsFile = table
+            .try_into()
+            .map_err(|e: toml::de::Error| local_failure("cannot save hosts.toml", e.message()))?;
+        // A login is made to be used, so what it chose holds even where it was chosen before.
+        if let Some((host, _)) = self.made.last() {
+            let chosen = |f: &HostsFile| f.hosts.iter().position(|h| h.name == *host);
+            if let (Some(here), Some(there)) = (chosen(&ours), chosen(&file)) {
+                file.hosts[there].active_login.clone_from(&ours.hosts[here].active_login);
+                if ours.active.as_ref() == Some(host) {
+                    file.active.clone_from(&ours.active);
+                }
+            }
+        }
+        lost.extend(file.settle_choices(&base, &ours));
+        if !lost.is_empty() && gone == Gone::Refuse {
+            return Err(local_failure(
+                "nothing was saved",
+                format!("another fjo logged out {} meanwhile", lost.join(", ")),
+            ));
+        }
+        file.to_text()
     }
 
     // ---------------------------------------------------------------------------- hosts
@@ -2223,6 +2369,92 @@ mod tests {
         assert_eq!(entry.active_login.as_deref(), Some("a"));
         assert_eq!(reread.cached_store(&key), Some(CredentialStore::File));
         assert_eq!(entry.login("b").unwrap().scopes.len(), 1);
+    }
+
+    /// Bug this prevents: a login just made lost because another fjo logged that one out since the
+    /// file was read, its other logins coming back with it, a switch to a login that is gone
+    /// reported as done, or a renewed token failing the command over it.
+    #[test]
+    fn a_save_knows_what_another_fjo_did_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let key = HostKey::parse("git.example.org").unwrap();
+        let open = || Hosts::load_at(&path).unwrap();
+        let reset = || {
+            let _ = std::fs::remove_file(&path);
+            let mut h = Hosts::empty_at(&path);
+            h.add_host("git.example.org").unwrap();
+            for user in ["ada", "bob"] {
+                h.add_login(&key, user, Some("old".into()), vec![], Some("pat")).unwrap();
+            }
+            h.save().unwrap();
+        };
+        let logout = |users: &[&str]| {
+            let mut h = open();
+            for user in users {
+                h.remove_login(&key, user).unwrap();
+            }
+            if users.len() == 2 {
+                h.remove_host(&key);
+            }
+            h.save().unwrap();
+        };
+        let logins = || {
+            let h = open();
+            let logins = h.get(&key).map(|h| h.logins.iter().map(|l| l.user.clone()).collect());
+            logins.unwrap_or_else(Vec::new)
+        };
+        for gone in [&["ada"][..], &["ada", "bob"]] {
+            // Logged in again here.
+            reset();
+            let mut h = open();
+            logout(gone);
+            h.logged_in(&key, "ada");
+            h.add_login(&key, "ada", Some("new".into()), vec![], Some("pat")).unwrap();
+            h.set_active(&key).unwrap();
+            h.save().unwrap();
+            assert_eq!(logins().len(), if gone.len() == 1 { 2 } else { 1 }, "{gone:?}");
+            let now = open();
+            let ada = now.get(&key).unwrap().login("ada").unwrap();
+            assert_eq!(ada.token.as_ref().unwrap().expose_secret(), "new");
+            assert_eq!(now.active().unwrap(), Some(&key));
+
+            // Its token renewed here.
+            reset();
+            let mut h = open();
+            logout(gone);
+            h.add_login(&key, "ada", Some("new".into()), vec![], None).unwrap();
+            assert!(h.save().unwrap_err().to_string().contains("logged out"));
+            h.save_in_passing().unwrap();
+            assert_eq!(logins(), if gone.len() == 1 { vec!["bob"] } else { vec![] });
+            assert!(open().active().unwrap().is_none_or(|_| gone.len() == 1));
+
+            // Switched to here.
+            reset();
+            let mut h = open();
+            h.select_login(&key, "bob").unwrap();
+            h.save().unwrap();
+            let mut h = open();
+            logout(gone);
+            h.select_login(&key, "ada").unwrap();
+            let e = h.save().unwrap_err();
+            assert_eq!(e.exit_code(), 1);
+            assert!(e.to_string().contains("git.example.org"), "{e}");
+        }
+
+        // Two logouts at once leave nothing, and a logout leaves another's new login.
+        reset();
+        let mut h = open();
+        logout(&["ada"]);
+        h.remove_login(&key, "bob").unwrap();
+        h.save().unwrap();
+        assert!(logins().is_empty(), "{:?}", logins());
+        assert_eq!(open().get(&key).unwrap().active_login, None);
+        // A file that no longer reads is not written over.
+        std::fs::write(&path, "active = ").unwrap();
+        h.add_host("b.test").unwrap();
+        assert!(h.save().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "active = ");
     }
 
     /// Bug this prevents: a new token, or an SSH key, which can do all the account can, listed with

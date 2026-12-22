@@ -126,7 +126,14 @@ fn read(from: &mut impl BufRead) -> Asked {
 /// `fjo` with a configuration directory of its own and nothing of the developer's: no keyring, no
 /// token, no ssh-agent.
 fn cmd(dir: &Path) -> Command {
-    let mut c = Command::cargo_bin("fjo").expect("the fjo binary is built for its own tests");
+    let mut c = Command::from_std(cmd_std(dir));
+    c.timeout(Duration::from_secs(60));
+    c
+}
+
+/// [`cmd`], for a test that runs several at once.
+fn cmd_std(dir: &Path) -> std::process::Command {
+    let mut c = std::process::Command::new(assert_cmd::cargo::cargo_bin!("fjo"));
     c.current_dir(dir)
         .env("FJO_CONFIG_DIR", dir)
         .env("HOME", dir)
@@ -152,7 +159,6 @@ fn cmd(dir: &Path) -> Command {
     ] {
         c.env_remove(var);
     }
-    c.timeout(Duration::from_secs(60));
     c
 }
 
@@ -987,6 +993,36 @@ fn a_preference_fjo_cannot_use_is_said_once_and_not_listed_as_in_effect() {
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{said}");
     assert_eq!(said.matches("the http_timeout setting").count(), 1, "{said}");
+}
+
+/// Bug this prevents: settings lost, with success said of each, when a script runs several `fjo
+/// config set` or `alias set` at once: each wrote back the file as it had read it.
+#[test]
+fn settings_saved_at_once_are_all_there() {
+    let dir = tmp();
+    let start = |args: &[&str]| cmd_std(dir.path()).args(args).spawn().expect("fjo starts");
+    let hosts: String = (0..12)
+        .map(|n| format!("[[hosts]]\nname = \"h{n}.test\"\nurl = \"https://h{n}.test\"\n"))
+        .collect();
+    std::fs::write(dir.path().join("hosts.toml"), hosts).unwrap();
+    let mut running = Vec::new();
+    for n in 0..12 {
+        let (host, name) = (format!("h{n}.test"), format!("a{n}"));
+        let alias = format!("ssh{n}");
+        running.push(start(&["config", "set", "ssh_host", &alias, "--host", &host]));
+        running.push(start(&["config", "set", "pager", "cat", "--host", &host]));
+        running.push(start(&["alias", "set", &name, "pr list"]));
+    }
+    for mut fjo in running {
+        assert!(fjo.wait().unwrap().success());
+    }
+    let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+    let (config, hosts) = (read("config.toml"), read("hosts.toml"));
+    for n in 0..12 {
+        assert!(hosts.contains(&format!("ssh_host = \"ssh{n}\"")), "{hosts}");
+        assert!(config.contains(&format!("[hosts.\"h{n}.test\"]")), "{config}");
+        assert!(config.contains(&format!("a{n} = \"pr list\"")), "{config}");
+    }
 }
 
 /// Bug this prevents: a flag that means nothing alone ignored, or `--scope`, the spelling `user

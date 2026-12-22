@@ -120,6 +120,7 @@ pub(super) fn run(
             setup.credentials(key, EnvSecrets::default()).insecure_storage(args.insecure_storage);
         let grant = Grant { scopes: Vec::new(), kind: Some(common::SIGNED_KIND) };
         let doc = stored.to_json()?;
+        setup.hosts.logged_in(key, &me.login);
         let source = creds.store(&mut setup.hosts, key, &me.login, &doc.into(), grant)?;
         setup.hosts.set_active(key)?;
         setup.hosts.select_login(key, &me.login)?;

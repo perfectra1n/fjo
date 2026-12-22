@@ -1077,7 +1077,7 @@ pub fn remember_store(hosts: &mut Hosts) {
     if crate::session::dry_run().is_some() {
         return;
     }
-    if let Err(e) = hosts.save_if_dirty() {
+    if let Err(e) = hosts.save_in_passing() {
         exit::warn(&e, exit::color());
     }
 }

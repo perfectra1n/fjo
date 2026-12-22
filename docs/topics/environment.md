@@ -168,6 +168,14 @@ default. An upload or download that keeps moving is never cut off; the wait for 
 which starts when the request is sent, is. A read that ran into it is tried again as after
 any lost connection, and fjo says so each time.
 
+### Several fjo at once
+
+A save reads the file again and applies only what the command changed, so commands that
+run at the same time keep each other's changes. They take turns with a lock file beside
+the one they save (`.hosts.toml.lock`, `.config.toml.lock`); one that waits longer than
+five seconds fails, names the process it waited for and saves nothing. A host or login
+that was logged out meanwhile stays logged out.
+
 ### Beside an older fjo
 
 fjo 0.3.5 and older keep only the keys they know when they save hosts.toml, which a login,
