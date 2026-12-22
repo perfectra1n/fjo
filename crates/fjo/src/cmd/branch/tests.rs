@@ -281,9 +281,11 @@ fn delete_leaves_a_branch_that_pull_requests_need_unless_told_to_close_them() {
 /// not be read. One that the caller may not see at all is no reason to keep the branch for good.
 #[test]
 fn delete_leaves_a_branch_when_it_cannot_tell_what_that_closes() {
-    let run = |broken: &str, status: u16, more: &[&str]| {
-        let fork = r#"{"full_name":"o/r","default_branch":"main","fork":true,"forks_count":1,
-            "parent":{"full_name":"up/r"}}"#;
+    let run_with = |pulls: bool, broken: &str, status: u16, more: &[&str]| {
+        let fork = format!(
+            r#"{{"full_name":"o/r","default_branch":"main","fork":true,"forks_count":1,
+            "has_pull_requests":{pulls},"parent":{{"full_name":"up/r"}}}}"#
+        );
         let answer = Canned::json(status, r#"{"message":"no"}"#);
         let fake = t::on(t::transport(), "GET", broken, answer);
         let fake = t::on(fake, "GET", "/api/v1/repos/o/r", Canned::json(200, fork));
@@ -297,6 +299,7 @@ fn delete_leaves_a_branch_when_it_cannot_tell_what_that_closes() {
         let ran = t::run_both(&argv, &fake, t::checkout);
         (ran.result, ran.err, writes(&fake).len())
     };
+    let run = |broken: &str, status: u16, more: &[&str]| run_with(true, broken, status, more);
     let [here, up, fork] = ["o/r", "up/r", "al/r"].map(|r| format!("/api/v1/repos/{r}/pulls"));
     for broken in [here.as_str(), &up, &fork, "/api/v1/repos/o/r/forks"] {
         for status in [500, 502] {
@@ -309,8 +312,19 @@ fn delete_leaves_a_branch_when_it_cannot_tell_what_that_closes() {
             assert!(deleted == 1 && said.contains("could not look for"), "{said}");
         }
     }
-    let (result, _, deleted) = run(&here, 403, &[]);
-    assert!(result.is_err() && deleted == 0, "its own list is always asked for");
+    // Its own list is always asked for: whoever may see the code alone is told that it is not there.
+    for status in [403, 404] {
+        let (result, _, deleted) = run(&here, status, &[]);
+        let e = result.unwrap_err();
+        let said = format!("{e} {:?}", e.ctx.hint);
+        assert!(deleted == 0 && said.contains("--close-prs deletes it all the same"), "{said}");
+        let (result, _, deleted) = run(&here, status, &["--close-prs"]);
+        result.unwrap();
+        assert_eq!(deleted, 1);
+    }
+    let (result, _, deleted) = run_with(false, &here, 404, &[]);
+    result.unwrap();
+    assert_eq!(deleted, 1, "its pull requests are off");
     for (closed, what) in [(&up, "the repository this one was forked from"), (&fork, "1 fork")] {
         for status in [403, 404] {
             let (result, said, deleted) = run(closed, status, &[]);

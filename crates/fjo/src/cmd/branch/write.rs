@@ -2,16 +2,12 @@
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
-use forgejo_client::query::RepoListPullRequestsQuery;
 use forgejo_core::context::{GitCtx, RepoContext};
 use forgejo_core::dry_run::shell_word;
 use forgejo_core::error::{Error, ErrorKind, Resource, Result};
 use forgejo_core::types::sha::abbreviate;
 use forgejo_core::types::{CommitSha, RepoSlug};
-use forgejo_model::{
-    Branch, CreateBranchRepoOption, PullRequest, Repository, UpdateBranchRepoOption,
-};
-use futures::TryStreamExt as _;
+use forgejo_model::{Branch, CreateBranchRepoOption, Repository, UpdateBranchRepoOption};
 
 use super::protection_hint;
 use super::read::branch_rows;
@@ -289,6 +285,16 @@ struct Closes {
     into: Option<i64>,
 }
 
+impl Closes {
+    /// `user` of a branch of `slug`, whose own pull requests need no name but their number.
+    fn of(user: &head_branch::User, slug: &RepoSlug) -> Self {
+        let own = user.slug.same_repo(slug);
+        let name = if own { format!("#{}", user.number) } else { user.to_string() };
+        let how = if user.into { "into" } else { "from" };
+        Self { said: format!("{name} ({how} it)"), into: user.into.then_some(user.number) }
+    }
+}
+
 /// Why `branch` is not deleted while pull requests need it, and what can be done.
 fn in_use(ctx: &RepoContext, branch: &str, default: &str, closing: &[Closes]) -> Error {
     let named: Vec<&str> = closing.iter().map(|c| c.said.as_str()).collect();
@@ -304,74 +310,34 @@ fn in_use(ctx: &RepoContext, branch: &str, default: &str, closing: &[Closes]) ->
     .with_hint(hint)
 }
 
-/// The open pull requests that go when `branch` of `slug` does: from it or into it here, and from it
-/// in the repository `slug` was forked from and in its forks. Where those cannot be read, the branch
-/// stays, unless they may be closed anyway.
+/// The open pull requests that go when `branch` of `slug` does. Where those cannot be read, the
+/// branch stays, unless they may be closed anyway.
 async fn closed_with(
     api: &Api,
     (repo, slug): (&Repository, &RepoSlug),
     branch: &str,
     may_close: bool,
 ) -> Result<Vec<Closes>> {
-    let not_known = |e: Error| {
-        if may_close {
-            support::warn(&format!("note: could not look for pull requests this closes: {e}"));
-            return Ok(());
-        }
-        Err(e.with_hint(format!(
-            "{branch} was left alone, since the open pull requests that its deletion closes are \
-             not known; --close-prs deletes it all the same"
-        )))
-    };
-    let mut closing = match closed_here(api, slug, branch).await {
-        Ok(closing) => closing,
-        Err(e) => {
-            not_known(e)?;
-            Vec::new()
-        }
-    };
-    match head_branch::elsewhere(api, slug, Some(repo), branch).await {
-        Ok(Ok((others, unseen))) => {
-            let from = |said: String| Closes { said: format!("{said} (from it)"), into: None };
-            closing.extend(others.into_iter().map(from));
-            if let Some(unseen) = unseen {
+    let e = match head_branch::closed_with(api, (slug, Some(repo)), branch, None).await {
+        Ok(Ok(users)) => {
+            if let Some(unseen) = users.unseen {
                 head_branch::say_unseen(branch, &unseen);
             }
+            return Ok(users.open.iter().map(|user| Closes::of(user, slug)).collect());
         }
-        Ok(Err(why)) => not_known(Error::new(ErrorKind::StateConflict {
+        Ok(Err(why)) => Error::new(ErrorKind::StateConflict {
             resource: Some(format!("branch {branch}")),
             state: None,
             server_message: why,
-        }))?,
-        Err(e) => not_known(e)?,
+        }),
+        Err(e) => e,
+    };
+    if may_close {
+        support::warn(&format!("note: could not look for pull requests this closes: {e}"));
+        return Ok(Vec::new());
     }
-    Ok(closing)
-}
-
-/// Those of `slug` itself.
-async fn closed_here(api: &Api, slug: &RepoSlug, branch: &str) -> Result<Vec<Closes>> {
-    let open = || RepoListPullRequestsQuery::default().with_state("open");
-    let ops = api.repo();
-    let mut closing: Vec<Closes> = Vec::new();
-    for query in [open().with_head(branch), open().with_base(branch)] {
-        let listed = ops.list_pull_requests(&slug.owner, &slug.name, &query).try_collect().await;
-        let listed: Vec<PullRequest> = match listed {
-            Ok(listed) => listed,
-            // Its pull requests are switched off, so there are none.
-            Err(e) if e.answered_not_found() => return Ok(closing),
-            Err(e) => return Err(e),
-        };
-        for pr in listed {
-            let n = pr.number.get();
-            // A server that does not know the filter answers with all of them, in both lists.
-            let into = pr.base.as_ref().is_some_and(|b| b.r#ref == branch);
-            // A fork's branch of the same name stays where it is.
-            let from = resolve::head_matches(&pr, branch) && resolve::head_is_base_repo(&pr, slug);
-            let said = format!("#{n} ({} it)", if into { "into" } else { "from" });
-            if (into || from) && !closing.iter().any(|c| c.said == said) {
-                closing.push(Closes { said, into: into.then_some(n) });
-            }
-        }
-    }
-    Ok(closing)
+    Err(e.with_hint(format!(
+        "{branch} was left alone, since the open pull requests that its deletion closes are not \
+         known; --close-prs deletes it all the same"
+    )))
 }

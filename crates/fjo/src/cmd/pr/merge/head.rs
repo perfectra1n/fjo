@@ -9,7 +9,7 @@
 use forgejo_client::Api;
 use forgejo_core::Result;
 use forgejo_core::types::RepoSlug;
-use forgejo_model::PullRequest;
+use forgejo_model::{PullRequest, Repository};
 
 use super::super::head_branch::{self, Closed, HeadBranch};
 use super::super::{common, record};
@@ -30,10 +30,47 @@ pub enum Head {
     Kept(String),
 }
 
-impl Head {
-    /// What `-d` can do for `pr`, an open pull request in `slug`.
-    pub async fn of(api: &Api, slug: &RepoSlug, pr: &PullRequest) -> Result<Self> {
-        let none = |why: &str| Ok(Self::None(why.to_owned()));
+/// The head branch of a pull request, one that Forgejo would delete.
+struct Place<'a> {
+    repo: RepoSlug,
+    of: &'a Repository,
+    branch: String,
+    /// It is in the repository of the pull request.
+    own: bool,
+}
+
+/// Why the head branch is not deleted: [`Head::None`] and [`Head::Kept`].
+enum Not {
+    None(String),
+    Kept(String),
+}
+
+impl From<Not> for Head {
+    fn from(not: Not) -> Self {
+        match not {
+            Not::None(why) => Self::None(why),
+            Not::Kept(why) => Self::Kept(why),
+        }
+    }
+}
+
+impl From<Not> for HeadBranch {
+    fn from(not: Not) -> Self {
+        match not {
+            Not::None(why) => Self::None(why),
+            Not::Kept(why) => Self::Kept(why),
+        }
+    }
+}
+
+impl<'a> Place<'a> {
+    /// The branch of `pr` in `slug`, when nothing but another pull request can keep it.
+    async fn of(
+        api: &Api,
+        slug: &RepoSlug,
+        pr: &'a PullRequest,
+    ) -> Result<std::result::Result<Self, Not>> {
+        let none = |why: &str| Ok(Err(Not::None(why.to_owned())));
         if common::is_agit(pr) {
             // Its head is named after a topic. Forgejo would look for a branch called that: there
             // is none, or one that has nothing to do with this pull request.
@@ -49,13 +86,13 @@ impl Head {
             return none("the head branch was already gone");
         }
         let branch = common::head_branch(pr).to_owned();
-        let kept = |why: String| Ok(Self::Kept(format!("branch {branch} was kept: {why}")));
+        let kept = |why: String| Ok(Err(Not::Kept(format!("branch {branch} was kept: {why}"))));
         let own = common::head_in_repo(slug, pr);
         if !own && !repo.permissions.as_ref().is_some_and(|p| p.push) {
-            return Ok(Self::None(format!(
+            return Ok(Err(Not::None(format!(
                 "branch {branch} is in {repo_name}, where you cannot delete it, so it was left \
                  alone"
-            )));
+            ))));
         }
         if repo.default_branch == branch || (own && record::protected_name(&branch, pr)) {
             return kept(format!("it is the default branch of {repo_name}"));
@@ -68,6 +105,19 @@ impl Head {
         if there.protected {
             return kept(format!("a protection rule of {repo_name} covers it"));
         }
+        Ok(Ok(Self { repo: repo_name, of: repo, branch, own }))
+    }
+}
+
+impl Head {
+    /// What `-d` can do for `pr`, an open pull request in `slug`, as a part of its merge. Forgejo
+    /// itself keeps a branch then that another open pull request comes from, wherever that is.
+    pub async fn of(api: &Api, slug: &RepoSlug, pr: &PullRequest) -> Result<Self> {
+        let Place { repo: repo_name, branch, own, .. } = match Place::of(api, slug, pr).await? {
+            Ok(place) => place,
+            Err(not) => return Ok(not.into()),
+        };
+        let kept = |why: String| Ok(Self::Kept(format!("branch {branch} was kept: {why}")));
         let this = format!("{slug}#{}", pr.number);
         let mut from = head_branch::open_from(api, slug, &repo_name, &branch).await?;
         from.retain(|other| *other != this);
@@ -95,8 +145,8 @@ impl Head {
     }
 
     /// What `-d` can do for `pr` once it is merged and its branch is still there, and in which
-    /// repository: Forgejo deletes it only as a part of the merge, so this command does, and by the
-    /// same rules. `at` is the commit that was merged.
+    /// repository: Forgejo deletes it only as a part of the merge, so this command does. A plain
+    /// deletion closes what a merge spares, so more is looked at. `at` is the commit that was merged.
     pub async fn left_over(
         api: &Api,
         slug: &RepoSlug,
@@ -107,25 +157,23 @@ impl Head {
             let head = HeadBranch::of(api, slug, pr, Closed::Before).await?;
             return Ok((slug.clone(), head));
         }
-        Ok(match Self::of(api, slug, pr).await? {
-            Self::Delete { repo, branch, .. } => {
-                // It follows the branch.
-                let now = pr.head.as_ref().map(|h| h.sha.clone()).unwrap_or_default();
-                let head = if at == Some(now.as_str()) {
-                    HeadBranch::Delete { branch, at: now, unseen: None }
-                } else {
-                    HeadBranch::Kept(format!(
-                        "branch {branch} of {repo} was kept: it is not at the commit that #{} was \
-                         merged with",
-                        pr.number
-                    ))
-                };
-                (repo, head)
-            }
-            Self::Kept(why) => (slug.clone(), HeadBranch::Kept(why)),
-            Self::None(why) => (slug.clone(), HeadBranch::None(why)),
-            Self::Left => (slug.clone(), HeadBranch::None(String::new())),
-        })
+        let Place { repo, of, branch, .. } = match Place::of(api, slug, pr).await? {
+            Ok(place) => place,
+            Err(not) => return Ok((slug.clone(), not.into())),
+        };
+        // It follows the branch.
+        let now = pr.head.as_ref().map(|h| h.sha.as_str()).unwrap_or_default();
+        if at != Some(now) {
+            let why = format!(
+                "branch {branch} of {repo} was kept: it is not at the commit that #{} was merged \
+                 with",
+                pr.number
+            );
+            return Ok((repo, HeadBranch::Kept(why)));
+        }
+        let this = (slug, pr.number.get());
+        let head = HeadBranch::if_unused(api, (&repo, Some(of)), (&branch, now), this).await?;
+        Ok((repo, head))
     }
 
     /// Whether the merge request asks for the deletion.
