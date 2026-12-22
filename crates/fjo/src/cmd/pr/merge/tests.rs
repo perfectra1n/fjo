@@ -455,7 +455,8 @@ fn a_failure_after_the_merge_says_that_it_is_merged() {
     let (code, said, sent) = ran(&["--merge", "-d"], &fake);
     assert_eq!((code, sent.len()), (1, 1), "{said}");
     assert!(said.contains("#7 was merged with merge"), "{said}");
-    assert!(said.contains("fjo branch delete topic"), "{said}");
+    assert!(said.contains("fjo pr merge 7 --host forge.test -R o/r -d"), "{said}");
+    assert!(!said.contains("branch delete"), "{said}");
     assert!(said.contains("insufficient permission"), "{said}");
 
     // The answer was lost, and everything is done.
@@ -467,6 +468,23 @@ fn a_failure_after_the_merge_says_that_it_is_merged() {
     // Not merged: the failure is what there is to say.
     let fake = forge(&[pull(json!({}))], &[(502, "")], &[]);
     assert_eq!(ran(&["--merge"], &fake).0, 7);
+}
+
+/// Bug this prevents: advice that closes the pull requests stacked on the branch. Forgejo has them go
+/// into the base before it deletes it, and did not get to that; a deletion on its own closes them.
+#[test]
+fn a_branch_left_after_the_merge_is_not_to_be_deleted_under_a_stack() {
+    let child =
+        json!([{"number": 8, "state": "open", "head": {"ref": "top"}, "base": {"ref": "topic"}}]);
+    let failed = (500, r#"{"message":"RetargetChildrenOnMerge"}"#);
+    let child = child.to_string();
+    let fake = forge(&[pull(json!({})), merged()], &[failed], &[("pulls", &child)]);
+    let (code, said, _) = ran(&["--merge", "-d"], &fake);
+    assert_eq!(code, 7, "{said}");
+    let edit = said.find("fjo pr edit 8 --host forge.test -R o/r --base main");
+    let again = said.find("fjo pr merge 7 --host forge.test -R o/r -d");
+    assert!(edit.is_some() && edit < again, "{said}");
+    assert!(!said.contains("branch delete"), "{said}");
 }
 
 #[test]

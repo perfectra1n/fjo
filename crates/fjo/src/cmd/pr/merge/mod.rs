@@ -41,7 +41,7 @@ use std::time::Duration;
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
-use forgejo_core::error::render::Command;
+use forgejo_core::error::render::{Carried, Command};
 use forgejo_core::types::{AbbrevSha, RepoSlug};
 use forgejo_core::{Error, ErrorKind, Result};
 use forgejo_model::{MergePullRequestOption, MergeStyle, PullRequest};
@@ -52,11 +52,11 @@ use self::message::Message;
 pub use self::strategy::style_of;
 use self::strategy::{Merge, Strategy, When, full_commit, manual_body};
 use super::cleanup::{self, Match, Pruned};
-use super::head_branch::{Closed, HeadBranch, commit_of_own_ref};
+use super::head_branch::{self, Closed, HeadBranch, commit_of_own_ref};
 use super::{common, record};
 use crate::args::{MatchHead, PrSelector, PrState, known_enum};
 use crate::cmd::support;
-use crate::cmd::support::steps::{self, Steps};
+use crate::cmd::support::steps::Steps;
 use crate::cmd::support::{Tick, Ticker, Timeout, interact};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -380,7 +380,7 @@ impl Merging<'_> {
                 Head::Delete { repo, branch, .. } if !common::head_is_deleted(&pr) => {
                     let mut steps = Steps::default();
                     steps.done(format!("#{n} was merged with {}", merge.style));
-                    let retry = [steps::delete("branch delete", repo, branch)];
+                    let retry = self.delete_later(repo, branch, base).await;
                     Err(steps.failed(format!("delete branch {branch}"), e, retry))
                 }
                 _ => Ok(Outcome::Merged),
@@ -414,6 +414,19 @@ impl Merging<'_> {
             return Err(not_now(n, None, why).with_ctx(*e.ctx));
         }
         Err(e)
+    }
+
+    /// The commands that delete `branch` of `repo` once the merge is done, and close nothing: this one
+    /// again looks at what still needs the branch, and a pull request into it has to go into
+    /// `base` first, which Forgejo did not get to.
+    async fn delete_later(&self, repo: &RepoSlug, branch: &str, base: &str) -> Vec<Carried> {
+        let stacked = head_branch::open_into(self.api, repo, branch).await.unwrap_or_default();
+        let edit = |n: i64| {
+            let edit = support::command("pr edit").with_repo(repo).operand(&n.to_string());
+            edit.flag_value("--base", base).into()
+        };
+        let again = self.command("pr merge").flag("-d").into();
+        stacked.into_iter().map(edit).chain([again]).collect()
     }
 
     /// The open issues and pull requests this one depends on. Best effort: it explains an error.

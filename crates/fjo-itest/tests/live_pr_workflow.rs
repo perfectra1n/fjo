@@ -886,6 +886,55 @@ fn merging_with_d_keeps_a_branch_that_is_needed() {
     assert_eq!(pull(&repo, guarded)["merged"], true);
 }
 
+/// A merged branch that others are stacked on: what `pr merge -d` advises when it could not delete it
+/// closes none of them, and `branch delete` leaves it too, where Forgejo's own route would not.
+#[test]
+fn a_branch_under_a_stack_is_deleted_without_closing_the_stack() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["pr merge", "branch delete", "pr clean", "pr edit"],
+        hits: ["repoMergePullRequest", "repoDeleteBranch", "repoEditPullRequest"]
+    );
+    let repo = TestRepo::create_initialized(inst, "pr-stack");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let clone = dir.path().join("clone");
+    let run = |argv: &[&str]| fjo_r(inst, &repo, &clone, argv);
+    let there = |branch: &str| repo.api("GET", &format!("branches/{branch}"), None).0 == 200;
+    let state = |n: i64| pull(&repo, n)["state"].as_str().map(str::to_owned);
+
+    let bottom = open_pull_request(&repo, &clone, "bottom", "a.txt");
+    commit_and_push(&clone, "top", "b.txt", "one\n", "add b.txt");
+    let stacked = Some(r#"{"title":"top","head":"top","base":"bottom"}"#);
+    let (code, said) = repo.api("POST", "pulls", stacked);
+    assert_eq!(code, 201, "{said}");
+    let top = serde_json::from_str::<serde_json::Value>(&said).expect("json")["number"].as_i64();
+    let top = top.expect("a number");
+    let (b, t) = (bottom.to_string(), top.to_string());
+    run(&["pr", "merge", &b, "--merge"]).assert_ok("merged, and the branch left");
+
+    let refused = run(&["branch", "delete", "bottom", "--yes"]);
+    refused.assert_code(2, "the branch is needed");
+    assert!(refused.stderr.contains(&format!("#{top} (into it)")), "{}", refused.stderr);
+    run(&["pr", "clean", &b, "--yes"]).assert_code(2, "here too");
+    run(&["pr", "merge", &b, "-d"]).assert_ok("merged before").assert_says("was kept");
+    assert!(there("bottom"));
+    assert_eq!(state(top).as_deref(), Some("open"));
+
+    run(&["pr", "edit", &t, "--base", "main"]).assert_ok("the top goes into main");
+    run(&["pr", "merge", &b, "-d"]).assert_ok("and the branch can go");
+    assert!(!there("bottom"));
+
+    // Forgejo closes them after it has answered, one deletion after the other.
+    let extra = open_pull_request(&repo, &clone, "extra", "e.txt");
+    run(&["branch", "delete", "extra", "--yes"]).assert_code(2, "a pull request comes from it");
+    run(&["branch", "delete", "extra", "--yes", "--close-prs"]).assert_ok("told to");
+    let closed = fjo_itest::eventually(Duration::from_secs(20), || {
+        (state(extra).as_deref() == Some("closed")).then_some(())
+    });
+    assert!(closed.is_some(), "#{extra} was not closed");
+    assert_eq!(state(top).as_deref(), Some("open"), "and the stack was not");
+}
+
 /// `--auto` says when nothing is left that would make Forgejo merge, and `--disable-auto` takes a
 /// schedule back once.
 #[test]
