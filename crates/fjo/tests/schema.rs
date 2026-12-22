@@ -40,6 +40,7 @@ fn placeholder(names: Option<&[clap::builder::Str]>) -> &'static str {
     match names.and_then(<[_]>::first).map(clap::builder::Str::as_str) {
         Some("DURATION") => "1h",
         Some("OWNER/NAME") => "o/r",
+        Some("KEY-ID") => "0123456789ABCDEF",
         _ => "1",
     }
 }

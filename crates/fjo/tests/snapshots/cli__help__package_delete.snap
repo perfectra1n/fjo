@@ -2,7 +2,7 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Delete a package version
+Delete a package version, or every version with --all
 
 Usage: fjo package delete [OPTIONS] <NAME> [VERSION]
 
@@ -14,6 +14,9 @@ Arguments:
           Version; inferred when the package has only one
 
 Options:
+      --all
+          Delete every version of the package
+
       --owner <OWNER>
           User or organization; inferred as for `list`
 

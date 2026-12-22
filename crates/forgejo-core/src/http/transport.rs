@@ -87,6 +87,8 @@ pub struct HttpRequest {
     /// The instance the headers are for. A redirect that leaves it is followed without them and
     /// never with the body. `None` means the whole origin of `url`.
     pub instance: Option<InstanceRoot>,
+    /// Take a redirect as the answer rather than follow it.
+    pub no_redirects: bool,
 }
 
 impl fmt::Debug for HttpRequest {
@@ -499,6 +501,7 @@ fn next_hop(
         body,
         timeout: req.timeout,
         instance: Some(instance),
+        no_redirects: req.no_redirects,
     }))
 }
 
@@ -539,7 +542,9 @@ fn may_follow(start: &reqwest::Url, next: &reqwest::Url) -> bool {
 impl Transport for ReqwestTransport {
     fn execute(&self, req: HttpRequest) -> BoxFuture<'_, Result<Response>> {
         Box::pin(async move {
-            let Some(tls) = self.follow else { return self.send(req).await };
+            let Some(tls) = self.follow.filter(|_| !req.no_redirects) else {
+                return self.send(req).await;
+            };
             // An unusable URL is reqwest's to report.
             let Ok(start) = reqwest::Url::parse(&req.url) else { return self.send(req).await };
             let deadline = req.timeout.map(|t| Instant::now() + t);
@@ -1459,6 +1464,7 @@ mod tests {
             body,
             timeout: None,
             instance: None,
+            no_redirects: false,
         }
     }
 
@@ -1633,6 +1639,7 @@ mod tests {
             body: OutBody::Empty,
             timeout: None,
             instance: None,
+            no_redirects: false,
         }
     }
 
@@ -1699,6 +1706,7 @@ mod tests {
             },
             timeout: None,
             instance: None,
+            no_redirects: false,
         };
         let d = format!("{req:?}");
         assert!(!d.contains("s3cret"), "{d}");

@@ -20,6 +20,8 @@ pub mod repo;
 pub mod scope;
 pub mod select;
 pub mod state;
+pub mod switch;
+pub mod team_unit;
 pub mod user;
 pub mod vocab;
 pub mod when;
@@ -36,6 +38,8 @@ pub use select::{PrRef, PrSelector};
 pub use state::{
     OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter, SubjectKind, ThreadState,
 };
+pub use switch::Switch;
+pub use team_unit::{TeamUnit, UnitGrant, UnitLevel};
 pub use user::{UserArg, resolve_users};
 pub use vocab::{HookContentType, PackageType, RepoSort, UserSort};
 pub use when::{Deadline, EndBound, TimeBound, check_window};
