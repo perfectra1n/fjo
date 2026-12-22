@@ -1265,7 +1265,7 @@ mod tests {
             #[command(flatten)]
             args: Args,
         }
-        let argv = ["fjo", "--fill"].into_iter().chain(extra.iter().copied());
+        let argv = ["fjo"].into_iter().chain(extra.iter().copied());
         <Harness as clap::Parser>::try_parse_from(argv).expect("valid flags").args
     }
 
@@ -1319,9 +1319,26 @@ mod tests {
             .with_log("aaa/main..HEAD", &stale)
             .with_log(&format!("{SERVER}..HEAD"), &[("fix: the only commit", "the body")]);
         let range = fill_range(&git, "main", Some("aaa"), Some(SERVER)).unwrap();
-        let filled = fill(&git, &fill_args(&[]), &range.revs).unwrap();
+        let filled = fill(&git, &fill_args(&["--fill"]), &range.revs).unwrap();
         assert_eq!(filled.commits, 1);
         assert_eq!(filled.draft.title, "fix: the only commit");
         assert_eq!(filled.draft.body, "the body");
+    }
+
+    #[test]
+    fn each_fill_flag_takes_as_much_of_the_messages_as_it_says() {
+        let log = [("feat: first", "why the first"), ("docs: second", ""), ("fix: third", "why")];
+        let git = FakeGit::repo().with_log("main..HEAD", &log);
+        let body = |flag: &str| {
+            let filled = fill(&git, &fill_args(&[flag]), "main..HEAD").unwrap().draft;
+            assert_eq!(filled.title, "feat: first", "{flag}");
+            filled.body
+        };
+        assert_eq!(body("--fill"), "* feat: first\n* docs: second\n* fix: third\n");
+        assert_eq!(body("--fill-first"), "why the first");
+        assert_eq!(
+            body("--fill-verbose"),
+            "feat: first\n\nwhy the first\n\ndocs: second\n\nfix: third\n\nwhy\n"
+        );
     }
 }

@@ -217,6 +217,8 @@ Tokens are stored in the OS keyring when available. Without a keyring, use `FORG
 
 ```bash
 fjo pr create --agit --topic fix-typo
+fjo pr backport 42 --to release/1.2
+fjo pr clean 42
 fjo times add 42 1h25m
 fjo stopwatch start 42
 fjo wiki list

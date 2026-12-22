@@ -443,7 +443,7 @@ mod tests {
     const MOVED: &str = "1111111111111111111111111111111111111111";
 
     /// `pr checks 7` with `args`, where poll `n` (from 1) sees the head and statuses `at(n)`, and
-    /// `main` requires `contexts`.
+    /// `main` requires `contexts`. No head at all is a proxy without Forgejo behind it.
     fn forge(
         contexts: Option<&str>,
         at: impl Fn(usize) -> (&'static str, &'static str) + Clone + Send + Sync + 'static,
@@ -454,6 +454,9 @@ mod tests {
             move |_| {
                 let n = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 let sha = head(n).0;
+                if sha.is_empty() {
+                    return Canned::json(404, "404 page not found\n");
+                }
                 Canned::json(
                     200,
                     format!(
@@ -578,6 +581,16 @@ mod tests {
                 "ci: pending → success",
             ]
         );
+    }
+
+    /// Bug this prevents: a watch started while Forgejo restarts ending as though there were no
+    /// such pull request, which was read a moment before.
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_whose_first_look_meets_a_restart_goes_on() {
+        let passed = r#"[{"id":1,"context":"ci","status":"success"}]"#;
+        let fake = forge(None, move |n| if n == 1 { ("", "[]") } else { (SHA, passed) });
+        let ended = watch(fake, Scope::All, "0").await.0.unwrap();
+        assert_eq!(ended.last.unwrap().checks.verdict(), Verdict::Passed);
     }
 
     #[tokio::test(start_paused = true)]
