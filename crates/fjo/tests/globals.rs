@@ -2481,3 +2481,20 @@ fn a_mistake_in_a_flag_is_found_before_the_editor_opens() {
         assert!(!ran, "{argv:?}: {said}");
     }
 }
+
+/// Bug this prevents: a token asked for on one instance refused for want of a password, with
+/// `| fjo user token …` to pipe it into: no command, and pasted it would act on the default host.
+#[test]
+fn a_password_nobody_can_type_is_piped_into_the_command_that_ran() {
+    let dir = tmp();
+    cmd(dir.path())
+        .env("FJO_TOKEN", "t")
+        .args(["user", "token", "create", "my ci", "--scope", "read:user", "--username", "bob"])
+        .args(["--host", NOWHERE])
+        .assert()
+        .code(2)
+        .stderr(contains(
+            "`printf '%s' \"$PASS\" | fjo user token create 'my ci' --host \
+             https://127.0.0.1:9 --scope read:user --username bob`",
+        ));
+}

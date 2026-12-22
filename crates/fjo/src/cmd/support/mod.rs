@@ -326,6 +326,17 @@ impl<'a> Reach<'a> {
         self.build(words).without_sudo()
     }
 
+    /// `fjo config set KEY VALUE` for this instance: `value` stands for the reader's own.
+    ///
+    /// For the host, since a setting of its own is read before the one for every host.
+    pub fn set_config(key: &str, value: &str) -> Command {
+        let cmd = Command::new("config set").operand(key).operand(value);
+        match crate::session::instance() {
+            Some(host) => cmd.with_host(host.as_str()),
+            None => cmd,
+        }
+    }
+
     fn build(&self, words: &str) -> Command {
         let cmd = Command::new(words).acting_as(self.identity.clone());
         match &self.host {
@@ -457,7 +468,6 @@ mod tests {
         // Lists every saved host.
         "auth status",
         "completion ",
-        "config ",
         "help",
         "man",
         "raw search",
@@ -492,9 +502,58 @@ mod tests {
         ("error/render.rs", "auth setup-git"),
         // An example host, when none is known.
         ("error/render.rs", "auth login --host git.example.org"),
+        // The subject of a sentence, not something to run.
+        ("raw.rs", "raw {} {}"),
+        ("web.rs", "web takes"),
+        ("cmd/run.rs", "ci finds"),
+        ("cmd/nodeinfo.rs", "quota and AGit"),
+        ("cmd/auth/status.rs", "web and"),
+        ("cmd/auth/status.rs", "project"),
+        ("error/render.rs", "pr checks does"),
         // To be given the address the message names.
         ("error/render.rs", "auth login"),
     ];
+
+    /// The commands a line of source names, each without its `fjo`: what follows it in backticks,
+    /// and elsewhere (a string of its own, after a `|`, in a sentence) what starts with one of
+    /// the subcommands `names`, since a sentence says what fjo does as well.
+    fn commands_in<'a>(text: &'a str, names: &[&str]) -> Vec<&'a str> {
+        let mut found = Vec::new();
+        for (at, _) in text.match_indices("fjo ") {
+            let said = &text[at + "fjo ".len()..];
+            let before = text[..at].chars().next_back();
+            if before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.')) {
+                continue;
+            }
+            let quoted = before == Some('`');
+            let first = said.split(|c: char| !c.is_alphanumeric() && c != '-').next();
+            if quoted || first.is_some_and(|word| names.contains(&word)) {
+                let end = said.find(if quoted { '`' } else { '"' }).unwrap_or(said.len());
+                found.push(said[..end].trim_end_matches('\\').trim());
+            }
+        }
+        found
+    }
+
+    /// Bug this prevents: a command named after a `|` or in plain words passing the scan below,
+    /// which looked for one in backticks only.
+    #[test]
+    fn the_scan_for_written_out_commands_sees_every_spelling() {
+        let names = ["user", "repo"];
+        for (line, want) in [
+            ("run `fjo repo view o/r` now", &["repo view o/r"][..]),
+            ("`fjo {verb}`", &["{verb}"]),
+            ("pipe it in: printf '%s' \"$PASS\" | fjo user token \\", &["user token"]),
+            (
+                "\"use fjo repo sync, or fjo user list\"",
+                &["repo sync, or fjo user list", "user list"],
+            ),
+            ("cmd: \"fjo repo view\".into(), // x", &["repo view"]),
+            ("\"fjo keeps it\", \"fjo users are\", \"/usr/bin/fjo repo\", \"my-fjo user\"", &[]),
+        ] {
+            assert_eq!(commands_in(line, &names), want, "{line}");
+        }
+    }
 
     /// Bug this prevents: a message that says `run \`fjo secret list\`` after
     /// `fjo --host staging secret …`, which pasted acts on the default instance, or as the
@@ -507,23 +566,18 @@ mod tests {
         let mut named: Vec<bool> = NAMED.iter().map(|_| false).collect();
         let mut offenders = Vec::new();
         let core = testing::shipping_source_of("forgejo-core");
+        let root = crate::cli::command();
+        let names: Vec<&str> = root
+            .get_subcommands()
+            .flat_map(|c| std::iter::once(c.get_name()).chain(c.get_all_aliases()))
+            .collect();
         for line in testing::shipping_source().iter().chain(&core).filter(|line| !line.fixed) {
-            // In this crate a command in a message is in backticks, and a sentence may start with
-            // `fjo`; the error renderer styles a command that is a string of its own.
-            let bare = line.file == "error/render.rs";
-            let opens = ["`fjo ", "\"fjo "].into_iter().take(if bare { 2 } else { 1 });
-            let written = opens.flat_map(|open| {
-                let close = open.chars().next().unwrap_or_default();
-                line.text.split(open).skip(1).map(move |said| {
-                    said.split(close).next().unwrap_or_default().trim_end_matches('\\').trim()
-                })
-            });
-            for said in written {
+            for said in commands_in(&line.text, &names) {
                 let known = NAMED.iter().position(|(file, words)| {
                     *file == line.file
-                        && said
-                            .strip_prefix(words)
-                            .is_some_and(|r| r.is_empty() || r.starts_with(' '))
+                        && said.strip_prefix(words).is_some_and(|r| {
+                            !r.starts_with(|c: char| c.is_alphanumeric() || c == '-')
+                        })
                 });
                 let verbs = ["and ", "could ", "cannot ", "will ", "reads "];
                 if verbs.iter().any(|verb| said.starts_with(verb)) {

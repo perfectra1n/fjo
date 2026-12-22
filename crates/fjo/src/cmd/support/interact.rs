@@ -438,9 +438,11 @@ impl EditorStdio {
 /// quotes only: a backslash is a path separator there, never an escape.
 fn editor_command(editor: &str, file: &std::path::Path) -> Result<std::process::Command> {
     if editor.trim().is_empty() {
-        return Err(usage(
-            "no editor is configured; set FJO_EDITOR, or `fjo config set editor CMD`; `fjo help environment` lists the order",
-        ));
+        return Err(usage(format!(
+            "no editor is configured; set FJO_EDITOR, or `{}`; `fjo help environment` lists the \
+             order",
+            super::Reach::set_config("editor", "CMD")
+        )));
     }
     if cfg!(windows) {
         let mut argv = split_windows_command(editor);
@@ -860,7 +862,8 @@ pub fn open_url(term: &Term, browser: Option<&str>, url: &str) -> Result<()> {
     };
     result.map_err(|e| {
         usage(format!(
-            "could not open a browser for {url}: {e}\nset one with `fjo config set browser CMD`"
+            "could not open a browser for {url}: {e}\nset one with `{}`",
+            super::Reach::set_config("browser", "CMD")
         ))
     })
 }
@@ -1160,7 +1163,13 @@ mod tests {
         assert_eq!(e.exit_code(), 2);
         let said = e.to_string();
         assert!(said.contains(&format!("could not open a browser for {url}")), "{said}");
-        assert!(said.contains("fjo config set browser"), "{said}");
+        assert!(said.contains("`fjo config set browser CMD`"), "{said}");
+        // Bug this prevents: a browser set for every host, when the one that does not start is
+        // the one set for this host.
+        crate::session::ran_against(&forgejo_core::config::HostKey::parse("h.test").unwrap());
+        let e = open_url(&Term::tty(80), Some("fjo-test-no-such-browser"), url).unwrap_err();
+        assert!(e.to_string().contains("`fjo config set browser CMD --host h.test`"), "{e}");
+        crate::session::begin(&crate::global::GlobalOpts::default());
     }
 
     /// No unit test reaches the browser of whoever runs it.
