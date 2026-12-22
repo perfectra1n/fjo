@@ -90,7 +90,17 @@ A leaf that edits text opens the editor between 4 and 6 (`BodyOpts::resolve`, or
 | Compare two names ignoring case (labels, boards, logins, owners) | `support::resolve::same_name_ci(a, b)`, the one rule (Unicode-aware) `pick`'s `Matching::IgnoreCase` and `Compare::IgnoreCase` apply |
 | A label, milestone or team by name | `support::resolve::{label, label_ids, milestone, milestone_id(.., IdFallback::Refuse), team}`; any other name: `resolve::pick(items, name, key, Matching::…)` and `Miss::into_error` |
 | The branch to act on | `resolve::current_branch(git, "-H/--head")`, `current_or_default_branch`, `default_branch`; its pull request: `resolve::pr_for_branch` |
+| A branch or tag name, new or not | `args::RefName`, held to `git check-ref-format` |
+| A branch, tag or commit to look up on the server | `args::RevArg` as the clap value type, then `resolve::commit_of(api, slug, &rev)`, which names a missing one as typed |
+| A user or a team, as `USER` or `ORG/TEAM` | `args::Principal` (`@me` included); `protection::check_teams` before any write, then `protection::AllowListEdit::resolve(api, set_edit, flag)` and `.apply(users, teams)` |
+| A branch, tag or commit, as one REF | `args::RevArg`, then `resolve::commit_of(git, api, ctx, rev, same)`: `HEAD` is the checkout's, and `SameName` says whether a name both a branch and a tag have is refused (a write) or said (a read) |
+| A protection rule by name | `protection::RulePattern` (`glob`, `exactly`, `of_tags`), then `protection::find` or `require` over the rules with a `RuleLookup`; only a branch name falls back to the escaped rule. Which rule Forgejo applies to a branch is `protection::applied`, and `protection::before` lists those that come before a pattern |
+| The commit you are on | `resolve::here(git, instead)` in a checkout `repo::is_checkout_of` the repository; then for a branch `resolve::branch_tip` and `resolve::note_if_local_differs`. `cmd::commit::target` does all of it, with the default branch anywhere else |
+| A short SHA a user typed | `forgejo_core::types::AbbrevSha`, then `resolve::expand_sha(local, api, slug, &short)`, with the local `git` only when it is the repository's |
+| A commit's checks, exit 0/1/8 | `cmd::status_checks::show(rt, emit, api, Checked { host, slug, sha, subject })`; for a summary in a view, `combined` and `summary` |
+| A diff | `cmd::diff_view::show(rt, emit, request, Look::new(emit.term(), allow_escapes))` |
 | `--add-X` / `--remove-X` | `support::SetEdit::new(&add, &remove)`, `.validate(flag, Compare::…)` before the runtime, `.apply(current, ..)` for a replace-only route |
+| `--x` / `--no-x` | two `bool` fields with `overrides_with` each other, read with `args::Switch::from_flags(on, off).get()` |
 | A title and body | flatten `support::BodyOpts` (`-b`, `-F`, `-e`) and `resolve(rt, seed)`; other flag names: `editor::BodySource` |
 | Open the editor | `Interact::of(rt).edit(seed, Ext::Markdown, holds)` (the editor is `interact::EditorCmd`'s choice) |
 | `-w/--web` | `Interact::of(rt).open(&WebUrl::root(rt).repo(&slug).segment("issues").segment(&n.to_string()))`; prints the URL in a pipe |
@@ -101,6 +111,7 @@ A leaf that edits text opens the editor between 4 and 6 (`BodyOpts::resolve`, or
 | Poll until something finishes, `-i/--interval` | `support::Interval` as the flag type (bare seconds or `5s`, `1m`); `poll::changes` for `name: before → after` lines |
 | A usage error | `support::usage(..)`; a missing value that cannot be asked for: `support::missing(flag, what)` |
 | A 404 that names what the user typed | `err.retarget_not_found(Resource::…, id, Some(slug))`; extra advice: `err.with_hint(..)`; a local miss: `support::not_found(Resource::…, id, slug)`; test with `err.is_not_found()` |
+| Let the user pick a row of a list (`--select`) | flatten `support::select::SelectArg` (`cmd::policy` refuses what it cannot be combined with); `impl Selectable` for the row (its view and follow-up commands); `select::ensure_can_pick(rt)?` before fetching, then `select::pick(rt, &rows, noun, window, select::carry_globals(rt, globals))` inside the runtime, and run the returned `Picked` **after** `in_runtime` returns |
 | A unit test of a whole command line | `testing::run_captured(argv, fake, testing::checkout)`; the group's whole output contract in one snapshot: `testing::output_report`; a fake server: `testing::{transport, on, one_page, calls, body}` |
 
 ### Values and secrets from a file or stdin

@@ -444,3 +444,73 @@ $ fjo repo unarchive o/r --yes --json
 
 $ fjo repo delete o/r --yes
 -> ok
+
+$ fjo repo license list
+MIT	MIT License
+-> ok
+
+$ fjo repo license list --json key
+[{"key":"MIT"}]
+-> ok
+
+$ fjo repo license list --jq .[].name
+MIT License
+-> ok
+
+$ fjo repo license list --json
+key
+name
+url
+-> ok
+
+$ fjo repo license view MIT
+MIT License
+-> ok
+
+$ fjo repo license view MIT --json key,name
+{"key":"MIT","name":"MIT License"}
+-> ok
+
+$ fjo repo gitignore list
+Rust
+-> ok
+
+$ fjo repo gitignore list --json name
+[{"name":"Rust"}]
+-> ok
+
+$ fjo repo gitignore list --json
+name
+-> ok
+
+$ fjo repo gitignore view Rust
+/target
+-> ok
+
+$ fjo repo gitignore view Rust --jq .source
+/target
+
+-> ok
+
+$ fjo repo label-set list
+Default
+-> ok
+
+$ fjo repo label-set list --jq .[].name
+Default
+-> ok
+
+$ fjo repo label-set view Default
+Kind/Bug	ee0701	yes	Broken
+-> ok
+
+$ fjo repo label-set view Default --json name,exclusive
+[{"name":"Kind/Bug","exclusive":true}]
+-> ok
+
+$ fjo repo label-set view Default --json
+color
+description
+exclusive
+name
+-> ok

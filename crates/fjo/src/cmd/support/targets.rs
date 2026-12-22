@@ -303,7 +303,6 @@ mod tests {
 
     use forgejo_client::Api;
     use forgejo_core::dry_run::{DryRunLog, DryRunTransport};
-    use forgejo_core::error::render::Command;
     use forgejo_core::http::transport::Canned;
     use forgejo_core::http::{Auth, Client, FakeTransport, RetryPolicy};
     use forgejo_core::types::ids::IssueIndex;
@@ -702,7 +701,7 @@ mod tests {
                 let mut steps = crate::cmd::support::steps::Steps::default();
                 steps.done("release v1 was deleted".to_owned());
                 let refused = Error::new(ErrorKind::Forbidden { server_message: "no".into() });
-                let finish = ["one", "two"].map(|cmd| Command::new(cmd).into());
+                let finish = ["one", "two"].map(|cmd| crate::cmd::support::command(cmd).into());
                 Err(steps.failed("delete the git tag v1".to_owned(), refused, finish))
             })
             .await

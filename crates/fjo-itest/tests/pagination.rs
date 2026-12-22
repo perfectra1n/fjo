@@ -428,7 +428,7 @@ fn sigpipe_is_not_a_panic() {
     // environment comes from `child_env()`. Spelling it out here is how this test ended up
     // handing fjo a scheme-stripped host and exiting 6 under docker-out-of-docker, long after
     // the harness itself had been fixed.
-    let mut child = std::process::Command::new(fjo_itest::fjo_bin())
+    let mut child = fjo_testenv::command(fjo_itest::fjo_bin())
         .args(["api", &format!("repos/{}/issues?limit=50", repo.slug()), "--paginate"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

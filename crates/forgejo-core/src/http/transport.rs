@@ -651,8 +651,7 @@ fn classify_reqwest_body(e: &reqwest::Error, host: &str) -> Error {
             phase: Phase::Body,
         });
     }
-    // Never `Io`, whose advice is about this machine's disk.
-    Error::new(ErrorKind::CutOff { host: host.to_owned(), cause: masked_chain(e) })
+    Error::new(ErrorKind::BodyCut { host: host.to_owned(), cause: masked_chain(e) })
 }
 
 fn is_dns(lower: &str) -> bool {
@@ -841,6 +840,8 @@ pub struct RecordedCall {
     pub headers: Vec<(String, String)>,
     /// Present for buffered bodies; `None` for streamed ones, which the fake does not read.
     pub body: Option<Bytes>,
+    /// The time it was given, as [`HttpRequest::timeout`].
+    pub timeout: Option<Duration>,
 }
 
 impl RecordedCall {
@@ -988,6 +989,7 @@ impl Transport for FakeTransport {
                 OutBody::Bytes { data, .. } => Some(data.clone()),
                 _ => None,
             },
+            timeout: req.timeout,
         };
         self.calls.lock().expect("fake transport call log").push(call.clone());
 
@@ -1023,7 +1025,7 @@ impl Transport for FakeTransport {
                 );
             }
             if reply.cut_off {
-                let rest = Err(Error::new(ErrorKind::CutOff {
+                let rest = Err(Error::new(ErrorKind::BodyCut {
                     host: host_of(&req.url),
                     cause: "end of file before message length reached".to_owned(),
                 }));
@@ -1286,7 +1288,7 @@ mod tests {
         for _ in 0..2 {
             let head = t.execute(get(&format!("http://127.0.0.1:{port}/"))).await.expect("a head");
             let cut = head.bytes().await.expect_err("a part of a body");
-            assert!(matches!(cut.kind(), ErrorKind::CutOff { .. }), "{cut:?}");
+            assert!(matches!(cut.kind(), ErrorKind::BodyCut { .. }), "{cut:?}");
             assert_eq!(cut.exit_code(), 6);
         }
     }

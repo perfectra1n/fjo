@@ -22,6 +22,9 @@ Options:
           
           [default: upstream]
 
+      --no-upstream
+          Leave a fork's parent out: no remote for it, and the fork stays the base for fjo commands
+
       --ssh
           Clone over SSH instead of HTTPS
 

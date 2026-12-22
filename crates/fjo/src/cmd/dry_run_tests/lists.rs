@@ -31,10 +31,17 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("auth export", "one block of settings"),
     ("auth status", "every configured host, always"),
     ("auth token", "one token"),
+    ("branch protection view", "one rule"),
+    ("branch view", "one branch"),
     ("ci", "a summary of one commit"),
     ("ci logs", "one log"),
     ("ci status", "a summary of one commit"),
     ("ci watch", "a summary of one commit"),
+    ("commit compare", "one comparison; a cut list would say HEAD has less than it has"),
+    ("commit diff", "one diff"),
+    ("commit pr", "one pull request"),
+    ("commit status", "every check of one commit; a cut list would hide a failure"),
+    ("commit view", "one commit"),
     ("completion", "one script"),
     ("config get", "one value"),
     ("deploy-key view", "one key"),
@@ -47,6 +54,8 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("mirror status", "a summary of one repository"),
     ("nodeinfo", "one document"),
     ("nodeinfo limits", "one document"),
+    ("notification view", "one thread"),
+    ("notification watch", "a stream, until it is stopped"),
     ("org view", "one organization"),
     ("package view", "one package"),
     ("pr checks", "every check of one commit; a cut list would hide a failure"),
@@ -59,6 +68,9 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("quota rules view", "one rule"),
     ("quota status", "one summary"),
     ("release view", "one release"),
+    ("repo gitignore view", "one template"),
+    ("repo label-set view", "the labels of one set, which the server sends whole"),
+    ("repo license view", "one license"),
     ("repo view", "one repository"),
     ("run logs", "one log"),
     ("run view", "one run"),
@@ -68,6 +80,7 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("secret get", "always fails"),
     ("status", "a summary for one person"),
     ("stopwatch status", "the running stopwatches, at most a few"),
+    ("tag view", "one tag"),
     ("team view", "one team"),
     ("transfer status", "one repository"),
     ("user gpg-key token", "one token"),
@@ -137,6 +150,11 @@ const PULL: &[(&str, &str)] = &[(
     "/api/v1/repos/o/r/pulls/4",
     r#"{"number":4,"title":"t","state":"open","head":{"ref":"f"},"base":{"ref":"main"}}"#,
 )];
+/// The branch the test's checkout is on, which a list of its commits starts from.
+const FEATURE: (&str, &str) = (
+    "/api/v1/repos/o/r/branches/feature",
+    r#"{"name":"feature","commit":{"id":"f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed"}}"#,
+);
 const WORKFLOWS: &[(&str, &str)] = &[
     ("/api/v1/repos/o/r/raw/.forgejo/workflows/w1.yml", "on: push"),
     ("/api/v1/repos/o/r/raw/.forgejo/workflows/w2.yml", "on: push"),
@@ -150,6 +168,11 @@ const ME: (&str, &str) = ("/api/v1/user", r#"{"id":1,"login":"me"}"#);
 const TEAMS: (&str, &str) = ("/api/v1/orgs/acme/teams", r#"[{"id":5,"name":"core"}]"#);
 
 const LISTS: &[List] = &[
+    list(
+        &["activity", "ann"],
+        "/api/v1/users/ann/activities/feeds",
+        r#"{"id":#,"op_type":"star_repo"}"#,
+    ),
     list(&["admin", "adopt", "list"], "/api/v1/admin/unadopted", r##""o/r#""##).key("."),
     list(&["admin", "cron", "list"], "/api/v1/admin/cron", r#"{"name":"n#"}"#).key(".name"),
     list(
@@ -172,6 +195,17 @@ const LISTS: &[List] = &[
     list(&["admin", "user", "key", "list", "u"], "/api/v1/users/u/keys", ID),
     list(&["admin", "user", "list"], "/api/v1/admin/users", LOGIN),
     list(&["block", "list"], "/api/v1/user/list_blocked", r#"{"block_id":#}"#).key(".block_id"),
+    list(&["branch", "list"], "/api/v1/repos/o/r/branches", r#"{"name":"b#"}"#).key(".name"),
+    list(
+        &["branch", "protection", "list"],
+        "/api/v1/repos/o/r/branch_protections",
+        r#"{"rule_name":"b#"}"#,
+    )
+    .serves(Serves::Whole)
+    .key(".rule_name"),
+    list(&["commit", "list"], "/api/v1/repos/o/r/commits", r#"{"sha":"c#"}"#)
+        .key(".sha")
+        .reads(&[FEATURE]),
     list(
         &["deploy-key", "list"],
         "/api/v1/repos/o/r/keys",
@@ -244,6 +278,20 @@ const LISTS: &[List] = &[
     .key(".content")
     .serves(Serves::Whole),
     list(&["release", "list"], "/api/v1/repos/o/r/releases", r#"{"id":#,"tag_name":"v#"}"#),
+    list(
+        &["repo", "activity", "o/r"],
+        "/api/v1/repos/o/r/activities/feeds",
+        r#"{"id":#,"op_type":"star_repo"}"#,
+    ),
+    list(&["repo", "gitignore", "list"], "/api/v1/gitignore/templates", r##""g#""##)
+        .key(".name")
+        .serves(Serves::Whole),
+    list(&["repo", "label-set", "list"], "/api/v1/label/templates", r##""g#""##)
+        .key(".name")
+        .serves(Serves::Whole),
+    list(&["repo", "license", "list"], "/api/v1/licenses", r#"{"key":"l#","name":"L"}"#)
+        .key(".key")
+        .serves(Serves::Whole),
     list(&["repo", "list"], "/api/v1/user/repos", REPO),
     list(&["run", "artifacts"], "/api/v1/repos/o/r/actions/artifacts", NAMED),
     list(&["run", "jobs", "9"], "/api/v1/repos/o/r/actions/runs/9/jobs", NAMED)
@@ -263,6 +311,13 @@ const LISTS: &[List] = &[
     .serves(Serves::Envelope("topics")),
     list(&["search", "users", "x"], "/api/v1/users/search", LOGIN).serves(Serves::Envelope("data")),
     list(&["secret", "list"], "/api/v1/repos/o/r/actions/secrets", r#"{"name":"S#"}"#).key(".name"),
+    list(&["tag", "list"], "/api/v1/repos/o/r/tags", r#"{"name":"t#"}"#).key(".name"),
+    list(
+        &["tag", "protection", "list"],
+        "/api/v1/repos/o/r/tag_protections",
+        r#"{"id":#,"name_pattern":"t#"}"#,
+    )
+    .serves(Serves::Whole),
     list(&["team", "list", "acme"], "/api/v1/orgs/acme/teams", NAMED),
     list(&["team", "member", "list", "acme", "core"], "/api/v1/teams/5/members", LOGIN)
         .reads(&[TEAMS]),

@@ -189,7 +189,7 @@ async fn delete_head_branch(
         // By whoever owns it or with an earlier close: as asked.
         Ok(Deleted::Before) => format!("branch {branch} was already gone"),
         Err(e) => {
-            let retry = steps::delete_by_api(slug, "branches", branch);
+            let retry = [steps::delete("branch delete", slug, branch)];
             return Err(steps.failed(format!("delete branch {branch}"), e, retry));
         }
     };

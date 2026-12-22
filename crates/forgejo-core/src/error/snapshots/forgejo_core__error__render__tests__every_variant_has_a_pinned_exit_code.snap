@@ -11,7 +11,7 @@ Tls                          6
 Tls                          6
 Tls                          6
 Timeout                      6
-CutOff                       6
+BodyCut                      6
 Proxy                        6
 NoHostConfigured             4
 UnknownHost                  4
@@ -82,6 +82,7 @@ CiFailed                     1
 CiPending                    8
 CiPending                    8
 CiNoRuns                     8
+StillPending                 8
 PaginationDidNotTerminate    7
 RateLimited                  8
 Forbidden                    1

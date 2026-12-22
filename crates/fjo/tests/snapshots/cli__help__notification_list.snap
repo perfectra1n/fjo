@@ -15,8 +15,21 @@ Options:
           
           [possible values: unread, read, pinned]
 
+      --type <TYPE>
+          Only threads about this; repeatable
+          
+          [possible values: issue, pull, repository]
+
+      --since <WHEN>
+          Only threads updated at or after this time: a date, an RFC 3339 instant, or a duration ago
+          (24h)
+
+      --until <WHEN>
+          Only threads updated at or before this time: a date (through its end), an RFC 3339
+          instant, or a duration ago
+
       --mark-read
-          Mark everything that was listed as read, once it has been printed
+          Mark the unread threads that were listed as read, once printed; pinned ones stay pinned
 
   -h, --help
           Print help (see a summary with '-h')

@@ -25,6 +25,7 @@ use crate::cli::{Cmd, Parsed};
 use crate::runtime::testing::{self, Seam};
 
 mod cases_actions;
+mod cases_git_objects;
 mod cases_issue_pr;
 mod cases_misc;
 mod cases_repo;
@@ -56,6 +57,7 @@ fn all_cases() -> Vec<&'static Case> {
     cases_issue_pr::CASES
         .iter()
         .chain(cases_repo::CASES)
+        .chain(cases_git_objects::CASES)
         .chain(cases_actions::CASES)
         .chain(cases_misc::CASES)
         .collect()
@@ -204,9 +206,11 @@ fn a_write_without_a_document_refuses_the_output_flags_and_keeps_its_dry_run_rep
 /// a row in `fjo schema` for a command that then answers `--jq` with nothing at all.
 #[test]
 fn a_write_with_fields_prints_its_document() {
-    // What a canned server cannot give them: a password, a timer that has started running, and a
-    // key that is verified (whose document `user/keys.rs` tests).
-    const NOT_HERE: &[&str] = &["user token create", "stopwatch start", "user gpg-key verify"];
+    // What a canned server cannot give them: a password, a timer that has started running, a
+    // key that is verified (whose document `user/keys.rs` tests), and a rule with the settings it
+    // was sent (`branch/tests.rs`).
+    const NOT_HERE: &[&str] =
+        &["user token create", "stopwatch start", "user gpg-key verify", "branch protect"];
     // Their file is not there, which only a dry run never finds out; each of their commands has a
     // case without one.
     const SECRET_FILES: &[&str] =
@@ -701,6 +705,33 @@ fn the_json_report_mode_through_whole_commands() {
         .collect();
     assert_eq!(patches.len(), 2, "every listed thread's PATCH: {parsed}");
     assert!(patches.iter().all(|u| u.contains("/notifications/threads/")), "{patches:?}");
+}
+
+/// `repo migrate`'s source token under a dry run: the file is never read (here it does not
+/// exist), and the withheld body shows the mask where the token would travel.
+#[test]
+fn a_migrate_dry_run_reads_no_secret_and_masks_it() {
+    let o = run(&Case {
+        argv: &[
+            "repo",
+            "migrate",
+            "https://example.com/a/b.git",
+            "o/b",
+            "--private",
+            "--service",
+            "forgejo",
+            "--auth-token-file",
+            "/nonexistent/token",
+        ],
+        reads: &[],
+        git: no_checkout,
+    });
+    assert!(o.sent.is_empty(), "{:?}", o.sent);
+    let e = o.result.expect_err("stopped at the withheld import");
+    assert!(forgejo_core::dry_run::withheld(&e), "{e:?}");
+    let report = serde_json::to_string(&crate::dry_run::to_json(&o.withheld)).unwrap();
+    assert!(report.contains(forgejo_core::http::redact::MASK), "{report}");
+    assert!(report.contains("auth_token"), "{report}");
 }
 
 /// Every leaf a user can type is a write with a case, a read, or refused under `--dry-run`.

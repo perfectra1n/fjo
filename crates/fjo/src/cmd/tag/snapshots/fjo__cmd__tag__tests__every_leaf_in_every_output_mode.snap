@@ -1,0 +1,109 @@
+---
+source: crates/fjo/src/cmd/tag/tests.rs
+assertion_line: 292
+expression: "t::output_report(runs, &fake, t::checkout)"
+---
+$ fjo tag list
+v2	f36d1a7	Second
+v1	f36d1a7	
+-> ok
+
+$ fjo tag list --json name
+[{"name":"v2"},{"name":"v1"}]
+-> ok
+
+$ fjo tag list --jq .[].name
+v2
+v1
+-> ok
+
+$ fjo tag list --json
+archive_download_count
+commit
+id
+message
+name
+tarball_url
+zipball_url
+-> ok
+
+$ fjo tag list -R o/empty
+-> ok
+
+$ fjo tag list -R o/empty --json name
+[]
+-> ok
+
+$ fjo tag view v2
+tag	v2
+commit	f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
+
+Second
+-> ok
+
+$ fjo tag view v1 --json name,message
+{"name":"v1","message":""}
+-> ok
+
+$ fjo tag view v1 --json
+archive_download_count
+commit
+id
+message
+name
+tarball_url
+zipball_url
+-> ok
+
+$ fjo tag create v3
+tag	v3
+commit	f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
+-> ok
+
+$ fjo tag create v3 --jq .name
+v3
+-> ok
+
+$ fjo tag delete v1 --yes
+-> ok
+
+$ fjo tag protect v* --add-allowed bob
+pattern	v*
+users	alice, bob
+teams	-
+-> ok
+
+$ fjo tag protect v*
+pattern	v*
+users	alice
+teams	-
+-> ok
+
+$ fjo tag protect v* --json
+created_at
+id
+name_pattern
+updated_at
+whitelist_teams
+whitelist_usernames
+-> ok
+
+$ fjo tag unprotect v* --yes
+-> ok
+
+$ fjo tag protection list
+v*	alice	-
+-> ok
+
+$ fjo tag protection list --json name_pattern
+[{"name_pattern":"v*"}]
+-> ok
+
+$ fjo tag protection list --json
+created_at
+id
+name_pattern
+updated_at
+whitelist_teams
+whitelist_usernames
+-> ok

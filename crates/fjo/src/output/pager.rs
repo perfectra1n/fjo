@@ -310,7 +310,7 @@ mod tests {
             return;
         }
         let name = "output::pager::tests::a_unit_test_never_starts_the_pager_of_whoever_runs_it";
-        let again = Command::new(std::env::current_exe().unwrap())
+        let again = fjo_testenv::command(std::env::current_exe().unwrap())
             .args(["--exact", name])
             .env(AGAIN, "1")
             .env("PAGER", "sort")

@@ -38,7 +38,7 @@ use forgejo_core::types::RepoSlug;
 use forgejo_model::{PushMirror, Repository};
 use futures::StreamExt;
 
-use crate::args::{YesArg, duration};
+use crate::args::{MirrorInterval, YesArg, credential_risks};
 use crate::cmd::support::render::YesNo;
 use crate::cmd::support::steps::Steps;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown, Window};
@@ -61,7 +61,7 @@ A pull mirror is read-only and must be set up when creating the repository:
 `fjo repo create NAME --mirror-from URL`. Once created, use `mirror sync`
 and `mirror status` to manage it.
 
-  fjo repo create <name> --mirror-from <url>
+  fjo repo create NAME --mirror-from URL
   fjo mirror list
   fjo mirror add https://github.com/me/proj.git --username me --interval 8h
   fjo mirror add https://codeberg.org/me/proj.git --branch-filter 'main, release/*'
@@ -97,8 +97,9 @@ Syncs force-push this repository to the remote. Commits that exist only on the
 remote will be lost. Without --branch-filter, all branches, tags, and deletions
 are mirrored. Use comma-separated globs to filter branches.
 
-Pass --username and enter the password at the prompt. Passwords in URLs can be
-saved in shell history and Forgejo's stored remote. Use HTTPS for LFS support.
+Pass --username and enter the password at the prompt. Forgejo refuses an http
+address with a user or password in it, and your shell keeps it in its history.
+Use HTTPS for LFS support.
 
   fjo mirror add https://github.com/me/proj.git --username me
   fjo mirror add git@codeberg.org:me/proj.git --ssh
@@ -108,9 +109,10 @@ pub struct AddArgs {
     #[arg(value_name = "ADDRESS")]
     pub address: String,
 
-    /// How often to sync: 8h, 30m, 10m0s. `0` disables scheduled syncing
-    #[arg(long, value_name = "DURATION")]
-    pub interval: Option<String>,
+    /// How often to sync: 30m, 10m0s, 24h. `0` disables scheduled syncing
+    // Forgejo's own default for a mirror, sent because this route answers 400 without one.
+    #[arg(long, value_name = "DURATION", default_value = "8h")]
+    pub interval: MirrorInterval,
 
     /// Comma-separated globs; omit to mirror every branch and tag
     #[arg(long, value_name = "GLOBS")]
@@ -244,22 +246,20 @@ async fn add(
     args: &AddArgs,
     emit: &mut Emit,
 ) -> Result<()> {
-    if let Some(warning) = credentials_in_address(&args.address) {
-        support::note(rt.term(), &warning);
+    // Forgejo refuses a user in an http address, and stores the rest of any address as typed and
+    // shows it to every administrator of the repository. `--username`/`--password` keep a
+    // credential out of that and out of the shell's history.
+    for risk in credential_risks(&args.address) {
+        support::warn(&format!("warning: {}.", risk.advice()));
     }
     if args.ssh {
         // Said before the call, not after: someone mirroring an LFS repository as a backup needs
         // to know this while they can still choose an https:// address.
-        support::note(
-            rt.term(),
-            "note: SSH mirroring excludes LFS objects. Use an https:// address to include them.",
+        support::warn(
+            "warning: SSH mirroring excludes LFS objects. Use an https:// address to include them.",
         );
     }
 
-    let interval = match &args.interval {
-        Some(text) => Some(go_interval(text)?),
-        None => None,
-    };
     let password = match (&args.username, &args.password) {
         (Some(user), None) => Some(ask_secret(
             rt,
@@ -271,15 +271,18 @@ async fn add(
 
     let body = forgejo_model::CreatePushMirrorOption {
         branch_filter: args.branch_filter.clone(),
-        interval,
+        interval: Some(args.interval.as_go()),
         remote_address: Some(args.address.clone()),
         remote_password: password,
         remote_username: args.username.clone(),
         sync_on_commit: Some(args.sync_on_commit),
         use_ssh: Some(args.ssh),
     };
-    let mirror =
-        api.repo().add_push_mirror(&slug.owner, &slug.name, &body).await.map_err(explain)?;
+    let mirror = api
+        .repo()
+        .add_push_mirror(&slug.owner, &slug.name, &body)
+        .await
+        .map_err(|e| explain_added(e, args.interval))?;
 
     support::note(
         rt.term(),
@@ -297,50 +300,6 @@ async fn add(
     );
     // The note above is the human's answer; the document is a machine's.
     if emit.machine() { emit.json(&mirror) } else { Ok(()) }
-}
-
-/// A warning when the address embeds credentials.
-///
-/// Forgejo stores the remote address verbatim, so a password in the URL is persisted server-side
-/// *and* is now in the user's shell history. `--username`/`--password` keep it out of both.
-fn credentials_in_address(address: &str) -> Option<String> {
-    // `git@host:owner/name` is SSH's own syntax and carries no secret; a colon before the `@` is
-    // what makes it a password. Read as the masking reads it, so a note is never missing where
-    // the masking would hide something.
-    let userinfo = forgejo_core::http::redact::userinfo(address.trim())?;
-    if !userinfo.contains(':') {
-        return None;
-    }
-    Some(
-        "note: this URL contains a password that may be saved in shell history and Forgejo. Use --username and enter the password at the prompt instead."
-            .to_owned(),
-    )
-}
-
-/// Validate an interval and render it the way Go's `time.ParseDuration` reads back.
-///
-/// Forgejo parses the field with `time.ParseDuration` and rejects anything below its configured
-/// `MIN_INTERVAL` (ten minutes by default). Reusing the [`duration`] grammar means `--interval 8h`
-/// and `--interval 30m` both work, and re-emitting the canonical `8h0m0s` form avoids depending on
-/// which spellings that parser accepts.
-fn go_interval(text: &str) -> Result<String> {
-    let nanos = duration::parse_nanos(text)?;
-    let seconds = i64::try_from(nanos / 1_000_000_000)
-        .map_err(|_| support::usage(format!("a mirror interval of {text} is too long")))?;
-    if seconds == 0 && nanos > 0 {
-        return Err(support::usage(format!(
-            "a mirror interval of {text} is less than a second; write 0 for no schedule"
-        )));
-    }
-    if seconds == 0 {
-        // Forgejo reads an empty interval as "never on a schedule"; `0` is how a user asks for
-        // that, and `0s` is what Go's parser accepts for it.
-        return Ok("0s".to_owned());
-    }
-    if seconds < 0 {
-        return Err(support::usage("a mirror interval cannot be negative"));
-    }
-    Ok(format!("{}h{}m{}s", seconds / 3_600, seconds % 3_600 / 60, seconds % 60))
 }
 
 // ------------------------------------------------------------------------------------ delete
@@ -579,6 +538,24 @@ fn explain(e: Error) -> Error {
     }
 }
 
+/// [`explain`], and a refusal without a reason: Forgejo compares the interval with the instance's
+/// shortest one and answers 400 with an error it does not have (`%!s(<nil>)`).
+fn explain_added(e: Error, interval: MirrorInterval) -> Error {
+    let ErrorKind::Validation { server_message, .. } = &*e.kind else { return explain(e) };
+    let said = server_message.as_deref().unwrap_or_default().trim();
+    // An empty `message` arrives as the raw body, the excerpt kept when nothing else was said.
+    let blank = serde_json::from_str::<serde_json::Value>(said)
+        .is_ok_and(|body| body["message"].as_str().is_some_and(|m| m.trim().is_empty()));
+    if !(blank || matches!(said, "" | "%!s(<nil>)")) || interval.is_never() {
+        return explain(e);
+    }
+    e.with_hint(format!(
+        "Forgejo gives no reason. The instance may ask for a longer interval than {interval}, the \
+         one sent ([mirror] MIN_INTERVAL in the server's app.ini): pass a longer one with \
+         --interval"
+    ))
+}
+
 fn explain_named(e: Error, slug: &RepoSlug, remote: &str) -> Error {
     match e.not_found() {
         Some(NotFound::Object) => e.with_hint(format!(
@@ -601,6 +578,7 @@ fn ask_secret(rt: &Runtime, question: &str, flag: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::support::testing as t;
     use crate::cmd::support::testing::example as testing;
     use forgejo_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
@@ -628,6 +606,75 @@ mod tests {
             t.calls_to(&get, "/api/v1/repos/them/proj").len(),
             t.calls_to(&get, "/api/v1/repos/them/proj/push_mirrors").len(),
         )
+    }
+
+    /// A server that takes any push mirror for `o/r`.
+    fn adding() -> Arc<FakeTransport> {
+        let made = r#"{"remote_name":"remote_mirror_x","remote_address":"https://h.test/o/r"}"#;
+        let path = "/api/v1/repos/o/r/push_mirrors";
+        Arc::new(t::on(t::transport(), "POST", path, Canned::json(200, made)))
+    }
+
+    /// Bug this prevents: a warning about what is stored with the mirror, or left out of it,
+    /// printed on a terminal only, or not at all: a script's log is where it is needed.
+    #[test]
+    fn what_a_new_mirror_stores_or_leaves_out_is_warned_of_without_a_terminal() {
+        for (argv, warnings) in [
+            (&["https://me:pw@h.test/o/r"][..], &["has an `@`"][..]),
+            (&["https://h.test/o/r?token=pw"], &["parameter named for a credential"]),
+            (
+                &["https://me@h.test/o/r?token=pw"],
+                &["has an `@`", "parameter named for a credential"],
+            ),
+            (&["git@h.test:o/r", "--ssh"], &["SSH mirroring excludes LFS objects"]),
+            (&["https://h.test/o/r"], &[]),
+        ] {
+            let argv = [&["mirror", "add"], argv].concat();
+            let said = t::run_both(&argv, &adding(), t::checkout);
+            said.result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert_eq!(said.err.matches("warning: ").count(), warnings.len(), "{}", said.err);
+            for warning in warnings {
+                assert!(said.err.contains(warning), "{argv:?}: {}", said.err);
+            }
+            assert!(!said.err.contains("pw"), "the address is not repeated: {}", said.err);
+        }
+    }
+
+    /// Bug this prevents: an interval shorter than the instance allows refused as
+    /// `%!s(<nil>)`, which is all Forgejo says, with nothing to go on.
+    #[test]
+    fn a_refusal_without_a_reason_points_at_the_interval() {
+        let hint = |status, said: &str, given: &[&str]| {
+            let body = serde_json::json!({"message": said, "url": "https://h.test/api/swagger"});
+            let body = body.to_string();
+            let path = "/api/v1/repos/o/r/push_mirrors";
+            let fake = t::on(t::transport(), "POST", path, Canned::json(status, body));
+            let argv = [&["mirror", "add", "https://h.test/o/r"], given].concat();
+            let e = t::run_argv(&argv, Arc::new(fake), t::checkout).expect_err("refused");
+            e.ctx.hint.unwrap_or_default()
+        };
+        for said in ["%!s(<nil>)", ""] {
+            assert!(hint(400, said, &[]).contains("a longer interval than 8h,"), "{said:?}");
+            let short = hint(400, said, &["--interval", "90s"]);
+            assert!(short.contains("than 1m30s,") && short.contains("--interval"), "{short}");
+        }
+        assert_eq!(hint(400, "%!s(<nil>)", &["--interval", "0"]), "", "never too short");
+        assert_eq!(hint(400, "SSH authentication not available.", &[]), "");
+    }
+
+    /// Bug this prevents: no interval sent when none is given, which Forgejo answers with 400
+    /// (`time: invalid duration ""`).
+    #[test]
+    fn a_new_mirror_always_sends_an_interval() {
+        for (given, sent) in
+            [(&[][..], "8h0m0s"), (&["--interval", "30m"], "0h30m0s"), (&["--interval", "0"], "0s")]
+        {
+            let fake = adding();
+            let argv = [&["mirror", "add", "https://h.test/o/r"], given].concat();
+            t::run_both(&argv, &fake, t::checkout).result.unwrap();
+            let body = t::body(&fake, "POST", "/api/v1/repos/o/r/push_mirrors");
+            assert_eq!(body["interval"], sent, "{argv:?}");
+        }
     }
 
     /// `fjo mirror delete .. --yes` sent `DELETE repos/o/r/push_mirrors/..`, which a URL parser
@@ -755,7 +802,7 @@ mod tests {
         let api = testing::api(fake.clone());
         let body = forgejo_model::CreatePushMirrorOption {
             branch_filter: Some("main, release/*".to_owned()),
-            interval: Some(go_interval("30m").unwrap()),
+            interval: Some("30m".parse::<MirrorInterval>().unwrap().as_go()),
             remote_address: Some("https://github.com/me/proj.git".to_owned()),
             remote_password: Some("hunter2".to_owned()),
             remote_username: Some("me".to_owned()),
@@ -854,36 +901,6 @@ mod tests {
         assert_eq!(branches(""), "(all, --mirror)");
         assert_eq!(branches("   "), "(all, --mirror)");
         assert_eq!(branches("main, release/*"), "main, release/*");
-    }
-
-    #[test]
-    fn an_interval_is_validated_and_re_emitted_in_gos_own_form() {
-        assert_eq!(go_interval("8h").unwrap(), "8h0m0s");
-        assert_eq!(go_interval("30m").unwrap(), "0h30m0s");
-        assert_eq!(go_interval("10m0s").unwrap(), "0h10m0s");
-        assert_eq!(go_interval("1h30m").unwrap(), "1h30m0s");
-        // `0` disables scheduled syncing, which is a real thing to ask for — so unlike a tracked
-        // time it must not be refused.
-        assert_eq!(go_interval("0").unwrap(), "0s");
-        // Bug this prevents: `500ms` sent as `0s`, which stops the schedule, and an interval
-        // past what an `i64` counts sent as some other one.
-        assert!(go_interval("500ms").is_err());
-        assert!(go_interval("99999999999999999h").is_err());
-        assert!(go_interval("soon").is_err());
-        assert!(go_interval("8").is_err(), "a bare number is as ambiguous here as anywhere");
-    }
-
-    /// Bug this prevents: a password pasted into the address being stored server-side and left in
-    /// the user's shell history with nothing said about it. `git@host:owner/name` must not trip
-    /// the warning, because that is ordinary SSH syntax with no secret in it.
-    #[test]
-    fn a_password_in_the_address_is_warned_about_and_plain_ssh_is_not() {
-        assert!(credentials_in_address("https://me:hunter2@github.com/me/proj.git").is_some());
-        assert!(credentials_in_address("git@codeberg.org:me/proj.git").is_none());
-        assert!(credentials_in_address("https://me@github.com/me/proj.git").is_none());
-        assert!(credentials_in_address("https://github.com/me/proj.git").is_none());
-        // A colon in the *path* is not a password.
-        assert!(credentials_in_address("https://github.com/me/proj:x.git").is_none());
     }
 
     fn rendered(e: &Error) -> String {

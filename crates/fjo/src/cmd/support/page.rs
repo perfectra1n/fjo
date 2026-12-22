@@ -70,6 +70,11 @@ impl Window {
         }
     }
 
+    /// The `--page` this window was asked for, if any.
+    pub fn page(self) -> Option<crate::global::Page> {
+        self.page
+    }
+
     /// Whether this window starts past the first item, so a short result says nothing about
     /// the collection's size.
     pub fn skips(self) -> bool {
@@ -97,6 +102,19 @@ impl Window {
     /// runs to the end.
     pub fn cap(self) -> usize {
         self.take.unwrap_or(usize::MAX)
+    }
+
+    /// `stream`'s items in this window, and whether there are more after them. It reads one item
+    /// further to know, and no further than that.
+    pub async fn drain_and_peek<T, S>(self, stream: S) -> Result<(Vec<T>, bool)>
+    where
+        S: futures::Stream<Item = Result<T>>,
+    {
+        let further = Self { take: self.take.map(|n| n.saturating_add(1)), ..self };
+        let mut items = further.drain(stream).await?;
+        let more = items.len() > self.cap();
+        items.truncate(self.cap());
+        Ok((items, more))
     }
 
     /// Narrow a stream of results to the window.
@@ -144,7 +162,40 @@ impl Window {
         F: Fn(i32, Option<i32>) -> Fut,
         Fut: Future<Output = Result<(Vec<T>, Option<u64>)>>,
     {
-        let end = self.take.map(|n| self.skip.saturating_add(n));
+        self.walk(client, fetch, None).await
+    }
+
+    /// [`Window::pages`] for a search the server cannot narrow far enough: only what `keep` keeps
+    /// counts towards the window, so pages are read until it is full or the collection ends. They
+    /// are as large as the instance allows, since how many hold what is kept is not known.
+    pub async fn pages_where<T, F, Fut>(
+        self,
+        client: &Client,
+        fetch: F,
+        keep: &dyn Fn(&T) -> bool,
+    ) -> Result<Vec<T>>
+    where
+        T: PartialEq,
+        F: Fn(i32, Option<i32>) -> Fut,
+        Fut: Future<Output = Result<(Vec<T>, Option<u64>)>>,
+    {
+        Ok(self.walk(client, fetch, Some(keep)).await?.0)
+    }
+
+    async fn walk<T, F, Fut>(
+        self,
+        client: &Client,
+        fetch: F,
+        keep: Option<&dyn Fn(&T) -> bool>,
+    ) -> Result<(Vec<T>, Option<u64>)>
+    where
+        T: PartialEq,
+        F: Fn(i32, Option<i32>) -> Fut,
+        Fut: Future<Output = Result<(Vec<T>, Option<u64>)>>,
+    {
+        let wanted = self.take.map(|n| self.skip.saturating_add(n));
+        // The items to read, known only when all of them count.
+        let end = wanted.filter(|_| keep.is_none());
         let allowed = client
             .capabilities()
             .await
@@ -158,6 +209,7 @@ impl Window {
         let mut paginator = Paginator::new(end);
         let mut items: Vec<T> = Vec::new();
         let mut before = 0;
+        let mut kept = 0usize;
         let mut page = 1;
         loop {
             let limit = per_page.map(|n| i32::try_from(n).unwrap_or(i32::MAX));
@@ -169,11 +221,20 @@ impl Window {
             let info =
                 PageInfo { links: Default::default(), total_count: total, returned: found.len() };
             before = items.len();
+            if let Some(keep) = keep {
+                kept += found.iter().filter(|item| keep(item)).count();
+            }
             items.extend(found);
+            if keep.is_some() && wanted.is_some_and(|wanted| kept >= wanted) {
+                break;
+            }
             match paginator.advance(&info)? {
                 Next::Stop(_) => break,
                 Next::Url(_) | Next::Page(_) => page += 1,
             }
+        }
+        if let Some(keep) = keep {
+            items.retain(|item| keep(item));
         }
         self.apply_vec(&mut items);
         Ok((items, paginator.total_count))

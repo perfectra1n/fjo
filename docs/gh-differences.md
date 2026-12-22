@@ -26,8 +26,11 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | accounts, teams, keys | none | `admin user`, `team`, `user gpg-key verify` | Edits merge, the owners team is guarded, passwords come from files; see 12 below |
 | package upload | none | `fjo package upload`, generic registry only | Other registries have their own clients; see 13 below |
 | webhook URLs | none | redacted for humans, `--reveal-url` shows them | A receiver's URL is often its credential; see 13 below |
-| updating what exists | `label create --force` | `--update-existing` | `--force` is a global flag; see 14 below |
-| replacing a release asset | deletes, then uploads | uploads, then deletes and renames | A failed upload leaves the old asset; see 15 below |
+| `--select` on `repo list` | none | pick a row, then act on it | See 8 below |
+| activity feeds | `gh api` | `fjo activity`, `fjo repo activity` | See 8 below |
+| import credentials | none | files, stdin or a prompt only | A value on the command line lands in shell history; see 14 below |
+| updating what exists | `label create --force` | `--update-existing` | `--force` is a global flag; see 15 below |
+| replacing a release asset | deletes, then uploads | uploads, then deletes and renames | A failed upload leaves the old asset; see 16 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
@@ -125,6 +128,7 @@ Three short flags are reserved by globals for the same reason:
 - **no `-t` for `--title`** anywhere. `-t` is `--template`. `fjo pr create --title x`, `fjo issue create --title x`.
 - **`-L/--limit` is global**: `fjo pr list -L 50` and `fjo -L 50 pr list` are the same command, and every list takes it.
 - **`-f` has no long form** on `repo sync`. `fjo repo sync -f` resets a diverged local branch; the global `--force` means "allow binary output to a terminal", which is a different thing.
+- **`repo list` and `search repos` take filters `gh` lacks**, beside `gh`'s own, with the same meanings on both: `--no-mirrors` leaves pull mirrors out (`--source --no-mirrors` is "neither a fork nor a mirror"), and `--mirror` keeps only them. `--source` means "not a fork", as in `gh`. `--visibility` takes `public` and `private` only: a Forgejo repository has no `internal` of its own.
 
 `fjo upgrade --force` is the global `--force`, read by that one command as "reinstall even if this version is already installed". `upgrade` writes no response body, so the flag's usual meaning has nothing to apply to there, and `--force` is the word every self-updating tool uses for it. `fjo upgrade --help` says so, because the global's own help line still describes binary output.
 
@@ -160,7 +164,7 @@ An empty list is success, exactly as in `gh`: `fjo pr list --json number` on a r
 
 `gh` gives 3 no meaning, so using it disturbs nothing ported from `gh`. It is not a failure: see [output.md](output.md#exit-codes) for why "an update is available" needs a code that no failure shares.
 
-## 8. Five things `gh` has no equivalent of
+## 8. Things `gh` has no equivalent of
 
 - **`fjo raw`** — a complete, generated command for every one of the 512 API operations. `gh` has `gh api` and nothing between it and the porcelain. See [layers.md](layers.md).
 - **`fjo admin`** — instance administration. `gh` has no admin surface at all, because GitHub Enterprise administration is not in the API `gh` targets.
@@ -168,7 +172,17 @@ An empty list is success, exactly as in `gh`: `fjo pr list --json number` on a r
 
 - **`fjo pr threads`, `reply`, `resolve`, `unresolve`**, and `pr review --line PATH:LINE=TEXT` — the inline half of a review. `gh` has none of these: replying to a review comment is a raw `gh api …/comments/{id}/replies`, and resolving a thread is a GraphQL `resolveReviewThread` mutation. Forgejo's API has neither route, as of 17.0.1. `fjo` replies by adding a comment to the thread's review on the thread's line, which the UI renders in the same conversation. It resolves through the web UI's own `resolve_conversation` route, so `resolve`, `unresolve` and `reply --resolve` need a web session (`fjo auth login --with-password`, or `FJO_WEB_SESSION` in CI). Resolving a *reply* leaves the conversation open, because only the thread's first comment carries its state, so `fjo` maps any comment id or comment URL to its thread first. They keep `gh`'s shape: the positional is the pull request (`[<number> | <url> | <branch>]`, inferred when left out), and the comment is a flag, `--to` on `reply` and a repeatable `--comment` on `resolve` and `unresolve`. A comment URL pasted from the web UI names both, so `fjo pr resolve https://…/pulls/42#issuecomment-7` works on its own.
 
+- **`fjo activity` and `fjo repo activity`** — the activity feed of you, a user, an organization (`fjo activity acme`), a team (`--team acme/core`) or a repository, one line per event in words ("pushed to", "opened issue") with what it touched ("2 commits to main: Fix x", "#12 Crash on start"). `gh` has no feed command; GitHub's events API is reached through `gh api`. `--date` keeps one calendar day in the server's time zone, because that is what the routes filter by; `--json` passes the server's own `Activity` objects through.
+
+- **`--select` on `repo list`** — pick one row from the list on a terminal (typing filters), see it, and choose what to do next: clone it, fork it, open it in the browser. `gh` has no picker. The follow-ups are ordinary `fjo` command lines (`fjo repo view o/r`, `fjo repo clone o/r`) that fjo runs for you once the list has finished, with the list's instance and every identity or transport global (`--login`, `--sudo`, `--cwd`, `--color`, `--debug`, the retry and TLS flags; not `--otp`, a one-time code a follow-up asks for itself), so they behave exactly as if you had typed them. It needs a person: `--json`, `--csv`, `--jq`, `--template`, `--web`, `--paginate`, `--dry-run` and `--no-input` are refused with it, and so are `--output` and a pipe.
+
 - **`fjo upgrade`** — replaces the running binary with a release from GitHub: the newest, or a version you name, including an older one. `gh` is installed by a package manager and leaves updating to it; `fjo` is installed by `install.sh` into `~/.local/bin`, where nothing else would ever update it. It runs only when asked — no background check, no notice under other commands — sends no token, and refuses where something else does own the binary (`cargo install`, the container image, a directory you cannot write). `fjo upgrade --check` exits 3 when a newer release exists.
+
+- **`fjo commit`** — commits: `list`, `view`, `diff`, `compare`, `status`, and `pr`, which shows the pull request that was merged as a commit. `gh` has no commit group. Without a REF, a verb acts on the branch you are on as the server has it (or on the commit a detached HEAD is at), and outside a checkout of the repository on the default branch. `HEAD` as a REF, there and in `branch create --source` and `tag create --target`, is the commit checked out here, not the server's `HEAD`, and must have been pushed. Where a branch and a tag have one name, a read says on stderr which commit it went by, `branch create` and `tag create` refuse, and `heads/NAME` or `tags/NAME` chooses. `fjo commit status` prints the table of `fjo pr checks` and exits the same way: 1 when a check failed, 8 while one is pending. `fjo pr checks` also exits 8 while a check the base branch requires has not reported at all, which `gh pr checks` does not say. `fjo commit compare` takes `BASE...HEAD` and refuses `BASE..HEAD`, which Forgejo would answer as if it had three dots. It takes a fork's ref as `OWNER:REF`; the compare page's `OWNER/REPO:REF` has no counterpart in the API. `fjo commit pr` finds the merge commit, the squashed commit or the last rebased one, which is what Forgejo records, not every commit a pull request brought in.
+
+- **`fjo branch`** — branches on the server: `list`, `view`, `create`, `rename` and `delete`. `gh` has no such group. `list` marks the default and the protected branches; `delete` takes several names, checks them all before it deletes any, and refuses the default branch and protected ones. Forgejo closes the open pull requests from a deleted branch and into it, so `delete` names them first. `protect` and `unprotect` change the protection rules, and `protection list` and `view` show them. A rule is named by the branch or pattern it protects (`fjo branch protect main`, `fjo branch protect --pattern 'release/*'`); a rule for one branch escapes the glob characters in its name, because Forgejo reads every rule name as a glob. On an existing rule only the settings a flag names change, and the lists change through `--add-pusher`/`--remove-pusher` and `--add-status-check`/`--remove-status-check`, so nothing another administrator set is dropped. Forgejo applies one rule to a branch, a plain name before any glob and then the older glob, so a branch a glob already protects gets no rule of its own unless `--separate-rule` asks for one, which starts from the settings of the glob's; a `--pattern` that an older rule comes before is warned about, and after a write the branch is read again to see that it has the rule. A new rule requires one approval and allows no direct pushes unless the flags say otherwise, where Forgejo's own default is no approval.
+
+- **`fjo tag`** — tags on the server: `list`, `view`, `create` and `delete`, and the rules that say who may create and delete them: `protect`, `unprotect` and `protection list`. `gh` has no such group. A rule is named by its pattern (`fjo tag protect 'v*'`), never by the id Forgejo's routes take, and must allow somebody, because one that allows nobody blocks every matching tag for everybody. `fjo tag create --message` makes an annotated tag; there is no `-m`, which means milestone everywhere in `fjo`. A tag a release has is refused by `delete`, which names the `fjo release delete` that takes both.
 
 And several groups have no GitHub counterpart to copy from, so their shape is `fjo`'s own following the same verbs: `times`, `stopwatch`, `wiki`, `quota`, `mirror`, `package`, `transfer`, `nodeinfo`, `block`.
 
@@ -226,14 +240,29 @@ In `gh`, `--paginate` belongs to `gh api`, and a list is read in full by giving 
 - **`fjo webhook edit` asks before it ends "All events".** A webhook set to all events on the web loses that setting with any edit through Forgejo's API, and with it the events the API cannot switch on again (`package`, and those of action runs, workflow runs and workflow jobs). The API shows the setting only as every event, so a webhook given all of them by name looks the same, though it keeps them. An edit of either is refused, naming the webhook's page on the web, unless `--unset-all-events` is given; the events it switched off are then named on stderr.
 - **A webhook's events are checked after the write.** Forgejo answers success for an event it does not know, and for the few its API cannot change on an existing hook, so `fjo` compares the hook it gets back with what you asked for, and exits 1 naming each event that was left as it was. The hook itself is made or changed all the same. `issues` and `pull_request` stand for every event of their kind; `issues_only` and `pull_request_only` for the bare one.
 
-## 14. Labels: files, several at once, and no silent duplicates
+## 14. `repo migrate` takes source credentials from a file, stdin or a prompt, never a value
+
+`gh` has no import command. `fjo repo migrate` copies a repository from another server, and Forgejo does the copying, so a source that asks for a login has to be given one. There are two ways, and neither is a value on the command line, which lands in shell history and in the process list:
+
+- `--auth-user USER`, with the password from `--auth-password-file FILE`, a hidden prompt, or the first line of a pipe.
+- `--auth-token-file FILE` or `--with-token` (a hidden prompt, or a pipe), for a `--service` with an API. A plain git source and OneDev take a user and a password only, because Forgejo has no use for a token there. Forgejo signs in to the API of Pagure and of Bitbucket Data Center with a token only, so `--auth-user` alone is refused when issues or pull requests are asked for. With a token, it imports only the private issues of a Pagure project, and `fjo` warns of it.
+
+`-` as the file is stdin, so `pass show github | fjo repo migrate URL --service github --auth-token-file - --private` works. Under `--dry-run` nothing is read, and the report shows a mask where the secret would go.
+
+An address with credentials in it (`https://user:pass@host/…`) is refused, because Forgejo refuses a user in the address and stores and shows the rest of it. So is any address with an unencoded `@` anywhere in it, for `repo migrate`, `repo create --mirror-from` and `--lfs-endpoint` alike: programs disagree about which `@` ends a username. A literal `@` in a path is written `%40`, which Forgejo decodes. `mirror add` warns instead, except about an ssh address whose `@` ends a bare login (`git@host:o/r`).
+
+What to copy besides the git data is asked for (`--issues`, `--wiki`, `--releases`, …). Forgejo cannot import everything from every forge, and says nothing of what it leaves out, so `fjo` refuses to ask for it: from OneDev and Pagure there are no releases, from Gogs no pull requests or releases, and from Bitbucket Data Center only pull requests. Forgejo switches the wiki off in a repository imported with its releases only, and the releases off in one imported with its wiki only; `fjo` says so, with the command that switches them on.
+
+Visibility follows `fjo repo create`: `--public` or `--private`, or the prompt, never a default.
+
+## 15. Labels: files, several at once, and no silent duplicates
 
 - **`fjo label export` and `fjo label import FILE`** write and read a label file, one label per line: `#rrggbb name ; description ; exclusive,archived`. The flags are read from the third field on, so a description may be the word `archived`; `#rrggbb name ; ; archived` sets a flag and leaves the description alone. Its first two fields are the plain-text format of Forgejo's own label templates and of `tea labels create --file`, so their files import here, and an export of labels with neither flag is a file they read. The flags field and `#` comments come from Gitea's CLI (`gt label import`); Forgejo and `tea` would read a flags field as part of the description. `gh` has `gh label clone` only. Every row is checked before the first label is written, and an error names the line, as does a name given twice. Names that differ only in case are two labels to Forgejo: `import` makes both, `export` says so on stderr, and `fjo label clone` copies the one whose exact name the target has, or else the first. Importing the same file again changes nothing; `--update-existing` updates the labels that are there, in the fields each row sets.
 - **`--update-existing`** updates instead of leaving alone or refusing, on `label create`, `label import` and `label clone` (which called it `--overwrite`, still accepted). Without it, `label create` refuses a name the scope already has, ignoring case. Forgejo would accept the duplicate, and `fjo` addresses labels by name. `gh label create --force` updates in the same way; `--force` is a global flag in `fjo`.
 - **`fjo label list -S/--search TEXT --sort created|name --order asc|desc -w`** filter and sort after reading every label, because Forgejo's label routes have no search and cannot sort by creation. `gh label list` has the same flags.
 - **`fjo label delete a b`** takes several labels. All of them are looked up before the first is deleted.
 
-## 15. Releases: names, assets and drafts
+## 16. Releases: names, assets and drafts
 
 - **`fjo release view` and `fjo release download` without a tag** use the latest release that is neither a draft nor a prerelease, as in `gh`, and name it on stderr.
 - **A release is found by its exact tag.** Forgejo ignores case when it looks one up, so it can answer `V1` with `v1`. `fjo` refuses that answer and names the tag it found. For the same reason `fjo release create V1` is refused when there is a tag `v1`, and `fjo release delete --cleanup-tag` when another tag, or the tag of another release or draft, differs only in case.
@@ -243,7 +272,7 @@ In `gh`, `--paginate` belongs to `gh api`, and a list is read in full by giving 
 - **`fjo release edit TAG -e` and `fjo release create TAG -e`** open the notes in the editor. `gh` does so only from its prompts. `fjo release edit` refuses empty notes or an empty title, because Forgejo ignores them and reports success.
 - **`fjo release list --order asc`** reads every release and reverses the list, because Forgejo has no order parameter.
 
-## 16. Boards: no API behind them
+## 17. Boards: no API behind them
 
 `gh project` drives GitHub's Projects API. Forgejo has none, so `fjo project` uses the routes of the web interface, with the session that `fjo auth login --with-password` saves (see [layers.md](layers.md)).
 
