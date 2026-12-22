@@ -5,6 +5,7 @@ use std::io::Write;
 use clap::Args as ClapArgs;
 use forgejo_core::config::{EnvSecrets, Grant, HostEntry, HostKey};
 use forgejo_core::error::{ErrorKind, Result, TokenSource, WarningFix};
+use forgejo_core::http::Connection;
 use forgejo_core::types::Scope;
 
 use super::common::{self, Setup};
@@ -116,6 +117,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     };
     common::same_host(globals, &setup.hosts, &key)?;
     crate::runtime::settle_on(&setup.hosts, &key);
+    let connection = crate::runtime::connection(globals, &setup.config, setup.hosts.get(&key))?;
 
     if args.with_password {
         if !args.scopes.is_empty() {
@@ -133,7 +135,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 interactive,
                 otp: globals.otp.as_deref(),
                 login: globals.login.as_deref(),
-                tls: crate::runtime::tls_policy(globals),
+                connection,
             },
         );
     }
@@ -160,12 +162,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 no_browser: args.no_browser,
                 timeout: std::time::Duration::from_secs(args.timeout),
                 insecure_storage: args.insecure_storage,
+                connection,
             },
         );
     }
 
     let token = read_token(args, &settings_url, interactive, &term)?;
-    store_token(globals, args, setup, &key, &url, &token)
+    store_token(globals, args, setup, &key, &url, &connection, &token)
 }
 
 /// `--host`, or the question when one may be asked.
@@ -187,18 +190,14 @@ fn store_token(
     mut setup: Setup,
     key: &HostKey,
     url: &str,
+    connection: &Connection,
     token: &str,
 ) -> Result<()> {
     let scopes: Vec<Scope> = args.scopes.iter().map(|s| Scope::from(s.trim())).collect();
     crate::runtime::block_on(async move {
         let entry = HostEntry::from_input(url)?;
-        let client = common::client_for(
-            &setup.hosts,
-            &entry,
-            token,
-            TokenSource::Flag,
-            crate::runtime::tls_policy(globals),
-        )?;
+        let client =
+            common::client_for(&setup.hosts, &entry, token, TokenSource::Flag, connection)?;
         // The one call that makes this command trustworthy.
         let me = common::whoami(&client).await?;
 

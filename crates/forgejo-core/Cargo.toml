@@ -41,4 +41,6 @@ getrandom.workspace = true
 [dev-dependencies]
 insta.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "test-util"] }
+# The TLS end-to-end test's server. Both features are what reqwest already builds rustls with.
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }

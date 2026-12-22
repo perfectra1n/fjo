@@ -207,6 +207,14 @@ Which server a command talks to is decided in this order: `--host` (or `$FJO_HOS
 
 Tokens are stored in the OS keyring when available. Without a keyring, use `FORGEJO_TOKEN` or explicitly choose file storage. Token files use `0600` permissions.
 
+An instance behind a private CA, one that requires a client certificate, or one behind an access proxy that wants headers is set up once, and every later command (API, web and git) uses the settings:
+
+```bash
+fjo config set ca_file corp-ca.pem --host git.internal
+fjo config set client_cert ~/me.pem --host git.internal
+fjo config set headers 'CF-Access-Client-Secret: $CF_SECRET' --host git.example.org
+```
+
 `fjo auth setup-git` registers a Git credential helper so Git can use your saved token. The helper ignores Git's credential-removal requests, so a rejected push does not remove your `fjo` login.
 
 ## Forgejo features

@@ -1,0 +1,13 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "snap(ErrorKind::ConnectionSetting\n{\n    host: \"git.example.org\".into(), key: InstanceKey::ClientKey, header: None,\n    path: Some(PathBuf::from(\"/home/u/key.pem\")), reason:\n    \"the key is encrypted, and rustls needs an unencrypted PEM key; convert \\\n                         it with: openssl pkey -in key.pem -out key-plain.pem\".into(),\n}, RequestCtx::default())"
+---
+error: the client_key setting for git.example.org cannot be used
+
+  host:    git.example.org
+  setting: client_key
+  file:    /home/u/key.pem
+  reason:  the key is encrypted, and rustls needs an unencrypted PEM key; convert it with: openssl pkey -in key.pem -out key-plain.pem
+
+what to do:
+  fix the file, or remove the setting: fjo config unset client_key --host git.example.org

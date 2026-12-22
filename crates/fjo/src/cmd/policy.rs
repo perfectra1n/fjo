@@ -58,8 +58,8 @@ pub const DRY_RUN_REFUSED: &[Refused] = &[
     Refused::always("auth switch", "it changes the active account in hosts.toml"),
     // `-n/--no-browser` only prints the URL.
     Refused { leaf: "browse", unless: &["no_browser"], why: "it opens a browser" },
-    Refused::always("config set", "it edits config.toml"),
-    Refused::always("config unset", "it edits config.toml"),
+    Refused::always("config set", "it edits config.toml or hosts.toml"),
+    Refused::always("config unset", "it edits config.toml or hosts.toml"),
     Refused::always("release download", "it writes the assets to disk"),
     // `--check` only asks GitHub for the newest release.
     Refused { leaf: "upgrade", unless: &["check"], why: "it replaces the fjo executable" },
@@ -150,6 +150,7 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("completion"),
     Reads::only("config get"),
     Reads::only("config list"),
+    Reads::only("config path"),
     Reads::only("deploy-key list"),
     Reads::only("deploy-key view"),
     // A hidden spelling that only explains why there is no delete, then fails.

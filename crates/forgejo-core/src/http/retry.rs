@@ -220,13 +220,15 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         // The certificate or the proxy configuration: neither changes between attempts, so a
         // retry only delays the same answer. Every other handshake failure is not one of these:
         // the transport classifies it as `Connect`.
-        Tls { .. } | Proxy { .. } => false,
+        Tls { .. } | TlsElsewhere { .. } | Proxy { .. } => false,
         // A refused redirect is refused again on every attempt; the warning is not a transport
         // failure at all.
         InsecureRedirectRefused { .. }
         | RedirectedBodyRefused { .. }
         | RedirectRefused { .. }
-        | TlsVerificationDisabled => false,
+        | TlsVerificationDisabled { .. }
+        // A setting that cannot be used: nothing was sent.
+        | ConnectionSetting { .. } => false,
 
         // HTTP answers. `on_status` decides these from the status code, before they are
         // classified; once classified, the server's answer is settled.

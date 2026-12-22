@@ -18,7 +18,7 @@
 //! [`ReqwestTransport`] follows redirects itself (`next_hop`), with reqwest's own following turned
 //! off: reqwest can only follow, stop or fail, not change what the next request carries, and it
 //! drops only `Authorization` and `Cookie` on its way to another host. Every rule about a
-//! redirect lives there, for both TLS policies; [`ReqwestTransport::from_client`] leaves them to
+//! redirect lives there, for every connection; [`ReqwestTransport::from_client`] leaves them to
 //! the client it wraps.
 //!
 //! - **How far.** At most `MAX_REDIRECTS`, reqwest's default, and only to `http` and `https`
@@ -26,12 +26,13 @@
 //! - **What goes along.** On the instance ([`InstanceRoot`]), everything. Off it, only the
 //!   content-negotiation and transport headers in `PORTABLE_HEADERS`, and no `sudo` the instance
 //!   echoed into the URL; any other query parameter is kept byte for byte, since a signed
-//!   download URL is signed over them.
+//!   download URL is signed over them. Nor do the instance's CA and client certificate: such a
+//!   hop, and any after it, goes over a connection of its own.
 //! - **A body** never leaves the instance ([`ErrorKind::RedirectedBodyRefused`]).
 
 use std::fmt;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -40,6 +41,7 @@ use futures::{Stream, StreamExt, TryStreamExt};
 use http::{HeaderMap, Method, StatusCode};
 
 use super::auth::SUDO_QUERY;
+use super::connection::Connection;
 use super::instance::{InstanceRoot, is_upgrade, origin_of};
 use super::multipart::{self, Part, Progress};
 use super::{Source, encode, redact};
@@ -275,36 +277,6 @@ impl Transport for Telling {
 
 // ---------------------------------------------------------------------------------- reqwest
 
-/// Whether the production transport verifies TLS certificates.
-///
-/// # Why this exists at all
-///
-/// The honest answer to a self-signed certificate is to put the instance's CA in the operating
-/// system trust store, which `reqwest` is configured to read (`rustls-native-certs`), and that
-/// stays the advice. But "I am standing up a Forgejo instance on my laptop behind a certificate
-/// I generated ten seconds ago" is a real first-five-minutes experience, and a client that
-/// cannot be talked into connecting sends people to `curl` — or, worse, to a build with
-/// verification hard-wired off.
-///
-/// # Why it is not a `bool`
-///
-/// Two reasons, both about the call site. A named variant is greppable: `AcceptInvalidCerts`
-/// appears in a diff and in a search; `true` does not. And it removes the class of bug where
-/// the meaning of the flag is inverted — `new(ua, false)` reads as "not dangerous" to one
-/// author and "do not verify" to the next.
-///
-/// This disables verification **entirely**, including hostname checking: anything on the path
-/// can read the token. It is never a default and never inferred.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub enum TlsPolicy {
-    /// Verify certificates against the OS trust store. Always the default.
-    #[default]
-    Verify,
-    /// Accept any certificate, valid or not. See the warning above.
-    AcceptInvalidCerts,
-}
-
 /// Production transport.
 ///
 /// Redirects are followed here rather than by reqwest, which drops credentials only when the
@@ -314,8 +286,47 @@ pub enum TlsPolicy {
 pub struct ReqwestTransport {
     /// Follows no redirect itself.
     inner: reqwest::Client,
-    /// The policy redirects are followed under, or `None` to hand every one back.
-    follow: Option<TlsPolicy>,
+    /// How redirects are followed, or `None` to hand every one back.
+    follow: Option<Follow>,
+}
+
+/// How [`ReqwestTransport`] follows a redirect.
+struct Follow {
+    /// Certificate checks are off, which holds for the instance alone.
+    insecure: bool,
+    /// The client for a hop that left the instance, where the instance's CA and client
+    /// certificate have no business; `None` when it has neither, and one client does for both.
+    elsewhere: Option<Elsewhere>,
+}
+
+/// [`Follow::elsewhere`], built when the first hop needs it.
+struct Elsewhere {
+    user_agent: String,
+    connection: Connection,
+    client: OnceLock<reqwest::Client>,
+}
+
+impl Elsewhere {
+    fn client(&self) -> Result<&reqwest::Client> {
+        if let Some(client) = self.client.get() {
+            return Ok(client);
+        }
+        let client = reqwest_client(&self.user_agent, &self.connection)?;
+        Ok(self.client.get_or_init(|| client))
+    }
+}
+
+/// A client that follows no redirect itself, reaching the instance as `connection` says.
+fn reqwest_client(user_agent: &str, connection: &Connection) -> Result<reqwest::Client> {
+    let builder = reqwest::Client::builder()
+        .user_agent(user_agent)
+        .connect_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none());
+    connection
+        .configure(builder)
+        .build()
+        .map_err(|e| local_failure("could not initialise the HTTP client", e))
 }
 
 impl fmt::Debug for ReqwestTransport {
@@ -330,24 +341,23 @@ impl ReqwestTransport {
     /// repository migration legitimately runs for minutes. Per-request deadlines are set by the
     /// caller through [`HttpRequest::timeout`].
     pub fn new(user_agent: &str) -> Result<Self> {
-        Self::with_tls(user_agent, TlsPolicy::Verify)
+        Self::with_connection(user_agent, &Connection::default())
     }
 
-    /// As [`ReqwestTransport::new`], with an explicit TLS verification policy.
-    ///
-    /// Separate from `new` so that turning verification off is a thing a reader of the call site
-    /// can *see*. A boolean parameter on `new` would put `false` at every ordinary call site and
-    /// make the dangerous case the one that looks like a typo.
-    pub fn with_tls(user_agent: &str, tls: TlsPolicy) -> Result<Self> {
-        let inner = reqwest::Client::builder()
-            .user_agent(user_agent)
-            .connect_timeout(Duration::from_secs(10))
-            .pool_idle_timeout(Duration::from_secs(30))
-            .danger_accept_invalid_certs(tls == TlsPolicy::AcceptInvalidCerts)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| local_failure("could not initialise the HTTP client", e))?;
-        Ok(Self { inner, follow: Some(tls) })
+    /// As [`ReqwestTransport::new`], reaching the instance as `connection` says. Its configured
+    /// headers are not added here: they are for the instance, and [`HttpRequest::headers`] is
+    /// where every header for it is.
+    pub fn with_connection(user_agent: &str, connection: &Connection) -> Result<Self> {
+        let elsewhere = connection.for_instance_only().then(|| Elsewhere {
+            user_agent: user_agent.to_owned(),
+            connection: connection.elsewhere(),
+            client: OnceLock::new(),
+        });
+        let insecure = connection.tls().accepts_invalid_certs();
+        Ok(Self {
+            inner: reqwest_client(user_agent, connection)?,
+            follow: Some(Follow { insecure, elsewhere }),
+        })
     }
 
     /// A transport over a client of the caller's own making, under whose redirect policy it is.
@@ -355,11 +365,17 @@ impl ReqwestTransport {
         Self { inner, follow: None }
     }
 
-    /// Send one request and take whatever comes back, a redirect included.
-    async fn send(&self, req: HttpRequest) -> Result<Response> {
+    /// Send one request and take whatever comes back, a redirect included. `left` says a redirect
+    /// led it off the instance: it goes without the instance's CA and client certificate, and a
+    /// TLS failure there is about that host.
+    async fn send(&self, req: HttpRequest, left: bool) -> Result<Response> {
+        let client = match &self.follow {
+            Some(Follow { elsewhere: Some(elsewhere), .. }) if left => elsewhere.client()?,
+            _ => &self.inner,
+        };
         let host = host_of(&req.url);
         let scheme = scheme_of(&req.url);
-        let mut rb = self.inner.request(req.method.clone(), &req.url).headers(req.headers);
+        let mut rb = client.request(req.method.clone(), &req.url).headers(req.headers);
         if let Some(t) = req.timeout {
             rb = rb.timeout(t);
         }
@@ -381,6 +397,7 @@ impl ReqwestTransport {
 
         let resp = rb.send().await.map_err(|e| {
             let error = classify_reqwest(&e, &host, &scheme);
+            let error = if left { tls_elsewhere(error) } else { error };
             if e.is_connect() { error.unsent() } else { error }
         })?;
         let status = resp.status();
@@ -420,6 +437,27 @@ const PAYLOAD_HEADERS: [http::HeaderName; 4] = [
     http::header::TRANSFER_ENCODING,
 ];
 
+/// A request a redirect leads to.
+struct Hop {
+    req: HttpRequest,
+    /// It is off the instance the request before it was on.
+    leaves: bool,
+}
+
+/// A TLS failure on a host that is not the instance, said as one: the instance's settings are no
+/// remedy for it.
+pub(super) fn tls_elsewhere(e: Error) -> Error {
+    match e.kind() {
+        ErrorKind::Tls { host, cause, problem } => {
+            let (host, cause, problem) = (host.clone(), cause.clone(), *problem);
+            let mut elsewhere = Error::new(ErrorKind::TlsElsewhere { host, cause, problem });
+            elsewhere.ctx = e.ctx;
+            elsewhere
+        }
+        _ => e,
+    }
+}
+
 /// The request that follows `req`'s redirect, or `None` when the response is the answer.
 ///
 /// Within the instance the request goes on as it was: a renamed repository, an upgrade to
@@ -435,8 +473,8 @@ fn next_hop(
     start: &reqwest::Url,
     status: StatusCode,
     location: Option<&http::HeaderValue>,
-    tls: TlsPolicy,
-) -> Result<Option<HttpRequest>> {
+    insecure: bool,
+) -> Result<Option<Hop>> {
     // Which requests go on as a GET without a body, as browsers have it. A 301 or 302 does that to
     // a POST only: Forgejo answers one for a renamed repository, and a DELETE that arrived there
     // as a GET would report a success that never happened.
@@ -455,7 +493,7 @@ fn next_hop(
         let scheme = next.scheme().to_owned();
         return Err(redirect_refused(RedirectRefusal::NotHttp { scheme }, next.as_str()));
     }
-    if tls == TlsPolicy::AcceptInvalidCerts && !may_follow(start, &next) {
+    if insecure && !may_follow(start, &next) {
         return Err(Error::new(ErrorKind::InsecureRedirectRefused {
             from: origin_of(start),
             to: origin_of(&next),
@@ -470,7 +508,7 @@ fn next_hop(
     }
 
     let on = req.instance.clone().unwrap_or_else(|| InstanceRoot::of_origin(&current));
-    let (headers, instance) = match on.follow(&next) {
+    let (headers, instance, leaves) = match on.follow(&next) {
         Some(on) => {
             let mut headers = req.headers.clone();
             if as_get {
@@ -478,7 +516,7 @@ fn next_hop(
                     headers.remove(name);
                 }
             }
-            (headers, on)
+            (headers, on, false)
         }
         None if !matches!(body, OutBody::Empty) => {
             return Err(Error::new(ErrorKind::RedirectedBodyRefused {
@@ -489,24 +527,26 @@ fn next_hop(
         // Once out, nothing comes back, even if the chain returns.
         None => {
             next = without_echoed_sudo(next, &current);
-            (portable(&req.headers), InstanceRoot::of_origin(&next))
+            (portable(&req.headers), InstanceRoot::of_origin(&next), true)
         }
     };
-    Ok(Some(HttpRequest {
+    let req = HttpRequest {
         method,
         url: next.into(),
         headers,
         body,
         timeout: req.timeout,
         instance: Some(instance),
-    }))
+    };
+    Ok(Some(Hop { req, leaves }))
 }
 
-/// `headers` reduced to [`PORTABLE_HEADERS`].
+/// `headers` reduced to [`PORTABLE_HEADERS`], and of those the ones that hold no secret: a header
+/// the host's settings add is marked as one, and may have any name.
 fn portable(headers: &HeaderMap) -> HeaderMap {
     let mut kept = HeaderMap::new();
     for name in &PORTABLE_HEADERS {
-        for value in headers.get_all(name) {
+        for value in headers.get_all(name).iter().filter(|v| !v.is_sensitive()) {
             kept.append(name.clone(), value.clone());
         }
     }
@@ -539,17 +579,24 @@ fn may_follow(start: &reqwest::Url, next: &reqwest::Url) -> bool {
 impl Transport for ReqwestTransport {
     fn execute(&self, req: HttpRequest) -> BoxFuture<'_, Result<Response>> {
         Box::pin(async move {
-            let Some(tls) = self.follow else { return self.send(req).await };
+            let Some(follow) = &self.follow else { return self.send(req, false).await };
             // An unusable URL is reqwest's to report.
-            let Ok(start) = reqwest::Url::parse(&req.url) else { return self.send(req).await };
+            let Ok(start) = reqwest::Url::parse(&req.url) else {
+                return self.send(req, false).await;
+            };
             let deadline = req.timeout.map(|t| Instant::now() + t);
             let mut req = req;
+            // Once out, nothing comes back, even if the chain returns.
+            let mut left = false;
             for _ in 0..=MAX_REDIRECTS {
                 req.timeout = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-                let resp = self.send(req.clone()).await?;
+                let resp = self.send(req.clone(), left).await?;
                 let location = resp.headers.get(http::header::LOCATION);
-                match next_hop(&req, &start, resp.status, location, tls)? {
-                    Some(next) => req = next,
+                match next_hop(&req, &start, resp.status, location, follow.insecure)? {
+                    Some(hop) => {
+                        left |= hop.leaves;
+                        req = hop.req;
+                    }
                     None => return Ok(resp),
                 }
             }
@@ -1031,6 +1078,16 @@ fn split_path_query(url: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::connection::{InsecureSource, TlsPolicy};
+
+    /// Certificate checks off, as the flag has them.
+    fn off() -> TlsPolicy {
+        TlsPolicy::AcceptInvalidCerts(InsecureSource::Flag)
+    }
+
+    fn transport(tls: &TlsPolicy) -> Result<ReqwestTransport> {
+        ReqwestTransport::with_connection("forgejo-core/test", &Connection::with_tls(tls.clone()))
+    }
 
     /// A plain-HTTP server on `127.0.0.1` that redirects `/start` to `location` (with `{port}`
     /// filled in) and answers anything else `200 ok`. Plain HTTP is enough: the redirect policy
@@ -1104,9 +1161,9 @@ mod tests {
     async fn both_policies_follow_the_same_number_of_redirects() {
         use std::sync::atomic::Ordering;
         let mut counts = Vec::new();
-        for tls in [TlsPolicy::Verify, TlsPolicy::AcceptInvalidCerts] {
+        for tls in [TlsPolicy::Verify, off()] {
             let (port, served) = endless_redirects();
-            let t = ReqwestTransport::with_tls("forgejo-core/test", tls).expect("transport");
+            let t = transport(&tls).expect("transport");
             t.execute(get(&format!("http://127.0.0.1:{port}/0"))).await.expect_err("endless");
             counts.push(served.load(Ordering::SeqCst));
         }
@@ -1120,7 +1177,7 @@ mod tests {
     #[tokio::test]
     async fn a_redirect_chain_fjo_will_not_follow_is_its_own_refusal() {
         let (port, _) = endless_redirects();
-        let t = ReqwestTransport::with_tls("forgejo-core/test", TlsPolicy::Verify).expect("t");
+        let t = ReqwestTransport::new("forgejo-core/test").expect("t");
         let err = t.execute(get(&format!("http://127.0.0.1:{port}/0"))).await.expect_err("loop");
         let ErrorKind::RedirectRefused { reason, location } = err.kind() else {
             panic!("{:?}", err.kind())
@@ -1140,8 +1197,8 @@ mod tests {
         assert_eq!(seen.lock().expect("log").len(), 1);
     }
 
-    async fn fetch(tls: TlsPolicy, port: u16) -> Result<Response> {
-        let t = ReqwestTransport::with_tls("forgejo-core/test", tls).expect("transport");
+    async fn fetch(tls: &TlsPolicy, port: u16) -> Result<Response> {
+        let t = transport(tls).expect("transport");
         t.execute(get(&format!("http://127.0.0.1:{port}/start"))).await
     }
 
@@ -1208,8 +1265,7 @@ mod tests {
                 let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
             }
         });
-        let t =
-            ReqwestTransport::with_tls("forgejo-core/test", TlsPolicy::Verify).expect("transport");
+        let t = ReqwestTransport::new("forgejo-core/test").expect("transport");
         let err = t.execute(get(&format!("https://127.0.0.1:{port}/"))).await.expect_err("plain");
         let ErrorKind::Tls { problem, host, .. } = err.kind() else { panic!("{:?}", err.kind()) };
         assert_eq!(
@@ -1226,8 +1282,7 @@ mod tests {
     #[tokio::test]
     async fn only_a_connection_that_never_opened_sent_nothing() {
         use std::io::Read;
-        let t =
-            ReqwestTransport::with_tls("forgejo-core/test", TlsPolicy::Verify).expect("transport");
+        let t = ReqwestTransport::new("forgejo-core/test").expect("transport");
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let server = std::thread::spawn(move || {
@@ -1282,8 +1337,7 @@ mod tests {
                 drop(stream);
             }
         });
-        let t =
-            ReqwestTransport::with_tls("forgejo-core/test", TlsPolicy::Verify).expect("transport");
+        let t = ReqwestTransport::new("forgejo-core/test").expect("transport");
         let err = t.execute(get(&format!("https://127.0.0.1:{port}/"))).await.expect_err("closed");
         assert!(matches!(err.kind(), ErrorKind::Connect { .. }), "{:?}", err.kind());
         let policy = crate::http::retry::RetryPolicy::default();
@@ -1304,8 +1358,7 @@ mod tests {
                 drop(stream);
             }
         });
-        let t =
-            ReqwestTransport::with_tls("forgejo-core/test", TlsPolicy::Verify).expect("transport");
+        let t = ReqwestTransport::new("forgejo-core/test").expect("transport");
         for path in [
             "api/v1/repos/o/certificate-manager",
             "api/v1/repos/o/unknownissuer-self-signed",
@@ -1343,7 +1396,7 @@ mod tests {
     #[tokio::test]
     async fn with_verification_off_a_redirect_to_another_origin_is_refused() {
         let port = redirecting_server("http://localhost:{port}/next");
-        let err = fetch(TlsPolicy::AcceptInvalidCerts, port).await.expect_err("refused");
+        let err = fetch(&off(), port).await.expect_err("refused");
         let ErrorKind::InsecureRedirectRefused { from, to } = err.kind() else {
             panic!("{:?}", err.kind())
         };
@@ -1351,14 +1404,14 @@ mod tests {
         assert_eq!(to, &format!("http://localhost:{port}"));
 
         // With verification on, the same redirect is followed as before.
-        let ok = fetch(TlsPolicy::Verify, port).await.expect("followed");
+        let ok = fetch(&TlsPolicy::Verify, port).await.expect("followed");
         assert_eq!(ok.status, 200);
     }
 
     #[tokio::test]
     async fn with_verification_off_a_redirect_within_the_instance_is_followed() {
         let port = redirecting_server("http://127.0.0.1:{port}/next");
-        let ok = fetch(TlsPolicy::AcceptInvalidCerts, port).await.expect("same origin");
+        let ok = fetch(&off(), port).await.expect("same origin");
         assert_eq!(ok.status, 200);
     }
 
@@ -1460,11 +1513,11 @@ mod tests {
     }
 
     async fn follow(
-        tls: TlsPolicy,
+        tls: &TlsPolicy,
         req: HttpRequest,
         seen: &std::sync::Mutex<Vec<Seen>>,
     ) -> (Response, Seen) {
-        let t = ReqwestTransport::with_tls("forgejo-core/test", tls).expect("transport");
+        let t = transport(tls).expect("transport");
         let resp = t.execute(req).await.expect("followed");
         let last = seen.lock().expect("log").last().cloned().expect("a request reached it");
         (resp, last)
@@ -1508,7 +1561,7 @@ mod tests {
         seen: &std::sync::Mutex<Vec<Seen>>,
     ) -> (Result<Response>, Vec<Seen>) {
         req.instance = root(port, base);
-        let t = ReqwestTransport::with_tls("forgejo-core/test", TlsPolicy::Verify).expect("t");
+        let t = ReqwestTransport::new("forgejo-core/test").expect("t");
         let resp = t.execute(req).await;
         (resp, seen.lock().expect("log").clone())
     }
@@ -1553,10 +1606,10 @@ mod tests {
     /// The same redirect within the instance keeps everything, under both TLS policies.
     #[tokio::test]
     async fn a_redirect_within_the_origin_keeps_every_credential() {
-        for tls in [TlsPolicy::Verify, TlsPolicy::AcceptInvalidCerts] {
+        for tls in [TlsPolicy::Verify, off()] {
             let (port, seen) = recording_server(302, "/next?sudo=bob&page=2");
             let req = credentialed(Method::GET, port, OutBody::Empty);
-            let (resp, hop) = follow(tls, req, &seen).await;
+            let (resp, hop) = follow(&tls, req, &seen).await;
 
             assert_eq!(resp.status, 200, "{tls:?}");
             for (name, value) in [
@@ -1588,7 +1641,7 @@ mod tests {
         ] {
             let (port, seen) = recording_server(status, location);
             let req = credentialed(Method::POST, port, json());
-            let (resp, hop) = follow(TlsPolicy::Verify, req, &seen).await;
+            let (resp, hop) = follow(&TlsPolicy::Verify, req, &seen).await;
 
             assert_eq!(resp.status, 200, "{status} {location}");
             assert_eq!(hop.line, line, "{status} {location}");

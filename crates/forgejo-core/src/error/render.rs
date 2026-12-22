@@ -32,7 +32,9 @@ use super::{
     Resource, StepFailure, TargetsPhase, TlsProblem, TokenSource, UpgradeProblem, WarningFix,
     WebAnswer,
 };
-use crate::config::HostFlag;
+use crate::config::{HostFlag, InstanceKey};
+use crate::context::git::RedirectsOff;
+use crate::http::InsecureSource;
 use crate::types::{RepoRef, RepoSlug};
 
 /// Whether to emit ANSI styling.
@@ -393,7 +395,9 @@ pub fn remedy(err: &Error) -> Remedy {
         | ErrorKind::DryRunWithheld { .. }
         // The message is all there is to say.
         | ErrorKind::Usage(_) => return Remedy::default(),
-        ErrorKind::GitFailed { unverified, .. } => git_remedy(Advice::new(), None, *unverified),
+        ErrorKind::GitFailed { redirects_off, .. } => {
+            git_remedy(Advice::new(), None, *redirects_off)
+        }
         _ => advised(err),
     };
     Remedy(advice.lines().cloned().filter_map(Line::before_again).collect())
@@ -512,6 +516,9 @@ pub fn headline(kind: &ErrorKind) -> String {
         Dns { host } => format!("cannot resolve hostname {host}"),
         Connect { host, .. } => format!("cannot connect to {host}"),
         Tls { host, .. } => format!("TLS connection to {host} failed"),
+        TlsElsewhere { host, .. } => {
+            format!("TLS connection to {host}, which is not the instance, failed")
+        }
         Timeout { host, .. } => format!("timed out waiting for {host}"),
         Proxy { proxy, .. } => format!("proxy {proxy} rejected the request"),
 
@@ -555,8 +562,14 @@ pub fn headline(kind: &ErrorKind) -> String {
         RedirectRefused { reason: RedirectRefusal::NotHttp { scheme }, .. } => {
             format!("refused to follow a redirect to a {scheme}: URL")
         }
-        TlsVerificationDisabled => {
+        TlsVerificationDisabled { source: InsecureSource::Flag } => {
             "TLS certificate verification is off for this command".to_owned()
+        }
+        TlsVerificationDisabled { source: InsecureSource::Setting { host } } => {
+            format!("TLS certificate verification is off for {host} (its insecure setting)")
+        }
+        ConnectionSetting { host, key, .. } => {
+            format!("the {key} setting for {host} cannot be used")
         }
 
         OauthNotSupported { host, .. } => format!("{host} does not offer OAuth login"),
@@ -1352,6 +1365,11 @@ pub fn command_with(
     }
 }
 
+/// The command that stops sending one configured header to `host`, leaving the others.
+fn drop_header(header: &str, host: &str) -> String {
+    command_with("config set headers", &[&format!("{header}:")], Some(host), None).to_string()
+}
+
 /// `fjo ci <verb> [target]` through [`command`]: the target when there was one (none means "the
 /// branch you are on", which must stay implicit), then the `--workflow` filter the runs were
 /// selected with (without it `ci rerun` would rerun every failed workflow of the commit), then
@@ -1651,6 +1669,23 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::note("check whether a firewall or VPN is blocking the connection."))
         }
 
+        TlsElsewhere { host, cause, problem } => {
+            let a = a.fact("host", host).fact("cause", cause).todo(Line::text(
+                "fjo reaches a host other than the instance with the system's CAs alone and no \
+                 client certificate: the instance's ca_file and client_cert stay with the instance.",
+            ));
+            let a = match problem {
+                TlsProblem::UntrustedIssuer => a.todo(Line::text(
+                    "add the CA that signed its certificate to the system trust store, then retry",
+                )),
+                TlsProblem::ClientCertificate => a.todo(Line::text(
+                    "it asks for a client certificate; ask its administrator to serve this \
+                     content without one",
+                )),
+                TlsProblem::Certificate | TlsProblem::Plaintext | TlsProblem::Handshake => a,
+            };
+            a.todo(Line::text("inspect what it serves: ").and_cmd(s_client_command(host)))
+        }
         Tls { host, cause, problem } => {
             let a = a.fact("host", host).fact("cause", cause);
             match problem {
@@ -1662,8 +1697,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                         "1. add the CA certificate to the system trust store, then retry",
                     ))
                     .todo(
-                        Line::text("2. or set the CA file for one command: ")
-                            .and_cmd("SSL_CERT_FILE=/path/to/ca.pem fjo auth status")
+                        Line::text("2. or trust it for this instance only: ")
+                            .and_cmd(here(ctx, Some(host), "config set ca_file /path/to/ca.pem", None))
                             .hang(3),
                     )
                     .todo(Line::note(
@@ -1683,7 +1718,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     ),
                 TlsProblem::ClientCertificate => a
                     .todo(Line::text(
-                        "the server asks for a client certificate (mutual TLS), and fjo does not present one.",
+                        "the server asks for a client certificate (mutual TLS), and was sent none it accepts.",
                     ))
                     .todo(
                         Line::text("1. see which CAs the server accepts client certificates from:")
@@ -1691,11 +1726,13 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     )
                     .todo(Line::text("   ").and_cmd(client_ca_command(host)))
                     .todo(
-                        Line::text(
-                            "2. ask the server administrator to let fjo in without a client certificate, or reach the instance through a proxy that presents one",
-                        )
-                        .hang(3),
-                    ),
+                        Line::text("2. have fjo present one: ")
+                            .and_cmd(here(ctx, Some(host), "config set client_cert /path/to/cert.pem", None))
+                            .hang(3),
+                    )
+                    .todo(Line::note(
+                        "if the key is not in the same file, set client_key to the one it is in, unencrypted.",
+                    )),
                 // The port answered — it just answered in HTTP. Telling the reader to check the
                 // port here would send them to change the one thing that is already correct.
                 TlsProblem::Plaintext => a
@@ -2230,6 +2267,20 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .and_literal(path.display().to_string()),
             )
         }
+        Warning { fix: WarningFix::SetAgain { key, host }, .. } => a.todo(
+            Line::text("set it again, if you want it: ")
+                .and_cmd(command(&format!("config set {key} VALUE"), Some(host), None)),
+        ),
+        Warning { fix: WarningFix::SetCertFirst { host }, .. } => a
+            .todo(Line::text("set the certificate first, then its key, if you want them:"))
+            .todo(Line::step(1, command("config set client_cert FILE", Some(host), None)))
+            .todo(Line::step(2, command("config set client_key FILE", Some(host), None))),
+        Warning { fix: WarningFix::NotConfigurable { header }, .. } => a.todo(Line::text(format!(
+            "nothing to set again: {header} cannot be configured, and the next save leaves it out."
+        ))),
+        Warning { fix: WarningFix::SetOrDropHeader { var, header, host }, .. } => a
+            .todo(Line::text(format!("export {var} before running fjo, or stop sending the header:")))
+            .todo(Line::text("").and_cmd(drop_header(header, host))),
         InsecureRedirectRefused { from, to } => a
             .fact("from", from)
             .fact("to", to)
@@ -2305,7 +2356,43 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                  administrator can say why.",
             )),
 
-        TlsVerificationDisabled => a
+        TlsVerificationDisabled { source: InsecureSource::Setting { host } } => a
+            .fact("host", host.to_string())
+            .fact("risk", "anything on the network path can read your token")
+            .todo(Line::text("trust the instance's CA certificate instead, then turn the setting off:"))
+            .todo(Line::step(1, command("config set ca_file /path/to/ca.pem", Some(host.as_str()), None)))
+            .todo(Line::step(2, command("config unset insecure", Some(host.as_str()), None))),
+
+        ConnectionSetting { host, key, header, path, reason } => {
+            let a = a.fact("host", host).fact("setting", key.as_str());
+            let a = match header {
+                Some(h) => a.fact("header", h),
+                None => a,
+            };
+            let a = match path {
+                Some(p) => a.fact("file", p.display().to_string()),
+                None => a,
+            };
+            let a = a.fact("reason", reason);
+            match (key, header) {
+                // `unset headers` would take every header with it, the working ones too.
+                (InstanceKey::Headers, Some(header)) => a.todo(
+                    Line::text("fix its value, or stop sending it: ")
+                        .and_cmd(drop_header(header, host)),
+                ),
+                (InstanceKey::Headers
+                | InstanceKey::CaFile
+                | InstanceKey::ClientCert
+                | InstanceKey::ClientKey
+                | InstanceKey::Insecure
+                | InstanceKey::SshHost, _) => a.todo(
+                    Line::text("fix the file, or remove the setting: ")
+                        .and_cmd(command(&format!("config unset {key}"), Some(host), None)),
+                ),
+            }
+        }
+
+        TlsVerificationDisabled { source: InsecureSource::Flag } => a
             .fact("risk", "anything on the network path can read your token")
             .todo(Line::text(
                 "add the instance's CA certificate to your operating system's trust store, then \
@@ -2871,7 +2958,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // git's stderr goes in whole, one physical line per physical line, rather than being
         // summarised. It is the only account of what happened, and the same rule that forbids
         // discarding a server message forbids discarding this.
-        GitFailed { command, stderr, status, unverified } => {
+        GitFailed { command, stderr, status, redirects_off } => {
             let mut a = a.fact("ran", command).fact(
                 "exit",
                 status.map(|s| s.to_string()).unwrap_or_else(|| "killed by a signal".to_owned()),
@@ -2881,7 +2968,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             {
                 a = if i == 0 { a.fact("git says", line) } else { a.cont(line) };
             }
-            git_remedy(a, Some(command), *unverified)
+            git_remedy(a, Some(command), *redirects_off)
         }
 
         // git worked; the *server* declined. Which is why the remedy is not git advice, and why
@@ -3054,7 +3141,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
 }
 
 /// What to do about a failed git command, with `command` itself as the first step.
-fn git_remedy(a: Advice, command: Option<&str>, unverified: bool) -> Advice {
+fn git_remedy(a: Advice, command: Option<&str>, redirects_off: Option<RedirectsOff>) -> Advice {
     let a = a.todo(Line::text(
         "check Git's error above. Your Git configuration and credential helpers apply.",
     ));
@@ -3066,14 +3153,18 @@ fn git_remedy(a: Advice, command: Option<&str>, unverified: bool) -> Advice {
         None => a.todo(Line::text(credentials)),
     }
     .todo(Line::note("fjo auth setup-git makes git use the same credential fjo does."));
-    if !unverified {
-        return a;
-    }
-    a.todo(Line::note(
-        "certificate checks are off, so git follows no redirects: if the repository moved, use \
-         its current address.",
-    ))
-    .todo(Line::note("git remote set-url changes a remote's address."))
+    let why = match redirects_off {
+        None => return a,
+        Some(RedirectsOff::Unverified) => {
+            "certificate checks are off, so git follows no redirects: if the repository moved, use \
+             its current address."
+        }
+        Some(RedirectsOff::OwnTls) => {
+            "the instance's ca_file and client_cert are for it alone, so git follows no redirects: \
+             if the repository moved, use its current address."
+        }
+    };
+    a.todo(Line::note(why)).todo(Line::note("git remote set-url changes a remote's address."))
     .todo(Line::note(
         "a host other than the instance's is still verified; add its CA certificate to the system \
          trust store.",
@@ -3445,6 +3536,7 @@ mod tests {
             Dns { .. } => "Dns",
             Connect { .. } => "Connect",
             Tls { .. } => "Tls",
+            TlsElsewhere { .. } => "TlsElsewhere",
             Timeout { .. } => "Timeout",
             Proxy { .. } => "Proxy",
             NoHostConfigured => "NoHostConfigured",
@@ -3469,7 +3561,8 @@ mod tests {
             KeyringUnavailable { .. } => "KeyringUnavailable",
             CredFilePermissions { .. } => "CredFilePermissions",
             Warning { .. } => "Warning",
-            TlsVerificationDisabled => "TlsVerificationDisabled",
+            TlsVerificationDisabled { .. } => "TlsVerificationDisabled",
+            ConnectionSetting { .. } => "ConnectionSetting",
             InsecureRedirectRefused { .. } => "InsecureRedirectRefused",
             RedirectedBodyRefused { .. } => "RedirectedBodyRefused",
             RedirectRefused { .. } => "RedirectRefused",
@@ -3641,6 +3734,16 @@ mod tests {
                 cause: "received fatal alert: ProtocolVersion".into(),
                 problem: TlsProblem::Handshake,
             },
+            TlsElsewhere {
+                host: "objects.example.org".into(),
+                cause: "invalid peer certificate: UnknownIssuer".into(),
+                problem: TlsProblem::UntrustedIssuer,
+            },
+            TlsElsewhere {
+                host: "objects.example.org".into(),
+                cause: "received fatal alert: CertificateRequired".into(),
+                problem: TlsProblem::ClientCertificate,
+            },
             Timeout {
                 host: "git.example.org".into(),
                 after: Duration::from_secs(30),
@@ -3780,7 +3883,19 @@ mod tests {
                 path: PathBuf::from("/home/u/.config/fjo/hosts.toml"),
                 mode: 0o644,
             },
-            TlsVerificationDisabled,
+            TlsVerificationDisabled { source: InsecureSource::Flag },
+            TlsVerificationDisabled {
+                source: InsecureSource::Setting {
+                    host: crate::config::HostKey::parse("git.example.org").unwrap(),
+                },
+            },
+            ConnectionSetting {
+                host: "git.example.org".into(),
+                key: InstanceKey::CaFile,
+                header: None,
+                path: Some(PathBuf::from("/etc/ca.pem")),
+                reason: "cannot read it: No such file or directory (os error 2)".into(),
+            },
             InsecureRedirectRefused {
                 from: "https://git.example.org:443".into(),
                 to: "https://elsewhere.example:443".into(),
@@ -4026,13 +4141,13 @@ mod tests {
                 stderr: "remote: Permission to perf3ct/fjo.git denied.\nfatal: unable to access 'https://git.example.org/perf3ct/fjo.git/': The requested URL returned error: 403"
                     .into(),
                 status: Some(128),
-                unverified: false,
+                redirects_off: None,
             },
             GitFailed {
                 command: "git rev-parse --abbrev-ref HEAD".into(),
                 stderr: String::new(),
                 status: None,
-                unverified: false,
+                redirects_off: None,
             },
             AgitRefused {
                 refspec: "HEAD:refs/for/main/fix-parser".into(),
@@ -4106,6 +4221,10 @@ mod tests {
             Unset(_) => "Unset",
             SetOneOf { .. } => "SetOneOf",
             UpgradeOrDelete { .. } => "UpgradeOrDelete",
+            SetOrDropHeader { .. } => "SetOrDropHeader",
+            SetAgain { .. } => "SetAgain",
+            SetCertFirst { .. } => "SetCertFirst",
+            NotConfigurable { .. } => "NotConfigurable",
             SetForHost { .. } => "SetForHost",
         }
     }
@@ -4138,6 +4257,14 @@ mod tests {
                 values: vec!["keyring".into(), "file".into(), "env".into()],
             },
             UpgradeOrDelete { path: PathBuf::from("/home/u/.config/fjo/config.toml") },
+            SetAgain { key: InstanceKey::CaFile, host: "git.example.org".into() },
+            SetCertFirst { host: "git.example.org".into() },
+            NotConfigurable { header: "authorization".into() },
+            SetOrDropHeader {
+                var: "PROXY_TOKEN".into(),
+                header: "x-proxy".into(),
+                host: "git.example.org".into(),
+            },
             SetForHost {
                 section: "http://git.example.org".into(),
                 commands: vec!["fjo config set pager cat --host git.example.org".into()],
@@ -4152,7 +4279,7 @@ mod tests {
     fn every_warning_fix_is_put_in_front_of_the_remedy_test() {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
-        assert_eq!(named.len(), 10, "a fix has no fixture in all_warning_fixes: {named:?}");
+        assert_eq!(named.len(), 14, "a fix has no fixture in all_warning_fixes: {named:?}");
     }
 
     /// Bug this prevents: a problem whose remedy is the generic `fjo --help`, which names no fix.
@@ -4343,6 +4470,8 @@ mod tests {
             // So too a listing that never ended with no request to name: its remedy is the
             // user's own command with --limit.
             // So too a command cancelled before it sent anything.
+            // So too a header dropped on load that cannot be configured: there is nothing to run,
+            // which is what its remedy says.
             // And several targets' failure when the command could not be named: its remedy is
             // the user's own command, whole or with only the failed targets, said in words.
             let own_command = matches!(
@@ -4350,6 +4479,7 @@ mod tests {
                 ErrorKind::DryRunWithheld { .. }
                     | ErrorKind::TargetsFailed { retry: None, .. }
                     | ErrorKind::Cancelled { after_write: false }
+                    | ErrorKind::Warning { fix: WarningFix::NotConfigurable { .. }, .. }
             ) || (ctx.path.is_none()
                 && matches!(kind, ErrorKind::PaginationDidNotTerminate { .. }));
             if !own_command {
@@ -4500,6 +4630,83 @@ mod tests {
              and fjo config set pager more --host h.example\n  \
              then delete the section `http://h.example` from /home/u/config.toml",
         );
+        ends(
+            WarningFix::SetOrDropHeader {
+                var: "PROXY_TOKEN".into(),
+                header: "x-proxy".into(),
+                host: "git.example.org".into(),
+            },
+            "  export PROXY_TOKEN before running fjo, or stop sending the header:\n  \
+             fjo config set headers x-proxy: --host git.example.org",
+        );
+        ends(
+            WarningFix::SetCertFirst { host: "git.example.org".into() },
+            "  set the certificate first, then its key, if you want them:\n  \
+             1. fjo config set client_cert FILE --host git.example.org\n  \
+             2. fjo config set client_key FILE --host git.example.org",
+        );
+        ends(
+            WarningFix::NotConfigurable { header: "authorization".into() },
+            "  nothing to set again: authorization cannot be configured, and the next save\n  \
+             leaves it out.",
+        );
+    }
+
+    /// Bug this prevents: one broken header answered with `config unset headers`, which takes
+    /// the working ones (an access proxy's id and secret) with it.
+    #[test]
+    fn a_broken_header_is_removed_alone() {
+        let kind = ErrorKind::ConnectionSetting {
+            host: "git.example.org".into(),
+            key: InstanceKey::Headers,
+            header: Some("x-bad".into()),
+            path: None,
+            reason: "its value is not a valid header value".into(),
+        };
+        let text = snap(kind, ctx());
+        assert!(!text.contains("config unset headers"), "{text}");
+        assert!(text.contains("fjo config set headers x-bad: --host git.example.org"), "{text}");
+    }
+
+    /// Bug this prevents: a TLS failure on the host a redirect led to (object storage) blaming
+    /// the instance and offering its `ca_file`/`client_cert`, which never reach that host.
+    #[test]
+    fn a_tls_failure_off_the_instance_names_that_host_and_not_the_instance_settings() {
+        for problem in [TlsProblem::UntrustedIssuer, TlsProblem::ClientCertificate] {
+            let kind = ErrorKind::TlsElsewhere {
+                host: "objects.example.org".into(),
+                cause: "x".into(),
+                problem,
+            };
+            let text = snap(kind, ctx());
+            assert!(text.contains("objects.example.org"), "{text}");
+            assert!(!text.contains("fjo config set"), "{text}");
+        }
+    }
+
+    #[test]
+    fn snapshot_tls_verification_disabled_by_setting() {
+        let host = crate::config::HostKey::parse("git.example.org").unwrap();
+        insta::assert_snapshot!(snap(
+            ErrorKind::TlsVerificationDisabled { source: InsecureSource::Setting { host } },
+            RequestCtx::default()
+        ));
+    }
+
+    #[test]
+    fn snapshot_connection_setting() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::ConnectionSetting {
+                host: "git.example.org".into(),
+                key: InstanceKey::ClientKey,
+                header: None,
+                path: Some(PathBuf::from("/home/u/key.pem")),
+                reason: "the key is encrypted, and rustls needs an unencrypted PEM key; convert \
+                         it with: openssl pkey -in key.pem -out key-plain.pem"
+                    .into(),
+            },
+            RequestCtx::default()
+        ));
     }
 
     /// Bug this prevents: an expired OAuth session rendering the personal-access-token advice,
@@ -5233,7 +5440,7 @@ mod tests {
             command: "git push -u origin HEAD".into(),
             stderr: "fatal: Authentication failed".into(),
             status: Some(128),
-            unverified: false,
+            redirects_off: None,
         };
         for (kind, says) in [
             (
@@ -5448,7 +5655,7 @@ mod tests {
                 stderr: "remote: Permission to perf3ct/fjo.git denied.\nfatal: unable to access 'https://git.example.org/perf3ct/fjo.git/': The requested URL returned error: 403"
                     .into(),
                 status: Some(128),
-                unverified: false,
+                redirects_off: None,
             },
             RequestCtx::default()
         ));
@@ -5462,10 +5669,25 @@ mod tests {
                 command: "git fetch origin".into(),
                 stderr: String::new(),
                 status: Some(128),
-                unverified: true,
+                redirects_off: Some(RedirectsOff::Unverified),
             },
             RequestCtx::default()
         ));
+    }
+
+    /// With a CA or client certificate of the instance's own, the reason is another one, and it is
+    /// not that checks are off.
+    #[test]
+    fn a_git_failure_under_the_instances_own_tls_says_why_redirects_are_refused() {
+        let kind = ErrorKind::GitFailed {
+            command: "git fetch origin".into(),
+            stderr: String::new(),
+            status: Some(128),
+            redirects_off: Some(RedirectsOff::OwnTls),
+        };
+        let text = snap(kind, RequestCtx::default());
+        assert!(text.contains("ca_file and client_cert are for it alone"), "{text}");
+        assert!(!text.contains("checks are off"), "{text}");
     }
 
     /// The wording here is a contract with `http::paginate`'s rule-(f) test, which asserts on
@@ -5805,7 +6027,10 @@ mod tests {
 
     #[test]
     fn snapshot_tls_verification_disabled() {
-        insta::assert_snapshot!(snap(ErrorKind::TlsVerificationDisabled, RequestCtx::default()));
+        insta::assert_snapshot!(snap(
+            ErrorKind::TlsVerificationDisabled { source: InsecureSource::Flag },
+            RequestCtx::default()
+        ));
     }
 
     #[test]

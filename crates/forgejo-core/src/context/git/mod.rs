@@ -74,7 +74,7 @@ impl GitVersion {
 pub use cli::GitCli;
 pub use fake::{FakeGit, GitAction};
 pub use spec::{Checkout, CloneSpec, CommitMessage, FetchSpec, GitIo, GitOutput, PushSpec};
-pub use trust::{InstanceRoot, OtherHost, TrustedRoots};
+pub use trust::{GitTls, InstanceRoot, OtherHost, RedirectsOff, TrustedRoots};
 
 /// One git remote. `fetch` and `push` URLs differ whenever `pushInsteadOf` or an explicit
 /// `remote.<name>.pushurl` is configured, and the fetch URL is the one that names the forge
@@ -159,7 +159,7 @@ pub trait GitCtx {
     fn run(&self, args: &[&str]) -> Result<GitOutput> {
         let out = self.try_run(args)?;
         if !out.ok {
-            return Err(failed(args, &out, self.unverified()));
+            return Err(failed(args, &out, self.redirects_off()));
         }
         Ok(out)
     }
@@ -284,7 +284,7 @@ pub trait GitCtx {
     fn push_or_fail(&self, spec: &PushSpec) -> Result<GitOutput> {
         let out = self.push(spec)?;
         if !out.ok {
-            return Err(failed(&spec.argv(), &out, self.unverified()));
+            return Err(failed(&spec.argv(), &out, self.redirects_off()));
         }
         Ok(out)
     }
@@ -380,10 +380,10 @@ pub trait GitCtx {
             .map(|_| ())
     }
 
-    /// Whether certificate checks are off for the instance's own URLs, and with them redirects:
-    /// see [`TrustedRoots`].
-    fn unverified(&self) -> bool {
-        false
+    /// Why git follows no redirect from the instance's own URLs, or `None` when it does as it is
+    /// configured to: see [`TrustedRoots`].
+    fn redirects_off(&self) -> Option<RedirectsOff> {
+        None
     }
 
     /// [`GitCtx::exec`] plus "a non-zero exit is an error, carrying git's own words".
@@ -394,7 +394,7 @@ pub trait GitCtx {
     fn checked(&self, argv: &[OsString], io: GitIo) -> Result<GitOutput> {
         let out = self.exec(argv, io)?;
         if !out.ok {
-            return Err(failed(argv, &out, self.unverified()));
+            return Err(failed(argv, &out, self.redirects_off()));
         }
         Ok(out)
     }
@@ -414,14 +414,18 @@ fn to_argv(args: &[&str]) -> Vec<OsString> {
 /// Both the argv and git's output go through [`scrub`]: a remote URL can carry an embedded
 /// credential, and this string is precisely the one that ends up in a bug report.
 ///
-/// `unverified` says certificate checks were off. It is kept only for a command that contacts a
-/// remote, where it changes what can go wrong.
-pub(super) fn failed<S: AsRef<OsStr>>(args: &[S], out: &GitOutput, unverified: bool) -> Error {
+/// `redirects_off` says why git would follow no redirect. It is kept only for a command that
+/// contacts a remote, where it changes what can go wrong.
+pub(super) fn failed<S: AsRef<OsStr>>(
+    args: &[S],
+    out: &GitOutput,
+    redirects_off: Option<RedirectsOff>,
+) -> Error {
     Error::new(ErrorKind::GitFailed {
         command: format!("git {}", scrub::argv(args)),
         stderr: scrub::text(out.detail()).into_owned(),
         status: out.code,
-        unverified: unverified && contacts_a_remote(args),
+        redirects_off: redirects_off.filter(|_| contacts_a_remote(args)),
     })
 }
 

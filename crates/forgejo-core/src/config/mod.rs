@@ -14,6 +14,7 @@
 pub mod hosts;
 mod instance;
 pub mod secrets;
+pub mod settings;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -21,11 +22,16 @@ use std::path::{Path, PathBuf};
 
 use crate::error::render::Command;
 use crate::error::{Error, ErrorKind, Result, WarningFix, local_failure, usage};
+use crate::types::HttpTimeout;
 
 pub use hosts::longest_subpath_prefix;
 pub use hosts::{HostEntry, HostFlag, HostKey, HostPart, Hosts, Login, NamedHost, Origin};
 pub use instance::Instance;
 pub use secrets::{CredStore, CredentialStore, Credentials, EnvSecrets, Grant, Slot, Token};
+pub use settings::{
+    EnvVarName, HeaderKey, HeaderSpec, HeaderValueSpec, Headers, Insecure, InstanceKey,
+    InstanceSettings, PemPath, SshHost,
+};
 
 /// The preferences file, relative to the config directory.
 pub const CONFIG_FILE: &str = "config.toml";
@@ -357,15 +363,135 @@ macro_rules! str_enum {
     };
 }
 
+/// How fjo writes the remotes it creates (`repo clone`, `repo fork`, `repo create`): the
+/// `git_protocol` preference. `--ssh` / `--https` on those commands override it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GitProtocol {
+    #[default]
+    Https,
+    Ssh,
+}
+
 str_enum!(Prompt, Enabled => "enabled", Disabled => "disabled");
+str_enum!(GitProtocol, Https => "https", Ssh => "ssh");
 str_enum!(ColorPref, Auto => "auto", Always => "always", Never => "never");
 
-/// Recognized preference keys, following `gh`'s vocabulary wherever `gh` has one.
+/// A preference in `config.toml`, settable globally or per host (`[hosts."<h>"]`).
 ///
 /// `aliases` is deliberately absent: it is a table, not a scalar, and is reached through
 /// [`Config::aliases`] / [`Config::set_alias`] instead of `config set`.
-pub const KEYS: &[&str] =
-    &["browser", "color", "credential_store", "editor", "oauth_client_id", "pager", "prompt"];
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PrefKey {
+    Browser,
+    Color,
+    CredentialStore,
+    Editor,
+    GitProtocol,
+    HttpTimeout,
+    OauthClientId,
+    Pager,
+    Prompt,
+}
+
+impl PrefKey {
+    /// Every preference, in the order `config list` shows them.
+    pub const ALL: &'static [Self] = &[
+        Self::Browser,
+        Self::Color,
+        Self::CredentialStore,
+        Self::Editor,
+        Self::GitProtocol,
+        Self::HttpTimeout,
+        Self::OauthClientId,
+        Self::Pager,
+        Self::Prompt,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Browser => "browser",
+            Self::Color => "color",
+            Self::CredentialStore => "credential_store",
+            Self::Editor => "editor",
+            Self::GitProtocol => "git_protocol",
+            Self::HttpTimeout => "http_timeout",
+            Self::OauthClientId => "oauth_client_id",
+            Self::Pager => "pager",
+            Self::Prompt => "prompt",
+        }
+    }
+}
+
+impl std::fmt::Display for PrefKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Recognized preference keys, following `gh`'s vocabulary wherever `gh` has one: the names of
+/// [`PrefKey::ALL`], for callers that want strings.
+pub const KEYS: &[&str] = &[
+    "browser",
+    "color",
+    "credential_store",
+    "editor",
+    "git_protocol",
+    "http_timeout",
+    "oauth_client_id",
+    "pager",
+    "prompt",
+];
+
+/// Any key `fjo config` reads or writes: a preference in `config.toml`, or an instance setting
+/// on a host in `hosts.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Key {
+    Pref(PrefKey),
+    Instance(InstanceKey),
+}
+
+impl Key {
+    /// Every key: preferences, then instance settings.
+    pub fn all() -> impl Iterator<Item = Self> {
+        PrefKey::ALL
+            .iter()
+            .copied()
+            .map(Self::Pref)
+            .chain(InstanceKey::ALL.iter().copied().map(Self::Instance))
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pref(k) => k.as_str(),
+            Self::Instance(k) => k.as_str(),
+        }
+    }
+}
+
+impl std::fmt::Display for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Key {
+    type Err = crate::error::Error;
+
+    /// An unknown key is a usage error listing every key, preferences and instance settings
+    /// apart: a user who mistyped `credentials_store` needs to see `credential_store`.
+    fn from_str(s: &str) -> Result<Self> {
+        let name = s.trim();
+        Self::all().find(|k| k.as_str() == name).ok_or_else(|| {
+            let names =
+                |keys: &mut dyn Iterator<Item = &'static str>| keys.collect::<Vec<_>>().join(", ");
+            usage(format!(
+                "unknown config key {name:?}; preferences: {}; instance settings (with --host): {}",
+                names(&mut PrefKey::ALL.iter().map(|k| k.as_str())),
+                names(&mut InstanceKey::ALL.iter().map(|k| k.as_str())),
+            ))
+        })
+    }
+}
 
 // ------------------------------------------------------------------------------- Config
 
@@ -565,12 +691,14 @@ impl Config {
     /// otherwise the documented default. This is what `fjo config list` prints, and the
     /// reason it shows defaults is that "what is my editor?" is the actual question.
     pub fn list(&self, host: Option<&str>) -> Vec<(&'static str, String)> {
-        KEYS.iter()
-            .map(|&k| {
-                let v = self.lookup(host, k).map(render_scalar).unwrap_or_else(|| default_for(k));
-                (k, v)
-            })
-            .collect()
+        PrefKey::ALL.iter().map(|&k| (k.as_str(), self.effective(host, k))).collect()
+    }
+
+    /// `key`'s **effective** value: the stored value (a per-host override first), otherwise the
+    /// documented default. One row of [`Config::list`].
+    pub fn effective(&self, host: Option<&str>, key: PrefKey) -> String {
+        let k = key.as_str();
+        self.lookup(host, k).map(render_scalar).unwrap_or_else(|| default_for(k))
     }
 
     /// Keys present in the file that this build does not recognise. The caller warns; we do
@@ -674,6 +802,18 @@ impl Config {
         self.parsed(host, "color")
     }
 
+    /// Whether remotes fjo creates use HTTPS or SSH. Default: [`GitProtocol::Https`]. A per-host
+    /// override beats the global value, as for every preference.
+    pub fn git_protocol(&self, host: Option<&str>) -> GitProtocol {
+        self.parsed(host, "git_protocol")
+    }
+
+    /// How long a connection to the host may stall before a request fails. Default: no limit.
+    /// An unparsable stored value is no limit too, like the other typed getters.
+    pub fn http_timeout(&self, host: Option<&str>) -> HttpTimeout {
+        self.string(host, "http_timeout").and_then(|s| s.parse().ok()).unwrap_or_default()
+    }
+
     fn string(&self, host: Option<&str>, key: &str) -> Option<String> {
         self.lookup(host, key)?.as_str().map(str::to_owned).filter(|s| !s.is_empty())
     }
@@ -718,19 +858,23 @@ impl Config {
         Ok(())
     }
 
-    pub fn remove_alias(&mut self, name: &str) -> bool {
-        self.table
-            .get_mut("aliases")
-            .and_then(toml::Value::as_table_mut)
-            .and_then(|t| t.remove(name))
-            .is_some()
+    /// Removes every alias in `names`, returning how many there were. Names that are not
+    /// aliases are skipped; a caller that must refuse them checks [`Config::alias`] first.
+    pub fn remove_aliases<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) -> usize {
+        let Some(table) = self.table.get_mut("aliases").and_then(toml::Value::as_table_mut) else {
+            return 0;
+        };
+        names.into_iter().filter(|name| table.remove(*name).is_some()).count()
     }
 }
 
 fn check_key(key: &str) -> Result<&'static str> {
-    KEYS.iter().find(|&&k| k == key).copied().ok_or_else(|| {
-        usage(format!("unknown config key {key:?}; known keys: {}", KEYS.join(", ")))
-    })
+    match key.parse::<Key>()? {
+        Key::Pref(k) => Ok(k.as_str()),
+        Key::Instance(k) => Err(usage(format!(
+            "{k} is an instance setting, stored in hosts.toml; name the instance with --host"
+        ))),
+    }
 }
 
 fn check_value(key: &'static str, value: &str) -> Result<String> {
@@ -752,6 +896,11 @@ fn check_value(key: &'static str, value: &str) -> Result<String> {
             .parse::<CredentialStore>()
             .map(|v| v.as_str().to_owned())
             .map_err(|()| bad(CredentialStore::VALUES)),
+        "git_protocol" => value
+            .parse::<GitProtocol>()
+            .map(|v| v.as_str().to_owned())
+            .map_err(|()| bad(GitProtocol::VALUES)),
+        "http_timeout" => value.parse::<HttpTimeout>().map(|_| value.trim().to_owned()),
         _ => Ok(value.to_owned()),
     }
 }
@@ -763,6 +912,8 @@ fn default_for(key: &str) -> String {
         "prompt" => Prompt::default().as_str().to_owned(),
         "color" => ColorPref::default().as_str().to_owned(),
         "credential_store" => CredentialStore::default().as_str().to_owned(),
+        "git_protocol" => GitProtocol::default().as_str().to_owned(),
+        "http_timeout" => HttpTimeout::NONE.to_string(),
         _ => String::new(),
     }
 }
@@ -1102,6 +1253,71 @@ mod tests {
         assert_eq!(e.get("FJO_TOKEN"), None, "not a lossy token");
         assert_eq!(config_dir(&e).unwrap(), PathBuf::from(raw), "the path, byte for byte");
         assert_eq!(MapEnv::new().with("X", "").get_os("X"), None, "empty is still unset");
+    }
+
+    #[test]
+    fn keys_are_the_preference_names() {
+        let names: Vec<&str> = PrefKey::ALL.iter().map(|k| k.as_str()).collect();
+        assert_eq!(names, KEYS);
+    }
+
+    #[test]
+    fn unknown_key_lists_preferences_and_instance_settings_separately() {
+        let e = "credentials_store".parse::<Key>().unwrap_err();
+        let msg = e.to_string();
+        let prefs = msg.find("preferences:").unwrap();
+        let inst = msg.find("instance settings").unwrap();
+        assert!(prefs < msg.find("credential_store").unwrap());
+        assert!(inst < msg.find("ca_file").unwrap(), "{msg}");
+        assert_eq!("ca_file".parse::<Key>().unwrap(), Key::Instance(InstanceKey::CaFile));
+        // `Config::set` says where an instance key belongs instead of calling it unknown.
+        let dir = tmp();
+        let e = Config::empty_at(dir.path()).set(None, "ca_file", "/x").unwrap_err();
+        assert!(e.to_string().contains("--host"), "{e}");
+    }
+
+    #[test]
+    fn http_timeout_rejects_a_bare_number() {
+        let dir = tmp();
+        let mut c = Config::empty_at(dir.path());
+        assert_eq!(c.set(None, "http_timeout", "30").unwrap_err().exit_code(), 2);
+        let host = HostKey::parse("git.example.org").unwrap();
+        c.set(Some(&host), "http_timeout", "30s").unwrap();
+        assert_eq!(
+            c.http_timeout(Some("git.example.org")).get(),
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(c.http_timeout(None), HttpTimeout::NONE);
+        let listed: BTreeMap<_, _> = c.list(None).into_iter().collect();
+        // The default lists as what `config set http_timeout` takes back.
+        assert_eq!(listed["http_timeout"], "0");
+        assert_eq!(listed["http_timeout"].parse::<HttpTimeout>().unwrap(), HttpTimeout::NONE);
+    }
+
+    #[test]
+    fn git_protocol_defaults_to_https_and_a_host_override_wins() {
+        let dir = tmp();
+        let mut c = Config::empty_at(dir.path());
+        assert_eq!(c.git_protocol(None), GitProtocol::Https);
+        assert_eq!(c.set(None, "git_protocol", "git").unwrap_err().exit_code(), 2);
+        c.set(None, "git_protocol", "SSH").unwrap();
+        c.set(Some(&HostKey::parse("git.example.org").unwrap()), "git_protocol", "https").unwrap();
+        assert_eq!(c.git_protocol(None), GitProtocol::Ssh);
+        assert_eq!(c.git_protocol(Some("codeberg.org")), GitProtocol::Ssh);
+        assert_eq!(c.git_protocol(Some("git.example.org")), GitProtocol::Https);
+        assert_eq!(c.get(None, "git_protocol").as_deref(), Some("ssh"), "stored normalised");
+    }
+
+    #[test]
+    fn remove_aliases_counts_what_was_there() {
+        let dir = tmp();
+        let mut c = Config::empty_at(dir.path());
+        assert_eq!(c.remove_aliases(["a"]), 0, "no aliases table at all");
+        c.set_alias("a", "pr list").unwrap();
+        c.set_alias("b", "issue list").unwrap();
+        c.set_alias("c", "repo view").unwrap();
+        assert_eq!(c.remove_aliases(["a", "nope", "c"]), 2);
+        assert_eq!(c.aliases().into_keys().collect::<Vec<_>>(), ["b"]);
     }
 
     #[test]

@@ -1,0 +1,303 @@
+//! TLS end to end, hermetic: a rustls server on `127.0.0.1:0`, and forgejo-core's real transport
+//! built from a [`Connection`].
+//!
+//! The certificates are committed test fixtures in `tests/fixtures/tls/`, made once by
+//! `tests/fixtures/tls/gen.sh` (an EC test CA, a server certificate for `localhost` and
+//! `127.0.0.1`, and a client certificate, all valid for a century). Their keys protect nothing
+//! and are used nowhere else.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use forgejo_core::config::{HostKey, Insecure, InstanceSettings, MapEnv, PemPath};
+use forgejo_core::error::ErrorKind;
+use forgejo_core::http::{Auth, Client, Connection, ConnectionSpec, Request};
+use forgejo_core::types::HttpTimeout;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_rustls::rustls;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls");
+
+fn fixture(name: &str) -> PemPath {
+    PemPath::resolve(Path::new(name), Path::new(FIXTURES)).expect("fixture")
+}
+
+/// How the test server answers once the handshake is done.
+#[derive(Clone, Copy)]
+enum Answer {
+    /// `200` with a small JSON body at once.
+    Json,
+    /// The body one byte every 150 ms: 2.55 s in all.
+    Dribble,
+    /// The head, then nothing.
+    Stall,
+    /// `302` to this URL: `{port}` is filled in with the redirecting server's own port.
+    Redirect(&'static str),
+}
+
+/// What a server asks of its clients.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClientCert {
+    NotAsked,
+    /// Asked for, and logged as sent or not; a client without one is served all the same.
+    Asked,
+    Required,
+}
+
+/// Each request a server read: its target, and whether a client certificate came with it.
+type Log = Arc<std::sync::Mutex<Vec<(String, bool)>>>;
+
+/// Serve HTTPS on a fresh port. A path with `/start` in it is answered with `answer`, and any
+/// other as [`Answer::Json`] when that is a redirect.
+async fn serve(client: ClientCert, answer: Answer) -> (u16, Log) {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_file_iter(format!("{FIXTURES}/server.pem"))
+            .expect("server.pem")
+            .collect::<Result<_, _>>()
+            .expect("certs");
+    let key = PrivateKeyDer::from_pem_file(format!("{FIXTURES}/server.key")).expect("server.key");
+    let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .expect("versions");
+    let config = if client != ClientCert::NotAsked {
+        let mut roots = rustls::RootCertStore::empty();
+        for ca in CertificateDer::pem_file_iter(format!("{FIXTURES}/ca.pem")).expect("ca.pem") {
+            roots.add(ca.expect("ca")).expect("root");
+        }
+        let verifier =
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
+        let verifier =
+            if client == ClientCert::Asked { verifier.allow_unauthenticated() } else { verifier };
+        let verifier = verifier.build().expect("verifier");
+        builder.with_client_cert_verifier(verifier).with_single_cert(certs, key)
+    } else {
+        builder.with_no_client_auth().with_single_cert(certs, key)
+    }
+    .expect("server config");
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let log = Log::default();
+    let seen = Arc::clone(&log);
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else { return };
+            let (acceptor, seen) = (acceptor.clone(), Arc::clone(&seen));
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else { return };
+                let mut buf = [0u8; 4096];
+                let read = tls.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]).into_owned();
+                let target = request.split_whitespace().nth(1).unwrap_or_default().to_owned();
+                let certified = tls.get_ref().1.peer_certificates().is_some();
+                seen.lock().expect("log").push((target.clone(), certified));
+                if let Answer::Redirect(to) = answer
+                    && target.contains("/start")
+                {
+                    let to = to.replace("{port}", &port.to_string());
+                    let head = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\
+                         Connection: close\r\n\r\n"
+                    );
+                    let _ = tls.write_all(head.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                    return;
+                }
+                let body = br#"{"version":"1.0"}"#;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = tls.write_all(head.as_bytes()).await;
+                match answer {
+                    Answer::Json | Answer::Redirect(_) => {
+                        let _ = tls.write_all(body).await;
+                    }
+                    Answer::Dribble => {
+                        for b in body {
+                            let _ = tls.write_all(&[*b]).await;
+                            let _ = tls.flush().await;
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
+                    }
+                    Answer::Stall => {
+                        let _ = tls.flush().await;
+                        std::future::pending::<()>().await;
+                    }
+                }
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+    (port, log)
+}
+
+fn connection(settings: &InstanceSettings, timeout: HttpTimeout) -> Connection {
+    let host = HostKey::parse("localhost").expect("host");
+    let spec = ConnectionSpec {
+        host: Some(&host),
+        flag_insecure: false,
+        settings: Some(settings),
+        timeout,
+    };
+    Connection::resolve(spec, &MapEnv::new()).expect("connection").0
+}
+
+async fn version(port: u16, conn: Connection) -> forgejo_core::Result<serde_json::Value> {
+    let client = Client::builder(&format!("https://localhost:{port}"), Auth::None)
+        .connection(conn)
+        .retry(forgejo_core::http::RetryPolicy::none())
+        .build()?;
+    client.value(Request::get("/version")).await
+}
+
+#[tokio::test]
+async fn an_untrusted_server_fails_without_ca_file_and_works_with_it() {
+    let (port, _) = serve(ClientCert::NotAsked, Answer::Json).await;
+    let e = version(port, connection(&InstanceSettings::default(), HttpTimeout::NONE))
+        .await
+        .expect_err("untrusted");
+    match e.kind() {
+        ErrorKind::Tls { problem, .. } => {
+            assert_eq!(*problem, forgejo_core::error::TlsProblem::UntrustedIssuer, "{e:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let settings = InstanceSettings { ca_file: Some(fixture("ca.pem")), ..Default::default() };
+    let v = version(port, connection(&settings, HttpTimeout::NONE)).await.expect("trusted");
+    assert_eq!(v["version"], "1.0");
+}
+
+#[tokio::test]
+async fn a_server_requiring_a_client_cert_fails_without_it_and_works_with_it() {
+    let (port, _) = serve(ClientCert::Required, Answer::Json).await;
+    let trusted = InstanceSettings { ca_file: Some(fixture("ca.pem")), ..Default::default() };
+    let e = version(port, connection(&trusted, HttpTimeout::NONE)).await.expect_err("no cert");
+    match e.kind() {
+        ErrorKind::Tls { problem, .. } => {
+            assert_eq!(*problem, forgejo_core::error::TlsProblem::ClientCertificate, "{e:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let with_cert = InstanceSettings {
+        client_cert: Some(fixture("client.pem")),
+        client_key: Some(fixture("client.key")),
+        ..trusted
+    };
+    let v = version(port, connection(&with_cert, HttpTimeout::NONE)).await.expect("with cert");
+    assert_eq!(v["version"], "1.0");
+}
+
+#[tokio::test]
+async fn insecure_skips_verification() {
+    let (port, _) = serve(ClientCert::NotAsked, Answer::Json).await;
+    let settings = InstanceSettings { insecure: Insecure::SkipVerification, ..Default::default() };
+    let v = version(port, connection(&settings, HttpTimeout::NONE)).await.expect("unverified");
+    assert_eq!(v["version"], "1.0");
+}
+
+#[tokio::test]
+async fn read_timeout_cuts_a_stalled_response_but_not_a_slow_steady_one() {
+    let trusted = InstanceSettings { ca_file: Some(fixture("ca.pem")), ..Default::default() };
+    let timeout = HttpTimeout::after(Duration::from_secs(2));
+
+    let (port, _) = serve(ClientCert::NotAsked, Answer::Dribble).await;
+    let v = version(port, connection(&trusted, timeout)).await.expect("steady bytes");
+    assert_eq!(v["version"], "1.0");
+
+    let (port, _) = serve(ClientCert::NotAsked, Answer::Stall).await;
+    let e = version(port, connection(&trusted, timeout)).await.expect_err("stalled");
+    assert!(matches!(e.kind(), ErrorKind::Timeout { .. }), "{e:?}");
+}
+
+/// A download from `https://localhost:{instance}`, which redirects to `location`, with the
+/// instance's CA and a client certificate configured.
+async fn download_through(location: &'static str) -> forgejo_core::Result<()> {
+    let (instance, _) = serve(ClientCert::NotAsked, Answer::Redirect(location)).await;
+    let settings = InstanceSettings {
+        ca_file: Some(fixture("ca.pem")),
+        client_cert: Some(fixture("client.pem")),
+        client_key: Some(fixture("client.key")),
+        ..Default::default()
+    };
+    let client = Client::builder(&format!("https://localhost:{instance}"), Auth::token("t"))
+        .connection(connection(&settings, HttpTimeout::NONE))
+        .retry(forgejo_core::http::RetryPolicy::none())
+        .build()?;
+    client.bytes(Request::get("/repos/o/r/start/1")).await.map(|_| ())
+}
+
+/// Bug this prevents: a download redirected to object storage reached with the instance's
+/// client certificate and its private CA, so a server there could ask for and receive the
+/// user's identity, and a certificate the private CA issued was trusted for a host the user
+/// never configured. The storage host (here signed by that same CA) is reached with the
+/// system's roots alone, and its failure is its own, not the instance's settings'.
+#[tokio::test]
+async fn a_hop_off_the_instance_gets_neither_its_ca_nor_its_client_certificate() {
+    let (storage, log) = serve(ClientCert::Asked, Answer::Json).await;
+    let location: &'static str = Box::leak(
+        format!("https://127.0.0.1:{storage}/bucket/asset?X-Amz-Signature=s3cret").into(),
+    );
+    let e = download_through(location).await.expect_err("storage is not trusted");
+    let ErrorKind::TlsElsewhere { host, cause, problem } = e.kind() else {
+        panic!("{:?}", e.kind())
+    };
+    assert_eq!(host, &format!("127.0.0.1:{storage}"));
+    assert_eq!(*problem, forgejo_core::error::TlsProblem::UntrustedIssuer, "{e:?}");
+    assert!(!cause.contains("s3cret"), "a presigned URL's signature in the error: {cause}");
+    assert!(log.lock().expect("log").is_empty(), "nothing got through");
+}
+
+fn with_cert(insecure: Insecure) -> InstanceSettings {
+    InstanceSettings {
+        ca_file: Some(fixture("ca.pem")),
+        client_cert: Some(fixture("client.pem")),
+        client_key: Some(fixture("client.key")),
+        insecure,
+        ..Default::default()
+    }
+}
+
+/// Bug this prevents: "off the instance" read as "off the host" for the client certificate, so
+/// that another application under the same host name, at another path, was shown the user's
+/// identity. The chain coming back does not get it back either.
+#[tokio::test]
+async fn another_path_on_the_same_host_is_not_shown_the_client_certificate() {
+    for (location, shown) in [("/f1/next", true), ("/f2/next", false)] {
+        let (port, log) = serve(ClientCert::Asked, Answer::Redirect(location)).await;
+        // Checks off, so that the instance's own CA is not what keeps the other hop out.
+        let conn = connection(&with_cert(Insecure::SkipVerification), HttpTimeout::NONE);
+        let client = Client::builder(&format!("https://localhost:{port}/f1"), Auth::token("t"))
+            .connection(conn)
+            .retry(forgejo_core::http::RetryPolicy::none())
+            .build()
+            .expect("client");
+        let _ = client.bytes(Request::get("/start")).await.expect("followed");
+        let log = log.lock().expect("log").clone();
+        let want = [("/f1/api/v1/start".to_owned(), true), (location.to_owned(), shown)];
+        assert_eq!(log, want, "{location}");
+    }
+}
+
+/// Bug this prevents: an asset that is a link to somewhere else downloaded over the instance's
+/// own connection: its private CA vouching for that host, its client certificate shown there.
+#[tokio::test]
+async fn an_external_download_gets_nothing_of_the_instances() {
+    let (elsewhere, log) = serve(ClientCert::Asked, Answer::Json).await;
+    for insecure in [Insecure::Verify, Insecure::SkipVerification] {
+        let client = Client::builder("https://git.example.org", Auth::token("t"))
+            .connection(connection(&with_cert(insecure), HttpTimeout::NONE))
+            .retry(forgejo_core::http::RetryPolicy::none())
+            .build()
+            .expect("client");
+        let url = format!("https://localhost:{elsewhere}/asset");
+        let Err(e) = client.external_bytes(&url).await else { panic!("trusted: {insecure}") };
+        assert!(matches!(e.kind(), ErrorKind::TlsElsewhere { .. }), "{:?}", e.kind());
+    }
+    assert!(log.lock().expect("log").is_empty(), "nothing got through");
+}

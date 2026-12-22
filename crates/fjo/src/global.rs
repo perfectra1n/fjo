@@ -543,8 +543,8 @@ pub fn args(taken: &BTreeSet<String>) -> Vec<Arg> {
                  API and web routes, and git's clone, fetch and push of its repositories. \
                  Other hosts are still verified, and git follows no redirect unless your git \
                  configuration turns redirects on for a more specific URL. Not honoured by the \
-                 git credential helper (which git runs, not fjo) or by `fjo upgrade`. Prefer adding the instance's CA \
-                 certificate to the system trust store.",
+                 git credential helper (which git runs, not fjo) or by `fjo upgrade`. Prefer trusting the \
+                 instance's CA with its `ca_file` setting; see `fjo config --help`.",
             ),
         "insecure-skip-tls-verify",
         None,

@@ -27,9 +27,13 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::secrets::CredentialStore;
+use super::settings::{
+    HeaderSpec, Insecure, InstanceKey, InstanceSettings, PemPath, holds_private_key,
+};
 use super::{Env, HOSTS_FILE, invalid_toml, write_atomic};
-use crate::error::render::Command;
+use crate::error::render::{Command, command};
 use crate::error::{Error, ErrorKind, Result, WarningFix, local_failure, usage};
+use crate::http::connection::{IdentityError, IdentityFault, load_identity, load_roots};
 use crate::http::encode::is_dot_segment;
 use crate::types::{RepoRef, Scope, TypedUrl};
 
@@ -495,10 +499,8 @@ pub struct Login {
     /// "OAuth session" while the keyring is locked, and so someone reading this file can see why
     /// a login has no token line.
     ///
-    /// Nothing may depend on it, because an older `fjo` will silently drop it. `Login` is a
-    /// typed struct with no catch-all, unlike `Config`, which keeps a `toml::Table` precisely so
-    /// unknown keys survive a round trip — so any field added here is lost the next time an
-    /// older build saves the file.
+    /// Nothing may depend on it, because a `fjo` older than the catch-all on `Login` (0.2.x)
+    /// silently drops it when it saves the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     /// The web-session credential document, when the file store holds it.
@@ -508,16 +510,20 @@ pub struct Login {
     /// cookie sent to the web root, which is the only way to reach a route Forgejo never gave an
     /// API (see `forgejo_core::web`). A login may hold one, both, or neither.
     ///
-    /// Carries the same caveat as `kind`: `Login` is a typed struct with no catch-all, so an
-    /// older `fjo` that saves this file **drops this field**. The consequence is one re-login,
-    /// not a corrupt file, and `auth status` reports the slot as empty rather than broken.
+    /// Carries the same caveat as `kind`: a `fjo` older than the catch-all on `Login` **drops
+    /// this field** when it saves the file. The consequence is one re-login, not a corrupt file,
+    /// and `auth status` reports the slot as empty rather than broken.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_secret")]
     pub web_session: Option<SecretString>,
+    /// Keys this build does not know, written by a newer fjo, kept so a save does not drop
+    /// them. See [`HostEntry::unknown_keys`].
+    #[serde(flatten)]
+    extra: toml::Table,
 }
 
 impl Login {
     pub fn new(user: impl Into<String>) -> Self {
-        Self { user: user.into(), token: None, scopes: Vec::new(), kind: None, web_session: None }
+        Self { user: user.into(), ..Self::default() }
     }
 }
 
@@ -586,6 +592,14 @@ pub struct HostEntry {
     /// preference. See [`super::secrets`] for why caching it matters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_store: Option<CredentialStore>,
+    /// How to reach the instance: CA, client certificate, headers, certificate checks. See
+    /// [`super::settings`].
+    #[serde(flatten)]
+    pub settings: InstanceSettings,
+    /// Keys this build does not know, written by a newer fjo, kept so a save does not drop
+    /// them. Declared after `settings` so serde hands this only what nothing else claimed.
+    #[serde(flatten)]
+    extra: toml::Table,
     /// Serialized last so the TOML emitter puts the `[[hosts.logins]]` sub-tables after
     /// this host's scalar keys; TOML has no way to express a value after a sub-table.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -619,6 +633,8 @@ impl HostEntry {
             url,
             active_login: None,
             credential_store: None,
+            settings: InstanceSettings::default(),
+            extra: toml::Table::new(),
             logins: Vec::new(),
             origin: Origin::File,
         })
@@ -650,6 +666,12 @@ impl HostEntry {
     pub fn host_flag(&self) -> Option<String> {
         let named = scheme_for(self.name.as_str()).ok();
         (named != Some(self.scheme())).then(|| self.url.clone())
+    }
+
+    /// Keys in this host's table, and its logins', that this build does not recognise. They
+    /// are kept on save; the caller may warn about them.
+    pub fn unknown_keys(&self) -> impl Iterator<Item = &str> {
+        self.extra.keys().chain(self.logins.iter().flat_map(|l| l.extra.keys())).map(String::as_str)
     }
 
     /// The REST base, e.g. `https://example.org/forgejo/api/v1`.
@@ -802,7 +824,23 @@ impl Hosts {
                 if let Some(w) = permission_warning(path) {
                     warnings.push(w);
                 }
-                toml::from_str::<HostsFile>(&text).map_err(|e| invalid_toml(path, &text, &e))?
+                // One bad instance setting must not lock the user out of every command: drop it
+                // with a warning and read the rest. A file that still does not read is reported
+                // as its text reads, which locates and masks what the error quotes.
+                let mut table: toml::Table =
+                    toml::from_str(&text).map_err(|e| invalid_toml(path, &text, &e))?;
+                super::settings::repair(&mut table, &mut warnings);
+                match table.try_into::<HostsFile>() {
+                    Ok(file) => file,
+                    Err(_) => {
+                        return Err(match toml::from_str::<HostsFile>(&text) {
+                            Err(e) => invalid_toml(path, &text, &e),
+                            // Only dropping settings, the repair cannot be what broke it; said
+                            // without quoting anything all the same.
+                            Ok(_) => usage(format!("{} could not be read", path.display())),
+                        });
+                    }
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => HostsFile::default(),
             Err(e) => return Err(e.into()),
@@ -1108,6 +1146,191 @@ impl Hosts {
         self.get(key).and_then(|h| h.credential_store)
     }
 
+    // ------------------------------------------------------------------ instance settings
+
+    /// `k`'s value on `key` as `config get` prints it (header values masked), or `None`.
+    pub fn instance_get(&self, key: &HostKey, k: InstanceKey) -> Option<String> {
+        self.get(key)?.settings.display(k)
+    }
+
+    /// Set `k` on `key` from `value` as typed. A path is resolved against `cwd` (the shell's
+    /// directory) and stored absolute, after checking that it reads and parses, so a bad file
+    /// is refused now rather than at the next request. `headers` takes `"Name: value"`, and
+    /// `"Name:"` removes one.
+    ///
+    /// Returns the settings this cleared besides `k`, for the caller to say: a new
+    /// `client_cert` clears the saved `client_key`, which belonged to the old certificate.
+    pub fn instance_set(
+        &mut self,
+        key: &HostKey,
+        k: InstanceKey,
+        value: &str,
+        cwd: &Path,
+    ) -> Result<Vec<InstanceKey>> {
+        let entry = self.get(key).ok_or_else(|| self.unknown_host(key.as_str()))?;
+        let mut settings = entry.settings.clone();
+        let mut cleared = Vec::new();
+        let pem = || PemPath::resolve(Path::new(value.trim()), cwd);
+        let refuse = |k: InstanceKey, path: &PemPath, reason: String| {
+            usage(format!("{} for {k} cannot be used: {reason}", path.as_path().display()))
+        };
+        match k {
+            InstanceKey::CaFile => {
+                let path = pem()?;
+                load_roots(path.as_path()).map_err(|why| refuse(k, &path, why))?;
+                settings.ca_file = Some(path);
+            }
+            InstanceKey::ClientCert => {
+                let path = pem()?;
+                // Another certificate is checked alone: a saved `client_key` belonged to the
+                // old one, so it is cleared rather than tried against the new one. The
+                // certificate already stored keeps its key and is checked with it, unless it
+                // was renewed in place and the key no longer fits: then the key is cleared, as
+                // for another certificate. A file holding the key too must hold a usable pair;
+                // one holding only the certificate waits for `client_key`, which checks the pair.
+                let same = settings.client_cert.as_ref() == Some(&path);
+                if !same && settings.client_key.take().is_some() {
+                    cleared.push(InstanceKey::ClientKey);
+                }
+                let with_key = std::fs::read(path.as_path()).is_ok_and(|b| holds_private_key(&b));
+                let check = |key: Option<&Path>| {
+                    if key.is_some() || with_key {
+                        load_identity(path.as_path(), key).map(drop)
+                    } else {
+                        load_roots(path.as_path()).map(drop).map_err(|reason| IdentityError {
+                            key: k,
+                            reason,
+                            fault: IdentityFault::Unusable,
+                        })
+                    }
+                };
+                let stored = settings.client_key.clone();
+                let checked = match stored.as_ref().map(PemPath::as_path).map(|p| check(Some(p))) {
+                    // Renewed in place: the stored key no longer fits, and belonged to the old
+                    // certificate. Anything else (the key unreadable, encrypted, not PEM) is
+                    // refused, and the key kept.
+                    Some(Err(e)) if e.fault == IdentityFault::Mismatch => {
+                        settings.client_key = None;
+                        cleared.push(InstanceKey::ClientKey);
+                        check(None)
+                    }
+                    Some(other) => other,
+                    None => check(None),
+                };
+                let checked = checked.map_err(|e| e.reason);
+                checked.map_err(|why| refuse(k, &path, why))?;
+                settings.client_cert = Some(path);
+            }
+            InstanceKey::ClientKey => {
+                let Some(cert) = settings.client_cert.clone() else {
+                    return Err(usage(format!(
+                        "client_key needs client_cert: set it first with {}",
+                        command(
+                            "config set client_cert /path/to/cert.pem",
+                            Some(key.as_str()),
+                            None
+                        )
+                    )));
+                };
+                let path = pem()?;
+                load_identity(cert.as_path(), Some(path.as_path()))
+                    .map_err(|e| refuse(k, &path, e.reason))?;
+                settings.client_key = Some(path);
+            }
+            InstanceKey::Headers => {
+                if settings.headers.remove_stored(value).is_none() {
+                    settings.headers.set(value.parse::<HeaderSpec>()?);
+                }
+            }
+            InstanceKey::Insecure => settings.insecure = value.parse::<Insecure>()?,
+            InstanceKey::SshHost => settings.ssh_host = Some(value.parse()?),
+        }
+        if let Some(entry) = self.get_mut(key) {
+            entry.settings = settings;
+        }
+        Ok(cleared)
+    }
+
+    /// Set `client_cert` and `client_key` on `key` together, from paths as typed (resolved as
+    /// [`Hosts::instance_set`] resolves them), after checking that they make a pair. Whatever
+    /// key was stored before is replaced, so a certificate renewed in place with its new key is
+    /// one step, not a certificate checked against the old key first. Nothing changes when the
+    /// pair does not fit.
+    pub fn instance_set_identity(
+        &mut self,
+        key: &HostKey,
+        cert: &str,
+        private_key: &str,
+        cwd: &Path,
+    ) -> Result<()> {
+        if self.get(key).is_none() {
+            return Err(self.unknown_host(key.as_str()));
+        }
+        let cert = PemPath::resolve(Path::new(cert.trim()), cwd)?;
+        let private_key = PemPath::resolve(Path::new(private_key.trim()), cwd)?;
+        let refuse = |k: InstanceKey, path: &PemPath, why: String| {
+            usage(format!("{} for {k} cannot be used: {why}", path.as_path().display()))
+        };
+        // Each file for what it is first, so files given the wrong way round (which parse as one
+        // PEM identity whichever comes first) are refused, each blamed for itself; then the pair.
+        load_roots(cert.as_path()).map_err(|why| refuse(InstanceKey::ClientCert, &cert, why))?;
+        let holds_key = std::fs::read(private_key.as_path())
+            .map_err(|e| format!("cannot read it: {e}"))
+            .and_then(|b| {
+                holds_private_key(&b)
+                    .then_some(())
+                    .ok_or_else(|| "it holds no private key".to_owned())
+            });
+        holds_key.map_err(|why| refuse(InstanceKey::ClientKey, &private_key, why))?;
+        load_identity(cert.as_path(), Some(private_key.as_path())).map_err(|e| {
+            let path = match e.key {
+                InstanceKey::ClientKey => &private_key,
+                _ => &cert,
+            };
+            refuse(e.key, path, e.reason)
+        })?;
+        if let Some(entry) = self.get_mut(key) {
+            entry.settings.client_cert = Some(cert);
+            entry.settings.client_key = Some(private_key);
+        }
+        Ok(())
+    }
+
+    /// Remove `k` from `key`, returning every key that was removed: unsetting `client_cert`
+    /// also removes `client_key`, which means nothing without it. Empty when nothing was set.
+    pub fn instance_unset(&mut self, key: &HostKey, k: InstanceKey) -> Result<Vec<InstanceKey>> {
+        let known = self.known();
+        let Some(entry) = self.data.hosts.iter_mut().find(|h| &h.name == key) else {
+            return Err(Error::new(ErrorKind::UnknownHost { given: key.to_string(), known }));
+        };
+        let settings = &mut entry.settings;
+        let mut removed = Vec::new();
+        let mut take = |k: InstanceKey, had: bool| {
+            if had {
+                removed.push(k);
+            }
+        };
+        match k {
+            InstanceKey::CaFile => take(k, settings.ca_file.take().is_some()),
+            InstanceKey::ClientCert => {
+                take(k, settings.client_cert.take().is_some());
+                take(InstanceKey::ClientKey, settings.client_key.take().is_some());
+            }
+            InstanceKey::ClientKey => take(k, settings.client_key.take().is_some()),
+            InstanceKey::Headers => {
+                take(k, !std::mem::take(&mut settings.headers).is_empty());
+            }
+            InstanceKey::Insecure => {
+                take(k, !std::mem::take(&mut settings.insecure).is_verify());
+            }
+            InstanceKey::SshHost => take(k, settings.ssh_host.take().is_some()),
+        }
+        if !removed.is_empty() {
+            self.dirty = true;
+        }
+        Ok(removed)
+    }
+
     // --------------------------------------------------------------------------- logins
 
     /// Adds or updates a login. The first login on a host becomes its active one.
@@ -1162,11 +1385,10 @@ impl Hosts {
             }
             None => {
                 host.logins.push(Login {
-                    user: user.to_owned(),
                     token,
                     scopes,
                     kind: kind.map(str::to_owned),
-                    web_session: None,
+                    ..Login::new(user)
                 });
                 host.logins.sort_by(|a, b| a.user.cmp(&b.user));
             }
@@ -1662,7 +1884,7 @@ fn permission_warning(path: &Path) -> Option<ErrorKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::MapEnv;
+    use crate::config::{MapEnv, PemPath};
 
     #[test]
     fn host_key_normalization() {
@@ -2535,6 +2757,452 @@ mod tests {
         assert_eq!(h.active().unwrap().map(HostKey::as_str), Some("xn--bcher-kva.example"));
     }
 
+    /// The shape 0.2.6 writes: no instance settings, nothing unknown.
+    const V026: &str = r#"active = "git.example.org"
+
+[[hosts]]
+name = "git.example.org"
+url = "https://git.example.org"
+active_login = "perf3ct"
+credential_store = "file"
+
+[[hosts.logins]]
+user = "perf3ct"
+token = "abc"
+scopes = ["read:repository"]
+kind = "pat"
+"#;
+
+    fn save_text(h: &mut Hosts) -> String {
+        h.save().unwrap();
+        std::fs::read_to_string(h.path()).unwrap()
+    }
+
+    fn load_text(dir: &tempfile::TempDir, text: &str) -> Hosts {
+        let path = dir.path().join(HOSTS_FILE);
+        std::fs::write(&path, text).unwrap();
+        Hosts::load_at(&path).unwrap()
+    }
+
+    /// Bug this prevents: the new instance-settings fields changing how an existing file
+    /// round-trips, so the first save after an upgrade rewrites every user's hosts.toml.
+    #[test]
+    fn a_0_2_6_hosts_file_loads_and_saves_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = load_text(&dir, V026);
+        assert_eq!(save_text(&mut h), V026);
+    }
+
+    #[test]
+    fn instance_settings_round_trip_with_logins_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = load_text(&dir, V026);
+        let key = HostKey::parse("git.example.org").unwrap();
+        let entry = h.get_mut(&key).unwrap();
+        entry.settings.ca_file =
+            Some(PemPath::resolve(Path::new("hosts.toml"), dir.path()).unwrap());
+        entry.settings.insecure = super::super::Insecure::SkipVerification;
+        entry.settings.headers.set("X-A: $VAR_A".parse().unwrap());
+        let text = save_text(&mut h);
+        let ca = text.find("ca_file").unwrap();
+        let headers = text.find("headers").unwrap();
+        let logins = text.find("[[hosts.logins]]").unwrap();
+        assert!(ca < headers && headers < logins, "{text}");
+        let reread = Hosts::load_at(h.path()).unwrap();
+        assert_eq!(reread.get(&key).unwrap().settings, h.get(&key).unwrap().settings);
+        assert_eq!(reread.get(&key).unwrap().logins.len(), 1);
+    }
+
+    /// Bug this prevents: a newer fjo's settings vanishing the first time an older one saves.
+    #[test]
+    fn an_unknown_host_key_and_login_key_survive_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = V026
+            .replace(
+                "credential_store = \"file\"\n",
+                "credential_store = \"file\"\nfuture_host = 7\n",
+            )
+            .replace("kind = \"pat\"\n", "kind = \"pat\"\nfuture_login = \"x\"\n");
+        let mut h = load_text(&dir, &text);
+        let key = HostKey::parse("git.example.org").unwrap();
+        let unknown: Vec<&str> = h.get(&key).unwrap().unknown_keys().collect();
+        assert_eq!(unknown, ["future_host", "future_login"]);
+        h.set_active(&key).unwrap();
+        let saved = save_text(&mut h);
+        assert!(saved.contains("future_host = 7"), "{saved}");
+        assert!(saved.contains("future_login = \"x\""), "{saved}");
+    }
+
+    /// Bug this prevents: `auth login` against a known host wiping the CA it was told to trust.
+    #[test]
+    fn add_host_keeps_existing_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = Hosts::empty_at(&dir.path().join(HOSTS_FILE));
+        h.add_host("https://git.example.org")
+            .unwrap()
+            .settings
+            .headers
+            .set("X-A: 1".parse().unwrap());
+        let again = h.add_host("git.example.org").unwrap();
+        assert!(!again.settings.headers.is_empty());
+    }
+
+    fn tls_fixtures() -> &'static Path {
+        Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls"))
+    }
+
+    fn one_host(dir: &tempfile::TempDir) -> (Hosts, HostKey) {
+        let mut h = Hosts::empty_at(&dir.path().join(HOSTS_FILE));
+        let key = h.add_host("git.example.org").unwrap().name.clone();
+        (h, key)
+    }
+
+    #[test]
+    fn set_ca_file_stores_an_absolute_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, key) = one_host(&dir);
+        h.instance_set(&key, InstanceKey::CaFile, "ca.pem", tls_fixtures()).unwrap();
+        let shown = h.instance_get(&key, InstanceKey::CaFile).unwrap();
+        assert_eq!(Path::new(&shown), tls_fixtures().join("ca.pem"));
+        assert!(Path::new(&shown).is_absolute());
+    }
+
+    #[test]
+    fn a_non_pem_ca_file_is_refused_at_set_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, key) = one_host(&dir);
+        std::fs::write(dir.path().join("junk.pem"), "not a certificate").unwrap();
+        let e = h.instance_set(&key, InstanceKey::CaFile, "junk.pem", dir.path()).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("ca_file"), "{e}");
+        let e = h.instance_set(&key, InstanceKey::CaFile, "missing.pem", dir.path()).unwrap_err();
+        assert!(e.to_string().contains("missing.pem"), "{e}");
+        assert_eq!(h.instance_get(&key, InstanceKey::CaFile), None);
+    }
+
+    #[test]
+    fn client_key_without_client_cert_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, key) = one_host(&dir);
+        let e =
+            h.instance_set(&key, InstanceKey::ClientKey, "client.key", tls_fixtures()).unwrap_err();
+        assert!(e.to_string().contains("client_cert"), "{e}");
+    }
+
+    /// Bug this prevents: `config set client_cert NEW` checked against the old certificate's
+    /// saved `client_key`, so switching to another pair was refused as a mismatch; and the old
+    /// key left beside a new certificate it does not belong to.
+    #[test]
+    fn setting_client_cert_clears_the_old_client_key_and_checks_the_new_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, key) = one_host(&dir);
+        h.instance_set(&key, InstanceKey::ClientCert, "client.pem", tls_fixtures()).unwrap();
+        h.instance_set(&key, InstanceKey::ClientKey, "client.key", tls_fixtures()).unwrap();
+        // Another certificate alone: the old key goes, and the new key is set after it.
+        let cleared =
+            h.instance_set(&key, InstanceKey::ClientCert, "server.pem", tls_fixtures()).unwrap();
+        assert_eq!(cleared, [InstanceKey::ClientKey]);
+        assert_eq!(h.instance_get(&key, InstanceKey::ClientKey), None);
+        h.instance_set(&key, InstanceKey::ClientKey, "server.key", tls_fixtures()).unwrap();
+        // A certificate with its key in the same file: checked as that pair, the saved key
+        // (server.key, which does not fit it) cleared rather than tried against it.
+        let both = dir.path().join("both.pem");
+        let read = |f: &str| std::fs::read_to_string(tls_fixtures().join(f)).unwrap();
+        std::fs::write(&both, read("client.pem") + &read("client.key")).unwrap();
+        let cleared =
+            h.instance_set(&key, InstanceKey::ClientCert, "both.pem", dir.path()).unwrap();
+        assert_eq!(cleared, [InstanceKey::ClientKey]);
+        // Nothing to clear: nothing said.
+        let cleared =
+            h.instance_set(&key, InstanceKey::ClientCert, "client.pem", tls_fixtures()).unwrap();
+        assert!(cleared.is_empty());
+        // The certificate already stored, named again: its key still belongs to it, and stays.
+        h.instance_set(&key, InstanceKey::ClientKey, "client.key", tls_fixtures()).unwrap();
+        let cleared =
+            h.instance_set(&key, InstanceKey::ClientCert, "client.pem", tls_fixtures()).unwrap();
+        assert!(cleared.is_empty());
+        assert!(h.instance_get(&key, InstanceKey::ClientKey).is_some());
+    }
+
+    /// Bug this prevents: a certificate renewed in place (the same path, a new key elsewhere)
+    /// refused by `config set client_cert`, checked against the old key it no longer fits.
+    /// The old key is cleared and the certificate checked alone, as for a new path.
+    #[test]
+    fn a_certificate_renewed_in_place_clears_the_key_it_no_longer_fits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, key) = one_host(&dir);
+        let copy = |from: &str, to: &str| {
+            std::fs::copy(tls_fixtures().join(from), dir.path().join(to)).unwrap();
+        };
+        copy("client.pem", "me.pem");
+        copy("client.key", "old.key");
+        h.instance_set(&key, InstanceKey::ClientCert, "me.pem", dir.path()).unwrap();
+        h.instance_set(&key, InstanceKey::ClientKey, "old.key", dir.path()).unwrap();
+        // Renewed: the same file now holds another certificate, whose key is elsewhere.
+        copy("server.pem", "me.pem");
+        copy("server.key", "new.key");
+        let cleared = h.instance_set(&key, InstanceKey::ClientCert, "me.pem", dir.path()).unwrap();
+        assert_eq!(cleared, [InstanceKey::ClientKey]);
+        h.instance_set(&key, InstanceKey::ClientKey, "new.key", dir.path()).unwrap();
+        // Both set at once, as a pair: checked together, whatever key was stored.
+        copy("client.pem", "me.pem");
+        copy("client.key", "newer.key");
+        h.instance_set_identity(&key, "me.pem", "newer.key", dir.path()).unwrap();
+        let stored = h.instance_get(&key, InstanceKey::ClientKey).unwrap();
+        assert!(stored.ends_with("newer.key"), "{stored}");
+        // A pair that does not fit is refused, and nothing changes.
+        let e = h.instance_set_identity(&key, "me.pem", "new.key", dir.path());
+        assert!(e.is_err());
+        assert!(h.instance_get(&key, InstanceKey::ClientKey).unwrap().ends_with("newer.key"));
+    }
+
+    /// Bug this prevents: a certificate and key given the wrong way round stored as a pair
+    /// (both files parse as one PEM identity whichever is first), and a bad certificate
+    /// reported against the key.
+    #[test]
+    fn a_pair_is_refused_with_the_files_swapped_and_each_is_blamed_for_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, key) = one_host(&dir);
+        let swapped = h.instance_set_identity(&key, "client.key", "client.pem", tls_fixtures());
+        let e = swapped.unwrap_err().to_string();
+        assert!(e.contains("client.key") && e.contains("client_cert"), "{e}");
+        assert_eq!(h.instance_get(&key, InstanceKey::ClientCert), None);
+        // A certificate that is no certificate is the certificate's fault, not the key's.
+        std::fs::write(dir.path().join("junk.pem"), "not a certificate").unwrap();
+        let junk = dir.path().join("junk.pem");
+        let key_file = tls_fixtures().join("client.key");
+        let e = h
+            .instance_set_identity(
+                &key,
+                junk.to_str().unwrap(),
+                key_file.to_str().unwrap(),
+                dir.path(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("client_cert") && !e.contains("for client_key"), "{e}");
+        // A key file that holds no key is the key's.
+        let e = h
+            .instance_set_identity(&key, "client.pem", "ca.pem", tls_fixtures())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("client_key"), "{e}");
+    }
+
+    /// Bug this prevents: the stored key cleared because it could not be read (permissions, a
+    /// file gone, an encrypted key), when only a key that no longer fits the renewed
+    /// certificate is the old certificate's. Anything else is refused, and the key kept.
+    #[test]
+    fn a_stored_key_that_cannot_be_read_is_kept_and_the_certificate_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, key) = one_host(&dir);
+        let copy = |from: &str, to: &str| {
+            std::fs::copy(tls_fixtures().join(from), dir.path().join(to)).unwrap();
+        };
+        copy("client.pem", "me.pem");
+        copy("client.key", "me.key");
+        h.instance_set(&key, InstanceKey::ClientCert, "me.pem", dir.path()).unwrap();
+        h.instance_set(&key, InstanceKey::ClientKey, "me.key", dir.path()).unwrap();
+        std::fs::remove_file(dir.path().join("me.key")).unwrap();
+        let e = h.instance_set(&key, InstanceKey::ClientCert, "me.pem", dir.path());
+        assert!(e.is_err(), "an unreadable key is not a mismatch");
+        assert!(h.instance_get(&key, InstanceKey::ClientKey).is_some(), "the key is kept");
+    }
+
+    #[test]
+    fn unsetting_client_cert_clears_client_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, key) = one_host(&dir);
+        h.instance_set(&key, InstanceKey::ClientCert, "client.pem", tls_fixtures()).unwrap();
+        h.instance_set(&key, InstanceKey::ClientKey, "client.key", tls_fixtures()).unwrap();
+        // A key that does not belong with the certificate is refused.
+        let e = h.instance_set(&key, InstanceKey::ClientKey, "server.key", tls_fixtures());
+        assert!(e.is_err(), "a mismatched pair must not be stored");
+        assert_eq!(
+            h.instance_unset(&key, InstanceKey::ClientCert).unwrap(),
+            [InstanceKey::ClientCert, InstanceKey::ClientKey]
+        );
+        assert!(h.instance_unset(&key, InstanceKey::ClientKey).unwrap().is_empty());
+    }
+
+    #[test]
+    fn headers_are_set_and_removed_one_at_a_time_and_print_masked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, key) = one_host(&dir);
+        h.instance_set(&key, InstanceKey::Headers, "X-A: secret", dir.path()).unwrap();
+        h.instance_set(&key, InstanceKey::Headers, "X-B: $B_VAR", dir.path()).unwrap();
+        assert_eq!(h.instance_get(&key, InstanceKey::Headers).unwrap(), "x-a: <set>\nx-b: $B_VAR");
+        h.instance_set(&key, InstanceKey::Headers, "X-A:", dir.path()).unwrap();
+        assert_eq!(h.instance_get(&key, InstanceKey::Headers).unwrap(), "x-b: $B_VAR");
+        let e = h.instance_set(&key, InstanceKey::Headers, "Authorization: x", dir.path());
+        assert!(e.is_err());
+    }
+
+    /// Bug this prevents: one hand-edited setting (`insecure = "yes"`, a number for a path)
+    /// making hosts.toml unloadable, so no command runs, `fjo config unset` included.
+    #[test]
+    fn a_bad_instance_setting_is_dropped_with_a_warning_not_a_load_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = V026.replace(
+            "credential_store = \"file\"\n",
+            "credential_store = \"file\"\ninsecure = \"yes\"\nca_file = 7\nssh_host = 2222\n\n[hosts.headers]\nx-ok = \"1\"\nx-bad = 2\n",
+        );
+        let h = load_text(&dir, &text);
+        let key = HostKey::parse("git.example.org").unwrap();
+        let entry = h.get(&key).unwrap();
+        assert!(entry.settings.insecure.is_verify());
+        assert!(entry.settings.ca_file.is_none());
+        assert_eq!(
+            entry.settings.headers.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            ["x-ok"]
+        );
+        let named: Vec<InstanceKey> = h
+            .warnings()
+            .iter()
+            .filter_map(|w| match w {
+                ErrorKind::Warning { fix: WarningFix::SetAgain { key, .. }, .. } => Some(*key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            named,
+            [
+                InstanceKey::Insecure,
+                InstanceKey::CaFile,
+                InstanceKey::SshHost,
+                InstanceKey::Headers
+            ]
+        );
+        assert!(entry.settings.ssh_host.is_none());
+        // A relative path, which `config set` never stores, is dropped the same way.
+        let relative = V026.replace(
+            "credential_store = \"file\"\n",
+            "credential_store = \"file\"\nca_file = \"ca.pem\"\n",
+        );
+        let h = load_text(&dir, &relative);
+        assert!(h.get(&key).unwrap().settings.ca_file.is_none());
+        // A client certificate's pair goes together: a relative certificate takes its key with
+        // it, so the host connects without one rather than failing on a lone key.
+        let half = V026.replace(
+            "credential_store = \"file\"\n",
+            "credential_store = \"file\"\nclient_cert = \"me.pem\"\nclient_key = \"/k/me.key\"\n",
+        );
+        let h = load_text(&dir, &half);
+        let settings = &h.get(&key).unwrap().settings;
+        assert!(settings.client_cert.is_none() && settings.client_key.is_none(), "{settings:?}");
+        // Text that is not a host[:port] is dropped the same way.
+        let unparsed = V026.replace(
+            "credential_store = \"file\"\n",
+            "credential_store = \"file\"\nssh_host = \"ssh://x\"\n",
+        );
+        let h = load_text(&dir, &unparsed);
+        assert!(h.get(&key).unwrap().settings.ssh_host.is_none());
+        assert!(
+            h.warnings().iter().any(|w| matches!(
+                w,
+                ErrorKind::Warning {
+                    fix: WarningFix::SetAgain { key: InstanceKey::SshHost, .. },
+                    ..
+                }
+            )),
+            "{:?}",
+            h.warnings()
+        );
+        // The string spellings of a bool are read, not dropped.
+        let quoted = V026.replace(
+            "credential_store = \"file\"\n",
+            "credential_store = \"file\"\ninsecure = \"true\"\n",
+        );
+        let h = load_text(&dir, &quoted);
+        assert!(!h.get(&key).unwrap().settings.insecure.is_verify());
+    }
+
+    /// Bug this prevents: a hand edit that leaves a client key with no certificate, or a header
+    /// no request can carry, loading fine and then failing every command that reaches the host.
+    /// Each is dropped on load with a warning whose fix is the way back (set it again, set the
+    /// certificate first, or nothing for a header that cannot be configured), and the host's
+    /// connection then builds.
+    #[test]
+    fn a_lone_client_key_and_a_bad_header_are_dropped_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = HostKey::parse("git.example.org").unwrap();
+        // Each dropped setting's fix, by name: set it again, set the certificate first, or none
+        // to set, for a header that cannot be configured.
+        let dropped = |h: &Hosts| -> Vec<String> {
+            h.warnings()
+                .iter()
+                .filter_map(|w| match w {
+                    ErrorKind::Warning { fix: WarningFix::SetAgain { key, .. }, .. } => {
+                        Some(format!("again {key}"))
+                    }
+                    ErrorKind::Warning { fix: WarningFix::SetCertFirst { .. }, .. } => {
+                        Some("cert first".to_owned())
+                    }
+                    ErrorKind::Warning { fix: WarningFix::NotConfigurable { header }, .. } => {
+                        Some(format!("not configurable {header}"))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let builds = |h: &Hosts| {
+            let spec = crate::http::ConnectionSpec {
+                settings: Some(&h.get(&key).unwrap().settings),
+                host: Some(&key),
+                ..crate::http::ConnectionSpec::default()
+            };
+            crate::http::Connection::resolve(spec, &crate::config::MapEnv::new()).map(|_| ())
+        };
+        let with = |extra: &str| {
+            V026.replace(
+                "credential_store = \"file\"\n",
+                &format!("credential_store = \"file\"\n{extra}"),
+            )
+        };
+        // A key with no certificate: the way back is the certificate first.
+        let h = load_text(&dir, &with("client_key = \"/k/me.key\"\n"));
+        assert!(h.get(&key).unwrap().settings.client_key.is_none());
+        assert_eq!(dropped(&h), ["cert first"]);
+        builds(&h).unwrap();
+        // A bad key goes alone; the certificate stays, waiting for a key as `config set` leaves
+        // it. A bad certificate takes the key it belonged to with it.
+        let cert = tls_fixtures().join("client.pem");
+        let cert = cert.to_str().unwrap();
+        let h =
+            load_text(&dir, &with(&format!("client_cert = {cert:?}\nclient_key = \"me.key\"\n")));
+        let settings = &h.get(&key).unwrap().settings;
+        assert!(settings.client_cert.is_some() && settings.client_key.is_none(), "{settings:?}");
+        assert_eq!(dropped(&h), ["again client_key"]);
+        let h = load_text(&dir, &with("client_cert = \"me.pem\"\nclient_key = \"/k/me.key\"\n"));
+        let settings = &h.get(&key).unwrap().settings;
+        assert!(settings.client_cert.is_none() && settings.client_key.is_none(), "{settings:?}");
+        assert_eq!(dropped(&h), ["again client_cert", "cert first"]);
+        // A certificate alone stays, as `config set client_cert` leaves it until the key is
+        // set, whether or not its file holds the key.
+        let both = dir.path().join("both.pem");
+        let read = |f: &str| std::fs::read_to_string(tls_fixtures().join(f)).unwrap();
+        std::fs::write(&both, read("client.pem") + &read("client.key")).unwrap();
+        for cert in [tls_fixtures().join("client.pem"), both] {
+            let h =
+                load_text(&dir, &with(&format!("client_cert = {:?}\n", cert.to_str().unwrap())));
+            assert!(h.get(&key).unwrap().settings.client_cert.is_some(), "{cert:?}");
+            assert!(dropped(&h).is_empty(), "{cert:?}");
+        }
+        // Headers: a name that is no header name, one fjo sets itself, and a literal value no
+        // request can carry. A good one and a `$NAME` one (read each run) stay.
+        let headers = "\n[hosts.headers]\n\"x ok\" = \"1\"\nauthorization = \"t\"\nx-bad-value = \"a\\u0007b\"\nx-good = \"1\"\nx-env = \"$FJO_X\"\n";
+        let h = load_text(&dir, &with(headers));
+        let kept: Vec<String> =
+            h.get(&key).unwrap().settings.headers.iter().map(|(k, _)| k.to_string()).collect();
+        assert_eq!(kept, ["x-env", "x-good"]);
+        // A name that cannot be configured has nothing to set again; a bad value can be.
+        assert_eq!(
+            dropped(&h),
+            ["not configurable authorization", "not configurable x ok", "again headers"]
+        );
+        builds(&h).unwrap();
+    }
+
     #[test]
     fn login_debug_never_prints_the_token() {
         let l = Login {
@@ -2543,6 +3211,7 @@ mod tests {
             scopes: vec![],
             kind: None,
             web_session: Some("c00k1e".into()),
+            extra: toml::Table::new(),
         };
         let s = format!("{l:?}");
         assert!(!s.contains("s3cr3t"), "{s}");

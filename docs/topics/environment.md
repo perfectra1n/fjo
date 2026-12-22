@@ -27,7 +27,8 @@ Every global flag works with every command, before or after the command name:
     --no-retry             send each request once
     --max-retries N        retry a retryable failure at most N times
     --insecure-skip-tls-verify
-                           do not verify the server's TLS certificate
+                           do not verify the server's TLS certificate, for this
+                           command
     --debug                print context and request details to stderr
     --force                allow binary output on a terminal
 
@@ -112,6 +113,38 @@ of an address owns every path there except those of the other instances in hosts
 with only the root configured it owns the whole address, so add each of several
 instances that share one. A redirect that leaves them is followed without the token and
 any `-H` header, and not at all when it would send the contents of your request again.
+
+## Instance settings
+
+How to reach an instance is kept on its entry in hosts.toml and used by every command
+that talks to it: the API, the web session, and git's clone, fetch and push of its
+repositories. Set one with `fjo config set KEY VALUE --host HOST`:
+
+    ca_file        PEM CA certificate(s) to trust, on top of the system's (git: alone)
+    client_cert    PEM client certificate, for an instance that requires one
+    client_key     its unencrypted PEM key, when not inside client_cert
+    headers        "Name: value" sent with every API and web request (never to git)
+    insecure       true: skip certificate checks for this instance (prefer ca_file)
+
+They are the instance's alone, by the rule for its token above: another instance on the
+same address gets none of them, and a redirect that leaves the instance is followed
+without the headers and the client certificate, trusting the system's CAs only. git
+follows no redirect at all for an instance with a certificate setting, since it would
+take the setting along; update a remote that still uses a renamed repository's old
+address.
+
+git takes `ca_file` differently from fjo: as its whole CA bundle for the instance
+(`http.<root>.sslCAInfo`), in place of the system's CAs rather than beside them. A file
+holding only a private CA is enough for fjo's own requests, but for git it must hold
+every CA the instance's certificate chains to. `fjo config set ca_file` says so.
+
+A header value written `$NAME` (or `${NAME}`) is read from the environment variable NAME
+each time fjo runs, and is never written to disk; put it in single quotes, or the shell
+fills it in first. An unset variable drops the header with a warning. Any other value is
+stored in hosts.toml. `fjo config get headers` shows `$NAME`, or `<set>`, never a value.
+
+`http_timeout` in config.toml (globally or per host) is how long a connection may stall
+before a request fails: `30s`, `2m`, or `0` for no limit, the default.
 
 ## Environment variables
 

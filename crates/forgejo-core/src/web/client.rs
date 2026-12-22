@@ -37,7 +37,8 @@ use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::error::{Result, local_failure, usage};
-use crate::http::transport::{HttpRequest, OutBody, ReqwestTransport, TlsPolicy, Transport};
+use crate::http::connection::Connection;
+use crate::http::transport::{HttpRequest, OutBody, ReqwestTransport, Transport};
 use crate::http::{InstanceRoot, encode, redact};
 
 /// One cookie to present. The value is secret: a session cookie is a bearer credential.
@@ -185,23 +186,31 @@ impl std::fmt::Debug for WebClient {
 impl WebClient {
     /// Build a client with its own redirects-off transport.
     pub fn new(web_base: &str, user_agent: &str) -> Result<Self> {
-        Self::with_tls(web_base, user_agent, TlsPolicy::Verify)
+        Self::with_connection(web_base, user_agent, &Connection::default())
     }
 
-    /// As [`WebClient::new`], with an explicit TLS verification policy — the same one the API
-    /// client was built with, so `--insecure-skip-tls-verify` reaches the web routes too. See
-    /// [`TlsPolicy`] for why turning verification off is spelled out rather than a `bool`.
-    pub fn with_tls(web_base: &str, user_agent: &str, tls: TlsPolicy) -> Result<Self> {
-        let inner = reqwest::Client::builder()
+    /// As [`WebClient::new`], reaching the instance as `connection` says — the same one the API
+    /// client was built with, so certificate checks, the CA, the client certificate and the
+    /// configured headers reach the web routes too. Those headers cannot be `Origin` or
+    /// `Sec-Fetch-*` (they are refused when set), which keeps the cross-origin contract above.
+    pub fn with_connection(
+        web_base: &str,
+        user_agent: &str,
+        connection: &Connection,
+    ) -> Result<Self> {
+        let builder = reqwest::Client::builder()
             .user_agent(user_agent)
             .connect_timeout(std::time::Duration::from_secs(10))
-            .danger_accept_invalid_certs(tls == TlsPolicy::AcceptInvalidCerts)
             // The whole point. See the module comment: a followed `303` destroys both the
             // `Set-Cookie` a sign-in returns and the only signal that a session has lapsed.
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        let inner = connection
+            .configure(builder)
             .build()
             .map_err(|e| local_failure("could not initialise the web client", e))?;
-        Ok(Self::with_transport(web_base, ReqwestTransport::from_client(inner)))
+        let mut client = Self::with_transport(web_base, ReqwestTransport::from_client(inner));
+        connection.apply_headers(&mut client.headers);
+        Ok(client)
     }
 
     /// Build a client over a supplied transport, for tests.

@@ -24,6 +24,7 @@
 
 pub mod auth;
 pub mod base64;
+pub mod connection;
 pub mod encode;
 pub mod instance;
 pub mod multipart;
@@ -65,13 +66,13 @@ use crate::error::{CredentialKind, Error, ErrorKind, RequestCtx, Result, TokenSo
 pub use http::Method;
 
 pub use auth::{Auth, Credentials, SudoStyle};
+pub use connection::{Connection, ConnectionSpec, ConnectionWarning, InsecureSource, TlsPolicy};
 pub use instance::InstanceRoot;
 pub use multipart::{Part, Progress};
 pub use paginate::{PageInfo, Paginator, StopReason};
 pub use retry::{RetryPolicy, WaitNotice};
 pub use transport::{
-    ByteStream, FakeTransport, HttpRequest, OutBody, ReqwestTransport, Response, TlsPolicy,
-    Transport,
+    ByteStream, FakeTransport, HttpRequest, OutBody, ReqwestTransport, Response, Transport,
 };
 
 /// A media type. A newtype rather than a `String` so that `essence()` — the type without its
@@ -423,9 +424,11 @@ struct Inner {
     caps_gate: tokio::sync::Mutex<()>,
     on_wait: Option<WaitSink>,
     on_gone: Option<GoneSink>,
+    /// Certificate checks, the CA, the client certificate and the headers for this instance.
+    connection: Connection,
     /// The user agent for a client of another host, when `transport` must not be used for one:
-    /// it does not verify certificates, which was asked for this instance alone.
-    verify_elsewhere: Option<String>,
+    /// `connection` says something that was said of this instance alone.
+    elsewhere: Option<String>,
 }
 
 /// The API client. Cheap to clone (one `Arc`), which the paginated streams rely on.
@@ -458,7 +461,7 @@ pub struct ClientBuilder {
     on_wait: Option<WaitSink>,
     on_gone: Option<GoneSink>,
     on_write: Option<Signal>,
-    tls: TlsPolicy,
+    connection: Connection,
     dry_run: Option<Arc<crate::dry_run::DryRunLog>>,
 }
 
@@ -486,7 +489,7 @@ impl Client {
             on_wait: None,
             on_gone: None,
             on_write: None,
-            tls: TlsPolicy::Verify,
+            connection: Connection::default(),
             dry_run: None,
         }
     }
@@ -605,8 +608,9 @@ impl Client {
     /// GET a URL that is not the instance's, with none of its credentials: a release asset that
     /// is a link to somewhere else.
     ///
-    /// Certificates are verified even where they are not for the instance, and a user name or
-    /// password in `url` is not sent.
+    /// Nothing the host's settings say of the instance holds there: certificates are verified, by
+    /// the system's CAs alone, with no client certificate, and no configured header is sent. Nor
+    /// is a user name or password in `url`.
     pub async fn external_bytes(&self, url: &str) -> Result<(Mime, ByteStream)> {
         let shown = redact::url(url);
         let mut at = reqwest::Url::parse(url)
@@ -619,8 +623,10 @@ impl Client {
         let builder = Client::builder(&at.origin().ascii_serialization(), Auth::None)
             .retry(self.inner.retry)
             .probe_404(false);
-        let builder = match &self.inner.verify_elsewhere {
-            Some(user_agent) => builder.user_agent(user_agent.clone()),
+        let builder = match &self.inner.elsewhere {
+            Some(user_agent) => builder
+                .user_agent(user_agent.clone())
+                .connection(self.inner.connection.verified_elsewhere()),
             None => builder.transport(Arc::clone(&self.inner.transport)),
         };
         builder.build()?.web_bytes(at.as_str()).await.map_err(|e| match e.kind() {
@@ -629,6 +635,7 @@ impl Client {
                 "{shown} is not on this instance and asks for a login there; fjo sends no \
                      credential to it. Download it with a browser."
             )),
+            ErrorKind::Tls { .. } => transport::tls_elsewhere(e),
             _ => e,
         })
     }
@@ -758,7 +765,8 @@ impl Client {
                 caps_gate: tokio::sync::Mutex::new(()),
                 on_wait: self.inner.on_wait.clone(),
                 on_gone: self.inner.on_gone.clone(),
-                verify_elsewhere: self.inner.verify_elsewhere.clone(),
+                connection: self.inner.connection.clone(),
+                elsewhere: self.inner.elsewhere.clone(),
             }),
         }
     }
@@ -998,6 +1006,7 @@ impl Client {
         // Auth first, so a caller-supplied `-H 'Authorization: …'` (layer 1 allows it) wins by
         // overwriting rather than being silently ignored.
         let extra_query = self.inner.creds.apply(&mut headers)?;
+        self.inner.connection.apply_headers(&mut headers);
 
         for (name, value) in &req.extra_headers {
             let name = http::HeaderName::from_bytes(name.as_bytes())
@@ -1295,20 +1304,13 @@ impl ClientBuilder {
         self
     }
 
-    /// Accept invalid TLS certificates — self-signed, expired, or issued for another host.
+    /// How to reach the instance: certificate checks, extra CAs, a client certificate, headers.
+    /// All of it is for this instance alone; see [`Connection`].
     ///
-    /// **This turns off the only thing protecting the token in transit.** Anything on the
-    /// network path can read it and impersonate the instance. It exists because a freshly
-    /// stood-up self-hosted Forgejo behind a self-signed certificate is a real situation and
-    /// the alternative is people reaching for a worse tool; it is not a convenience.
-    ///
-    /// The better fix is to add the instance's CA certificate to the operating system trust
-    /// store, which the production transport reads. Say so wherever this is offered to a user.
-    ///
-    /// Ignored when a transport is supplied with [`ClientBuilder::transport`]: that transport is
-    /// the caller's, TLS policy included.
-    pub fn danger_accept_invalid_certs(mut self, yes: bool) -> Self {
-        self.tls = if yes { TlsPolicy::AcceptInvalidCerts } else { TlsPolicy::Verify };
+    /// Under a transport supplied with [`ClientBuilder::transport`] only the headers count: that
+    /// transport is the caller's, its TLS included.
+    pub fn connection(mut self, connection: Connection) -> Self {
+        self.connection = connection;
         self
     }
 
@@ -1350,12 +1352,13 @@ impl ClientBuilder {
         let host = crate::types::typed_url::authority_of(&web_base);
         let root = InstanceRoot::parse(&web_base)?
             .with_neighbours(self.neighbours.iter().map(String::as_str));
-        let verify_elsewhere = (self.transport.is_none()
-            && self.tls == TlsPolicy::AcceptInvalidCerts)
-            .then(|| self.user_agent.clone());
+        let own = self.transport.is_none() && !self.connection.fits_anywhere();
+        let elsewhere = own.then(|| self.user_agent.clone());
         let transport: Arc<dyn Transport> = match self.transport {
             Some(t) => t,
-            None => Arc::new(ReqwestTransport::with_tls(&self.user_agent, self.tls)?),
+            None => {
+                Arc::new(ReqwestTransport::with_connection(&self.user_agent, &self.connection)?)
+            }
         };
         let transport = transport::telling(transport, self.on_write);
         let transport: Arc<dyn Transport> = match self.dry_run {
@@ -1378,7 +1381,8 @@ impl ClientBuilder {
                 caps_gate: tokio::sync::Mutex::new(()),
                 on_wait: self.on_wait,
                 on_gone: self.on_gone,
-                verify_elsewhere,
+                connection: self.connection,
+                elsewhere,
             }),
         })
     }
@@ -2580,24 +2584,41 @@ mod tests {
     #[test]
     fn tls_verification_is_on_by_default_and_off_only_when_asked() {
         assert_eq!(TlsPolicy::default(), TlsPolicy::Verify);
-
         let b = Client::builder("https://git.example.org", Auth::None);
-        assert_eq!(b.tls, TlsPolicy::Verify);
-        assert_eq!(b.danger_accept_invalid_certs(true).tls, TlsPolicy::AcceptInvalidCerts);
+        assert_eq!(b.connection.tls(), &TlsPolicy::Verify);
+        let off = TlsPolicy::AcceptInvalidCerts(InsecureSource::Flag);
+        let b = b.connection(Connection::with_tls(off.clone()));
+        assert_eq!(b.connection.tls(), &off);
+    }
 
-        // Reversible, so a caller assembling a builder from config need not branch.
-        let b = Client::builder("https://git.example.org", Auth::None)
-            .danger_accept_invalid_certs(true)
-            .danger_accept_invalid_certs(false);
-        assert_eq!(b.tls, TlsPolicy::Verify);
+    /// Bug this prevents: a configured header (an access proxy's secret) missing from an API
+    /// request, sent in place of one the command line gave with `-H`, or dropped along with the
+    /// token by the anonymous client, whose requests the proxy would then refuse.
+    #[tokio::test]
+    async fn configured_headers_go_with_every_request_and_give_way_to_the_requests_own() {
+        let t = Arc::new(FakeTransport::new().fallback(Canned::json(200, "{}")));
+        let client = Client::builder("https://git.example.org", Auth::token("t"))
+            .connection(Connection::with_headers([("x-proxy", "s3cr3t"), ("x-other", "a")]))
+            .transport(t.clone())
+            .build()
+            .unwrap();
+        client.value(Request::get("/user").header("X-Other", "b")).await.unwrap();
+        client.anonymous().value(Request::get("/version")).await.unwrap();
+        let calls = t.calls();
+        assert_eq!(calls[0].header("x-proxy"), Some("s3cr3t"));
+        assert_eq!(calls[0].header("x-other"), Some("b"), "-H wins");
+        assert_eq!(calls[0].header("authorization"), Some("token t"));
+        assert_eq!(calls[1].header("x-proxy"), Some("s3cr3t"));
+        assert_eq!(calls[1].header("authorization"), None);
     }
 
     /// Both policies must actually build a transport; a `rustls` feature set that cannot express
     /// one of them should fail here rather than the first time a user passes the flag.
     #[test]
     fn both_tls_policies_produce_a_working_transport() {
-        for tls in [TlsPolicy::Verify, TlsPolicy::AcceptInvalidCerts] {
-            ReqwestTransport::with_tls("forgejo-core/test", tls)
+        for tls in [TlsPolicy::Verify, TlsPolicy::AcceptInvalidCerts(InsecureSource::Flag)] {
+            let connection = Connection::with_tls(tls.clone());
+            ReqwestTransport::with_connection("forgejo-core/test", &connection)
                 .unwrap_or_else(|e| panic!("{tls:?} did not build: {e}"));
         }
     }

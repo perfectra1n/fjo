@@ -8,12 +8,16 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::{Arc, Mutex};
 
 use forgejo_core::ErrorKind;
-use forgejo_core::http::{Auth, Client, Credentials, Request, RetryPolicy};
+use forgejo_core::config::{InstanceSettings, MapEnv};
+use forgejo_core::http::{
+    Auth, Client, Connection, ConnectionSpec, Credentials, Request, RetryPolicy,
+};
 use forgejo_core::oauth::Endpoints;
 use serde_json::json;
 
 /// The words a request may carry that no other instance may see.
-const SECRETS: [&str; 5] = ["the-token", "123456", "sudoer", "a-cookie", "x-secret"];
+const SECRETS: [&str; 7] =
+    ["the-token", "123456", "sudoer", "a-cookie", "x-secret", "for-the-proxy", "in-my-language"];
 
 #[derive(Debug, Clone)]
 struct Seen {
@@ -67,6 +71,7 @@ impl Server {
         let creds =
             Credentials::new(Auth::token("the-token")).with_otp("123456").with_sudo("sudoer");
         Client::builder(&self.url("/f1"), creds)
+            .connection(connection())
             .retry(RetryPolicy::none())
             .probe_404(false)
             .build()
@@ -80,6 +85,16 @@ impl Server {
     fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.port)
     }
+}
+
+/// The host's settings add two headers: a proxy's secret, and one whose name fjo sends anywhere.
+fn connection() -> Connection {
+    let mut settings = InstanceSettings::default();
+    for header in ["X-Proxy: for-the-proxy", "Accept-Language: in-my-language"] {
+        settings.headers.set(header.parse().expect("a header"));
+    }
+    let spec = ConnectionSpec { settings: Some(&settings), ..ConnectionSpec::default() };
+    Connection::resolve(spec, &MapEnv::new()).expect("a connection").0
 }
 
 fn read(stream: &std::net::TcpStream) -> Seen {
@@ -116,6 +131,7 @@ async fn the_root_instance_keeps_its_credentials_from_one_below_it() {
         let creds =
             Credentials::new(Auth::token("the-token")).with_otp("123456").with_sudo("sudoer");
         Client::builder(&root, creds)
+            .connection(connection())
             .neighbours([root.as_str(), below.as_str()])
             .retry(RetryPolicy::none())
             .probe_404(false)

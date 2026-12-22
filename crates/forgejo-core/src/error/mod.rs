@@ -18,6 +18,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::path::PathBuf;
 
+use crate::context::git::RedirectsOff;
 use crate::types::{CommitSha, RepoRef, RepoSlug};
 use std::time::Duration;
 
@@ -218,6 +219,7 @@ impl std::error::Error for Error {
             Dns { .. }
             | Connect { .. }
             | Tls { .. }
+            | TlsElsewhere { .. }
             | Timeout { .. }
             | Proxy { .. }
             | NoHostConfigured
@@ -235,7 +237,8 @@ impl std::error::Error for Error {
             | KeyringUnavailable { .. }
             | CredFilePermissions { .. }
             | Warning { .. }
-            | TlsVerificationDisabled
+            | TlsVerificationDisabled { .. }
+            | ConnectionSetting { .. }
             | InsecureRedirectRefused { .. }
             | RedirectedBodyRefused { .. }
             | RedirectRefused { .. }
@@ -516,9 +519,9 @@ pub enum TlsProblem {
     UntrustedIssuer,
     /// Any other certificate failure: expired, or for another host name.
     Certificate,
-    /// The server wants a client certificate (mutual TLS), which fjo does not present: its
-    /// `CertificateRequired` or `BadCertificate` alert. The remedy is this end's certificate,
-    /// not the server's.
+    /// The server wants a client certificate (mutual TLS): its `CertificateRequired` or
+    /// `BadCertificate` alert. The remedy is this end's certificate, the host's `client_cert`
+    /// setting, not the server's.
     ClientCertificate,
     /// The server answered the handshake in plain HTTP: the port is right, and `https://` is
     /// what is wrong.
@@ -598,6 +601,18 @@ pub enum WarningFix {
     /// The section of `config.toml` at `path` named `section` is about an address fjo does not
     /// use: the `fjo config set` commands that make its settings for the saved host it names.
     SetForHost { section: String, commands: Vec<String>, path: PathBuf },
+    /// A configured header's value is `$var`, unset in this environment, so the header was not
+    /// sent to `host`: export `var`, or drop `header` from the host's settings.
+    SetOrDropHeader { var: String, header: String, host: String },
+    /// An instance setting `hosts.toml` holds in a form fjo cannot use was dropped on load: set
+    /// `key` again for `host` if it is wanted.
+    SetAgain { key: crate::config::InstanceKey, host: String },
+    /// A `client_key` with no `client_cert` was dropped on load: a key is set after its
+    /// certificate, so the way back is `client_cert` first, then `client_key`, for `host`.
+    SetCertFirst { host: String },
+    /// A header no request may carry (fjo sets it itself, or it is no header name) was dropped
+    /// on load. There is nothing to set again: it cannot be configured.
+    NotConfigurable { header: String },
 }
 
 /// A single field-level complaint from a 422 response.
@@ -927,6 +942,16 @@ pub enum ErrorKind {
         /// Which TLS failure, for its remedy.
         problem: TlsProblem,
     },
+    /// A TLS failure on a host that is not the instance: one it redirected to (object storage, a
+    /// CDN), or one a command was given the URL of. fjo reaches such a host with the system's CAs
+    /// alone and no client certificate, so the instance's `ca_file` and `client_cert` are no
+    /// remedy: that host's own certificate, or the system's trust store, is.
+    TlsElsewhere {
+        /// `host[:port]` of that host.
+        host: String,
+        cause: String,
+        problem: TlsProblem,
+    },
     Timeout {
         host: String,
         after: Duration,
@@ -1018,9 +1043,22 @@ pub enum ErrorKind {
         problem: String,
         fix: WarningFix,
     },
-    /// A warning, never a failure: `--insecure-skip-tls-verify` turned certificate verification
-    /// off for this invocation, so the token travels over a connection nothing authenticates.
-    TlsVerificationDisabled,
+    /// A warning, never a failure: `--insecure-skip-tls-verify` or the host's `insecure` setting
+    /// turned certificate verification off, so the token travels over a connection nothing
+    /// authenticates. `source` says which, so the advice names what to undo.
+    TlsVerificationDisabled {
+        source: crate::http::InsecureSource,
+    },
+    /// An instance setting in `hosts.toml` cannot be used: a PEM file that will not read or
+    /// parse, or a header the configuration may not carry. Raised before any request.
+    ConnectionSetting {
+        host: String,
+        key: crate::config::InstanceKey,
+        /// The header at fault, when `key` is `headers`.
+        header: Option<String>,
+        path: Option<PathBuf>,
+        reason: String,
+    },
     /// With certificate verification off, the server redirected to a different origin, and the
     /// redirect was not followed: the relaxation covers the instance, not wherever it points.
     InsecureRedirectRefused {
@@ -1371,9 +1409,9 @@ pub enum ErrorKind {
         stderr: String,
         /// The exit status, or `None` when the process was signalled rather than exiting.
         status: Option<i32>,
-        /// The command contacts a remote and ran with certificate checks off, so git also refused
-        /// every redirect and still verified any host but the instance's.
-        unverified: bool,
+        /// The command contacts a remote and git was told to follow no redirect, for this reason;
+        /// any host but the instance's was still verified, by git's own configuration.
+        redirects_off: Option<RedirectsOff>,
     },
     /// The server refused an AGit push — `git push <remote> HEAD:refs/for/<base>/<topic>`.
     ///
@@ -1530,7 +1568,11 @@ impl ErrorKind {
     pub fn exit_code(&self) -> i32 {
         use ErrorKind::*;
         match self {
-            Usage(_) | UnknownJsonField { .. } | JqCompile { .. } | Template { .. } => 2,
+            Usage(_)
+            | UnknownJsonField { .. }
+            | JqCompile { .. }
+            | Template { .. }
+            | ConnectionSetting { .. } => 2,
 
             NotAuthenticated { .. }
             | JobTokenElsewhere { .. }
@@ -1549,7 +1591,12 @@ impl ErrorKind {
 
             RepoNotFound { .. } | ResourceNotFound { .. } | RouteNotFound { .. } => 5,
 
-            Dns { .. } | Connect { .. } | Tls { .. } | Timeout { .. } | Proxy { .. } => 6,
+            Dns { .. }
+            | Connect { .. }
+            | Tls { .. }
+            | TlsElsewhere { .. }
+            | Timeout { .. }
+            | Proxy { .. } => 6,
 
             ServerError { .. } | PaginationDidNotTerminate { .. } => 7,
 
@@ -1623,7 +1670,7 @@ impl ErrorKind {
             | Warning { .. } => 1,
             // Certificate verification turned off: a warning about it, or a redirect it would
             // not follow to another origin.
-            TlsVerificationDisabled | InsecureRedirectRefused { .. } => 1,
+            TlsVerificationDisabled { .. } | InsecureRedirectRefused { .. } => 1,
             // A redirect fjo will not follow: the server's answer, not the network's.
             RedirectRefused { .. } | RedirectedBodyRefused { .. } => 1,
             // The repository context could not be settled from the checkout.
@@ -1732,9 +1779,12 @@ impl ErrorKind {
             Dns { .. }
             | Connect { .. }
             | Tls { .. }
+            | TlsElsewhere { .. }
             | Timeout { .. }
             | Proxy { .. }
-            | TlsVerificationDisabled
+            | TlsVerificationDisabled { .. }
+            // A setting of the instance's that cannot be used fails every request to it.
+            | ConnectionSetting { .. }
             | InsecureRedirectRefused { .. }
             | RedirectedBodyRefused { .. }
             | RedirectRefused { .. }
@@ -2017,7 +2067,7 @@ mod tests {
                 command: "git push".into(),
                 stderr: "permission denied".into(),
                 status: Some(128),
-                unverified: false,
+                redirects_off: None,
             },
         ] {
             assert_eq!(kind.exit_code(), 1, "{kind:?}");
@@ -2194,7 +2244,7 @@ mod tests {
             command: "git branch -D x".into(),
             stderr: "hint: x\nerror: branch 'x' is checked out\n\n".into(),
             status: Some(1),
-            unverified: false,
+            redirects_off: None,
         });
         assert!(StepFailure::from(&git).reason.ends_with(": error: branch 'x' is checked out"));
         let scope = Error::new(ErrorKind::InsufficientScope {

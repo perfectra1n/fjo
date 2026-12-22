@@ -50,13 +50,16 @@ pub const SENSITIVE_HEADERS: &[&str] = &[
     "x-gitea-otp",
     "cookie",
     "set-cookie",
+    // An HTTP signature authenticates its request until it expires; its digest goes with it.
+    "signature",
+    "digest",
 ];
 
 /// Query parameter names whose values must never be printed, beside every name a request body
 /// would have masked ([`is_sensitive_body_key`]): `?password=` is as leaky as a form field, and
 /// `-f` puts a field in the query when `--input` carries the body. See [`is_sensitive_query`].
 ///
-/// The last four are the OAuth2 flow's. `code` is the non-obvious one and the reason this list
+/// Four are the OAuth2 flow's. `code` is the non-obvious one and the reason this list
 /// is not just "things called token": an authorization code is single-use, but until it is spent
 /// it is a bearer credential that anyone can exchange for a real token, and `--debug` prints the
 /// URL of the very request that spends it. `client_secret` is here defensively — fjo is a public
@@ -68,6 +71,12 @@ pub const SENSITIVE_QUERY: &[&str] = &[
     "private_token",
     "code",
     "refresh_token",
+    // A presigned storage URL, which a download is redirected to: whoever has one may fetch it.
+    "sig",
+    "signature",
+    "x-amz-security-token",
+    "x-amz-signature",
+    "x-goog-signature",
     "client_secret",
     "code_verifier",
 ];
@@ -561,12 +570,18 @@ where
 /// Redact a `http::HeaderMap`, preserving order and repeated headers.
 ///
 /// Values that are not valid UTF-8 render as `<non-utf8>` rather than being lossily decoded:
-/// a lossy decode of a binary value could in principle expose bytes we meant to hide.
+/// a lossy decode of a binary value could in principle expose bytes we meant to hide. A value
+/// marked sensitive where it was made (`HeaderValue::set_sensitive`, as every configured header
+/// is) is masked whatever its name.
 pub fn header_map(map: &http::HeaderMap) -> Vec<(String, String)> {
     map.iter()
         .map(|(n, v)| {
             let name = n.as_str();
-            let value = v.to_str().map_or(Cow::Borrowed("<non-utf8>"), |s| header_value(name, s));
+            let value = if v.is_sensitive() && !is_sensitive_header(name) {
+                Cow::Borrowed(MASK)
+            } else {
+                v.to_str().map_or(Cow::Borrowed("<non-utf8>"), |s| header_value(name, s))
+            };
             (name.to_owned(), value.into_owned())
         })
         .collect()
@@ -1877,5 +1892,20 @@ mod tests {
             let input = |n| format!("{} end", unit.repeat(n));
             assert_linear(unit, 50_000, input, |s| drop(text(s, &[])));
         }
+    }
+
+    /// Bug this prevents: a configured header's value (an access proxy's secret) printed by
+    /// `--debug` because its name is not one fjo knows to be sensitive.
+    #[test]
+    fn a_value_marked_sensitive_is_masked_whatever_its_name() {
+        let mut map = http::HeaderMap::new();
+        let mut secret = http::HeaderValue::from_static("hunter2");
+        secret.set_sensitive(true);
+        map.insert("cf-access-client-secret", secret);
+        map.insert("x-plain", http::HeaderValue::from_static("visible"));
+        let shown = header_map(&map);
+        let masked = ("cf-access-client-secret".to_owned(), MASK.to_owned());
+        assert!(shown.contains(&masked), "{shown:?}");
+        assert!(shown.contains(&("x-plain".to_owned(), "visible".to_owned())), "{shown:?}");
     }
 }

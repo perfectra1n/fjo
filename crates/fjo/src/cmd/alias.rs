@@ -296,7 +296,7 @@ fn delete(args: &DeleteArgs) -> Result<()> {
             "no alias {name:?}; `fjo alias list` shows the ones you have"
         )));
     };
-    config.remove_alias(name);
+    config.remove_aliases([name]);
     config.save()?;
     support::note(&Term::detect(), &format!("deleted {name} ({expansion:?})"));
     Ok(())

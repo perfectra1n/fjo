@@ -400,7 +400,9 @@ fn with_own_advice(kind: &ErrorKind) -> Option<Error> {
             login: login.clone(),
             reason: reason.clone(),
         },
-        ErrorKind::TlsVerificationDisabled => ErrorKind::TlsVerificationDisabled,
+        ErrorKind::TlsVerificationDisabled { source } => {
+            ErrorKind::TlsVerificationDisabled { source: source.clone() }
+        }
         _ => return None,
     };
     Some(Error::new(kind))
@@ -452,6 +454,7 @@ fn notes(color: render::Color) {
 #[cfg(test)]
 mod tests {
     use forgejo_core::error::usage;
+    use forgejo_core::http::InsecureSource;
 
     use super::*;
 
@@ -495,7 +498,7 @@ mod tests {
                 login: "alice".into(),
                 reason: None,
             },
-            ErrorKind::TlsVerificationDisabled,
+            ErrorKind::TlsVerificationDisabled { source: InsecureSource::Flag },
             crate::cmd::alias::already_set("co", "aliases.toml"),
             crate::cmd::alias::refused("my co", &refused, "aliases.toml"),
             crate::cmd::auth::login::login_ignored("alice", "bob", &host),

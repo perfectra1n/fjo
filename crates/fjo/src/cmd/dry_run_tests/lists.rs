@@ -36,6 +36,7 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("ci watch", "a summary of one commit"),
     ("completion", "one script"),
     ("config get", "one value"),
+    ("config path", "where two files are"),
     ("deploy-key view", "one key"),
     ("git-hook delete", "always fails"),
     ("git-hook view", "one hook"),

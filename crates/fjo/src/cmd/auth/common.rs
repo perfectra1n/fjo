@@ -20,7 +20,7 @@
 use forgejo_core::config::secrets::{CredentialStore, Token};
 use forgejo_core::config::{Config, Credentials, Env, EnvSecrets, HostEntry, HostKey, Hosts};
 use forgejo_core::error::{Result, TokenSource};
-use forgejo_core::http::{Auth, Client, Credentials as HttpCredentials, TlsPolicy};
+use forgejo_core::http::{Auth, Client, Connection, Credentials as HttpCredentials};
 use forgejo_core::oauth::StoredOauth;
 
 use crate::global::GlobalOpts;
@@ -133,11 +133,16 @@ pub fn client_for(
     entry: &HostEntry,
     token: &str,
     source: TokenSource,
-    tls: TlsPolicy,
+    conn: &Connection,
 ) -> Result<Client> {
-    crate::runtime::client_builder(hosts, &entry.url, HttpCredentials::new(Auth::token(token)), tls)
-        .token_source(source)
-        .build()
+    crate::runtime::client_builder(
+        hosts,
+        &entry.url,
+        HttpCredentials::new(Auth::token(token)),
+        conn,
+    )
+    .token_source(source)
+    .build()
 }
 
 /// A client for a resolved [`Credential`], sending the scheme that credential actually is.
@@ -150,13 +155,13 @@ pub fn client_for_kind(
     entry: &HostEntry,
     credential: &Credential,
     source: TokenSource,
-    tls: TlsPolicy,
+    conn: &Connection,
 ) -> Result<Client> {
     let auth = match credential {
         Credential::Pat(_) => Auth::token(credential.expose()),
         Credential::Oauth(_) => Auth::bearer(credential.expose()),
     };
-    crate::runtime::client_builder(hosts, &entry.url, HttpCredentials::new(auth), tls)
+    crate::runtime::client_builder(hosts, &entry.url, HttpCredentials::new(auth), conn)
         .token_source(source)
         .build()
 }

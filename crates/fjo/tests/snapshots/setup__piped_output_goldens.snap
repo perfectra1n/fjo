@@ -7,6 +7,8 @@ browser		default
 color	auto	default
 credential_store	keyring	default
 editor	hx	config
+git_protocol	https	default
+http_timeout	0	default
 oauth_client_id		default
 pager		default
 prompt	enabled	default

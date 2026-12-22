@@ -37,7 +37,7 @@ use futures::future::BoxFuture;
 use http::Method;
 use serde_json::Value;
 
-use crate::context::git::{GitCtx, GitIo, GitOutput, Remote};
+use crate::context::git::{GitCtx, GitIo, GitOutput, RedirectsOff, Remote};
 use crate::error::{Error, ErrorKind, Result};
 use crate::http::Source;
 use crate::http::multipart::Part;
@@ -423,8 +423,8 @@ impl<G: GitCtx> GitCtx for DryRunGit<G> {
         self.inner.git_version()
     }
 
-    fn unverified(&self) -> bool {
-        self.inner.unverified()
+    fn redirects_off(&self) -> Option<RedirectsOff> {
+        self.inner.redirects_off()
     }
 
     fn remotes(&self) -> Result<Vec<Remote>> {
@@ -895,11 +895,14 @@ mod tests {
     /// checks, and with them redirects, are off.
     #[test]
     fn a_dry_run_says_whether_certificate_checks_are_off() {
-        use crate::context::git::{GitCli, TrustedRoots};
-        let dry = |git: GitCli| DryRunGit::new(git, DryRunLog::new(), None).unverified();
-        let roots = TrustedRoots::for_instance("https://git.example.org");
-        assert!(dry(GitCli::in_dir(".").with_trusted_roots(roots)));
-        assert!(!dry(GitCli::in_dir(".")));
+        use crate::config::Insecure;
+        use crate::context::git::{GitCli, GitTls, RedirectsOff, TrustedRoots};
+        let dry = |git: GitCli| DryRunGit::new(git, DryRunLog::new(), None).redirects_off();
+        let tls = GitTls { insecure: Insecure::SkipVerification, ..GitTls::default() };
+        let roots = TrustedRoots::for_instance("https://git.example.org", tls);
+        let on = dry(GitCli::in_dir(".").with_trusted_roots(roots));
+        assert_eq!(on, Some(RedirectsOff::Unverified));
+        assert_eq!(dry(GitCli::in_dir(".")), None);
     }
 
     fn req(method: Method, url: &str, body: OutBody) -> HttpRequest {
