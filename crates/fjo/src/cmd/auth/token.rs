@@ -56,8 +56,8 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
 
     let term = Term::detect();
     let out = Emit::plain(globals).bind(&term);
-    if let Some(warning) = scrollback_warning(&out) {
-        support::note(&term, warning);
+    if let Some(warning) = scrollback_warning(globals, &out) {
+        support::note(&term, &warning);
     }
     if credential.session().is_some() {
         support::note(
@@ -72,11 +72,14 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
 
 /// The warning for a token about to land on a terminal, or `None` when `out` is a pipe or
 /// `--output`'s file: there it is in no scrollback, and saying so would be false.
-fn scrollback_warning(out: &Emit) -> Option<&'static str> {
-    out.term().tty.then_some(
-        "warning: this token is now in your terminal's scrollback; `fjo auth token | pbcopy` \
-         or a pipe keeps it out of your history",
-    )
+fn scrollback_warning(globals: &GlobalOpts, out: &Emit) -> Option<String> {
+    out.term().tty.then(|| {
+        format!(
+            "warning: this token is now in your terminal's scrollback; `{} | pbcopy` or a pipe \
+             keeps it out of your history",
+            support::Reach::of(globals).without_sudo("auth token")
+        )
+    })
 }
 
 /// The token, with a newline for a human and none for a pipe or a file. `$(fjo auth token)`
@@ -114,8 +117,8 @@ mod tests {
             GlobalOpts { output: Some(dir.path().join("token.txt")), ..GlobalOpts::default() };
         let plain = GlobalOpts::default();
         let tty = Term::tty(80);
-        assert!(scrollback_warning(&Emit::plain(&plain).bind(&tty)).is_some());
-        assert_eq!(scrollback_warning(&Emit::plain(&to_file).bind(&tty)), None);
-        assert_eq!(scrollback_warning(&Emit::plain(&plain).bind(&Term::piped())), None);
+        assert!(scrollback_warning(&plain, &Emit::plain(&plain).bind(&tty)).is_some());
+        assert_eq!(scrollback_warning(&to_file, &Emit::plain(&to_file).bind(&tty)), None);
+        assert_eq!(scrollback_warning(&plain, &Emit::plain(&plain).bind(&Term::piped())), None);
     }
 }

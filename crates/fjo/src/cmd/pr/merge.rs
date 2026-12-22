@@ -163,12 +163,12 @@ impl Strategy<AbbrevSha> {
                 "-d does not apply to -s manually-merged: Forgejo deletes no branch on that \
                      path, and deleting it from here would close any pull request based on it; \
                      drop -d, retarget those, then delete the head branch yourself, with \
-                     `git push <remote> --delete <head>` for one",
+                     `git push REMOTE --delete BRANCH` for one",
             )),
             (MergeStyle::ManuallyMerged, Some(commit)) => Ok(Self::ManuallyMerged(commit.clone())),
             (MergeStyle::ManuallyMerged, None) => Err(support::usage(
                 "-s manually-merged needs --commit: the commit on the base branch that already \
-                 contains the change; `git rev-parse origin/<base>` prints it",
+                 contains the change; `git rev-parse origin/BASE` prints it",
             )),
             (style, Some(_)) => Err(support::usage(format!(
                 "--commit only applies to -s manually-merged, not -s {style}; drop --commit to \
@@ -202,19 +202,22 @@ fn deletes_a_head_by_hand(args: &Args) -> bool {
     args.delete_branch && !otherwise && style_of(args) == MergeStyle::ManuallyMerged
 }
 
-/// The command that deletes the head branch of `pr` on `host`: the repository the branch is in,
-/// a fork's for a pull request from one, and the branch by name. `None` when the pull request
-/// does not say, or has no branch.
-fn delete_head_command(pr: &PullRequest, host: &str) -> Option<String> {
+/// The command that deletes the head branch of `pr` on `host`: the
+/// repository the branch is in, a fork's for a pull request from one, and the branch by name.
+/// `None` when the pull request does not say, or has no branch.
+fn delete_head_command(
+    reach: support::Reach<'_>,
+    pr: &PullRequest,
+    host: &str,
+) -> Option<forgejo_core::error::render::Command> {
     let head = pr.head.as_ref()?;
     let slug: RepoSlug = head.repo.as_ref()?.full_name.parse().ok()?;
     let branch = forgejo_core::http::encode::seg(&head.r#ref).ok()?;
     if branch.is_empty() || head.r#ref.starts_with("refs/") {
         return None;
     }
-    let path = forgejo_core::dry_run::shell_word(&format!("repos/{slug}/branches/{branch}"));
-    let words = format!("api -X DELETE {path}");
-    Some(forgejo_core::error::render::command(&words, Some(host), None))
+    let path = format!("repos/{slug}/branches/{branch}");
+    Some(reach.command("api -X DELETE").operand(&path).with_host(host))
 }
 
 /// The command that deletes the local branch `branch`, which git lets hold `;`, `&` and `$`.
@@ -328,7 +331,9 @@ impl Requested {
                     let api = support::api(&rt);
                     let found = common::find(&rt, globals, &api, args.pr.as_ref()).await;
                     let host = rt.host().to_string();
-                    match found.ok().and_then(|f| delete_head_command(&f.pr, &host)) {
+                    match found.ok().and_then(|f| {
+                        delete_head_command(support::Reach::of(globals), &f.pr, &host)
+                    }) {
                         Some(command) => refused.with_hint(format!("to delete it: `{command}`")),
                         None => refused,
                     }
@@ -361,8 +366,13 @@ pub async fn run(
         support::note(
             rt.term(),
             &format!(
-                "#{} is a draft ({:?}). Mark it ready with `fjo pr ready` before merging.",
-                found.pr.number, found.pr.title
+                "#{} is a draft ({:?}). Mark it ready with `{}` before merging.",
+                found.pr.number,
+                found.pr.title,
+                support::Reach::of(globals)
+                    .command("pr ready")
+                    .operand(&found.pr.number.to_string())
+                    .with_repo(&found.slug)
             ),
         );
     }
@@ -882,7 +892,7 @@ mod tests {
                 .expect_err("no deletion on the manual path");
         assert_eq!(err.exit_code(), 2);
         let ErrorKind::Usage(m) = err.kind() else { panic!("{err:?}") };
-        assert!(m.contains("git push <remote> --delete"), "{m}");
+        assert!(m.contains("git push REMOTE --delete BRANCH`"), "{m}");
         let Strategy::Merge { delete_head, .. } =
             Strategy::resolve(&args(&["fjo", "--squash", "-d"])).expect("a real merge")
         else {

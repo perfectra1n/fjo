@@ -235,7 +235,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     };
 
     let created = match head {
-        None => agit(rt, &api, args, &slug, &base, &draft, remote.as_deref()).await,
+        None => agit(rt, globals, args, &slug, &base, &draft, remote.as_deref()).await,
         Some(ref head) => classic(&api, args, &slug, &base, head.clone(), &draft).await,
     };
 
@@ -588,7 +588,7 @@ async fn request_reviews(api: &Api, args: &Args, slug: &RepoSlug, pr: &PullReque
 
 async fn agit(
     rt: &Runtime,
-    api: &Api,
+    globals: &GlobalOpts,
     args: &Args,
     slug: &RepoSlug,
     base: &str,
@@ -615,8 +615,11 @@ async fn agit(
         // and description, and the rest have to be applied afterwards.
         support::note(
             rt.term(),
-            "AGit push options carry only the title and description; apply assignees, labels and \
-             the milestone with `fjo pr edit` once the pull request exists",
+            &format!(
+                "AGit push options carry only the title and description; apply assignees, labels \
+                 and the milestone with `{}` once the pull request exists",
+                support::Reach::of(globals).in_repo("pr edit", slug).operand("NUMBER")
+            ),
         );
     }
 
@@ -649,7 +652,7 @@ async fn agit(
     // successfully. That was fixed in the decoder, and the same shape reappeared one call
     // further out, where every other possible error reaches it too. Fixing the decoder fixed one
     // error; this fixes the position.
-    match locate(api, slug, outcome.pull_index, base, &topic).await {
+    match locate(&support::api(rt), slug, outcome.pull_index, base, &topic).await {
         Ok(Some(pr)) => Ok(pr),
         // The push succeeded, so the pull request exists; we just could not identify which one.
         // Reporting that honestly beats failing a command that did what it was asked.

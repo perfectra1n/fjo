@@ -2192,3 +2192,26 @@ fn an_empty_workflow_list_says_why_it_is_empty() {
         assert_eq!(all.contains(absent), said == absent, "{flags:?}: {all}");
     }
 }
+
+/// `fjo api` fills `{owner}` and `{repo}` from `-R`, and names the placeholder it cannot fill
+/// (or the brace it cannot close) as a usage error before any request.
+#[test]
+fn api_placeholders_are_filled_from_the_repository_or_refused_by_name() {
+    let dir = tmp();
+    let run = |endpoint: &str| {
+        cmd(dir.path())
+            .env("FJO_HOST", NOWHERE)
+            .env("FJO_TOKEN", "t")
+            .args(["api", "-X", "DELETE", endpoint, "-R", "o.w-n/r_e~p", "--dry-run"])
+            .assert()
+    };
+    run("repos/{owner}/{repo}/topics/{owner}.{repo}").success().stdout(contains(
+        "Dry run: would send DELETE https://127.0.0.1:9/api/v1/repos/o.w-n/r_e~p/topics/o.w-n.r_e~p",
+    ));
+    run("repos/{owner}/{nope}/x").code(2).stderr(contains(
+        "{nope} is not a placeholder fjo substitutes; it knows {owner}, {repo}, and {branch}",
+    ));
+    run("repos/{owner}/{repo")
+        .code(2)
+        .stderr(contains("\"repos/{owner}/{repo\" has an unclosed '{'"));
+}

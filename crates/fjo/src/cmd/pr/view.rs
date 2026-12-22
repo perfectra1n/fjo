@@ -65,7 +65,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
 /// display flag and nothing more — and `pr view --json` is the shape a script polls in a loop.
 /// `fjo issue view` has always returned before its comments fetch; this is the same guard.
 ///
-/// Takes a bare [`Api`] rather than the [`Runtime`] it comes from, so a `FakeTransport` test can
+/// Takes a bare [`Api`](forgejo_client::Api) rather than the [`Runtime`] it comes from, so a `FakeTransport` test can
 /// assert the request this does *not* make without a network or a config file.
 async fn comments_for(
     api: &forgejo_client::Api,

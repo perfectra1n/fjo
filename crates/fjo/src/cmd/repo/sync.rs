@@ -19,7 +19,7 @@ use clap::Args as ClapArgs;
 use forgejo_client::Api;
 use forgejo_core::context::git::{FetchSpec, GitCtx};
 use forgejo_core::types::RepoSlug;
-use forgejo_core::{Error, ErrorKind, Result};
+use forgejo_core::{Error, Result};
 use forgejo_model::SyncForkInfo;
 
 use crate::args::{DefaultOwner, RepoArg};
@@ -73,7 +73,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> 
                 ));
             }
             let slug = dest.complete(rt.host(), &api, DefaultOwner::Me).await?;
-            remote_sync(rt, &api, &slug, args.branch.as_deref()).await
+            remote_sync(rt, globals, &api, &slug, args.branch.as_deref()).await
         }
         None => local_sync(rt, globals, &api, args).await,
     }
@@ -81,14 +81,20 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> 
 
 // ------------------------------------------------------------------------------ server-side sync
 
-async fn remote_sync(rt: &Runtime, api: &Api, slug: &RepoSlug, branch: Option<&str>) -> Result<()> {
+async fn remote_sync(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    api: &Api,
+    slug: &RepoSlug,
+    branch: Option<&str>,
+) -> Result<()> {
     let info = match branch {
         Some(b) => api.repo().sync_fork_branch_info(&slug.owner, &slug.name, b).await?,
         None => api.repo().sync_fork_default_info(&slug.owner, &slug.name).await?,
     };
     // Ask first, act second. The `GET` is what lets a refusal say *why*, and it is what lets an
     // already-current fork be a no-op with exit 0 instead of a pointless write.
-    if let Some(reason) = refusal(&info, slug, branch) {
+    if let Some(reason) = refusal(globals, &info, slug, branch) {
         return Err(reason);
     }
     if info.commits_behind == 0 {
@@ -117,19 +123,29 @@ async fn remote_sync(rt: &Runtime, api: &Api, slug: &RepoSlug, branch: Option<&s
 /// `allowed: false` covers several unrelated situations — not a fork, the branch has diverged, the
 /// base branch is gone — and the API does not say which. So the message lists what it *can* be
 /// rather than asserting one, and gives the two ways forward.
-fn refusal(info: &SyncForkInfo, slug: &RepoSlug, branch: Option<&str>) -> Option<Error> {
+fn refusal(
+    globals: &GlobalOpts,
+    info: &SyncForkInfo,
+    slug: &RepoSlug,
+    branch: Option<&str>,
+) -> Option<Error> {
     if info.allowed {
         return None;
     }
+    // The repository is the checkout's own: `sync` with no destination takes it from there.
+    let local = support::Reach::of(globals)
+        .command("repo sync")
+        .flag_value("-b", branch.unwrap_or("BRANCH"))
+        .flag("-f");
     let which = branch.map(|b| format!("{slug} ({b})")).unwrap_or_else(|| slug.to_string());
-    Some(Error::new(ErrorKind::Usage(format!(
+    Some(usage(format!(
         "Forgejo will not sync {which}: it reports the sync as not allowed, which means the \
          branch has diverged from the base, the base branch is gone, or this is not a fork.\n\
          it is {} commit(s) behind the base.\n\
-         sync this checkout instead (`fjo repo sync -b <branch> -f`) and push, or open a pull \
+         sync this checkout instead (`{local}`) and push, or open a pull \
          request from the base branch",
         info.commits_behind
-    ))))
+    )))
 }
 
 // ------------------------------------------------------------------------------------ local sync
@@ -145,12 +161,7 @@ async fn local_sync(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) 
         Some(s) => s.complete(rt.host(), api, DefaultOwner::Me).await?,
         None => rt.repo(globals)?.slug.clone(),
     };
-    let remote = super::remote_for(rt, &base)?.ok_or_else(|| {
-        usage(format!(
-            "no git remote in this checkout points at {base}; add one with \
-             `git remote add upstream <url>`, or name the fork to sync on the server instead"
-        ))
-    })?;
+    let remote = super::remote_for(rt, &base)?.ok_or_else(|| no_remote(&base))?;
 
     let branch = match &args.branch {
         Some(b) => b.clone(),
@@ -211,9 +222,24 @@ fn fast_forward(
     Ok(())
 }
 
+/// No remote in this checkout points at `base`.
+fn no_remote(base: &RepoSlug) -> Error {
+    usage(format!(
+        "no git remote in this checkout points at {base}; add one with `git remote add upstream \
+         URL`, or name the fork to sync on the server instead"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `git remote add upstream <url>`, which a shell reads as a redirect.
+    #[test]
+    fn the_missing_remote_hint_pastes() {
+        let base: RepoSlug = "o/r".parse().unwrap();
+        crate::cmd::support::testing::assert_pasteable(&no_remote(&base).to_string());
+    }
 
     fn info(allowed: bool, behind: i64) -> SyncForkInfo {
         SyncForkInfo { allowed, commits_behind: behind, ..SyncForkInfo::default() }
@@ -225,12 +251,13 @@ mod tests {
     #[test]
     fn a_refusal_names_the_possible_causes_and_a_way_forward() {
         let slug = RepoSlug::new("me", "proj");
-        let e = refusal(&info(false, 4), &slug, Some("main")).expect("a refusal");
+        let typed = GlobalOpts { host: Some("forge.test".to_owned()), ..GlobalOpts::default() };
+        let e = refusal(&typed, &info(false, 4), &slug, Some("main")).expect("a refusal");
         let message = e.to_string();
         assert!(message.contains("me/proj (main)"), "{message}");
         assert!(message.contains("diverged"), "{message}");
         assert!(message.contains("4 commit(s) behind"), "{message}");
-        assert!(message.contains("fjo repo sync"), "{message}");
+        assert!(message.contains("`fjo repo sync --host forge.test -b main -f`"), "{message}");
     }
 
     /// Bug this prevents: advice that, pasted, runs what a branch is called.
@@ -246,7 +273,10 @@ mod tests {
 
     #[test]
     fn an_allowed_sync_is_not_a_refusal() {
-        assert!(refusal(&info(true, 0), &RepoSlug::new("me", "proj"), None).is_none());
+        assert!(
+            refusal(&GlobalOpts::default(), &info(true, 0), &RepoSlug::new("me", "proj"), None)
+                .is_none()
+        );
     }
 
     /// Bug this prevents: `-f` being silently accepted for a server-side sync, where Forgejo has

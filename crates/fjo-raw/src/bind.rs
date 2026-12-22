@@ -204,15 +204,8 @@ pub fn bind(
 /// (`/pulls/{index}.{diffType}`) work: the `.` is ordinary literal text between two
 /// placeholders, so `diffType` is never encoded into a filename.
 fn render_path(op: &'static OpMeta, m: &ArgMatches, ctx: Option<&RepoSlug>) -> Result<String> {
-    let mut out = String::with_capacity(op.path.len() + 16);
-    let mut rest = op.path;
-    while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
-        let close = rest[open..]
-            .find('}')
-            .ok_or_else(|| usage(format!("{}: malformed path template {:?}", op.op_id, op.path)))?
-            + open;
-        let wire = &rest[open + 1..close];
+    let unclosed = || usage(format!("{}: malformed path template {:?}", op.op_id, op.path));
+    let out = encode::fill_placeholders(op.path, unclosed, |wire| {
         let p = op.path_params().find(|p| p.wire == wire).ok_or_else(|| {
             usage(format!(
                 "{}: path needs {{{wire}}} but the operation declares no such parameter",
@@ -220,13 +213,12 @@ fn render_path(op: &'static OpMeta, m: &ArgMatches, ctx: Option<&RepoSlug>) -> R
             ))
         })?;
         let value = resolve_path_param(op, p, m, ctx)?;
-        out.push_str(&match p.encoding {
+        Ok(match p.encoding {
             PathEncoding::Segment => encode::seg(&value)?,
             PathEncoding::PathLike => encode::path_like(&value)?,
-        });
-        rest = &rest[close + 1..];
-    }
-    out.push_str(rest);
+        }
+        .into_owned())
+    })?;
     // A leftover brace means a placeholder was never substituted, and the request would go to
     // a URL containing a literal `{owner}`. Both encoders escape `{`, so a *value* cannot put
     // one here; only a rendering bug can.
@@ -321,7 +313,7 @@ where
 
 /// Read values back as strings for the query string.
 ///
-/// The `ValueTy` → `T` mapping must match [`crate::build`]'s value parsers exactly, because
+/// The `ValueTy` → `T` mapping must match [`crate::build()`]'s value parsers exactly, because
 /// clap panics on a type mismatch. Both live in one small function each for that reason.
 fn matched_strings(m: &ArgMatches, id: &str, ty: ValueTy) -> Vec<String> {
     match ty {

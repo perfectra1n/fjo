@@ -25,7 +25,7 @@
 //! [`Used::for_subject`] is that sum.
 //!
 //! The composition below mirrors Forgejo's own `quota.LimitSubject` tree. It is asserted by
-//! [`tests::the_aggregates_are_the_sums_of_their_leaves`], which is the test that would fail if
+//! `tests::the_aggregates_are_the_sums_of_their_leaves`, which is the test that would fail if
 //! a future Forgejo moved a leaf between branches.
 
 use forgejo_model::QuotaUsed;

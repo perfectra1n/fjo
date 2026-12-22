@@ -78,20 +78,23 @@ pub fn set_pointer(root: &mut Value, pointer: &str, value: Value) -> Result<()> 
     let Some(rest) = pointer.strip_prefix('/') else {
         return Err(usage(format!("{pointer:?} is not a JSON pointer: it must start with '/'")));
     };
-    let tokens: Vec<String> = rest.split('/').map(unescape).collect();
-    let (last, parents) = tokens.split_last().expect("split always yields one token");
+    // Split before unescaping: `~1` is a `/` inside a token, never a separator.
+    let (parents, last): (Vec<String>, String) = match rest.rsplit_once('/') {
+        Some((parents, last)) => (parents.split('/').map(unescape).collect(), unescape(last)),
+        None => (Vec::new(), unescape(rest)),
+    };
 
     let mut cur = root;
     let mut so_far = String::new();
     for token in parents {
         so_far.push('/');
-        so_far.push_str(token);
+        so_far.push_str(&token);
         let map = as_object_mut(cur, pointer, &so_far)?;
-        cur = map.entry(token.clone()).or_insert_with(|| Value::Object(Map::new()));
+        cur = map.entry(token).or_insert_with(|| Value::Object(Map::new()));
     }
     so_far.push('/');
-    so_far.push_str(last);
-    as_object_mut(cur, pointer, &so_far)?.insert(last.clone(), value);
+    so_far.push_str(&last);
+    as_object_mut(cur, pointer, &so_far)?.insert(last, value);
     Ok(())
 }
 

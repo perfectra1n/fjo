@@ -33,7 +33,7 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::{Error, ErrorKind, NotFound, Result};
 use forgejo_core::types::RepoSlug;
 use forgejo_model::{PushMirror, Repository};
 use futures::StreamExt;
@@ -57,7 +57,7 @@ and deletions. Filters are comma-separated globs, such as 'main, release/*'.
 Use HTTPS to mirror LFS objects; SSH mirroring does not include them.
 
 A pull mirror is read-only and must be set up when creating the repository:
-`fjo repo create <name> --mirror-from <url>`. Once created, use `mirror sync`
+`fjo repo create NAME --mirror-from URL`. Once created, use `mirror sync`
 and `mirror status` to manage it.
 
   fjo repo create <name> --mirror-from <url>
@@ -180,8 +180,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::List => list(&api, globals, &slug, emit).await,
             Cmd::Add(a) => add(rt, &api, &slug, a, emit).await,
             Cmd::Delete(a) => delete(rt, &api, &slug, a).await,
-            Cmd::Sync(a) => sync(rt, &api, &slug, a).await,
-            Cmd::Status => status(&api, &slug, emit).await,
+            Cmd::Sync(a) => sync(rt, &api, support::Reach::of(globals), &slug, a).await,
+            Cmd::Status => status(&api, support::Reach::of(globals), &slug, emit).await,
         }
     })
 }
@@ -190,16 +190,22 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 async fn list(api: &Api, globals: &GlobalOpts, slug: &RepoSlug, emit: &mut Emit) -> Result<()> {
     let window = Window::new(globals);
+    let reach = support::Reach::of(globals);
     let mirrors = fetch(api, window, slug).await?;
-    let shown = Shown::counted("push mirrors").when_empty(format!(
-        "{slug} has no push mirrors. Add one with `fjo mirror add <address>`. For a new pull mirror, use `fjo repo create --mirror-from`."
-    )).window(window);
+    let shown = Shown::counted("push mirrors")
+        .when_empty(format!(
+            "{slug} has no push mirrors. Add one with `{}`. For a new pull mirror, use `{}`.",
+            reach.in_repo("mirror add ADDRESS", slug),
+            reach.command("repo create NAME --mirror-from URL"),
+        ))
+        .window(window);
     emit.list(&mirrors, shown, |t| fill_list(t, &mirrors))?;
     if !emit.machine() && mirrors.iter().any(|m| !m.last_error.trim().is_empty()) {
-        emit.done(
+        emit.done(&format!(
             "A mirror with an ERROR is not retrying on its own schedule until the cause is fixed; \
-             `fjo mirror sync --push` retries now.",
-        );
+             `{}` retries now.",
+            reach.in_repo("mirror sync --push", slug)
+        ));
     }
     Ok(())
 }
@@ -346,14 +352,20 @@ async fn delete(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &DeleteArgs) -> 
     api.repo()
         .delete_push_mirror(&slug.owner, &slug.name, &args.remote)
         .await
-        .map_err(|e| explain_named(e, &args.remote))?;
+        .map_err(|e| explain_named(e, slug, &args.remote))?;
     support::note(rt.term(), &format!("Removed push mirror {}", args.remote));
     Ok(())
 }
 
 // -------------------------------------------------------------------------------------- sync
 
-async fn sync(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &SyncArgs) -> Result<()> {
+async fn sync(
+    rt: &Runtime,
+    api: &Api,
+    reach: support::Reach<'_>,
+    slug: &RepoSlug,
+    args: &SyncArgs,
+) -> Result<()> {
     // Which endpoints apply is a property of the repository, so read it first rather than making
     // the user know. `mirror-sync` on a repository that is not a pull mirror is an error, and
     // `push_mirrors-sync` on one with no push mirrors does nothing quietly.
@@ -364,7 +376,10 @@ async fn sync(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &SyncArgs) -> Resu
 
     if !do_pull && !do_push {
         return Err(support::usage(format!(
-            "{slug} has no mirrors to sync. Add a push mirror with `fjo mirror add <address>`. Pull mirrors must be created with `fjo repo create --mirror-from`."
+            "{slug} has no mirrors to sync. Add a push mirror with `{}`. Pull mirrors must be \
+             created with `{}`.",
+            reach.in_repo("mirror add ADDRESS", slug),
+            reach.command("repo create NAME --mirror-from URL"),
         )));
     }
 
@@ -388,7 +403,8 @@ async fn sync(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &SyncArgs) -> Resu
         support::note(
             rt.term(),
             &format!(
-                "Queued a push to all mirrors of {slug}. Check results with `fjo mirror list`."
+                "Queued a push to all mirrors of {slug}. Check results with `{}`.",
+                reach.in_repo("mirror list", slug)
             ),
         );
     }
@@ -397,15 +413,21 @@ async fn sync(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &SyncArgs) -> Resu
 
 // ------------------------------------------------------------------------------------ status
 
-async fn status(api: &Api, slug: &RepoSlug, emit: &mut Emit) -> Result<()> {
+async fn status(
+    api: &Api,
+    reach: support::Reach<'_>,
+    slug: &RepoSlug,
+    emit: &mut Emit,
+) -> Result<()> {
     let (repo, mirrors) = status_state(api, slug).await?;
-    emit.one_text(&mirrors, |term| render_status(term, slug, &repo, &mirrors))
+    emit.one_text(&mirrors, |term| render_status(term, reach, slug, &repo, &mirrors))
 }
 
 /// The `status` detail view: the pull mirror (or the fact that there is none, and why one cannot
 /// be added), then every push mirror with the four behaviours that surprise people.
 pub(crate) fn render_status(
     term: &Term,
+    reach: support::Reach<'_>,
     slug: &RepoSlug,
     repo: &Repository,
     mirrors: &[PushMirror],
@@ -446,12 +468,13 @@ pub(crate) fn render_status(
         let _ = writeln!(
             o,
             "  Forgejo can only make a repository a pull mirror when it is created:\n  \
-             `fjo repo create <name> --mirror-from <url>`."
+             `{}`.",
+            reach.command("repo create NAME --mirror-from URL")
         );
     }
     let _ = writeln!(o);
     if mirrors.is_empty() {
-        let _ = writeln!(o, "push mirrors none  (`fjo mirror add <address>`)");
+        let _ = writeln!(o, "push mirrors none  (`{}`)", reach.in_repo("mirror add ADDRESS", slug));
         return o;
     }
     let _ = writeln!(o, "push mirrors  {} (force push)", mirrors.len());
@@ -550,10 +573,15 @@ fn explain(e: Error) -> Error {
     }
 }
 
-fn explain_named(e: Error, remote: &str) -> Error {
-    match &*e.kind {
-        ErrorKind::ResourceNotFound { .. } => e.with_hint(format!(
-            "no push mirror named {remote:?}. Use the generated name from the REMOTE column of `fjo mirror list`."
+fn explain_named(e: Error, slug: &RepoSlug, remote: &str) -> Error {
+    match e.not_found() {
+        Some(NotFound::Object) => e.with_hint(format!(
+            "no push mirror named {remote:?}. Use the generated name from the REMOTE column of `{}`.",
+            forgejo_core::error::render::command(
+                "mirror list",
+                crate::session::instance().as_deref(),
+                Some(slug)
+            )
         )),
         _ => explain(e),
     }
@@ -805,8 +833,13 @@ mod tests {
     #[test]
     fn the_status_view_explains_that_a_pull_mirror_cannot_be_added_later() {
         let repo = Repository::default();
-        let out =
-            render_status(&testing::term(), &RepoSlug::new("them", "proj"), &repo, &mirrors());
+        let out = render_status(
+            &testing::term(),
+            support::Reach::of(&GlobalOpts::default()),
+            &RepoSlug::new("them", "proj"),
+            &repo,
+            &mirrors(),
+        );
         assert!(out.contains("--mirror-from"), "{out}");
         insta::assert_snapshot!("mirror_status_human", out);
     }
@@ -871,6 +904,7 @@ mod tests {
                 org: None,
                 server_message: None,
             })),
+            &RepoSlug::new("them", "proj"),
             "origin",
         );
         assert_eq!(e.exit_code(), 5);

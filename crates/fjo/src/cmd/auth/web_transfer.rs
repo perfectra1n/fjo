@@ -29,7 +29,7 @@ use forgejo_core::web::{WebCredential, session};
 
 use crate::cmd::auth::common::{Setup, warn};
 use crate::cmd::auth::web_password;
-use crate::cmd::support::usage;
+use crate::cmd::support::{self, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Chosen;
 
@@ -48,7 +48,7 @@ pub struct ImportArgs {
 }
 
 pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
-    require_web(args.web, "export")?;
+    require_web(globals, args.web, "export")?;
     let mut setup = Setup::load()?;
     let (Chosen { host: key, env_secrets_for }, login) = resolve(&mut setup, globals)?;
 
@@ -75,33 +75,36 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
     }
 
     // stderr, so stdout stays a clean pipe.
-    crate::cmd::support::warn(&format!(
+    support::warn(&format!(
         "warning: this is a full-account credential for {} on {}, valid until {}. It cannot be \
          scoped like a token; prefer a dedicated account for CI.",
         cred.user,
         key,
         cred.remember_expires_at.strftime("%Y-%m-%d")
     ));
-    crate::cmd::support::Emit::plain(globals).line(&cred.to_export_json()?)
+    support::Emit::plain(globals).line(&cred.to_export_json()?)
 }
 
 pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
-    require_web(args.web, "import")?;
+    require_web(globals, args.web, "import")?;
     let mut setup = Setup::load()?;
     let (Chosen { host: key, .. }, _) = resolve(&mut setup, globals)?;
     let url = setup.hosts.get(&key).map(|e| e.url.clone()).ok_or_else(|| {
         Error::new(ErrorKind::UnknownHost { given: key.to_string(), known: setup.hosts.known() })
     })?;
 
-    let raw = crate::cmd::support::interact::piped_stdin(
-        "pipe the session document in: `fjo auth export --web | fjo auth import --web` on the \
-         same machine, or from a file with `< session.json`",
-    )?;
+    let reach = support::Reach::of(globals);
+    let export = reach.without_sudo("auth export --web");
+    let import = reach.without_sudo("auth import --web");
+    let raw = crate::cmd::support::interact::piped_stdin(&format!(
+        "pipe the session document in: `{export} | {import}` on the same machine, or from a file \
+         with `< session.json`"
+    ))?;
     let cred = WebCredential::parse(raw.trim()).ok_or_else(|| {
-        usage(
-            "that does not look like a session document. Produce one with \
-             `fjo auth export --web` on a machine that is signed in.",
-        )
+        usage(format!(
+            "that does not look like a session document. Produce one with `{export}` on a machine \
+             that is signed in."
+        ))
     })?;
 
     // Verify before storing, the same contract login and import share: filing away a credential
@@ -120,13 +123,14 @@ pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
 
 /// `--web` is required rather than defaulted, so that a future second kind cannot silently
 /// change what a bare `fjo auth export` means in someone's script.
-fn require_web(web: bool, verb: &str) -> Result<()> {
+fn require_web(globals: &GlobalOpts, web: bool, verb: &str) -> Result<()> {
     if web {
         return Ok(());
     }
     Err(usage(format!(
-        "say what to {verb}: `fjo auth {verb} --web`. API tokens are not transferable this way; \
-         use a scoped token in FJO_TOKEN for CI instead."
+        "say what to {verb}: `{}`. API tokens are not transferable this way; use a scoped token \
+         in FJO_TOKEN for CI instead.",
+        support::Reach::of(globals).without_sudo(&format!("auth {verb}")).flag("--web")
     )))
 }
 

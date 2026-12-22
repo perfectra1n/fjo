@@ -198,15 +198,16 @@ pub async fn run(
 
 /// The repository to rename and its new name, read from the positionals before the runtime
 /// exists, so a bad name costs no credential lookup.
-pub fn rename_target(args: &RenameArgs) -> Result<(Option<RepoArg>, String)> {
+pub fn rename_target(globals: &GlobalOpts, args: &RenameArgs) -> Result<(Option<RepoArg>, String)> {
     let (repo, name) = match &args.second {
         Some(new_name) => (Some(args.first.clone()), new_name.clone()),
         None => (None, args.first.clone()),
     };
     if name.contains('/') {
         return Err(usage(format!(
-            "repository name {:?} cannot contain '/'. To change owners, use `fjo transfer`.",
-            forgejo_core::http::redact::typed(&name)
+            "repository name {:?} cannot contain '/'. To change owners, use `{}`.",
+            forgejo_core::http::redact::typed(&name),
+            support::Reach::of(globals).typed("transfer start").operand("NEW-OWNER")
         )));
     }
     // Parsed here rather than by clap: which positional names the repository depends on how many
@@ -441,11 +442,11 @@ mod tests {
     #[test]
     fn a_new_name_with_a_slash_is_refused_with_the_right_advice() {
         let args = RenameArgs { first: "other/thing".to_owned(), second: None };
-        let e = rename_target(&args).unwrap_err();
+        let e = rename_target(&GlobalOpts::default(), &args).unwrap_err();
         assert!(e.to_string().contains("fjo transfer"), "{e}");
         assert_eq!(e.exit_code(), 2);
         let args = RenameArgs { first: "https://me:s3cret@h/o/r".to_owned(), second: None };
-        let e = rename_target(&args).unwrap_err();
+        let e = rename_target(&GlobalOpts::default(), &args).unwrap_err();
         assert!(!e.to_string().contains("s3cret"), "{e}");
     }
 }

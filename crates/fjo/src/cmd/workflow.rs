@@ -41,6 +41,7 @@ use std::path::Path;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
+use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, ErrorKind, NotFound, Resource, Result};
 use forgejo_core::http::{Method, redact};
 use forgejo_core::types::{CommitSha, RepoSlug};
@@ -164,7 +165,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     };
     support::in_runtime(globals, emit, async |rt, emit| {
-        let api = Api::new(rt.client().clone());
+        let api = support::api(rt);
         match &args.command {
             Cmd::List(a) => list(rt, emit, globals, &api, a).await,
             Cmd::View(a) => view(rt, emit, globals, &api, a).await,
@@ -348,7 +349,9 @@ async fn dispatch(
         && let Ok(source) = read_source(api, &slug, &e.path, Some(&git_ref)).await
     {
         let parsed = yaml::parse(&source);
-        check_inputs(rt.term(), &parsed, &inputs, &filename)?;
+        let list =
+            support::Reach::of(globals).in_repo("workflow list", &slug).flag("--dispatchable");
+        check_inputs(rt.term(), &parsed, &inputs, &filename, &list)?;
     }
 
     let body = forgejo_model::DispatchWorkflowOption {
@@ -443,17 +446,19 @@ fn scalar(key: &str, value: &Value) -> Result<String> {
 /// with a less specific message or start a run that immediately does the wrong thing. An
 /// *unknown* input is only a warning, because [`yaml`] is a shallow scanner and being wrong here
 /// must not block a dispatch that would have worked.
+///
+/// `list` is the command that shows which workflows can be started.
 fn check_inputs(
     term: &Term,
     parsed: &yaml::Parsed,
     given: &BTreeMap<String, String>,
     filename: &str,
+    list: &Command,
 ) -> Result<()> {
     let Some(declared) = &parsed.dispatch else {
         return Err(support::usage(format!(
             "{filename} declares no workflow_dispatch trigger, so it cannot be started from the \
-             API; add `on: workflow_dispatch:` to the file, or run `fjo workflow list \
-             --dispatchable` to see which workflows can"
+             API; add `on: workflow_dispatch:` to the file, or run `{list}` to see which workflows can"
         )));
     };
     if declared.is_empty() {
@@ -868,6 +873,10 @@ mod tests {
     use forgejo_core::http::transport::Canned;
     use forgejo_core::http::{Auth, Client, FakeTransport, RetryPolicy};
     use std::sync::Arc;
+
+    fn dispatchable() -> Command {
+        Command::new("workflow list").flag("--dispatchable")
+    }
 
     fn api_for(fake: Arc<dyn forgejo_core::http::Transport>) -> Api {
         Api::new(
@@ -1347,7 +1356,8 @@ mod tests {
     #[test]
     fn a_workflow_without_dispatch_is_refused_before_the_request() {
         let parsed = yaml::parse("on: push\njobs:\n  a:\n    runs-on: docker\n");
-        let e = check_inputs(&Term::piped(), &parsed, &BTreeMap::new(), "ci.yml").unwrap_err();
+        let e = check_inputs(&Term::piped(), &parsed, &BTreeMap::new(), "ci.yml", &dispatchable())
+            .unwrap_err();
         assert!(e.to_string().contains("workflow_dispatch"), "{e}");
     }
 
@@ -1358,19 +1368,20 @@ mod tests {
         let parsed = yaml::parse(
             "on:\n  workflow_dispatch:\n    inputs:\n      environment:\n        required: true\n        type: choice\n        options:\n          - staging\n",
         );
-        let e = check_inputs(&Term::piped(), &parsed, &BTreeMap::new(), "ci.yml").unwrap_err();
+        let e = check_inputs(&Term::piped(), &parsed, &BTreeMap::new(), "ci.yml", &dispatchable())
+            .unwrap_err();
         assert!(e.to_string().contains("-f environment="), "{e}");
         assert!(e.to_string().contains("staging"), "{e}");
 
         let mut given = BTreeMap::new();
         given.insert("environment".to_owned(), "staging".to_owned());
-        assert!(check_inputs(&Term::piped(), &parsed, &given, "ci.yml").is_ok());
+        assert!(check_inputs(&Term::piped(), &parsed, &given, "ci.yml", &dispatchable()).is_ok());
         // An input the file does not declare is a warning, not a refusal: the scanner is
         // shallow, and being wrong here must not block a dispatch that would have worked.
         let mut odd = BTreeMap::new();
         odd.insert("environment".to_owned(), "staging".to_owned());
         odd.insert("typo".to_owned(), "1".to_owned());
-        assert!(check_inputs(&Term::piped(), &parsed, &odd, "ci.yml").is_ok());
+        assert!(check_inputs(&Term::piped(), &parsed, &odd, "ci.yml", &dispatchable()).is_ok());
     }
 
     /// Bug this prevents: `check_inputs` reporting only the *first* missing required input, so a
@@ -1381,7 +1392,8 @@ mod tests {
         let parsed = yaml::parse(
             "on:\n  workflow_dispatch:\n    inputs:\n      environment:\n        required: true\n        type: choice\n        options:\n          - staging\n      version:\n        required: true\n      notes:\n        required: false\n",
         );
-        let e = check_inputs(&Term::piped(), &parsed, &BTreeMap::new(), "ci.yml").unwrap_err();
+        let e = check_inputs(&Term::piped(), &parsed, &BTreeMap::new(), "ci.yml", &dispatchable())
+            .unwrap_err();
         assert_eq!(e.exit_code(), 2);
         let text = e.to_string();
         assert!(text.contains("-f environment="), "{text}");
@@ -1393,7 +1405,8 @@ mod tests {
         // Give one of the two and only the other is still asked for.
         let mut given = BTreeMap::new();
         given.insert("environment".to_owned(), "staging".to_owned());
-        let e = check_inputs(&Term::piped(), &parsed, &given, "ci.yml").unwrap_err();
+        let e =
+            check_inputs(&Term::piped(), &parsed, &given, "ci.yml", &dispatchable()).unwrap_err();
         assert!(e.to_string().contains("-f version="), "{e}");
         assert!(!e.to_string().contains("-f environment="), "{e}");
     }

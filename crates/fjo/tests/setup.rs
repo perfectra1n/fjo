@@ -852,6 +852,34 @@ fn config_reads_a_hand_written_section_for_a_host_that_is_not_saved() {
     assert_eq!(text.matches("browser").count(), 1, "{text}");
 }
 
+/// Bug this prevents: `config --host http://NAME` reading and writing the settings of the https
+/// instance saved under the same name, and a hand-written section for the http address applying
+/// to it.
+#[test]
+fn config_host_keeps_the_schemes_of_one_name_apart() {
+    let dir = tmp();
+    with_saved_hosts(dir.path(), &[("h.example", "https://h.example")], None);
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[hosts.\"http://h.example\"]\npager = \"more\"\neditor = \"ed\"\n",
+    )
+    .unwrap();
+    let get =
+        |key: &str, host: &str| stdout_of(dir.path(), &["config", "get", key, "--host", host]);
+    assert_eq!(get("pager", "h.example"), "");
+    let set = |host: &str| {
+        cmd(dir.path()).args(["config", "set", "pager", "cat", "--host", host]).assert()
+    };
+    set("http://h.example").code(2).stderr(predicates::str::contains(
+        "http://h.example is not how fjo reaches h.example, which it knows as https://h.example",
+    ));
+    set("https://h.example").success();
+    assert_eq!(get("pager", "h.example"), "cat");
+    assert_eq!(get("editor", "https://h.example"), "");
+    let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    assert!(text.contains("pager = \"more\""), "{text}");
+}
+
 /// Bug this prevents: `active` written under another spelling of a saved host compared as
 /// written, so `auth status` marked no host active and logging it out left `active` naming a
 /// host that is gone.

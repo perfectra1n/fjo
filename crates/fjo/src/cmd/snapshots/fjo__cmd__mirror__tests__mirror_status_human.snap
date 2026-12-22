@@ -6,7 +6,7 @@ them/proj
 
 pull mirror  none
   Forgejo can only make a repository a pull mirror when it is created:
-  `fjo repo create <name> --mirror-from <url>`.
+  `fjo repo create NAME --mirror-from URL`.
 
 push mirrors  2 (force push)
 

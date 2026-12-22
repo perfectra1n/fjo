@@ -122,7 +122,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             in_runtime(globals, emit, async |rt, _| archive::run_delete(rt, globals, a).await)
         }
         Cmd::Rename(a) => {
-            let target = edit::rename_target(a)?;
+            let target = edit::rename_target(globals, a)?;
             in_runtime(globals, emit, async |rt, out| {
                 edit::run_rename(rt, globals, target, out).await
             })

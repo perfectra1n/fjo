@@ -146,7 +146,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     };
     support::in_runtime(globals, emit, async |rt, emit| {
-        let api = Api::new(rt.client().clone());
+        let api = support::api(rt);
         match &args.command {
             Cmd::Repos(a) => repos(emit, globals, &api, a).await,
             Cmd::Issues(a) => issues(emit, globals, &api, a, false).await,

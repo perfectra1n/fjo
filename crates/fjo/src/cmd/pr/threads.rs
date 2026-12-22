@@ -162,8 +162,8 @@ pub struct ReplyArgs {
 
 /// The one comment `pr reply` answers, and the pull request named with it, read from the flags
 /// before the runtime exists.
-pub(crate) fn reply_target(args: &ReplyArgs) -> Result<Named> {
-    let named = targets(args.pr.as_deref(), args.to.as_slice(), "--to")?;
+pub(crate) fn reply_target(globals: &GlobalOpts, args: &ReplyArgs) -> Result<Named> {
+    let named = targets(globals, args.pr.as_deref(), args.to.as_slice(), "--to")?;
     if named.refs.len() != 1 {
         return Err(support::usage("a reply answers one comment; pass --to once"));
     }
@@ -493,7 +493,12 @@ pub(crate) struct Named {
 /// `?token=…` in the query takes the `#issuecomment-` anchor after it along with the value. Read
 /// before the command connects anywhere, so a malformed comment is a usage error whatever the
 /// configuration.
-pub(crate) fn targets(positional: Option<&str>, flagged: &[String], flag: &str) -> Result<Named> {
+pub(crate) fn targets(
+    globals: &GlobalOpts,
+    positional: Option<&str>,
+    flagged: &[String],
+    flag: &str,
+) -> Result<Named> {
     let mut refs = flagged.iter().map(|c| CommentRef::parse(c)).collect::<Result<Vec<_>>>()?;
     let mut selector = positional.map(str::parse::<PrSelector>).transpose()?;
     if let Some(raw) = positional.filter(|p| written_as_url(p) && p.contains("#issuecomment-")) {
@@ -502,8 +507,13 @@ pub(crate) fn targets(positional: Option<&str>, flagged: &[String], flag: &str) 
         refs.insert(0, named);
     }
     if refs.is_empty() {
+        let list = support::Reach::of(globals).typed("pr threads");
+        let list = match &selector {
+            Some(pr) => list.operand(pr.as_str()),
+            None => list,
+        };
         return Err(support::usage(format!(
-            "name the comment with {flag}, or pass a comment URL; `fjo pr threads` lists the ids"
+            "name the comment with {flag}, or pass a comment URL; `{list}` lists the ids"
         )));
     }
     Ok(Named { selector, refs })
@@ -825,8 +835,8 @@ mod tests {
         flagged: &[String],
         flag: &str,
     ) -> Result<(Option<PrSelector>, Vec<CommentRef>)> {
-        let checked =
-            targets(positional, flagged, flag)?.on(&Instance::alone("h").expect("a host"))?;
+        let checked = targets(&GlobalOpts::default(), positional, flagged, flag)?
+            .on(&Instance::alone("h").expect("a host"))?;
         Ok((checked.selector, checked.refs))
     }
 
@@ -850,8 +860,9 @@ mod tests {
     /// command of a different tool.
     #[test]
     fn the_missing_comment_hint_names_the_running_tool() {
-        let hint = targets(Some("42"), &[], "--to").unwrap_err().to_string();
-        assert!(hint.contains("`fjo pr threads`"), "{hint}");
+        let hint =
+            targets(&GlobalOpts::default(), Some("42"), &[], "--to").unwrap_err().to_string();
+        assert!(hint.contains("`fjo pr threads 42`"), "{hint}");
         assert!(!hint.contains("gea pr threads"), "{hint}");
     }
 

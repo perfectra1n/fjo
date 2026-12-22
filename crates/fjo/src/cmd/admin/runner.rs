@@ -24,17 +24,17 @@ pub const OP_RUNNER: &str = "getAdminRunners";
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
     /// List every runner on this instance, whatever it is scoped to
-    List(List),
+    List(ListArgs),
 
     /// Remove a runner's registration, so it can no longer pick up jobs
     ///
     /// This does not stop the runner process; it revokes its registration. A running job is not
     /// interrupted, but nothing new is handed to it.
-    Delete(Delete),
+    Delete(DeleteArgs),
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct List {
+pub struct ListArgs {
     /// Only runners owned directly by the instance, not those scoped to an org, user or repository
     #[arg(long)]
     pub instance_only: bool,
@@ -45,7 +45,7 @@ pub struct List {
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Delete {
+pub struct DeleteArgs {
     /// The runner's numeric id, as shown by `fjo admin runner list`
     #[arg(value_name = "RUNNER-ID")]
     pub id: String,
@@ -172,7 +172,7 @@ mod tests {
         ));
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
-        let args = List { instance_only: false, status: None };
+        let args = ListArgs { instance_only: false, status: None };
         let buf = crate::output::capture::Buffer::default();
         {
             let mut emit = testing::emit_into(
@@ -202,7 +202,7 @@ mod tests {
         ));
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
-        let args = List { instance_only: true, status: None };
+        let args = ListArgs { instance_only: true, status: None };
         let buf = crate::output::capture::Buffer::default();
         {
             let mut emit = testing::emit_into(
@@ -244,7 +244,7 @@ mod tests {
         ));
         let api = testing::api(fake.clone());
         async fn listed(api: &Api, globals: GlobalOpts, status: Option<&str>) -> Vec<String> {
-            let args = List { instance_only: false, status: status.map(Into::into) };
+            let args = ListArgs { instance_only: false, status: status.map(Into::into) };
             let buf = crate::output::capture::Buffer::default();
             let mut emit = testing::emit_into(
                 &globals,
@@ -272,7 +272,7 @@ mod tests {
         ));
         let api = testing::api(fake);
         let globals = GlobalOpts::default();
-        let args = List { instance_only: false, status: Some("OFFLINE".into()) };
+        let args = ListArgs { instance_only: false, status: Some("OFFLINE".into()) };
         let buf = crate::output::capture::Buffer::default();
         {
             let mut emit = testing::emit_into(

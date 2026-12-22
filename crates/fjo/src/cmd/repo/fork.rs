@@ -15,6 +15,8 @@
 //! prefer `upstream` over `origin`, but writing it down means the answer does not change if
 //! somebody later adds a third remote.
 
+use std::borrow::Cow;
+
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
 use forgejo_core::context::git::{CloneSpec, FetchSpec};
@@ -145,11 +147,11 @@ pub(crate) async fn fork(api: &Api, args: &Args, source: &RepoSlug) -> Result<(R
         Ok(repo) => Ok((repo, false)),
         Err(e) if matches!(e.kind(), ErrorKind::Conflict { .. }) => {
             let owner = match &args.org {
-                Some(org) => org.clone(),
-                None => crate::args::user::me(api).await?,
+                Some(org) => Cow::Borrowed(org.as_str()),
+                None => Cow::Owned(crate::args::user::me(api).await?),
             };
-            let name = args.fork_name.clone().unwrap_or_else(|| source.name.clone());
-            let existing = api.repo().get(&owner, &name).await.map_err(|_| e)?;
+            let name = args.fork_name.as_deref().unwrap_or(&source.name);
+            let existing = api.repo().get(&owner, name).await.map_err(|_| e)?;
             Ok((existing, true))
         }
         Err(e) => Err(e),

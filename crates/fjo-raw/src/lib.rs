@@ -28,10 +28,13 @@
 // `--document-private-items`. Module docs here deliberately link to the private helpers they
 // describe — that is the useful thing to link to when explaining how a module works — and those
 // links resolve under that flag. Suppressing the lint keeps the links navigable rather than
-// demoting sixteen of them to inert code spans. The published crates (forgejo-core, -model,
+// demoting them to inert code spans. The published crates (forgejo-core, -model,
 // -client) do NOT carry this allow: docs.rs renders no private items, so there a link to one is
 // genuinely broken for the only audience that sees it.
-#![allow(rustdoc::private_intra_doc_links)]
+#![allow(
+    rustdoc::private_intra_doc_links,
+    reason = "contributors read this crate's docs with --document-private-items, where links to private helpers resolve"
+)]
 #![forbid(unsafe_code)]
 
 pub mod bind;

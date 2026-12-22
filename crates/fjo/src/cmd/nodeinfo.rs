@@ -383,11 +383,17 @@ fn explain(e: Error) -> Error {
         );
     }
     match &*e.kind {
-        ErrorKind::NotAuthenticated { .. } | ErrorKind::TokenRejected { .. } => e.with_hint(
-            "this instance requires a credential even for its public metadata, which means \
-             REQUIRE_SIGNIN_VIEW is on. Run `fjo auth login` first, or pass a token in \
-             $FORGEJO_TOKEN.",
-        ),
+        ErrorKind::NotAuthenticated { .. } | ErrorKind::TokenRejected { .. } => {
+            e.with_hint(format!(
+                "this instance requires a credential even for its public metadata, which means \
+             REQUIRE_SIGNIN_VIEW is on. Run `{}` first, or pass a token in $FORGEJO_TOKEN.",
+                forgejo_core::error::render::command(
+                    "auth login",
+                    crate::session::instance().as_deref(),
+                    None
+                )
+            ))
+        }
         _ => e,
     }
 }

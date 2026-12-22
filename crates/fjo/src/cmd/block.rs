@@ -63,29 +63,29 @@ pub struct Args {
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
     /// List blocked accounts, resolving each id to a login
-    List(Scope),
+    List(ScopeArgs),
     /// Block an account
-    Add(Who),
+    Add(WhoArgs),
     /// Unblock an account
-    Remove(Who),
+    Remove(WhoArgs),
 }
 
 /// Whose blocklist: yours, or an organization's.
 #[derive(Debug, Clone, ClapArgs)]
-pub struct Scope {
+pub struct ScopeArgs {
     /// Act on this organization's blocklist instead of your own account's
     #[arg(long, value_name = "NAME", value_parser = crate::args::account_name)]
     pub org: Option<String>,
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Who {
+pub struct WhoArgs {
     /// The account to block or unblock
     #[arg(value_name = "USER")]
     pub user: UserArg,
 
     #[command(flatten)]
-    pub scope: Scope,
+    pub scope: ScopeArgs,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {

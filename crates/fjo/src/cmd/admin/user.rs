@@ -76,28 +76,28 @@ const EDIT_KEYS: &[&str] = &[
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
     /// List the accounts on this instance
-    List(List),
+    List(ListArgs),
 
     /// Create an account, and optionally make it a site administrator
     ///
     /// The account can sign in immediately. Its password must be changed at first web
     /// sign-in unless --no-must-change-password is set.
-    Create(Create),
+    Create(CreateArgs),
 
     /// Change an account, touching only the settings you name
     ///
     /// Unspecified settings are unchanged.
-    Edit(Edit),
+    Edit(EditArgs),
 
     /// Remove an account from this instance
     ///
     /// Forgejo refuses by default if the account still owns repositories or packages. --purge
     /// deletes those too, and there is no undo.
-    Delete(Delete),
+    Delete(DeleteArgs),
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct List {
+pub struct ListArgs {
     /// Only accounts whose external authentication name matches
     #[arg(long, value_name = "NAME")]
     pub login_name: Option<String>,
@@ -116,7 +116,7 @@ pub struct List {
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Create {
+pub struct CreateArgs {
     /// The account name people will type
     #[arg(value_name = "USERNAME", value_parser = crate::args::account_name)]
     pub username: String,
@@ -167,7 +167,7 @@ pub struct Create {
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Edit {
+pub struct EditArgs {
     #[arg(value_name = "USERNAME")]
     pub username: UserArg,
 
@@ -237,7 +237,7 @@ pub struct Edit {
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Delete {
+pub struct DeleteArgs {
     #[arg(value_name = "USERNAME")]
     pub username: UserArg,
 
@@ -269,7 +269,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
     }
 }
 
-async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit, args: &List) -> Result<()> {
+async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit, args: &ListArgs) -> Result<()> {
     let mut q = forgejo_client::query::AdminSearchUsersQuery::default();
     if let Some(n) = &args.login_name {
         q = q.with_login_name(n);
@@ -311,7 +311,7 @@ async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit, args: &List) -> 
 /// here rather than making the operator run two commands is the whole point of the porcelain
 /// layer, and the ordering is the safe one: an account that exists but was not promoted is easy to
 /// fix, while the reverse is not expressible.
-async fn create(api: &Api, emit: &mut Emit, args: &Create) -> Result<()> {
+async fn create(api: &Api, emit: &mut Emit, args: &CreateArgs) -> Result<()> {
     let password = match &args.password {
         Some(p) => p.clone(),
         None => prompt_password(emit)?,
@@ -346,7 +346,7 @@ async fn create(api: &Api, emit: &mut Emit, args: &Create) -> Result<()> {
     emit.one(&user, |t| detail(t, &user))
 }
 
-async fn edit(api: &Api, emit: &mut Emit, args: &Edit) -> Result<()> {
+async fn edit(api: &Api, emit: &mut Emit, args: &EditArgs) -> Result<()> {
     let patch = patch_from(args);
     if patch.is_empty() {
         return Err(support::usage(format!(
@@ -361,7 +361,7 @@ async fn edit(api: &Api, emit: &mut Emit, args: &Edit) -> Result<()> {
     emit.one(&user, |t| detail(t, &user))
 }
 
-async fn delete(api: &Api, emit: &mut Emit, args: &Delete) -> Result<()> {
+async fn delete(api: &Api, emit: &mut Emit, args: &DeleteArgs) -> Result<()> {
     let username = args.username.resolve(api).await?;
     let what = if args.purge {
         format!("delete {username} and everything it owns — there is no undo")
@@ -379,7 +379,7 @@ async fn delete(api: &Api, emit: &mut Emit, args: &Delete) -> Result<()> {
 // ------------------------------------------------------------------------------- the PATCH
 
 /// Only the keys the operator named. See the module comment for why this is not the typed option.
-fn patch_from(args: &Edit) -> Map<String, Value> {
+fn patch_from(args: &EditArgs) -> Map<String, Value> {
     let mut p = Map::new();
     let mut set_bool = |key: &str, on: bool, off: bool| {
         if on {
@@ -480,8 +480,8 @@ mod tests {
     use forgejo_core::http::transport::Canned;
     use std::sync::Arc;
 
-    fn blank_edit(username: &str) -> Edit {
-        Edit {
+    fn blank_edit(username: &str) -> EditArgs {
+        EditArgs {
             username: username.parse::<UserArg>().unwrap(),
             admin: false,
             no_admin: false,
@@ -662,7 +662,7 @@ mod tests {
             Canned::json(200, r#"{"login":"ada","is_admin":true}"#),
         ));
         let api = testing::api(fake.clone());
-        let args = Create {
+        let args = CreateArgs {
             username: "ada".into(),
             email: "ada@example.invalid".into(),
             password: Some("hunter2hunter2".into()),

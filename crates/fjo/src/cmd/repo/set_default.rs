@@ -1,7 +1,7 @@
 //! `fjo repo set-default` — write down which remote is *the* repository.
 //!
 //! Repository resolution scores remote names (`upstream` 3, `forgejo`/`codeberg` 2, `origin` 1) and
-//! a tie at the top is [`ErrorKind::AmbiguousRemote`], which names the candidates and stops. This
+//! a tie at the top is [`ErrorKind::AmbiguousRemote`](forgejo_core::ErrorKind::AmbiguousRemote), which names the candidates and stops. This
 //! command is the answer to that error, and to its opposite: a checkout where the *highest*-scoring
 //! remote is not the one you mean.
 //!
@@ -109,7 +109,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             let slug = arg.complete(rt.host(), &api, DefaultOwner::Me).await?;
             record(rt, &candidates, &slug)
         }
-        None => pick(rt, &candidates),
+        None => pick(rt, globals, &candidates),
     }
 }
 
@@ -213,11 +213,12 @@ pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) ->
 /// on every command. `NONE` is a real answer, the resolver honours it by stopping rather than
 /// falling through to scoring, and its error then says "you opted out for this remote" instead of
 /// re-listing the same candidates.
-fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
+fn pick(rt: &Runtime, globals: &GlobalOpts, candidates: &[Candidate]) -> Result<()> {
+    let name_it = support::Reach::of(globals).command("repo set-default").operand("OWNER/NAME");
     if !support::can_prompt(rt) {
         return Err(usage(format!(
             "fjo cannot show a picker ({}); name the repository \
-             (`fjo repo set-default owner/name`), or use --view / --unset",
+             (`{name_it}`), or use --view / --unset",
             support::interact::why_not_asked_rt(rt)
         )));
     }
@@ -248,7 +249,7 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
     }
     match candidates[chosen].slug() {
         Some(slug) => record(rt, candidates, slug),
-        None => Err(no_repository(&candidates[chosen], rt.host())),
+        None => Err(no_repository(&candidates[chosen], rt.host(), &name_it)),
     }
 }
 
@@ -264,7 +265,7 @@ fn no_remote_there(
             RemoteOn::This(_) | RemoteOn::Unsaid(_) => None,
         })
         .collect();
-    let each = forgejo_core::error::render::command("<command>", Some(host.as_str()), Some(slug));
+    let each = forgejo_core::error::render::command("COMMAND", Some(host.as_str()), Some(slug));
     usage(format!(
         "no remote of this checkout is on {host} ({}), so {slug} there cannot be its default; add \
          a remote for it, or name it with each command, as in `{each}`",
@@ -272,10 +273,13 @@ fn no_remote_there(
     ))
 }
 
-fn no_repository(chosen: &Candidate, host: &forgejo_core::config::HostKey) -> Error {
+fn no_repository(
+    chosen: &Candidate,
+    host: &forgejo_core::config::HostKey,
+    name_it: &forgejo_core::error::render::Command,
+) -> Error {
     usage(format!(
-        "remote {} ({}) does not identify a repository on {host}. Run `fjo repo set-default \
-         owner/name`.",
+        "remote {} ({}) does not identify a repository on {host}. Run `{name_it}`.",
         chosen.remote,
         redact::typed(&chosen.url)
     ))
@@ -301,7 +305,8 @@ mod tests {
         let url = "https://me:12\"s3cret@git.example.org/weird".to_owned();
         let chosen = Candidate { url, ..candidate("origin", None) };
         let host = forgejo_core::config::HostKey::parse("git.example.org").unwrap();
-        for said in [chosen.label(), no_repository(&chosen, &host).to_string()] {
+        let name_it = forgejo_core::error::render::Command::new("repo set-default");
+        for said in [chosen.label(), no_repository(&chosen, &host, &name_it).to_string()] {
             assert!(said.contains("@git.example.org/weird") && !said.contains("s3cret"), "{said}");
         }
     }

@@ -459,6 +459,80 @@ mod tests {
         );
     }
 
+    /// Commands that mean the same whatever `--host`, `-R`, `--login` or `--sudo` this one was
+    /// given: they send nothing, or are only a shape to fill in.
+    const SAME_EVERYWHERE: &[&str] = &[
+        "alias ",
+        "completion ",
+        "config ",
+        "help",
+        "man",
+        "raw search",
+        "schema",
+        "upgrade",
+        // The command itself, or its help: `fjo {}`, `fjo {name} --help`.
+        "{",
+    ];
+
+    /// Commands named rather than suggested, each with why nothing more could be said there.
+    const NAMED: &[(&str, &str)] = &[
+        // Answered while the command line is being read, before its flags are known.
+        ("args/duration.rs", "times delete"),
+        ("args/duration.rs", "times reset"),
+        ("cmd/admin/adopt.rs", "admin adopt list"),
+        ("cli.rs", "-R myorg/myrepo pr list"),
+        ("cli.rs", "repo set-default"),
+        ("raw.rs", "raw {group} {leaf}"),
+        // The shape of the command that was typed, to be typed again.
+        ("web.rs", "web {one} owner/repo/projects/3"),
+        ("web.rs", "web METHOD PATH"),
+        ("api/mod.rs", "api"),
+        ("api/mod.rs", "raw GROUP OP {flag}"),
+        ("cmd/schema.rs", "raw issue list-issues --json"),
+        // What a command reads or offers, not one to run.
+        ("cmd/ci/mod.rs", "ci status --json"),
+        ("cmd/project/parse.rs", "project"),
+        ("cmd/repo/set_default.rs", "pr view"),
+        ("cmd/repo/set_default.rs", "ci"),
+    ];
+
+    /// Bug this prevents: a message that says `run \`fjo secret list\`` after
+    /// `fjo --host staging secret …`, which pasted acts on the default instance. A command a
+    /// message tells the reader to run is built by [`Reach`] (or by the resolved repository,
+    /// `RepoContext::command`), which adds what this one was given; written out in a string it
+    /// cannot be.
+    #[test]
+    fn a_suggested_command_is_built_not_written_out() {
+        let mut named: Vec<bool> = NAMED.iter().map(|_| false).collect();
+        let mut offenders = Vec::new();
+        for line in testing::shipping_source().iter().filter(|line| !line.fixed) {
+            for said in line.text.split("`fjo ").skip(1) {
+                let said = said.split('`').next().unwrap_or_default().trim_end_matches('\\').trim();
+                let known = NAMED.iter().position(|(file, words)| {
+                    *file == line.file
+                        && said
+                            .strip_prefix(words)
+                            .is_some_and(|r| r.is_empty() || r.starts_with(' '))
+                });
+                if let Some(at) = known {
+                    named[at] = true;
+                } else if !SAME_EVERYWHERE.iter().any(|words| said.starts_with(words))
+                    && !said.ends_with("--help")
+                    && !said.contains("--host ")
+                {
+                    offenders.push(format!("{}:{}: `fjo {said}`", line.file, line.number));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "build these with support::Reach, so they reach the same instance as the same user:\n{}",
+            offenders.join("\n")
+        );
+        let stale: Vec<_> = NAMED.iter().zip(named).filter(|(_, seen)| !seen).collect();
+        assert!(stale.is_empty(), "no longer said; remove from NAMED: {stale:?}");
+    }
+
     #[test]
     fn stdin_is_read_whole_as_text_or_bytes() {
         assert_eq!(read_stdin("--body-file -", &mut &b"a\nb\n"[..]).unwrap(), "a\nb\n");

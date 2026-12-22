@@ -88,18 +88,25 @@ Shows token locations, never token values. Use `fjo auth token` to print a token
 /// process. Eight covers every realistic `hosts.toml` in one wave without behaving like a scanner.
 const HOSTS_AT_ONCE: usize = 8;
 
+/// `fjo auth <words>` for the account a stanza describes: `status` lists every saved instance, so
+/// a command without `--host` and `--login` would act on whichever one is active.
+fn command(row: &Row, words: &str) -> render::Command {
+    let cmd = render::Command::new(&format!("auth {words}")).with_host(&row.host.to_string());
+    if row.login.is_empty() { cmd } else { cmd.flag_value("--login", &row.login) }
+}
+
 /// How an OAuth session's remaining life reads in the human output.
 ///
 /// `status` reports; it does not renew. An expired session showing as expired is the correct
 /// answer to "is my login working?", and a diagnostic that silently mutates the thing it is
 /// describing is a worse tool than one that does not.
-fn session_line(expires_at: &str) -> String {
+fn session_line(expires_at: &str, renew: &render::Command) -> String {
     let Ok(at) = expires_at.parse::<jiff::Timestamp>() else {
         return format!("access token expires {expires_at}");
     };
     let secs = at.duration_since(jiff::Timestamp::now()).as_secs();
     if secs <= 0 {
-        return "expired; run `fjo auth login --web` to renew it".to_owned();
+        return format!("expired; run `{renew}` to renew it");
     }
     // Forgejo issues hour-long access tokens by default, but the lifetime is an instance
     // setting, and "expires in 38018984 minutes" is not a sentence anybody should read.
@@ -522,14 +529,15 @@ fn write_human(rows: &[Row], term: &Term, out: &mut dyn Write) -> std::io::Resul
             // identically, and only one of them is a fact the reader can act on.
             None => writeln!(
                 out,
-                "  - Web session: none (run `fjo auth login --with-password` for fjo project)"
+                "  - Web session: none (run `{}` for fjo project)",
+                command(row, "login --with-password")
             )?,
         }
         // Never the token. `fjo auth token` is the way to get the value, and this line says so
         // rather than leaving a reader to look for a flag that does not exist.
-        writeln!(out, "  - Token: hidden; use `fjo auth token` to print it")?;
+        writeln!(out, "  - Token: hidden; use `{}` to print it", command(row, "token"))?;
         if let Some(at) = &row.expires_at {
-            writeln!(out, "  - OAuth session: {}", session_line(at))?;
+            writeln!(out, "  - OAuth session: {}", session_line(at, &command(row, "login --web")))?;
         }
         if row.kind == Some("oauth2") {
             // Not "unknown": Forgejo does not implement OAuth2 scopes at all, so an OAuth token
@@ -543,7 +551,8 @@ fn write_human(rows: &[Row], term: &Term, out: &mut dyn Write) -> std::io::Resul
             writeln!(
                 out,
                 "  - Token scopes: unknown (Forgejo does not report them; record them with \
-                 `fjo auth login --scopes`)"
+                 `{}`)",
+                command(row, "login --scopes SCOPES")
             )?;
         } else {
             writeln!(out, "  - Token scopes: {}", row.scopes.join(", "))?;
@@ -600,8 +609,10 @@ mod tests {
     /// A lapsed session must say so rather than report a negative countdown.
     #[test]
     fn an_expired_session_says_how_to_renew_it() {
-        assert!(session_line("2000-01-01T00:00:00Z").contains("fjo auth login --web"));
-        assert!(session_line("not a timestamp").contains("not a timestamp"));
+        let renew = command(&row(true), "login --web");
+        let expired = session_line("2000-01-01T00:00:00Z", &renew);
+        assert!(expired.contains("`fjo auth login --web --host git.example.org"), "{expired}");
+        assert!(session_line("not a timestamp", &renew).contains("not a timestamp"));
     }
 
     /// Bug this prevents: "expires in 38018984 minutes". Forgejo's access tokens are hour-long
@@ -609,7 +620,7 @@ mod tests {
     #[test]
     fn a_long_lived_session_is_not_reported_in_minutes() {
         let far = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 400)).to_string();
-        let line = session_line(&far);
+        let line = session_line(&far, &command(&row(true), "login --web"));
         assert!(line.contains("days"), "{line}");
         assert!(!line.contains("minutes"), "{line}");
     }

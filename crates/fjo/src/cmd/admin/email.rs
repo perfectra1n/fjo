@@ -23,11 +23,11 @@ pub enum Cmd {
     /// Find which account owns an email address
     ///
     /// Without QUERY, lists all email addresses on the server.
-    Search(Search),
+    Search(SearchArgs),
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Search {
+pub struct SearchArgs {
     /// Part of an email address, or a whole one
     #[arg(value_name = "QUERY")]
     pub query: Option<String>,
@@ -118,10 +118,10 @@ mod tests {
                 &crate::output::Term::piped(),
                 &buf,
             );
-            run(&api, &globals, &mut emit, &Cmd::Search(Search { query: Some("ada".into()) }))
+            run(&api, &globals, &mut emit, &Cmd::Search(SearchArgs { query: Some("ada".into()) }))
                 .await
                 .unwrap();
-            run(&api, &globals, &mut emit, &Cmd::Search(Search { query: None })).await.unwrap();
+            run(&api, &globals, &mut emit, &Cmd::Search(SearchArgs { query: None })).await.unwrap();
         }
         let searched = testing::calls(&fake, "GET", "/api/v1/admin/emails/search");
         let listed = testing::calls(&fake, "GET", "/api/v1/admin/emails");
@@ -144,7 +144,7 @@ mod tests {
                 &crate::output::Term::tty(80),
                 &buf,
             );
-            run(&api, &globals, &mut emit, &Cmd::Search(Search { query: Some("ada".into()) }))
+            run(&api, &globals, &mut emit, &Cmd::Search(SearchArgs { query: Some("ada".into()) }))
                 .await
                 .unwrap();
         }

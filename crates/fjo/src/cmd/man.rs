@@ -33,7 +33,7 @@ Print a man page as roff, or write all of them to a directory.
   fjo man --dir ~/.local/share/man/man1
 
 Pages are named after the command: fjo.1, fjo-pr.1, fjo-pr-create.1.
-Layer-2 operations (fjo raw) are not included; `fjo raw <group> --help` covers them.";
+Layer-2 operations (fjo raw) are not included; `fjo raw GROUP --help` covers them.";
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     support::no_document(globals, "a man page is roff, not a JSON document")?;
