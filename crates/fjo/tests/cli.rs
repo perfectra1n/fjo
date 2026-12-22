@@ -737,6 +737,7 @@ const TYPED_LEAVES: &[&[&str]] = &[
     &["quota", "status"],
     &["release", "delete"],
     &["release", "delete-asset"],
+    &["release", "upload"],
     &["repo", "archive"],
     &["repo", "clone"],
     &["repo", "create"],

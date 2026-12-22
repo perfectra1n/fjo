@@ -226,7 +226,9 @@ pub struct UploadArgs {
     #[arg(value_name = "FILE", required = true)]
     pub assets: Vec<PathBuf>,
 
-    /// Replace an asset of the same name instead of failing
+    /// Replace an asset of the same name instead of failing. The new file is uploaded as
+    /// `fjo-replacing-NAME` first, and an asset already called that, which an interrupted
+    /// replacement leaves, is deleted as well
     #[arg(long)]
     pub clobber: bool,
 
