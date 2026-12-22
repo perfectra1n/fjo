@@ -23,7 +23,7 @@ use forgejo_core::types::ids::{IssueId, IssueIndex, ProjectId};
 pub use parse::{Board, Card, Column, ProjectRef, parse_board, parse_index, parse_issue_id};
 
 use crate::args::{ColorEdit, StateFilter, YesArg};
-use crate::cmd::support::{self, Emit, FieldTable, Prepared, Window};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown, Window};
 use crate::global::GlobalOpts;
 use crate::output::project::{FieldKind, FieldSpec};
 use crate::runtime::Runtime;
@@ -368,7 +368,7 @@ async fn cmd_list(
 ) -> Result<()> {
     let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
     let boards = Window::whole(globals).of_whole(ops::list(rt, &scope, a.state).await?);
-    let shown = boards.counted("boards");
+    let shown = Shown::truncated("boards").total(boards.total).window(boards.window);
     let boards = boards.items;
     emit.list(&boards, shown, |table| {
         table.headers(["TITLE", "STATE", "ID"]);
@@ -608,5 +608,27 @@ mod tests {
             keys.sort_unstable();
             assert_eq!(names, keys);
         }
+    }
+
+    /// Bug this prevents: an empty `project list` printing nothing where `secret list` and the
+    /// rest print their header, so the two look like different answers.
+    #[test]
+    fn an_empty_list_on_a_terminal_still_shows_its_header() {
+        use forgejo_core::http::transport::Canned;
+
+        use crate::cmd::support::testing as t;
+
+        let page = Canned::html(200, r#"<ul class="project list"></ul>"#);
+        let fake = t::on(t::transport(), "GET", "/o/r/projects", page);
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/actions/secrets", t::one_page("[]"));
+        let fake = std::sync::Arc::new(fake);
+        let on_terminal = |argv: &[&str]| {
+            crate::runtime::testing::draw_for(crate::output::Term::tty(80));
+            let (result, printed) = t::run_captured(argv, fake.clone(), t::checkout);
+            result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            printed
+        };
+        assert_eq!(on_terminal(&["project", "list"]), "TITLE  STATE  ID\n");
+        assert_eq!(on_terminal(&["secret", "list"]), "NAME  UPDATED\n");
     }
 }
