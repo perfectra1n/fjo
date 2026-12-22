@@ -37,6 +37,7 @@
 pub(crate) mod yaml;
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
@@ -317,7 +318,7 @@ async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunArgs)
     let entry = match resolve_file(api, &slug, &args.file, Some(&git_ref)).await {
         Ok(entry) => Some(entry),
         // A path that is not the file Forgejo runs under that name would start the other one.
-        Err(e) if e.is_not_found() && args.file.contains('/') => return Err(e),
+        Err(e) if !same_without_looking(&args.file, &e) => return Err(e),
         // Unreadable, or missing: the server decides.
         Err(_) => None,
     };
@@ -709,6 +710,16 @@ fn as_named(given: &str) -> &str {
     given.trim_start_matches("./")
 }
 
+/// Whether the id of a workflow that `e` kept from being looked up is still that file's and no
+/// other's. A name is its own id. A path may be another file's of the same name, which only the
+/// listing says, unless it is in the first directory Forgejo reads: then nothing goes before it,
+/// and only its not being there counts.
+fn same_without_looking(given: &str, e: &Error) -> bool {
+    let given = as_named(given);
+    let in_the_first = || Path::new(given).starts_with(WORKFLOW_DIRS[0]);
+    !given.contains('/') || (in_the_first() && !e.is_not_found())
+}
+
 /// Refuse a `--workflow` that names no file: not at `sha`, the commit the runs were looked up
 /// for, and not on the default branch, whose files run for `pull_request_target`. A commit with
 /// no run of a workflow that is not there says nothing about the commit.
@@ -924,6 +935,41 @@ mod tests {
                 fake.calls().into_iter().filter(|c| c.method == *"POST").map(|c| c.path).collect();
             assert_eq!(posted, sent.map(post).into_iter().collect::<Vec<_>>(), "{given}");
             assert_eq!(result.is_ok(), sent.is_some(), "{given}: {result:?}");
+        }
+    }
+
+    /// Bug this prevents: `workflow run .github/workflows/ci.yml` starting the `ci.yml` in
+    /// `.forgejo/workflows` when a directory answers 403 or 500, as if the path had been checked.
+    #[test]
+    fn dispatch_starts_no_path_it_could_not_check() {
+        use crate::cmd::support::testing;
+
+        let post = "/api/v1/repos/o/r/actions/workflows/ci.yml/dispatches";
+        for status in [403, 500] {
+            for (given, starts) in [
+                ("ci.yml", true),
+                (".forgejo/workflows/ci.yml", true),
+                (".github/workflows/ci.yml", false),
+                ("nightly/ci.yml", false),
+            ] {
+                let fake = FakeTransport::new()
+                    .fallback(Canned::json(404, "{}"))
+                    .on(testing::method("GET"), FORGEJO, Canned::json(status, "{}"))
+                    .on(
+                        testing::method("POST"),
+                        post,
+                        Canned::json(201, r#"{"id":12,"run_number":3,"jobs":["build"]}"#),
+                    );
+                let fake = Arc::new(fake);
+                let argv = ["workflow", "run", given, "--ref", "main", "--no-retry"];
+                let result = testing::run_argv(&argv, fake.clone(), testing::checkout);
+                assert_eq!(
+                    testing::calls(&fake, "POST", post).len(),
+                    usize::from(starts),
+                    "{given}"
+                );
+                assert_eq!(result.is_ok(), starts, "{status} {given}: {result:?}");
+            }
         }
     }
 
