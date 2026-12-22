@@ -766,6 +766,7 @@ mod tests {
                     ("GET repos/o/r/pulls/5", 200, PR),
                     ("GET repos/o/r/pulls", 200, "[]"),
                     ("PATCH repos/o/r/pulls/5", 201, PR),
+                    ("GET repos/o/r/branches/fix%2Fa", 200, r#"{"name":"fix/a"}"#),
                     ("DELETE repos/o/r/branches/fix%2Fa", 404, NO),
                 ],
             ),

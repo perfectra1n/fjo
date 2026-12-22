@@ -74,7 +74,11 @@ impl Forge {
     fn answer(&mut self, call: &RecordedCall) -> Canned {
         let web = !call.path.starts_with("/api/");
         if self.refuses() {
-            return if web { Canned::html(400, "<p>no</p>") } else { Canned::json(403, NO) };
+            // Forgejo refuses to delete a branch by a rule that no other command gets round, so
+            // what stops this one is a failure.
+            let branch = call.method.as_str() == "DELETE" && call.path.contains("/branches/");
+            let status = if branch { 500 } else { 403 };
+            return if web { Canned::html(400, "<p>no</p>") } else { Canned::json(status, NO) };
         }
         let method = call.method.to_string();
         let body = call.body_str();

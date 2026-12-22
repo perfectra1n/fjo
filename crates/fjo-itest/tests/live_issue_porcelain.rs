@@ -442,6 +442,58 @@ fn closing_a_pull_request_keeps_a_branch_that_is_still_in_use() {
     assert!(!there("bottom"));
 }
 
+/// Forgejo closes a pull request into a fork whose branch, in the repository forked from, is
+/// deleted, and refuses to delete a protected branch.
+#[test]
+fn closing_a_pull_request_keeps_a_branch_that_a_fork_waits_for() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr close"], hits: ["listForks", "createFork"]);
+    let repo = TestRepo::create_initialized(inst, "forked");
+    let slug = repo.slug();
+    let scratch = Scratch::new("forked");
+    repo.clone_to(scratch.path());
+    commit_and_push(scratch.path(), "feature", "a.txt", "a\n", "add a");
+    commit_and_push(scratch.path(), "ruled", "b.txt", "b\n", "add b");
+    let (first, second) = (seed_pull(&repo, "feature", "main"), seed_pull(&repo, "ruled", "main"));
+    let there = |branch: &str| repo.api("GET", &format!("branches/{branch}"), None).0 == 200;
+
+    let org = format!("{}-forks", repo.name);
+    let made = |path: &str, body: Value| {
+        let (code, said) = inst.api("POST", path, Some(&body.to_string()));
+        assert!((200..300).contains(&code), "{path}: HTTP {code}: {said}");
+        serde_json::from_str::<Value>(&said).expect("JSON")
+    };
+    made("orgs", json!({"username": org}));
+    let fork = made(&format!("repos/{slug}/forks"), json!({"organization": org}));
+    let fork = fork["full_name"].as_str().expect("a name").to_owned();
+    let into = json!({"title": "T", "head": format!("{}:feature", repo.owner), "base": "main"});
+    let waiting = made(&format!("repos/{fork}/pulls"), into)["number"].to_string();
+    let state = || {
+        let (_, said) = inst.api("GET", &format!("repos/{fork}/pulls/{waiting}"), None);
+        serde_json::from_str::<Value>(&said).expect("JSON")["state"].clone()
+    };
+
+    let kept = inst.fjo(["pr", "close", &first, "-d", "-R", &slug]);
+    kept.assert_ok("pr close -d of a branch a fork waits for");
+    kept.assert_says(&format!("would close {fork}#{waiting}"));
+    assert!(there("feature") && state() == "open");
+
+    sent(&repo, "POST", "branch_protections", &json!({"rule_name": "ruled"}));
+    let kept = inst.fjo(["pr", "close", &second, "-d", "-R", &slug]);
+    kept.assert_ok("pr close -d of a protected branch");
+    kept.assert_says("is protected");
+    assert!(there("ruled"));
+
+    // What the check is for.
+    let (code, said) = repo.api("DELETE", "branches/feature", None);
+    assert_eq!(code, 204, "{said}");
+    let closed =
+        eventually(std::time::Duration::from_secs(30), || (state() == "closed").then_some(()));
+    assert!(closed.is_some(), "deleting the branch closes the pull request in the fork");
+    inst.api("DELETE", &format!("repos/{fork}"), None);
+    inst.api("DELETE", &format!("orgs/{org}"), None);
+}
+
 /// Forgejo cuts a page first and leaves out what may not be seen after, and sends what is left of
 /// the page as the total. Only a request without a page has the whole timeline.
 #[test]
