@@ -2,14 +2,16 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Edit a pull request: its text, base branch, labels, assignees, milestone, due date,
-dependencies or project board.
+Edit a pull request: its text, base branch, labels, assignees, reviewers, milestone,
+due date, dependencies or project board.
 
-Use --add-label/--remove-label and --add-assignee/--remove-assignee to change sets.
+Use --add-label/--remove-label, --add-assignee/--remove-assignee and
+--add-reviewer/--remove-reviewer to change sets: whoever is there already stays.
 Use --title for titles; -t is reserved for output templates.
 
   fjo pr edit --title 'Teach the parser about tabs'
   fjo pr edit 42 --add-label bug --remove-label needs-triage
+  fjo pr edit 42 --add-reviewer alice --add-reviewer acme/core
   fjo pr edit 42 -B main
   fjo pr edit 42 --deadline 2026-12-31 --add-blocked-by 41
   fjo pr edit 42 -e
@@ -49,6 +51,13 @@ Options:
       --remove-assignee <USER>
           Remove an assignee. Repeatable; `@me` is you
 
+      --add-reviewer <USER|ORG/TEAM>
+          Request a review from a user or a team of the repository's organization. Repeatable; `@me`
+          is you
+
+      --remove-reviewer <USER|ORG/TEAM>
+          Withdraw the review request of a user or a team. Repeatable; `@me` is you
+
   -m, --milestone <TITLE>
           Milestone, by title. An empty value clears it
 
@@ -75,6 +84,13 @@ Options:
 
       --remove-project
           Take it off its project board
+
+      --maintainer-edit
+          Let who may write to the base repository push to the head branch. Only the author of the
+          pull request can
+
+      --no-maintainer-edit
+          Let them push to it no longer
 
   -h, --help
           Print help (see a summary with '-h')

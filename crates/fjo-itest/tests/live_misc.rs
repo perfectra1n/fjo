@@ -1475,6 +1475,19 @@ fn the_instance_level_federation_documents_answer_and_the_actor_scoped_ones_dema
         "a federating instance advertises activitypub in its protocols: {node}"
     );
 
+    // `fjo nodeinfo` reads the same document, so it needs this instance too.
+    cover!(porcelain: ["nodeinfo"], hits: ["getNodeInfo", "getGeneralAPISettings"]);
+    let version = node["software"]["version"].as_str().expect("a version");
+    let limits = inst.fjo(["raw", "settings", "get-general-api-settings"]).json();
+    let shown = inst.fjo(["nodeinfo"]);
+    shown.assert_ok("fjo nodeinfo");
+    let fields: Vec<&str> = shown.stdout.trim_end().split('\t').collect();
+    assert_eq!(fields[..2], ["forgejo", version], "{fields:?}");
+    assert_eq!(fields.last(), Some(&&*limits["max_response_items"].to_string()), "{fields:?}");
+    let json = inst.fjo(["nodeinfo", "--json", "software"]);
+    json.assert_ok("fjo nodeinfo --json");
+    assert_eq!(json.json()["software"], node["software"]);
+
     let actor = inst.fjo(["raw", "activitypub", "instance-actor"]);
     actor.assert_ok("fjo raw activitypub instance-actor");
     let actor = actor.json();

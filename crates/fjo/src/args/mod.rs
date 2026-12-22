@@ -14,7 +14,9 @@ pub mod bytes;
 pub mod color;
 pub mod dotenv;
 pub mod duration;
+pub mod glob;
 pub mod local_rev;
+pub mod match_head;
 pub mod merge_style;
 pub mod open_enum;
 pub mod principal;
@@ -39,7 +41,9 @@ pub use bytes::ByteLimit;
 pub use color::ColorEdit;
 pub use dotenv::{DotEnv, parse_dotenv};
 pub use duration::MirrorInterval;
+pub use glob::PathGlob;
 pub use local_rev::LocalRev;
+pub use match_head::MatchHead;
 pub use merge_style::MergeStyleUnit;
 pub use open_enum::{OpenEnumParser, known_enum, open_enum};
 pub use principal::{Principal, TeamRef};
@@ -59,7 +63,7 @@ pub use switch::Switch;
 pub use team_unit::{TeamUnit, UnitGrant, UnitLevel};
 pub use url::{CloneUrl, CredentialRisk, credential_risks};
 pub use user::{UserArg, resolve_users};
-pub use vocab::{HookContentType, LockReason, PackageType, RepoSort, UserSort};
+pub use vocab::{HookContentType, LockReason, PackageType, PrSort, RepoSort, UserSort};
 pub use when::{CalendarDay, Deadline, DueDay, EndBound, TimeBound, check_window};
 pub use yes::YesArg;
 
@@ -197,6 +201,8 @@ mod tests {
             ("fjo admin user create username", "names an account that does not exist yet"),
         ];
         let user_arg = std::any::TypeId::of::<super::UserArg>();
+        // A user in the same type, or a team.
+        let principal = std::any::TypeId::of::<super::Principal>();
         let mut offenders = Vec::new();
         for (path, arg) in built_arguments() {
             if path.starts_with("fjo raw")
@@ -212,7 +218,8 @@ mod tests {
                     .into_iter()
                     .flatten()
                     .any(|v| USER_VALUES.contains(&v.as_str()));
-            if !user_valued || arg.get_value_parser().type_id() == user_arg {
+            let parsed = arg.get_value_parser().type_id();
+            if !user_valued || parsed == user_arg || parsed == principal {
                 continue;
             }
             let at = format!("{path} {id}");

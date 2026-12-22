@@ -2,7 +2,17 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-List pull requests
+List pull requests (open by default).
+
+-s merged lists merged pull requests; -s closed lists closed, unmerged requests.
+Piped output is tab-separated. Use -L or --limit to cap the result count.
+
+  fjo pr list
+  fjo pr list -s merged -L 10
+  fjo pr list -A @me --json number,title
+  fjo pr list -B main -l bug
+  fjo pr list -m v1.2 --draft --sort oldest
+  fjo pr list --local
 
 Usage: fjo pr list [OPTIONS]
 
@@ -26,10 +36,27 @@ Options:
           Only pull requests opened by this user; `@me` is you
 
   -l, --label <NAME>
-          Only pull requests carrying this label. Repeatable
+          Only pull requests carrying this label. Repeatable: all of them
 
   -S, --search <TEXT>
           Only pull requests whose title or body contains this text
+
+  -m, --milestone <TITLE>
+          Only pull requests in this milestone: its title, or its id
+
+  -d, --draft
+          Only drafts
+
+      --no-assignee
+          Only pull requests nobody is assigned to
+
+      --sort <ORDER>
+          Order: oldest, recentupdate, recentclose, leastupdate, mostcomment, leastcomment or
+          priority (default: newest first)
+
+      --local
+          This clone's branches instead, each with its pull request and checks. All of them, unless
+          --limit or --page is given
 
   -w, --web
           Open the pull request list in a browser

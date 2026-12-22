@@ -40,7 +40,7 @@
 
 use crate::error::{Result, usage};
 
-use super::spec::PushSpec;
+use super::spec::{PushSpec, Refspec};
 
 /// The ref an AGit push targets: `refs/for/<base>/<topic>`.
 ///
@@ -98,8 +98,6 @@ impl AgitRef {
 pub struct AgitPush {
     pub remote: String,
     pub target: AgitRef,
-    /// What to push. `HEAD` unless a caller has a reason.
-    pub src: String,
     pub title: String,
     pub body: String,
     /// Required when the history was amended or rebased — an AGit update is a push like any
@@ -112,7 +110,6 @@ impl AgitPush {
         Self {
             remote: remote.into(),
             target,
-            src: "HEAD".to_owned(),
             title: String::new(),
             body: String::new(),
             force: false,
@@ -137,14 +134,9 @@ impl AgitPush {
         self
     }
 
-    #[must_use]
-    pub fn from_src(mut self, src: impl Into<String>) -> Self {
-        self.src = src.into();
-        self
-    }
-
+    /// What is checked out, to the target.
     pub fn refspec(&self) -> String {
-        self.target.refspec(&self.src)
+        self.target.refspec("HEAD")
     }
 
     /// The push this becomes.
@@ -154,7 +146,9 @@ impl AgitPush {
     /// than sent as `title=`, which would set the pull request's title to the empty string
     /// instead of letting the server fall back to the commit subject.
     pub fn to_push_spec(&self) -> PushSpec {
-        let mut spec = PushSpec::new(&self.remote).with_refspec(self.refspec()).forced(self.force);
+        let mut spec = PushSpec::new(&self.remote)
+            .with_refspec(Refspec::of(self.refspec()))
+            .forced(self.force);
         if !self.title.trim().is_empty() {
             spec = spec.with_option(format!("title={}", self.title));
         }

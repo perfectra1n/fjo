@@ -1144,6 +1144,12 @@ fn a_line_comment_is_answered_resolved_and_reopened_through_any_comment_in_its_t
     let root = rows[0]["id"].as_i64().expect("a comment id");
     assert_eq!(rows[0]["body"], "this line worries me");
 
+    // The same thread by its review, and none by a review that is not this pull request's.
+    let review = filed[0].0.to_string();
+    assert_eq!(threads(&["--review", &review]), rows);
+    let none = inst.fjo(["pr", "threads", &idx, "-R", &slug, "--review", "999999"]);
+    assert_eq!(none.code, Some(5), "{}", none.stderr);
+
     // Resolving is a web route, so a token alone must fail with the remedy, not a bare status.
     let no_session = inst.fjo(["pr", "resolve", &idx, "--comment", &root.to_string(), "-R", &slug]);
     assert!(!no_session.ok(), "resolving without a web session cannot succeed");
@@ -1203,6 +1209,68 @@ fn a_line_comment_is_answered_resolved_and_reopened_through_any_comment_in_its_t
 
     let unknown = inst.fjo(["pr", "resolve", &idx, "--comment", "999999", "-R", &slug]);
     assert_eq!(unknown.code, Some(5), "an id outside the pull request:\n{}", unknown.stderr);
+}
+
+/// Forgejo records a comment's line as it was in the commit that wrote it, and shows a comment on
+/// several lines under the last. `pr threads` gives the lines of the diff, and a reply lands in
+/// the conversation.
+#[test]
+fn a_comment_on_lines_a_later_commit_moved_is_shown_where_the_diff_has_them() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr threads", "pr reply", "pr review view"], hits: ["repoCreatePullReviewComment"]);
+    let repo = TestRepo::create_initialized(inst, "pr-range");
+    let slug = repo.slug();
+    let send = |method: &str, path: &str, body: serde_json::Value| {
+        let (code, answer) = repo.api(method, path, Some(&body.to_string()));
+        assert!((200..300).contains(&code), "{method} {path}: HTTP {code}: {answer}");
+        serde_json::from_str::<serde_json::Value>(&answer).expect("JSON")
+    };
+    // `a` to `d`, and in a second commit two lines above them.
+    let made = send(
+        "POST",
+        "contents/f.txt",
+        serde_json::json!({"content": "YQpiCmMKZAo=", "new_branch": "topic", "message": "one"}),
+    );
+    send(
+        "PUT",
+        "contents/f.txt",
+        serde_json::json!({"content": "eAp5CmEKYgpjCmQK", "branch": "topic", "message": "two",
+            "sha": made["content"]["sha"]}),
+    );
+    let pr = serde_json::json!({"head": "topic", "base": "main", "title": "t"});
+    let idx = send("POST", "pulls", pr)["number"].to_string();
+    let on_c_and_d = serde_json::json!({"event": "COMMENT", "comments": [
+        {"path": "f.txt", "new_position": 5, "extra_lines_count": 1, "body": "both"}]});
+    let review = send("POST", &format!("pulls/{idx}/reviews"), on_c_and_d)["id"].to_string();
+
+    let threads = |flags: &[&str]| {
+        let argv = ["pr", "threads", &idx, "-R", &slug];
+        let run = inst.fjo(argv.iter().copied().chain(flags.iter().copied()));
+        run.assert_ok("fjo pr threads");
+        run
+    };
+    let rows = threads(&["--json", "id,position"]).json();
+    assert_eq!(rows[0]["position"], 3, "what Forgejo records: {rows}");
+    let shown = threads(&[]).stdout;
+    assert!(shown.starts_with("f.txt:5-6 "), "{shown}");
+    let view = inst.fjo(["pr", "review", "view", &idx, "--review", &review, "-R", &slug]);
+    view.assert_ok("fjo pr review view");
+    assert!(view.stdout.contains("f.txt:5-6"), "{}", view.stdout);
+
+    let root = rows[0]["id"].to_string();
+    inst.fjo(["pr", "reply", &idx, "--to", &root, "-b", "yes", "-R", &slug]).assert_ok("a reply");
+    let shown = threads(&[]).stdout;
+    assert_eq!(shown.matches("unresolved").count(), 1, "one conversation: {shown}");
+    assert!(shown.contains("yes"), "{shown}");
+    let config = Scratch::new("web-range");
+    if inst.sign_in_to_the_web(config.path()) {
+        let config_dir = config.path().to_string_lossy().into_owned();
+        let env = [("FJO_CONFIG_DIR", config_dir.as_str()), ("FJO_CREDENTIAL_STORE", "file")];
+        let files = format!("{slug}/pulls/{idx}/files");
+        let page = inst.fjo_env(&std::env::temp_dir(), &env, ["web", &files]);
+        page.assert_ok("the files page");
+        assert_eq!(page.stdout.matches(r#"class="conversation-holder""#).count(), 1);
+    }
 }
 
 /// Review requests are a set on the pull request, and Forgejo refuses to add anyone who cannot see
@@ -1283,6 +1351,42 @@ fn a_review_request_is_refused_for_somebody_who_cannot_see_the_repository() {
         "withdrawing the request left it in place: {:?}",
         requested_reviewers(&repo, index)
     );
+}
+
+/// `requested_reviewers` keeps whoever gave a verdict, so a second request withdrawn from them
+/// leaves them in it. The list of reviews is what says whether they are asked.
+#[test]
+fn a_review_asked_for_again_can_be_withdrawn_from_someone_who_approved() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr edit", "pr review"], hits: ["repoListPullReviews"]);
+    let repo = TestRepo::create_initialized(inst, "pr-rereq");
+    let scratch = Scratch::new("rereq");
+    let idx = open_pull_request(&repo, scratch.path(), "feature", "f.txt", "again").to_string();
+    let member = collaborator(inst, &repo, "prrereq");
+    let slug = repo.slug();
+    let edit = |flag: &str| inst.fjo(["pr", "edit", &idx, flag, &member.name, "-R", &slug]);
+    let asked = || {
+        let list = inst.fjo(["pr", "review", "list", &idx, "-R", &slug, "--json", "state"]);
+        list.assert_ok("the reviews");
+        list.stdout.matches("REQUEST_REVIEW").count()
+    };
+
+    inst.fjo_as(&member.token, ["pr", "review", &idx, "--approve", "-b", "ok", "-R", &slug])
+        .assert_ok("an approval");
+    edit("--remove-reviewer").assert_ok("there is no request");
+    edit("--add-reviewer").assert_ok("asked again");
+    assert_eq!(asked(), 1);
+    edit("--remove-reviewer").assert_ok("the request is withdrawn, the approval stays");
+    assert_eq!(asked(), 0);
+    assert_eq!(requested_reviewers(&repo, idx.parse().expect("a number")), [member.name]);
+
+    // The author cannot review what they open: nothing is opened.
+    let me = &inst.user;
+    inst.fjo([
+        "pr", "create", "-B", "main", "-H", "feature", "--title", "t", "-b", "", "-r", me, "-R",
+        &slug,
+    ])
+    .assert_code(2, "the author as reviewer");
 }
 
 // ------------------------------------------------------------------- what the pull request touches

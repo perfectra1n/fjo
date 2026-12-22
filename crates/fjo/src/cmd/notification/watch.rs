@@ -28,12 +28,6 @@ use crate::output::Term;
 /// How long a watch whose output is not a terminal runs when `--timeout` is not given.
 const PIPED_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The least time each request of a check is given; see [`request_bound`].
-const MIN_REQUEST_TIME: Duration = Duration::from_secs(30);
-
-/// How far past `--timeout` a check that has started may run before its requests give up.
-const DEADLINE_GRACE: Duration = Duration::from_secs(10);
-
 /// How far back each check looks again. Forgejo stamps a thread before the change is committed, and
 /// to the second, so one can appear with a time that the last check had already read past.
 const OVERLAP: jiff::SignedDuration = jiff::SignedDuration::from_secs(30);
@@ -88,11 +82,7 @@ pub(super) async fn watch(
 ) -> Result<()> {
     let timeout = args.timeout.unwrap_or_else(|| default_timeout(emit));
     let mut ticker = Ticker::start(args.interval, timeout)?;
-    // The transport has no whole-request timeout, so a server that never answers would hang the
-    // watch past any deadline. Each request is bounded instead; one that gives up fails its
-    // check, which the outage rules below then judge.
-    let until = ticker.deadline().and_then(|d| d.checked_add(DEADLINE_GRACE));
-    let _bounded = forgejo_core::http::bound_requests(request_bound(args.interval), until);
+    let _bounded = ticker.bound_requests();
     if !emit.machine() {
         emit.done("Watching notifications; press Ctrl-C to stop");
     }
@@ -234,12 +224,6 @@ fn unfinished(
     })
 }
 
-/// How long each request of a check may take: twice the interval, and at least
-/// [`MIN_REQUEST_TIME`], so a slow instance still answers a watch that polls often.
-fn request_bound(interval: Interval) -> Duration {
-    interval.get().saturating_mul(2).max(MIN_REQUEST_TIME)
-}
-
 /// The same watch, to run again with `timeout`: its instance and repository, filters, first-check
 /// limit, interval and output flags, so what it prints reads as this one's would have.
 ///
@@ -349,6 +333,7 @@ fn watch_line(thread: &NotificationThread, term: &Term) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::cmd::support::poll::{DEADLINE_GRACE, MIN_REQUEST_TIME, request_bound};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -982,8 +967,8 @@ mod tests {
             format!("fjo notification watch -i 5s --timeout {}", Timeout::after(took * 2))
         );
         assert_eq!(buf.text(), "");
-        assert_eq!(request_bound("5".parse().expect("an interval")), MIN_REQUEST_TIME);
-        assert_eq!(request_bound("1m".parse().expect("an interval")), Duration::from_secs(120));
+        assert_eq!(request_bound(Duration::from_secs(5)), MIN_REQUEST_TIME);
+        assert_eq!(request_bound(Duration::from_secs(60)), Duration::from_secs(120));
     }
 
     /// Bug this prevents: the retry layer waiting out a `Retry-After: 120` (or backing off) past

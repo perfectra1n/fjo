@@ -3,6 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use forgejo_core::context::git::{BranchName, not_a_branch};
 use forgejo_core::http::redact;
 
 use super::Refusal;
@@ -14,24 +15,29 @@ use super::Refusal;
 /// `.lock`; `..`, `//`, `@{`, a lone `@`; a component starting with `.`; an ASCII space or
 /// control character, or any of `~ ^ : ? * [ \`. Anything else git accepts is accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct RefName(String);
+pub struct RefName(BranchName);
 
 impl RefName {
     /// The name as typed.
     pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// The name where git takes a branch.
+    pub fn branch(&self) -> &BranchName {
         &self.0
     }
 }
 
 impl AsRef<str> for RefName {
     fn as_ref(&self) -> &str {
-        &self.0
+        self.as_str()
     }
 }
 
 impl fmt::Display for RefName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.as_str())
     }
 }
 
@@ -40,47 +46,12 @@ impl FromStr for RefName {
 
     fn from_str(raw: &str) -> Result<Self, Refusal> {
         super::ref_name(raw)?;
-        match why_not(raw) {
-            None => Ok(Self(raw.to_owned())),
-            Some(why) => Err(Refusal::new(format!(
-                "{:?} is not a valid branch or tag name: {why}",
-                redact::typed(raw)
-            ))),
-        }
+        BranchName::new(raw).map(Self).map_err(|_| {
+            let why = not_a_branch(raw).unwrap_or_default();
+            let typed = redact::typed(raw);
+            Refusal::new(format!("{typed:?} is not a valid branch or tag name: {why}"))
+        })
     }
-}
-
-/// What `git check-ref-format` would object to in `name`, if anything.
-fn why_not(name: &str) -> Option<&'static str> {
-    const FORBIDDEN: &[char] = &['~', '^', ':', '?', '*', '[', '\\'];
-    if name.is_empty() {
-        return Some("it is empty");
-    }
-    if name == "@" {
-        return Some("a lone '@' means HEAD");
-    }
-    if name == "HEAD" {
-        return Some("HEAD names the checked-out commit, so a ref called HEAD is ambiguous");
-    }
-    if name.starts_with('-') {
-        return Some("it starts with '-'");
-    }
-    if name.starts_with('/') || name.ends_with('/') {
-        return Some("it starts or ends with '/'");
-    }
-    if name.ends_with('.') || name.ends_with(".lock") {
-        return Some("it ends with '.' or '.lock'");
-    }
-    if name.contains("..") || name.contains("//") || name.contains("@{") {
-        return Some("it contains '..', '//' or '@{'");
-    }
-    if name.split('/').any(|part| part.starts_with('.') || part.ends_with(".lock")) {
-        return Some("a component starts with '.' or ends with '.lock'");
-    }
-    if name.chars().any(|c| not_in_a_ref(c) || FORBIDDEN.contains(&c)) {
-        return Some("it contains a space, a control character, or one of ~ ^ : ? * [ \\");
-    }
-    None
 }
 
 /// Whether git refuses `c` anywhere in a ref name for being a space or a control character:

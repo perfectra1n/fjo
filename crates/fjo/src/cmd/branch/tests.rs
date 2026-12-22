@@ -234,9 +234,10 @@ fn delete_needs_yes_without_a_terminal() {
     assert!(writes(&fake).is_empty());
 }
 
-/// Bug this prevents: pull requests closed by a deletion nobody said would close them.
+/// Bug this prevents: pull requests closed by a deletion nobody asked to close them. `--yes`, which
+/// a script gives for the deletion, is not asking for that.
 #[test]
-fn delete_names_the_pull_requests_it_closes() {
+fn delete_leaves_a_branch_that_pull_requests_need_unless_told_to_close_them() {
     let pull = |number: u8, head: &str, repo: u8, base: &str| {
         format!(
             r#"{{"number":{number},"head":{{"ref":"{head}","repo_id":{repo}}},"base":{{"ref":"{base}","repo_id":1}}}}"#
@@ -255,19 +256,107 @@ fn delete_names_the_pull_requests_it_closes() {
         t::paged(c, &open)
     });
     let fake = Arc::new(server_from(fake));
-    let argv = ["branch", "delete", "feature"];
-    let err = t::run_captured(&argv, fake.clone(), t::checkout).0.unwrap_err().to_string();
-    assert!(err.contains("closes the open pull requests #5 (from it), #6 (into it)"), "{err}");
-    assert!(!err.contains("#7") && !err.contains("#8"), "{err}");
+    let run = |more: &[&str]| {
+        let argv = [&["branch", "delete", "feature"], more].concat();
+        t::run_both(&argv, &fake, t::checkout)
+    };
+    let e = run(&["--yes"]).result.unwrap_err();
+    assert_eq!(e.exit_code(), 2);
+    let said = e.to_string();
+    assert!(said.contains("the open pull requests #5 (from it), #6 (into it)"), "{said}");
+    assert!(!said.contains("#7") && !said.contains("#8"), "{said}");
+    let hint = e.ctx.hint.clone().unwrap_or_default();
+    assert!(hint.contains("pr edit 6") && hint.contains("--base main"), "{hint}");
+    // Told to, it still asks, and names them.
+    let said = run(&["--close-prs"]).result.unwrap_err().to_string();
+    assert!(said.contains("which closes the open pull requests #5 (from it), #6"), "{said}");
     assert!(writes(&fake).is_empty());
-
-    // Not being able to name them is no reason to keep the branch.
-    let broken = Canned::json(500, r#"{"message":"no"}"#);
-    let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r/pulls", broken);
-    let fake = Arc::new(server_from(fake));
-    let argv = ["branch", "delete", "feature", "--yes"];
-    t::run_captured(&argv, fake.clone(), t::checkout).0.unwrap();
+    let done = run(&["--close-prs", "--yes"]);
+    done.result.unwrap();
+    assert!(done.err.contains("closes the open pull requests #5"), "{}", done.err);
     assert_eq!(writes(&fake).len(), 1);
+}
+
+/// Bug this prevents: pull requests closed that nobody was told of, because the list of them could
+/// not be read. One that the caller may not see at all is no reason to keep the branch for good.
+#[test]
+fn delete_leaves_a_branch_when_it_cannot_tell_what_that_closes() {
+    let run_with = |pulls: bool, broken: &str, status: u16, more: &[&str]| {
+        let fork = format!(
+            r#"{{"full_name":"o/r","default_branch":"main","fork":true,"forks_count":1,
+            "has_pull_requests":{pulls},"parent":{{"full_name":"up/r"}}}}"#
+        );
+        let answer = Canned::json(status, r#"{"message":"no"}"#);
+        let fake = t::on(t::transport(), "GET", broken, answer);
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r", Canned::json(200, fork));
+        let forks = t::one_page(r#"[{"full_name":"al/r"}]"#);
+        let mut fake = t::on(fake, "GET", "/api/v1/repos/o/r/forks", forks);
+        for repo in ["o/r", "up/r", "al/r"] {
+            fake = t::on(fake, "GET", &format!("/api/v1/repos/{repo}/pulls"), t::one_page("[]"));
+        }
+        let fake = Arc::new(server_from(fake));
+        let argv = [&["branch", "delete", "feature", "--yes"], more].concat();
+        let ran = t::run_both(&argv, &fake, t::checkout);
+        (ran.result, ran.err, writes(&fake).len())
+    };
+    let run = |broken: &str, status: u16, more: &[&str]| run_with(true, broken, status, more);
+    let [here, up, fork] = ["o/r", "up/r", "al/r"].map(|r| format!("/api/v1/repos/{r}/pulls"));
+    for broken in [here.as_str(), &up, &fork, "/api/v1/repos/o/r/forks"] {
+        for status in [500, 502] {
+            let (result, _, deleted) = run(broken, status, &[]);
+            let e = result.unwrap_err();
+            let hint = e.ctx.hint.clone().unwrap_or_default();
+            assert!(deleted == 0 && hint.contains("--close-prs deletes it all the same"), "{e:?}");
+            let (result, said, deleted) = run(broken, status, &["--close-prs"]);
+            result.unwrap();
+            assert!(deleted == 1 && said.contains("could not look for"), "{said}");
+        }
+    }
+    // Its own list is always asked for: whoever may see the code alone is told that it is not there.
+    for status in [403, 404] {
+        let (result, _, deleted) = run(&here, status, &[]);
+        let e = result.unwrap_err();
+        let said = format!("{e} {:?}", e.ctx.hint);
+        assert!(deleted == 0 && said.contains("--close-prs deletes it all the same"), "{said}");
+        let (result, _, deleted) = run(&here, status, &["--close-prs"]);
+        result.unwrap();
+        assert_eq!(deleted, 1);
+    }
+    let (result, _, deleted) = run_with(false, &here, 404, &[]);
+    result.unwrap();
+    assert_eq!(deleted, 1, "its pull requests are off");
+    for (closed, what) in [(&up, "the repository this one was forked from"), (&fork, "1 fork")] {
+        for status in [403, 404] {
+            let (result, said, deleted) = run(closed, status, &[]);
+            result.unwrap();
+            assert!(deleted == 1 && said.contains(&format!("in {what};")), "{said}");
+        }
+    }
+}
+
+/// Bug this prevents: the pull request a fork's branch was made for, in the repository it was forked
+/// from, closed without a word.
+#[test]
+fn delete_looks_for_pull_requests_where_the_repository_was_forked_from() {
+    let of = |repo: &str| {
+        format!(
+            r#"{{"number":9,"head":{{"ref":"feature","repo":{{"full_name":"{repo}"}}}},"base":{{"ref":"main"}}}}"#
+        )
+    };
+    for (repo, kept) in [("o/r", true), ("someone/r", false)] {
+        let fork = r#"{"full_name":"o/r","default_branch":"main","fork":true,"parent":{"full_name":"up/r"}}"#;
+        let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r", Canned::json(200, fork));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/pulls", t::one_page("[]"));
+        let there = t::one_page(&format!("[{}]", of(repo)));
+        let fake = Arc::new(server_from(t::on(fake, "GET", "/api/v1/repos/up/r/pulls", there)));
+        let argv = ["branch", "delete", "feature", "--yes"];
+        let result = t::run_captured(&argv, fake.clone(), t::checkout).0;
+        assert_eq!(result.is_err(), kept, "{result:?}");
+        if let Err(e) = result {
+            assert!(e.to_string().contains("up/r#9 (from it)"), "{e}");
+        }
+        assert_eq!(writes(&fake).is_empty(), kept);
+    }
 }
 
 #[test]
@@ -314,6 +403,18 @@ fn create_from_a_name_a_branch_and_a_tag_have_is_refused() {
     let create = |source: &str, fake: &Arc<FakeTransport>| {
         t::run_captured(&["branch", "create", "topic", "-s", source], fake.clone(), t::checkout).0
     };
+    // Nothing is really called `heads/both` or `tags/both`.
+    let server = |tip: &str| {
+        let gone = || Canned::json(404, r#"{"message":"The target couldn't be found."}"#);
+        ["branches", "tags"].into_iter().fold(server(tip), |fake, kind| {
+            Arc::new(t::on(
+                Arc::into_inner(fake).unwrap(),
+                "GET",
+                &format!("/api/v1/repos/o/r/{kind}/heads%2Fboth"),
+                gone(),
+            ))
+        })
+    };
     let fake = server(other);
     let err = create("both", &fake).unwrap_err();
     assert_eq!(err.exit_code(), 2);
@@ -324,6 +425,42 @@ fn create_from_a_name_a_branch_and_a_tag_have_is_refused() {
     create("heads/both", &fake).unwrap();
     // One commit, so nothing hangs on which it is.
     create("both", &server(SHA)).unwrap();
+}
+
+/// Bug this prevents: a script that goes through the branches, one of which is really called
+/// `heads/feature`, and has something made from `feature` instead.
+#[test]
+fn create_from_a_branch_whose_name_starts_with_heads_is_refused_unless_it_is_that_commit() {
+    let other = "0123456789abcdef0123456789abcdef01234567";
+    let gone = || Canned::json(404, r#"{"message":"The target couldn't be found."}"#);
+    let at = "/api/v1/repos/o/r";
+    for (kind, dir) in [("branch", "heads"), ("tag", "tags")] {
+        for (literal, refused) in [(other, true), (SHA, false)] {
+            let found = |what: &str| {
+                let has = what == kind;
+                let id = if what == "tag" { "sha" } else { "id" };
+                let body = format!(r#"{{"name":"heads/feature","commit":{{"{id}":"{literal}"}}}}"#);
+                if has { Canned::json(200, body) } else { gone() }
+            };
+            let commit = Canned::json(200, format!(r#"{{"sha":"{SHA}"}}"#));
+            let fake = t::on(server(), "GET", &format!("{at}/git/commits/heads%2Ffeature"), commit);
+            let fake =
+                t::on(fake, "GET", &format!("{at}/branches/heads%2Ffeature"), found("branch"));
+            let fake =
+                Arc::new(t::on(fake, "GET", &format!("{at}/tags/heads%2Ffeature"), found("tag")));
+            let argv = ["branch", "create", "topic", "-s", "heads/feature"];
+            let result = t::run_captured(&argv, fake.clone(), t::checkout).0;
+            assert_eq!(writes(&fake).is_empty(), refused, "{:?}", writes(&fake));
+            if refused {
+                let err = result.unwrap_err();
+                assert_eq!(err.exit_code(), 2);
+                let says = format!("pass refs/heads/feature or refs/{dir}/heads/feature");
+                assert!(err.to_string().contains(&says), "{err}");
+            } else {
+                result.unwrap();
+            }
+        }
+    }
 }
 
 /// A `--source` nothing has is the ref that is missing, not the branch being made; it is looked
@@ -691,6 +828,28 @@ fn a_rule_an_older_glob_comes_before_is_refused_even_on_request() {
     }
 }
 
+/// Bug this prevents: being told that a rule of its own would be a glob, when there is that rule
+/// already and it is the one that never applies.
+#[test]
+fn a_rule_there_is_that_never_applies_is_said_to() {
+    let own = MAIN_RULE.replace(r#""main""#, r#""release/\\{a\\}""#);
+    let rules = Canned::json(200, format!("[{RELEASE_RULE},{own}]"));
+    let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r/branch_protections", rules);
+    let path = "/api/v1/repos/o/r/branches/release%2F%7Ba%7D";
+    let there = Canned::json(200, ruled_by("release/{a}", "release/*"));
+    let fake = Arc::new(server_from(t::on(fake, "GET", path, there)));
+    for flags in [&["--separate-rule"][..], &["--required-approvals", "2"]] {
+        let argv = [&["branch", "protect", "release/{a}"], flags].concat();
+        let err = t::run_captured(&argv, fake.clone(), t::checkout).0.expect_err("never applies");
+        assert_eq!(err.exit_code(), 2, "{}", rendered(&err));
+        let text = rendered(&err);
+        for says in [r"rule release/\{a\}", "never applies", "release/* comes first", "--pattern"] {
+            assert!(text.contains(says), "{says}: {text}");
+        }
+    }
+    assert!(writes(&fake).is_empty(), "{:?}", writes(&fake));
+}
+
 /// Bug this prevents: "Protected feature" for a rule Forgejo does not apply to `feature`, because
 /// another was made meanwhile or reads differently than `fjo` thought.
 #[test]
@@ -708,6 +867,8 @@ fn a_rule_the_server_does_not_apply_is_partly_done() {
         assert_eq!(err.exit_code(), 1);
         let text = rendered(&err);
         assert!(text.contains("the rule feature was created") && text.contains(why), "{text}");
+        let undo = "fjo branch unprotect feature --host forge.test -R o/r";
+        assert!(text.contains(undo), "{text}");
         assert_eq!(writes(&fake).len(), 1);
     }
 }
@@ -752,6 +913,14 @@ fn duplicate_targets_act_once() {
     let (result, _, fake) = run(&["branch", "protect", "feature", "feature"]);
     result.unwrap();
     assert_eq!(writes(&fake), ["POST /api/v1/repos/o/r/branch_protections"]);
+
+    // Forgejo compares names ignoring case, so this is one rule as well.
+    let there = Canned::json(200, ruled_by("Feature", ""));
+    let fake = t::on(server(), "GET", "/api/v1/repos/o/r/branches/Feature", there);
+    let fake = Arc::new(fake);
+    let argv = ["branch", "protect", "feature", "Feature"];
+    t::run_captured(&argv, fake.clone(), t::checkout).0.unwrap();
+    assert_eq!(writes(&fake).len(), 1, "{:?}", writes(&fake));
 
     let fake = Arc::new(t::on(
         server_with_rule(r#"{"rule_name":"feat\\{a,b\\}"}"#),

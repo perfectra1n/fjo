@@ -2,7 +2,10 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Reopen resolved inline review threads
+Reopen resolved inline review threads.
+
+  fjo pr unresolve --comment 123
+  fjo pr unresolve 42 --comment 123
 
 Usage: fjo pr unresolve [OPTIONS] [PR]
 

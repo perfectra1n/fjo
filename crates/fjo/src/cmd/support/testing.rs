@@ -304,6 +304,25 @@ fn run_raw(words: &[std::ffi::OsString]) -> forgejo_core::Result<()> {
     crate::raw::run(&globals, op, leaf)
 }
 
+/// The branch `name`, which git takes for one.
+pub fn branch(name: &str) -> forgejo_core::context::git::BranchName {
+    forgejo_core::context::git::BranchName::new(name).unwrap()
+}
+
+/// `git <args>` in `dir`, a scratch repository, as a committer of its own; it must succeed.
+/// Returns what it printed, trimmed.
+#[track_caller]
+pub fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = fjo_testenv::git()
+        .current_dir(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
 /// A checkout of `o/r` on branch `feature`, whose `origin` is the seam's instance.
 pub fn checkout() -> forgejo_core::context::git::FakeGit {
     forgejo_core::context::git::FakeGit::repo()

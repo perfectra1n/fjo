@@ -153,7 +153,11 @@ impl BodyOpts {
     /// Only `--editor` can produce a title, and it always may: that is the documented contract of
     /// the flag, and it is why this returns a pair rather than just a body.
     pub fn resolve(&self, rt: &Runtime, template: &str) -> Result<TitleBody> {
-        let holds = Holds::TitleAndBody;
+        self.resolve_as(rt, template, Holds::TitleAndBody)
+    }
+
+    /// [`BodyOpts::resolve`], where the first line is not called a title.
+    pub fn resolve_as(&self, rt: &Runtime, template: &str, holds: Holds) -> Result<TitleBody> {
         Ok(match self.text(rt, template, Ext::Markdown, holds)? {
             Some(Text::Given(body)) => TitleBody { title: None, body: Some(body) },
             Some(Text::Edited(text)) => split_editor_text(&text),

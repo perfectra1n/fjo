@@ -358,10 +358,11 @@ pub async fn by_author(api: &Api, login: &str, found: &[Issue]) -> Result<()> {
     }
 }
 
-/// A 404 of a repository's list, which is also Forgejo's answer to an author nobody has: `e`, or
-/// that there is no such user when that is what it was about.
+/// A 404 of a repository's issue list, or a 400 of its pull request list, which is also Forgejo's
+/// answer to an author nobody has: `e`, or that there is no such user when that is what it was
+/// about.
 pub async fn blame_the_author(api: &Api, e: Error, login: &str) -> Error {
-    if !e.answered_not_found() {
+    if !e.answered_not_found() && e.ctx.status != Some(400) {
         return e;
     }
     match look_up(api, login).await {

@@ -5,7 +5,7 @@ use forgejo_core::error::{CheckSubject, Result};
 
 use super::target;
 use crate::args::RevArg;
-use crate::cmd::status_checks::{self, Checked, Required};
+use crate::cmd::status_checks::{self, Checked};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -40,7 +40,6 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
         slug: &rev.slug,
         sha: &rev.sha,
         subject: CheckSubject::Commit { rev: rev.named(), sha: rev.sha.clone() },
-        required: Required::Nothing,
     };
     status_checks::show(rt, emit, &api, at).await
 }

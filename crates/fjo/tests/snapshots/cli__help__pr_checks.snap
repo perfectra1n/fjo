@@ -2,7 +2,31 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-CI checks (exit code 8 while pending)
+Show CI checks for a pull request.
+
+Exit codes: 0 for passed or no checks, 1 for failed checks, 8 for pending checks. A check the
+protection rule of the base branch requires is pending until it reports, and fails on a
+`warning`, which Forgejo does not merge on.
+
+--required keeps only the checks the base branch requires, a missing one as a pending row. When
+it requires none, that is a pass.
+
+--watch waits until every check has finished, stopping at the first failure, and follows the
+pull request when someone pushes to it. While no check has reported it waits too, since CI
+starts a moment after a push; in a repository without CI, that is until --timeout. It exits 8
+when --timeout comes first, and 1 when the pull request is merged or closed meanwhile.
+
+Checks that pass are for the head there is by then. To merge what you looked at and
+nothing else, name it: with --match-head-commit, a push ends the wait with exit 1.
+current is the head as it is when the wait starts, and --json sha says which it was.
+
+  fjo pr checks
+  fjo pr checks 42
+  fjo pr checks --json state,statuses
+  fjo pr checks --watch --required
+  sha=$(git rev-parse HEAD)
+  fjo pr checks --watch --match-head-commit $sha && fjo pr merge --match-head-commit $sha
+  fjo pr checks; case $? in 0) echo green;; 8) echo waiting;; *) echo red;; esac
 
 Usage: fjo pr checks [OPTIONS] [PR]
 
@@ -13,6 +37,25 @@ Arguments:
 Options:
   -w, --web
           Open the pull request, whose page shows the checks, in a browser
+
+      --required
+          Only the checks the base branch requires, with those not reported yet
+
+      --watch
+          Wait until every check has finished, stopping at the first failure
+
+      --match-head-commit <SHA>
+          Only while this commit is the head: exit 1 when it is not, or no longer (or `current`)
+
+  -i, --interval <SECONDS>
+          Seconds between polls (or 30s, 1m)
+          
+          [default: 5]
+
+      --timeout <DURATION>
+          Stop waiting after this long, and exit 8 (seconds, or 10m, 1h); 0 waits forever
+          
+          [default: 1h]
 
   -h, --help
           Print help (see a summary with '-h')

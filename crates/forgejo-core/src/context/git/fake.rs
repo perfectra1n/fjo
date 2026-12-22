@@ -23,7 +23,7 @@ use std::rc::Rc;
 use crate::error::Result;
 
 use super::spec::{CommitMessage, GitIo, GitOutput};
-use super::{GitCtx, Remote};
+use super::{GitCtx, LocalBranch, Remote};
 
 /// One recorded `git` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,7 +56,6 @@ pub struct FakeGit {
     branch: Option<String>,
     /// What `git rev-parse --show-prefix` prints in a repository.
     prefix: String,
-    remote_heads: BTreeMap<String, String>,
     /// What `git ls-remote <remote> <ref>` advertises, by ref: one id per call, in order, the
     /// last repeated — so a test can stage a ref that moves between two calls.
     advertised: Rc<RefCell<BTreeMap<String, VecDeque<String>>>>,
@@ -67,6 +66,13 @@ pub struct FakeGit {
     status: String,
     log: BTreeMap<String, Vec<CommitMessage>>,
     ff_only_succeeds: bool,
+    branches: RefCell<Vec<LocalBranch>>,
+    /// Untracked or ignored files `checkout` and `merge --ff-only` refuse to overwrite.
+    in_the_way: Vec<String>,
+    /// Untracked files `merge --ff-only` refuses to remove.
+    removed_in_the_way: Vec<String>,
+    /// Branches checked out in other worktrees, for `git worktree list --porcelain`.
+    worktree_branches: Vec<String>,
 
     // ---- what an unrecognised invocation returns
     responses: Rc<RefCell<VecDeque<GitOutput>>>,
@@ -108,7 +114,7 @@ impl FakeGit {
         self.remotes.borrow_mut().push(Remote {
             name: name.to_owned(),
             fetch: Some(url.to_owned()),
-            push: Some(url.to_owned()),
+            push: vec![url.to_owned()],
         });
         self
     }
@@ -117,10 +123,16 @@ impl FakeGit {
     /// `pushurl` produces.
     #[must_use]
     pub fn with_split_remote(self, name: &str, fetch: &str, push: &str) -> Self {
+        self.with_push_urls(name, fetch, &[push])
+    }
+
+    /// Adds a remote with any number of `pushurl`s: git pushes to each.
+    #[must_use]
+    pub fn with_push_urls(self, name: &str, fetch: &str, push: &[&str]) -> Self {
         self.remotes.borrow_mut().push(Remote {
             name: name.to_owned(),
             fetch: Some(fetch.to_owned()),
-            push: Some(push.to_owned()),
+            push: push.iter().map(ToString::to_string).collect(),
         });
         self
     }
@@ -142,12 +154,6 @@ impl FakeGit {
     #[must_use]
     pub fn with_branch(mut self, name: &str) -> Self {
         self.branch = Some(name.to_owned());
-        self
-    }
-
-    #[must_use]
-    pub fn with_remote_head(mut self, remote: &str, branch: &str) -> Self {
-        self.remote_heads.insert(remote.to_owned(), branch.to_owned());
         self
     }
 
@@ -195,6 +201,80 @@ impl FakeGit {
                 .collect(),
         );
         self
+    }
+
+    /// A local branch at `tip`, tracking `remote` if given, for `git for-each-ref refs/heads`.
+    /// `git branch -D` removes it again.
+    #[must_use]
+    pub fn with_local_branch(self, name: &str, tip: &str, remote: Option<&str>) -> Self {
+        match remote {
+            Some(remote) => self.with_tracking_branch(name, tip, remote, name),
+            None => {
+                self.branches.borrow_mut().push(LocalBranch {
+                    name: name.to_owned(),
+                    tip: tip.to_owned(),
+                    remote: None,
+                    upstream: None,
+                });
+                self
+            }
+        }
+    }
+
+    /// A local branch at `tip` that tracks `remote`'s branch `upstream`, under another name.
+    #[must_use]
+    pub fn with_tracking_branch(self, name: &str, tip: &str, remote: &str, upstream: &str) -> Self {
+        self.branches.borrow_mut().push(LocalBranch {
+            name: name.to_owned(),
+            tip: tip.to_owned(),
+            remote: Some(remote.to_owned()),
+            upstream: Some(upstream.to_owned()),
+        });
+        // Where `local_branches` reads the tracking from, as `git branch -u` writes it.
+        self.with_config(&format!("branch.{name}.remote"), remote)
+            .with_config(&format!("branch.{name}.merge"), &format!("refs/heads/{upstream}"))
+    }
+
+    /// Files in the way of the next `checkout` or `merge --ff-only`, which git refuses to
+    /// overwrite (with `--no-overwrite-ignore`, ignored ones too), naming them.
+    #[must_use]
+    pub fn with_in_the_way(mut self, paths: &[&str]) -> Self {
+        self.in_the_way.extend(paths.iter().map(|p| (*p).to_owned()));
+        self
+    }
+
+    /// Untracked files the next `merge --ff-only` or checkout would remove, which git refuses
+    /// to do, naming them (a file deleted from the index but kept on disk, that the target deletes).
+    #[must_use]
+    pub fn with_removed_in_the_way(mut self, paths: &[&str]) -> Self {
+        self.removed_in_the_way.extend(paths.iter().map(|p| (*p).to_owned()));
+        self
+    }
+
+    /// A branch checked out in another worktree of the clone.
+    #[must_use]
+    pub fn with_worktree_branch(mut self, branch: &str) -> Self {
+        self.worktree_branches.push(branch.to_owned());
+        self
+    }
+
+    /// git's refusal over [`FakeGit::with_in_the_way`]'s files and
+    /// [`FakeGit::with_removed_in_the_way`]'s, as `what` says it: each kind under its own line,
+    /// both at once when there are both, as git does.
+    fn refused(&self, what: &str) -> GitOutput {
+        let section = |paths: &[String], does: &str| {
+            if paths.is_empty() {
+                return String::new();
+            }
+            let listed: String = paths.iter().map(|p| format!("\t{p}\n")).collect();
+            format!(
+                "error: The following untracked working tree files would be {does} by \
+                 {what}:\n{listed}Please move or remove them before you {what}.\n"
+            )
+        };
+        let said = section(&self.in_the_way, "overwritten")
+            + &section(&self.removed_in_the_way, "removed");
+        GitOutput::failure(1, format!("{said}Aborting"))
     }
 
     /// Make `git merge --ff-only` refuse, as it does on a diverged branch.
@@ -261,6 +341,16 @@ impl GitCtx for FakeGit {
 
         // The derived reads, recognised by the exact argv their provided method builds.
         match as_str.as_slice() {
+            // A local branch's tip, as `with_local_branch` set it.
+            ["show-ref", "--verify", "--hash", refname] => {
+                let tip = refname.strip_prefix("refs/heads/").and_then(|name| {
+                    self.branches.borrow().iter().find(|b| b.name == name).map(|b| b.tip.clone())
+                });
+                return Ok(match tip {
+                    Some(tip) => GitOutput::success().with_stdout(format!("{tip}\n")),
+                    None => GitOutput::failure(1, format!("fatal: '{refname}' - not a valid ref")),
+                });
+            }
             ["rev-parse", "--verify", "--quiet", rev] => {
                 return Ok(ok_or_no(self.revs.contains(*rev)));
             }
@@ -276,23 +366,84 @@ impl GitCtx for FakeGit {
                 let pair = ((*a).to_owned(), (*b).to_owned());
                 return Ok(ok_or_no(self.ancestors.contains(&pair)));
             }
+            // A git directory no backport worktree has been made in yet.
+            ["worktree", "list", "--porcelain"] => {
+                let main = self
+                    .branch
+                    .iter()
+                    .map(|b| format!("worktree /fake/repo\nbranch refs/heads/{b}\n\n"));
+                let others = self
+                    .worktree_branches
+                    .iter()
+                    .map(|b| format!("worktree /fake/{b}\nbranch refs/heads/{b}\n\n"));
+                return Ok(GitOutput::success().with_stdout(main.chain(others).collect::<String>()));
+            }
+            ["rev-parse", "--show-toplevel"] => {
+                return Ok(GitOutput::success().with_stdout("/fake/repo\n".to_owned()));
+            }
+            ["-C", _, "rev-parse", "--git-common-dir"] => {
+                return Ok(GitOutput::success().with_stdout(".git\n".to_owned()));
+            }
+            // No `sequencer` directory to find: a stopped pick is `with_rev("CHERRY_PICK_HEAD")`.
+            ["rev-parse", "--absolute-git-dir"] | ["-C", _, "rev-parse", "--absolute-git-dir"] => {
+                return Ok(GitOutput::failure(128, "fatal: not a real directory"));
+            }
             ["rev-parse", "--show-prefix"] => {
                 return Ok(match self.git_dir {
                     Some(_) => GitOutput::success().with_stdout(format!("{}\n", self.prefix)),
                     None => GitOutput::failure(128, "fatal: not a git repository"),
                 });
             }
-            ["status", "--porcelain"] => {
+            ["status", "--porcelain", "--untracked-files=normal"] => {
                 return Ok(GitOutput::success().with_stdout(self.status.clone()));
             }
-            ["merge", "--ff-only", _] => {
+            ["status", "--porcelain", "--untracked-files=no"] => {
+                let tracked: Vec<&str> =
+                    self.status.lines().filter(|l| !l.starts_with("??")).collect();
+                return Ok(GitOutput::success().with_stdout(tracked.join("\n")));
+            }
+            // git checks a branch out in one worktree at a time.
+            ["checkout", "--no-overwrite-ignore", rev, "--"]
+                if self.worktree_branches.iter().any(|b| b == rev) =>
+            {
+                return Ok(GitOutput::failure(
+                    128,
+                    format!("fatal: '{rev}' is already used by worktree at '/fake/{rev}'"),
+                ));
+            }
+            ["checkout", "--no-overwrite-ignore", ..]
+                if !self.in_the_way.is_empty() || !self.removed_in_the_way.is_empty() =>
+            {
+                return Ok(self.refused("checkout"));
+            }
+            ["for-each-ref", format, "refs/heads"] if format.starts_with("--format=") => {
+                let lines: Vec<String> = self
+                    .branches
+                    .borrow()
+                    .iter()
+                    .map(|b| format!("{}\0{}", b.name, b.tip))
+                    .collect();
+                return Ok(GitOutput::success().with_stdout(lines.join("\n")));
+            }
+            ["branch", "-D" | "-d", name] => {
+                self.branches.borrow_mut().retain(|b| b.name != *name);
+                return Ok(self
+                    .responses
+                    .borrow_mut()
+                    .pop_front()
+                    .unwrap_or_else(GitOutput::success));
+            }
+            ["merge", "--ff-only", "--no-squash", "--no-autostash", "--no-overwrite-ignore", _] => {
+                if !self.in_the_way.is_empty() || !self.removed_in_the_way.is_empty() {
+                    return Ok(self.refused("merge"));
+                }
                 return Ok(if self.ff_only_succeeds {
                     GitOutput::success()
                 } else {
                     GitOutput::failure(1, "fatal: Not possible to fast-forward, aborting.")
                 });
             }
-            ["log", "--reverse", "--no-merges", pretty, range] => {
+            ["log", "--reverse", "--no-merges", pretty, range, "--"] => {
                 let commits = self.log.get(*range).cloned().unwrap_or_default();
                 let rendered = if *pretty == "--pretty=format:%s" {
                     commits.iter().map(|c| c.subject.clone()).collect::<Vec<_>>().join("\n")
@@ -312,7 +463,7 @@ impl GitCtx for FakeGit {
                 self.remotes.borrow_mut().push(Remote {
                     name: (*name).to_owned(),
                     fetch: Some((*url).to_owned()),
-                    push: Some((*url).to_owned()),
+                    push: vec![(*url).to_owned()],
                 });
                 return Ok(GitOutput::success());
             }
@@ -417,10 +568,6 @@ impl GitCtx for FakeGit {
 
     fn current_branch(&self) -> Result<Option<String>> {
         Ok(self.branch.clone())
-    }
-
-    fn remote_head(&self, remote: &str) -> Result<Option<String>> {
-        Ok(self.remote_heads.get(remote).cloned())
     }
 }
 

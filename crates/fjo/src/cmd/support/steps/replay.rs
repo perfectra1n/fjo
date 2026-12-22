@@ -47,7 +47,7 @@ impl Forge {
             "pull": {"id": 60, "number": 6, "title": "T", "state": "open",
                 "html_url": "https://forge.test/o/r/pulls/6",
                 "milestone": {"id": 4, "title": "1.0"},
-                "head": side("fix/a"), "base": side("main")},
+                "head": side("fix/a"), "base": side("main"), "requested_reviewers": []},
             "branches": ["main", "fix/a"],
             "reviewers": [],
             "resolved": [],
@@ -178,10 +178,16 @@ impl Forge {
             }
             ("POST", ["repos", "o", "r", "pulls", "6", "requested_reviewers"]) => {
                 push(&mut s["reviewers"], sent["reviewers"].clone());
+                for login in sent["reviewers"].as_array().into_iter().flatten() {
+                    push(&mut s["pull"]["requested_reviewers"], json!({"login": login}));
+                }
                 (201, json!([]))
             }
             ("GET", ["repos", "o", "r", "pulls", "6", "reviews"]) => {
-                (200, json!([{"id": 9, "state": "COMMENT", "comments_count": 2}]))
+                let asked = s["pull"]["requested_reviewers"].as_array().into_iter().flatten();
+                let asked = asked.map(|u| json!({"id": 1, "state": "REQUEST_REVIEW", "user": u}));
+                let review = json!({"id": 9, "state": "COMMENT", "comments_count": 2});
+                (200, std::iter::once(review).chain(asked).collect())
             }
             ("GET", ["repos", "o", "r", "pulls", "6", "reviews", "9", "comments"]) => {
                 let thread = |id: i64, path: &str| json!({"id": id, "pull_request_review_id": 9, "path": path, "position": id});
@@ -473,6 +479,12 @@ fn issues(s: &mut Value, method: &str, parts: &[&str], sent: &Value) -> Option<(
     let gone = Some((404, json!({"message": "not there"})));
     let done = Some((204, Value::Null));
     Some(match (method, parts) {
+        // #4 is pinned beside whichever the world has.
+        ("GET", ["pinned"]) => {
+            let all = s["issues"].as_object()?.values();
+            let more = all.filter(|issue| issue["pin_order"].as_i64() > Some(0)).cloned();
+            (200, std::iter::once(json!({"number": 4})).chain(more).collect())
+        }
         ("GET", [n]) => return ok(&s["issues"][*n]),
         ("PATCH", [n]) => {
             let issue = &mut s["issues"][*n];
@@ -836,7 +848,7 @@ fn the_commands_a_partly_done_report_prints_finish_what_the_command_began() {
         (&["pr", "close", "6", "-c", "done", "-d"], clone),
         (
             &[
-                "pr", "create", "-B", "main", "-H", "fix/a", "--title", "T", "-b", "", "-r", "@me",
+                "pr", "create", "-B", "main", "-H", "fix/a", "--title", "T", "-b", "", "-r", "cy",
                 "-r", "bob",
             ],
             clone,

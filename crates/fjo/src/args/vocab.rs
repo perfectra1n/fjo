@@ -37,6 +37,22 @@ forgejo_model::open_enum! {
 }
 
 forgejo_model::open_enum! {
+    /// How `GET /repos/{owner}/{repo}/pulls` orders pull requests. Given none, Forgejo orders
+    /// newest first by creation, which no value names; the `default` below only fills the
+    /// macro's slot and is never sent.
+    pub enum PrSort {
+        "oldest" => Oldest,
+        "recentupdate" => RecentUpdate,
+        "recentclose" => RecentClose,
+        "leastupdate" => LeastUpdate,
+        "mostcomment" => MostComment,
+        "leastcomment" => LeastComment,
+        "priority" => Priority,
+    }
+    default = RecentUpdate;
+}
+
+forgejo_model::open_enum! {
     /// How `GET /repos/search` orders repositories.
     pub enum RepoSort {
         "alpha" => Alpha,

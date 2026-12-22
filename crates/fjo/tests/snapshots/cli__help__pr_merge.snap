@@ -2,7 +2,35 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Merge a pull request
+Merge a pull request.
+
+Select a merge style with -s, including fast-forward-only. --merge, --rebase,
+and --squash are also accepted. If merging is refused, the server's reason is shown.
+
+What is merged is the head as this command read it: if somebody pushes in
+between, nothing is merged. --match-head-commit SHA merges only the commit you
+looked at.
+
+-d also deletes the branch in your clone, when all of it was merged. A branch
+that another pull request needs, or that is protected, is kept.
+
+--auto has Forgejo merge once every check the base branch requires has passed,
+whatever the head is by then; --disable-auto takes that back. To merge what you
+see now, wait here instead, for the commit you looked at:
+
+  sha=$(git rev-parse HEAD)
+  fjo pr checks --watch --match-head-commit $sha && fjo pr merge --match-head-commit $sha
+
+-s manually-merged records a pull request whose change already reached the base
+branch outside Forgejo; --commit names the commit that landed it. The repository
+must allow it first: fjo repo edit --allow-merge-style manually-merged
+
+  fjo pr merge
+  fjo pr merge 42 --squash -d
+  fjo pr merge 42 --squash --subject 'Fix the parser (#42)' -F notes.md
+  fjo pr merge -s fast-forward-only
+  fjo pr merge --auto --squash
+  fjo pr merge 42 -s manually-merged --commit "$(git rev-parse origin/main)"
 
 Usage: fjo pr merge [OPTIONS] [PR]
 
@@ -34,14 +62,29 @@ Options:
       --auto
           Merge as soon as every required check has passed
 
+      --disable-auto
+          Take back a merge that --auto scheduled
+
+      --admin
+          Merge though the base branch's protection rule is not met, as an administrator may
+
+      --match-head-commit <SHA>
+          Merge only if this commit is the head
+
   -d, --delete-branch
-          Delete the head branch afterwards
+          Delete the head branch afterwards, here too
 
       --subject <TEXT>
           Merge commit subject. There is no `-t`: that is the global `--template`
 
   -b, --body <TEXT>
-          Merge commit body
+          Body text
+
+  -F, --body-file <FILE>
+          Read the body from a file; `-` reads stdin
+
+  -e, --editor
+          Open the editor on the merge commit's message; its first line is the subject
 
       --commit <SHA>
           The commit on the base branch that already contains this pull request's changes (required

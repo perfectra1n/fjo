@@ -348,6 +348,7 @@ mod tests {
                 &["issue", "pin", "5", "--position", "2"],
                 &[
                     ("GET repos/o/r/issues/5", 200, ISSUE),
+                    ("GET repos/o/r/issues/pinned", 200, r#"[{"number":4}]"#),
                     ("POST repos/o/r/issues/5/pin", 204, ""),
                     ("PATCH repos/o/r/issues/5/pin/2", 403, NO),
                 ],
@@ -396,7 +397,7 @@ mod tests {
             (
                 &[
                     "pr", "create", "-B", "main", "-H", "fix/a", "--title", "T", "-b", "", "-r",
-                    "@me", "-r", "bob",
+                    "cy", "-r", "bob",
                 ],
                 &[
                     ("GET user", 200, r#"{"login":"ann"}"#),
@@ -404,9 +405,8 @@ mod tests {
                     ("POST repos/o/r/pulls/5/requested_reviewers", 403, NO),
                 ],
                 &["#5 was opened (https://forge.test/o/r/pulls/5)"],
-                "request the reviews",
-                &["fjo api -X POST repos/o/r/pulls/5/requested_reviewers -f 'reviewers[]=ann' \
-                   -f 'reviewers[]=bob'"],
+                "ask cy, bob to review",
+                &["fjo pr edit 5 -R o/r --add-reviewer cy --add-reviewer bob"],
             ),
             (
                 &["pr", "reply", "5", "--to", "123", "-b", "ok", "--resolve"],

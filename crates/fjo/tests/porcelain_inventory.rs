@@ -37,6 +37,7 @@ fn tree() -> clap::Command {
 ///
 /// A leaf is a subcommand with no subcommands of its own — `pr list`, `admin user create`. Groups
 /// are not leaves: `fjo pr` alone prints help and does nothing, so it has no behaviour to cover.
+/// A group that also runs by itself is one: `fjo pr review 7 --approve` submits a review.
 fn leaves() -> Vec<String> {
     let root = tree();
     let mut out = Vec::new();
@@ -54,9 +55,8 @@ fn collect(cmd: &clap::Command, path: String, out: &mut Vec<String>) {
         return;
     }
     let mut children = cmd.get_subcommands().filter(|c| c.get_name() != "help").peekable();
-    if children.peek().is_none() {
-        out.push(path);
-        return;
+    if children.peek().is_none() || !cmd.is_subcommand_required_set() {
+        out.push(path.clone());
     }
     for sub in children {
         collect(sub, format!("{path} {}", sub.get_name()), out);

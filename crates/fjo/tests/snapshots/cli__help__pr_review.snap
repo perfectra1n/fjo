@@ -2,9 +2,51 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Approve, comment on, or request changes to a pull request
+Review a pull request, or work with its reviews.
+
+With no verb, reviews it: choose one of --approve, --comment, or --request-changes. A
+change request requires a body; a comment requires a body or at least one inline
+comment. Supply a body with -b, -F, or the interactive prompt.
+
+Add inline comments with --line PATH:LINE=TEXT, or --old-line for a removed line, from a
+JSON file with --comments-file, or by writing them on the diff with --in-editor. With
+inline comments and no verdict, the review is a comment.
+
+An approval or a change request is refused if somebody pushes before it is sent.
+--match-head-commit SHA reviews only the commit you looked at.
+
+--commit SHA reviews an older commit. An approval of one counts for the head too,
+unless the base branch ignores stale approvals, so fjo asks before it sends a verdict.
+
+--pending keeps inline comments to yourself until fjo pr review submit, which also
+takes the text. The first one needs a web session (fjo auth login --with-password):
+Forgejo's API cannot start a pending review without sending it to everybody who
+watches the pull request. It does that with a pending review that has a body, and it
+shows a comment that mentions an issue (#12, owner/repo#12, or its URL) on that issue
+at once, so fjo asks before either. --yes answers for a script.
+
+To review a branch named like a verb, put -- before it: fjo pr review -a -- list
+
+  fjo pr review --approve
+  fjo pr review 42 --request-changes -b 'the lexer still mishandles CRLF'
+  fjo pr review --comment -F notes.md
+  fjo pr review --line src/lex.rs:42='CRLF is dropped here' --line src/lex.rs:57='and here'
+  fjo pr review -r -b 'see inline' --old-line README.md:3='why remove this?'
+  fjo pr review --in-editor
+  fjo pr review --pending --line src/lex.rs:42='check this'
+  fjo pr review list 42
+  fjo pr review submit 42 --approve
 
 Usage: fjo pr review [OPTIONS] [PR]
+       fjo pr review <COMMAND>
+
+Commands:
+  list       List the reviews of a pull request
+  view       Show one review and its inline comments
+  submit     Submit your pending review
+  delete     Delete reviews
+  dismiss    Dismiss a review, with a reason
+  undismiss  Restore a dismissed review
 
 Arguments:
   [PR]
@@ -20,11 +62,27 @@ Options:
   -r, --request-changes
           Request changes
 
+      --pending
+          Start a pending review, finished later with `fjo pr review submit`
+
       --line <PATH:LINE=TEXT>
           Comment on a line of the new version: PATH:LINE=TEXT. Repeatable
 
       --old-line <PATH:LINE=TEXT>
           Comment on a line of the old version, for a removed line: PATH:LINE=TEXT. Repeatable
+
+      --comments-file <FILE>
+          Inline comments from a JSON file (or - for stdin):
+          [{"path","body","new_position"|"old_position"}]
+
+      --in-editor
+          Write inline comments in your editor, on the diff itself
+
+      --commit <SHA>
+          Review this commit of the pull request instead of its head
+
+      --match-head-commit <SHA>
+          Review only if this commit is the head
 
   -b, --body <TEXT>
           Body text
@@ -34,6 +92,9 @@ Options:
 
   -e, --editor
           Open the editor; the whole buffer is the body
+
+      --yes
+          Skip the confirmation
 
   -h, --help
           Print help (see a summary with '-h')

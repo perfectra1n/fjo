@@ -250,6 +250,94 @@ fn a_required_check_that_never_reported_is_pending_until_it_does() {
     assert_eq!(code, 200, "{said}");
 }
 
+/// `pr checks --required` passes exactly where Forgejo's merge gate does: for a `warning`, a
+/// skipped check, a context it cannot read, and with checks that nothing requires.
+#[test]
+fn required_checks_are_judged_as_forgejo_judges_them() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr checks"], hits: ["repoGetBranch", "repoCreateStatus"]);
+    let repo = TestRepo::create_initialized(inst, "required-states");
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let clone = scratch.path().join("clone");
+    repo.clone_to(&clone);
+    let here = scratch.path();
+    /// The required contexts, the statuses posted, and the exit code.
+    type Case = (&'static str, &'static [(&'static str, &'static str)], i32);
+    let cases: &[Case] = &[
+        (r#"["ci/*"]"#, &[("ci/build", "warning")], 1),
+        (r#"["ci/*"]"#, &[("ci/build", "success"), ("lint", "failure")], 0),
+        (r#"["ci/*"]"#, &[("ci/build", "skipped")], 0),
+        (r#"["ci["]"#, &[], 8),
+        (r#"["ci["]"#, &[("ci/build", "skipped")], 8),
+        (r#"["ci["]"#, &[("ci/build", "success"), ("lint", "warning")], 1),
+        (r#"["ci["]"#, &[("ci/build", "success")], 0),
+    ];
+    for (i, (contexts, statuses, code)) in cases.iter().enumerate() {
+        let (branch, base) = (format!("topic-{i}"), format!("base-{i}"));
+        git(&clone, &["checkout", "--quiet", "main"]);
+        git(&clone, &["push", "--quiet", "origin", &format!("main:refs/heads/{base}")]);
+        commit_and_push(&clone, &branch, &format!("f{i}.txt"), "one\n", "Add a file");
+        let sha = git(&clone, &["rev-parse", "HEAD"]).trim().to_owned();
+        let rule = format!(
+            r#"{{"rule_name":"{base}","enable_status_check":true,"status_check_contexts":{contexts}}}"#
+        );
+        let (status, said) = repo.api("POST", "branch_protections", Some(&rule));
+        assert_eq!(status, 201, "{said}");
+        let body = format!(r#"{{"title":"t","head":"{branch}","base":"{base}"}}"#);
+        let (status, said) = repo.api("POST", "pulls", Some(&body));
+        assert_eq!(status, 201, "{said}");
+        for (context, state) in *statuses {
+            post_status(&repo, &sha, context, state);
+        }
+        let n = (i + 1).to_string();
+        let what = format!("{contexts} with {statuses:?}");
+        fjo_r(inst, &repo, here, &["pr", "checks", &n, "--required"]).assert_code(*code, &what);
+        // It answers "try again later" while it works out whether there is a conflict.
+        let (status, said) = eventually(Duration::from_secs(60), || {
+            let path = format!("pulls/{n}/merge");
+            let (status, said) = repo.api("POST", &path, Some(r#"{"Do":"merge"}"#));
+            (!said.contains("try again later")).then_some((status, said))
+        })
+        .expect("an answer to the merge");
+        assert_eq!(status == 200, *code == 0, "{what}: Forgejo said {status} {said}");
+    }
+}
+
+/// `pr checks --watch` waits for the first check, follows a push, and ends with the checks' own
+/// exit code, or with 8 at its timeout.
+#[test]
+fn a_watch_of_the_checks_ends_when_they_do() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr checks"], hits: ["repoGetPullRequest"]);
+    let repo = TestRepo::create_initialized(inst, "watch-checks");
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let clone = scratch.path().join("clone");
+    repo.clone_to(&clone);
+    commit_and_push(&clone, "topic", "f.txt", "one\n", "Add f.txt");
+    let body = Some(r#"{"title":"t","head":"topic","base":"main"}"#);
+    let (code, said) = repo.api("POST", "pulls", body);
+    assert_eq!(code, 201, "{said}");
+    let here = scratch.path();
+    let watch = |timeout: &str| {
+        let argv = ["pr", "checks", "1", "--watch", "-i", "1", "--timeout", timeout];
+        fjo_r(inst, &repo, here, &argv)
+    };
+    watch("2").assert_code(8, "no check reported").assert_says("fjo pr checks 1");
+
+    let ended = std::thread::scope(|scope| {
+        let watching = scope.spawn(|| watch("60"));
+        std::thread::sleep(Duration::from_secs(2));
+        // A push while it watches: the check that counts is on the new head.
+        std::fs::write(clone.join("f.txt"), "two\n").expect("write a file in the clone");
+        git(&clone, &["commit", "--quiet", "-am", "Change f.txt"]);
+        git(&clone, &["push", "--quiet", "origin", "topic"]);
+        let sha = git(&clone, &["rev-parse", "HEAD"]).trim().to_owned();
+        post_status(&repo, &sha, "ci", "failure");
+        watching.join().expect("the watch")
+    });
+    ended.assert_code(1, "the check on the new head failed");
+}
+
 #[test]
 fn commit_status_follows_external_statuses_with_the_checks_exit_codes() {
     let inst = instance_or_skip!();
@@ -339,6 +427,38 @@ fn commit_pr_finds_the_pull_request_that_merged_a_commit() {
         .assert_says("merged as");
 }
 
+/// Forgejo resolves `heads/x` to the branch `x` also where a branch is really called `heads/x`, and
+/// takes the full `refs/heads/heads/x` for that one, both where a commit is read and where a branch
+/// is made: what the refusal suggests works.
+#[test]
+fn a_branch_that_is_really_called_heads_x_needs_its_full_name() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["branch create"], hits: ["repoCreateBranch", "repoGetSingleCommit"]);
+    let repo = TestRepo::create_initialized(inst, "heads-x");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let clone = dir.path().join("clone");
+    repo.clone_to(&clone);
+    let head = git(&clone, &["rev-parse", "HEAD"]);
+    git(&clone, &["push", "--quiet", "origin", "HEAD:refs/heads/x"]);
+    commit_and_push(&clone, "heads/x", "literal.txt", "literal\n", "the other one");
+    let literal = git(&clone, &["rev-parse", "HEAD"]);
+    let create = |name: &str, from: &str| {
+        fjo_r(inst, &repo, dir.path(), &["branch", "create", name, "-s", from])
+    };
+    create("none", "heads/x")
+        .assert_code(2, "either could be meant")
+        .assert_says("refs/heads/heads/x");
+    let (code, _) = repo.api("GET", "branches/none", None);
+    assert_eq!(code, 404, "nothing is made");
+    for (name, from, sha) in
+        [("from-x", "refs/heads/x", &head), ("from-literal", "refs/heads/heads/x", &literal)]
+    {
+        create(name, from).assert_ok(from);
+        let (_, body) = repo.api("GET", &format!("branches/{name}"), None);
+        assert!(body.contains(sha.trim()), "{from}: {body}");
+    }
+}
+
 #[test]
 fn a_branch_is_created_listed_viewed_renamed_and_deleted() {
     let inst = instance_or_skip!();
@@ -405,7 +525,7 @@ fn a_branch_is_created_listed_viewed_renamed_and_deleted() {
     g(&["branch", "view", "b1"]).assert_code(5, "b1 is gone");
     g(&["branch", "delete", "main", "--yes"]).assert_code(2, "the default branch is refused");
 
-    // A deletion closes the pull requests from the branch and into it, which is said first.
+    // A deletion closes the pull requests from the branch and into it, so it has to be asked for.
     let clone = dir.path().join("clone");
     repo.clone_to(&clone);
     commit_and_push(&clone, "topic", "t.txt", "t\n", "A change");
@@ -421,7 +541,13 @@ fn a_branch_is_created_listed_viewed_renamed_and_deleted() {
         .assert_code(2, "asked first")
         .assert_says(&format!("#{from} (from it)"))
         .assert_says(&format!("#{into} (into it)"));
-    g(&["branch", "delete", "topic", "--yes"]).assert_ok("delete").assert_says("closes");
+    g(&["branch", "delete", "topic", "--yes"])
+        .assert_code(2, "--yes is not asking to close them")
+        .assert_says("--close-prs");
+    g(&["branch", "view", "topic"]).assert_ok("topic was not deleted");
+    g(&["branch", "delete", "topic", "--close-prs", "--yes"])
+        .assert_ok("delete")
+        .assert_says("closes");
     for number in [from, into] {
         eventually(Duration::from_secs(60), || {
             let (_, said) = repo.api("GET", &format!("pulls/{number}"), None);
@@ -744,6 +870,27 @@ fn a_tag_that_differs_only_in_case_is_not_deleted_for_another() {
     assert_eq!((view("draft"), tags()), (false.into(), vec!["V1".to_owned(), "W1".to_owned()]));
 }
 
+/// A deleted draft leaves its row in Forgejo's list of tags when git never had the tag. `DELETE
+/// /tags/v1` then finds the row of `V1`, removes that and answers 204, with `v1` still there.
+#[test]
+fn a_tag_that_stays_behind_a_deleted_draft_is_not_called_deleted() {
+    let inst = instance_or_skip!();
+    let repo = TestRepo::create_initialized(inst, "tag-row");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let clone = dir.path().join("clone");
+    repo.clone_to(&clone);
+    let g = |args: &[&str]| fjo_r(inst, &repo, &clone, args);
+    g(&["release", "create", "V1", "--draft"]).assert_ok("a draft whose tag git never had");
+    git(&clone, &["tag", "v1"]);
+    git(&clone, &["push", "--quiet", "origin", "refs/tags/v1"]);
+    g(&["release", "delete", "V1", "--yes"]).assert_ok("the draft");
+    let push = "git push origin --delete refs/tags/v1";
+    g(&["tag", "delete", "v1", "--yes"]).assert_code(1, "it stays").assert_says(push);
+    assert_eq!(repo.api("GET", "tags/v1", None).0, 200, "Forgejo answered 204 all the same");
+    git(&clone, &["push", "--quiet", "origin", "--delete", "refs/tags/v1"]);
+    g(&["tag", "view", "v1"]).assert_code(5, "as it says");
+}
+
 #[test]
 fn tag_protection_resolves_patterns_to_ids() {
     let inst = instance_or_skip!();
@@ -822,6 +969,8 @@ fn the_patterns_fjo_refuses_are_the_ones_forgejo_cannot_read() {
         "**",
         "{a,b}",
         "/",
+        "//",
+        "//v/",
         "/v[/",
         "/(v/",
         "/v)/",
@@ -836,6 +985,8 @@ fn the_patterns_fjo_refuses_are_the_ones_forgejo_cannot_read() {
         "/v{1001}/",
         "/[[a]/",
         r"/\pL/",
+        r"/\p{greek}\pl/",
+        r"/\p{nosuch1}/",
     ];
     for (n, glob) in patterns.iter().enumerate() {
         let body = serde_json::json!({"name_pattern": glob, "whitelist_usernames": [inst.user]});

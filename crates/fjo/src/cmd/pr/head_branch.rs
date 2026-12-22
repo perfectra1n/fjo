@@ -6,17 +6,17 @@
 //! the bottom of a stack would close the rest of it, so a branch that another open pull request is
 //! known to use is kept. A fork may be closed to the caller, or there may be too many to ask: then
 //! the branch goes as asked, and what was not looked at is said. A server that fails to answer is
-//! another matter, and keeps the branch. The default branch is kept because Forgejo refuses to delete it, and a branch with commits the pull
-//! request was not closed with because they would be lost.
+//! another matter, and keeps the branch. The default branch is kept because Forgejo refuses to
+//! delete it, and a branch with commits the pull request was not closed with because they would be
+//! lost.
 //!
 //! All of it is read before the pull request is touched, so a read that fails changes nothing. The
 //! branch is read once more right before it is deleted.
 
 use forgejo_client::Api;
 use forgejo_client::query::{ListForksQuery, RepoListPullRequestsQuery};
-use forgejo_core::error::render::Carried;
+use forgejo_core::error::render::{Carried, Command};
 use forgejo_core::types::RepoSlug;
-use forgejo_core::types::ids::IssueIndex;
 use forgejo_core::{Error, Result};
 use forgejo_model::{PrBranchInfo, PullRequest, Repository};
 use futures::{StreamExt, TryStreamExt};
@@ -25,6 +25,7 @@ use super::common;
 use crate::args::StateFilter;
 use crate::cmd::support;
 use crate::cmd::support::branch::{self, Deleted};
+use crate::cmd::support::resolve;
 use crate::cmd::support::steps::{self, Steps};
 use crate::output::Term;
 
@@ -35,7 +36,7 @@ pub enum HeadBranch {
     /// it that the caller cannot be told of.
     Delete { branch: String, at: String, unseen: Option<String> },
     /// There is none this command could delete, which is why.
-    None(&'static str),
+    None(String),
     /// It stays, though `--delete-branch` was given, and why.
     Kept(String),
 }
@@ -54,21 +55,20 @@ pub enum Closed {
 
 impl HeadBranch {
     pub async fn of(api: &Api, slug: &RepoSlug, pr: &PullRequest, closed: Closed) -> Result<Self> {
+        let none = |why: &str| Ok(Self::None(why.to_owned()));
         if common::is_agit(pr) {
-            return Ok(Self::None("no head branch to delete: this pull request arrived over AGit"));
+            return none("no head branch to delete: this pull request arrived over AGit");
         }
         let Some(head) = pr.head.as_ref() else {
-            return Ok(Self::None("no head branch to delete"));
+            return none("no head branch to delete");
         };
         if !common::head_in_repo(slug, pr) {
-            return Ok(Self::None(
-                "the head branch is in another repository, so it was left alone",
-            ));
+            return none("the head branch is in another repository, so it was left alone");
         }
         let branch = &head.r#ref;
         // Forgejo names the pull request's own ref once the branch is gone.
         if *branch == own_ref(pr) {
-            return Ok(Self::None("the head branch was already gone"));
+            return none("the head branch was already gone");
         }
         let of = head.repo.as_ref();
         if of.is_some_and(|repo| repo.default_branch == *branch) {
@@ -86,40 +86,50 @@ impl HeadBranch {
                 pr.number
             )));
         }
-        let mut users = open_with(api, slug, pr, branch).await?;
-        let unseen = match elsewhere(api, slug, of, branch).await? {
-            Ok((others, unseen)) => {
-                users.extend(others);
-                unseen
-            }
+        let this = (slug, pr.number.get());
+        Self::if_unused(api, (slug, of), (branch, &head.sha), this).await
+    }
+
+    /// What becomes of `branch` of `slug`, which is `of` and has the branch `at` a commit: it goes
+    /// unless an open pull request other than `but` needs it.
+    pub async fn if_unused(
+        api: &Api,
+        (slug, of): (&RepoSlug, Option<&Repository>),
+        (branch, at): (&str, &str),
+        but: (&RepoSlug, i64),
+    ) -> Result<Self> {
+        let users = match closed_with(api, (slug, of), branch, Some(but)).await? {
+            Ok(users) => users,
             Err(why) => {
                 return Ok(Self::Kept(format!(
-                    "branch {branch} was kept: {why}, and an open pull request may come from it"
+                    "branch {branch} was kept: {why}, and an open pull request may need it"
                 )));
             }
         };
-        if users.is_empty() {
-            let (branch, at) = (branch.clone(), head.sha.clone());
-            return Ok(Self::Delete { branch, at, unseen });
+        if users.open.is_empty() {
+            let (branch, at) = (branch.to_owned(), at.to_owned());
+            return Ok(Self::Delete { branch, at, unseen: users.unseen });
         }
+        let named: Vec<String> = users.open.iter().map(ToString::to_string).collect();
         Ok(Self::Kept(format!(
             "branch {branch} was kept: deleting it would close {} as well",
-            users.join(", ")
+            named.join(", ")
         )))
     }
 
-    /// Do it, after closing, which `steps` says was done.
+    /// Do it, after closing, which `steps` says was done. `again` is the command that looks at the
+    /// branch once more and then deletes it.
     pub async fn carry_out(
         self,
         term: &Term,
         api: &Api,
-        (slug, number): (&RepoSlug, IssueIndex),
+        (slug, again): (&RepoSlug, Command),
         steps: &Steps,
     ) -> Result<()> {
         let (branch, at, unseen) = match self {
             Self::Delete { branch, at, unseen } => (branch, at, unseen),
             Self::None(why) => {
-                support::note(term, why);
+                support::note(term, &why);
                 return Ok(());
             }
             Self::Kept(why) => {
@@ -139,10 +149,7 @@ impl HeadBranch {
                 return Ok(());
             }
             // Whether it may go is not known, so what finishes this looks again.
-            Err(e) => {
-                let again = support::command("pr close").operand(&number.to_string());
-                return Err(failed(e, Some(again.with_repo(slug).flag("--delete-branch").into())));
-            }
+            Err(e) => return Err(failed(e, Some(again.into()))),
         };
         if now.commit.is_some_and(|c| c.id != at) {
             support::warn(&format!("branch {branch} was kept: somebody has just pushed to it"));
@@ -165,25 +172,92 @@ impl HeadBranch {
         };
         support::note(term, &said);
         if let Some(unseen) = unseen {
-            support::warn(&format!(
-                "open pull requests that come from branch {branch} could not be looked for in \
-                 {unseen}; Forgejo closes them with the branch"
-            ));
+            say_unseen(&branch, &unseen);
         }
         Ok(())
     }
 }
 
-/// The open pull requests that come from `branch` of `slug`, which is `of`, in the repository it was
-/// forked from and in its forks, and [where](unseen) none could be looked for. The inner error is
-/// why a server that failed leaves that open.
+/// Say that `branch` may close pull requests nobody could be told of, `unseen`.
+pub fn say_unseen(branch: &str, unseen: &str) {
+    support::warn(&format!(
+        "open pull requests that come from branch {branch} could not be looked for in {unseen}; \
+         Forgejo closes them with the branch"
+    ));
+}
+
+/// An open pull request that needs a branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct User {
+    pub slug: RepoSlug,
+    pub number: i64,
+    /// It goes into the branch, and does not come from it.
+    pub into: bool,
+}
+
+impl std::fmt::Display for User {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}#{}", self.slug, self.number)
+    }
+}
+
+/// What Forgejo closes with a branch.
+#[derive(Debug, Default)]
+pub struct Users {
+    pub open: Vec<User>,
+    /// [Where](unseen) the caller cannot be told of any.
+    pub unseen: Option<String>,
+}
+
+/// What Forgejo closes when `branch` of `slug`, which is `of`, is deleted, other than `but`: the
+/// open pull requests from it or into it there, and those from it in the repository `slug` was
+/// forked from, in its forks and in the repository of `but`. The inner error is why that is not
+/// known.
+///
+/// Every deletion of a branch that is not a part of a merge asks this, so that none forgets a place
+/// to look.
+pub async fn closed_with(
+    api: &Api,
+    (slug, of): (&RepoSlug, Option<&Repository>),
+    branch: &str,
+    but: Option<(&RepoSlug, i64)>,
+) -> Result<std::result::Result<Users, String>> {
+    let here = futures::try_join!(from(api, slug, slug, branch), open_into(api, slug, branch));
+    let (from_it, into_it) = match here {
+        Ok(both) => both,
+        Err(e) if !e.stops_a_batch() && is_closed_to_us(&e) => {
+            // A 404 is the answer for pull requests that are switched off, which are none, and for
+            // a caller who may see the code alone.
+            let off = of.is_some_and(|repo| !repo.has_pull_requests) && e.answered_not_found();
+            if !off {
+                return Ok(Err(format!("the pull requests of {slug} could not be read ({e})")));
+            }
+            Default::default()
+        }
+        Err(e) => return Err(e),
+    };
+    let user = |into: bool| move |number| User { slug: slug.clone(), number, into };
+    let mut open: Vec<User> = from_it.into_iter().map(user(false)).collect();
+    open.extend(into_it.into_iter().map(user(true)));
+    let (others, unseen) = match elsewhere(api, (slug, of), branch, but.map(|(at, _)| at)).await? {
+        Ok(found) => found,
+        Err(why) => return Ok(Err(why)),
+    };
+    open.extend(others);
+    open.retain(|user| {
+        but.is_none_or(|(slug, number)| user.number != number || !user.slug.same_repo(slug))
+    });
+    Ok(Ok(Users { open, unseen }))
+}
+
+/// Those of [`closed_with`] that come from the branch in other repositories, `target` among them.
 async fn elsewhere(
     api: &Api,
-    slug: &RepoSlug,
-    of: Option<&Repository>,
+    (slug, of): (&RepoSlug, Option<&Repository>),
     branch: &str,
-) -> Result<std::result::Result<(Vec<String>, Option<String>), String>> {
-    let mut users: Vec<String> = Vec::new();
+    target: Option<&RepoSlug>,
+) -> Result<std::result::Result<(Vec<User>, Option<String>), String>> {
+    let mut users: Vec<User> = Vec::new();
     let (mut unseen_forks, mut unseen_parent) = (0, false);
     let mut ask: Vec<RepoSlug> = Vec::new();
     let parent = of
@@ -203,12 +277,22 @@ async fn elsewhere(
         Err(e) if e.stops_a_batch() => return Err(e),
         Err(e) => return Ok(Err(format!("the forks of {slug} could not be read ({e})"))),
     }
+    if let Some(target) = target
+        && !target.same_repo(slug)
+        && !ask.iter().any(|asked| asked.same_repo(target))
+    {
+        ask.push(target.clone());
+    }
     let asked = futures::stream::iter(&ask)
-        .map(|there| async move { (there, open_from(api, there, slug, branch).await) })
+        .map(|there| async move { (there, from(api, there, slug, branch).await) })
         .buffered(FORKS_AT_ONCE);
     for (there, open) in asked.collect::<Vec<_>>().await {
         match open {
-            Ok(open) => users.extend(open),
+            Ok(open) => users.extend(open.into_iter().map(|number| User {
+                slug: there.clone(),
+                number,
+                into: false,
+            })),
             Err(e) if e.stops_a_batch() => return Err(e),
             Err(e) if is_closed_to_us(&e) => match &parent {
                 Some(Some(parent)) if parent == there => unseen_parent = true,
@@ -224,7 +308,7 @@ async fn elsewhere(
 
 /// Whether `e` says that the caller may not see what was asked for: a private repository, or one
 /// without pull requests.
-fn is_closed_to_us(e: &Error) -> bool {
+pub fn is_closed_to_us(e: &Error) -> bool {
     matches!(e.ctx.status, Some(403 | 404))
 }
 
@@ -259,7 +343,11 @@ fn own_ref(pr: &PullRequest) -> String {
 }
 
 /// The commit `refs/pull/N/head` is at, or `None` when there is no such ref.
-async fn commit_of_own_ref(api: &Api, slug: &RepoSlug, pr: &PullRequest) -> Result<Option<String>> {
+pub async fn commit_of_own_ref(
+    api: &Api,
+    slug: &RepoSlug,
+    pr: &PullRequest,
+) -> Result<Option<String>> {
     let name = own_ref(pr);
     let within = name.trim_start_matches("refs/");
     let refs = match api.repo().list_git_refs(&slug.owner, &slug.name, within).await {
@@ -271,64 +359,55 @@ async fn commit_of_own_ref(api: &Api, slug: &RepoSlug, pr: &PullRequest) -> Resu
     Ok(refs.into_iter().find(|r| r.r#ref == name).and_then(|r| r.object).map(|o| o.sha))
 }
 
-/// The open pull requests of `slug`, other than `pr`, that come from or go into `branch`.
-async fn open_with(
-    api: &Api,
-    slug: &RepoSlug,
-    pr: &PullRequest,
-    branch: &str,
-) -> Result<Vec<String>> {
-    let into = RepoListPullRequestsQuery::default()
+/// The open pull requests of `slug` that go into `branch`.
+pub async fn open_into(api: &Api, slug: &RepoSlug, branch: &str) -> Result<Vec<i64>> {
+    let query = RepoListPullRequestsQuery::default()
         .with_state(StateFilter::Open.as_query())
         .with_base(branch);
-    let (from, into) = futures::try_join!(
-        open_from(api, slug, slug, branch),
-        listed(api, slug, &into, |other| {
-            other.base.as_ref().is_some_and(|b| b.r#ref == branch)
-        }),
-    )?;
-    let this = format!("{slug}#{}", pr.number);
-    let mut users: Vec<String> = Vec::new();
-    for other in from.into_iter().chain(into) {
-        if other != this && !users.contains(&other) {
-            users.push(other);
-        }
-    }
-    Ok(users)
+    listed(api, slug, &query, |pr| pr.base.as_ref().is_some_and(|b| b.r#ref == branch)).await
 }
 
-/// The open pull requests of `target` that come from `branch` of `source`.
-async fn open_from(
+/// The open pull requests of `target` that come from `branch` of `source`, as `owner/name#N`.
+pub async fn open_from(
     api: &Api,
     target: &RepoSlug,
     source: &RepoSlug,
     branch: &str,
 ) -> Result<Vec<String>> {
+    let numbers = from(api, target, source, branch).await?;
+    Ok(numbers.into_iter().map(|n| format!("{target}#{n}")).collect())
+}
+
+/// The numbers of [`open_from`].
+async fn from(api: &Api, target: &RepoSlug, source: &RepoSlug, branch: &str) -> Result<Vec<i64>> {
     let query = RepoListPullRequestsQuery::default()
         .with_state(StateFilter::Open.as_query())
         .with_head(branch);
-    let here = |head: &PrBranchInfo| {
+    let same = target.same_repo(source);
+    let here = |other: &PullRequest, head: &PrBranchInfo| {
         let repo = head.repo.as_ref();
-        head.r#ref == branch && repo.is_some_and(|r| source.is_full_name(&r.full_name))
+        head.r#ref == branch
+            && (repo.is_some_and(|r| source.is_full_name(&r.full_name))
+                || (same && resolve::head_is_base_repo(other, source)))
     };
     // One over AGit names its topic there, and no branch.
     listed(api, target, &query, |other| {
-        !common::is_agit(other) && other.head.as_ref().is_some_and(here)
+        !common::is_agit(other) && other.head.as_ref().is_some_and(|head| here(other, head))
     })
     .await
 }
 
-/// `owner/name#N` of each pull request of `query` that `is` one looked for: a server that does not
+/// The number of each pull request of `query` that `is` one looked for: a server that does not
 /// know a filter answers with all of them.
 async fn listed(
     api: &Api,
     slug: &RepoSlug,
     query: &RepoListPullRequestsQuery,
     is: impl Fn(&PullRequest) -> bool,
-) -> Result<Vec<String>> {
+) -> Result<Vec<i64>> {
     let found: Vec<PullRequest> =
         api.repo().list_pull_requests(&slug.owner, &slug.name, query).try_collect().await?;
-    Ok(found.iter().filter(|pr| is(pr)).map(|pr| format!("{slug}#{}", pr.number)).collect())
+    Ok(found.iter().filter(|pr| is(pr)).map(|pr| pr.number.get()).collect())
 }
 
 #[cfg(test)]

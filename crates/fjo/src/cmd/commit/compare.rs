@@ -6,6 +6,7 @@ use forgejo_client::query::RepoCompareDiffQuery;
 use forgejo_core::context::RepoContext;
 use forgejo_core::error::{Error, Result};
 use forgejo_core::http::{encode, redact};
+use forgejo_core::types::RepoSlug;
 
 use crate::args::{RevArg, account_name, ref_name};
 use crate::cmd::support::resolve::{self, SameName};
@@ -159,6 +160,7 @@ pub async fn run(
         // The page wants a branch's `/` as it is, like `pr create`'s compare link.
         let sides = format!("{}...{}", encode::path_like(sent.base.as_str())?, sent.head.path()?);
         let url = support::WebUrl::root(rt).repo(slug)?.segment("compare")?.path(&sides);
+        say_which_was_compared(&api, slug, &sent).await;
         return support::Interact::of(rt).open(&url);
     }
     // Per commit, so asked for only when they will be printed. `files` is every commit's together,
@@ -175,14 +177,7 @@ pub async fn run(
             }
             Err(e) => return Err(e),
         };
-    // Of a fork's ref only the fork can say.
-    let head = sent.head.owner.is_none().then_some(&sent.head.rev);
-    for side in [Some(&sent.base), head].into_iter().flatten() {
-        // Forgejo compares the branch of the two. Best effort: it has been compared.
-        if let Ok(Some((branch, _))) = resolve::of_one_name(&api, slug, side, None).await {
-            resolve::say_which(slug, side, "branch", &branch);
-        }
-    }
+    say_which_was_compared(&api, slug, &sent).await;
     if !emit.machine() {
         let CompareSpec { base, head } = spec;
         let said = match compared.total_commits {
@@ -199,6 +194,18 @@ pub async fn run(
         }
         table.render_to_string()
     })
+}
+
+/// Say of each side that a branch and a tag are called, that the branch was compared, as the API
+/// and the compare page both do. Best effort: the comparison is there.
+async fn say_which_was_compared(api: &Api, slug: &RepoSlug, sent: &CompareSpec) {
+    // Of a fork's ref only the fork can say.
+    let head = sent.head.owner.is_none().then_some(&sent.head.rev);
+    for side in [Some(&sent.base), head].into_iter().flatten() {
+        if let Ok(Some((branch, _))) = resolve::of_one_name(api, slug, side, None).await {
+            resolve::say_which(slug, side, "branch", &branch);
+        }
+    }
 }
 
 /// The error for a comparison Forgejo answered 404 to, `answer`: the side that does not exist,

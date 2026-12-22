@@ -195,7 +195,7 @@ fn a_failed_push_run_is_reported_and_logged_through_fjo_ci() {
     let inst = instance_or_skip!();
     let runner = runner_or_skip!(inst);
     cover!(
-        porcelain: ["ci status", "ci watch", "ci logs", "ci rerun"],
+        porcelain: ["ci", "ci status", "ci watch", "ci logs", "ci rerun"],
         hits: [
             "ListActionRuns", "ListActionRunJobs", "repoGetBranch", "repoListPullRequests",
             "repoGetActionJobLogs", "repoGetActionJob", "repoRerunActionJob",

@@ -30,6 +30,7 @@ pub mod ci;
 pub mod commit;
 pub mod completion;
 pub mod config;
+pub mod conversation;
 pub mod deploy_key;
 pub mod diff_view;
 #[cfg(test)]

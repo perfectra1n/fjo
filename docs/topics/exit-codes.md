@@ -13,8 +13,8 @@
     6    network or transport failure
     7    server error (5xx)
     8    no result yet: rate limited, checks or CI still pending, a check the base branch
-         requires not reported yet (pr checks), a run still going at the --timeout of a
-         wait (run watch, a --follow), no CI run appeared before
+         requires not reported yet or `pr checks --timeout` reached, a run still going at the
+         --timeout of a wait (run watch, a --follow), no CI run appeared before
          `ci watch --appear-timeout`, or `notification watch` reached its --timeout before
          any check answered; wait and retry
     130  interrupted with Ctrl-C, also at a prompt

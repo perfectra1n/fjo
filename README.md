@@ -56,6 +56,8 @@ fjo pr create --fill                     # use the branch's commits for the titl
 fjo issue list --label bug --state all -L 50
 fjo release create v0.1.0 ./dist/*        # create a release and upload its assets
 fjo ci                                   # CI for the branch you are on; exit 1 red, 8 running
+sha=$(git rev-parse HEAD)                # merge what you see once every check passed, and no later push:
+fjo pr checks --watch --match-head-commit $sha && fjo pr merge -s squash --match-head-commit $sha
 fjo commit status main                   # a commit's checks; exit 1 failed, 8 pending
 fjo branch protect main --required-approvals 2 --add-status-check ci/build
 fjo tag protect 'v*' --add-allowed myorg/release
@@ -228,6 +230,8 @@ Instead of a token, a login can sign every API request with an SSH key that is o
 
 ```bash
 fjo pr create --agit --topic fix-typo
+fjo pr backport 42 --to release/1.2
+fjo pr clean 42
 fjo times add 42 1h25m
 fjo stopwatch start 42
 fjo wiki list

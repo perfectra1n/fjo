@@ -395,8 +395,11 @@ pub async fn protect(
     protection::check_teams(api, &ctx.slug, &change.principals()).await?;
     let pushers = change.pushers(api).await?;
     let work = Work { api, ctx, rules, change, pushers, separate: a.separate_rule };
-    // Two names for one rule (`protect main main`) act once.
-    let same_rule = |t: &Target| t.pattern.clone();
+    // Two names for one rule (`protect main MAIN`) act once: names are matched ignoring case.
+    let same_rule = |t: &Target| {
+        let rule = t.pattern.as_str();
+        if glob::is_glob(rule) { rule.to_owned() } else { rule.to_lowercase() }
+    };
     let plan = match &a.pattern {
         Some(glob) => {
             let globs = std::slice::from_ref(glob);
@@ -462,14 +465,24 @@ impl Work<'_> {
             }
             (None, Some(own)) => self.edit(own, branch),
             (None, None) => self.create(own, branch),
+            // As when an older glob matches a name that, escaped, is a glob itself.
+            (Some(applied), Some(own)) => Err(self.covered(
+                name,
+                applied,
+                format!(
+                    "the rule {} there is for it alone never applies: Forgejo goes by one rule, \
+                     and {} comes first",
+                    own.rule_name, applied.rule_name
+                ),
+            )),
             // The name of a branch with a glob character in it makes a rule that is a glob too.
-            (Some(applied), _) if glob::is_glob(own.as_str()) => Err(self.covered(
+            (Some(applied), None) if glob::is_glob(own.as_str()) => Err(self.covered(
                 name,
                 applied,
                 format!("a rule of its own is a glob too, so the older {} wins", applied.rule_name),
             )),
             (Some(applied), None) if self.separate => self.separate(own, branch, applied),
-            (Some(applied), _) => Err(self.covered(
+            (Some(applied), None) => Err(self.covered(
                 name,
                 applied,
                 "a rule of its own would replace it there; --separate-rule makes one that starts \
@@ -538,7 +551,7 @@ impl Work<'_> {
                 let rule = ops.create_branch_protection(&slug.owner, &slug.name, &body).await?;
                 steps.done(format!("the rule {} was created", rule.rule_name));
                 self.as_asked(&body, &rule, &steps)?;
-                self.applies(&t.branch, &rule, &steps).await?;
+                self.applies(&t.branch, &rule, true, &steps).await?;
                 emit.done(&format!("Protected {} of {slug} ({})", t.pattern, summary(&rule)));
                 rule
             }
@@ -546,7 +559,7 @@ impl Work<'_> {
                 let rule = ops.create_branch_protection(&slug.owner, &slug.name, &body).await?;
                 steps.done(format!("the rule {} was created", rule.rule_name));
                 self.as_asked(&body, &rule, &steps)?;
-                self.applies(&t.branch, &rule, &steps).await?;
+                self.applies(&t.branch, &rule, true, &steps).await?;
                 emit.done(&format!(
                     "Protected {} of {slug} with a rule of its own, from the settings of {from} \
                      ({})",
@@ -568,7 +581,7 @@ impl Work<'_> {
                     ops.edit_branch_protection(&slug.owner, &slug.name, &name, &body).await?;
                 steps.done(format!("the rule {} was changed", rule.rule_name));
                 self.as_asked(&body, &rule, &steps)?;
-                self.applies(&t.branch, &rule, &steps).await?;
+                self.applies(&t.branch, &rule, false, &steps).await?;
                 emit.done(&format!(
                     "Updated the protection of {} of {slug} ({})",
                     t.pattern,
@@ -604,11 +617,13 @@ impl Work<'_> {
     }
 
     /// Check that `rule`, just written, is the one Forgejo applies to `branch`: a rule made
-    /// meanwhile, or one this matched otherwise than Forgejo does, may come before it.
+    /// meanwhile, or one this matched otherwise than Forgejo does, may come before it. A `new` one
+    /// can be taken back.
     async fn applies(
         &self,
         branch: &Option<String>,
         rule: &BranchProtection,
+        new: bool,
         steps: &Steps,
     ) -> Result<()> {
         let Some(branch) = branch else { return Ok(()) };
@@ -629,6 +644,8 @@ impl Work<'_> {
             (true, other) => usage(format!("Forgejo applies the rule {other} to {branch}")),
             (false, _) => usage(format!("Forgejo says that {branch} is not protected")),
         };
+        let undo = self.ctx.command_with("branch unprotect", &[rule.rule_name.as_str()]);
+        let e = if new { e.with_hint(format!("`{undo}` removes the new rule again")) } else { e };
         Err(steps.failed(step, e, view()))
     }
 }

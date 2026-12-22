@@ -1646,6 +1646,7 @@ fn a_body_cut_short_leaves_the_output_file_alone() {
 fn a_diff_for_a_pipe_is_written_as_it_arrives() {
     use std::io::{BufRead, BufReader, Read, Write};
     const PR: &str = r#"{"id":50,"number":5,"title":"t","state":"open","user":{"login":"a"},"head":{"ref":"f","sha":"abc"},"base":{"ref":"main","sha":"def"}}"#;
+    const OWN_REF: &str = r#"[{"ref":"refs/pull/5/head","object":{"sha":"abc"}}]"#;
     let (first_read, wait) = std::sync::mpsc::channel::<()>();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let host = format!("http://{}", listener.local_addr().expect("an address"));
@@ -1655,8 +1656,13 @@ fn a_diff_for_a_pipe_is_written_as_it_arrives() {
             let request = lines.next().and_then(Result::ok).unwrap_or_default();
             while lines.next().and_then(Result::ok).is_some_and(|line| !line.is_empty()) {}
             let head = "HTTP/1.1 200 X\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n";
-            if request.contains("/pulls/5 ") {
-                let _ = write!(stream, "{head}{PR}");
+            let answer = match request.split(' ').nth(1).and_then(|path| path.split_once("/o/r/")) {
+                Some((_, "pulls/5")) => PR,
+                Some((_, "git/refs/pull/5/head")) => OWN_REF,
+                _ => "",
+            };
+            if !answer.is_empty() {
+                let _ = write!(stream, "{head}{answer}");
                 continue;
             }
             let _ = writeln!(stream, "{head}first");
@@ -2376,6 +2382,47 @@ fn a_failure_after_the_editor_closed_keeps_what_was_typed() {
     }
 }
 
+/// Bug this prevents: `pr review submit -e` opening on nothing, so that what the review said was
+/// replaced by the few words added to it; and an emptied editor submitting the review without its
+/// text.
+#[cfg(unix)]
+#[test]
+fn a_pending_review_is_submitted_from_its_own_text() {
+    const ROUTES: &[(&str, &str)] = &[
+        ("GET /api/v1/user", r#"{"login":"me"}"#),
+        ("GET /api/v1/repos/o/r/pulls/5", r#"{"number":5,"head":{"sha":"abc"}}"#),
+        (
+            "GET /api/v1/repos/o/r/pulls/5/reviews",
+            r#"[{"id":9,"state":"PENDING","body":"What I saw.","commit_id":"abc","user":{"login":"me"}}]"#,
+        ),
+        ("GET /api/v1/repos/o/r/pulls/5/reviews/9", r#"{"id":9,"state":"PENDING"}"#),
+        (
+            "GET /api/v1/repos/o/r/git/refs/pull/5/head",
+            r#"[{"ref":"refs/pull/5/head","object":{"sha":"abc"}}]"#,
+        ),
+        ("POST /api/v1/repos/o/r/pulls/5/reviews/9", r#"{"id":9,"state":"COMMENT"}"#),
+    ];
+    for (then, code, says) in [(":", 0, ""), (r#": > "$1""#, 130, "no write was sent")] {
+        for verdict in ["--comment", "--approve"] {
+            let dir = tmp();
+            let seen = dir.path().join("seen");
+            let editor = format!(r#"f() {{ cp "$1" {}; {then}; }}; f"#, seen.display());
+            let out = cmd(dir.path())
+                .env("FJO_HOST", stub(ROUTES))
+                .envs([("FJO_TOKEN", "t"), ("FJO_EDITOR", editor.as_str())])
+                .env("TMPDIR", dir.path())
+                .args(["pr", "review", "submit", "5", verdict, "-e", "-R", "o/r"])
+                .output()
+                .expect("runs");
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert_eq!(std::fs::read_to_string(seen).expect("the seed"), "What I saw.", "{said}");
+            let sent = String::from_utf8_lossy(&out.stdout).contains("Submitted review 9");
+            assert_eq!((out.status.code(), sent), (Some(code), code == 0), "{verdict}: {said}");
+            assert!(said.contains(says), "{said}");
+        }
+    }
+}
+
 /// Bug this prevents: `pr reply --resolve` posting the reply, and then stopping for want of the
 /// web session that resolving takes.
 #[cfg(unix)]
@@ -2549,6 +2596,38 @@ fn a_password_nobody_can_type_is_piped_into_the_command_that_ran() {
             "`printf '%s' \"$PASS\" | fjo user token create 'my ci' --host \
              https://127.0.0.1:9 --scope read:user --username bob`",
         ));
+}
+
+/// Bug this prevents: `fjo --cwd OTHER` from a git alias or a hook acting on the repository that
+/// git names in the environment, which is the one the alias was run in.
+#[test]
+fn cwd_is_another_repository_than_the_one_the_environment_names() {
+    let dir = tmp();
+    let repo = |name: &str| {
+        let at = dir.path().join(name);
+        std::fs::create_dir(&at).unwrap();
+        let url = format!("{NOWHERE}/o/{name}.git");
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", &url]] {
+            let out = fjo_testenv::git().current_dir(&at).args(args).output().unwrap();
+            assert!(out.status.success());
+        }
+        at
+    };
+    let (here, other) = (repo("here"), repo("other"));
+    let deleted = |args: &[&str]| {
+        let mut c = cmd(&here);
+        c.env("FJO_HOST", NOWHERE).env("FJO_TOKEN", "t").env("GIT_DIR", here.join(".git"));
+        c.args(args).args(["api", "-X", "DELETE", "repos/{owner}/{repo}", "--dry-run"]);
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let there = deleted(&["--cwd", other.to_str().unwrap()]);
+    assert!(there.contains("/repos/o/other"), "{there}");
+    for same in [&[][..], &["--cwd", "."]] {
+        let said = deleted(same);
+        assert!(said.contains("/repos/o/here"), "{said}");
+    }
 }
 
 /// The rule docs/output.md and `fjo help environment` state: `--cwd` moves git, and no file.

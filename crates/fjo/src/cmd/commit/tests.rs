@@ -298,6 +298,24 @@ fn compare_accepts_three_dots_and_two_positionals() {
     }
 }
 
+/// Bug this prevents: the page of a comparison opened without a word about which `both` it is of.
+#[test]
+fn compare_says_which_of_a_branch_and_a_tag_it_goes_by_on_the_web_too() {
+    let other = "0123456789abcdef0123456789abcdef01234567";
+    let at = "/api/v1/repos/o/r";
+    let tag = Canned::json(200, format!(r#"{{"name":"both","commit":{{"sha":"{other}"}}}}"#));
+    let fake = t::on(server(&green()), "GET", &format!("{at}/tags/both"), tag);
+    let tip = Canned::json(200, format!(r#"{{"name":"both","commit":{{"id":"{SHA}"}}}}"#));
+    let fake = Arc::new(t::on(fake, "GET", &format!("{at}/branches/both"), tip));
+    let (result, said) = t::run_said(&["commit", "compare", "both...v9", "-w"], fake, t::checkout);
+    result.unwrap();
+    let note = format!(
+        "both is both a branch and a tag of o/r; this goes by the branch, at {}",
+        &SHA[..7]
+    );
+    assert!(said.contains(&note), "{said}");
+}
+
 #[test]
 fn compare_refuses_two_dots_before_any_request() {
     let fake = fake(&green());

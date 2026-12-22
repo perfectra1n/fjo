@@ -1,0 +1,11 @@
+---
+source: crates/fjo/src/cmd/diff_view.rs
+expression: out
+---
+ src/a.rs                     |   3 ++-
+ docs/new.md                  |   1 +
+ gone.txt                     |   1 -
+ old name.txt => new name.txt |   0
+ logo.png                     | Bin
+ with space.txt               |   2 +-
+ 6 files changed, 4 insertions(+), 3 deletions(-)

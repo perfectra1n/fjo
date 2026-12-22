@@ -50,7 +50,7 @@ use crate::http::redact;
 use crate::types::{RepoRef, RepoSlug};
 
 pub use git::{FakeGit, GitCli, GitCtx, Remote};
-pub use remote_on::{JobCheckout, RemoteOn};
+pub use remote_on::{JobCheckout, RemoteOn, Way};
 pub use remote_url::{RemoteTarget, RemoteUrl, Resolution};
 
 /// The git config key suffix `fjo repo set-default` writes.

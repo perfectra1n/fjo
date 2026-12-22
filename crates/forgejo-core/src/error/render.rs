@@ -672,7 +672,7 @@ pub fn headline(kind: &ErrorKind) -> String {
             "could not generate a secure random value for the login".to_owned()
         }
 
-        NotAGitRepo => "not in a Git checkout; specify a repository with -R".to_owned(),
+        NotAGitRepo => "this command works in a Git checkout, and this is not one".to_owned(),
         RepoNotResolved { .. } => "could not determine the repository".to_owned(),
         AmbiguousRemote { .. } => "multiple Git remotes match; select a repository".to_owned(),
         RemoteOnSeveralHosts(SharedName { remote, name, hosts, .. }) => {
@@ -2866,13 +2866,13 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::note("fjo reads the operating system's trust store.")),
 
         // ------------------------------------------------------------------ git context
+        // Raised only where a clone itself is needed, so naming a repository does not help.
         NotAGitRepo => a
-            .todo(Line::text(
-                "specify a repository or run the command from a Git checkout.",
-            ))
-            .todo(again_with(1, "-R OWNER/NAME").and_text("  (name it explicitly)"))
-            .todo(Line::text("2. or cd into a clone and try again"))
-            .todo(Line::note("FJO_REPO=owner/name works too, for a shell session or a CI job.")),
+            .todo(Line::text("1. cd into a clone of the repository and run it there"))
+            .todo(
+                Line::step(2, here(ctx, None, "repo clone OWNER/NAME", None))
+                    .and_text("  (make one first)"),
+            ),
 
         RepoNotResolved { tried } => attempts(a, tried)
             .todo(Line::text("specify a repository or save a default for this checkout."))

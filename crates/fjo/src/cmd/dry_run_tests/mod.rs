@@ -28,6 +28,7 @@ mod cases_actions;
 mod cases_git_objects;
 mod cases_issue_pr;
 mod cases_misc;
+mod cases_pr;
 mod cases_repo;
 mod lists;
 mod tied;
@@ -57,6 +58,7 @@ pub fn no_checkout() -> FakeGit {
 fn all_cases() -> Vec<&'static Case> {
     cases_issue_pr::CASES
         .iter()
+        .chain(cases_pr::CASES)
         .chain(cases_repo::CASES)
         .chain(cases_git_objects::CASES)
         .chain(cases_actions::CASES)
@@ -209,11 +211,13 @@ fn a_write_without_a_document_refuses_the_output_flags_and_keeps_its_dry_run_rep
 fn a_write_with_fields_prints_its_document() {
     // What a canned server cannot give them: a password, a timer that has started running, a
     // key that is verified (whose document `user/keys.rs` tests), a rule with the settings it was
-    // sent (`branch/tests.rs`), and an issue that has changed its milestone (`milestone.rs`).
+    // sent (`branch/tests.rs`), an issue that has changed its milestone (`milestone.rs`), and the
+    // commits of a backport (`pr/backport/tests.rs`).
     const NOT_HERE: &[&str] = &[
         "branch protect",
         "milestone issue add",
         "milestone issue remove",
+        "pr backport",
         "stopwatch start",
         "user gpg-key verify",
         "user token create",

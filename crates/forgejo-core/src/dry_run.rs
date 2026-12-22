@@ -450,10 +450,6 @@ impl<G: GitCtx> GitCtx for DryRunGit<G> {
     fn current_branch(&self) -> Result<Option<String>> {
         self.inner.current_branch()
     }
-
-    fn remote_head(&self, remote: &str) -> Result<Option<String>> {
-        self.inner.remote_head(remote)
-    }
 }
 
 pub use crate::context::git::GitVersion;
@@ -586,6 +582,7 @@ const READ_FORMS: &[ReadForm] = &[
             "--git-common-dir",
             "--show-toplevel",
             "--is-inside-work-tree",
+            "--is-shallow-repository",
             "--verify",
             "--quiet",
             "-q",
@@ -604,6 +601,12 @@ const READ_FORMS: &[ReadForm] = &[
     ReadForm {
         sub: "merge-base",
         flags: &["--is-ancestor", "--all", "--fork-point", "--octopus", "--independent"],
+        positionals: Positionals::Any,
+    },
+    // Adds the objects of the merge, as a fetch does, and touches no ref, index or file.
+    ReadForm {
+        sub: "merge-tree",
+        flags: &["--write-tree", "--merge-base="],
         positionals: Positionals::Any,
     },
     ReadForm {
@@ -1275,9 +1278,11 @@ mod tests {
             &["worktree", "list"],
             &["status", "--porcelain"],
             &["rev-parse", "--absolute-git-dir"],
+            &["rev-parse", "--is-shallow-repository"],
             &["-C", "/r", "rev-parse", "--git-common-dir"],
             &["log", "--reverse", "--no-merges", "--pretty=format:%s", "main..HEAD"],
             &["merge-base", "--is-ancestor", "a", "b"],
+            &["merge-tree", "--write-tree", "--merge-base=a^", "refs/heads/b", "a"],
             // The commits a merge brought in.
             &["rev-list", "--parents", "--max-count=1", "m"],
             &["rev-list", "--reverse", "--format=%an <%ae> %at %s", "--no-merges", "b..h"],

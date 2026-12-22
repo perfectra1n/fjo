@@ -51,7 +51,7 @@ use forgejo_core::config::Instance;
 use forgejo_core::error::Resource;
 use forgejo_core::error::render::Carried;
 use forgejo_core::http::{Method, redact};
-use forgejo_core::types::ids::{CommentId, IssueIndex};
+use forgejo_core::types::ids::{CommentId, IssueIndex, ReviewId};
 use forgejo_core::types::{OnInstance, RepoSlug, written_as_url};
 use forgejo_core::web::WebBody;
 use forgejo_core::{Error, Result};
@@ -59,6 +59,7 @@ use forgejo_model::{CreatePullReviewComment, PullReviewComment, ReviewStateType,
 use futures::StreamExt;
 
 use super::common;
+use super::review::create::Side;
 use crate::args::{PrRef, PrSelector};
 use crate::cmd::diff_view::Look;
 use crate::cmd::support::render::Blank;
@@ -80,6 +81,7 @@ or the id of any comment in the thread, to `fjo pr reply` and `fjo pr resolve`.
 
   fjo pr threads
   fjo pr threads 42 --unresolved
+  fjo pr threads 42 --review 9
   fjo pr threads --json id,path,position,body,resolver")]
 pub struct ThreadsArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
@@ -93,6 +95,10 @@ pub struct ThreadsArgs {
     /// Only resolved threads
     #[arg(long)]
     pub resolved: bool,
+
+    /// Only the threads of this review, from `fjo pr review list` (your pending one included)
+    #[arg(long, value_name = "ID", value_parser = crate::args::refusing::<ReviewId>)]
+    pub review: Option<ReviewId>,
 }
 
 pub async fn run_threads(
@@ -103,11 +109,22 @@ pub async fn run_threads(
 ) -> Result<()> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-    let threads: Vec<Thread> = load(&api, &found.slug, found.index())
-        .await?
-        .into_iter()
-        .filter(|t| keep(t, args))
-        .collect();
+    let all = match args.review {
+        // One request, which also answers with a pending review's comments to its author.
+        Some(id) => group(
+            api.repo()
+                .get_pull_review_comments(
+                    &found.slug.owner,
+                    &found.slug.name,
+                    found.index(),
+                    id.get(),
+                )
+                .await
+                .map_err(|e| super::review::read::missing_review(e, &found, id))?,
+        ),
+        None => load(&api, &found.slug, found.index()).await?,
+    };
+    let threads: Vec<Thread> = all.into_iter().filter(|t| keep(t, args)).collect();
 
     // The API's own comment objects, thread by thread: a script groups them by
     // `pull_request_review_id`, `path` and `position` the same way this file does, and
@@ -221,6 +238,9 @@ pub(crate) async fn run_reply(
         .await?;
     support::interact::delivered();
 
+    // Printed before the next step can fail: a script needs the reply's id either way. An output
+    // that cannot be written does not keep the thread from being resolved.
+    let printed = if emit.machine() { emit.json(&reply) } else { emit.line(&reply.html_url) };
     if args.resolve {
         set_resolved(rt, &found.slug, thread, true).await.map_err(|e| {
             let mut steps = Steps::default();
@@ -229,11 +249,7 @@ pub(crate) async fn run_reply(
             steps.failed(format!("resolve the thread of comment {}", root.id), e, [retry])
         })?;
     }
-
-    if emit.machine() {
-        return emit.json(&reply);
-    }
-    emit.line(&reply.html_url)
+    printed
 }
 
 // ------------------------------------------------------------------------------ resolve/unresolve
@@ -337,7 +353,9 @@ pub(crate) fn reply_to(root: &PullReviewComment, body: String) -> CreatePullRevi
         body: Some(body),
         new_position: if new_side { line(root.position) } else { None },
         old_position: if new_side { None } else { line(root.original_position) },
-        extra_lines_count: None,
+        // Forgejo shows a comment under the last line of its range, so without this a reply to a
+        // comment on several lines is a conversation of its own.
+        extra_lines_count: (root.extra_lines_count > 0).then_some(root.extra_lines_count),
     }
 }
 
@@ -428,21 +446,74 @@ pub(crate) async fn load(api: &Api, slug: &RepoSlug, index: i64) -> Result<Vec<T
     Ok(group(comments))
 }
 
-/// Group comments the way Forgejo's UI does: by review, path and line.
+/// The lines a comment is on, in the diff it was written on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Lines {
+    pub side: Side,
+    pub first: i64,
+    pub last: i64,
+}
+
+/// The lines `comment` is on; `None` for one without any.
+///
+/// Its `position` is not the line of the diff. Forgejo looks up the commit that last changed the
+/// line, and records the number the line had there (`CreateCodeCommentKnownReviewID` in
+/// `services/pull/review.go`), which is another once a commit after it added lines above. The
+/// `diff_hunk` is cut from the diff itself to end at the comment's last line, so its header gives
+/// the number. A comment stored without one leaves only the position.
+pub(crate) fn lines_of(comment: &PullReviewComment) -> Option<Lines> {
+    let (side, recorded) = match (comment.position, comment.original_position) {
+        (0, 0) => return None,
+        (0, old) => (Side::Old, old),
+        (new, _) => (Side::New, new),
+    };
+    let more = comment.extra_lines_count.max(0);
+    let recorded = || i64::try_from(recorded).ok()?.checked_add(more);
+    let last = hunk_end(&comment.diff_hunk, side).or_else(recorded)?;
+    Some(Lines { side, first: (last - more).max(1), last })
+}
+
+/// The number, on `side`, of the last line in `hunk`.
+fn hunk_end(hunk: &str, side: Side) -> Option<i64> {
+    let (header, lines) = hunk.split_once('\n')?;
+    let (old, rest) = header.strip_prefix("@@ -")?.split_once(" +")?;
+    let range = if side == Side::New { rest.split_once(' ')?.0 } else { old };
+    let (first, count) = range.split_once(',').unwrap_or((range, "1"));
+    let (first, count): (i64, i64) = (first.parse().ok()?, count.parse().ok()?);
+    let other = if side == Side::New { '-' } else { '+' };
+    let (mut here, mut marks) = (0, 0);
+    for line in lines.lines() {
+        if line.starts_with('\\') {
+            marks += 1;
+        } else if !line.starts_with(other) {
+            here += 1;
+        }
+    }
+    // Where Forgejo shortens a hunk it counts a `\ No newline at end of file` as a line, and
+    // starts the hunk one too early for it.
+    let here = if count == here + marks { count } else { here };
+    (here > 0).then_some(first + here - 1)
+}
+
+/// Group comments the way Forgejo's UI does: by review, path and the last line of the range.
 ///
 /// `position` and `original_position` together are the line: Forgejo reports a comment on the new
 /// side in the first and one on the old side in the second, so the pair distinguishes line 7 of
 /// the new file from line 7 of the old.
 pub(crate) fn group(mut comments: Vec<PullReviewComment>) -> Vec<Thread> {
     comments.sort_by_key(|c| c.id);
+    let last = |c: &PullReviewComment| {
+        let line = c.position.max(c.original_position);
+        line.saturating_add(c.extra_lines_count.try_into().unwrap_or(0))
+    };
     let mut threads: Vec<Thread> = Vec::new();
     for comment in comments {
         let same = |t: &&mut Thread| {
             let r = t.root();
             r.pull_request_review_id == comment.pull_request_review_id
                 && r.path == comment.path
-                && r.position == comment.position
-                && r.original_position == comment.original_position
+                && (r.position == 0) == (comment.position == 0)
+                && last(r) == last(&comment)
         };
         match threads.iter_mut().find(same) {
             Some(thread) => thread.comments.push(comment),
@@ -457,13 +528,17 @@ pub(crate) fn thread_of(threads: &[Thread], id: CommentId) -> Option<&Thread> {
     threads.iter().find(|t| t.comments.iter().any(|c| c.id == id.get()))
 }
 
-/// `src/lib.rs:12`, or `src/lib.rs:7 (old)` for a comment on a removed line.
+/// `src/lib.rs:12`, `src/lib.rs:12-14` for a comment on several lines, or `src/lib.rs:7 (old)` for
+/// one on a removed line.
 pub(crate) fn location(comment: &PullReviewComment) -> String {
     let path = &comment.path;
-    match (comment.position, comment.original_position) {
-        (0, 0) => path.clone(),
-        (0, old) => format!("{path}:{old} (old)"),
-        (new, _) => format!("{path}:{new}"),
+    let Some(Lines { side, first, last }) = lines_of(comment) else {
+        return path.clone();
+    };
+    let lines = if first < last { format!("{first}-{last}") } else { last.to_string() };
+    match side {
+        Side::New => format!("{path}:{lines}"),
+        Side::Old => format!("{path}:{lines} (old)"),
     }
 }
 
@@ -754,6 +829,45 @@ mod tests {
         assert_eq!(location(threads[1].root()), "f.txt:7 (old)");
     }
 
+    /// Bug this prevents: the line a comment had in the commit that wrote it given as its line in
+    /// the diff.
+    #[test]
+    fn a_comments_line_is_the_one_its_hunk_ends_at() {
+        let at = |new: u64, old: u64, more: i64, hunk: &str| {
+            let mut c = comment(1, 1, "f", new, old, "bob");
+            (c.extra_lines_count, c.diff_hunk) = (more, hunk.to_owned());
+            location(&c)
+        };
+        assert_eq!(at(3, 0, 0, "@@ -8,3 +10,4 @@ fn x\n a\n-b\n+c\n+d"), "f:12");
+        assert_eq!(at(3, 0, 1, "@@ -8,3 +10,4 @@\n a\n-b\n+c\n+d"), "f:11-12");
+        assert_eq!(at(0, 3, 0, "@@ -8,3 +10,4 @@\n a\n+x\n-b"), "f:9 (old)");
+        assert_eq!(at(3, 0, 0, "@@ -0,0 +1 @@\n+c"), "f:1");
+        // Shortened after a mark, which Forgejo counts: lines 10 to 12 are `b`, `c` and `d`.
+        let marked = "@@ -8,2 +9,4 @@\n-a\n\\ No newline at end of file\n+b\n+c\n+d";
+        assert_eq!(at(3, 0, 0, marked), "f:12");
+        // Without a hunk, or with one that says nothing, there is only what was recorded.
+        for hunk in ["", "@@", "@@ -1 +1", "nonsense\n+x"] {
+            assert_eq!(at(3, 0, 2, hunk), "f:3-5", "{hunk:?}");
+        }
+        assert_eq!(at(0, 0, 0, ""), "f");
+    }
+
+    /// A reply to a comment on several lines is one of its thread only with the same last line.
+    #[test]
+    fn a_reply_to_a_range_is_on_the_range() {
+        let mut root = comment(1, 1, "f", 3, 0, "bob");
+        root.extra_lines_count = 2;
+        let reply = reply_to(&root, "ok".into());
+        assert_eq!((reply.new_position, reply.extra_lines_count), (Some(3), Some(2)));
+        let elsewhere = comment(2, 1, "f", 3, 0, "ann");
+        assert_eq!(group(vec![root.clone(), elsewhere]).len(), 2);
+        let mut same = comment(3, 1, "f", 3, 0, "ann");
+        same.extra_lines_count = 2;
+        assert_eq!(group(vec![root.clone(), same]).len(), 1);
+        root.extra_lines_count = 0;
+        assert_eq!(reply_to(&root, "ok".into()).extra_lines_count, None);
+    }
+
     /// Bug this prevents: resolving a reply sets a resolver on the reply and leaves the
     /// conversation open, because the UI reads the first comment only (measured on 16.0.5). Any id in a
     /// thread must find the thread, and the thread's state must be its first comment's.
@@ -1029,7 +1143,8 @@ mod tests {
     fn the_filters_read_the_threads_state() {
         let open = Thread { comments: vec![comment(1, 1, "f", 1, 0, "bob")] };
         let done = Thread { comments: vec![resolved(comment(2, 1, "f", 2, 0, "bob"), "al")] };
-        let args = |unresolved, resolved| ThreadsArgs { pr: None, unresolved, resolved };
+        let args =
+            |unresolved, resolved| ThreadsArgs { pr: None, unresolved, resolved, review: None };
         assert!(keep(&open, &args(false, false)) && keep(&done, &args(false, false)));
         assert!(keep(&open, &args(true, false)) && !keep(&done, &args(true, false)));
         assert!(!keep(&open, &args(false, true)) && keep(&done, &args(false, true)));
@@ -1091,5 +1206,62 @@ mod tests {
         hostile.body = "\x1b[2Jgotcha".to_owned();
         let out = render(&group(vec![hostile]), &Term::tty(80));
         assert!(!out.contains('\x1b'), "{out:?}");
+    }
+
+    const PULL: &str = r#"{"number":5,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"feature","label":"feature","sha":"abc"},"base":{"ref":"main","label":"main","sha":"def"}}"#;
+    const PULLS: &str = "/api/v1/repos/o/r/pulls/5";
+
+    /// Bug this prevents: `--review` reading every submitted review, which leaves out the pending
+    /// one it is most useful for.
+    #[test]
+    fn one_reviews_threads_are_read_from_that_review_alone() {
+        let mine = r#"[{"id":31,"pull_request_review_id":12,"path":"a.rs","position":2,"original_position":0,"body":"mine","user":{"login":"me"}}]"#;
+        let of_12 = format!("{PULLS}/reviews/12/comments");
+        let fake = testing::on(testing::transport(), "GET", PULLS, Canned::json(200, PULL));
+        let fake = testing::on(fake, "GET", &of_12, Canned::json(200, mine));
+        let of_13 = format!("{PULLS}/reviews/13/comments");
+        let missing = Canned::json(404, r#"{"message":"not found"}"#);
+        let fake = testing::on(fake, "GET", &of_13, missing);
+        let repo = Canned::json(200, r#"{"full_name":"o/r"}"#);
+        let fake = std::sync::Arc::new(testing::on(fake, "GET", "/api/v1/repos/o/r", repo));
+        let read = |id: &str| {
+            crate::runtime::testing::probe_404();
+            let argv = ["pr", "threads", "5", "-R", "o/r", "--review", id, "--json", "id,body"];
+            testing::run_captured(&argv, fake.clone(), testing::checkout)
+        };
+        let (result, out) = read("12");
+        result.unwrap();
+        assert!(out.contains("\"mine\"") && out.contains("31"), "{out}");
+        assert!(testing::calls(&fake, "GET", &format!("{PULLS}/reviews")).is_empty());
+
+        // A review of another pull request is named as missing, not as having no threads.
+        let (result, _) = read("13");
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 5, "{e:?}");
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("fjo pr review list 5 --host forge.test -R o/r"), "{hint}");
+    }
+
+    /// Bug this prevents: a reply that was written and never printed, because resolving its
+    /// thread failed afterwards.
+    #[test]
+    fn a_reply_is_printed_although_its_thread_could_not_be_resolved() {
+        let reply = r#"{"id":124,"pull_request_review_id":9,"path":"a.rs","position":2,"body":"ok","html_url":"https://forge.test/o/r/pulls/5#issuecomment-124"}"#;
+        let threads =
+            r#"[{"id":123,"pull_request_review_id":9,"path":"a.rs","position":2,"body":"why?"}]"#;
+        let reviews = r#"[{"id":9,"state":"COMMENT","comments_count":1}]"#;
+        let of_9 = format!("{PULLS}/reviews/9/comments");
+        let fake = testing::on(testing::transport(), "GET", PULLS, Canned::json(200, PULL));
+        let fake =
+            testing::on(fake, "GET", &format!("{PULLS}/reviews"), testing::one_page(reviews));
+        let fake = testing::on(fake, "GET", &of_9, Canned::json(200, threads));
+        let fake = testing::on(fake, "POST", &of_9, Canned::json(201, reply));
+        let resolve = "/o/r/issues/resolve_conversation";
+        let fake = testing::on(fake, "POST", resolve, Canned::new(500).with_body("<p>no</p>"));
+        let argv = ["pr", "reply", "5", "-R", "o/r", "--to", "123", "-b", "ok", "--resolve"];
+        let (result, out) =
+            testing::run_captured(&argv, std::sync::Arc::new(fake), testing::checkout);
+        assert!(result.is_err());
+        assert_eq!(out, "https://forge.test/o/r/pulls/5#issuecomment-124\n", "{result:?}");
     }
 }

@@ -2,7 +2,15 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Check out a pull request locally, fork or AGit included
+Check out a pull request locally.
+
+Supports forks and AGit pull requests by fetching refs/pull/<number>/head from
+the base repository. Use -f to force checkout; --force is a separate global option.
+
+  fjo pr checkout 42
+  fjo pr checkout 42 -b review/42
+  fjo pr checkout 42 --detach
+  fjo pr checkout 42 --worktree ../review-42
 
 Usage: fjo pr checkout [OPTIONS] [PR]
 
@@ -12,7 +20,9 @@ Arguments:
 
 Options:
   -b, --branch <NAME>
-          Local branch name. Defaults to the pull request's head branch, or `pr/<number>`
+          Local branch name. Defaults to the head branch of a pull request from this repository. For
+          a fork's or an AGit one, and where git here can have no branch of that name beside the
+          others or it is that of the base or the default branch, it is `pr/<number>`
 
       --detach
           Check out a detached HEAD instead of creating a branch

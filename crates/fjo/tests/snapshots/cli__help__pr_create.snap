@@ -2,7 +2,23 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Create a pull request, with a branch or over AGit
+Create a pull request.
+
+--base defaults to the repository's default branch; --head defaults to the current
+branch. The server links references such as Fixes #123 in the body.
+
+--agit pushes to refs/for/<base>/<topic> without creating a fork or branch.
+The topic defaults to the current branch name. Reuse it to update the same pull
+request; use --force-push after amending or rebasing commits.
+
+Use --title for the title; -t is reserved for output templates.
+
+  fjo pr create --fill
+  fjo pr create --title 'Fix the thing' -b 'Fixes #12' -l bug -r alice
+  fjo pr create -e --draft
+  fjo pr create --agit --topic fix-parser --fill
+  fjo pr create --agit --force-push        # after amending
+  fjo pr create --dry-run --fill
 
 Usage: fjo pr create [OPTIONS]
 
@@ -28,6 +44,9 @@ Options:
 
       --fill-first
           Take the title and body from the first commit only
+
+      --fill-verbose
+          Take the title from the first commit, and the body from the whole message of each
 
   -d, --draft
           Open as a draft. Forgejo marks drafts with a `WIP:` title prefix
@@ -59,8 +78,15 @@ Options:
   -p, --project <TITLE>
           Put it on this project board, by title: the repository's, or else its owner's
 
-  -r, --reviewer <USER>
-          Request a review. Repeatable; `@me` is you
+  -r, --reviewer <USER|ORG/TEAM>
+          Request a review from a user or a team of the repository's organization. Repeatable. Not
+          from yourself: nobody reviews their own pull request
+
+      --maintainer-edit
+          Let who may write to the base repository push to the head branch
+
+      --no-maintainer-edit
+          Do not let them, which is the default
 
       --recover
           Reuse the title and body saved by a run that failed

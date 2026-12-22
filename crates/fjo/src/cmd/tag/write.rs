@@ -139,7 +139,7 @@ pub async fn delete(
     .await?;
     plan.confirm(a.yes, |t| format!("delete tag {} of {slug}", t.name))?;
     plan.run(async |t| {
-        api.repo().delete_tag(&slug.owner, &slug.name, &t.name).await.map_err(|e| {
+        tags::delete(&api, rt, slug, &t.name).await.map_err(|e| {
             if matches!(e.kind(), ErrorKind::Conflict { .. }) {
                 let hint = format!(
                     "a release has the tag {}: `{}` deletes both",

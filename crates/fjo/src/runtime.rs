@@ -549,7 +549,8 @@ impl Runtime {
     pub fn load_web_credential(&mut self) -> Result<Option<WebCredential>> {
         #[cfg(test)]
         if testing::active() {
-            return Ok(self.login.as_deref().map(testing::web_credential));
+            let whose = testing::web_session().unwrap_or_else(|| self.login.clone());
+            return Ok(whose.as_deref().map(testing::web_credential));
         }
         if let Some(cred) = &self.env_session {
             return Ok(Some(cred.clone()));
@@ -667,11 +668,18 @@ impl Located {
     }
 }
 
-/// `git` in `dir` — or in `--cwd`, or the current directory, when `dir` is `None`. Plain, for
-/// reading: [`guarded`] is what makes one fit to hand to a command.
+/// Whether `dir` is where fjo was started: only there are the repository variables of the
+/// environment (`GIT_DIR` of a hook or an alias) about the repository in it. `--cwd` names
+/// another one.
+fn is_where_fjo_started(dir: &Path) -> bool {
+    std::fs::canonicalize(dir).is_ok_and(|dir| std::fs::canonicalize(".").is_ok_and(|h| h == dir))
+}
+
+/// `git` in `dir`, or in the current directory when `dir` is `None`. Plain, for reading:
+/// [`guarded`] is what makes one fit to hand to a command.
 fn checkout_git(dir: Option<&crate::session::ResolvedPath>) -> GitCli {
     match dir {
-        Some(dir) => GitCli::in_dir(dir.as_path()),
+        Some(dir) => GitCli::in_dir(dir.as_path()).elsewhere(!is_where_fjo_started(dir.as_path())),
         None => GitCli::default(),
     }
 }
@@ -1483,6 +1491,7 @@ pub mod testing {
         static SETTINGS: RefCell<Vec<(&'static str, String)>> = const { RefCell::new(Vec::new()) };
         static TIED: Cell<bool> = const { Cell::new(false) };
         static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
+        static WEB: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
     }
 
     /// Told of each git command as it is about to run, with the directory it runs in. What it
@@ -1518,6 +1527,17 @@ pub mod testing {
         TIED.set(false);
         TERM.with(|t| *t.borrow_mut() = None);
         SETTINGS.with(|c| c.borrow_mut().clear());
+        WEB.with(|w| *w.borrow_mut() = None);
+    }
+
+    /// Have the web session be `login`'s, or have none, until [`clear`]. It is the account's own
+    /// by default.
+    pub fn web_session_of(login: Option<&str>) {
+        WEB.with(|w| *w.borrow_mut() = Some(login.map(str::to_owned)));
+    }
+
+    pub(super) fn web_session() -> Option<Option<String>> {
+        WEB.with(|w| w.borrow().clone())
     }
 
     /// Draw for `term` rather than a pipe in every runtime this thread builds, until [`clear`]:
@@ -1624,9 +1644,6 @@ pub mod testing {
         }
         fn current_branch(&self) -> Result<Option<String>> {
             self.fake().current_branch()
-        }
-        fn remote_head(&self, remote: &str) -> Result<Option<String>> {
-            self.fake().remote_head(remote)
         }
     }
 
@@ -1921,6 +1938,15 @@ mod tests {
         let env = MapEnv::new().with("FJ_FALLBACK_HOST", "https://ci.example");
         let e = resolve_host(None, &mut hosts, &env).expect_err("refused");
         assert!(e.to_string().contains("for the same instance"), "{e}");
+    }
+
+    /// Bug this prevents: a backport picked onto the branch of whoever ran it from a git alias,
+    /// because the `GIT_DIR` of the alias went to the worktree's git as well.
+    #[test]
+    fn only_where_fjo_started_the_environment_names_the_repository() {
+        let is = |dir: &str| is_where_fjo_started(Path::new(dir));
+        assert!(is(".") && is("./"));
+        assert!(!is("src") && !is("/nonexistent"));
     }
 
     /// Bug this prevents: a command handing `git_in` the relative directory git just cloned into

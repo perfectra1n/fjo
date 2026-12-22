@@ -2,7 +2,16 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Reply to an inline review comment
+Reply to an inline review comment.
+
+Name the comment with --to: an id from `fjo pr threads`, or a comment URL copied from
+the web UI. A comment URL may also be given in place of the pull request, since it names
+both. The reply joins that comment's thread. With --resolve, the thread is resolved afterwards,
+which needs a web session: see `fjo auth login --with-password`.
+
+  fjo pr reply --to 123 -b 'fixed in 4f2e1c9'
+  fjo pr reply 42 --to 123 --resolve -b 'renamed, as suggested'
+  fjo pr reply https://git.example.org/o/r/pulls/42#issuecomment-123 -F reply.md
 
 Usage: fjo pr reply [OPTIONS] [PR]
 

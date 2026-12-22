@@ -55,6 +55,25 @@ url
 user
 -> ok
 
+$ fjo pr list --local
+-> ok
+
+$ fjo pr list --local --json branch,number
+[]
+-> ok
+
+$ fjo pr list --local --json
+branch
+current
+commit
+number
+state
+title
+url
+head_sha
+checks
+-> ok
+
 $ fjo pr list -R o/empty
 -> ok
 
@@ -412,6 +431,66 @@ updated_at
 user
 -> ok
 
+$ fjo pr review list 5
+9	-	COMMENT	1	-	-
+-> ok
+
+$ fjo pr review list 5 --json id,state
+[{"id":9,"state":"COMMENT"}]
+-> ok
+
+$ fjo pr review list 6
+-> ok
+
+$ fjo pr review view 5 --review 9
+Review	9
+Reviewer	-
+State	COMMENT
+Submitted	-
+Commit	-
+Flags	-
+URL	-
+
+src/a.rs:1  bob
+Rename this?
+-> ok
+
+$ fjo pr review view 5 --review 9 --jq .state
+COMMENT
+-> ok
+
+$ fjo pr review submit 7 -c
+Submitted review 12 on #7 as COMMENT
+-> ok
+
+$ fjo pr review submit 7 -c --json id
+{"id":12}
+-> ok
+
+$ fjo pr review dismiss 5 --review 10 -b stale
+Dismissed review 10 on #5
+-> ok
+
+$ fjo pr review dismiss 5 --review 10 -b stale --json id
+{"id":11}
+-> ok
+
+$ fjo pr review undismiss 5 --review 11
+Restored review 11 on #5
+-> ok
+
+$ fjo pr review undismiss 5 --review 11 --json id
+{"id":10}
+-> ok
+
+$ fjo pr review delete 5 --review 9 --yes
+Deleted review 9 (COMMENT by -) on #5
+-> ok
+
+$ fjo pr review delete 5 --review 9 --yes --json id
+{"id":9}
+-> ok
+
 $ fjo pr reply 5 --to 123 -b done
 https://forge.test/o/r/pulls/5#issuecomment-124
 -> ok
@@ -506,4 +585,33 @@ $ fjo pr ready 5
 -> ok
 
 $ fjo pr resolve 5 --comment 123
+-> ok
+
+$ fjo pr update-branch 5
+-> ok
+
+$ fjo pr pin 5
+Pull request #5 (Add the thing) is already pinned, at 2
+https://forge.test/o/r/pulls/5
+-> ok
+
+$ fjo pr pin 5 --json number,pin_order
+{"number":5,"pin_order":2}
+-> ok
+
+$ fjo pr unpin 5
+Pull request #5 (Add the thing) is not pinned
+https://forge.test/o/r/pulls/5
+-> ok
+
+$ fjo pr unpin 5 --jq .pin_order
+0
+-> ok
+
+$ fjo pr delete 5 --yes
+Deleted pull request #5 (Add the thing)
+-> ok
+
+$ fjo pr delete 5 --yes --json number
+{"number":5}
 -> ok

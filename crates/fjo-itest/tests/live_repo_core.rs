@@ -1023,11 +1023,25 @@ fn forking_into_an_organization_records_the_parent_and_the_fork_syncs_from_it() 
         "the named-branch sync did not fast-forward the fork"
     );
 
-    // Note for whoever drains this file next: running `fjo repo sync` once more here exits 2
-    // rather than reporting "already up to date". Forgejo answers an up-to-date fork with
-    // `allowed: false`, and `repo sync` checks `allowed` before it checks `commits_behind`, so
-    // the no-op path the code documents is unreachable. Not asserted, because asserting it would
-    // freeze the defect in place.
+    let again = inst.fjo(["repo", "sync", &fork]);
+    again.assert_ok("fjo repo sync of a fork that is up to date");
+
+    // A branch the parent does not have, and one that has diverged from it, are told apart.
+    inst.fjo(["branch", "create", "only-here", "-R", &fork]).assert_ok("fjo branch create");
+    let e = inst.fjo(["repo", "sync", &fork, "-b", "only-here"]);
+    e.assert_code(2, "fjo repo sync of a branch the parent does not have");
+    assert!(e.stderr.contains("no branch of that name"), "{}", e.stderr);
+    let forked = scratch.path().join("fork");
+    let url = source.push_url().replace(&source.slug(), &fork);
+    git(scratch.path(), &["clone", "--quiet", &url, "fork"]);
+    git(&forked, &["config", "user.email", "fjotest@example.invalid"]);
+    git(&forked, &["config", "user.name", "fjo integration test"]);
+    commit_and_push(&forked, "main", "own.txt", "own\n", "a commit of the fork's own");
+    inst.fjo(["repo", "sync", &fork]).assert_ok("fjo repo sync of a fork that is only ahead");
+    commit_and_push(&checkout, "main", "ahead.txt", "three\n", "and one of the parent's");
+    let e = inst.fjo(["repo", "sync", &fork]);
+    e.assert_code(2, "fjo repo sync of a fork that has diverged");
+    assert!(e.stderr.contains("diverged"), "{}", e.stderr);
 }
 
 /// `repo clone` of a fork has to add a second remote for the project it was forked from, which is

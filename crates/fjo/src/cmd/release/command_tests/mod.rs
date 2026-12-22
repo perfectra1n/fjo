@@ -219,6 +219,24 @@ fn the_tag_of_a_draft_is_asked_for_before_it_is_deleted() {
     refused(&["delete", "v3", "--cleanup-tag", "--yes"], fake, 1, "HTTP 403");
 }
 
+/// Bug this prevents: `and its git tag` of a tag that is still there, which Forgejo answers with a
+/// 204 when it took the row of a deleted draft for it.
+#[test]
+fn a_tag_that_is_still_there_was_not_deleted_with_its_release() {
+    let fake = t::on(forge(), "DELETE", "/api/v1/repos/o/r/releases/3", t::empty());
+    let fake = t::on(fake, "GET", REFS, refs(&["v1"]));
+    let fake = t::on(fake, "GET", RELEASES, t::one_page(&format!("[{V1}]")));
+    let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/tags/v1", t::empty());
+    let there = r#"{"name":"v1","commit":{"sha":"f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed"}}"#;
+    let fake = t::on(fake, "GET", "/api/v1/repos/o/r/tags/v1", Canned::json(200, there));
+    let (result, _, _) = run(&["delete", "v1", "--cleanup-tag", "--yes"], fake);
+    use forgejo_core::error::render;
+    let said = render::render(&result.expect_err("the tag is there"), render::Color::Never);
+    assert!(said.contains("release v1 was deleted"), "{said}");
+    assert!(said.contains("--delete refs/tags/v1` deletes it"), "{said}");
+    assert!(!said.contains("fjo tag delete"), "{said}");
+}
+
 /// Bug this prevents: `--clobber` deleting the old asset first, so a refused upload left the
 /// release with neither.
 #[test]

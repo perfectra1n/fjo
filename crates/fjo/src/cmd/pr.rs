@@ -27,18 +27,27 @@
 //! `--template` owns `-t`), `pr diff` uses the global `--color`, and
 //! `pr checkout --force` is `-f`. Each one says so in its own help.
 
+pub mod backport;
 pub mod checkout;
 pub mod checks;
+pub mod clean;
+pub mod cleanup;
 pub mod common;
 pub mod create;
+pub mod delete;
 pub mod diff;
 pub mod files;
 pub mod head_branch;
 pub mod list;
+pub mod local;
 pub mod merge;
+pub mod pin;
+pub mod record;
 pub mod review;
+mod reviewers;
 pub mod state;
 pub mod threads;
+pub mod update;
 pub mod view;
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -56,20 +65,20 @@ pub struct Args {
 }
 
 #[derive(Debug, Subcommand)]
+// `about` and not a doc comment on a verb, which would hide the long help its arguments bring.
 pub enum Cmd {
-    /// Create a pull request, with a branch or over AGit
+    #[command(about = "Create a pull request, with a branch or over AGit")]
     Create(create::Args),
-    /// List pull requests
+    #[command(about = "List pull requests")]
     List(list::Args),
-    /// Show one pull request
+    #[command(about = "Show one pull request")]
     View(view::Args),
-    /// Check out a pull request locally, fork or AGit included
+    #[command(about = "Check out a pull request locally, fork or AGit included")]
     Checkout(checkout::Args),
-    /// Show a pull request's diff
+    #[command(about = "Show a pull request's diff")]
     Diff(diff::Args),
-    /// Merge a pull request
+    #[command(about = "Merge a pull request")]
     Merge(merge::Args),
-    // `about` and not a doc comment, which would hide the long help that the arguments bring.
     #[command(about = "Close one or more pull requests without merging")]
     Close(state::CloseArgs),
     #[command(about = "Reopen one or more closed pull requests")]
@@ -82,28 +91,46 @@ pub enum Cmd {
     Lock(state::LockArgs),
     #[command(about = "Unlock the conversation on one or more pull requests")]
     Unlock(state::UnlockArgs),
-    /// Take a pull request out of draft
+    #[command(about = "Take a pull request out of draft")]
     Ready(state::ReadyArgs),
-    /// Approve, comment on, or request changes to a pull request
-    Review(review::Args),
+    /// Review a pull request, or list, submit, dismiss or delete its reviews
+    #[command(long_about = review::LONG_ABOUT)]
+    Review(Box<review::Args>),
     #[command(about = "Add a comment to a pull request, or edit or delete one")]
     Comment(state::CommentArgs),
     #[command(about = "Change a pull request's title, body, base or metadata")]
-    Edit(state::EditArgs),
-    /// State, mergeability and checks, at a glance
+    Edit(Box<state::EditArgs>),
+    #[command(about = "State, mergeability and checks, at a glance")]
     Status(checks::StatusArgs),
-    /// CI checks (exit code 8 while pending)
+    #[command(about = "CI checks (exit code 8 while pending)")]
     Checks(checks::Args),
-    /// Files a pull request changes
+    #[command(about = "Files a pull request changes")]
     Files(files::Args),
-    /// Inline review threads, and whether each is resolved
+    #[command(about = "Inline review threads, and whether each is resolved")]
     Threads(threads::ThreadsArgs),
-    /// Reply to an inline review comment
+    #[command(about = "Reply to an inline review comment")]
     Reply(threads::ReplyArgs),
-    /// Resolve inline review threads
+    #[command(about = "Resolve inline review threads")]
     Resolve(threads::ResolveArgs),
-    /// Reopen resolved inline review threads
+    #[command(about = "Reopen resolved inline review threads")]
     Unresolve(threads::UnresolveArgs),
+    #[command(
+        name = "update-branch",
+        about = "Bring the head branch up to date with the base, on the server"
+    )]
+    UpdateBranch(update::Args),
+    #[command(about = "Pin a pull request to the top of the list")]
+    Pin(pin::PinArgs),
+    #[command(about = "Unpin a pull request")]
+    Unpin(pin::UnpinArgs),
+    #[command(
+        about = "Delete the branches of a merged or closed pull request, here and on the server"
+    )]
+    Clean(clean::Args),
+    #[command(about = "Cherry-pick a merged pull request onto other branches")]
+    Backport(backport::Args),
+    #[command(about = "Delete pull requests permanently")]
+    Delete(delete::DeleteArgs),
     /// Files attached to a pull request, or to a comment on it
     #[command(
         subcommand,
@@ -123,12 +150,19 @@ impl Cmd {
     fn fields(&self) -> FieldTable {
         use forgejo_client::fields;
         match self {
-            Self::Create(_) | Self::List(_) | Self::View(_) | Self::Edit(_) | Self::Status(_) => {
-                FieldTable::Model(fields::FIELDS_PULL_REQUEST)
-            }
+            Self::List(a) if a.local => FieldTable::Local(local::FIELDS),
+            Self::Create(_)
+            | Self::List(_)
+            | Self::View(_)
+            | Self::Edit(_)
+            | Self::Status(_)
+            | Self::Backport(_)
+            | Self::Pin(_)
+            | Self::Unpin(_)
+            | Self::Delete(_) => FieldTable::Model(fields::FIELDS_PULL_REQUEST),
             Self::Attachment(a) => a.fields(),
             Self::Comment(_) => FieldTable::Model(fields::FIELDS_COMMENT),
-            Self::Review(_) => FieldTable::Model(fields::FIELDS_PULL_REVIEW),
+            Self::Review(_) => review::fields(),
             Self::Checks(_) => FieldTable::Model(fields::FIELDS_COMBINED_STATUS),
             Self::Timeline(_) => FieldTable::Model(fields::FIELDS_TIMELINE_COMMENT),
             Self::Files(_) => FieldTable::Model(fields::FIELDS_CHANGED_FILE),
@@ -138,13 +172,15 @@ impl Cmd {
             Self::Diff(_) => FieldTable::Prose("`pr diff` prints the diff itself, not a document"),
             Self::Checkout(_)
             | Self::Merge(_)
+            | Self::Clean(_)
             | Self::Close(_)
             | Self::Reopen(_)
             | Self::Lock(_)
             | Self::Unlock(_)
             | Self::Ready(_)
             | Self::Resolve(_)
-            | Self::Unresolve(_) => FieldTable::REPORTS,
+            | Self::Unresolve(_)
+            | Self::UpdateBranch(_) => FieldTable::REPORTS,
         }
     }
 }
@@ -159,6 +195,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             in_runtime(globals, emit, async |rt, out| create::run(rt, globals, a, out).await)
         }
         Cmd::List(a) => {
+            a.check()?;
             in_runtime(globals, emit, async |rt, out| list::run(rt, globals, a, out).await)
         }
         Cmd::View(a) => {
@@ -196,9 +233,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Ready(a) => {
             in_runtime(globals, emit, async |rt, _| state::run_ready(rt, globals, a).await)
         }
-        Cmd::Review(a) => {
-            in_runtime(globals, emit, async |rt, out| review::run(rt, globals, a, out).await)
-        }
+        Cmd::Review(a) => review::run(globals, a, emit),
         Cmd::Comment(a) => {
             in_runtime(globals, emit, async |rt, out| state::run_comment(rt, globals, a, out).await)
         }
@@ -238,6 +273,23 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             in_runtime(globals, emit, async |rt, _| {
                 threads::run_resolve(rt, globals, targets, false).await
             })
+        }
+        Cmd::UpdateBranch(a) => {
+            in_runtime(globals, emit, async |rt, _| update::run(rt, globals, a).await)
+        }
+        Cmd::Pin(a) => {
+            in_runtime(globals, emit, async |rt, out| pin::run_pin(rt, globals, a, out).await)
+        }
+        Cmd::Unpin(a) => {
+            in_runtime(globals, emit, async |rt, out| pin::run_unpin(rt, globals, a, out).await)
+        }
+        Cmd::Backport(a) => {
+            backport::check(a)?;
+            in_runtime(globals, emit, async |rt, out| backport::run(rt, globals, a, out).await)
+        }
+        Cmd::Clean(a) => in_runtime(globals, emit, async |rt, _| clean::run(rt, globals, a).await),
+        Cmd::Delete(a) => {
+            in_runtime(globals, emit, async |rt, out| delete::run(rt, globals, a, out).await)
         }
         Cmd::Attachment(a) => in_runtime(globals, emit, async |rt, out| {
             state::run_attachment(rt, globals, a, out).await
@@ -281,6 +333,7 @@ mod output_contract {
     use crate::cmd::support::testing as t;
 
     const PR: &str = r#"{"id":50,"number":5,"title":"Add the thing","body":"Why it matters.","state":"open","merged":false,"mergeable":true,"comments":2,"review_comments":1,"changed_files":2,"additions":3,"deletions":1,"user":{"login":"alice"},"html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"feature","label":"feature","sha":"f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"},"clone_url":"https://forge.test/o/r.git"}},"base":{"ref":"main","label":"main","sha":"def","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"},"clone_url":"https://forge.test/o/r.git"}}}"#;
+    const PINNED: &str = r#"{"number":5,"title":"Add the thing","pin_order":2}"#;
     const EMPTY_PR: &str = r#"{"id":60,"number":6,"title":"Nothing yet","state":"open","merged":false,"html_url":"https://forge.test/o/r/pulls/6","head":{"ref":"empty","label":"empty","sha":"abd"},"base":{"ref":"main","label":"main","sha":"def"}}"#;
     const STATUS: &str = r#"{"state":"success","sha":"f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed","total_count":1,"statuses":[{"id":1,"context":"ci/build","status":"success","description":"passed","target_url":"https://ci.test/1"}]}"#;
     const FILES: &str = r#"[{"filename":"src/a.rs","status":"modified","additions":2,"deletions":1},{"filename":"README.md","status":"added","additions":1,"deletions":0}]"#;
@@ -338,7 +391,31 @@ mod output_contract {
         let fake = t::on(fake, "GET", "/api/v1/repos/o/r/pulls/5.diff", Canned::text(200, DIFF));
         let fake = t::on(fake, "POST", "/api/v1/repos/o/r/pulls", Canned::json(201, PR));
         let fake = t::on(fake, "POST", "/o/r/issues/resolve_conversation", t::empty());
-        Arc::new(fake)
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/pulls/5/update", t::empty());
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/issues/5", Canned::json(200, PINNED));
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/issues/5", t::empty());
+        reviewed(fake)
+    }
+
+    /// The reviews of #5, one for each thing that can be done to one, and a pending one on #7.
+    fn reviewed(fake: forgejo_core::http::FakeTransport) -> Arc<forgejo_core::http::FakeTransport> {
+        const OF_5: &str = "/api/v1/repos/o/r/pulls/5/reviews";
+        const OF_7: &str = "/api/v1/repos/o/r/pulls/7/reviews";
+        let dismissed = REVIEW.replace(r#""body":"","#, r#""dismissed":true,"#).replace("10", "11");
+        let draft = r#"{"id":12,"state":"PENDING","body":"nits","user":{"login":"alice"}}"#;
+        let sent = draft.replace("PENDING", "COMMENT");
+        let ok = |json: &str| Canned::json(200, json.to_owned());
+        let fake = t::on(fake, "GET", "/api/v1/user", ok(r#"{"login":"alice"}"#));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/pulls/7", ok(&PR.replace(":5,", ":7,")));
+        let fake = t::on(fake, "GET", &format!("{OF_7}/12"), ok(draft));
+        let fake = t::on(fake, "GET", OF_7, t::one_page(&format!("[{draft}]")));
+        let fake = t::on(fake, "POST", &format!("{OF_7}/12"), ok(&sent));
+        let fake = t::on(fake, "GET", &format!("{OF_5}/9"), ok(r#"{"id":9,"state":"COMMENT"}"#));
+        let fake = t::on(fake, "DELETE", &format!("{OF_5}/9"), t::empty());
+        let fake = t::on(fake, "GET", &format!("{OF_5}/10"), ok(REVIEW));
+        let fake = t::on(fake, "POST", &format!("{OF_5}/10/dismissals"), ok(&dismissed));
+        let fake = t::on(fake, "GET", &format!("{OF_5}/11"), ok(&dismissed));
+        Arc::new(t::on(fake, "POST", &format!("{OF_5}/11/undismissals"), ok(REVIEW)))
     }
 
     /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf
@@ -350,6 +427,9 @@ mod output_contract {
             &["pr", "list", "--json", "number,title"],
             &["pr", "list", "--jq", ".[].number"],
             &["pr", "list", "--json"],
+            &["pr", "list", "--local"],
+            &["pr", "list", "--local", "--json", "branch,number"],
+            &["pr", "list", "--local", "--json"],
             &["pr", "list", "-R", "o/empty"],
             &["pr", "list", "-R", "o/empty", "--json", "number"],
             &["pr", "view", "5"],
@@ -392,6 +472,19 @@ mod output_contract {
             &["pr", "review", "5", "--approve", "--json", "id,state"],
             &["pr", "review", "5", "--approve", "--jq", ".state"],
             &["pr", "review", "5", "--json"],
+            &["pr", "review", "list", "5"],
+            &["pr", "review", "list", "5", "--json", "id,state"],
+            &["pr", "review", "list", "6"],
+            &["pr", "review", "view", "5", "--review", "9"],
+            &["pr", "review", "view", "5", "--review", "9", "--jq", ".state"],
+            &["pr", "review", "submit", "7", "-c"],
+            &["pr", "review", "submit", "7", "-c", "--json", "id"],
+            &["pr", "review", "dismiss", "5", "--review", "10", "-b", "stale"],
+            &["pr", "review", "dismiss", "5", "--review", "10", "-b", "stale", "--json", "id"],
+            &["pr", "review", "undismiss", "5", "--review", "11"],
+            &["pr", "review", "undismiss", "5", "--review", "11", "--json", "id"],
+            &["pr", "review", "delete", "5", "--review", "9", "--yes"],
+            &["pr", "review", "delete", "5", "--review", "9", "--yes", "--json", "id"],
             &["pr", "reply", "5", "--to", "123", "-b", "done"],
             &["pr", "reply", "5", "--to", "123", "-b", "done", "--json", "id"],
             &["pr", "reply", "5", "--to", "123", "-b", "done", "--jq", ".body"],
@@ -404,6 +497,13 @@ mod output_contract {
             &["pr", "close", "5", "--json"],
             &["pr", "ready", "5"],
             &["pr", "resolve", "5", "--comment", "123"],
+            &["pr", "update-branch", "5"],
+            &["pr", "pin", "5"],
+            &["pr", "pin", "5", "--json", "number,pin_order"],
+            &["pr", "unpin", "5"],
+            &["pr", "unpin", "5", "--jq", ".pin_order"],
+            &["pr", "delete", "5", "--yes"],
+            &["pr", "delete", "5", "--yes", "--json", "number"],
         ];
         insta::assert_snapshot!(t::output_report(runs, &fake(), t::checkout));
     }

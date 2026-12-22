@@ -194,6 +194,18 @@ pub enum Tick {
     TimedOut,
 }
 
+/// The least time each request of a poll is given; see [`request_bound`].
+pub const MIN_REQUEST_TIME: Duration = Duration::from_secs(30);
+
+/// How far past the deadline a poll that has started may run before its requests give up.
+pub const DEADLINE_GRACE: Duration = Duration::from_secs(10);
+
+/// How long each request of a poll may take: twice the interval, and at least
+/// [`MIN_REQUEST_TIME`], so a slow instance still answers a watch that polls often.
+pub fn request_bound(interval: Duration) -> Duration {
+    interval.saturating_mul(2).max(MIN_REQUEST_TIME)
+}
+
 /// A watch loop's clock: it sleeps between polls and says when time is up.
 #[derive(Debug)]
 pub struct Ticker {
@@ -246,10 +258,19 @@ impl Ticker {
         }
     }
 
-    /// When the timeout runs out, if it does: for a loop that bounds the requests of a check
-    /// by it (see `forgejo_core::http::bound_requests`).
+    /// When the timeout runs out, if it does: for a loop that bounds its requests by it otherwise
+    /// than [`Ticker::bound_requests`] does.
     pub fn deadline(&self) -> Option<Instant> {
         self.deadline
+    }
+
+    /// Bounds the requests of every poll while the answer is held.
+    ///
+    /// The transport has no whole-request timeout, so a server that never answers would hang the
+    /// watch past any deadline. A request that gives up fails its poll, which [`Outage`] judges.
+    pub fn bound_requests(&self) -> forgejo_core::http::Bounded {
+        let until = self.deadline.and_then(|d| d.checked_add(DEADLINE_GRACE));
+        forgejo_core::http::bound_requests(request_bound(self.interval), until)
     }
 
     /// How long since [`Ticker::start`]: what a "still pending after …" reports.

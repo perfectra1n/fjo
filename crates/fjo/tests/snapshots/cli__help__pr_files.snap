@@ -2,7 +2,14 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Files a pull request changes
+List files changed by a pull request.
+
+On a terminal, escape sequences in filenames are displayed as caret notation.
+
+  fjo pr files
+  fjo pr files 42
+  fjo pr files 42 --json filename,additions,deletions
+  fjo pr files | cut -f1
 
 Usage: fjo pr files [OPTIONS] [PR]
 
