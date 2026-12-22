@@ -24,21 +24,22 @@ use super::resolve::{self, LABEL, MILESTONE, Matching, Noun, pick};
 use super::warn;
 
 /// The names a `-l` or `-m` list holds, as Forgejo reads it: the routes take one comma-separated
-/// value, so `-l a,b` is two names, as `-l a -l b` is.
+/// value, so `-l a,b` is two names, as `-l a -l b` is. A space around a name is not part of it
+/// (`-l "a, b"`): Forgejo trims the ends of the whole value only, and would look for ` b`.
 ///
 /// A list without any (`-l ""`, from a variable that was not set) is refused: it would filter
 /// nothing.
 fn names(flag: &str, list: &[String]) -> Result<Vec<String>> {
-    let names: Vec<String> = list
-        .iter()
-        .flat_map(|names| names.split(','))
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let names: Vec<String> = list.iter().flat_map(|l| split(l)).map(str::to_owned).collect();
     match names.is_empty() && !list.is_empty() {
         true => Err(usage(format!("{flag} was given no name"))),
         false => Ok(names),
     }
+}
+
+/// The names of one comma-separated value.
+fn split(list: &str) -> impl Iterator<Item = &str> {
+    list.split(',').map(str::trim).filter(|name| !name.is_empty())
 }
 
 /// The label and milestone filters of a list of one repository, looked up.
@@ -94,7 +95,7 @@ impl RepoFilters {
                     found.milestone(&known, typed);
                     continue;
                 }
-                for name in typed.split(',').filter(|name| !name.is_empty()) {
+                for name in split(typed) {
                     if !found.milestone(&known, name) {
                         let names = known.iter().map(|m| m.title.as_str()).collect();
                         return Err(unknown_in(slug, MILESTONE, name, names));

@@ -1089,6 +1089,25 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: `-l "a, b"` looking for a label called ` b`, which Forgejo ignores.
+    #[test]
+    fn a_space_around_a_name_is_not_part_of_it() {
+        for place in [&[][..], &["-R", "o/r"]] {
+            for (flag, typed, key, sent_as) in
+                [("-l", " a , b ", "labels", "a,b"), ("-m", " v1, V2 ", "milestones", "v1,V2")]
+            {
+                let argv = [&["search", "issues", flag, typed][..], place].concat();
+                let (result, fake) = search(&argv);
+                result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+                let calls = fake.calls();
+                let list = calls.iter().find(|c| c.query.contains(key)).expect("the search");
+                assert_eq!(param(&params(&list.query), key), Some(sent_as), "{argv:?}");
+            }
+            let argv = [&["search", "issues", "-l", " , "][..], place].concat();
+            refused(&argv, 2, "no name");
+        }
+    }
+
     /// The search index is written behind the database's back, so an issue whose label was just
     /// taken off is still found by it. It is left out; the search is not refused for it.
     #[test]
