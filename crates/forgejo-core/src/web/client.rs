@@ -206,7 +206,7 @@ impl WebClient {
             // `Set-Cookie` a sign-in returns and the only signal that a session has lapsed.
             .redirect(reqwest::redirect::Policy::none());
         let inner = connection
-            .configure(builder)
+            .configure(crate::http::stall::telling(builder))
             .build()
             .map_err(|e| local_failure("could not initialise the web client", e))?;
         let transport = ReqwestTransport::from_client(inner)

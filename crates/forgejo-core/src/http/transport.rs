@@ -361,7 +361,7 @@ fn reqwest_client(user_agent: &str, connection: &Connection) -> Result<reqwest::
         .pool_idle_timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none());
     connection
-        .configure(builder)
+        .configure(stall::telling(builder))
         .build()
         .map_err(|e| local_failure("could not initialise the HTTP client", e))
 }

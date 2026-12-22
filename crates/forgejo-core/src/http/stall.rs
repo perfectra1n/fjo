@@ -13,7 +13,9 @@
 //! few megabytes on a fast line, and takes more only once a good part of that is out, so a limit
 //! of a few seconds can still be too short for a very slow one.
 
+use std::future::{Future, poll_fn};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -50,6 +52,64 @@ impl Clock {
     }
 }
 
+tokio::task_local! {
+    /// Whether the request of this task is waiting for its connection to open, which decides
+    /// whether anything of it can have been sent. Kept by [`Announced`].
+    static OPENING: Arc<AtomicBool>;
+}
+
+/// `builder`, whose clients tell [`execute`] when a connection is open.
+pub(crate) fn telling(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    builder.connector_layer(Announce)
+}
+
+#[derive(Clone)]
+struct Announce;
+
+impl<S> tower_layer::Layer<S> for Announce {
+    type Service = Announced<S>;
+
+    fn layer(&self, inner: S) -> Announced<S> {
+        Announced(inner)
+    }
+}
+
+/// A connector that keeps [`OPENING`] true from its call until the connection is open: resolved,
+/// connected, through the proxy, the TLS handshake done.
+#[derive(Clone)]
+struct Announced<S>(S);
+
+impl<R, S> tower_service::Service<R> for Announced<S>
+where
+    S: tower_service::Service<R>,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<S::Response, S::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, to: R) -> Self::Future {
+        let mut opening = Box::pin(self.0.call(to));
+        let mut waiting: Option<Arc<AtomicBool>> = None;
+        Box::pin(poll_fn(move |cx| {
+            // The request may get another connection, one that has become free, while this one is
+            // opening. This goes on in a task of its own then, and says nothing of the request.
+            let here = OPENING.try_with(Arc::clone).ok();
+            let still = here.is_some();
+            waiting = waiting.take().or(here);
+            let answer = opening.as_mut().poll(cx);
+            if let Some(waiting) = &waiting {
+                waiting.store(still && !matches!(answer, Poll::Ready(Ok(_))), Ordering::Relaxed);
+            }
+            answer
+        }))
+    }
+}
+
 /// `request`, sent with `client`: `Err` with the phase it was in once nothing has moved for
 /// `limit`.
 pub(super) async fn execute(
@@ -68,7 +128,8 @@ pub(super) async fn execute(
                 reqwest::Body::wrap(Watched { inner, rest: Bytes::new(), clock: clock.clone() });
         }
     }
-    let answer = client.execute(request);
+    let opening = Arc::new(AtomicBool::new(false));
+    let answer = OPENING.scope(Arc::clone(&opening), client.execute(request));
     tokio::pin!(answer);
     loop {
         let state = clock.get();
@@ -79,7 +140,11 @@ pub(super) async fn execute(
             () = tokio::time::sleep_until(due) => {
                 let now = clock.get();
                 if now.since.is_some_and(|since| since.elapsed() >= limit) {
-                    return Err(if now.sending { Phase::Send } else { Phase::Headers });
+                    return Err(match (opening.load(Ordering::Relaxed), now.sending) {
+                        (true, _) => Phase::Connect,
+                        (false, true) => Phase::Send,
+                        (false, false) => Phase::Headers,
+                    });
                 }
             }
         }

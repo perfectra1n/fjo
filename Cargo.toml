@@ -47,6 +47,9 @@ futures = "0.3"
 http = "1"
 # The `Body` trait, which reqwest's own body is, to watch an upload move.
 http-body = "1"
+# To hear from reqwest's connector when a connection is open. Both are in the tree through it.
+tower-layer = "0.3"
+tower-service = "0.3"
 # reqwest's own reading of HTTPS_PROXY and the rest, to know which proxy a request will take.
 hyper-util = { version = "0.1", default-features = false, features = ["client-proxy"] }
 # Already in the tree through reqwest, at this version; named so the host and URL parsers read a

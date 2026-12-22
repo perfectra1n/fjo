@@ -299,6 +299,27 @@ async fn a_silent_server_is_given_up_on_and_each_retry_is_said() {
     assert_eq!(*said.lock().expect("said"), [(1, timed_out), (2, timed_out)]);
 }
 
+/// Bug this prevents: a connection that never opened (here the TLS handshake is not answered)
+/// reported as a request that was sent, so that a write "may have completed", and a `DELETE` sent
+/// again had its 404 taken for the first one's success.
+#[tokio::test]
+async fn a_connection_that_does_not_open_in_time_sent_nothing() {
+    let port = slow_reader(1, 1, None).await;
+    let limit = Duration::from_millis(300);
+    let client = Client::builder(&format!("https://localhost:{port}"), Auth::None)
+        .connection(connection(&InstanceSettings::default(), HttpTimeout::after(limit)))
+        .retry(forgejo_core::http::RetryPolicy::none())
+        .build()
+        .expect("client");
+    let large = Body::Json("x".repeat(1024 * 1024).into());
+    for req in [Request::delete("/x"), Request::post("/x").body(large)] {
+        let e = client.value(req).await.expect_err("never opened");
+        let ErrorKind::Timeout { phase, stalled, .. } = e.kind() else { panic!("{e:?}") };
+        assert_eq!((*phase, *stalled), (Phase::Connect, true));
+        assert!(e.never_sent() && !e.may_have_arrived(), "{e:?}");
+    }
+}
+
 /// An upload the server stops reading: a timeout while sending, not while waiting.
 #[tokio::test]
 async fn an_upload_that_stops_is_a_timeout_while_sending() {
