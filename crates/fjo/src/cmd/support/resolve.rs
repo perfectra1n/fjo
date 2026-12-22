@@ -266,7 +266,7 @@ pub async fn label_ids(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<V
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    let (repo, org, unread) = usable_labels(api, slug, names).await?;
+    let (repo, org, unread) = usable_labels(api, slug, names, Matching::IgnoreCase).await?;
     ids_among(&repo, &org, slug, names).map_err(|e| or_unread(e, unread))
 }
 
@@ -302,7 +302,7 @@ fn ids_among(
 }
 
 /// The labels `slug`'s issues can carry, as far as `names` need: the repository's, and its
-/// organization's only when one of `names` is not among the repository's.
+/// organization's only when one of `names`, compared by `rule`, is not among the repository's.
 ///
 /// Only pay for the organization's labels if a name is still unaccounted for. On a user-owned
 /// repository the `/orgs/{owner}` call is a guaranteed 404, which means "no organization
@@ -310,15 +310,15 @@ fn ids_among(
 /// passed off as a label that does not exist. A token that may not read them is neither: the name
 /// is still most likely a typo, so the third answer says, for [`or_unread`] to add to the refusal,
 /// that they were left out.
-async fn usable_labels(
+pub(super) async fn usable_labels(
     api: &Api,
     slug: &RepoSlug,
     names: &[String],
+    rule: Matching,
 ) -> Result<(Vec<Label>, Vec<Label>, Option<String>)> {
     let repo = labels(api, &LabelScope::Repo(slug.clone())).await?;
-    let missing = |name: &String| {
-        matches!(pick(&repo, name, label_name, Matching::IgnoreCase), Err(Miss::None { .. }))
-    };
+    let missing =
+        |name: &String| matches!(pick(&repo, name, label_name, rule), Err(Miss::None { .. }));
     if !names.iter().any(missing) {
         return Ok((repo, Vec::new(), None));
     }
@@ -351,7 +351,8 @@ async fn usable_labels(
 /// Whether nothing `slug`'s issues can carry is called `name`: neither a label of the repository
 /// nor one of its organization, whose labels must have been readable to say so.
 pub async fn no_label_is_named(api: &Api, slug: &RepoSlug, name: &str) -> Result<bool> {
-    let (repo, org, unread) = usable_labels(api, slug, &[name.to_owned()]).await?;
+    let (repo, org, unread) =
+        usable_labels(api, slug, &[name.to_owned()], Matching::IgnoreCase).await?;
     Ok(unread.is_none() && !repo.iter().chain(&org).any(|l| same_name_ci(&l.name, name)))
 }
 
@@ -421,7 +422,7 @@ pub async fn plan_label_change(
     if looked_up.is_empty() {
         return Ok((LabelChange { add: Vec::new(), remove, result }, Vec::new()));
     }
-    let (repo, org, unread) = usable_labels(api, slug, &looked_up).await?;
+    let (repo, org, unread) = usable_labels(api, slug, &looked_up, Matching::IgnoreCase).await?;
 
     // A `--remove-label` that matches no attached label: a note for each label there is, and a
     // refusal for a name no label has.
@@ -462,7 +463,7 @@ pub enum IdFallback {
 
 /// Every milestone of `slug`, open and closed: closing a milestone must not stop
 /// `fjo issue list -m 1.0` from working.
-async fn milestones(api: &Api, slug: &RepoSlug) -> Result<Vec<Milestone>> {
+pub(super) async fn milestones(api: &Api, slug: &RepoSlug) -> Result<Vec<Milestone>> {
     let q = forgejo_client::query::IssueGetMilestonesListQuery::default()
         .with_state(StateFilter::All.as_query());
     api.issue().get_milestones_list(&slug.owner, &slug.name, &q).try_collect().await

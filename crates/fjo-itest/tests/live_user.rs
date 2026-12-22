@@ -1302,6 +1302,45 @@ fn searching_finds_a_repository_by_owner_and_an_issue_by_title() {
             run.assert_code(code, &format!("fjo {}", args.join(" ")));
             run.assert_says(&ghost);
         }
+        // Forgejo's own users, which are no accounts, and a user only the words name.
+        for (words, code) in [(["-A", "ghost"], 2), (["-A", "forgejo-actions"], 2)] {
+            let run = inst.fjo([&["search", "issues"][..], &words, place].concat());
+            run.assert_code(code, &format!("fjo search issues {words:?} {place:?}"));
+            run.assert_says("cannot search by");
+        }
+        let word = format!("assignee:{ghost}");
+        let run = inst.fjo([&["search", "issues", &word][..], place].concat());
+        run.assert_code(5, &format!("fjo search issues {word} {place:?}"));
+    }
+
+    // Label names are case-sensitive, and one in another case is ignored as well.
+    let label = format!("bug-{}", std::process::id());
+    inst.fjo(["label", "create", &label, "-R", &slug]).assert_ok("a label");
+    let (code, body) = inst.api(
+        "POST",
+        &format!("repos/{slug}/issues"),
+        Some(&format!(r#"{{"title":"{needle}-labelled"}}"#)),
+    );
+    assert_eq!(code, 201, "a labelled issue: HTTP {code}: {body}");
+    let number =
+        serde_json::from_str::<serde_json::Value>(&body).expect("an issue")["number"].to_string();
+    inst.fjo(["issue", "edit", &number, "--add-label", &label, "-R", &slug])
+        .assert_ok("labelling an issue");
+    for place in [&[][..], &one[..]] {
+        let with = |name: &str| {
+            inst.fjo(
+                [&["search", "issues", &needle, "-l", name, "--json", "number"][..], place]
+                    .concat(),
+            )
+        };
+        let labelled = || {
+            let run = with(&label);
+            run.ok() && run.json().as_array().is_some_and(|rows| rows.len() == 1)
+        };
+        assert!(wait_until(60, labelled), "-l {label} {place:?}: {}", with(&label).stdout);
+        let run = with(&label.to_uppercase());
+        run.assert_code(2, &format!("-l in another case {place:?}"));
+        run.assert_says(&label.to_uppercase());
     }
 
     // The review filters exist only instance-wide, and -R refuses them before any request.

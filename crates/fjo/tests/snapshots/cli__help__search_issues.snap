@@ -130,7 +130,8 @@ Instance-wide by default: every repository you can see. -R owner/name, typed, se
 repository instead (being inside a checkout never narrows a search). --team, --review-requested
 and --reviewed only work instance-wide.
 
-Several -l labels match items carrying any of them instance-wide, and all of them with -R.
+Several -l labels match items carrying any of them instance-wide, and all of them with -R. Label
+names are case-sensitive.
 
 The words are Forgejo's own search syntax: a quoted phrase, -word to leave one out, author:name,
 assignee:name, is:closed, sort:updated:desc. Instance-wide, -A name is sent as author:name; a

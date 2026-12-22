@@ -58,6 +58,7 @@ pub mod drafts;
 pub mod editor;
 pub mod emit;
 pub mod fields;
+pub mod filters;
 pub mod fs;
 pub mod interact;
 pub mod machine;

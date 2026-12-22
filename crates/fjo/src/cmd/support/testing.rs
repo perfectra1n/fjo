@@ -319,6 +319,18 @@ pub fn run_captured(
     (result, buf.text())
 }
 
+/// [`run_captured`], with what the command said on stderr last.
+pub fn run_heard(
+    argv: &[&str],
+    fake: Arc<FakeTransport>,
+    git: fn() -> forgejo_core::context::git::FakeGit,
+) -> (forgejo_core::Result<()>, String, String) {
+    let said = crate::output::capture::install_stderr();
+    let (result, printed) = run_captured(argv, fake, git);
+    crate::output::capture::release_stderr();
+    (result, printed, said.text())
+}
+
 /// `fjo <argv>` run twice: once as typed into a pipe, and once on a colour terminal with
 /// `--output` naming a fresh file. Returns what the first printed and what the second wrote to
 /// the file, having checked that the second printed nothing on stdout, wrote no escape sequence,

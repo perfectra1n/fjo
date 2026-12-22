@@ -423,6 +423,10 @@ pub fn process_stdout() -> Box<dyn Write> {
 ///
 /// `FJO_FORCE_TTY` counts as a terminal here too: someone reads what it is set for.
 pub fn stderr() -> Box<dyn Write> {
+    #[cfg(test)]
+    if let Some(buf) = capture::installed_stderr() {
+        return Box::new(buf);
+    }
     if tty::stderr_is_terminal() || Term::detect().tty {
         Box::new(escape::Guard::diagnostics(raw_stderr()))
     } else {
@@ -502,6 +506,7 @@ pub mod capture {
 
     thread_local! {
         static STDOUT: RefCell<Option<Buffer>> = const { RefCell::new(None) };
+        static STDERR: RefCell<Option<Buffer>> = const { RefCell::new(None) };
     }
 
     /// Send this thread's [`super::stdout`] into a fresh buffer until [`release`].
@@ -514,6 +519,22 @@ pub mod capture {
     /// Give this thread its real standard output back.
     pub fn release() {
         STDOUT.with(|s| *s.borrow_mut() = None);
+    }
+
+    /// [`install`], for [`super::stderr`], until [`release_stderr`].
+    pub fn install_stderr() -> Buffer {
+        let buf = Buffer::default();
+        STDERR.with(|s| *s.borrow_mut() = Some(buf.clone()));
+        buf
+    }
+
+    /// Give this thread its real standard error back.
+    pub fn release_stderr() {
+        STDERR.with(|s| *s.borrow_mut() = None);
+    }
+
+    pub(super) fn installed_stderr() -> Option<Buffer> {
+        STDERR.with(|s| s.borrow().clone())
     }
 
     pub(super) fn installed() -> Option<Buffer> {
