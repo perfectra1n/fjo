@@ -2,13 +2,20 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Create a rule. It enforces nothing until a group using it has members
+Create a quota rule (admin required).
+
+It limits nobody until a group with users in it has it: attach it with
+`fjo quota groups add-rule GROUP RULE`.
+
+  fjo quota rules create small --bytes 1GiB --subject size:all
+  fjo quota rules create no-lfs --bytes 0 --subject size:git:lfs
+  fjo quota rules create exempt --bytes unlimited --subject size:all
 
 Usage: fjo admin quota rule create [OPTIONS] --bytes <SIZE> <NAME>
 
 Arguments:
   <NAME>
-          A name for the rule; only administrators ever see it
+          Rule name
 
 Options:
       --bytes <SIZE>
@@ -18,7 +25,9 @@ Options:
           reads GB as 10^9 bytes.) `--limit` is reserved for result counts.
 
       --subject <SUBJECT>
-          What the limit counts, e.g. size:all or size:assets:packages:all. Repeatable
+          What it covers, e.g. size:all or size:git:lfs; repeatable. `fjo quota --help` lists them
+          
+          A rule without one limits nothing until `quota rules edit --subject` gives it some.
 
   -h, --help
           Print help (see a summary with '-h')

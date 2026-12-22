@@ -22,8 +22,6 @@ const KEYS: &str = r#"[{"id":3,"title":"laptop","key":"ssh-ed25519 AAAA u@laptop
 const CRON: &str = r#"[{"name":"update_mirrors","schedule":"@every 10m","exec_times":1}]"#;
 const RUNNING: &str = r#"[{"issue_index":4,"issue_title":"t","repo_name":"r","repo_owner_name":"o","seconds":60,"duration":"1m0s","created":"2026-01-01T00:00:00Z"}]"#;
 
-const QUOTA_RULE: &str = r#"{"name":"small","limit":1073741824,"subjects":["size:all"]}"#;
-
 const RUNNERS: &str = r#"[{"id":3,"name":"builder"}]"#;
 
 pub const CASES: &[Case] = &[
@@ -81,7 +79,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         argv: &["quota", "rules", "edit", "small", "--bytes", "2GiB"],
-        reads: &[("/api/v1/admin/quota/rules/small", QUOTA_RULE)],
+        reads: &[],
         git: no_checkout,
     },
     Case { argv: &["quota", "rules", "delete", "small", "--yes"], reads: &[], git: no_checkout },

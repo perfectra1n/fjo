@@ -1173,6 +1173,7 @@ fn a_quota_rule_round_trips_and_an_edit_touches_only_what_it_names() {
         porcelain: [
             "admin quota rule create",
             "admin quota rule list",
+            "admin quota rule view",
             "admin quota rule edit",
             "admin quota rule delete",
         ],
@@ -1228,6 +1229,13 @@ fn a_quota_rule_round_trips_and_an_edit_touches_only_what_it_names() {
         .find(|r| r["name"].as_str() == Some(rule.name.as_str()))
         .unwrap_or_else(|| panic!("{} is missing from the rule listing: {listed}", rule.name));
     assert_eq!(mine["limit"].as_i64(), Some(GENEROUS_LIMIT), "the listing reports a wrong limit");
+    // `rules view` is the same command under the other spelling of both words.
+    for group in [&["admin", "quota", "rules"][..], &["quota", "rule"]] {
+        let argv = [group, &["view", &rule.name, "--json", "name,limit,subjects"]].concat();
+        let viewed = inst.fjo(argv);
+        viewed.assert_ok("fjo admin quota rule view");
+        assert_eq!(viewed.json(), serde_json::json!([stored]), "the view and the server differ");
+    }
     let past = inst.fjo([
         "admin", "quota", "rule", "list", "--limit", "1000", "--page", "2", "--json", "name",
     ]);
@@ -1290,7 +1298,7 @@ fn a_quota_rule_round_trips_and_an_edit_touches_only_what_it_names() {
 /// definitions**, not names. `fjo` has to put something in `limit` for a rule the user named by
 /// `--rule`, and it sends `0` — so if Forgejo took that at face value, creating a group that
 /// mentions an existing rule would reset that rule to "nothing may be stored", instantly and
-/// for every other group already using it. The comment at `cmd/admin/quota.rs` asserts Forgejo
+/// for every other group already using it. The comment at `cmd/quota/mod.rs` asserts Forgejo
 /// does not; this is the test that makes the assertion checkable.
 ///
 /// It is the single highest-consequence thing in this group and it is invisible to a mock,
@@ -1306,6 +1314,7 @@ fn naming_an_existing_rule_when_creating_a_group_attaches_it_without_redefining_
         porcelain: [
             "admin quota group create",
             "admin quota group list",
+            "admin quota group view",
             "admin quota group delete",
         ],
         hits: [
@@ -1364,6 +1373,10 @@ fn naming_an_existing_rule_when_creating_a_group_attaches_it_without_redefining_
     let (_, direct) = group.read();
     assert_eq!(fetched.json(), direct, "get-quota-group disagrees with the server's own answer");
 
+    let viewed = inst.fjo(["admin", "quota", "group", "view", &group.name, "--json", "name,rules"]);
+    viewed.assert_ok("fjo admin quota group view");
+    assert_eq!(viewed.json(), serde_json::json!([direct]), "the view and the server differ");
+
     // Instance-wide, so scoped by name.
     let listed = inst.fjo(["admin", "quota", "group", "list", "--json", "name,rules"]);
     listed.assert_ok("fjo admin quota group list");
@@ -1381,8 +1394,11 @@ fn naming_an_existing_rule_when_creating_a_group_attaches_it_without_redefining_
     );
 
     // The other half of --rule: a name that does not exist yet becomes a real, zero-limit rule.
-    inst.fjo(["admin", "quota", "group", "create", &ghost_group.name, "--rule", &conjured.name])
-        .assert_ok("fjo admin quota group create with an unknown rule name");
+    let ghost = inst.fjo([
+        "admin", "quota", "group", "create", &ghost_group.name, "--rule", &conjured.name,
+    ]);
+    ghost.assert_ok("fjo admin quota group create with an unknown rule name");
+    ghost.assert_says("covers no subject, so it limits nothing");
     let (code, born) = conjured.read();
     assert_eq!(code, 200, "naming an unknown rule should have created it: HTTP {code}: {born}");
     assert_eq!(

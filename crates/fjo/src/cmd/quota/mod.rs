@@ -81,11 +81,30 @@ pub enum Cmd {
     /// Usage against the rules that apply
     Status(StatusArgs),
     /// Quota rules: a limit and the subjects it covers
-    #[command(subcommand)]
+    #[command(subcommand, visible_alias = "rule")]
     Rules(RulesCmd),
     /// Quota groups: named bundles of rules, with users in them
-    #[command(subcommand)]
+    #[command(subcommand, visible_alias = "group")]
     Groups(GroupsCmd),
+}
+
+/// `fjo admin quota`: the rules and groups of `fjo quota`, where a list is always the whole
+/// instance's.
+#[derive(Debug, Subcommand)]
+pub enum AdminCmd {
+    /// Quota rules: a limit and the subjects it covers
+    #[command(subcommand, visible_alias = "rules")]
+    #[command(mut_subcommand("list", |c| for_admins(c, "Every quota rule on this instance")))]
+    Rule(RulesCmd),
+    /// Quota groups: named bundles of rules, with users in them
+    #[command(subcommand, visible_alias = "groups")]
+    #[command(mut_subcommand("list", |c| for_admins(c, "Every quota group on this instance")))]
+    Group(GroupsCmd),
+}
+
+/// `list` as an administrator sees it: `--all` is taken, and says nothing new.
+fn for_admins(list: clap::Command, about: &'static str) -> clap::Command {
+    list.about(about).mut_arg("all", |a| a.hide(true))
 }
 
 #[derive(Debug, ClapArgs)]
@@ -109,11 +128,9 @@ pub enum RulesCmd {
     List(RulesListArgs),
     /// One rule (admin)
     View(NameArgs),
-    /// Create a rule (admin)
     Create(RuleCreateArgs),
-    /// Change a rule's limit or subjects (admin)
     Edit(RuleEditArgs),
-    /// Delete a rule (admin)
+    /// Delete a rule, removing it from every group that used it (admin)
     Delete(DeleteNameArgs),
 }
 
@@ -141,11 +158,13 @@ pub struct DeleteNameArgs {
     pub yes: YesArg,
 }
 
+/// Create a rule (admin)
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
 Create a quota rule (admin required).
 
-Attach it to a group with `fjo quota groups add-rule GROUP RULE` to apply it.
+It limits nobody until a group with users in it has it: attach it with
+`fjo quota groups add-rule GROUP RULE`.
 
   fjo quota rules create small --bytes 1GiB --subject size:all
   fjo quota rules create no-lfs --bytes 0 --subject size:git:lfs
@@ -155,18 +174,21 @@ pub struct RuleCreateArgs {
     #[arg(value_name = "NAME")]
     pub name: String,
 
-    /// The limit: 1GiB, 500MB, 1048576, or `unlimited` / -1
+    /// The limit: 1GiB, 500MB, 1048576, or `unlimited` / -1. 0 means nothing may be stored
     ///
     /// Units are powers of 1024, however they are written: 10GB is 10GiB. (Forgejo's own app.ini
     /// reads GB as 10^9 bytes.) `--limit` is reserved for result counts.
     #[arg(long = "bytes", value_name = "SIZE", allow_hyphen_values = true)]
     pub limit: ByteLimit,
 
-    /// What it covers; repeatable. See `fjo quota --help` for the vocabulary
-    #[arg(long, value_name = "SUBJECT", required = true)]
+    /// What it covers, e.g. size:all or size:git:lfs; repeatable. `fjo quota --help` lists them
+    ///
+    /// A rule without one limits nothing until `quota rules edit --subject` gives it some.
+    #[arg(long, value_name = "SUBJECT")]
     pub subject: Vec<String>,
 }
 
+/// Change a rule's limit or subjects (admin)
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
 Edit a quota rule (admin required).
@@ -192,20 +214,50 @@ pub enum GroupsCmd {
     List(GroupsListArgs),
     /// One group and its rules (admin)
     View(NameArgs),
-    /// Create a group (admin)
-    Create(NameArgs),
-    /// Delete a group (admin)
+    Create(GroupCreateArgs),
+    /// Delete a group; its members lose the quota it applied (admin)
     Delete(DeleteNameArgs),
     /// Attach an existing rule to a group (admin)
     AddRule(GroupRuleArgs),
-    /// Detach a rule from a group (admin)
+    /// Detach a rule from a group; the rule itself stays (admin)
     RemoveRule(GroupRuleArgs),
     /// Put a user in a group (admin)
     AddUser(GroupUserArgs),
     /// Take a user out of a group (admin)
     RemoveUser(GroupUserArgs),
     /// Who is in a group (admin)
-    Users(NameArgs),
+    Users(GroupUsersArgs),
+}
+
+/// Create a group, optionally with rules already attached (admin)
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Create a quota group (admin required).
+
+Nothing is limited until the group has a rule and a user in it.
+
+  fjo quota groups create free-tier --rule small
+  fjo quota groups add-user free-tier ada")]
+pub struct GroupCreateArgs {
+    /// Group name
+    #[arg(value_name = "NAME")]
+    pub name: String,
+
+    /// An existing rule to attach; repeatable. Forgejo creates a name no rule has, with no subjects
+    #[arg(long, value_name = "RULE")]
+    pub rule: Vec<String>,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct GroupUsersArgs {
+    /// Group name
+    #[arg(value_name = "NAME")]
+    pub name: String,
+
+    // Taken and ignored: `admin quota group users` has always accepted it, and it only reads.
+    /// Skip the confirmation
+    #[arg(long, hide = true)]
+    pub yes: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -237,28 +289,71 @@ pub struct GroupUserArgs {
     pub user: UserArg,
 }
 
-impl Cmd {
+const DONE: FieldTable = FieldTable::REPORTS;
+
+impl RulesCmd {
     fn fields(&self) -> FieldTable {
-        const DONE: FieldTable = FieldTable::REPORTS;
+        if matches!(self, Self::Delete(_)) { DONE } else { RULE_FIELDS }
+    }
+}
+
+impl GroupsCmd {
+    fn fields(&self) -> FieldTable {
         match self {
-            Self::Status(_) => INFO_FIELDS,
-            Self::Rules(RulesCmd::Delete(_)) => DONE,
-            Self::Rules(_) => RULE_FIELDS,
-            Self::Groups(GroupsCmd::Users(_)) => USER_FIELDS,
-            Self::Groups(
-                GroupsCmd::Delete(_)
-                | GroupsCmd::AddRule(_)
-                | GroupsCmd::RemoveRule(_)
-                | GroupsCmd::AddUser(_)
-                | GroupsCmd::RemoveUser(_),
-            ) => DONE,
-            Self::Groups(_) => GROUP_FIELDS,
+            Self::Users(_) => USER_FIELDS,
+            Self::List(_) | Self::View(_) | Self::Create(_) => GROUP_FIELDS,
+            Self::Delete(_)
+            | Self::AddRule(_)
+            | Self::RemoveRule(_)
+            | Self::AddUser(_)
+            | Self::RemoveUser(_) => DONE,
         }
     }
 }
 
+impl AdminCmd {
+    pub fn fields(&self) -> FieldTable {
+        match self {
+            Self::Rule(c) => c.fields(),
+            Self::Group(c) => c.fields(),
+        }
+    }
+
+    pub fn writes(&self) -> bool {
+        !matches!(
+            self,
+            Self::Rule(RulesCmd::List(_) | RulesCmd::View(_))
+                | Self::Group(GroupsCmd::List(_) | GroupsCmd::View(_) | GroupsCmd::Users(_))
+        )
+    }
+
+    pub async fn run(&self, api: &Api, globals: &GlobalOpts, emit: &mut Emit) -> Result<()> {
+        match self {
+            Self::Rule(c) => rules(api, globals, c, Lists::Instance, emit).await,
+            Self::Group(c) => groups(api, globals, c, Lists::Instance, emit).await,
+        }
+    }
+}
+
+/// What a `list` without `--all` lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lists {
+    /// What applies to the account asking.
+    Own,
+    /// Everything there is: `fjo admin quota`.
+    Instance,
+}
+
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let Prepared::Ready(emit) = Emit::prepare(globals, args.command.fields())? else {
+    let Prepared::Ready(emit) = Emit::prepare(
+        globals,
+        match &args.command {
+            Cmd::Status(_) => INFO_FIELDS,
+            Cmd::Rules(c) => c.fields(),
+            Cmd::Groups(c) => c.fields(),
+        },
+    )?
+    else {
         return Ok(());
     };
     // Deliberately never touches `rt.repo`: a quota belongs to an account, so this whole group
@@ -267,8 +362,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let api = Api::new(rt.client().clone());
         match &args.command {
             Cmd::Status(a) => status(rt, &api, a, emit).await,
-            Cmd::Rules(c) => rules(&api, globals, c, emit).await,
-            Cmd::Groups(c) => groups(&api, globals, c, emit).await,
+            Cmd::Rules(c) => rules(&api, globals, c, Lists::Own, emit).await,
+            Cmd::Groups(c) => groups(&api, globals, c, Lists::Own, emit).await,
         }
     })
 }
@@ -446,10 +541,17 @@ fn indent(text: &str, prefix: &str) -> String {
 
 // ------------------------------------------------------------------------------------- rules
 
-async fn rules(api: &Api, globals: &GlobalOpts, cmd: &RulesCmd, emit: &mut Emit) -> Result<()> {
+async fn rules(
+    api: &Api,
+    globals: &GlobalOpts,
+    cmd: &RulesCmd,
+    lists: Lists,
+    emit: &mut Emit,
+) -> Result<()> {
     match cmd {
         RulesCmd::List(a) => {
-            let rules = if a.all {
+            let all = a.all || lists == Lists::Instance;
+            let rules = if all {
                 api.admin().list_quota_rules().await.map_err(explain)?
             } else {
                 // Without admin there is no endpoint that lists rules — but a user's own quota
@@ -459,7 +561,7 @@ async fn rules(api: &Api, globals: &GlobalOpts, cmd: &RulesCmd, emit: &mut Emit)
                 let info = api.user().get_quota().await.map_err(explain)?;
                 own_rules(&info)
             };
-            let empty = if a.all {
+            let empty = if all {
                 "No quota rules on this instance. Quotas are off unless [quota] ENABLED = true."
             } else {
                 &format!(
@@ -482,29 +584,30 @@ async fn rules(api: &Api, globals: &GlobalOpts, cmd: &RulesCmd, emit: &mut Emit)
             };
             let rule = api.admin().create_quota_rule(&body).await.map_err(explain)?;
             emit.done(&created_rule(&support::Reach::of(globals), &rule));
-            report(emit, &rule)
+            emit.one(&rule, |t| rule_detail(t, &rule))
         }
         RulesCmd::Edit(a) => {
-            // PATCH replaces both fields, so read first and resend whatever was not named.
-            // Otherwise `--bytes 2GiB` alone would silently clear the rule's subjects, and a
-            // rule with no subjects limits nothing.
-            let current = api.admin().get_quota_rule(&a.name).await.map_err(explain)?;
-            let limit = a.limit.map_or(current.limit, ByteLimit::get);
-            let subjects =
-                if a.subject.is_empty() { current.subjects.clone() } else { a.subject.clone() };
-            warn_unknown_subjects(emit, &subjects);
+            if a.limit.is_none() && a.subject.is_empty() {
+                return Err(support::usage(format!(
+                    "nothing to change on quota rule {}; give --bytes, --subject, or both",
+                    a.name
+                )));
+            }
+            warn_unknown_subjects(emit, &a.subject);
+            // Only what was named: Forgejo leaves alone what is not in the body, and a zero sent
+            // for "not given" would be a limit of nothing at all.
             let body = forgejo_model::EditQuotaRuleOptions {
-                limit: Some(limit),
-                subjects: Some(subjects),
+                limit: a.limit.map(ByteLimit::get),
+                subjects: (!a.subject.is_empty()).then(|| a.subject.clone()),
             };
             let rule = api.admin().edit_quota_rule(&a.name, &body).await.map_err(explain)?;
             emit.done(&format!(
                 "Rule {} is now {} on {}",
                 rule.name,
-                bytes::human(rule.limit),
-                rule.subjects.join(", ")
+                limit_of(rule.limit),
+                subjects_of(&rule)
             ));
-            report(emit, &rule)
+            emit.one(&rule, |t| rule_detail(t, &rule))
         }
         RulesCmd::Delete(a) => {
             support::confirm(
@@ -556,13 +659,34 @@ fn admins_can(what: &str, reach: support::Reach<'_>) -> String {
 fn fill_rules(t: &mut Table, rules: &[QuotaRuleInfo]) {
     t.headers(["NAME", "LIMIT", "SUBJECTS"]);
     for r in rules {
-        t.row([dash(&r.name), bytes::human(r.limit), r.subjects.join(", ")]);
+        t.row([dash(&r.name), limit_of(r.limit), r.subjects.join(", ")]);
     }
 }
 
-/// What a write answered with, for `--json` and `--jq`; a person was told on stderr.
-fn report<T: serde::Serialize>(emit: &mut Emit, made: &T) -> Result<()> {
-    if emit.machine() { emit.json(made) } else { Ok(()) }
+fn rule_detail(t: &mut Table, r: &QuotaRuleInfo) {
+    t.row(["rule".to_owned(), r.name.clone()]);
+    t.row(["limit".to_owned(), limit_of(r.limit)]);
+    t.row(["limit_bytes".to_owned(), r.limit.to_string()]);
+    t.row(["subjects".to_owned(), r.subjects.join(", ")]);
+}
+
+fn group_detail(t: &mut Table, g: &QuotaGroup) {
+    t.row(["group".to_owned(), g.name.clone()]);
+    for r in &g.rules {
+        t.row([format!("rule.{}", r.name), limit_of(r.limit)]);
+    }
+}
+
+/// A rule's limit, spelling out the one an administrator sets by mistake.
+fn limit_of(limit: i64) -> String {
+    match limit {
+        0 => "0 (nothing may be stored)".to_owned(),
+        n => bytes::human(n),
+    }
+}
+
+fn subjects_of(rule: &QuotaRuleInfo) -> String {
+    if rule.subjects.is_empty() { "nothing".to_owned() } else { rule.subjects.join(", ") }
 }
 
 /// Warn — never refuse — about a subject this build does not recognise.
@@ -583,15 +707,22 @@ fn warn_unknown_subjects(emit: &Emit, subjects: &[String]) {
 
 // ------------------------------------------------------------------------------------ groups
 
-async fn groups(api: &Api, globals: &GlobalOpts, cmd: &GroupsCmd, emit: &mut Emit) -> Result<()> {
+async fn groups(
+    api: &Api,
+    globals: &GlobalOpts,
+    cmd: &GroupsCmd,
+    lists: Lists,
+    emit: &mut Emit,
+) -> Result<()> {
     match cmd {
         GroupsCmd::List(a) => {
-            let groups = if a.all {
+            let all = a.all || lists == Lists::Instance;
+            let groups = if all {
                 api.admin().list_quota_groups().await.map_err(explain)?
             } else {
                 api.user().get_quota().await.map_err(explain)?.groups
             };
-            let empty = if a.all {
+            let empty = if all {
                 "No quota groups on this instance. Quotas are off unless [quota] ENABLED = true."
             } else {
                 &format!(
@@ -608,11 +739,27 @@ async fn groups(api: &Api, globals: &GlobalOpts, cmd: &GroupsCmd, emit: &mut Emi
         GroupsCmd::Create(a) => {
             let body = forgejo_model::CreateQuotaGroupOptions {
                 name: Some(a.name.clone()),
-                rules: Some(Vec::new()),
+                // By name only: Forgejo ignores the rest for a rule that exists, and creates one
+                // that does not with exactly this.
+                rules: Some(
+                    a.rule
+                        .iter()
+                        .map(|name| forgejo_model::CreateQuotaRuleOptions {
+                            limit: Some(0),
+                            name: Some(name.clone()),
+                            subjects: Some(Vec::new()),
+                        })
+                        .collect(),
+                ),
             };
             let group = api.admin().create_quota_group(&body).await.map_err(explain)?;
-            emit.done(&created_group(&support::Reach::of(globals), &group));
-            report(emit, &group)
+            let reach = support::Reach::of(globals);
+            emit.done(&created_group(&reach, &group));
+            // A name in --rule that no rule had: Forgejo made one that limits nothing.
+            for rule in group.rules.iter().filter(|r| r.subjects.is_empty()) {
+                support::warn(&no_subjects(&reach, &rule.name));
+            }
+            emit.one(&group, |t| group_detail(t, &group))
         }
         GroupsCmd::Delete(a) => {
             support::confirm(
@@ -674,7 +821,7 @@ fn write_groups(emit: &mut Emit, groups: Fetched<QuotaGroup>, empty: &str) -> Re
 ///
 /// Both a count and the limits themselves: the count is what you scan, the limits are what you
 /// needed to know, and a group of three `unlimited` rules is a materially different thing from a
-/// group of three real ones.
+/// group of three real ones. A rule's name is there for an administrator only.
 fn fill_groups(t: &mut Table, groups: &[QuotaGroup]) {
     t.headers(["NAME", "RULES", "LIMITS"]);
     for g in groups {
@@ -683,7 +830,15 @@ fn fill_groups(t: &mut Table, groups: &[QuotaGroup]) {
             g.rules.len().to_string(),
             g.rules
                 .iter()
-                .map(|r| format!("{} on {}", bytes::human(r.limit), r.subjects.join("+")))
+                .map(|r| {
+                    let named = if r.name.is_empty() { "" } else { ": " };
+                    format!(
+                        "{}{named}{} on {}",
+                        r.name,
+                        bytes::human(r.limit),
+                        r.subjects.join("+")
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("; "),
         ]);
@@ -762,27 +917,48 @@ fn summary(info: &QuotaInfo) -> serde_json::Value {
     })
 }
 
-fn created_rule(reach: &support::Reach<'_>, rule: &forgejo_model::QuotaRuleInfo) -> String {
+fn created_rule(reach: &support::Reach<'_>, rule: &QuotaRuleInfo) -> String {
+    let made =
+        format!("Created rule {} ({} on {}).", rule.name, limit_of(rule.limit), subjects_of(rule));
+    if rule.subjects.is_empty() {
+        return format!("{made} {}", no_subjects(reach, &rule.name));
+    }
     format!(
-        "Created rule {} ({} on {}). Apply it with `{}`.",
-        rule.name,
-        bytes::human(rule.limit),
-        rule.subjects.join(", "),
+        "{made} It limits nobody until a group with users in it has it: `{}`.",
         reach.command("quota groups add-rule").operand("GROUP").operand(&rule.name)
     )
 }
 
-fn created_group(reach: &support::Reach<'_>, group: &forgejo_model::QuotaGroup) -> String {
+fn no_subjects(reach: &support::Reach<'_>, rule: &str) -> String {
     format!(
-        "Created group {}. Add a rule with `{}`.",
-        group.name,
-        reach.command("quota groups add-rule").operand(&group.name).operand("RULE")
+        "rule {rule} covers no subject, so it limits nothing; set what it covers with `{}`",
+        reach.command("quota rules edit").operand(rule).flag_value("--subject", "SUBJECT")
     )
+}
+
+fn created_group(reach: &support::Reach<'_>, group: &QuotaGroup) -> String {
+    let next = |verb: &str, what: &str| {
+        reach.command(&format!("quota groups {verb}")).operand(&group.name).operand(what)
+    };
+    if group.rules.is_empty() {
+        format!(
+            "Created group {}. It has no rules, so it limits nothing yet. Add one with `{}`.",
+            group.name,
+            next("add-rule", "RULE")
+        )
+    } else {
+        format!(
+            "Created group {}. Put a user in it with `{}`.",
+            group.name,
+            next("add-user", "USER")
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::support::testing as t;
     use crate::cmd::support::testing::example as testing;
     use forgejo_core::http::transport::{Canned, FakeTransport};
     use forgejo_model::{QuotaUsed, QuotaUsedSize, QuotaUsedSizeGit, QuotaUsedSizeRepos};
@@ -812,6 +988,9 @@ mod tests {
         let rule = serde_json::from_str(r#"{"name":"no lfs","limit":0,"subjects":[]}"#).unwrap();
         let globals = GlobalOpts::default();
         let reach = || support::Reach::of(&globals);
+        assert!(created_rule(&reach(), &rule).contains("rules edit 'no lfs' --subject SUBJECT`"));
+        let rule =
+            serde_json::from_str(r#"{"name":"no lfs","limit":0,"subjects":["size:all"]}"#).unwrap();
         assert!(created_rule(&reach(), &rule).contains("add-rule GROUP 'no lfs'`"));
         let group = serde_json::from_str(r#"{"name":"free tier","rules":[]}"#).unwrap();
         assert!(created_group(&reach(), &group).contains("add-rule 'free tier' RULE`"));
@@ -1015,5 +1194,145 @@ mod tests {
         let msg = e.ctx.hint.as_deref().unwrap_or_default();
         assert!(msg.contains("fjo quota status"), "{msg}");
         assert!(msg.contains("rules list"), "{msg}");
+    }
+
+    const RULE: &str = r#"{"name":"tight","limit":1024,"subjects":["size:git:lfs"]}"#;
+    const GROUP: &str = r#"{"name":"small","rules":[
+        {"name":"tight","limit":1024,"subjects":["size:git:lfs"]}]}"#;
+
+    fn admin_routes() -> Arc<FakeTransport> {
+        let users = r#"[{"id":5,"login":"ada","email":"ada@forge.test"}]"#;
+        let routes: &[(&str, &str, u16, String)] = &[
+            ("GET", "rules", 200, format!("[{RULE}]")),
+            ("POST", "rules", 201, RULE.to_owned()),
+            ("GET", "rules/tight", 200, RULE.to_owned()),
+            ("PATCH", "rules/tight", 200, RULE.to_owned()),
+            ("DELETE", "rules/tight", 204, String::new()),
+            ("GET", "groups", 200, format!("[{GROUP}]")),
+            ("POST", "groups", 201, GROUP.to_owned()),
+            ("GET", "groups/small", 200, GROUP.to_owned()),
+            ("DELETE", "groups/small", 204, String::new()),
+            ("GET", "groups/small/users", 200, users.to_owned()),
+            ("PUT", "groups/small/rules/tight", 204, String::new()),
+            ("DELETE", "groups/small/rules/tight", 204, String::new()),
+            ("PUT", "groups/small/users/ada", 204, String::new()),
+            ("DELETE", "groups/small/users/ada", 204, String::new()),
+        ];
+        Arc::new(routes.iter().fold(t::transport(), |fake, (method, path, status, body)| {
+            let reply =
+                if body.is_empty() { t::empty() } else { Canned::json(*status, body.as_str()) };
+            t::on(fake, method, &format!("/api/v1/admin/quota/{path}"), reply)
+        }))
+    }
+
+    /// Every command line `fjo admin quota` took while it was code of its own, spelled as it was,
+    /// with the other number of its noun, and as `fjo quota`: one request, one output, one result.
+    #[test]
+    fn both_groups_take_every_command_line_and_do_the_same() {
+        let all: &[&str] = &["rule list", "group list"];
+        let lines: &[&str] = &[
+            "rule list",
+            "rule list --json name,limit",
+            "rule list --limit 1 --page 2",
+            "rule create tight --bytes 1024",
+            "rule create tight --bytes -1 --subject size:git:lfs --subject size:all",
+            "rule create tight --bytes unlimited --subject size:git:lfs --jq .name",
+            "rule edit tight",
+            "rule edit tight --bytes 1KiB",
+            "rule edit tight --subject size:git:lfs",
+            "rule edit tight --bytes 0 --subject size:git:lfs --json name",
+            "rule delete tight --yes",
+            "rule delete tight",
+            "group list",
+            "group list --csv name",
+            "group create small",
+            "group create small --rule tight --rule other",
+            "group create small --rule tight --json name",
+            "group delete small --yes",
+            "group delete small",
+            "group users small",
+            "group users small --yes",
+            "group users small --json login",
+            "group add-rule small tight",
+            "group remove-rule small tight",
+            "group add-user small ada",
+            "group remove-user small ada",
+        ];
+        let ran = |group: &[&str], line: &str| {
+            let fake = admin_routes();
+            let mut argv = group.to_vec();
+            argv.extend(line.split(' '));
+            let said = t::run_both(&argv, &fake, t::checkout);
+            let sent: Vec<String> = fake
+                .calls()
+                .iter()
+                .map(|c| format!("{} {} {}", c.method, c.path, c.body_str()))
+                .collect();
+            let end = said.result.map_err(|e| (e.exit_code(), e.to_string()));
+            (sent, said.out, said.err, end)
+        };
+        for line in lines {
+            let was = ran(&["admin", "quota"], line);
+            let refused =
+                matches!(*line, "rule edit tight" | "rule delete tight" | "group delete small");
+            if refused {
+                assert!(was.0.is_empty(), "{line}: {:?}", was.0);
+                assert_eq!(was.3.as_ref().unwrap_err().0, 2, "{line}");
+            } else {
+                assert_eq!(was.0.len(), 1, "{line}: {:?}", was.0);
+                assert_eq!(was.3, Ok(()), "{line}");
+            }
+            let (noun, rest) = line.split_once(' ').unwrap();
+            let plural = format!("{noun}s {rest}");
+            assert_eq!(was, ran(&["admin", "quota"], &plural), "{plural}");
+            let everything = if all.iter().any(|l| line.starts_with(l)) { " --all" } else { "" };
+            for line in [format!("{line}{everything}"), format!("{plural}{everything}")] {
+                assert_eq!(was, ran(&["quota"], &line), "quota {line}");
+            }
+        }
+    }
+
+    /// Bug this prevents: an edit of the subjects alone that sends a limit, which for a field left
+    /// at zero is a quota of nothing at all. Forgejo keeps what the body leaves out.
+    #[test]
+    fn a_rule_edit_sends_only_what_was_named() {
+        for (flags, want) in [
+            (["--subject", "size:git:lfs"], serde_json::json!({"subjects": ["size:git:lfs"]})),
+            (["--bytes", "1KiB"], serde_json::json!({"limit": 1024})),
+        ] {
+            let fake = admin_routes();
+            let argv = [&["quota", "rules", "edit", "tight"][..], &flags].concat();
+            t::run_argv(&argv, Arc::clone(&fake), t::checkout).unwrap();
+            assert_eq!(t::body(&fake, "PATCH", "/api/v1/admin/quota/rules/tight"), want);
+            assert_eq!(fake.calls().len(), 1, "no request to read what Forgejo keeps by itself");
+        }
+    }
+
+    /// Bug this prevents: `--rule` with a typing mistake, for which Forgejo makes a new rule that
+    /// covers nothing, reported as a group with a limit.
+    #[test]
+    fn a_rule_that_limits_nothing_is_said() {
+        let conjured = r#"{"name":"small","rules":[{"name":"tihgt","limit":0,"subjects":[]}]}"#;
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "POST",
+            "/api/v1/admin/quota/groups",
+            Canned::json(201, conjured),
+        ));
+        let argv = ["quota", "groups", "create", "small", "--rule", "tihgt"];
+        let said = t::run_both(&argv, &fake, t::checkout).err;
+        assert!(said.contains("rule tihgt covers no subject, so it limits nothing"), "{said}");
+        assert!(
+            said.contains("`fjo quota rules edit tihgt --host forge.test --subject SUBJECT`"),
+            "{said}"
+        );
+    }
+
+    /// Bug this prevents: printing `-1` as a byte count, and a limit of nothing as "0 B".
+    #[test]
+    fn limits_are_spelled_in_words_where_the_number_would_mislead() {
+        assert_eq!(limit_of(-1), "unlimited");
+        assert_eq!(limit_of(0), "0 (nothing may be stored)");
+        assert_eq!(limit_of(1024), "1.0 KiB");
     }
 }

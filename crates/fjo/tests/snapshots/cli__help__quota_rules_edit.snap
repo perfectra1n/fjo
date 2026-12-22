@@ -2,7 +2,9 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Change a rule's limit or subjects (admin)
+Edit a quota rule (admin required).
+
+--subject replaces the full subject list. Omitted settings keep their current values.
 
 Usage: fjo quota rules edit [OPTIONS] <NAME>
 

@@ -27,6 +27,8 @@ const ADVERTISED_PAGE: usize = 3;
 
 /// Read-only leaves that show one thing, or a fixed summary, and so have no pages.
 const NOT_LISTS: &[(&str, &str)] = &[
+    ("admin quota group view", "one group"),
+    ("admin quota rule view", "one rule"),
     ("admin user view", "one account"),
     ("auth export", "one block of settings"),
     ("auth status", "every configured host, always"),
