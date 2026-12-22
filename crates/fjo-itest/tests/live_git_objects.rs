@@ -450,6 +450,21 @@ fn branch_protection_is_created_then_patched_without_losing_settings() {
         .assert_says("no-such-user")
         .assert_code(1, "a user there is not");
 
+    // Checks on with none named are every check, which one added would replace.
+    let body = Some(r#"{"enable_status_check":true,"status_check_contexts":[]}"#);
+    let (code, said) = repo.api("PATCH", "branch_protections/main", body);
+    assert_eq!(code, 200, "{said}");
+    g(&["branch", "protection", "view", "main"])
+        .assert_ok("view")
+        .assert_says("status checks\tall");
+    let add = ["branch", "protect", "main", "--add-status-check", "ci/build"];
+    g(&add).assert_code(2, "fewer checks").assert_says("--replace-all-checks");
+    g(&[&add[..], &["--replace-all-checks"]].concat()).assert_ok("on purpose");
+    g(&["branch", "protect", "main", "--remove-status-check", "ci/build"])
+        .assert_ok("the last one")
+        .assert_says("requires none")
+        .assert_says("not required");
+
     // With a deploy key on the list, nobody else on it is no reason to close it.
     let keyed =
         r#"{"enable_push":true,"enable_push_whitelist":true,"push_whitelist_deploy_keys":true}"#;

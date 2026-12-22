@@ -192,9 +192,14 @@ pub(super) fn branch_rows(b: &Branch) -> Vec<(String, String)> {
 }
 
 /// The status checks a rule requires, in words. Forgejo keeps the list of a rule whose checks are
-/// switched off, and requires none of it.
+/// switched off, and requires none of it; one that is on and names none requires every check there
+/// is to pass.
 pub(super) fn required_checks(enabled: bool, contexts: &[String]) -> String {
-    if enabled { dash(&contexts.join(", ")) } else { "not required".to_owned() }
+    match (enabled, contexts) {
+        (false, _) => "not required".to_owned(),
+        (true, []) => "all".to_owned(),
+        (true, some) => some.join(", "),
+    }
 }
 
 /// Every branch protection rule of the repository; the route returns them all at once.

@@ -757,6 +757,49 @@ fn switched_off_checks_read_not_required_everywhere() {
     }
 }
 
+/// Checks that are on with none named are every check there is. Bug this prevents: `-` for them,
+/// and `--add-status-check ci/build` silently requiring that one alone.
+#[test]
+fn every_check_is_not_narrowed_to_one_unasked() {
+    let all = MAIN_RULE.replace(r#"["ci/build"]"#, "[]");
+    let protect = |argv: &[&str]| {
+        let fake = with_main_rule(&all);
+        let argv = [&["branch", "protect", "main"], argv].concat();
+        let result = t::run_captured(&argv, fake.clone(), t::checkout).0;
+        (result, fake)
+    };
+    let sent = |argv: &[&str]| {
+        let (result, fake) = protect(argv);
+        result.unwrap();
+        t::body(&fake, "PATCH", "/api/v1/repos/o/r/branch_protections/main")
+    };
+    let add = ["--add-status-check", "ci/build"];
+    for (argv, says) in [
+        (&add[..], "all -> ci/build"),
+        (&["--remove-status-check", "ci/build"], "requires every status check"),
+    ] {
+        let (result, fake) = protect(argv);
+        let err = result.unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains(says), "{err}");
+        assert!(writes(&fake).is_empty(), "{:?}", writes(&fake));
+    }
+    let checks = |c: &[&str]| json!({"enable_status_check": true, "status_check_contexts": c});
+    assert_eq!(sent(&[&add[..], &["--replace-all-checks"]].concat()), checks(&["ci/build"]));
+    assert_eq!(
+        sent(&[&add[..], &["--add-status-check", "*"]].concat()),
+        checks(&["ci/build", "*"])
+    );
+    // Another setting leaves them alone.
+    assert_eq!(sent(&["--required-approvals", "2"]), json!({"required_approvals": 2}));
+
+    for argv in [&["branch", "protection", "list"][..], &["branch", "protection", "view", "main"]] {
+        let (result, out) = t::run_captured(argv, with_main_rule(&all), t::checkout);
+        result.unwrap();
+        assert!(out.contains("\tall\n"), "{out}");
+    }
+}
+
 /// A check named twice is required once.
 #[test]
 fn a_new_rule_requires_each_check_once() {

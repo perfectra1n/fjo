@@ -64,6 +64,9 @@ In a GLOB, '*' stops at a '/' and '**' does not.
 Adding or removing pushers turns the allow-list on (only those listed may push directly), or,
 when it ends up empty, turns direct pushes off.
 
+A rule whose status checks are 'all' needs every check there is to pass. Adding one to it would
+require only that one, so it takes --replace-all-checks, or '*' as another check to keep them all.
+
   fjo branch protect main
   fjo branch protect main --required-approvals 2 --add-status-check ci/build
   fjo branch protect main --add-pusher alice --add-pusher acme/release
@@ -102,6 +105,10 @@ pub struct ProtectArgs {
     /// Stop requiring this status check. Repeatable
     #[arg(long, value_name = "CONTEXT")]
     pub remove_status_check: Vec<String>,
+
+    /// Where the rule requires every check, require only the added ones
+    #[arg(long, requires = "add_status_check")]
+    pub replace_all_checks: bool,
 
     /// Block merging while a review requests changes
     #[arg(long, overrides_with = "no_block_on_rejected_reviews")]
@@ -150,6 +157,7 @@ pub struct ProtectionChange<'a> {
     approvals: Option<u32>,
     pushers: SetEdit<'a, Principal>,
     checks: SetEdit<'a, String>,
+    replace_all: bool,
     block_on_rejected: Switch,
     dismiss_stale: Switch,
 }
@@ -182,6 +190,7 @@ impl<'a> ProtectionChange<'a> {
             approvals: a.required_approvals,
             pushers,
             checks,
+            replace_all: a.replace_all_checks,
             block_on_rejected: Switch::from_flags(
                 a.block_on_rejected_reviews,
                 a.no_block_on_rejected_reviews,
@@ -297,6 +306,9 @@ impl<'a> ProtectionChange<'a> {
         if !self.checks.is_empty() {
             let held: &[String] =
                 if current.enable_status_check { &current.status_check_contexts } else { &[] };
+            if current.enable_status_check && held.is_empty() {
+                self.narrows_all(pattern)?;
+            }
             let absent: Vec<&String> =
                 self.checks.remove.iter().filter(|c| !held.contains(c)).collect();
             if let Some(first) = absent.first() {
@@ -305,10 +317,35 @@ impl<'a> ProtectionChange<'a> {
                 )));
             }
             let contexts = self.checks.apply(held.to_vec(), Compare::Exact);
+            if contexts.is_empty() {
+                support::warn(&format!(
+                    "note: that is the last required check of {pattern}, which then requires none"
+                ));
+            }
             body.enable_status_check = Some(!contexts.is_empty());
             body.status_check_contexts = Some(contexts);
         }
         Ok(body)
+    }
+
+    /// Refuse to turn "every check must pass" into a list of `pattern`'s without being told to.
+    fn narrows_all(&self, pattern: &RulePattern) -> Result<()> {
+        if !self.checks.remove.is_empty() {
+            return Err(usage(format!(
+                "{pattern} requires every status check to pass, so there is no list to remove one \
+                 from; --add-status-check with --replace-all-checks makes one"
+            )));
+        }
+        // `*` is every check too.
+        if self.replace_all || self.checks.add.iter().any(|c| c == "*") {
+            return Ok(());
+        }
+        let added = self.checks.add.join(", ");
+        Err(usage(format!(
+            "{pattern} requires every status check to pass, and would then require only {added} \
+             (all -> {added}); pass --replace-all-checks for that, or add '*' as well to go on \
+             requiring every one"
+        )))
     }
 }
 
@@ -697,8 +734,7 @@ fn summary(r: &BranchProtection) -> String {
         who @ (Pushers::AnyoneWithWrite | Pushers::Only(_)) => format!("direct pushes: {who}"),
     };
     let mut parts = vec![approvals, push];
-    // `required_checks`'s reading: switched-off checks are not required, whatever is kept.
-    if r.enable_status_check && !r.status_check_contexts.is_empty() {
+    if r.enable_status_check {
         parts.push(format!("checks {}", required_checks(true, &r.status_check_contexts)));
     }
     parts.join(", ")
