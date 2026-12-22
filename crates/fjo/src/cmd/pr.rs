@@ -27,6 +27,7 @@
 //! `--template` owns `-t`), `pr diff` uses the global `--color`, and
 //! `pr checkout --force` is `-f`. Each one says so in its own help.
 
+pub mod backport;
 pub mod checkout;
 pub mod checks;
 pub mod clean;
@@ -125,6 +126,8 @@ pub enum Cmd {
         about = "Delete the branches of a merged or closed pull request, here and on the server"
     )]
     Clean(clean::Args),
+    #[command(about = "Cherry-pick a merged pull request onto other branches")]
+    Backport(backport::Args),
     #[command(about = "Delete pull requests permanently")]
     Delete(delete::DeleteArgs),
     /// Files attached to a pull request, or to a comment on it
@@ -152,6 +155,7 @@ impl Cmd {
             | Self::View(_)
             | Self::Edit(_)
             | Self::Status(_)
+            | Self::Backport(_)
             | Self::Pin(_)
             | Self::Unpin(_)
             | Self::Delete(_) => FieldTable::Model(fields::FIELDS_PULL_REQUEST),
@@ -277,6 +281,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         }
         Cmd::Unpin(a) => {
             in_runtime(globals, emit, async |rt, out| pin::run_unpin(rt, globals, a, out).await)
+        }
+        Cmd::Backport(a) => {
+            backport::check(a)?;
+            in_runtime(globals, emit, async |rt, out| backport::run(rt, globals, a, out).await)
         }
         Cmd::Clean(a) => in_runtime(globals, emit, async |rt, _| clean::run(rt, globals, a).await),
         Cmd::Delete(a) => {

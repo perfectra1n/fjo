@@ -714,6 +714,7 @@ const TYPED_LEAVES: &[&[&str]] = &[
     &["package", "list"],
     &["package", "view"],
     &["pr", "attachment", "upload"],
+    &["pr", "backport"],
     &["pr", "checkout"],
     &["pr", "checks"],
     &["pr", "clean"],

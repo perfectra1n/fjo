@@ -152,6 +152,7 @@ pub const SCHEMA: &[(&str, FieldTable)] = &[
     ("pr attachment edit", FieldTable::Model(f::FIELDS_ATTACHMENT)),
     ("pr attachment list", FieldTable::Model(f::FIELDS_ATTACHMENT)),
     ("pr attachment upload", FieldTable::Model(f::FIELDS_ATTACHMENT)),
+    ("pr backport", FieldTable::Model(f::FIELDS_PULL_REQUEST)),
     ("pr checks", FieldTable::Model(f::FIELDS_COMBINED_STATUS)),
     ("pr comment", FieldTable::Model(f::FIELDS_COMMENT)),
     ("pr create", FieldTable::Model(f::FIELDS_PULL_REQUEST)),

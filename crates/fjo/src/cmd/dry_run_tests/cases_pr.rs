@@ -13,9 +13,24 @@ const APPROVED: &str = r#"{"id":9,"state":"APPROVED","user":{"login":"bob"}}"#;
 const DISMISSED: &str = r#"{"id":9,"state":"APPROVED","dismissed":true,"user":{"login":"bob"}}"#;
 const DRAFTS: &str = r#"[{"id":9,"state":"PENDING","body":"nits","user":{"login":"me"}}]"#;
 
-const MERGED: &str = r#"{"number":5,"title":"t","state":"closed","merged":true,"head":{"ref":"topic","label":"topic","sha":"abc","repo":{"full_name":"o/r","default_branch":"main"}},"base":{"ref":"main","label":"main","sha":"def","repo":{"full_name":"o/r","default_branch":"main"}}}"#;
+const MERGED: &str = r#"{"number":5,"title":"t","state":"closed","merged":true,"merge_commit_sha":"fed","merge_base":"cab","head":{"ref":"topic","label":"topic","sha":"abc","repo":{"full_name":"o/r","default_branch":"main"}},"base":{"ref":"main","label":"main","sha":"def","repo":{"full_name":"o/r","default_branch":"main"}}}"#;
+
+/// [`checkout`], where `origin` has what a backport of [`MERGED`] starts from.
+fn with_a_release() -> forgejo_core::context::git::FakeGit {
+    ["refs/heads/main", "refs/heads/release/1", "refs/pull/5/head"]
+        .into_iter()
+        .fold(checkout(), |git, name| git.with_advertised(name, name))
+        .with_rev("refs/heads/main^{commit}")
+        .with_rev("refs/heads/release/1^{commit}")
+        .with_rev("refs/pull/5/head^{commit}")
+}
 
 pub const CASES: &[Case] = &[
+    Case {
+        argv: &["pr", "backport", "5", "--to", "release/1", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/pulls/5", MERGED)],
+        git: with_a_release,
+    },
     Case {
         argv: &["pr", "clean", "5", "-R", "o/r"],
         reads: &[

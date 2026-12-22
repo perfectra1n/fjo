@@ -794,3 +794,73 @@ fn clean_deletes_both_branches_or_neither() {
     clean(&[&third.to_string(), "--yes"]).assert_ok("by the head commit");
     assert!(!here("renamed"));
 }
+
+/// A pull request that was squashed is backported as the one commit, with its labels; a conflict is
+/// undone and the other backport still made; one kept is resolved and finished with `--continue`.
+#[test]
+fn backport_picks_what_landed_onto_other_branches() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr backport"], hits: ["repoCreatePullRequest", "repoGetPullRequest"]);
+    let repo = TestRepo::create_initialized(inst, "pr-backport");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let clone = dir.path().join("clone");
+    let backport = |dir: &Path, words: &[&str]| {
+        fjo_r(inst, &repo, dir, &[&["pr", "backport"], words].concat())
+    };
+    let made = |run: &fjo_itest::Run| {
+        let url = run.stdout.trim().to_owned();
+        pull(&repo, url.rsplit('/').next().and_then(|n| n.parse().ok()).expect("a number"))
+    };
+
+    let n = open_pull_request(&repo, &clone, "fix", "a.txt");
+    commit_on(&clone, "fix", "b.txt", "second\n", "add b.txt");
+    let n_text = n.to_string();
+    git(
+        &clone,
+        &["push", "--quiet", "origin", "main:refs/heads/release/1", "main:refs/heads/release/2"],
+    );
+    // `release/2` has another b.txt.
+    git(&clone, &["fetch", "--quiet", "origin"]);
+    git(&clone, &["checkout", "--quiet", "-b", "release/2", "origin/release/2"]);
+    commit_on(&clone, "release/2", "b.txt", "theirs\n", "another b.txt");
+    let (code, label) = repo.api("POST", "labels", Some(r##"{"name":"bug","color":"#ff0000"}"##));
+    assert_eq!(code, 201, "{label}");
+    let label = serde_json::from_str::<serde_json::Value>(&label).expect("a label")["id"].clone();
+    let labels = format!(r#"{{"labels":[{label}]}}"#);
+    assert_eq!(repo.api("POST", &format!("issues/{n}/labels"), Some(&labels)).0, 200);
+    backport(&clone, &[&n_text, "--to", "release/1"])
+        .assert_code(2, "early")
+        .assert_says("not merged");
+    let merged = fjo_itest::eventually(Duration::from_secs(20), || {
+        let body = Some(r#"{"Do":"squash"}"#);
+        (repo.api("POST", &format!("pulls/{n}/merge"), body).0 == 200).then_some(())
+    });
+    assert!(merged.is_some(), "#{n} was not merged");
+
+    git(&clone, &["checkout", "--quiet", "main"]);
+    let both = backport(&clone, &[&n_text, "--to", "release/2", "--to", "release/1"]);
+    both.assert_code(1, "one of two").assert_says("conflicts in b.txt");
+    let first = made(&both);
+    assert_eq!(first["title"], format!("fix (backport of #{n} to release/1)"));
+    assert_eq!(first["base"]["ref"], "release/1");
+    assert_eq!(first["labels"][0]["name"], "bug");
+    let (_, commits) = repo.api("GET", &format!("pulls/{}/commits", first["number"]), None);
+    let commits: serde_json::Value = serde_json::from_str(&commits).expect("commits");
+    assert_eq!(commits.as_array().map(Vec::len), Some(1), "the squash: {commits}");
+    assert_eq!(git(&clone, &["branch", "--show-current"]).trim(), "main");
+    assert_eq!(git(&clone, &["branch", "--list", "backport*-2"]).trim(), "", "undone");
+
+    let kept = backport(&clone, &[&n_text, "--to", "release/2", "--keep", "--branch", "by-hand"]);
+    kept.assert_code(1, "a conflict").assert_says("cherry-pick --continue");
+    let worktree = clone.join(".git/fjo/backport/by-hand");
+    backport(&clone, &["--continue"]).assert_code(2, "too early").assert_says("is not finished");
+    std::fs::write(worktree.join("b.txt"), "both\n").expect("resolve it");
+    git(&worktree, &["add", "b.txt"]);
+    git(&worktree, &["-c", "core.editor=true", "cherry-pick", "--continue"]);
+    // From the worktree itself, which goes when it is done.
+    let run = backport(&worktree, &["--continue", "--json", "number,head"]);
+    run.assert_ok("--continue");
+    assert_eq!(run.json()["head"]["ref"], "by-hand");
+    assert!(!worktree.exists());
+    backport(&clone, &[&n_text, "--to", "main"]).assert_ok("nothing to do").assert_says("already");
+}
