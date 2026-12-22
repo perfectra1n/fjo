@@ -842,7 +842,7 @@ mod tests {
 
         use crate::cmd::support::testing as t;
 
-        let page = Canned::html(200, r#"<ul class="project list"></ul>"#);
+        let page = Canned::html(200, r#"<div class="milestone-list"></div>"#);
         let fake = t::on(t::transport(), "GET", "/o/r/projects", page);
         let fake = t::on(fake, "GET", "/api/v1/repos/o/r/actions/secrets", t::one_page("[]"));
         let fake = std::sync::Arc::new(fake);

@@ -333,7 +333,7 @@ fn server(l: &'static List) -> FakeTransport {
                         )
                     })
                     .collect();
-                Canned::html(200, format!(r#"<ul class="project list">{cards}</ul>"#))
+                Canned::html(200, format!(r#"<div class="milestone-list">{cards}</div>"#))
             }
         }
     })

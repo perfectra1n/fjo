@@ -203,7 +203,7 @@ mod tests {
         r#"{"id":124,"html_url":"https://forge.test/o/r/pulls/5#issuecomment-124"}"#;
     const JOBS: &str = r#"[{"id":11,"name":"a","status":"failure","attempt":1},{"id":12,"name":"b","status":"failure","attempt":1}]"#;
 
-    const BOARDS: &str = r#"<li class="milestone-card"><a class="muted tw-break-anywhere" href="/o/r/projects/1">Board</a></li>"#;
+    const BOARDS: &str = r#"<div class="milestone-list"><li class="milestone-card"><a class="muted tw-break-anywhere" href="/o/r/projects/1">Board</a></li></div>"#;
     const BOARD: &str = r#"<h2 class="tw-mb-0 tw-flex-1 tw-break-anywhere">Board</h2><div class="project-column" data-id="3" data-sorting="0"><p class="project-column-title-label">To do</p></div>"#;
 
     /// Bug this prevents: a command that sends two writes answering the second one's failure

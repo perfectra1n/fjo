@@ -16,7 +16,8 @@ fn index(base: &str, boards: &[(i64, &str, bool)], closed: bool) -> String {
                <a class="link-action" href data-url="{link}/{offers}">x</a></li>"#
         )
     };
-    boards.iter().filter(|board| board.2 == closed).map(row).collect()
+    let rows: String = boards.iter().filter(|board| board.2 == closed).map(row).collect();
+    format!(r#"<div class="milestone-list">{rows}</div>"#)
 }
 
 /// A Forgejo whose `base` has `boards`, each with the edit form [`form`] and taking every write.
@@ -32,7 +33,7 @@ fn forge_on(fake: FakeTransport, base: &str, boards: &[(i64, &str, bool)]) -> Fa
         let page = match (call.query_param("page"), call.query_param("state")) {
             (Some("1"), Some("closed")) => closed.clone(),
             (Some("1"), _) => open.clone(),
-            _ => String::new(),
+            _ => index("", &[], false),
         };
         Canned::html(200, page)
     });
@@ -256,7 +257,8 @@ fn create_makes_no_second_board_of_a_title() {
 /// Issue 7, whose database id is 70, on the board that `link` and `title` name.
 fn on_board(fake: FakeTransport, link: &str, title: &str) -> FakeTransport {
     let page = format!(
-        r#"<div data-issue-id="70"></div><div class="ui select-project list"><div class="selected">
+        r#"<div data-issue-id="70"></div><div class="ui jump select-project dropdown"></div>
+           <div class="ui select-project list"><div class="selected">
            <a class="item muted sidebar-item-link" href="{link}"><svg></svg>{title}</a></div></div>"#
     );
     let fake = t::on(fake, "GET", "/o/r/issues/7", Canned::html(200, page));

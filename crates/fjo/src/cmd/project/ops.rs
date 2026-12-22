@@ -645,7 +645,7 @@ mod tests {
                     )
                 })
                 .collect();
-            Canned::html(200, cards)
+            Canned::html(200, format!("<div class=\"milestone-list\">{cards}</div>"))
         }
         type Answer = fn(Option<&str>) -> Canned;
         let paged: Answer = |page| match page {

@@ -97,16 +97,23 @@ pub struct ProjectRef {
 // block rather than a hunt through the functions below.
 
 const TITLE_OPEN: &str = r#"<h2 class="tw-mb-0 tw-flex-1 tw-break-anywhere">"#;
+/// Around the columns, there with none of them too.
+const COLUMNS: &str = r#"<div id="project-board">"#;
 const COLUMN_OPEN: &str = r#"<div class="project-column""#;
 const COLUMN_TITLE: &str = r#"project-column-title-label">"#;
 const CARD_ID: &str = r#"data-issue=""#;
 const CARD_TITLE: &str = r#"class="issue-card-title"#;
 const ISSUE_ID: &str = r#"data-issue-id=""#;
 const ISSUE_BOARD: &str = r#"<div class="ui select-project list">"#;
+/// The menu to pick one from, there wherever [`ISSUE_BOARD`] is.
+const ISSUE_BOARD_MENU: &str = "select-project";
+const ISSUE_BOARD_SELECTED: &str = r#"<div class="selected">"#;
 const ISSUE_BOARD_LINK: &str = r#"<a class="item muted sidebar-item-link" href=""#;
 const FORM_TITLE: &str = r#"<input name="title""#;
 const FORM_DESCRIPTION: &str = r#"<textarea name="content""#;
 const FORM_CARD_TYPE: &str = r#"name="card_type" value=""#;
+/// Around the boards, there with none of them too (`templates/projects/list.tmpl`).
+const INDEX_LIST: &str = r#"<div class="milestone-list">"#;
 const INDEX_CARD: &str = r#"<li class="milestone-card">"#;
 const INDEX_LINK: &str = r#"<a class="muted tw-break-anywhere" href=""#;
 
@@ -143,11 +150,16 @@ pub fn parse_issue_id(html: &str) -> Result<IssueId> {
 /// (`templates/repo/issue/view_content/sidebar/projects.tmpl`). `None` when it is on none, which
 /// is also what a repository without boards shows. An issue is on at most one.
 pub fn parse_issue_board(html: &str) -> Result<Option<(ProjectId, String)>> {
+    // Not an issue's page, which has the id whatever is in its sidebar.
+    parse_issue_id(html)?;
+    if !html.contains(ISSUE_BOARD_MENU) {
+        return Ok(None);
+    }
     let selected = html
         .split_once(ISSUE_BOARD)
-        .and_then(|(_, after)| after.split_once("</div>"))
-        .and_then(|(list, _)| list.split_once(ISSUE_BOARD_LINK));
-    let Some((_, link)) = selected else { return Ok(None) };
+        .and_then(|(_, after)| between(after, ISSUE_BOARD_SELECTED, "</div>"))
+        .ok_or_else(|| rotted("the board the issue is on"))?;
+    let Some((_, link)) = selected.split_once(ISSUE_BOARD_LINK) else { return Ok(None) };
     let id = link
         .split_once('"')
         .and_then(|(href, _)| href.rsplit('/').next()?.parse().ok())
@@ -195,7 +207,12 @@ pub fn parse_form(html: &str) -> Result<Form> {
 /// State comes from *which* action link the template rendered, not from a class: an open board
 /// offers `…/close` and a closed one offers `…/open`. That is a `{{if .IsClosed}}` in the
 /// template, so it is exactly as reliable as the field itself.
+///
+/// A page without the list is not this one, and says nothing about which boards there are.
 pub fn parse_index(html: &str) -> Result<Vec<ProjectRef>> {
+    if !html.contains(INDEX_LIST) {
+        return Err(rotted("the list of boards"));
+    }
     let mut out = Vec::new();
     for card in html.split(INDEX_CARD).skip(1) {
         let href = match between(card, INDEX_LINK, "\"") {
@@ -248,8 +265,8 @@ fn parse_columns(html: &str) -> Result<Vec<Column>> {
             cards: cards_in(chunk)?,
         });
     }
-    if columns.is_empty() && html.contains(COLUMN_OPEN) {
-        return Err(rotted("any column"));
+    if columns.is_empty() && !html.contains(COLUMNS) {
+        return Err(rotted("the board's columns"));
     }
     Ok(columns)
 }
@@ -393,7 +410,7 @@ mod tests {
         // Two boards, one open and one closed, which is the distinction with no class to read:
         // an open board offers `…/close` and a closed one offers `…/open`. `r##` because the
         // template's own `href="#"` would close an `r#` literal.
-        r##"<ul class="project list">
+        r##"<div class="milestone-list">
         <li class="milestone-card">
           <h3><a class="muted tw-break-anywhere" href="/fjotest/r/projects/3">Roadmap</a></h3>
           <a class="link-action flex-text-inline" href data-url="/fjotest/r/projects/3/close">Close</a>
@@ -403,7 +420,7 @@ mod tests {
           <h3><a class="muted tw-break-anywhere" href="/fjotest/r/projects/4">Ship &amp; tell</a></h3>
           <a class="link-action flex-text-inline" href data-url="/fjotest/r/projects/4/open">Open</a>
         </li>
-        </ul>"##
+        </div>"##
             .to_owned()
     }
 
@@ -426,15 +443,29 @@ mod tests {
     /// page with a card that is not a board must not produce a phantom entry.
     #[test]
     fn a_card_that_is_not_a_board_is_skipped_rather_than_invented() {
-        let html = r##"<li class="milestone-card"><a href="/fjotest/r/milestones/1">1.0</a></li>"##;
+        let html = r##"<div class="milestone-list"><li class="milestone-card">
+            <a href="/fjotest/r/milestones/1">1.0</a></li></div>"##;
         assert_eq!(parse_index(html).expect("parses").len(), 0);
+    }
+
+    /// Bug this prevents: a page that is not the index, or one of a Forgejo that builds it another
+    /// way, read as a repository without boards: `create` would make a second one of a title.
+    #[test]
+    fn a_page_without_the_list_is_an_error_and_an_empty_list_is_not() {
+        let none = r#"<div class="milestone-list"></div>"#;
+        assert_eq!(parse_index(none).expect("parses").len(), 0);
+        for html in ["", "<html><body>down for maintenance</body></html>"] {
+            let err = parse_index(html).expect_err("not the index");
+            assert!(err.to_string().contains("could not find the list of boards"), "{err}");
+        }
     }
 
     /// `templates/repo/issue/view_content/sidebar/projects.tmpl` for an issue on a board. The menu
     /// before it lists every board there is, which must not be read as the one it is on.
     fn sidebar(selected: &str) -> String {
         format!(
-            r#"<div class="menu"><a class="item muted sidebar-item-link" data-id="9"
+            r#"<div data-issue-id="70"></div><div class="ui jump select-project dropdown"></div>
+            <div class="menu"><a class="item muted sidebar-item-link" data-id="9"
                 data-href="/o/r/projects/9"><svg></svg>Other</a></div>
             <div class="ui select-project list"><span class="no-select item">None yet</span>
             <div class="selected">{selected}</div></div>
@@ -450,7 +481,15 @@ mod tests {
         let got = parse_issue_board(&sidebar(on)).expect("parses");
         assert_eq!(got, Some((ProjectId::new(7), "Ship & tell".to_owned())));
         assert_eq!(parse_issue_board(&sidebar("")).expect("parses"), None);
-        assert_eq!(parse_issue_board("<html></html>").expect("parses"), None);
+        // A repository with no boards to be on, and none of its owner's.
+        assert_eq!(parse_issue_board(r#"<div data-issue-id="70"></div>"#).expect("parses"), None);
+        // Another page, and a sidebar that says it in another way.
+        let err = parse_issue_board("<html></html>").expect_err("not an issue");
+        assert!(err.to_string().contains("the issue's id"), "{err}");
+        for changed in [ISSUE_BOARD, ISSUE_BOARD_SELECTED] {
+            let err = parse_issue_board(&sidebar(on).replace(changed, "<div>")).expect_err(changed);
+            assert!(err.to_string().contains("the board the issue is on"), "{err}");
+        }
     }
 
     /// Bug this prevents: an edit of the title sending the description back changed, since the
@@ -512,6 +551,8 @@ two
     /// user would read as "this board has nothing on it".
     #[test]
     fn a_page_that_is_not_a_board_is_an_error_not_an_empty_board() {
+        let titled = parse_board(ProjectId::new(1), &format!("{TITLE_OPEN}Q1</h2><p>else</p>"));
+        assert!(titled.expect_err("refuses").to_string().contains("the board's columns"));
         let err = parse_board(ProjectId::new(1), "<html><body>signed out</body></html>")
             .expect_err("refuses");
         let msg = err.to_string();

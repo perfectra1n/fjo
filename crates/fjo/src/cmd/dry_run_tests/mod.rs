@@ -626,17 +626,18 @@ fn a_release_preview_shows_every_write_it_can() {
 /// owner's board that is edited, so a closed one is closed again.
 #[test]
 fn a_preview_of_an_owners_closed_board_shows_both_writes() {
-    const CLOSED: &str = r#"<li class="milestone-card">
+    const NONE: &str = r#"<div class="milestone-list"></div>"#;
+    const CLOSED: &str = r#"<div class="milestone-list"><li class="milestone-card">
         <a class="muted tw-break-anywhere" href="/o/-/projects/3">Q1</a>
-        <a class="link-action" href data-url="/o/-/projects/3/open">Open</a></li>"#;
+        <a class="link-action" href data-url="/o/-/projects/3/open">Open</a></li></div>"#;
     const FORM: &str = r#"<input name="title" value="Q1"><textarea name="content"></textarea>
         <input type="hidden" name="card_type" value="text_only">"#;
     let o = run(&Case {
         argv: &["project", "edit", "Q1", "--title", "Q9", "--owner", "o"],
         reads: &[
             ("/o/-/projects?state=closed&page=1", CLOSED),
-            ("/o/-/projects?state=open&page=1", ""),
-            ("/o/-/projects?state=closed&page=2", ""),
+            ("/o/-/projects?state=open&page=1", NONE),
+            ("/o/-/projects?state=closed&page=2", NONE),
             ("/o/-/projects/3/edit", FORM),
         ],
         git: checkout,

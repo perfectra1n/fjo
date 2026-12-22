@@ -336,7 +336,7 @@ impl Forge {
             }
 
             ("GET", ["o", "r", "projects"]) => {
-                let link = r#"<li class="milestone-card"><a class="muted tw-break-anywhere" href="/o/r/projects/1">Board</a></li>"#;
+                let link = r#"<div class="milestone-list"><li class="milestone-card"><a class="muted tw-break-anywhere" href="/o/r/projects/1">Board</a></li></div>"#;
                 (200, json!(link))
             }
             ("GET", ["o", "r", "projects", "1"]) => {
@@ -361,7 +361,8 @@ impl Forge {
                     <a class="muted tw-break-anywhere" href="/o/-/projects/2">{title}</a>
                     <a href data-url="/o/-/projects/2/{offers}"></a></li>"#
                 );
-                (200, json!(if asked == closed { row } else { String::new() }))
+                let row = if asked == closed { row.as_str() } else { "" };
+                (200, json!(format!(r#"<div class="milestone-list">{row}</div>"#)))
             }
             ("GET", ["o", "-", "projects", "2", "edit"]) => {
                 let title = s["owned"]["title"].as_str()?;
