@@ -153,6 +153,37 @@ pub(super) fn may_save(path: &Path) -> Result<()> {
         .map_err(|e| place.failed(e))
 }
 
+/// Why a save of a file of the configuration would fail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unsaveable {
+    /// It is a link to `target`, which fjo may not change.
+    Managed { target: PathBuf },
+    /// The directory it is in takes no new file.
+    Directory { dir: PathBuf },
+}
+
+/// Why a save of `path` would fail, as far as looking can tell, for a report that changes nothing:
+/// [`may_save`] tries, which leaves a trace. A file that is not there yet, in a directory that is
+/// not either, is one a save would make.
+pub(super) fn refusal(path: &Path) -> Option<Unsaveable> {
+    let place = Place::of(path).ok()?;
+    let read_only = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.permissions().readonly());
+    if place.is_link() {
+        // Opening to write changes nothing, and is refused for a file that is somebody else's.
+        let refused = File::options().write(true).open(&place.file).is_err_and(|e| {
+            use std::io::ErrorKind as Io;
+            matches!(e.kind(), Io::PermissionDenied | Io::ReadOnlyFilesystem)
+        });
+        if refused || read_only(&place.file) || read_only(place.dir()) {
+            return Some(Unsaveable::Managed { target: place.file });
+        }
+        return None;
+    }
+    // Windows has no such thing: `readonly` on a directory there says nothing about its files.
+    (cfg!(unix) && read_only(place.dir()))
+        .then(|| Unsaveable::Directory { dir: place.dir().to_owned() })
+}
+
 /// A file's lock, until dropped; `None` where there can be none.
 #[derive(Debug)]
 pub(super) struct Lock(#[allow(dead_code, reason = "held, never read")] Option<File>);
@@ -328,6 +359,36 @@ fn entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `fjo doctor` saying all is well with a `hosts.toml` no login can be
+    /// saved in, or leaving a trace in finding out.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_that_would_be_refused_is_told_by_looking() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path, m| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (kept, own) = (dir.path().join("kept"), dir.path().join("own"));
+        std::fs::create_dir(&kept).unwrap();
+        std::fs::create_dir(&own).unwrap();
+        let target = kept.join("hosts.toml");
+        std::fs::write(&target, "").unwrap();
+        let link = own.join("hosts.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(refusal(&link), None);
+        mode(&target, 0o444);
+        assert_eq!(refusal(&link), Some(Unsaveable::Managed { target: target.clone() }));
+        // The file itself may be read-only: a save replaces it.
+        assert_eq!(refusal(&target), None);
+        mode(&kept, 0o555);
+        assert_eq!(refusal(&target), Some(Unsaveable::Directory { dir: kept.clone() }));
+        mode(&kept, 0o755);
+        assert_eq!(refusal(&dir.path().join("not/there/yet.toml")), None);
+        let names = |d: &Path| std::fs::read_dir(d).unwrap().count();
+        assert_eq!((names(&kept), names(&own)), (1, 1), "looking leaves nothing behind");
+    }
 
     fn table(text: &str) -> Table {
         toml::from_str(text).unwrap()

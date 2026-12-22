@@ -1434,6 +1434,8 @@ dependencies = [
  "keyring",
  "reqwest",
  "secrecy",
+ "secret-service",
+ "security-framework",
  "serde",
  "serde_json",
  "serde_path_to_error",

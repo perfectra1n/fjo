@@ -442,6 +442,20 @@ pub fn arrival(err: &Error, instance: Option<&str>) -> Option<String> {
     Some(format!("may have arrived: {check} before sending it again"))
 }
 
+/// The first runnable command in the "what to do" section [`render`] gives `err`, as text, or
+/// `None` when no step of it is a command (or the error has no such section).
+///
+/// What a report that lists several problems at once (`fjo doctor`) offers as each one's fix, so
+/// that it and the failing command it stands in for always say the same thing.
+pub fn first_remedy(err: &Error) -> Option<String> {
+    advised(err).lines().find_map(|line| {
+        line.frags.iter().find_map(|f| match f {
+            Frag::Cmd(c) => Some(c.clone()),
+            Frag::Plain(_) | Frag::WholeCommand(_) | Frag::Url(_) | Frag::Literal(_) => None,
+        })
+    })
+}
+
 /// [`headline`] for `err`, which knows what its kind alone does not: whether a server answered.
 /// A resource `fjo` found missing itself, in a list it read, says no HTTP status, and a route
 /// that refused the method is a 405.
@@ -534,6 +548,7 @@ pub fn headline(kind: &ErrorKind) -> String {
         JobTokenElsewhere { host, .. } => {
             format!("the token of this Forgejo Actions job is not for {host}")
         }
+        UnknownLogin { host, login, .. } => format!("{host} has no login {login}"),
         WebSessionMissing { host } => format!("no web session for {host}"),
         WebSessionExpired { host } => format!("your web session for {host} has expired"),
         WebRefused { path, status, answer } => match answer {
@@ -738,6 +753,10 @@ pub fn headline(kind: &ErrorKind) -> String {
             1 => format!("1 workflow run failed for commit {}", sha.short()),
             n => format!("{n} workflow runs failed for commit {}", sha.short()),
         },
+        DoctorFailed { failed, total, .. } => {
+            let checks = if *total == 1 { "check" } else { "checks" };
+            format!("{failed} of {total} {checks} failed")
+        }
         CiPending { sha, pending, .. } => match pending.len() {
             0 | 1 => format!("CI is still running for commit {}", sha.short()),
             n => format!("{n} workflow runs are still running for commit {}", sha.short()),
@@ -2036,6 +2055,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                  -R or a pasted URL is never sent the token in the environment.",
             )),
 
+        UnknownLogin { host, login, known } => a
+            .fact("logins", if known.is_empty() { "none".to_owned() } else { known.join(", ") })
+            .todo(Line::text(format!("log in as {login}:")))
+            .todo(Line::step(1, sign_in(ctx, host).with_login(login)))
+            .todo(Line::note("or pick one of the logins above with --login.")),
+
         NotAuthenticated { host } => a
             .fact("host", host)
             .todo(Line::text("this endpoint requires authentication."))
@@ -2606,6 +2631,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             Line::text("replace it with ")
                 .and_cmd(command_with("alias import --clobber", &[file], None, None)),
         ),
+        Warning { fix: WarningFix::RenameAlias { name, to, expansion }, .. } => a
+            .todo(Line::text("save it under another name, then remove this one:"))
+            .todo(Line::step(1, command_with("alias set", &[to, expansion], None, None)))
+            .todo(Line::step(2, command_with("alias delete", &[name], None, None))),
         Warning { fix: WarningFix::CorrectAlias { name, file }, .. } => {
             // `-` is stdin, which `alias import` takes as its operand, not a flag to put `--`
             // ahead of. What was read from it is gone, so it has to be piped in again.
@@ -3294,6 +3323,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // `fjo run view` per run: the user asked about a commit, and `ci logs` acts on every
         // failed run of it at once. The target is repeated exactly as the user gave it
         // (or omitted for "here"), so the advice resolves to the same commit when pasted back.
+        DoctorFailed { rerun, .. } => a
+            .todo(Line::text("each failed check above names its fix, then:"))
+            .todo(Line::step(1, rerun.clone())),
+
         CiFailed { repo, target, sha, failed, workflow } => {
             let (host, slug) = addressed(repo.as_ref(), ctx);
             let host = host.as_deref();
@@ -3825,9 +3858,8 @@ fn installer_command(tag: Option<&str>, dir: Option<&std::path::Path>, windows: 
             let _ = write!(vars, "$env:FJO_VERSION='{t}'; ");
         }
         if let Some(d) = dir {
-            // PowerShell writes a quote inside single quotes twice.
-            let d = d.display().to_string().replace('\'', "''");
-            let _ = write!(vars, "$env:FJO_INSTALL_DIR='{d}'; ");
+            let d = crate::dry_run::powershell_quoted(&d.display().to_string());
+            let _ = write!(vars, "$env:FJO_INSTALL_DIR={d}; ");
         }
         return format!("{vars}irm {INSTALL_PS1} | iex");
     }
@@ -4136,6 +4168,7 @@ mod tests {
             UnknownHost { .. } => "UnknownHost",
             NotAuthenticated { .. } => "NotAuthenticated",
             JobTokenElsewhere { .. } => "JobTokenElsewhere",
+            UnknownLogin { .. } => "UnknownLogin",
             WebSessionMissing { .. } => "WebSessionMissing",
             WebSessionExpired { .. } => "WebSessionExpired",
             WebRefused { .. } => "WebRefused",
@@ -4184,6 +4217,7 @@ mod tests {
             RunFailed { .. } => "RunFailed",
             RunHeadMismatch { .. } => "RunHeadMismatch",
             CiFailed { .. } => "CiFailed",
+            DoctorFailed { .. } => "DoctorFailed",
             CiPending { .. } => "CiPending",
             CiNoRuns { .. } => "CiNoRuns",
             StillPending { .. } => "StillPending",
@@ -4366,6 +4400,11 @@ mod tests {
             JobTokenElsewhere {
                 host: "codeberg.org".into(),
                 instance: Some("https://git.example.org".into()),
+            },
+            UnknownLogin {
+                host: "git.example.org".into(),
+                login: "bob".into(),
+                known: vec!["perf3ct".into()],
             },
             WebSessionMissing { host: "git.example.org".into() },
             WebSessionExpired { host: "git.example.org".into() },
@@ -4859,6 +4898,7 @@ mod tests {
                 remedy: AgitRemedy::Unrecognised,
                 stderr: String::new(),
             },
+            DoctorFailed { failed: 1, total: 11, rerun: command_with("doctor", &[], None, None) },
             UpdateAvailable { current: "0.3.4".into(), latest: "0.3.5".into() },
             Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied")),
             TargetsFailed {
@@ -4905,6 +4945,7 @@ mod tests {
             LogOut(_) => "LogOut",
             RemoveCredentialsOrEntry { .. } => "RemoveCredentialsOrEntry",
             ReplaceAlias { .. } => "ReplaceAlias",
+            RenameAlias { .. } => "RenameAlias",
             CorrectAlias { .. } => "CorrectAlias",
             LogInAs { .. } => "LogInAs",
             Unset(_) => "Unset",
@@ -4939,6 +4980,11 @@ mod tests {
                 ],
             },
             ReplaceAlias { file: "my aliases.toml".into() },
+            RenameAlias {
+                name: "doctor".into(),
+                to: "doctor-alias".into(),
+                expansion: "pr list".into(),
+            },
             CorrectAlias { name: "co".into(), file: "-".into() },
             LogInAs { asked: "alice".into(), host: "git.example.org".into(), with: Proof::Token },
             Unset(vec!["FJO_TOKEN".into(), "FORGEJO_TOKEN".into()]),
@@ -4978,7 +5024,7 @@ mod tests {
     fn every_warning_fix_is_put_in_front_of_the_remedy_test() {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
-        assert_eq!(named.len(), 15, "a fix has no fixture in all_warning_fixes: {named:?}");
+        assert_eq!(named.len(), 16, "a fix has no fixture in all_warning_fixes: {named:?}");
     }
 
     /// Bug this prevents: a problem whose remedy is the generic `fjo --help`, which names no fix.
@@ -5292,6 +5338,15 @@ mod tests {
             WarningFix::ReplaceAlias { file: "-".into() },
             "  stdin is read once: save the same input to a file, then replace it with\n  \
              fjo alias import --clobber aliases.toml",
+        );
+        ends(
+            WarningFix::RenameAlias {
+                name: "doctor".into(),
+                to: "doctor-alias".into(),
+                expansion: "pr list".into(),
+            },
+            "  save it under another name, then remove this one:\n  \
+             1. fjo alias set doctor-alias 'pr list'\n  2. fjo alias delete doctor",
         );
         ends(
             WarningFix::CorrectAlias { name: "co".into(), file: "aliases.toml".into() },
@@ -7356,6 +7411,7 @@ mod tests {
         "fjo alias ",
         "fjo upgrade",
         "fjo --version",
+        "fjo doctor",
     ];
 
     /// Every `fjo` command in a remedy's "what to do" lines.

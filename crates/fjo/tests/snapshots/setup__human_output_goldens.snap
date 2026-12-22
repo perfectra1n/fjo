@@ -15,6 +15,7 @@ git.example.org (https://git.example.org)
 
 == fjo config list
 KEY               VALUE     SOURCE
+api_completion    enabled   default
 browser                     default
 color             never     env NO_COLOR
 credential_store  file      env FJO_CREDENTIAL_STORE
@@ -27,6 +28,7 @@ prompt            disabled  env FJO_PROMPT_DISABLED
 
 == fjo config list --host git.example.org
 KEY               VALUE     SOURCE
+api_completion    enabled   default
 browser                     default
 color             never     env NO_COLOR
 credential_store  file      env FJO_CREDENTIAL_STORE

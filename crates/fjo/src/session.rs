@@ -47,6 +47,8 @@ struct Session {
     escapes_allowed: bool,
     /// The saved name of the host the command ran against. See [`ran_against`].
     instance: Option<forgejo_core::config::HostFlag>,
+    /// Set by [`begin_inspect`]: this process only looks. See there.
+    inspect: Option<Arc<DryRunLog>>,
 }
 
 /// Which escape sequences in the output are fjo's own, and so may reach a terminal. Everything
@@ -126,6 +128,7 @@ pub fn begin(globals: &GlobalOpts) {
             links: false,
             escapes_allowed: false,
             instance: None,
+            inspect: None,
         }
     });
 }
@@ -165,6 +168,31 @@ pub fn escapes() -> Escapes {
 /// Where this invocation's output goes: `--output`'s file, or stdout.
 pub fn dest() -> Dest {
     CURRENT.with(|s| crate::output::dest_for(s.borrow().output.as_deref()))
+}
+
+/// Make this invocation one that only looks: `fjo doctor`, and the shell completion engine.
+///
+/// Every client and git context built from now on withholds whatever would write, as a dry run
+/// does, into a log nobody prints (a `--dry-run` already in force keeps its own log, which is
+/// printed as usual), and nothing may be asked ([`inspecting`] is what
+/// `support::interact::refusal` reads). The runtime these build, `Runtime::inspect`, adds the
+/// rest: no token refresh, nothing saved, no warning printed.
+pub fn begin_inspect() {
+    CURRENT.with(|s| s.borrow_mut().inspect = Some(DryRunLog::new()));
+}
+
+/// Whether [`begin_inspect`] made this an invocation that only looks.
+pub fn inspecting() -> bool {
+    CURRENT.with(|s| s.borrow().inspect.is_some())
+}
+
+/// The log every write is withheld into, when writes are withheld at all: a dry run's, or the
+/// silent one [`begin_inspect`] installed. What every client and git context is built with.
+pub fn withholding_log() -> Option<Arc<DryRunLog>> {
+    CURRENT.with(|s| {
+        let s = s.borrow();
+        s.dry_run.as_ref().map(DryRun::log).or_else(|| s.inspect.clone())
+    })
 }
 
 /// Record that the command opened `path` for writing. Only `--output`'s own file is

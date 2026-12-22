@@ -187,6 +187,21 @@ pub fn shell_word(s: &str) -> String {
     if plain { s.to_owned() } else { format!("'{}'", s.replace('\'', r"'\''")) }
 }
 
+/// `s` as one PowerShell word, in single quotes. PowerShell takes the typographic quotes
+/// (`‘ ’ ‚ ‛`) for the plain one, so each of them ends the word too unless it is written twice.
+pub fn powershell_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        out.push(c);
+        if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
+}
+
 // ------------------------------------------------------------------------------------ HTTP
 
 /// Whether a request only reads: what a dry run sends rather than withholds.

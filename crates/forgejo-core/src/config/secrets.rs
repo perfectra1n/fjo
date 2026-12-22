@@ -365,17 +365,26 @@ fn classify_keyring(e: &keyring::Error) -> KeyringCause {
 pub struct KeyringStore {
     service: String,
     timeout: Duration,
+    /// Whether a locked keyring may ask the user to unlock it.
+    may_ask: bool,
 }
 
 impl Default for KeyringStore {
     fn default() -> Self {
-        Self { service: KEYRING_SERVICE.to_owned(), timeout: KEYRING_TIMEOUT }
+        Self { service: KEYRING_SERVICE.to_owned(), timeout: KEYRING_TIMEOUT, may_ask: true }
     }
 }
 
 impl KeyringStore {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Never open the dialog that unlocks the keyring: a locked one is unavailable instead.
+    #[must_use]
+    pub fn unasked(mut self) -> Self {
+        self.may_ask = false;
         self
     }
 
@@ -411,8 +420,13 @@ impl CredStore for KeyringStore {
         let account = Self::account(host, login, slot);
         // `Entry::new` is where the backend is lazily initialised, so it must be inside the
         // timeout too — that call is the one that blocks on a broken bus.
+        let may_ask = self.may_ask;
         let got = with_timeout(self.timeout, move || {
-            match keyring::Entry::new(&service, &account)?.get_password() {
+            let read = match may_ask {
+                true => keyring::Entry::new(&service, &account)?.get_password(),
+                false => super::unasked::password(&service, &account),
+            };
+            match read {
                 Ok(p) => Ok(Some(p)),
                 Err(keyring::Error::NoEntry) => Ok(None),
                 Err(e) => Err(e),
@@ -779,6 +793,12 @@ impl<'a> Credentials<'a> {
     pub fn with_env_secrets_for(mut self, hosts: EnvSecrets) -> Self {
         self.env_secrets_for = hosts;
         self
+    }
+
+    /// Read the keyring only as it is, for what only looks: no dialog to unlock it.
+    #[must_use]
+    pub fn unasked(self) -> Self {
+        self.with_keyring(Box::new(KeyringStore::default().unasked()))
     }
 
     /// Swaps the keyring implementation. The test seam that keeps every test in this crate

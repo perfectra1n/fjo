@@ -1150,7 +1150,11 @@ mod tests {
             ResolveOptions { login: Some("someone-else"), ..Default::default() },
         )
         .unwrap_err();
-        assert!(matches!(*err.kind, ErrorKind::Usage(_)));
+        assert!(
+            matches!(&*err.kind, ErrorKind::UnknownLogin { login, .. } if login == "someone-else"),
+            "{err:?}"
+        );
+        assert_eq!(err.exit_code(), 2, "still a usage error");
     }
 
     #[test]

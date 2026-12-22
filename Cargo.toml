@@ -87,6 +87,10 @@ zeroize = "1"
 # on other unix. Deliberately NOT linux-keyutils: the kernel keyring does not survive a
 # reboot, which would silently log users out.
 keyring = "4"
+# What `keyring` itself reads each platform's store with, for the read that must not open the
+# dialog to unlock it (forgejo-core's config::unasked).
+secret-service = "5"
+security-framework = "3"
 etcetera = "0.11"
 
 # --- crypto ---

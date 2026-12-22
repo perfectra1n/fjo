@@ -1137,6 +1137,23 @@ impl Hosts {
         save::may_save(&self.path)
     }
 
+    /// Why a save would fail, as far as looking can tell; [`Hosts::may_save`] tries it.
+    pub fn unsaveable(&self) -> Option<save::Unsaveable> {
+        save::refusal(&self.path)
+    }
+
+    /// The saved names that are for an instance saved before them under another, each with that
+    /// other and the commands that remove it. The one to keep is the active host's.
+    pub fn saved_twice(&self) -> Vec<(&HostKey, &HostKey, Vec<String>)> {
+        let hosts = &self.data.hosts;
+        let is_active = |h: &HostEntry| self.data.active.as_ref() == Some(&h.name);
+        let pairs = hosts.iter().enumerate().filter_map(|(i, second)| {
+            let first = hosts[..i].iter().find(|h| h.address().is(&second.address()))?;
+            Some(if is_active(second) { (second, first) } else { (first, second) })
+        });
+        pairs.map(|(keep, drop)| (&keep.name, &drop.name, logout_commands(drop))).collect()
+    }
+
     /// Whether a save failed in this run. What a command writes down in passing is not tried
     /// again then, to fail the same way.
     pub fn save_failed(&self) -> bool {
@@ -1725,10 +1742,11 @@ impl Hosts {
         if let Some(u) = requested {
             return match host.login(u) {
                 Some(l) => Ok(l.user.clone()),
-                None => Err(usage(format!(
-                    "no login {u:?} on {key}; run `{}`",
-                    Command::new("auth login").with_host(key.as_str()).with_login(u)
-                ))),
+                None => Err(Error::new(ErrorKind::UnknownLogin {
+                    host: key.to_string(),
+                    login: u.to_owned(),
+                    known: host.logins.iter().map(|l| l.user.clone()).collect(),
+                })),
             };
         }
         if let Some(active) = &host.active_login

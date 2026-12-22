@@ -92,7 +92,8 @@ fn usable_host(var: &'static str, given: String) -> Option<String> {
                 }
                 new
             });
-            if first {
+            // `fjo doctor` reports it, and a completion says nothing.
+            if first && !crate::session::inspecting() {
                 let why = forgejo_core::error::render::headline(e.kind());
                 let ignored = forgejo_core::error::usage(format!("ignoring {var}: {why}"));
                 crate::exit::warn(&ignored, crate::exit::color());
