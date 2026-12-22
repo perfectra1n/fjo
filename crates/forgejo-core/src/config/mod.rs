@@ -436,6 +436,9 @@ impl Config {
 
     /// A warning for each per-host section that names a host in `hosts` over a scheme fjo does not
     /// reach it over, as one written before the host moved to https does: it applies to nothing.
+    ///
+    /// Only its settings that the host has none of its own for: one made since is not to be
+    /// replaced by the old one.
     pub fn ignored_sections(&self, hosts: &Hosts) -> Vec<ErrorKind> {
         let sections = self.table.get("hosts").and_then(toml::Value::as_table);
         let mut warnings = Vec::new();
@@ -443,7 +446,12 @@ impl Config {
             let (Some(host), Some(settings)) = (hosts.meant_by(name), settings.as_table()) else {
                 continue;
             };
-            let known = settings.iter().filter(|(key, _)| KEYS.contains(&key.as_str()));
+            let current = self.host_sections(host.name.as_str());
+            let set_since = |key: &str| {
+                current.iter().any(|(n, set)| !hosts.is_elsewhere(n) && set.contains_key(key))
+            };
+            let known =
+                settings.iter().filter(|(key, _)| KEYS.contains(&key.as_str()) && !set_since(key));
             let commands: Vec<String> = known
                 .map(|(key, value)| {
                     let set =

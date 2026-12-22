@@ -888,6 +888,17 @@ fn config_host_keeps_the_schemes_of_one_name_apart() {
     set("https://h.example").success();
     assert_eq!(get("pager", "h.example"), "cat");
     assert_eq!(get("editor", "https://h.example"), "");
+    // Bug this prevents: a setting made for the host since then offered to be overwritten with
+    // the one from before.
+    cmd(dir.path()).args(["config", "list"]).assert().success().stderr(
+        contains("run fjo config set editor ed --host h.example\n")
+            .and(contains("config set pager").not()),
+    );
+    cmd(dir.path())
+        .args(["config", "set", "editor", "vi", "--host", "h.example"])
+        .assert()
+        .success();
+    cmd(dir.path()).args(["config", "list"]).assert().success().stderr("");
     let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
     assert!(text.contains("pager = \"more\""), "{text}");
 }
