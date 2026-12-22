@@ -1,0 +1,10 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: out
+---
+error: the first check is still pending after 1h5m
+
+what to do:
+  nothing has failed yet; it needs more time.
+  1. fjo notification watch --timeout 1h5m  (keep waiting)
+  note: still pending returns exit code 8. Rate limits also use this code.
