@@ -507,3 +507,32 @@ $ fjo pr ready 5
 
 $ fjo pr resolve 5 --comment 123
 -> ok
+
+$ fjo pr update-branch 5
+-> ok
+
+$ fjo pr pin 5
+Pull request #5 (Add the thing) is already pinned, at 2
+https://forge.test/o/r/pulls/5
+-> ok
+
+$ fjo pr pin 5 --json number,pin_order
+{"number":5,"pin_order":2}
+-> ok
+
+$ fjo pr unpin 5
+Pull request #5 (Add the thing) is not pinned
+https://forge.test/o/r/pulls/5
+-> ok
+
+$ fjo pr unpin 5 --jq .pin_order
+0
+-> ok
+
+$ fjo pr delete 5 --yes
+Deleted pull request #5 (Add the thing)
+-> ok
+
+$ fjo pr delete 5 --yes --json number
+{"number":5}
+-> ok

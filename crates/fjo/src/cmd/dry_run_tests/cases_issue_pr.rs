@@ -51,7 +51,10 @@ pub const CASES: &[Case] = &[
     },
     Case {
         argv: &["issue", "pin", "4", "-R", "o/r"],
-        reads: &[("/api/v1/repos/o/r/issues/4", ISSUE)],
+        reads: &[
+            ("/api/v1/repos/o/r/issues/4", ISSUE),
+            ("/api/v1/repos/o/r/new_pin_allowed", super::cases_pr::ROOM_TO_PIN),
+        ],
         git: checkout,
     },
     Case {

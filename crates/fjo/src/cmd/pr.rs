@@ -31,13 +31,16 @@ pub mod checkout;
 pub mod checks;
 pub mod common;
 pub mod create;
+pub mod delete;
 pub mod diff;
 pub mod files;
 pub mod list;
 pub mod merge;
+pub mod pin;
 pub mod review;
 pub mod state;
 pub mod threads;
+pub mod update;
 pub mod view;
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -92,6 +95,15 @@ pub enum Cmd {
     Resolve(threads::ResolveArgs),
     /// Reopen resolved inline review threads
     Unresolve(threads::UnresolveArgs),
+    /// Bring the head branch up to date with the base, on the server
+    #[command(name = "update-branch")]
+    UpdateBranch(update::Args),
+    /// Pin a pull request to the top of the list
+    Pin(pin::PinArgs),
+    /// Unpin a pull request
+    Unpin(pin::UnpinArgs),
+    /// Delete pull requests permanently
+    Delete(delete::DeleteArgs),
 }
 
 impl Cmd {
@@ -99,9 +111,14 @@ impl Cmd {
     fn fields(&self) -> FieldTable {
         use forgejo_client::fields;
         match self {
-            Self::Create(_) | Self::List(_) | Self::View(_) | Self::Edit(_) | Self::Status(_) => {
-                FieldTable::Model(fields::FIELDS_PULL_REQUEST)
-            }
+            Self::Create(_)
+            | Self::List(_)
+            | Self::View(_)
+            | Self::Edit(_)
+            | Self::Status(_)
+            | Self::Pin(_)
+            | Self::Unpin(_)
+            | Self::Delete(_) => FieldTable::Model(fields::FIELDS_PULL_REQUEST),
             Self::Comment(_) => FieldTable::Model(fields::FIELDS_COMMENT),
             Self::Review(_) => FieldTable::Model(fields::FIELDS_PULL_REVIEW),
             Self::Checks(_) => FieldTable::Model(fields::FIELDS_COMBINED_STATUS),
@@ -116,7 +133,8 @@ impl Cmd {
             | Self::Reopen(_)
             | Self::Ready(_)
             | Self::Resolve(_)
-            | Self::Unresolve(_) => FieldTable::REPORTS,
+            | Self::Unresolve(_)
+            | Self::UpdateBranch(_) => FieldTable::REPORTS,
         }
     }
 }
@@ -198,6 +216,18 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 threads::run_resolve(rt, globals, targets, false).await
             })
         }
+        Cmd::UpdateBranch(a) => {
+            in_runtime(globals, emit, async |rt, _| update::run(rt, globals, a).await)
+        }
+        Cmd::Pin(a) => {
+            in_runtime(globals, emit, async |rt, out| pin::run_pin(rt, globals, a, out).await)
+        }
+        Cmd::Unpin(a) => {
+            in_runtime(globals, emit, async |rt, out| pin::run_unpin(rt, globals, a, out).await)
+        }
+        Cmd::Delete(a) => {
+            in_runtime(globals, emit, async |rt, out| delete::run(rt, globals, a, out).await)
+        }
     }
 }
 
@@ -237,6 +267,7 @@ mod output_contract {
     use crate::cmd::support::testing as t;
 
     const PR: &str = r#"{"id":50,"number":5,"title":"Add the thing","body":"Why it matters.","state":"open","merged":false,"mergeable":true,"comments":2,"review_comments":1,"changed_files":2,"additions":3,"deletions":1,"user":{"login":"alice"},"html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"feature","label":"feature","sha":"f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"},"clone_url":"https://forge.test/o/r.git"}},"base":{"ref":"main","label":"main","sha":"def","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"},"clone_url":"https://forge.test/o/r.git"}}}"#;
+    const PINNED: &str = r#"{"number":5,"title":"Add the thing","pin_order":2}"#;
     const EMPTY_PR: &str = r#"{"id":60,"number":6,"title":"Nothing yet","state":"open","merged":false,"html_url":"https://forge.test/o/r/pulls/6","head":{"ref":"empty","label":"empty","sha":"abd"},"base":{"ref":"main","label":"main","sha":"def"}}"#;
     const STATUS: &str = r#"{"state":"success","sha":"f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed","total_count":1,"statuses":[{"id":1,"context":"ci/build","status":"success","description":"passed","target_url":"https://ci.test/1"}]}"#;
     const FILES: &str = r#"[{"filename":"src/a.rs","status":"modified","additions":2,"deletions":1},{"filename":"README.md","status":"added","additions":1,"deletions":0}]"#;
@@ -294,6 +325,9 @@ mod output_contract {
         let fake = t::on(fake, "GET", "/api/v1/repos/o/r/pulls/5.diff", Canned::text(200, DIFF));
         let fake = t::on(fake, "POST", "/api/v1/repos/o/r/pulls", Canned::json(201, PR));
         let fake = t::on(fake, "POST", "/o/r/issues/resolve_conversation", t::empty());
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/pulls/5/update", t::empty());
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/issues/5", Canned::json(200, PINNED));
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/issues/5", t::empty());
         Arc::new(fake)
     }
 
@@ -360,6 +394,13 @@ mod output_contract {
             &["pr", "close", "5", "--json"],
             &["pr", "ready", "5"],
             &["pr", "resolve", "5", "--comment", "123"],
+            &["pr", "update-branch", "5"],
+            &["pr", "pin", "5"],
+            &["pr", "pin", "5", "--json", "number,pin_order"],
+            &["pr", "unpin", "5"],
+            &["pr", "unpin", "5", "--jq", ".pin_order"],
+            &["pr", "delete", "5", "--yes"],
+            &["pr", "delete", "5", "--yes", "--json", "number"],
         ];
         insta::assert_snapshot!(t::output_report(runs, &fake(), t::checkout));
     }

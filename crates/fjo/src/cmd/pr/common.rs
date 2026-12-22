@@ -30,6 +30,7 @@
 use forgejo_client::Api;
 use forgejo_core::context::GitCtx;
 use forgejo_core::error::Resource;
+use forgejo_core::error::render::Command;
 use forgejo_core::types::RepoSlug;
 use forgejo_core::{Error, ErrorKind, Result};
 use forgejo_model::PullRequest;
@@ -69,6 +70,18 @@ pub struct Found {
 impl Found {
     pub fn index(&self) -> i64 {
         self.pr.number.get()
+    }
+
+    /// `fjo <words>` in the repository the pull request is in, for a message: the caller adds
+    /// what it is about. The repository is named always, since a URL may have named another
+    /// than the checkout's.
+    pub fn command(&self, words: &str) -> Command {
+        support::command(words).with_repo(&self.slug)
+    }
+
+    /// `fjo pr view <number>` of it.
+    pub fn view(&self) -> Command {
+        self.command("pr view").operand(&self.pr.number.to_string())
     }
 }
 

@@ -24,6 +24,7 @@ use forgejo_model::{Comment, Issue, Label};
 use futures::TryStreamExt;
 
 use crate::args::{OpenClosed, UserArg, resolve_users};
+use crate::cmd::conversation::{self, Kind};
 use crate::cmd::support::render::Blank;
 use crate::global::GlobalOpts;
 use crate::output::escape;
@@ -1014,55 +1015,14 @@ impl Current {
 // ------------------------------------------------------------------------------ pin, unpin
 
 async fn pin(cx: &mut Cx, a: &PinArgs) -> Result<()> {
-    // Validated before anything is sent, for the reason `create` gives above: a `--position 0`
-    // checked *after* the pin left the issue pinned and the command exiting 2 with
-    // "--position counts from 1", which every user reads as "nothing happened".
-    if let Some(position) = a.position
-        && position < 1
-    {
-        return Err(support::usage("--position counts from 1"));
-    }
-
-    // Pinning something already pinned is a 400 from Forgejo, and `fjo issue pin 42
-    // --position 1` on an already-pinned issue is a completely reasonable thing to type. One
-    // read makes it work instead of failing on the first of two calls.
-    let issue = shared::get_issue(cx, a.target.number).await?;
-    let mut steps = Steps::default();
+    let slug = cx.repo()?.clone();
     let number = a.target.number;
-    let mut wrote = false;
-    if issue.pin_order == 0 {
-        cx.api.issue().pin_issue(cx.owner()?, cx.name()?, number.get()).await?;
-        steps.done(format!("#{number} was pinned"));
-        wrote = true;
-    } else {
-        cx.trace(&format!("#{} is already pinned at {}", issue.number, issue.pin_order));
+    let command = |words: &str| cx.command(words);
+    let (issue, before) =
+        conversation::pin(&cx.api, &slug, Kind::Issue, number, a.position, command).await?;
+    if before > 0 && a.position.is_none() {
+        cx.trace(&format!("#{number} is already pinned at {before}"));
     }
-    if let Some(position) = a.position {
-        cx.api
-            .issue()
-            .move_issue_pin(cx.owner()?, cx.name()?, number.get(), position)
-            .await
-            .map_err(|e| {
-                // It is pinned by now, so this only moves it.
-                let retry = cx.command("issue pin").operand(&number.to_string());
-                let retry = retry.flag_value("--position", &position.to_string());
-                steps.failed(format!("move the pin to position {position}"), e, [retry.into()])
-            })?;
-        steps.done(format!("the pin of #{number} was moved to position {position}"));
-        wrote = true;
-    }
-    // `pin_issue` and `move_issue_pin` both answer with no body, so a `pin_order` that reflects
-    // the write has to come from a fresh read. When nothing was written — an issue that was
-    // already pinned and no `--position` to move it to — the issue already in hand *is* the
-    // current one, and re-reading it is a round trip that can only answer with what we have.
-    let issue = if wrote {
-        shared::get_issue(cx, number).await.map_err(|e| {
-            let retry = cx.command("issue view").operand(&number.to_string());
-            steps.failed(format!("read #{number} back"), e, [retry.into()])
-        })?
-    } else {
-        issue
-    };
     emit_issue(cx, &issue, "Pinned")
 }
 
