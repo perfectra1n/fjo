@@ -30,6 +30,33 @@ pub const REPOSITORY_VARS: [&str; 15] = [
     "GIT_WORK_TREE",
 ];
 
+/// Settings of a user, each legitimate, that change what git prints where fjo reads it. A test sets
+/// them in its repository and expects the same answers.
+pub const HOSTILE: [(&str, &str); 21] = [
+    ("color.ui", "always"),
+    ("color.branch", "always"),
+    ("color.diff", "always"),
+    ("color.status", "always"),
+    ("color.advice", "always"),
+    ("color.push", "always"),
+    ("column.ui", "always"),
+    ("core.quotePath", "true"),
+    ("diff.ignoreSubmodules", "all"),
+    ("diff.mnemonicPrefix", "true"),
+    ("diff.noprefix", "true"),
+    ("diff.relative", "true"),
+    // Whatever git is told to check signatures with prints something: here, how to use git.
+    ("gpg.program", "git"),
+    ("i18n.logOutputEncoding", "ISO-8859-1"),
+    ("log.decorate", "full"),
+    ("log.diffMerges", "first-parent"),
+    ("log.showSignature", "true"),
+    ("status.branch", "true"),
+    ("status.relativePaths", "false"),
+    ("status.short", "true"),
+    ("status.showUntrackedFiles", "no"),
+];
+
 /// `program`, without the variables that would point it at the repository of whoever runs the
 /// tests.
 pub fn command(program: impl AsRef<OsStr>) -> Command {

@@ -54,6 +54,36 @@ const REPOSITORY_VARS: [&str; 13] = [
     "GIT_WORK_TREE",
 ];
 
+/// Settings under which captured output is what fjo parses, whatever the user's say.
+///
+/// fjo reads git's output everywhere: a branch name with a color code in it is another name, a
+/// signature check printed by `log.showSignature` is no commit, and a status that hides the
+/// untracked files lets them be deleted with their worktree. They go on the command line, which
+/// also reaches the git that git itself runs, such as the `status` of `git worktree remove`. A
+/// `-c` or an option of the command itself still wins over them.
+///
+/// Not here: what decides what git *does* (`merge.*`, `rerere.*`, `commit.gpgSign`), which is the
+/// user's business, and `diff.external`, which no value turns off (`--no-ext-diff` does).
+const READABLE: [&str; 15] = [
+    // Each command's own setting wins over `color.ui`.
+    "color.ui=false",
+    "color.branch=false",
+    "color.diff=false",
+    "color.status=false",
+    "color.advice=false",
+    "color.push=false",
+    "color.remote=false",
+    "color.transport=false",
+    "column.ui=never",
+    "log.showSignature=false",
+    "status.showUntrackedFiles=normal",
+    // From a subdirectory, the files outside it would be left out.
+    "diff.relative=false",
+    "diff.ignoreSubmodules=none",
+    "core.quotePath=false",
+    "i18n.logOutputEncoding=UTF-8",
+];
+
 impl GitCli {
     pub fn new() -> Self {
         Self::default()
@@ -98,7 +128,7 @@ impl GitCli {
         self.cwd.as_deref()
     }
 
-    fn command(&self, argv: &[OsString]) -> Command {
+    fn command(&self, argv: &[OsString], io: GitIo) -> Command {
         #[cfg(not(test))]
         let mut cmd = Command::new("git");
         // The unit tests are often run by git, which then names the repository it is in.
@@ -108,6 +138,9 @@ impl GitCli {
             cmd.current_dir(dir);
         }
         self.leave_the_callers_repository(&mut cmd, argv);
+        if io == GitIo::Capture {
+            cmd.args(READABLE.iter().flat_map(|setting| ["-c", setting]));
+        }
         cmd.args(self.trusted.git_args());
         cmd.args(argv)
             // Do not take index.lock for a read: it races with an editor's background
@@ -181,7 +214,7 @@ impl GitCtx for GitCli {
     }
 
     fn exec(&self, argv: &[OsString], io: GitIo) -> Result<GitOutput> {
-        let mut cmd = self.command(argv);
+        let mut cmd = self.command(argv, io);
         match io {
             GitIo::Capture => {
                 // `LC_ALL=C` only here. Captured output is output we parse or match against —
@@ -339,7 +372,7 @@ mod tests {
     use crate::context::git::{Checkout, in_the_way};
 
     fn args_of(git: &GitCli) -> Vec<String> {
-        git.command(&[OsString::from("fetch"), OsString::from("origin")])
+        git.command(&[OsString::from("fetch"), OsString::from("origin")], GitIo::Inherit)
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
@@ -648,6 +681,93 @@ mod tests {
         assert!(git.update_ref("refs/heads/x", &b, Some(&b)).is_err(), "x is not at b");
         git.update_ref("refs/heads/x", &b, Some(&a)).expect("x is at a");
         assert_eq!(git.ref_id("refs/heads/x").unwrap().as_deref(), Some(b.as_str()));
+    }
+
+    /// What fjo reads of a repository, in the words of git: every read of [`GitCtx`], and of the
+    /// commands that others run, those whose answer a setting can change.
+    fn all_that_is_read(git: &GitCli) -> Vec<String> {
+        let raw = |args: &[&str]| format!("{args:?}: {:?}", git.stdout_of(args).unwrap());
+        vec![
+            format!("{:?}", git.current_branch().unwrap()),
+            format!("{:?}", git.remotes().unwrap()),
+            format!("{:?}", git.local_branches().unwrap()),
+            format!("{:?}", git.porcelain_status().unwrap()),
+            format!("{:?}", git.tracked_clean().unwrap()),
+            format!("{:?}", git.commit_records("HEAD~1..HEAD").unwrap()),
+            format!("{:?}", git.show_prefix().unwrap()),
+            format!("{:?}", git.branch_in_use("other").unwrap()),
+            format!("{:?}", git.operation().unwrap()),
+            format!(
+                "{:?}",
+                git.checkout(&Checkout::Branch(branch("moves"))).map_err(|e| in_the_way(&e))
+            ),
+            raw(&["log", "--format=%H %h %s", "HEAD", "--"]),
+            raw(&["show", "--format=", "--name-only", "HEAD", "--"]),
+            raw(&["diff", "--name-only"]),
+            raw(&["rev-list", "--format=%an <%ae> %at%n%s", "HEAD", "--"]),
+            raw(&["worktree", "list", "--porcelain"]),
+            raw(&["ls-files", "--others", "--exclude-standard"]),
+            raw(&["branch", "--list"]),
+        ]
+    }
+
+    /// Bug this prevents: what fjo reads of a repository changed by how its user has git print:
+    /// a signature check taken for commits, colors in names, untracked files that are not shown and
+    /// so are lost, the files outside a subdirectory left out.
+    #[test]
+    fn the_users_settings_do_not_change_what_is_read() {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path().join("here");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["remote", "add", "origin", "https://git.example.org/o/r.git"]);
+        for (file, text) in [("na\u{ef}ve", "a\n"), ("sub/in", "a\n")] {
+            std::fs::write(root.join(file), text).unwrap();
+        }
+        git_ok(&root, &["add", "."]);
+        git_ok(&root, &["commit", "-q", "-m", "first"]);
+        git_ok(&root, &["worktree", "add", "-q", "-b", "other", "../other"]);
+        git_ok(&root, &["checkout", "-q", "-b", "moves"]);
+        std::fs::write(root.join("untracked\u{e9}"), "theirs\n").unwrap();
+        git_ok(&root, &["add", "."]);
+        git_ok(&root, &["commit", "-q", "-m", "brings a file"]);
+        git_ok(&root, &["checkout", "-q", "main"]);
+        // Signed, by nobody: whatever checks it has something to say.
+        std::fs::write(root.join("na\u{ef}ve"), "b\n").unwrap();
+        git_ok(&root, &["commit", "-q", "-a", "-m", "d\u{e9}j\u{e0} vu"]);
+        let git = GitCli::in_dir(&root);
+        let commit = git.stdout_of(&["cat-file", "commit", "HEAD"]).unwrap();
+        let signature =
+            "gpgsig -----BEGIN PGP SIGNATURE-----\n x\n -----END PGP SIGNATURE-----\n\n";
+        let signed = repo.path().join("signed");
+        std::fs::write(&signed, commit.replacen("\n\n", &format!("\n{signature}"), 1)).unwrap();
+        let id = git
+            .stdout_of(&["hash-object", "-t", "commit", "-w", signed.to_str().unwrap()])
+            .unwrap();
+        git_ok(&root, &["update-ref", "refs/heads/main", &id]);
+        std::fs::write(root.join("na\u{ef}ve"), "c\n").unwrap();
+        std::fs::write(root.join("untracked\u{e9}"), "mine\n").unwrap();
+
+        let from = [GitCli::in_dir(&root), GitCli::in_dir(root.join("sub"))];
+        let plain = from.each_ref().map(all_that_is_read);
+        for (key, value) in fjo_testenv::HOSTILE {
+            git_ok(&root, &["config", key, value]);
+        }
+        // They do change what git says to anybody else.
+        let said = |args: &[&str]| {
+            let out = fjo_testenv::git().current_dir(&root).args(args).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert!(said(&["log", "-1", "--format=%s"]).lines().count() > 1);
+        assert!(!said(&["status", "--porcelain"]).contains("untracked"));
+        assert!(said(&["branch"]).contains('\u{1b}'));
+        for (git, plain) in from.iter().zip(&plain) {
+            assert_eq!(&all_that_is_read(git), plain);
+        }
+        // git asks its own `status`, which hides them from it as well.
+        std::fs::write(repo.path().join("other/notes"), "mine\n").unwrap();
+        assert!(!git.try_run(&["worktree", "remove", "../other"]).unwrap().ok);
+        assert!(repo.path().join("other/notes").exists());
     }
 
     #[test]
