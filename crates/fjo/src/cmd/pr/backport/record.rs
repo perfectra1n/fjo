@@ -6,6 +6,7 @@ use forgejo_core::Result;
 use forgejo_core::context::git::{BranchName, GitCtx};
 use forgejo_core::types::RepoSlug;
 
+use super::worktree::check_branch;
 use crate::args::RefName;
 use crate::cmd::support::steps;
 use crate::cmd::support::usage;
@@ -75,6 +76,42 @@ impl Record {
         }))
     }
 
+    /// Every branch of this clone with a backport recorded on it.
+    fn branches(git: &dyn GitCtx) -> Result<Vec<String>> {
+        let end = format!(".{KEY}");
+        let recorded = git.config_get_regexp(&format!(r"^branch\..*\.{KEY}$"))?;
+        let branch = |key: &str| Some(key.strip_prefix("branch.")?.strip_suffix(&end)?.to_owned());
+        Ok(recorded.iter().filter_map(|(key, _)| branch(key)).collect())
+    }
+
+    /// The backport that is being made in `dir`, whatever its branch is called by now.
+    pub fn made_in(git: &dyn GitCtx, dir: &Path) -> Result<Option<Self>> {
+        let real = |dir: &Path| std::fs::canonicalize(dir).ok();
+        for branch in Self::branches(git)? {
+            let Some(record) = Self::of(git, &branch)? else { continue };
+            let its = record.worktree.as_deref();
+            if its == Some(dir)
+                || its.is_some_and(|its| real(its).is_some_and(|r| real(dir) == Some(r)))
+            {
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
+    }
+
+    /// This one keeps another from being made: `what` it is already, its branch or its worktree.
+    pub fn in_the_way(&self, what: &str) -> forgejo_core::Error {
+        let Self { branch, slug, number, .. } = self;
+        let of =
+            if what == branch.as_str() { String::new() } else { format!("where {branch} is, ") };
+        usage(format!(
+            "{what} is {of}an unfinished backport of {slug}#{number}; `{}` finishes it, and `{}` \
+             drops it",
+            super::finish_command(branch.as_str()),
+            self.drop_command()
+        ))
+    }
+
     /// The backport to finish: the one on the branch `named`, on the one checked out here, or the
     /// only one of this clone.
     pub fn unfinished(git: &dyn GitCtx, named: Option<&RefName>) -> Result<Self> {
@@ -87,13 +124,8 @@ impl Record {
         {
             return Ok(here);
         }
-        let end = format!(".{KEY}");
-        let recorded = git.config_get_regexp(&format!(r"^branch\..*\.{KEY}$"))?;
-        let branches: Vec<&str> = recorded
-            .iter()
-            .filter_map(|(key, _)| key.strip_prefix("branch.")?.strip_suffix(&end))
-            .collect();
-        match branches[..] {
+        let branches = Self::branches(git)?;
+        match &branches[..] {
             [] => Err(usage("there is no unfinished backport in this clone")),
             [branch] => Self::of(git, branch)?
                 .ok_or_else(|| usage(format!("what is recorded on {branch} is no backport"))),
@@ -106,8 +138,7 @@ impl Record {
     }
 
     /// The worktree it is being picked in, when there is more to pick. Refuses while anything there
-    /// is neither resolved nor committed: nothing of a half-made one is pushed, and nothing is lost
-    /// with the worktree.
+    /// is neither resolved nor committed on the branch: nothing of a half-made one is pushed.
     pub fn to_go_on_in(
         &self,
         open: impl Fn(&Path) -> Box<dyn GitCtx>,
@@ -123,6 +154,7 @@ impl Record {
             )));
         }
         let tree = open(dir);
+        check_branch(tree.as_ref(), dir, &self.branch, false)?;
         let conflicts = tree.stdout_of(&["diff", "--name-only", "--diff-filter=U"])?;
         if !conflicts.is_empty() {
             let files = conflicts.lines().collect::<Vec<_>>().join(", ");
@@ -132,8 +164,11 @@ impl Record {
             )));
         }
         let picking = tree.cherry_pick_in_progress()?;
-        let clean =
-            if picking { tree.succeeds(&["diff", "--quiet"])? } else { tree.tracked_clean()? };
+        let clean = if picking {
+            tree.succeeds(&["diff", "--no-ext-diff", "--quiet"])?
+        } else {
+            tree.tracked_clean()?
+        };
         if clean {
             return Ok(picking.then_some(tree));
         }

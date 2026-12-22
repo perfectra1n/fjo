@@ -13,7 +13,8 @@ checkout is not touched: each backport is made in a worktree of its own.
 A backport that conflicts is undone, and the command fails after the others are made.
 With --keep its worktree is left for you to resolve the conflicts in and `git add`
 the files. Then `fjo pr backport --continue` picks what is left, pushes the branch
-and opens the pull request. It also finishes a backport that could not be pushed.
+and opens the pull request. It also finishes a backport that could not be pushed. The
+worktree is then removed, unless something in it is not committed and pushed.
 
   fjo pr backport 42 --to release/1.2
   fjo pr backport 42 --to release/1.1 --to release/1.2 -m 1.2.1

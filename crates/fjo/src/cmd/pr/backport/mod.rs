@@ -10,11 +10,13 @@
 //! where it is instead of being made again.
 
 mod landed;
+mod pick;
 mod record;
 #[cfg(test)]
 mod tests;
+mod worktree;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
@@ -24,12 +26,14 @@ use forgejo_core::{Error, ErrorKind, Result};
 use forgejo_model::{CreatePullRequestOption, PullRequest};
 
 use self::landed::landed;
+use self::pick::{Stopped, cherry_pick};
 use self::record::Record;
+use self::worktree::{Leaving, Made};
 use super::common::{self, Found};
 use super::head_branch;
 use crate::args::{PrSelector, RefName};
 use crate::cmd::support::resolve::{self, IdFallback};
-use crate::cmd::support::steps::{self, Steps};
+use crate::cmd::support::steps::Steps;
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::tree_moves::{fetch_ref_commit, made_worktree};
 use crate::cmd::support::{self, Emit, usage};
@@ -49,7 +53,8 @@ checkout is not touched: each backport is made in a worktree of its own.
 A backport that conflicts is undone, and the command fails after the others are made.
 With --keep its worktree is left for you to resolve the conflicts in and `git add`
 the files. Then `fjo pr backport --continue` picks what is left, pushes the branch
-and opens the pull request. It also finishes a backport that could not be pushed.
+and opens the pull request. It also finishes a backport that could not be pushed. The
+worktree is then removed, unless something in it is not committed and pushed.
 
   fjo pr backport 42 --to release/1.2
   fjo pr backport 42 --to release/1.1 --to release/1.2 -m 1.2.1
@@ -166,6 +171,7 @@ impl Pushing {
         let (git, host) = (rt.git(), rt.host());
         let remote = crate::cmd::repo::push_remote_in(git, host, &found.slug)?
             .ok_or_else(|| no_remote(found, "pushes to"))?;
+        crate::cmd::repo::say_where_else_it_pushes(git, host, &remote, &found.slug)?;
         let tracks = crate::cmd::repo::remotes_in(git, host, &found.slug)?.contains(&remote);
         Ok(Self { remote, tracks })
     }
@@ -203,20 +209,6 @@ enum Picked {
     Nothing,
 }
 
-/// Why a cherry-pick stopped.
-enum Stopped {
-    /// At files with conflicts, which can be resolved.
-    AtConflict(Error),
-    /// In a way there is nothing to resolve about.
-    Failed(Error),
-}
-
-impl From<Error> for Stopped {
-    fn from(e: Error) -> Self {
-        Self::Failed(e)
-    }
-}
-
 impl Backport<'_> {
     /// Everything that can be known to be in the way of the backport to `to`, found before any is
     /// made.
@@ -234,19 +226,14 @@ impl Backport<'_> {
             return Ok(Target { to: to.to_owned(), branch, onto: None });
         }
         if let Some(unfinished) = Record::of(git, branch.as_str())? {
-            return Err(usage(format!(
-                "{branch} is an unfinished backport of {}#{}; `{}` finishes it, and `{}` drops it",
-                unfinished.slug,
-                unfinished.number,
-                finish_command(branch.as_str()),
-                unfinished.drop_command()
-            )));
+            return Err(unfinished.in_the_way(branch.as_str()));
         }
         if git.rev_exists(&branch.full())? {
             return Err(usage(format!(
                 "there is a branch {branch} already; name another with --branch"
             )));
         }
+        worktree::check_free(git, &branch)?;
         if git.ls_remote_ref(remote, &branch.full())?.is_some() {
             return Err(usage(format!(
                 "{remote} has a branch {branch} already; name another with --branch"
@@ -260,7 +247,6 @@ impl Backport<'_> {
     async fn make(&self, target: &Target) -> Result<Option<PullRequest>> {
         let Some(onto) = &target.onto else { return Ok(None) };
         let git = self.to.git;
-        let name = target.branch.as_str().replace('/', "-");
         let mut record = Record {
             branch: target.branch.clone(),
             host: self.host.clone(),
@@ -268,45 +254,48 @@ impl Backport<'_> {
             number: self.to.found.pr.number.get(),
             onto: onto.clone(),
             to: target.to.clone(),
-            worktree: Some(common_dir(git)?.join("fjo").join("backport").join(name)),
+            worktree: Some(worktree::place(git, &target.branch)?),
             milestone: self.named_milestone.map(str::to_owned),
         };
         git.create_branch(&record.branch, Some(&Rev::new(onto)?), false)?;
-        match self.pick(&record) {
+        let mut made = None;
+        match self.pick(&record, &mut made) {
             Ok(Picked::All) => {}
             Ok(Picked::Nothing) => {
-                undo(git, &record);
+                undo(git, &record, made.as_ref());
                 return Ok(None);
             }
             Err(Stopped::AtConflict(e)) if self.keep => return Err(left_open(&record, e)),
             Err(stopped) => {
-                undo(git, &record);
+                let undone = undo(git, &record, made.as_ref());
                 return Err(match stopped {
-                    Stopped::AtConflict(e) => e.with_hint(format!(
+                    Stopped::AtConflict(e) if undone => e.with_hint(format!(
                         "the backport to {} was undone; with --keep it is left for you to resolve \
                          the conflicts",
                         record.to
                     )),
-                    Stopped::Failed(e) => e,
+                    Stopped::AtConflict(e) | Stopped::Failed(e) => e,
                 });
             }
         }
         // The branch has it all now, and is what is pushed.
-        if let Some(worktree) = record.worktree.take() {
-            record.write(git)?;
-            remove_worktree(git, &worktree, None);
+        let picked = git.ref_id(&record.branch.full())?;
+        record.worktree = None;
+        record.write(git)?;
+        if let (Some(made), Some(picked)) = (&made, &picked) {
+            made.leaving(&record.branch, Some(picked)).remove(git);
         }
         self.to.finish(&record).await.map(Some)
     }
 
-    /// Cherry-pick onto `record`'s branch, in its worktree.
-    fn pick(&self, record: &Record) -> Result<Picked, Stopped> {
+    /// Cherry-pick onto `record`'s branch, in its worktree, which is `made` from when it is there.
+    fn pick(&self, record: &Record, made: &mut Option<Made>) -> Result<Picked, Stopped> {
         let git = self.to.git;
         record.write(git)?;
         let Some(worktree) = &record.worktree else { return Ok(Picked::Nothing) };
-        let made = git.worktree_add(worktree, &record.branch);
-        made_worktree(git, worktree, &Checkout::Branch(record.branch.clone()), made)?;
-        let tree = (self.open)(worktree);
+        let added = git.worktree_add(worktree, &record.branch);
+        made_worktree(git, worktree, &Checkout::Branch(record.branch.clone()), added)?;
+        let Made { tree, .. } = made.insert(Made::new(worktree.clone(), (self.open)(worktree)));
         // A pick commits on whatever is checked out, so be sure of what that is.
         let on = tree.current_branch()?;
         if on.as_deref() != Some(record.branch.as_str()) {
@@ -320,52 +309,6 @@ impl Backport<'_> {
         cherry_pick(tree.as_ref(), self.picks)?;
         Ok(if record.has_commits(git)? { Picked::All } else { Picked::Nothing })
     }
-}
-
-/// `git cherry-pick -x` of `picks`, passing over those that change nothing any more.
-fn cherry_pick(tree: &dyn GitCtx, picks: &[String]) -> Result<(), Stopped> {
-    // A commit that was made empty is kept; one that the target has already stops the pick.
-    // What rerere resolves from memory has to be looked at like any other conflict: staged, it would
-    // pass for a commit that changes nothing here.
-    let mut argv = vec!["cherry-pick", "-x", "--allow-empty", "--no-rerere-autoupdate"];
-    argv.extend(picks.iter().map(String::as_str));
-    pick_with(tree, &argv)
-}
-
-/// Run `argv`, a `git cherry-pick`, to its end.
-fn pick_with(tree: &dyn GitCtx, argv: &[&str]) -> Result<(), Stopped> {
-    let failed = |argv: &[&str], stderr: &str, status: Option<i32>| {
-        Error::new(ErrorKind::GitFailed {
-            command: format!("git {}", argv.join(" ")),
-            stderr: stderr.trim().to_owned(),
-            status,
-            redirects_off: tree.redirects_off(),
-        })
-    };
-    let stopped_at = || -> Result<Option<String>> {
-        let out = tree.try_run(&["rev-parse", "--verify", "--quiet", "CHERRY_PICK_HEAD"])?;
-        Ok(out.ok.then(|| out.stdout.trim().to_owned()))
-    };
-    let mut out = tree.try_run(argv)?;
-    while !out.ok {
-        let files = tree.stdout_of(&["diff", "--name-only", "--diff-filter=U"])?;
-        if !files.is_empty() {
-            let files = files.lines().collect::<Vec<_>>().join(", ");
-            let e = failed(argv, &format!("conflicts in {files}"), out.code);
-            return Err(Stopped::AtConflict(e));
-        }
-        let failure = Err(Stopped::Failed(failed(argv, &out.stderr, out.code)));
-        let at = stopped_at()?;
-        // With something to commit it is git that could not: no name to commit under, or a hook.
-        if at.is_none() || !tree.succeeds(&["diff", "--cached", "--quiet", "HEAD", "--"])? {
-            return failure;
-        }
-        out = tree.try_run(&["cherry-pick", "--skip"])?;
-        if !out.ok && stopped_at()? == at {
-            return failure;
-        }
-    }
-    Ok(())
 }
 
 impl Opening<'_> {
@@ -442,7 +385,9 @@ async fn resume(
     if globals.repo.as_ref().is_some_and(|r| !r.slug.same_repo(slug)) {
         return Err(usage(format!("{branch} is a backport of {slug}#{number}; leave out -R")));
     }
-    finish_picking(git, &record, |dir| rt.git_in(dir))?;
+    let open = |dir: &Path| rt.git_in(dir);
+    // Before the network is asked anything.
+    record.to_go_on_in(open)?;
     let pr = api.repo().get_pull_request(&slug.owner, &slug.name, *number).await?;
     if let Some(base) = pr.base.as_ref().and_then(|b| b.repo.as_ref()) {
         rt.learn_instance_root(base);
@@ -452,10 +397,14 @@ async fn resume(
     let title = args.milestone.as_deref().or(record.milestone.as_deref());
     let milestone = milestone_of(api, &found, title).await?;
     let opening = Opening { git, api, found: &found, pushing: &pushing, milestone };
+    // Right before the push: it is the branch that is pushed, whatever is in the worktree.
+    let pushed = finish_picking(git, &record, open)?;
     let opened = opening.finish(&record).await?;
     // Last, since this may be running in it.
-    if let Some(worktree) = &record.worktree {
-        remove_worktree(git, worktree, Some(rt.git_in(worktree).as_ref()));
+    if let Some(dir) = &record.worktree {
+        let tree = rt.git_in(dir);
+        let (tree, kept) = (tree.as_ref(), Some(pushed.as_str()));
+        Leaving { dir, tree, branch, kept, ours: None }.remove(git);
     }
     emit.one_text(&opened, |_| format!("{}\n", opened.html_url))
 }
@@ -487,34 +436,27 @@ fn tip(git: &dyn GitCtx, remote: &str, refname: &str) -> Result<String> {
     })
 }
 
-/// The git directory that the worktrees of this clone share.
-fn common_dir(git: &dyn GitCtx) -> Result<PathBuf> {
-    // The answer is relative to where git runs, so it runs at the top.
-    let top = git.stdout_of(&["rev-parse", "--show-toplevel"])?;
-    let common = git.stdout_of(&["-C", &top, "rev-parse", "--git-common-dir"])?;
-    Ok(Path::new(&top).join(common))
-}
-
 fn finish_command(branch: &str) -> Command {
     support::command("pr backport --continue").flag_value("--branch", branch)
 }
 
-/// Pick what is left of `record`'s backport, whose conflicts have been resolved, and refuse to go on
-/// before its commits are all there.
+/// Pick what is left of `record`'s backport, whose conflicts have been resolved, and answer the
+/// commit its branch is at. Refuses to go on before its commits are all there.
 fn finish_picking(
     git: &dyn GitCtx,
     record: &Record,
     open: impl Fn(&Path) -> Box<dyn GitCtx>,
-) -> Result<()> {
-    if let Some(tree) = record.to_go_on_in(open)? {
-        // No editor: the message is the one of the commit that is picked.
-        let goes_on = ["cherry-pick", "--continue", "--no-edit"];
-        pick_with(tree.as_ref(), &goes_on).map_err(|stopped| match stopped {
+) -> Result<String> {
+    if let (Some(tree), Some(dir)) = (record.to_go_on_in(open)?, &record.worktree) {
+        pick::go_on(tree.as_ref()).map_err(|stopped| match stopped {
             Stopped::AtConflict(e) => left_open(record, e),
             Stopped::Failed(e) => e,
         })?;
+        worktree::check_branch(tree.as_ref(), dir, &record.branch, true)?;
     }
-    record.check_picked(git)
+    record.check_picked(git)?;
+    let gone = || usage(format!("there is no branch {} any more", record.branch));
+    git.ref_id(&record.branch.full())?.ok_or_else(gone)
 }
 
 /// The backport stopped at conflicts, `e`, and is left for its user to resolve them.
@@ -526,11 +468,11 @@ fn left_open(record: &Record, e: Error) -> Error {
     steps.failed("cherry-pick it", e, [finish_command(record.branch.as_str()).into()])
 }
 
-/// Leave nothing of a backport behind. All that is in its worktree and on its branch was put there
-/// by this command.
-fn undo(git: &dyn GitCtx, record: &Record) {
-    if let Some(worktree) = &record.worktree {
-        remove_worktree(git, worktree, None);
+/// Leave nothing of a backport behind that this run has `made`, with its branch. Whether it could:
+/// a worktree that has to stay keeps the branch and the record with it.
+fn undo(git: &dyn GitCtx, record: &Record, made: Option<&Made>) -> bool {
+    if made.is_some_and(|made| !made.leaving(&record.branch, None).remove(git)) {
+        return false;
     }
     // Its record goes with it.
     if !git.delete_branch(&record.branch, true).unwrap_or(false) {
@@ -540,49 +482,5 @@ fn undo(git: &dyn GitCtx, record: &Record) {
             record.drop_command()
         ));
     }
-}
-
-/// Remove a backport's worktree. `worked_in` is git there, when somebody has worked in it: then a
-/// file that is not committed keeps it.
-fn remove_worktree(git: &dyn GitCtx, worktree: &Path, worked_in: Option<&dyn GitCtx>) {
-    let dir = worktree.to_string_lossy();
-    let mut argv = vec!["worktree", "remove"];
-    argv.extend(worked_in.is_none().then_some("--force"));
-    argv.push(&dir);
-    let remove = || match git.try_run(&argv) {
-        Ok(out) if out.ok => Ok(()),
-        // It was never made.
-        _ if !worktree.exists() => Ok(()),
-        Ok(out) => Err(out.stderr.trim().to_owned()),
-        Err(e) => Err(e.to_string()),
-    };
-    let removed = worked_in.map_or(Ok(()), nothing_ignored).and_then(|()| remove());
-    match removed {
-        // `fjo/backport`, once the last is gone.
-        Ok(()) => worktree.ancestors().skip(1).take(2).all(|d| std::fs::remove_dir(d).is_ok()),
-        Err(why) => {
-            support::warn(&format!(
-                "the backport's worktree is still there ({why}); `{}` removes it",
-                steps::git(None, &["worktree", "remove", "--force", &dir])
-            ));
-            false
-        }
-    };
-}
-
-/// git removes a worktree with the files it ignores in it, unforced as well.
-fn nothing_ignored(tree: &dyn GitCtx) -> Result<(), String> {
-    const SHOWN: usize = 5;
-    let argv = ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"];
-    let ignored = tree.stdout_of(&argv).map_err(|e| e.to_string())?;
-    let files: Vec<&str> = ignored.lines().collect();
-    if files.is_empty() {
-        return Ok(());
-    }
-    let mut files: Vec<String> = files.iter().take(SHOWN).map(ToString::to_string).collect();
-    match ignored.lines().count() - files.len() {
-        0 => {}
-        more => files.push(format!("and {more} more")),
-    }
-    Err(format!("it has files that git ignores: {}", files.join(", ")))
+    true
 }
