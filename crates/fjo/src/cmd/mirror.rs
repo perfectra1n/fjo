@@ -249,14 +249,13 @@ async fn add(
     // shows it to every administrator of the repository. `--username`/`--password` keep a
     // credential out of that and out of the shell's history.
     for risk in credential_risks(&args.address) {
-        support::note(rt.term(), &format!("note: {}.", risk.advice()));
+        support::warn(&format!("warning: {}.", risk.advice()));
     }
     if args.ssh {
         // Said before the call, not after: someone mirroring an LFS repository as a backup needs
         // to know this while they can still choose an https:// address.
-        support::note(
-            rt.term(),
-            "note: SSH mirroring excludes LFS objects. Use an https:// address to include them.",
+        support::warn(
+            "warning: SSH mirroring excludes LFS objects. Use an https:// address to include them.",
         );
     }
 
@@ -557,6 +556,7 @@ fn ask_secret(rt: &Runtime, question: &str, flag: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::support::testing as t;
     use crate::cmd::support::testing::example as testing;
     use forgejo_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
@@ -584,6 +584,38 @@ mod tests {
             t.calls_to(&get, "/api/v1/repos/them/proj").len(),
             t.calls_to(&get, "/api/v1/repos/them/proj/push_mirrors").len(),
         )
+    }
+
+    /// A server that takes any push mirror for `o/r`.
+    fn adding() -> Arc<FakeTransport> {
+        let made = r#"{"remote_name":"remote_mirror_x","remote_address":"https://h.test/o/r"}"#;
+        let path = "/api/v1/repos/o/r/push_mirrors";
+        Arc::new(t::on(t::transport(), "POST", path, Canned::json(200, made)))
+    }
+
+    /// Bug this prevents: a warning about what is stored with the mirror, or left out of it,
+    /// printed on a terminal only, or not at all: a script's log is where it is needed.
+    #[test]
+    fn what_a_new_mirror_stores_or_leaves_out_is_warned_of_without_a_terminal() {
+        for (argv, warnings) in [
+            (&["https://me:pw@h.test/o/r"][..], &["has an `@`"][..]),
+            (&["https://h.test/o/r?token=pw"], &["parameter named for a credential"]),
+            (
+                &["https://me@h.test/o/r?token=pw"],
+                &["has an `@`", "parameter named for a credential"],
+            ),
+            (&["git@h.test:o/r", "--ssh"], &["SSH mirroring excludes LFS objects"]),
+            (&["https://h.test/o/r"], &[]),
+        ] {
+            let argv = [&["mirror", "add"], argv].concat();
+            let said = t::run_said(&argv, &adding(), t::checkout);
+            said.result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert_eq!(said.err.matches("warning: ").count(), warnings.len(), "{}", said.err);
+            for warning in warnings {
+                assert!(said.err.contains(warning), "{argv:?}: {}", said.err);
+            }
+            assert!(!said.err.contains("pw"), "the address is not repeated: {}", said.err);
+        }
     }
 
     /// `fjo mirror delete .. --yes` sent `DELETE repos/o/r/push_mirrors/..`, which a URL parser

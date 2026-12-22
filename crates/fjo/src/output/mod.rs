@@ -374,7 +374,13 @@ pub fn process_stdout() -> Box<dyn Write> {
 /// Standard error, likewise: the one place it is taken, and guarded on a terminal.
 ///
 /// `FJO_FORCE_TTY` counts as a terminal here too: someone reads what it is set for.
+///
+/// Under test, a thread inside `capture::diagnostics` writes to that instead.
 pub fn stderr() -> Box<dyn Write> {
+    #[cfg(test)]
+    if let Some(buf) = capture::installed_stderr() {
+        return Box::new(buf);
+    }
     if tty::stderr_is_terminal() || Term::detect().tty {
         Box::new(escape::Guard::diagnostics(raw_stderr()))
     } else {
@@ -423,7 +429,7 @@ pub fn write_rendered(
     Ok(out.flush()?)
 }
 
-/// A shared byte buffer standing in for standard output, so tests can read what a command wrote.
+/// A shared byte buffer standing in for a standard stream, so tests can read what a command wrote.
 #[cfg(test)]
 pub mod capture {
     use std::cell::RefCell;
@@ -454,6 +460,7 @@ pub mod capture {
 
     thread_local! {
         static STDOUT: RefCell<Option<Buffer>> = const { RefCell::new(None) };
+        static STDERR: RefCell<Option<Buffer>> = const { RefCell::new(None) };
     }
 
     /// Send this thread's [`super::stdout`] into a fresh buffer until [`release`].
@@ -470,6 +477,19 @@ pub mod capture {
 
     pub(super) fn installed() -> Option<Buffer> {
         STDOUT.with(|s| s.borrow().clone())
+    }
+
+    /// `run`, and what it wrote to this thread's [`super::stderr`]: its notes and warnings.
+    pub fn diagnostics<T>(run: impl FnOnce() -> T) -> (T, String) {
+        let buf = Buffer::default();
+        STDERR.with(|s| *s.borrow_mut() = Some(buf.clone()));
+        let done = run();
+        STDERR.with(|s| *s.borrow_mut() = None);
+        (done, buf.text())
+    }
+
+    pub(super) fn installed_stderr() -> Option<Buffer> {
+        STDERR.with(|s| s.borrow().clone())
     }
 }
 

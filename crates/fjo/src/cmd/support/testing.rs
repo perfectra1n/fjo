@@ -323,6 +323,26 @@ pub fn run_captured(
     (result, buf.text())
 }
 
+/// What `fjo <argv>` wrote to standard output and standard error, and how it ended.
+#[derive(Debug)]
+pub struct Said {
+    pub result: forgejo_core::Result<()>,
+    pub out: String,
+    pub err: String,
+}
+
+/// [`run_captured`], also with the notes and warnings the command wrote to standard error, as a
+/// script sees them: this process's stdout is no terminal under test.
+pub fn run_said(
+    argv: &[&str],
+    fake: &Arc<FakeTransport>,
+    git: fn() -> forgejo_core::context::git::FakeGit,
+) -> Said {
+    let ((result, out), err) =
+        crate::output::capture::diagnostics(|| run_captured(argv, Arc::clone(fake), git));
+    Said { result, out, err }
+}
+
 /// `fjo <argv>` run twice: once as typed into a pipe, and once on a colour terminal with
 /// `--output` naming a fresh file. Returns what the first printed and what the second wrote to
 /// the file, having checked that the second printed nothing on stdout, wrote no escape sequence,

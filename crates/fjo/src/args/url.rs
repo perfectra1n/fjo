@@ -39,7 +39,7 @@ pub enum CredentialRisk {
 }
 
 impl CredentialRisk {
-    /// What to do about it, for a note before the address is stored.
+    /// What to do about it, for a warning before the address is stored.
     pub fn advice(self) -> &'static str {
         match self {
             Self::Userinfo => {
