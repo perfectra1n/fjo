@@ -1484,6 +1484,9 @@ mod tests {
         assert_eq!(e.ctx.status, Some(404));
         assert_eq!(e.ctx.hint.as_deref(), Some("check the tag."));
         assert_eq!(e.exit_code(), 5);
+        let url = "https://bob:hunter2@h.test/x";
+        let shown = e.retarget_not_found(Resource::WikiPage, url, Some(&slug)).to_string();
+        assert!(shown.contains("@h.test/x") && !shown.contains("hunter2"), "{shown}");
     }
 
     #[test]

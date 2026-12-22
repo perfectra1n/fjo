@@ -317,9 +317,12 @@ mod tests {
         use forgejo_core::http::Method;
         use forgejo_core::http::transport::Canned;
         let url = "https://bob:hunter2@h.test/x";
+        // Read inside a message, this one ends at the quote.
+        let quoted = "https://bob:12'hunter2@h.test/x";
         let cases: &[&[&str]] = &[
             &["label", "edit", url, "--name", "x", "-R", "o/r"],
             &["label", "delete", url, "--yes", "-R", "o/r"],
+            &["label", "delete", quoted, "--yes", "-R", "o/r"],
             &["milestone", "edit", url, "--title", "x", "-R", "o/r"],
             &["milestone", "delete", url, "--yes", "-R", "o/r"],
             &["issue", "edit", "5", "--add-label", url, "-R", "o/r"],
@@ -333,7 +336,8 @@ mod tests {
             &["quota", "groups", "view", url],
         ];
         let mut failed = std::collections::BTreeSet::new();
-        for missing in [Canned::json(404, "{}"), Canned::json(200, "[]")] {
+        let echo = r#"{"message":"nothing is called https://bob:hunter2@h.test/x"}"#;
+        for missing in [Canned::json(404, "{}"), Canned::json(404, echo), Canned::json(200, "[]")] {
             for argv in cases {
                 let release = r#"{"id":1,"tag_name":"v1","assets":[]}"#;
                 let pull = r#"{"number":5,"title":"t","labels":[],"state":"open"}"#;
@@ -360,6 +364,8 @@ mod tests {
             }
         }
         assert_eq!(failed.len(), cases.len(), "only these failed: {failed:#?}");
+        let e = not_found(Resource::Branch, url, &"o/r".parse().unwrap());
+        assert!(!e.to_string().contains("hunter2"), "{e}");
     }
 
     #[test]

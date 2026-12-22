@@ -814,6 +814,16 @@ fn a_default_is_saved_only_for_the_instance_it_is_on() {
     assert_eq!(world.receivers(), [On::Other]);
     assert!(!run(&["repo", "set-default", "o/r", "--host", &other]).contains(warned));
     assert_eq!(git(&["config", "remote.backup.fjo-resolved"]), "base");
+
+    // An SSH URL is on both, as they share a hostname: what is saved must say which.
+    git(&["remote", "remove", "backup"]);
+    git(&["config", "remote.origin.url", "git@127.0.0.1:o/r.git"]);
+    for (on, asked) in [(&world.active, On::Active), (&world.other, On::Other)] {
+        run(&["repo", "set-default", "o/r", "--host", &on.url()]);
+        run(&["raw", "repo", "get"]);
+        assert_eq!(world.receivers(), [asked]);
+        git(&["config", "--unset", "remote.origin.fjo-resolved"]);
+    }
 }
 
 /// Bug this prevents: a workflow that sets `FORGEJO_HOST` to the instance's public address
@@ -844,4 +854,17 @@ fn a_jobs_checkout_is_its_repository_under_the_instances_other_address() {
         assert_eq!(out.status.success(), !asked.is_empty(), "{repository:?} {whose:?}: {out:?}");
         assert_eq!(world.receivers(), asked, "{repository:?} {whose:?}");
     }
+    // What goes by the remotes themselves reads them the same way.
+    let mut c = world.command(&world.hosts, Way::Remote, true, Some("env"), Whose::Users);
+    c.env("FORGEJO_HOST", world.other.url()).env("GITHUB_REPOSITORY", "o/r");
+    let out = c.args(["repo", "set-default", "o/r"]).output().expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && !said.contains("no remote of this checkout is"), "{said}");
+    // So its branch is the repository's when `-R` names it.
+    let mut c = world.command(&world.hosts, Way::Remote, true, Some("env"), Whose::Users);
+    c.env("FORGEJO_HOST", world.other.url()).env("GITHUB_REPOSITORY", "o/r");
+    let out = c.args(["api", "repos/{owner}/{repo}/branches/{branch}", "-R", "o/r"]).output();
+    let out = out.expect("runs");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(world.receivers(), [On::Other]);
 }

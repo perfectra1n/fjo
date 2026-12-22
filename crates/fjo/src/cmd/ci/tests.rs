@@ -240,6 +240,8 @@ fn the_empty_note_says_why_and_names_the_workflows_a_filter_missed() {
     let runs = vec![run(1, "ci.yml", "success"), run(2, "lint.yml", "waiting")];
     let note = no_runs_message(&resolved(None), &runs, Some("nope.yml"));
     assert!(note.contains("no run of nope.yml") && note.ends_with("ci.yml, lint.yml"), "{note}");
+    let note = no_runs_message(&resolved(None), &runs, Some("https://me:s3cret@h.test/ci.yml"));
+    assert!(note.contains("h.test/ci.yml") && !note.contains("s3cret"), "{note}");
 }
 
 /// Bug this prevents: `fjo ci rerun --workflow .github/workflows/ci.yml` rerunning the `ci.yml` of
@@ -303,6 +305,22 @@ fn a_workflow_that_is_not_there_is_never_a_pass() {
             let hint = result.unwrap_err().ctx.hint;
             assert!(verb == "watch" || hint.is_some_and(|h| h.contains("ci.yml")), "{given}");
         }
+    }
+}
+
+/// Bug this prevents: `fjo ci f36d1a7 -R x/y` in a checkout of o/r reading the short id in o/r's
+/// commits, and reporting on a commit of the wrong repository.
+#[test]
+fn a_short_commit_is_read_from_the_checkout_only_in_one_of_the_repository() {
+    use forgejo_core::context::git::GitOutput;
+    let git =
+        || testing::checkout().with_response(GitOutput::success().with_stdout(format!("{SHA}\n")));
+    for (repo, asked) in [("o/r", 0), ("x/y", 1)] {
+        let fake = Arc::new(FakeTransport::new().fallback(Canned::json(404, "{}")));
+        let result = testing::run_argv(&["ci", "status", &SHA[..7], "-R", repo], fake.clone(), git);
+        assert!(result.is_err(), "{repo}");
+        let commit = format!("/api/v1/repos/{repo}/git/commits/{}", &SHA[..7]);
+        assert_eq!(testing::calls(&fake, "GET", &commit).len(), asked, "{repo}: {result:?}");
     }
 }
 

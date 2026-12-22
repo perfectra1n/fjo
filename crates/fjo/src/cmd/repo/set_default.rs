@@ -301,7 +301,7 @@ mod tests {
     /// Bug this prevents: the picker printing the password in a remote's URL.
     #[test]
     fn a_candidate_is_named_without_its_password() {
-        let url = "https://me:s3cret@git.example.org/weird".to_owned();
+        let url = "https://me:12\"s3cret@git.example.org/weird".to_owned();
         let chosen = Candidate { url, ..candidate("origin", None) };
         let host = forgejo_core::config::HostKey::parse("git.example.org").unwrap();
         for said in [chosen.label(), no_repository(&chosen, &host).to_string()] {

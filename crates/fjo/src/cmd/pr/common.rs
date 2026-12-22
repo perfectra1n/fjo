@@ -571,6 +571,9 @@ mod tests {
             assert_eq!(act(&named, &one, elsewhere).0, [9], "{command:?}");
             let own = [&forks[..], &[from(7, "o", 1, ELSEWHERE)]].concat();
             assert_eq!(act(&named, &own, alice).0, [7], "{command:?}");
+            // A closed one, newer as it is, is not in question beside an open one.
+            let closed = forks[0].replace("\"open\"", "\"closed\"");
+            assert_eq!(act(&named, &[closed, forks[1].clone()], elsewhere).0, [8], "{command:?}");
         }
     }
 }
