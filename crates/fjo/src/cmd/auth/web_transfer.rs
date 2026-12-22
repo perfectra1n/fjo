@@ -88,6 +88,7 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
 pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
     require_web(globals, args.web, "import")?;
     let mut setup = Setup::load()?;
+    setup.hosts.may_save()?;
     let (Chosen { host: key, .. }, _) = resolve(&mut setup, globals)?;
     let url = setup.hosts.get(&key).map(|e| e.url.clone()).ok_or_else(|| {
         Error::new(ErrorKind::UnknownHost { given: key.to_string(), known: setup.hosts.known() })

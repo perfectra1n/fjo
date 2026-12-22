@@ -260,7 +260,15 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
                 )
             });
             match refreshed {
-                Ok(fresh) => common::Credential::Oauth(Box::new(fresh)),
+                Ok((fresh, unsaved)) => {
+                    if let Some(e) = unsaved {
+                        crate::cmd::support::warn(&format!(
+                            "warning: {}",
+                            forgejo_core::error::render::error_line(&e)
+                        ));
+                    }
+                    common::Credential::Oauth(Box::new(fresh))
+                }
                 Err(e) => {
                     warn_refresh_failed(&e, &key);
                     credential

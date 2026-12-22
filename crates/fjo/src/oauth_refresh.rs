@@ -12,18 +12,19 @@
 //! A fresh thread carries no tokio thread-local, so it is correct from either side. This is the
 //! same shape, and the same reasoning, as `forgejo_core::config::secrets`'s keyring timeout.
 //!
-//! # Why the new refresh token is written before the new access token is used
+//! # When the new session cannot be saved
 //!
-//! Forgejo mints a new refresh token on every refresh. If the write fails and we use the access
-//! token anyway, the session works for an hour and is then unrecoverable: the refresh token that
-//! would have renewed it was never recorded, and on an instance with
-//! `INVALIDATE_REFRESH_TOKENS` the old one is already dead. So a failed write means the refresh
-//! did not happen, and the old credential is used for whatever life it has left.
+//! It is saved before it is used, so that a command stopped partway loses nothing. If that fails
+//! (`hosts.toml` can be a link to a file a secrets manager renders), it is used all the same, for
+//! this command, with a warning. Forgejo has made the new refresh token by then, and with
+//! `INVALIDATE_REFRESH_TOKENS` ended the old one: going on with the old session would save nothing
+//! and fail a command that has what it needs.
 
 use std::time::Duration;
 
 use forgejo_core::config::{Credentials, Grant, HostKey, Hosts};
-use forgejo_core::error::Result;
+use forgejo_core::error::render::Command;
+use forgejo_core::error::{Error, Result};
 use forgejo_core::http::{Connection, Credentials as HttpCredentials};
 use forgejo_core::oauth::{self, StoredOauth};
 
@@ -34,7 +35,8 @@ use forgejo_core::oauth::{self, StoredOauth};
 /// is about to run — a release upload can outlast a token that looked comfortable at the start.
 pub const SKEW: Duration = Duration::from_secs(300);
 
-/// Refresh `stored`, persist the result, and hand back the renewed session.
+/// Refresh `stored`, persist the result, and hand back the renewed session, with the reason if it
+/// was not saved.
 ///
 /// Synchronous. See the module comment for why it is a thread rather than a `block_on`.
 pub fn refresh_blocking(
@@ -45,7 +47,7 @@ pub fn refresh_blocking(
     creds: &mut Credentials<'_>,
     base_url: &str,
     conn: &Connection,
-) -> Result<StoredOauth> {
+) -> Result<(StoredOauth, Option<Error>)> {
     let token_endpoint = stored.token_endpoint.clone();
     let client_id = stored.client_id.clone();
     let refresh_token = stored.refresh_token.clone();
@@ -74,7 +76,7 @@ pub fn refresh_blocking(
         // A panic in that thread is our bug, and the join error carries nothing useful. Report
         // it as a refresh failure so the caller's warn-and-continue path handles it.
         .unwrap_or_else(|_| {
-            Err(forgejo_core::error::Error::new(forgejo_core::ErrorKind::OauthRefreshFailed {
+            Err(Error::new(forgejo_core::ErrorKind::OauthRefreshFailed {
                 host: host.to_string(),
                 login: login.to_owned(),
                 reason: Some("the refresh thread did not finish".to_owned()),
@@ -88,9 +90,14 @@ pub fn refresh_blocking(
         &stored.token_endpoint,
         jiff::Timestamp::now(),
     );
-    // Persist first. See the module comment: using an access token whose refresh token was not
-    // recorded trades an hour of working session for a permanent lockout.
-    creds.store(hosts, host, login, &fresh.to_json()?, Grant::OAUTH2)?;
-    hosts.save_in_passing()?;
-    Ok(fresh)
+    let doc = fresh.to_json()?;
+    let saved = creds.store(hosts, host, login, &doc, Grant::OAUTH2);
+    let unsaved = saved.err().map(|e| {
+        let login = Command::new("auth login").with_host(host.as_str());
+        e.with_hint(format!(
+            "the renewed session is used for this command alone; if a later one is refused, log \
+             in again (`{login}`)"
+        ))
+    });
+    Ok((fresh, unsaved))
 }

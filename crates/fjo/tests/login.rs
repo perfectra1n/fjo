@@ -262,6 +262,112 @@ fn an_answer_from_outside_the_instance_is_not_the_instances() {
     }
 }
 
+/// `hosts.toml` in `dir` as a link to a file in `kept`, holding `text`.
+#[cfg(unix)]
+fn hosts_elsewhere(dir: &Path, kept: &Path, text: &str) -> PathBuf {
+    let target = kept.join("fjo-hosts.toml");
+    std::fs::write(&target, text).expect("write the target");
+    chmod(&target, 0o600);
+    std::os::unix::fs::symlink(&target, dir.join("hosts.toml")).expect("a link");
+    target
+}
+
+#[cfg(unix)]
+fn chmod(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+/// Bug this prevents: a logout that put a new file in place of a link to `hosts.toml` and said
+/// "Logged out", with the token still in the file the link had led to.
+#[cfg(unix)]
+#[test]
+fn a_logout_through_a_link_takes_the_token_out_of_the_target() {
+    let server = Server::of("me");
+    let (dir, dotfiles) = (tmp(), tmp());
+    let target = hosts_elsewhere(dir.path(), dotfiles.path(), "");
+    let login = ["auth", "login", "--host", &server.base, "--with-token"];
+    cmd(dir.path()).args(login).write_stdin("s3cret-token\n").assert().success();
+    assert!(std::fs::read_to_string(&target).unwrap().contains("s3cret-token"));
+    let logout = ["auth", "logout", "--host", &server.base, "--yes"];
+    cmd(dir.path()).args(logout).assert().success().stdout(contains("Logged me out"));
+    assert!(!std::fs::read_to_string(&target).unwrap().contains("s3cret-token"));
+    assert!(dir.path().join("hosts.toml").is_symlink());
+}
+
+/// `hosts.toml` as a link to a file a secrets manager renders, in a directory that is not the
+/// user's to write. Bugs this prevents: a command that only reads failing, or complaining, because
+/// it cannot write there; a login or logout that says it is done; a renewed session thrown away,
+/// and the command with it, because it cannot be kept.
+#[cfg(unix)]
+#[test]
+fn a_hosts_file_kept_elsewhere_is_read_and_never_said_to_be_saved() {
+    let server = Server::start(|asked| match asked.path.as_str() {
+        "/login/oauth/access_token" => Answer::ok(
+            r#"{"access_token":"fresh","refresh_token":"r2","token_type":"bearer","expires_in":3600}"#,
+        ),
+        _ => Answer::user("me"),
+    });
+    let host = server.base.strip_prefix("http://").unwrap();
+    let session = format!(
+        r#"{{"v":1,"kind":"oauth2","access_token":"stale","refresh_token":"r1","expires_at":"2020-01-01T00:00:00Z","client_id":"c","token_endpoint":"{}/login/oauth/access_token"}}"#,
+        server.base
+    );
+    for (token, sent) in [("s3cret-token", "token s3cret-token"), (&session, "Bearer fresh")] {
+        let (dir, secrets) = (tmp(), tmp());
+        let text = format!(
+            "active = \"{host}\"\n[[hosts]]\nname = \"{host}\"\nurl = \"{}\"\nactive_login = \"me\"\n\
+             [[hosts.logins]]\nuser = \"me\"\ntoken = '{token}'\n",
+            server.base
+        );
+        let target = hosts_elsewhere(dir.path(), secrets.path(), &text);
+        chmod(&target, 0o400);
+        chmod(secrets.path(), 0o500);
+        let link = dir.path().join("hosts.toml");
+        let names_both = |said: &str| {
+            said.contains(link.to_str().unwrap()) && said.contains(target.to_str().unwrap())
+        };
+
+        let renewed = token == session;
+        // Not by the variable: the store that answered is then something to write down.
+        let store = ["config", "set", "credential_store", "file"];
+        cmd(dir.path()).args(store).assert().success();
+        let read = cmd(dir.path())
+            .env_remove("FJO_CREDENTIAL_STORE")
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .args(["api", "user"])
+            .assert()
+            .success()
+            .stdout(contains("me"));
+        let said = String::from_utf8_lossy(&read.get_output().stderr).into_owned();
+        let asked = server.take();
+        assert_eq!(asked.last().unwrap().header("authorization"), Some(sent), "{said}");
+        if renewed {
+            assert!(names_both(&said) && said.contains("this command alone"), "{said}");
+            assert_eq!(said.matches("could not save").count(), 1, "{said}");
+            assert!(!said.contains("r2") && !said.contains("fresh"), "{said}");
+        } else {
+            assert_eq!(said, "");
+        }
+        for args in [
+            &["auth", "logout", "--yes"][..],
+            &["auth", "login", "--host", host, "--with-token"],
+            &["config", "set", "ssh_host", "ssh.example", "--host", host],
+        ] {
+            let out = cmd(dir.path()).args(args).write_stdin("other\n").assert();
+            let out = out.code(1).stdout("");
+            let said = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+            assert!(names_both(&said) && said.contains("make the change there"), "{said}");
+            assert!(!said.contains(" set for "), "{said}");
+            assert!(server.take().is_empty(), "{args:?} asked before it knew");
+        }
+        chmod(secrets.path(), 0o700);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
+        assert_eq!(std::fs::read_dir(secrets.path()).unwrap().count(), 1);
+        assert!(link.is_symlink());
+    }
+}
+
 /// A header given by its value works, and is said to be stored now.
 #[test]
 fn a_login_header_given_by_value_is_said_to_be_stored() {

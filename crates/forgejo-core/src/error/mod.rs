@@ -271,6 +271,7 @@ impl std::error::Error for Error {
             | BasicAuthRefused { .. }
             | PasswordRequired { .. }
             | KeyringUnavailable { .. }
+            | ConfigNotSaved { .. }
             | CredFilePermissions { .. }
             | Warning { .. }
             | TlsVerificationDisabled { .. }
@@ -717,6 +718,15 @@ pub enum TlsProblem {
     /// The two ends could not agree on a handshake: no common protocol version or cipher, or a
     /// reply that is not TLS at all.
     Handshake,
+}
+
+/// Why a file of the configuration was not saved ([`ErrorKind::ConfigNotSaved`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotSaved {
+    /// Another fjo, process `by`, was saving it for all of `waited`.
+    Locked { by: Option<u32>, waited: Duration },
+    /// It is a link to `target`, which fjo may not change: a secrets or dotfiles manager keeps it.
+    Managed { target: PathBuf },
 }
 
 /// Why a redirect chain was not followed ([`ErrorKind::RedirectRefused`]).
@@ -1272,6 +1282,12 @@ pub enum ErrorKind {
         host: String,
         /// How far the server's clock is ahead of this machine's; negative when it is behind.
         ahead_secs: i64,
+    },
+    /// A file of the configuration was not saved, for a reason that is not the disk's.
+    ConfigNotSaved {
+        /// As the user knows it: the link, not what it leads to.
+        path: PathBuf,
+        why: NotSaved,
     },
     KeyringUnavailable {
         cause: KeyringCause,
@@ -1945,6 +1961,7 @@ impl ErrorKind {
             | WebLoginFailed { .. }
             | WebAuthnRequired { .. }
             | KeyringUnavailable { .. }
+            | ConfigNotSaved { .. }
             | CredFilePermissions { .. }
             | Warning { .. } => 1,
             // Certificate verification turned off: a warning about it, or a redirect it would
@@ -2059,6 +2076,7 @@ impl ErrorKind {
             | WebLoginFailed { .. }
             | WebAuthnRequired { .. }
             | KeyringUnavailable { .. }
+            | ConfigNotSaved { .. }
             | CredFilePermissions { .. } => true,
             // The instance not reached, or reached in a way fjo refuses.
             Dns { .. }

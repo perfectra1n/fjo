@@ -26,11 +26,12 @@ use std::path::{Path, PathBuf};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::save::write_atomic;
 use super::secrets::CredentialStore;
 use super::settings::{
     HeaderSpec, Insecure, InstanceKey, InstanceSettings, PemPath, SshHost, holds_private_key,
 };
-use super::{Env, HOSTS_FILE, invalid_toml, save, write_atomic};
+use super::{Env, HOSTS_FILE, invalid_toml, save};
 use crate::context::remote_url::RemoteTarget;
 use crate::error::render::{Command, command};
 use crate::error::{Error, ErrorKind, Result, WarningFix, local_failure, usage};
@@ -1012,6 +1013,7 @@ pub struct Hosts {
     made: Vec<(HostKey, String)>,
     warnings: Vec<ErrorKind>,
     dirty: bool,
+    save_failed: bool,
 }
 
 impl Hosts {
@@ -1039,6 +1041,7 @@ impl Hosts {
             made: Vec::new(),
             warnings,
             dirty: false,
+            save_failed: false,
         })
     }
 
@@ -1051,6 +1054,7 @@ impl Hosts {
             made: Vec::new(),
             warnings: Vec::new(),
             dirty: false,
+            save_failed: false,
         }
     }
 
@@ -1109,7 +1113,25 @@ impl Hosts {
         self.write(Gone::Refuse)
     }
 
+    /// An error when the file is a link to one fjo may not change, as a save would find: for a
+    /// command that does something first which only the save completes.
+    pub fn may_save(&self) -> Result<()> {
+        save::may_save(&self.path)
+    }
+
+    /// Whether a save failed in this run. What a command writes down in passing is not tried
+    /// again then, to fail the same way.
+    pub fn save_failed(&self) -> bool {
+        self.save_failed
+    }
+
     fn write(&mut self, gone: Gone) -> Result<()> {
+        let wrote = self.try_write(gone);
+        self.save_failed = wrote.is_err();
+        wrote
+    }
+
+    fn try_write(&mut self, gone: Gone) -> Result<()> {
         let ours = self.data.to_text()?;
         let _lock = save::lock(&self.path, save::PATIENCE)?;
         let (theirs, _) = on_disk(&self.path)?;
@@ -1117,7 +1139,11 @@ impl Hosts {
             true => None,
             false => Some(self.onto(&ours, &theirs, gone)?),
         };
-        write_atomic(&self.path, text.as_deref().unwrap_or(&ours), Some(0o600))?;
+        let text = text.as_deref().unwrap_or(&ours);
+        // Nothing to write is nothing to be refused, for a file that is not fjo's to change.
+        if text != theirs || permission_warning(&self.path).is_some() {
+            write_atomic(&self.path, text, Some(0o600))?;
+        }
         self.loaded = ours.into();
         self.dirty = false;
         Ok(())

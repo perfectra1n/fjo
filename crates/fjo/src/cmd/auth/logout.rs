@@ -45,6 +45,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         (Some(_) | None, _) => {}
     }
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
+    // Before the keyring forgets its part of what would stay in the file.
+    setup.hosts.may_save()?;
     support::confirm(args.yes, support::Action::Question(&format!("Log {login} out of {key}?")))?;
 
     let mut creds = setup.credentials(&key, forgejo_core::config::EnvSecrets::default());
@@ -114,6 +116,7 @@ fn remove_bare_host(
     setup: &mut Setup,
     key: &HostKey,
 ) -> Result<()> {
+    setup.hosts.may_save()?;
     let question = format!("Remove {key}, which has no logins, from hosts.toml?");
     support::confirm(args.yes, support::Action::Question(&question))?;
     let mut creds = setup.credentials(key, forgejo_core::config::EnvSecrets::default());

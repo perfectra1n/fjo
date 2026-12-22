@@ -276,6 +276,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | BasicAuthRefused { .. }
         | PasswordRequired { .. }
         | KeyringUnavailable { .. }
+        | ConfigNotSaved { .. }
         | CredFilePermissions { .. }
         | Warning { .. }
         | OauthNotSupported { .. }

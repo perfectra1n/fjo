@@ -184,6 +184,11 @@ the one they save (`.hosts.toml.lock`, `.config.toml.lock`); one that waits long
 five seconds fails, names the process it waited for and saves nothing. A host or login
 that was logged out meanwhile stays logged out.
 
+config.toml and hosts.toml may be links: a save changes the file a link leads to, and the
+lock is beside that. If that file or its directory is read-only, as a secrets manager
+leaves it, fjo reads it and never writes: a command whose purpose is to change it fails,
+and one that would only have kept a renewed session warns and goes on.
+
 ### Beside an older fjo
 
 fjo 0.3.5 and older keep only the keys they know when they save hosts.toml, which a login,

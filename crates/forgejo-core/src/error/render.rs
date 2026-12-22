@@ -28,9 +28,9 @@ use anstyle::{AnsiColor, Style};
 use super::read_back::{ReadBack, read_back};
 use super::{
     AgitRemedy, Attempt, BasicRefusal, CallbackFailure, CheckSubject, CredentialKind, Error,
-    ErrorKind, FailedCheck, FailedRun, FetchFailure, FieldError, KeyringCause, Phase, Proof,
-    RedirectRefusal, RemoteCandidate, RequestCtx, Resource, SharedName, SignFailure, StepFailure,
-    TargetsPhase, TlsProblem, TokenSource, UpgradeProblem, WarningFix, WebAnswer,
+    ErrorKind, FailedCheck, FailedRun, FetchFailure, FieldError, KeyringCause, NotSaved, Phase,
+    Proof, RedirectRefusal, RemoteCandidate, RequestCtx, Resource, SharedName, SignFailure,
+    StepFailure, TargetsPhase, TlsProblem, TokenSource, UpgradeProblem, WarningFix, WebAnswer,
 };
 use crate::config::{HostFlag, InstanceKey};
 use crate::context::git::RedirectsOff;
@@ -606,6 +606,16 @@ pub fn headline(kind: &ErrorKind) -> String {
             SignFailure::Unreadable(_) => "the SSH key cannot be used".to_owned(),
         },
         KeyringUnavailable { .. } => "OS keyring is unavailable".to_owned(),
+        ConfigNotSaved { path, why: NotSaved::Locked { waited, .. } } => format!(
+            "could not save {}: another fjo has been saving it for {} s",
+            path.display(),
+            waited.as_secs()
+        ),
+        ConfigNotSaved { path, why: NotSaved::Managed { target } } => format!(
+            "could not save {}: it is a link to {}, which fjo may not change",
+            path.display(),
+            target.display()
+        ),
         CredFilePermissions { .. } => "your credentials file can be read by other users".to_owned(),
         Warning { problem, .. } => problem.clone(),
         InsecureRedirectRefused { to, .. } => {
@@ -2469,6 +2479,26 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(2, sign_in(ctx, host)).and_text("  (store a token instead)"))
             .todo(Line::note("API tokens do not require a two-factor code.")),
 
+        ConfigNotSaved { why: NotSaved::Locked { by, .. }, .. } => {
+            let a = a.todo(Line::text(
+                "nothing was saved. Find the other one, stop it if it hangs, and run this again:",
+            ));
+            match by {
+                Some(pid) => a.todo(Line::step(1, format!("ps -p {pid}"))),
+                None => a.todo(Line::step(1, "ps -C fjo")),
+            }
+        }
+
+        ConfigNotSaved { path, why: NotSaved::Managed { .. } } => a
+            .todo(Line::text(
+                "nothing was saved, and the link was left as it is. Something else writes this \
+                 file (a secrets or dotfiles manager): make the change there.",
+            ))
+            .todo(Line::step(
+                1,
+                format!("ls -lL {}", crate::dry_run::shell_word(&path.display().to_string())),
+            ).and_text("  (who may write it)")),
+
         KeyringUnavailable { cause } => a
             .fact(
                 "cause",
@@ -4045,6 +4075,7 @@ mod tests {
             SshSigning { .. } => "SshSigning",
             SignatureClock { .. } => "SignatureClock",
             KeyringUnavailable { .. } => "KeyringUnavailable",
+            ConfigNotSaved { .. } => "ConfigNotSaved",
             CredFilePermissions { .. } => "CredFilePermissions",
             Warning { .. } => "Warning",
             TlsVerificationDisabled { .. } => "TlsVerificationDisabled",
@@ -4390,6 +4421,14 @@ mod tests {
             SignatureClock { host: "git.example.org".into(), ahead_secs: 3_725 },
             KeyringUnavailable { cause: KeyringCause::NoBackend },
             KeyringUnavailable { cause: KeyringCause::Timeout },
+            ConfigNotSaved {
+                path: "/home/me/.config/fjo/hosts.toml".into(),
+                why: NotSaved::Locked { by: Some(4711), waited: Duration::from_secs(5) },
+            },
+            ConfigNotSaved {
+                path: "/home/me/.config/fjo/hosts.toml".into(),
+                why: NotSaved::Managed { target: "/run/secrets/fjo/hosts.toml".into() },
+            },
             CredFilePermissions {
                 path: PathBuf::from("/home/u/.config/fjo/hosts.toml"),
                 mode: 0o644,
@@ -6822,6 +6861,20 @@ mod tests {
                 instance: Some("https://git.example.org".into()),
             },
             RequestCtx::default()
+        ));
+    }
+
+    #[test]
+    fn snapshot_config_not_saved() {
+        let path = PathBuf::from("/home/me/.config/fjo/hosts.toml");
+        let said = |why| {
+            let path = path.clone();
+            snap(ErrorKind::ConfigNotSaved { path, why }, RequestCtx::default())
+        };
+        insta::assert_snapshot!(format!(
+            "{}\n{}",
+            said(NotSaved::Locked { by: Some(4711), waited: Duration::from_secs(5) }),
+            said(NotSaved::Managed { target: "/run/secrets/fjo/hosts.toml".into() }),
         ));
     }
 

@@ -179,6 +179,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Everything decidable locally is decided before the network is touched, so a missing token
     // or an unusable host is a usage error rather than a confusing 401.
     let mut setup = Setup::load()?;
+    // Before a token is made that could not be kept.
+    setup.hosts.may_save()?;
     let term = Term::detect();
     // `FJO_PROMPT_DISABLED` alone does not refuse it: that switches off fjo's questions, and here
     // the browser asks, within `--timeout`. `--no-input` promises that nobody is needed.

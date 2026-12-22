@@ -422,10 +422,13 @@ fn worth_renewing(resp: &WebResponse) -> bool {
     session::is_lapsed(resp) || resp.status.as_u16() == 404
 }
 
-/// Mint a session and write it down *before* it is used.
+/// Mint a session and write it down *before* it is used. One that cannot be written down is still
+/// used: the command was not run to save it, and the next one signs in again.
 async fn renew(rt: &mut Runtime, client: &WebClient, cred: WebCredential) -> Result<WebCredential> {
     let fresh = session::renew(client, cred).await?;
-    rt.store_web_credential(&fresh)?;
+    if let Err(e) = rt.store_web_credential(&fresh) {
+        crate::exit::warn(&e, crate::exit::color());
+    }
     Ok(fresh)
 }
 

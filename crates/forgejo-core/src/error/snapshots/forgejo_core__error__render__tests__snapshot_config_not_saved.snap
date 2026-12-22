@@ -1,0 +1,16 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "format!(\"{}\\n{}\",\nsaid(NotSaved::Locked { by: Some(4711), waited: Duration::from_secs(5) }),\nsaid(NotSaved::Managed { target: \"/run/secrets/fjo/hosts.toml\".into() }),)"
+---
+error: could not save /home/me/.config/fjo/hosts.toml: another fjo has been saving it for 5 s
+
+what to do:
+  nothing was saved. Find the other one, stop it if it hangs, and run this
+  again:
+  1. ps -p 4711
+error: could not save /home/me/.config/fjo/hosts.toml: it is a link to /run/secrets/fjo/hosts.toml, which fjo may not change
+
+what to do:
+  nothing was saved, and the link was left as it is. Something else writes this
+  file (a secrets or dotfiles manager): make the change there.
+  1. ls -lL /home/me/.config/fjo/hosts.toml  (who may write it)

@@ -286,40 +286,6 @@ fn key_named(rest: &str) -> Option<&str> {
     rest.split_once("`, ").map_or_else(|| rest.strip_suffix('`'), |(key, _)| Some(key))
 }
 
-/// Writes `contents` to `path` via a same-directory temporary file plus `rename`.
-///
-/// The rename is what makes this safe: a crash or a full disk mid-write leaves the previous
-/// file intact rather than a truncated `hosts.toml`, which would look exactly like "you are
-/// logged out". `mode` is applied to the temporary file *before* any bytes are written, so a
-/// 0600 file is never briefly world-readable — creating it 0644 and chmod-ing afterwards
-/// leaves a window in which another local user can read the token.
-pub(crate) fn write_atomic(path: &Path, contents: &str, mode: Option<u32>) -> Result<()> {
-    use std::io::Write;
-
-    let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("fjo.tmp");
-    let tmp = dir.join(format!(".{}.{}.tmp", file_name, std::process::id()));
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    if let Some(m) = mode {
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, m);
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
-
-    {
-        let mut f = opts.open(&tmp)?;
-        f.write_all(contents.as_bytes())?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
-
 // ------------------------------------------------------------------------------ prefs
 
 /// Whether interactive prompting is allowed.
@@ -634,7 +600,7 @@ impl Config {
         let (table, _) = save::merged(&self.loaded, &self.table, on_disk);
         let text = toml::to_string_pretty(&table)
             .map_err(|e| local_failure("cannot serialize config", e))?;
-        write_atomic(&self.path, &text, None)?;
+        save::write_atomic(&self.path, &text, None)?;
         self.loaded = self.table.clone();
         Ok(())
     }

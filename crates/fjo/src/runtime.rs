@@ -48,7 +48,9 @@ use forgejo_core::context::{
     GitCli, GitCtx, RepoContext, RepoSource, ResolveOptions, resolve_repo,
 };
 use forgejo_core::dry_run::DryRunGit;
-use forgejo_core::error::{Error, ErrorKind, Result, SharedName, TokenSource, render, usage};
+use forgejo_core::error::{
+    Error, ErrorKind, NotSaved, Result, SharedName, TokenSource, render, usage,
+};
 use forgejo_core::http::{
     Auth, Client, ClientBuilder, Connection, ConnectionSpec, ConnectionWarning,
     Credentials as HttpCredentials, InsecureSource, RetryPolicy, TlsPolicy, WaitNotice,
@@ -182,7 +184,10 @@ impl Runtime {
                                 match oauth_refresh::refresh_blocking(
                                     &stored, &mut hosts, &host, l, &mut creds, url, &conn,
                                 ) {
-                                    Ok(fresh) => Some(fresh),
+                                    Ok((fresh, unsaved)) => {
+                                        warnings.extend(unsaved);
+                                        Some(fresh)
+                                    }
                                     // Not fatal. The command proceeds with whatever life the
                                     // old token has left, and if it has none the server's own
                                     // 401 arrives with full request context — a better message
@@ -1126,7 +1131,7 @@ pub fn read_token(
 
 /// Write down which credential store answered, so that the next invocation does not pay for a
 /// D-Bus round trip that will not work. Failing to is a warning, not worth failing the command
-/// over.
+/// over; for a file somebody else keeps it is not even that, or every command would say so.
 ///
 /// A dry run writes nothing, this included. (Renewing an OAuth token does save `hosts.toml` in
 /// one, through [`crate::oauth_refresh`]: the old refresh token is spent by then.)
@@ -1134,8 +1139,17 @@ pub fn remember_store(hosts: &mut Hosts) {
     if crate::session::dry_run().is_some() {
         return;
     }
-    if let Err(e) = hosts.save_in_passing() {
-        exit::warn(&e, exit::color());
+    if hosts.save_failed() {
+        return;
+    }
+    match hosts.save_in_passing() {
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ConfigNotSaved { why: NotSaved::Managed { .. }, .. }
+            ) => {}
+        Err(e) => exit::warn(&e, exit::color()),
+        Ok(()) => {}
     }
 }
 

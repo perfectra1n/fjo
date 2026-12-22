@@ -1183,7 +1183,7 @@ mod tests {
                  active_login = \"me\"\ncredential_store = \"keyring\"\n\n[[hosts.logins]]\n\
                  user = \"me\"\n"
             );
-            crate::config::write_atomic(&path, &text, Some(0o600)).unwrap();
+            crate::config::save::write_atomic(&path, &text, Some(0o600)).unwrap();
             let mut hosts = Hosts::load_at(&path).unwrap();
             let env = MapEnv::new();
             let key = hosts.resolve_host(Some(typed), &env).expect(typed);
