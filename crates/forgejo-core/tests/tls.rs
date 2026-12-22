@@ -169,11 +169,15 @@ fn connection(settings: &InstanceSettings, timeout: HttpTimeout) -> Connection {
 }
 
 async fn version(port: u16, conn: Connection) -> forgejo_core::Result<serde_json::Value> {
+    ask(port, conn, "/version").await
+}
+
+async fn ask(port: u16, conn: Connection, at: &str) -> forgejo_core::Result<serde_json::Value> {
     let client = Client::builder(&format!("https://localhost:{port}"), Auth::None)
         .connection(conn)
         .retry(forgejo_core::http::RetryPolicy::none())
         .build()?;
-    client.value(Request::get("/version")).await
+    client.value(Request::get(at)).await
 }
 
 #[tokio::test]
@@ -253,8 +257,9 @@ async fn read_timeout_cuts_a_stalled_response_but_not_a_slow_steady_one() {
     assert_eq!(v["version"], "1.0");
 
     let (port, _) = serve(ClientCert::NotAsked, Answer::Stall).await;
-    let e = version(port, connection(&trusted, timeout)).await.expect_err("stalled");
-    let ErrorKind::Timeout { after, phase, stalled, .. } = e.kind() else { panic!("{e:?}") };
+    let e = ask(port, connection(&trusted, timeout), "/a file").await.expect_err("stalled");
+    let ErrorKind::Timeout { host, after, phase, stalled } = e.kind() else { panic!("{e:?}") };
+    assert_eq!(*host, format!("localhost:{port}"), "whatever the path is");
     assert_eq!((*after, *phase, *stalled), (Duration::from_secs(2), Phase::Body, true));
 }
 

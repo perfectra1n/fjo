@@ -116,8 +116,8 @@ pub const SENSITIVE_BODY_WORDS: &[&str] = &[
 pub const SENSITIVE_BODY_SEGMENTS: &[&str] = &["otp", "totp"];
 
 /// Keys that are a secret only as they stand: an OAuth authorization `code`, where a
-/// `status_code` is nothing of the kind.
-pub const SENSITIVE_BODY_KEYS: &[&str] = &["code"];
+/// `status_code` is nothing of the kind, and `sha1`, Forgejo's name for a token's value.
+pub const SENSITIVE_BODY_KEYS: &[&str] = &["code", "sha1"];
 
 /// Last segments that make a key say something *about* a secret: `token_scope`, `token_type`.
 const ABOUT_A_SECRET: &[&str] = &["scope", "scopes", "type"];
@@ -152,8 +152,7 @@ pub fn is_sensitive_body_key(key: &str, value: Option<&str>) -> bool {
 }
 
 /// `text` with the value of every JSON field named for a secret masked, for an answer that is
-/// quoted in an error: [`is_sensitive_body_key`], and `sha1`, which is where Forgejo answers a
-/// token.
+/// quoted in an error: [`is_sensitive_body_key`], but for `code`, which an answer has for a number.
 ///
 /// Read off the text, since the answers that are quoted are the ones that do not parse. A value
 /// runs to its closing quote, or to the end of the text where that is missing; one that is no
@@ -177,8 +176,7 @@ pub fn secrets_in_json(text: &str) -> Cow<'_, str> {
             Some(_) => text[start..].find([',', '}', ']']).map_or(text.len(), |i| start + i),
         };
         let bare = text[start..end].trim().trim_matches('"');
-        let secret = key.eq_ignore_ascii_case("sha1")
-            || (!key.eq_ignore_ascii_case("code") && is_sensitive_body_key(key, Some(bare)));
+        let secret = !key.eq_ignore_ascii_case("code") && is_sensitive_body_key(key, Some(bare));
         if !secret || bare.is_empty() || bare == "null" {
             continue;
         }
@@ -1664,6 +1662,7 @@ mod tests {
         assert_eq!(json, serde_json::json!({"max_tokens": 4096, "code": MASK}));
         for (key, value) in [
             ("code", "LEAK"),
+            ("sha1", "LEAK"),
             ("Code", "LEAK"),
             // Not a setting's value, whatever the key starts with.
             ("enable_password", "LEAK"),
@@ -1898,6 +1897,7 @@ mod tests {
             "pass%77ord",
             "PASSWORD",
             "code",
+            "sha1",
         ] {
             assert_eq!(
                 url(&format!("o/r?a=1&{name}=LEAK&b=2")),
