@@ -210,6 +210,7 @@ fn move_branch(git: &dyn GitCtx, remote: &str, branch: &BranchName, force: bool)
     if !force {
         return Err(diverged(branch, &target, &["rebase", &target]));
     }
+    tree_moves::refuse_amid(git, None)?;
     // Refusing to throw away *uncommitted* work even under `-f`: the flag is about the branch's
     // history, and nobody types `-f` meaning "and also delete the file I am editing".
     let dirty = git.porcelain_status()?;

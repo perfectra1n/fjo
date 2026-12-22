@@ -124,6 +124,18 @@ pub fn fast_forward_to(git: &dyn GitCtx, branch: &str, target: &str) -> Result<F
     Err(failure())
 }
 
+/// Refuse to move this work tree while git is in the middle of something in it. `instead` is what
+/// can be done meanwhile, if anything.
+pub fn refuse_amid(git: &dyn GitCtx, instead: Option<&str>) -> Result<()> {
+    let Some(operation) = git.operation()? else { return Ok(()) };
+    let or = instead.map_or_else(String::new, |instead| format!(", or {instead}"));
+    Err(super::usage(format!(
+        "a {} is in progress here, and a checkout would disturb it; finish it first ({}){or}",
+        operation.command(),
+        operation.ways_out()
+    )))
+}
+
 /// `moved`, with git's refusal to overwrite untracked or ignored files (fjo's checkouts and
 /// fast-forwards run with `--no-overwrite-ignore`) as a usage error that names them and says
 /// what to do. `what` is git's word for the move: `checkout`, `fast-forward`. Any other
@@ -291,6 +303,70 @@ mod tests {
         at(&["config", "branch.main.mergeOptions", "--squash --no-ff --autostash"]);
         assert_eq!(fast_forward_to(&git, "main", &tip).unwrap(), Forwarded::Done);
         assert_eq!(at(&["rev-parse", "main"]), tip);
+    }
+
+    /// A repository with `main` (one commit), and `other`, which has a commit more.
+    fn two_branches() -> (tempfile::TempDir, forgejo_core::context::git::GitCli) {
+        use crate::cmd::support::testing::git_in;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |args: &[&str]| git_in(dir.path(), args);
+        std::fs::write(dir.path().join("a"), "1\n").unwrap();
+        at(&["init", "-q", "-b", "main"]);
+        at(&["add", "."]);
+        at(&["commit", "-qm", "one"]);
+        at(&["checkout", "-q", "-b", "other"]);
+        std::fs::write(dir.path().join("a"), "2\n").unwrap();
+        at(&["commit", "-qam", "two"]);
+        at(&["checkout", "-q", "main"]);
+        let git = forgejo_core::context::git::GitCli::in_dir(dir.path());
+        (dir, git)
+    }
+
+    /// Bug this prevents: a checkout in the middle of a merge, rebase, cherry-pick, revert or
+    /// bisect. git lets most of them through, and the commit that ends the operation then lands on
+    /// the pull request's branch.
+    #[test]
+    fn a_checkout_waits_for_what_git_is_in_the_middle_of() {
+        use crate::cmd::support::testing::git_in;
+        let (dir, git) = two_branches();
+        let at = |args: &[&str]| git_in(dir.path(), args);
+        refuse_amid(&git, None).expect("nothing in progress");
+
+        let ongoing: [(&[&str], &str, &[&str]); 5] = [
+            (&["merge", "--no-ff", "--no-commit", "other"], "merge", &["merge", "--abort"]),
+            (&["cherry-pick", "-n", "other"], "", &["reset", "-q", "--hard"]),
+            (&["bisect", "start"], "bisect", &["bisect", "reset"]),
+            (
+                &["-c", "sequence.editor=sed -i 1ibreak", "rebase", "-q", "-i", "main", "other"],
+                "rebase",
+                &["rebase", "--abort"],
+            ),
+            (&["checkout", "-q", "main"], "", &["status"]),
+        ];
+        for (begin, named, end) in ongoing {
+            at(begin);
+            let answer = refuse_amid(&git, Some("go elsewhere"));
+            if named.is_empty() {
+                answer.expect("no operation that a checkout disturbs");
+            } else {
+                let said = answer.expect_err(named).to_string();
+                assert!(said.contains(&format!("a {named} is in progress here")), "{said}");
+                assert!(said.contains("--abort") || said.contains("bisect reset"), "{said}");
+                assert!(said.ends_with(", or go elsewhere"), "{said}");
+            }
+            at(end);
+        }
+
+        // One pick, or one revert, that stopped at a conflict.
+        std::fs::write(dir.path().join("a"), "3\n").unwrap();
+        at(&["checkout", "-q", "main"]);
+        at(&["commit", "-qam", "three"]);
+        for (verb, what) in [("cherry-pick", "other"), ("revert", "other")] {
+            assert!(!git.try_run(&[verb, what]).unwrap().ok, "a conflict");
+            let said = refuse_amid(&git, None).expect_err(verb).to_string();
+            assert!(said.contains(&format!("a {verb} is in progress here")), "{said}");
+            at(&[verb, "--abort"]);
+        }
     }
 
     /// Files git would remove are said as removed, not as overwritten.

@@ -117,6 +117,14 @@ pub fn prune(git: &dyn GitCtx, found: &Found, remote: Option<&str>, by: Match) -
                  elsewhere, `{delete}` deletes it"
             ));
         };
+        if let Ok(Some(operation)) = git.operation() {
+            return kept(format!(
+                "you are on it, with a {} in progress ({}); once you are elsewhere, `{delete}` \
+                 deletes it",
+                operation.command(),
+                operation.ways_out()
+            ));
+        }
         if let Err(e) = git.checkout(&Checkout::Branch(onto)) {
             if forgejo_core::dry_run::withheld(&e) {
                 return Err(e);

@@ -527,6 +527,36 @@ pub trait GitCtx {
         Ok(dir.ok && Path::new(dir.stdout.trim_end()).join("sequencer").is_dir())
     }
 
+    /// What git is in the middle of in this work tree, by the files it keeps about it.
+    fn operation(&self) -> Result<Option<Operation>> {
+        let dir = self.try_run(&["rev-parse", "--absolute-git-dir"])?;
+        if !dir.ok {
+            return Ok(None);
+        }
+        let dir = Path::new(dir.stdout.trim_end_matches(['\n', '\r']));
+        let has = |name: &str| dir.join(name).exists();
+        // Between two commits of a sequence there is only its list, `pick` or `revert` on each line.
+        let next = || std::fs::read_to_string(dir.join("sequencer/todo")).unwrap_or_default();
+        Ok(if has("rebase-apply/applying") {
+            Some(Operation::Am)
+        } else if has("rebase-merge") || has("rebase-apply") {
+            Some(Operation::Rebase)
+        } else if has("MERGE_HEAD") {
+            Some(Operation::Merge)
+        } else if has("CHERRY_PICK_HEAD") {
+            Some(Operation::CherryPick)
+        } else if has("REVERT_HEAD") {
+            Some(Operation::Revert)
+        } else if has("sequencer") {
+            let reverts = next().trim_start().starts_with("revert");
+            Some(if reverts { Operation::Revert } else { Operation::CherryPick })
+        } else if has("BISECT_LOG") {
+            Some(Operation::Bisect)
+        } else {
+            None
+        })
+    }
+
     /// `git worktree add <path> <branch>`: on the branch itself.
     fn worktree_add(&self, path: &Path, branch: &BranchName) -> Result<()> {
         let argv = ["worktree".into(), "add".into(), path_argument(path), branch.as_str().into()];
@@ -567,6 +597,42 @@ pub trait GitCtx {
             return Err(failed(argv, &out, self.unverified()));
         }
         Ok(out)
+    }
+}
+
+/// Something git was asked for that is not over: it is stopped, or waits for the next step.
+///
+/// A checkout meanwhile ends a merge, a pick or a revert without a word, and takes the commit a
+/// rebase or a bisect is at from under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    Rebase,
+    Am,
+    Merge,
+    CherryPick,
+    Revert,
+    Bisect,
+}
+
+impl Operation {
+    /// The git command it is of.
+    pub fn command(self) -> &'static str {
+        match self {
+            Self::Rebase => "rebase",
+            Self::Am => "am",
+            Self::Merge => "merge",
+            Self::CherryPick => "cherry-pick",
+            Self::Revert => "revert",
+            Self::Bisect => "bisect",
+        }
+    }
+
+    /// The commands that end it, as `one` or `the other`.
+    pub fn ways_out(self) -> String {
+        match self {
+            Self::Bisect => "`git bisect reset`".to_owned(),
+            _ => format!("`git {0} --continue` or `git {0} --abort`", self.command()),
+        }
     }
 }
 

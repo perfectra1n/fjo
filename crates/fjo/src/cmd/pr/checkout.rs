@@ -101,6 +101,10 @@ fn checkout(
     // What a refusal advises running again, reaching this pull request from anywhere.
     let again = retry(args, index, &support::Reach::of(globals), slug).to_string();
 
+    if args.worktree.is_none() {
+        let worktree = format!("check out #{index} into a new worktree with `--worktree PATH`");
+        tree_moves::refuse_amid(git, Some(&worktree))?;
+    }
     if args.detach {
         // No local ref at all: fetch the pull request's head and detach onto its commit, named by
         // id rather than through `FETCH_HEAD`, which a dry run's fetch does not write. `--detach`
