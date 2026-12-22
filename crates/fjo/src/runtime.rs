@@ -48,9 +48,7 @@ use forgejo_core::context::{
     GitCli, GitCtx, RepoContext, RepoSource, ResolveOptions, resolve_repo,
 };
 use forgejo_core::dry_run::DryRunGit;
-use forgejo_core::error::{
-    Error, ErrorKind, NotSaved, Result, SharedName, TokenSource, render, usage,
-};
+use forgejo_core::error::{Error, ErrorKind, NotSaved, Result, Tie, TokenSource, render, usage};
 use forgejo_core::http::{
     Auth, Client, ClientBuilder, Connection, ConnectionSpec, ConnectionWarning,
     Credentials as HttpCredentials, InsecureSource, RetryPolicy, TlsPolicy, WaitNotice,
@@ -111,7 +109,7 @@ pub struct Runtime {
     named_by_url: Cell<bool>,
     /// Several saved hosts that the checkout is on for all fjo can tell, and none of which was
     /// named: [`Runtime::host`] is then no answer to where a repository is.
-    tied: Option<SharedName>,
+    tied: Option<Tie>,
 }
 
 /// The host a repository on the command line is on, once that is certain. Only
@@ -626,7 +624,7 @@ impl Runtime {
 pub struct Located {
     pub api_base: Option<String>,
     pub repo: Option<RepoSlug>,
-    tied: Option<SharedName>,
+    tied: Option<Tie>,
 }
 
 impl Located {
@@ -787,11 +785,7 @@ pub fn locate(
         Err(e) if repo_names_host(globals, env) => Err(e),
         // `-R` was typed, so this is about a repository, whichever command it is and however it
         // reads the flag.
-        Err(e)
-            if globals.repo.is_some() && matches!(*e.kind, ErrorKind::RemoteOnSeveralHosts(_)) =>
-        {
-            Err(e)
-        }
+        Err(e) if globals.repo.is_some() && e.kind().tie().is_some() => Err(e),
         // No repository here: not a work tree, a remote on a host `hosts.toml` does not know, or
         // two equally plausible remotes. None of those is fatal — `fjo api user` and `fjo repo
         // list` need no repository at all — so `hosts.toml` still answers the host question.
@@ -803,10 +797,15 @@ pub fn locate(
         // Of several hosts the checkout may be on, `hosts.toml` picks one for a command about no
         // repository. That it was a pick is kept, for one that names a repository after all.
         Err(e) => {
-            let tied = match *e.kind {
-                ErrorKind::RemoteOnSeveralHosts(tied) => Some(tied),
-                _ => None,
-            };
+            let tied = e.kind().tie();
+            // Remotes on one instance: which is the repository is open, and where it is, is not.
+            if tied.is_none()
+                && job.is_none()
+                && matches!(e.kind(), ErrorKind::AmbiguousRemote { .. })
+                && let Some(host) = forgejo_core::context::host_from_remotes(hosts, git)?
+            {
+                return Ok((Chosen::new(host, HostFrom::Checkout, hosts, env), None));
+            }
             match resolve_host(globals.host.as_deref(), hosts, env) {
                 Ok(chosen) => Ok((Chosen { tied, ..chosen }, None)),
                 // They are set up; what is missing is which.
@@ -821,11 +820,8 @@ pub fn locate(
 }
 
 /// An error when `tied` says that the checkout is on one of several hosts.
-fn settled(tied: Option<&SharedName>) -> Result<()> {
-    match tied {
-        Some(tied) => Err(Error::new(ErrorKind::RemoteOnSeveralHosts(tied.clone()))),
-        None => Ok(()),
-    }
+fn settled(tied: Option<&Tie>) -> Result<()> {
+    tied.map_or(Ok(()), |tied| Err(tied.error()))
 }
 
 /// The repository this invocation is about, for [`locate`], [`Located`] and [`Runtime::repo`]
@@ -847,7 +843,8 @@ fn unless_unsaid<T>(found: Result<T>, globals: &GlobalOpts, env: &dyn Env) -> Re
     match found {
         Ok(repo) => Ok(Some(repo)),
         Err(e) => match e.kind() {
-            ErrorKind::Usage(_) | ErrorKind::RemoteOnSeveralHosts(_) => Err(e),
+            ErrorKind::Usage(_) => Err(e),
+            kind if kind.tie().is_some() => Err(e),
             _ if matches!(named_repo(globals, env), Ok(None)) => Ok(None),
             _ => Err(e),
         },
@@ -938,7 +935,7 @@ pub struct Chosen {
     /// instance whatever the user named.
     pub env_secrets_for: EnvSecrets,
     /// Set when `host` is only the active one, in a checkout that is on one of several.
-    pub tied: Option<SharedName>,
+    pub tied: Option<Tie>,
 }
 
 impl Chosen {
@@ -1890,6 +1887,29 @@ mod tests {
         // And neither does a token outside a job.
         let laptop = job.with("FORGEJO_ACTIONS", "false");
         assert_eq!(find(&plain, &nowhere, &laptop).unwrap(), "active.example");
+    }
+
+    /// Bug this prevents: a repository given as an argument looked up on the active host, in a
+    /// checkout whose remotes are all on another, because no one of them ranks above the rest.
+    #[test]
+    fn remotes_of_one_rank_on_one_host_say_the_host() {
+        use forgejo_core::config::MapEnv;
+        use forgejo_core::context::git::FakeGit;
+        let mut hosts = Hosts::empty_at(Path::new("/nonexistent/hosts.toml"));
+        hosts.add_host("https://code.example").unwrap();
+        let active = hosts.add_host("https://active.example").unwrap().name.clone();
+        hosts.set_active(&active).unwrap();
+        for (second, host, tied) in
+            [("code.example", "code.example", false), ("active.example", "active.example", true)]
+        {
+            let git = FakeGit::repo()
+                .with_remote("aa", "https://code.example/me/proj.git")
+                .with_remote("bb", &format!("https://{second}/them/proj.git"));
+            let found = locate(&GlobalOpts::default(), &mut hosts, &git, &MapEnv::new());
+            let (chosen, ctx) = found.unwrap();
+            assert_eq!((chosen.host.as_str(), chosen.tied.is_some()), (host, tied));
+            assert!(ctx.is_none(), "which of the two repositories is still open");
+        }
     }
 
     /// Bug this prevents: `-R unknown.example/o/r` quietly going to the active host instead.

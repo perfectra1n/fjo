@@ -1,0 +1,13 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "snap(ErrorKind::AmbiguousRemote { candidates: on_one.into() },\nRequestCtx::default())"
+---
+error: multiple Git remotes match; select a repository
+
+  remotes: me → git.example.org/me/fjo
+           them → git.example.org/them/fjo
+
+what to do:
+  choose which remote repository to use.
+  1. fjo repo set-default  (save the choice in Git config)
+  2. run it again with -R OWNER/NAME  (choose for one command)

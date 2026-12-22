@@ -415,8 +415,7 @@ impl CheckSubject {
     }
 }
 
-/// What [`ErrorKind::RemoteOnSeveralHosts`] is about. Kept by a command that went on without a
-/// repository, for when it turns out to need the host after all.
+/// What [`ErrorKind::RemoteOnSeveralHosts`] is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedName {
     pub remote: String,
@@ -428,6 +427,26 @@ pub struct SharedName {
     pub aliased: bool,
     /// The commands any one of which tells them apart.
     pub settle: Vec<render::Command>,
+}
+
+/// Several saved hosts, each of which may be the one a checkout is on. Kept by a command that went
+/// on without a repository, for when it turns out to need the host after all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tie {
+    /// One remote, on a name they share.
+    Name(SharedName),
+    /// Remotes that rank the same, each on its own.
+    Remotes(Vec<RemoteCandidate>),
+}
+
+impl Tie {
+    /// The error it was, for the command that has to know.
+    pub fn error(&self) -> Error {
+        Error::new(match self {
+            Self::Name(shared) => ErrorKind::RemoteOnSeveralHosts(shared.clone()),
+            Self::Remotes(all) => ErrorKind::AmbiguousRemote { candidates: all.clone() },
+        })
+    }
 }
 
 /// When a [`ErrorKind::TargetsFailed`] failed: before anything was changed, or after.
@@ -1825,7 +1844,7 @@ pub enum ErrorKind {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteCandidate {
     pub remote: String,
     pub host: String,
@@ -1833,6 +1852,18 @@ pub struct RemoteCandidate {
 }
 
 impl ErrorKind {
+    /// The hosts this error leaves open: which one a repository is on is then not known.
+    pub fn tie(&self) -> Option<Tie> {
+        match self {
+            Self::RemoteOnSeveralHosts(shared) => Some(Tie::Name(shared.clone())),
+            Self::AmbiguousRemote { candidates } => {
+                let several = candidates.windows(2).any(|two| two[0].host != two[1].host);
+                several.then(|| Tie::Remotes(candidates.clone()))
+            }
+            _ => None,
+        }
+    }
+
     /// Exit codes follow `gh` where `gh` has a convention, so wrapper scripts written
     /// against `gh` keep working: 0 success, 1 generic, 2 usage, 4 auth. Beyond that:
     /// 3 update available, 5 not found, 6 network, 7 server, 8 rate limited, 130 interrupted.

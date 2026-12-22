@@ -2888,11 +2888,27 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 let text = format!("{remote} → {host}/{slug}");
                 a = if i == 0 { a.fact("remotes", text) } else { a.cont(text) };
             }
-            a.todo(Line::text(
-                "choose which remote repository to use.",
-            ))
-            .todo(Line::step(1, "fjo repo set-default").and_text("  (save the choice in Git config)"))
-            .todo(again_with(2, "-R OWNER/NAME").and_text("  (choose for one command)"))
+            let a = a.todo(Line::text("choose which remote repository to use."));
+            match candidates.first() {
+                // A repository without its host is looked up on the checkout's, which is the
+                // question, and `repo set-default` offers what is on one host.
+                Some(first) if kind.tie().is_some() => {
+                    let once = format!("--host {}", crate::dry_run::shell_word(&first.host));
+                    let save = candidates.iter().enumerate().map(|(i, c)| {
+                        let save = Command::new("repo set-default").operand(&c.slug);
+                        Line::step(i + 2, save.with_host(&c.host))
+                    });
+                    a.todo(again_with(1, &once).and_text("  (for one command)"))
+                        .todo(Line::text("or save the choice in Git config, with one of these:"))
+                        .todos(save)
+                }
+                _ => a
+                    .todo(
+                        Line::step(1, "fjo repo set-default")
+                            .and_text("  (save the choice in Git config)"),
+                    )
+                    .todo(again_with(2, "-R OWNER/NAME").and_text("  (choose for one command)")),
+            }
         }
 
         RemoteOnSeveralHosts(SharedName { remote, name, hosts, aliased, settle }) => {
@@ -7239,6 +7255,16 @@ mod tests {
             },
             RequestCtx::default()
         ));
+        // On one host, `-R OWNER/NAME` is enough.
+        let on_one = ["me/fjo", "them/fjo"].map(|slug| RemoteCandidate {
+            remote: slug.split('/').next().unwrap().into(),
+            host: "git.example.org".into(),
+            slug: slug.into(),
+        });
+        insta::assert_snapshot!(
+            "ambiguous_remote_on_one_host",
+            snap(ErrorKind::AmbiguousRemote { candidates: on_one.into() }, RequestCtx::default())
+        );
     }
 
     #[test]
