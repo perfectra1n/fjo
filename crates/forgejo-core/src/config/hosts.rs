@@ -1185,7 +1185,7 @@ impl Hosts {
         }
         match host.logins.as_slice() {
             [only] => Ok(only.user.clone()),
-            _ => Err(Error::new(ErrorKind::NotAuthenticated { host: key.to_string() })),
+            _ => Err(self.not_logged_in(key)),
         }
     }
 
@@ -1450,6 +1450,14 @@ impl Hosts {
             Some(h) => Ok(h.name.clone()),
             None => HostKey::parse(input),
         }
+    }
+
+    /// [`ErrorKind::NotAuthenticated`] for `key`, for a failure found before any request, whose
+    /// link to where a token is made is then to this host.
+    pub fn not_logged_in(&self, key: &HostKey) -> Error {
+        let mut e = Error::new(ErrorKind::NotAuthenticated { host: key.to_string() });
+        e.ctx.web_root = self.get(key).map(|h| crate::http::redact::without_credentials(&h.url));
+        e
     }
 
     fn unknown_host(&self, given: &str) -> Error {
@@ -1822,6 +1830,22 @@ mod tests {
                 Some(ErrorKind::CredFilePermissions { mode: 0o644, .. })
             ));
         }
+    }
+
+    /// Bug this prevents: `https://your-instance/user/settings/applications` printed for a host
+    /// whose address is in `hosts.toml`.
+    #[test]
+    fn a_missing_login_links_to_the_hosts_own_token_page() {
+        let mut h = Hosts::empty_at(Path::new("/nonexistent/hosts.toml"));
+        let key = h.add_host("http://git.example.org:3000/f").unwrap().name.clone();
+        let said = crate::error::render::render(
+            &h.resolve_login(&key, None).unwrap_err(),
+            crate::error::render::Color::Never,
+        );
+        assert!(
+            said.contains("http://git.example.org:3000/f/user/settings/applications"),
+            "{said}"
+        );
     }
 
     #[test]

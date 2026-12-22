@@ -411,12 +411,7 @@ fn plan_host(setup: &mut Setup, key: &HostKey, which: &Which<'_>, tls: TlsPolicy
 
         let (source, kind, expires_at, check) = match token {
             Err(e) => (None, None, None, Err(e)),
-            Ok(None) => (
-                None,
-                None,
-                None,
-                Err(Error::new(ErrorKind::NotAuthenticated { host: key.to_string() })),
-            ),
+            Ok(None) => (None, None, None, Err(setup.hosts.not_logged_in(key))),
             Ok(Some(t)) => {
                 let source = t.source().clone();
                 // The credential is read here and never outlives this expression: what crosses
@@ -464,7 +459,7 @@ fn plan_host(setup: &mut Setup, key: &HostKey, which: &Which<'_>, tls: TlsPolicy
             kind: None,
             expires_at: None,
             web: None,
-            check: Err(Error::new(ErrorKind::NotAuthenticated { host: key.to_string() })),
+            check: Err(setup.hosts.not_logged_in(key)),
         });
     }
     rows
