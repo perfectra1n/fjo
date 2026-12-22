@@ -752,6 +752,8 @@ mod tests {
         assert!(check_expansion("prs", "pr list", &empty).is_ok());
         let e = check_expansion("prs", "prr list", &empty).unwrap_err();
         assert!(e.to_string().contains("not a real fjo command"), "{e}");
+        let e = check_expansion("prs", "a;b list", &empty).unwrap_err();
+        assert!(e.to_string().contains("`fjo raw search 'a;b'`"), "{e}");
         let e = check_expansion("prs", "--json number", &empty).unwrap_err();
         assert!(e.to_string().contains("starts with the flag"), "{e}");
         // ...but chaining onto another alias is fine.

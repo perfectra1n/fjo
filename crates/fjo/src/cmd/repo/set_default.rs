@@ -197,7 +197,7 @@ pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) ->
         rt.term(),
         &format!(
             "{slug} saved for remote {}.\n\
-             The repository name is stored explicitly because the remote URL could not be resolved.",
+             The repository name is stored explicitly because no remote's URL gives it.",
             fallback.remote
         ),
     );

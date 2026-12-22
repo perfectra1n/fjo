@@ -354,6 +354,7 @@ fn a_rename_is_answered_in_the_form_the_repository_was_named_in() {
         let forgejo_core::ErrorKind::WebRefused { answer, .. } = e.kind() else { panic!("{e}") };
         let forgejo_core::error::WebAnswer::Moved { by_url, .. } = answer else { panic!("{e}") };
         assert_eq!(*by_url, url, "{argv:?}");
+        assert_eq!(e.ctx.web_root.as_deref(), Some("https://forge.test"), "what its links are to");
     }
 }
 
