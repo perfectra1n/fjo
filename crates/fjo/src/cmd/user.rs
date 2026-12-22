@@ -35,8 +35,8 @@ mod keys;
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
 use forgejo_core::error::render::Command;
-use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_core::http::{Auth, Credentials, RetryPolicy};
+use forgejo_core::error::{Error, ErrorKind, Resource, Result};
+use forgejo_core::http::{Auth, Credentials, RetryPolicy, redact};
 use forgejo_core::types::RepoSlug;
 use forgejo_model::{
     AccessToken, CreateAccessTokenOption, CreateGpgKeyOption, CreateKeyOption, GpgKey, PublicKey,
@@ -756,9 +756,14 @@ async fn token_id(api: &Api, username: &str, typed: &str) -> Result<String> {
     let found: Vec<&AccessToken> = tokens.iter().filter(is).collect();
     match found[..] {
         [token] => Ok(token.id.to_string()),
-        [] => Err(support::usage(format!(
-            "{username} has no token called {typed}, and none with that id"
-        ))),
+        [] => Err(Error::new(ErrorKind::ResourceNotFound {
+            kind: Resource::Token,
+            id: redact::name(typed).into_owned(),
+            slug: None,
+            org: None,
+            server_message: None,
+        })
+        .with_hint(format!("{username} has no token called that, and none with that id"))),
         [one, other, ..] => Err(support::usage(format!(
             "{typed} is more than one token of {username}: {} (id {}) and {} (id {}); name one by \
              an id or a name that only it has",
@@ -978,15 +983,17 @@ mod tests {
             {"id":9,"name":"0x10"},{"id":2024,"name":"other"},{"id":30,"name":"2fa"}]"#;
         let route = "/api/v1/users/ada/tokens";
         for (typed, deleted) in [
-            ("ci", Some("ci")),
-            ("0x10", Some("9")),
-            ("2fa", Some("30")),
-            ("9", Some("9")),
+            ("ci", Ok("ci")),
+            ("0x10", Ok("9")),
+            ("2fa", Ok("30")),
+            ("9", Ok("9")),
             // Either could be meant.
-            ("2024", None),
-            ("16", None),
+            ("2024", Err(2)),
+            ("16", Err(2)),
             // Forgejo would delete 9.
-            ("0b1001", None),
+            ("0b1001", Err(5)),
+            // As for a name no token has, which Forgejo is asked about.
+            ("999", Err(5)),
         ] {
             let fake = t::on(t::transport(), "GET", route, t::one_page(tokens));
             let fake = Arc::new(fake.fallback(Canned::new(204)));
@@ -996,12 +1003,12 @@ mod tests {
             let sent: Vec<String> =
                 t::requests(&fake).into_iter().filter(|r| r.starts_with("DELETE")).collect();
             match deleted {
-                Some(id) => {
+                Ok(id) => {
                     done.expect(typed);
                     assert_eq!(sent, [format!("DELETE {route}/{id}")]);
                 }
-                None => {
-                    assert_eq!(done.expect_err(typed).exit_code(), 2);
+                Err(code) => {
+                    assert_eq!(done.expect_err(typed).exit_code(), code, "{typed}");
                     assert!(sent.is_empty(), "{sent:?}");
                 }
             }
@@ -1088,7 +1095,7 @@ mod tests {
         })));
         // A missing user, or a rate limit, is not something a password fixes.
         assert!(!needs_basic_auth(&Error::new(ErrorKind::ResourceNotFound {
-            kind: forgejo_core::error::Resource::Token,
+            kind: Resource::Token,
             id: "ci".to_owned(),
             slug: None,
             org: None,
