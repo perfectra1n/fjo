@@ -559,7 +559,12 @@ pub fn expand_with(argv: &[OsString], shadowed: impl FnOnce(Error)) -> Result<Ve
     let Some(at) = command_word_index(argv) else { return Ok(argv.to_vec()) };
     let Some(word) = argv[at].to_str() else { return Ok(argv.to_vec()) };
 
-    let config = Config::load(common::env())?;
+    let config = match Config::load(common::env()) {
+        Ok(config) => config,
+        // It needs no alias, and may be what repairs the file, or says what is wrong with it.
+        Err(_) if is_command(word) => return Ok(argv.to_vec()),
+        Err(e) => return Err(e),
+    };
     let user = config.aliases();
     let aliases = with_builtins(user.clone());
     if !aliases.contains_key(word) {

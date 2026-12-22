@@ -1437,6 +1437,7 @@ dependencies = [
  "jiff",
  "keyring",
  "reqwest",
+ "rustix",
  "secrecy",
  "secret-service",
  "security-framework",

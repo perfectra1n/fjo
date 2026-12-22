@@ -85,9 +85,8 @@ impl WebCredential {
 
     /// Parse a stored value, or `None` when it is not one of these.
     ///
-    /// `None` rather than an error, so that a slot holding something unexpected — an API token
-    /// written there by hand, a document from a future version — is treated as "no session" and
-    /// resolved by logging in, rather than failing the command with a parse error.
+    /// `None` for something unexpected too: an API token written there by hand, a document from a
+    /// future version. Whoever needs the session says so; logging in resolves it.
     pub fn parse(raw: &str) -> Option<Self> {
         let doc: Self = serde_json::from_str(raw).ok()?;
         (doc.v == VERSION && doc.kind == KIND).then_some(doc)

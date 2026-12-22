@@ -168,20 +168,28 @@ pub enum Unsaveable {
 pub(super) fn refusal(path: &Path) -> Option<Unsaveable> {
     let place = Place::of(path).ok()?;
     let read_only = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.permissions().readonly());
+    // Whether this process may, not whether anybody may: a directory can be somebody else's, or on
+    // a file system that is mounted read-only. Windows says nothing of the kind about one.
+    #[cfg(unix)]
+    let closed = |dir: &Path| {
+        use rustix::fs::Access;
+        let may = rustix::fs::access(dir, Access::WRITE_OK | Access::EXEC_OK);
+        may.is_err_and(|e| e != rustix::io::Errno::NOENT)
+    };
+    #[cfg(not(unix))]
+    let closed = |_: &Path| false;
     if place.is_link() {
         // Opening to write changes nothing, and is refused for a file that is somebody else's.
         let refused = File::options().write(true).open(&place.file).is_err_and(|e| {
             use std::io::ErrorKind as Io;
             matches!(e.kind(), Io::PermissionDenied | Io::ReadOnlyFilesystem)
         });
-        if refused || read_only(&place.file) || read_only(place.dir()) {
+        if refused || read_only(&place.file) || closed(place.dir()) {
             return Some(Unsaveable::Managed { target: place.file });
         }
         return None;
     }
-    // Windows has no such thing: `readonly` on a directory there says nothing about its files.
-    (cfg!(unix) && read_only(place.dir()))
-        .then(|| Unsaveable::Directory { dir: place.dir().to_owned() })
+    closed(place.dir()).then(|| Unsaveable::Directory { dir: place.dir().to_owned() })
 }
 
 /// A file's lock, until dropped; `None` where there can be none.
@@ -359,6 +367,21 @@ fn entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a directory of somebody else's taken for writable, because it is to them.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_of_somebody_elses_takes_no_save() {
+        use rustix::fs::{Access, access};
+        if access("/", Access::WRITE_OK).is_ok() {
+            return; // Root may write anywhere.
+        }
+        let refused = refusal(Path::new("/hosts.toml"));
+        assert!(matches!(&refused, Some(Unsaveable::Directory { dir }) if dir == Path::new("/")));
+        // One that is not there yet is made by the first save.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(refusal(&dir.path().join("new/hosts.toml")).is_none());
+    }
 
     /// Bug this prevents: `fjo doctor` saying all is well with a `hosts.toml` no login can be
     /// saved in, or leaving a trace in finding out.

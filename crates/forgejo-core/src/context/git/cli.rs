@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use super::trust::{RedirectsOff, TrustedRoots};
 use crate::error::{Error, ErrorKind, Result, usage};
@@ -24,6 +25,8 @@ pub struct GitCli {
     elsewhere: bool,
     /// Whether git, and the ssh and askpass programs it runs, may ask for a password.
     silent: bool,
+    /// How long a git whose output is read may take; `None` is for as long as it likes.
+    limit: Option<Duration>,
     /// Whether the user has configured an ssh command of their own, asked of git at most once.
     custom_ssh: std::sync::OnceLock<bool>,
 }
@@ -90,6 +93,14 @@ impl GitCli {
     /// answer without asking.
     pub fn without_prompts(mut self, silent: bool) -> Self {
         self.silent = silent;
+        self
+    }
+
+    /// Give up on a git that has said nothing for `limit`, for what only looks: a hung file
+    /// system or a wrapper that waits would hold up the report on it. The first to hang is the
+    /// last to be waited for.
+    pub fn limited(mut self, limit: Option<Duration>) -> Self {
+        self.limit = limit;
         self
     }
 
@@ -191,7 +202,10 @@ impl GitCtx for GitCli {
                 // simply does not exist. Inherited output goes straight to the user, so it
                 // stays in the user's own language; see the other arm.
                 cmd.env("LC_ALL", "C");
-                let out = cmd.output().map_err(spawn_error)?;
+                let out = match self.limit {
+                    Some(limit) => output_within(&mut cmd, limit)?,
+                    None => cmd.output().map_err(spawn_error)?,
+                };
                 Ok(GitOutput {
                     ok: out.status.success(),
                     code: out.status.code(),
@@ -276,6 +290,42 @@ impl GitCtx for GitCli {
         let name = out.stdout.trim();
         Ok(if out.ok && !name.is_empty() { Some(name.to_owned()) } else { None })
     }
+}
+
+/// [`Command::output`], with the process stopped after `limit`.
+fn output_within(cmd: &mut Command, limit: Duration) -> Result<std::process::Output> {
+    use std::io::Read;
+    static HUNG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let hung = || {
+        HUNG.store(true, std::sync::atomic::Ordering::Relaxed);
+        let said = format!("git did not finish within {} s", limit.as_secs());
+        Error::new(ErrorKind::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, said)))
+    };
+    if HUNG.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(hung());
+    }
+    fn drain(pipe: Option<impl Read + Send + 'static>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut read = Vec::new();
+            let _ = pipe.map(|mut pipe| pipe.read_to_end(&mut read));
+            let _ = tx.send(read);
+        });
+        rx
+    }
+    let mut child =
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(spawn_error)?;
+    let until = std::time::Instant::now() + limit;
+    let left = || until.saturating_duration_since(std::time::Instant::now());
+    let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    // The pipes close when git is done, or when what it left running is.
+    let read = stdout.recv_timeout(left()).and_then(|o| Ok((o, stderr.recv_timeout(left())?)));
+    let Ok((stdout, stderr)) = read else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(hung());
+    };
+    Ok(std::process::Output { status: child.wait().map_err(spawn_error)?, stdout, stderr })
 }
 
 /// `git` itself could not be started. Distinguished from "git ran and refused", because the

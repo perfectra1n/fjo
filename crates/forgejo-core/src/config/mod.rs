@@ -556,7 +556,9 @@ impl Config {
         match std::fs::read_to_string(path) {
             Ok(text) => toml::from_str(&text).map_err(|e| invalid_toml(path, &text, &e)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(toml::Table::new()),
-            Err(e) => Err(e.into()),
+            Err(e) => {
+                Err(crate::error::local_failure(&format!("cannot read {}", path.display()), e))
+            }
         }
     }
 

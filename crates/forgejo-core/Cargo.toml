@@ -45,6 +45,10 @@ ssh-key.workspace = true
 signature.workspace = true
 getrandom.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# `access(2)`, which `std` does not offer.
+rustix = { version = "1", features = ["fs"] }
+
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 secret-service.workspace = true
 
