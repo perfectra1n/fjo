@@ -49,13 +49,15 @@ pub use repo_kind::{RepoKind, RepoKindArgs, Visibility, VisibilityArgs};
 pub use rev::RevArg;
 pub use scope::OwnerScope;
 pub use select::{PrRef, PrSelector};
-pub use state::{OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter, ThreadState};
+pub use state::{
+    OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter, SubjectKind, ThreadState,
+};
 pub use switch::Switch;
 pub use team_unit::{TeamUnit, UnitGrant, UnitLevel};
 pub use url::{CloneUrl, CredentialRisk, credential_risks};
 pub use user::{UserArg, resolve_users};
 pub use vocab::{HookContentType, PackageType, RepoSort, UserSort};
-pub use when::{CalendarDay, Deadline, EndBound, TimeBound};
+pub use when::{CalendarDay, Deadline, EndBound, TimeBound, check_window};
 pub use yes::YesArg;
 
 #[cfg(test)]

@@ -35,6 +35,20 @@ Options:
   -m, --milestone <TITLE>
           Only issues in this milestone; repeatable
 
+  -A, --author <USER>
+          Only items opened by this user; `@me` for you
+
+      --team <TEAM>
+          Only in repositories this team of --owner can access
+
+      --since <WHEN>
+          Only items updated at or after this time: a date, an RFC 3339 instant, or a duration ago
+          (7d)
+
+      --until <WHEN>
+          Only items updated at or before this time: a date (through its end), an RFC 3339 instant,
+          or a duration ago
+
   -h, --help
           Print help (see a summary with '-h')
 
@@ -111,3 +125,19 @@ Global options:
 
       --cwd <DIR>
           Run git in DIR: find the checkout there, and resolve checkout paths against it
+
+Instance-wide by default: every repository you can see. -R owner/name, typed, searches that one
+repository instead (being inside a checkout never narrows a search). --team, --review-requested
+and --reviewed only work instance-wide.
+
+Several -l labels match items carrying any of them instance-wide, and all of them with -R. Label
+names are case-sensitive.
+
+The words are Forgejo's own search syntax: a quoted phrase, -word to leave one out, author:name,
+assignee:name, is:closed, sort:updated:desc. Instance-wide, -A name is sent as author:name; a
+server too old to know that syntax looks for the text instead.
+
+  fjo search issues crash --since 7d
+  fjo search issues -A @me -s all -L 100
+  fjo search prs --review-requested --owner my-org --team backend
+  fjo search issues -R owner/repo --until 2026-01-01 --json number,title

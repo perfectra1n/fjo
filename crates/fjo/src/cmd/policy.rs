@@ -193,6 +193,9 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("nodeinfo limits"),
     // `--mark-read` marks the listed threads read, one PATCH each.
     Reads { leaf: "notification list", writes_with: &["mark_read"] },
+    // `--mark-read` marks the viewed thread read.
+    Reads { leaf: "notification view", writes_with: &["mark_read"] },
+    Reads::only("notification watch"),
     Reads::only("org list"),
     Reads::only("org member list"),
     Reads::only("org view"),

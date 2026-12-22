@@ -309,6 +309,52 @@ fn an_all_green_run_exits_zero_with_no_next_step_and_no_logs_to_print() {
         .assert_says(&marker);
 }
 
+/// Bug this prevents: `fjo status` missing the failing workflow of the repository you are in, or
+/// showing one where `--no-runs` asked it not to look.
+///
+/// Run in the clone, with no `-R`: the runs section is the checkout's, while every other section
+/// stays instance-wide.
+#[test]
+fn status_in_a_checkout_lists_its_failing_workflow() {
+    let inst = instance_or_skip!();
+    let runner = runner_or_skip!(inst);
+    cover!(porcelain: ["status"], hits: ["ListActionRuns"]);
+    let marker = unique_marker("status-red");
+    let p = Pushed::new(
+        inst,
+        "status-red",
+        "main",
+        "[push]",
+        &[("bad", &format!("{}\nexit 1", echo_unseen(&marker)))],
+    );
+    let runs = p.wait(1, runner);
+    let id = id_of(&runs[0]);
+    assert_eq!(runs[0]["status"], "failure", "{runs:?}");
+
+    let board = inst.fjo_in(&p.clone, ["status", "--json", "failing_runs"]);
+    board.assert_ok("fjo status in a checkout with a failing run");
+    let failing = &board.json()["failing_runs"];
+    assert!(
+        failing["repository"].as_str().is_some_and(|r| r.eq_ignore_ascii_case(&p.slug())),
+        "the runs section is not the checkout's: {failing}"
+    );
+    let ids: Vec<i64> =
+        failing["runs"].as_array().into_iter().flatten().filter_map(|r| r["id"].as_i64()).collect();
+    assert!(ids.contains(&id), "run {id} is missing from the failing runs: {failing}");
+
+    let human = inst.fjo_in(&p.clone, ["status"]);
+    human.assert_ok("fjo status (human) in a checkout");
+    human.assert_says("Failing runs in");
+
+    let skipped = inst.fjo_in(&p.clone, ["status", "--no-runs", "--json", "failing_runs"]);
+    skipped.assert_ok("fjo status --no-runs");
+    assert!(
+        skipped.json()["failing_runs"].is_null(),
+        "--no-runs still reported runs:\n{}",
+        skipped.stdout
+    );
+}
+
 /// Bug this prevents — the one the design exists for: CI that ran only as `pull_request` reading
 /// as "CI never ran".
 ///
