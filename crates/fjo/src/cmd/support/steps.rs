@@ -41,10 +41,15 @@ impl Steps {
         if forgejo_core::dry_run::withheld(&e) {
             return e;
         }
+        // What `e` says to do names the instance, as it would have on its own.
+        let e = match crate::session::instance() {
+            Some(instance) => e.on_instance(instance),
+            None => e,
+        };
         Error::new(ErrorKind::PartlyDone {
             what: what.clone(),
             done: done.to_vec(),
-            failed: vec![(step.into(), StepFailure::from(&e))],
+            failed: vec![(step.into(), StepFailure::with_remedy(&e))],
             retry: retry.into_iter().collect(),
         })
     }

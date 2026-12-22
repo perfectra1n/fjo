@@ -1,0 +1,18 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "report(scope, ctx())"
+---
+error: #5 was closed, but 1 step after it failed
+
+  failed: delete branch fix: token is missing a required scope (HTTP 403): needs write:repository
+            request: POST /api/v1/repos/perf3ct/fjo/issues
+
+what to do:
+  create a token with the required scopes; existing token scopes cannot be
+  changed.
+  1. create a token with write:repository at
+     https://git.example.org/user/settings/applications
+  2. fjo auth login --host git.example.org
+  note: Forgejo scopes use read:<area> and write:<area>.
+  then finish the rest with:
+  1. fjo api -X DELETE repos/o/r/branches/fix

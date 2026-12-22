@@ -304,8 +304,12 @@ pub struct StepFailure {
     pub server_message: Option<String>,
     /// `PUT /api/packages/…`, when the step was a request.
     pub request: Option<String>,
+    /// The HTTP status the server answered with, if it answered.
+    pub status: Option<u16>,
     /// The command's own explanation, as [`Error::with_hint`] attached it.
     pub hint: Option<String>,
+    /// What to do about it, from [`StepFailure::with_remedy`].
+    pub remedy: render::Remedy,
     /// The error's exit code.
     pub exit: i32,
 }
@@ -321,9 +325,16 @@ impl StepFailure {
             reason: reason.into(),
             server_message: err.kind.server_message(),
             request,
+            status: err.ctx.status,
             hint: err.ctx.hint.clone(),
+            remedy: render::Remedy::default(),
             exit: err.exit_code(),
         }
+    }
+
+    /// The failure `err` describes, and what `err` alone would have said to do about it.
+    pub fn with_remedy(err: &Error) -> Self {
+        Self { remedy: render::remedy(err), ..Self::from(err) }
     }
 }
 
@@ -350,7 +361,15 @@ impl From<&Error> for StepFailure {
 impl From<&str> for StepFailure {
     /// A reason with no error behind it: exit 1, nothing more to show.
     fn from(reason: &str) -> Self {
-        Self { reason: reason.to_owned(), server_message: None, request: None, hint: None, exit: 1 }
+        Self {
+            reason: reason.to_owned(),
+            server_message: None,
+            request: None,
+            status: None,
+            hint: None,
+            remedy: render::Remedy::default(),
+            exit: 1,
+        }
     }
 }
 
@@ -2048,16 +2067,7 @@ mod tests {
             Error::new(ErrorKind::PartlyDone {
                 what: "x".into(),
                 done: vec![],
-                failed: vec![(
-                    "y".into(),
-                    StepFailure {
-                        reason: "z".into(),
-                        server_message: None,
-                        request: None,
-                        hint: None,
-                        exit,
-                    },
-                )],
+                failed: vec![("y".into(), StepFailure { exit, ..StepFailure::from("z") })],
                 retry: vec![],
             })
         };
@@ -2077,13 +2087,7 @@ mod tests {
             let failed = exits
                 .iter()
                 .map(|&exit| {
-                    let why = StepFailure {
-                        reason: "r".into(),
-                        server_message: None,
-                        request: None,
-                        hint: None,
-                        exit,
-                    };
+                    let why = StepFailure { exit, ..StepFailure::from("r") };
                     ("t".to_owned(), why)
                 })
                 .collect();

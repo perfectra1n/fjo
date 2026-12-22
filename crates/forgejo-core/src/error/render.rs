@@ -89,8 +89,12 @@ fn url_style() -> Style {
 /// One piece of an advice line, so a command inside a sentence can be styled without the caller
 /// hand-assembling escape codes (and without a markup mini-language that would have to be
 /// escaped).
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Frag {
     Plain(String),
+    /// Where a line starts to say that the whole command is run again. Prose, but [`remedy`]
+    /// ends the line there: what a partly done command did would be done twice.
+    WholeCommand(String),
     /// A literal runnable command. Rendered cyan.
     Cmd(String),
     /// Rendered underlined.
@@ -147,6 +151,7 @@ impl Step {
 }
 
 /// One line of the "what to do" section.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Line {
     frags: Vec<Frag>,
     /// Extra indent, for continuation lines under a numbered bullet.
@@ -192,6 +197,25 @@ impl Line {
         self
     }
 
+    /// Prose that says to run the whole command again, which what follows is part of.
+    fn and_again(mut self, s: impl Into<String>) -> Self {
+        self.frags.push(Frag::WholeCommand(s.into()));
+        self
+    }
+
+    /// This line up to where it says to run the whole command again, or `None` when that leaves
+    /// nothing but its number.
+    fn before_again(mut self) -> Option<Self> {
+        if let Some(at) = self.frags.iter().position(|f| matches!(f, Frag::WholeCommand(_))) {
+            self.frags.truncate(at);
+            let left = self.render(Color::Never);
+            if left.chars().all(|c| c.is_ascii_digit() || c == '.' || c.is_whitespace()) {
+                return None;
+            }
+        }
+        Some(self)
+    }
+
     fn and_cmd(mut self, s: impl Into<String>) -> Self {
         self.frags.push(Frag::Cmd(s.into()));
         self
@@ -223,7 +247,7 @@ impl Line {
         let mut out = String::new();
         for frag in &self.frags {
             match frag {
-                Frag::Plain(s) | Frag::Literal(s) => out.push_str(s),
+                Frag::Plain(s) | Frag::WholeCommand(s) | Frag::Literal(s) => out.push_str(s),
                 Frag::Cmd(s) => out.push_str(&color.paint(s, command_style())),
                 Frag::Url(s) => out.push_str(&color.paint(s, url_style())),
             }
@@ -238,7 +262,7 @@ impl Line {
     /// command would break something the reader is meant to copy and paste — so lines that carry
     /// one are written to fit by hand instead.
     fn lines(&self, color: Color) -> Vec<String> {
-        let prose = self.frags.iter().all(|f| matches!(f, Frag::Plain(_)));
+        let prose = self.frags.iter().all(|f| matches!(f, Frag::Plain(_) | Frag::WholeCommand(_)));
         let text = self.render(color);
         if !prose {
             return text.split('\n').map(str::to_owned).collect();
@@ -344,6 +368,35 @@ impl Advice {
     fn lines(&self) -> impl Iterator<Item = &Line> {
         self.todo.iter().chain(&self.mask_note)
     }
+}
+
+/// What to do about the error that stopped one step of a command, for the report of a command
+/// partly done ([`StepFailure::remedy`]): a sign-in, a scope, git's credential configuration.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Remedy(Vec<Line>);
+
+impl Remedy {
+    /// Its lines, without styling.
+    pub fn lines(&self) -> Vec<String> {
+        self.0.iter().map(|line| line.render(Color::Never).trim().to_owned()).collect()
+    }
+}
+
+/// [`render`]'s "what to do" for `err`, leaving out what would run the whole command again, and
+/// git's own command, which is among the retries.
+pub fn remedy(err: &Error) -> Remedy {
+    let advice = match &*err.kind {
+        // Their remedies are the commands that finish or repeat the whole.
+        ErrorKind::PartlyDone { .. }
+        | ErrorKind::TargetsFailed { .. }
+        | ErrorKind::Cancelled { .. }
+        | ErrorKind::DryRunWithheld { .. }
+        // The message is all there is to say.
+        | ErrorKind::Usage(_) => return Remedy::default(),
+        ErrorKind::GitFailed { unverified, .. } => git_remedy(Advice::new(), None, *unverified),
+        kind => advise(kind, &err.ctx),
+    };
+    Remedy(advice.lines().cloned().filter_map(Line::before_again).collect())
 }
 
 /// [`headline`] for `err`, which knows what its kind alone does not: whether a server answered.
@@ -1266,7 +1319,7 @@ fn login_at(address: &str) -> Command {
 
 /// `n. run it again with <flag>`, for a remedy that is the user's own command and one more flag.
 fn again_with(n: usize, flag: &str) -> Line {
-    Line::text(format!("{n}. run it again with ")).and_cmd(flag)
+    Line::text(format!("{n}. ")).and_again("run it again with ").and_cmd(flag)
 }
 
 /// The root an API request to `url` was sent under: what comes before `/api/v1/` in it.
@@ -1631,7 +1684,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(1, login_at(given)).and_text("  (add it)"))
             .todo(Line::step(2, "fjo auth status").and_text("  (list configured hosts)"))
             .todo(
-                Line::text("3. or run the command again with ")
+                Line::text("3. ").and_again("or run the command again with ")
                     .and_cmd(format!("--host {}", host_word(given)))
                     .and_text(" and a token in FJO_TOKEN or FORGEJO_TOKEN"),
             )
@@ -1959,7 +2012,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "password authentication requires a two-factor code for this account.",
             ))
             .todo(
-                Line::text("1. run the command again with ")
+                Line::text("1. ").and_again("run the command again with ")
                     .and_cmd("--otp 123456")
                     .and_text("  (the current code)"),
             )
@@ -2372,7 +2425,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                         .and_url(format!("{}/{slug}/settings", web_base(ctx, Some(host))))
                         .hang(3),
                 )
-                .todo(Line::text("2. then run the command again"));
+                .todo(Line::text("2. ").and_again("then run the command again"));
             let host = Some(host.as_str());
             match slug.trim() {
                 "" => a,
@@ -2574,7 +2627,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     )
                     .todo(Line::text(format!("3. {report}"))),
                 None => a
-                    .todo(Line::text("1. run the command again with --limit, to cap how many items it fetches"))
+                    .todo(Line::text("1. ").and_again("run the command again with --limit, to cap how many items it fetches"))
                     .todo(Line::text(format!("2. {report}"))),
             };
             a.todo(Line::note("the request failed because the result may be incomplete."))
@@ -2590,7 +2643,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 },
             )
             .todo(Line::text("wait before sending more requests."))
-            .todo(Line::step(1, format!("sleep {}", retry_after.map_or(60, |d| d.as_secs().max(1)))).and_text("  then run it again"))
+            .todo(Line::step(1, format!("sleep {}", retry_after.map_or(60, |d| d.as_secs().max(1)))).and_again("  then run it again"))
             .todo(
                 Line::text(
                     "2. reduce the request rate in scripts; server limits may be shared",
@@ -2717,30 +2770,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             {
                 a = if i == 0 { a.fact("git says", line) } else { a.cont(line) };
             }
-            a = a.todo(Line::text(
-                "check Git's error above. Your Git configuration and credential helpers apply.",
-            ))
-            .todo(Line::step(1, command.clone()).and_text("  (run Git directly)"))
-            .todo(
-                Line::text(
-                    "2. for authentication failures, check Git's credential configuration",
-                )
-                .hang(3),
-            )
-            .todo(Line::note("fjo auth setup-git makes git use the same credential fjo does."));
-            if *unverified {
-                a = a
-                    .todo(Line::note(
-                        "certificate checks are off, so git follows no redirects: if the repository \
-                         moved, use its current address.",
-                    ))
-                    .todo(Line::note("git remote set-url changes a remote's address."))
-                    .todo(Line::note(
-                        "a host other than the instance's is still verified; add its CA \
-                         certificate to the system trust store.",
-                    ));
-            }
-            a
+            git_remedy(a, Some(command), *unverified)
         }
 
         // git worked; the *server* declined. Which is why the remedy is not git advice, and why
@@ -2868,12 +2898,19 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 a = if i == 0 { a.fact("done", step.clone()) } else { a.cont(step.clone()) };
             }
             a = failures(a, failed);
+            // First what stands in the way of the rest.
+            for (i, (_, why)) in failed.iter().enumerate() {
+                if !failed[..i].iter().any(|(_, before)| before.remedy == why.remedy) {
+                    a = why.remedy.0.iter().cloned().fold(a, Advice::todo);
+                }
+            }
             if retry.is_empty() {
                 return a.todo(Line::text(
                     "what is done stays done: running the whole command again would repeat it.",
                 ));
             }
-            a = a.todo(Line::text("finish the rest with:"));
+            let lead = if a.todo.is_empty() { "" } else { "then " };
+            a = a.todo(Line::text(format!("{lead}finish the rest with:")));
             for (i, cmd) in retry.iter().enumerate() {
                 a = a.todo(Line::step(i + 1, reaching_carried(ctx, cmd)));
             }
@@ -2902,6 +2939,33 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             a.todo(Line::note("a dry run stops at its first write, because later steps depend on its result."))
         }
     }
+}
+
+/// What to do about a failed git command, with `command` itself as the first step.
+fn git_remedy(a: Advice, command: Option<&str>, unverified: bool) -> Advice {
+    let a = a.todo(Line::text(
+        "check Git's error above. Your Git configuration and credential helpers apply.",
+    ));
+    let credentials = "for authentication failures, check Git's credential configuration";
+    let a = match command {
+        Some(command) => a
+            .todo(Line::step(1, command).and_text("  (run Git directly)"))
+            .todo(Line::text(format!("2. {credentials}")).hang(3)),
+        None => a.todo(Line::text(credentials)),
+    }
+    .todo(Line::note("fjo auth setup-git makes git use the same credential fjo does."));
+    if !unverified {
+        return a;
+    }
+    a.todo(Line::note(
+        "certificate checks are off, so git follows no redirects: if the repository moved, use \
+         its current address.",
+    ))
+    .todo(Line::note("git remote set-url changes a remote's address."))
+    .todo(Line::note(
+        "a host other than the instance's is still verified; add its CA certificate to the system \
+         trust store.",
+    ))
 }
 
 /// The remedy's view of a withheld request: its redacted body, as the dry-run report shows it,
@@ -4908,7 +4972,7 @@ mod tests {
                             server_message: Some("issue is locked".into()),
                             request: Some("DELETE /api/v1/repos/perf3ct/fjo/issues/7".into()),
                             hint: Some("unlock it with `fjo issue unlock 7`".into()),
-                            exit: 1,
+                            ..crate::error::StepFailure::from("")
                         }
                     ),
                 ],
@@ -4987,6 +5051,7 @@ mod tests {
                             request: Some("PUT /api/v1/teams/7/repos/acme/x".into()),
                             hint: Some("the team needs an owner to grant it".into()),
                             exit: 4,
+                            ..crate::error::StepFailure::from("")
                         },
                     ),
                     ("add remote origin in /src/x".into(), "origin points elsewhere".into()),
@@ -5001,6 +5066,56 @@ mod tests {
             },
             RequestCtx::default()
         ));
+    }
+
+    /// Bug this prevents: a step stopped by a token without the scope, or a session that is not
+    /// there, reported as `403` and a command to repeat, without what the same error says when
+    /// it is a command's own: which scope, where to make the token, how to sign in. What would
+    /// run the whole command again is left out, since that repeats what was done.
+    #[test]
+    fn a_partly_done_command_says_what_its_failed_step_needs() {
+        let report = |kind, ctx| {
+            let e = Error::new(kind).with_ctx(ctx).on_instance("git.example.org");
+            let why = crate::error::StepFailure::with_remedy(&e);
+            let partly = ErrorKind::PartlyDone {
+                what: "#5 was closed".into(),
+                done: vec![],
+                failed: vec![("delete branch fix".into(), why)],
+                retry: vec![Command::new("api -X DELETE repos/o/r/branches/fix").into()],
+            };
+            snap(partly, RequestCtx::default())
+        };
+        let host = || "git.example.org".to_owned();
+        let scope = ErrorKind::InsufficientScope {
+            host: host(),
+            needed: vec!["write:repository".into()],
+            have: None,
+            settings_url: "https://git.example.org/user/settings/applications".into(),
+        };
+        insta::assert_snapshot!(report(scope, ctx()));
+
+        let git = ErrorKind::GitFailed {
+            command: "git push -u origin HEAD".into(),
+            stderr: "fatal: Authentication failed".into(),
+            status: Some(128),
+            unverified: false,
+        };
+        for (kind, says) in [
+            (
+                ErrorKind::WebSessionMissing { host: host() },
+                "--host git.example.org --with-password",
+            ),
+            (git, "fjo auth setup-git"),
+            (ErrorKind::TwoFactorRequired { host: host() }, "fjo auth login"),
+            (ErrorKind::RateLimited { host: host(), retry_after: None }, "sleep 60"),
+            (ErrorKind::Archived { slug: "o/r".into(), host: host() }, "1. unarchive it at"),
+        ] {
+            let out = report(kind, ctx());
+            let (remedy, retry) = out.split_once("finish the rest with:").expect("the retry");
+            assert!(remedy.contains(says), "{out}");
+            assert!(retry.contains("1. fjo api -X DELETE"), "{out}");
+            assert!(!out.contains("again") && !remedy.contains("run Git directly"), "{out}");
+        }
     }
 
     /// The refusal nothing on the client side can fix, which is exactly why exit 2 was wrong:
@@ -5831,7 +5946,11 @@ mod tests {
             .flat_map(|l| &l.frags)
             .filter_map(|f| match f {
                 Frag::Cmd(c) if c.starts_with("fjo ") => Some(c.clone()),
-                Frag::Cmd(_) | Frag::Plain(_) | Frag::Url(_) | Frag::Literal(_) => None,
+                Frag::Cmd(_)
+                | Frag::Plain(_)
+                | Frag::WholeCommand(_)
+                | Frag::Url(_)
+                | Frag::Literal(_) => None,
             })
             .collect()
     }
@@ -5877,7 +5996,7 @@ mod tests {
             for frag in advice.lines().flat_map(|l| &l.frags) {
                 let said = match frag {
                     Frag::Cmd(said) | Frag::Url(said) => said,
-                    Frag::Plain(_) | Frag::Literal(_) => continue,
+                    Frag::Plain(_) | Frag::WholeCommand(_) | Frag::Literal(_) => continue,
                 };
                 let placeholder = said.split('<').skip(1).any(|rest| {
                     rest.starts_with(char::is_alphabetic) && !rest.starts_with("redacted>")

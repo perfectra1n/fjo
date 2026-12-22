@@ -283,8 +283,8 @@ pub fn error_json(e: &Error) -> serde_json::Value {
     serde_json::json!({ "error": body })
 }
 
-/// `{"target":…,"code":…,"reason":…,"request"?,"server_message"?}`: one target that failed, or
-/// one step of a command that was partly done.
+/// `{"target":…,"code":…,"reason":…,"request"?,"server_message"?,"remedy"?}`: one target that
+/// failed, or one step of a command that was partly done, which says what to do about it.
 fn step_json((target, why): &(String, StepFailure)) -> serde_json::Value {
     let mut step = serde_json::json!({ "target": target, "code": why.exit, "reason": why.reason });
     if let Some(request) = &why.request {
@@ -292,6 +292,10 @@ fn step_json((target, why): &(String, StepFailure)) -> serde_json::Value {
     }
     if let Some(said) = &why.server_message {
         step["server_message"] = said.as_str().into();
+    }
+    let remedy = why.remedy.lines();
+    if !remedy.is_empty() {
+        step["remedy"] = remedy.into();
     }
     step
 }
@@ -691,8 +695,8 @@ mod tests {
             reason: "not there".into(),
             server_message: Some("no such issue".into()),
             request: Some("DELETE /x".into()),
-            hint: None,
             exit: 5,
+            ..StepFailure::from("")
         };
         let failed = vec![("4".to_owned(), gone), ("5".to_owned(), "it is locked".into())];
         let phase = TargetsPhase::Act;
@@ -722,6 +726,18 @@ mod tests {
         let v = &error_json(&e)["error"];
         assert_eq!(v["failed"], listed);
         assert_eq!(v["done"], serde_json::json!(["clone it"]));
+
+        // A step says what to do about it, as its error alone does in `detail`.
+        let host = "git.example.org".to_owned();
+        let e = Error::new(ErrorKind::WebSessionMissing { host });
+        let failed = vec![("resolve it".to_owned(), StepFailure::with_remedy(&e))];
+        let what = "the reply was added".to_owned();
+        let e = ErrorKind::PartlyDone { what, done: vec![], failed, retry: vec![] };
+        let remedy = error_json(&Error::new(e))["error"]["failed"][0]["remedy"].to_string();
+        assert!(
+            remedy.contains("fjo auth login --host git.example.org --with-password"),
+            "{remedy}"
+        );
 
         let v = error_json(&forgejo_core::error::usage("nope"));
         assert!(v["error"].get("failed").is_none() && v["error"].get("not_tried").is_none());
