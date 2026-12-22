@@ -508,6 +508,9 @@ pub enum WarningFix {
     /// `config.toml` at `path` holds keys this build does not know: a newer fjo applies them,
     /// and deleting them from the file drops them.
     UpgradeOrDelete { path: PathBuf },
+    /// The section of `config.toml` at `path` named `section` is about an address fjo does not
+    /// use: the `fjo config set` commands that make its settings for the saved host it names.
+    SetForHost { section: String, commands: Vec<String>, path: PathBuf },
 }
 
 /// A single field-level complaint from a 422 response.

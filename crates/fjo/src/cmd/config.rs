@@ -8,7 +8,7 @@
 //! value, which is what makes `editor` global while `pager` differs for one slow instance.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_core::config::{Config, HostKey, KEYS};
+use forgejo_core::config::{Config, HostKey, Hosts, KEYS};
 use forgejo_core::error::{ErrorKind, Result, WarningFix};
 use serde_json::{Value, json};
 
@@ -103,8 +103,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// `config.toml`, and the name of the per-host section `--host` selects, or `None`.
 ///
 /// Named by [`Hosts::config_key`](forgejo_core::config::Hosts::config_key) rather than as typed:
-/// a saved host's section is under its name as saved, and any other host's under the parser's
-/// spelling, so `--host https://Git.Example.ORG/` addresses the same override table as
+/// a saved host's section is under its name as saved, and any other host's under its shortest
+/// spelling, which keeps a scheme fjo would not assume, so `--host https://Git.Example.ORG/` addresses the same override table as
 /// `--host git.example.org`, and a host saved under an earlier spelling keeps one section. An
 /// override written under one spelling and read under another is a setting that silently does
 /// nothing.
@@ -189,6 +189,14 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     let unknown = config.unknown_keys();
     if !unknown.is_empty() {
         common::warn(&forgejo_core::Error::new(unknown_keys(config.path(), &unknown)));
+    }
+
+    // Without `--host` the saved hosts are read for this alone, so one that does not load is not
+    // this command's failure.
+    if let Ok(hosts) = Hosts::load_at(&config.hosts_path()) {
+        for ignored in config.ignored_sections(&hosts) {
+            common::warn(&forgejo_core::Error::new(ignored));
+        }
     }
 
     let mut rows = rows(&config, host.as_ref().map(HostKey::as_str));

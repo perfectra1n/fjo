@@ -2047,6 +2047,16 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         Warning { fix: WarningFix::UpgradeOrDelete { path }, .. } => a
             .todo(Line::text("a newer fjo applies them: ").and_cmd("fjo upgrade"))
             .todo(Line::text("or delete them from ").and_literal(path.display().to_string())),
+        Warning { fix: WarningFix::SetForHost { section, commands, path }, .. } => {
+            let a = commands.iter().enumerate().fold(a, |a, (i, command)| {
+                let lead = if i == 0 { "to apply them, run " } else { "and " };
+                a.todo(Line::text(lead).and_cmd(command.clone()))
+            });
+            a.todo(
+                Line::text(format!("then delete the section `{section}` from "))
+                    .and_literal(path.display().to_string()),
+            )
+        }
         InsecureRedirectRefused { from, to } => a
             .fact("from", from)
             .fact("to", to)
@@ -3843,6 +3853,7 @@ mod tests {
             Unset(_) => "Unset",
             SetOneOf { .. } => "SetOneOf",
             UpgradeOrDelete { .. } => "UpgradeOrDelete",
+            SetForHost { .. } => "SetForHost",
         }
     }
 
@@ -3874,6 +3885,11 @@ mod tests {
                 values: vec!["keyring".into(), "file".into(), "env".into()],
             },
             UpgradeOrDelete { path: PathBuf::from("/home/u/.config/fjo/config.toml") },
+            SetForHost {
+                section: "http://git.example.org".into(),
+                commands: vec!["fjo config set pager cat --host git.example.org".into()],
+                path: PathBuf::from("/home/u/.config/fjo/config.toml"),
+            },
         ]
     }
 
@@ -3883,7 +3899,7 @@ mod tests {
     fn every_warning_fix_is_put_in_front_of_the_remedy_test() {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
-        assert_eq!(named.len(), 9, "a fix has no fixture in all_warning_fixes: {named:?}");
+        assert_eq!(named.len(), 10, "a fix has no fixture in all_warning_fixes: {named:?}");
     }
 
     /// Bug this prevents: a problem whose remedy is the generic `fjo --help`, which names no fix.
@@ -4214,6 +4230,19 @@ mod tests {
         ends(
             WarningFix::UpgradeOrDelete { path: PathBuf::from("/home/u/config.toml") },
             "  a newer fjo applies them: fjo upgrade\n  or delete them from /home/u/config.toml",
+        );
+        ends(
+            WarningFix::SetForHost {
+                section: "http://h.example".into(),
+                commands: vec![
+                    "fjo config set editor ed --host h.example".into(),
+                    "fjo config set pager more --host h.example".into(),
+                ],
+                path: PathBuf::from("/home/u/config.toml"),
+            },
+            "  to apply them, run fjo config set editor ed --host h.example\n  \
+             and fjo config set pager more --host h.example\n  \
+             then delete the section `http://h.example` from /home/u/config.toml",
         );
     }
 
@@ -5790,8 +5819,10 @@ mod tests {
                 }
             }
             for cmd in commands(&advice) {
-                // One that acts on another host or account says so itself.
-                if HOST_FREE.iter().any(|free| cmd.starts_with(free)) || cmd.contains(" logout ") {
+                // One that acts on another host or account says so itself, and a setting is no
+                // account's.
+                let apart = cmd.contains(" logout ") || cmd.starts_with("fjo config ");
+                if apart || HOST_FREE.iter().any(|free| cmd.starts_with(free)) {
                     continue;
                 }
                 assert!(cmd.contains(" --login 'ci bot'"), "{name}: {cmd}");

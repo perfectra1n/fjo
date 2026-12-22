@@ -338,6 +338,12 @@ impl NamedHost {
         &self.key
     }
 
+    /// Whether `self`, a section's name, is about the instance `asked` names: one without a scheme
+    /// is about whichever `asked` means.
+    pub(super) fn agrees_with(&self, asked: &Self) -> bool {
+        self.scheme.is_none() || self.effective_scheme() == asked.effective_scheme()
+    }
+
     fn effective_scheme(&self) -> &'static str {
         self.scheme.unwrap_or_else(|| assumed_scheme(self.key.host(), self.port))
     }
@@ -1362,12 +1368,6 @@ impl Hosts {
         }
     }
 
-    /// Whether `input`, read as someone typed it, names a saved host over a scheme fjo does not
-    /// reach it over: what [`Hosts::typed`] refuses.
-    pub(crate) fn reaches_otherwise(&self, input: &str) -> bool {
-        matches!(self.search_typed(input), Ok(Found::OtherScheme(_)))
-    }
-
     fn search_typed(&self, input: &str) -> Result<Found<'_>> {
         let exact = input.trim();
         let saved = self.data.hosts.iter().find(|h| h.name.as_str() == exact);
@@ -1496,11 +1496,33 @@ impl Hosts {
 
     /// The name of `config.toml`'s per-host section for `input`, as typed: a saved host's name
     /// as saved ([`Hosts::typed`]), so a setting written for it is the one read for it under
-    /// any spelling; for a host that is not saved, the name as [`HostKey::parse`] spells it.
+    /// any spelling; for a host that is not saved, its shortest spelling, which has the scheme
+    /// when fjo would use the other one (`http://git.lan`, but `git.lan` for `https://git.lan`).
     pub fn config_key(&self, input: &str) -> Result<HostKey> {
         match self.typed(input)? {
             Some(h) => Ok(h.name.clone()),
-            None => HostKey::parse(input),
+            None => NamedHost::parse(input).map(|named| HostKey(named.to_string())),
+        }
+    }
+
+    /// Whether a `config.toml` section named `section` is about another address than the host of
+    /// that name, given without a scheme, is reached at.
+    pub(crate) fn is_elsewhere(&self, section: &str) -> bool {
+        match self.search_typed(section) {
+            Ok(Found::OtherScheme(_)) => true,
+            Ok(Found::Unknown) => {
+                NamedHost::parse(section).is_ok_and(|named| named.to_string().contains("://"))
+            }
+            Ok(Found::Known(_)) | Err(_) => false,
+        }
+    }
+
+    /// The saved host `section` names over a scheme fjo does not reach it over, so that nothing
+    /// written there applies to it.
+    pub(crate) fn meant_by(&self, section: &str) -> Option<&HostEntry> {
+        match self.search_typed(section) {
+            Ok(Found::OtherScheme(h)) => Some(h),
+            _ => None,
         }
     }
 

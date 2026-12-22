@@ -867,6 +867,16 @@ fn config_host_keeps_the_schemes_of_one_name_apart() {
     let get =
         |key: &str, host: &str| stdout_of(dir.path(), &["config", "get", key, "--host", host]);
     assert_eq!(get("pager", "h.example"), "");
+    // Bug this prevents: a section that stopped applying when its host moved to https, ignored
+    // with nothing said.
+    for args in [&["config", "list"][..], &["config", "list", "--host", "h.example"]] {
+        cmd(dir.path()).args(args).assert().success().stderr(
+            contains("the settings for http://h.example in")
+                .and(contains("are not applied: fjo reaches h.example at https://h.example"))
+                .and(contains("run fjo config set editor ed --host h.example\n"))
+                .and(contains("and fjo config set pager more --host h.example\n")),
+        );
+    }
     let set = |host: &str| {
         cmd(dir.path()).args(["config", "set", "pager", "cat", "--host", host]).assert()
     };
@@ -878,6 +888,34 @@ fn config_host_keeps_the_schemes_of_one_name_apart() {
     assert_eq!(get("editor", "https://h.example"), "");
     let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
     assert!(text.contains("pager = \"more\""), "{text}");
+}
+
+/// Bug this prevents: for a host that is not saved, `config get --host https://NAME` reading the
+/// section written for `http://NAME`, and `config set --host http://NAME` writing the section of
+/// the https one. Get, set and unset name one section, and it says which instance it is for.
+#[test]
+fn config_host_keeps_the_schemes_of_an_unsaved_name_apart() {
+    let dir = tmp();
+    let run = |args: &[&str]| cmd(dir.path()).args(args).assert().success();
+    let get = |host: &str| stdout_of(dir.path(), &["config", "get", "pager", "--host", host]);
+    run(&["config", "set", "pager", "cat", "--host", "http://Git.lan/"]);
+    let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    assert!(text.contains("[hosts.\"http://git.lan\"]"), "{text}");
+    assert_eq!(get("http://git.lan"), "cat");
+    assert_eq!(get("https://git.lan"), "");
+    assert_eq!(get("git.lan"), "", "fjo would reach it over https");
+
+    run(&["config", "set", "pager", "more", "--host", "https://git.lan"]);
+    assert_eq!(get("https://git.lan"), "more");
+    assert_eq!(get("git.lan"), "more");
+    assert_eq!(get("http://git.lan"), "cat");
+    run(&["config", "unset", "pager", "--host", "https://git.lan"]);
+    assert_eq!(get("git.lan"), "");
+    assert_eq!(get("http://git.lan"), "cat");
+
+    // Saved over http, it is the instance the section was written for.
+    with_saved_hosts(dir.path(), &[("git.lan", "http://git.lan")], None);
+    assert_eq!(get("git.lan"), "cat");
 }
 
 /// Bug this prevents: `active` written under another spelling of a saved host compared as

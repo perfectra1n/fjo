@@ -19,7 +19,8 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::error::{Error, Result, local_failure, usage};
+use crate::error::render::Command;
+use crate::error::{Error, ErrorKind, Result, WarningFix, local_failure, usage};
 
 pub use hosts::longest_subpath_prefix;
 pub use hosts::{HostEntry, HostFlag, HostKey, HostPart, Hosts, Login, NamedHost, Origin};
@@ -383,7 +384,8 @@ pub struct Config {
     dir: PathBuf,
     path: PathBuf,
     table: toml::Table,
-    /// The per-host sections [`Config::for_hosts`] found to be for no host fjo reaches.
+    /// The per-host sections [`Config::for_hosts`] found to be about another address than the
+    /// host of that name is reached at.
     elsewhere: Vec<String>,
 }
 
@@ -429,7 +431,40 @@ impl Config {
     pub fn for_hosts(&mut self, hosts: &Hosts) {
         let sections = self.table.get("hosts").and_then(toml::Value::as_table);
         let names = sections.into_iter().flat_map(toml::Table::keys);
-        self.elsewhere = names.filter(|n| hosts.reaches_otherwise(n)).cloned().collect();
+        self.elsewhere = names.filter(|n| hosts.is_elsewhere(n)).cloned().collect();
+    }
+
+    /// A warning for each per-host section that names a host in `hosts` over a scheme fjo does not
+    /// reach it over, as one written before the host moved to https does: it applies to nothing.
+    pub fn ignored_sections(&self, hosts: &Hosts) -> Vec<ErrorKind> {
+        let sections = self.table.get("hosts").and_then(toml::Value::as_table);
+        let mut warnings = Vec::new();
+        for (name, settings) in sections.into_iter().flatten() {
+            let (Some(host), Some(settings)) = (hosts.meant_by(name), settings.as_table()) else {
+                continue;
+            };
+            let known = settings.iter().filter(|(key, _)| KEYS.contains(&key.as_str()));
+            let commands: Vec<String> = known
+                .map(|(key, value)| {
+                    let set =
+                        Command::new("config set").operand(key).operand(&render_scalar(value));
+                    set.with_host(&host.name.to_string()).into()
+                })
+                .collect();
+            if commands.is_empty() {
+                continue;
+            }
+            let section = crate::http::redact::typed(name);
+            let problem = format!(
+                "the settings for {section} in {} are not applied: fjo reaches {} at {}",
+                self.path.display(),
+                host.name,
+                crate::http::redact::typed(&host.url),
+            );
+            let fix = WarningFix::SetForHost { section, commands, path: self.path.clone() };
+            warnings.push(ErrorKind::Warning { problem, fix });
+        }
+        warnings
     }
 
     pub fn dir(&self) -> &Path {
@@ -463,7 +498,7 @@ impl Config {
     }
 
     /// Sets a top-level key, or a per-host override in the section named `host` when it is given:
-    /// a saved host's name as saved, else the host as [`HostKey::parse`] spells it, which is
+    /// a saved host's name as saved, else the host's shortest spelling, which is
     /// [`Hosts::config_key`](hosts::Hosts::config_key)'s answer for a typed `--host`.
     ///
     /// Validates against [`KEYS`] and against each key's value vocabulary, so a typo like
@@ -562,10 +597,15 @@ impl Config {
             return Vec::new();
         };
         let named = sections.get_key_value(exact);
+        // Asked for with its scheme, the host is not a saved one, and its scheme decides. Without
+        // one, the scheme is what the saved hosts say it is.
+        let asked = NamedHost::parse(exact).ok().filter(|_| exact.contains("://"));
+        let applies = |n: &String| match &asked {
+            Some(asked) => NamedHost::parse(n).map_or(true, |named| named.agrees_with(asked)),
+            None => !self.elsewhere.contains(n),
+        };
         let same = sections.iter().filter(|(n, _)| {
-            n.as_str() != exact
-                && !self.elsewhere.contains(n)
-                && HostKey::saved(n).same_host(host, HostPart::Site)
+            n.as_str() != exact && applies(n) && HostKey::saved(n).same_host(host, HostPart::Site)
         });
         named
             .into_iter()
