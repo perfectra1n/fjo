@@ -61,7 +61,11 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         return emit.json(&files);
     }
     if files.is_empty() {
-        support::note(rt.term(), &window.empty_note(None, "no changed files".to_owned()));
+        let note = window.empty_note(None, "no changed files".to_owned());
+        if window.skips() {
+            return emit.empty(&note);
+        }
+        support::note(rt.term(), &note);
     }
     let drawn = *emit.term();
     emit.text(&table(&files, &drawn, args.allow_escape_sequences))

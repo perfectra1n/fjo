@@ -196,11 +196,16 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     }
 
     let mut rows = rows(&config, host.as_ref().map(HostKey::as_str));
-    support::Window::whole(globals).apply_vec(&mut rows);
+    let (window, total) = (support::Window::whole(globals), rows.len() as u64);
+    window.apply_vec(&mut rows);
     let payload = Value::Array(
         rows.iter().map(|(k, v, s)| json!({ "key": k, "value": v, "source": s })).collect(),
     );
-    emit.bind(&term).value(payload, |table| {
+    let mut emit = emit.bind(&term);
+    if rows.is_empty() && window.skips() && !emit.machine() {
+        return emit.empty(&window.empty_note(Some(total), String::new()));
+    }
+    emit.value(payload, |table| {
         table.headers(["KEY", "VALUE", "SOURCE"]);
         for (k, v, s) in &rows {
             table.row([k.as_str(), v.as_str(), s]);

@@ -97,7 +97,11 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         return emit.json(&repos);
     }
     if repos.is_empty() {
-        support::note(rt.term(), &window.empty_note(None, "no repositories".to_owned()));
+        let note = window.empty_note(None, "no repositories".to_owned());
+        if window.skips() {
+            return emit.empty(&note);
+        }
+        support::note(rt.term(), &note);
     }
     let drawn = *emit.term();
     emit.text(&table(&repos, &drawn))

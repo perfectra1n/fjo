@@ -946,6 +946,55 @@ fn the_local_lists_take_the_flags_of_every_list() {
     }
 }
 
+/// Bug this prevents: a list asked for a page past its end printing the header of a table that has
+/// no rows there. Every list says which page is empty, and prints nothing.
+#[test]
+fn a_page_past_the_end_prints_no_header() {
+    const PR: &str = r#"{"id":50,"number":5,"title":"t","state":"open","user":{"login":"a"},"head":{"ref":"f","sha":"abc"},"base":{"ref":"main","sha":"def"}}"#;
+    const ISSUE: &str = r#"{"id":50,"number":5,"title":"t","state":"open"}"#;
+    let host = stub(&[
+        ("/api/v1/repos/o/r", r#"{"id":1,"name":"r","full_name":"o/r","owner":{"login":"o"}}"#),
+        ("/api/v1/repos/o/r/pulls", "[]"),
+        ("/api/v1/repos/o/r/pulls/5", PR),
+        ("/api/v1/repos/o/r/pulls/5/files", "[]"),
+        ("/api/v1/repos/o/r/issues", "[]"),
+        ("/api/v1/repos/o/r/issues/5", ISSUE),
+        ("/api/v1/repos/o/r/issues/5/dependencies", "[]"),
+        ("/api/v1/repos/o/r/issues/5/blocks", "[]"),
+        ("/api/v1/repos/o/r/labels", "[]"),
+        ("/api/v1/repos/o/r/milestones", "[]"),
+        ("/api/v1/repos/o/r/releases", "[]"),
+        ("/api/v1/repos/o/r/topics", r#"{"topics":[]}"#),
+        ("/api/v1/user/repos", "[]"),
+    ]);
+    let dir = tmp();
+    cmd(dir.path()).args(["alias", "set", "a", "issue list"]).assert().success();
+    for list in [
+        &["alias", "list"][..],
+        &["config", "list"],
+        &["repo", "list"],
+        &["pr", "list", "-R", "o/r"],
+        &["pr", "files", "5", "-R", "o/r"],
+        &["issue", "list", "-R", "o/r"],
+        &["issue", "depends", "list", "5", "-R", "o/r"],
+        &["label", "list", "-R", "o/r"],
+        &["milestone", "list", "-R", "o/r"],
+        &["release", "list", "-R", "o/r"],
+        &["topic", "list", "-R", "o/r"],
+    ] {
+        cmd(dir.path())
+            .env("FJO_HOST", &host)
+            .env("FJO_TOKEN", "t")
+            .env("FJO_FORCE_TTY", "100")
+            .args(list)
+            .args(["--page", "9"])
+            .assert()
+            .success()
+            .stdout("")
+            .stderr(contains("page 9 is empty"));
+    }
+}
+
 /// Bug this prevents: `webhook list --output FILE` (and every command built the same way)
 /// printing to stdout and leaving FILE alone, and a failed one emptying FILE.
 #[test]

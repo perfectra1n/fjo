@@ -269,14 +269,14 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     // Emptiness is not an error, and the note goes to stderr so `fjo alias list | wc -l` stays
     // honest.
     if aliases.is_empty() && !emit.machine() {
-        support::note(
-            &term,
-            &window.empty_note(
-                Some(total),
-                "no aliases configured. Add one with `fjo alias set <name> '<command>'`."
-                    .to_owned(),
-            ),
+        let note = window.empty_note(
+            Some(total),
+            "no aliases configured. Add one with `fjo alias set <name> '<command>'`.".to_owned(),
         );
+        if window.skips() {
+            return emit.empty(&note);
+        }
+        support::note(&term, &note);
     }
     emit.value(payload, |table| {
         table.headers(["NAME", "EXPANSION"]);

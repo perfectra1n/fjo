@@ -120,7 +120,11 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     }
     if prs.is_empty() {
         let otherwise = format!("no {} pull requests", args.state);
-        support::note(rt.term(), &window.empty_note(None, otherwise));
+        let note = window.empty_note(None, otherwise);
+        if window.skips() {
+            return emit.empty(&note);
+        }
+        support::note(rt.term(), &note);
     }
     let drawn = *emit.term();
     emit.text(&table(&prs, &drawn))
