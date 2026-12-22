@@ -105,43 +105,53 @@ impl Record {
         }
     }
 
-    /// Refuse to finish it before its commits are all there: nothing of a half-made one is pushed,
-    /// and nothing that was not committed is lost with the worktree.
-    pub fn check_picked(
+    /// The worktree it is being picked in, when there is more to pick. Refuses while anything there
+    /// is neither resolved nor committed: nothing of a half-made one is pushed, and nothing is lost
+    /// with the worktree.
+    pub fn to_go_on_in(
         &self,
-        git: &dyn GitCtx,
         open: impl Fn(&Path) -> Box<dyn GitCtx>,
-    ) -> Result<()> {
-        let branch = &self.branch;
-        if let Some(dir) = &self.worktree {
-            let shown = dir.display();
-            if !dir.is_dir() {
-                return Err(usage(format!(
-                    "{shown}, where {branch} was being picked, is gone; `{}` drops what is left \
-                     of it, and then the backport can be made again",
-                    self.drop_command()
-                )));
-            }
-            let tree = open(dir);
-            if tree.cherry_pick_in_progress()? {
-                return Err(usage(format!(
-                    "the cherry-pick in {shown} is not finished; resolve the conflicts there and \
-                     `git add` them, and then run `{}`",
-                    steps::git(Some(dir), &["cherry-pick", "--continue"])
-                )));
-            }
-            if !tree.tracked_clean()? {
-                return Err(usage(format!(
-                    "{shown} has changes that are not committed, so they would not be in the \
-                     backport; commit or discard them there first"
-                )));
-            }
+    ) -> Result<Option<Box<dyn GitCtx>>> {
+        let Some(dir) = &self.worktree else { return Ok(None) };
+        let shown = dir.display();
+        if !dir.is_dir() {
+            return Err(usage(format!(
+                "{shown}, where {} was being picked, is gone; `{}` drops what is left of it, and \
+                 then the backport can be made again",
+                self.branch,
+                self.drop_command()
+            )));
         }
+        let tree = open(dir);
+        let conflicts = tree.stdout_of(&["diff", "--name-only", "--diff-filter=U"])?;
+        if !conflicts.is_empty() {
+            let files = conflicts.lines().collect::<Vec<_>>().join(", ");
+            return Err(usage(format!(
+                "there are conflicts in {shown} still, in {files}; resolve them, `git add` the \
+                 files, and run this again"
+            )));
+        }
+        let picking = tree.cherry_pick_in_progress()?;
+        let clean =
+            if picking { tree.succeeds(&["diff", "--quiet"])? } else { tree.tracked_clean()? };
+        if clean {
+            return Ok(picking.then_some(tree));
+        }
+        let what_to_do = if picking { "`git add`" } else { "commit" };
+        Err(usage(format!(
+            "{shown} has changes that would not be in the backport; {what_to_do} or discard them \
+             there first"
+        )))
+    }
+
+    /// Refuse to push a branch with no backport on it.
+    pub fn check_picked(&self, git: &dyn GitCtx) -> Result<()> {
         if self.has_commits(git)? {
             return Ok(());
         }
         Err(usage(format!(
-            "{branch} has nothing that {} does not; `{}` drops it",
+            "{} has nothing that {} does not; `{}` drops it",
+            self.branch,
             self.to,
             self.drop_command()
         )))

@@ -47,9 +47,9 @@ and the new pull request gets the labels and the milestone of the merged one. Yo
 checkout is not touched: each backport is made in a worktree of its own.
 
 A backport that conflicts is undone, and the command fails after the others are made.
-With --keep its worktree is left for you to resolve the conflicts in. Then run
-`git cherry-pick --continue` there, and `fjo pr backport --continue`, which also
-finishes a backport that could not be pushed.
+With --keep its worktree is left for you to resolve the conflicts in and `git add`
+the files. Then `fjo pr backport --continue` picks what is left, pushes the branch
+and opens the pull request. It also finishes a backport that could not be pushed.
 
   fjo pr backport 42 --to release/1.2
   fjo pr backport 42 --to release/1.1 --to release/1.2 -m 1.2.1
@@ -326,6 +326,11 @@ fn cherry_pick(tree: &dyn GitCtx, picks: &[String]) -> Result<(), Stopped> {
     // A commit that was made empty is kept; one that the target has already stops the pick.
     let mut argv = vec!["cherry-pick", "-x", "--allow-empty"];
     argv.extend(picks.iter().map(String::as_str));
+    pick_with(tree, &argv)
+}
+
+/// Run `argv`, a `git cherry-pick`, to its end.
+fn pick_with(tree: &dyn GitCtx, argv: &[&str]) -> Result<(), Stopped> {
     let failed = |argv: &[&str], stderr: &str, status: Option<i32>| {
         Error::new(ErrorKind::GitFailed {
             command: format!("git {}", argv.join(" ")),
@@ -338,15 +343,15 @@ fn cherry_pick(tree: &dyn GitCtx, picks: &[String]) -> Result<(), Stopped> {
         let out = tree.try_run(&["rev-parse", "--verify", "--quiet", "CHERRY_PICK_HEAD"])?;
         Ok(out.ok.then(|| out.stdout.trim().to_owned()))
     };
-    let mut out = tree.try_run(&argv)?;
+    let mut out = tree.try_run(argv)?;
     while !out.ok {
         let files = tree.stdout_of(&["diff", "--name-only", "--diff-filter=U"])?;
         if !files.is_empty() {
             let files = files.lines().collect::<Vec<_>>().join(", ");
-            let e = failed(&argv, &format!("conflicts in {files}"), out.code);
+            let e = failed(argv, &format!("conflicts in {files}"), out.code);
             return Err(Stopped::AtConflict(e));
         }
-        let failure = Err(Stopped::Failed(failed(&argv, &out.stderr, out.code)));
+        let failure = Err(Stopped::Failed(failed(argv, &out.stderr, out.code)));
         let at = stopped_at()?;
         // With something to commit it is git that could not: no name to commit under, or a hook.
         if at.is_none() || !tree.succeeds(&["diff", "--cached", "--quiet", "HEAD", "--"])? {
@@ -434,7 +439,7 @@ async fn resume(
     if globals.repo.as_ref().is_some_and(|r| !r.slug.same_repo(slug)) {
         return Err(usage(format!("{branch} is a backport of {slug}#{number}; leave out -R")));
     }
-    record.check_picked(git, |dir| rt.git_in(dir))?;
+    finish_picking(git, &record, |dir| rt.git_in(dir))?;
     let pr = api.repo().get_pull_request(&slug.owner, &slug.name, *number).await?;
     if let Some(base) = pr.base.as_ref().and_then(|b| b.repo.as_ref()) {
         rt.learn_instance_root(base);
@@ -491,17 +496,31 @@ fn finish_command(branch: &str) -> Command {
     support::command("pr backport --continue").flag_value("--branch", branch)
 }
 
+/// Pick what is left of `record`'s backport, whose conflicts have been resolved, and refuse to go on
+/// before its commits are all there.
+fn finish_picking(
+    git: &dyn GitCtx,
+    record: &Record,
+    open: impl Fn(&Path) -> Box<dyn GitCtx>,
+) -> Result<()> {
+    if let Some(tree) = record.to_go_on_in(open)? {
+        // No editor: the message is the one of the commit that is picked.
+        let goes_on = ["cherry-pick", "--continue", "--no-edit"];
+        pick_with(tree.as_ref(), &goes_on).map_err(|stopped| match stopped {
+            Stopped::AtConflict(e) => left_open(record, e),
+            Stopped::Failed(e) => e,
+        })?;
+    }
+    record.check_picked(git)
+}
+
 /// The backport stopped at conflicts, `e`, and is left for its user to resolve them.
 fn left_open(record: &Record, e: Error) -> Error {
     let dir = record.worktree.as_deref().unwrap_or(Path::new("."));
     let mut steps = Steps::default();
     steps.done(format!("the backport to {} was started in {}", record.to, dir.display()));
     let e = e.with_hint(format!("resolve them in {} and `git add` them first", dir.display()));
-    let then = [
-        steps::git(Some(dir), &["cherry-pick", "--continue"]),
-        finish_command(record.branch.as_str()).into(),
-    ];
-    steps.failed("cherry-pick it", e, then)
+    steps.failed("cherry-pick it", e, [finish_command(record.branch.as_str()).into()])
 }
 
 /// Leave nothing of a backport behind. All that is in its worktree and on its branch was put there

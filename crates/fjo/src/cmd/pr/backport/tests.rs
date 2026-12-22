@@ -347,32 +347,35 @@ async fn a_kept_conflict_is_finished_once_it_is_resolved() {
     let git = clone.git();
     let record = Record::unfinished(&git, None).unwrap();
     let dir = record.worktree.clone().expect("a worktree");
-    assert_eq!(
-        retry,
-        [
-            format!("git -C {} cherry-pick --continue", dir.display()),
-            "fjo pr backport --continue --branch backport-42-release-1".to_owned()
-        ]
-    );
+    assert_eq!(retry, ["fjo pr backport --continue --branch backport-42-release-1"]);
     let again = backport(&scene, "release/1", true, &fake).await.unwrap_err().to_string();
     assert!(again.contains("is an unfinished backport of o/r#42"), "{again}");
 
     let open = |dir: &Path| Box::new(GitCli::in_dir(dir)) as Box<dyn GitCtx>;
     let refused = |why: &str| {
-        let e = record.check_picked(&git, open).unwrap_err().to_string();
+        let e = finish_picking(&git, &record, open).unwrap_err().to_string();
         assert!(e.contains(why), "{e}");
     };
-    refused("is not finished");
+    refused("conflicts in");
     std::fs::write(dir.join("b"), "both\n").unwrap();
     let there = |args: &[&str]| clone.sh(&[&["-C", dir.to_str().unwrap()], args].concat());
+    refused("still, in b;");
     there(&["add", "b"]);
-    refused("is not finished");
-    there(&["-c", "core.editor=true", "cherry-pick", "--continue"]);
     std::fs::write(dir.join("b"), "one more thing\n").unwrap();
-    refused("changes that are not committed");
+    refused("`git add` or discard them");
+    there(&["checkout", "-q", "b"]);
+    // Nothing asks for the message.
+    clone.sh(&["config", "core.editor", "false"]);
+    finish_picking(&git, &record, open).unwrap();
+    assert_eq!(there(&["show", "HEAD:b"]), "both");
+    let message = there(&["log", "-1", "--format=%B"]);
+    assert!(message.starts_with("add b\n\n(cherry picked from"), "{message}");
+    assert!(!message.contains("Conflicts"), "{message}");
+    std::fs::write(dir.join("b"), "one more thing\n").unwrap();
+    refused("commit or discard them");
     there(&["checkout", "-q", "b"]);
     std::fs::write(dir.join("notes"), "mine\n").unwrap();
-    record.check_picked(&git, open).unwrap();
+    finish_picking(&git, &record, open).unwrap();
 
     let api = testing::api(Arc::clone(&fake));
     let opening =
@@ -384,6 +387,36 @@ async fn a_kept_conflict_is_finished_once_it_is_resolved() {
     remove_worktree(&git, &dir, false);
     clone.sh(&["branch", "-q", "-D", "backport-42-release-1"]);
     clone.assert_nothing_left();
+}
+
+/// Bug this prevents: only the commit at which it stopped in the backport, when others come after it,
+/// or one of them with conflicts of its own taken for done.
+#[tokio::test]
+async fn going_on_picks_the_commits_that_are_left() {
+    let scene = merged();
+    let clone = &scene.0;
+    clone.sh(&["checkout", "-q", "-b", "other", "origin/release/1"]);
+    clone.commit("another a", "a", "other\n");
+    clone.commit("another b", "b", "other\n");
+    clone.sh(&["push", "-q", "origin", "HEAD:release/1"]);
+    clone.sh(&["checkout", "-q", "main"]);
+    backport(&scene, "release/1", true, &accepting()).await.unwrap_err();
+    let git = clone.git();
+    let record = Record::unfinished(&git, None).unwrap();
+    let dir = record.worktree.clone().expect("a worktree");
+    let open = |dir: &Path| Box::new(GitCli::in_dir(dir)) as Box<dyn GitCtx>;
+    let there = |args: &[&str]| clone.sh(&[&["-C", dir.to_str().unwrap()], args].concat());
+
+    std::fs::write(dir.join("a"), "both\n").unwrap();
+    there(&["add", "a"]);
+    let e = finish_picking(&git, &record, open).unwrap_err();
+    assert!(format!("{e:?}").contains("conflicts in b"), "{e:?}");
+    // As the target has it: nothing is left of that commit.
+    there(&["checkout", "-q", "--ours", "b"]);
+    there(&["add", "b"]);
+    finish_picking(&git, &record, open).unwrap();
+    let range = format!("{}..HEAD", record.onto);
+    assert_eq!(there(&["log", "--format=%s", &range]), "add a");
 }
 
 /// Bug this prevents: a backport whose push failed picked again by the next try, or its commits
@@ -414,7 +447,7 @@ async fn a_failed_push_or_request_is_finished_from_where_it_was() {
     let git = clone.git();
     let record = Record::unfinished(&git, None).unwrap();
     assert_eq!(record.worktree, None, "it is picked");
-    record.check_picked(&git, |_| panic!("no worktree")).unwrap();
+    finish_picking(&git, &record, |_| panic!("no worktree")).unwrap();
     let finish = async |fake: &Arc<FakeTransport>| {
         let api = testing::api(Arc::clone(fake));
         let opening =

@@ -91,8 +91,7 @@ pub fn landed(git: &dyn GitCtx, merge: &str, merge_base: &str, head: &str) -> Re
 
 fn unclear(merge: &str) -> forgejo_core::Error {
     usage(format!(
-        "which commits landed with {merge} cannot be told; pick them yourself with \
-         `git cherry-pick -x`"
+        "which commits landed with {merge} cannot be told, so this one has to be backported by hand"
     ))
 }
 

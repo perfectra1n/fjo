@@ -1141,12 +1141,11 @@ fn backport_picks_what_landed_onto_other_branches() {
     assert_eq!(git(&clone, &["branch", "--list", "backport*-2"]).trim(), "", "undone");
 
     let kept = backport(&clone, &[&n_text, "--to", "release/2", "--keep", "--branch", "by-hand"]);
-    kept.assert_code(1, "a conflict").assert_says("cherry-pick --continue");
+    kept.assert_code(1, "a conflict").assert_says("pr backport --continue");
     let worktree = clone.join(".git/fjo/backport/by-hand");
-    backport(&clone, &["--continue"]).assert_code(2, "too early").assert_says("is not finished");
+    backport(&clone, &["--continue"]).assert_code(2, "too early").assert_says("resolve them");
     std::fs::write(worktree.join("b.txt"), "both\n").expect("resolve it");
     git(&worktree, &["add", "b.txt"]);
-    git(&worktree, &["-c", "core.editor=true", "cherry-pick", "--continue"]);
     // From the worktree itself, which goes when it is done.
     let run = backport(&worktree, &["--continue", "--json", "number,head"]);
     run.assert_ok("--continue");
