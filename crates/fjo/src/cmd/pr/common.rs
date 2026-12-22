@@ -89,6 +89,11 @@ impl Found {
     }
 }
 
+/// The branch `pr` is to be merged into; empty when the server names none.
+pub fn base_ref(pr: &PullRequest) -> &str {
+    pr.base.as_ref().map(|b| b.r#ref.as_str()).unwrap_or_default()
+}
+
 /// Resolve the selector. See the module docs for the four shapes.
 ///
 /// The pull request's base repository also tells the runtime the instance's `ROOT_URL` root, so

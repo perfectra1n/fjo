@@ -7,6 +7,8 @@
 //! only the most recent [`CLOSED_SCAN`] are looked at, so a repository with thousands of old pull
 //! requests is not walked. Each open match's checks are read, at most four at a time.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use forgejo_client::Api;
 use forgejo_core::Result;
 use forgejo_core::context::git::LocalBranch;
@@ -14,10 +16,10 @@ use forgejo_core::types::{CommitSha, RepoSlug};
 use forgejo_model::PullRequest;
 use futures::{StreamExt, TryStreamExt};
 
-use super::common;
 use super::record::{self, Clone};
+use super::{checks, common};
 use crate::args::{PrState, StateFilter};
-use crate::cmd::status_checks;
+use crate::cmd::status_checks::{self, Reading, Required, Scope};
 use crate::cmd::support::Window;
 use crate::output::project::{FieldKind, FieldSpec};
 use crate::output::table::Table;
@@ -63,6 +65,9 @@ pub struct LocalRow {
     pub title: Option<String>,
     pub url: Option<String>,
     pub head_sha: Option<String>,
+    /// The branch it is to be merged into, whose protection says which checks it needs.
+    #[serde(skip)]
+    pub base: Option<String>,
     pub checks: Option<&'static str>,
 }
 
@@ -125,13 +130,35 @@ pub async fn rows(clone: Clone<'_>, api: &Api, slug: &RepoSlug, window: Window) 
     {
         rows[at] = row(&branches[at], current.as_deref(), Some(&pr));
     }
+    let open = |r: &LocalRow| matches!(r.state, Some("open" | "draft"));
+    // What each base branch requires, read once however many of the rows are into it: a required
+    // check that is missing keeps a pull request from being merged as a failed one does.
+    let bases: BTreeSet<&str> =
+        rows.iter().filter(|r| open(r)).filter_map(|r| r.base.as_deref()).collect();
+    let required: BTreeMap<&str, Required> = futures::stream::iter(bases)
+        .map(|base| async move { (base, checks::required(api, slug, base).await) })
+        .buffered(4)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .filter_map(|(base, read)| match read {
+            Ok(required) => Some((base, required)),
+            Err(e) => {
+                notes.push(checks::unread_rule(base, &e));
+                None
+            }
+        })
+        .collect();
+    let required = &required;
     let checks: Vec<Result<Option<&'static str>>> =
         futures::stream::iter(rows.iter().map(|r| async move {
-            let open = matches!(r.state, Some("open" | "draft"));
             match r.head_sha.as_deref().map(str::parse::<CommitSha>) {
-                Some(Ok(sha)) if open => status_checks::combined(api, slug, &sha)
-                    .await
-                    .map(|s| Some(status_checks::verdict(&s).as_str())),
+                Some(Ok(sha)) if open(r) => {
+                    let status = status_checks::combined(api, slug, &sha).await?;
+                    let required = r.base.as_deref().and_then(|base| required.get(base));
+                    let required = required.unwrap_or(&Required::Nothing);
+                    Ok(Some(Reading::new(status, required, Scope::All).verdict().as_str()))
+                }
                 _ => Ok(None),
             }
         }))
@@ -208,6 +235,7 @@ fn row(branch: &LocalBranch, current: Option<&str>, pr: Option<&PullRequest>) ->
         title: pr.map(|p| p.title.clone()),
         url: pr.map(|p| p.html_url.clone()),
         head_sha: pr.and_then(|p| p.head.as_ref()).map(|h| h.sha.clone()),
+        base: pr.and_then(|p| p.base.as_ref()).map(|b| b.r#ref.clone()).filter(|b| !b.is_empty()),
         checks: None,
     }
 }
@@ -329,6 +357,31 @@ mod tests {
             "{:?}",
             listed.notes
         );
+    }
+
+    /// Bug this prevents: a pull request with a required check that never started listed as
+    /// `passed`.
+    #[tokio::test]
+    async fn a_missing_required_check_is_pending_in_the_list_too() {
+        let head = "1111111111111111111111111111111111111111";
+        let open = r#"[{"number":3,"state":"open","base":{"ref":"main"},"head":{"ref":"feature",
+            "sha":"1111111111111111111111111111111111111111","repo":{"full_name":"o/r"}}}]"#;
+        let fake = testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/pulls", {
+            move |c| {
+                testing::paged(c, if c.query_param("state") == Some("open") { open } else { "[]" })
+            }
+        });
+        let on = |fake, path: &str, body: &str| {
+            testing::on(fake, "GET", &format!("/api/v1/repos/o/r/{path}"), Canned::json(200, body))
+        };
+        let passed = r#"{"statuses":[{"id":1,"context":"lint","status":"success"}]}"#;
+        let fake = on(fake, &format!("commits/{head}/status"), passed);
+        let rule = r#"{"name":"main","enable_status_check":true,"status_check_contexts":["ci"]}"#;
+        let api = testing::api(Arc::new(on(fake, "branches/main", rule)));
+        let git = FakeGit::repo().with_local_branch("feature", head, Some("origin"));
+        let listed = rows(clone(&git), &api, &RepoSlug::new("o", "r"), Window::ALL).await.unwrap();
+        assert_eq!((listed.rows[0].number, listed.rows[0].checks), (Some(3), Some("pending")));
+        assert_eq!(listed.notes, Vec::<String>::new());
     }
 
     #[tokio::test]

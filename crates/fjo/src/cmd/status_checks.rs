@@ -17,7 +17,7 @@
 //! | exit | when | how |
 //! | --- | --- | --- |
 //! | 0 | every check passed (`success`, `skipped`, `warning`), or none reported | `Ok(())`, with a `no checks` note on a terminal |
-//! | 1 | at least one check is `failure` or `error`; a failure outranks a pending sibling | [`ErrorKind::ChecksFailed`] |
+//! | 1 | at least one check is `failure` or `error`, or a check the base branch requires is `warning`, which Forgejo does not merge on; a failure outranks a pending sibling | [`ErrorKind::ChecksFailed`] |
 //! | 8 | nothing failed and at least one check is pending or queued, or one the base branch requires has not reported | [`ErrorKind::ChecksPending`] |
 //!
 //! `--json` gets the same exit code; its stdout is the [`CombinedStatus`] document alone.
@@ -45,8 +45,9 @@
 //!
 //! # Using it
 //!
-//! A leaf resolves its subject to a commit and calls [`show`], which reads, prints and exits.
-//! A view that only summarises (`pr status`) calls [`combined`] and [`summary`].
+//! A leaf resolves its subject to a commit and calls [`show`], which reads, prints and exits. One
+//! that has read the checks itself (`pr checks --watch`) calls [`present`]. A view that only
+//! summarises (`pr status`) calls [`combined`] and [`Reading::summary`].
 
 use std::io::Write;
 use std::ops::ControlFlow;
@@ -56,10 +57,11 @@ use forgejo_core::config::Instance;
 use forgejo_core::error::{CheckSubject, FailedCheck};
 use forgejo_core::types::{CommitSha, RepoRef, RepoSlug};
 use forgejo_core::{Error, ErrorKind, Result};
-use forgejo_model::{CombinedStatus, CommitStatus, CommitStatusState};
+use forgejo_model::{Branch, CombinedStatus, CommitStatus, CommitStatusState};
 
 use crate::cmd::protection::glob::Matcher;
 use crate::cmd::run_ref::parse_run_url;
+use crate::cmd::support::poll::Observation;
 use crate::cmd::support::render::Blank;
 use crate::cmd::support::{self, Emit};
 use crate::output::Term;
@@ -92,10 +94,10 @@ impl Verdict {
 
 /// How one check counts towards the summary line.
 ///
-/// The same reading [`verdict`] uses, so the line can never disagree with the exit code:
+/// The same reading [`Reading::verdict`] uses, so the line can never disagree with the exit code:
 /// `failure`/`error` failed, `pending` or empty (queued) is pending, `skipped` is skipped, and
-/// everything else — `success`, `warning`, and any state a newer server invents — passed, because
-/// that is what `verdict` treats it as.
+/// everything else — `success`, `warning`, and any state a newer server invents — passed, unless
+/// the base branch requires the check ([`Reading::tally`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tally {
     Passed,
@@ -114,27 +116,6 @@ fn tally(check: &CommitStatus) -> Tally {
         CommitStatusState::Unknown(s) if s == "skipped" => Tally::Skipped,
         _ => Tally::Passed,
     }
-}
-
-/// Decide from the individual statuses, not from `state`.
-///
-/// `CombinedStatus.state` is one value, and on a repository with no CI it is the empty string, which
-/// no enum arm means. Reading the statuses list is unambiguous: nothing there is `None`, any failure
-/// is `Failed` (a failure outranks a pending sibling, because waiting for a run that already failed
-/// is a wasted loop), any pending is `Pending`, otherwise `Passed`.
-pub fn verdict(status: &CombinedStatus) -> Verdict {
-    if status.statuses.is_empty() {
-        return Verdict::None;
-    }
-    let mut pending = false;
-    for check in &status.statuses {
-        match tally(check) {
-            Tally::Failed => return Verdict::Failed,
-            Tally::Pending => pending = true,
-            Tally::Passed | Tally::Skipped => {}
-        }
-    }
-    if pending { Verdict::Pending } else { Verdict::Passed }
 }
 
 /// The combined status of `sha`, treating "this repository has no CI" as an empty result.
@@ -270,23 +251,210 @@ pub enum Required {
 }
 
 impl Required {
-    /// What is required and no status was posted for, as Forgejo counts it: such a check blocks
-    /// the merge like a pending one, but no status says so.
-    fn unreported(&self, status: &CombinedStatus) -> Vec<String> {
-        let Self::Contexts(contexts) = self else { return Vec::new() };
-        let globs: Vec<_> =
-            contexts.iter().filter_map(|c| Some((c, Matcher::of_context(c)?))).collect();
-        if globs.is_empty() && status.statuses.is_empty() {
-            return vec!["any check (one is required, none has reported yet)".to_owned()];
+    /// What `branch`'s protection asks of the checks.
+    pub fn of(branch: &Branch) -> Self {
+        if branch.enable_status_check {
+            Self::Contexts(branch.status_check_contexts.clone())
+        } else {
+            Self::Nothing
         }
-        let reported = |glob: &Matcher| {
-            status.statuses.iter().any(|s| glob.overlaps(&Matcher::name(&s.context)))
-        };
-        globs
+    }
+
+    /// The contexts Forgejo can read, with what each matches. It leaves out the others, and with
+    /// none left it looks at every status.
+    fn globs(&self) -> Vec<(&str, Matcher)> {
+        let Self::Contexts(contexts) = self else { return Vec::new() };
+        contexts.iter().filter_map(|c| Some((c.as_str(), Matcher::of_context(c)?))).collect()
+    }
+}
+
+/// A required check no status was posted for: it blocks the merge like a pending one, but no
+/// status says so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unreported {
+    /// The required context or glob; empty for "any check at all".
+    context: String,
+    why: &'static str,
+}
+
+impl Unreported {
+    fn named(&self) -> String {
+        if self.context.is_empty() {
+            self.why.to_owned()
+        } else {
+            format!("{} ({})", self.context, self.why)
+        }
+    }
+
+    /// The row `--required` lists it as.
+    fn row(self) -> CommitStatus {
+        CommitStatus {
+            context: self.context,
+            description: self.why.to_owned(),
+            status: CommitStatusState::Pending,
+            ..CommitStatus::default()
+        }
+    }
+}
+
+/// Which checks a leaf shows and judges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    All,
+    /// Those the base branch requires, a missing one as a pending row.
+    Required,
+}
+
+/// A commit's checks, read against what its base branch requires: the one place that says what
+/// each check counts as and what they add up to.
+#[derive(Debug, Clone)]
+pub struct Reading {
+    status: CombinedStatus,
+    /// Which of `status.statuses` are required, by position.
+    required: Vec<bool>,
+    unreported: Vec<Unreported>,
+}
+
+impl Reading {
+    pub fn new(status: CombinedStatus, required: &Required, scope: Scope) -> Self {
+        let globs = required.globs();
+        let every = *required != Required::Nothing && globs.is_empty();
+        let matches = |glob: &Matcher, s: &CommitStatus| glob.overlaps(&Matcher::name(&s.context));
+        let wanted = status
+            .statuses
             .iter()
-            .filter(|(_, glob)| !reported(glob))
-            .map(|(context, _)| format!("{context} (required, not reported yet)"))
+            .map(|s| every || globs.iter().any(|(_, glob)| matches(glob, s)))
+            .collect();
+        let mut unreported: Vec<_> = globs
+            .iter()
+            .filter(|(_, glob)| !status.statuses.iter().any(|s| matches(glob, s)))
+            .map(|(context, _)| Unreported {
+                context: (*context).to_owned(),
+                why: "required, not reported yet",
+            })
+            .collect();
+        // Looking at every status, Forgejo wants the strongest of them to be a success: none, or
+        // only skipped ones, is not. A skipped check passes the context that names it.
+        if every && status.statuses.is_empty() {
+            unreported.push(Unreported {
+                context: String::new(),
+                why: "any check (one is required, none has reported yet)",
+            });
+        } else if every && status.statuses.iter().all(|s| tally(s) == Tally::Skipped) {
+            unreported.push(Unreported {
+                context: String::new(),
+                why: "any check (one has to pass, all were skipped)",
+            });
+        }
+        let reading = Self { status, required: wanted, unreported };
+        match scope {
+            Scope::All => reading,
+            Scope::Required => reading.only_required(),
+        }
+    }
+
+    /// The required checks alone, as a document whose `state` and `total_count` are about those.
+    fn only_required(mut self) -> Self {
+        let mut required = self.required.iter();
+        self.status.statuses.retain(|_| required.next() == Some(&true));
+        self.required = vec![true; self.status.statuses.len()];
+        for missing in std::mem::take(&mut self.unreported) {
+            self.status.statuses.push(missing.row());
+            self.required.push(true);
+        }
+        self.status.state = match self.verdict() {
+            // Nothing stands in the way of a merge.
+            Verdict::None | Verdict::Passed => CommitStatusState::Success,
+            Verdict::Pending => CommitStatusState::Pending,
+            Verdict::Failed => CommitStatusState::Failure,
+        };
+        self.status.total_count = i64::try_from(self.status.statuses.len()).unwrap_or(i64::MAX);
+        self
+    }
+
+    /// Each check with how it counts. A required one passes only as a success or, where a context
+    /// names it, skipped: Forgejo refuses the merge on a `warning`, and on a state it does not
+    /// know.
+    fn checks(&self) -> impl Iterator<Item = (&CommitStatus, Tally)> {
+        self.status.statuses.iter().zip(&self.required).map(|(check, required)| {
+            let counts = match tally(check) {
+                Tally::Passed if *required && check.status != CommitStatusState::Success => {
+                    Tally::Failed
+                }
+                counts => counts,
+            };
+            (check, counts)
+        })
+    }
+
+    fn count(&self, counts: Tally) -> usize {
+        self.checks().filter(|(_, t)| *t == counts).count()
+    }
+
+    /// Decide from the individual statuses, not from `state`.
+    ///
+    /// `CombinedStatus.state` is one value, and on a repository with no CI it is the empty
+    /// string, which no enum arm means. Reading the statuses list is unambiguous: any failure is
+    /// `Failed` (it outranks a pending sibling, because waiting for a run that already failed is
+    /// a wasted loop), any pending or missing required one is `Pending`, nothing there is `None`,
+    /// otherwise `Passed`.
+    pub fn verdict(&self) -> Verdict {
+        if self.count(Tally::Failed) > 0 {
+            Verdict::Failed
+        } else if self.count(Tally::Pending) > 0 || !self.unreported.is_empty() {
+            Verdict::Pending
+        } else if self.status.statuses.is_empty() {
+            Verdict::None
+        } else {
+            Verdict::Passed
+        }
+    }
+
+    /// The checks that failed, with their own URLs — what `ChecksFailed` prints.
+    fn failed(&self) -> Vec<FailedCheck> {
+        self.checks()
+            .filter(|(_, t)| *t == Tally::Failed)
+            .map(|(c, _)| FailedCheck::new(display_name(c), Some(c.target_url.clone())))
             .collect()
+    }
+
+    /// The checks still to come, by name — what `ChecksPending` prints under `still running`.
+    pub fn pending(&self) -> Vec<String> {
+        self.checks()
+            .filter(|(_, t)| *t == Tally::Pending)
+            .map(|(c, _)| display_name(c))
+            .chain(self.unreported.iter().map(Unreported::named))
+            .collect()
+    }
+
+    /// Each check and its state, as [`changes`](support::poll::changes) compares them.
+    pub fn observations(&self) -> Vec<Observation<String>> {
+        self.status
+            .statuses
+            .iter()
+            .map(|c| Observation {
+                key: display_name(c),
+                name: display_name(c),
+                outcome: state_word(c),
+            })
+            .collect()
+    }
+
+    /// The checks in a few words, for a summary view: `all 5 passed`, `2 of 5 still running`,
+    /// `1 of 5 failed`, `none configured`, `1 required not reported yet`.
+    pub fn summary(&self) -> String {
+        let total = self.status.statuses.len();
+        match self.verdict() {
+            Verdict::None => "none configured".to_owned(),
+            Verdict::Passed => format!("all {total} passed"),
+            Verdict::Failed => format!("{} of {total} failed", self.count(Tally::Failed)),
+            Verdict::Pending => {
+                let running = self.count(Tally::Pending);
+                let running = (running > 0).then(|| format!("{running} of {total} still running"));
+                let missing = self.unreported.iter().map(Unreported::named);
+                running.into_iter().chain(missing).collect::<Vec<_>>().join(", ")
+            }
+        }
     }
 }
 
@@ -303,8 +471,6 @@ pub struct Checked<'a> {
     pub sha: &'a CommitSha,
     /// What the user asked about; the error's headline and advice name it.
     pub subject: CheckSubject,
-    /// The checks that have to pass, whether or not one has reported.
-    pub required: Required,
 }
 
 impl Checked<'_> {
@@ -323,37 +489,36 @@ pub async fn show(rt: &Runtime, emit: &mut Emit, api: &Api, at: Checked<'_>) -> 
         CheckSubject::Commit { .. } => known(api, at.slug, at.sha).await?,
         CheckSubject::PullRequest { .. } => combined(api, at.slug, at.sha).await?,
     };
-    let unreported = at.required.unreported(&status);
-    print_checks(emit, &status, &at, &mut crate::output::stderr())?;
-    if status.statuses.is_empty() && unreported.is_empty() && !emit.machine() {
+    present(rt, emit, &Reading::new(status, &Required::Nothing, Scope::All), at)
+}
+
+/// [`show`], of checks that were read already.
+pub fn present(rt: &Runtime, emit: &mut Emit, checks: &Reading, at: Checked<'_>) -> Result<()> {
+    print(rt, emit, checks, &at)?;
+    finish(checks, &at.repo(), at.subject)
+}
+
+/// What [`present`] prints, for a caller with a result of its own.
+pub fn print(rt: &Runtime, emit: &mut Emit, checks: &Reading, at: &Checked<'_>) -> Result<()> {
+    print_checks(emit, checks, at, &mut crate::output::stderr())?;
+    if checks.verdict() == Verdict::None && !emit.machine() {
         support::empty_note(rt.term(), "checks");
     }
-    let repo = at.repo();
-    match verdict(&status) {
-        Verdict::None | Verdict::Passed | Verdict::Pending if !unreported.is_empty() => {
-            let pending = [pending_names(&status), unreported].concat();
-            Err(Error::new(ErrorKind::ChecksPending {
-                repo: Some(repo),
-                subject: at.subject,
-                pending,
-            }))
-        }
-        verdict => finish(verdict, &repo, at.subject, &status),
-    }
+    Ok(())
 }
 
 /// What a checks leaf prints: the selected document alone, or the table with its summary and hint,
 /// which go to `stderr` when stdout is not a terminal ([`report`]).
 fn print_checks(
     emit: &mut Emit,
-    status: &CombinedStatus,
+    checks: &Reading,
     at: &Checked<'_>,
     stderr: &mut impl Write,
 ) -> Result<()> {
     if emit.machine() {
-        return emit.json(status);
+        return emit.json(&checks.status);
     }
-    let (out, err) = report(status, emit.term(), at);
+    let (out, err) = report(checks, emit.term(), at);
     emit.text(&out)?;
     stderr.write_all(err.as_bytes())?;
     stderr.flush()?;
@@ -370,9 +535,9 @@ fn print_checks(
 /// on a terminal they follow the table on stdout; piped, stdout stays pure TSV (`fjo pr checks |
 /// cut -f2` keeps working, as it does with `gh`) and they go to stderr instead, which an agent
 /// capturing both streams still reads.
-fn report(status: &CombinedStatus, term: &Term, at: &Checked<'_>) -> (String, String) {
-    let mut out = table(status, term);
-    let footer = footer(status, at);
+fn report(checks: &Reading, term: &Term, at: &Checked<'_>) -> (String, String) {
+    let mut out = table(&checks.status, term);
+    let footer = footer(checks, at);
     if term.tty {
         out.push_str(&footer);
         (out, String::new())
@@ -396,41 +561,18 @@ fn report(status: &CombinedStatus, term: &Term, at: &Checked<'_>) -> (String, St
 /// check; the error's job is that the exit code comes from the one table in
 /// [`forgejo_core::ErrorKind::exit_code`], where a unit test can read it without spawning a
 /// process.
-fn finish(
-    verdict: Verdict,
-    repo: &RepoRef,
-    subject: CheckSubject,
-    status: &CombinedStatus,
-) -> Result<()> {
-    match verdict {
+fn finish(checks: &Reading, repo: &RepoRef, subject: CheckSubject) -> Result<()> {
+    let repo = Some(repo.clone());
+    match checks.verdict() {
         // Nothing to wait for and nothing broken.
         Verdict::None | Verdict::Passed => Ok(()),
-        Verdict::Pending => Err(Error::new(ErrorKind::ChecksPending {
-            repo: Some(repo.clone()),
-            subject,
-            pending: pending_names(status),
-        })),
-        Verdict::Failed => Err(Error::new(ErrorKind::ChecksFailed {
-            repo: Some(repo.clone()),
-            subject,
-            failed: failed_checks(status),
-        })),
+        Verdict::Pending => {
+            Err(Error::new(ErrorKind::ChecksPending { repo, subject, pending: checks.pending() }))
+        }
+        Verdict::Failed => {
+            Err(Error::new(ErrorKind::ChecksFailed { repo, subject, failed: checks.failed() }))
+        }
     }
-}
-
-/// The checks that failed, with their own URLs — what `ChecksFailed` prints.
-fn failed_checks(status: &CombinedStatus) -> Vec<FailedCheck> {
-    status
-        .statuses
-        .iter()
-        .filter(|c| tally(c) == Tally::Failed)
-        .map(|c| FailedCheck::new(display_name(c), Some(c.target_url.clone())))
-        .collect()
-}
-
-/// The checks still running, by name — what `ChecksPending` prints under `still running`.
-fn pending_names(status: &CombinedStatus) -> Vec<String> {
-    status.statuses.iter().filter(|c| tally(c) == Tally::Pending).map(display_name).collect()
 }
 
 /// The checks as a table, one row per check, or nothing at all when no check reported (an empty
@@ -446,10 +588,17 @@ fn table(status: &CombinedStatus, term: &Term) -> String {
             display_name(check),
             support::render::state_cell(term, state_word(check)),
             support::render::ago(check.updated_at.as_ref(), Blank::Empty),
-            check.target_url.clone(),
+            details(check),
         ]);
     }
     t.render_to_string()
+}
+
+/// Where to read more about a check, or else what its poster says of it: a required check that has
+/// not reported has no page.
+fn details(check: &CommitStatus) -> String {
+    let said = !check.context.trim().is_empty() && check.target_url.is_empty();
+    if said { check.description.clone() } else { check.target_url.clone() }
 }
 
 /// Whether a check is a Forgejo Actions run of `slug` on `host` — the only kind `fjo ci` can
@@ -476,14 +625,14 @@ fn is_own_actions_run(check: &CommitStatus, host: &Instance, slug: &RepoSlug) ->
 ///
 /// The hint is only for checks posted by this repository's Actions. A failure from external CI
 /// has nothing `fjo ci logs` could print, and pointing at it would send someone to an empty page.
-fn footer(status: &CombinedStatus, at: &Checked<'_>) -> String {
-    if status.statuses.is_empty() {
+fn footer(checks: &Reading, at: &Checked<'_>) -> String {
+    if checks.status.statuses.is_empty() {
         return String::new();
     }
-    let (mut passed, mut failed, mut pending, mut skipped) = (0, 0, 0, 0);
+    let (mut passed, mut failed, mut skipped) = (0, 0, 0);
+    let mut pending = checks.unreported.len();
     let (mut actions_failed, mut actions_pending) = (false, false);
-    for check in &status.statuses {
-        let t = tally(check);
+    for (check, t) in checks.checks() {
         match t {
             Tally::Passed => passed += 1,
             Tally::Failed => failed += 1,
@@ -532,20 +681,6 @@ fn state_word(check: &CommitStatus) -> String {
     }
 }
 
-/// The checks in a few words, for a summary view: `all 5 passed`, `2 of 5 still running`,
-/// `1 of 5 failed`, `none configured`.
-pub fn summary(status: &CombinedStatus) -> String {
-    let total = status.statuses.len();
-    let failed = status.statuses.iter().filter(|c| tally(c) == Tally::Failed).count();
-    let pending = status.statuses.iter().filter(|c| tally(c) == Tally::Pending).count();
-    match verdict(status) {
-        Verdict::None => "none configured".to_owned(),
-        Verdict::Passed => format!("all {total} passed"),
-        Verdict::Pending => format!("{pending} of {total} still running"),
-        Verdict::Failed => format!("{failed} of {total} failed"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,6 +694,19 @@ mod tests {
             target_url: format!("https://ci.example.org/{context}"),
             ..CommitStatus::default()
         }
+    }
+
+    /// The checks with nothing required.
+    fn all(status: &CombinedStatus) -> Reading {
+        Reading::new(status.clone(), &Required::Nothing, Scope::All)
+    }
+
+    fn verdict(status: &CombinedStatus) -> Verdict {
+        all(status).verdict()
+    }
+
+    fn summary(status: &CombinedStatus) -> String {
+        all(status).summary()
     }
 
     fn status(checks: Vec<CommitStatus>) -> CombinedStatus {
@@ -729,8 +877,8 @@ mod tests {
         let pending = status(vec![check("build", "pending"), check("test", "success")]);
         assert_eq!(verdict(&pending), Verdict::Pending);
 
-        let err = finish(Verdict::Pending, &repo(), pr42(), &pending)
-            .expect_err("pending checks are not a success");
+        let err =
+            finish(&all(&pending), &repo(), pr42()).expect_err("pending checks are not a success");
         assert_eq!(err.exit_code(), 8, "gh's code for `still running`");
 
         let ErrorKind::ChecksPending { repo: named, subject, pending } = err.kind() else {
@@ -758,7 +906,7 @@ mod tests {
         let red = status(vec![check("build", "success"), check("test", "error")]);
         assert_eq!(verdict(&red), Verdict::Failed);
 
-        let err = finish(Verdict::Failed, &repo(), pr42(), &red).unwrap_err();
+        let err = finish(&all(&red), &repo(), pr42()).unwrap_err();
         assert_eq!(err.exit_code(), 1, "gh exits 1 for a failed check");
         let ErrorKind::ChecksFailed { repo: named, subject, failed } = &*err.kind else {
             panic!("a failed check must be ChecksFailed, not {:?}", err.kind())
@@ -778,10 +926,9 @@ mod tests {
         let none = status(Vec::new());
         assert_eq!(verdict(&none), Verdict::None);
         let slug = repo();
-        assert!(finish(Verdict::None, &slug, pr42(), &none).is_ok(), "no checks must exit 0");
+        assert!(finish(&all(&none), &slug, pr42()).is_ok(), "no checks must exit 0");
         assert!(
-            finish(Verdict::Passed, &slug, pr42(), &status(vec![check("build", "success")]))
-                .is_ok(),
+            finish(&all(&status(vec![check("build", "success")])), &slug, pr42()).is_ok(),
             "and neither is a green run"
         );
         assert_eq!(table(&none, &Term::tty(80)), "", "and print no empty table");
@@ -797,13 +944,17 @@ mod tests {
         assert_eq!(state_word(&check("build", "")), "pending");
     }
 
+    fn requiring(contexts: &[&str]) -> Required {
+        Required::Contexts(contexts.iter().map(|c| (*c).to_owned()).collect())
+    }
+
     #[test]
     fn a_required_check_no_status_was_posted_for_is_named() {
         let of = |contexts: &[&str], reported: &[&str]| {
             let status = status(reported.iter().map(|c| check(c, "success")).collect());
-            Required::Contexts(contexts.iter().map(|c| (*c).to_owned()).collect())
-                .unreported(&status)
-                .join(", ")
+            let read = Reading::new(status, &requiring(contexts), Scope::All);
+            assert_eq!(read.verdict() == Verdict::Pending, !read.pending().is_empty());
+            read.pending().join(", ")
         };
         assert_eq!(of(&["ci/build"], &["ci/lint"]), "ci/build (required, not reported yet)");
         assert_eq!(of(&["ci/*", "docs"], &["ci/a/b"]), "docs (required, not reported yet)");
@@ -814,7 +965,53 @@ mod tests {
             assert_eq!(of(contexts, &[]), any);
             assert_eq!(of(contexts, &["ci/lint"]), "");
         }
-        assert!(Required::Nothing.unreported(&status(Vec::new())).is_empty());
+        assert_eq!(verdict(&status(Vec::new())), Verdict::None);
+    }
+
+    /// Bug this prevents: `pr checks && pr merge` going on with a required check that Forgejo
+    /// will not merge on, as its `warning` is no failure of a check nothing requires.
+    #[test]
+    fn a_required_check_passes_only_as_forgejo_lets_it() {
+        let of = |contexts: &[&str], checks: &[(&str, &str)]| {
+            let status = status(checks.iter().map(|(c, s)| check(c, s)).collect());
+            let read = |scope| Reading::new(status.clone(), &requiring(contexts), scope).verdict();
+            assert_eq!(read(Scope::All), read(Scope::Required), "{contexts:?} {checks:?}");
+            read(Scope::All)
+        };
+        for (state, verdict) in [
+            ("success", Verdict::Passed),
+            ("skipped", Verdict::Passed),
+            ("warning", Verdict::Failed),
+            ("error", Verdict::Failed),
+            ("new-state", Verdict::Failed),
+            ("", Verdict::Pending),
+        ] {
+            assert_eq!(of(&["ci/*"], &[("ci/build", state)]), verdict, "{state:?}");
+        }
+        // Looking at every status, Forgejo needs one success among them.
+        assert_eq!(of(&["ci["], &[("a", "skipped")]), Verdict::Pending);
+        assert_eq!(of(&["ci["], &[("a", "skipped"), ("b", "success")]), Verdict::Passed);
+        assert_eq!(of(&[], &[("a", "success"), ("b", "warning")]), Verdict::Failed);
+    }
+
+    /// Bug this prevents: a script reading `--required --json` seeing the state of checks nothing
+    /// requires, or no sign of the required one that is missing.
+    #[test]
+    fn only_the_required_checks_are_a_document_of_their_own() {
+        let mut all = status(vec![check("lint", "failure"), check("ci/build", "success")]);
+        all.state = CommitStatusState::Failure;
+        let read = Reading::new(all.clone(), &requiring(&["ci/*"]), Scope::Required);
+        assert_eq!((read.verdict(), read.status.total_count), (Verdict::Passed, 1));
+        assert_eq!(read.status.state, CommitStatusState::Success);
+        assert_eq!(read.status.statuses[0].context, "ci/build");
+
+        let read = Reading::new(all, &requiring(&["ci/*", "docs"]), Scope::Required);
+        assert_eq!(read.pending(), ["docs"]);
+        assert_eq!(read.status.state, CommitStatusState::Pending);
+        let row = &read.status.statuses[1];
+        assert_eq!((row.context.as_str(), &row.status), ("docs", &CommitStatusState::Pending));
+        assert_eq!(read.summary(), "1 of 2 still running");
+        insta::assert_snapshot!(table(&read.status, &Term::tty(90)));
     }
 
     #[test]
@@ -886,8 +1083,7 @@ mod tests {
     /// `f` given the checks of `subject` in `them/proj` on [`host`].
     fn about<T>(subject: CheckSubject, f: impl FnOnce(&Checked<'_>) -> T) -> T {
         let (host, slug, sha) = (host(), RepoSlug::new("them", "proj"), sha());
-        let required = Required::Nothing;
-        f(&Checked { host: &host, slug: &slug, sha: &sha, subject, required })
+        f(&Checked { host: &host, slug: &slug, sha: &sha, subject })
     }
 
     /// `them/proj` on [`host`], as `finish` is handed it.
@@ -910,7 +1106,7 @@ mod tests {
 
     /// `(stdout, stderr)` of the human path under `term`, for pull request 42 of `them/proj`.
     fn streams(s: &CombinedStatus, term: &Term) -> (String, String) {
-        about(pr42(), |at| report(s, term, at))
+        about(pr42(), |at| report(&all(s), term, at))
     }
 
     /// Bug this prevents: `fjo pr checks | cut -f2` choking on a summary line that is not TSV.
@@ -1040,7 +1236,7 @@ mod tests {
         let out = human(&s);
         let next = out.lines().find_map(|l| l.strip_prefix("next: ")).expect("a next: line");
         assert_eq!(next, "fjo ci logs 42 --host forgejo.example.org -R them/proj");
-        let err = finish(verdict(&s), &repo(), pr42(), &s).unwrap_err();
+        let err = finish(&all(&s), &repo(), pr42()).unwrap_err();
         let advice =
             forgejo_core::error::render::render(&err, forgejo_core::error::render::Color::Never);
         assert!(advice.lines().any(|l| l.trim() == next), "{advice}");
@@ -1056,7 +1252,7 @@ mod tests {
         for term in [Term::piped(), Term::tty(120)] {
             let mut stderr = Vec::new();
             let text = support::testing::emitted(&globals, fields, &term, |emit| {
-                about(pr42(), |at| print_checks(emit, &s, at, &mut stderr))
+                about(pr42(), |at| print_checks(emit, &all(&s), at, &mut stderr))
             });
             assert!(stderr.is_empty(), "--json writes no summary or hint to stderr either");
             let document: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -1077,7 +1273,7 @@ mod tests {
     #[test]
     fn commit_subject_advises_commit_status_not_pr_checks() {
         let pending = status(vec![check("build", "pending")]);
-        let err = finish(Verdict::Pending, &repo(), on_main(), &pending).expect_err("pending");
+        let err = finish(&all(&pending), &repo(), on_main()).expect_err("pending");
         assert_eq!(err.exit_code(), 8);
         let text =
             forgejo_core::error::render::render(&err, forgejo_core::error::render::Color::Never);
@@ -1095,7 +1291,7 @@ mod tests {
     #[test]
     fn a_commit_hint_names_the_commit_not_the_branch() {
         let s = status(vec![actions("ci / test", "failure", 6442)]);
-        let (out, _) = about(on_main(), |at| report(&s, &Term::tty(120), at));
+        let (out, _) = about(on_main(), |at| report(&all(&s), &Term::tty(120), at));
         assert!(
             out.ends_with(&format!(
                 "next: fjo ci logs {SHA} --host forgejo.example.org -R them/proj\n"

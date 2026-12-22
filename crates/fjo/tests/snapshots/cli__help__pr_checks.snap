@@ -14,6 +14,22 @@ Options:
   -w, --web
           Open the pull request, whose page shows the checks, in a browser
 
+      --required
+          Only the checks the base branch requires, with those not reported yet
+
+      --watch
+          Wait until every check has finished, stopping at the first failure
+
+  -i, --interval <SECONDS>
+          Seconds between polls (or 30s, 1m)
+          
+          [default: 5]
+
+      --timeout <DURATION>
+          Stop waiting after this long, and exit 8 (seconds, or 10m, 1h); 0 waits forever
+          
+          [default: 1h]
+
   -h, --help
           Print help (see a summary with '-h')
 

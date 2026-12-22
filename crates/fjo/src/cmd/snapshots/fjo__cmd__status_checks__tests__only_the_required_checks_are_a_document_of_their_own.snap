@@ -1,0 +1,7 @@
+---
+source: crates/fjo/src/cmd/status_checks.rs
+expression: "table(&read.status, &Term::tty(90))"
+---
+CHECK     STATE    AGE  DETAILS
+ci/build  success       https://ci.example.org/ci/build
+docs      pending       required, not reported yet

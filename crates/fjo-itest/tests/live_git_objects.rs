@@ -250,6 +250,94 @@ fn a_required_check_that_never_reported_is_pending_until_it_does() {
     assert_eq!(code, 200, "{said}");
 }
 
+/// `pr checks --required` passes exactly where Forgejo's merge gate does: for a `warning`, a
+/// skipped check, a context it cannot read, and with checks that nothing requires.
+#[test]
+fn required_checks_are_judged_as_forgejo_judges_them() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr checks"], hits: ["repoGetBranch", "repoCreateStatus"]);
+    let repo = TestRepo::create_initialized(inst, "required-states");
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let clone = scratch.path().join("clone");
+    repo.clone_to(&clone);
+    let here = scratch.path();
+    /// The required contexts, the statuses posted, and the exit code.
+    type Case = (&'static str, &'static [(&'static str, &'static str)], i32);
+    let cases: &[Case] = &[
+        (r#"["ci/*"]"#, &[("ci/build", "warning")], 1),
+        (r#"["ci/*"]"#, &[("ci/build", "success"), ("lint", "failure")], 0),
+        (r#"["ci/*"]"#, &[("ci/build", "skipped")], 0),
+        (r#"["ci["]"#, &[], 8),
+        (r#"["ci["]"#, &[("ci/build", "skipped")], 8),
+        (r#"["ci["]"#, &[("ci/build", "success"), ("lint", "warning")], 1),
+        (r#"["ci["]"#, &[("ci/build", "success")], 0),
+    ];
+    for (i, (contexts, statuses, code)) in cases.iter().enumerate() {
+        let (branch, base) = (format!("topic-{i}"), format!("base-{i}"));
+        git(&clone, &["checkout", "--quiet", "main"]);
+        git(&clone, &["push", "--quiet", "origin", &format!("main:refs/heads/{base}")]);
+        commit_and_push(&clone, &branch, &format!("f{i}.txt"), "one\n", "Add a file");
+        let sha = git(&clone, &["rev-parse", "HEAD"]).trim().to_owned();
+        let rule = format!(
+            r#"{{"rule_name":"{base}","enable_status_check":true,"status_check_contexts":{contexts}}}"#
+        );
+        let (status, said) = repo.api("POST", "branch_protections", Some(&rule));
+        assert_eq!(status, 201, "{said}");
+        let body = format!(r#"{{"title":"t","head":"{branch}","base":"{base}"}}"#);
+        let (status, said) = repo.api("POST", "pulls", Some(&body));
+        assert_eq!(status, 201, "{said}");
+        for (context, state) in *statuses {
+            post_status(&repo, &sha, context, state);
+        }
+        let n = (i + 1).to_string();
+        let what = format!("{contexts} with {statuses:?}");
+        fjo_r(inst, &repo, here, &["pr", "checks", &n, "--required"]).assert_code(*code, &what);
+        // It answers "try again later" while it works out whether there is a conflict.
+        let (status, said) = eventually(Duration::from_secs(60), || {
+            let path = format!("pulls/{n}/merge");
+            let (status, said) = repo.api("POST", &path, Some(r#"{"Do":"merge"}"#));
+            (!said.contains("try again later")).then_some((status, said))
+        })
+        .expect("an answer to the merge");
+        assert_eq!(status == 200, *code == 0, "{what}: Forgejo said {status} {said}");
+    }
+}
+
+/// `pr checks --watch` waits for the first check, follows a push, and ends with the checks' own
+/// exit code, or with 8 at its timeout.
+#[test]
+fn a_watch_of_the_checks_ends_when_they_do() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr checks"], hits: ["repoGetPullRequest"]);
+    let repo = TestRepo::create_initialized(inst, "watch-checks");
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let clone = scratch.path().join("clone");
+    repo.clone_to(&clone);
+    commit_and_push(&clone, "topic", "f.txt", "one\n", "Add f.txt");
+    let body = Some(r#"{"title":"t","head":"topic","base":"main"}"#);
+    let (code, said) = repo.api("POST", "pulls", body);
+    assert_eq!(code, 201, "{said}");
+    let here = scratch.path();
+    let watch = |timeout: &str| {
+        let argv = ["pr", "checks", "1", "--watch", "-i", "1", "--timeout", timeout];
+        fjo_r(inst, &repo, here, &argv)
+    };
+    watch("2").assert_code(8, "no check reported").assert_says("fjo pr checks 1");
+
+    let ended = std::thread::scope(|scope| {
+        let watching = scope.spawn(|| watch("60"));
+        std::thread::sleep(Duration::from_secs(2));
+        // A push while it watches: the check that counts is on the new head.
+        std::fs::write(clone.join("f.txt"), "two\n").expect("write a file in the clone");
+        git(&clone, &["commit", "--quiet", "-am", "Change f.txt"]);
+        git(&clone, &["push", "--quiet", "origin", "topic"]);
+        let sha = git(&clone, &["rev-parse", "HEAD"]).trim().to_owned();
+        post_status(&repo, &sha, "ci", "failure");
+        watching.join().expect("the watch")
+    });
+    ended.assert_code(1, "the check on the new head failed");
+}
+
 #[test]
 fn commit_status_follows_external_statuses_with_the_checks_exit_codes() {
     let inst = instance_or_skip!();
