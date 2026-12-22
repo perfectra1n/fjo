@@ -100,13 +100,17 @@ def scrub(src: str, keep_quotes: bool = False) -> str:
             blank(src[start:i])
             continue
         # Raw string: r"..." / br#"..."# / ...
-        m = re.match(r'(?:b?r)(#*)"', src[i:])
+        m = re.match(r'[bc]?r(#*)"', src[i:])
         if m and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
             hashes = m.group(1)
             close = '"' + hashes
             j = src.find(close, i + m.end())
             j = n if j < 0 else j + len(close)
-            blank_str(src[i:j])
+            # Only the quotes are kept, so `r#"x"#` reads as `"x"` does.
+            quote = i + m.end() - 1
+            blank(src[i:quote])
+            blank_str(src[quote : j - len(hashes)])
+            blank(src[j - len(hashes) : j])
             i = j
             continue
         if c == '"':
@@ -752,8 +756,8 @@ def _owned_labels(path: str) -> set:
 # (label, regex over scrubbed text without its `use` declarations, path
 # prefixes that own the construct)
 _PLUMBING_SIMPLE = [
-    ("inquire", re.compile(r"(?<!:)\binquire::"), ()),
-    ("open::that/with", re.compile(r"(?<!:)\bopen::(?:that|with)\w*"), ()),
+    ("inquire", re.compile(r"(?<![\w:])(?:::)?inquire::"), ()),
+    ("open::that/with", re.compile(r"(?<![\w:])(?:::)?open::(?:that|with)\w*"), ()),
     ("Pipeline::new", re.compile(r"\bPipeline::new\s*\("), ()),
     # `forgejo_core::error::usage` is the one constructor, and `support` re-exports it.
     ("fn usage", re.compile(r"\bfn\s+usage\s*\("), ("crates/forgejo-core/src/error/",)),
@@ -761,19 +765,39 @@ _PLUMBING_SIMPLE = [
 ]
 
 _STATE_WORD = re.compile(r"(?i)state|status|conclusion")
-_AS_STR = re.compile(r"\.\s*as_str\s*\(\s*\)")
+_AS_STR = re.compile(r"\.\s*as_(?:str|deref)\s*\(\s*\)")
+_EQ_LITERAL = re.compile(r'\.\s*(?:eq|ne)\s*\(\s*&?\s*(?:Some\s*\(\s*)?"')
+_DBG = re.compile(r"\bdbg!")
 _PRINT = re.compile(r"\beprint(?:ln)?!")
-_ALLOW = re.compile(r"#!?\[\s*allow\s*\(")
+_ALLOW = re.compile(r"#!?\[\s*(allow|expect)\s*\(")
 _CFG_ATTR = re.compile(r"#!?\[\s*cfg_attr\s*\(")
 _USE = re.compile(r"\buse\s+([^;]+);")
+_EXTERN = re.compile(r"\bextern\s+crate\s+(\w+)(?:\s+as\s+(\w+))?\s*;")
+# A path, with a word before a leading `::` only when that is part of it: `return ::a::b` is not
+# `return::a::b`.
+_PATH = re.compile(
+    r"(?:\b(?!(?:as|box|break|const|dyn|else|for|if|impl|in|let|match|move|mut|ref|return|static"
+    r"|where|while|yield)\b)\w+\s*)?::\s*\w+(?:\s*::\s*\w+)*"
+)
 # A string literal, or `Some(..)` of one, either side of a comparison.
 _THEN_LITERAL = re.compile(r'(?:==|!=)\s*(?:Some\s*\(\s*)?"')
 _LITERAL_THEN = re.compile(r'"\s*\)?\s*(?:==|!=)$')
 
 
+def _joined(scrubbed: str) -> str:
+    """`scrubbed` with no space inside a path: `env :: var` becomes `  env::var`.
+    What follows the path keeps its offset."""
+
+    def join(m):
+        path = re.sub(r"\s+", "", m.group(0))
+        return "".join(c for c in m.group(0) if c.isspace()) + path
+
+    return _PATH.sub(join, scrubbed)
+
+
 def _imports(scrubbed: str):
-    """`[(offset, path, name)]`: each name a `use` declaration brings in, with
-    the path it stands for. A glob's name is `*`."""
+    """`[(offset, path, name)]`: each name a `use` or an `extern crate`
+    declaration brings in, with the path it stands for. A glob's name is `*`."""
     out = []
 
     def expand(tree: str, prefix: str, at: int):
@@ -793,6 +817,8 @@ def _imports(scrubbed: str):
 
     for m in _USE.finditer(scrubbed):
         expand(m.group(1), "", m.start())
+    for m in _EXTERN.finditer(scrubbed):
+        out.append((m.start(), m.group(1), m.group(2) or m.group(1)))
     return out
 
 
@@ -809,7 +835,7 @@ def _spelled(full: str, imports) -> str:
         elif full.startswith(path + "::"):
             names.add(name + full[len(path) :])
     # `crate::env::var` is another path that ends the same way.
-    return r"(?<![\w:])(?:::)?(?:%s)\b" % "|".join(sorted(map(re.escape, names)))
+    return r"(?<![\w:.])(?:::)?(?:%s)\b" % "|".join(sorted(map(re.escape, names)))
 
 
 def _usage_variant(imports):
@@ -857,52 +883,63 @@ def _receiver_start(s: str, end: int) -> int:
 
 
 def _enclosing_open(s: str, i: int) -> int:
-    """Index of the unmatched `(` that encloses position `i`, or -1."""
+    """Index of the unmatched bracket that encloses position `i`, or -1."""
     depth = 0
     for j in range(i - 1, -1, -1):
         if s[j] in ")]}":
             depth += 1
         elif s[j] in "([{":
             if depth == 0:
-                return j if s[j] == "(" else -1
+                return j
             depth -= 1
     return -1
 
 
 def _is_pattern(s: str, m, opening: int) -> bool:
-    """Is the `Variant(` at `m`, whose `(` is at `opening`, a pattern -- a match arm, an or-pattern, or a
-    `let .. else`, alone or inside a tuple pattern (`(Variant(m), None) =>`) or
-    another variant's (`Some(Variant(m)) =>`, `let Err(Variant(_)) = ..`) --
-    rather than a construction? Reading a usage error's message back is not
-    building a second one."""
+    """Is the `Variant(` at `m`, whose `(` is at `opening`, a pattern -- a match
+    arm, an or-pattern, a `let`, the second argument of `matches!`, alone or
+    inside a tuple, a slice, a struct or another variant's pattern -- rather than
+    a construction? Reading a usage error's message back is not building a second
+    one."""
     start, close = m.start(), _matching(s, opening)
     while close >= 0:
-        if re.search(r"\blet\s+$", s[:start]):
+        before = s[max(0, start - 400) : start]
+        # Compared with: `k if k == Variant(m) =>`.
+        if re.search(r"[=!]=\s*&?\s*$", before):
+            return False
+        # Anywhere in a `let`'s pattern, which ends at its `=`.
+        if re.search(r"\blet\b[^=;{}]*$", before):
             return True
         after = s[close + 1 :]
         # `||` is a boolean or, not an or-pattern's lone `|`.
         if re.match(r"\s*(?:=>|\|(?!\|)|if\b)", after):
             return True
-        # An element of a tuple: the tuple is the pattern, or the construction.
-        if not re.match(r"\s*[,)]", after):
+        # An element of something larger: that is the pattern, or the construction.
+        if not re.match(r"\s*[,)\]}]", after):
             return False
-        start = _enclosing_open(s, start)
-        if start < 0:
+        within = _enclosing_open(s, start)
+        if within < 0:
             return False
-        close = _matching(s, start)
-        # A call's parens (`refuse(..)`, `matches!(..)`) hold an argument being built, never a
-        # pattern's element: only a tuple's are climbed, and a variant's or a tuple struct's
-        # (`Some(..)`, `ErrorKind::Usage(..)`), which the pattern test above then decides from
-        # where the whole of it stands.
-        if _is_call_paren(s, start):
-            variant = _VARIANT_CALLEE.search(s[:start].rstrip())
-            if not variant:
-                return False
+        ahead = s[:within].rstrip()
+        if re.search(r"\bmatches!$", ahead):
+            args = _split_top(s[within + 1 : start])
+            return len(args) > 1 and not re.search(r"\bif\b", args[-1])
+        close = _matching(s, within)
+        # A call's parens (`refuse(..)`), an index and a block hold something being built, never
+        # a pattern's element. A tuple and a slice are climbed, and a variant's or a struct's
+        # brackets (`Some(..)`, `Failed { .. }`), which the tests above then decide from where
+        # the whole of it stands.
+        variant = _VARIANT_CALLEE.search(ahead)
+        if variant and s[within] in "({":
             start = variant.start()
+        elif s[within] == "{" or _is_call_paren(s, within) or ahead[-1:] in ("]", ")"):
+            return False
+        else:
+            start = within
     return False
 
 
-# The path a variant or a tuple struct is named by, ending at a `(`: `Some`, `ErrorKind::Usage`.
+# The path a variant or a struct is named by, ending at its bracket: `Some`, `ErrorKind::Usage`.
 # A function's name is snake_case; a macro's ends with `!`, which this never matches.
 _VARIANT_CALLEE = re.compile(r"(?<![\w:])(?:[A-Za-z_]\w*::)*[A-Z]\w*$")
 
@@ -911,8 +948,8 @@ _NOT_A_CALLEE = re.compile(r"\b(?:match|let|if|while|for|in|return|else|move)$")
 
 
 def _is_call_paren(s: str, i: int) -> bool:
-    """Is the `(` at `i` a call's or a macro's (`f(`, `Some(`, `matches!(`)
-    rather than a tuple's (`(a, b)`, `match (a, b)`)?"""
+    """Is the bracket at `i` a call's, a macro's or an index's (`f(`, `Some(`,
+    `vec![`, `a[`) rather than a tuple's or a slice's (`(a, b)`, `match (a, b)`)?"""
     before = s[:i].rstrip()
     if not before:
         return False
@@ -936,9 +973,11 @@ def scan_plumbing_text(scrubbed: str, original: str, path: str):
         return scrubbed.count("\n", 0, off) + 1
 
     imports = _imports(scrubbed)
-    # The same offsets, with each `use` declaration blank: what it imports is
-    # judged by path below, once, however the braces are written.
-    code = _USE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), scrubbed)
+    # Paths without spaces in them, and each `use` declaration blank: what it
+    # imports is judged by path below, once, however the braces are written.
+    code = _joined(scrubbed)
+    for declaration in (_USE, _EXTERN):
+        code = declaration.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), code)
 
     for label, pat, extra_owners in _PLUMBING_SIMPLE:
         if label in owned or (extra_owners and path.startswith(extra_owners)):
@@ -970,7 +1009,17 @@ def scan_plumbing_text(scrubbed: str, original: str, path: str):
         if _THEN_LITERAL.match(after) or _LITERAL_THEN.search(before):
             hits.append((line_of(m.start()), "state.as_str() == \"..\""))
         elif re.search(r"\bmatch$|\bmatches!\s*\($", before):
+            # An optional state may be asked for only to see whether there is one.
+            opening = scrubbed.find("{", m.end()) if before.endswith("match") else len(before) - 1
+            within = scrubbed[opening : _matching(scrubbed, opening)] if opening >= 0 else ""
+            if "deref" in m.group(0) and not re.search(r'\bSome\s*\(\s*"', within):
+                continue
             hits.append((line_of(m.start()), "match state.as_str()"))
+
+    # `x.state.eq("open")`, whatever stands between the state and the `.eq`.
+    for m in _EQ_LITERAL.finditer(scrubbed):
+        if _STATE_WORD.search(original[_receiver_start(scrubbed, m.start()) : m.start()]):
+            hits.append((line_of(m.start()), "state.as_str() == \"..\""))
 
     # `std::env::var("FJO_..")` outside the module that owns the variables.
     # `crate::env::var(..)` is that module, so the path must start at `std`.
@@ -990,21 +1039,27 @@ def scan_plumbing_text(scrubbed: str, original: str, path: str):
         # The unguarded handle; `output::stderr()` is the one that escapes what a
         # terminal would act on, and `output` is where that is made from this.
         if "io::stderr" not in owned:
-            for m in re.finditer(_spelled("std::io::stderr", imports) + r"\s*\(", code):
+            # The function itself counts, called or not: `let h = std::io::stderr;`.
+            for m in re.finditer(_spelled("std::io::stderr", imports) + r"(?!\s*::)", code):
                 hits.append((line_of(m.start()), "io::stderr"))
 
-    # `#[allow(..)]` must say why. Owners are not exempt: this is not plumbing,
-    # it is the rule that every suppression carries its reason.
-    for m in _ALLOW.finditer(scrubbed):
+    for m in _DBG.finditer(scrubbed):
+        hits.append((line_of(m.start()), "dbg!"))
+
+    # `#[allow(..)]` and `#[expect(..)]` must say why. Owners are not exempt:
+    # this is not plumbing, it is the rule that every suppression carries its
+    # reason.
+    def args_of(m) -> str:
         close = _matching(scrubbed, m.end() - 1)
-        args = scrubbed[m.end() : close if close >= 0 else len(scrubbed)]
-        if not re.search(r"\breason\s*=", args):
-            hits.append((line_of(m.start()), "#[allow] without reason"))
+        return scrubbed[m.end() : close if close >= 0 else len(scrubbed)]
+
+    found = [(m, m.group(1), args_of(m)) for m in _ALLOW.finditer(scrubbed)]
     for m in _CFG_ATTR.finditer(scrubbed):
-        close = _matching(scrubbed, m.end() - 1)
-        args = scrubbed[m.end() : close if close >= 0 else len(scrubbed)]
-        if re.search(r"\ballow\s*\(", args) and not re.search(r"\breason\s*=", args):
-            hits.append((line_of(m.start()), "#[allow] without reason"))
+        args = args_of(m)
+        found += [(m, kind, args) for kind in re.findall(r"\b(allow|expect)\s*\(", args)]
+    for m, kind, args in found:
+        if not re.search(r"\breason\s*=", args):
+            hits.append((line_of(m.start()), "#[%s] without reason" % kind))
     return hits
 
 
@@ -1275,9 +1330,12 @@ fn run(args: &Args, pr: &Pr, item: &Value, url: &str) -> Result<()> {
         _ => {}
     }
     std::io::stderr().write_all(b"pick one")?;
+    dbg!(ok);
     Err(Error::new(ErrorKind::Usage("pick one".into())))
 }
 fn usage(msg: &str) -> Error { todo() }
+#[expect(dead_code)]
+fn unused() {}
 // Must NOT count: each is the sanctioned route, an unrelated name, or carries its reason.
 #[allow(dead_code, reason = "kept for the next release")]
 #[allow(
@@ -1307,6 +1365,15 @@ fn fine(kind: &Kind, name: &str, pr: &Pr) -> Result<()> {
         _ => {}
     }
     let Err(ErrorKind::Usage(_)) = checked else { return Ok(()) };
+    let (ErrorKind::Auth(m) | ErrorKind::Usage(m)) = kind else { return Ok(()) };
+    if let ErrorKind::Auth(_) | ErrorKind::Usage(_) = kind {}
+    let refused = matches!(e.kind(), ErrorKind::Usage(_));
+    assert!(matches!(e, Wrapped::Kind(ErrorKind::Auth(_) | ErrorKind::Usage(_)) if refused));
+    match step {
+        Failed { kind: ErrorKind::Usage(m), .. } => {}
+        [ErrorKind::Usage(m), ..] => {}
+        _ => {}
+    }
     let Some((ErrorKind::Usage(m), _)) = pair else { return Ok(()) };
     Err(usage("pick one"))
 }
@@ -1314,8 +1381,10 @@ fn fine(kind: &Kind, name: &str, pr: &Pr) -> Result<()> {
 
 _PLUMBING_WANT = sorted([
     "#[allow] without reason",
+    "#[expect] without reason",
     "ErrorKind::Usage",
     "Pipeline::new",
+    "dbg!",
     "eprintln!/eprint!",
     "fn usage",
     "inquire",
@@ -1341,6 +1410,12 @@ _PLUMBING_BUILT = [
     "    match x { _ if refuse(ErrorKind::Usage(m)) => {} }",
     "    match x { _ => Some(ErrorKind::Usage(m)), }",
     "    let r = Some(refuse(ErrorKind::Usage(m))) else { return };",
+    # A macro's first argument, or one of its guard, and a macro that takes no pattern.
+    "    matches!(ErrorKind::Usage(m), Auth(_));",
+    "    matches!(x, k if k == ErrorKind::Usage(m));",
+    "    let all = vec![ErrorKind::Usage(m)];",
+    "    let step = Failed { kind: ErrorKind::Usage(m), at };",
+    "    let k = if x { ErrorKind::Usage(m) } else { y };",
 ]
 
 
@@ -1368,11 +1443,38 @@ _PLUMBING_SPELLINGS = [
     ("use std::io::{self, Write};\nfn f() { writeln!(io::stderr(), m); }", "io::stderr"),
     ("use std::io::stderr;\nfn f() { writeln!(stderr(), m); }", "io::stderr"),
     ("#[cfg_attr(not(windows), allow(dead_code))]\nfn f() {}", "#[allow] without reason"),
+    ("#[cfg_attr(not(windows), expect(dead_code))]\nfn f() {}", "#[expect] without reason"),
+    ("fn f() { ::inquire::Text::new(m); }", "inquire"),
+    ("fn f() { return ::inquire::Text::new(m); }", "inquire"),
+    ("fn f() { inquire :: Text::new(m); }", "inquire"),
+    ("fn f() { ::open::that(u); }", "open::that/with"),
+    ("extern crate inquire as ask;\nfn f() { ask::Text::new(m); }", "inquire"),
+    ("extern crate open;\nfn f() {}", "open::that/with"),
+    ('extern crate std as s;\nfn f() { s::env::var("FJO_HOST"); }', 'std::env::var("FJO_'),
+    ('fn f() { std::env::var(r"FJO_HOST"); }', 'std::env::var("FJO_'),
+    ('fn f() { std::env::var(r#"FJO_HOST"#); }', 'std::env::var("FJO_'),
+    ('fn f() { std :: env :: var("FJO_HOST"); }', 'std::env::var("FJO_'),
+    ('use std::env;\nfn f() { env\n    ::var("FJO_HOST"); }', 'std::env::var("FJO_'),
+    ("fn f() { let h = std::io::stderr; h(); }", "io::stderr"),
+    ("fn f() { g(ErrorKind :: Usage(m)) }", "ErrorKind::Usage"),
+    ('fn f() { if pr.state.as_deref() == Some("open") {} }', 'state.as_str() == ".."'),
+    ('fn f() { if pr.state.as_str() == r#"open"# {} }', 'state.as_str() == ".."'),
+    ('fn f() { if pr.state.as_str().eq("open") {} }', 'state.as_str() == ".."'),
+    ('fn f() { if pr.state.eq("open") {} }', 'state.as_str() == ".."'),
+    ('fn f() { if pr.state.as_deref().ne(&Some("open")) {} }', 'state.as_str() == ".."'),
+    ('fn f() { match pr.state.as_deref() { Some("open") => {} _ => {} } }', "match state.as_str()"),
+    ('fn f() { matches!(pr.state.as_deref(), Some("open") | None) }', "match state.as_str()"),
 ]
 
 # The sanctioned routes and unrelated names near them: none counts.
 _PLUMBING_FINE = [
     'use crate::env;\nfn f() { env::var("FJO_HOST"); }',
+    'fn f() { crate :: env :: var("FJO_HOST"); crate::open::that(b); out.stderr; }',
+    "use std::io::stderr;\nfn f(out: &Output) { g(&out.stderr); }",
+    'fn f() { if kind.eq("open") {} if name.as_deref() == Some("open") {} }',
+    'fn f() { match pr.state.as_deref() { Some(s) => g(s, "x"), None => {} } }',
+    'fn f() { let state = pr.state.as_deref().unwrap_or(""); }',
+    '#[expect(dead_code, reason = "until the next release")]\nfn f() {}',
     'use std::env;\nfn f() { env::var_os("PATH"); crate::env::var("FJO_HOST"); }',
     "use crate::cmd::open;\nuse reopen::that;\nfn f() { open::run(a); that(b); }",
     "use forgejo_core::error::ErrorKind;\nfn f() { use ErrorKind::*; match k { Auth(_) | Usage(_) => {} } }",
