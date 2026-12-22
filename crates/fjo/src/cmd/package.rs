@@ -46,14 +46,15 @@ use std::path::PathBuf;
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_core::error::render::Command;
-use forgejo_core::error::{Error, ErrorKind, NotFound, Resource, Result};
+use forgejo_core::error::{
+    Error, ErrorKind, NotFound, Resource, Result, StepFailure, TargetsPhase,
+};
 use forgejo_core::http::redact;
 use forgejo_core::http::{Body, Method, RootPath, Source};
 use forgejo_model::Package;
 
 use crate::args::{PackageType, UserArg, YesArg, open_enum};
 use crate::cmd::support::resolve::same_name_ci;
-use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown, Window, usage};
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term};
@@ -746,7 +747,10 @@ async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs
     Ok(())
 }
 
-/// `delete --all`: Forgejo deletes one version at a time, so each is a target of one [`Plan`].
+/// `delete --all`: Forgejo deletes one version at a time, so some can be gone when one fails. The
+/// error then names each version deleted, and the command that deletes the rest is this one again:
+/// it reads what is left. A version that is not there any more is what was asked for.
+///
 /// Confirmed by typing `owner/name`, as `repo delete` is, because there is no undo, a `y` is typed
 /// by reflex, and the owner may not be the one the reader had in mind.
 async fn delete_all(
@@ -779,16 +783,57 @@ async fn delete_all(
             support::interact::why_not_asked(None)
         ),
     )?;
-    let plan = Plan::resolve(&versions, async |v: &String| Ok(v.clone()), Clone::clone).await?;
-    plan.run(async |version| {
-        api.package()
-            .delete_package(owner, kind, name, &version)
-            .await
-            .map_err(|e| explain(e, owner))?;
-        support::note(rt.term(), &format!("Deleted {name} {version} from {owner}"));
-        Ok(())
-    })
-    .await
+    let mut steps = support::steps::Steps::default();
+    let mut failed: Vec<(String, Error)> = Vec::new();
+    let mut withheld = None;
+    let mut left = versions.iter();
+    for version in left.by_ref() {
+        match api.package().delete_package(owner, kind, name, version).await {
+            Ok(()) => {
+                support::note(rt.term(), &format!("Deleted {name} {version} from {owner}"));
+                steps.done(format!("{name} {version} was deleted"));
+            }
+            Err(e) if e.is_not_found() => {
+                support::note(rt.term(), &format!("{name} {version} was already gone"));
+                steps.done(format!("{name} {version} was already gone"));
+            }
+            // A dry run withholds each delete; carry on so the report lists every one.
+            Err(e) if forgejo_core::dry_run::withheld(&e) => {
+                withheld.get_or_insert(e);
+            }
+            Err(e) => {
+                let stop = e.stops_a_batch();
+                failed.push((format!("delete {name} {version}"), e));
+                if stop {
+                    break;
+                }
+            }
+        }
+    }
+    if failed.is_empty() {
+        return withheld.map_or(Ok(()), Err);
+    }
+    let untried: Vec<&str> = left.map(String::as_str).collect();
+    if !untried.is_empty() {
+        support::warn(&format!("not tried: {name} {}", untried.join(", ")));
+    }
+    let retry = package.again(reach.command("package delete"), owner).flag("--all");
+    let retry = if args.yes.given() { retry.flag("--yes") } else { retry };
+    Err(steps.several(failed, [retry.clone().into()]).unwrap_or_else(|mut failed| {
+        match failed.pop() {
+            Some((_, only)) if failed.is_empty() => only,
+            last => Error::new(ErrorKind::TargetsFailed {
+                phase: TargetsPhase::Act,
+                failed: failed
+                    .into_iter()
+                    .chain(last)
+                    .map(|(step, e)| (step, StepFailure::from(&e)))
+                    .collect(),
+                total: versions.len(),
+                retry: Some(retry),
+            }),
+        }
+    }))
 }
 
 // ------------------------------------------------------------------------------------ upload
@@ -2262,14 +2307,75 @@ mod whole_package {
         let (result, fake) = run(&argv, t::on(fake, "DELETE", &version("1.0"), t::empty()));
         result.unwrap();
         assert_eq!(deletes(&fake), both);
+    }
 
-        let refused = Canned::json(500, r#"{"message":"RemovePackageVersion"}"#);
-        let fake = t::on(forge(), "DELETE", &version("1.1"), refused);
-        let (result, fake) = run(&argv, t::on(fake, "DELETE", &version("1.0"), t::empty()));
+    const THREE: &str = r#"[{"id":1,"name":"tool","version":"1.2","type":"generic"},
+        {"id":2,"name":"tool","version":"1.1","type":"generic"},
+        {"id":3,"name":"tool","version":"1.0","type":"generic"}]"#;
+
+    /// `delete tool --all --yes` of [`THREE`], each version's `DELETE` answered in order.
+    fn delete_three(answers: [Canned; 3]) -> (forgejo_core::Result<()>, usize) {
+        let mut fake = t::on(t::transport(), "GET", "/api/v1/packages/acme", t::one_page(THREE));
+        for (version, answer) in ["1.2", "1.1", "1.0"].into_iter().zip(answers) {
+            let path = format!("/api/v1/packages/acme/generic/tool/{version}");
+            fake = t::on(fake, "DELETE", &path, answer);
+        }
+        let argv = ["package", "delete", "tool", "--all", "--owner", "acme", "--yes"];
+        let (result, fake) = run(&argv, fake);
+        (result, t::requests(&fake).iter().filter(|r| r.starts_with("DELETE")).count())
+    }
+
+    const AGAIN: &str =
+        "fjo package delete tool --host forge.test --owner acme --type generic --all --yes";
+
+    /// Bug this prevents: `delete --all` ending partway without a word of the versions that are
+    /// gone for good, whether the failure is one version's or stops them all.
+    #[test]
+    fn a_delete_all_that_fails_names_the_versions_deleted() {
+        let boom = || Canned::json(500, r#"{"message":"RemovePackageVersion"}"#);
+        let expired = || Canned::json(401, r#"{"message":"token is expired"}"#);
+        for (answers, deleted, sent, exit) in [
+            ([t::empty(), boom(), t::empty()], &["1.2", "1.0"][..], 3, 7),
+            ([t::empty(), t::empty(), expired()], &["1.2", "1.1"], 3, 4),
+            ([t::empty(), expired(), t::empty()], &["1.2"], 2, 4),
+        ] {
+            let (result, count) = delete_three(answers);
+            let err = result.unwrap_err();
+            let ErrorKind::PartlyDone { what, done, failed, retry } = err.kind() else {
+                panic!("{err:?}")
+            };
+            let named: Vec<&String> = std::iter::once(what).chain(done).collect();
+            let want: Vec<String> =
+                deleted.iter().map(|v| format!("tool {v} was deleted")).collect();
+            assert_eq!(named, want.iter().collect::<Vec<_>>());
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert_eq!(retry[0].to_string(), AGAIN);
+            assert_eq!((count, err.exit_code()), (sent, exit), "{err:?}");
+        }
+    }
+
+    /// Nothing deleted: each version's failure, and the same command to run again.
+    #[test]
+    fn a_delete_all_that_deletes_nothing_lists_each_failure() {
+        let boom = || Canned::json(500, r#"{"message":"RemovePackageVersion"}"#);
+        let (result, _) = delete_three([boom(), boom(), boom()]);
         let err = result.unwrap_err();
-        let ErrorKind::TargetsFailed { failed, total, .. } = err.kind() else { panic!("{err:?}") };
-        assert_eq!((failed[0].0.as_str(), failed.len(), *total), ("1.1", 1, 2));
-        assert_eq!(deletes(&fake), both);
+        let ErrorKind::TargetsFailed { failed, total, retry, .. } = err.kind() else {
+            panic!("{err:?}")
+        };
+        let names: Vec<&str> = failed.iter().map(|(step, _)| step.as_str()).collect();
+        assert_eq!(names, ["delete tool 1.2", "delete tool 1.1", "delete tool 1.0"]);
+        assert_eq!((*total, retry.as_ref().map(ToString::to_string).as_deref()), (3, Some(AGAIN)));
+    }
+
+    /// Bug this prevents: a listed version someone else deleted meanwhile failing the command
+    /// that wanted it gone.
+    #[test]
+    fn a_version_gone_since_the_listing_is_what_delete_all_wanted() {
+        let gone = Canned::json(404, r#"{"message":"package does not exist"}"#);
+        let (result, count) = delete_three([t::empty(), gone, t::empty()]);
+        result.unwrap();
+        assert_eq!(count, 3);
     }
 
     #[test]
