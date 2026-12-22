@@ -257,26 +257,6 @@ fn removal_words(before: forgejo_core::Result<()>, absent: &str) -> Option<Strin
     }
 }
 
-/// For a removal of something from a collection that turned out not to have it, `e` being the
-/// answer that said so: `Ok` when there is nothing to remove, otherwise the error to report. That is
-/// `e` for any failure but a 404, and what `named` answers when a thing the command line named (a
-/// typo) does not exist at all, which the first 404 does not tell apart.
-///
-/// Forgejo answers 204 to such a removal, so without this it would be reported as done.
-pub async fn absent(
-    e: Error,
-    named: impl AsyncFnOnce() -> forgejo_core::Result<()>,
-) -> forgejo_core::Result<()> {
-    if !e.answered_not_found() {
-        return Err(e);
-    }
-    match named().await {
-        Err(e) if e.not_found().is_some() => Err(e),
-        // A token that may not read it: there is still nothing to remove.
-        Ok(()) | Err(_) => Ok(()),
-    }
-}
-
 /// [`render::arrival`](forgejo_core::error::render::arrival) of `e`, on the instance this command
 /// runs against.
 pub fn arrival(e: &Error) -> Option<String> {

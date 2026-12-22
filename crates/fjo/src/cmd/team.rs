@@ -650,13 +650,14 @@ async fn member_change(rt: &Runtime, api: &Api, args: &MemberArgs, add: bool) ->
         api.org().add_team_member(team.id.get(), &user).await?;
         support::note(rt.term(), &format!("added {user} to {}", team.name));
     } else {
-        if let Err(e) = api.org().list_team_member(team.id.get(), &user).await {
-            support::absent(e, async || api.user().get(&user).await.map(drop)).await?;
-            support::warn(&format!("{user} is not in {}; nothing to remove", team.name));
-            return Ok(());
-        }
+        let before = api.org().list_team_member(team.id.get(), &user).await.map(drop);
         api.org().remove_team_member(team.id.get(), &user).await?;
-        support::note(rt.term(), &format!("removed {user} from {}", team.name));
+        support::removal(
+            rt.term(),
+            before,
+            &format!("removed {user} from {}", team.name),
+            &format!("{user} is not in {}", team.name),
+        );
     }
     Ok(())
 }
@@ -722,16 +723,14 @@ async fn repo_change(
                     .flag("--no-all-repositories"),
             )));
         }
-        if let Err(e) = api.org().list_team_repo(team.id.get(), &owner, &name).await {
-            support::absent(e, async || api.repo().get(&owner, &name).await.map(drop)).await?;
-            support::warn(&format!(
-                "{} has no access to {owner}/{name}; nothing to remove",
-                team.name
-            ));
-            return Ok(());
-        }
+        let before = api.org().list_team_repo(team.id.get(), &owner, &name).await.map(drop);
         api.org().remove_team_repository(team.id.get(), &owner, &name).await?;
-        support::note(rt.term(), &format!("removed {}'s access to {}/{}", team.name, owner, name));
+        support::removal(
+            rt.term(),
+            before,
+            &format!("removed {}'s access to {owner}/{name}", team.name),
+            &format!("{} has no access to {owner}/{name}", team.name),
+        );
     }
     Ok(())
 }
@@ -1232,41 +1231,37 @@ mod tests {
         result.unwrap();
     }
 
-    /// Bug this prevents: `removed ada from Dev`, exit 0, for somebody who was never in it, and
-    /// the same for a repository: Forgejo answers 204 to both.
+    /// Bug this prevents: "nothing to remove", exit 0, after a lookup that did not say so, for a
+    /// removal that Forgejo refuses or that is of nothing it knows. The removal is always sent and
+    /// its answer is the command's; Forgejo answers 204 when there was nothing to remove, too.
     #[test]
-    fn only_what_a_team_has_is_removed_and_a_typo_is_not_found() {
+    fn what_forgejo_answers_a_removal_is_what_it_came_to() {
         const TEAM: &str = r#"[{"id":7,"name":"Dev","permission":"write"}]"#;
         let member = ["team", "member", "remove", "acme", "Dev", "ada"];
         let repo = ["team", "repo", "remove", "acme", "Dev", "anvil"];
-        for (argv, held, itself) in [
-            (member, "/api/v1/teams/7/members/ada", "/api/v1/users/ada"),
-            (repo, "/api/v1/teams/7/repos/acme/anvil", "/api/v1/repos/acme/anvil"),
-        ] {
-            let run = |has: bool, exists: bool| {
-                let answer = |yes| match yes {
-                    true => Canned::json(200, "{}"),
-                    false => Canned::json(404, r#"{"message":"Not Found"}"#),
-                };
+        let gone = || Canned::json(404, r#"{"message":"Not Found"}"#);
+        let refused = || Canned::json(403, r#"{"message":"no"}"#);
+        let broken = || Canned::json(500, r#"{"message":"boom"}"#);
+        for (argv, held) in
+            [(member, "/api/v1/teams/7/members/ada"), (repo, "/api/v1/teams/7/repos/acme/anvil")]
+        {
+            for (lookup, answer, code) in [
+                (Canned::json(200, "{}"), Canned::new(204), 0),
+                (gone(), Canned::new(204), 0),
+                (broken(), Canned::new(204), 0),
+                (gone(), refused(), 1),
+                (gone(), gone(), 5),
+            ] {
                 let page = testing::one_page(TEAM);
                 let fake =
                     testing::on(testing::transport(), "GET", "/api/v1/orgs/acme/teams", page);
-                let fake = testing::on(fake, "GET", held, answer(has));
-                let fake = testing::on(fake, "GET", itself, answer(exists));
-                let fake = Arc::new(testing::on(fake, "DELETE", held, Canned::new(204)));
+                let fake = testing::on(fake, "GET", held, lookup);
+                let fake = Arc::new(testing::on(fake, "DELETE", held, answer));
                 let (result, _) =
                     testing::run_captured(&argv, Arc::clone(&fake), testing::checkout);
-                (result, testing::calls(&fake, "DELETE", held).len())
-            };
-            let (result, sent) = run(true, true);
-            result.unwrap();
-            assert_eq!(sent, 1, "{argv:?}");
-            let (result, sent) = run(false, true);
-            result.unwrap();
-            assert_eq!(sent, 0, "{argv:?}: a removal of nothing was sent");
-            let (result, sent) = run(false, false);
-            assert_eq!(result.unwrap_err().exit_code(), 5, "{argv:?}");
-            assert_eq!(sent, 0, "{argv:?}");
+                assert_eq!(result.map_or_else(|e| e.exit_code(), |()| 0), code, "{argv:?}");
+                assert_eq!(testing::calls(&fake, "DELETE", held).len(), 1, "{argv:?}");
+            }
         }
     }
 
