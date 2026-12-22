@@ -128,114 +128,11 @@ impl Forge {
                 (200, json!({"id": 1}))
             }
             (_, ["repos", "o", "r", "issues", on, rest @ ..]) if rest.contains(&"assets") => {
-                let files = &mut s["files"];
-                match (method, rest.last()?) {
-                    ("GET", _) => {
-                        let there = files.as_array()?.iter().filter(|f| f[0] == **on);
-                        (200, there.map(|f| f[1].clone()).collect())
-                    }
-                    ("POST", _) => {
-                        let id = 20 + call.query.len();
-                        let file = json!({"id": id, "name": call.query_param("name")?});
-                        push(files, json!([on, file]));
-                        files.as_array_mut()?.sort_by_key(Value::to_string);
-                        (201, file)
-                    }
-                    (_, id) => {
-                        let is = |f: &Value| f[0] == **on && is_id(&f[1]["id"], id);
-                        return if take(files, is) { done } else { gone };
-                    }
-                }
+                return attachments(&mut s["files"], method, on, rest.last()?, call);
             }
 
-            ("GET", ["repos", "o", "r", "issues", n]) => return ok(&s["issues"][*n]),
-            ("PATCH", ["repos", "o", "r", "issues", n]) => {
-                let issue = &mut s["issues"][*n];
-                for (key, value) in sent.as_object()? {
-                    issue[key] = match key.as_str() {
-                        "assignees" => {
-                            value.as_array()?.iter().map(|u| json!({"login": u})).collect()
-                        }
-                        "milestone" if *value == 0 => Value::Null,
-                        _ => value.clone(),
-                    };
-                }
-                let issue = issue.clone();
-                if *n == "6" && sent["milestone"] == 0 {
-                    s["pull"]["milestone"] = Value::Null;
-                }
-                (201, issue)
-            }
-            ("POST", ["repos", "o", "r", "issues"]) => {
-                let mut made = issue(9, &[]);
-                made["title"] = sent["title"].clone();
-                s["issues"]["9"] = made.clone();
-                (201, made)
-            }
-            (_, ["repos", "o", "r", "issues", n, side @ ("dependencies" | "blocks")]) => {
-                let pair = |a: &str, b: &str| match *side {
-                    "dependencies" => json!([a, b]),
-                    _ => json!([b, a]),
-                };
-                let waits = s["waits"].as_array()?;
-                if method == "GET" {
-                    let issues = s["issues"].as_object()?.iter();
-                    let there = issues.filter(|(other, _)| waits.contains(&pair(n, other)));
-                    return Some((200, there.map(|(_, i)| i.clone()).collect()));
-                }
-                let pair = pair(n, &sent["index"].to_string());
-                let there = waits.contains(&pair);
-                match method {
-                    "POST" if there => {
-                        (500, json!({"message": "issue dependency does already exist"}))
-                    }
-                    "POST" => {
-                        push(&mut s["waits"], pair);
-                        // One made late is the same dependency.
-                        s["waits"].as_array_mut()?.sort_by_key(Value::to_string);
-                        (201, s["issues"][*n].clone())
-                    }
-                    _ => {
-                        take(&mut s["waits"], |w| *w == pair);
-                        (200, s["issues"][*n].clone())
-                    }
-                }
-            }
-            ("POST", ["repos", "o", "r", "issues", n, "comments"]) => {
-                push(&mut s["comments"], json!([n, sent["body"]]));
-                (201, json!({"id": 1}))
-            }
-            ("POST", ["repos", "o", "r", "issues", n, "labels"]) => {
-                let known = s["labels"]["o/r"].as_array()?.clone();
-                for id in sent["labels"].as_array()? {
-                    let label = known.iter().find(|l| l["id"] == *id)?;
-                    push(&mut s["issues"][*n]["labels"], label.clone());
-                }
-                return ok(&s["issues"][*n]["labels"]);
-            }
-            // By name, as Forgejo reads it before it takes it for an id.
-            ("DELETE", ["repos", "o", "r", "issues", n, "labels", name]) => {
-                let name = name.replace("%20", " ");
-                return if take(&mut s["issues"][*n]["labels"], |l| l["name"] == *name) {
-                    done
-                } else {
-                    gone
-                };
-            }
-            ("POST", ["repos", "o", "r", "issues", n, "pin"]) => {
-                if s["issues"][*n]["pin_order"] != 0 {
-                    return Some((400, json!({"message": "already pinned"})));
-                }
-                s["issues"][*n]["pin_order"] = json!(1);
-                return done;
-            }
-            ("DELETE", ["repos", "o", "r", "issues", n, "pin"]) => {
-                s["issues"][*n]["pin_order"] = json!(0);
-                return done;
-            }
-            ("PATCH", ["repos", "o", "r", "issues", n, "pin", at]) => {
-                s["issues"][*n]["pin_order"] = json!(at.parse::<i64>().ok()?);
-                return done;
+            (_, ["repos", "o", "r", "issues", rest @ ..]) => {
+                return issues(s, method, rest, sent);
             }
 
             ("GET", ["repos", owner, name, "labels"]) => {
@@ -255,14 +152,6 @@ impl Forge {
                     label[key] = value.clone();
                 }
                 (200, label.clone())
-            }
-
-            ("PUT", ["repos", "o", "r", "issues", n, "lock"]) => {
-                if s["issues"][*n]["is_locked"] == true {
-                    return Some((409, Value::Null));
-                }
-                s["issues"][*n]["is_locked"] = json!(true);
-                return done;
             }
 
             ("GET", ["repos", "o", "r", "pulls"]) => {
@@ -540,6 +429,143 @@ fn repo(owner: &str, name: &str) -> Value {
         repo["parent"] = self::repo("o", name);
     }
     repo
+}
+
+/// The files of issue or comment `on`; the last part of the path is one's id.
+fn attachments(
+    files: &mut Value,
+    method: &str,
+    on: &str,
+    id: &str,
+    call: &RecordedCall,
+) -> Option<(u16, Value)> {
+    Some(match method {
+        "GET" => {
+            let there = files.as_array()?.iter().filter(|f| f[0] == *on);
+            (200, there.map(|f| f[1].clone()).collect())
+        }
+        "POST" => {
+            let id = 20 + call.query.len();
+            let file = json!({"id": id, "name": call.query_param("name")?});
+            push(files, json!([on, file]));
+            files.as_array_mut()?.sort_by_key(Value::to_string);
+            (201, file)
+        }
+        _ if take(files, |f| f[0] == *on && is_id(&f[1]["id"], id)) => (204, Value::Null),
+        _ => (404, json!({"message": "not there"})),
+    })
+}
+
+/// The routes below `repos/o/r/issues`.
+fn issues(s: &mut Value, method: &str, parts: &[&str], sent: &Value) -> Option<(u16, Value)> {
+    let ok = |v: &Value| Some((200, v.clone()));
+    let gone = Some((404, json!({"message": "not there"})));
+    let done = Some((204, Value::Null));
+    Some(match (method, parts) {
+        ("GET", [n]) => return ok(&s["issues"][*n]),
+        ("PATCH", [n]) => {
+            let issue = &mut s["issues"][*n];
+            for (key, value) in sent.as_object()? {
+                issue[key] = match key.as_str() {
+                    "assignees" => value.as_array()?.iter().map(|u| json!({"login": u})).collect(),
+                    "milestone" if *value == 0 => Value::Null,
+                    _ => value.clone(),
+                };
+            }
+            let issue = issue.clone();
+            if *n == "6" && sent["milestone"] == 0 {
+                s["pull"]["milestone"] = Value::Null;
+            }
+            (201, issue)
+        }
+        ("POST", []) => {
+            let mut made = issue(9, &[]);
+            made["title"] = sent["title"].clone();
+            s["issues"]["9"] = made.clone();
+            (201, made)
+        }
+        (_, [n, side @ ("dependencies" | "blocks")]) => {
+            return dependencies(s, method, (n, side), sent);
+        }
+        ("POST", [n, "comments"]) => {
+            push(&mut s["comments"], json!([n, sent["body"]]));
+            (201, json!({"id": 1}))
+        }
+        ("POST", [n, "labels"]) => {
+            let known = s["labels"]["o/r"].as_array()?.clone();
+            for id in sent["labels"].as_array()? {
+                let label = known.iter().find(|l| l["id"] == *id)?;
+                push(&mut s["issues"][*n]["labels"], label.clone());
+            }
+            return ok(&s["issues"][*n]["labels"]);
+        }
+        // By name, as Forgejo reads it before it takes it for an id.
+        ("DELETE", [n, "labels", name]) => {
+            let name = name.replace("%20", " ");
+            return if take(&mut s["issues"][*n]["labels"], |l| l["name"] == *name) {
+                done
+            } else {
+                gone
+            };
+        }
+        ("POST", [n, "pin"]) => {
+            if s["issues"][*n]["pin_order"] != 0 {
+                return Some((400, json!({"message": "already pinned"})));
+            }
+            s["issues"][*n]["pin_order"] = json!(1);
+            return done;
+        }
+        ("DELETE", [n, "pin"]) => {
+            s["issues"][*n]["pin_order"] = json!(0);
+            return done;
+        }
+        ("PATCH", [n, "pin", at]) => {
+            s["issues"][*n]["pin_order"] = json!(at.parse::<i64>().ok()?);
+            return done;
+        }
+        ("PUT", [n, "lock"]) => {
+            if s["issues"][*n]["is_locked"] == true {
+                return Some((409, Value::Null));
+            }
+            s["issues"][*n]["is_locked"] = json!(true);
+            return done;
+        }
+        _ => return None,
+    })
+}
+
+/// What issue `n` waits for (`dependencies`) or holds up (`blocks`).
+fn dependencies(
+    s: &mut Value,
+    method: &str,
+    (n, side): (&str, &str),
+    sent: &Value,
+) -> Option<(u16, Value)> {
+    let pair = |a: &str, b: &str| match side {
+        "dependencies" => json!([a, b]),
+        _ => json!([b, a]),
+    };
+    let waits = s["waits"].as_array()?;
+    if method == "GET" {
+        let issues = s["issues"].as_object()?.iter();
+        let there = issues.filter(|(other, _)| waits.contains(&pair(n, other)));
+        return Some((200, there.map(|(_, i)| i.clone()).collect()));
+    }
+    let pair = pair(n, &sent["index"].to_string());
+    let there = waits.contains(&pair);
+    Some(match method {
+        "POST" if there => (500, json!({"message": "issue dependency does already exist"})),
+        "POST" => {
+            push(&mut s["waits"], pair);
+            // One made late is the same dependency.
+            s["waits"].as_array_mut()?.sort_by_key(Value::to_string);
+            (201, s["issues"][n].clone())
+        }
+        _ => {
+            take(&mut s["waits"], |w| *w == pair);
+            (200, s["issues"][n].clone())
+        }
+    })
 }
 
 fn push(list: &mut Value, item: Value) {
