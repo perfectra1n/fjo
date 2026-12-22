@@ -508,7 +508,13 @@ HELP_BUDGET_MS=40
 # No function is over 154 KiB (<Porcelain>::group, then the clap glue), a group's `run` is
 # 20-60 KiB, and the one new family of dependencies, for signing with an SSH key (ssh-key and its
 # ciphers), is about 110 KiB.
-SIZE_BUDGET=18874368   # 18 MiB; measured 18272864 (2026-12-22), ~590 KiB of headroom
+#
+# Raised from 18 MiB, measured 18934944 (2026-12-22): completion that asks the instance and `doctor`
+# (~370 KB), and the commands for quota groups, profiles, email addresses, avatars and another
+# account's tokens (~190 KB), each fit in it, but not together. By `cargo bloat` no step change:
+# .text is 14.3 MiB, fjo's share of it 6.9 (0.4 more), clap_complete's engine is 99 KiB, and no
+# function is over 161 KiB.
+SIZE_BUDGET=19922944   # 19 MiB; measured 18934944 (2026-12-22), ~960 KiB of headroom
 
 BIN=target/release/fjo
 CSV=$(mktemp)
