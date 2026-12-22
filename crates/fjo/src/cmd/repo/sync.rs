@@ -17,6 +17,7 @@
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
+use forgejo_client::query::RepoCompareDiffQuery;
 use forgejo_core::context::git::{BranchName, Checkout, GitCtx, Rev};
 use forgejo_core::types::RepoSlug;
 use forgejo_core::{Error, Result};
@@ -100,6 +101,11 @@ async fn remote_sync(
             support::note(rt.term(), &format!("{slug} is already up to date"));
             return Ok(());
         }
+        if is_ahead(api, slug, &info).await {
+            let said = format!("{} has everything its base has, and more", which(slug, branch));
+            support::note(rt.term(), &said);
+            return Ok(());
+        }
         return Err(refusal(globals, &info, slug, branch));
     }
     match branch {
@@ -119,19 +125,36 @@ async fn remote_sync(
     Ok(())
 }
 
+fn which(slug: &RepoSlug, branch: Option<&str>) -> String {
+    branch.map_or_else(|| slug.to_string(), |b| format!("{slug} ({b})"))
+}
+
+/// Whether the fork's branch has the base's commit, and others after it. Forgejo says no more than
+/// that they differ. When the fork has no such commit, or it cannot be asked, it has not.
+async fn is_ahead(api: &Api, slug: &RepoSlug, info: &SyncForkInfo) -> bool {
+    if info.fork_commit.is_empty() || info.base_commit.is_empty() {
+        return false;
+    }
+    let only_count = RepoCompareDiffQuery { files: Some(false), verification: Some(false) };
+    let of_the_base = format!("{}...{}", info.fork_commit, info.base_commit);
+    let repo = api.repo();
+    let compared = repo.compare_diff(&slug.owner, &slug.name, &of_the_base, &only_count).await;
+    compared.is_ok_and(|compared| compared.total_commits == 0)
+}
+
 /// Why Forgejo will not sync this fork.
 ///
 /// `allowed: false` covers several situations and the answer does not say which, but the commits
 /// it names tell most of them apart (`GetSyncForkInfo` fills them in as it goes): no fork commit
 /// is an archived repository, no base commit a branch the base does not have, and two different
-/// ones a branch with commits of its own.
+/// ones, when it is not [ahead](is_ahead), a branch with commits of its own.
 fn refusal(
     globals: &GlobalOpts,
     info: &SyncForkInfo,
     slug: &RepoSlug,
     branch: Option<&str>,
 ) -> Error {
-    let which = branch.map(|b| format!("{slug} ({b})")).unwrap_or_else(|| slug.to_string());
+    let which = which(slug, branch);
     let refused = |why: &str| usage(format!("Forgejo will not sync {which}: {why}"));
     if info.fork_commit.is_empty() {
         return refused("it is archived, or is not a fork");
@@ -326,6 +349,30 @@ mod tests {
             let e = refused.unwrap_err();
             assert!(!posted && e.exit_code() == 2, "{e}");
             assert!(e.to_string().contains(why) && e.to_string().contains("me/proj (main)"), "{e}");
+        }
+    }
+
+    /// Bug this prevents: a fork that has all of its base, and commits after it, refused as diverged,
+    /// with the advice to drop them.
+    #[test]
+    fn a_fork_that_is_only_ahead_has_nothing_to_sync() {
+        use crate::cmd::support::testing;
+        use forgejo_core::http::transport::Canned;
+        let run = |compared: Canned| {
+            let info = Canned::json(200, r#"{"fork_commit":"f","base_commit":"b"}"#);
+            let at = |path: &str| format!("/api/v1/repos/me/proj/{path}");
+            let fake = testing::on(testing::transport(), "GET", &at("sync_fork/main"), info);
+            let fake = testing::on(fake, "GET", &at("compare/f...b"), compared);
+            let argv = ["repo", "sync", "me/proj", "-b", "main"];
+            testing::run_argv(&argv, std::sync::Arc::new(fake), testing::checkout)
+        };
+        run(Canned::json(200, r#"{"total_commits":0}"#)).expect("nothing to sync");
+        for other in [
+            Canned::json(200, r#"{"total_commits":1}"#),
+            Canned::json(404, r#"{"message":"could not find 'b' to be a commit"}"#),
+        ] {
+            let e = run(other).unwrap_err();
+            assert!(e.to_string().contains("diverged"), "{e}");
         }
     }
 

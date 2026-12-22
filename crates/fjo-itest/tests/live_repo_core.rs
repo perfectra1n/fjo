@@ -1037,6 +1037,7 @@ fn forking_into_an_organization_records_the_parent_and_the_fork_syncs_from_it() 
     git(&forked, &["config", "user.email", "fjotest@example.invalid"]);
     git(&forked, &["config", "user.name", "fjo integration test"]);
     commit_and_push(&forked, "main", "own.txt", "own\n", "a commit of the fork's own");
+    inst.fjo(["repo", "sync", &fork]).assert_ok("fjo repo sync of a fork that is only ahead");
     commit_and_push(&checkout, "main", "ahead.txt", "three\n", "and one of the parent's");
     let e = inst.fjo(["repo", "sync", &fork]);
     e.assert_code(2, "fjo repo sync of a fork that has diverged");
