@@ -20,7 +20,7 @@
 
 use clap::Args as ClapArgs;
 use forgejo_core::context::{RepoContext, RepoSource};
-use forgejo_core::error::Result;
+use forgejo_core::error::{Resource, Result};
 use forgejo_core::http::encode;
 use forgejo_core::types::CommitSha;
 
@@ -141,12 +141,29 @@ async fn commit_id(rt: &Runtime, rev: &str, repo: &RepoContext) -> Result<String
             return Ok(rev.to_ascii_lowercase());
         }
     }
+    if only_git_reads(rev) {
+        // Its history is where git would look, and the server only looks up names and ids.
+        if repo.source.is_checkout() {
+            return Err(support::not_found(Resource::Commit, rev, &repo.slug));
+        }
+        return Err(support::usage(format!(
+            "{rev:?} needs a checkout of {} for git to read it; name a commit id, a branch or a \
+             tag, or run this in a checkout",
+            repo.slug
+        )));
+    }
     support::resolve::server_commit(&support::api(rt), &repo.slug, rev).await.map_err(|e| {
         if e.answered_not_found() {
-            return support::not_found(forgejo_core::error::Resource::Commit, rev, &repo.slug);
+            return support::not_found(Resource::Commit, rev, &repo.slug);
         }
         e
     })
+}
+
+/// Whether `rev` is an expression (`HEAD~1`, `main^`, `main@{1}`) rather than a name or an id: it
+/// holds what no ref name can, so only git, with the history at hand, finds the commit.
+fn only_git_reads(rev: &str) -> bool {
+    rev == "@" || rev.contains("..") || rev.contains("@{") || rev.contains(['~', '^', ':'])
 }
 
 /// Where a path that starts at `.` or `..` starts: the working directory's place in the
@@ -636,6 +653,30 @@ mod output_contract {
         assert_eq!(run(&there("20240115"), &fake, FakeGit::not_a_repo).unwrap(), at(TAGGED));
         let e = run(&there("feed"), &fake, FakeGit::not_a_repo).expect_err("no such commit");
         assert_eq!(e.exit_code(), 5, "{e}");
+    }
+
+    /// Bug this prevents: `browse -c HEAD~1 -R o/r` failing with the server's bare "no valid ref
+    /// or sha". Forgejo looks up names and ids; walking back from one is git's.
+    #[test]
+    fn a_revision_only_git_can_read_needs_a_checkout() {
+        use forgejo_core::context::git::{FakeGit, GitOutput};
+        fn does_not() -> FakeGit {
+            t::checkout().with_response(GitOutput::failure(128, "fatal: bad revision"))
+        }
+        let fake = Arc::new(t::transport());
+        for rev in ["HEAD~1", "HEAD^", "main~2", "main@{1}", "@", ":/fix"] {
+            let there = ["browse", "-n", "-R", "o/r", "-c", rev];
+            let e = t::run_captured(&there, Arc::clone(&fake), FakeGit::not_a_repo)
+                .0
+                .expect_err("nobody to ask");
+            assert_eq!(e.exit_code(), 2, "{rev}: {e}");
+            assert!(e.to_string().contains("needs a checkout of o/r"), "{rev}: {e}");
+            let e = t::run_captured(&["browse", "-n", "-c", rev], Arc::clone(&fake), does_not)
+                .0
+                .expect_err("the checkout has no such commit");
+            assert_eq!(e.exit_code(), 5, "{rev}: {e}");
+        }
+        assert_eq!(fake.call_count(), 0, "the server cannot answer");
     }
 
     const WEB_RUNS: &[&[&str]] = &[
