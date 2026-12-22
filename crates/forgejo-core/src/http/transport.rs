@@ -763,8 +763,12 @@ impl Transport for ReqwestTransport {
                 match next_hop(&req, (&asked.0, &asked.1), resp.status, location, follow.insecure)?
                 {
                     Some(hop) => {
+                        // What another server does with its own address says nothing of the
+                        // instance's.
+                        if !left {
+                            upgraded = upgraded.or(hop.upgraded);
+                        }
                         left |= hop.leaves;
-                        upgraded = upgraded.or(hop.upgraded);
                         req = hop.req;
                     }
                     None => {

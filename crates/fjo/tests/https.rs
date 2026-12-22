@@ -163,3 +163,36 @@ fn a_session_from_before_https_is_renewed_over_https() {
         assert!(asked.iter().all(|a| !a.contains("r1")), "{endpoint}: {asked:?}");
     }
 }
+
+/// Bug this prevents: `fjo api` advising to log in at another server, because that one, to which
+/// the instance had sent a download on, redirects its own `http://` to `https://`.
+#[test]
+fn another_servers_https_is_not_the_instances() {
+    let (elsewhere, log) = serve(|_| r#"{"a":1}"#.to_owned());
+    let instance = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let at = instance.local_addr().expect("an address").to_string();
+    let seen = Log::default();
+    std::thread::spawn(move || {
+        for tcp in instance.incoming().flatten() {
+            reply("http", tcp, &seen, |_| {
+                format!(
+                    "HTTP/1.1 302 X\r\nlocation: http://localhost:{elsewhere}/file\r\n\
+                     content-length: 0\r\nconnection: close\r\n\r\n"
+                )
+            });
+        }
+    });
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let hosts = format!(
+        "active = \"{at}\"\n[[hosts]]\nname = \"{at}\"\nurl = \"http://{at}\"\n\
+         [[hosts.logins]]\nuser = \"me\"\ntoken = \"s3cret\"\n"
+    );
+    save(dir.path(), &hosts);
+    let (code, out, err) = fjo(dir.path(), &["api", "file"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("\"a\""), "{out}");
+    let asked = take(&log);
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(asked.iter().all(|a| !a.contains("s3cret")), "{asked:?}");
+    assert!(!err.contains("auth login"), "{err}");
+}
