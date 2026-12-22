@@ -22,10 +22,12 @@ use crate::cmd::support::interact::{self, Holds};
 use crate::cmd::support::render::Blank;
 use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::steps::{self, Steps};
+use crate::cmd::support::tags::{self, TagNames};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::transfer::{self, Save};
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term, escape};
+use crate::runtime::Runtime;
 
 mod assets;
 
@@ -320,7 +322,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Create(a) => create(cx, a).await,
             Cmd::View(a) => view(cx, a).await,
             Cmd::Edit(a) => edit(cx, a).await,
-            Cmd::Delete(a) => delete(cx, a).await,
+            Cmd::Delete(a) => delete(rt, cx, a).await,
             Cmd::Upload(a) => assets::upload(cx, a).await,
             Cmd::Download(a) => assets::download(cx, globals, a).await,
             Cmd::DeleteAsset(a) => assets::delete(cx, a).await,
@@ -412,32 +414,6 @@ fn unverified_tag(e: Error, slug: Option<&RepoSlug>, tag: &str) -> Error {
     ))
 }
 
-/// The repository's git tags, all of them in one request.
-async fn git_tags(cx: &Cx) -> Result<Vec<String>> {
-    match cx.api.repo().list_git_refs(cx.owner()?, cx.name()?, "tags").await {
-        Ok(refs) => Ok(refs
-            .iter()
-            .filter_map(|r| r.r#ref.strip_prefix("refs/tags/").map(str::to_owned))
-            .collect()),
-        // Its answer when nothing matches.
-        Err(e) if e.not_found() == Some(NotFound::Object) => Ok(Vec::new()),
-        Err(e) => Err(e),
-    }
-}
-
-/// The tag of every release there is, drafts among them for who may write releases.
-async fn release_tags(cx: &Cx) -> Result<Vec<String>> {
-    let query = forgejo_client::query::RepoListReleasesQuery::default();
-    let all = cx.api.repo().list_releases(cx.owner()?, cx.name()?, &query);
-    all.map_ok(|release| release.tag_name).try_collect().await
-}
-
-/// The tag of `tags` that Forgejo may take for `tag`: it looks a release or a tag up by the lower
-/// case of the name (`GetRelease` in `models/repo/release.go`).
-fn twin<'a>(tags: &'a [String], tag: &str) -> Option<&'a str> {
-    tags.iter().map(String::as_str).find(|t| *t != tag && same_name_ci(t, tag))
-}
-
 async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     // Every asset is checked before the release exists. Creating a release and *then* failing on
     // a mistyped path leaves a published, empty release behind, which somebody has to clean up
@@ -457,11 +433,11 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
 
     // Forgejo makes the release for the tag it already has in another case, `v1` for `V1`. Who
     // may write releases but not read the code cannot be told beforehand.
-    let tags = git_tags(cx).await.unwrap_or_else(|e| {
+    let tags = tags::in_git(&cx.api, cx.repo()?).await.unwrap_or_else(|e| {
         cx.trace(&format!("could not list the git tags: {e}"));
         Vec::new()
     });
-    if let Some(twin) = twin(&tags, &a.tag) {
+    if let Some(twin) = tags::twin(&tags, &a.tag) {
         return Err(support::usage(format!(
             "the repository has a tag {twin}, and Forgejo ignores case when it looks for {}: it \
              could make the release for {twin}. Pick a tag that differs in more than case",
@@ -722,11 +698,11 @@ fn kept_as_is(what: &str, empty: &str) -> Error {
 
 // -------------------------------------------------------------------------------- delete
 
-async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
-    let (tags, releases) = if a.cleanup_tag {
-        (git_tags(cx).await?, release_tags(cx).await?)
+async fn delete(rt: &Runtime, cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
+    let names = if a.cleanup_tag {
+        TagNames::read(&cx.api, cx.repo()?).await?
     } else {
-        (Vec::new(), Vec::new())
+        TagNames::default()
     };
     let plan = Plan::resolve(
         &a.tags,
@@ -734,18 +710,11 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
             let release = shared::release_by_tag(cx, tag).await?;
             // Forgejo makes a draft's tag when it is published, so one that never was has none.
             // Asked now, because deleting the tag of such a draft answers as though it had one.
-            let tagged = a.cleanup_tag && (!release.draft || tags.contains(&release.tag_name));
+            let tagged = a.cleanup_tag && (!release.draft || names.git.contains(&release.tag_name));
             // Its tag is deleted by name, which Forgejo looks up ignoring case, among releases:
             // one of a draft, which has no git tag, stops it as well.
-            let other = twin(&tags, &release.tag_name).map(|t| ("git tag", t));
-            let other =
-                other.or_else(|| twin(&releases, &release.tag_name).map(|t| ("release", t)));
-            if let Some((what, twin)) = other.filter(|_| tagged) {
-                return Err(support::usage(format!(
-                    "the repository also has a {what} {twin}, and Forgejo ignores case when it \
-                     looks for the tag to delete; leave out --cleanup-tag, and delete {} with git",
-                    release.tag_name
-                )));
+            if tagged {
+                names.refuse_twin(rt, cx.repo()?, &release.tag_name)?;
             }
             Ok((release, tagged))
         },

@@ -171,7 +171,15 @@ fn a_release_behind_a_tag_of_another_case_is_found() {
 fn a_tag_that_differs_in_case_alone_stops_what_goes_by_name() {
     let fake = t::on(forge(), "GET", REFS, refs(&["V1", "v1"]));
     let fake = t::on(fake, "GET", RELEASES, t::one_page(&format!("[{V1}]")));
-    refused(&["delete", "v1", "--cleanup-tag", "--yes"], fake, 2, "also has a git tag V1");
+    let fake = Arc::new(fake);
+    let argv = ["release", "delete", "v1", "--cleanup-tag", "--yes"];
+    let e = t::run_captured(&argv, Arc::clone(&fake), t::checkout).0.expect_err("a refusal");
+    assert!(e.exit_code() == 2 && e.to_string().contains("also has a git tag V1"), "{e}");
+    let hint = e.ctx.hint.as_deref().unwrap_or_default();
+    // Its release by itself, then its tag.
+    assert!(hint.contains("`fjo release delete v1 --host forge.test -R o/r` deletes"), "{hint}");
+    assert!(hint.contains("Then `git push origin --delete refs/tags/v1` deletes"), "{hint}");
+    assert!(t::requests(&fake).iter().all(|r| r.starts_with("GET ")));
     // A draft has no git tag, and is found by its tag all the same.
     let draft = format!(r#"[{V1},{{"id":9,"tag_name":"V1","draft":true}}]"#);
     let fake = t::on(forge(), "GET", REFS, refs(&["v1"]));

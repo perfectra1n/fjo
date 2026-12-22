@@ -3,7 +3,7 @@
 use clap::Args as ClapArgs;
 use forgejo_core::Error;
 use forgejo_core::context::RepoContext;
-use forgejo_core::error::{ErrorKind, Resource, Result};
+use forgejo_core::error::{ErrorKind, NotFound, Resource, Result};
 use forgejo_core::types::CommitSha;
 use forgejo_core::types::sha::abbreviate;
 use forgejo_model::CreateTagOption;
@@ -11,6 +11,7 @@ use forgejo_model::CreateTagOption;
 use super::read::print;
 use crate::args::{RefName, RevArg, YesArg};
 use crate::cmd::support::resolve::{self, SameName};
+use crate::cmd::support::tags::{self, Named, TagNames};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, not_found, usage};
 use crate::global::GlobalOpts;
@@ -46,6 +47,10 @@ Delete tags on the server. Every tag is checked before any is deleted.
 
 A tag that a release uses cannot be deleted on its own; delete the release with its tag:
   fjo release delete TAG --cleanup-tag
+
+Forgejo ignores case when it looks for the tag to delete, so a tag is refused when another tag,
+or the tag of a release or draft, differs from it only in case. The error names a git command
+that deletes the one tag.
 
   fjo tag delete v1.2.0-rc1
   fjo tag delete v1.2.0-rc1 v1.2.0-rc2 --yes")]
@@ -90,14 +95,16 @@ pub async fn create(
         target: target.as_ref().map(ToString::to_string),
         message: a.message.clone(),
     };
-    let tag = api.repo().create_tag(&slug.owner, &slug.name, &option).await.map_err(|e| {
-        if matches!(e.kind(), ErrorKind::Conflict { .. }) {
-            let view = ctx.command_with("tag view", &[a.tag.as_str()]);
-            e.with_hint(format!("`{view}` shows the tag that is there"))
-        } else {
-            protected_hint(ctx, e)
+    let tag = match api.repo().create_tag(&slug.owner, &slug.name, &option).await {
+        Err(e) if matches!(e.kind(), ErrorKind::Conflict { .. }) => {
+            let names = TagNames::readable(&api, slug).await.unwrap_or_else(|e| {
+                rt.trace(&format!("could not list what has the tag: {e}"));
+                TagNames::default()
+            });
+            return Err(taken(ctx, &names, a.tag.as_str(), e));
         }
-    })?;
+        other => other.map_err(|e| protected_hint(ctx, e))?,
+    };
     if let (Some(asked), Some(got)) = (&target, &tag.commit) {
         resolve::made_at("tag", &tag.name, asked, &got.sha)?;
     }
@@ -116,12 +123,16 @@ pub async fn delete(
     let ctx = rt.repo(globals)?;
     let slug = &ctx.slug;
     let api = support::api(rt);
+    let names = TagNames::readable(&api, slug).await?;
     let plan = Plan::resolve(
         &a.tags,
         async |t: &RefName| {
-            api.repo().get_tag(&slug.owner, &slug.name, t.as_str()).await.map_err(|e| {
+            let found = api.repo().get_tag(&slug.owner, &slug.name, t.as_str()).await;
+            let found = found.map_err(|e| {
                 if e.answered_not_found() { not_found(Resource::Tag, t, slug) } else { e }
-            })
+            })?;
+            names.refuse_twin(rt, slug, &found.name)?;
+            Ok(found)
         },
         |t: &forgejo_model::Tag| t.name.clone(),
     )
@@ -136,6 +147,8 @@ pub async fn delete(
                     ctx.command_with("release delete", &[&t.name]).flag("--cleanup-tag")
                 );
                 e.with_hint(hint)
+            } else if e.not_found() == Some(NotFound::Object) {
+                tags::unlisted(e, rt, slug, &t.name)
             } else {
                 protected_hint(ctx, e)
             }
@@ -144,6 +157,28 @@ pub async fn delete(
         Ok(())
     })
     .await
+}
+
+/// Say what has the name of the tag that could not be made, which Forgejo compares ignoring case
+/// and among drafts too.
+fn taken(ctx: &RepoContext, names: &TagNames, tag: &str, e: Error) -> Error {
+    let view = |of: Named<'_>| {
+        let words = if of.what == "git tag" { "tag view" } else { "release view" };
+        ctx.command_with(words, &[of.tag])
+    };
+    if let Some(there) = names.exact(tag) {
+        return e.with_hint(format!("`{}` shows the {} that is there", view(there), there.what));
+    }
+    match names.twin(tag) {
+        Some(twin) => e.with_hint(format!(
+            "the repository has a {} {}, and Forgejo ignores case when it looks for {tag}: `{}` \
+             shows it",
+            twin.what,
+            twin.tag,
+            view(twin)
+        )),
+        None => e,
+    }
 }
 
 /// Say where the rules are when Forgejo refuses a tag for being protected, which it answers with
