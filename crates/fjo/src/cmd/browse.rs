@@ -144,14 +144,15 @@ async fn resolve_ref(rt: &Runtime, args: &Args, repo: &RepoContext) -> Result<Re
 ///
 /// A whole id is one already, and costs nothing. Anything else, a short id included, may be the
 /// name of a branch or a tag (`20240115`, `feed`), and git takes it for one first, so it is looked
-/// up: in the checkout when it is `repo`'s, and otherwise on the server. What the checkout does not
-/// know is taken as typed when it can be a short id as those pages take it (4 hex digits or more,
-/// in lower case), and asked of the server when it cannot.
+/// up: in the checkout when it is one of `repo`, however that was named, and otherwise on the
+/// server. What the checkout does not know is taken as typed when it can be a short id as those
+/// pages take it (4 hex digits or more, in lower case), and asked of the server when it cannot.
 async fn commit_id(rt: &Runtime, rev: &str, repo: &RepoContext) -> Result<String> {
     if let Ok(id) = rev.parse::<CommitSha>() {
         return Ok(id.into());
     }
-    if repo.source.is_checkout() {
+    let here = crate::cmd::repo::is_checkout_of(rt.git(), repo).unwrap_or(false);
+    if here {
         if let Some(id) = support::resolve::local_commit(rt.git(), rev)? {
             return Ok(id.into());
         }
@@ -161,7 +162,7 @@ async fn commit_id(rt: &Runtime, rev: &str, repo: &RepoContext) -> Result<String
     }
     if only_git_reads(rev) {
         // Its history is where git would look, and the server only looks up names and ids.
-        if repo.source.is_checkout() {
+        if here {
             return Err(support::not_found(Resource::Commit, rev, &repo.slug));
         }
         return Err(support::usage(format!(
@@ -605,6 +606,8 @@ mod output_contract {
         const THERE: &str = "2222222222222222222222222222222222222222";
         let found = Canned::json(200, format!(r#"{{"sha":"{THERE}"}}"#));
         let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r/git/commits/HEAD", found);
+        let theirs = Canned::json(200, format!(r#"{{"sha":"{THERE}"}}"#));
+        let fake = t::on(fake, "GET", "/api/v1/repos/x/y/git/commits/HEAD", theirs);
         let missing = Canned::json(404, r#"{"message":"not found"}"#);
         let fake = Arc::new(t::on(fake, "GET", "/api/v1/repos/o/r/git/commits/v9", missing));
 
@@ -616,7 +619,16 @@ mod output_contract {
         assert_eq!(run(&["browse", "-c", "HEAD", "-n"], knows_it).unwrap(), at(HERE));
         assert_eq!(fake.call_count(), 0, "the checkout knew");
         assert_eq!(run(&["browse", "-c", "HEAD", "-n"], does_not).unwrap(), at(THERE));
-        assert_eq!(run(&["browse", "-c", "HEAD", "-n", "-R", "o/r"], knows_it).unwrap(), at(THERE));
+        // Naming the repository checked out here is no other; another one is the server's to say.
+        let calls = fake.call_count();
+        assert_eq!(run(&["browse", "-c", "HEAD", "-n", "-R", "o/r"], knows_it).unwrap(), at(HERE));
+        let back = ["browse", "-c", "HEAD~1", "-n", "-R", "O/R"];
+        assert_eq!(run(&back, knows_it).unwrap(), at(HERE).replace("/o/r/", "/O/R/"));
+        assert_eq!(fake.call_count(), calls, "the checkout knew, whatever named it");
+        assert_eq!(
+            run(&["browse", "-c", "HEAD", "-n", "-R", "x/y"], knows_it).unwrap(),
+            at(THERE).replace("/o/r/", "/x/y/")
+        );
         assert_eq!(
             run(&["browse", "a.rs:3", "-c", "HEAD", "-n"], knows_it).unwrap(),
             format!("https://forge.test/o/r/src/commit/{HERE}/a.rs#L3\n")
