@@ -950,7 +950,6 @@ fn scopes_in_message(msg: &str) -> Vec<String> {
 fn looks_like_scope_problem(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
     m.contains("scope")
-        || m.contains("insufficient")
         || (m.contains("token") && (m.contains("permission") || m.contains("not allowed")))
 }
 
@@ -1191,6 +1190,18 @@ mod tests {
         };
         assert_eq!(needed, vec!["write:issue"]);
         assert_eq!(have, None, "Forgejo does not report a token's scopes");
+    }
+
+    /// Bug this prevents: what Forgejo says when it merged a pull request and may not delete the
+    /// branch, told as a token without a scope, so that the user makes another token.
+    #[test]
+    fn an_insufficient_permission_is_not_a_missing_scope() {
+        let body = br#"{"message":"insufficient permission to delete head branch"}"#;
+        let kind = classify(403, &json(), body, &ctx());
+        assert!(
+            matches!(&kind, ErrorKind::Forbidden { server_message } if server_message.starts_with("insuff")),
+            "{kind:?}"
+        );
     }
 
     #[test]
