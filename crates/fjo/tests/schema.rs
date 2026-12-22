@@ -5,8 +5,6 @@
 //! table to the answers: a command that lists fields must have a row, and the row must list the
 //! same names in the same order. A row for a command that lists none is a failure too.
 
-use std::process::Command;
-
 /// A porcelain leaf, or a group that is a command itself: its words, and the arguments that make
 /// a line of it clap accepts ([`required_args`]).
 struct Leaf {
@@ -46,6 +44,7 @@ fn placeholder(names: Option<&[clap::builder::Str]>) -> &'static str {
     match names.and_then(<[_]>::first).map(clap::builder::Str::as_str) {
         Some("DURATION") => "1h",
         Some("OWNER/NAME") => "o/r",
+        Some("SHA") => "abcdef1",
         Some("CLONE-URL") => "https://example.com/o/r.git",
         Some("KEY-ID") => "0123456789ABCDEF",
         _ => "1",
@@ -98,7 +97,7 @@ fn every_commands_placeholder_arguments_parse() {
 
 /// `fjo <leaf> <its placeholders> <flags>` in a sandbox with no host, no token and no terminal.
 fn answer(leaf: &Leaf, flags: &[&str], dir: &std::path::Path) -> std::process::Output {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_fjo"));
+    let mut c = fjo_testenv::command(env!("CARGO_BIN_EXE_fjo"));
     c.current_dir(dir).env("FJO_CONFIG_DIR", dir).env("FJO_CREDENTIAL_STORE", "env");
     for var in ["FJO_HOST", "FORGEJO_HOST", "FJ_FALLBACK_HOST", "FJO_TOKEN", "FORGEJO_TOKEN"] {
         c.env_remove(var);

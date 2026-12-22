@@ -257,7 +257,7 @@ impl World {
         let checkout = tmp();
         let remote = format!("{}/o/r.git", other.url());
         for args in [&["init", "-q"][..], &["remote", "add", "origin", &remote]] {
-            let done = std::process::Command::new("git")
+            let done = fjo_testenv::git()
                 .current_dir(checkout.path())
                 .args(args)
                 .status()
@@ -276,7 +276,7 @@ impl World {
         store: Option<&str>,
         whose: Whose,
     ) -> Command {
-        let mut c = Command::cargo_bin("fjo").expect("the fjo binary is built for its own tests");
+        let mut c = Command::from_std(fjo_testenv::command(env!("CARGO_BIN_EXE_fjo")));
         for (var, _) in std::env::vars_os() {
             let name = var.to_string_lossy();
             if ["FJO_", "FJ_", "FORGEJO_", "GITHUB_", "GIT_"].iter().any(|p| name.starts_with(p)) {
@@ -744,7 +744,7 @@ fn a_repository_on_another_instance_than_the_named_one_is_refused_before_any_req
         &["raw", "repo", "get"],
     ];
     let tell_git = |key: &str, value: &str| {
-        let done = std::process::Command::new("git")
+        let done = fjo_testenv::git()
             .current_dir(world.checkout.path())
             .args(["config", key, value])
             .status()
@@ -823,7 +823,7 @@ fn a_repository_on_another_instance_than_the_named_one_is_refused_before_any_req
 fn a_default_is_saved_only_for_the_instance_it_is_on() {
     let world = World::new(Layout::OwnAddress);
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = fjo_testenv::git()
             .current_dir(world.checkout.path())
             .args(args)
             .output()
@@ -906,7 +906,7 @@ fn a_default_is_saved_only_for_the_instance_it_is_on() {
 fn a_jobs_checkout_is_its_repository_under_the_instances_other_address() {
     let world = World::new(Layout::OwnAddress);
     let job = format!("{}/o/r", world.job.url());
-    let out = std::process::Command::new("git")
+    let out = fjo_testenv::git()
         .current_dir(world.checkout.path())
         .args(["config", "remote.origin.url", &job])
         .status()
@@ -940,4 +940,14 @@ fn a_jobs_checkout_is_its_repository_under_the_instances_other_address() {
     let out = out.expect("runs");
     assert!(out.status.success(), "{out:?}");
     assert_eq!(world.receivers(), [On::Other]);
+}
+
+/// The tests here that run git, run with git's repository variables set, as `git rebase --exec`
+/// and a hook set them. Bug this prevents: they changed the repository the variables name.
+#[test]
+fn the_callers_repository_is_left_alone() {
+    fjo_testenv::assert_tests_leave_the_callers_repository_alone(&[
+        "a_default_is_saved_only",
+        "a_jobs_checkout_is_its",
+    ]);
 }

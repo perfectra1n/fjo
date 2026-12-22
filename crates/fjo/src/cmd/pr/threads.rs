@@ -59,8 +59,8 @@ use forgejo_model::{CreatePullReviewComment, PullReviewComment, ReviewStateType,
 use futures::StreamExt;
 
 use super::common;
-use super::diff::Look;
 use crate::args::{PrRef, PrSelector};
+use crate::cmd::diff_view::Look;
 use crate::cmd::support::render::Blank;
 use crate::cmd::support::steps::Steps;
 use crate::cmd::support::{self, BodyOpts, Emit};

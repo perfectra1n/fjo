@@ -223,6 +223,10 @@ impl Forge {
                 return if there { Some((200, json!({"name": name}))) } else { gone };
             }
 
+            ("GET", ["repos", "o", "r", "tags", name]) => {
+                let there = s["tags"].as_array()?.iter().any(|t| *t == *name);
+                return if there { Some((200, json!({"name": name}))) } else { gone };
+            }
             ("GET", ["repos", "o", "r", "releases", "tags", tag]) => {
                 let mut releases = s["releases"].as_array()?.iter();
                 return match releases.find(|r| r["tag_name"] == *tag) {

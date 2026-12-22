@@ -685,7 +685,8 @@ fn a_manually_merged_pull_request_records_the_commit_that_merged_it() {
     ])
     .assert_code(2, "-s manually-merged -d")
     // The command names this repository and branch.
-    .assert_says(&format!("repos/{}/branches/manual", repo.slug()));
+    .assert_says("`fjo branch delete manual ")
+    .assert_says(&format!("-R {}`", repo.slug()));
     let before = pull(&repo, index);
     assert_eq!(before["merged"], false, "the refusals sent nothing");
     assert_eq!(before["draft"], true, "the WIP prefix makes it a draft: {before}");

@@ -187,7 +187,7 @@ mod tests {
         let reply = || Canned::json(200, repo.to_string());
         let fake = t::on(t::transport(), "PATCH", "/api/v1/repos/o/r", reply());
         let fake = Arc::new(t::on(fake, "GET", "/api/v1/repos/o/r", reply()));
-        t::run_said(&[&["repo", "edit", "o/r"], argv].concat(), &fake, t::checkout)
+        t::run_both(&[&["repo", "edit", "o/r"], argv].concat(), &fake, t::checkout)
     }
 
     /// What `said` names as not done, with why.
@@ -209,7 +209,7 @@ mod tests {
         let path = "/api/v1/repos/o/r";
         let fake = t::on(t::transport(), "GET", path, reply(before));
         let fake = Arc::new(t::on(fake, "PATCH", path, reply(after)));
-        let said = t::run_said(&[&["repo", "edit", "o/r"], argv].concat(), &fake, t::checkout);
+        let said = t::run_both(&[&["repo", "edit", "o/r"], argv].concat(), &fake, t::checkout);
         let sent =
             (!t::calls(&fake, "PATCH", path).is_empty()).then(|| t::body(&fake, "PATCH", path));
         (said, sent)

@@ -37,11 +37,12 @@ CRATES = os.path.join(ROOT, "crates")
 # `publish = false` and its `src/lib.rs` is, by its own doc comment, "Harness for
 # tests that run against a real Forgejo": it boots a container, bootstraps a
 # token and tears it down. An unwrap there fails a test loudly, which is the
-# behaviour you want — the same reason `tests/` directories are excluded. It is
+# behaviour you want — the same reason `tests/` directories are excluded.
+# `fjo-testenv` is how the tests start git and fjo. They are
 # named here rather than silently skipped so the carve-out is reviewable; only
 # the panic check honours it (see `check_panic`), because the other two checks
 # ask questions that are still meaningful about a harness.
-TEST_CRATES = ("fjo-itest",)
+TEST_CRATES = ("fjo-itest", "fjo-testenv")
 
 
 # --- scrubbing -------------------------------------------------------------

@@ -45,6 +45,7 @@ pub use forgejo_core;
 pub use forgejo_model;
 
 pub mod meta_types;
+mod status_page;
 
 // `#[path]` rather than a `generated/mod.rs` facade: every emitter owns its own subtree of
 // `src/generated/`, and `xtask codegen` deletes and rewrites that tree wholesale. A shared

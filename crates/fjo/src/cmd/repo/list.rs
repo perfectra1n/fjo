@@ -593,7 +593,7 @@ mod tests {
         });
         let fake = Arc::new(fake);
         let run =
-            |argv: &[&str]| t::run_said(&[&["repo", "list"], argv].concat(), &fake, t::checkout);
+            |argv: &[&str]| t::run_both(&[&["repo", "list"], argv].concat(), &fake, t::checkout);
         for argv in [
             &["acme", "--starred"][..],
             &["acme", "--watched", "--json", "name"],
@@ -669,7 +669,7 @@ mod tests {
             ("ann", "ann?tab=repositories&topic=true&q=cli", false),
         ] {
             let argv = ["repo", "list", "-w", who, "--topic", "cli"];
-            let said = t::run_said(&argv, &fake, t::checkout);
+            let said = t::run_both(&argv, &fake, t::checkout);
             said.result.unwrap_or_else(|e| panic!("{who}: {e}"));
             assert_eq!(said.out.trim(), format!("https://forge.test/{page}"));
             let warns = said.err.contains("it opens on cli in names, descriptions and topics");

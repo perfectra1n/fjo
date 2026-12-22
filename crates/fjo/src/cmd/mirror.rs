@@ -630,7 +630,7 @@ mod tests {
             (&["https://h.test/o/r"], &[]),
         ] {
             let argv = [&["mirror", "add"], argv].concat();
-            let said = t::run_said(&argv, &adding(), t::checkout);
+            let said = t::run_both(&argv, &adding(), t::checkout);
             said.result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
             assert_eq!(said.err.matches("warning: ").count(), warnings.len(), "{}", said.err);
             for warning in warnings {
@@ -671,7 +671,7 @@ mod tests {
         {
             let fake = adding();
             let argv = [&["mirror", "add", "https://h.test/o/r"], given].concat();
-            t::run_said(&argv, &fake, t::checkout).result.unwrap();
+            t::run_both(&argv, &fake, t::checkout).result.unwrap();
             let body = t::body(&fake, "POST", "/api/v1/repos/o/r/push_mirrors");
             assert_eq!(body["interval"], sent, "{argv:?}");
         }

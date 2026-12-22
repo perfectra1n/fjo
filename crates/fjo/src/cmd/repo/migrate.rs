@@ -1033,7 +1033,7 @@ mod tests {
         ] {
             let import = ["repo", "migrate", "https://h/a/b", "o/b", "--private"];
             let argv = [&import[..], &["--service", "github"], items].concat();
-            let said = t::run_said(&argv, &fake(), t::checkout);
+            let said = t::run_both(&argv, &fake(), t::checkout);
             said.result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
             assert_eq!(said.out, "https://forge.test/o/b\n");
             let Some((off, on)) = warning else {
@@ -1421,7 +1421,7 @@ mod tests {
         let run = |argv: &[&str]| {
             let fake = fake();
             let words = ["repo", "migrate", "https://h/a/b", "--private", "--auth-token-file"];
-            let said = t::run_said(&[&words[..], &[&file], argv].concat(), &fake, t::checkout);
+            let said = t::run_both(&[&words[..], &[&file], argv].concat(), &fake, t::checkout);
             said.result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
             (t::body(&fake, "POST", "/api/v1/repos/migrate"), said.err)
         };

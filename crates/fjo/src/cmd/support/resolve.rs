@@ -21,13 +21,14 @@ use forgejo_core::types::ids::{LabelId, MilestoneId};
 /// [`Compare::IgnoreCase`](super::set_edit::Compare::IgnoreCase) included. Unicode aware, so
 /// `Ärger` is `ärger`.
 pub use forgejo_core::types::same_name_ci;
-use forgejo_core::types::{CommitSha, RepoSlug};
+use forgejo_core::types::{AbbrevSha, CommitSha, RepoSlug};
 use forgejo_model::{Label, Milestone, PullRequest, StateType, Team};
 use futures::{StreamExt, TryStreamExt};
 
 use super::set_edit::SetEdit;
-use super::usage;
-use crate::args::StateFilter;
+use super::steps::Steps;
+use super::{not_found, usage};
+use crate::args::{RevArg, StateFilter};
 
 /// How a typed name is matched against what exists. Each caller states its rule; nothing is
 /// guessed.
@@ -700,8 +701,242 @@ pub async fn server_commit(api: &Api, slug: &RepoSlug, rev: &str) -> Result<Stri
 /// [`server_commit`] for a `rev` the user named, saying which commit is missing when there is none.
 pub async fn named_commit(api: &Api, slug: &RepoSlug, rev: &str) -> Result<String> {
     server_commit(api, slug, rev).await.map_err(|e| {
-        if e.answered_not_found() { super::not_found(Resource::Commit, rev, slug) } else { e }
+        if e.answered_not_found() { not_found(Resource::Commit, rev, slug) } else { e }
     })
+}
+
+/// The commit `rev` names in `slug`: a branch, a tag or a commit id, full or short, whichever the
+/// server finds, or `HEAD`, which is what is checked out in `git` when that is a checkout of the
+/// repository. One nothing there has is `ResourceNotFound` naming it as typed, and `same` is what a
+/// name that a branch and a tag have does.
+pub async fn commit_of(
+    git: &dyn GitCtx,
+    api: &Api,
+    ctx: &RepoContext,
+    rev: &RevArg,
+    same: SameName,
+) -> Result<CommitSha> {
+    let slug = &ctx.slug;
+    if rev.is_head() {
+        const INSTEAD: &str = "a branch, a tag or a commit SHA";
+        in_checkout_of(git, ctx, INSTEAD)?;
+        let head = local_head(git)
+            .ok_or_else(|| usage(format!("HEAD does not resolve to a commit; pass {INSTEAD}")))?;
+        pushed(api, slug, &head).await?;
+        return Ok(head);
+    }
+    let missing = || not_found(ref_kind(rev), rev, slug);
+    let id = match server_commit(api, slug, rev.as_str()).await {
+        Ok(id) => id,
+        Err(e) if e.answered_not_found() => return Err(missing()),
+        Err(e) => return Err(e),
+    };
+    let sha = id.parse().map_err(|_| missing())?;
+    same.settle(api, slug, rev, &sha).await?;
+    Ok(sha)
+}
+
+/// What a name does that a branch and a tag both have, of which Forgejo goes by one without a word:
+/// the tag's commit where it looks up a commit, the branch's where it compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SameName {
+    /// Refused, by a command that writes: something would be made from the other one.
+    Refuse,
+    /// Said on stderr, by one that reads, with the commit used.
+    Say,
+}
+
+impl SameName {
+    /// Settle `rev`, which the server found the commit `used` for.
+    pub async fn settle(
+        self,
+        api: &Api,
+        slug: &RepoSlug,
+        rev: &RevArg,
+        used: &CommitSha,
+    ) -> Result<()> {
+        let two = match (self, of_one_name(api, slug, rev, Some(used)).await) {
+            (_, Ok(two)) => two,
+            (Self::Refuse, Err(e)) => return Err(e),
+            // What was asked for has been found; only the note is missing.
+            (Self::Say, Err(_)) => None,
+        };
+        let Some((branch, tag)) = two else { return Ok(()) };
+        match self {
+            Self::Refuse => Err(usage(format!(
+                "{rev} is both a branch ({}) and a tag ({}) of {slug}; pass heads/{rev} or \
+                 tags/{rev}",
+                branch.short(),
+                tag.short()
+            ))),
+            Self::Say => {
+                say_which(slug, rev, if *used == tag { "tag" } else { "branch" }, used);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Say on stderr that `rev` is both a branch and a tag, and that `used` is the commit of the
+/// `kind` of them that was gone by.
+pub fn say_which(slug: &RepoSlug, rev: &RevArg, kind: &str, used: &CommitSha) {
+    let other = if kind == "tag" { "heads" } else { "tags" };
+    super::warn(&format!(
+        "note: {rev} is both a branch and a tag of {slug}; this goes by the {kind}, at {}. \
+         {other}/{rev} is the other one",
+        used.short()
+    ));
+}
+
+/// The commits of the branch and of the tag called `rev`, when there are both and they differ.
+///
+/// Not asked for what already says which it is: `heads/…`, `tags/…`, `refs/…`, and the start of
+/// `found`, the id of the commit it is known to be.
+pub async fn of_one_name(
+    api: &Api,
+    slug: &RepoSlug,
+    rev: &RevArg,
+    found: Option<&CommitSha>,
+) -> Result<Option<(CommitSha, CommitSha)>> {
+    let name = rev.as_str();
+    if ["heads/", "tags/", "refs/"].iter().any(|kind| name.starts_with(kind))
+        || found.is_some_and(|sha| sha.as_str().starts_with(name))
+    {
+        return Ok(None);
+    }
+    // The tag first: most names are a branch's alone, and then one request has settled it.
+    let tag = match api.repo().get_tag(&slug.owner, &slug.name, name).await {
+        Ok(tag) => tag.commit.and_then(|c| c.sha.parse::<CommitSha>().ok()),
+        Err(e) if e.answered_not_found() => None,
+        Err(e) => return Err(e),
+    };
+    let Some(tag) = tag else { return Ok(None) };
+    let branch = match branch_tip(api, slug, name).await {
+        Ok(tip) => tip,
+        Err(e) if e.answered_not_found() => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok((branch != tag).then_some((branch, tag)))
+}
+
+/// Whether the server has `sha`, which is checked out here, as an error when it does not: it may be
+/// a commit nobody pushed, and Forgejo answers for the statuses of a commit it lacks with none at
+/// all, which would make `commit status` exit 0 for work CI never saw.
+pub async fn pushed(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<()> {
+    match server_commit(api, slug, sha.as_str()).await {
+        Ok(_) => Ok(()),
+        Err(e) if e.answered_not_found() => Err(not_found(Resource::Commit, sha.short(), slug)
+            .with_hint(format!(
+                "HEAD is at {} here, which {slug} does not have; push it, or name another commit",
+                sha.short()
+            ))),
+        Err(e) => Err(e),
+    }
+}
+
+/// What a `rev` nothing has is said to be: a commit when it is written like the id of one, else a
+/// ref, which is a branch or a tag.
+pub fn ref_kind(rev: &RevArg) -> Resource {
+    if AbbrevSha::looks_like(rev.as_str()) { Resource::Commit } else { Resource::Ref }
+}
+
+// ------------------------------------------------------------------ the commit you are on
+
+/// Where "here" is in a checkout, before anything is asked of the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Here {
+    /// On a branch. Its commit is the server's tip of that branch: see [`branch_tip`] and
+    /// [`note_if_local_differs`].
+    Branch(String),
+    /// Detached, at this commit.
+    Detached(CommitSha),
+}
+
+/// Where the checkout in `git` is: its branch, or the commit a detached HEAD is at.
+///
+/// Outside a checkout, and on a detached HEAD that names no commit, it is a usage error that says
+/// what to pass instead: `instead` completes "pass …" (`a [TARGET]: a pull request (42), a branch,
+/// or a commit SHA`). Whose checkout it is, is [`in_checkout_of`]'s question.
+pub fn here(git: &dyn GitCtx, instead: &str) -> Result<Here> {
+    if git.git_dir()?.is_none() {
+        return Err(usage(format!(
+            "not inside a git checkout, so there is no current branch; pass {instead}"
+        )));
+    }
+    if let Some(branch) = git.current_branch()? {
+        return Ok(Here::Branch(branch));
+    }
+    let head = local_head(git).ok_or_else(|| {
+        usage(format!("HEAD is detached and does not resolve to a commit; pass {instead}"))
+    })?;
+    Ok(Here::Detached(head))
+}
+
+/// Refuse to call the `kind` `name`, just created at `asked`, done when the server's answer has it
+/// at another commit, `got`.
+pub fn made_at(kind: &str, name: &str, asked: &CommitSha, got: &str) -> Result<()> {
+    if got.is_empty() || got == asked.as_str() {
+        return Ok(());
+    }
+    let mut steps = Steps::default();
+    steps.done(format!("the {kind} {name} was created"));
+    let e = usage(format!("Forgejo answered that it is at {got}"));
+    Err(steps.failed(format!("have it at {asked}"), e, None))
+}
+
+/// The commit at the tip of `branch` on the server. A branch that does not exist is
+/// `ResourceNotFound` naming it.
+pub async fn branch_tip(api: &Api, slug: &RepoSlug, branch: &str) -> Result<CommitSha> {
+    let missing = || not_found(Resource::Branch, branch, slug);
+    let found = match api.repo().get_branch(&slug.owner, &slug.name, branch).await {
+        Ok(b) => b,
+        Err(e) if e.answered_not_found() => return Err(missing()),
+        Err(e) => return Err(e),
+    };
+    found.commit.and_then(|c| c.id.parse::<CommitSha>().ok()).ok_or_else(missing)
+}
+
+/// Say so on stderr when `local`, the checkout's `HEAD`, is not `server`, the server's tip of
+/// `branch`.
+///
+/// What the server has is what CI ran on and what other people see; "CI is green" about a commit
+/// that is not the one on screen is how unpushed work gets merged untested.
+pub fn note_if_local_differs(local: Option<&CommitSha>, branch: &str, server: &CommitSha) {
+    if let Some(local) = local.filter(|l| *l != server) {
+        super::warn(&format!(
+            "note: local HEAD {} is not what the server has for {branch} ({}); showing the \
+             server's. Push to run CI on your commits.",
+            local.short(),
+            server.short()
+        ));
+    }
+}
+
+/// A short SHA as a full one: local `git` first (when given), the server second.
+///
+/// Pass `git` only when it is the repository's checkout. A local miss is not final — the commit
+/// may simply not have been fetched — so it falls through to the server rather than failing.
+///
+/// Both answers must **start with what was typed**. `rev-parse` (and the server's commit lookup)
+/// resolve ref names too, so a hex-looking branch `deadbeef` would otherwise come back as that
+/// branch's tip — locally, possibly an unpushed one — labelled "commit deadbeef". A result that is
+/// not a prefix match is not this commit, and is `ResourceNotFound` for it.
+pub async fn expand_sha(
+    git: Option<&dyn GitCtx>,
+    api: &Api,
+    slug: &RepoSlug,
+    short: &AbbrevSha,
+) -> Result<CommitSha> {
+    let expands =
+        |full: &str| full.parse::<CommitSha>().ok().filter(|full| short.is_prefix_of(full));
+    if let Some(git) = git
+        && let Some(found) = local_commit(git, short.as_str())?
+        && let Some(full) = expands(found.as_str())
+    {
+        return Ok(full);
+    }
+    expands(&server_commit(api, slug, short.as_str()).await?)
+        .ok_or_else(|| not_found(Resource::Commit, short, slug))
 }
 
 // --------------------------------------------------------------------- a branch's pull request
@@ -1349,6 +1584,48 @@ mod tests {
         // is checked out there.
         repo.source = RepoSource::Flag;
         assert_eq!(branch(&of("https://git.example.org/me/other.git"), &repo).await, "main");
+    }
+
+    // -------------------------------------------------------------- the commit you are on
+
+    const SHA: &str = "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed";
+
+    #[test]
+    fn here_outside_a_checkout_is_a_usage_error_naming_the_positional() {
+        use forgejo_core::context::git::FakeGit;
+        let err = here(&FakeGit::not_a_repo(), "a [TARGET]").unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("[TARGET]"), "{err}");
+    }
+
+    #[test]
+    fn here_on_a_detached_head_is_the_local_commit() {
+        use forgejo_core::context::git::{FakeGit, GitOutput};
+        let detached = |out| FakeGit::repo().with_response(out);
+        let git = detached(GitOutput::success().with_stdout(format!("{SHA}\n")));
+        assert_eq!(here(&git, "x").unwrap(), Here::Detached(SHA.parse().unwrap()));
+        let git = FakeGit::repo().with_branch("main");
+        assert_eq!(here(&git, "x").unwrap(), Here::Branch("main".into()));
+        // An unborn HEAD names no commit.
+        let err =
+            here(&detached(GitOutput::failure(128, "unknown revision")), "a [TARGET]").unwrap_err();
+        assert!(err.to_string().contains("detached"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_branch_tip_is_the_servers_and_a_missing_branch_is_named() {
+        use crate::cmd::support::testing::{self, on};
+        use forgejo_core::http::transport::Canned;
+        let at = |name| format!("/api/v1/repos/o/r/branches/{name}");
+        let main = Canned::json(200, format!(r#"{{"name":"main","commit":{{"id":"{SHA}"}}}}"#));
+        let fake = on(testing::transport(), "GET", &at("main"), main);
+        let gone = Canned::json(404, r#"{"message":"branch does not exist"}"#);
+        let api = testing::api(std::sync::Arc::new(on(fake, "GET", &at("nope"), gone)));
+        let slug = RepoSlug::new("o", "r");
+        assert_eq!(branch_tip(&api, &slug, "main").await.unwrap().as_str(), SHA);
+        let err = branch_tip(&api, &slug, "nope").await.unwrap_err();
+        assert_eq!(err.exit_code(), 5);
+        assert!(err.to_string().contains("branch nope"), "{err}");
     }
 
     // ---------------------------------------------------------------- a branch's pull request

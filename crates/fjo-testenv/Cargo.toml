@@ -1,0 +1,13 @@
+[package]
+name = "fjo-testenv"
+version = "0.1.0"
+description = "How the tests start git and fjo"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+tempfile.workspace = true

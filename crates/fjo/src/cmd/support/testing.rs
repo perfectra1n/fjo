@@ -333,14 +333,24 @@ pub struct Said {
 
 /// [`run_captured`], also with the notes and warnings the command wrote to standard error, as a
 /// script sees them: this process's stdout is no terminal under test.
-pub fn run_said(
+pub fn run_both(
     argv: &[&str],
     fake: &Arc<FakeTransport>,
     git: fn() -> forgejo_core::context::git::FakeGit,
 ) -> Said {
     let ((result, out), err) =
-        crate::output::capture::diagnostics(|| run_captured(argv, Arc::clone(fake), git));
+        crate::output::capture::said_by(|| run_captured(argv, Arc::clone(fake), git));
     Said { result, out, err }
+}
+
+/// [`run_both`], returning only what the command said on standard error.
+pub fn run_said(
+    argv: &[&str],
+    fake: Arc<FakeTransport>,
+    git: fn() -> forgejo_core::context::git::FakeGit,
+) -> (forgejo_core::Result<()>, String) {
+    let said = run_both(argv, &fake, git);
+    (said.result, said.err)
 }
 
 /// `fjo <argv>` run twice: once as typed into a pipe, and once on a colour terminal with
