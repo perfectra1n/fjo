@@ -1030,14 +1030,18 @@ impl<'a> Credentials<'a> {
             match wrote {
                 Ok(source) => {
                     // An older one in the file would be used again once the keyring is locked.
-                    self.delete_in(CredentialStore::File, host, login, slot, hosts)?;
-                    hosts.set_cached_store(host, CredentialStore::Keyring);
-                    hosts.save_in_passing()?;
-                    // Filed after a logout emptied the keyring, it would be named by nothing.
+                    let noted = self
+                        .delete_in(CredentialStore::File, host, login, slot, hosts)
+                        .and_then(|()| {
+                            hosts.set_cached_store(host, CredentialStore::Keyring);
+                            hosts.save_in_passing()
+                        });
+                    // Filed after a logout emptied the keyring, it would be named by nothing: also
+                    // where this could not be written down.
                     if hosts.logged_out_meanwhile(host, login)? {
                         self.forget_in_keyring(hosts, host, login)?;
                     }
-                    return Ok(source);
+                    return noted.map(|()| source);
                 }
                 // Fall through to the file store. Losing the login entirely because the
                 // keyring is absent would make `fjo` unusable on a server.
@@ -1599,6 +1603,34 @@ mod tests {
             let kept = creds.token(&mut hosts, &key, "perf3ct").unwrap();
             assert_eq!(kept.is_some(), left, "{login_too}");
         }
+    }
+
+    /// Bug this prevents: the same session left there when, besides, `hosts.toml` could not be
+    /// written, which ended the renewal before it looked.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_renewed_after_a_logout_is_taken_back_though_nothing_can_be_saved() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, mut hosts, key) = fixture();
+        hosts.add_login(&key, "other", None, vec![], None).unwrap();
+        hosts.save().unwrap();
+        let mut elsewhere = Hosts::load_at(hosts.path()).unwrap();
+        elsewhere.remove_login(&key, "perf3ct").unwrap();
+        elsewhere.save().unwrap();
+
+        let mode = |mode| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o555);
+        // Root writes there all the same, which leaves nothing to test.
+        let root = std::fs::write(dir.path().join("probe"), "").is_ok();
+        let env = MapEnv::new();
+        let mut creds = Credentials::new(&env).with_keyring(Box::new(FakeKeyring::new()));
+        let renewed = "renewed".into();
+        let stored = creds.store(&mut hosts, &key, "perf3ct", &renewed, Grant::OAUTH2);
+        mode(0o755);
+        assert!(root || stored.is_err());
+        assert!(creds.token(&mut hosts, &key, "perf3ct").unwrap().is_none());
     }
 
     /// Bug this prevents: a login that moved to the keyring leaving its older token in
