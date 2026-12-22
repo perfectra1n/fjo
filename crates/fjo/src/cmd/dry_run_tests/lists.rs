@@ -178,6 +178,12 @@ const LISTS: &[List] = &[
         .key(".number")
         .reads(&[("/api/v1/repos/o/r/issues/4/blocks", "[]")]),
     list(&["issue", "list"], "/api/v1/repos/o/r/issues", ISSUE),
+    list(
+        &["issue", "timeline", "4"],
+        "/api/v1/repos/o/r/issues/4/timeline",
+        r#"{"id":#,"type":"pin"}"#,
+    )
+    .serves(Serves::Whole),
     list(&["label", "list"], "/api/v1/repos/o/r/labels", r#"{"id":#,"name":"n#","color":"fff"}"#),
     list(&["milestone", "issues", "m"], "/api/v1/repos/o/r/issues", ISSUE)
         .reads(&[("/api/v1/repos/o/r/milestones", r#"[{"id":3,"title":"m"}]"#)]),
@@ -210,6 +216,13 @@ const LISTS: &[List] = &[
         .key(".filename")
         .reads(PULL),
     list(&["pr", "list"], "/api/v1/repos/o/r/pulls", ISSUE),
+    list(
+        &["pr", "timeline", "4"],
+        "/api/v1/repos/o/r/issues/4/timeline",
+        r#"{"id":#,"type":"pin"}"#,
+    )
+    .reads(PULL)
+    .serves(Serves::Whole),
     list(&["project", "list"], "/o/r/projects", "").serves(Serves::Cards),
     list(&["quota", "groups", "list", "--all"], "/api/v1/admin/quota/groups", r#"{"name":"g#"}"#)
         .key(".name")

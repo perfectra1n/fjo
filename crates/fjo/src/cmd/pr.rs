@@ -72,6 +72,8 @@ pub enum Cmd {
     Close(state::CloseArgs),
     /// Reopen one or more closed pull requests
     Reopen(state::ReopenArgs),
+    /// Show what happened on a pull request, oldest first
+    Timeline(state::TimelineArgs),
     /// Lock the conversation on one or more pull requests, so only collaborators can comment
     Lock(state::LockArgs),
     /// Unlock the conversation on one or more pull requests
@@ -111,6 +113,7 @@ impl Cmd {
             Self::Comment(_) => FieldTable::Model(fields::FIELDS_COMMENT),
             Self::Review(_) => FieldTable::Model(fields::FIELDS_PULL_REVIEW),
             Self::Checks(_) => FieldTable::Model(fields::FIELDS_COMBINED_STATUS),
+            Self::Timeline(_) => FieldTable::Model(fields::FIELDS_TIMELINE_COMMENT),
             Self::Files(_) => FieldTable::Model(fields::FIELDS_CHANGED_FILE),
             Self::Threads(_) | Self::Reply(_) => {
                 FieldTable::Model(fields::FIELDS_PULL_REVIEW_COMMENT)
@@ -160,6 +163,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Reopen(a) => {
             in_runtime(globals, emit, async |rt, _| state::run_reopen(rt, globals, a).await)
         }
+        Cmd::Timeline(a) => in_runtime(globals, emit, async |rt, out| {
+            state::run_timeline(rt, globals, a, out).await
+        }),
         Cmd::Lock(a) => {
             let reason = a.reason.or_asked(support::may_prompt())?;
             let change = Change::Lock(&reason);

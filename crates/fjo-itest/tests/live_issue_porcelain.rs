@@ -156,3 +156,35 @@ fn closing_a_pull_request_keeps_a_branch_that_is_still_in_use() {
     inst.fjo(["pr", "close", &bottom, "-d", "-R", &slug]).assert_ok("pr close -d, at last");
     assert!(!there("bottom"));
 }
+
+/// Forgejo cuts a page first and leaves out what may not be seen after, and sends what is left of
+/// the page as the total. Only a request without a page has the whole timeline.
+#[test]
+fn a_timeline_longer_than_a_page_is_shown_to_its_end() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["issue timeline", "pr timeline"], hits: ["issueGetCommentsAndTimeline"]);
+    let repo = TestRepo::create_initialized(inst, "timeline");
+    let slug = repo.slug();
+    let one = seed_issue(&repo, "busy");
+    for i in 0..60 {
+        sent(&repo, "POST", &format!("issues/{one}/comments"), &json!({"body": format!("c{i}")}));
+    }
+    sent(&repo, "PATCH", &format!("issues/{one}"), &json!({"title": "very busy"}));
+    inst.fjo(["issue", "close", &one, "-R", &slug]).assert_ok("issue close");
+
+    let all = inst.fjo(["issue", "timeline", &one, "-R", &slug, "--json", "type"]).json();
+    let all = all.as_array().expect("a list");
+    assert_eq!(all.len(), 62, "{all:?}");
+    assert_eq!(all[61], json!({"type": "close"}));
+    let shown = inst.fjo(["issue", "timeline", &one, "-R", &slug]);
+    shown.assert_says(r#"changed the title from "busy" to "very busy""#);
+
+    let scratch = Scratch::new("timeline");
+    repo.clone_to(scratch.path());
+    commit_and_push(scratch.path(), "feature", "f.txt", "f\n", "add f");
+    let pr = seed_pull(&repo, "feature", "main");
+    sent(&repo, "PATCH", &format!("issues/{pr}"), &json!({"body": format!("closes #{one}")}));
+    let shown = inst.fjo(["issue", "timeline", &one, "-R", &slug]);
+    shown.assert_says(&format!("referenced this from #{pr}, which closes it"));
+    inst.fjo(["pr", "timeline", &pr, "-R", &slug]).assert_says("pushed 1 commit");
+}

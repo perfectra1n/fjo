@@ -31,6 +31,7 @@ pub mod lock;
 pub mod ops;
 pub mod shared;
 pub mod state;
+pub mod timeline;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_core::Result;
@@ -84,6 +85,8 @@ pub enum Cmd {
     Pin(PinArgs),
     /// Unpin an issue
     Unpin(TargetArgs),
+    /// Show what happened on an issue, oldest first
+    Timeline(TimelineArgs),
     /// Lock the conversation on one or more issues, so only collaborators can comment
     Lock(LockArgs),
     /// Unlock the conversation on one or more issues
@@ -312,6 +315,23 @@ pub struct DeleteArgs {
 
     #[command(flatten)]
     pub yes: YesArg,
+}
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Show what happened on an issue, oldest first: comments, labels, assignments,
+state changes, references and the rest.
+
+--json has the text of the comments as well.
+
+  fjo issue timeline 42
+  fjo issue timeline 42 --since 7d")]
+pub struct TimelineArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+
+    #[command(flatten)]
+    pub opts: timeline::Opts,
 }
 
 #[derive(Debug, ClapArgs)]

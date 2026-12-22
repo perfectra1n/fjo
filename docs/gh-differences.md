@@ -199,3 +199,4 @@ In `gh`, `--paginate` belongs to `gh api`, and a list is read in full by giving 
 - **The issue verbs leave a pull request alone.** Forgejo's issue routes accept its number, `gh issue close` closes it, and `fjo issue close` refuses and names the `fjo pr` command.
 - **`lock` needs a reason** (`-r`). Forgejo requires one and shows it on the conversation. It takes free text besides the four that `gh` knows, so `-r 'moved to the forum'` works.
 - **`fjo pr close -d` keeps a head branch that another open pull request uses**, and says so. Forgejo closes every open pull request that has a deleted branch as its head or its base. A branch with other commits than an earlier close left on it is kept too.
+- **`fjo issue timeline` and `fjo pr timeline`** list what happened: comments, labels, references, pushes and the rest, one row each. `gh` has no command for it. All of it is shown unless `-L` or `--page` cuts it.

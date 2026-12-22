@@ -30,7 +30,7 @@ use serde_json::{Map, Value};
 use super::common;
 use super::head_branch::{Closed, HeadBranch};
 use crate::args::{PrSelector, UserArg, resolve_users};
-use crate::cmd::issue::lock;
+use crate::cmd::issue::{lock, timeline};
 use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::steps::Steps;
 use crate::cmd::support::targets::Plan;
@@ -240,6 +240,36 @@ pub async fn run_lock(
         Ok(())
     })
     .await
+}
+
+// --------------------------------------------------------------------------------------- timeline
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Show what happened on a pull request, oldest first: comments, reviews, pushes,
+labels, state changes, references and the rest. Comments on lines of the diff
+are left out by Forgejo; `fjo pr threads` lists those.
+
+  fjo pr timeline 42
+  fjo pr timeline 42 --since 7d")]
+pub struct TimelineArgs {
+    /// Pull request number, URL, or branch. Defaults to the branch you are on
+    #[arg(value_name = "PR")]
+    pub pr: Option<PrSelector>,
+
+    #[command(flatten)]
+    pub opts: timeline::Opts,
+}
+
+pub async fn run_timeline(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &TimelineArgs,
+    emit: &mut Emit,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    timeline::show(&api, &found.slug, found.pr.number, &args.opts, globals, emit).await
 }
 
 /// A pull request as the user named it, for a failure report: the selector they typed, or the
