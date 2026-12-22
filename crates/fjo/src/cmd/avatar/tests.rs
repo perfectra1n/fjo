@@ -86,12 +86,17 @@ fn a_500_says_what_forgejo_does_not() {
         let e = t::run_captured(&argv, fake, t::checkout).0.unwrap_err();
         assert!(e.ctx.hint.as_deref().unwrap_or_default().contains(says), "{e:?}");
     }
-    // Any other failure keeps its own explanation.
+    // Any other failure keeps its own explanation, and so does a `500` that has a reason.
     let (_dir, file) = saved(&png(5000, 5000));
-    let fake =
-        everywhere("POST", &Canned::json(403, r#"{"message":"Must be an organization owner"}"#));
-    let e = t::run_captured(&["org", "avatar", "set", "acme", &file], fake, t::checkout);
-    assert!(!format!("{:?}", e.0.unwrap_err()).contains("5000x5000"));
+    for (status, reason) in
+        [(403, "Must be an organization owner"), (500, "image width is too large: 5000 > 1000")]
+    {
+        let said = Canned::json(status, format!(r#"{{"message":"{reason}"}}"#));
+        let argv = ["org", "avatar", "set", "acme", &file];
+        let e = t::run_captured(&argv, everywhere("POST", &said), t::checkout).0.unwrap_err();
+        assert!(e.ctx.hint.is_none(), "{e:?}");
+        assert!(format!("{e:?}").contains(reason), "{e:?}");
+    }
 }
 
 #[test]
@@ -104,6 +109,23 @@ fn a_size_is_read_from_each_kind_of_header() {
         (jpeg, Format::Jpeg, Some((0x304, 0x102))),
         (webp, Format::Webp, Some((0x202, 0x404))),
         (b"RIFF\0\0\0\0WEBPVP8 ", Format::Webp, None),
+        // The start of a real 5000x300 image of each kind, and the lossy one with the two bits
+        // set that say how to scale it.
+        (
+            b"RIFF\x06\x0b\0\0WEBPVP8 \xfa\x0a\0\0\xd0\x43\x01\x9d\x01\x2a\x88\x13\x2c\x01",
+            Format::Webp,
+            Some((5000, 300)),
+        ),
+        (
+            b"RIFF\x06\x0b\0\0WEBPVP8 \xfa\x0a\0\0\xd0\x43\x01\x9d\x01\x2a\x88\x53\x2c\x41",
+            Format::Webp,
+            Some((5000, 300)),
+        ),
+        (
+            b"RIFF\x60\0\0\0WEBPVP8L\x53\0\0\0\x2f\x87\xd3\x4a\0\x07",
+            Format::Webp,
+            Some((5000, 300)),
+        ),
         (&png(5000, 7)[..20], Format::Png, None),
         (&jpeg[..12], Format::Jpeg, None),
         (b"\xff\xd8\xff\xda\0\0\0\0\0\0", Format::Jpeg, None),
@@ -139,4 +161,53 @@ fn an_avatar_is_named_by_its_owner() {
     ] {
         assert_eq!(of.avatar(), named);
     }
+}
+
+/// Bug this prevents: `avatar set /dev/zero`, or a pipe that never ends, read until there is no
+/// memory left. What is no image is refused by its first bytes, without waiting for the rest.
+#[cfg(unix)]
+#[test]
+fn no_more_is_read_than_it_takes_to_refuse() {
+    let e = Image::read(&"/dev/zero".parse().unwrap()).unwrap_err();
+    assert!(e.to_string().contains("is not a PNG"), "{e}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = dir.path().join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(made.success());
+    let writer = {
+        let pipe = pipe.clone();
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            let mut pipe = std::fs::OpenOptions::new().write(true).open(pipe).unwrap();
+            let mut chunk = png(1, 1);
+            chunk.resize(1 << 20, 0);
+            let mut sent = 0_u64;
+            while pipe.write_all(&chunk).is_ok() {
+                sent += 1 << 20;
+            }
+            sent
+        })
+    };
+    let e = Image::read(&FileArg::Path(pipe)).unwrap_err();
+    assert_eq!(e.exit_code(), 2);
+    assert!(e.to_string().contains("is larger than 64 MiB"), "{e}");
+    assert!(writer.join().unwrap() <= MOST + (1 << 20));
+
+    let directory = Image::read(&FileArg::Path(dir.path().to_owned())).unwrap_err();
+    assert_eq!(directory.exit_code(), 2, "{directory}");
+}
+
+/// Stdin is read by the same rules.
+#[test]
+fn an_image_is_read_from_stdin() {
+    let read = |bytes: &[u8]| {
+        support::interact::pipe_in(bytes);
+        Image::read(&FileArg::Stdin)
+    };
+    assert_eq!(read(&png(3, 4)).unwrap().bytes, png(3, 4));
+    assert!(read(b"<svg/>").unwrap_err().to_string().contains("<FILE> - is not a PNG"));
+    assert_eq!(read(b"").unwrap_err().to_string(), "<FILE> - is empty");
+    let nothing = Image::read(&FileArg::Stdin).unwrap_err();
+    assert!(nothing.to_string().contains("nothing is piped into stdin"), "{nothing}");
 }

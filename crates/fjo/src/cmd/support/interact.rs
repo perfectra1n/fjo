@@ -1204,6 +1204,24 @@ fn piped_input() -> Option<impl std::io::BufRead> {
     tests::PIPED.with(|piped| piped.take()).map(std::io::Cursor::new)
 }
 
+/// Pipe `bytes` into what this test reads as stdin next.
+#[cfg(test)]
+pub(crate) fn pipe_in(bytes: &[u8]) {
+    tests::PIPED.with(|piped| piped.replace(Some(bytes.to_vec())));
+}
+
+/// What `read` makes of what is piped into stdin; a usage error saying `missing` when that is a
+/// terminal, as [`piped_bytes`].
+pub fn piped<T>(
+    missing: &str,
+    read: impl FnOnce(&mut dyn std::io::Read) -> Result<T>,
+) -> Result<T> {
+    match piped_input() {
+        Some(mut input) => read(&mut input),
+        None => Err(usage(missing)),
+    }
+}
+
 /// What is piped into stdin, as bytes: only the first line (with its line ending) for
 /// [`Shape::FirstLine`], leaving the rest for whatever reads stdin next, otherwise everything.
 /// A usage error saying `missing` when stdin is a terminal, so nobody is left waiting on a read
@@ -1253,7 +1271,7 @@ mod tests {
 
     thread_local! {
         /// What [`piped_input`] reads in this test; `None` is a terminal.
-        pub(super) static PIPED: std::cell::RefCell<Option<String>> =
+        pub(super) static PIPED: std::cell::RefCell<Option<Vec<u8>>> =
             const { std::cell::RefCell::new(None) };
     }
 
@@ -1732,7 +1750,7 @@ mod tests {
     fn a_missing_secret_with_no_prompt_is_read_from_a_pipe_or_refused() {
         crate::session::begin(&crate::global::GlobalOpts { no_input: true, ..Default::default() });
         let read = |stdin: Option<&str>, piped: Shape| {
-            PIPED.with(|p| p.replace(stdin.map(str::to_owned)));
+            PIPED.with(|p| p.replace(stdin.map(|s| s.as_bytes().to_vec())));
             read_secret(None, &SecretAsk { piped, ..ask_for_password() })
         };
         for stdin in [None, Some("")] {

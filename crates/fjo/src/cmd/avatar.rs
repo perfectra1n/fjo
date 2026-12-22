@@ -9,7 +9,7 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::{Error, Result};
 use forgejo_core::http::base64;
 use forgejo_core::types::RepoSlug;
 use forgejo_model::{UpdateRepoAvatarOption, UpdateUserAvatarOption};
@@ -19,6 +19,11 @@ use crate::cmd::support::{self, Emit, FileArg, usage};
 
 /// What Forgejo accepts in each direction unless the instance says otherwise.
 const DEFAULT_LIMIT: u32 = 4096;
+
+/// The most that is read of a file: what the largest image Forgejo takes unless told otherwise has
+/// uncompressed, 4 bytes for each pixel. Forgejo has no limit of its own on what this route is
+/// sent (`AVATAR_MAX_FILE_SIZE` is for the web form and the pictures it fetches itself).
+const MOST: u64 = 4 * 4096 * 4096;
 
 /// `W` is the argument that says whose avatar, for a group whose commands take one.
 #[derive(Debug, Subcommand)]
@@ -155,20 +160,24 @@ enum Format {
 
 impl Image {
     fn read(file: &FileArg) -> Result<Self> {
-        let bytes = support::value_file::read_bytes("<FILE>", file)?;
-        let Some(format) = Format::of(&bytes) else {
-            return Err(usage(format!(
-                "<FILE> {file} is not a PNG, JPEG, GIF or WebP image, and Forgejo takes no other \
-                 as an avatar; nothing was sent"
-            )));
+        let format_of = |bytes: &[u8]| {
+            Format::of(bytes).ok_or_else(|| {
+                usage(format!(
+                    "<FILE> {file} is not a PNG, JPEG, GIF or WebP image, and Forgejo takes no \
+                     other as an avatar; nothing was sent"
+                ))
+            })
         };
+        let checked = |head: &[u8]| format_of(head).map(drop);
+        let bytes = support::value_file::read_bytes("<FILE>", file, MOST, checked)?;
+        let format = format_of(&bytes)?;
         Ok(Self { bytes, format })
     }
 
-    /// `e`, with what may be wrong with this image when it is the bare `500` Forgejo gives for
-    /// every image it cannot use.
+    /// `e`, with what may be wrong with this image when it is the `500` Forgejo gives for every
+    /// image it cannot use, without the reason.
     fn refused(&self, e: Error) -> Error {
-        if !matches!(e.kind(), ErrorKind::ServerError { status: 500, .. }) {
+        if !support::gave_no_reason(&e) {
             return e;
         }
         let size = self.format.size(&self.bytes);
@@ -200,18 +209,26 @@ impl Format {
         }
     }
 
-    /// Width and height as the header has them. `None` where it is cut short, or for a WebP
-    /// without the extended header, whose size is packed into the image data.
+    /// Width and height as the header has them. `None` where it is cut short.
     fn size(self, bytes: &[u8]) -> Option<(u32, u32)> {
         let be = |at: usize, len: usize| number(bytes.get(at..at.checked_add(len)?)?.iter());
         let le = |at: usize, len: usize| number(bytes.get(at..at.checked_add(len)?)?.iter().rev());
         match self {
             Self::Png => Some((be(16, 4)?, be(20, 4)?)),
             Self::Gif => Some((le(6, 2)?, le(8, 2)?)),
-            Self::Webp if bytes.get(12..16) == Some(b"VP8X") => {
-                Some((le(24, 3)? + 1, le(27, 3)? + 1))
-            }
-            Self::Webp => None,
+            // The first chunk: the extended header, a lossy key frame, or a lossless image. The
+            // last two have 14 bits for each direction.
+            Self::Webp => match bytes.get(12..16)? {
+                b"VP8X" => Some((le(24, 3)? + 1, le(27, 3)? + 1)),
+                b"VP8 " if bytes.get(23..26) == Some(b"\x9d\x01\x2a") => {
+                    Some((le(26, 2)? & 0x3fff, le(28, 2)? & 0x3fff))
+                }
+                b"VP8L" if bytes.get(20) == Some(&0x2f) => {
+                    let both = le(21, 4)?;
+                    Some(((both & 0x3fff) + 1, ((both >> 14) & 0x3fff) + 1))
+                }
+                _ => None,
+            },
             Self::Jpeg => {
                 // Segment after segment, each `FF`, its kind and its length, to the frame header.
                 let mut at = 2;
