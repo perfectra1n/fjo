@@ -23,6 +23,7 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | editor | `GH_EDITOR` → config → `GIT_EDITOR` → `VISUAL` → `EDITOR` → `nano` | `FJO_EDITOR` → config → `GIT_EDITOR` → `core.editor` → `VISUAL` → `EDITOR` → `vi` | git's own order after fjo's settings; see 10 below |
 | `--paginate` | `gh api` only | every list too | One way to say "all of it"; see 11 below |
 | `--web` in a pipe | opens a browser | prints the URL | A script has no browser; see 11 below |
+| accounts, teams, keys | none | `admin user`, `team`, `user gpg-key verify` | Edits merge, the owners team is guarded, passwords come from files; see 12 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
@@ -189,3 +190,9 @@ And several groups have no GitHub counterpart to copy from, so their shape is `f
 In `gh`, `--paginate` belongs to `gh api`, and a list is read in full by giving `-L` a number large enough. In `fjo` it is a global flag: `fjo issue list --paginate` reads to the last page, as `fjo api --paginate` does.
 
 `--web` opens a browser when stdout is a terminal. When it is not, there is nobody to look at one, so `fjo pr view 42 --web | cat` prints the address instead, and `--output FILE` writes it to the file. `gh` opens the browser either way.
+
+## 12. Accounts, teams and keys: what `fjo` asks and refuses
+
+`gh` has no account administration, teams or GPG verification commands. These are `fjo`'s own, and where they differ from what the API would let you do, it is on purpose:
+
+- **`org member publicize|conceal`** default to your own membership, the only one Forgejo lets you change: not even an owner of the organization or a site administrator may publicize another member. A refusal says so. A site administrator can act as the member with `--sudo`.

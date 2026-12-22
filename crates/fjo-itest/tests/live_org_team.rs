@@ -3,10 +3,9 @@
 //! This is the corner of the API where a mock is least useful, because almost nothing about it
 //! is addressed the way a user thinks about it. Team routes take a **numeric id**
 //! (`PUT /teams/{id}/members/{u}`), organization membership *is* team membership, and the two
-//! routes that publicise a membership refuse the instance admin outright — Forgejo answers
-//! `403 Cannot publicize another member`, so only the member's own token can drive them. A
-//! `FakeTransport` test cannot discover any of that: it returns whatever the test author
-//! believed, which is exactly the belief under examination.
+//! routes that publicise a membership work only with the *member's own* token — an admin gets a
+//! `403`. A `FakeTransport` test cannot discover any of that: it returns whatever the test
+//! author believed, which is exactly the belief under examination.
 //!
 //! Every test here therefore reads its mutation back **out of band** through `inst.api`, and
 //! every test owns a freshly created organization so the suite can run on parallel threads
@@ -383,14 +382,11 @@ fn org_membership_is_reported_by_every_route_that_answers_for_it() {
 #[test]
 fn a_member_can_publicise_and_conceal_their_own_membership() {
     let inst = instance_or_skip!();
-    cover!(raw: [
-        "orgCreateTeam",
-        "orgAddTeamMember",
-        "orgPublicizeMember",
-        "orgIsPublicMember",
-        "orgListPublicMembers",
-        "orgConcealMember",
-    ]);
+    cover!(raw: ["orgCreateTeam", "orgAddTeamMember", "orgIsPublicMember", "orgListPublicMembers"]);
+    cover!(
+        porcelain: ["org member publicize", "org member conceal"],
+        hits: ["orgPublicizeMember", "orgConcealMember", "userGetCurrent"],
+    );
 
     let org = TestOrg::create(inst, "orgpublic");
     let member = inst.scoped_user("orgpub", MEMBER_SCOPES).expect("a second account");
@@ -401,17 +397,17 @@ fn a_member_can_publicise_and_conceal_their_own_membership() {
     inst.fjo(["raw", "org", "is-public-member", org.name(), member.name.as_str()])
         .assert_code(5, "is-public-member before publicising");
 
-    // The admin is refused, and that refusal is the documented behaviour rather than a bug.
-    // Asserted on the exit code and a stable substring, never on the server's whole sentence.
-    inst.fjo(["raw", "org", "publicize-member", org.name(), member.name.as_str()])
-        .assert_code(1, "publicize-member as somebody other than the member")
-        .assert_says("403");
+    // Forgejo lets nobody but the member change it: the harness's site administrator is refused
+    // too, and is told who can. Asserted on the exit code and stable substrings, never on the
+    // server's whole sentence.
+    inst.fjo(["org", "member", "publicize", org.name(), member.name.as_str()])
+        .assert_code(1, "org member publicize as somebody other than the member")
+        .assert_says("403")
+        .assert_says(&format!("only {}", member.name));
 
-    inst.fjo_as(
-        &member.token,
-        ["raw", "org", "publicize-member", org.name(), member.name.as_str()],
-    )
-    .assert_ok("fjo raw org publicize-member, as the member");
+    // No user: the member's own membership.
+    inst.fjo_as(&member.token, ["org", "member", "publicize", org.name()])
+        .assert_ok("fjo org member publicize, as the member");
     inst.fjo(["raw", "org", "is-public-member", org.name(), member.name.as_str()])
         .assert_ok("fjo raw org is-public-member, after publicising");
 
@@ -425,10 +421,35 @@ fn a_member_can_publicise_and_conceal_their_own_membership() {
         run.stdout
     );
 
-    inst.fjo_as(&member.token, ["raw", "org", "conceal-member", org.name(), member.name.as_str()])
-        .assert_ok("fjo raw org conceal-member, as the member");
+    inst.fjo_as(&member.token, ["org", "member", "conceal", org.name(), "@me"])
+        .assert_ok("fjo org member conceal @me, as the member");
     inst.fjo(["raw", "org", "is-public-member", org.name(), member.name.as_str()])
         .assert_code(5, "is-public-member after concealing");
+}
+
+/// The team-access setting is a plain boolean in Forgejo's option structs, so an edit that did
+/// not mention it would reset it unless the current value is sent back; and the create must send
+/// what the flag says rather than Forgejo's default.
+#[test]
+fn the_repo_admin_team_access_setting_is_set_on_create_and_toggled_on_edit() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["org create", "org edit"], hits: ["orgCreate", "orgEdit", "orgGet"]);
+
+    let org = TestOrg::reserve(inst, "orgaccess");
+    inst.fjo(["org", "create", org.name(), "--repo-admins-change-team-access"])
+        .assert_ok("fjo org create --repo-admins-change-team-access");
+    assert_eq!(org.get()["repo_admin_change_team_access"], true, "{}", org.get());
+
+    inst.fjo(["org", "edit", org.name(), "-d", "unrelated"]).assert_ok("fjo org edit -d");
+    assert_eq!(
+        org.get()["repo_admin_change_team_access"],
+        true,
+        "an edit that did not name the setting reset it"
+    );
+
+    inst.fjo(["org", "edit", org.name(), "--no-repo-admins-change-team-access"])
+        .assert_ok("fjo org edit --no-repo-admins-change-team-access");
+    assert_eq!(org.get()["repo_admin_change_team_access"], false, "{}", org.get());
 }
 
 /// `org member add` takes `--team` because there is no other way in, and the name has to be

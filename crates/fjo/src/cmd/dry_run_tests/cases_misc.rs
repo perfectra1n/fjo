@@ -127,6 +127,12 @@ pub const CASES: &[Case] = &[
         reads: &[("/api/v1/orgs/acme/teams", TEAM)],
         git: no_checkout,
     },
+    Case { argv: &["org", "member", "conceal", "acme", "u"], reads: &[], git: no_checkout },
+    Case {
+        argv: &["org", "member", "publicize", "acme"],
+        reads: &[("/api/v1/user", ME)],
+        git: no_checkout,
+    },
     Case { argv: &["org", "member", "remove", "acme", "u", "--yes"], reads: &[], git: no_checkout },
     // team
     Case { argv: &["team", "create", "acme", "devs"], reads: &[], git: no_checkout },
