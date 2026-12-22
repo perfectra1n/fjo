@@ -28,6 +28,7 @@ pub mod ci;
 pub mod completion;
 pub mod config;
 pub mod deploy_key;
+pub mod diff_view;
 #[cfg(test)]
 mod dry_run_tests;
 pub mod git_hook;
