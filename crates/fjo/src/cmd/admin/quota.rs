@@ -115,7 +115,8 @@ pub struct RuleCreate {
 
     /// The limit: 1GiB, 500MB, 1048576, or `unlimited` / -1. 0 means nothing may be stored
     ///
-    /// `--limit` is reserved for result counts.
+    /// Units are powers of 1024, however they are written: 10GB is 10GiB. (Forgejo's own app.ini
+    /// reads GB as 10^9 bytes.) `--limit` is reserved for result counts.
     #[arg(long = "bytes", value_name = "SIZE", allow_hyphen_values = true)]
     pub limit: ByteLimit,
 

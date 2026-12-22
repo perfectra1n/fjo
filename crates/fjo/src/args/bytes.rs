@@ -12,19 +12,22 @@
 //!
 //! # Binary units, labelled as such
 //!
-//! `1 KiB` is 1024 bytes and `1 kB` is 1000. Forgejo's web UI shows binary units, so that is
-//! what [`human`] prints, and it prints `KiB`, not `KB`, because a size labelled ambiguously is
-//! how a 7% error creeps into a capacity plan. [`ByteLimit`] accepts either spelling and treats a
-//! bare `K`/`M`/`G` as binary, which is what someone typing `--bytes 10G` at a shell means.
+//! Every unit is a power of 1024, on the way in as on the way out. Forgejo's web UI shows binary
+//! units, so [`human`] prints them, as `KiB`, the spelling that means nothing else. [`ByteLimit`]
+//! takes `10G`, `10GB` and `10GiB` for the same 10 × 1024³ bytes, so a size reads back as it was
+//! printed whichever way it is typed. Forgejo's own `app.ini` reads `GB` as 10⁹, which is why the
+//! flags' help says so.
 
 use std::str::FromStr;
 
 use super::Refusal;
+use super::decimal::{self, DecimalError};
 
 /// "no limit", as Forgejo spells it.
 pub const UNLIMITED: i64 = -1;
 
-const KIB: f64 = 1024.0;
+/// The units, smallest first, and how many times two is doubled to make one.
+const UNITS: [(&str, u32); 5] = [("KiB", 10), ("MiB", 20), ("GiB", 30), ("TiB", 40), ("PiB", 50)];
 
 /// A quota limit as typed: bytes, a size with a unit, or no limit at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,31 +49,38 @@ impl FromStr for ByteLimit {
 }
 
 /// A byte count for a human: `1.5 GiB`, `912 B`, `unlimited`.
+///
+/// To the nearest tenth of a unit, or the hundredth when that is the whole of it, so a limit set
+/// as `10.25GiB` is shown as one. A whole number of ten or more has no `.0`, which a size only close to one keeps. A size that rounds up
+/// to 1024 of a unit is one of the next.
 pub fn human(bytes: i64) -> String {
     if bytes == UNLIMITED {
         return "unlimited".to_owned();
     }
     // Any other negative is not something Forgejo documents. Printing it rather than clamping
     // keeps the surprise visible instead of turning it into a plausible-looking number.
-    if bytes < 0 {
+    if bytes < 1024 {
         return format!("{bytes} B");
     }
-    let mut value = bytes as f64;
-    for unit in ["B", "KiB", "MiB", "GiB", "TiB", "PiB"] {
-        if value < KIB || unit == "PiB" {
-            return if unit == "B" {
-                format!("{bytes} B")
-            } else if value < 10.0 {
-                // One decimal below 10 so `1.5 GiB` and `9.8 GiB` keep their precision, and
-                // none above it so a table column does not wobble between `12.0` and `12`.
-                format!("{value:.1} {unit}")
-            } else {
-                format!("{:.0} {unit}", value)
-            };
-        }
-        value /= KIB;
+    let n = i128::from(bytes);
+    let rounded = |parts: i128, shift: u32| (n * parts + (1 << (shift - 1))) >> shift;
+    let (unit, shift) = UNITS
+        .into_iter()
+        .find(|&(_, shift)| rounded(10, shift) < 10_240)
+        .unwrap_or(UNITS[UNITS.len() - 1]);
+    let hundredths = rounded(100, shift);
+    if decimal::times(&format!("{}.{:02}", hundredths / 100, hundredths % 100), 1 << shift) == Ok(n)
+        && hundredths % 10 != 0
+    {
+        return format!("{}.{:02} {unit}", hundredths / 100, hundredths % 100);
     }
-    unreachable!("the loop returns on PiB")
+    let whole = n >> shift;
+    if whole >= 10 && whole << shift == n {
+        return format!("{whole} {unit}");
+    }
+    // Not past what an `i64` holds, which is a hair under 8192 PiB.
+    let tenths = rounded(10, shift).min(81_919);
+    format!("{}.{} {unit}", tenths / 10, tenths % 10)
 }
 
 /// A size a user typed: `10GiB`, `500 MB`, `1024`, `-1`, `unlimited`.
@@ -83,33 +93,42 @@ fn parse(input: &str) -> Result<i64, Refusal> {
     if matches!(lower.as_str(), "unlimited" | "none" | "-1" | "inf" | "infinite") {
         return Ok(UNLIMITED);
     }
-    let digits =
-        text.find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-').unwrap_or(text.len());
-    if digits == 0 {
-        return Err(bad(input));
-    }
-    let number: f64 = text[..digits].parse().map_err(|_| bad(input))?;
-    if number < 0.0 {
-        return Err(bad(input));
-    }
-    let suffix = text[digits..].trim().to_ascii_lowercase();
-    let multiplier: f64 = match suffix.as_str() {
-        "" | "b" => 1.0,
+    let digits = text.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(text.len());
+    let (number, suffix) = text.split_at(digits);
+    let suffix = suffix.trim().to_ascii_lowercase();
+    let shift = match suffix.as_str() {
+        "" | "b" => 0,
         // `kb` is accepted as binary rather than decimal on purpose: someone typing `--bytes
         // 10GB` at a shell means the same thing they mean by `10G`, and a 7% surprise in a quota
         // is worse than a pedantic unit.
-        "k" | "kb" | "kib" => KIB,
-        "m" | "mb" | "mib" => KIB * KIB,
-        "g" | "gb" | "gib" => KIB * KIB * KIB,
-        "t" | "tb" | "tib" => KIB * KIB * KIB * KIB,
-        "p" | "pb" | "pib" => KIB * KIB * KIB * KIB * KIB,
-        _ => return Err(bad(input)),
+        _ => {
+            let unit = UNITS.into_iter().find(|(name, _)| {
+                let name = name.to_ascii_lowercase();
+                suffix == name || suffix == name.replace('i', "") || suffix == name[..1]
+            });
+            unit.ok_or_else(|| bad(input))?.1
+        }
     };
-    let bytes = (number * multiplier).round();
-    if bytes > i64::MAX as f64 {
-        return Err(bad(input));
+    let bytes = match decimal::times(number, 1 << shift) {
+        Ok(bytes) => i64::try_from(bytes).map_err(|_| too_large(input))?,
+        Err(DecimalError::TooLarge) => return Err(too_large(input)),
+        Err(DecimalError::Malformed) => return Err(bad(input)),
+    };
+    // A limit of 0 allows nothing, which no size above it says.
+    if bytes == 0 && number.contains(|c| matches!(c, '1'..='9')) {
+        return Err(Refusal::new(format!(
+            "{input:?} is less than one byte; write 0 for a limit that allows nothing"
+        )));
     }
-    Ok(bytes as i64)
+    Ok(bytes)
+}
+
+fn too_large(input: &str) -> Refusal {
+    Refusal::new(format!(
+        "{input:?} is too large; the largest size is {} bytes, just under 8192 PiB. For no limit, \
+         write `unlimited`",
+        i64::MAX
+    ))
 }
 
 fn bad(input: &str) -> Refusal {
@@ -164,6 +183,70 @@ mod tests {
         for input in ["", "big", "10 quatloos", "-5G", "1.2.3M"] {
             let e = parse(input).unwrap_err();
             assert!(e.to_string().contains("unlimited"), "{input:?}: {e}");
+        }
+    }
+
+    /// Bug this prevents: a whole number of bytes read through a float and stored as another, a
+    /// size past the largest quietly made the largest, and a size too small to count made a limit
+    /// of 0, which allows nothing.
+    #[test]
+    fn a_size_is_stored_as_typed_or_refused() {
+        assert_eq!(parse("9007199254740993").unwrap(), 9_007_199_254_740_993);
+        assert_eq!(parse("9223372036854775807").unwrap(), i64::MAX);
+        assert_eq!(parse("8191P").unwrap(), 8191 << 50);
+        assert_eq!(parse("0").unwrap(), 0);
+        assert_eq!(parse("0.0K").unwrap(), 0);
+        for input in ["9223372036854775808", "8192P", "8192.0PiB", "99999999999999999999999999T"] {
+            assert!(parse(input).unwrap_err().to_string().contains("too large"), "{input}");
+        }
+        for input in ["0.0001K", "0.4"] {
+            assert!(
+                parse(input).unwrap_err().to_string().contains("less than one byte"),
+                "{input}"
+            );
+        }
+    }
+
+    /// Bug this prevents: `10.4 GiB` shown as `10 GiB`, and 1048575 bytes as `1024 KiB`.
+    #[test]
+    fn a_size_is_shown_to_a_tenth_and_never_as_1024_of_a_unit() {
+        assert_eq!(human(parse("10.4GiB").unwrap()), "10.4 GiB");
+        assert_eq!(human(parse("10.25GiB").unwrap()), "10.25 GiB");
+        assert_eq!(human(1_048_575), "1.0 MiB");
+        assert_eq!(human(1_023), "1023 B");
+        assert_eq!(human(1_000 * 1_024), "1000 KiB");
+        assert_eq!(human(i64::MAX), "8191.9 PiB");
+        assert_eq!(human(-2), "-2 B");
+    }
+
+    /// Every size printed is one this reads, within a twentieth of the unit printed, and a size
+    /// typed with up to two decimals comes back as itself.
+    #[test]
+    fn a_printed_size_reads_back_as_nearly_the_same() {
+        // A walk over the whole range: every power of two, its neighbours, and steps between.
+        let mut sizes = vec![0_i64, 1, i64::MAX];
+        for shift in 1..63 {
+            let power = 1_i64 << shift;
+            sizes.extend([power - 1, power, power + 1]);
+            sizes.extend((1..40).map(|n| power + ((power as i128 * n * 37 / 1_481) as i64)));
+        }
+        for bytes in sizes {
+            let text = human(bytes);
+            let back = parse(&text).unwrap_or_else(|e| panic!("{bytes}: {text}: {e}"));
+            let (_, unit) = text.split_once(' ').unwrap();
+            let shift = UNITS.iter().find(|(name, _)| *name == unit).map_or(0, |(_, s)| *s);
+            let off = back.abs_diff(bytes);
+            // At the very top the tenth below is printed, for the one above is no `i64`.
+            let slack = if bytes == i64::MAX { 10 } else { 20 };
+            assert!(off <= (1 << shift) / slack, "{bytes} is shown as {text}, which is {back}");
+            assert!(!text.starts_with("1024") || unit == "PiB", "{bytes}: {text}");
+        }
+        for hundredths in (0..102_400).step_by(37) {
+            for (unit, _) in UNITS {
+                let typed = format!("{}.{:02}{unit}", hundredths / 100, hundredths % 100);
+                let bytes = parse(&typed).unwrap();
+                assert_eq!(parse(&human(bytes)).unwrap(), bytes, "{typed}: {}", human(bytes));
+            }
         }
     }
 

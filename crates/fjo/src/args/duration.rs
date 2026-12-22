@@ -33,6 +33,7 @@ use forgejo_core::error::usage;
 use forgejo_core::error::{Error, Result};
 
 use super::Refusal;
+use super::decimal::{self, DecimalError};
 
 /// One second, in nanoseconds — the unit everything below is accumulated in, so that `1.5h` and
 /// `500ms` are both exact before the final rounding.
@@ -120,9 +121,6 @@ pub fn parse_nanos(input: &str) -> Result<i128> {
             return Err(bad(input, &format!("{:?} is not a number", first_word(rest))));
         }
         let number_text = &rest[..digits];
-        let number: f64 = number_text
-            .parse()
-            .map_err(|_| bad(input, &format!("{number_text:?} is not a number")))?;
         rest = &rest[digits..];
 
         let (unit_len, nanos_per_unit) = unit(rest).ok_or_else(|| {
@@ -146,10 +144,11 @@ pub fn parse_nanos(input: &str) -> Result<i128> {
         })?;
         rest = &rest[unit_len..];
 
-        // Multiply in f64 and round *per component*, so `1.5h` is exactly 5_400s rather than
-        // 5_399.999…; the accumulator stays integral. The cast saturates, and the sum is
-        // checked, so a run of nines is refused rather than a panic.
-        let nanos = (number * nanos_per_unit as f64).round() as i128;
+        // Exact, and the sum is checked, so a run of nines is refused rather than a panic.
+        let nanos = decimal::times(number_text, nanos_per_unit).map_err(|e| match e {
+            DecimalError::Malformed => bad(input, &format!("{number_text:?} is not a number")),
+            DecimalError::TooLarge => bad(input, TOO_LONG),
+        })?;
         total = total.checked_add(nanos).ok_or_else(|| bad(input, TOO_LONG))?;
         components += 1;
     }
@@ -213,9 +212,13 @@ pub fn format_compact(seconds: i64) -> String {
     format(seconds).replace(' ', "")
 }
 
+/// The text up to the next digit or space, or the one character there is before it.
 fn first_word(s: &str) -> &str {
-    let end = s.find(|c: char| c.is_ascii_digit() || c.is_whitespace()).unwrap_or(s.len());
-    if end == 0 { &s[..s.len().min(1)] } else { &s[..end] }
+    let word = s.split(|c: char| c.is_ascii_digit() || c.is_whitespace()).next().unwrap_or(s);
+    if !word.is_empty() {
+        return word;
+    }
+    s.split_inclusive(|_| true).next().unwrap_or(s)
 }
 
 fn bad(input: &str, why: &str) -> Error {
@@ -252,6 +255,28 @@ mod tests {
             assert_eq!(e.exit_code(), 2, "{input}: {e}");
         }
         assert_eq!(parse_seconds("1000000000w").unwrap(), 604_800_000_000_000);
+    }
+
+    /// Bug this prevents: a no-break space, which a paste from a web page has, cut through its
+    /// middle by the message that names it, and the panic that is.
+    #[test]
+    fn a_character_of_several_bytes_is_named_not_a_panic() {
+        for (input, named) in [
+            ("1\u{a0}h", "\\u{a0}"),
+            ("\u{2003}1h x", "x"),
+            ("1h \u{e9}", "\u{e9}"),
+            ("1\u{2028}5m", "\\u{2028}"),
+            ("\u{ff11}h", "\u{ff11}h"),
+        ] {
+            let e = parse_seconds(input).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{input:?}: {e}");
+            assert!(e.to_string().contains(named), "{input:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_long_whole_number_keeps_every_digit() {
+        assert_eq!(parse_seconds("9007199254740993s").unwrap(), 9_007_199_254_740_993);
     }
 
     #[test]

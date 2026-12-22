@@ -103,7 +103,7 @@ clap answers a duplicate long name with a **panic**, not an error. A command dec
 | `admin repo create` | `--as-template` | `--template` | same |
 | `repo create` | `--from-template <owner/name>` | `--template` | same |
 | `quota rules create`, `quota rules edit` | `--bytes <size>` | `--limit` | `--limit` is the global pagination cap |
-| `admin quota rule create`, `admin quota rule edit` | `--bytes <bytes>` | `--limit` | same |
+| `admin quota rule create`, `admin quota rule edit` | `--bytes <size>` | `--limit` | same |
 
 ```bash
 fjo repo edit myorg/myrepo --as-template

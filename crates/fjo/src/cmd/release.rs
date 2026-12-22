@@ -531,7 +531,7 @@ async fn view(cx: &Cx, a: &ViewArgs) -> Result<()> {
         for asset in &release.assets {
             table.row([
                 asset.name.clone(),
-                human_size(asset.size),
+                crate::args::bytes::human(asset.size),
                 asset.download_count.to_string(),
             ]);
         }
@@ -650,7 +650,11 @@ async fn upload(cx: &Cx, a: &UploadArgs) -> Result<()> {
     }
     let mut text = String::new();
     for asset in &uploaded {
-        text.push_str(&format!("Uploaded {} ({})\n", asset.name, human_size(asset.size)));
+        text.push_str(&format!(
+            "Uploaded {} ({})\n",
+            asset.name,
+            crate::args::bytes::human(asset.size)
+        ));
     }
     cx.out.text(&text)
 }
@@ -934,7 +938,7 @@ fn report_written(cx: &Cx, dest: &Dest, name: &str, bytes: u64) -> Result<()> {
         Dest::Stdout => {
             support::note(
                 &cx.term,
-                &format!("wrote {} of {name} to stdout", human_size(bytes as i64)),
+                &format!("wrote {} of {name} to stdout", crate::args::bytes::human(bytes as i64)),
             );
             Ok(())
         }
@@ -942,7 +946,11 @@ fn report_written(cx: &Cx, dest: &Dest, name: &str, bytes: u64) -> Result<()> {
             if cx.out.is_machine() {
                 return Ok(());
             }
-            cx.out.text(&format!("Downloaded {} ({})\n", path.display(), human_size(bytes as i64)))
+            cx.out.text(&format!(
+                "Downloaded {} ({})\n",
+                path.display(),
+                crate::args::bytes::human(bytes as i64)
+            ))
         }
     }
 }
@@ -1028,18 +1036,6 @@ fn glob_match(pattern: &str, name: &str) -> bool {
         }
     }
     p[pi..].iter().all(|c| *c == '*')
-}
-
-/// `1.4 MiB`. Binary units, because that is what every other tool prints for a file size.
-fn human_size(bytes: i64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = bytes.max(0) as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 { format!("{} B", bytes.max(0)) } else { format!("{value:.1} {}", UNITS[unit]) }
 }
 
 #[cfg(test)]
@@ -1483,14 +1479,6 @@ mod tests {
         assert!(!glob_match("*.deb", "fjo.tar.gz"));
         // The pathological pattern that makes a naive recursive matcher hang.
         assert!(!glob_match("*a*a*a*a*a*a*b", &"a".repeat(40)));
-    }
-
-    #[test]
-    fn sizes_are_binary_units() {
-        assert_eq!(human_size(0), "0 B");
-        assert_eq!(human_size(512), "512 B");
-        assert_eq!(human_size(2048), "2.0 KiB");
-        assert_eq!(human_size(5 * 1024 * 1024), "5.0 MiB");
     }
 
     #[tokio::test]

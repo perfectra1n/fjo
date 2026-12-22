@@ -1041,7 +1041,7 @@ async fn artifacts(
             t.row([
                 a.id.to_string(),
                 a.name.clone(),
-                size(a.size_in_bytes),
+                crate::args::bytes::human(a.size_in_bytes),
                 a.run_id.to_string(),
                 if a.expired { "yes".to_owned() } else { String::new() },
                 support::ago(a.created_at.as_ref()),
@@ -1229,18 +1229,6 @@ pub(crate) fn duration(nanos: i64) -> String {
     }
     let (m, s) = (seconds / 60, seconds % 60);
     if m == 0 { format!("{s}s") } else { format!("{m}m{s:02}s") }
-}
-
-/// Bytes as `1.4 MiB`. Binary units, because that is what Forgejo's own UI shows.
-fn size(bytes: i64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 { format!("{bytes} B") } else { format!("{value:.1} {}", UNITS[unit]) }
 }
 
 fn open_url(rt: &Runtime, url: &str) -> Result<()> {
@@ -1621,11 +1609,7 @@ mod tests {
     }
 
     #[test]
-    fn sizes_and_durations_are_human_readable() {
-        assert_eq!(size(0), "0 B");
-        assert_eq!(size(1023), "1023 B");
-        assert_eq!(size(1024), "1.0 KiB");
-        assert_eq!(size(1024 * 1024 * 3 / 2), "1.5 MiB");
+    fn durations_are_human_readable() {
         assert_eq!(duration(0), "");
         assert_eq!(duration(9 * SEC), "9s");
         assert_eq!(duration(125 * SEC), "2m05s");
