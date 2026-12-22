@@ -1118,3 +1118,27 @@ fn pr_reply_naming_two_comments_is_a_usage_error_before_any_host() {
     assert!(stderr.contains("a reply answers one comment"), "{stderr}");
     assert!(!dir.path().join("hosts.toml").exists());
 }
+
+/// `hosts.toml` with one host, at `url`, that nothing answers for.
+fn silent_host(url: &str) -> tempfile::TempDir {
+    let dir = tmp();
+    let name = url.trim_start_matches("http://");
+    let hosts = format!("active = \"{name}\"\n[[hosts]]\nname = \"{name}\"\nurl = \"{url}\"\n");
+    std::fs::write(dir.path().join("hosts.toml"), hosts).unwrap();
+    dir
+}
+
+/// Bug this prevents: `raw --debug` printing the password of a URL given as a name, which the
+/// request's path has percent-encoded.
+#[test]
+fn raw_debug_masks_a_url_given_as_a_name() {
+    let dir = silent_host("http://127.0.0.1:1");
+    let out = cmd(dir.path())
+        .env("FJO_TOKEN", "t")
+        .args(["raw", "repo", "get", "o", "https://me:s3cret@h.test/r", "--debug", "--no-retry"])
+        .assert()
+        .failure();
+    let said = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    assert!(said.contains("GET /repos/o/"), "the trace names the request: {said}");
+    assert!(!said.contains("s3cret"), "{said}");
+}

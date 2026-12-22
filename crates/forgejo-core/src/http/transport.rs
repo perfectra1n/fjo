@@ -550,7 +550,7 @@ fn host_of(url: &str) -> String {
 /// a user behind a corporate CA "connection failed", which sends them to debug their network
 /// instead of their trust store.
 fn classify_reqwest(e: &reqwest::Error, host: &str, scheme: &str) -> Error {
-    let chain = error_chain(e);
+    let chain = masked_chain(e);
     // What the failure was is read from its causes alone. reqwest's own message names the
     // request URL, and a repository called `certificate-manager` or `proxy` must not decide it.
     let lower =
@@ -611,7 +611,7 @@ fn classify_reqwest_body(e: &reqwest::Error, host: &str) -> Error {
             phase: Phase::Body,
         });
     }
-    Error::new(ErrorKind::Io(std::io::Error::other(error_chain(e))))
+    Error::new(ErrorKind::Io(std::io::Error::other(masked_chain(e))))
 }
 
 fn is_dns(lower: &str) -> bool {
@@ -688,6 +688,16 @@ fn is_trust_failure(lower: &str) -> bool {
         || lower.contains("self signed")
         || lower.contains("unable to get local issuer")
         || lower.contains("notvalidforname")
+}
+
+/// [`error_chain`] of a request's failure, with the URL reqwest quotes in it masked: it is one
+/// the user or the server gave, and may carry credentials.
+fn masked_chain(e: &reqwest::Error) -> String {
+    let chain = error_chain(e);
+    match e.url() {
+        Some(url) => chain.replace(url.as_str(), &super::redact::url(url.as_str())),
+        None => chain,
+    }
 }
 
 /// Flatten a `source()` chain into one line, deduplicating the repetition that
