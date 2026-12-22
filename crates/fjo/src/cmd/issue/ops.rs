@@ -357,7 +357,7 @@ async fn create_option(cx: &Cx, draft: &mut Draft) -> Result<forgejo_model::Crea
     // labels were looked up first, and `try_join!` returns the first error to *occur* — so
     // `-l nope -m nope` would report a different problem depending on which response the network
     // delivered first.
-    let resolve_labels = support::resolve::label_ids(&cx.api, cx.repo()?, &draft.labels);
+    let resolve_labels = support::resolve::labels_to_set(&cx.api, cx.repo()?, &draft.labels);
     let resolve_milestone = async {
         match &draft.milestone {
             Some(title) => {
@@ -1259,7 +1259,7 @@ mod tests {
                 .on(
                     method!("POST"),
                     "/api/v1/repos/perf3ct/fjo/issues/42/labels",
-                    Canned::json(200, "[]"),
+                    Canned::json(200, r#"[{"id":7,"name":"ci"}]"#),
                 )
                 .on(
                     method!("GET"),

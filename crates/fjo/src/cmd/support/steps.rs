@@ -312,7 +312,7 @@ mod tests {
                     ("GET repos/o/r/issues/5", 200, NO_BUG),
                     ("GET repos/o/r/labels", 200, LABELS),
                     ("GET orgs/o/labels", 404, NO),
-                    ("POST repos/o/r/issues/5/labels", 200, "[]"),
+                    ("POST repos/o/r/issues/5/labels", 200, LABELS),
                     ("DELETE repos/o/r/issues/5/labels/bug", 204, ""),
                     ("DELETE repos/o/r/issues/5/labels/to%20do", 403, NO),
                 ],

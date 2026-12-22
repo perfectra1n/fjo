@@ -1403,6 +1403,28 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: "Updated" for a label that Forgejo left out of the ones it answers.
+    #[test]
+    fn a_label_that_forgejo_leaves_out_is_said() {
+        for (command, number) in [("pr", "6"), ("issue", "5")] {
+            let labels = r#"[{"id":2,"name":"bug"},{"id":3,"name":"prio/low","exclusive":true}]"#;
+            let fake = t::on_fn(t::transport(), "GET", LABELS, move |c| t::paged(c, labels));
+            let path = format!("{}/labels", at(number));
+            let only = Canned::json(200, r#"[{"id":2,"name":"bug"}]"#);
+            let fake = Arc::new(with(t::on(fake, "POST", &path, only), true));
+            let argv = [command, "edit", number, "--add-label", "bug", "--add-label", "prio/low"];
+            let argv: Vec<&str> = argv.into_iter().chain(["-R", "o/r"]).collect();
+            let e = t::run_said(&argv, fake, t::checkout).0.expect_err("one is not on");
+            let ErrorKind::PartlyDone { what, failed, retry, .. } = e.kind() else {
+                panic!("{e:?}")
+            };
+            assert_eq!(what, &format!("label bug was added to #{number}"));
+            assert_eq!(failed[0].0, format!("add label prio/low to #{number}"));
+            let retry = retry[0].to_string();
+            assert!(retry.ends_with("-R o/r --add-label prio/low"), "{retry}");
+        }
+    }
+
     /// Bug this prevents: an answer that could not be read back after a label was changed ending
     /// the command, with the dependencies it had not come to named nowhere.
     #[test]
@@ -1416,7 +1438,8 @@ mod tests {
                 vec![Canned::json(200, there), Canned::json(500, r#"{"message":"no"}"#)],
             );
             let fake = with(fake, true);
-            let fake = Arc::new(t::on(fake, "POST", &labels, Canned::json(200, "[]")));
+            let bug = r#"[{"id":2,"name":"bug"}]"#;
+            let fake = Arc::new(t::on(fake, "POST", &labels, Canned::json(200, bug)));
             let argv =
                 [command, "edit", number, "--add-label", "bug", "--add-blocks", "7", "-R", "o/r"];
             let e = t::run_said(&argv, fake.clone(), t::checkout).0.expect_err("not read back");
