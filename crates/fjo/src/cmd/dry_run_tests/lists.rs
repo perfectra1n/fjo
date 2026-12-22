@@ -30,6 +30,7 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("auth export", "one block of settings"),
     ("auth status", "every configured host, always"),
     ("auth token", "one token"),
+    ("branch view", "one branch"),
     ("ci", "a summary of one commit"),
     ("ci logs", "one log"),
     ("ci status", "a summary of one commit"),
@@ -176,6 +177,7 @@ const LISTS: &[List] = &[
     list(&["admin", "runner", "list"], "/api/v1/admin/actions/runners", NAMED),
     list(&["admin", "user", "list"], "/api/v1/admin/users", LOGIN),
     list(&["block", "list"], "/api/v1/user/list_blocked", r#"{"block_id":#}"#).key(".block_id"),
+    list(&["branch", "list"], "/api/v1/repos/o/r/branches", r#"{"name":"b#"}"#).key(".name"),
     list(&["commit", "list"], "/api/v1/repos/o/r/commits", r#"{"sha":"c#"}"#)
         .key(".sha")
         .reads(&[FEATURE]),

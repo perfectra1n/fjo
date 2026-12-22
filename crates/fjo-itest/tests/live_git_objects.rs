@@ -1,4 +1,4 @@
-//! Commits, driven against a real Forgejo.
+//! Commits and branches, driven against a real Forgejo.
 //!
 //! What only a server can say here: that `/git/commits/{ref}` resolves a branch name, that the
 //! compare route takes `BASE...HEAD` and a fork as `OWNER:REF`, that `/commits/{sha}/pull` answers for a merge commit, and
@@ -260,4 +260,84 @@ fn commit_pr_finds_the_pull_request_that_merged_a_commit() {
     fjo_r(inst, &repo, dir.path(), &["commit", "pr", &brought])
         .assert_code(5, "a commit the pull request brought in")
         .assert_says("merged as");
+}
+
+#[test]
+fn a_branch_is_created_listed_viewed_renamed_and_deleted() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: [
+        "branch create", "branch list", "branch view", "branch rename", "branch delete"
+    ]);
+    let repo = TestRepo::create_initialized(inst, "branch-crud");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let here = dir.path();
+    let g = |args: &[&str]| fjo_r(inst, &repo, here, args);
+
+    g(&["branch", "create", "b1"]).assert_ok("create from the default branch");
+    let b2 = g(&["branch", "create", "b2", "--source", "b1", "--json", "name"]);
+    assert_eq!(b2.assert_ok("create from b1").json()["name"], "b2");
+
+    let listed = g(&["branch", "list", "--json", "name"]);
+    let names: Vec<String> = listed
+        .assert_ok("list")
+        .json()
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter_map(|b| b["name"].as_str().map(str::to_owned))
+        .collect();
+    for want in ["main", "b1", "b2"] {
+        assert!(names.iter().any(|n| n == want), "{want} missing from {names:?}");
+    }
+    g(&["branch", "list"]).assert_ok("human list").assert_says("default");
+
+    let viewed = g(&["branch", "view", "b1", "--json", "name,protected"]);
+    assert_eq!(
+        viewed.assert_ok("view").json(),
+        serde_json::json!({"name": "b1", "protected": false})
+    );
+
+    // By a tag, and by a commit, which Forgejo is sent.
+    let (code, body) = repo.api("POST", "tags", Some(r#"{"tag_name":"v1"}"#));
+    assert_eq!(code, 201, "could not make a tag: {body}");
+    g(&["branch", "create", "from-tag", "-s", "v1"]).assert_ok("create from a tag");
+    g(&["branch", "create", "x", "-s", "nope"])
+        .assert_code(5, "no such source")
+        .assert_says("nope");
+    g(&["branch", "create", "b1"])
+        .assert_code(1, "a branch that is there")
+        .assert_says("fjo branch view b1");
+    g(&["branch", "create", "v1"]).assert_code(1, "a tag of that name").assert_says("tag");
+    g(&["branch", "create", "feat/x"]).assert_ok("a name with a slash");
+    g(&["branch", "view", "feat/x"]).assert_ok("view it");
+    let found = g(&["branch", "list", "-S", "FEAT", "--jq", ".[].name"]);
+    assert_eq!(found.assert_ok("-S").stdout, "feat/x\n");
+
+    g(&["branch", "rename", "b2", "b1"]).assert_code(1, "rename onto a branch that is there");
+    g(&["branch", "rename", "nope", "b9"]).assert_code(5, "rename what is not there");
+    g(&["branch", "rename", "feat/x", "feat/y"]).assert_ok("rename a name with a slash");
+    g(&["branch", "delete", "feat/y", "--yes"]).assert_ok("delete a name with a slash");
+    g(&["branch", "rename", "b2", "b3"]).assert_ok("rename");
+    g(&["branch", "view", "b3"]).assert_ok("the new name");
+    g(&["branch", "view", "b2"]).assert_code(5, "the old name is gone");
+
+    g(&["branch", "delete", "b1", "nope", "--yes"])
+        .assert_code(5, "one missing of two exits as the miss");
+    g(&["branch", "view", "b1"]).assert_ok("b1 was not deleted");
+    g(&["branch", "delete", "b1", "b3", "--yes"]).assert_ok("delete both");
+    g(&["branch", "view", "b1"]).assert_code(5, "b1 is gone");
+    g(&["branch", "delete", "main", "--yes"]).assert_code(2, "the default branch is refused");
+
+    // What `branch delete` counts on when somebody else was first: Forgejo answers a 500.
+    let (code, body) = repo.api("DELETE", "branches/b1", None);
+    assert_eq!(code, 500, "a missing branch is not a server error any more: {body}");
+
+    g(&["branch", "rename", "main", "trunk"]).assert_ok("rename the default branch");
+    let (_, body) = repo.api("GET", "", None);
+    assert!(body.contains(r#""default_branch":"trunk""#), "{body}");
+    g(&["branch", "rename", "trunk", "main"]).assert_ok("and back");
+
+    publish(inst, &repo);
+    assert_page(inst, &repo, here, &["branch", "list", "-w"]);
+    assert_page(inst, &repo, here, &["branch", "view", "main", "-w"]);
 }

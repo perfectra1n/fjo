@@ -78,7 +78,7 @@ impl FromStr for RevArg {
         }
         // The characters git keeps out of a ref name, and no more: a ref `fjo branch create`
         // can make must be one every command can name.
-        if raw.chars().any(|c| c == ' ' || c.is_ascii_control()) {
+        if raw.chars().any(super::refname::not_in_a_ref) {
             return Err(Refusal::new(format!(
                 "{shown:?} holds a space or a control character, which no branch, tag or \
                  commit does"
@@ -111,6 +111,7 @@ mod tests {
     #[test]
     fn rev_arg_accepts_every_character_git_does() {
         for name in ["a\u{a0}b", "a\u{85}b", "caf\u{e9}"] {
+            assert!(name.parse::<crate::args::RefName>().is_ok(), "{name:?}");
             assert_eq!(name.parse::<RevArg>().map(|r| r.to_string()).ok().as_deref(), Some(name));
         }
     }

@@ -23,6 +23,7 @@ pub mod admin;
 pub mod alias;
 pub mod auth;
 pub mod block;
+pub mod branch;
 pub mod browse;
 pub mod ci;
 pub mod commit;
@@ -119,6 +120,9 @@ pub enum Porcelain {
     /// Releases and their assets
     #[command(name = "release")]
     Release(release::Args),
+    /// Branches on the server
+    #[command(name = "branch")]
+    Branch(branch::Args),
     /// Commits: list, view, diff, compare, CI status
     #[command(name = "commit")]
     Commit(commit::Args),
@@ -231,6 +235,7 @@ impl Porcelain {
             Self::Milestone(a) => milestone::run(globals, a),
             Self::Project(a) => project::run(globals, a),
             Self::Release(a) => release::run(globals, a),
+            Self::Branch(a) => branch::run(globals, a),
             Self::Commit(a) => commit::run(globals, a),
             Self::Run(a) => run::run(globals, a),
             Self::Ci(a) => ci::run(globals, a),

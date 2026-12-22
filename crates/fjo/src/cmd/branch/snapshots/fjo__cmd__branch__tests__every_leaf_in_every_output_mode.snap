@@ -1,0 +1,89 @@
+---
+source: crates/fjo/src/cmd/branch/tests.rs
+assertion_line: 248
+expression: "t::output_report(runs, &fake, t::checkout)"
+---
+$ fjo branch list
+main	f36d1a7		default, protected
+feature	f36d1a7		
+-> ok
+
+$ fjo branch list --json name,protected
+[{"name":"main","protected":true},{"name":"feature","protected":false}]
+-> ok
+
+$ fjo branch list --jq .[].name
+main
+feature
+-> ok
+
+$ fjo branch list --json
+commit
+effective_branch_protection_name
+enable_status_check
+name
+protected
+required_approvals
+status_check_contexts
+user_can_merge
+user_can_push
+-> ok
+
+$ fjo branch list -R o/empty
+-> ok
+
+$ fjo branch list -R o/empty --json name
+[]
+-> ok
+
+$ fjo branch view main
+branch	main
+commit	f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
+message	Add the thing
+author	Alice
+updated	-
+protected	by the rule main
+required approvals	1
+status checks	not required
+you can push	yes
+you can merge	yes
+-> ok
+
+$ fjo branch view main --json name,user_can_push
+{"name":"main","user_can_push":true}
+-> ok
+
+$ fjo branch view --json
+commit
+effective_branch_protection_name
+enable_status_check
+name
+protected
+required_approvals
+status_check_contexts
+user_can_merge
+user_can_push
+-> ok
+
+$ fjo branch create topic
+branch	topic
+commit	f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
+message	Add the thing
+author	Alice
+updated	-
+protected	no
+required approvals	0
+status checks	not required
+you can push	yes
+you can merge	yes
+-> ok
+
+$ fjo branch create topic --jq .name
+topic
+-> ok
+
+$ fjo branch rename feature feature-2
+-> ok
+
+$ fjo branch delete feature --yes
+-> ok
