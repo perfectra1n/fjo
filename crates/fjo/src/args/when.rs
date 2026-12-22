@@ -78,7 +78,7 @@ impl FromStr for Deadline {
     fn from_str(text: &str) -> Result<Self, Refusal> {
         Ok(match written_date(text.trim())? {
             Written::Instant(ts) => Self::At(Timestamp::from_jiff(ts)),
-            Written::Date(day) => Self::On(DueDay { day, server: None }),
+            Written::Date(day) => Self::On(DueDay::of(day)?),
         })
     }
 }
@@ -194,11 +194,25 @@ impl FromStr for DueDay {
                 .parse::<Timestamp>()
                 .map_or_else(|_| Timestamp::from_jiff(at).day(), Timestamp::day),
         };
-        Ok(Self { day, server: None })
+        Self::of(day)
     }
 }
 
 impl DueDay {
+    /// The last day whose end is an instant in every offset. A timestamp ends at 22:00 UTC on the
+    /// 30th, and Forgejo writes none after the year 9999.
+    const LAST: jiff::civil::Date = jiff::civil::date(9999, 12, 29);
+
+    fn of(day: jiff::civil::Date) -> Result<Self, Refusal> {
+        if day > Self::LAST {
+            return Err(Refusal::new(format!(
+                "{day} is too far away; the last day is {}",
+                Self::LAST
+            )));
+        }
+        Ok(Self { day, server: None })
+    }
+
     /// The same day on a server that writes its timestamps with `offset`.
     pub fn on_server(self, offset: Option<Offset>) -> Self {
         Self { server: offset, ..self }
@@ -212,7 +226,7 @@ impl DueDay {
 
     /// The due date as a create sends it.
     pub fn instant(self) -> Timestamp {
-        // The last days a timestamp can hold end past the last instant it can.
+        // Never past the last instant there is: see `LAST`.
         let end = self.sent_in().to_timestamp(self.day.at(23, 59, 59, 0));
         Timestamp::from_jiff(end.unwrap_or(jiff::Timestamp::MAX))
     }
@@ -502,6 +516,23 @@ mod tests {
         assert_eq!(day("2027-01-01T01:00:00+13:00"), "2027-01-01");
         let e = "31/12/2026".parse::<DueDay>().unwrap_err();
         assert!(e.to_string().contains("YYYY-MM-DD"), "{e}");
+    }
+
+    /// Bug this prevents: `--deadline 9999-12-31` stored as another instant than an edit of it
+    /// stores, on the day before.
+    #[test]
+    fn a_due_day_that_no_timestamp_holds_is_refused() {
+        for text in ["9999-12-30", "9999-12-31", "9999-12-30T00:00:00Z"] {
+            let e = text.parse::<DueDay>().unwrap_err().to_string();
+            assert!(e.contains("the last day is 9999-12-29"), "{e}");
+        }
+        assert!("9999-12-31".parse::<Deadline>().is_err());
+        let last = "9999-12-29".parse::<DueDay>().unwrap();
+        for hours in [-12, 0, 14] {
+            let sent = last.on_server(Some(jiff::tz::offset(hours)));
+            let edited: Timestamp = sent.edit_form().parse().unwrap();
+            assert_eq!(edited, sent.instant(), "{hours}");
+        }
     }
 
     /// Bug this prevents: a due date that is overdue from noon on, and one on the day after, when
