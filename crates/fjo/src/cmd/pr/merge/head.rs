@@ -11,7 +11,8 @@ use forgejo_core::Result;
 use forgejo_core::types::RepoSlug;
 use forgejo_model::PullRequest;
 
-use super::super::{common, head_branch, record};
+use super::super::head_branch::{self, Closed, HeadBranch};
+use super::super::{common, record};
 use crate::args::PrState;
 use crate::cmd::support;
 use crate::output::Term;
@@ -91,6 +92,40 @@ impl Head {
             return kept(format!("deleting it would close {}", them.join(", ")));
         }
         Ok(Self::Delete { repo: repo_name, branch, stacked })
+    }
+
+    /// What `-d` can do for `pr` once it is merged and its branch is still there, and in which
+    /// repository: Forgejo deletes it only as a part of the merge, so this command does, and by the
+    /// same rules. `at` is the commit that was merged.
+    pub async fn left_over(
+        api: &Api,
+        slug: &RepoSlug,
+        pr: &PullRequest,
+        at: Option<&str>,
+    ) -> Result<(RepoSlug, HeadBranch)> {
+        if common::head_in_repo(slug, pr) {
+            let head = HeadBranch::of(api, slug, pr, Closed::Before).await?;
+            return Ok((slug.clone(), head));
+        }
+        Ok(match Self::of(api, slug, pr).await? {
+            Self::Delete { repo, branch, .. } => {
+                // It follows the branch.
+                let now = pr.head.as_ref().map(|h| h.sha.clone()).unwrap_or_default();
+                let head = if at == Some(now.as_str()) {
+                    HeadBranch::Delete { branch, at: now, unseen: None }
+                } else {
+                    HeadBranch::Kept(format!(
+                        "branch {branch} of {repo} was kept: it is not at the commit that #{} was \
+                         merged with",
+                        pr.number
+                    ))
+                };
+                (repo, head)
+            }
+            Self::Kept(why) => (slug.clone(), HeadBranch::Kept(why)),
+            Self::None(why) => (slug.clone(), HeadBranch::None(why)),
+            Self::Left => (slug.clone(), HeadBranch::None(String::new())),
+        })
     }
 
     /// Whether the merge request asks for the deletion.

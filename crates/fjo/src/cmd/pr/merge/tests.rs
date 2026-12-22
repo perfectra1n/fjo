@@ -565,6 +565,45 @@ fn a_fork_that_shows_no_pull_requests_does_not_keep_its_branch() {
     assert_eq!((code, sent.len()), (7, 0), "{said}");
 }
 
+/// Bug this prevents: the command advised after a deletion that failed doing nothing, for a branch
+/// of a fork, and succeeding. The merge deletes such a branch, so this does, unless it is needed.
+#[test]
+fn a_forks_branch_left_after_the_merge_is_deleted_later() {
+    let again = |push: bool, at: &str, more: &[(&str, &str)]| {
+        let fork = json!({"full_name": "al/fork", "permissions": {"push": push}});
+        let mut pr = merged();
+        pr["head"]["repo"] = fork;
+        pr["head"]["sha"] = json!(at);
+        let refs = format!(r#"[{{"ref":"refs/pull/7/head","object":{{"sha":"{HEAD}"}}}}]"#);
+        let own = [("git/refs/pull/7/head", refs.as_str())];
+        let mut fake = Arc::into_inner(forge(&[pr], &[(200, "")], &own)).unwrap();
+        for (path, body) in more {
+            let path = format!("/api/v1/repos/al/fork/{path}");
+            fake = testing::on(fake, "GET", &path, testing::one_page(body));
+        }
+        let there = "/api/v1/repos/al/fork/branches/topic";
+        let topic = format!(r#"{{"name":"topic","commit":{{"id":"{at}"}}}}"#);
+        let fake = testing::on(fake, "GET", there, Canned::json(200, topic));
+        let fake = testing::on(fake, "GET", "/api/v1/repos/al/fork/pulls", testing::one_page("[]"));
+        let fake = Arc::new(testing::on(fake, "DELETE", there, Canned::new(204)));
+        let (code, said, _) = ran(&["-d"], &fake);
+        assert_eq!(code, 0, "{said}");
+        (testing::calls(&fake, "DELETE", there).len(), said)
+    };
+    let (deleted, said) = again(true, HEAD, &[]);
+    assert_eq!(deleted, 1, "{said}");
+    let into = r#"[{"number":3,"state":"open","base":{"ref":"topic"},"head":{"ref":"x"}}]"#;
+    for (push, at, more, why) in [
+        (false, HEAD, &[][..], ""),
+        (true, PUSHED, &[], "it is not at the commit that #7 was merged with"),
+        (true, HEAD, &[("pulls", into)], "deleting it would close al/fork#3"),
+        (true, HEAD, &[("branches/topic", r#"{"name":"topic","protected":true}"#)], "covers it"),
+    ] {
+        let (deleted, said) = again(push, at, more);
+        assert!(deleted == 0 && said.contains(why), "{said}");
+    }
+}
+
 #[test]
 fn what_forgejo_did_with_the_branch_is_read_back() {
     // It keeps the branch without a word when a pull request elsewhere comes from it.

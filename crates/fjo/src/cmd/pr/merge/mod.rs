@@ -52,7 +52,7 @@ use self::message::Message;
 pub use self::strategy::style_of;
 use self::strategy::{Merge, Strategy, When, full_commit, manual_body};
 use super::cleanup::{self, Match, Pruned};
-use super::head_branch::{self, Closed, HeadBranch, commit_of_own_ref};
+use super::head_branch::{self, HeadBranch, commit_of_own_ref};
 use super::{common, record};
 use crate::args::{MatchHead, PrSelector, PrState, known_enum};
 use crate::cmd::support;
@@ -477,10 +477,10 @@ impl Merging<'_> {
             support::warn(&format!("branch {branch} was kept: it is the default branch"));
             return Ok(());
         }
-        let head = HeadBranch::of(self.api, slug, pr, Closed::Before).await?;
+        let (repo, head) = Head::left_over(self.api, slug, pr, at.as_deref()).await?;
         let stays = matches!(head, HeadBranch::Kept(_));
         let again = self.command("pr merge").flag("-d");
-        head.carry_out(term, self.api, (slug, again), &Steps::default()).await?;
+        head.carry_out(term, self.api, (&repo, again), &Steps::default()).await?;
         if stays {
             return Ok(());
         }

@@ -380,6 +380,26 @@ fn a_forks_main_is_not_taken_for_the_main_here() {
         inst.api_as(&author.token, "DELETE", &format!("repos/{}/{}", author.name, repo.name), None);
 }
 
+/// The branch of a fork that a merge left is deleted by `-d` afterwards, where Forgejo would only
+/// have done it as a part of the merge.
+#[test]
+fn a_forks_branch_is_deleted_after_the_merge_as_well() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr merge"], hits: ["repoDeleteBranch"]);
+    let repo = TestRepo::create_initialized(inst, "pr-fork-later");
+    let (author, number) = pull_request_from_a_fork(inst, &repo, "forklater", "topic");
+    let n = number.to_string();
+    let slug = repo.slug();
+    let fork = format!("repos/{}/{}", author.name, repo.name);
+    let there = || inst.api("GET", &format!("{fork}/branches/topic"), None).0;
+    let merge = |flag: &str| inst.fjo(["pr", "merge", &n, flag, "-R", &slug]);
+    merge("--merge").assert_ok("the merge alone");
+    assert_eq!(there(), 200, "not asked to delete it");
+    merge("-d").assert_ok("the branch as well").assert_says("is merged already");
+    assert_eq!(there(), 404);
+    let _ = inst.api_as(&author.token, "DELETE", &fork, None);
+}
+
 /// Open a pull request from `branch`, which is pushed already.
 fn open_from(repo: &TestRepo<'_>, branch: &str, title: &str) -> i64 {
     let (code, body) = repo.api(
