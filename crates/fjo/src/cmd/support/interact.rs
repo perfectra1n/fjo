@@ -752,13 +752,25 @@ pub fn open_url(term: &Term, browser: Option<&str>, url: &str) -> Result<()> {
     super::warn(&format!("Opening {url} in your browser."));
     let result = match browser {
         Some(b) => open::with_detached(url, b),
-        None => open::that_detached(url),
+        None => open_default(url),
     };
     result.map_err(|e| {
         usage(format!(
             "could not open a browser for {url}: {e}\nset one with `fjo config set browser CMD`"
         ))
     })
+}
+
+/// The platform's own way to open a page.
+#[cfg(not(test))]
+fn open_default(url: &str) -> std::io::Result<()> {
+    open::that_detached(url)
+}
+
+/// A unit test would open the browser of whoever runs the tests.
+#[cfg(test)]
+fn open_default(url: &str) -> std::io::Result<()> {
+    panic!("a unit test opened {url} in the real browser")
 }
 
 /// Confirm by having the user type `expected` back, for the one action with no undo.
@@ -1045,6 +1057,13 @@ mod tests {
         let said = e.to_string();
         assert!(said.contains(&format!("could not open a browser for {url}")), "{said}");
         assert!(said.contains("fjo config set browser"), "{said}");
+    }
+
+    /// No unit test reaches the browser of whoever runs it.
+    #[test]
+    #[should_panic(expected = "in the real browser")]
+    fn a_page_with_no_configured_browser_fails_the_test() {
+        let _ = open_url(&Term::tty(80), None, "https://git.example.org/o/r");
     }
 
     /// Bug this prevents: hanging on a confirmation prompt in CI. With nobody to ask, the

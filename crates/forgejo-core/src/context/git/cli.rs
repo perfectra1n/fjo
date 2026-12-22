@@ -453,7 +453,9 @@ mod tests {
             }
             String::new()
         });
-        let git = GitCli::new().without_prompts(true);
+        // Not the checkout the tests are run from, whose configuration and remotes git would read.
+        let dir = tempfile::tempdir().unwrap();
+        let git = GitCli::in_dir(dir.path()).without_prompts(true);
         let no_helper = git.try_run(&["-c", "credential.helper=", "ls-remote", &url]).unwrap();
         assert!(!no_helper.ok);
         assert!(no_helper.stderr.contains("terminal prompts disabled"), "{}", no_helper.stderr);

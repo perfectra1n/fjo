@@ -129,7 +129,7 @@ impl Runtime {
         // once the TLS policy's trusted roots are known.
         let resolver = checkout_git(crate::session::checkout_path(None).as_ref());
         let (Chosen { host, env_secrets_for }, resolved) =
-            locate(globals, &mut hosts, &resolver, env)?;
+            locate(globals, &mut hosts, &plain(resolver.clone()), env)?;
         config.for_hosts(&hosts);
 
         // An explicitly named login that does not exist is a usage error. An *absent* default
@@ -565,7 +565,7 @@ impl Located {
         let env: &dyn Env = SYS_ENV;
         let flagged = globals.repo.as_ref().map(|r| r.slug.clone());
         let mut hosts = Hosts::load_at(&Config::load(env)?.hosts_path())?;
-        let git = checkout_git(crate::session::checkout_path(None).as_ref());
+        let git = plain(checkout_git(crate::session::checkout_path(None).as_ref()));
         // The same resolution `Runtime::new` runs, so this names the instance the real command
         // would contact.
         let (Chosen { host, .. }, resolved) = match locate(globals, &mut hosts, &git, env) {
@@ -601,6 +601,19 @@ fn checkout_git(dir: Option<&crate::session::ResolvedPath>) -> GitCli {
     }
 }
 
+/// `cli`, to run: every git this crate runs for a command comes through here. In this crate's
+/// unit tests it is the installed seam's fake whatever `cli` is, and one that panics where none
+/// is installed, since the real git would act on the checkout the tests are run from.
+#[cfg(not(test))]
+fn plain(cli: GitCli) -> GitCli {
+    cli
+}
+
+#[cfg(test)]
+fn plain(_: GitCli) -> testing::TestGit {
+    testing::TestGit::new()
+}
+
 /// A git context as commands get it: behind [`DryRunGit`] during a dry run, so every write it
 /// would make is withheld — `repo clone` would otherwise clone, and `pr checkout` would check
 /// out, with `--dry-run` on the line. `shown_dir` is what the report names as `git -C`.
@@ -609,9 +622,9 @@ fn guarded(cli: GitCli, shown_dir: Option<crate::session::ResolvedPath>) -> Box<
         Some(dry_run) => {
             let shown = shown_dir.or_else(|| crate::session::checkout_path(None));
             let shown = shown.map(crate::session::ResolvedPath::into_path_buf);
-            Box::new(DryRunGit::new(cli, dry_run.log(), shown))
+            Box::new(DryRunGit::new(plain(cli), dry_run.log(), shown))
         }
-        None => Box::new(cli),
+        None => Box::new(plain(cli)),
     }
 }
 
@@ -1264,7 +1277,10 @@ pub mod testing {
     use std::sync::Arc;
 
     use forgejo_core::config::{Config, Hosts};
-    use forgejo_core::context::git::FakeGit;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use forgejo_core::context::git::{FakeGit, GitIo, GitOutput, Remote};
     use forgejo_core::http::{Auth, Credentials, RetryPolicy, Transport};
 
     use super::*;
@@ -1350,6 +1366,50 @@ pub mod testing {
         installed().is_some()
     }
 
+    /// The only git a unit test can run: the installed seam's, or none. See [`plain`].
+    pub struct TestGit(Option<FakeGit>);
+
+    impl TestGit {
+        pub(super) fn new() -> Self {
+            Self(installed().map(|seam| (seam.git)()))
+        }
+
+        #[track_caller]
+        fn fake(&self) -> &FakeGit {
+            self.0.as_ref().expect("a unit test ran git with no fake installed")
+        }
+    }
+
+    impl GitCtx for TestGit {
+        fn exec(&self, argv: &[OsString], io: GitIo) -> Result<GitOutput> {
+            self.fake().exec(argv, io)
+        }
+        fn git_dir(&self) -> Result<Option<PathBuf>> {
+            self.fake().git_dir()
+        }
+        fn remotes(&self) -> Result<Vec<Remote>> {
+            self.fake().remotes()
+        }
+        fn config_get(&self, key: &str) -> Result<Option<String>> {
+            self.fake().config_get(key)
+        }
+        fn config_get_regexp(&self, pattern: &str) -> Result<Vec<(String, String)>> {
+            self.fake().config_get_regexp(pattern)
+        }
+        fn config_set_local(&self, key: &str, value: &str) -> Result<()> {
+            self.fake().config_set_local(key, value)
+        }
+        fn config_unset_local(&self, key: &str) -> Result<()> {
+            self.fake().config_unset_local(key)
+        }
+        fn current_branch(&self) -> Result<Option<String>> {
+            self.fake().current_branch()
+        }
+        fn remote_head(&self, remote: &str) -> Result<Option<String>> {
+            self.fake().remote_head(remote)
+        }
+    }
+
     pub(super) fn runtime(seam: Seam) -> Result<Runtime> {
         let (config, hosts) = config()?;
         let host =
@@ -1360,10 +1420,6 @@ pub mod testing {
                 .retry(RetryPolicy::none())
                 .probe_404(PROBE_404.get())
                 .build()?;
-        let git: Box<dyn GitCtx> = match crate::session::dry_run() {
-            Some(dry_run) => Box::new(DryRunGit::new((seam.git)(), dry_run.log(), None)),
-            None => Box::new((seam.git)()),
-        };
         crate::session::ran_against(&host);
         crate::session::adopt_host_prompt(config.prompt(Some(host.as_str())));
         Ok(Runtime {
@@ -1373,7 +1429,7 @@ pub mod testing {
             login: Some("tester".to_owned()),
             client,
             term: TERM.with(|t| *t.borrow()).unwrap_or_else(Term::piped),
-            git,
+            git: guarded(GitCli::default(), None),
             debug: false,
             tls: TlsPolicy::Verify,
             trusted: TrustedRoots::default(),
@@ -1390,6 +1446,41 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a test of `repo create --source . --push` pushing the checkout it is
+    /// run from to its real remote, because only [`Runtime::git`] was the seam's.
+    #[test]
+    fn a_seams_git_is_the_only_git_a_command_can_reach() {
+        use forgejo_core::context::git::FakeGit;
+        testing::install(testing::Seam {
+            transport: std::sync::Arc::new(forgejo_core::http::FakeTransport::new()),
+            git: || FakeGit::repo().with_branch("only-in-the-fake"),
+        });
+        let rt = Runtime::new(&GlobalOpts::default()).unwrap();
+        for git in [rt.git_in("."), rt.git_here()] {
+            assert_eq!(git.current_branch().unwrap().as_deref(), Some("only-in-the-fake"));
+        }
+        testing::clear();
+    }
+
+    /// With no fake installed, any git fails the test rather than running: a write, a read, and
+    /// what a dry run passes on.
+    #[test]
+    fn git_with_no_fake_fails_the_test() {
+        let runs = |act: fn(&dyn GitCtx)| {
+            std::panic::catch_unwind(|| act(guarded(GitCli::in_dir("/nonexistent"), None).as_ref()))
+        };
+        for act in [
+            (|git| drop(git.run(&["push"]))) as fn(&dyn GitCtx),
+            |git| drop(git.remotes()),
+            |git| drop(git.git_dir()),
+        ] {
+            assert!(runs(act).is_err());
+        }
+        crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
+        assert!(runs(|git| drop(git.remotes())).is_err());
+        crate::session::begin(&GlobalOpts::default());
+    }
 
     /// Bug this prevents: a hint naming a plain-http instance adopted from the environment as
     /// `--host h:3000`, which a later run reads as https. Such a host is named by its address;

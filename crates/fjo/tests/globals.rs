@@ -16,6 +16,8 @@ use predicates::str::contains;
 /// Actions runner's) setup into the test.
 fn cmd(dir: &std::path::Path) -> Command {
     let mut c = Command::cargo_bin("fjo").expect("the fjo binary is built for its own tests");
+    // Never the checkout the tests are run from: a command could act on it and its remotes.
+    c.current_dir(dir);
     c.env("FJO_CONFIG_DIR", dir).env("FJO_CREDENTIAL_STORE", "env");
     for var in [
         "FJO_HOST",
