@@ -491,24 +491,29 @@ async fn titled(cx: &Cx, title: &str) -> Result<Plan<Milestone>> {
 async fn issues(cx: &mut Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()> {
     // Resolved first, so a mistyped title is "no milestone titled …, it has: …" rather than an
     // empty list that looks like a finished milestone.
-    let milestone = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
+    let slug = cx.repo()?.clone();
+    let all = support::resolve::milestones(&cx.api, &slug).await?;
+    let milestone = support::resolve::milestone_among(&all, &slug, &a.target.title)?.clone();
 
     // Forgejo splits the value at its commas, looks each part up as a title and then as an id, and
-    // drops what it does not find; with nothing left it lists the whole repository.
+    // drops what it does not find; with nothing left it lists the whole repository. A title with a
+    // comma is asked for by its id, unless that is the title of another: then nothing names it to
+    // the server, and all of the repository's are read.
     let id = milestone.id;
     let which = match milestone.title.contains(',') {
-        true => id.to_string(),
-        false => milestone.title.clone(),
+        false => Some(milestone.title.clone()),
+        true => Some(id.to_string()).filter(|id| all.iter().all(|m| m.title != *id)),
     };
-    let mut query = forgejo_client::query::IssueListIssuesQuery::default()
-        .with_state(a.state.as_query())
-        .with_milestones(&which);
+    let mut query =
+        forgejo_client::query::IssueListIssuesQuery::default().with_state(a.state.as_query());
+    if let Some(which) = &which {
+        query = query.with_milestones(which);
+    }
     // The route lists pull requests too.
     query.r#type = a.kind.as_query().map(str::to_owned);
     let window = support::Window::new(globals);
-    // The id may be another milestone's title, which is looked at first.
     let found = cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query).try_filter(|issue| {
-        std::future::ready(issue.milestone.as_ref().is_none_or(|m| m.id == id))
+        std::future::ready(issue.milestone.as_ref().is_some_and(|m| m.id == id))
     });
     let found: Vec<Issue> = window.drain(found).await?;
 
@@ -882,6 +887,7 @@ mod output_contract {
     const ONE: &str = r#"{"id": 7, "title": "1.0", "state": "closed", "open_issues": 2,
         "closed_issues": 3, "due_on": "2026-12-31T00:00:00Z"}"#;
     const ISSUES: &str = r#"[{"id": 942, "number": 42, "title": "It broke", "state": "open",
+        "milestone": {"id": 7, "title": "1.0"},
         "labels": [{"id": 4, "name": "bug", "color": "e11d21"}]}]"#;
 
     /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
@@ -1144,27 +1150,46 @@ mod writes {
     }
 
     /// Bug this prevents: `milestone issues 'a, b'` listing the whole repository, since Forgejo
-    /// splits the value at its commas and drops titles it does not know; or, by the id, the
-    /// issues of the milestone that has the number for its title.
+    /// splits the value at its commas and drops titles it does not know; or nothing, by the id, when
+    /// that is the title of another milestone.
     #[test]
-    fn a_title_with_a_comma_is_asked_for_by_its_id() {
-        let stones = r#"[{"id":7,"title":"a, b"},{"id":8,"title":"7"}]"#;
-        let issues = r#"[{"number":1,"milestone":{"id":7}},{"number":2,"milestone":{"id":8}}]"#;
-        let fake = t::on(t::transport(), "GET", STONES, t::one_page(stones));
-        let fake = Arc::new(t::on(fake, "GET", ISSUES, t::one_page(issues)));
-        let argv = ["milestone", "issues", "a, b", "--jq", ".[].number", "-R", "o/r"];
-        let (ran, out) = t::run_captured(&argv, fake.clone(), t::checkout);
-        ran.expect("listed");
-        assert_eq!(out, "1\n");
-        let call = t::calls(&fake, "GET", ISSUES).pop().expect("the list");
-        assert_eq!(
-            (call.query_param("milestones"), call.query_param("type")),
-            (Some("7"), Some("issues"))
-        );
+    fn a_title_with_a_comma_is_asked_for_by_what_names_it() {
+        const ALL: [(i64, &str); 3] = [(7, "a, b"), (8, "7"), (9, "c, d")];
+        let stones: Vec<_> = ALL.iter().map(|(id, t)| json!({"id": id, "title": t})).collect();
+        let fake = t::on(t::transport(), "GET", STONES, t::one_page(&json!(stones).to_string()));
+        // As Forgejo: each part a title or else an id, the unknown ones dropped, and with none left
+        // no filter. Issue 1 is in no milestone, and 17, 18 and 19 are in 7, 8 and 9.
+        let fake = Arc::new(t::on_fn(fake, "GET", ISSUES, |call| {
+            let given = call.query_param("milestones").unwrap_or_default();
+            let known = |part: &str| {
+                let titled = ALL.iter().find(|(_, title)| *title == part);
+                let found = titled.or_else(|| ALL.iter().find(|(id, _)| id.to_string() == part));
+                found.map(|(id, _)| *id)
+            };
+            let ids: Vec<i64> = given.split(',').filter_map(known).collect();
+            let within = ALL.iter().filter(|(id, _)| ids.is_empty() || ids.contains(id));
+            let mut found: Vec<_> =
+                within.map(|(id, _)| json!({"number": id + 10, "milestone": {"id": id}})).collect();
+            if ids.is_empty() {
+                found.push(json!({"number": 1, "milestone": null}));
+            }
+            t::one_page(&json!(found).to_string())
+        }));
+        for (title, issue, asked) in
+            [("a, b", "17\n", None), ("7", "18\n", Some("7")), ("c, d", "19\n", Some("9"))]
+        {
+            let argv = ["milestone", "issues", title, "--jq", ".[].number", "-R", "o/r"];
+            let (ran, out) = t::run_captured(&argv, fake.clone(), t::checkout);
+            ran.expect("listed");
+            assert_eq!(out, issue, "{title}");
+            let call = t::calls(&fake, "GET", ISSUES).pop().expect("the list");
+            assert_eq!(call.query_param("milestones"), asked, "{title}");
+            assert_eq!(call.query_param("type"), Some("issues"));
+        }
         let argv = ["milestone", "issues", "7", "--kind", "all", "-R", "o/r"];
         t::run_captured(&argv, fake.clone(), t::checkout).0.expect("listed");
         let call = t::calls(&fake, "GET", ISSUES).pop().expect("the list");
-        assert_eq!((call.query_param("milestones"), call.query_param("type")), (Some("7"), None));
+        assert_eq!(call.query_param("type"), None);
     }
 
     /// Bug this prevents: `milestone delete` of id 7, whose answer was lost, sent again and
