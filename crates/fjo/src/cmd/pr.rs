@@ -37,6 +37,7 @@ pub mod files;
 pub mod list;
 pub mod merge;
 pub mod pin;
+pub mod record;
 pub mod review;
 pub mod state;
 pub mod threads;

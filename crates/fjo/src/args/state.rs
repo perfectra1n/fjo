@@ -159,6 +159,11 @@ impl PrState {
             Self::Closed => "closed",
         }
     }
+
+    /// Whether it can still be merged: open, a draft included.
+    pub fn is_open(self) -> bool {
+        matches!(self, Self::Open | Self::Draft)
+    }
 }
 
 impl From<&PullRequest> for PrState {

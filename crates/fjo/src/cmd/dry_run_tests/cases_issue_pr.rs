@@ -12,6 +12,15 @@ const REVIEWS: &str = r#"[{"id":9,"state":"COMMENT","comments_count":1}]"#;
 const REVIEW_COMMENTS: &str = r#"[{"id":123,"pull_request_review_id":9,"path":"a.rs","position":1,"original_position":0,"body":"x","html_url":"https://forge.test/o/r/pulls/5#issuecomment-123"}]"#;
 const RESOLVED_COMMENTS: &str = r#"[{"id":123,"pull_request_review_id":9,"path":"a.rs","position":1,"original_position":0,"body":"x","resolver":{"login":"o"},"html_url":"https://forge.test/o/r/pulls/5#issuecomment-123"}]"#;
 
+/// [`checkout`], on `feature`, the head branch of [`PR`], whose `refs/pull/5/head` the remote
+/// advertises at a commit the clone has.
+fn on_the_head_branch() -> forgejo_core::context::git::FakeGit {
+    checkout()
+        .with_advertised("refs/pull/5/head", "abc")
+        .with_rev("abc^{commit}")
+        .with_ancestor("refs/heads/feature", "abc^{commit}")
+}
+
 pub const CASES: &[Case] = &[
     // ------------------------------------------------------------------------------------ issue
     Case {
@@ -68,10 +77,17 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     // --------------------------------------------------------------------------------------- pr
+    // On the pull request's own branch: the first write is the fast-forward.
     Case {
         argv: &["pr", "checkout", "5", "-R", "o/r"],
         reads: &[("/api/v1/repos/o/r/pulls/5", PR)],
-        git: checkout,
+        git: on_the_head_branch,
+    },
+    // Under another name: the first write is the new branch, made at the fetched head.
+    Case {
+        argv: &["pr", "checkout", "5", "-R", "o/r", "-b", "review"],
+        reads: &[("/api/v1/repos/o/r/pulls/5", PR)],
+        git: on_the_head_branch,
     },
     Case {
         argv: &["pr", "close", "5", "-R", "o/r"],

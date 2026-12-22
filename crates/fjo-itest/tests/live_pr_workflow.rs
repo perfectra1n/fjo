@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use fjo_itest::{TestRepo, commit_and_push, cover, git, instance_or_skip};
+use fjo_itest::{Instance, ScopedUser, TestRepo, commit_and_push, cover, git, instance_or_skip};
 
 // ---------------------------------------------------------------------------------- the fixtures
 
@@ -134,4 +134,160 @@ fn pin_unpin_and_delete_a_pull_request() {
     assert_eq!(repo.api("GET", &format!("pulls/{index}"), None).0, 200, "nothing deleted");
     inst.fjo(["pr", "delete", &n, "-R", &repo.slug(), "--yes"]).assert_ok("fjo pr delete");
     assert_eq!(repo.api("GET", &format!("pulls/{index}"), None).0, 404, "deleted");
+}
+
+/// Checking out the pull request you are already on, after its author pushed again, fast-forwards
+/// the branch: `git fetch` will not write the checked-out branch, so fjo merges instead.
+#[test]
+fn pr_checkout_again_fast_forwards_the_current_branch() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr checkout"], hits: ["repoGetPullRequest"]);
+    let repo = TestRepo::create_initialized(inst, "prco-again");
+    let clones = tempfile::tempdir().expect("a scratch directory");
+    let author = clones.path().join("author");
+    let reviewer = clones.path().join("reviewer");
+    let index = open_pull_request(&repo, &author, "feature", "f.txt").to_string();
+
+    repo.clone_to(&reviewer);
+    inst.fjo_in(&reviewer, ["pr", "checkout", &index, "-R", &repo.slug()])
+        .assert_ok("the first fjo pr checkout");
+    commit_and_push(&author, "feature", "f.txt", "2\n", "second");
+    let new_head = git(&author, &["rev-parse", "HEAD"]).trim().to_owned();
+    inst.fjo_in(&reviewer, ["pr", "checkout", &index, "-R", &repo.slug()])
+        .assert_ok("fjo pr checkout again, on the checked-out branch");
+    assert_eq!(git(&reviewer, &["rev-parse", "HEAD"]).trim(), new_head);
+    assert_eq!(git(&reviewer, &["branch", "--show-current"]).trim(), "feature");
+
+    // A local commit the pull request does not have is not thrown away.
+    std::fs::write(reviewer.join("mine.txt"), "mine\n").expect("write a file");
+    git(&reviewer, &["add", "-A"]);
+    git(
+        &reviewer,
+        &[
+            "-c",
+            "user.email=r@example.invalid",
+            "-c",
+            "user.name=r",
+            "commit",
+            "--quiet",
+            "-m",
+            "mine",
+        ],
+    );
+    commit_and_push(&author, "feature", "f.txt", "3\n", "third");
+    inst.fjo_in(&reviewer, ["pr", "checkout", &index, "-R", &repo.slug()])
+        .assert_code(2, "a diverged checked-out branch");
+}
+
+/// Bug this prevents: `fjo pr checkout` (a fast-forward, and `-f`'s reset) silently replacing an
+/// ignored local file that the pull request starts tracking. Real git decides what is ignored,
+/// so this runs against a real clone.
+#[test]
+fn pr_checkout_refuses_to_overwrite_an_ignored_file_the_head_tracks() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr checkout"], hits: ["repoGetPullRequest"]);
+    let repo = TestRepo::create_initialized(inst, "prco-ignored");
+    let clones = tempfile::tempdir().expect("a scratch directory");
+    let author = clones.path().join("author");
+    let reviewer = clones.path().join("reviewer");
+    let index = open_pull_request(&repo, &author, "feature", "f.txt").to_string();
+
+    repo.clone_to(&reviewer);
+    inst.fjo_in(&reviewer, ["pr", "checkout", &index, "-R", &repo.slug()])
+        .assert_ok("the first fjo pr checkout");
+    let exclude = reviewer.join(".git/info/exclude");
+    std::fs::write(&exclude, "local.toml\n").expect("ignore local.toml");
+    let mine = reviewer.join("local.toml");
+    std::fs::write(&mine, "mine\n").expect("write the ignored file");
+
+    commit_and_push(&author, "feature", "local.toml", "theirs\n", "track local.toml");
+    let slug = repo.slug();
+    for extra in [None, Some("-f")] {
+        let mut argv = vec!["pr", "checkout", index.as_str(), "-R", slug.as_str()];
+        argv.extend(extra);
+        inst.fjo_in(&reviewer, argv).assert_code(2, "an ignored file in the way");
+        assert_eq!(std::fs::read_to_string(&mine).expect("still there"), "mine\n", "{extra:?}");
+    }
+
+    std::fs::remove_file(&mine).expect("move it aside");
+    inst.fjo_in(&reviewer, ["pr", "checkout", &index, "-R", &repo.slug()])
+        .assert_ok("nothing in the way any more");
+    assert_eq!(std::fs::read_to_string(&mine).expect("the head's"), "theirs\n");
+}
+
+/// An account of its own with a fork of `repo`, and a pull request from the fork's `branch`, which
+/// has one commit more than `main`.
+fn pull_request_from_a_fork(
+    inst: &Instance,
+    repo: &TestRepo<'_>,
+    prefix: &str,
+    branch: &str,
+) -> (ScopedUser, i64) {
+    let author = inst
+        .scoped_user(prefix, &["write:repository", "read:user"])
+        .unwrap_or_else(|e| panic!("could not mint a second account: {e}"));
+    let as_author = |method: &str, path: &str, body: &str| {
+        let (code, answer) = inst.api_as(&author.token, method, path, Some(body));
+        assert!((200..300).contains(&code), "{method} {path}: HTTP {code}: {answer}");
+        answer
+    };
+    let access = format!("collaborators/{}", author.name);
+    let (code, body) = repo.api("PUT", &access, Some(r#"{"permission":"write"}"#));
+    assert!((200..300).contains(&code), "HTTP {code}: {body}");
+    let slug = repo.slug();
+    as_author("POST", &format!("repos/{slug}/forks"), "{}");
+    let fork = format!("repos/{}/{}", author.name, repo.name);
+    let new_branch =
+        if branch == "main" { String::new() } else { format!(r#","new_branch":"{branch}""#) };
+    // `dGhlaXJzCg==` is "theirs".
+    as_author(
+        "POST",
+        &format!("{fork}/contents/theirs.txt"),
+        &format!(r#"{{"content":"dGhlaXJzCg==","message":"theirs","branch":"main"{new_branch}}}"#),
+    );
+    let opened = as_author(
+        "POST",
+        &format!("repos/{slug}/pulls"),
+        &format!(r#"{{"title":"from a fork","head":"{}:{branch}","base":"main"}}"#, author.name),
+    );
+    let opened: serde_json::Value = serde_json::from_str(&opened).expect("a pull request");
+    let number = opened["number"].as_i64().expect("a number");
+    (author, number)
+}
+
+/// A pull request from a fork's `main`, which Forgejo labels `main` like the repository's own: it
+/// is not the pull request of the `main` checked out here, checking it out does not move that
+/// `main`, and the branch it is checked out as is found again by the verbs with no argument.
+#[test]
+fn a_forks_main_is_not_taken_for_the_main_here() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr checkout", "pr view"], hits: ["repoListPullRequests"]);
+    let repo = TestRepo::create_initialized(inst, "pr-fork-main");
+    let (author, number) = pull_request_from_a_fork(inst, &repo, "forkmain", "main");
+    let clones = tempfile::tempdir().expect("a scratch directory");
+    let clone = clones.path().join("clone");
+    repo.clone_to(&clone);
+    let main = git(&clone, &["rev-parse", "main"]);
+    let slug = repo.slug();
+    let n = number.to_string();
+
+    let view = |extra: &[&str]| {
+        let argv = [&["pr", "view", "--jq", ".number", "-R", slug.as_str()], extra].concat();
+        inst.fjo_in(&clone, argv)
+    };
+    let refused = view(&[]);
+    refused.assert_code(5, "no pull request is this main's");
+    assert!(
+        refused.stderr.contains(&format!("#{n} comes from a branch main")),
+        "{}",
+        refused.stderr
+    );
+    view(&[&format!("{}:main", author.name)]).assert_ok("named with its owner").assert_says(&n);
+
+    inst.fjo_in(&clone, ["pr", "checkout", &n, "-R", &slug]).assert_ok("fjo pr checkout");
+    assert_eq!(git(&clone, &["branch", "--show-current"]).trim(), format!("pr/{n}"));
+    assert_eq!(git(&clone, &["rev-parse", "main"]), main, "main stays where it was");
+    view(&[]).assert_ok("the branch checked out for it").assert_says(&n);
+    let _ =
+        inst.api_as(&author.token, "DELETE", &format!("repos/{}/{}", author.name, repo.name), None);
 }

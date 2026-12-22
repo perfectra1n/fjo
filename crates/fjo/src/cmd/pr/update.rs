@@ -95,7 +95,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> 
         )));
     }
     let state = PrState::from(pr);
-    if matches!(state, PrState::Merged | PrState::Closed) {
+    if !state.is_open() {
         let state = state.as_str();
         return Err(Error::new(ErrorKind::StateConflict {
             resource: Some(format!("pull request #{n}")),

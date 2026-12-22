@@ -9,11 +9,13 @@
 //! | --- | --- |
 //! | `42`, `#42` | that number |
 //! | `https://…/pulls/42` | that number, in the repository the URL names |
-//! | `my-branch` | the pull request whose head is that branch |
+//! | `my-branch` | the pull request whose head is that branch (a fork's as `owner:branch` too) |
 //! | *nothing* | the pull request for the branch you are on |
 //!
 //! When several forks have a branch of that name, typing it does not say which pull request is
-//! meant, and it is refused naming them; with nothing typed, the one at the local `HEAD` is.
+//! meant, and it is refused naming them. With nothing typed, the branch you are on is looked up as
+//! a local branch: the pull request `fjo pr checkout` made it for, else the one whose head it is, and
+//! a fork's only when the branch tracks it or is at its commit ([`super::record`]).
 //!
 //! The last one is the whole reason this group exists. `fjo pr merge` in a checkout, with no
 //! argument, is the single most common thing anybody will type at this tool.
@@ -28,17 +30,19 @@
 //! places.
 
 use forgejo_client::Api;
-use forgejo_core::context::GitCtx;
+use forgejo_core::context::git::{GitCtx, LocalBranch};
 use forgejo_core::error::Resource;
 use forgejo_core::error::render::Command;
 use forgejo_core::types::RepoSlug;
 use forgejo_core::{Error, ErrorKind, Result};
 use forgejo_model::PullRequest;
 
+use super::record::{self, Clone};
 use crate::args::{PrRef, PrSelector, PrState, StateFilter};
 use crate::cmd::support;
 use crate::cmd::support::render::Blank;
 use crate::cmd::support::resolve::{self, PrForBranch};
+use crate::cmd::support::steps;
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::{paint, style_by_name};
@@ -117,7 +121,7 @@ async fn locate(
             "a pull request's number, URL or branch name",
         )?;
         let slug = repo.slug.clone();
-        let pr = by_branch(api, &slug, &branch, Some(rt.git())).await?;
+        let pr = of_current(api, Clone::of(rt), &slug, &branch).await?;
         return Ok(Found { slug, pr });
     };
     let (slug, index) = match selector.named() {
@@ -128,7 +132,7 @@ async fn locate(
         PrRef::Number(index) => (rt.repo(globals)?.slug.clone(), *index),
         PrRef::Branch(branch) => {
             let slug = rt.repo(globals)?.slug.clone();
-            let pr = by_branch(api, &slug, branch, None).await?;
+            let pr = of_typed(api, rt.git(), &slug, branch).await?;
             return Ok(Found { slug, pr });
         }
     };
@@ -136,20 +140,189 @@ async fn locate(
     Ok(Found { slug, pr })
 }
 
-/// The pull request whose head branch is `branch`, open or closed, from this repository or a
-/// fork: see [`resolve::prs_for_branch`]. `here` is the checkout whose branch it is, when none was
-/// named: see [`resolve::the_one_meant`].
-async fn by_branch(
+/// The pull request of `branch`, typed: the one whose head on the server is that branch, in this
+/// repository or a fork of it ([`resolve::the_one_meant`]), or in the fork `owner:branch` names.
+///
+/// `fix` typed is the pull request whose head is `fix`, not whatever a local branch of that name was
+/// once checked out for; so what `pr checkout` recorded answers only when no pull request has it, as
+/// for `pr/7`, which only the record knows. A capped scan keeps its hint rather than act on a record
+/// that a pull request past the cap might contradict.
+async fn of_typed(
+    api: &Api,
+    git: &dyn GitCtx,
+    slug: &RepoSlug,
+    branch: &str,
+) -> Result<PullRequest> {
+    // No git branch has a `:` in its name, so this is always an owner and a branch.
+    let (owner, name) = match branch.split_once(':') {
+        Some((owner, name)) => (Some(owner), name),
+        None => (None, branch),
+    };
+    let mut scan = scan(api, slug, name).await?;
+    if let Some(owner) = owner {
+        scan.prs.retain(|pr| head_owner(pr).is_some_and(|o| o.eq_ignore_ascii_case(owner)));
+    }
+    let meant =
+        resolve::the_one_meant(slug, name, &scan.prs, || None, resolve::from_one_repo)?.cloned();
+    if let Some(pr) = meant {
+        return Ok(pr);
+    }
+    if !scan.capped
+        && let Some(pr) = recorded_on(git, api, slug, branch).await?
+    {
+        return Ok(pr);
+    }
+    Err(no_pull_request_for(slug, branch, scan.capped))
+}
+
+/// The pull request of `branch`, the branch checked out in `clone`.
+///
+/// What `pr checkout` recorded on it comes first while that is open. Then the open or closed pull
+/// request whose head it is ([`record::is_the_branchs`]), where an open one wins over a closed
+/// record ([`the_branchs`]). A scan that failed or stopped at its cap is the answer, not a reason
+/// to act on a closed pull request.
+async fn of_current(
+    api: &Api,
+    clone: Clone<'_>,
+    slug: &RepoSlug,
+    branch: &str,
+) -> Result<PullRequest> {
+    let recorded = recorded_on(clone.git, api, slug, branch).await?;
+    if let Some(pr) = recorded.as_ref().filter(|pr| PrState::from(*pr).is_open()) {
+        return Ok(pr.clone());
+    }
+    let scan = scan(api, slug, branch).await?;
+    let named = |b: &LocalBranch| b.name == branch;
+    let local = clone.git.local_branches()?.into_iter().find(named).unwrap_or_else(|| {
+        let tip = resolve::local_head(clone.git).map(|sha| sha.to_string()).unwrap_or_default();
+        LocalBranch { name: branch.to_owned(), tip, remote: None, upstream: None }
+    });
+    let here = |pr: &PullRequest| record::is_the_branchs(clone, slug, &local, pr);
+    let (own, others): (Vec<_>, Vec<_>) = scan.prs.into_iter().partition(here);
+    let at = || local.tip.parse().ok();
+    let named = resolve::the_one_meant(slug, branch, &own, at, resolve::from_one_repo)?.cloned();
+    let found = match (named, recorded) {
+        (None, Some(_)) if scan.capped => None,
+        (named, recorded) => the_branchs(recorded, named),
+    };
+    let Some(pr) = found else {
+        // Several forks' are refused by name; one fork's is named, and not taken for this branch.
+        let one = resolve::the_one_meant(slug, branch, &others, || None, resolve::from_one_repo)?;
+        let e = no_pull_request_for(slug, branch, scan.capped);
+        return Err(match one {
+            Some(pr) => e.with_hint(format!(
+                "#{} comes from a branch {branch} of {}, which the {branch} here does not track \
+                 and is not at; pass {} if you mean it",
+                pr.number,
+                head_repo_name(pr),
+                pr.number
+            )),
+            None => e,
+        });
+    };
+    Ok(pr)
+}
+
+/// Which pull request a local branch is: the one `pr checkout` `recorded` on it while that is
+/// open; else the one found by its name or commit (`matched`) while that is open; else the
+/// recorded one, else the matched one. The one rule for "this branch's pull request", which
+/// `pr view` and the rest (with no argument) and `pr list --local` both follow, so they never
+/// disagree: an open pull request always wins over a closed record.
+pub fn the_branchs<P: std::borrow::Borrow<PullRequest>>(
+    recorded: Option<P>,
+    matched: Option<P>,
+) -> Option<P> {
+    let open = |p: &P| PrState::from(p.borrow()).is_open();
+    match (recorded, matched) {
+        (Some(r), _) if open(&r) => Some(r),
+        (r, Some(m)) if open(&m) || r.is_none() => Some(m),
+        (r, _) => r,
+    }
+}
+
+/// The pull request `pr checkout` recorded on `branch`, read under [`record::record_names`]'s
+/// rule. `None` when there is no such record, or its pull request is gone; any other failure to
+/// read it is returned, as "no pull request" would be a guess.
+async fn recorded_on(
+    git: &dyn GitCtx,
     api: &Api,
     slug: &RepoSlug,
     branch: &str,
-    here: Option<&dyn GitCtx>,
-) -> Result<PullRequest> {
+) -> Result<Option<PullRequest>> {
+    let recorded = record::recorded_checkouts(git);
+    let Some((_, repo, number)) =
+        recorded.iter().find(|(name, repo, _)| name == branch && repo.same_repo(slug))
+    else {
+        return Ok(None);
+    };
+    let pr = match api.repo().get_pull_request(&slug.owner, &slug.name, *number).await {
+        Ok(pr) => pr,
+        Err(e) if e.is_not_found() || e.answered_not_found() => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let names = record::record_names((branch, repo, *number), slug, &pr);
+    Ok(names.then_some(pr))
+}
+
+/// The pull requests whose head is a branch called `branch`: see [`resolve::prs_for_branch`].
+async fn scan(api: &Api, slug: &RepoSlug, branch: &str) -> Result<resolve::BranchScan> {
     let how = PrForBranch { states: StateFilter::All, scan: BRANCH_SCAN };
-    let scan = resolve::prs_for_branch(api, slug, branch, how).await?;
-    let local = || here.and_then(resolve::local_head);
-    let meant = resolve::the_one_meant(slug, branch, &scan.prs, local, resolve::from_one_repo)?;
-    meant.cloned().ok_or_else(|| no_pull_request_for(slug, branch, scan.capped))
+    resolve::prs_for_branch(api, slug, branch, how).await
+}
+
+/// The name of the head branch, there or deleted since; empty for AGit, which never had one.
+///
+/// Once the branch is deleted, Forgejo's `ref` is `refs/pull/N/head` and only `label` keeps the name.
+pub fn head_branch(pr: &PullRequest) -> &str {
+    match pr.head.as_ref() {
+        Some(head) if !is_agit(pr) => {
+            if head_is_deleted(pr) {
+                &head.label
+            } else {
+                &head.r#ref
+            }
+        }
+        _ => "",
+    }
+}
+
+/// Whether the head branch is gone, so that the head is `refs/pull/N/head` alone.
+pub fn head_is_deleted(pr: &PullRequest) -> bool {
+    pr.head.as_ref().is_some_and(|h| h.r#ref.starts_with("refs/pull/"))
+}
+
+/// The owner of the repository the head is in: a fork's, or this one's.
+pub fn head_owner(pr: &PullRequest) -> Option<&str> {
+    let repo = pr.head.as_ref()?.repo.as_ref()?;
+    match &repo.owner {
+        Some(owner) if !owner.login.is_empty() => Some(&owner.login),
+        _ => repo.full_name.split_once('/').map(|(owner, _)| owner),
+    }
+}
+
+/// Where the head is, for a message.
+pub fn head_repo_name(pr: &PullRequest) -> String {
+    if is_agit(pr) {
+        return "an AGit push (no branch)".to_owned();
+    }
+    pr.head
+        .as_ref()
+        .and_then(|h| h.repo.as_ref())
+        .map(|r| r.full_name.clone())
+        .unwrap_or_else(|| "a repository that no longer exists".to_owned())
+}
+
+/// `git remote add upstream <the base repository's clone URL>`, the way out when no remote in the
+/// checkout names the pull request's repository. `URL` stands for one the server did not send.
+pub fn add_remote(pr: &PullRequest) -> impl std::fmt::Display {
+    let url = pr
+        .base
+        .as_ref()
+        .and_then(|b| b.repo.as_ref())
+        .map(|r| r.clone_url.as_str())
+        .filter(|u| !u.is_empty())
+        .unwrap_or("URL");
+    steps::git(None, &["remote", "add", "upstream", url])
 }
 
 /// The id is the branch alone, a name the headline can show as one; what it is the head of is

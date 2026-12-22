@@ -12,7 +12,8 @@ Arguments:
 
 Options:
   -b, --branch <NAME>
-          Local branch name. Defaults to the pull request's head branch, or `pr/<number>`
+          Local branch name. Defaults to the head branch of a pull request from this repository,
+          otherwise (a fork's, an AGit one, or a head named like the base) `pr/<number>`
 
       --detach
           Check out a detached HEAD instead of creating a branch
