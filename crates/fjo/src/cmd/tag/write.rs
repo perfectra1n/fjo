@@ -1,0 +1,145 @@
+//! `fjo tag create` and `fjo tag delete`.
+
+use clap::Args as ClapArgs;
+use forgejo_core::Error;
+use forgejo_core::context::RepoContext;
+use forgejo_core::error::{ErrorKind, Resource, Result};
+use forgejo_model::CreateTagOption;
+
+use super::read::print;
+use crate::args::{RefName, RevArg, YesArg};
+use crate::cmd::support::targets::Plan;
+use crate::cmd::support::{self, Emit, not_found, resolve, usage};
+use crate::global::GlobalOpts;
+use crate::runtime::Runtime;
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Create a tag on the server: lightweight, or annotated with --message.
+
+  fjo tag create v1.2.0
+  fjo tag create v1.2.0 --target release/1.2 --message 'Release 1.2.0'
+  fjo tag create nightly --target f36d1a7")]
+pub struct CreateArgs {
+    /// The new tag's name
+    #[arg(value_name = "TAG")]
+    pub tag: RefName,
+
+    /// Branch, tag or commit to tag. Defaults to the default branch
+    #[arg(long, value_name = "REF")]
+    pub target: Option<RevArg>,
+
+    /// Make an annotated tag with this message. There is no `-m`: it means milestone in fjo
+    #[arg(long, value_name = "TEXT")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Delete tags on the server. Every tag is checked before any is deleted.
+
+A tag that a release uses cannot be deleted on its own; delete the release with its tag:
+  fjo release delete TAG --cleanup-tag
+
+  fjo tag delete v1.2.0-rc1
+  fjo tag delete v1.2.0-rc1 v1.2.0-rc2 --yes")]
+pub struct DeleteArgs {
+    /// The tags to delete
+    #[arg(value_name = "TAG", required = true, num_args = 1..)]
+    pub tags: Vec<RefName>,
+
+    #[command(flatten)]
+    pub yes: YesArg,
+}
+
+/// An empty `--message` would make a lightweight tag the user did not ask for.
+pub fn check_message(a: &CreateArgs) -> Result<()> {
+    match &a.message {
+        Some(m) if m.trim().is_empty() => {
+            Err(usage("an annotated tag needs a message; drop --message for a lightweight tag"))
+        }
+        Some(_) | None => Ok(()),
+    }
+}
+
+pub async fn create(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    a: &CreateArgs,
+    emit: &mut Emit,
+) -> Result<()> {
+    let ctx = rt.repo(globals)?;
+    let slug = &ctx.slug;
+    let api = support::api(rt);
+    // Looked up first, so that a target nothing has is named as typed, and sent as the commit
+    // found.
+    let target = match &a.target {
+        Some(target) => Some(resolve::commit_of(&api, slug, target).await?),
+        None => None,
+    };
+    let option = CreateTagOption {
+        tag_name: a.tag.to_string(),
+        target: target.map(Into::into),
+        message: a.message.clone(),
+    };
+    let tag = api.repo().create_tag(&slug.owner, &slug.name, &option).await.map_err(|e| {
+        if matches!(e.kind(), ErrorKind::Conflict { .. }) {
+            let view = ctx.command_with("tag view", &[a.tag.as_str()]);
+            e.with_hint(format!("`{view}` shows the tag that is there"))
+        } else {
+            protected_hint(ctx, e)
+        }
+    })?;
+    let kind = if a.message.is_some() { "annotated tag" } else { "tag" };
+    emit.done(&format!("Created {kind} {} of {slug}", tag.name));
+    print(&tag, emit)
+}
+
+pub async fn delete(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    a: &DeleteArgs,
+    emit: &mut Emit,
+) -> Result<()> {
+    let ctx = rt.repo(globals)?;
+    let slug = &ctx.slug;
+    let api = support::api(rt);
+    let plan = Plan::resolve(
+        &a.tags,
+        async |t: &RefName| {
+            api.repo().get_tag(&slug.owner, &slug.name, t.as_str()).await.map_err(|e| {
+                if e.answered_not_found() { not_found(Resource::Tag, t, slug) } else { e }
+            })
+        },
+        |t: &forgejo_model::Tag| t.name.clone(),
+    )
+    .await?;
+    plan.confirm(a.yes, |t| format!("delete tag {} of {slug}", t.name))?;
+    plan.run(async |t| {
+        api.repo().delete_tag(&slug.owner, &slug.name, &t.name).await.map_err(|e| {
+            if matches!(e.kind(), ErrorKind::Conflict { .. }) {
+                let hint = format!(
+                    "a release has the tag {}: `{}` deletes both",
+                    t.name,
+                    ctx.command_with("release delete", &[&t.name]).flag("--cleanup-tag")
+                );
+                e.with_hint(hint)
+            } else {
+                protected_hint(ctx, e)
+            }
+        })?;
+        emit.done(&format!("Deleted tag {} of {slug}", t.name));
+        Ok(())
+    })
+    .await
+}
+
+/// Say where the rules are when Forgejo refuses a tag for being protected, which it answers with
+/// a 422.
+fn protected_hint(ctx: &RepoContext, e: Error) -> Error {
+    if e.ctx.status != Some(422) {
+        return e;
+    }
+    let list = ctx.command("tag protection list");
+    e.with_hint(format!("`{list}` shows who may create and delete protected tags"))
+}

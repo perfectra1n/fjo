@@ -1569,6 +1569,8 @@ fn list_command(
         Resource::Label => "label list",
         Resource::Branch => "branch list",
         Resource::BranchProtection => "branch protection list",
+        Resource::Tag => "tag list",
+        Resource::TagProtection => "tag protection list",
         Resource::Commit => "commit list",
         Resource::Milestone => "milestone list",
         Resource::WorkflowRun => "run list",
@@ -1600,7 +1602,6 @@ fn list_command(
         | Resource::ReviewComment
         | Resource::Runner
         | Resource::Secret
-        | Resource::Tag
         | Resource::Token
         | Resource::Topic
         | Resource::TrackedTime
@@ -2461,11 +2462,18 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 .fact("organization", org.clone().unwrap_or_default())
                 .fact(kind.name(), id)
                 .fact("server says", server_message.as_deref().unwrap_or_default());
-            a.todo(Line::text(format!(
+            let list = |kind| list_command(kind, slug.as_ref(), org.as_deref(), ctx);
+            let a = a.todo(Line::text(format!(
                 "check the {kind} identifier and list the available resources:"
-            )))
-            .todo(Line::step(1, list_command(*kind, slug.as_ref(), org.as_deref(), ctx)))
-            .todo(Line::note(
+            )));
+            // A ref is a branch or a tag, and it is not known which was meant.
+            let a = match kind {
+                Resource::Ref if slug.is_some() => a
+                    .todo(Line::step(1, list(Resource::Branch)))
+                    .todo(Line::step(2, list(Resource::Tag))),
+                _ => a.todo(Line::step(1, list(*kind))),
+            };
+            a.todo(Line::note(
                 "most issue and pull request paths use the number shown in the web UI, not the database ID.",
             ))
         }

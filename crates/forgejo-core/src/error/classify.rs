@@ -724,7 +724,7 @@ const REPO_ROUTES: &[Route] = &[
     ("releases/tags/*", Resource::Tag),
     ("statuses/*", Resource::Commit),
     ("sync_fork/*", Resource::Branch),
-    ("tag_protections/*", Resource::Other("tag protection rule")),
+    ("tag_protections/*", Resource::TagProtection),
     ("tags/*", Resource::Tag),
     ("teams/*", Resource::Team),
     ("times/*", Resource::User),

@@ -63,6 +63,7 @@ pub mod status;
 pub mod status_checks;
 pub mod stopwatch;
 pub mod support;
+pub mod tag;
 pub mod team;
 pub mod times;
 pub mod topic;
@@ -124,6 +125,9 @@ pub enum Porcelain {
     /// Branches on the server, and the rules that protect them
     #[command(name = "branch")]
     Branch(branch::Args),
+    /// Tags on the server, and the rules that say who may create them
+    #[command(name = "tag")]
+    Tag(tag::Args),
     /// Commits: list, view, diff, compare, CI status
     #[command(name = "commit")]
     Commit(commit::Args),
@@ -237,6 +241,7 @@ impl Porcelain {
             Self::Project(a) => project::run(globals, a),
             Self::Release(a) => release::run(globals, a),
             Self::Branch(a) => branch::run(globals, a),
+            Self::Tag(a) => tag::run(globals, a),
             Self::Commit(a) => commit::run(globals, a),
             Self::Run(a) => run::run(globals, a),
             Self::Ci(a) => ci::run(globals, a),

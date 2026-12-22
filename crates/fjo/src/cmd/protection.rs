@@ -1,7 +1,8 @@
-//! Protection rules, named by the pattern they protect.
+//! Branch and tag protection rules, named by the pattern they protect.
 //!
-//! Forgejo keeps a rule as a glob over branch names: `main`, `release/*`. The user names one by
-//! what they would type, and this module turns that into the rule:
+//! Forgejo keeps a rule as a glob over branch or tag names: `main`, `release/*`, `v*`. Branch rules
+//! are addressed by that pattern, tag rules by a database id nobody knows. The user names either
+//! by what they would type, and this module turns that into the rule:
 //!
 //! * [`RulePattern`] is the pattern a rule is created with. A rule for **one** branch escapes
 //!   the glob metacharacters in its name ([`RulePattern::exactly`]), because Forgejo reads every
@@ -18,7 +19,7 @@ use std::str::FromStr;
 use forgejo_client::Api;
 use forgejo_core::error::Result;
 use forgejo_core::types::RepoSlug;
-use forgejo_model::BranchProtection;
+use forgejo_model::{BranchProtection, TagProtection};
 
 use crate::args::{Principal, RefName, Refusal, UserArg, resolve_users};
 use crate::cmd::support::resolve::{self, Matching, Miss, Noun};
@@ -29,7 +30,8 @@ use crate::cmd::support::usage;
 /// escape.
 const GLOB_META: &[char] = &['*', '?', '[', ']', '{', '}', '\\'];
 
-/// A protection rule's pattern as Forgejo stores it: a glob over branch or tag names.
+/// A protection rule's pattern as Forgejo stores it: a glob over branch or tag names, or, for tags
+/// alone, a regular expression between slashes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RulePattern(String);
 
@@ -43,6 +45,21 @@ impl RulePattern {
         }
         readable_glob(raw)?;
         Ok(Self(raw.to_owned()))
+    }
+
+    /// The pattern of a tag rule to create: a glob, or a regular expression between slashes. A glob
+    /// Forgejo could not read is refused: it would keep the rule, and then fail every tag anybody
+    /// makes in the repository.
+    pub fn of_tags(raw: &str) -> std::result::Result<Self, Refusal> {
+        let pattern = Self::as_stored(raw)?;
+        let regex = pattern.0.len() >= 2 && pattern.0.starts_with('/') && pattern.0.ends_with('/');
+        if regex { Ok(pattern) } else { Self::glob(&pattern.0) }
+    }
+
+    /// The pattern of a rule there is, readable or not, so that any can be removed. Forgejo trims
+    /// the pattern of a tag rule it creates.
+    pub fn as_stored(raw: &str) -> std::result::Result<Self, Refusal> {
+        crate::args::ref_name(raw).map(|raw| Self(raw.trim().to_owned()))
     }
 
     /// The rule for exactly this name: `*?[]{}\` escaped with `\`, so the glob matches the name
@@ -163,6 +180,26 @@ impl Rule for BranchProtection {
 
     fn key(&self) -> String {
         self.pattern().to_owned()
+    }
+}
+
+impl Rule for TagProtection {
+    type Key = i64;
+    const NOUN: Noun = Noun {
+        one: "tag protection rule",
+        many: "tag protection rules",
+        called: "for",
+        keys: "patterns",
+        field: "name_pattern",
+    };
+    const ROUTE: &'static str = "tag_protections";
+
+    fn pattern(&self) -> &str {
+        &self.name_pattern
+    }
+
+    fn key(&self) -> i64 {
+        self.id
     }
 }
 
@@ -395,6 +432,10 @@ mod tests {
         RepoSlug::new("o", "r")
     }
 
+    fn tag_rule(id: i64, pattern: &str) -> TagProtection {
+        TagProtection { id, name_pattern: pattern.to_owned(), ..TagProtection::default() }
+    }
+
     fn name(s: &str) -> RefName {
         s.parse().expect("a valid name")
     }
@@ -457,6 +498,29 @@ mod tests {
         assert!(find(&only_escaped, RuleLookup::Pattern(&glob), &slug()).unwrap().is_none());
         let exact = RulePattern::exactly(&name("feat{a,b}"));
         assert!(find(&only_escaped, RuleLookup::Pattern(&exact), &slug()).unwrap().is_some());
+    }
+
+    #[test]
+    fn find_reports_ambiguity_with_every_key() {
+        let rules = [tag_rule(3, "v*"), tag_rule(9, "v*")];
+        let v = RulePattern::glob("v*").expect("a glob");
+        let err =
+            find(&rules, RuleLookup::Pattern(&v), &slug()).expect_err("two rules for one pattern");
+        assert_eq!(err.exit_code(), 2);
+        let text = err.to_string();
+        assert!(text.contains('3') && text.contains('9'), "{text}");
+        assert!(text.contains("repos/o/r/tag_protections/3"), "{text}");
+    }
+
+    /// A regular expression is one between slashes, for a tag rule alone.
+    #[test]
+    fn a_tag_pattern_may_be_a_regular_expression() {
+        assert_eq!(RulePattern::of_tags(" v* ").unwrap().as_str(), "v*");
+        assert!(RulePattern::of_tags("/^v[0-9a-f]+$/").is_ok());
+        for bad in ["", " ", "v[", "/v["] {
+            assert!(RulePattern::of_tags(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(RulePattern::as_stored("v[").unwrap().as_str(), "v[");
     }
 
     #[test]

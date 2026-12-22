@@ -246,6 +246,10 @@ fn create_from_a_missing_source_names_the_source() {
     let err = result.unwrap_err();
     assert_eq!(err.exit_code(), 5);
     assert!(err.to_string().contains("ref nope"), "{err}");
+    let text = forgejo_core::error::render::render(&err, forgejo_core::error::render::Color::Never);
+    for list in ["fjo branch list -R o/r", "fjo tag list -R o/r"] {
+        assert!(text.contains(list), "{text}");
+    }
 }
 
 #[test]

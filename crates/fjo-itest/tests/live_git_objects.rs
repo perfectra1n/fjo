@@ -440,6 +440,105 @@ fn branch_protection_is_created_then_patched_without_losing_settings() {
     assert_eq!(still.assert_ok("nothing written").json(), serde_json::json!([]));
 }
 
+#[test]
+fn tags_are_created_listed_viewed_and_deleted() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["tag create", "tag list", "tag view", "tag delete"]);
+    let repo = TestRepo::create_initialized(inst, "tag-crud");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let here = dir.path();
+    let g = |args: &[&str]| fjo_r(inst, &repo, here, args);
+
+    g(&["tag", "create", "v1"]).assert_ok("a lightweight tag");
+    g(&["tag", "create", "v2", "--target", "main", "--message", "two"]).assert_ok("annotated");
+    g(&["tag", "create", "v3", "--message", ""]).assert_code(2, "an empty message");
+
+    let listed = g(&["tag", "list", "--json", "name"]);
+    let names = listed.assert_ok("list").json().to_string();
+    assert!(names.contains("\"v1\"") && names.contains("\"v2\""), "{names}");
+    let v2 = g(&["tag", "view", "v2", "--json", "message"]);
+    assert_eq!(v2.assert_ok("view").json()["message"].as_str().map(str::trim), Some("two"));
+
+    // The commit a branch is at, and again a tag that is there.
+    g(&["tag", "create", "rel/1.0", "--target", "main"]).assert_ok("a name with a slash");
+    g(&["tag", "view", "rel/1.0"]).assert_ok("view it");
+    g(&["tag", "create", "v1"]).assert_code(1, "a tag there is").assert_says("fjo tag view v1");
+    g(&["tag", "create", "v9", "--target", "nope"]).assert_code(5, "no such target");
+    // Annotated ones come first, and any other has its commit's message.
+    let listed = g(&["tag", "list", "--jq", ".[] | .name + \": \" + .message"]);
+    let listed = listed.assert_ok("list").stdout.clone();
+    assert!(listed.starts_with("v2: two\n") && listed.contains("v1: Initial commit"), "{listed}");
+
+    // A tag with a release goes with the release.
+    let (code, body) = repo.api("POST", "releases", Some(r#"{"tag_name":"rel/1.0"}"#));
+    assert_eq!(code, 201, "{body}");
+    g(&["tag", "delete", "rel/1.0", "--yes"])
+        .assert_code(1, "a tag with a release")
+        .assert_says("fjo release delete rel/1.0");
+    g(&["release", "delete", "rel/1.0", "--cleanup-tag", "--yes"]).assert_ok("as it says");
+    g(&["tag", "view", "rel/1.0"]).assert_code(5, "the tag went too");
+
+    g(&["tag", "delete", "v1", "nope", "--yes"])
+        .assert_code(5, "one missing of two exits as the miss");
+    g(&["tag", "delete", "v1", "v2", "--yes"]).assert_ok("delete both");
+    g(&["tag", "view", "v1"]).assert_code(5, "v1 is gone");
+
+    g(&["tag", "create", "v4"]).assert_ok("one more");
+    publish(inst, &repo);
+    assert_page(inst, &repo, here, &["tag", "list", "-w"]);
+    assert_page(inst, &repo, here, &["tag", "view", "v4", "-w"]);
+}
+
+#[test]
+fn tag_protection_resolves_patterns_to_ids() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["tag protect", "tag unprotect", "tag protection list"]);
+    let repo = TestRepo::create_initialized(inst, "tag-protect");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let here = dir.path();
+    let g = |args: &[&str]| fjo_r(inst, &repo, here, args);
+
+    g(&["tag", "protect", "v*"]).assert_code(2, "a rule that allows nobody");
+    g(&["tag", "protect", "v*", "--add-allowed", &inst.user]).assert_ok("protect");
+    let list = g(&["tag", "protection", "list", "--json", "name_pattern,whitelist_usernames"]);
+    assert_eq!(
+        list.assert_ok("protection list").json(),
+        serde_json::json!([{"name_pattern": "v*", "whitelist_usernames": [inst.user]}])
+    );
+    g(&["tag", "protection", "list"]).assert_ok("human list");
+
+    // Whoever is not on the list makes no such tag, an administrator included.
+    let other = inst.scoped_user("tagger", &["write:repository"]).expect("a second user");
+    let slug = repo.slug();
+    g(&["tag", "protect", "v*", "--add-allowed", &other.name])
+        .assert_ok("somebody without access to the repository")
+        .assert_says(&other.name);
+    let access = Some(r#"{"permission":"write"}"#);
+    let (code, body) = repo.api("PUT", &format!("collaborators/{}", other.name), access);
+    assert_eq!(code, 204, "{body}");
+    g(&["tag", "protect", "v*", "--add-allowed", &other.name, "--remove-allowed", "@me"])
+        .assert_ok("change who may");
+    g(&["tag", "create", "v1"])
+        .assert_code(1, "not on the list")
+        .assert_says("fjo tag protection list");
+    inst.fjo_as(&other.token, ["tag", "create", "v1", "-R", &slug]).assert_ok("on the list");
+    g(&["tag", "delete", "v1", "--yes"]).assert_code(1, "not on the list");
+    g(&["tag", "create", "w1"]).assert_ok("a tag the rule does not match");
+    g(&["tag", "protect", "v*", "--remove-allowed", &other.name])
+        .assert_code(2, "nobody left")
+        .assert_says("tag unprotect 'v*'");
+
+    // A regular expression, between slashes.
+    g(&["tag", "protect", "/^r[0-9]+$/", "--add-allowed", &other.name]).assert_ok("a regex");
+    g(&["tag", "create", "r12"]).assert_code(1, "it matches");
+    g(&["tag", "create", "rx"]).assert_ok("it does not");
+    g(&["tag", "unprotect", "/^r[0-9]+$/", "--yes"]).assert_ok("unprotect the regex");
+    g(&["tag", "unprotect", "x*", "--yes"]).assert_code(2, "no such rule").assert_says("v*");
+    g(&["tag", "unprotect", "v*", "--yes"]).assert_ok("unprotect");
+    let left = g(&["tag", "protection", "list", "--json", "name_pattern"]);
+    assert_eq!(left.assert_ok("emptied").json(), serde_json::json!([]));
+}
+
 /// The patterns `fjo` refuses are those Forgejo cannot read, and only those: a tag rule it cannot
 /// read makes it fail every tag that is then made.
 #[test]
@@ -457,7 +556,7 @@ fn the_globs_fjo_refuses_are_the_ones_forgejo_cannot_read() {
         assert_eq!(code, 201, "{glob}: {said}");
         let id = serde_json::from_str::<serde_json::Value>(&said).expect("JSON")["id"].clone();
         let (made, _) = repo.api("POST", "tags", Some(&format!(r#"{{"tag_name":"t{n}"}}"#)));
-        let argv = ["branch", "protect", "--pattern", glob, "--dry-run"];
+        let argv = ["tag", "protect", glob, "--add-allowed", "@me", "--dry-run"];
         let refused = fjo_r(inst, &repo, dir.path(), &argv).code == Some(2);
         assert_eq!(refused, made == 500, "{glob}: making a tag answered {made}");
         repo.api("DELETE", &format!("tag_protections/{id}"), None);

@@ -73,6 +73,7 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("secret get", "always fails"),
     ("status", "a summary for one person"),
     ("stopwatch status", "the running stopwatches, at most a few"),
+    ("tag view", "one tag"),
     ("team view", "one team"),
     ("transfer status", "one repository"),
     ("user view", "one account"),
@@ -275,6 +276,13 @@ const LISTS: &[List] = &[
     .serves(Serves::Envelope("topics")),
     list(&["search", "users", "x"], "/api/v1/users/search", LOGIN).serves(Serves::Envelope("data")),
     list(&["secret", "list"], "/api/v1/repos/o/r/actions/secrets", r#"{"name":"S#"}"#).key(".name"),
+    list(&["tag", "list"], "/api/v1/repos/o/r/tags", r#"{"name":"t#"}"#).key(".name"),
+    list(
+        &["tag", "protection", "list"],
+        "/api/v1/repos/o/r/tag_protections",
+        r#"{"id":#,"name_pattern":"t#"}"#,
+    )
+    .serves(Serves::Whole),
     list(&["team", "list", "acme"], "/api/v1/orgs/acme/teams", NAMED),
     list(&["team", "member", "list", "acme", "core"], "/api/v1/teams/5/members", LOGIN)
         .reads(&[TEAMS]),
