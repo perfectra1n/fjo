@@ -30,6 +30,8 @@ fn server_from(fake: FakeTransport) -> FakeTransport {
         "/api/v1/repos/o/r/git/commits/main",
         Canned::json(200, r#"{"sha":"f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed"}"#),
     );
+    let gone = Canned::json(404, r#"{"message":"The target couldn't be found."}"#);
+    let fake = t::on(fake, "GET", "/api/v1/repos/o/r/tags/main", gone);
     let fake = t::on(
         fake,
         "GET",
@@ -100,6 +102,21 @@ fn create_lightweight_sends_no_message() {
         t::body(&fake, "POST", "/api/v1/repos/o/r/tags"),
         json!({"tag_name": "v3", "target": SHA, "message": "three"})
     );
+}
+
+/// Bug this prevents: a tag on the commit of the tag `v1` when the branch `v1` was meant.
+#[test]
+fn create_at_a_name_a_branch_and_a_tag_have_is_refused() {
+    let at = "/api/v1/repos/o/r";
+    let tip = r#"{"name":"v1","commit":{"id":"0123456789abcdef0123456789abcdef01234567"}}"#;
+    let fake = t::on(server(), "GET", &format!("{at}/branches/v1"), Canned::json(200, tip));
+    let found = Canned::json(200, format!(r#"{{"sha":"{SHA}"}}"#));
+    let fake = Arc::new(t::on(fake, "GET", &format!("{at}/git/commits/v1"), found));
+    let argv = ["tag", "create", "v3", "--target", "v1"];
+    let err = t::run_captured(&argv, fake.clone(), t::checkout).0.unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(err.to_string().contains("pass heads/v1 or tags/v1"), "{err}");
+    assert!(writes(&fake).is_empty(), "{:?}", writes(&fake));
 }
 
 #[test]

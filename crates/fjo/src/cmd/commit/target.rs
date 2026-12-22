@@ -20,7 +20,7 @@ use forgejo_core::types::{CommitSha, RepoSlug};
 
 use crate::args::RevArg;
 use crate::cmd::support;
-use crate::cmd::support::resolve::{self, Here};
+use crate::cmd::support::resolve::{self, Here, SameName};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -43,7 +43,7 @@ pub enum At {
 pub async fn at(rt: &Runtime, api: &Api, ctx: &RepoContext, rev: Option<&RevArg>) -> Result<At> {
     let slug = &ctx.slug;
     if let Some(rev) = rev {
-        return Ok(At::Commit(resolve::commit_of(rt.git(), api, ctx, rev).await?));
+        return Ok(At::Commit(resolve::commit_of(rt.git(), api, ctx, rev, SameName::Say).await?));
     }
     // Another repository's checkout says nothing about this one.
     if !crate::cmd::repo::is_checkout_of(rt.git(), ctx).unwrap_or(false) {

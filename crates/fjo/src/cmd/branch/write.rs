@@ -4,20 +4,26 @@ use clap::Args as ClapArgs;
 use forgejo_core::context::{GitCtx, RepoContext};
 use forgejo_core::dry_run::shell_word;
 use forgejo_core::error::{ErrorKind, Resource, Result};
+use forgejo_core::types::CommitSha;
+use forgejo_core::types::sha::abbreviate;
 use forgejo_model::{Branch, CreateBranchRepoOption, UpdateBranchRepoOption};
 
 use super::protection_hint;
 use super::read::branch_rows;
 use crate::args::{RefName, RevArg, YesArg};
 use crate::cmd::support::branch::{Deleted, delete_branch};
+use crate::cmd::support::resolve::{self, SameName};
 use crate::cmd::support::targets::Plan;
-use crate::cmd::support::{self, Emit, not_found, resolve, usage};
+use crate::cmd::support::{self, Emit, not_found, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
 Create a branch on the server, from the default branch or from --source.
+
+A --source that a branch and a tag have the name of is refused: heads/NAME is the branch,
+tags/NAME the tag.
 
   fjo branch create feature
   fjo branch create hotfix --source v1.2.0
@@ -78,7 +84,9 @@ pub async fn create(
     // Forgejo answers a source it cannot find with a 500, so it is looked up first, and sent as
     // the commit found.
     let source = match &a.source {
-        Some(source) => Some(resolve::commit_of(rt.git(), &api, ctx, source).await?),
+        Some(source) => {
+            Some(resolve::commit_of(rt.git(), &api, ctx, source, SameName::Refuse).await?)
+        }
         None => None,
     };
     let option = CreateBranchRepoOption {
@@ -103,7 +111,9 @@ pub async fn create(
         Err(e) => return Err(e),
     };
     let from = a.source.as_ref().map_or("the default branch", RevArg::as_str);
-    emit.done(&format!("Created branch {} of {slug} from {from}", branch.name));
+    let at = branch.commit.as_ref().map(|c| format!(" ({})", abbreviate(&c.id, CommitSha::SHORT)));
+    let at = at.unwrap_or_default();
+    emit.done(&format!("Created branch {} of {slug} from {from}{at}", branch.name));
     emit.detail(support::to_value(&branch)?, branch_rows(&branch))
 }
 

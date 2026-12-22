@@ -45,6 +45,11 @@ fn server_from(fake: FakeTransport) -> FakeTransport {
         "/api/v1/repos/o/r/git/commits/v1.2",
         Canned::json(200, r#"{"sha":"f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed"}"#),
     );
+    let gone = || Canned::json(404, r#"{"message":"The target couldn't be found."}"#);
+    let fake = t::on(fake, "GET", "/api/v1/repos/o/r/tags/v1.2", {
+        Canned::json(200, format!(r#"{{"name":"v1.2","commit":{{"sha":"{SHA}"}}}}"#))
+    });
+    let fake = t::on(fake, "GET", "/api/v1/repos/o/r/branches/v1.2", gone());
     let fake = t::on(
         fake,
         "GET",
@@ -230,6 +235,36 @@ fn rename_patches_the_branch_with_its_new_name() {
         t::body(&fake, "PATCH", "/api/v1/repos/o/r/branches/feature"),
         json!({"name": "feature-2"})
     );
+}
+
+/// Bug this prevents: a branch made from the tag `both` when the branch `both` was meant, because
+/// Forgejo looks a name up as a tag first.
+#[test]
+fn create_from_a_name_a_branch_and_a_tag_have_is_refused() {
+    let other = "0123456789abcdef0123456789abcdef01234567";
+    let commit = || Canned::json(200, format!(r#"{{"sha":"{SHA}"}}"#));
+    let server = |tip: &str| {
+        let at = "/api/v1/repos/o/r";
+        let fake = t::on(server(), "GET", &format!("{at}/git/commits/both"), commit());
+        let fake = t::on(fake, "GET", &format!("{at}/git/commits/heads%2Fboth"), commit());
+        let tag = format!(r#"{{"name":"both","commit":{{"sha":"{SHA}"}}}}"#);
+        let fake = t::on(fake, "GET", &format!("{at}/tags/both"), Canned::json(200, tag));
+        let tip = format!(r#"{{"name":"both","commit":{{"id":"{tip}"}}}}"#);
+        Arc::new(t::on(fake, "GET", &format!("{at}/branches/both"), Canned::json(200, tip)))
+    };
+    let create = |source: &str, fake: &Arc<FakeTransport>| {
+        t::run_captured(&["branch", "create", "topic", "-s", source], fake.clone(), t::checkout).0
+    };
+    let fake = server(other);
+    let err = create("both", &fake).unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    for says in ["heads/both", "tags/both", "f36d1a7", "0123456"] {
+        assert!(err.to_string().contains(says), "{err}");
+    }
+    assert!(writes(&fake).is_empty(), "{:?}", writes(&fake));
+    create("heads/both", &fake).unwrap();
+    // One commit, so nothing hangs on which it is.
+    create("both", &server(SHA)).unwrap();
 }
 
 /// A `--source` nothing has is the ref that is missing, not the branch being made; it is looked

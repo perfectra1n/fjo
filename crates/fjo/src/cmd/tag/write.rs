@@ -4,18 +4,24 @@ use clap::Args as ClapArgs;
 use forgejo_core::Error;
 use forgejo_core::context::RepoContext;
 use forgejo_core::error::{ErrorKind, Resource, Result};
+use forgejo_core::types::CommitSha;
+use forgejo_core::types::sha::abbreviate;
 use forgejo_model::CreateTagOption;
 
 use super::read::print;
 use crate::args::{RefName, RevArg, YesArg};
+use crate::cmd::support::resolve::{self, SameName};
 use crate::cmd::support::targets::Plan;
-use crate::cmd::support::{self, Emit, not_found, resolve, usage};
+use crate::cmd::support::{self, Emit, not_found, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
 Create a tag on the server: lightweight, or annotated with --message.
+
+A --target that a branch and a tag have the name of is refused: heads/NAME is the branch,
+tags/NAME the tag.
 
   fjo tag create v1.2.0
   fjo tag create v1.2.0 --target release/1.2 --message 'Release 1.2.0'
@@ -74,7 +80,9 @@ pub async fn create(
     // Looked up first, so that a target nothing has is named as typed, and sent as the commit
     // found.
     let target = match &a.target {
-        Some(target) => Some(resolve::commit_of(rt.git(), &api, ctx, target).await?),
+        Some(target) => {
+            Some(resolve::commit_of(rt.git(), &api, ctx, target, SameName::Refuse).await?)
+        }
         None => None,
     };
     let option = CreateTagOption {
@@ -91,7 +99,8 @@ pub async fn create(
         }
     })?;
     let kind = if a.message.is_some() { "annotated tag" } else { "tag" };
-    emit.done(&format!("Created {kind} {} of {slug}", tag.name));
+    let at = tag.commit.as_ref().map(|c| format!(" at {}", abbreviate(&c.sha, CommitSha::SHORT)));
+    emit.done(&format!("Created {kind} {} of {slug}{}", tag.name, at.unwrap_or_default()));
     print(&tag, emit)
 }
 

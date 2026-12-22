@@ -32,7 +32,8 @@ Commits: list, view, diff, compare, CI status.
 
 Without a REF, a verb acts on the branch you are on as the server has it, or on the commit a
 detached HEAD is at. Outside a checkout of the repository, it acts on the default branch.
-HEAD as a REF is the commit checked out here, which must have been pushed.
+HEAD as a REF is the commit checked out here, which must have been pushed. Where a branch and a
+tag have one name, heads/NAME is the branch and tags/NAME the tag.
 
   fjo commit list -L 5
   fjo commit view v1.2.0

@@ -9,7 +9,8 @@ use forgejo_model::{Commit, CommitUser, PayloadCommitVerification, User};
 use super::target;
 use crate::args::RevArg;
 use crate::cmd::support::render::{Blank, date};
-use crate::cmd::support::{self, Emit, not_found, resolve};
+use crate::cmd::support::resolve::{self, SameName};
+use crate::cmd::support::{self, Emit, not_found};
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term, escape};
 use crate::runtime::Runtime;
@@ -38,16 +39,20 @@ pub struct Args {
 pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) -> Result<()> {
     let api = support::api(rt);
     let commit = match &a.rev {
-        // The one request that shows the commit also finds it.
+        // The request that shows the commit also finds it.
         Some(rev) if !a.web && !rev.is_head() => {
             let slug = &rt.repo(globals)?.slug;
-            whole(&api, slug, rev.as_str()).await.map_err(|e| {
+            let commit = whole(&api, slug, rev.as_str()).await.map_err(|e| {
                 if e.answered_not_found() {
                     not_found(resolve::ref_kind(rev), rev, slug)
                 } else {
                     e
                 }
-            })?
+            })?;
+            if let Ok(sha) = commit.sha.parse() {
+                SameName::Say.settle(&api, slug, rev, &sha).await?;
+            }
+            commit
         }
         rev => {
             let found = target::resolve(rt, globals, &api, rev.as_ref()).await?;

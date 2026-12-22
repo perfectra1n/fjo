@@ -7,7 +7,8 @@ use forgejo_core::http::encode;
 
 use super::target::{self, At};
 use crate::args::RevArg;
-use crate::cmd::support::{self, Emit, Fetched, Window, resolve};
+use crate::cmd::support::resolve::{self, SameName};
+use crate::cmd::support::{self, Emit, Fetched, Window};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -72,7 +73,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
     // Looked up like REF: Forgejo answers for one it lacks with a 500, or with `--path` a 404 that
     // reads as the path's.
     let not = match &a.not {
-        Some(not) => Some(resolve::commit_of(rt.git(), &api, ctx, not).await?),
+        Some(not) => Some(resolve::commit_of(rt.git(), &api, ctx, not, SameName::Say).await?),
         None => None,
     };
     // By id, not by name: of a branch and a tag of one name, git takes the tag.

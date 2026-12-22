@@ -111,9 +111,33 @@ fn commits_are_listed_viewed_diffed_and_compared() {
     let viewed = inst.fjo_in(&clone, ["commit", "view", "--json", "sha"]);
     assert_eq!(viewed.assert_ok("the same").json()["sha"], third.as_str());
     let named = fjo_r(inst, &repo, here, &["commit", "view", "feat/x#1", "--json", "sha"]);
-    named.assert_ok("a name with a slash");
+    // Of the two Forgejo looks up the tag, and compares the branch. Which is said, and the other
+    // can be named.
+    named.assert_ok("a name with a slash").assert_says("goes by the tag").assert_says(&head[..7]);
+    assert_eq!(named.json()["sha"], head.as_str());
+    for (name, sha) in [("heads/feat/x#1", &third), ("tags/feat/x#1", &head)] {
+        for name in [name, &format!("refs/{name}")] {
+            let one = fjo_r(inst, &repo, here, &["commit", "view", name, "--json", "sha"]);
+            assert_eq!(one.assert_ok("one of the two").json()["sha"], sha.as_str(), "{name}");
+            assert!(!one.stderr.contains("both"), "{}", one.stderr);
+        }
+    }
+    let count = |head: &str| {
+        let argv = ["commit", "compare", "main", head, "--json", "total_commits"];
+        let run = fjo_r(inst, &repo, here, &argv);
+        run.assert_ok("compare").json()["total_commits"].as_i64().expect("a count")
+    };
+    assert_eq!((count("feat/x#1"), count("heads/feat/x#1"), count("tags/feat/x#1")), (3, 3, 2));
+    fjo_r(inst, &repo, here, &["branch", "create", "from-both", "-s", "feat/x#1"])
+        .assert_code(2, "a write from either")
+        .assert_says("tags/feat/x#1");
+    fjo_r(inst, &repo, here, &["branch", "create", "from-both", "-s", "heads/feat/x#1"])
+        .assert_ok("from the branch")
+        .assert_says(&third[..7]);
     fjo_r(inst, &repo, here, &["commit", "compare", "main", "feat/x#1"])
-        .assert_ok("compare a name with a slash");
+        .assert_ok("compare a name with a slash")
+        .assert_says("goes by the branch")
+        .assert_says(&third[..7]);
     git(&clone, &["checkout", "--quiet", "feature"]);
 
     // A detached HEAD nobody pushed is not a commit without checks.

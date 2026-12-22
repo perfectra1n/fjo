@@ -8,7 +8,8 @@ use forgejo_core::error::{Error, Result};
 use forgejo_core::http::{encode, redact};
 
 use crate::args::{RevArg, account_name, ref_name};
-use crate::cmd::support::{self, Emit, resolve, usage};
+use crate::cmd::support::resolve::{self, SameName};
+use crate::cmd::support::{self, Emit, usage};
 use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
@@ -151,7 +152,7 @@ pub async fn run(
     let mut sent = spec.clone();
     for side in [&mut sent.base, &mut sent.head.rev] {
         if side.is_head() {
-            *side = resolve::commit_of(rt.git(), &api, ctx, side).await?.into();
+            *side = resolve::commit_of(rt.git(), &api, ctx, side, SameName::Say).await?.into();
         }
     }
     if a.web {
@@ -174,6 +175,14 @@ pub async fn run(
             }
             Err(e) => return Err(e),
         };
+    // Of a fork's ref only the fork can say.
+    let head = sent.head.owner.is_none().then_some(&sent.head.rev);
+    for side in [Some(&sent.base), head].into_iter().flatten() {
+        // Forgejo compares the branch of the two. Best effort: it has been compared.
+        if let Ok(Some((branch, _))) = resolve::of_one_name(&api, slug, side, None).await {
+            resolve::say_which(slug, side, "branch", &branch);
+        }
+    }
     if !emit.machine() {
         let CompareSpec { base, head } = spec;
         let said = match compared.total_commits {
@@ -204,7 +213,7 @@ async fn missing_side(
     // A fork's ref cannot be looked up here, and the server says what is wrong with it.
     let head = spec.head.owner.is_none().then_some(&spec.head.rev);
     for side in [Some(&spec.base), head].into_iter().flatten() {
-        match resolve::commit_of(rt.git(), api, ctx, side).await {
+        match resolve::commit_of(rt.git(), api, ctx, side, SameName::Say).await {
             Err(missing) if missing.answered_not_found() => return missing,
             Ok(_) | Err(_) => {}
         }

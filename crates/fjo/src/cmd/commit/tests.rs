@@ -50,6 +50,8 @@ fn server(status: &str) -> FakeTransport {
     let fake = t::on(fake, "GET", &format!("/api/v1/repos/o/r/git/commits/{SHA}"), one.clone());
     let fake = t::on(fake, "GET", "/api/v1/repos/o/r/git/commits/main", one.clone());
     let fake = t::on(fake, "GET", "/api/v1/repos/o/r/git/commits/f36d1a7", one);
+    let gone = Canned::json(404, r#"{"message":"The target couldn't be found."}"#);
+    let fake = t::on(fake, "GET", "/api/v1/repos/o/r/tags/main", gone);
     let fake = t::on(
         fake,
         "GET",
@@ -222,8 +224,9 @@ fn view_requests_files_stat_and_verification() {
     result.unwrap();
     let q = query_of(&fake, "/api/v1/repos/o/r/git/commits/main");
     assert!(q.contains("files=true") && q.contains("stat=true") && q.contains("verification=true"));
-    // One request for a typed REF: the view's own lookup resolves it.
-    assert_eq!(t::requests(&fake), ["GET /api/v1/repos/o/r/git/commits/main"]);
+    // One lookup for a typed REF, the view's own, and one for a tag of the same name.
+    let asked = ["GET /api/v1/repos/o/r/git/commits/main", "GET /api/v1/repos/o/r/tags/main"];
+    assert_eq!(t::requests(&fake), asked);
 }
 
 #[test]

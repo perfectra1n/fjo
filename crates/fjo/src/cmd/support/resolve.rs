@@ -675,12 +675,14 @@ pub async fn named_commit(api: &Api, slug: &RepoSlug, rev: &str) -> Result<Strin
 
 /// The commit `rev` names in `slug`: a branch, a tag or a commit id, full or short, whichever the
 /// server finds, or `HEAD`, which is what is checked out in `git` when that is a checkout of the
-/// repository. One nothing there has is `ResourceNotFound` naming it as typed.
+/// repository. One nothing there has is `ResourceNotFound` naming it as typed, and `same` is what a
+/// name that a branch and a tag have does.
 pub async fn commit_of(
     git: &dyn GitCtx,
     api: &Api,
     ctx: &RepoContext,
     rev: &RevArg,
+    same: SameName,
 ) -> Result<CommitSha> {
     let slug = &ctx.slug;
     if rev.is_head() {
@@ -697,7 +699,92 @@ pub async fn commit_of(
         Err(e) if e.answered_not_found() => return Err(missing()),
         Err(e) => return Err(e),
     };
-    id.parse().map_err(|_| missing())
+    let sha = id.parse().map_err(|_| missing())?;
+    same.settle(api, slug, rev, &sha).await?;
+    Ok(sha)
+}
+
+/// What a name does that a branch and a tag both have, of which Forgejo goes by one without a word:
+/// the tag's commit where it looks up a commit, the branch's where it compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SameName {
+    /// Refused, by a command that writes: something would be made from the other one.
+    Refuse,
+    /// Said on stderr, by one that reads, with the commit used.
+    Say,
+}
+
+impl SameName {
+    /// Settle `rev`, which the server found the commit `used` for.
+    pub async fn settle(
+        self,
+        api: &Api,
+        slug: &RepoSlug,
+        rev: &RevArg,
+        used: &CommitSha,
+    ) -> Result<()> {
+        let two = match (self, of_one_name(api, slug, rev, Some(used)).await) {
+            (_, Ok(two)) => two,
+            (Self::Refuse, Err(e)) => return Err(e),
+            // What was asked for has been found; only the note is missing.
+            (Self::Say, Err(_)) => None,
+        };
+        let Some((branch, tag)) = two else { return Ok(()) };
+        match self {
+            Self::Refuse => Err(usage(format!(
+                "{rev} is both a branch ({}) and a tag ({}) of {slug}; pass heads/{rev} or \
+                 tags/{rev}",
+                branch.short(),
+                tag.short()
+            ))),
+            Self::Say => {
+                say_which(slug, rev, if *used == tag { "tag" } else { "branch" }, used);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Say on stderr that `rev` is both a branch and a tag, and that `used` is the commit of the
+/// `kind` of them that was gone by.
+pub fn say_which(slug: &RepoSlug, rev: &RevArg, kind: &str, used: &CommitSha) {
+    let other = if kind == "tag" { "heads" } else { "tags" };
+    super::warn(&format!(
+        "note: {rev} is both a branch and a tag of {slug}; this goes by the {kind}, at {}. \
+         {other}/{rev} is the other one",
+        used.short()
+    ));
+}
+
+/// The commits of the branch and of the tag called `rev`, when there are both and they differ.
+///
+/// Not asked for what already says which it is: `heads/…`, `tags/…`, `refs/…`, and the start of
+/// `found`, the id of the commit it is known to be.
+pub async fn of_one_name(
+    api: &Api,
+    slug: &RepoSlug,
+    rev: &RevArg,
+    found: Option<&CommitSha>,
+) -> Result<Option<(CommitSha, CommitSha)>> {
+    let name = rev.as_str();
+    if ["heads/", "tags/", "refs/"].iter().any(|kind| name.starts_with(kind))
+        || found.is_some_and(|sha| sha.as_str().starts_with(name))
+    {
+        return Ok(None);
+    }
+    // The tag first: most names are a branch's alone, and then one request has settled it.
+    let tag = match api.repo().get_tag(&slug.owner, &slug.name, name).await {
+        Ok(tag) => tag.commit.and_then(|c| c.sha.parse::<CommitSha>().ok()),
+        Err(e) if e.answered_not_found() => None,
+        Err(e) => return Err(e),
+    };
+    let Some(tag) = tag else { return Ok(None) };
+    let branch = match branch_tip(api, slug, name).await {
+        Ok(tip) => tip,
+        Err(e) if e.answered_not_found() => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok((branch != tag).then_some((branch, tag)))
 }
 
 /// Whether the server has `sha`, which is checked out here, as an error when it does not: it may be
