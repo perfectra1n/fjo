@@ -178,6 +178,7 @@ mod tests {
             ("fjo g:login", "picks a saved account before there is a token to ask who @me is"),
             ("fjo g:sudo", "names someone else to act as; acting as yourself is no --sudo"),
             ("fjo mirror add username", "a credential on the mirrored host, not on this one"),
+            ("fjo repo migrate auth_user", "a credential on the source forge, not on this one"),
             ("fjo admin user create username", "names an account that does not exist yet"),
         ];
         let user_arg = std::any::TypeId::of::<super::UserArg>();
@@ -221,6 +222,7 @@ mod tests {
                 "the name of a saved login; an unknown one is refused by its own error",
             ),
             ("fjo mirror add username", "a credential on the mirrored host"),
+            ("fjo repo migrate auth_user", "a credential on the host imported from"),
         ];
         let url = "https://bob:hunter2@h.test/x";
         let (mut probed, mut sent, mut told) = (0, Vec::new(), Vec::new());

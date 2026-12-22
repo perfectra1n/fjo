@@ -1832,6 +1832,176 @@ fn flags_on(inst: &Instance, repo: &TestRepo<'_>) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
+/// `fjo repo migrate` from another Forgejo, with its issues and labels, the source token piped in
+/// through `--auth-token-file -`.
+///
+/// The `forgejo` service reads the source through its API, so the address is the repository's web
+/// address on the address the *server* can reach ([`Instance::internal_url`]), without `.git`:
+/// `http://localhost:PORT/owner/name`.
+#[test]
+fn migrating_from_forgejo_copies_issues_and_labels() {
+    let inst = instance_or_skip!();
+    let source = TestRepo::create_initialized(inst, "rc-migsrc");
+    source.api("PATCH", "", Some(r#"{"private":false}"#));
+    cover!(porcelain: ["repo migrate"], hits: ["repoMigrate"]);
+
+    let (code, body) =
+        source.api("POST", "labels", Some(r#"{"name":"carried-label","color":"ff0000"}"#));
+    assert!((200..300).contains(&code), "could not seed a label: {code} {body}");
+    let (code, body) = source.api("POST", "issues", Some(r#"{"title":"carried over issue"}"#));
+    assert!((200..300).contains(&code), "could not seed an issue: {code} {body}");
+
+    let name = inst.unique_repo_name("rc-migdst");
+    let dest = format!("{}/{name}", inst.user);
+    let url = format!("{}/{}", inst.internal_url(), source.slug());
+    let run = inst.fjo_stdin(
+        [
+            "repo",
+            "migrate",
+            &url,
+            &dest,
+            "--service",
+            "forgejo",
+            "--issues",
+            "--labels",
+            "--private",
+            "--auth-token-file",
+            "-",
+        ],
+        &format!("{}\n", inst.token),
+    );
+    run.assert_ok("fjo repo migrate --service forgejo");
+
+    let (code, issues) = inst.api("GET", &format!("repos/{dest}/issues?state=all"), None);
+    assert_eq!(code, 200, "{issues}");
+    assert!(issues.contains("carried over issue"), "the issue did not come along: {issues}");
+    let (code, labels) = inst.api("GET", &format!("repos/{dest}/labels"), None);
+    assert_eq!(code, 200, "{labels}");
+    assert!(labels.contains("carried-label"), "the label did not come along: {labels}");
+    assert_eq!(repo_json(inst, &dest)["private"], serde_json::json!(true));
+
+    let _ = inst.api("DELETE", &format!("repos/{dest}"), None);
+}
+
+/// What Forgejo switches off in the new repository, as `repo migrate` says: from a forge, asking
+/// for the wiki or the releases sets both. A plain git source keeps both, whatever is asked for.
+#[test]
+fn migrating_the_wiki_or_the_releases_switches_the_other_off() {
+    let inst = instance_or_skip!();
+    let source = TestRepo::create_initialized(inst, "rc-migunits");
+    source.api("PATCH", "", Some(r#"{"private":false}"#));
+    cover!(porcelain: ["repo migrate"], hits: ["repoMigrate"]);
+
+    let url = format!("{}/{}", inst.internal_url(), source.slug());
+    for (service, flag, off) in [
+        ("forgejo", Some("--wiki"), Some("releases")),
+        ("forgejo", Some("--releases"), Some("wiki")),
+        ("forgejo", None, None),
+        ("git", Some("--wiki"), None),
+    ] {
+        let dest = format!("{}/{}", inst.user, inst.unique_repo_name("rc-migunit"));
+        let mut argv = vec!["repo", "migrate", &url, &dest, "--private", "--service", service];
+        argv.extend(flag);
+        let run = inst.fjo(&argv);
+        run.assert_ok(&format!("{argv:?}"));
+        let made = repo_json(inst, &dest);
+        for unit in ["releases", "wiki"] {
+            let on = off != Some(unit);
+            assert_eq!(made[format!("has_{unit}")], serde_json::json!(on), "{argv:?}: {unit}");
+        }
+        match off {
+            Some(unit) => run.assert_says(&format!("fjo repo edit {dest}")).assert_says(unit),
+            None => {
+                assert!(!run.stderr.contains("repo edit"), "{argv:?}: {}", run.stderr);
+                &run
+            }
+        };
+        let _ = inst.api("DELETE", &format!("repos/{dest}"), None);
+    }
+}
+
+/// A failed import leaves the new repository there: Forgejo's handler means to delete it, and has
+/// lost it by then. `repo migrate` says so, with the command that deletes it, and the import then
+/// goes through.
+#[test]
+fn a_failed_import_leaves_a_repository_that_is_named_and_can_be_deleted() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["repo migrate", "repo delete"], hits: ["repoMigrate", "repoDelete"]);
+    let source = TestRepo::create_initialized(inst, "rc-migfail");
+    let name = inst.unique_repo_name("rc-migleft");
+    let dest = format!("{}/{name}", inst.user);
+    // Private, so an import without credentials cannot clone it.
+    let url = format!("{}/{}.git", inst.internal_url(), source.slug());
+    let import = ["repo", "migrate", &url, &name, "--private"];
+    let run = inst.fjo(import);
+    assert!(!run.ok(), "an import of a private repository succeeded:\n{}", run.stdout);
+    let said = run.stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(said.contains(&format!("fjo repo delete {dest}")), "{said}");
+    assert!(exists(inst, &dest), "Forgejo deletes it itself now: `migrate::explain` can go");
+
+    // Importing again is a conflict, which says the same.
+    source.api("PATCH", "", Some(r#"{"private":false}"#));
+    let run = inst.fjo(import);
+    assert!(!run.ok(), "{}", run.stdout);
+    let said = run.stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(said.contains(&format!("fjo repo delete {dest}")), "{said}");
+
+    inst.fjo(["repo", "delete", &dest, "--yes"]).assert_ok("fjo repo delete of what was left");
+    inst.fjo(import).assert_ok("the import, once what was left is deleted");
+    let _ = inst.api("DELETE", &format!("repos/{dest}"), None);
+}
+
+/// `--mirror --mirror-interval` produces a pull mirror on the source's commit, with the interval
+/// as Forgejo stores it.
+#[test]
+fn migrating_as_a_mirror_records_the_interval() {
+    let inst = instance_or_skip!();
+    let source = TestRepo::create_initialized(inst, "rc-migmir");
+    source.api("PATCH", "", Some(r#"{"private":false}"#));
+    cover!(porcelain: ["repo migrate"], hits: ["repoMigrate"]);
+
+    let name = inst.unique_repo_name("rc-migmird");
+    let dest = format!("{}/{name}", inst.user);
+    let url = format!("{}/{}.git", inst.internal_url(), source.slug());
+    inst.fjo(["repo", "migrate", &url, &dest, "--mirror", "--mirror-interval", "10m", "--public"])
+        .assert_ok("fjo repo migrate --mirror");
+
+    let made = repo_json(inst, &dest);
+    assert_eq!(made["mirror"], serde_json::json!(true), "{made}");
+    assert_eq!(made["mirror_interval"], serde_json::json!("10m0s"), "{made}");
+    assert_eq!(made["private"], serde_json::json!(false), "{made}");
+    assert_eq!(
+        branch_head(inst, &dest, "main"),
+        branch_head(inst, &source.slug(), "main"),
+        "the mirror is not on its source's commit"
+    );
+
+    let _ = inst.api("DELETE", &format!("repos/{dest}"), None);
+}
+
+/// A mirror cannot carry issues; that is refused before anything is created.
+#[test]
+fn a_mirror_with_issues_is_refused_locally() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["repo migrate"]);
+    let name = inst.unique_repo_name("rc-migref");
+    let dest = format!("{}/{name}", inst.user);
+    let run = inst.fjo([
+        "repo",
+        "migrate",
+        "https://example.com/a/b.git",
+        &dest,
+        "--mirror",
+        "--issues",
+        "--service",
+        "github",
+        "--private",
+    ]);
+    run.assert_code(2, "a mirror with issues");
+    assert!(run.stderr.contains("a mirror copies git data only"), "{}", run.stderr);
+    assert!(!exists(inst, &dest), "a refused import created {dest}");
+}
+
 // ---------------------------------------------------------------- repository Actions
 
 /// The repository runner lifecycle, which needs no runner process at all.

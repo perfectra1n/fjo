@@ -157,6 +157,7 @@ pub const SCHEMA: &[(&str, FieldTable)] = &[
     ("repo license list", FieldTable::Model(f::FIELDS_LICENSES_TEMPLATE_LIST_ENTRY)),
     ("repo license view", FieldTable::Model(f::FIELDS_LICENSE_TEMPLATE_INFO)),
     ("repo list", FieldTable::Model(f::FIELDS_REPOSITORY)),
+    ("repo migrate", FieldTable::Model(f::FIELDS_REPOSITORY)),
     ("repo view", FieldTable::Model(f::FIELDS_REPOSITORY)),
     ("run artifacts", FieldTable::Model(f::FIELDS_ACTION_ARTIFACT)),
     ("run jobs", super::run::JOB_FIELDS),

@@ -164,7 +164,7 @@ async fn create(rt: &Runtime, api: &Api, args: &Args) -> Result<Repository> {
         let instead = "move it away, run this in another directory, or leave --clone out";
         super::clone::can_land_in(&slug.name, instead)?;
     }
-    let private = visibility(rt, args)?;
+    let private = visibility(rt, args.public, args.private)?;
 
     if let Some(url) = &args.mirror_from {
         // A pull mirror is `POST /repos/migrate` with `mirror: true`, not `POST /user/repos`.
@@ -250,11 +250,13 @@ pub(crate) fn repo_option(args: &Args, name: &str, private: bool) -> CreateRepoO
 /// Deliberately no default. A default of public eventually publishes somebody's private work; a
 /// default of private surprises the other half of users. `gh` prompts for exactly this reason and
 /// refuses non-interactively, and so do we.
-fn visibility(rt: &Runtime, args: &Args) -> Result<bool> {
-    if args.private {
+///
+/// Shared with `repo migrate`, which takes the same pair.
+pub(crate) fn visibility(rt: &Runtime, public: bool, private: bool) -> Result<bool> {
+    if private {
         return Ok(true);
     }
-    if args.public {
+    if public {
         return Ok(false);
     }
     if !support::can_prompt(rt) {
@@ -360,7 +362,7 @@ fn after(rt: &Runtime, args: &Args, repo: &Repository) -> Result<()> {
     steps.take(plan)
 }
 
-fn report(emit: &mut Emit, repo: &Repository) -> Result<()> {
+pub(crate) fn report(emit: &mut Emit, repo: &Repository) -> Result<()> {
     if emit.machine() {
         return emit.json(repo);
     }

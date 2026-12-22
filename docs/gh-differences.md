@@ -25,6 +25,7 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | `--web` in a pipe | opens a browser | prints the URL | A script has no browser; see 11 below |
 | `--select` on `repo list` | none | pick a row, then act on it | See 8 below |
 | activity feeds | `gh api` | `fjo activity`, `fjo repo activity` | See 8 below |
+| import credentials | none | files, stdin or a prompt only | A value on the command line lands in shell history; see 12 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
@@ -196,3 +197,18 @@ And several groups have no GitHub counterpart to copy from, so their shape is `f
 In `gh`, `--paginate` belongs to `gh api`, and a list is read in full by giving `-L` a number large enough. In `fjo` it is a global flag: `fjo issue list --paginate` reads to the last page, as `fjo api --paginate` does.
 
 `--web` opens a browser when stdout is a terminal. When it is not, there is nobody to look at one, so `fjo pr view 42 --web | cat` prints the address instead, and `--output FILE` writes it to the file. `gh` opens the browser either way.
+
+## 12. `repo migrate` takes source credentials from a file, stdin or a prompt, never a value
+
+`gh` has no import command. `fjo repo migrate` copies a repository from another server, and Forgejo does the copying, so a source that asks for a login has to be given one. There are two ways, and neither is a value on the command line, which lands in shell history and in the process list:
+
+- `--auth-user USER`, with the password from `--auth-password-file FILE`, a hidden prompt, or the first line of a pipe.
+- `--auth-token-file FILE` or `--with-token` (a hidden prompt, or a pipe), for a `--service` with an API. A plain git source takes a user and a password only, because Forgejo drops a token there.
+
+`-` as the file is stdin, so `pass show github | fjo repo migrate URL --service github --auth-token-file - --private` works. Under `--dry-run` nothing is read, and the report shows a mask where the secret would go.
+
+An address with credentials in it (`https://user:pass@host/…`) is refused, because Forgejo refuses a user in the address and stores and shows the rest of it. So is any address with an unencoded `@` anywhere in it, for `repo migrate`, `repo create --mirror-from` and `--lfs-endpoint` alike: programs disagree about which `@` ends a username. A literal `@` in a path is written `%40`, which Forgejo decodes. `mirror add` warns instead, except about an ssh address whose `@` ends a bare login (`git@host:o/r`).
+
+What to copy besides the git data is asked for (`--issues`, `--wiki`, `--releases`, …). Forgejo switches the wiki off in a repository imported with its releases only, and the releases off in one imported with its wiki only; `fjo` says so, with the command that switches them on.
+
+Visibility follows `fjo repo create`: `--public` or `--private`, or the prompt, never a default.
