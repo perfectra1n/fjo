@@ -26,7 +26,7 @@ use super::comment::{self, On};
 use super::meta::Rest;
 use crate::args::{YesArg, bytes};
 use crate::cmd::support::render::{self, Blank};
-use crate::cmd::support::resolve::{self, Matching, Miss, Noun};
+use crate::cmd::support::resolve::{self, Matching, Noun};
 use crate::cmd::support::steps::Steps;
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::transfer::{self, Holder, Save, Sink};
@@ -239,15 +239,6 @@ impl Host<'_> {
         }
     }
 
-    /// The API route the attachments are at.
-    fn collection(&self) -> String {
-        let slug = self.on.at.slug;
-        match self.comment {
-            None => format!("repos/{slug}/issues/{}/assets", self.on.index),
-            Some(id) => format!("repos/{slug}/issues/comments/{id}/assets"),
-        }
-    }
-
     /// `fjo {group} attachment {verb} {n}`, for the same files.
     fn command(&self, verb: &str) -> Command {
         let cmd = self.on.command(&format!("attachment {verb}"));
@@ -328,23 +319,20 @@ impl Host<'_> {
     /// again, `delete a.txt` would otherwise take `A.txt`.
     fn named<'a>(&self, there: &'a [Attachment], name: &str) -> Result<&'a Attachment> {
         resolve::pick(there, name, |a| a.name.as_str(), Matching::Exact).map_err(|miss| {
-            match miss {
-                Miss::Ambiguous { hits } => {
-                    let ids: Vec<String> = hits.iter().map(|a| a.id.to_string()).collect();
-                    support::usage(format!(
-                        "{} has {} attachments called {name:?} (ids {}); name one of them with --id",
-                        self.label(),
-                        hits.len(),
-                        ids.join(", ")
-                    ))
-                }
-                none @ Miss::None { .. } => {
-                    none.into_error(ATTACHMENT, name, &self.label(), &self.collection(), |a| {
-                        a.id.to_string()
-                    })
-                }
-            }
+            let id_of = |a: &Attachment| a.id.to_string();
+            miss.refusal(ATTACHMENT, name, &self.label(), id_of, |id| self.apart(id))
         })
+    }
+
+    /// The commands that take one of several files of one name, by its id.
+    fn apart(&self, id: &str) -> String {
+        let by_id = |verb: &str| self.command(verb).flag_value("--id", id);
+        format!(
+            "Name one by its id, as in: `{}`, `{}` or `{}`",
+            by_id("download"),
+            by_id("edit").flag_value("--name", "NEW NAME"),
+            by_id("delete")
+        )
     }
 
     fn with_id<'a>(&self, there: &'a [Attachment], id: AttachmentId) -> Result<&'a Attachment> {
@@ -543,7 +531,7 @@ async fn download<T: ClapArgs>(
     emit: &mut Emit,
 ) -> Result<()> {
     let term = host.on.at.term;
-    let (label, collection) = (host.label(), host.collection());
+    let label = host.label();
     let wanted = match a.id {
         Some(id) => Vec::from([host.with_id(there, id)?]),
         None => {
@@ -552,9 +540,9 @@ async fn download<T: ClapArgs>(
                 support::note(term, &format!("{label} has no attachments"));
                 return Ok(());
             }
-            let holder = Holder { noun: ATTACHMENT, name: &label, collection: &collection };
-            transfer::select(&holder, there, &names)
-                .map_err(|e| e.with_hint("--id downloads one of several that have the same name"))?
+            let apart = |id: &str| host.apart(id);
+            let holder = Holder { noun: ATTACHMENT, name: &label, apart: &apart };
+            transfer::select(&holder, there, &names)?
         }
     };
     if a.save.output.is_some() && wanted.len() > 1 {
@@ -887,8 +875,16 @@ mod tests {
             &["issue", "attachment", "download", "4", "-D", &into],
         ] {
             let said = refused(argv);
-            assert!(said.contains("ids 5, 6") && said.contains("--id"), "{argv:?}: {said}");
+            assert!(said.contains("ids 5, 6") && !said.contains("fjo api"), "{argv:?}: {said}");
+            for verb in ["download", "edit", "delete"] {
+                let named =
+                    format!("fjo issue attachment {verb} 4 --host forge.test -R o/r --id 5");
+                assert!(said.contains(&named), "{argv:?}: {said}");
+            }
         }
+        // A name that nothing has is no matter of ids.
+        let said = refused(&["issue", "attachment", "download", "4", "nope", "-D", &into]);
+        assert!(said.contains("it has: a.txt") && !said.contains("--id"), "{said}");
         for (argv, wrote) in [
             (&["edit", "4", "--id", "6", "--name", "x"][..], &["PATCH 4/assets/6"][..]),
             (&["delete", "4", "--id", "6", "--yes"], &["DELETE 4/assets/6"]),

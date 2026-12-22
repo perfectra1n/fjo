@@ -126,12 +126,8 @@ pub const MILESTONE: Noun =
 
 impl<T> Miss<'_, T> {
     /// The convention's refusal (`docs/porcelain-conventions.md`): a `Usage` error naming
-    /// `place` and, when nothing matched, every name there is, sorted.
-    ///
-    /// `Usage` rather than `ResourceNotFound` because nothing was sent: this is a name the user
-    /// typed that does not exist, discovered locally, and the list of what does exist is the
-    /// useful part. `id_of` names each of several hits, so the user can tell them apart, and
-    /// [`by_id`] how to reach one of them at `collection`, the API route the hits live at.
+    /// `place` and, when nothing matched, every name there is, sorted. The way out of several of
+    /// one name is [`by_id`]'s.
     pub fn into_error(
         self,
         noun: Noun,
@@ -139,6 +135,23 @@ impl<T> Miss<'_, T> {
         place: &dyn fmt::Display,
         collection: &str,
         id_of: impl Fn(&T) -> String,
+    ) -> Error {
+        self.refusal(noun, name, place, id_of, |id| by_id(noun, collection, id))
+    }
+
+    /// [`Miss::into_error`] for things that commands of their own reach by an id: `apart` says
+    /// which, given the id of the first.
+    ///
+    /// `Usage` rather than `ResourceNotFound` because nothing was sent: this is a name the user
+    /// typed that does not exist, discovered locally, and the list of what does exist is the
+    /// useful part. `id_of` names each of several hits, so the user can tell them apart.
+    pub fn refusal(
+        self,
+        noun: Noun,
+        name: &str,
+        place: &dyn fmt::Display,
+        id_of: impl Fn(&T) -> String,
+        apart: impl Fn(&str) -> String,
     ) -> Error {
         let name = redact::name(name);
         match self {
@@ -165,7 +178,7 @@ impl<T> Miss<'_, T> {
                     noun.called,
                     ids.join(", "),
                     noun.keys,
-                    by_id(noun, collection, ids.first().map_or("", String::as_str)),
+                    apart(ids.first().map_or("", String::as_str)),
                 ))
             }
         }
@@ -189,7 +202,7 @@ pub fn near(name: &str, known: &[&str]) -> Option<String> {
 ///
 /// Not `label edit` or `milestone delete`, which look the item up by the same name and are
 /// refused the same way. The commands go to the instance this command runs against.
-fn by_id(noun: Noun, collection: &str, id: &str) -> String {
+pub fn by_id(noun: Noun, collection: &str, id: &str) -> String {
     let api = |words: String| super::command(&words);
     let item = shell_word(&format!("{collection}/{id}"));
     let field = noun.field;

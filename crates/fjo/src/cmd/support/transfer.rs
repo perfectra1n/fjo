@@ -140,15 +140,14 @@ impl ProgressBar {
 // ------------------------------------------------------------------------- what to download
 
 /// What a set of attachments belongs to, for messages.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Holder<'a> {
     /// What one is called here: `asset`.
     pub noun: Noun,
     /// What they are attached to: `v1.0.0`.
     pub name: &'a str,
-    /// The API route they live at (`repos/o/r/releases/3/assets`), for the commands that reach
-    /// one of two of the same name by its id.
-    pub collection: &'a str,
+    /// What reaches one of two of the same name by its id, given that of the first.
+    pub apart: &'a dyn Fn(&str) -> String,
 }
 
 /// The attachments `patterns` pick, in the server's order: all of them when there are none, which
@@ -231,7 +230,7 @@ fn one_file_each(holder: &Holder<'_>, picked: &[&Attachment], folds: bool) -> Re
 impl Holder<'_> {
     /// The refusal of `name`, which is not the name of exactly one attachment.
     pub fn refuse(&self, miss: Miss<'_, Attachment>, name: &str) -> Error {
-        miss.into_error(self.noun, name, &self.name, self.collection, |a| a.id.to_string())
+        miss.refusal(self.noun, name, &self.name, |a| a.id.to_string(), self.apart)
     }
 }
 
@@ -461,10 +460,12 @@ mod tests {
     use super::*;
     use crate::cmd::support::testing;
 
+    const ASSET: Noun =
+        Noun { one: "asset", many: "assets", called: "called", keys: "names", field: "name" };
     const RELEASE: Holder<'_> = Holder {
-        noun: Noun { one: "asset", many: "assets", called: "called", keys: "names", field: "name" },
+        noun: ASSET,
         name: "v1",
-        collection: "repos/o/r/releases/3/assets",
+        apart: &|id| resolve::by_id(ASSET, "repos/o/r/releases/3/assets", id),
     };
 
     fn assets(names: &[&str]) -> Vec<Attachment> {
