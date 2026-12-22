@@ -507,6 +507,11 @@ impl Client {
         &self.inner.host
     }
 
+    /// Whether requests carry a credential: `false` for a client built with [`Auth::None`].
+    pub fn is_authenticated(&self) -> bool {
+        !self.inner.creds.auth.is_none()
+    }
+
     /// The account this client is acting as, when one is known.
     pub fn login(&self) -> Option<&str> {
         self.inner.login.as_deref()

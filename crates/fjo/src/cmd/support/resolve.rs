@@ -545,6 +545,37 @@ pub async fn teams(api: &Api, org: &str) -> Result<Vec<Team>> {
     api.org().list_teams(org, &q).take(TEAM_SCAN).try_collect().await
 }
 
+/// What an account name is, as `GET /orgs/{owner}` tells it.
+#[derive(Debug)]
+pub enum OwnerKind {
+    /// An organization, by its name as the server spells it.
+    Org(String),
+    /// Not an organization: a user, or nothing at all (the 404 is the answer, not an error).
+    User,
+    /// The server would not say: a token that may not read organizations (403, or a missing
+    /// scope). The error is kept for a caller that cannot go on without knowing; one that can
+    /// treats the name as a user's, whose route such a token can read, and a real organization
+    /// then fails there with its own not-found.
+    Unknown(Error),
+}
+
+/// Whether `owner` names an organization: one `GET /orgs/{owner}`.
+pub async fn owner_kind(api: &Api, owner: &str) -> Result<OwnerKind> {
+    match api.org().get(owner).await {
+        Ok(org) => Ok(OwnerKind::Org(org.name)),
+        Err(e) if e.is_not_found() => Ok(OwnerKind::User),
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::Forbidden { .. } | ErrorKind::InsufficientScope { .. }
+            ) =>
+        {
+            Ok(OwnerKind::Unknown(e))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// The team of `org` called `name`, ignoring case: Forgejo's own team names are display-cased
 /// (`Owners`) while people type `owners`. Of two teams differing only in case, the one typed
 /// exactly wins.

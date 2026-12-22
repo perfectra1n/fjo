@@ -106,16 +106,15 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     }
     // `source` is `Some` exactly when `--clone` was given, which is the only thing that reads
     // it — so this is the same branch as before, expressed through the value it needs.
-    if let Some(source) = &source {
-        clone_the_fork(rt, args, &fork, source, steps)?;
-    } else if let Some(rewiring) = &rewiring {
-        rewire_here(rt, args, &fork, rewiring, steps)?;
-    }
+    let done = match (&source, &rewiring) {
+        (Some(source), _) => clone_the_fork(rt, args, &fork, source, steps),
+        (None, Some(rewiring)) => rewire_here(rt, args, &fork, rewiring, steps),
+        (None, None) => Ok(()),
+    };
 
-    if emit.machine() {
-        return emit.json(&fork);
-    }
-    emit.line(&fork.html_url)
+    // The fork is there whatever failed after it, so it is printed before the error.
+    super::create::report(emit, &fork)?;
+    done
 }
 
 /// What the network half of the command produced.
@@ -631,6 +630,53 @@ mod tests {
             server_message.contains("archived organization"),
             "the server's own reason must survive: {server_message}"
         );
+    }
+
+    /// Bug this prevents: nothing on standard output for a fork that is there, so that
+    /// `URL=$(fjo repo fork … --clone)` loses it when a git step after it fails.
+    #[test]
+    fn a_fork_is_printed_when_a_later_step_fails() {
+        use forgejo_core::context::git::{FakeGit, GitCtx, GitOutput};
+        use std::cell::RefCell;
+        thread_local!(static GIT: RefCell<FakeGit> = RefCell::new(FakeGit::repo()));
+        let source = r#"{"name":"r","full_name":"o/r","clone_url":"https://forge.test/o/r.git"}"#;
+        let made = r#"{"name":"r-fork","full_name":"me/r-fork","fork":true,"parent":{"full_name":"o/r"},"html_url":"https://forge.test/me/r-fork","clone_url":"https://forge.test/me/r-fork.git"}"#;
+        let taken = r#"{"message":"repository is already forked by user"}"#;
+        let url = (&[][..], "https://forge.test/me/r-fork\n");
+        let json = (&["--json", "name"][..], "{\"name\":\"r-fork\"}\n");
+        for (status, answer) in [(202, made), (409, taken)] {
+            for (step, why) in [("--clone", "the disk is full"), ("--remote", "already exists")] {
+                for (more, printed) in [url, json] {
+                    let full = GitOutput::failure(128, "fatal: the disk is full");
+                    GIT.set(FakeGit::repo().with_response(full));
+                    // `upstream` appears while the server forks, too late to be refused first.
+                    let forks = move |_: &_| {
+                        GIT.with_borrow(|git| git.remote_add("upstream", "https://h.test/z.git"))
+                            .expect("the name was free");
+                        Canned::json(status, answer)
+                    };
+                    let t = testing::transport();
+                    let t = testing::on_fn(t, "POST", "/api/v1/repos/o/r/forks", forks);
+                    let t = [
+                        ("/api/v1/user", r#"{"login":"me"}"#),
+                        ("/api/v1/repos/me/r-fork", made),
+                        ("/api/v1/repos/o/r", source),
+                    ]
+                    .into_iter()
+                    .fold(t, |t, (path, body)| {
+                        testing::on(t, "GET", path, Canned::json(200, body))
+                    });
+                    let argv = ["repo", "fork", "o/r", "--fork-name", "r-fork", step];
+                    let argv = [&argv[..], more].concat();
+                    let git = || GIT.with_borrow(Clone::clone);
+                    let (result, out) = testing::run_captured(&argv, Arc::new(t), git);
+                    let e = result.expect_err("git failed");
+                    assert!(format!("{e:?}").contains(why), "{argv:?}: {e:?}");
+                    assert_eq!(e.exit_code(), 1, "{argv:?}");
+                    assert_eq!(out, printed, "{status} {argv:?}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -24,7 +24,7 @@ use forgejo_core::error::usage;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-use fjo::cli::{Cmd, Parsed};
+use fjo::cli::Parsed;
 use fjo::exit::{self, Fail};
 use fjo::global::GlobalOpts;
 use forgejo_client::meta::OPS;
@@ -73,20 +73,11 @@ fn dispatch(argv: &[OsString]) -> Result<(), Fail> {
     }
 
     let parsed = Parsed::from_argv(argv)?;
-    let mut globals = parsed.globals();
-    fjo::cli::start(&mut globals, &parsed.leaf_path(), parsed.leaf())?;
-    let leaf = parsed.leaf();
-
-    match &parsed.cli.command {
-        Cmd::Api(args) => fjo::api::run(&globals, args, leaf).map_err(Fail::from),
-        Cmd::Web(args) => fjo::web::run(&globals, args, leaf).map_err(Fail::from),
-        Cmd::Porcelain(p) => p.run(&globals).map_err(Fail::from),
+    fjo::cli::run_parsed(&parsed, || {
         // `peek` should have caught this; forward rather than assume it cannot happen.
-        Cmd::Raw { .. } => {
-            let peeked = fjo_raw::peek(argv).unwrap_or(fjo_raw::Peeked { group: None, leaf: None });
-            layer2(argv, peeked.group, peeked.leaf)
-        }
-    }
+        let peeked = fjo_raw::peek(argv).unwrap_or(fjo_raw::Peeked { group: None, leaf: None });
+        layer2(argv, peeked.group, peeked.leaf)
+    })
 }
 
 /// Build the layer-2 root and run whatever it parsed.
