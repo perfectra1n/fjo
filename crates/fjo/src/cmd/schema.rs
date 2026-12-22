@@ -47,6 +47,7 @@ as in `fjo raw issue list-issues --json`. `fjo api` and `fjo web` have no field 
 
 /// Every command with a `--json` field table, and that table.
 pub const SCHEMA: &[(&str, FieldTable)] = &[
+    ("activity", FieldTable::Model(f::FIELDS_ACTIVITY)),
     ("admin cron list", FieldTable::Model(f::FIELDS_CRON)),
     ("admin email search", FieldTable::Model(f::FIELDS_EMAIL)),
     ("admin org create", FieldTable::Model(f::FIELDS_ORGANIZATION)),
@@ -145,6 +146,7 @@ pub const SCHEMA: &[(&str, FieldTable)] = &[
     ("release list", FieldTable::Model(f::FIELDS_RELEASE)),
     ("release upload", FieldTable::Model(f::FIELDS_ATTACHMENT)),
     ("release view", FieldTable::Model(f::FIELDS_RELEASE)),
+    ("repo activity", FieldTable::Model(f::FIELDS_ACTIVITY)),
     ("repo create", FieldTable::Model(f::FIELDS_REPOSITORY)),
     ("repo edit", FieldTable::Model(f::FIELDS_REPOSITORY)),
     ("repo fork", FieldTable::Model(f::FIELDS_REPOSITORY)),

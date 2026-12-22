@@ -128,6 +128,7 @@ impl Reads {
 /// writes, with a case in the dry-run tests, or is refused; a test holds the whole command tree
 /// to that.
 pub const READ_ONLY: &[Reads] = &[
+    Reads::only("activity"),
     Reads::only("admin adopt list"),
     Reads::only("admin cron list"),
     Reads::only("admin email search"),
@@ -196,6 +197,7 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("reaction list"),
     Reads::only("release list"),
     Reads::only("release view"),
+    Reads::only("repo activity"),
     Reads::only("repo list"),
     Reads::only("repo view"),
     Reads::only("run artifacts"),
@@ -291,6 +293,7 @@ impl Effect {
 /// Leaves that honour `--page`. Anything else refuses it, because a list that ignored it would
 /// print page 1 and let a script believe it had page 3.
 pub const PAGED: &[&str] = &[
+    "activity",
     "admin adopt list",
     "admin cron list",
     "admin email search",
@@ -325,6 +328,7 @@ pub const PAGED: &[&str] = &[
     "quota rules list",
     "reaction list",
     "release list",
+    "repo activity",
     "repo list",
     "run artifacts",
     "run jobs",

@@ -20,6 +20,7 @@ pub mod repo;
 pub mod scope;
 pub mod select;
 pub mod state;
+pub mod team;
 pub mod user;
 pub mod vocab;
 pub mod when;
@@ -34,9 +35,10 @@ pub use repo::{DefaultOwner, RepoArg};
 pub use scope::OwnerScope;
 pub use select::{PrRef, PrSelector};
 pub use state::{OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter, ThreadState};
+pub use team::TeamRef;
 pub use user::{UserArg, resolve_users};
 pub use vocab::{HookContentType, PackageType, RepoSort, UserSort};
-pub use when::{Deadline, EndBound, TimeBound};
+pub use when::{CalendarDay, Deadline, EndBound, TimeBound};
 pub use yes::YesArg;
 
 #[cfg(test)]

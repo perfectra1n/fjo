@@ -23,6 +23,7 @@
 //! flag's own help text, so the difference is discoverable at the point of use rather than only
 //! in a changelog. `repo create --from-template` and `repo sync -f` are the two here.
 
+pub mod activity;
 pub mod archive;
 pub mod clone;
 pub mod create;
@@ -79,6 +80,8 @@ pub enum Cmd {
     /// Record which remote `fjo` should treat as the repository
     #[command(name = "set-default")]
     SetDefault(set_default::Args),
+    /// Show what happened in a repository: pushes, issues, reviews, releases
+    Activity(activity::Args),
 }
 
 impl Cmd {
@@ -95,6 +98,7 @@ impl Cmd {
             | Self::Sync(_) => FieldTable::REPORTS,
             // The new address, and the name recorded.
             Self::Rename(_) | Self::SetDefault(_) => FieldTable::MESSAGE,
+            Self::Activity(_) => FieldTable::Model(forgejo_client::fields::FIELDS_ACTIVITY),
         }
     }
 }
@@ -140,6 +144,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Sync(a) => in_runtime(globals, emit, async |rt, _| sync::run(rt, globals, a).await),
         Cmd::SetDefault(a) => {
             in_runtime(globals, emit, async |rt, out| set_default::run(rt, globals, a, out).await)
+        }
+        Cmd::Activity(a) => {
+            in_runtime(globals, emit, async |rt, out| activity::run(rt, globals, a, out).await)
         }
     }
 }

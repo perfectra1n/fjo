@@ -145,12 +145,16 @@ pub fn calls(t: &FakeTransport, method: &str, path: &str) -> Vec<RecordedCall> {
 
 /// The command's own requests, as `METHOD path`, in order.
 ///
-/// The client's one-off capability probe (`/settings/api`, then `/version`) is left out: it is
-/// cached on the client and belongs to whichever walk asked first, not to the command under test.
+/// The client's one-off capability probe (`/settings/api` with `/nodeinfo`, then `/version`) is
+/// left out: it is cached on the client and belongs to whichever walk asked first, not to the
+/// command under test.
 pub fn requests(t: &FakeTransport) -> Vec<String> {
     t.calls()
         .into_iter()
-        .filter(|c| !matches!(c.path.as_str(), "/api/v1/settings/api" | "/api/v1/version"))
+        .filter(|c| {
+            let probe = ["/api/v1/settings/api", "/api/v1/nodeinfo", "/api/v1/version"];
+            !probe.contains(&c.path.as_str())
+        })
         .map(|c| format!("{} {}", c.method.as_str(), c.path))
         .collect()
 }

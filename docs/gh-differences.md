@@ -23,6 +23,7 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | editor | `GH_EDITOR` → config → `GIT_EDITOR` → `VISUAL` → `EDITOR` → `nano` | `FJO_EDITOR` → config → `GIT_EDITOR` → `core.editor` → `VISUAL` → `EDITOR` → `vi` | git's own order after fjo's settings; see 10 below |
 | `--paginate` | `gh api` only | every list too | One way to say "all of it"; see 11 below |
 | `--web` in a pipe | opens a browser | prints the URL | A script has no browser; see 11 below |
+| activity feeds | `gh api` | `fjo activity`, `fjo repo activity` | See 8 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
@@ -155,13 +156,15 @@ An empty list is success, exactly as in `gh`: `fjo pr list --json number` on a r
 
 `gh` gives 3 no meaning, so using it disturbs nothing ported from `gh`. It is not a failure: see [output.md](output.md#exit-codes) for why "an update is available" needs a code that no failure shares.
 
-## 8. Five things `gh` has no equivalent of
+## 8. Things `gh` has no equivalent of
 
 - **`fjo raw`** — a complete, generated command for every one of the 512 API operations. `gh` has `gh api` and nothing between it and the porcelain. See [layers.md](layers.md).
 - **`fjo admin`** — instance administration. `gh` has no admin surface at all, because GitHub Enterprise administration is not in the API `gh` targets.
 - **`fjo ci`** — CI for a pull request, branch or commit (or the branch you are on), keyed by the commit rather than by run id: `fjo ci`, `fjo ci logs`, `fjo ci watch`, `fjo ci rerun`. `gh` splits this between `gh pr checks` and `gh run`, which works on GitHub because a pull request's runs carry its branch. Forgejo files a `pull_request` run under the pull request instead (its ref reads `#12`), so finding it by branch silently misses it; `fjo ci` resolves every target to a SHA and lists runs by `head_sha`. It exits 1 when a run failed and 8 while one is running, like `gh pr checks`; `fjo ci watch` also exits 8 when no run appears within `--appear-timeout`. `fjo ci rerun` reruns the failed jobs of every failed run, and `fjo run rerun` reruns one run, its failed jobs (`--failed`) or one job (`--job`), as `gh run rerun` does. Both need Forgejo 17, the first release with rerun routes. It has no route for "the failed jobs", so `--failed` and `ci rerun` rerun each failed job in turn.
 
 - **`fjo pr threads`, `reply`, `resolve`, `unresolve`**, and `pr review --line PATH:LINE=TEXT` — the inline half of a review. `gh` has none of these: replying to a review comment is a raw `gh api …/comments/{id}/replies`, and resolving a thread is a GraphQL `resolveReviewThread` mutation. Forgejo's API has neither route, as of 17.0.1. `fjo` replies by adding a comment to the thread's review on the thread's line, which the UI renders in the same conversation. It resolves through the web UI's own `resolve_conversation` route, so `resolve`, `unresolve` and `reply --resolve` need a web session (`fjo auth login --with-password`, or `FJO_WEB_SESSION` in CI). Resolving a *reply* leaves the conversation open, because only the thread's first comment carries its state, so `fjo` maps any comment id or comment URL to its thread first. They keep `gh`'s shape: the positional is the pull request (`[<number> | <url> | <branch>]`, inferred when left out), and the comment is a flag, `--to` on `reply` and a repeatable `--comment` on `resolve` and `unresolve`. A comment URL pasted from the web UI names both, so `fjo pr resolve https://…/pulls/42#issuecomment-7` works on its own.
+
+- **`fjo activity` and `fjo repo activity`** — the activity feed of you, a user, an organization (`fjo activity acme`), a team (`--team acme/core`) or a repository, one line per event in words ("pushed to", "opened issue") with what it touched ("2 commits to main: Fix x", "#12 Crash on start"). `gh` has no feed command; GitHub's events API is reached through `gh api`. `--date` keeps one calendar day in the server's time zone, because that is what the routes filter by; `--json` passes the server's own `Activity` objects through.
 
 - **`fjo upgrade`** — replaces the running binary with a release from GitHub: the newest, or a version you name, including an older one. `gh` is installed by a package manager and leaves updating to it; `fjo` is installed by `install.sh` into `~/.local/bin`, where nothing else would ever update it. It runs only when asked — no background check, no notice under other commands — sends no token, and refuses where something else does own the binary (`cargo install`, the container image, a directory you cannot write). `fjo upgrade --check` exits 3 when a newer release exists.
 
