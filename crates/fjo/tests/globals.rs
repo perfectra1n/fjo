@@ -1999,9 +1999,16 @@ fn web_names_the_flags_its_page_cannot_be_given() {
             "/api/v1/repos/o/r/actions/runs/6",
             r#"{"id":6,"html_url":"https://forge.test/o/r/run/6"}"#,
         ),
+        (
+            "/api/v1/repos/o/r/issue_templates",
+            r#"[{"name":"Form","file_name":".forgejo/issue_template/form.yaml"},{"name":"Text","file_name":".forgejo/issue_template/text.md"}]"#,
+        ),
     ]);
     let compare = ["pr", "create", "--web", "-B", "main", "-H", "x"];
-    let runs: [(&[&str], &[&str], &str); 5] = [
+    let form = ["issue", "create", "--web", "-T", "form"];
+    let runs: [(&[&str], &[&str], &str); 7] = [
+        (&form, &["-b", "text", "-l", "bug"], "--label, --body"),
+        (&form, &["-F", "Cargo.toml"], "--body-file"),
         (&compare, &["--title", "t", "-b", "b", "--draft"], "--title, --body, --draft"),
         (&["pr", "list", "--web"], &["-s", "merged", "-B", "main"], "--state merged, --base"),
         (&["issue", "create", "--web"], &["-l", "bug", "-a", "@me"], "--label, --assignee"),
@@ -2019,8 +2026,17 @@ fn web_names_the_flags_its_page_cannot_be_given() {
             .success();
         let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
         assert!(stderr.contains(&format!("cannot be given {named};")), "{argv:?}: {stderr}");
-        assert!(String::from_utf8_lossy(&out.get_output().stdout).starts_with("http"), "{argv:?}");
+        let stdout = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+        assert!(stdout.starts_with("http") && !stdout.contains("body="), "{argv:?}: {stdout}");
     }
+    // A template that is text is filled in like a blank issue.
+    cmd(tmp().path())
+        .args(["--host", &base, "-R", "o/r", "issue", "create", "--web", "-T", "text", "-b", "b"])
+        .env("FJO_TOKEN", "t")
+        .assert()
+        .success()
+        .stdout(contains("body=b"))
+        .stderr(contains("cannot be given").not());
 }
 
 /// Bug this prevents: a repository with a workflow said to have no workflow files, because the

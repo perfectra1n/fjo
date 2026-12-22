@@ -157,7 +157,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     }
 
     if a.web {
-        return open_new_issue(cx, &draft, template.as_ref()).await;
+        return open_new_issue(cx, a, &draft, template.as_ref()).await;
     }
 
     if draft.title.trim().is_empty() {
@@ -237,12 +237,25 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
 /// Open the page a new issue is written on, filled in as far as the page can be.
 async fn open_new_issue(
     cx: &Cx,
+    a: &CreateArgs,
     draft: &Draft,
     template: Option<&forgejo_model::IssueTemplate>,
 ) -> Result<()> {
+    // A YAML template is a form of its own fields, and the page has nowhere to put a body.
+    let form =
+        template.is_some_and(|t| t.file_name.ends_with(".yaml") || t.file_name.ends_with(".yml"));
+    let lost = form && !draft.body.is_empty();
+    let body_given = a.body.is_some() || a.body_file.is_some() || a.editor;
     support::left_behind(
         "new issue page",
-        &[("--label", !draft.labels.is_empty()), ("--assignee", !draft.assignees.is_empty())],
+        &[
+            ("--label", !draft.labels.is_empty()),
+            ("--assignee", !draft.assignees.is_empty()),
+            ("--body", lost && a.body.is_some()),
+            ("--body-file", lost && a.body_file.is_some()),
+            ("--editor", lost && a.editor),
+            ("the body from --recover", lost && !body_given),
+        ],
     );
     let milestone = match &draft.milestone {
         Some(title) => {
@@ -254,7 +267,7 @@ async fn open_new_issue(
     let prefill: Vec<(&str, &str)> = [
         ("template", template.map_or("", |t| t.file_name.as_str())),
         ("title", draft.title.as_str()),
-        ("body", draft.body.as_str()),
+        ("body", if form { "" } else { draft.body.as_str() }),
         ("milestone", milestone.as_deref().unwrap_or_default()),
     ]
     .into_iter()
