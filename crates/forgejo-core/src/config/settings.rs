@@ -144,16 +144,23 @@ impl InstanceSettings {
 /// `client_key` has its `client_cert`; `headers` is a table of strings a request can carry.
 /// Anything else is removed, with a warning naming the setting and the way back: set it again,
 /// set the certificate first, or nothing for a header that cannot be configured. The next save
-/// then leaves it out.
-pub(crate) fn repair(file: &mut toml::Table, warnings: &mut Vec<ErrorKind>) {
-    let Some(toml::Value::Array(hosts)) = file.get_mut("hosts") else { return };
-    for host in hosts.iter_mut().filter_map(toml::Value::as_table_mut) {
+/// then leaves it out. Returns what was removed, by the host's place in the file: `config unset`
+/// of one has something to remove.
+pub(crate) fn repair(
+    file: &mut toml::Table,
+    warnings: &mut Vec<ErrorKind>,
+) -> Vec<(usize, InstanceKey)> {
+    let mut dropped = Vec::new();
+    let Some(toml::Value::Array(hosts)) = file.get_mut("hosts") else { return dropped };
+    for (at, host) in hosts.iter_mut().enumerate() {
+        let Some(host) = host.as_table_mut() else { continue };
         let name = host.get("name").and_then(toml::Value::as_str).unwrap_or("?").to_owned();
         let again = |k: InstanceKey| WarningFix::SetAgain { key: k, host: name.clone() };
         // A name a hand edit put a password in is said masked.
         let shown = crate::http::redact::typed(&name);
         let mut drop = |table: &mut toml::Table, key: &str, k: InstanceKey, reason: &str, fix| {
             table.remove(key);
+            dropped.push((at, k));
             warnings.push(ErrorKind::Warning {
                 problem: format!(
                     "the {k} setting for {shown} in hosts.toml is ignored, and dropped on the \
@@ -232,6 +239,7 @@ pub(crate) fn repair(file: &mut toml::Table, warnings: &mut Vec<ErrorKind>) {
             }
         }
     }
+    dropped
 }
 
 /// Why a stored header cannot be sent, as [`repair`] says it and offers a way back.

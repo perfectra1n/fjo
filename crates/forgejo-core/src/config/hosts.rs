@@ -609,6 +609,9 @@ pub struct HostEntry {
     /// run only ([`Hosts::adopt_env_host`]).
     #[serde(skip)]
     pub origin: Origin,
+    /// Settings the file has that no request could use, left out when it was loaded.
+    #[serde(skip)]
+    dropped: Vec<InstanceKey>,
 }
 
 /// Where a [`HostEntry`] came from.
@@ -638,6 +641,7 @@ impl HostEntry {
             extra: toml::Table::new(),
             logins: Vec::new(),
             origin: Origin::File,
+            dropped: Vec::new(),
         })
     }
 
@@ -848,9 +852,14 @@ impl Hosts {
                 // as its text reads, which locates and masks what the error quotes.
                 let mut table: toml::Table =
                     toml::from_str(&text).map_err(|e| invalid_toml(path, &text, &e))?;
-                super::settings::repair(&mut table, &mut warnings);
+                let dropped = super::settings::repair(&mut table, &mut warnings);
                 match table.try_into::<HostsFile>() {
-                    Ok(file) => file,
+                    Ok(mut file) => {
+                        for (at, k) in dropped {
+                            file.hosts[at].dropped.push(k);
+                        }
+                        file
+                    }
                     Err(_) => {
                         return Err(match toml::from_str::<HostsFile>(&text) {
                             Err(e) => invalid_toml(path, &text, &e),
@@ -1363,9 +1372,13 @@ impl Hosts {
             return Err(Error::new(ErrorKind::UnknownHost { given: key.to_string(), known }));
         };
         let settings = &mut entry.settings;
+        let dropped = &mut entry.dropped;
         let mut removed = Vec::new();
         let mut take = |k: InstanceKey, had: bool| {
-            if had {
+            // One left out on load is in the file all the same.
+            let unread = dropped.contains(&k);
+            dropped.retain(|d| *d != k);
+            if had || unread {
                 removed.push(k);
             }
         };

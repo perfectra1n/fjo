@@ -859,6 +859,29 @@ fn a_hosts_tls_settings_are_not_taken_to_an_https_proxy() {
     assert!(met() > 0);
 }
 
+/// Bug this prevents: a setting a hand edit got wrong, which every command warned about, reported
+/// as "not set" by the `config unset` that was to remove it, and left in the file.
+#[test]
+fn a_setting_too_broken_to_use_can_be_unset() {
+    let dir = tmp();
+    let file = "[[hosts]]\nname = \"h.example\"\nurl = \"https://h.example\"\n\
+                client_key = \"/k.pem\"\nca_file = \"rel.pem\"\nssh_host = \"a b\"\n";
+    let unset = |key: &str| {
+        let out =
+            cmd(dir.path()).args(["config", "unset", key, "--host", "h.example"]).output().unwrap();
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    for key in ["ca_file", "ssh_host", "client_key", "client_cert"] {
+        std::fs::write(dir.path().join("hosts.toml"), file).unwrap();
+        let said = unset(key);
+        // `client_cert` takes its key with it, unusable or not.
+        let gone = if key == "client_cert" { "client_key" } else { key };
+        assert!(said.contains("fjo config unset ca_file --host h.example"), "the way out: {said}");
+        assert!(!hosts_toml(dir.path()).contains(gone), "{key}");
+        assert_eq!(unset(key), "", "nothing left to warn about");
+    }
+}
+
 /// Bug this prevents: a flag that means nothing alone ignored, or `--scope`, the spelling `user
 /// token create` has, refused or dropping what `--scopes` named.
 #[test]

@@ -2532,10 +2532,19 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .and_literal(path.display().to_string()),
             )
         }
-        Warning { fix: WarningFix::SetAgain { key, host }, .. } => a.todo(
-            Line::text("set it again, if you want it: ")
-                .and_cmd(command(&format!("config set {key} VALUE"), Some(host), None)),
-        ),
+        Warning { fix: WarningFix::SetAgain { key, host }, .. } => {
+            let set = Line::text("set it again, if you want it: ")
+                .and_cmd(command(&format!("config set {key} VALUE"), Some(host), None));
+            match key {
+                // `unset headers` would take the working ones too.
+                InstanceKey::Headers => a.todo(set),
+                _ => a.todo(set).todo(Line::text("or remove it: ").and_cmd(command(
+                    &format!("config unset {key}"),
+                    Some(host),
+                    None,
+                ))),
+            }
+        }
         Warning { fix: WarningFix::SetCertFirst { host }, .. } => a
             .todo(Line::text("set the certificate first, then its key, if you want them:"))
             .todo(Line::step(1, command("config set client_cert FILE", Some(host), None)))
