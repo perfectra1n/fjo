@@ -2,17 +2,13 @@
 
 use super::{Case, checkout, no_checkout};
 
-/// Run 6442 of `o/r`: finished, failed, and so eligible for every kind of rerun.
 /// The one workflow file `workflow enable` and `disable` look up before switching it.
-const WORKFLOWS: &[(&str, &str)] = &[
-    (
-        "/api/v1/repos/o/r/contents/.forgejo/workflows",
-        r#"[{"name":"ci.yml","path":".forgejo/workflows/ci.yml","type":"file"}]"#,
-    ),
-    ("/api/v1/repos/o/r/contents/.gitea/workflows", "[]"),
-    ("/api/v1/repos/o/r/contents/.github/workflows", "[]"),
-];
+const WORKFLOWS: &[(&str, &str)] = &[(
+    "/api/v1/repos/o/r/contents/.forgejo/workflows",
+    r#"[{"name":"ci.yml","path":".forgejo/workflows/ci.yml","type":"file"}]"#,
+)];
 
+/// Run 6442 of `o/r`: finished, failed, and so eligible for every kind of rerun.
 const RUN: &str = r#"{"id":6442,"index_in_repo":12,"workflow_id":"ci.yml","status":"failure","event":"push","commit_sha":"f36d1a7c0ffee0000000000000000000000000aa"}"#;
 
 /// The jobs of run 6442: two that failed, one that was cancelled for needing the first, and one

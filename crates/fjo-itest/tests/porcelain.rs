@@ -424,21 +424,17 @@ fn notification_mark_read_marks_every_thread_it_listed() {
     assert_eq!(unread("read").len(), THREADS, "every listed thread should now be read");
 }
 
-/// `workflow list` now reads the three workflow directories at once and then reads each file it
-/// found six at a time. Two things can go wrong under that, and neither is reachable with a
-/// `FakeTransport`:
+/// `workflow list` shows what Forgejo runs: the files of the first workflow directory that
+/// exists, those in directories below it included, and none from the other two. Two things can go
+/// wrong that no `FakeTransport` shows:
 ///
-/// * `try_join!` over the directories would let the first 404 — and two of the three *are*
-///   normally 404s — cancel the directory that actually exists.
-/// * `buffer_unordered` instead of `buffered` would pair each row with whichever file's body
-///   came back first, producing a table where every path is right and every other column
-///   belongs to a different workflow. Against a real server the responses genuinely race, so
-///   this is the run where that shows.
+/// * the walk itself, over what the contents route really answers for a directory in it;
+/// * the files are read six at a time and the answers genuinely race, so a table built in the
+///   order they arrive would pair each row with another file's columns.
 ///
-/// Hence eight files, spread across all three directories and with a distinct `name:` in each:
-/// more files than the concurrency bound, and a body that can be traced back to its path.
+/// Hence more files than the concurrency bound, each with a `name:` that can be traced back.
 #[test]
-fn workflow_list_reads_all_three_directories_and_keeps_bodies_with_their_paths() {
+fn workflow_list_reads_what_forgejo_runs_and_keeps_bodies_with_their_paths() {
     let inst = instance_or_skip!();
     cover!(porcelain: ["workflow list"], hits: ["repoGetContents", "repoGetRawFile"]);
     let repo = TestRepo::create_initialized(inst, "workflow-dirs");
@@ -447,13 +443,15 @@ fn workflow_list_reads_all_three_directories_and_keeps_bodies_with_their_paths()
     // `.yml` and `.yaml`.
     let files = [
         (".github/workflows/f.yml", "FFF"),
-        (".forgejo/workflows/b.yml", "BBB"),
+        (".forgejo/workflows/nightly/b.yml", "BBB"),
         (".gitea/workflows/d.yml", "DDD"),
-        (".github/workflows/h.yml", "HHH"),
+        (".forgejo/workflows/h.yml", "HHH"),
         (".forgejo/workflows/a.yml", "AAA"),
-        (".gitea/workflows/e.yml", "EEE"),
-        (".github/workflows/g.yml", "GGG"),
+        (".forgejo/workflows/nightly/a.yml", "EEE"),
+        (".forgejo/workflows/g.yml", "GGG"),
         (".forgejo/workflows/c.yaml", "CCC"),
+        (".forgejo/workflows/d.yml", "III"),
+        (".forgejo/workflows/e.yml", "JJJ"),
     ];
     for (path, name) in files {
         let body = forgejo_core::http::base64::encode(format!(
@@ -470,35 +468,26 @@ fn workflow_list_reads_all_three_directories_and_keeps_bodies_with_their_paths()
     let run = inst.fjo(["workflow", "list", "-R", &repo.slug(), "--json", "path,workflow_name"]);
     run.assert_ok("fjo workflow list");
     let rows = run.json();
+    let field = |r: &serde_json::Value, key: &str| r[key].as_str().unwrap_or_default().to_owned();
     let got: Vec<(String, String)> = rows
         .as_array()
         .expect("an array of workflows")
         .iter()
-        .map(|r| {
-            (
-                r["path"].as_str().unwrap_or_default().to_owned(),
-                r["workflow_name"].as_str().unwrap_or_default().to_owned(),
-            )
-        })
+        .map(|r| (field(r, "path"), field(r, "workflow_name")))
         .collect();
 
-    // Path order, which is what `discover` sorts by, with each file's own `name:` beside it.
-    let mut want: Vec<(String, String)> =
-        files.iter().map(|(p, n)| ((*p).to_owned(), (*n).to_owned())).collect();
+    // Path order, with each file's own `name:` beside it.
+    let mut want: Vec<(String, String)> = files
+        .iter()
+        .filter(|(p, _)| p.starts_with(".forgejo/"))
+        .map(|(p, n)| ((*p).to_owned(), (*n).to_owned()))
+        .collect();
     want.sort();
-
-    assert_eq!(
-        got, want,
-        "every workflow file must appear exactly once, in path order, carrying its own \
-         `name:`. A mismatched pairing here means the concurrent reads were collected out of \
-         order; a missing directory means one arm was cancelled by another's 404."
-    );
+    assert_eq!(got, want, "every file Forgejo runs, once, in path order, with its own `name:`");
 }
 
-/// The normal repository has **one** of the three workflow directories, so two of `discover`'s
-/// three concurrent listings answer 404 — and those 404s are the expected case, not a failure.
-/// `try_join!` there would cancel the directory that exists the moment a missing one answered,
-/// reporting "no workflows" (or an error) for a repository whose Actions work.
+/// The normal repository has **one** of the three workflow directories, and those before it answer
+/// 404: the expected case, not a failure, and not the end of the search.
 ///
 /// Written as its own repository rather than folded into the test above precisely because that
 /// one has files in all three directories and so never produces the 404 this depends on.

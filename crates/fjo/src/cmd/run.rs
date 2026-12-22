@@ -385,7 +385,7 @@ async fn fetch_runs(
     };
     q.r#ref = args.git_ref.clone();
     q.head_sha = args.commit.clone();
-    q.workflow_id = args.workflow.clone();
+    q.workflow_id = args.workflow.as_deref().map(|w| super::workflow::workflow_id(w).to_owned());
     window
         .pages(api.client(), async |page, limit| {
             let q = query::ListActionRunsQuery { page: Some(page), limit, ..q.clone() };

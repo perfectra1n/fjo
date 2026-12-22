@@ -255,7 +255,7 @@ pub(crate) fn select<'a>(
     };
     if let Some(w) = workflow {
         // `.forgejo/workflows/ci.yml` and `ci.yml` both mean the file Forgejo reports as `ci.yml`.
-        let want = w.rsplit('/').next().unwrap_or(w);
+        let want = crate::cmd::workflow::workflow_id(w);
         picked.retain(|r| r.workflow_id == want);
     }
     picked

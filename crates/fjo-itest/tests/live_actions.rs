@@ -381,6 +381,65 @@ fn a_disabled_workflow_starts_no_run_until_it_is_enabled_again() {
 
     let typo = signed_in(&["workflow", "disable", "cii.yml", "-R", &slug]);
     typo.assert_code(NOT_FOUND, "fjo workflow disable of a file that does not exist");
+
+    // Under its old name the API still answers, and the page redirects without doing anything.
+    let (code, body) = repo.api("PATCH", "", Some(r#"{"name":"wf-toggle-moved"}"#));
+    assert_eq!(code, 200, "renaming the repository: {body}");
+    let moved = signed_in(&["workflow", "disable", "ci.yml", "-R", &slug]);
+    moved.assert_code(1, "fjo workflow disable in a repository that was renamed");
+    moved.assert_says(&format!("{slug} has moved to {}/wf-toggle-moved", repo.owner));
+}
+
+/// Bug this prevents: starting, or listing the runs of, another workflow than the one named.
+///
+/// Forgejo reads the first workflow directory that exists and the directories below it, and knows
+/// a file by its path in there, slash and all. Only the server can say that the id `fjo` makes of
+/// a path is the one it runs the file under.
+#[test]
+fn a_workflow_in_a_directory_below_is_dispatched_by_its_path() {
+    let inst = instance_or_skip!();
+    let repo = TestRepo::create_initialized(inst, "wf-nested");
+    if !actions_or_skip(inst, &repo, "workflow run on a nested workflow") {
+        return;
+    }
+    cover!(
+        porcelain: ["workflow run", "run list"],
+        hits: ["repoGetContents", "DispatchWorkflow", "ListActionRuns"],
+    );
+    let slug = repo.slug();
+    let text = "on: workflow_dispatch\njobs:\n  t:\n    runs-on: no-such-runner\n    steps:\n      - run: 'true'\n";
+    let body = forgejo_core::http::base64::encode(text);
+    for path in [
+        ".forgejo/workflows/ci.yml",
+        ".forgejo/workflows/nightly/ci.yml",
+        ".github/workflows/ci.yml",
+    ] {
+        let (code, reply) = repo.api(
+            "POST",
+            &format!("contents/{path}"),
+            Some(&format!(r#"{{"content":"{body}","message":"add {path}"}}"#)),
+        );
+        assert!((200..300).contains(&code), "could not add {path}: HTTP {code}: {reply}");
+    }
+    let runs_of = |workflow: &str| {
+        let json = ["--json", "workflow_id"];
+        let run = inst.fjo(["run", "list", "--workflow", workflow, "-R", &slug, json[0], json[1]]);
+        run.assert_ok("fjo run list --workflow");
+        run.json().as_array().expect("an array of runs").clone()
+    };
+    for given in ["nightly/ci.yml", ".forgejo/workflows/nightly/ci.yml"] {
+        inst.fjo(["workflow", "run", given, "--ref", "main", "-R", &slug])
+            .assert_ok("fjo workflow run on a file in a directory below");
+        assert!(!runs_of(given).is_empty(), "no run of {given}");
+    }
+    let runs = runs_of("nightly/ci.yml");
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert!(runs.iter().all(|r| r["workflow_id"] == "nightly/ci.yml"), "{runs:?}");
+
+    // Forgejo never runs this one, and the `ci.yml` it does run is not what was asked for.
+    inst.fjo(["workflow", "run", ".github/workflows/ci.yml", "--ref", "main", "-R", &slug])
+        .assert_code(NOT_FOUND, "fjo workflow run on a file Forgejo does not read");
+    assert!(runs_of("ci.yml").is_empty(), "another ci.yml was started");
 }
 
 // ------------------------------------------------------------------------ needs the Actions unit
