@@ -15,7 +15,9 @@
 //!    does not: either can be about the one object a target named. When it stops, what was
 //!    done is printed, the failures before it and the targets not tried are said on stderr, and
 //!    that error is the command's answer, under its own exit code.
-//!    A write that a dry run withheld counts as done: it is what the preview asked for.
+//!    A write that a dry run withheld is no failure: the preview goes on to the next target. It
+//!    does end that target's own steps, so the first one is the command's answer when nothing
+//!    failed, and the report says that later steps are not shown.
 //! 4. **Print one document**: under `--json`, `--jq`, `--template` or `--csv`, what each target
 //!    printed is printed once the last is done, as **one array**, in order, through the same
 //!    pipeline (`--jq '.[].number'` sees the array). A script reads one JSON document, as it does
@@ -184,17 +186,19 @@ impl<T> Plan<T> {
         }
         let holding = held::hold();
         let mut failed: Vec<(String, StepFailure)> = Vec::new();
-        let mut withheld = false;
+        let mut withheld: Option<Error> = None;
         while let Some(Target { label, value }) = targets.next() {
             match act(value).await {
                 Ok(()) => {}
                 // What the preview asked for; the dry-run report lists it.
-                Err(e) if forgejo_core::dry_run::withheld(&e) => withheld = true,
+                Err(e) if forgejo_core::dry_run::withheld(&e) => {
+                    withheld.get_or_insert(e);
+                }
                 // Every target after it would meet it too: what was done is printed, what failed
                 // before it (listed nowhere else now) and what was not tried are said, and it is
                 // the command's answer.
                 Err(e) if e.stops_a_batch() => {
-                    settle(holding, withheld, report);
+                    settle(holding, withheld.is_some(), report);
                     let rest: Vec<String> = targets.map(|t| t.label).collect();
                     say_stopped(report, &failed, &rest, &label);
                     return Err(e);
@@ -204,9 +208,10 @@ impl<T> Plan<T> {
             }
         }
         if failed.is_empty() {
-            settle_or_fail(holding, withheld)
+            settle_or_fail(holding, withheld.is_some())?;
+            withheld.map_or(Ok(()), Err)
         } else {
-            settle(holding, withheld, report);
+            settle(holding, withheld.is_some(), report);
             let phase = TargetsPhase::Act;
             Err(Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry: None }))
         }
@@ -549,11 +554,12 @@ mod tests {
         assert_eq!(buf.text(), "");
     }
 
-    /// Bug this prevents: a dry run of several targets failing at the first withheld write, or
+    /// Bug this prevents: a dry run of several targets ending at the first withheld write, or
     /// reporting it as a failure. A withheld write is what the preview asked for, so every target
-    /// is previewed and the command succeeds.
+    /// is previewed. It is still what each target stopped at: answered as done, the report said
+    /// `"stopped_at_write": false` though a target's second write is never shown.
     #[tokio::test]
-    async fn a_withheld_write_counts_as_done() {
+    async fn a_withheld_write_ends_its_target_and_not_the_batch() {
         let fake = forge(None, None);
         let log = DryRunLog::new();
         let api = Api::new(
@@ -568,7 +574,7 @@ mod tests {
             testing::buffered(&GlobalOpts::default(), FieldTable::REPORTS, &testing::term());
         let (result, lines) = delete(&api, &numbers(&[1, 2, 3]), &mut emit).await;
 
-        result.unwrap();
+        assert!(forgejo_core::dry_run::withheld(&result.unwrap_err()));
         assert!(lines.is_empty());
         assert_eq!(buf.text(), "", "nothing was deleted, so nothing says it was");
         assert!(deletes(&fake).is_empty(), "a dry run sends no write");
@@ -781,15 +787,16 @@ mod tests {
         let plan = Plan::resolve(&numbers(&[1, 2, 3]), async |n: &IssueIndex| Ok(*n), |n| *n)
             .await
             .unwrap();
-        plan.run(async |n| {
-            // Issue 1 is already as asked: nothing to write, and its document printed.
-            if n.get() != 1 {
-                api.issue().delete("o", "r", n.get()).await?;
-            }
-            emit.one_text(&serde_json::json!({ "number": n.get() }), |_| String::new())
-        })
-        .await
-        .unwrap();
+        let result = plan
+            .run(async |n| {
+                // Issue 1 is already as asked: nothing to write, and its document printed.
+                if n.get() != 1 {
+                    api.issue().delete("o", "r", n.get()).await?;
+                }
+                emit.one_text(&serde_json::json!({ "number": n.get() }), |_| String::new())
+            })
+            .await;
+        assert!(forgejo_core::dry_run::withheld(&result.unwrap_err()));
         assert_eq!(buf.text(), "", "the dry-run report is the output");
         assert_eq!(log.entries().len(), 2);
     }
