@@ -15,7 +15,7 @@
 //! | nothing | here | the current branch's, as the server has it (detached: local `HEAD`) |
 //! | `42`, `#42`, a pull request URL | pull request | its `head.sha` |
 //! | 7–64 hex characters with a letter in them | commit | that commit, expanded if short |
-//! | anything else | branch | its open pull request's head, else the branch's tip |
+//! | anything else | branch | its open pull request's head, else the branch's tip, else the open pull request of a fork's branch |
 //!
 //! A branch prefers its **open pull request** because that is what CI ran against: a branch with
 //! a pull request has `pull_request` runs keyed on the pull request's head, which is the same
@@ -223,16 +223,17 @@ fn from_pr(slug: RepoSlug, pr: &PullRequest, selector: Option<String>) -> Result
     Ok(Found { slug, sha, label, selector })
 }
 
-/// A branch: its open pull request's head when it has one, else its tip.
+/// A branch: its open pull request's head when it has one, else its tip. One this repository
+/// does not have is a fork's, and is its open pull request's here.
 async fn resolve_branch(
     api: &Api,
     slug: &RepoSlug,
     branch: &str,
     selector: Option<String>,
 ) -> Result<Found> {
-    // A fork's pull request is never "the branch's pull request": a fork opening one from its own
-    // `main` has a head labelled `main` too, and matching on the name alone made `fjo ci main`
-    // report the fork's commit as the base repository's `main`.
+    // A fork's pull request is never the pull request of a branch that is here: a fork opening
+    // one from its own `main` has a head labelled `main` too, and matching on the name alone made
+    // `fjo ci main` report the fork's commit as the base repository's `main`.
     let how = PrForBranch { states: StateFilter::Open, base_repo_only: true, scan: OPEN_PR_SCAN };
     if let Some(pr) = support::resolve::pr_for_branch(api, slug, branch, how).await? {
         return from_pr(slug.clone(), &pr, selector);
@@ -240,7 +241,13 @@ async fn resolve_branch(
     let found = match api.repo().get_branch(&slug.owner, &slug.name, branch).await {
         Ok(b) => b,
         Err(e) if e.answered_not_found() => {
-            return Err(support::not_found(forgejo_core::error::Resource::Branch, branch, slug));
+            let how = PrForBranch { base_repo_only: false, ..how };
+            return match support::resolve::pr_for_branch(api, slug, branch, how).await? {
+                Some(pr) => from_pr(slug.clone(), &pr, selector),
+                None => {
+                    Err(support::not_found(forgejo_core::error::Resource::Branch, branch, slug))
+                }
+            };
         }
         Err(e) => return Err(e),
     };
@@ -650,6 +657,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((r.sha.as_str(), r.label.as_str()), (SHA, "branch main"));
+    }
+
+    /// Bug this prevents: `fjo ci feat`, and `fjo ci` on `feat`, answering "not found" for a branch
+    /// that is in a fork, whose pull request runs CI here.
+    #[tokio::test]
+    async fn a_branch_only_a_fork_has_is_its_pull_requests() {
+        let list = format!("[{}]", pr_json_from(9, "feat", OTHER, 2));
+        let fake = Arc::new(on(
+            on_fn(
+                with_settings(testing::transport()),
+                "GET",
+                "/api/v1/repos/o/r/pulls",
+                move |c| paged(c, &list),
+            ),
+            "GET",
+            "/api/v1/repos/o/r/branches/feat",
+            Canned::json(404, r#"{"message":"branch does not exist"}"#),
+        ));
+        let api = testing::api(fake);
+        let r = resolve_branch(&api, &slug(), "feat", Some("feat".into())).await.unwrap();
+        assert_eq!(r.sha.as_str(), OTHER);
+        assert!(r.label.starts_with("PR #9 "), "{}", r.label);
     }
 
     #[tokio::test]
