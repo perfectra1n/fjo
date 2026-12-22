@@ -57,6 +57,7 @@ impl Error {
         let unsent = ctx.unsent || self.ctx.unsent;
         let logging_in = ctx.logging_in || self.ctx.logging_in;
         let says_arrival = ctx.says_arrival || self.ctx.says_arrival;
+        let advises = ctx.advises || self.ctx.advises;
         let retry_after = ctx.retry_after.or(self.ctx.retry_after);
         self.ctx = Box::new(RequestCtx {
             hint,
@@ -66,6 +67,7 @@ impl Error {
             unsent,
             logging_in,
             says_arrival,
+            advises,
             retry_after,
             ..ctx
         });
@@ -156,6 +158,13 @@ impl Error {
     pub fn having_said_arrival(mut self) -> Self {
         self.ctx.says_arrival = true;
         self
+    }
+
+    /// [`Error::with_hint`] for a thing that is not there where the command knows why: `hint` says
+    /// it, and stands in for the general advice to check the name against a list.
+    pub fn with_advice(mut self, hint: impl Into<String>) -> Self {
+        self.ctx.advises = true;
+        self.with_hint(hint)
     }
 
     /// Record the saved name of the instance the command ran against, unless one is already
@@ -349,6 +358,7 @@ impl std::error::Error for Error {
             | GitFailed { .. }
             | AgitRefused { .. }
             | UpdateAvailable { .. }
+            | AnsweredNo
             | Upgrade(_)
             | TargetsFailed { .. }
             | PartlyDone { .. }
@@ -611,6 +621,8 @@ pub struct RequestCtx {
     /// Whether the hint says that the write may have been carried out and how to find out, from
     /// [`Error::with_arrival`], so that it is not said again in general words.
     pub says_arrival: bool,
+    /// Whether the hint is all the advice there is to give, from [`Error::with_advice`].
+    pub advises: bool,
     /// How long the server asked to be left alone (`Retry-After`), on any status. Read by
     /// [`Error::retry_after`].
     pub retry_after: Option<Duration>,
@@ -1836,6 +1848,10 @@ pub enum ErrorKind {
         current: String,
         latest: String,
     },
+    /// The answer to a question a command was asked (`fjo user star --check`) is no. The command
+    /// has said so on stdout, so nothing is reported; an error, as [`ErrorKind::UpdateAvailable`]
+    /// is, so that the exit code comes from [`ErrorKind::exit_code`].
+    AnsweredNo,
     /// `fjo upgrade` could not, or would not, replace the running binary.
     Upgrade(UpgradeProblem),
     Io(std::io::Error),
@@ -2062,6 +2078,7 @@ impl ErrorKind {
             | CiFailed { .. }
             | DoctorFailed { .. }
             | GitFailed { .. }
+            | AnsweredNo
             | AgitRefused { .. } => 1,
             // Some of several targets failed: the exit class they share, so a script that
             // branches on one target's code reads the same code for several, or 1 when they
@@ -2266,6 +2283,7 @@ impl ErrorKind {
             | GitFailed { .. }
             | AgitRefused { .. }
             | UpdateAvailable { .. }
+            | AnsweredNo
             | Upgrade(_)
             | TargetsFailed { .. }
             | PartlyDone { .. }

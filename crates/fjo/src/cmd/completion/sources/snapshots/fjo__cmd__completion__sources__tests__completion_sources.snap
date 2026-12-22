@@ -26,11 +26,13 @@ repo edit                          repo                   Repo Type
 repo edit                          default_branch         Branch Under
 repo archive                       repo                   Repo Type
 repo unarchive                     repo                   Repo Type
+repo convert                       repo                   Repo Type
 repo sync                          destination            Repo Type
 repo sync                          branch                 Branch Id
 repo sync                          source                 Repo Under
 repo set-default                   repo                   Repo Type
 repo activity                      repo                   Repo Type
+repo flag remove                   flags                  Listed(/flags) Under
 repo license view                  key                    Listed(/licenses) Under
 repo gitignore view                name                   Listed(/gitignore/templates) Under
 repo label-set view                name                   Listed(/label/templates) Under
@@ -110,6 +112,7 @@ issue create                       refers_to              Branch Under
 issue create                       blocked_by             Issue Id
 issue create                       blocks                 Issue Id
 issue create                       project                Project Id
+issue create                       template               Listed(/issue_templates) Under
 issue list                         assignee               User Type
 issue list                         author                 User Type
 issue list                         mention                User Type
@@ -134,6 +137,7 @@ issue edit                         project                Project Id
 issue delete                       numbers                Issue Under
 issue pin                          number                 Issue Under
 issue unpin                        number                 Issue Under
+issue template view                name                   Listed(/issue_templates) Under
 issue timeline                     number                 Issue Under
 issue lock                         numbers                Issue Under
 issue unlock                       numbers                Issue Under
@@ -229,6 +233,9 @@ commit view                        rev                    Revision Type
 commit diff                        rev                    Revision Type
 commit compare                     refs                   Revision Id
 commit status                      rev                    Revision Type
+commit note view                   rev                    Revision Type
+commit note set                    rev                    Revision Type
+commit note remove                 rev                    Revision Type
 run list                           workflow               Workflow Id
 run list                           branch                 Branch Id
 run list                           git_ref                Revision Id
@@ -337,6 +344,7 @@ user unstar                        repo                   Repo Type
 user stars                         user                   User Type
 user watch                         repo                   Repo Type
 user unwatch                       repo                   Repo Type
+user watches                       user                   User Type
 notification view                  id                     Listed(/notifications) Under
 notification read                  ids                    Listed(/notifications) Under
 notification unread                ids                    Listed(/notifications) Under

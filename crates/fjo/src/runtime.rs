@@ -2171,7 +2171,7 @@ pub mod testing {
             client,
             term: TERM.with(|t| *t.borrow()).unwrap_or_else(Term::piped),
             git: guarded(checkout_git(crate::session::checkout_path(None).as_ref()), None),
-            debug: false,
+            debug: globals.debug,
             connection: Connection::default(),
             trusted: TrustedRoots::default(),
             git_prompts: false,

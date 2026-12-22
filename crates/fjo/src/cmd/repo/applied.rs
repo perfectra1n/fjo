@@ -13,7 +13,7 @@ use forgejo_core::error::render::Command;
 use forgejo_core::types::RepoSlug;
 use forgejo_model::{EditRepoOption, Repository};
 
-use crate::args::MergeStyleUnit;
+use crate::args::{MergeStyleUnit, MirrorInterval};
 use crate::cmd::support::steps::{Steps, Undone};
 use crate::cmd::support::{command, not_made};
 
@@ -108,6 +108,8 @@ fn compare(
         (&asked.description, &now.description, "description"),
         (&asked.website, &now.website, "website"),
         (&asked.default_merge_style, &now.default_merge_style, "default merge style"),
+        (&asked.default_update_style, &now.default_update_style, "default update style"),
+        (&asked.wiki_branch, &now.wiki_branch, "branch of the wiki"),
     ] {
         if let Some(asked) = asked {
             look(asked == now, &|| Ignored {
@@ -129,6 +131,7 @@ fn compare(
         (asked.has_actions, now.has_actions, "Forgejo Actions"),
         (asked.has_releases, now.has_releases, "releases"),
         (asked.has_projects, now.has_projects, "project boards"),
+        (asked.has_packages, now.has_packages, "packages"),
     ] {
         let word = |on| if on { "on" } else { "off" };
         if let Some(asked) = asked {
@@ -150,6 +153,9 @@ fn compare(
             why: format!("it is still {}", words(!delete).1),
         });
     }
+    for held in held_in_a_unit(asked, now) {
+        look(held.is_so, &|| Ignored { doing: held.doing.clone(), why: held.why.clone() });
+    }
     for style in MergeStyleUnit::ALL {
         if let (Some(asked), Some(now)) = (style.asked_in(asked), style.allowed_in(now)) {
             let word = |allowed| if allowed { "allow" } else { "disallow" };
@@ -162,11 +168,124 @@ fn compare(
     (out, kept)
 }
 
+/// A setting that a unit of the repository, or its mirror, holds.
+struct Held {
+    is_so: bool,
+    /// `let everyone edit the wiki`.
+    doing: String,
+    why: String,
+}
+
+/// The settings of [`super::settings`] in `asked`, each against `now`.
+fn held_in_a_unit(asked: &EditRepoOption, now: &Repository) -> Vec<Held> {
+    let mut held = Vec::new();
+    let tracker = asked.internal_tracker.clone().unwrap_or_default();
+    let has = now.internal_tracker.clone().unwrap_or_default();
+    for (asked, now, on, off) in [
+        (
+            asked.allow_rebase_update,
+            Some(now.allow_rebase_update),
+            "allow an update by rebase",
+            "forbid an update by rebase",
+        ),
+        (
+            asked.default_allow_maintainer_edit,
+            Some(now.default_allow_maintainer_edit),
+            "let maintainers edit by default",
+            "keep maintainers from editing by default",
+        ),
+        (
+            asked.ignore_whitespace_conflicts,
+            Some(now.ignore_whitespace_conflicts),
+            "ignore whitespace conflicts",
+            "count whitespace conflicts",
+        ),
+        (
+            asked.globally_editable_wiki,
+            Some(now.globally_editable_wiki),
+            "let everyone edit the wiki",
+            "keep the wiki to those with write access",
+        ),
+        (
+            tracker.enable_time_tracker,
+            has.enable_time_tracker,
+            "track time on issues",
+            "stop tracking time on issues",
+        ),
+        (
+            tracker.allow_only_contributors_to_track_time,
+            has.allow_only_contributors_to_track_time,
+            "let only contributors track time",
+            "let everyone track time",
+        ),
+        (
+            tracker.enable_issue_dependencies,
+            has.enable_issue_dependencies,
+            "turn dependencies on",
+            "turn dependencies off",
+        ),
+    ] {
+        if let Some(asked) = asked {
+            held.push(Held {
+                is_so: now == Some(asked),
+                doing: if asked { on } else { off }.to_owned(),
+                why: "Forgejo left it as it was".to_owned(),
+            });
+        }
+    }
+    held.extend(outside(asked, now));
+    if let Some(every) = &asked.mirror_interval {
+        let same = |a: &str, b: &str| {
+            let read = |s: &str| s.parse::<MirrorInterval>().ok();
+            read(a).is_some() && read(a) == read(b)
+        };
+        held.push(Held {
+            is_so: same(every, &now.mirror_interval),
+            doing: "set how often the mirror fetches".to_owned(),
+            why: format!("it is {:?}", now.mirror_interval),
+        });
+    }
+    held
+}
+
+/// The external tracker and wiki in `asked`, of a tracker only the parts it names.
+fn outside(asked: &EditRepoOption, now: &Repository) -> Vec<Held> {
+    let mut held = Vec::new();
+    let mut look = |what: &str, is_so: bool, there: bool| {
+        held.push(Held {
+            is_so,
+            doing: format!("set the external {what}"),
+            why: match there {
+                true => "Forgejo has another one".to_owned(),
+                false => "there is none: this instance may have it switched off ([repository] \
+                          DISABLED_REPO_UNITS)"
+                    .to_owned(),
+            },
+        });
+    };
+    if let Some(asked) = &asked.external_tracker {
+        let has = now.external_tracker.clone().unwrap_or_default();
+        let same = |asked: &Option<String>, has: &Option<String>| {
+            asked.is_none() || asked.as_deref() == Some(has.as_deref().unwrap_or_default())
+        };
+        let all = same(&asked.external_tracker_url, &has.external_tracker_url)
+            && same(&asked.external_tracker_format, &has.external_tracker_format)
+            && same(&asked.external_tracker_style, &has.external_tracker_style)
+            && same(&asked.external_tracker_regexp_pattern, &has.external_tracker_regexp_pattern);
+        look("tracker", all && now.external_tracker.is_some(), now.external_tracker.is_some());
+    }
+    if asked.external_wiki.is_some() {
+        look("wiki", asked.external_wiki == now.external_wiki, now.external_wiki.is_some());
+    }
+    held
+}
+
 /// The settings in `asked` that Forgejo takes and never answers with, for a note.
 pub(super) fn unconfirmed(asked: &EditRepoOption) -> Option<String> {
     let unseen: Vec<&str> = [
         (asked.allow_manual_merge.is_some(), "whether manually-merged is allowed"),
         (asked.autodetect_manual_merge.is_some(), "whether manual merges are detected"),
+        (asked.enable_prune.is_some(), "whether the mirror prunes"),
     ]
     .into_iter()
     .filter_map(|(given, what)| given.then_some(what))
@@ -361,8 +480,14 @@ mod tests {
         let mut checked = 0;
         for arg in cmd.get_arguments().filter(|a| !a.is_positional()) {
             let flag = format!("--{}", arg.get_long().unwrap());
+            // No setting: the answer to a question.
+            if flag == "--yes" {
+                continue;
+            }
             let values: Vec<String> = if !arg.get_action().takes_values() {
                 vec![String::new()]
+            } else if flag == "--mirror-interval" {
+                vec!["8h".to_owned()]
             } else if arg.get_possible_values().is_empty() {
                 vec!["x".to_owned()]
             } else {
@@ -380,7 +505,13 @@ mod tests {
                     "has_projects": true, "default_delete_branch_after_merge": true,
                     "allow_merge_commits": true, "allow_rebase": true,
                     "allow_rebase_explicit": true, "allow_squash_merge": true,
-                    "allow_fast_forward_only_merge": true,
+                    "allow_fast_forward_only_merge": true, "has_packages": true,
+                    "allow_rebase_update": true, "default_allow_maintainer_edit": true,
+                    "ignore_whitespace_conflicts": true, "globally_editable_wiki": true,
+                    "internal_tracker": {
+                        "enable_time_tracker": true, "enable_issue_dependencies": true,
+                        "allow_only_contributors_to_track_time": true,
+                    },
                 }))
                 .unwrap();
                 let seen = compare(&body, None, &off).0.len() + compare(&body, None, &on).0.len();

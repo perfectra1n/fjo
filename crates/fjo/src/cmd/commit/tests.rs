@@ -785,3 +785,86 @@ fn a_short_sha_is_not_expanded_by_another_repositorys_checkout() {
     let pull = format!("GET /api/v1/repos/o/r/commits/{SHA}/pull");
     assert_eq!(t::requests(&fake).last(), Some(&pull), "{:?}", t::requests(&fake));
 }
+
+const NOTE: &str = r#"{"message":"slow on arm\n","commit":{"sha":"0123456789abcdef0123456789abcdef01234567","author":{"login":"bob"}}}"#;
+
+/// A server where the commit `SHA` has the note `NOTE`, or none, and which takes a new one.
+fn noted(note: Option<&str>) -> Arc<FakeTransport> {
+    let at = format!("/api/v1/repos/o/r/git/notes/{SHA}");
+    let none = Canned::json(404, r#"{"message":"object does not exist [id: refs/notes]"}"#);
+    let get = note.map_or(none, |note| Canned::json(200, note));
+    let fake = t::on(server(&green()), "GET", &at, get);
+    let fake = t::on(fake, "POST", &at, Canned::json(200, NOTE));
+    Arc::new(t::on(fake, "DELETE", &at, t::empty()))
+}
+
+#[test]
+fn a_note_is_shown_as_text_and_as_a_document() {
+    insta::assert_snapshot!(t::output_report(
+        &[
+            &["commit", "note", "view", "f36d1a7"],
+            &["commit", "note", "view", "f36d1a7", "--json", "message"],
+            &["commit", "note", "view", "f36d1a7", "--jq", ".commit.author.login"],
+            &["commit", "note", "set", "f36d1a7", "-m", "slow on arm"],
+            &["commit", "note", "set", "f36d1a7", "-m", "slow on arm", "--jq", ".message"],
+            &["commit", "note", "remove", "f36d1a7", "--yes"],
+        ],
+        &noted(Some(NOTE)),
+        t::checkout,
+    ));
+}
+
+/// Bug this prevents: "repository or resource not found", with advice to check the token, for a
+/// commit nobody wrote a note on. A commit that is not there is still that.
+#[test]
+fn a_commit_without_a_note_says_so_and_how_to_write_one() {
+    for verb in ["view", "remove"] {
+        let fake = noted(None);
+        let err = t::run_argv(&["commit", "note", verb, "f36d1a7"], fake.clone(), t::checkout)
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 5, "{verb}: {err}");
+        let shown = forgejo_core::error::render::render(&err, Default::default());
+        assert!(shown.contains("there is no note on commit f36d1a7"), "{shown}");
+        assert!(shown.contains("commit note set f36d1a7 --host forge.test -R o/r"), "{shown}");
+        assert!(!shown.contains("identifier") && !shown.contains("404"), "{shown}");
+        assert!(!t::requests(&fake).iter().any(|r| r.starts_with("DELETE")), "{verb}");
+    }
+    let err = t::run_argv(&["commit", "note", "view", "nope"], noted(None), t::checkout);
+    assert!(err.unwrap_err().to_string().contains("nope"));
+}
+
+/// Bug this prevents: a list as a note answered with a server error (Forgejo passes the text to
+/// git, which takes `- item` for an option), and an empty text removing the note in silence.
+#[test]
+fn a_note_is_sent_so_that_git_keeps_it_as_it_was_written() {
+    let at = format!("/api/v1/repos/o/r/git/notes/{SHA}");
+    for (text, sent) in [("plain", "plain"), ("- one\n- two", "\n- one\n- two")] {
+        let fake = noted(None);
+        let text = format!("--message={text}");
+        let argv = ["commit", "note", "set", "f36d1a7", &text];
+        t::run_argv(&argv, fake.clone(), t::checkout).unwrap();
+        assert_eq!(t::body(&fake, "POST", &at)["message"], sent);
+    }
+    let long = "x".repeat(128 * 1024);
+    for (text, says) in [("  \n", "commit note remove f36d1a7"), (&long, "bytes long")] {
+        let fake = noted(Some(NOTE));
+        let argv = ["commit", "note", "set", "f36d1a7", "-m", text];
+        let err = t::run_argv(&argv, fake.clone(), t::checkout).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains(says), "{err}");
+        assert!(!t::requests(&fake).iter().any(|r| r.starts_with("POST")));
+    }
+    // With nobody to open an editor for.
+    let argv = ["commit", "note", "set", "f36d1a7"];
+    let err = t::run_argv(&argv, noted(None), t::checkout).unwrap_err();
+    assert!(err.exit_code() == 2 && err.to_string().contains("pass -m, or -F"), "{err}");
+}
+
+#[test]
+fn removing_a_note_asks_first() {
+    let fake = noted(Some(NOTE));
+    let err = t::run_argv(&["commit", "note", "remove", "f36d1a7"], fake.clone(), t::checkout)
+        .unwrap_err();
+    assert!(err.exit_code() == 2 && err.to_string().contains("--yes"), "{err}");
+    assert!(!t::requests(&fake).iter().any(|r| r.starts_with("DELETE")));
+}

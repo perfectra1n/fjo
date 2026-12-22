@@ -1,0 +1,33 @@
+---
+source: crates/fjo/src/cmd/issue/template.rs
+expression: "t::output_report(&[&[\"issue\", \"template\", \"list\"],\n&[\"issue\", \"template\", \"list\", \"--json\", \"name,labels\"],\n&[\"issue\", \"template\", \"list\", \"--json\"],\n&[\"issue\", \"template\", \"view\", \"bug\"],\n&[\"issue\", \"template\", \"view\", \"bug\", \"--jq\", \".body[0].id\"],], &plain(),\nt::checkout,)"
+---
+$ fjo issue template list
+Idea	An idea	text	wish, gone	.forgejo/ISSUE_TEMPLATE/idea.md
+Plan		text	Wish, p/low, p/high	plan.md
+Bug	A bug	form		.forgejo/ISSUE_TEMPLATE/bug.yaml
+-> ok
+
+$ fjo issue template list --json name,labels
+[{"name":"Idea","labels":["wish","gone"]},{"name":"Plan","labels":["Wish","p/low","p/high"]},{"name":"Bug","labels":[]}]
+-> ok
+
+$ fjo issue template list --json
+about
+body
+content
+file_name
+labels
+name
+ref
+title
+-> ok
+
+$ fjo issue template view bug
+<!-- fjo-field v: Version (required) -->
+
+-> ok
+
+$ fjo issue template view bug --jq .body[0].id
+v
+-> ok

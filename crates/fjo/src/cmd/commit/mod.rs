@@ -1,5 +1,5 @@
 //! `fjo commit` — commits: list, view, diff, compare, CI status, and the pull request that
-//! merged one.
+//! merged one, and the git note on one.
 //!
 //! Every verb but `compare` and `pr` takes an optional REF (a branch, a tag or a commit SHA,
 //! resolved by the server), and without one acts on the commit [`target`] says you are on.
@@ -10,6 +10,7 @@
 pub mod compare;
 pub mod diff;
 pub mod list;
+pub mod note;
 pub mod pr;
 pub mod status;
 pub mod target;
@@ -40,7 +41,8 @@ tag have one name, heads/NAME is the branch and tags/NAME the tag.
   fjo commit diff f36d1a7
   fjo commit compare main...feature
   fjo commit status main
-  fjo commit pr f36d1a7")]
+  fjo commit pr f36d1a7
+  fjo commit note set f36d1a7 -m 'Reverted in v1.2.1'")]
 pub struct Args {
     #[command(subcommand)]
     pub command: Cmd,
@@ -60,6 +62,11 @@ pub enum Cmd {
     Status(status::Args),
     #[command(about = "Show the pull request that was merged as a commit")]
     Pr(pr::Args),
+    /// Show, set and remove the git note on a commit
+    Note {
+        #[command(subcommand)]
+        command: note::Cmd,
+    },
 }
 
 impl Cmd {
@@ -70,6 +77,7 @@ impl Cmd {
             Self::Compare(_) => FieldTable::Model(fields::FIELDS_COMPARE),
             Self::Status(_) => FieldTable::Model(fields::FIELDS_COMBINED_STATUS),
             Self::Pr(_) => FieldTable::Model(fields::FIELDS_PULL_REQUEST),
+            Self::Note { command } => command.fields(),
             Self::Diff(_) => {
                 FieldTable::Prose("`commit diff` prints the diff itself, not a document")
             }
@@ -101,6 +109,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             in_runtime(globals, emit, async |rt, out| status::run(rt, globals, a, out).await)
         }
         Cmd::Pr(a) => in_runtime(globals, emit, async |rt, out| pr::run(rt, globals, a, out).await),
+        Cmd::Note { command } => {
+            in_runtime(globals, emit, async |rt, out| note::run(rt, globals, command, out).await)
+        }
     }
 }
 

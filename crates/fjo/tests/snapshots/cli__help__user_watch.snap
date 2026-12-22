@@ -2,7 +2,7 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Watch a repository
+Watch a repository, or ask whether you do
 
 Usage: fjo user watch [OPTIONS] [REPO]
 
@@ -11,6 +11,9 @@ Arguments:
           The repository as `owner/name`; defaults to the one you are in
 
 Options:
+      --check
+          Change nothing; say whether it is so already, and exit 0 for yes or 1 for no
+
   -h, --help
           Print help (see a summary with '-h')
 

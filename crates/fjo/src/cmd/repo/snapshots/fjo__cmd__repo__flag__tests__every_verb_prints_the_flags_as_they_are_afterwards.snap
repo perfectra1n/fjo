@@ -1,0 +1,40 @@
+---
+source: crates/fjo/src/cmd/repo/flag.rs
+expression: "t::output_report(&[&[\"repo\", \"flag\", \"list\"],\n&[\"repo\", \"flag\", \"list\", \"--json\", \"name\"],\n&[\"repo\", \"flag\", \"add\", \"new\", \"featured\", \"new\"],\n&[\"repo\", \"flag\", \"remove\", \"legacy\", \"new\"],\n&[\"repo\", \"flag\", \"set\", \"new\", \"legacy\", \"new\"], &[\"repo\", \"flag\", \"clear\"],\n&[\"repo\", \"flag\", \"clear\", \"--yes\"],\n&[\"repo\", \"flag\", \"list\", \"--json\", \"name\"],\n&[\"repo\", \"flag\", \"remove\", \"new\"],], &server(&[\"legacy\", \"featured\"]),\nt::checkout,)"
+---
+$ fjo repo flag list
+featured
+legacy
+-> ok
+
+$ fjo repo flag list --json name
+[{"name":"featured"},{"name":"legacy"}]
+-> ok
+
+$ fjo repo flag add new featured new
+featured
+legacy
+new
+-> ok
+
+$ fjo repo flag remove legacy new
+featured
+-> ok
+
+$ fjo repo flag set new legacy new
+legacy
+new
+-> ok
+
+$ fjo repo flag clear
+-> exit 2: remove every flag from o/r (legacy, new) is destructive; pass --yes to confirm
+
+$ fjo repo flag clear --yes
+-> ok
+
+$ fjo repo flag list --json name
+[]
+-> ok
+
+$ fjo repo flag remove new
+-> exit 5: there is no flag new

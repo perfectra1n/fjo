@@ -13,6 +13,8 @@ features on or off.
   fjo repo edit them/proj --visibility private --disable-wiki
   fjo repo edit --disallow-merge-style merge --allow-merge-style squash
   fjo repo edit --enable-projects --autodetect-manual-merge
+  fjo repo edit --external-tracker https://bugs.example.org --external-tracker-style numeric
+  fjo repo edit me/mirror --mirror-interval 8h --mirror-prune
 
 Usage: fjo repo edit [OPTIONS] [REPOSITORY]
 
@@ -106,6 +108,99 @@ Options:
 
       --no-autodetect-manual-merge
           Stop detecting manually merged pull requests
+
+      --enable-packages
+          Turn the package registry on
+
+      --disable-packages
+          Turn the package registry off
+
+      --default-update-style <STYLE>
+          How a pull request is brought up to date with its base by default
+
+          Possible values:
+          - merge:  Merge the base branch into the head
+          - rebase: Rebase the head onto the base branch
+
+      --allow-rebase-update
+          Allow bringing a pull request up to date by a rebase
+
+      --disallow-rebase-update
+          Forbid bringing a pull request up to date by a rebase
+
+      --default-allow-maintainer-edit
+          Let maintainers push to the head branch of a pull request made on the web page, by default
+
+      --no-default-allow-maintainer-edit
+          Keep maintainers from pushing to the head branch of a pull request made on the web page,
+          by default
+
+      --ignore-whitespace-conflicts
+          Do not count a difference in whitespace as a merge conflict
+
+      --no-ignore-whitespace-conflicts
+          Count a difference in whitespace as a merge conflict
+
+      --enable-time-tracking
+          Track time on issues
+
+      --disable-time-tracking
+          Stop tracking time on issues
+
+      --restrict-time-tracking
+          Let only contributors track time
+
+      --no-restrict-time-tracking
+          Let everyone who can see an issue track time on it
+
+      --enable-dependencies
+          Let issues and pull requests depend on others
+
+      --disable-dependencies
+          Take the dependencies of issues and pull requests away
+
+      --external-tracker <URL>
+          Link to the issue tracker at URL in place of the built-in one, which --enable-issues
+          brings back
+
+      --external-tracker-format <FORMAT>
+          The address of one external issue, with {user}, {repo} and {index} for its parts
+
+      --external-tracker-style <STYLE>
+          How the external tracker numbers its issues: 123, ABC-123, or as a pattern says
+          
+          [possible values: numeric, alphanumeric, regexp]
+
+      --external-tracker-pattern <REGEXP>
+          What an external issue looks like in a text; its first group is the {index}
+
+      --external-wiki <URL>
+          Link to the wiki at URL in place of the built-in one, which --enable-wiki brings back
+
+      --globally-editable-wiki
+          Let everyone who is signed in edit the wiki
+
+      --no-globally-editable-wiki
+          Let only those with write access edit the wiki
+
+      --wiki-branch <BRANCH>
+          Rename the branch the wiki is kept on
+          
+          Forgejo then points the HEAD of the repository itself at that branch too, so this asks
+          first when that would change what a new clone checks out. A wiki that has a branch of that
+          name already shows that one, and nothing is renamed.
+
+      --mirror-interval <DURATION>
+          How often a mirror fetches, such as 8h; 0 for only when asked
+
+      --mirror-prune
+          Delete the branches and tags of a mirror that are gone where it fetches from
+
+      --no-mirror-prune
+          Keep the branches and tags of a mirror that are gone where it fetches from
+
+      --yes
+          Skip the confirmation
 
   -h, --help
           Print help (see a summary with '-h')

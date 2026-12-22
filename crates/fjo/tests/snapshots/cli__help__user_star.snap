@@ -2,7 +2,7 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Star a repository
+Star a repository, or ask whether you have
 
 Usage: fjo user star [OPTIONS] [REPO]
 
@@ -11,6 +11,9 @@ Arguments:
           The repository as `owner/name`; defaults to the one you are in
 
 Options:
+      --check
+          Change nothing; say whether it is so already, and exit 0 for yes or 1 for no
+
   -h, --help
           Print help (see a summary with '-h')
 

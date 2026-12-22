@@ -844,7 +844,8 @@ fn a_login_a_variable_chose_is_named_in_the_way_out() {
 fn git_acts_as_the_login_that_was_chosen() {
     let dir = tempfile::tempdir().unwrap();
     let repo = r#"{"id":3,"name":"r","full_name":"o/r","default_branch":"main","has_wiki":true,
-        "clone_url":"http://STUB/o/r.git","permissions":{"pull":true}}"#;
+        "has_wiki_contents":true,"clone_url":"http://STUB/o/r.git",
+        "wiki_clone_url":"http://STUB/o/r.wiki.git","permissions":{"pull":true}}"#;
     let stub = Stub::start(&[
         VERSION,
         ("/api/v1/repos/o/r", 200, repo),
@@ -868,12 +869,15 @@ fn git_acts_as_the_login_that_was_chosen() {
         (vec![("FORGEJO_USER", "bob")], vec!["wiki", "clone", "-R", "o/r", "w"], bob),
         (vec![("FJO_USER", "ada")], [clone, &["--login", "bob"]].concat(), bob),
     ] {
+        let before = stub.seen().len();
         let mut c = cmd(dir.path());
         c.envs(vars.iter().copied()).env("GIT_TERMINAL_PROMPT", "0").args(&args);
         let out = c.output().unwrap();
         assert!(!out.status.success(), "{}", text(&out.stderr));
         let seen = stub.seen();
-        assert!(seen.last().unwrap().ends_with(".git/info/refs"), "{seen:?} {args:?}");
+        let wiki = if args[0] == "wiki" { ".wiki" } else { "" };
+        let asked = format!("GET /o/r{wiki}.git/info/refs");
+        assert_eq!(seen[before..].last(), Some(&asked), "{seen:?} {args:?}");
         assert_eq!(stub.tokens().pop().unwrap(), whose, "{vars:?} {args:?}: {}", text(&out.stderr));
     }
     // The dry run shows the git it would run.

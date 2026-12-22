@@ -143,9 +143,11 @@ const fn at(under: Under, path: &'static str, value: &'static str, help: &'stati
 
 static CRON_TASKS: Listing = at(Instance, "/admin/cron", "/name", "/schedule");
 static DEPLOY_KEYS: Listing = at(Repo, "/keys", "/id", "/title");
+static FLAGS: Listing = at(Repo, "/flags", "", "");
 static GIT_HOOKS: Listing = at(Repo, "/hooks/git", "/name", "");
 static GITIGNORES: Listing = at(Instance, "/gitignore/templates", "", "");
 static GPG_KEYS: Listing = at(Instance, "/user/gpg_keys", "/id", "/key_id");
+static ISSUE_TEMPLATES: Listing = at(Repo, "/issue_templates", "/name", "/about");
 static LABEL_SETS: Listing = at(Instance, "/label/templates", "", "");
 static LICENSES: Listing = at(Instance, "/licenses", "/key", "/name");
 static NOTIFICATIONS: Listing = at(Instance, "/notifications", "/id", "/subject/title");
@@ -210,6 +212,9 @@ const UNDER: &[(&str, &str, Source)] = &[
     ("transfer start", "new_owner", Source::Owner),
     ("webhook", "id", Source::Listed(&WEBHOOKS)),
     ("wiki", "page", Source::Listed(&WIKI_PAGES)),
+    ("issue template view", "name", Source::Listed(&ISSUE_TEMPLATES)),
+    ("issue create", "template", Source::Listed(&ISSUE_TEMPLATES)),
+    ("repo flag remove", "flag", Source::Listed(&FLAGS)),
     ("repo gitignore view", "name", Source::Listed(&GITIGNORES)),
     ("repo label-set view", "name", Source::Listed(&LABEL_SETS)),
     ("repo license view", "key", Source::Listed(&LICENSES)),
@@ -293,6 +298,7 @@ pub const NO_SOURCE: &[(&str, &str, &str)] = &[
     ("admin user rename", "new_username", "a new account's name"),
     ("team create", "name", "a new team's name"),
     ("branch create", "branch", "a new branch's name"),
+    ("repo edit", "wiki_branch", "a new branch's name, in the repository of the wiki"),
     ("branch rename", "to", "a new branch's name"),
     ("tag create", "tag", "a new tag's name"),
     ("milestone create", "title", "a new milestone's title"),

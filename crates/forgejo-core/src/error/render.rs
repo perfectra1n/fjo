@@ -800,6 +800,7 @@ pub fn headline(kind: &ErrorKind) -> String {
             failed.len(),
             if failed.len() == 1 { "" } else { "s" }
         ),
+        AnsweredNo => "the answer is no".to_owned(),
         Cancelled { .. } => "cancelled".to_owned(),
         DryRunWithheld { what } => format!("dry run: withheld {what}"),
     }
@@ -958,8 +959,9 @@ fn credential_relevant(kind: &ErrorKind) -> bool {
 
 /// Whether the hint stands in for the general advice on a refusal: a file on the web root has no
 /// number to check and no list, and one asked for as nobody is not the account's to be let at.
+/// Nor does a command that knows why the thing is not there ([`Error::with_advice`]) need any.
 fn hint_is_the_advice(ctx: &RequestCtx) -> bool {
-    ctx.route == crate::error::Route::Web && ctx.hint.is_some()
+    (ctx.advises || ctx.route == crate::error::Route::Web) && ctx.hint.is_some()
 }
 
 /// The step that reads what the failed request was for: a `GET`, whatever its method was, of
@@ -3700,6 +3702,11 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "an available update returns exit code 3; 0 means this is the newest release.",
             )),
 
+        AnsweredNo => a.todo(
+            Line::text("0 means yes, and 1 means no; every exit code: ")
+                .and_cmd("fjo help exit-codes".to_owned()),
+        ),
+
         Upgrade(problem) => advise_upgrade(a, problem),
 
         Io(e) => a
@@ -4159,6 +4166,7 @@ mod tests {
             unsent: false,
             logging_in: false,
             says_arrival: false,
+            advises: false,
             retry_after: None,
             route: crate::error::Route::Api,
         }
@@ -4294,6 +4302,7 @@ mod tests {
             GitFailed { .. } => "GitFailed",
             AgitRefused { .. } => "AgitRefused",
             UpdateAvailable { .. } => "UpdateAvailable",
+            AnsweredNo => "AnsweredNo",
             Upgrade(_) => "Upgrade",
             Io(_) => "Io",
             TargetsFailed { .. } => "TargetsFailed",
@@ -4973,6 +4982,7 @@ mod tests {
             },
             DoctorFailed { failed: 1, total: 11, rerun: command_with("doctor", &[], None, None) },
             UpdateAvailable { current: "0.3.4".into(), latest: "0.3.5".into() },
+            AnsweredNo,
             Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied")),
             TargetsFailed {
                 phase: TargetsPhase::Act,
@@ -7599,6 +7609,7 @@ mod tests {
     const HOST_FREE: &[&str] = &[
         "fjo auth ",
         "fjo --help",
+        "fjo help ",
         "fjo user token --help",
         "fjo raw search",
         "fjo repo set-default",

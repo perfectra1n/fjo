@@ -20,6 +20,7 @@
 //! 3. **Markdown is for reading.** On a terminal the page is rendered ([`markdown`]); piped, it
 //!    is the raw bytes that were committed, so `fjo wiki view Home > Home.md` produces the file.
 
+pub mod clone;
 pub(crate) mod markdown;
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -53,7 +54,8 @@ preserves the original bytes. Select pages by title; spaces and dashes are accep
   fjo wiki view Home
   fjo wiki create 'Release Process' -F notes.md
   fjo wiki edit Home -e
-  fjo wiki revisions Home";
+  fjo wiki revisions Home
+  fjo wiki clone";
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -76,6 +78,8 @@ pub enum Cmd {
     Delete(DeleteArgs),
     #[command(about = "A page's commit history")]
     Revisions(RevisionsArgs),
+    #[command(about = "Clone the wiki's git repository")]
+    Clone(clone::Args),
 }
 
 #[derive(Debug, ClapArgs)]
@@ -217,7 +221,7 @@ impl Cmd {
             }
             Self::Create(_) | Self::Edit(_) => PAGE_FIELDS,
             Self::Revisions(_) => COMMIT_FIELDS,
-            Self::Delete(_) => FieldTable::REPORTS,
+            Self::Delete(_) | Self::Clone(_) => FieldTable::REPORTS,
         }
     }
 }
@@ -226,9 +230,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let Prepared::Ready(emit) = Emit::prepare(globals, args.command.fields())? else {
         return Ok(());
     };
+    if let Cmd::Clone(a) = &args.command {
+        clone::check(a)?;
+    }
     support::in_runtime(globals, emit, async |rt, emit| {
         let api = support::api(rt);
-        let slug = rt.repo(globals)?.slug.clone();
+        let slug = wiki_of(&rt.repo(globals)?.slug);
         match &args.command {
             Cmd::List => list(&api, globals, &slug, emit).await,
             Cmd::View(a) if a.web => view_web(rt, &slug, a),
@@ -237,8 +244,19 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Edit(a) => edit(rt, &api, &slug, a, emit).await,
             Cmd::Delete(a) => delete(rt, &api, &slug, a).await,
             Cmd::Revisions(a) => revisions(&api, globals, &slug, a, emit).await,
+            Cmd::Clone(a) => clone::run(rt, &api, &slug, a).await,
         }
     })
+}
+
+/// The repository whose wiki `slug` is, when it is the git repository of one: the address of a
+/// wiki's clone, and what the checkout it makes resolves to. No repository can be called
+/// `NAME.wiki`; Forgejo reserves the ending for this.
+fn wiki_of(slug: &RepoSlug) -> RepoSlug {
+    match slug.name.strip_suffix(".wiki") {
+        Some(name) if !name.is_empty() => RepoSlug::new(slug.owner.clone(), name),
+        _ => slug.clone(),
+    }
 }
 
 // -------------------------------------------------------------------------------------- list

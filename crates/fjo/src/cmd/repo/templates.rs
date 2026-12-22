@@ -207,9 +207,12 @@ pub(crate) async fn run_gitignore(
 ) -> Result<()> {
     let api = support::api(rt);
     match cmd {
-        GitignoreCmd::List => {
-            names(emit, globals, api.misc().list_gitignores_templates().await?, "templates")
-        }
+        GitignoreCmd::List => names(
+            emit,
+            support::Window::whole(globals),
+            api.misc().list_gitignores_templates().await?,
+            "templates",
+        ),
         GitignoreCmd::View(a) => {
             let info = api
                 .misc()
@@ -229,9 +232,12 @@ pub(crate) async fn run_label_set(
 ) -> Result<()> {
     let api = support::api(rt);
     match cmd {
-        LabelSetCmd::List => {
-            names(emit, globals, api.misc().list_label_templates().await?, "label sets")
-        }
+        LabelSetCmd::List => names(
+            emit,
+            support::Window::whole(globals),
+            api.misc().list_label_templates().await?,
+            "label sets",
+        ),
         LabelSetCmd::View(a) => {
             let labels = api
                 .misc()
@@ -247,14 +253,14 @@ pub(crate) async fn run_label_set(
 }
 
 /// A catalogue of bare names, as `{"name": …}` rows under `--json` and a NAME column otherwise.
-fn names(
+pub(super) fn names(
     emit: &mut Emit,
-    globals: &GlobalOpts,
+    window: support::Window,
     all: Vec<String>,
     noun: &'static str,
 ) -> Result<()> {
     let all: Vec<Named> = all.into_iter().map(|name| Named { name }).collect();
-    let found = support::Window::whole(globals).of_whole(all);
+    let found = window.of_whole(all);
     emit.list(&found.items, found.counted(noun), |t| {
         t.headers(["NAME"]);
         for n in &found.items {

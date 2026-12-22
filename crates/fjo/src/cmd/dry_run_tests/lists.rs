@@ -44,6 +44,7 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("commit diff", "one diff"),
     ("commit pr", "one pull request"),
     ("commit status", "every check of one commit; a cut list would hide a failure"),
+    ("commit note view", "one note"),
     ("commit view", "one commit"),
     ("completion", "one script"),
     ("config get", "one value"),
@@ -52,6 +53,7 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("git-hook delete", "always fails"),
     ("git-hook view", "one hook"),
     ("help", "a page of text"),
+    ("issue template view", "one template"),
     ("issue view", "one issue"),
     ("label export", "a whole file; a cut one would import as all there is"),
     ("man", "a page of text"),
@@ -232,6 +234,13 @@ const LISTS: &[List] = &[
         .key(".number")
         .reads(&[("/api/v1/repos/o/r/issues/4/blocks", "[]")]),
     list(&["issue", "list"], "/api/v1/repos/o/r/issues", ISSUE),
+    list(&["issue", "template", "list"], "/api/v1/repos/o/r/issue_templates", r#"{"name":"t#"}"#)
+        .key(".name")
+        .serves(Serves::Whole)
+        .reads(&[
+            ("/api/v1/repos/o/r/issue_config", "{}"),
+            ("/api/v1/repos/o/r/issue_config/validate", "{}"),
+        ]),
     list(
         &["issue", "timeline", "4"],
         "/api/v1/repos/o/r/issues/4/timeline",
@@ -323,6 +332,9 @@ const LISTS: &[List] = &[
         "/api/v1/repos/o/r/activities/feeds",
         r#"{"id":#,"op_type":"star_repo"}"#,
     ),
+    list(&["repo", "flag", "list"], "/api/v1/repos/o/r/flags", r##""g#""##)
+        .key(".name")
+        .serves(Serves::Whole),
     list(&["repo", "gitignore", "list"], "/api/v1/gitignore/templates", r##""g#""##)
         .key(".name")
         .serves(Serves::Whole),
@@ -375,6 +387,7 @@ const LISTS: &[List] = &[
     list(&["user", "ssh-key", "list"], "/api/v1/user/keys", ID),
     list(&["user", "stars"], "/api/v1/user/starred", REPO),
     list(&["user", "token", "list"], "/api/v1/users/me/tokens", NAMED).reads(&[ME]),
+    list(&["user", "watches"], "/api/v1/user/subscriptions", REPO),
     list(
         &["variable", "list"],
         "/api/v1/repos/o/r/actions/variables",
