@@ -70,7 +70,7 @@ pub enum Cmd {
 #[derive(Debug, ClapArgs, Clone)]
 pub struct ScopeArgs {
     /// Work on this organization's labels instead of the repository's
-    #[arg(long, value_name = "ORG")]
+    #[arg(long, value_name = "ORG", value_parser = crate::args::account_name)]
     pub org: Option<String>,
 }
 

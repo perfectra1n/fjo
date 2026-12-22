@@ -384,7 +384,7 @@ fn job_not_found(what: &str, have: Vec<String>, runs: usize) -> Error {
     };
     Error::new(ErrorKind::ResourceNotFound {
         kind: forgejo_core::error::Resource::Other("job"),
-        id: what.to_owned(),
+        id: forgejo_core::http::redact::name(what).into_owned(),
         slug: None,
         org: None,
         // Discovered locally: the job listing succeeded and nothing in it matched.

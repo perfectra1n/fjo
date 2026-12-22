@@ -81,14 +81,14 @@ pub struct ListArgs {
 #[derive(Debug, ClapArgs)]
 pub struct ViewArgs {
     /// The organization's name
-    #[arg(value_name = "ORG")]
+    #[arg(value_name = "ORG", value_parser = crate::args::account_name)]
     pub org: String,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct CreateArgs {
     /// The organization's name, as it appears in URLs
-    #[arg(value_name = "NAME")]
+    #[arg(value_name = "NAME", value_parser = crate::args::account_name)]
     pub name: String,
     /// Display name
     #[arg(long = "full-name", value_name = "TEXT")]
@@ -113,7 +113,7 @@ pub struct CreateArgs {
 #[derive(Debug, ClapArgs)]
 pub struct EditArgs {
     /// The organization's name
-    #[arg(value_name = "ORG")]
+    #[arg(value_name = "ORG", value_parser = crate::args::account_name)]
     pub org: String,
     /// Display name
     #[arg(long = "full-name", value_name = "TEXT")]
@@ -138,7 +138,7 @@ pub struct EditArgs {
 #[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
     /// The organization's name
-    #[arg(value_name = "ORG")]
+    #[arg(value_name = "ORG", value_parser = crate::args::account_name)]
     pub org: String,
     #[command(flatten)]
     pub yes: YesArg,
@@ -147,7 +147,7 @@ pub struct DeleteArgs {
 #[derive(Debug, ClapArgs)]
 pub struct MemberListArgs {
     /// The organization's name
-    #[arg(value_name = "ORG")]
+    #[arg(value_name = "ORG", value_parser = crate::args::account_name)]
     pub org: String,
     /// Only members whose membership is public
     #[arg(long)]
@@ -157,7 +157,7 @@ pub struct MemberListArgs {
 #[derive(Debug, ClapArgs)]
 pub struct MemberAddArgs {
     /// The organization's name
-    #[arg(value_name = "ORG")]
+    #[arg(value_name = "ORG", value_parser = crate::args::account_name)]
     pub org: String,
     /// The user to add
     #[arg(value_name = "USER")]
@@ -170,7 +170,7 @@ pub struct MemberAddArgs {
 #[derive(Debug, ClapArgs)]
 pub struct MemberRemoveArgs {
     /// The organization's name
-    #[arg(value_name = "ORG")]
+    #[arg(value_name = "ORG", value_parser = crate::args::account_name)]
     pub org: String,
     /// The user to remove
     #[arg(value_name = "USER")]

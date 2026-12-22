@@ -560,7 +560,77 @@ pub fn header_map(map: &http::HeaderMap) -> Vec<(String, String)> {
 pub fn url(u: &str) -> Cow<'_, str> {
     let mut spans = secret_query_spans(u);
     spans.extend(userinfo_spans(u));
+    spans.extend(encoded_userinfo_spans(u));
     masked(u, spans)
+}
+
+/// A name somebody typed, for a message that quotes it: as it is, but for the credentials of any
+/// URL in it. A label or a milestone may be called anything, a URL included, and `pkg@1.2` is a
+/// name and not a login on a host.
+pub fn name(typed: &str) -> Cow<'_, str> {
+    if typed.contains("://") { url_or_urls_in(typed) } else { Cow::Borrowed(typed) }
+}
+
+/// The userinfo of every URL written percent-encoded in `value`, as it is when a name that is a
+/// URL is one segment of a request's path, or the value of a query parameter.
+///
+/// Each is read decoded, by rule 2 like any other, up to the next `/`, `?` or `#` that is not
+/// encoded, and in a query the next `&`: a path segment may hold that one as it is.
+fn encoded_userinfo_spans(value: &str) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    if !value.contains('%') {
+        return spans;
+    }
+    let mut start = 0;
+    let query = value.find('?').unwrap_or(value.len());
+    let mut at = 0;
+    let ends = |c: char| {
+        let here = at;
+        at += c.len_utf8();
+        matches!(c, '/' | '?' | '#') || (c == '&' && here > query)
+    };
+    for part in value.split_inclusive(ends) {
+        let end = start + part.len();
+        // A path's own `/` is not encoded, so a URL that keeps its own is split at them: the
+        // userinfo then starts this part, two after the one that ends in the scheme.
+        let opened = value[..start].strip_suffix("//").is_some_and(|before| {
+            before.len() >= 3 && before[before.len() - 3..].eq_ignore_ascii_case("%3A")
+        });
+        let part = part.trim_end_matches(['/', '?', '&', '#']);
+        let (text, at) = decoded(part);
+        let lead = if opened { Some(0) } else { text.find("://").map(|i| i + "://".len()) };
+        if let Some(from) = lead
+            && let Some(len) = userinfo_len("https://", &text[from..])
+            && let (Some(first), Some(last)) = (at.get(from), at.get(from + len))
+        {
+            spans.push(start + first..start + last);
+        }
+        start = end;
+    }
+    spans
+}
+
+/// `s` percent-decoded, and where in `s` each byte of that came from.
+fn decoded(s: &str) -> (String, Vec<usize>) {
+    let bytes = s.as_bytes();
+    let (mut out, mut from) = (Vec::with_capacity(s.len()), Vec::with_capacity(s.len()));
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |at: usize| bytes.get(at).and_then(|b| char::from(*b).to_digit(16));
+        let (byte, len) = match (bytes[i], hex(i + 1), hex(i + 2)) {
+            // Only what the masking goes by. Anything else stays one byte, so that the text stays
+            // UTF-8 whatever is encoded in it.
+            (b'%', Some(hi), Some(lo)) => {
+                let byte = u8::try_from(hi * 16 + lo).unwrap_or(b'x');
+                (if byte.is_ascii() { byte } else { b'x' }, 3)
+            }
+            (byte, ..) => (byte, 1),
+        };
+        out.push(byte);
+        from.push(i);
+        i += len;
+    }
+    (String::from_utf8_lossy(&out).into_owned(), from)
 }
 
 /// `next` applied to what `masked` came to, borrowing still when neither changed anything.
@@ -972,6 +1042,35 @@ mod tests {
         ("https://h/x?token=Ab12?Cd34", &["Ab12", "Cd34"]),
         ("o/r?token=Ab12?Cd34", &["Ab12", "Cd34"]),
     ];
+
+    /// Bug this prevents: a label or a user written as a URL shown with its password in the
+    /// `request:` line of an error, because it is percent-encoded there.
+    #[test]
+    fn a_url_in_a_path_segment_is_masked_encoded_as_it_is() {
+        for (given, kept) in [
+            (
+                "/api/v1/users/https%3A%2F%2Fbob%3Ahunter2%40h.test%2Fbob",
+                "/api/v1/users/https%3A%2F%2F",
+            ),
+            ("/r/o/r/contents/https%3a//bob%3ahunter2%40h.test/x?ref=main", "%40h.test/x?ref=main"),
+            ("/api/v1/x?q=https%3A%2F%2Fbob%3Ahunter2%2F1%40h.test&page=2", "%40h.test&page=2"),
+            ("/api/v1/users/https%3A%2F%2Fbob%3Aa=b&hunter2%40h.test", "/users/https%3A%2F%2F"),
+            ("https://h.test/s?next=https%3A%2F%2Fb%C3%A9%3Ahunter2%40h.test", "%40h.test"),
+        ] {
+            let shown = url(given);
+            assert!(!shown.contains("hunter2") && shown.contains(kept), "{given}: {shown}");
+            assert!(shown.contains(MASK), "{shown}");
+        }
+        for plain in [
+            "/api/v1/repos/o/r/labels/kind%2Fbug%40home",
+            "/api/v1/repos/o/r/labels/https%3A%2F%2Fh.test%2Fa%40b",
+            "/api/v1/repos/o/r/contents/%E2%9C%93%",
+        ] {
+            assert_eq!(url(plain), plain);
+        }
+        assert_eq!(name("pkg@1.2/x"), "pkg@1.2/x");
+        assert!(!name("see https://bob:hunter2@h.test/x").contains("hunter2"));
+    }
 
     /// Bug this prevents: a password printed in part because the masking first worked out where
     /// the userinfo ends, and a parser read it as ending somewhere else. The userinfo rule reads

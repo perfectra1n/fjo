@@ -118,7 +118,7 @@ pub struct List {
 #[derive(Debug, ClapArgs)]
 pub struct Create {
     /// The account name people will type
-    #[arg(value_name = "USERNAME")]
+    #[arg(value_name = "USERNAME", value_parser = crate::args::account_name)]
     pub username: String,
 
     /// The account's email address; Forgejo requires one and refuses duplicates
@@ -481,7 +481,7 @@ mod tests {
 
     fn blank_edit(username: &str) -> Edit {
         Edit {
-            username: UserArg::from(username.to_owned()),
+            username: username.parse::<UserArg>().unwrap(),
             admin: false,
             no_admin: false,
             activate: false,

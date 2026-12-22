@@ -14,6 +14,7 @@ use forgejo_client::Api;
 use forgejo_core::context::{GitCtx, RepoContext};
 use forgejo_core::dry_run::shell_word;
 use forgejo_core::error::{Error, ErrorKind, Resource, Result};
+use forgejo_core::http::redact;
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::{LabelId, MilestoneId};
 /// Whether two names are one name, ignoring case: the one case rule every name comparison in
@@ -139,6 +140,7 @@ impl<T> Miss<'_, T> {
         collection: &str,
         id_of: impl Fn(&T) -> String,
     ) -> Error {
+        let name = redact::name(name);
         match self {
             Miss::None { mut known } => {
                 known.sort_unstable();

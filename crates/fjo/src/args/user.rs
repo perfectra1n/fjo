@@ -1,11 +1,12 @@
 //! A user on the command line, where `@me` means whoever the token belongs to.
 
-use std::convert::Infallible;
 use std::fmt;
 use std::str::FromStr;
 
 use forgejo_client::Api;
 use forgejo_core::Result;
+
+use super::Refusal;
 
 /// How the authenticated user is spelled in any user-valued argument.
 const ME: &str = "@me";
@@ -14,10 +15,10 @@ const ME: &str = "@me";
 ///
 /// `@me` is resolved by asking the server (`GET /user`) rather than by reading the login fjo has
 /// on record for the host: that record names a credential, not a verified identity, and a rotated
-/// or exported token can belong to somebody else. Parsing never fails; whether the login exists
-/// is the server's question.
+/// or exported token can belong to somebody else. Parsing refuses only a URL; whether the login
+/// exists is the server's question.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(from = "String", into = "String")]
+#[serde(try_from = "String", into = "String")]
 pub enum UserArg {
     /// `@me`.
     Me,
@@ -78,16 +79,19 @@ pub async fn me(api: &Api) -> Result<String> {
 }
 
 impl FromStr for UserArg {
-    type Err = Infallible;
+    type Err = Refusal;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        Ok(Self::from(s.to_owned()))
+        super::account_name(s).map(|s| if s == ME { Self::Me } else { Self::Login(s) })
     }
 }
 
-impl From<String> for UserArg {
-    fn from(s: String) -> Self {
-        if s == ME { Self::Me } else { Self::Login(s) }
+/// Never `From<String>`: clap would parse with that, and refuse nothing.
+impl TryFrom<String> for UserArg {
+    type Error = Refusal;
+
+    fn try_from(s: String) -> std::result::Result<Self, Self::Error> {
+        s.parse()
     }
 }
 
@@ -125,8 +129,7 @@ mod tests {
     use std::sync::Arc;
 
     fn user(s: &str) -> UserArg {
-        let Ok(u) = s.parse();
-        u
+        s.parse().unwrap()
     }
 
     #[test]

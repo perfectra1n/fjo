@@ -105,7 +105,7 @@ impl Template {
 #[derive(Debug, ClapArgs)]
 pub struct ScopeArgs {
     /// An organisation or user's boards instead of the repository's
-    #[arg(long, value_name = "ORG")]
+    #[arg(long, value_name = "ORG", value_parser = crate::args::account_name)]
     pub owner: Option<String>,
 }
 

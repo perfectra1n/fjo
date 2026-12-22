@@ -222,7 +222,7 @@ pub struct ArtifactsArgs {
 #[derive(Debug, ClapArgs)]
 pub struct RunnersArgs {
     /// Runners of an organization instead of this repository
-    #[arg(long, value_name = "ORG", conflicts_with_all = ["user", "admin"])]
+    #[arg(long, value_name = "ORG", value_parser = crate::args::account_name, conflicts_with_all = ["user", "admin"])]
     pub org: Option<String>,
     /// Your own runners instead of this repository's
     #[arg(long, conflicts_with = "admin")]

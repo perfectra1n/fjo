@@ -95,7 +95,7 @@ Show usage against the quota rules for a user or organization.
 No checkout is required. The USED column totals the usage covered by each rule.")]
 pub struct StatusArgs {
     /// An organization's quota instead of your own
-    #[arg(long, value_name = "ORG")]
+    #[arg(long, value_name = "ORG", value_parser = crate::args::account_name)]
     pub org: Option<String>,
 
     /// Another user's quota; needs admin. `@me` is you

@@ -96,6 +96,24 @@ pub fn ref_name(s: &str) -> Result<String, Refusal> {
     Ok(s.to_owned())
 }
 
+/// The value parser for a user or an organization. Neither name can hold a `/`, and a URL sent as
+/// one would take its password along.
+pub fn account_name(s: &str) -> Result<String, Refusal> {
+    not_url(s, "a user or an organization; give the name alone")
+}
+
+/// The value parser for a topic, which is lower-case letters, digits and dashes.
+pub fn topic_name(s: &str) -> Result<String, Refusal> {
+    not_url(s, "a topic")
+}
+
+fn not_url(s: &str, what: &str) -> Result<String, Refusal> {
+    if written_as_url(s) {
+        return Err(Refusal::new(format!("{:?} is a URL, not {what}", redact::typed(s))));
+    }
+    Ok(s.to_owned())
+}
+
 /// The value parser for a path in a repository: a URL is not one, and has no place in the page
 /// address it would be put in.
 pub fn repo_path(s: &str) -> Result<String, Refusal> {

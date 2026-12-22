@@ -29,7 +29,7 @@ pub use actions::{ActionsOutcome, RunStatus, RunStatusFilter, Verdict};
 pub use bytes::ByteLimit;
 pub use color::ColorEdit;
 pub use open_enum::{OpenEnumParser, known_enum, open_enum};
-pub use refusal::{Refusal, ref_name, refusing, repo_path};
+pub use refusal::{Refusal, account_name, ref_name, refusing, repo_path, topic_name};
 pub use repo::{DefaultOwner, RepoArg};
 pub use scope::OwnerScope;
 pub use select::{PrRef, PrSelector};
@@ -196,6 +196,57 @@ mod tests {
             }
         }
         assert!(offenders.is_empty(), "user-valued arguments not typed UserArg: {offenders:#?}");
+    }
+
+    /// Bug this prevents: a URL with a password in it, given where a user, an organization or a
+    /// topic goes, sent to the server and quoted back. None of them can be a URL, so each argument
+    /// that names one refuses it before any request, without repeating the password.
+    #[test]
+    fn an_argument_that_names_an_account_or_a_topic_refuses_a_url() {
+        const NAMES: &[&str] =
+            &["USER", "USERNAME", "LOGIN", "OWNER", "NEW-OWNER", "ORG", "TOPIC", "TOPICS"];
+        // Each with the reason it takes one.
+        let allowed: &[(&str, &str)] = &[
+            (
+                "fjo g:login",
+                "the name of a saved login; an unknown one is refused by its own error",
+            ),
+            ("fjo mirror add username", "a credential on the mirrored host"),
+        ];
+        let url = "https://bob:hunter2@h.test/x";
+        let (mut probed, mut sent, mut told) = (0, Vec::new(), Vec::new());
+        for (path, arg) in built_arguments() {
+            let id = arg.get_id().as_str().to_owned();
+            let named = arg
+                .get_value_names()
+                .into_iter()
+                .flatten()
+                .any(|v| NAMES.contains(&v.to_uppercase().as_str()));
+            let at = format!("{path} {id}");
+            if path.starts_with("fjo raw")
+                || !(named || id == "org")
+                || !arg.get_action().takes_values()
+                || allowed.iter().any(|(a, _)| *a == at)
+            {
+                continue;
+            }
+            probed += 1;
+            let (cmd, mut argv) = probe(&arg);
+            argv.insert(0, "t".into());
+            argv.push(url.into());
+            match cmd.try_get_matches_from(argv) {
+                Ok(_) => sent.push(at),
+                Err(e) => match crate::exit::Fail::from(e) {
+                    crate::exit::Fail::Run(e) if !e.to_string().contains("hunter2") => {
+                        assert_eq!(e.exit_code(), 2, "{at}: {e}");
+                    }
+                    _ => told.push(at),
+                },
+            }
+        }
+        assert!(probed > 40, "the walk found only {probed} arguments");
+        assert!(sent.is_empty(), "arguments that take a URL for a name: {sent:#?}");
+        assert!(told.is_empty(), "refusals that repeat the password: {told:#?}");
     }
 
     /// `arg` alone on a command of its own, named as it is on its command line, so a refusal of a

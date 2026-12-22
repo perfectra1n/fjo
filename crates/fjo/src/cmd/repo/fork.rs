@@ -53,7 +53,7 @@ pub struct Args {
     pub clone: bool,
 
     /// Fork into this organization instead of your own account
-    #[arg(long, value_name = "ORG")]
+    #[arg(long, value_name = "ORG", value_parser = crate::args::account_name)]
     pub org: Option<String>,
 
     /// Name for the fork. Defaults to the source repository's name

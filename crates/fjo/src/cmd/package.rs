@@ -257,7 +257,7 @@ fn nothing(owner: &str, args: &ListArgs) -> String {
         filters.push(format!("type {t}"));
     }
     if let Some(n) = &args.name {
-        filters.push(format!("name containing {n:?}"));
+        filters.push(format!("name containing {:?}", forgejo_core::http::redact::name(n)));
     }
     if args.linked {
         filters.push("linked to this repository".to_owned());
@@ -512,7 +512,7 @@ async fn resolve(
         0 => Err(explain_missing(
             Error::new(ErrorKind::ResourceNotFound {
                 kind: Resource::Package,
-                id: name.to_owned(),
+                id: forgejo_core::http::redact::name(name).into_owned(),
                 slug: None,
                 org: None,
                 // Discovered locally: there was no server reply to quote.

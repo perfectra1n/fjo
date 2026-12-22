@@ -141,7 +141,7 @@ fn no_pull_request_for(slug: &RepoSlug, branch: &str, capped: bool) -> Error {
     };
     Error::new(ErrorKind::ResourceNotFound {
         kind: Resource::PullRequest,
-        id: branch.to_owned(),
+        id: forgejo_core::http::redact::name(branch).into_owned(),
         slug: Some(slug.clone()),
         org: None,
         // Discovered locally: the listing succeeded and nothing in it matched.

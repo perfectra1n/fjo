@@ -75,7 +75,7 @@ pub enum Cmd {
 #[derive(Debug, ClapArgs)]
 pub struct Start {
     /// The user or organization that should own the repository
-    #[arg(value_name = "NEW-OWNER")]
+    #[arg(value_name = "NEW-OWNER", value_parser = crate::args::account_name)]
     pub new_owner: String,
 
     /// Team id to grant access to; repeatable. Only organization-owned repositories have teams.

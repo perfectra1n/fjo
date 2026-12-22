@@ -1033,7 +1033,7 @@ impl Client {
     fn ctx(&self, req: &Request, status: Option<u16>) -> RequestCtx {
         let wire = self.wire_path(req);
         let path = if req.query.is_empty() {
-            wire.clone()
+            redact::url(&wire).into_owned()
         } else {
             let qs = encode::query_string(req.query.iter().map(|(k, v)| (k.as_ref(), v.as_str())));
             redact::url(&format!("{wire}?{qs}")).into_owned()

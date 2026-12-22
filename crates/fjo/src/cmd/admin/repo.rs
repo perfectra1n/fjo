@@ -263,7 +263,7 @@ mod tests {
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
         let mut args = list_args();
-        args.owner = Some(UserArg::from("acme".to_owned()));
+        args.owner = Some("acme".parse::<UserArg>().unwrap());
         let mut buf: Vec<u8> = Vec::new();
         {
             let mut emit =
@@ -291,7 +291,7 @@ mod tests {
         let api = testing::api(fake.clone());
         let args = Create {
             name: "widget".into(),
-            owner: UserArg::from("acme".to_owned()),
+            owner: "acme".parse::<UserArg>().unwrap(),
             description: None,
             private: true,
             auto_init: true,

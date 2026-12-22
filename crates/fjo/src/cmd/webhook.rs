@@ -82,7 +82,7 @@ pub enum Cmd {
 #[derive(Debug, Clone, ClapArgs)]
 pub struct Scope {
     /// Act on an organization's webhooks
-    #[arg(long, value_name = "NAME", conflicts_with_all = ["user", "global"])]
+    #[arg(long, value_name = "NAME", value_parser = crate::args::account_name, conflicts_with_all = ["user", "global"])]
     pub org: Option<String>,
 
     /// Act on your own account's webhooks

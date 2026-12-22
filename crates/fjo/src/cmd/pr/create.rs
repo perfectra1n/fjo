@@ -147,7 +147,7 @@ pub struct Args {
     pub agit: bool,
 
     /// AGit topic. Defaults to the current branch name; the same topic updates the same pull request
-    #[arg(long, value_name = "TOPIC", requires = "agit")]
+    #[arg(long, value_name = "TOPIC", value_parser = crate::args::ref_name, requires = "agit")]
     pub topic: Option<String>,
 
     /// Force the AGit push, for a history you amended or rebased

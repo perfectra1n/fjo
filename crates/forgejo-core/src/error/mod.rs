@@ -14,6 +14,7 @@ pub mod compat;
 mod read_back;
 pub mod render;
 
+use std::borrow::Cow;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -59,9 +60,10 @@ impl Error {
     /// For a failure the command knows more about than the taxonomy does: an instance with time
     /// tracking switched off answers 404 exactly like a missing issue. Rewriting that into a
     /// different kind would change the exit code a script tests for and drop the request; a hint
-    /// keeps both, and is rendered as a `note:` under "what to do".
+    /// keeps both, and is rendered as a `note:` under "what to do". Like [`usage`]'s message it may
+    /// quote what was typed, and is masked the same way.
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
-        self.ctx.hint = Some(hint.into());
+        self.ctx.hint = Some(crate::http::redact::urls_in_text(&hint.into()).into_owned());
         self
     }
 
@@ -93,7 +95,7 @@ impl Error {
         };
         *self.kind = ErrorKind::ResourceNotFound {
             kind,
-            id: id.to_string(),
+            id: crate::http::redact::name(&id.to_string()).into_owned(),
             slug: slug.cloned(),
             org: None,
             server_message,
@@ -1406,8 +1408,15 @@ impl From<std::io::Error> for Error {
 }
 
 /// Convenience constructor for the most common local error.
+///
+/// The credentials of a URL in the message are masked: it quotes what was typed, and a label, an
+/// asset or a package may be called anything, a URL included.
 pub fn usage(msg: impl Into<String>) -> Error {
-    Error::new(ErrorKind::Usage(msg.into()))
+    let msg = msg.into();
+    Error::new(ErrorKind::Usage(match crate::http::redact::urls_in_text(&msg) {
+        Cow::Borrowed(_) => msg,
+        Cow::Owned(masked) => masked,
+    }))
 }
 
 /// A local failure that nothing on the command line caused: the HTTP client would not build, a

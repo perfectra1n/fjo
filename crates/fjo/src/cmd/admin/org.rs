@@ -32,7 +32,7 @@ pub enum Cmd {
 #[derive(Debug, ClapArgs)]
 pub struct Create {
     /// The organization name people will type
-    #[arg(value_name = "NAME")]
+    #[arg(value_name = "NAME", value_parser = crate::args::account_name)]
     pub name: String,
 
     /// The account that will own it, and be its first administrator
@@ -161,7 +161,7 @@ mod tests {
         let api = testing::api(fake.clone());
         let args = Create {
             name: "acme".into(),
-            owner: UserArg::from("ada".to_owned()),
+            owner: "ada".parse::<UserArg>().unwrap(),
             full_name: None,
             visibility: "limited".into(),
             email: None,

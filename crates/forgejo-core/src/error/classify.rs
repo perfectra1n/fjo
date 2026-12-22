@@ -77,6 +77,7 @@
 use http::HeaderMap;
 
 use super::{ErrorKind, FieldError, Resource};
+use crate::http::redact;
 use crate::types::RepoSlug;
 use crate::types::scope::{Access, Scope};
 
@@ -414,7 +415,7 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx
             if sb.is_html || msg.trim().is_empty() {
                 ErrorKind::RouteNotFound {
                     method: ctx.method.clone(),
-                    path: path.clone(),
+                    path: redact::url(&path).into_owned(),
                     instance: ctx.instance.clone(),
                 }
             } else {
@@ -535,7 +536,7 @@ fn not_found_message(sb: &ServerBody) -> Option<String> {
     if RESTATES_THE_STATUS.contains(&flat.as_str()) {
         return None;
     }
-    Some(msg.to_owned())
+    Some(redact::urls_in_text(msg).into_owned())
 }
 
 fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
@@ -545,7 +546,7 @@ fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
     if sb.is_html {
         return ErrorKind::RouteNotFound {
             method: ctx.method.clone(),
-            path: path.to_owned(),
+            path: redact::url(path).into_owned(),
             instance: ctx.instance.clone(),
         };
     }
@@ -623,7 +624,7 @@ fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
         // proved the repository is served, so the route under it exists too.)
         return ErrorKind::RouteNotFound {
             method: ctx.method.clone(),
-            path: path.to_owned(),
+            path: redact::url(path).into_owned(),
             instance: ctx.instance.clone(),
         };
     };
@@ -775,7 +776,7 @@ const REPOSITORY: Resource = Resource::Other("repository");
 /// What a path names when it names nothing.
 const UNNAMED: Resource = Resource::Other("resource");
 
-/// The object a path names, with its identifier decoded: the longest of `routes` the path starts
+/// The object a path names, with its identifier decoded and the credentials of a URL in it masked: the longest of `routes` the path starts
 /// with, a word before a `*`. `None` when that one names nothing, or none matches.
 ///
 /// The longest, because paths nest from general to specific: `/issues/5/comments/91` is a missing
@@ -799,7 +800,8 @@ fn identified(routes: &[Route], segs: &[&str]) -> Option<(Resource, String)> {
         // `orgs/acme/actions/runners/jobs`.
         _ => return identified(routes, segs.get(..at)?),
     };
-    Some((*kind, crate::http::encode::path_as_routed(&id)))
+    let id = crate::http::encode::path_as_routed(&id);
+    Some((*kind, redact::name(&id).into_owned()))
 }
 
 /// Name the most specific object in a repository's path, or the collection it ends on: then the

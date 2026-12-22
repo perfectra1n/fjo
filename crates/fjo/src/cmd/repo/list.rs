@@ -67,7 +67,7 @@ pub struct Args {
     pub public: bool,
 
     /// Only repositories carrying this topic
-    #[arg(long, value_name = "TOPIC")]
+    #[arg(long, value_name = "TOPIC", value_parser = crate::args::topic_name)]
     pub topic: Option<String>,
 
     /// Open the owner's repository list in a browser

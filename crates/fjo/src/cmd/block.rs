@@ -75,7 +75,7 @@ pub enum Cmd {
 #[derive(Debug, Clone, ClapArgs)]
 pub struct Scope {
     /// Act on this organization's blocklist instead of your own account's
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", value_parser = crate::args::account_name)]
     pub org: Option<String>,
 }
 

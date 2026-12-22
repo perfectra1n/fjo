@@ -47,6 +47,7 @@
 use std::io::Write;
 
 use forgejo_core::error::{Error, ErrorKind, Resource};
+use forgejo_core::http::redact;
 use forgejo_core::types::RepoSlug;
 
 use crate::output::Term;
@@ -117,7 +118,7 @@ fn stdin_failed(flag: &str, e: &std::io::Error) -> Error {
 pub fn not_found(kind: Resource, id: impl std::fmt::Display, slug: &RepoSlug) -> Error {
     Error::new(ErrorKind::ResourceNotFound {
         kind,
-        id: id.to_string(),
+        id: redact::name(&id.to_string()).into_owned(),
         slug: Some(slug.clone()),
         org: None,
         // Discovered locally: there was no server reply to quote.
@@ -305,6 +306,61 @@ pub fn warn(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `pr edit 5 --milestone https://bob:secret@…` refused with the password
+    /// in the message or in its `request:` line. A label, a milestone, an asset, a package or a
+    /// quota rule may be called anything, so each command takes the name, and what it says about
+    /// one that is not there shows the URL without its userinfo.
+    #[test]
+    fn a_name_that_is_a_url_is_quoted_without_its_password() {
+        use forgejo_core::http::FakeTransport;
+        use forgejo_core::http::Method;
+        use forgejo_core::http::transport::Canned;
+        let url = "https://bob:hunter2@h.test/x";
+        let cases: &[&[&str]] = &[
+            &["label", "edit", url, "--name", "x", "-R", "o/r"],
+            &["label", "delete", url, "--yes", "-R", "o/r"],
+            &["milestone", "edit", url, "--title", "x", "-R", "o/r"],
+            &["milestone", "delete", url, "--yes", "-R", "o/r"],
+            &["issue", "edit", "5", "--add-label", url, "-R", "o/r"],
+            &["pr", "edit", "5", "--milestone", url, "-R", "o/r"],
+            &["release", "delete-asset", "v1", url, "--yes", "-R", "o/r"],
+            &["package", "view", url, "--owner", "o"],
+            &["package", "delete", url, "1", "--type", "generic", "--owner", "o", "--yes"],
+            &["variable", "get", url, "-R", "o/r"],
+            &["secret", "delete", url, "--yes", "-R", "o/r"],
+            &["quota", "rules", "view", url],
+            &["quota", "groups", "view", url],
+        ];
+        let mut failed = std::collections::BTreeSet::new();
+        for missing in [Canned::json(404, "{}"), Canned::json(200, "[]")] {
+            for argv in cases {
+                let release = r#"{"id":1,"tag_name":"v1","assets":[]}"#;
+                let pull = r#"{"number":5,"title":"t","labels":[],"state":"open"}"#;
+                let fake = std::sync::Arc::new(
+                    FakeTransport::new()
+                        .on(
+                            Method::GET,
+                            "/api/v1/repos/o/r/releases/tags/v1",
+                            Canned::json(200, release),
+                        )
+                        .on(Method::GET, "/api/v1/repos/o/r/issues/5", Canned::json(200, pull))
+                        .on(Method::GET, "/api/v1/repos/o/r/pulls/5", Canned::json(200, pull))
+                        .fallback(missing.clone()),
+                );
+                let Err(e) = testing::run_argv(argv, fake, testing::checkout) else {
+                    continue;
+                };
+                failed.insert(argv);
+                let color = forgejo_core::error::render::Color::Never;
+                let shown = forgejo_core::error::render::render(&e, color);
+                let json = crate::exit::error_json(&e).to_string();
+                assert!(!shown.contains("hunter2"), "{argv:?}\n{shown}");
+                assert!(!json.contains("hunter2"), "{argv:?}\n{json}");
+            }
+        }
+        assert_eq!(failed.len(), cases.len(), "only these failed: {failed:#?}");
+    }
 
     #[test]
     fn stdin_is_read_whole_as_text_or_bytes() {

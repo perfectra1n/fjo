@@ -141,7 +141,11 @@ async fn execute(
     fields: Option<&[String]>,
 ) -> Result<()> {
     let req = build_request(plan)?;
-    rt.trace(&format!("{} {}", plan.method(), plan.path_and_query()));
+    rt.trace(&format!(
+        "{} {}",
+        plan.method(),
+        forgejo_core::http::redact::url(&plan.path_and_query())
+    ));
 
     let triad = Triad::compile(globals, fields.map(<[String]>::to_vec))?;
     let pipeline = triad.pipeline();

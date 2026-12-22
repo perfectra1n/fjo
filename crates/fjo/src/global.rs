@@ -484,6 +484,7 @@ pub fn args(taken: &BTreeSet<String>) -> Vec<Arg> {
     push(named(
         Arg::new(SUDO)
             .value_name("USER")
+            .value_parser(crate::args::account_name)
             .action(ArgAction::Set)
             .help("Act as another user (admin only)"),
         "sudo",

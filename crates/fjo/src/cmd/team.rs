@@ -96,7 +96,7 @@ pub enum RepoCmd {
 #[derive(Debug, ClapArgs)]
 pub struct ListArgs {
     /// The organization
-    #[arg(value_name = "ORG")]
+    #[arg(value_name = "ORG", value_parser = crate::args::account_name)]
     pub org: String,
     /// Only teams matching this text
     #[arg(value_name = "QUERY")]
@@ -106,7 +106,7 @@ pub struct ListArgs {
 #[derive(Debug, ClapArgs)]
 pub struct TeamArgs {
     /// The organization
-    #[arg(value_name = "ORG")]
+    #[arg(value_name = "ORG", value_parser = crate::args::account_name)]
     pub org: String,
     /// The team's name
     #[arg(value_name = "TEAM")]
@@ -116,7 +116,7 @@ pub struct TeamArgs {
 #[derive(Debug, ClapArgs)]
 pub struct CreateArgs {
     /// The organization
-    #[arg(value_name = "ORG")]
+    #[arg(value_name = "ORG", value_parser = crate::args::account_name)]
     pub org: String,
     /// The team's name
     #[arg(value_name = "NAME")]
@@ -141,7 +141,7 @@ pub struct CreateArgs {
 #[derive(Debug, ClapArgs)]
 pub struct EditArgs {
     /// The organization
-    #[arg(value_name = "ORG")]
+    #[arg(value_name = "ORG", value_parser = crate::args::account_name)]
     pub org: String,
     /// The team's current name
     #[arg(value_name = "TEAM")]
@@ -169,7 +169,7 @@ pub struct EditArgs {
 #[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
     /// The organization
-    #[arg(value_name = "ORG")]
+    #[arg(value_name = "ORG", value_parser = crate::args::account_name)]
     pub org: String,
     /// The team's name
     #[arg(value_name = "TEAM")]
@@ -181,7 +181,7 @@ pub struct DeleteArgs {
 #[derive(Debug, ClapArgs)]
 pub struct MemberArgs {
     /// The organization
-    #[arg(value_name = "ORG")]
+    #[arg(value_name = "ORG", value_parser = crate::args::account_name)]
     pub org: String,
     /// The team's name
     #[arg(value_name = "TEAM")]
@@ -194,7 +194,7 @@ pub struct MemberArgs {
 #[derive(Debug, ClapArgs)]
 pub struct TeamRepoArgs {
     /// The organization
-    #[arg(value_name = "ORG")]
+    #[arg(value_name = "ORG", value_parser = crate::args::account_name)]
     pub org: String,
     /// The team's name
     #[arg(value_name = "TEAM")]

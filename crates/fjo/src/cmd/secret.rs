@@ -43,7 +43,7 @@ use crate::runtime::Runtime;
 pub struct ScopeArgs {
     // The help below is shown by `fjo variable` too, so it names neither secrets nor variables.
     /// Act on this organization's instead of the repository's
-    #[arg(long, value_name = "ORG", conflicts_with = "user")]
+    #[arg(long, value_name = "ORG", value_parser = crate::args::account_name, conflicts_with = "user")]
     pub org: Option<String>,
     /// Act on your own user-level ones instead of the repository's (GitHub Actions has no
     /// equivalent)
