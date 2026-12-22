@@ -29,6 +29,9 @@ Only the users and ORG/TEAMs on a rule's allow-list may create or delete matchin
 new rule needs at least one --add-allowed: a rule that allows nobody blocks every tag it
 matches.
 
+A tag that several rules match may be created by anybody one of them allows, so a second rule
+can only let more people in: to let fewer in, use --remove-allowed on each rule that matches.
+
 A PATTERN is a glob, or a regular expression between slashes, such as '/^v[0-9]+/'.
 
   fjo tag protect 'v*' --add-allowed @me
@@ -141,6 +144,9 @@ pub async fn protect(
                         ctx.command_with("tag unprotect", &[pattern.as_str()])
                     ),
                 }));
+            }
+            if existing.is_some() {
+                edit.warn_hidden(pattern.as_str());
             }
             Ok(Target { pattern: pattern.clone(), existing, users, teams })
         },

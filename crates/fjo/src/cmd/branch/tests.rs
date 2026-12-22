@@ -1057,3 +1057,46 @@ fn the_local_rename_names_the_remote_that_is_the_repository() {
     let other = FakeGit::repo().with_remote("origin", "https://git.example.org/me/r.git");
     assert_eq!(here(tracking(other, "origin", "refs/heads/feature")), None, "another repository's");
 }
+
+/// Bug this prevents: `--add-pusher` taking somebody off the allow-list whom Forgejo keeps on it
+/// and does not show, with nothing said.
+#[test]
+fn changing_an_allow_list_warns_about_the_names_forgejo_hides() {
+    let said = |rule: &str, argv: &[&str]| {
+        let (result, said) = t::run_said(
+            &[&["branch", "protect"], argv].concat(),
+            with_main_rule(rule),
+            t::checkout,
+        );
+        result.unwrap();
+        said.contains("does not show the names on an allow-list")
+    };
+    let listed = OPEN_RULE.replace(r#"whitelist":false"#, r#"whitelist":true"#);
+    assert!(said(&listed, &["main", "--add-pusher", "alice"]));
+    assert!(said(&listed, &["main", "--remove-pusher", "stale"]));
+    assert!(!said(&listed, &["main", "--required-approvals", "2"]), "the list is not sent");
+    assert!(!said(OPEN_RULE, &["main", "--add-pusher", "alice"]), "nobody is on a list yet");
+}
+
+#[test]
+fn a_pusher_forgejo_left_out_is_named() {
+    let argv = ["branch", "protect", "main", "--add-pusher", "bob", "--add-pusher", "tester"];
+    let answer = MAIN_RULE.replace(r#"usernames":[]"#, r#"usernames":["Tester"]"#);
+    let patch = "/api/v1/repos/o/r/branch_protections/main";
+    let fake = server_from(t::on(t::transport(), "PATCH", patch, Canned::json(200, answer)));
+    let (result, said) = t::run_said(&argv, Arc::new(fake), t::checkout);
+    result.unwrap();
+    assert!(said.contains("the allow-list of main that Forgejo answered with"), "{said}");
+    assert!(said.contains("does not have bob; a user needs write access"), "{said}");
+    assert!(!said.contains("does not have tester"), "{said}");
+}
+
+#[test]
+fn protecting_a_branch_that_is_not_there_yet_says_so() {
+    let (result, said) = t::run_said(&["branch", "protect", "nope"], fake(), t::checkout);
+    result.unwrap();
+    assert!(said.contains("o/r has no branch nope yet"), "{said}");
+    let (result, said) = t::run_said(&["branch", "protect", "feature"], fake(), t::checkout);
+    result.unwrap();
+    assert!(!said.contains("yet"), "{said}");
+}

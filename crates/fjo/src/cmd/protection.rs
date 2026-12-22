@@ -413,6 +413,23 @@ impl AllowListEdit {
         out
     }
 
+    /// Warn (on stderr, always) that changing the allow-list `rule` has may shorten it by more than
+    /// was asked: it is sent whole, and Forgejo shows only the users and teams on it who can read
+    /// the repository, so whoever else is on it cannot be sent back.
+    pub fn warn_hidden(&self, rule: &str) {
+        if self.is_empty() {
+            return;
+        }
+        crate::cmd::support::warn(&format!(
+            "warning: Forgejo does not show the names on an allow-list that have no access to the \
+             repository, so if {rule} has any, this edit takes them off it"
+        ));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.add_users.is_empty() && self.add_teams.is_empty() && !self.removes()
+    }
+
     /// Whether the edit removes anything.
     pub fn removes(&self) -> bool {
         !(self.remove_users.is_empty() && self.remove_teams.is_empty())

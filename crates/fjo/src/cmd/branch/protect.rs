@@ -508,6 +508,9 @@ impl Work<'_> {
             Action::Unchanged(Box::new(current.clone()))
         } else {
             let body = self.change.edit_body(&self.pushers, current, &pattern)?;
+            if current.enable_push && current.enable_push_whitelist {
+                self.pushers.warn_hidden(&current.rule_name);
+            }
             Action::Edit(current.key(), Box::new(body))
         };
         Ok(Target { pattern, branch, action })

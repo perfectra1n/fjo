@@ -312,3 +312,28 @@ fn every_leaf_in_every_output_mode() {
     ];
     insta::assert_snapshot!(t::output_report(runs, &fake, t::checkout));
 }
+
+/// Bug this prevents: `--add-allowed` taking somebody off the allow-list whom Forgejo keeps on it
+/// and does not show, with nothing said.
+#[test]
+fn changing_an_allow_list_warns_about_the_names_forgejo_hides() {
+    let said = |pattern: &str, allowed: &[&str]| {
+        let argv = [&["tag", "protect", pattern], allowed].concat();
+        let (result, said) = t::run_said(&argv, Arc::new(server()), t::checkout);
+        result.unwrap();
+        said
+    };
+    let hidden = "does not show the names on an allow-list";
+    assert!(said("v*", &["--add-allowed", "bob"]).contains(hidden));
+    assert!(!said("release-*", &["--add-allowed", "bob"]).contains(hidden), "a new rule");
+    assert!(!said("v*", &[]).contains(hidden), "nothing is sent");
+}
+
+#[test]
+fn somebody_forgejo_left_off_the_allow_list_is_named() {
+    let argv = ["tag", "protect", "v*", "--add-allowed", "bob", "--add-allowed", "carol"];
+    let (result, said) = t::run_said(&argv, Arc::new(server()), t::checkout);
+    result.unwrap();
+    assert!(said.contains("does not have carol; a user and a team need access"), "{said}");
+    assert!(!said.contains("does not have bob"), "{said}");
+}
