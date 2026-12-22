@@ -54,6 +54,11 @@ pub const CASES: &[Case] = &[
     Case { argv: &["repo", "delete", "o/r", "--yes"], reads: &[], git: no_checkout },
     Case { argv: &["repo", "edit", "o/r", "--description", "d"], reads: &[], git: no_checkout },
     Case { argv: &["repo", "fork", "o/r"], reads: &[], git: no_checkout },
+    Case {
+        argv: &["repo", "migrate", "https://example.com/a/b.git", "o/b", "--private"],
+        reads: &[],
+        git: no_checkout,
+    },
     Case { argv: &["repo", "rename", "o/r", "n2"], reads: &[], git: no_checkout },
     Case { argv: &["repo", "set-default", "o/r"], reads: &[], git: checkout },
     Case {

@@ -297,6 +297,25 @@ impl Forge {
                 push(&mut s["repos"], sent["name"].clone());
                 (201, repo("o", "r"))
             }
+            ("GET", ["orgs", "acme", "teams"]) => (200, json!([{"id": 5, "name": "Dev Team"}])),
+            ("POST", ["orgs", org, "repos"]) => {
+                let name = sent["name"].as_str()?;
+                push(&mut s["repos"], json!(format!("{org}/{name}")));
+                (201, repo(org, name))
+            }
+            ("PUT", ["repos", owner, name, "teams", team]) => {
+                push(&mut s["repos"], json!({"team": team, "of": format!("{owner}/{name}")}));
+                return done;
+            }
+            ("POST", ["repos", "t", "base", "generate"]) => {
+                let (owner, name) = (sent["owner"].as_str()?, sent["name"].as_str()?);
+                push(&mut s["repos"], json!(format!("{owner}/{name}")));
+                (201, repo(owner, name))
+            }
+            ("PATCH", ["repos", owner, name]) => {
+                push(&mut s["repos"], json!({"edit": sent, "of": format!("{owner}/{name}")}));
+                (200, repo(owner, name))
+            }
             ("POST", ["repos", "o", "r", "forks"]) => {
                 if s["repos"].as_array()?.iter().any(|r| r == "me/r") {
                     return Some((409, json!({"message": "already exists"})));
@@ -539,8 +558,10 @@ type Case<'a> = (&'a [&'a str], fn() -> FakeGit);
 #[test]
 fn the_commands_a_partly_done_report_prints_finish_what_the_command_began() {
     let clone: fn() -> FakeGit = testing::checkout;
-    let elsewhere: fn() -> FakeGit =
-        || FakeGit::repo().with_branch("main").with_remote("mine", "https://forge.test/z/z.git");
+    let elsewhere: fn() -> FakeGit = || {
+        let git = FakeGit::repo().with_branch("main").with_rev("HEAD");
+        git.with_remote("mine", "https://forge.test/z/z.git")
+    };
     let other_origin: fn() -> FakeGit =
         || FakeGit::repo().with_branch("main").with_remote("origin", "https://forge.test/z/z.git");
     let two_of_it: fn() -> FakeGit =
@@ -626,6 +647,33 @@ fn the_commands_a_partly_done_report_prints_finish_what_the_command_began() {
         (&["repo", "create", "r", "--private", "--source", "/src/r", "--push"], elsewhere),
         (&["repo", "create", "r", "--private", "--clone"], elsewhere),
         (&["repo", "create", "r", "--private", "--clone", "--cwd", "/"], elsewhere),
+        (
+            &[
+                "repo",
+                "create",
+                "acme/r",
+                "--private",
+                "--team",
+                "dev team",
+                "--source",
+                "/src/r",
+                "--push",
+            ],
+            elsewhere,
+        ),
+        (
+            &[
+                "repo",
+                "create",
+                "r",
+                "--private",
+                "--from-template",
+                "t/base",
+                "--as-template",
+                "--clone",
+            ],
+            elsewhere,
+        ),
         (&["repo", "clone", "me/r"], elsewhere),
         (&["repo", "clone", "me/r", "there", "--cwd", "/"], elsewhere),
         (&["repo", "fork", "o/r", "--clone"], elsewhere),

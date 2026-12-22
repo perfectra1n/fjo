@@ -65,6 +65,9 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("quota rules view", "one rule"),
     ("quota status", "one summary"),
     ("release view", "one release"),
+    ("repo gitignore view", "one template"),
+    ("repo label-set view", "the labels of one set, which the server sends whole"),
+    ("repo license view", "one license"),
     ("repo view", "one repository"),
     ("run logs", "one log"),
     ("run view", "one run"),
@@ -162,6 +165,11 @@ const ME: (&str, &str) = ("/api/v1/user", r#"{"id":1,"login":"me"}"#);
 const TEAMS: (&str, &str) = ("/api/v1/orgs/acme/teams", r#"[{"id":5,"name":"core"}]"#);
 
 const LISTS: &[List] = &[
+    list(
+        &["activity", "ann"],
+        "/api/v1/users/ann/activities/feeds",
+        r#"{"id":#,"op_type":"star_repo"}"#,
+    ),
     list(&["admin", "adopt", "list"], "/api/v1/admin/unadopted", r##""o/r#""##).key("."),
     list(&["admin", "cron", "list"], "/api/v1/admin/cron", r#"{"name":"n#"}"#).key(".name"),
     list(
@@ -267,6 +275,20 @@ const LISTS: &[List] = &[
     .key(".content")
     .serves(Serves::Whole),
     list(&["release", "list"], "/api/v1/repos/o/r/releases", r#"{"id":#,"tag_name":"v#"}"#),
+    list(
+        &["repo", "activity", "o/r"],
+        "/api/v1/repos/o/r/activities/feeds",
+        r#"{"id":#,"op_type":"star_repo"}"#,
+    ),
+    list(&["repo", "gitignore", "list"], "/api/v1/gitignore/templates", r##""g#""##)
+        .key(".name")
+        .serves(Serves::Whole),
+    list(&["repo", "label-set", "list"], "/api/v1/label/templates", r##""g#""##)
+        .key(".name")
+        .serves(Serves::Whole),
+    list(&["repo", "license", "list"], "/api/v1/licenses", r#"{"key":"l#","name":"L"}"#)
+        .key(".key")
+        .serves(Serves::Whole),
     list(&["repo", "list"], "/api/v1/user/repos", REPO),
     list(&["run", "artifacts"], "/api/v1/repos/o/r/actions/artifacts", NAMED),
     list(&["run", "jobs", "9"], "/api/v1/repos/o/r/actions/runs/9/jobs", NAMED)
