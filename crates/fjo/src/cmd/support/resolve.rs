@@ -350,6 +350,13 @@ async fn usable_labels(
     }
 }
 
+/// Whether nothing `slug`'s issues can carry is called `name`: neither a label of the repository
+/// nor one of its organization, whose labels must have been readable to say so.
+pub async fn no_label_is_named(api: &Api, slug: &RepoSlug, name: &str) -> Result<bool> {
+    let (repo, org, unread) = usable_labels(api, slug, &[name.to_owned()]).await?;
+    Ok(unread.is_none() && !repo.iter().chain(&org).any(|l| same_name_ci(&l.name, name)))
+}
+
 /// A refused label name, with why a label of that name may have been missed.
 fn or_unread(e: Error, unread: Option<String>) -> Error {
     match unread {

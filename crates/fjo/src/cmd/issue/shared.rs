@@ -595,22 +595,51 @@ pub async fn add_labels(cx: &Cx, index: IssueIndex, ids: &[LabelId]) -> Result<V
 /// what is sent: the id of `bug` may be the name of another label. The id is for a repository's
 /// label whose name another attached one shares, which the name does not tell apart, and only
 /// while no attached label is named that number.
+///
+/// The name of a label may also be another one's that is not attached, which only the issue shows
+/// afterwards: see [`detach_label_by_id`]. `.` and `..` can be no part of a path, so a label
+/// called that goes there directly.
 pub async fn detach_label(
     cx: &Cx,
     index: IssueIndex,
     label: &Label,
     attached: &[Label],
 ) -> Result<()> {
+    if forgejo_core::http::encode::seg(&label.name).is_err()
+        && detach_label_by_id(cx, index, label).await?
+    {
+        return Ok(());
+    }
     let id = label.id.to_string();
     let shared = attached
         .iter()
         .any(|l| l.id != label.id && forgejo_core::types::same_name_ci(&l.name, &label.name));
     let by_id = shared
-        && !label.url.contains("/api/v1/orgs/")
+        && !is_an_organizations(label)
         && !attached.iter().any(|l| forgejo_core::types::same_name_ci(&l.name, &id));
     let identifier = if by_id { id } else { label.name.clone() };
     let body = forgejo_model::DeleteLabelsOption::default();
     cx.api.issue().remove_label(cx.owner()?, cx.name()?, index.get(), &identifier, &body).await
+}
+
+/// Take `label` off by its id, or answer `false`, having sent nothing, when Forgejo would not read
+/// it as one: it looks an organization's label up by name alone, and takes a number for the name
+/// of any label called that before it takes it for an id.
+pub async fn detach_label_by_id(cx: &Cx, index: IssueIndex, label: &Label) -> Result<bool> {
+    let id = label.id.to_string();
+    if is_an_organizations(label)
+        || !support::resolve::no_label_is_named(&cx.api, cx.repo()?, &id).await?
+    {
+        return Ok(false);
+    }
+    let body = forgejo_model::DeleteLabelsOption::default();
+    cx.api.issue().remove_label(cx.owner()?, cx.name()?, index.get(), &id, &body).await?;
+    Ok(true)
+}
+
+/// Whether a label is an organization's rather than the repository's, by the route it is at.
+fn is_an_organizations(label: &Label) -> bool {
+    label.url.contains("/api/v1/orgs/")
 }
 
 /// A label [`detach_label`] was asked to take off and the issue still carries: Forgejo took the

@@ -655,12 +655,25 @@ async fn apply_edit(cx: &Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
         detached = change.remove;
     }
 
-    let issue = if patch.is_empty() {
+    let mut issue = if patch.is_empty() {
         shared::get_issue(cx, a.target.number).await?
     } else {
         shared::patch_issue(cx, a.target.number, &patch).await?
     };
-    if let Some(label) = issue.labels.iter().find(|l| detached.contains(&l.id)) {
+    // The name went to another label of that name, which the issue does not carry.
+    let left = |issue: &Issue| -> Vec<forgejo_model::Label> {
+        issue.labels.iter().filter(|l| detached.contains(&l.id)).cloned().collect()
+    };
+    let missed = left(&issue);
+    if !missed.is_empty() {
+        for label in &missed {
+            if !shared::detach_label_by_id(cx, a.target.number, label).await? {
+                return Err(shared::still_attached(cx, a.target.number, label));
+            }
+        }
+        issue = shared::get_issue(cx, a.target.number).await?;
+    }
+    if let Some(label) = left(&issue).first() {
         return Err(shared::still_attached(cx, a.target.number, label));
     }
     Ok((issue, notes))
@@ -1205,6 +1218,74 @@ mod tests {
             edit(&cx, &remove_label(name)).await.unwrap();
             let ids: Vec<i64> = labels.lock().unwrap().iter().map(|(id, _)| *id).collect();
             assert_eq!(&ids, left, "removing {name} from {attached:?}");
+        }
+    }
+
+    /// Bug this prevents: `--remove-label bug` refused when the repository has two labels called
+    /// `bug` and the issue carries the second: the name is the first one's to Forgejo, so only the
+    /// id takes the other off, and only while no label is *called* that number. A label called
+    /// `..` has no name that can be sent at all.
+    #[tokio::test]
+    async fn a_label_whose_name_is_anothers_is_removed_by_its_id() {
+        type Labels = &'static [(i64, &'static str)];
+        // The repository's labels, the organization's, the attached one, and whether it goes.
+        let cases: &[(Labels, Labels, (i64, &str), bool)] = &[
+            (&[(3, "bug"), (4, "bug")], &[], (4, "bug"), true),
+            (&[(3, "bug"), (4, "bug"), (9, "4")], &[], (4, "bug"), false),
+            (&[(3, "bug"), (4, "bug")], &[(9, "4")], (4, "bug"), false),
+            (&[(4, "..")], &[], (4, ".."), true),
+            (&[(4, ".."), (9, "4")], &[], (4, ".."), false),
+        ];
+        let list = |labels: Labels| {
+            let of = |(id, name): &(i64, &str)| serde_json::json!({ "id": id, "name": name });
+            serde_json::Value::Array(labels.iter().map(of).collect()).to_string()
+        };
+        for (repo, org, (id, name), goes) in cases {
+            let gone = Arc::new(Mutex::new(false));
+            let issue = {
+                let gone = Arc::clone(&gone);
+                move |_: &forgejo_core::http::transport::RecordedCall| {
+                    let mut issue: serde_json::Value = serde_json::from_str(&issue_42()).unwrap();
+                    issue["labels"] = if *gone.lock().unwrap() {
+                        serde_json::json!([])
+                    } else {
+                        let url = format!("https://git.example.org/api/v1/repos/o/r/labels/{id}");
+                        serde_json::json!([{ "id": id, "name": name, "url": url }])
+                    };
+                    Canned::json(200, issue.to_string())
+                }
+            };
+            let (in_repo, in_org) = (list(repo), list(org));
+            let base = "/api/v1/repos/perf3ct/fjo";
+            let mut fake = FakeTransport::new()
+                .on_fn(method!("GET"), &format!("{base}/issues/42"), issue)
+                .on_fn(method!("GET"), &format!("{base}/labels"), move |c| {
+                    crate::cmd::support::testing::paged(c, &in_repo)
+                })
+                .on_fn(method!("GET"), "/api/v1/orgs/perf3ct/labels", move |c| {
+                    crate::cmd::support::testing::paged(c, &in_org)
+                });
+            for identifier in ["bug", "4"] {
+                let gone = Arc::clone(&gone);
+                let named: Vec<i64> = repo
+                    .iter()
+                    .chain(*org)
+                    .filter(|(_, n)| *n == identifier)
+                    .map(|l| l.0)
+                    .collect();
+                let hit = named.first().copied().or_else(|| identifier.parse().ok());
+                let path = format!("{base}/issues/42/labels/{identifier}");
+                fake = fake.on_fn(method!("DELETE"), &path, move |_| {
+                    // One that is not attached is answered the same way.
+                    *gone.lock().unwrap() |= hit == Some(*id);
+                    Canned::new(204)
+                });
+            }
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let globals = GlobalOpts::default();
+            let cx = cx(Arc::new(fake), &buf, &globals, crate::output::Term::piped());
+            let done = edit(&cx, &remove_label(name)).await;
+            assert_eq!((done.is_ok(), *gone.lock().unwrap()), (*goes, *goes), "{repo:?}: {done:?}");
         }
     }
 
