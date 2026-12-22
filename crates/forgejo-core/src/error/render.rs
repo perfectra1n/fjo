@@ -513,6 +513,7 @@ pub fn headline(kind: &ErrorKind) -> String {
         Connect { host, .. } => format!("cannot connect to {host}"),
         Tls { host, .. } => format!("TLS connection to {host} failed"),
         Timeout { host, .. } => format!("timed out waiting for {host}"),
+        BodyCut { host, .. } => format!("the connection was lost partway through {host}'s answer"),
         Proxy { proxy, .. } => format!("proxy {proxy} rejected the request"),
 
         NoHostConfigured => "no Forgejo host configured".to_owned(),
@@ -1764,6 +1765,15 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 Phase::Headers => "the request was sent, so a write may have completed. Read-only requests are safe to retry.",
                 Phase::Body => "the response had started. Check the result before retrying a write.",
             })),
+
+        BodyCut { host, cause } => a
+            .fact("host", host)
+            .fact("cause", cause)
+            .todo(Line::text("the answer is incomplete. A request that only reads can be repeated."))
+            .todo(
+                Line::step(1, here(ctx, Some(host), "api version", None))
+                    .and_text("  (check server availability)"),
+            ),
 
         Proxy { proxy, cause } => a
             .fact("proxy", proxy)
@@ -3464,6 +3474,7 @@ mod tests {
             Connect { .. } => "Connect",
             Tls { .. } => "Tls",
             Timeout { .. } => "Timeout",
+            BodyCut { .. } => "BodyCut",
             Proxy { .. } => "Proxy",
             NoHostConfigured => "NoHostConfigured",
             UnknownHost { .. } => "UnknownHost",
@@ -3664,6 +3675,10 @@ mod tests {
                 host: "git.example.org".into(),
                 after: Duration::from_secs(30),
                 phase: Phase::Headers,
+            },
+            BodyCut {
+                host: "git.example.org".into(),
+                cause: "unexpected EOF during chunk size line".into(),
             },
             Proxy {
                 proxy: "proxy.corp:3128".into(),

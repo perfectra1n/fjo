@@ -83,6 +83,7 @@ impl Error {
             && match &*self.kind {
                 ErrorKind::Connect { .. }
                 | ErrorKind::Timeout { .. }
+                | ErrorKind::BodyCut { .. }
                 | ErrorKind::Decode { .. } => true,
                 ErrorKind::ServerError { status, .. }
                 | ErrorKind::UnexpectedStatus { status, .. }
@@ -219,6 +220,7 @@ impl std::error::Error for Error {
             | Connect { .. }
             | Tls { .. }
             | Timeout { .. }
+            | BodyCut { .. }
             | Proxy { .. }
             | NoHostConfigured
             | UnknownHost { .. }
@@ -933,6 +935,13 @@ pub enum ErrorKind {
         after: Duration,
         phase: Phase,
     },
+    /// The connection was lost while the body of an answer was arriving. The server had carried
+    /// the request out by then; what is missing is the rest of what it said.
+    BodyCut {
+        /// `host[:port]`, as the request named it.
+        host: String,
+        cause: String,
+    },
     Proxy {
         proxy: String,
         cause: String,
@@ -1566,7 +1575,12 @@ impl ErrorKind {
 
             RepoNotFound { .. } | ResourceNotFound { .. } | RouteNotFound { .. } => 5,
 
-            Dns { .. } | Connect { .. } | Tls { .. } | Timeout { .. } | Proxy { .. } => 6,
+            Dns { .. }
+            | Connect { .. }
+            | Tls { .. }
+            | Timeout { .. }
+            | BodyCut { .. }
+            | Proxy { .. } => 6,
 
             ServerError { .. } | PaginationDidNotTerminate { .. } => 7,
 
@@ -1754,6 +1768,7 @@ impl ErrorKind {
             | Connect { .. }
             | Tls { .. }
             | Timeout { .. }
+            | BodyCut { .. }
             | Proxy { .. }
             | TlsVerificationDisabled
             | InsecureRedirectRefused { .. }
@@ -1815,7 +1830,12 @@ impl ErrorKind {
         use ErrorKind::*;
         matches!(
             self,
-            Dns { .. } | Connect { .. } | Timeout { .. } | RateLimited { .. } | ServerError { .. }
+            Dns { .. }
+                | Connect { .. }
+                | Timeout { .. }
+                | BodyCut { .. }
+                | RateLimited { .. }
+                | ServerError { .. }
         )
     }
 }
@@ -1867,6 +1887,9 @@ mod tests {
         };
         assert!(by(lost(), "POST").may_have_arrived());
         assert!(by(status(502), "PATCH").may_have_arrived());
+        let cut = || Error::new(ErrorKind::BodyCut { host: host(), cause: String::new() });
+        assert!(by(cut(), "POST").may_have_arrived());
+        assert!(cut().kind().is_transient());
         assert!(!by(lost(), "GET").may_have_arrived());
         assert!(!by(lost().unsent(), "POST").may_have_arrived());
         assert!(!by(Error::new(ErrorKind::Dns { host: host() }), "POST").may_have_arrived());
