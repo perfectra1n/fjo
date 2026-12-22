@@ -142,10 +142,12 @@ fn serve(
     let method = words.next().unwrap_or("?").to_owned();
     let path = words.next().unwrap_or("/").split('?').next().unwrap_or("/").to_owned();
     log.lock().unwrap().push(format!("{method} {path}"));
-    let token = head.to_ascii_lowercase().find("authorization: token ").map(|at| {
-        head[at + "authorization: token ".len()..].lines().next().unwrap_or_default().to_owned()
+    // `Basic` is what git sends.
+    let sent = head.lines().find_map(|l| {
+        let (name, value) = l.split_once(": ")?;
+        name.eq_ignore_ascii_case("authorization").then(|| value.split_once(' ')).flatten()
     });
-    let token = token.unwrap_or_default();
+    let token = sent.map(|(_, value)| value.to_owned()).unwrap_or_default();
     tokens.lock().unwrap().push(token.clone());
     while held.contains(&path) {
         std::thread::park();
@@ -154,12 +156,15 @@ fn serve(
     let nobody = routes.get(&format!("{path} -")).filter(|_| token.is_empty());
     let (status, body) =
         nobody.or(routes.get(&path)).cloned().unwrap_or((404, r#"{"message":"not found"}"#.into()));
-    // `ada-token` is ada's.
+    // `ada-token` is ada's, and `STUB` where this is served.
+    let host = head.lines().find_map(|l| l.strip_prefix("Host: ").or(l.strip_prefix("host: ")));
     let body = body.replace("WHOSE", token.trim_end_matches("-token"));
+    let body = body.replace("STUB", host.unwrap_or_default());
+    let asks = if status == 401 { "WWW-Authenticate: Basic realm=\"stub\"\r\n" } else { "" };
     let _ = write!(
         stream,
         "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\n\r\n{body}",
+         {asks}Content-Length: {}\r\n\r\n{body}",
         body.len()
     );
 }
@@ -772,6 +777,113 @@ fn the_variable_chooses_the_login() {
             {"login": "bob", "chosen_by": "FJO_USER"}
         ])
     );
+}
+
+/// Bug this prevents: `FJO_USER=bob`, a token of bob's that the server refuses, and a login to
+/// make for whoever the active one is, since `fjo auth login` ignores the variable.
+#[test]
+fn a_login_a_variable_chose_is_named_in_the_way_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(&[
+        VERSION,
+        ("/api/v1/user", 401, r#"{"message":"invalid username, password or token"}"#),
+    ]);
+    let as_bob = format!("fjo auth login --host {} --login bob", stub.name());
+    let at_other = "fjo auth login --host other.test";
+    let ways = [(&[("FJO_USER", "bob")][..], &[][..]), (&[][..], &["--login", "bob"][..])];
+    let is_the_fix = |command: &str| {
+        for (vars, flags) in ways {
+            let (rows, _) = doctor(dir.path(), dir.path(), vars, flags);
+            let (status, detail, fix) = row(&rows, "account");
+            assert_ne!(status, "ok", "{rows}");
+            assert!(detail.contains("login bob, chosen by"), "{detail}");
+            assert_eq!(fix, command);
+        }
+    };
+
+    two_logins(dir.path(), &stub);
+    is_the_fix(&as_bob);
+    for (vars, flags) in ways {
+        let mut c = cmd(dir.path());
+        let out = c.envs(vars.iter().copied()).args(flags).args(["api", "user"]).output().unwrap();
+        assert!(text(&out.stderr).contains(&as_bob), "{}", text(&out.stderr));
+    }
+    // Another host has logins of its own.
+    let mut c = cmd(dir.path());
+    let out = c.env("FJO_USER", "bob").args(["api", "user", "--host", "other.test"]).output();
+    let said = text(&out.unwrap().stderr);
+    assert!(said.contains(at_other) && !said.contains("--login"), "{said}");
+
+    let hosts = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    let with = |of_bob: &str| {
+        let text = hosts.replace("token = 'bob-token'\n", of_bob);
+        std::fs::write(dir.path().join("hosts.toml"), text).unwrap();
+    };
+    // None, one that ended for good, and a web session that cannot be read.
+    with("");
+    is_the_fix(&as_bob);
+    let ended = format!(
+        r#"{{"v":1,"kind":"oauth2","access_token":"x","expires_at":"2020-01-01T00:00:00Z","client_id":"c","token_endpoint":"{}/t"}}"#,
+        stub.base
+    );
+    with(&format!("token = '{ended}'\n"));
+    let web = as_bob.replace("login --host", "login --web --host");
+    is_the_fix(&web);
+    with("token = 'bob-token'\nweb_session = 'c00k1e'\n");
+    let (rows, _) = doctor(dir.path(), dir.path(), &[("FJO_USER", "bob")], &[]);
+    let again = as_bob.replace("login --host", "login --with-password --host");
+    assert!(rows.to_string().contains(&as_bob) || rows.to_string().contains(&again), "{rows}");
+    let mut c = cmd(dir.path());
+    let out = c.env("FJO_USER", "bob").args(["project", "list", "-R", "o/r"]).output().unwrap();
+    assert!(text(&out.stderr).contains(&again), "{}", text(&out.stderr));
+}
+
+/// Bug this prevents: `FJO_USER=bob fjo repo clone`, which asks the API as bob and has git ask
+/// the credential helper for nobody in particular, so for the active login.
+#[test]
+fn git_acts_as_the_login_that_was_chosen() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = r#"{"id":3,"name":"r","full_name":"o/r","default_branch":"main","has_wiki":true,
+        "clone_url":"http://STUB/o/r.git","permissions":{"pull":true}}"#;
+    let stub = Stub::start(&[
+        VERSION,
+        ("/api/v1/repos/o/r", 200, repo),
+        ("/o/r.git/info/refs", 401, ""),
+        ("/o/r.wiki.git/info/refs", 401, ""),
+    ]);
+    two_logins(dir.path(), &stub);
+    let helper = format!(
+        "[credential \"{}\"]\n\thelper = \n\thelper = !'{}' auth git-credential\n",
+        stub.base,
+        env!("CARGO_BIN_EXE_fjo")
+    );
+    std::fs::write(dir.path().join("gitconfig"), helper).unwrap();
+    let origin = checkout(dir.path(), &stub);
+    // `<user>:<user>-token`, as git sends it.
+    let (ada, bob) = ("YWRhOmFkYS10b2tlbg==", "Ym9iOmJvYi10b2tlbg==");
+    let clone = &["repo", "clone", "o/r", "into"][..];
+    for (vars, args, whose) in [
+        (vec![], clone.to_vec(), ada),
+        (vec![("FJO_USER", "bob")], clone.to_vec(), bob),
+        (vec![("FORGEJO_USER", "bob")], vec!["wiki", "clone", "-R", "o/r", "w"], bob),
+        (vec![("FJO_USER", "ada")], [clone, &["--login", "bob"]].concat(), bob),
+    ] {
+        let mut c = cmd(dir.path());
+        c.envs(vars.iter().copied()).env("GIT_TERMINAL_PROMPT", "0").args(&args);
+        let out = c.output().unwrap();
+        assert!(!out.status.success(), "{}", text(&out.stderr));
+        let seen = stub.seen();
+        assert!(seen.last().unwrap().ends_with(".git/info/refs"), "{seen:?} {args:?}");
+        assert_eq!(stub.tokens().pop().unwrap(), whose, "{vars:?} {args:?}: {}", text(&out.stderr));
+    }
+    // The dry run shows the git it would run.
+    let mut c = cmd(dir.path());
+    let out = c.env("FJO_USER", "bob").arg("--dry-run").args(clone).output().unwrap();
+    let shown = text(&out.stdout) + &text(&out.stderr);
+    assert!(shown.contains(&format!("-c credential.{}.username=bob clone", stub.base)), "{shown}");
+    // Nothing of it stays where the user runs git.
+    let kept = std::fs::read_to_string(origin.join(".git/config")).unwrap();
+    assert!(!kept.contains("credential"), "{kept}");
 }
 
 /// Bug this prevents: `FJO_USER=bob`, who is no login there, and the active login's package

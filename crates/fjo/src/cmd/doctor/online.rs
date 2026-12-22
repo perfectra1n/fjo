@@ -58,7 +58,11 @@ pub fn checks(globals: &GlobalOpts, refused: bool) -> ([Check; 3], Vec<Warned>) 
             Status::Failed => {
                 (Check::skipped(CheckName::Account, "the instance did not answer"), Usable::No)
             }
-            Status::Ok | Status::Warning | Status::Skipped => account(&rt, globals).await,
+            Status::Ok | Status::Warning | Status::Skipped => {
+                let (mut account, usable) = account(&rt, globals).await;
+                name_the_chosen(&rt, globals, &mut account);
+                (account, usable)
+            }
         };
         let repository = match (usable, instance.status) {
             (_, Status::Failed) => {
@@ -359,6 +363,21 @@ fn locked() -> Check {
 fn named_by(rt: &Runtime, globals: &GlobalOpts) -> Option<&'static str> {
     let chosen = rt.known_hosts().login_variable(rt.host(), &crate::env::PROCESS);
     chosen.filter(|_| globals.login.is_none()).map(|(var, _)| var)
+}
+
+/// Say which login a problem of the account check is of, when one was chosen: the fix is about
+/// that one too. An account that answered is named first already.
+fn name_the_chosen(rt: &Runtime, globals: &GlobalOpts, check: &mut Check) {
+    let by = match named_by(rt, globals) {
+        Some(var) => format!("${var}"),
+        None if globals.login.is_some() => "--login".to_owned(),
+        None => return,
+    };
+    let from_env = matches!(rt.credential().source(), Some(TokenSource::Env { .. }));
+    let Some(login) = rt.login().filter(|l| !from_env && !check.detail.starts_with(l)) else {
+        return;
+    };
+    check.detail.push_str(&format!("; that is login {login}, chosen by {by}"));
 }
 
 /// The saved host the requests go to.

@@ -350,6 +350,11 @@ impl Runtime {
         // is not: `fjo api version` needs no credential, and a 401 from the server carries a
         // far better message than anything we could say here.
         let login = hosts.login_for(&host, globals.login.as_deref(), env)?;
+        let by_variable = globals.login.is_none() && hosts.login_variable(&host, env).is_some();
+        let picked = login.as_deref().filter(|_| by_variable || globals.login.is_some());
+        if let Some(login) = picked.filter(|_| by_variable) {
+            forgejo_core::error::render::act_as_chosen(host.as_str(), login);
+        }
 
         let mut creds = credentials(&config, &host).with_env_secrets_for(env_secrets_for.clone());
         let token = read_token(&mut creds, &mut hosts, &host, login.as_deref())?;
@@ -425,7 +430,7 @@ impl Runtime {
         let client = builder.build()?;
         // Only now is the instance known, and git's TLS settings are scoped to its root; the
         // ROOT_URL root joins the same shared set once a repository from the API reveals it.
-        let trusted = TrustedRoots::for_instance(client.web_base(), conn.git().clone());
+        let trusted = TrustedRoots::acting_as(client.web_base(), conn.git().clone(), picked);
         let git_prompts = crate::cmd::support::interact::git_may_prompt(
             config.prompt(Some(host.as_str())) == forgejo_core::config::Prompt::Disabled,
         );

@@ -208,10 +208,14 @@ pub struct OtherHost {
 /// command — from the first repository the API returns — reaches git processes started afterwards
 /// by any of them.
 ///
+/// The same roots are where git is told the login that `--login` or a variable chose
+/// ([`TrustedRoots::acting_as`]), so that a credential helper answers for that one.
+///
 /// Empty means git's defaults, which is what a default `GitCli` has.
 #[derive(Debug, Clone, Default)]
 pub struct TrustedRoots {
     tls: Arc<GitTls>,
+    login: Option<Arc<str>>,
     roots: Arc<Mutex<Vec<InstanceRoot>>>,
 }
 
@@ -220,10 +224,17 @@ impl TrustedRoots {
     /// over plain `http`: a remote may use either, and fjo matches remotes to hosts ignoring the
     /// scheme. Empty when `tls` asks for nothing.
     pub fn for_instance(instance_url: &str, tls: GitTls) -> Self {
-        if tls.is_default() {
+        Self::acting_as(instance_url, tls, None)
+    }
+
+    /// [`TrustedRoots::for_instance`], where git asks for the credential of `login`: without one
+    /// it names nobody, and fjo's helper answers for the host's active login. Empty when there is
+    /// no `login` either.
+    pub fn acting_as(instance_url: &str, tls: GitTls, login: Option<&str>) -> Self {
+        if tls.is_default() && login.is_none() {
             return Self::default();
         }
-        let roots = Self { tls: Arc::new(tls), roots: Arc::default() };
+        let roots = Self { tls: Arc::new(tls), login: login.map(Arc::from), roots: Arc::default() };
         if let Some(rest) = instance_url.strip_prefix("http://")
             && let Some(twin) = InstanceRoot::from_instance_url(&format!("https://{rest}"))
         {
@@ -255,7 +266,8 @@ impl TrustedRoots {
             self.add(root);
             return None;
         }
-        Some(OtherHost { configured, clone_url: root.host })
+        // That git sends the helper's answer for nobody there is no news.
+        (!self.tls.is_default()).then_some(OtherHost { configured, clone_url: root.host })
     }
 
     /// Why git follows no redirect from the instance's URLs, or `None` when it has its defaults.
@@ -263,11 +275,16 @@ impl TrustedRoots {
         self.tls.redirects_off().filter(|_| !self.lock().is_empty())
     }
 
-    /// The `-c` arguments for a git process: per root, the settings and no redirects.
+    /// The `-c` arguments for a git process: per root, the settings and no redirects, and the
+    /// login.
     pub fn git_args(&self) -> Vec<String> {
+        let login = |root: &InstanceRoot| {
+            let key = format!("credential.{}.username", root.as_str().trim_end_matches('/'));
+            self.login.as_ref().map(|login| (key, login.to_string()))
+        };
         self.lock()
             .iter()
-            .flat_map(|root| self.tls.settings_for(root))
+            .flat_map(|root| self.tls.settings_for(root).into_iter().chain(login(root)))
             .flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")])
             .collect()
     }
@@ -444,5 +461,22 @@ mod tests {
         let known: Vec<String> = GitTls::keys_for(&root).collect();
         assert!(all.settings_for(&root).iter().all(|(key, _)| known.contains(key)));
         assert_eq!(all.settings_for(&root).len(), known.len());
+    }
+
+    /// Bug this prevents: a login chosen with `--login` for the API, and git sent the active
+    /// one's token.
+    #[test]
+    fn a_chosen_login_is_named_for_the_instance_and_for_no_other_host() {
+        let url = "https://git.example.org/forgejo/api/v1";
+        let named = |roots: &TrustedRoots| roots.git_args().join(" ");
+        let bob = TrustedRoots::acting_as(url, GitTls::default(), Some("bob"));
+        let there = "-c credential.https://git.example.org/forgejo.username=bob";
+        assert_eq!(named(&bob), there);
+        assert_eq!(bob.redirects_off(), None, "nothing but the login is asked for");
+        assert_eq!(bob.learn_from_clone_url("https://other.example/o/r.git", "o/r"), None);
+        assert_eq!(named(&bob), there);
+        bob.learn_from_clone_url("https://git.example.org:8443/o/r.git", "o/r");
+        assert!(named(&bob).ends_with(" -c credential.https://git.example.org:8443.username=bob"));
+        assert!(TrustedRoots::acting_as(url, GitTls::default(), None).git_args().is_empty());
     }
 }

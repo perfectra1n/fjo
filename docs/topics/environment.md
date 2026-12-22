@@ -94,6 +94,12 @@ token, they are ignored.
 does `fjo auth git-credential`: git runs it, and a variable set for something else must not
 change who a push is from. `fjo auth status` and `fjo doctor` say when a variable chose.
 
+The git that a command runs, as `fjo repo clone`, `fjo pr checkout` and `fjo wiki clone` do,
+is told the login that `--login` or a variable chose (`git -c credential.URL.username=NAME`),
+so over HTTPS it uses that account too. Nothing of this is kept: a `git push` you run in that
+clone later uses the host's active login. To keep another one there, run
+`git config credential.URL.username NAME` in the clone.
+
 ## Where a token in the environment is sent
 
 It does not say which instance it is for. fjo sends it to one: the host the command

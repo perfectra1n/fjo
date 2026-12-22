@@ -214,6 +214,10 @@ impl GitCtx for GitCli {
         self.trusted.redirects_off()
     }
 
+    fn instance_args(&self) -> Vec<String> {
+        self.trusted.git_args()
+    }
+
     /// Asked of the `git` on `PATH` once per process, and remembered: it is the same program
     /// for every checkout, and a dry run may build many contexts.
     fn git_version(&self) -> Option<super::GitVersion> {

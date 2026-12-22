@@ -37,7 +37,7 @@ use futures::future::BoxFuture;
 use http::Method;
 use serde_json::Value;
 
-use crate::context::git::{GitCtx, GitIo, GitOutput, RedirectsOff, Remote};
+use crate::context::git::{GitCtx, GitIo, GitOutput, RedirectsOff, Remote, contacts_a_remote};
 use crate::error::{Error, ErrorKind, Result};
 use crate::http::Source;
 use crate::http::multipart::Part;
@@ -405,14 +405,17 @@ impl<G: GitCtx> DryRunGit<G> {
     }
 
     fn withhold(&self, args: &[OsString]) -> Error {
+        let remote = contacts_a_remote(args);
+        let own = if remote { self.inner.instance_args() } else { Vec::new() };
         self.log.withhold(Withheld::Command(WithheldCommand {
             program: "git".to_owned(),
             dir: self.dir.clone(),
             // Each argument as free text: git reads a password only in a `scheme://` URL, and an
             // `@` elsewhere (`user.email=a@b`, a ref) is not one to mask.
-            args: args
-                .iter()
-                .map(|a| redact::argument(&a.to_string_lossy()).into_owned())
+            args: own
+                .into_iter()
+                .chain(args.iter().map(|a| a.to_string_lossy().into_owned()))
+                .map(|a| redact::argument(&a).into_owned())
                 .collect(),
         }))
     }
@@ -440,6 +443,10 @@ impl<G: GitCtx> GitCtx for DryRunGit<G> {
 
     fn redirects_off(&self) -> Option<RedirectsOff> {
         self.inner.redirects_off()
+    }
+
+    fn instance_args(&self) -> Vec<String> {
+        self.inner.instance_args()
     }
 
     fn remotes(&self) -> Result<Vec<Remote>> {

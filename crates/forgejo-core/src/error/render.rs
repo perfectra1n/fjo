@@ -1097,6 +1097,16 @@ pub fn act_as(identity: Identity) {
     IDENTITY.with(|i| *i.borrow_mut() = identity);
 }
 
+/// Have the commands for credentials that this thread builds from now on name `login` on the host
+/// saved as `host`, which this run acts as because a variable says so: those commands go by
+/// `--login` alone, and would otherwise be about the active login.
+pub fn act_as_chosen(host: &str, login: &str) {
+    CHOSEN.with(|c| *c.borrow_mut() = Some((host.to_owned(), login.to_owned())));
+}
+
+/// The commands that no variable chooses the login of.
+const BY_FLAG: &[&str] = &["auth export", "auth login", "auth logout", "auth token"];
+
 /// The first words of the commands that act on this machine alone, so on no account.
 const LOCAL: &[&str] = &["alias", "completion", "config", "raw search", "schema", "upgrade"];
 
@@ -1170,6 +1180,9 @@ pub struct Command {
     repo: Option<String>,
     /// `--login` and `--sudo`, unquoted; quoted when printed.
     identity: Identity,
+    /// The host and login of [`act_as_chosen`], printed where the command is for that host and
+    /// `identity` names no login.
+    chosen: Option<Box<(String, String)>>,
     /// This run's `--cwd`, printed where the command depends on it ([`Command::cwd`]).
     cwd: Option<std::path::PathBuf>,
     /// Flags added after the command was built, pasted as given.
@@ -1188,6 +1201,10 @@ impl Command {
             host: None,
             repo: None,
             identity: Identity::suggested(words),
+            chosen: CHOSEN
+                .with(|c| c.borrow().clone())
+                .filter(|_| among(words, BY_FLAG))
+                .map(Box::new),
             cwd: WORK_DIR.with(|d| d.borrow().clone()),
             flags: Vec::new(),
             operands: Vec::new(),
@@ -1215,6 +1232,7 @@ impl Command {
     #[must_use]
     pub fn acting_as(mut self, identity: Identity) -> Self {
         self.identity = identity;
+        self.chosen = None;
         self
     }
 
@@ -1263,6 +1281,7 @@ impl Command {
     #[must_use]
     pub fn with_host(mut self, host: &str) -> Self {
         if !host.is_empty() {
+            self.chosen = self.chosen.filter(|chosen| chosen.0 == host);
             self.host = Some(host_word(host));
         }
         self
@@ -1323,7 +1342,9 @@ impl std::fmt::Display for Command {
         if let Some(dir) = self.cwd() {
             write!(f, " {}", flag_and_value("--cwd", &dir))?;
         }
-        for (name, value) in [("--login", &self.identity.login), ("--sudo", &self.identity.sudo)] {
+        let chosen = self.chosen.as_ref().map(|chosen| &chosen.1);
+        let login = self.identity.login.as_ref().or(chosen);
+        for (name, value) in [("--login", login), ("--sudo", self.identity.sudo.as_ref())] {
             if let Some(value) = value {
                 write!(f, " {}", flag_and_value(name, value))?;
             }
@@ -1400,6 +1421,9 @@ thread_local! {
     /// Who a printed command acts as; see [`act_as`].
     static IDENTITY: std::cell::RefCell<Identity> =
         const { std::cell::RefCell::new(Identity { login: None, sudo: None }) };
+    /// The host and the login a variable chose; see [`act_as_chosen`].
+    static CHOSEN: std::cell::RefCell<Option<(String, String)>> =
+        const { std::cell::RefCell::new(None) };
     /// This run's `--cwd`; see [`work_in`].
     static WORK_DIR: std::cell::RefCell<Option<std::path::PathBuf>> =
         const { std::cell::RefCell::new(None) };
