@@ -65,7 +65,7 @@ impl GitCli {
     }
 
     /// For a directory that is not the checkout fjo was started in: git is not told of the
-    /// repository that a hook or an alias named in the environment ([`REPOSITORY_VARS`]). It
+    /// repository that a hook or an alias named in the environment (`REPOSITORY_VARS`). It
     /// would act on that one instead.
     #[must_use]
     pub fn elsewhere(mut self, elsewhere: bool) -> Self {
