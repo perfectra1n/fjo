@@ -12,13 +12,14 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, Subcommand};
+use forgejo_client::Api;
 use forgejo_client::fields;
 use forgejo_client::query::{
     IssueCreateIssueAttachmentQuery, IssueCreateIssueCommentAttachmentQuery,
 };
 use forgejo_core::dry_run::withheld;
 use forgejo_core::error::render::Command;
-use forgejo_core::error::{ErrorKind, NotFound, Result};
+use forgejo_core::error::{Error, ErrorKind, NotFound, Result};
 use forgejo_core::types::ids::{AttachmentId, CommentId};
 use forgejo_model::{Attachment, EditAttachmentOptions};
 
@@ -204,6 +205,7 @@ pub async fn run<T: ClapArgs>(
         AttachmentCmd::Upload(a) => Files::named(&a.files, a.name.as_deref())?,
         _ => Files::default(),
     };
+    files.refuse_unwanted(on.at.api).await?;
     if let Some(id) = cmd.comment() {
         comment::by_id(on, id).await?;
     }
@@ -228,6 +230,15 @@ const ATTACHMENT: Noun =
 pub struct Host<'a> {
     pub on: On<'a>,
     pub comment: Option<CommentId>,
+}
+
+/// A 404 from an attachment route, with what it may mean besides the issue not being there.
+fn maybe_off(e: Error) -> Error {
+    if e.answered_not_found() {
+        e.with_hint("an instance that has attachments turned off answers the same")
+    } else {
+        e
+    }
 }
 
 impl Host<'_> {
@@ -255,13 +266,7 @@ impl Host<'_> {
             None => api.list_issue_attachments(owner, repo, index.get()).await,
             Some(id) => api.list_issue_comment_attachments(owner, repo, id.get()).await,
         };
-        all.map_err(|e| {
-            if e.answered_not_found() {
-                e.with_hint("an instance that has attachments turned off answers the same")
-            } else {
-                e
-            }
-        })
+        all.map_err(maybe_off)
     }
 
     async fn upload(&self, file: &File<'_>) -> Result<Attachment> {
@@ -289,7 +294,7 @@ impl Host<'_> {
                      default",
                 )
             } else {
-                e
+                maybe_off(e)
             }
         })
     }
@@ -415,6 +420,37 @@ impl<'a> Files<'a> {
         self.0.is_empty()
     }
 
+    /// Refuse files that the instance would refuse, before anything is written for them. When it
+    /// does not say what it takes, the upload finds out.
+    ///
+    /// The size and the number of files it names are limits of its web pages only.
+    pub async fn refuse_unwanted(&self, api: &Api) -> Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let Ok(takes) = api.settings().get_general_attachment_settings().await else {
+            return Ok(());
+        };
+        if !takes.enabled {
+            return Err(support::usage(
+                "this instance has attachments turned off (`[attachment] ENABLED` in its \
+                 configuration), so nothing was sent",
+            ));
+        }
+        let taken = extensions(&takes.allowed_types);
+        let refused = |file: &&File<'_>| {
+            let ext = file.name.rsplit_once('.').map(|(_, ext)| format!(".{}", ext.to_lowercase()));
+            taken.as_ref().is_some_and(|t| ext.is_none_or(|ext| !t.contains(&ext)))
+        };
+        let Some(file) = self.0.iter().find(refused) else { return Ok(()) };
+        Err(support::usage(format!(
+            "this instance does not take {:?} for an issue or a pull request, so nothing was sent; \
+             it takes files that end in {}",
+            file.name,
+            taken.unwrap_or_default().join(", ")
+        )))
+    }
+
     /// Refuse a name that is taken on `host`, where `there` is what it has.
     pub fn refuse_taken(&self, host: Host<'_>, there: &[Attachment]) -> Result<()> {
         let taken = |file: &&File<'_>| there.iter().any(|a| a.name == file.name);
@@ -475,6 +511,14 @@ impl<'a> Files<'a> {
         }
         Ok(attached)
     }
+}
+
+/// The extensions of an instance's `ALLOWED_TYPES` when a file's name decides whether it is taken.
+/// `None` when everything is, or when the list has a media type, which the content decides.
+fn extensions(allowed: &str) -> Option<Vec<String>> {
+    let all = allowed.split([',', '|']).map(|t| t.trim().to_lowercase());
+    let all: Vec<String> = all.filter(|t| !t.is_empty()).collect();
+    (!all.is_empty() && all.iter().all(|t| t.starts_with('.'))).then_some(all)
 }
 
 async fn upload(
@@ -985,6 +1029,59 @@ mod tests {
         let retry: Vec<String> = retry.iter().map(ToString::to_string).collect();
         assert_eq!(retry.len(), 2, "{retry:?}");
         assert!(retry[0].starts_with(&format!("fjo issue attachment upload 4 {one} ")));
+    }
+
+    /// Bug this prevents: an issue or a comment made without the file it was for, because the
+    /// instance takes no attachments, or none of that type.
+    #[test]
+    fn what_the_instance_does_not_take_is_refused_before_anything_is_written() {
+        let (_dir, [exe, bare, txt]) = files(["a.EXE", "bare", "b.TXT"]);
+        let with = |settings: &str, argv: &[&str], file: &str| {
+            let at = "/api/v1/repos/o/r/issues";
+            let settings = Canned::json(200, settings);
+            let fake = t::on(t::transport(), "GET", "/api/v1/settings/attachment", settings);
+            let fake = t::on(fake, "POST", at, Canned::json(201, r#"{"number":4,"title":"T"}"#));
+            let new = Canned::json(201, r#"{"id":55}"#);
+            let fake = t::on(fake, "POST", &format!("{at}/4/comments"), new);
+            let (ran, _, writes) = run(&[argv, &[file]].concat(), beside(fake));
+            (ran.map_err(|e| (e.exit_code(), e.to_string())), writes.len())
+        };
+        let takes = |types: &str| format!(r#"{{"enabled":true,"allowed_types":"{types}"}}"#);
+        // A test that opens the editor panics.
+        for argv in [
+            &["issue", "create", "--title", "T", "-e", "--attachment"][..],
+            &["issue", "comment", "4", "-e", "--attachment"],
+            &["issue", "comment", "4", "--edit", "55", "-e", "--attachment"],
+            &["pr", "attachment", "upload", "4"],
+        ] {
+            for (settings, file, says) in [
+                (r#"{"enabled":false,"allowed_types":""}"#, &txt, "attachments turned off"),
+                (&takes(".zip, .Txt"), &exe, "files that end in .zip, .txt"),
+                (&takes(".zip|.txt"), &bare, "does not take \"bare\""),
+            ] {
+                let (ran, writes) = with(settings, argv, file);
+                let (code, said) = ran.expect_err("refused");
+                assert_eq!((code, writes), (2, 0), "{argv:?}: {said}");
+                assert!(said.contains(says), "{argv:?}: {said}");
+            }
+        }
+        let upload = &["issue", "attachment", "upload", "4"];
+        for (settings, file) in [
+            (&takes(".zip, .Txt"), &txt),
+            // The server looks at the content for these.
+            (&takes(".zip,image/*"), &exe),
+            (&takes("*/*"), &bare),
+            (&takes(""), &bare),
+        ] {
+            assert_eq!(with(settings, upload, file), (Ok(()), 1), "{settings} {file}");
+        }
+
+        // Without its settings, as with a token that may not read them.
+        let gone = Canned::json(404, r#"{"message":"Not Found"}"#);
+        let fake = t::on(t::transport(), "POST", ISSUE, gone);
+        let (ran, ..) = run(&["issue", "attachment", "upload", "4", &txt], beside(fake));
+        let hint = ran.expect_err("refused").ctx.hint.expect("a hint");
+        assert!(hint.contains("attachments turned off"), "{hint}");
     }
 
     /// Bug this prevents: `--json assets` of a new issue without the files just attached, and of

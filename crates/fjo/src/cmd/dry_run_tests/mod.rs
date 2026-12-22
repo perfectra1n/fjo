@@ -631,7 +631,7 @@ fn a_preview_of_a_replaced_attachment_shows_every_write() {
         "o/r",
     ];
     const THERE: &str = r#"[{"id":3,"name":"a.txt"},{"id":6,"name":"Cargo.toml"}]"#;
-    let reads = &[("/api/v1/repos/o/r/issues/4/assets", THERE)];
+    let reads = &[cases_issue_pr::TAKES, ("/api/v1/repos/o/r/issues/4/assets", THERE)];
     let o = run(&Case { argv, reads, git: checkout });
     assert!(o.sent.is_empty() && o.result.as_ref().is_err_and(forgejo_core::dry_run::withheld));
     let report = crate::dry_run::to_json(&o.withheld).to_string();
@@ -659,7 +659,7 @@ fn a_preview_of_an_edited_comment_shows_its_attachment() {
         "-R",
         "o/r",
     ];
-    let reads = &[("/api/v1/repos/o/r/issues/comments/1", COMMENT)];
+    let reads = &[cases_issue_pr::TAKES, ("/api/v1/repos/o/r/issues/comments/1", COMMENT)];
     let o = run(&Case { argv, reads, git: checkout });
     assert!(o.sent.is_empty() && o.result.as_ref().is_err_and(forgejo_core::dry_run::withheld));
     let report = crate::dry_run::to_json(&o.withheld);
