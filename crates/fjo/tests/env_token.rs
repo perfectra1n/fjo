@@ -382,56 +382,129 @@ impl World {
     }
 }
 
-/// Bug this prevents: "is there an environment token" and "whose is it" being two questions with
-/// two answers. With `FJO_CREDENTIAL_STORE=file` a job's token went to the fallback host, to the
-/// active host, to the checkout's host, and to all three through git; and `auth status` sent the
-/// token of the host `FORGEJO_HOST` names to every other one.
-#[test]
-fn the_environments_token_reaches_the_host_it_is_for_and_no_other() {
-    every_way_is_right(Layout::OwnAddress, &[None, Some("file"), Some("keyring"), Some("env")]);
+/// What `hosts.toml` holds for the two saved instances.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Saved {
+    NoLogin,
+    /// A login whose token cannot be read.
+    UnreadableLogin,
 }
 
-/// Bug this prevents: the path prefix dropped from `-R` or a server URL, so the token went to
-/// whatever is at the root of the address.
-#[test]
-fn a_token_for_an_instance_under_a_prefix_stays_there() {
-    every_way_is_right(Layout::Prefixed, &[None, Some("file")]);
+/// Every [`ways`] of choosing a host, once per credential store in the row, as one test per row:
+/// each case starts six `fjo` processes, and separate tests run side by side. [`ROWS`] is the
+/// same table for [`the_rows_cover_every_combination_once`].
+macro_rules! every_way {
+    ($($(#[$doc:meta])* $test:ident: $layout:ident, $whose:ident, $saved:ident, $stores:expr;)*) => {
+        const ROWS: &[(Layout, Whose, Saved, &[Option<&str>])] =
+            &[$((Layout::$layout, Whose::$whose, Saved::$saved, &$stores)),*];
+        $(
+            $(#[$doc])*
+            #[test]
+            fn $test() {
+                every_way_is_right(Layout::$layout, Whose::$whose, Saved::$saved, &$stores);
+            }
+        )*
+    };
 }
 
-/// Bug this prevents: of several instances on one address, one getting the token of another.
-#[test]
-fn a_token_for_one_of_several_instances_on_an_address_stays_with_it() {
-    every_way_is_right(Layout::OneAddress, &[None, Some("file")]);
+// `own_address` prevents: "is there an environment token" and "whose is it" being two questions
+// with two answers. With `FJO_CREDENTIAL_STORE=file` a job's token went to the fallback host, to
+// the active host, to the checkout's host, and to all three through git; and `auth status` sent
+// the token of the host `FORGEJO_HOST` names to every other one.
+//
+// `prefixed` prevents: the path prefix dropped from `-R` or a server URL, so the token went to
+// whatever is at the root of the address.
+//
+// `one_address` prevents: of several instances on one address, one getting the token of another.
+//
+// `file` and `keyring` read that store alone for an account that has a login recorded, so a saved
+// login is tried with the default store and with `env` only.
+every_way! {
+    own_address_users_token: OwnAddress, Users, NoLogin, [None, Some("file")];
+    own_address_users_token_other_stores: OwnAddress, Users, NoLogin, [Some("keyring"), Some("env")];
+    own_address_users_token_beside_a_login: OwnAddress, Users, UnreadableLogin, [None, Some("env")];
+    own_address_jobs_token: OwnAddress, TheJobs, NoLogin, [None, Some("file")];
+    own_address_jobs_token_other_stores: OwnAddress, TheJobs, NoLogin, [Some("keyring"), Some("env")];
+    own_address_jobs_token_beside_a_login: OwnAddress, TheJobs, UnreadableLogin, [None, Some("env")];
+    own_address_fjo_token: OwnAddress, FjoToken, NoLogin, [None, Some("file")];
+    own_address_fjo_token_other_stores: OwnAddress, FjoToken, NoLogin, [Some("keyring"), Some("env")];
+    own_address_fjo_token_beside_a_login: OwnAddress, FjoToken, UnreadableLogin, [None, Some("env")];
+
+    prefixed_users_token: Prefixed, Users, NoLogin, [None, Some("file")];
+    prefixed_users_token_beside_a_login: Prefixed, Users, UnreadableLogin, [None, Some("env")];
+    prefixed_jobs_token: Prefixed, TheJobs, NoLogin, [None, Some("file")];
+    prefixed_jobs_token_beside_a_login: Prefixed, TheJobs, UnreadableLogin, [None, Some("env")];
+    prefixed_fjo_token: Prefixed, FjoToken, NoLogin, [None, Some("file")];
+    prefixed_fjo_token_beside_a_login: Prefixed, FjoToken, UnreadableLogin, [None, Some("env")];
+
+    one_address_users_token: OneAddress, Users, NoLogin, [None, Some("file")];
+    one_address_users_token_beside_a_login: OneAddress, Users, UnreadableLogin, [None, Some("env")];
+    one_address_jobs_token: OneAddress, TheJobs, NoLogin, [None, Some("file")];
+    one_address_jobs_token_beside_a_login: OneAddress, TheJobs, UnreadableLogin, [None, Some("env")];
+    one_address_fjo_token: OneAddress, FjoToken, NoLogin, [None, Some("file")];
+    one_address_fjo_token_beside_a_login: OneAddress, FjoToken, UnreadableLogin, [None, Some("env")];
 }
 
-fn every_way_is_right(layout: Layout, stores: &[Option<&str>]) {
-    let world = World::new(layout);
-    let mut wrong = Vec::new();
-    let mut check = |what: &str, config: &tempfile::TempDir, stores: &[Option<&str>]| {
-        for (whose, ways) in [
-            (Whose::Users, ways()),
-            (Whose::TheJobs, ways_for_the_jobs_own()),
-            (Whose::FjoToken, ways()),
-        ] {
-            for (way, job, expected) in ways {
-                // A last resort is one only while nothing is configured.
-                let config = if matches!(way, Way::Fallback) { &world.empty } else { config };
-                for &store in stores {
-                    let got = world.observe(config, way, job, store, whose);
-                    if got != expected {
-                        wrong.push(format!(
-                            "{what}, {whose:?}, {way:?}, in a job: {job}, store {store:?}:\n  \
-                             expected {expected:?}\n       got {got:?}"
-                        ));
-                    }
-                }
+/// Bug this prevents: a combination left out, or run twice, by the split into rows.
+#[test]
+fn the_rows_cover_every_combination_once() {
+    let own: &[Option<&str>] = &[None, Some("file"), Some("keyring"), Some("env")];
+    let mut wanted = Vec::new();
+    for (layout, no_login) in
+        [(Layout::OwnAddress, own), (Layout::Prefixed, &own[..2]), (Layout::OneAddress, &own[..2])]
+    {
+        for whose in [Whose::Users, Whose::TheJobs, Whose::FjoToken] {
+            for (saved, stores) in
+                [(Saved::NoLogin, no_login), (Saved::UnreadableLogin, &[None, Some("env")][..])]
+            {
+                wanted
+                    .extend(stores.iter().map(|s| format!("{layout:?} {whose:?} {saved:?} {s:?}")));
             }
         }
+    }
+    let mut rows: Vec<String> = ROWS
+        .iter()
+        .flat_map(|(layout, whose, saved, stores)| {
+            stores.iter().map(move |s| format!("{layout:?} {whose:?} {saved:?} {s:?}"))
+        })
+        .collect();
+    wanted.sort_unstable();
+    rows.sort_unstable();
+    assert_eq!(rows, wanted);
+    assert_eq!((ways().len(), ways_for_the_jobs_own().len()), (14, 14));
+    assert_eq!(rows.len() * ways().len(), 588, "cases in all");
+}
+
+fn every_way_is_right(layout: Layout, whose: Whose, saved: Saved, stores: &[Option<&str>]) {
+    let world = World::new(layout);
+    let saved_config = match saved {
+        Saved::NoLogin => &world.hosts,
+        Saved::UnreadableLogin => &world.unreadable,
     };
-    check("no login recorded", &world.hosts, stores);
-    // `file` and `keyring` read that store alone for an account that has a login recorded.
-    check("a login with no readable token", &world.unreadable, &[None, Some("env")]);
-    assert!(wrong.is_empty(), "{layout:?}, {} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    let ways = match whose {
+        Whose::Users | Whose::FjoToken => ways(),
+        Whose::TheJobs => ways_for_the_jobs_own(),
+    };
+    let mut wrong = Vec::new();
+    for (way, job, expected) in ways {
+        // A last resort is one only while nothing is configured.
+        let config = if matches!(way, Way::Fallback) { &world.empty } else { saved_config };
+        for &store in stores {
+            let got = world.observe(config, way, job, store, whose);
+            if got != expected {
+                wrong.push(format!(
+                    "{way:?}, in a job: {job}, store {store:?}:\n  expected {expected:?}\n       \
+                     got {got:?}"
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{layout:?}, {whose:?}, {saved:?}, {} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }
 
 /// Bug this prevents: every path of an address taken for the instance at its root, so a redirect
