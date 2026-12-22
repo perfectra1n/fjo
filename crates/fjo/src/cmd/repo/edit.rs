@@ -242,10 +242,8 @@ pub async fn run(
         Some(before) if sending == EditRepoOption::default() => before.clone(),
         _ => patch_repo(rt, &api, &slug, &sending).await?,
     };
-    if emit.machine() {
-        emit.json(&repo)?;
-    }
-    applied::check(&slug, body, before.as_ref(), &repo)?;
+    let ended = applied::check(&slug, body, before.as_ref(), &repo);
+    support::print_and_end(ended, || if emit.machine() { emit.json(&repo) } else { Ok(()) })?;
     if let Some(unseen) = applied::unconfirmed(body) {
         support::note(rt.term(), &format!("note: {unseen}"));
     }

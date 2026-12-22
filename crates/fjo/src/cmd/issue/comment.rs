@@ -237,10 +237,10 @@ pub async fn run(
     comment.assets.extend(attached);
     let ended = rest.finish().and(shown.map_or(Ok(()), Err));
     // A comment that was changed is printed whatever failed after it.
-    if written || ended.is_ok() {
-        emit.one_text(&comment, |_| format!("{}\n", comment.html_url))?;
+    if !written && ended.is_err() {
+        return ended;
     }
-    ended
+    support::print_and_end(ended, || emit.one_text(&comment, |_| format!("{}\n", comment.html_url)))
 }
 
 async fn delete(on: On<'_>, comment: Comment, yes: YesArg, emit: &mut Emit) -> Result<()> {

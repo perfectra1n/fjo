@@ -581,6 +581,32 @@ pub(crate) fn printed(result: Result<()>, answer: impl FnOnce() -> Option<Value>
     result.map_err(|e| after_a_write(e, || answer().as_ref().and_then(made)))
 }
 
+/// Print, with `print`, what a command made or found, and return how it `ended`: when that is an
+/// error, it is the command's answer and its exit code, whatever becomes of the printing. Returned
+/// in its place, a failed print would say that the command itself succeeded, and a reader that has
+/// gone away would end the process with nothing said at all.
+pub fn print_and_end(ended: Result<()>, print: impl FnOnce() -> Result<()>) -> Result<()> {
+    let Err(failure) = ended else { return print() };
+    crate::exit::outlive_closed_pipes();
+    if let Err(e) = print()
+        && !crate::exit::is_broken_pipe(&e)
+    {
+        super::warn(&format!("could not print what was done: {}", why_unprinted(&e)));
+    }
+    Err(failure)
+}
+
+/// What went wrong with the printing itself, without the rest that [`unprinted`] says for a command
+/// that ends with it.
+fn why_unprinted(e: &Error) -> String {
+    match e.kind() {
+        ErrorKind::PartlyDone { failed, .. } => {
+            failed.iter().map(|(_, why)| why.reason.as_str()).collect::<Vec<_>>().join("; ")
+        }
+        _ => forgejo_core::error::render::error_line(e),
+    }
+}
+
 /// `e`, a failure to print a command's answer: as it is, or, when the command has sent a write by
 /// then, saying that the write happened and what it `made`. Without that the failure reads as the
 /// command's own, and running it again does it twice.

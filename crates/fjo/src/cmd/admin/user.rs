@@ -547,7 +547,7 @@ async fn create(
     }
 
     // The account is there whatever failed after it.
-    emit.one(&user, |t| detail(t, &user)).and(ended)
+    support::print_and_end(ended, || emit.one(&user, |t| detail(t, &user)))
 }
 
 /// The follow-up PATCH a create needs, for what `CreateUserOption` cannot carry.
@@ -1184,6 +1184,14 @@ mod tests {
         let (result, printed) = testing::run_captured(&json, Arc::clone(&fake), testing::checkout);
         result.unwrap_err();
         assert_eq!(printed, "ada\n", "the account is there");
+        // A filter that fails on the account does not take the place of what the PATCH met.
+        let bad = [&argv[..], &["--jq", "error(\"bad\")"]].concat();
+        let said = testing::run_both(&bad, &fake, testing::checkout);
+        let e = said.result.unwrap_err();
+        assert_eq!(e.exit_code(), 7, "{e}");
+        assert!(format!("{e:?}").contains("ada CAN sign in now"), "{e:?}");
+        assert!(said.err.contains("could not print what was done: "), "{}", said.err);
+        assert!(!said.err.contains("succeeded"), "{}", said.err);
         let (result, printed) = testing::run_captured(&argv, fake, testing::checkout);
         assert!(printed.contains("ada"), "{printed:?}");
         let e = result.unwrap_err();

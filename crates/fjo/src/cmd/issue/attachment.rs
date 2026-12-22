@@ -532,13 +532,15 @@ async fn upload(
     let attached = files.attach(host, clobber.then_some(there), &mut rest).await?;
     let ended = rest.finish();
     // Those that are there are printed whatever failed beside them.
-    if !attached.is_empty() {
+    if attached.is_empty() {
+        return ended;
+    }
+    support::print_and_end(ended, || {
         emit.one_text(&attached, |_| {
             let line = |a: &Attachment| format!("Attached {} ({})\n", a.name, bytes::human(a.size));
             attached.iter().map(line).collect()
-        })?;
-    }
-    ended
+        })
+    })
 }
 
 // ------------------------------------------------------------------------------ the others

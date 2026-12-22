@@ -113,15 +113,17 @@ pub(super) async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
     let ended = upload_all(cx, &to, &a.assets, &mut uploaded, &mut Steps::default()).await;
 
     // Those that are there are printed whatever failed after them.
-    if ended.is_ok() || !uploaded.is_empty() {
+    if ended.is_err() && uploaded.is_empty() {
+        return ended;
+    }
+    support::print_and_end(ended, || {
         cx.emit.one_text(&uploaded, |_| {
             uploaded
                 .iter()
                 .map(|asset| format!("Uploaded {} ({})\n", asset.name, bytes::human(asset.size)))
                 .collect()
-        })?;
-    }
-    ended
+        })
+    })
 }
 
 /// Everything about `paths` that can be refused before a release is made for them, or found.

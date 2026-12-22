@@ -213,8 +213,7 @@ async fn create(cx: &mut Cx, rt: &mut Runtime, a: &CreateArgs) -> Result<()> {
     let attached = files.attach(Host { on, comment: None }, None, &mut rest).await?;
     issue.assets.extend(attached);
     // It is there whatever failed after it, so it is printed before the error.
-    state::emit(cx, &issue, "Created")?;
-    rest.finish()
+    support::print_and_end(rest.finish(), || state::emit(cx, &issue, "Created"))
 }
 
 /// What an issue's editor buffer is: its title, then its body.

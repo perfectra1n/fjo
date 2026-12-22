@@ -500,15 +500,15 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     if cx.emit.machine() {
         // As it is *after* the uploads, so `--json assets` is not empty.
         let full = cx.api.repo().get_release(cx.owner()?, cx.name()?, release.id.get()).await;
-        return match full {
-            Ok(full) => cx.emit.json(&full).and(ended),
+        let (ended, shown) = match full {
+            Ok(full) => (ended, full),
             Err(e) => {
-                cx.emit.json(&release)?;
-                ended?;
                 let retry = cx.command("release view").operand(&release.tag_name);
-                Err(steps.failed("read the release back", e, [retry.into()]))
+                let unread = || Err(steps.failed("read the release back", e, [retry.into()]));
+                (ended.and_then(|()| unread()), release)
             }
         };
+        return support::print_and_end(ended, || cx.emit.json(&shown));
     }
     let mut text =
         format!("Created {} {}\n{}\n", kind(&release), release.tag_name, release.html_url);
@@ -518,7 +518,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             uploaded.iter().map(|a| a.name.clone()).collect::<Vec<_>>().join(", ")
         ));
     }
-    cx.emit.text(&text).and(ended)
+    support::print_and_end(ended, || cx.emit.text(&text))
 }
 
 /// `-n/--notes` and `-F/--notes-file`, as a refusal names them.

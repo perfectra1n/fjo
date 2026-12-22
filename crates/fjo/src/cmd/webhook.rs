@@ -94,6 +94,7 @@ use crate::cmd::support::targets::Plan;
 use crate::cmd::support::value_file;
 use crate::cmd::support::{self, Compare, Emit, FieldTable, FileArg, Prepared, SetEdit, Shape};
 use crate::global::GlobalOpts;
+use crate::output::Table;
 use crate::runtime::Runtime;
 
 /// Every hook payload — repository, org, user, global — is the same `Hook`, so one field table
@@ -502,9 +503,10 @@ async fn create(
     };
     let created = format!("created webhook {} on {target}", hook.id);
     emit.done(&created);
-    emit.one(&hook, |t| detail(t, &hook, Url::Redacted, instance_of(api)))?;
     let wanted: BTreeSet<String> = events.iter().flat_map(|e| reads_back(e)).collect();
-    check_applied(created, &wanted, &hook, false)
+    let ended = check_applied(created, &wanted, &hook, false);
+    let shown = |t: &mut Table| detail(t, &hook, Url::Redacted, instance_of(api));
+    support::print_and_end(ended, || emit.one(&hook, shown))
 }
 
 /// Read, modify, write — and that is not an optimization, it is the only correct shape.
@@ -600,19 +602,21 @@ async fn edit(
         }
         wanted.retain(|e| !lost.contains(e));
     }
-    emit.one(&hook, |t| detail(t, &hook, Url::Redacted, instance_of(api)))?;
-    if header.is_some_and(|h| h.is_empty()) && !hook.authorization_header.is_empty() {
+    let ended = if header.is_some_and(|h| h.is_empty()) && !hook.authorization_header.is_empty() {
         let mut steps = Steps::default();
         steps.done(updated);
-        return Err(steps.failed(
+        Err(steps.failed(
             "clear the Authorization header",
             support::not_made(
                 "Forgejo kept the stored header; delete and recreate the webhook without one",
             ),
             [],
-        ));
-    }
-    check_applied(updated, &wanted, &hook, true)
+        ))
+    } else {
+        check_applied(updated, &wanted, &hook, true)
+    };
+    let shown = |t: &mut Table| detail(t, &hook, Url::Redacted, instance_of(api));
+    support::print_and_end(ended, || emit.one(&hook, shown))
 }
 
 // ------------------------------------------------------------------------------------- events
