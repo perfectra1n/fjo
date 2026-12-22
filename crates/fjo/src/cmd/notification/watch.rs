@@ -72,7 +72,8 @@ with that failure's code (6 network, 7 server error, ...). If no check answered 
 Once a check has answered, a 404 or a page that is not JSON counts as such an outage too: a proxy
 answers so while its server restarts. An outage ends the watch after 5 minutes, or three intervals
 when those are longer; a refused token ends it at once. A server that says when to come back
-(Retry-After) is not asked again before that, and the wait does not count as an outage.
+(Retry-After) is not asked again before that, and the first hour of such waits does not count as
+an outage.
 
   fjo notification watch
   fjo notification watch --type pull -R owner/repo
@@ -1066,6 +1067,7 @@ mod tests {
         assert_eq!(result.expect_err("the second check is refused").exit_code(), 5);
         assert_eq!(took, Duration::from_secs(120), "as long as the server asked");
         assert!(said.text().contains("could not poll"), "the check itself ended: {}", said.text());
+        assert!(said.text().contains("not asking again for 2m"), "{}", said.text());
     }
 
     /// A check is due an interval after the last one, and none is started once that is past the

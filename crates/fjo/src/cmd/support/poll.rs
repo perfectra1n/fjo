@@ -265,6 +265,10 @@ pub const OUTAGE_GRACE: Duration = Duration::from_secs(300);
 /// [`OUTAGE_GRACE`] would be over by its second failure.
 const OUTAGE_INTERVALS: u32 = 3;
 
+/// How much of an outage a server can have asked for (`Retry-After`) before it counts as one: a
+/// proxy that sends the header with every refusal would otherwise keep a loop going forever.
+const MAX_EXCUSED: Duration = Duration::from_secs(3_600);
+
 /// Consecutive failures of a watch loop's polls.
 ///
 /// A watch left running for an hour will see a server restart or a dropped connection; ending
@@ -277,13 +281,15 @@ const OUTAGE_INTERVALS: u32 = 3;
 /// has answered, and ends a loop whose first poll it is.
 #[derive(Debug)]
 pub struct Outage {
+    /// How often the loop polls.
+    interval: Duration,
     /// How long failures in a row may last.
     grace: Duration,
     /// Whether any poll has succeeded.
     answered: bool,
     since: Option<Instant>,
-    /// How much of the outage the server asked for (`Retry-After`): a server that says when to
-    /// come back is not down.
+    /// How much of the outage the server asked for (`Retry-After`), at most [`MAX_EXCUSED`]: a
+    /// server that says when to come back is not down.
     asked: Duration,
     /// The latest failure of the outage under way, for a loop that ends inside it.
     last: Option<Error>,
@@ -293,20 +299,17 @@ impl Outage {
     /// For a loop that polls every `interval`: it gives up after [`OUTAGE_GRACE`] of failures, or
     /// three intervals of them when those are longer.
     pub fn every(interval: Interval) -> Self {
-        let grace = interval.get().saturating_mul(OUTAGE_INTERVALS).max(OUTAGE_GRACE);
-        Self { grace, answered: false, since: None, asked: Duration::ZERO, last: None }
+        let interval = interval.get();
+        let grace = interval.saturating_mul(OUTAGE_INTERVALS).max(OUTAGE_GRACE);
+        Self { interval, grace, answered: false, since: None, asked: Duration::ZERO, last: None }
     }
 
     /// `Some(value)` after a success. After a failure that may pass, `None` (warning once on
     /// stderr, on the first failure of an outage) until the failures have lasted the grace, then
     /// the error.
     pub fn record<T>(&mut self, result: Result<T>) -> Result<Option<T>> {
-        let grace = span(self.grace);
-        self.record_with(result, |e| {
-            super::warn(&format!(
-                "could not poll ({e}); still watching, for up to {grace} of failures"
-            ));
-        })
+        let (interval, grace) = (self.interval, self.grace);
+        self.record_with(result, |e| super::warn(&riding_out(e, interval, grace)))
     }
 
     /// Whether waiting may cure `e` (see the type's docs).
@@ -341,23 +344,43 @@ impl Outage {
                     return Err(e);
                 }
                 self.last = Some(e);
-                self.asked = self.asked.saturating_add(self.asked_to_wait().unwrap_or_default());
+                let asked = self.asked_to_wait().unwrap_or_default();
+                self.asked = self.asked.saturating_add(asked).min(MAX_EXCUSED);
                 Ok(None)
             }
         }
     }
 
     /// How long the server asked to be left alone when it refused the last poll (`Retry-After`),
-    /// at most [`MAX_INTERVAL`]: for [`Ticker::next`]. That time does not count as an outage.
+    /// at most [`MAX_INTERVAL`]: for [`Ticker::next`]. That time does not count as an outage, up to
+    /// [`MAX_EXCUSED`] of it.
     pub fn asked_to_wait(&self) -> Option<Duration> {
-        let asked = self.last.as_ref().and_then(Error::retry_after)?;
-        Some(asked.min(MAX_INTERVAL))
+        self.last.as_ref().and_then(asked_by)
     }
 
     /// The latest failure, when the last poll failed and was ridden out: what a loop that stops
     /// (on its timeout) inside an outage reports, rather than success it never saw.
     pub fn take_failure(&mut self) -> Option<Error> {
         self.last.take()
+    }
+}
+
+/// How long `e` asks to be left alone, at most [`MAX_INTERVAL`].
+fn asked_by(e: &Error) -> Option<Duration> {
+    e.retry_after().map(|asked| asked.min(MAX_INTERVAL))
+}
+
+/// What a loop that polls every `interval` says when `e` begins an outage: how long until it polls
+/// again, when the server named a time, and otherwise how long it goes on failing.
+fn riding_out(e: &Error, interval: Duration, grace: Duration) -> String {
+    match asked_by(e).filter(|asked| !asked.is_zero()) {
+        Some(asked) => format!(
+            "could not poll ({e}); still watching, and not asking again for {}, as the server asked",
+            span(asked.max(interval))
+        ),
+        None => {
+            format!("could not poll ({e}); still watching, for up to {} of failures", span(grace))
+        }
     }
 }
 
@@ -591,6 +614,48 @@ mod tests {
         outage.record_with(Err::<(), _>(limited(None)), |_| ()).unwrap();
         tokio::time::advance(OUTAGE_GRACE).await;
         outage.record_with(Err::<(), _>(limited(None)), |_| ()).expect_err("an outage");
+    }
+
+    /// Bug this prevents: a proxy that sends `Retry-After` with every 503 keeping a watch going
+    /// forever, because no part of the outage ever counted as one.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_always_asks_for_more_time_is_given_up_on() {
+        for (every, asked, gives_up_after) in
+            [("5", 120, 3_960), ("5", 30, 3_900), ("5", 3_600, 7_200), ("1h", 3_600, 14_400)]
+        {
+            let mut ticker = Ticker::start(interval(every), Timeout::NEVER).unwrap();
+            let mut outage = Outage::every(interval(every));
+            let mut polls = 0;
+            while outage.record_with(Err::<(), _>(limited(Some(asked))), |_| ()).is_ok() {
+                polls += 1;
+                assert!(polls < 1_000, "{every} {asked}: never gave up");
+                assert_eq!(ticker.next(outage.asked_to_wait()).await, Tick::Poll);
+            }
+            assert_eq!(ticker.waited().as_secs(), gives_up_after, "{every} {asked}");
+        }
+        // An answer in between starts the count again.
+        let mut ticker = Ticker::start(interval("5"), Timeout::NEVER).unwrap();
+        let mut outage = Outage::every(interval("5"));
+        for n in 0..100 {
+            let answer = if n % 20 == 0 { Ok(()) } else { Err(limited(Some(120))) };
+            outage.record_with(answer, |_| ()).unwrap_or_else(|e| panic!("{n}: {e}"));
+            assert_eq!(ticker.next(outage.asked_to_wait()).await, Tick::Poll);
+        }
+    }
+
+    /// Bug this prevents: "for up to 5m of failures" said of a server that asked for longer.
+    #[test]
+    fn the_outage_warning_names_the_time_the_server_asked_for() {
+        let says = |e: Error| riding_out(&e, Duration::from_secs(5), OUTAGE_GRACE);
+        for (asked, span) in [(120, "2m"), (1, "5s"), (1_000_000, "1h")] {
+            let text = says(limited(Some(asked)));
+            assert!(text.contains(&format!("not asking again for {span}, ")), "{asked}: {text}");
+            assert!(!text.contains("5m"), "{asked}: {text}");
+        }
+        for none_named in [limited(None), limited(Some(0)), down()] {
+            let text = says(none_named);
+            assert!(text.contains("for up to 5m of failures"), "{text}");
+        }
     }
 
     /// Bug this prevents: a watch every 10 minutes given up at its second failure, because the
