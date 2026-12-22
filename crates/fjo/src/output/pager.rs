@@ -146,7 +146,10 @@ impl Pager {
     ///
     /// A pager that fails to spawn is **not** an error: the user asked to see output, not to
     /// see `less`. We fall back to stdout, which is the outcome they wanted anyway.
-    pub fn start(env: &dyn Env, term: &Term, config: Option<&str>) -> Self {
+    ///
+    /// The environment is [`programs`](crate::env::programs)'s, never the caller's to choose.
+    pub fn start(term: &Term, config: Option<&str>) -> Self {
+        let env = crate::env::programs();
         // The JSON dry-run report owns stdout; what the command prints is going to stderr, and a
         // pager there would sit waiting for a key in front of a script.
         if crate::session::report_owns_stdout() {
@@ -295,6 +298,27 @@ mod tests {
         // An empty quoted argument is a real, distinct argument.
         assert_eq!(split_command("p ''"), vec!["p", ""]);
         assert_eq!(split_command(""), Vec::<String>::new());
+    }
+
+    /// Bug this prevents: a unit test of a paged command starting the pager of whoever runs the
+    /// tests, and waiting for a key. Run again in a process that has one to start.
+    #[test]
+    fn a_unit_test_never_starts_the_pager_of_whoever_runs_it() {
+        const AGAIN: &str = "FJO_TEST_PAGER_AGAIN";
+        if std::env::var_os(AGAIN).is_some() {
+            assert!(!Pager::start(&tty(), None).is_paging());
+            return;
+        }
+        let name = "output::pager::tests::a_unit_test_never_starts_the_pager_of_whoever_runs_it";
+        let again = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(AGAIN, "1")
+            .env("PAGER", "sort")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&again.stdout);
+        assert!(again.status.success() && said.contains("1 passed"), "{said}");
     }
 
     /// Bug this prevents: `Pager::none().finish(..)` diverging from the paged path, so the
