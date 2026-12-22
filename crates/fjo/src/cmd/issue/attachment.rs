@@ -445,7 +445,7 @@ impl<'a> Files<'a> {
         let Some(file) = self.0.iter().find(refused) else { return Ok(()) };
         Err(support::usage(format!(
             "this instance does not take {:?} for an issue or a pull request, so nothing was sent; \
-             it takes files that end in {}",
+             it takes files that end in {} (`[attachment] ALLOWED_TYPES`)",
             file.name,
             taken.unwrap_or_default().join(", ")
         )))

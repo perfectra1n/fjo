@@ -240,9 +240,16 @@ fn files_are_attached_downloaded_replaced_and_deleted() {
     assert_eq!((got("one two.zip"), got("run.log")), (b"\x00\xff one".to_vec(), b"first".to_vec()));
 
     let refused = file("run.exe", b"MZ");
-    let refused = inst.fjo(["issue", "attachment", "upload", &n, &refused, "-R", &slug]);
-    assert!(!refused.ok());
-    refused.assert_says("ALLOWED_TYPES");
+    let there = read(&repo, "issues").as_array().expect("a list").len();
+    for args in [
+        &["issue", "attachment", "upload", &n, &refused][..],
+        &["issue", "create", "--title", "none", "-b", "x", "--attachment", &refused],
+    ] {
+        let refused = inst.fjo(args.iter().chain(&["-R", &slug]));
+        assert_eq!(refused.code, Some(2), "{}", refused.stderr);
+        refused.assert_says("ALLOWED_TYPES");
+    }
+    assert_eq!(read(&repo, "issues").as_array().expect("a list").len(), there, "no new issue");
 
     file("run.log", b"second");
     let taken = inst.fjo(["issue", "attachment", "upload", &n, &log, "-R", &slug]);
@@ -312,7 +319,8 @@ fn a_comment_is_edited_and_deleted_by_id_or_as_your_last() {
         run(&["issue", "comment", &n, "-b", "one", "--json", "id"]).json()["id"].to_string();
     let second = ["issue", "comment", &n, "-b", "two", "--attachment", &shot, "--json", "assets"];
     assert_eq!(run(&second).json()["assets"][0]["name"], "shot.png");
-    run(&["issue", "comment", &n, "--edit-last", "-b", "two, again"]);
+    let edited = ["issue", "comment", &n, "--edit-last", "-b", "two, again", "--json", "assets"];
+    assert_eq!(run(&edited).json()["assets"][0]["name"], "shot.png");
     run(&["issue", "comment", &n, "--edit", &first, "-b", "one, again"]);
     assert_eq!(texts(&n), ["one, again", "two, again"]);
 

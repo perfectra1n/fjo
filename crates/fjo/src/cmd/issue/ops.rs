@@ -617,33 +617,7 @@ async fn apply_edit(cx: &mut Cx, rt: &mut Runtime, a: &EditArgs) -> Result<(Issu
 
     // Everything the flags name is looked up before the text is read, so that no mistake in them
     // costs what is typed in the editor.
-    let mut patch = IssuePatch::default();
-    if let Some(title) = &a.milestone {
-        patch.milestone = Some(
-            support::resolve::milestone_id(&cx.api, cx.repo()?, title, IdFallback::Refuse)
-                .await?
-                .get(),
-        );
-    }
-    if a.remove_milestone {
-        // 0 is Forgejo's "no milestone". It is only ever sent when asked for, which is the
-        // whole reason this body is a sparse patch.
-        patch.milestone = Some(0);
-    }
-
-    if !assignees.is_empty() {
-        patch.assignees = Some(edited_assignees(cx, &assignees, &mut current).await?);
-    }
-
-    if let Some(due) = a.due.change() {
-        let known = current.get(cx).await?.created_at;
-        patch.due = Some(due.on_server(meta::offset_of(&cx.api, cx.repo()?, known).await));
-    }
-    if let Some(name) = &a.refers_to.set {
-        name.check(&cx.api, cx.repo()?).await?;
-    }
-    patch.r#ref = a.refers_to.change();
-
+    let mut patch = looked_up(cx, a, &assignees, &mut current).await?;
     let names = SetEdit::new(&a.add_label, &a.remove_label);
     let labels = if names.is_empty() {
         LabelEdit::default()
@@ -663,25 +637,7 @@ async fn apply_edit(cx: &mut Cx, rt: &mut Runtime, a: &EditArgs) -> Result<(Issu
         Rest::after(Steps::default(), cx.command("issue edit").operand(&number.to_string()));
     labels.write(cx.at()?, number, &mut rest).await?;
     let edit = Edit { args: a, patch: &patch };
-    let written = if patch.is_empty() {
-        shared::get_issue(cx, number).await.map_err(|e| (format!("read #{number} back"), e))
-    } else {
-        let sent = shared::patch_issue(cx, number, &patch).await;
-        sent.map_err(|e| (format!("make the other changes to #{number}"), e))
-    };
-    let mut issue = match written {
-        Ok(issue) => Some(issue),
-        // What is left does not need the answer.
-        Err((step, e)) if patch.is_empty() => {
-            let view = cx.command("issue view").operand(&number.to_string());
-            rest.failed_apart(&step, e, Some(view.into()))?;
-            None
-        }
-        Err((step, e)) => {
-            rest.failed(step, e, |cmd| edit.flags(cmd))?;
-            None
-        }
-    };
+    let mut issue = edit.send(cx, number, &mut rest).await?;
     if let Some(issue) = &mut issue {
         if !patch.is_empty() {
             support::interact::delivered();
@@ -702,6 +658,42 @@ async fn apply_edit(cx: &mut Cx, rt: &mut Runtime, a: &EditArgs) -> Result<(Issu
     Ok((issue, labels.notes))
 }
 
+/// The patch of an edit but for its text: every flag that names something, looked up.
+async fn looked_up(
+    cx: &Cx,
+    a: &EditArgs,
+    assignees: &SetEdit<'_, UserArg>,
+    current: &mut Current,
+) -> Result<IssuePatch> {
+    let mut patch = IssuePatch::default();
+    if let Some(title) = &a.milestone {
+        patch.milestone = Some(
+            support::resolve::milestone_id(&cx.api, cx.repo()?, title, IdFallback::Refuse)
+                .await?
+                .get(),
+        );
+    }
+    if a.remove_milestone {
+        // 0 is Forgejo's "no milestone". It is only ever sent when asked for, which is the
+        // whole reason this body is a sparse patch.
+        patch.milestone = Some(0);
+    }
+
+    if !assignees.is_empty() {
+        patch.assignees = Some(edited_assignees(cx, assignees, current).await?);
+    }
+
+    if let Some(due) = a.due.change() {
+        let known = current.get(cx).await?.created_at;
+        patch.due = Some(due.on_server(meta::offset_of(&cx.api, cx.repo()?, known).await));
+    }
+    if let Some(name) = &a.refers_to.set {
+        name.check(&cx.api, cx.repo()?).await?;
+    }
+    patch.r#ref = a.refers_to.change();
+    Ok(patch)
+}
+
 /// The part of an edit that one request makes.
 struct Edit<'a> {
     args: &'a EditArgs,
@@ -709,6 +701,31 @@ struct Edit<'a> {
 }
 
 impl Edit<'_> {
+    /// Send the patch, or without one read the issue. `None` when that failed, as a step of
+    /// `rest` that the later ones do not wait for.
+    async fn send(&self, cx: &Cx, number: IssueIndex, rest: &mut Rest) -> Result<Option<Issue>> {
+        let patch = self.patch;
+        let written = if patch.is_empty() {
+            shared::get_issue(cx, number).await.map_err(|e| (format!("read #{number} back"), e))
+        } else {
+            let sent = shared::patch_issue(cx, number, patch).await;
+            sent.map_err(|e| (format!("make the other changes to #{number}"), e))
+        };
+        match written {
+            Ok(issue) => Ok(Some(issue)),
+            // What is left does not need the answer.
+            Err((step, e)) if patch.is_empty() => {
+                let view = cx.command("issue view").operand(&number.to_string());
+                rest.failed_apart(&step, e, Some(view.into()))?;
+                Ok(None)
+            }
+            Err((step, e)) => {
+                rest.failed(step, e, |cmd| self.flags(cmd))?;
+                Ok(None)
+            }
+        }
+    }
+
     /// `cmd`, an `edit`, with the flags that ask for it.
     fn flags(&self, mut cmd: Command) -> Command {
         let Self { args: a, patch } = *self;
