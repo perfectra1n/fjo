@@ -12,7 +12,7 @@
 //! Every failure here is a warning. The upgrade has already happened and worked; a stale
 //! completion script is a nuisance, not a reason to report failure.
 
-use crate::cmd::completion::{Kind, kind_of, read_script, regenerate_args};
+use crate::cmd::completion::{Kind, origin, read_script, regenerate_args};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -61,17 +61,21 @@ pub fn refresh(binary: &Path, files: &[Installed]) -> Vec<(Installed, Result<(),
 /// The words after `fjo` that print a script of the kind `file` is, for when it was not refreshed.
 pub fn again(file: &Installed) -> Vec<&'static str> {
     let script = read_script(&file.path);
-    let kind = script.map_or(Kind::Dynamic, |s| kind_of(&s));
+    let kind = script.map_or(Kind::Dynamic, |s| origin(&s).kind);
     regenerate_args(file.shell, kind)
 }
 
 fn regenerate(binary: &Path, file: &Installed) -> Result<(), String> {
-    // A script stays the kind it is, which its last line says. One fjo cannot read says nothing,
-    // and is left as it is.
+    // A script stays the kind it is, which its marker says. One fjo cannot read says nothing,
+    // and is left as it is; so is one with somebody's own lines in it, which would be lost.
     let Some(script) = read_script(&file.path) else {
         return Err("it cannot be read, so it is as it was".to_owned());
     };
-    let kind = kind_of(&script);
+    let origin = origin(&script);
+    if origin.edited {
+        return Err("it was changed since fjo wrote it, so it is as it was".to_owned());
+    }
+    let kind = origin.kind;
     let mut cmd = Command::new(binary);
     cmd.args(regenerate_args(file.shell, kind))
         .stdin(Stdio::null())
@@ -196,7 +200,12 @@ mod tests {
         let root = tmp.path();
         let fish = root.join(".config/fish/completions/fjo.fish");
         std::fs::create_dir_all(fish.parent().unwrap()).unwrap();
-        std::fs::write(&fish, "complete -c fjo\n# fjo 0.0.1 static completion\n").unwrap();
+        let older = |kind| {
+            let script = "complete -c fjo\n";
+            let marker = crate::cmd::completion::marker(kind, script);
+            format!("{script}{}\n", marker.replace(env!("CARGO_PKG_VERSION"), "0.0.1"))
+        };
+        std::fs::write(&fish, older(Kind::Static)).unwrap();
         let bin = fake_binary(root, r##"echo "# args: $*""##);
         let results = refresh(&bin, &installed(&host(root), root));
         assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
@@ -206,9 +215,16 @@ mod tests {
         refresh(&bin, &installed(&host(root), root));
         assert_eq!(std::fs::read_to_string(&fish).unwrap(), "# args: completion fish --static\n");
         // A dynamic one stays dynamic.
-        std::fs::write(&fish, "x\n# fjo 0.0.1 dynamic completion\n").unwrap();
+        std::fs::write(&fish, older(Kind::Dynamic)).unwrap();
         refresh(&bin, &installed(&host(root), root));
         assert_eq!(std::fs::read_to_string(&fish).unwrap(), "# args: completion fish\n");
+        // One with a line of somebody's own is left as it is, and said.
+        let mine = format!("{}alias f=fjo\n", older(Kind::Dynamic));
+        std::fs::write(&fish, &mine).unwrap();
+        let results = refresh(&bin, &installed(&host(root), root));
+        assert!(results[0].1.as_ref().is_err_and(|e| e.contains("was changed")), "{results:?}");
+        assert_eq!(std::fs::read_to_string(&fish).unwrap(), mine);
+        assert_eq!(again(&results[0].0), ["completion", "fish"]);
     }
 
     /// A script that cannot be read (not UTF-8 or UTF-16) is left as it is, and said: its kind

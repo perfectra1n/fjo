@@ -467,8 +467,14 @@ fn walk(cmd: Command, path: &str, ctx: &Arc<Context>) -> Command {
         Some(source) => {
             let ctx = Arc::clone(ctx);
             let id = arg.get_id().as_str().to_owned();
+            let positional = arg.is_positional();
             arg.add(ArgValueCompleter::new(move |current: &std::ffi::OsStr| {
-                candidates(source, &ctx, &id, &current.to_string_lossy())
+                let current = current.to_string_lossy();
+                // clap asks every positional too for the whole of `--repo=o`.
+                match positional && ctx.is_flag(&current) {
+                    true => Vec::new(),
+                    false => candidates(source, &ctx, &id, &current),
+                }
             }))
         }
         None => arg,

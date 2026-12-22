@@ -113,17 +113,6 @@ impl Shell {
             _ => None,
         }
     }
-
-    /// clap's adapter for the shell, which writes the registration script.
-    fn env_completer(self) -> &'static dyn clap_complete::env::EnvCompleter {
-        match self {
-            Self::Bash => &clap_complete::env::Bash,
-            Self::Zsh => &clap_complete::env::Zsh,
-            Self::Fish => &clap_complete::env::Fish,
-            Self::PowerShell => &clap_complete::env::Powershell,
-            Self::Elvish => &clap_complete::env::Elvish,
-        }
-    }
 }
 
 impl From<Shell> for clap_complete::Shell {
@@ -149,21 +138,30 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 /// The script that calls back into `fjo` by name (found on `PATH`, so a script generated once
 /// and shipped in a release archive works wherever fjo is installed), ending with [`marker`].
+///
+/// None of them has a shell evaluate what is on the line: it is only ever read, as the words the
+/// shell parsed.
 pub fn write_dynamic(shell: Shell, out: &mut dyn std::io::Write) -> std::io::Result<()> {
-    match shell {
-        Shell::Bash => out.write_all(BASH.replace("VAR", VAR).as_bytes())?,
-        Shell::Zsh | Shell::Fish | Shell::PowerShell | Shell::Elvish => {
-            shell.env_completer().write_registration(VAR, "fjo", "fjo", "fjo", out)?;
+    let ours = |script: &str| script.replace("VAR", VAR).into_bytes();
+    let script = match shell {
+        Shell::Bash => ours(BASH),
+        Shell::Fish => ours(FISH),
+        Shell::PowerShell => ours(POWERSHELL),
+        Shell::Elvish => ours(ELVISH),
+        Shell::Zsh => {
+            use clap_complete::env::EnvCompleter;
+            use std::io::Write;
+            let mut script = Vec::new();
+            clap_complete::env::Zsh.write_registration(VAR, "fjo", "fjo", "fjo", &mut script)?;
+            // Installed as `_fjo` on `fpath`, the file is autoloaded as the function `_fjo` on
+            // the first TAB, and running it only defines and registers the completer: without
+            // this the first TAB of every shell would complete nothing. Sourced instead,
+            // `funcstack[1]` is not `_fjo` and nothing runs.
+            writeln!(script, "{ZSH_AUTOLOAD}")?;
+            script
         }
-    }
-    if shell == Shell::Zsh {
-        // Installed as `_fjo` on `fpath`, the file is autoloaded as the function `_fjo` on the
-        // first TAB, and running it only defines and registers the completer: without this the
-        // first TAB of every shell would complete nothing. Sourced instead, `funcstack[1]` is not
-        // `_fjo` and nothing runs.
-        writeln!(out, "{ZSH_AUTOLOAD}")?;
-    }
-    writeln!(out, "{}", marker(Kind::Dynamic))
+    };
+    finish(&script, Kind::Dynamic, out)
 }
 
 /// The bash script. Its own rather than clap's, for two reasons. bash splits `COMP_WORDS` at
@@ -202,6 +200,75 @@ else
 fi
 "#;
 
+/// The fish script: clap's, with nothing it could say left on the prompt, where a `fjo` that is
+/// gone, or older than the script, would print an error at each TAB. That a command is unknown is
+/// fish's own to say, whatever the redirection, so it is asked first.
+const FISH: &str = r#"complete --keep-order --exclusive --command fjo --arguments "(type -q fjo; and VAR=fish fjo -- (commandline --current-process --tokenize --cut-at-cursor) (commandline --current-token) 2>/dev/null)"
+"#;
+
+/// The elvish script: clap's, quiet for the same reasons. A program that fails is an exception in
+/// elvish, which it would show too.
+const ELVISH: &str = r#"set edit:completion:arg-completer[fjo] = { |@words|
+    var index = (- (count $words) 1)
+    try {
+        env _CLAP_IFS="\n" _CLAP_COMPLETE_INDEX=(to-string $index) VAR=elvish fjo -- $@words 2>/dev/null
+    } catch { }
+}
+"#;
+
+/// The PowerShell script. Its own because clap's runs the text of the line with
+/// `Invoke-Expression`: that carries out a redirection or a `$(…)` typed on it, throws at a quote
+/// still open, and then leaves the variable set, so that every later `fjo` in the session would
+/// answer as a completion. This one takes the words from the parsed line, up to the cursor, and
+/// puts the variables back whatever happens.
+///
+/// The words travel in a variable, not as arguments: PowerShell 5.1 drops an empty argument and
+/// loses the quotes in one. In a list with commas PowerShell replaces only the last element, so
+/// what is before it goes along too, to be left out of the answer.
+const POWERSHELL: &str = r#"Register-ArgumentCompleter -Native -CommandName fjo -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+
+    $words = @()
+    $kept = ''
+    $current = $false
+    foreach ($element in $commandAst.CommandElements) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -ge $cursorPosition) { break }
+        $word = $extent.Text
+        $after = $extent.EndOffset - $cursorPosition
+        $constant = $element -is [System.Management.Automation.Language.StringConstantExpressionAst]
+        $current = $after -ge 0
+        if ($after -gt 0) {
+            $word = $word.Substring(0, $word.Length - $after).Trim("'", '"')
+        } elseif ($constant) {
+            $word = $element.Value
+        }
+        if ($current -and -not $constant) {
+            $kept = $word.Substring(0, $word.LastIndexOf(',') + 1)
+        }
+        $words += $word
+    }
+    if (-not $current) { $words += '' }
+
+    $before = $env:VAR, $env:_FJO_COMP_WORDS, $env:_FJO_COMP_KEPT, $global:LASTEXITCODE
+    $found = @()
+    try {
+        $env:VAR = 'powershell'
+        $env:_FJO_COMP_WORDS = $words -join [char]31
+        $env:_FJO_COMP_KEPT = $kept
+        $found = @(& fjo -- fjo 2>$null)
+    } catch {
+    } finally {
+        $env:VAR, $env:_FJO_COMP_WORDS, $env:_FJO_COMP_KEPT, $global:LASTEXITCODE = $before
+    }
+    foreach ($line in $found) {
+        $value, $help = $line -split "`t", 2
+        if (-not $help) { $help = $value }
+        [System.Management.Automation.CompletionResult]::new($value, $value, 'ParameterValue', $help)
+    }
+}
+"#;
+
 /// The zsh script's last line of code: complete at once when the file runs as the autoloaded
 /// `_fjo`. The function name is the one clap's zsh registration defines for `fjo`.
 const ZSH_AUTOLOAD: &str =
@@ -209,9 +276,18 @@ const ZSH_AUTOLOAD: &str =
 
 /// clap's self-contained script over [`root`], ending with [`marker`].
 fn write_static(shell: Shell, out: &mut dyn std::io::Write) -> std::io::Result<()> {
-    let mut cmd = root();
-    clap_complete::generate(clap_complete::Shell::from(shell), &mut cmd, "fjo", out);
-    writeln!(out, "{}", marker(Kind::Static))
+    let mut script = Vec::new();
+    clap_complete::generate(clap_complete::Shell::from(shell), &mut root(), "fjo", &mut script);
+    finish(&script, Kind::Static, out)
+}
+
+/// `script`, and the [`marker`] under it.
+fn finish(script: &[u8], kind: Kind, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    out.write_all(script)?;
+    if !script.ends_with(b"\n") {
+        writeln!(out)?;
+    }
+    writeln!(out, "{}", marker(kind, &String::from_utf8_lossy(script)))
 }
 
 /// Which kind of script `fjo completion` wrote.
@@ -232,34 +308,58 @@ impl Kind {
     }
 }
 
-/// The comment every script ends with, `# fjo <version> <kind> completion`: how `fjo doctor`
-/// tells a script this version wrote from one an older version left behind. `#` starts a
-/// comment in every shell fjo writes for.
-pub fn marker(kind: Kind) -> String {
-    format!("# fjo {} {} completion", env!("CARGO_PKG_VERSION"), kind.as_str())
+/// The comment every script ends with, `# fjo <version> <kind> completion <checksum>`: how `fjo
+/// doctor` tells a script this version wrote from one an older version left behind, and how both
+/// it and `fjo upgrade` tell one that somebody has since changed. `#` starts a comment in every
+/// shell fjo writes for.
+pub fn marker(kind: Kind, script: &str) -> String {
+    let (version, kind) = (env!("CARGO_PKG_VERSION"), kind.as_str());
+    format!("# fjo {version} {kind} completion {:08x}", checksum(script.lines()))
 }
 
-/// Whether `script` was written by this version of fjo: its last non-empty line is a marker of
-/// either kind.
-pub fn is_current(script: &str) -> bool {
-    let last = last_line(script);
-    last.is_some_and(|l| l == marker(Kind::Dynamic) || l == marker(Kind::Static))
+/// FNV-1a over the lines, whatever ends them (PowerShell saves its own line ends) and without
+/// the blank ones: it is there to notice an edit, not to stop anybody.
+fn checksum<'a>(lines: impl Iterator<Item = &'a str>) -> u32 {
+    let lines = lines.map(str::trim_end).filter(|l| !l.is_empty());
+    lines
+        .flat_map(|l| l.bytes().chain(*b"\n"))
+        .fold(0x811c_9dc5, |sum, byte| (sum ^ u32::from(byte)).wrapping_mul(0x0100_0193))
 }
 
-/// Which kind of script `script` is, by its marker, whichever version wrote it: so a `--static`
-/// script is regenerated as one. A script with no marker was written by a fjo from before
-/// markers, which wrote only self-contained scripts, so it is a static one too.
+/// What an installed script says of itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Origin {
+    pub kind: Kind,
+    /// Whether this version of fjo wrote it.
+    pub current: bool,
+    /// Whether there is more in it than fjo wrote, or less: writing it again would lose that.
+    pub edited: bool,
+}
+
+/// Where `script` comes from, by its marker, on whichever line that is: somebody may have added
+/// lines below it. A script with no marker was written by a fjo from before markers, which wrote
+/// only self-contained scripts, so it is a static one, and nothing tells whether it was changed.
 ///
 /// This holds for upgrades *from* this version on. An older fjo running `fjo upgrade` to this
 /// one regenerates with its own command line, `fjo completion <shell>`, which now prints the
 /// dynamic script: that one upgrade moves a script to the dynamic kind, and
 /// `fjo completion <shell> --static` puts the static one back.
-pub fn kind_of(script: &str) -> Kind {
-    let last = last_line(script).unwrap_or_default();
-    match last.split_whitespace().collect::<Vec<_>>().as_slice() {
-        ["#", "fjo", _, "dynamic", "completion"] => Kind::Dynamic,
-        _ => Kind::Static,
-    }
+pub fn origin(script: &str) -> Origin {
+    let marked = script.lines().enumerate().filter_map(|(at, line)| {
+        match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["#", "fjo", version, kind @ ("dynamic" | "static"), "completion", sum] => {
+                let kind = if *kind == "static" { Kind::Static } else { Kind::Dynamic };
+                Some((at, kind, *version == env!("CARGO_PKG_VERSION"), (*sum).to_owned()))
+            }
+            _ => None,
+        }
+    });
+    let Some((at, kind, current, sum)) = marked.last() else {
+        return Origin { kind: Kind::Static, current: false, edited: false };
+    };
+    let added = script.lines().skip(at + 1).any(|l| !l.trim().is_empty());
+    let edited = added || format!("{:08x}", checksum(script.lines().take(at))) != sum;
+    Origin { kind, current, edited }
 }
 
 /// The arguments that regenerate a script of `kind` for `shell`: `completion <shell>`, with
@@ -289,10 +389,6 @@ fn decode(bytes: &[u8]) -> Option<String> {
         [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8(rest.to_vec()).ok(),
         all => String::from_utf8(all.to_vec()).ok(),
     }
-}
-
-fn last_line(script: &str) -> Option<&str> {
-    script.lines().rev().find(|l| !l.trim().is_empty()).map(str::trim)
 }
 
 /// The command tree completions are generated from, and the same tree `alias set` checks a new
@@ -433,8 +529,8 @@ mod tests {
             let others = text.replace(VAR, "").replace("_CLAP_COMPLETE_", "");
             assert!(!others.contains("COMPLETE="), "clap's shared variable: {text}");
             assert!(!text.contains("/fjo"), "{shell:?} names a path: {text}");
-            assert_eq!(text.lines().last(), Some(marker(Kind::Dynamic).as_str()), "{shell:?}");
-            assert!(is_current(&text));
+            let untouched = Origin { kind: Kind::Dynamic, current: true, edited: false };
+            assert_eq!(origin(&text), untouched, "{shell:?}: {text}");
             assert!(seen.insert(text), "{shell:?}'s script is another shell's");
         }
         let zsh = script(Shell::Zsh, true);
@@ -464,38 +560,67 @@ mod tests {
             let text = script(*shell, false);
             assert!(text.contains("auth"), "{shell:?} script has no auth");
             assert!(!text.contains(VAR), "{shell:?}");
-            assert_eq!(text.lines().last(), Some(marker(Kind::Static).as_str()));
+            let untouched = Origin { kind: Kind::Static, current: true, edited: false };
+            assert_eq!(origin(&text), untouched, "{shell:?}");
         }
         assert!(LONG_HELP.contains("Individual raw operations are not included"), "{LONG_HELP}");
         assert!(LONG_HELP.contains("fjo raw search"), "{LONG_HELP}");
     }
 
-    #[test]
-    fn a_script_from_another_version_is_not_current() {
-        assert!(!is_current("complete -F _fjo fjo\n"));
-        assert!(!is_current("x\n# fjo 0.0.1 dynamic completion\n"));
-        assert!(is_current(&format!("x\n{}\n\n", marker(Kind::Static))));
-    }
-
     /// Bug this prevents: a `--static` script someone chose replaced with the dynamic one by
-    /// `fjo upgrade` or by the doctor's fix.
+    /// `fjo upgrade` or by the doctor's fix; and a script somebody added a line to taken for one
+    /// of another version, and for a static one.
     #[test]
-    fn a_scripts_kind_is_read_back_from_its_marker_whatever_version_wrote_it() {
-        assert_eq!(kind_of(&script(Shell::Bash, false)), Kind::Static);
-        assert_eq!(kind_of(&script(Shell::Bash, true)), Kind::Dynamic);
-        assert_eq!(kind_of("x\n# fjo 0.0.1 static completion\n"), Kind::Static);
-        assert_eq!(kind_of("x\n# fjo 0.0.1 dynamic completion\n"), Kind::Dynamic);
+    fn a_script_says_its_kind_its_version_and_whether_it_was_changed() {
+        for (dynamic, kind) in [(false, Kind::Static), (true, Kind::Dynamic)] {
+            let text = script(Shell::Bash, dynamic);
+            let whole = Origin { kind, current: true, edited: false };
+            assert_eq!(origin(&text), whole);
+            // As a shell with line ends of its own saves it, and with blank lines around it.
+            assert_eq!(origin(&format!("\r\n{}\r\n\r\n", text.replace('\n', "\r\n"))), whole);
+            // Another version's says so, and is no less whole.
+            let older = text.replace(env!("CARGO_PKG_VERSION"), "0.0.1");
+            assert_eq!(origin(&older), Origin { current: false, ..whole });
+            for changed in [
+                format!("{text}alias f=fjo\n"),
+                format!("alias f=fjo\n{text}"),
+                text.replacen("fjo", "fj0", 1),
+            ] {
+                assert_eq!(origin(&changed), Origin { edited: true, ..whole }, "{changed}");
+            }
+        }
         // Written before markers, by a fjo that wrote only static scripts.
-        assert_eq!(kind_of("complete -F _fjo fjo\n"), Kind::Static);
+        let unmarked = Origin { kind: Kind::Static, current: false, edited: false };
+        assert_eq!(origin("complete -F _fjo fjo\n"), unmarked);
         assert_eq!(regenerate_args("zsh", Kind::Static), ["completion", "zsh", "--static"]);
         assert_eq!(regenerate_args("zsh", Kind::Dynamic), ["completion", "zsh"]);
+    }
+
+    /// Bug this prevents: a TAB carrying out what is typed on the line (`> file`, `$(…)`), as
+    /// clap's PowerShell script does with `Invoke-Expression`.
+    #[test]
+    fn no_script_has_the_shell_evaluate_the_line() {
+        for shell in <Shell as ValueEnum>::value_variants() {
+            for dynamic in [true, false] {
+                let text = script(*shell, dynamic).to_lowercase();
+                let words: Vec<&str> =
+                    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).collect();
+                for evaluates in
+                    ["invoke-expression", "iex", "eval", "invokescript", "scriptblock]::create"]
+                {
+                    let found = words.contains(&evaluates)
+                        || evaluates.contains(']') && text.contains(evaluates);
+                    assert!(!found, "{shell:?} has {evaluates}");
+                }
+            }
+        }
     }
 
     /// Bug this prevents: a script PowerShell 5.1 saved (`>` writes UTF-16 with a BOM) read as
     /// unreadable, and so as stale for ever.
     #[test]
     fn a_script_saved_as_utf16_is_read() {
-        let text = format!("x\n{}\n", marker(Kind::Dynamic));
+        let text = script(Shell::PowerShell, true);
         let mut le = vec![0xFF, 0xFE];
         le.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
         assert_eq!(decode(&le).as_deref(), Some(text.as_str()));

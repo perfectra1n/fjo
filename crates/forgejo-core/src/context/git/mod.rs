@@ -72,7 +72,7 @@ impl GitVersion {
         Some(Self(major, minor))
     }
 }
-pub use cli::GitCli;
+pub use cli::{GitCli, hung};
 pub use fake::{FakeGit, GitAction};
 pub use name::{BranchName, Rev, not_a_branch};
 pub use spec::{

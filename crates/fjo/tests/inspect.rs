@@ -607,27 +607,30 @@ fn a_checkout_git_refuses_is_reported_with_gits_reason() {
     assert_eq!(code, Some(0), "{rows}");
 }
 
-/// A git that never ends is given up on, once.
+/// A `PATH` on which `git` waits for ever.
 #[cfg(unix)]
-#[test]
-fn a_git_that_hangs_is_given_up_on() {
+fn hung_git(dir: &Path) -> String {
     use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let stub = Stub::healthy();
-    write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
-    let bin = dir.path().join("bin");
+    let bin = dir.join("bin");
     std::fs::create_dir(&bin).unwrap();
     // It waits on a pipe nothing writes to, which needs no program from PATH.
     std::fs::write(bin.join("git"), "#!/bin/sh\nread -r line <\"$0.pipe\"\n").unwrap();
     std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
     let made = std::process::Command::new("mkfifo").arg(bin.join("git.pipe")).status().unwrap();
     assert!(made.success());
-    let path = std::env::join_paths(
-        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-    )
-    .unwrap();
+    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap())
+}
+
+/// A git that never ends is given up on, once.
+#[cfg(unix)]
+#[test]
+fn a_git_that_hangs_is_given_up_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::healthy();
+    write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
+    let path = hung_git(dir.path());
     // That it ends at all is the limit: nothing else ends that git.
-    let (rows, code) = doctor(dir.path(), dir.path(), &[("PATH", path.to_str().unwrap())], &[]);
+    let (rows, code) = doctor(dir.path(), dir.path(), &[("PATH", &path)], &[]);
     assert_eq!(code, Some(1), "{rows}");
     let (status, detail, _) = row(&rows, "git");
     assert_eq!(status, "failed", "{rows}");
@@ -828,6 +831,44 @@ fn the_variable_changes_nothing_for_a_job_or_for_git() {
 
 // -------------------------------------------------------------------------------- completion
 
+/// Bug this prevents: a shell left with the variable set, in which every command printed a script
+/// or candidates and exited 0 without having done anything.
+#[test]
+fn a_command_runs_as_usual_with_the_variable_left_set() {
+    let dir = tempfile::tempdir().unwrap();
+    for shell in ["powershell", "bash", "tcsh"] {
+        let out = cmd(dir.path()).env("FJO_COMPLETE", shell).args(["config", "path"]).output();
+        let out = out.unwrap();
+        assert!(text(&out.stdout).starts_with("config\t"), "{}", text(&out.stdout));
+        let out = cmd(dir.path()).env("FJO_COMPLETE", shell).args(["nosuch"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out.stdout));
+    }
+}
+
+/// Bug this prevents: a TAB waiting on a git that hangs. Nothing is asked of an instance then:
+/// which one this checkout is on is not known.
+#[cfg(unix)]
+#[test]
+fn completion_gives_up_on_a_git_that_hangs() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::healthy();
+    write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
+    let path = hung_git(dir.path());
+    for line in [
+        &["fjo", "pr", "checkout", "--branch", ""][..],
+        &["fjo", "repo", "view", ""],
+        &["fjo", "--login", ""],
+        &["fjo", "user", "view", "a"],
+        &["fjo", "issue", "view", ""],
+    ] {
+        let mut c = cmd(dir.path());
+        c.env("PATH", &path).env("FJO_COMPLETE", "fish").arg("--").args(line);
+        let out = c.output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{}", text(&out.stderr));
+    }
+    assert!(stub.seen().is_empty(), "{:?}", stub.seen());
+}
+
 /// `FJO_COMPLETE=bash fjo -- <words>` as bash's script runs it, the cursor on the last word.
 fn tab(dir: &Path, cwd: &Path, words: &[&str]) -> std::process::Output {
     let mut c = cmd(dir);
@@ -992,7 +1033,17 @@ fn doctor_tells_a_current_completion_script_from_a_stale_one() {
     let args = ["doctor", "--offline", "--json", "name,status,fix"];
     let current = row(&cmd(dir.path()).args(args).output().unwrap());
     assert_eq!(current["status"], "ok", "{current}");
-    std::fs::write(&installed, "complete -F _fjo fjo\n# fjo 0.0.1 dynamic completion\n").unwrap();
+    // With a line of the user's own under it, it is still this version's.
+    let changed = format!("{}alias f=fjo\n", text(&script.stdout));
+    std::fs::write(&installed, &changed).unwrap();
+    let current = row(&cmd(dir.path()).args(args).output().unwrap());
+    assert_eq!(current["status"], "ok", "{current}");
+    // Of another version, writing it again would lose that line.
+    let older = |script: &str| script.replace(env!("CARGO_PKG_VERSION"), "0.0.1");
+    std::fs::write(&installed, older(&changed)).unwrap();
+    let mine = row(&cmd(dir.path()).args(args).output().unwrap());
+    assert_eq!((&mine["status"], mine["fix"].is_null()), (&"warning".into(), true), "{mine}");
+    std::fs::write(&installed, older(&text(&script.stdout))).unwrap();
     let stale = row(&cmd(dir.path()).args(args).output().unwrap());
     assert_eq!(stale["status"], "warning", "{stale}");
     // `fjo`, or this executable's path when the `fjo` on PATH is another file.
@@ -1286,7 +1337,8 @@ fn last_argument(shell: &str, script: &str, dir: &Path, line: &str) -> String {
 /// Whether `shell` is here to be asked; the tests that ask it say so when it is not.
 #[cfg(unix)]
 fn has_shell(shell: &str) -> bool {
-    let found = fjo_testenv::command(shell).args(["-c", ":"]).status().is_ok_and(|s| s.success());
+    let found =
+        fjo_testenv::command(shell).args(["-c", "exit 0"]).status().is_ok_and(|s| s.success());
     if !found {
         eprintln!("skipped: no {shell} on this machine");
     }
@@ -1375,4 +1427,130 @@ fn fish_reads_back_every_name_a_server_sent() {
     // Half typed in quotes, it is still found.
     assert_eq!(complete(&format!("{typed}\"a goo")), ["\"a good first\""]);
     assert!(!here.path().join("pwned").exists(), "a name ran as a command");
+}
+
+/// Bug this prevents: an error on the prompt at each TAB once `fjo` is gone, or is one from before
+/// the script.
+#[cfg(unix)]
+#[test]
+fn fish_says_nothing_when_fjo_is_gone_or_older() {
+    use std::os::unix::fs::PermissionsExt;
+    if !has_shell("fish") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let script = cmd(dir.path()).args(["completion", "fish"]).output().unwrap().stdout;
+    std::fs::write(dir.path().join("fjo.fish"), script).unwrap();
+    let older = dir.path().join("older");
+    std::fs::create_dir(&older).unwrap();
+    std::fs::write(older.join("fjo"), "#!/bin/sh\necho 'error: no such option' >&2\nexit 2\n")
+        .unwrap();
+    std::fs::set_permissions(older.join("fjo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    for path in [dir.path(), &older] {
+        let out = fjo_testenv::command("fish")
+            .args([
+                "--no-config",
+                "-c",
+                "source fjo.fish; set PATH $argv[1]; complete -C 'fjo iss'",
+            ])
+            .arg(path)
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .output()
+            .unwrap();
+        assert_eq!((text(&out.stdout), text(&out.stderr)), (String::new(), String::new()));
+    }
+}
+
+/// PowerShell itself, with fjo's script loaded: `$script` completes each line at its `|`.
+/// Bugs this prevents, each once in the script clap generates: a TAB carrying out a redirection or
+/// a `$(…)` on the line, a quote still open leaving the variable set for the rest of the session,
+/// and a command that is not the first on the line completed at the wrong word.
+#[cfg(unix)]
+#[test]
+fn powershell_completes_what_is_typed_and_runs_none_of_it() {
+    if !has_shell("pwsh") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let stub = hostile_labels();
+    write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
+    let here = tempfile::tempdir().unwrap();
+    std::fs::write(here.path().join("keep.txt"), "kept").unwrap();
+    let driver = r#"
+fjo completion powershell | Out-String | Invoke-Expression
+$global:LASTEXITCODE = 7
+foreach ($line in [IO.File]::ReadAllLines("$PSScriptRoot/lines")) {
+    $at = $line.IndexOf('|')
+    $typed = $line.Remove($at, 1)
+    $r = [System.Management.Automation.CommandCompletion]::CompleteInput($typed, $at, $null)
+    $read = foreach ($match in $r.CompletionMatches) {
+        $whole = $typed.Remove($r.ReplacementIndex, $r.ReplacementLength)
+        $whole = $whole.Insert($r.ReplacementIndex, $match.CompletionText)
+        $tokens = $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput($whole, [ref]$tokens, [ref]$errors)
+        $command = $ast.EndBlock.Statements[-1].PipelineElements[0]
+        $last = $command.CommandElements[-1]
+        if ($errors) { "ERROR $whole" } elseif ($null -ne $last.Value) { $last.Value } else { $last.Extent.Text }
+    }
+    ConvertTo-Json -Compress @{ line = $line; read = @($read); left = "$env:FJO_COMPLETE$env:_FJO_COMP_WORDS"; code = $LASTEXITCODE }
+}
+"#;
+    std::fs::write(dir.path().join("driver.ps1"), driver).unwrap();
+    let edit = format!("fjo -R {}/o/r issue edit 7", stub.name());
+    let lines = [
+        format!("{edit} --add-label |"),
+        format!("{edit} --add-label=|"),
+        format!("{edit} --add-label \"|"),
+        format!("{edit} --add-label 'a go|"),
+        format!("{edit} --add-label \"b'|"),
+        format!("$x = 1; {edit} --add-label a|"),
+        format!("{edit} > keep.txt $(New-Item ran) (New-Item ran) --add-label a|"),
+        "fjo issue list --json title,numb|".to_owned(),
+        "fjo issue list --json=title,numb|".to_owned(),
+        "fjo issue cre| --title x".to_owned(),
+        "fjo issue create --title \"Fix|".to_owned(),
+    ];
+    std::fs::write(dir.path().join("lines"), lines.join("\n")).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_fjo")).parent().unwrap().display().to_string();
+    let mut shell = Command::from_std(fjo_testenv::command("pwsh"));
+    shell
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
+        .arg(dir.path().join("driver.ps1"));
+    let out = shell
+        .envs(kept_in(dir.path()))
+        .env("PATH", format!("{bin}:{}", std::env::var("PATH").unwrap()))
+        .env("FJO_CONFIG_DIR", dir.path())
+        .env("FJO_CREDENTIAL_STORE", "file")
+        .env("HOME", dir.path())
+        .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
+        .env("POWERSHELL_UPDATECHECK", "Off")
+        .env_remove("FJO_COMPLETE")
+        .current_dir(here.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{}", text(&out.stderr));
+    let said = text(&out.stdout);
+    let answers: Vec<serde_json::Value> =
+        said.lines().map(|l| serde_json::from_str(l).expect("one answer a line")).collect();
+    let read = |at: usize| -> Vec<String> {
+        let read = answers[at]["read"].as_array().unwrap();
+        read.iter().map(|v| v.as_str().unwrap_or_default().to_owned()).collect()
+    };
+    assert_eq!(answers.len(), lines.len(), "{said}");
+    assert!(answers.iter().all(|a| a["left"] == "" && a["code"] == 7), "{said}");
+    assert_eq!(read(0), HOSTILE, "{said}");
+    let attached: Vec<String> = HOSTILE.iter().map(|n| format!("--add-label={n}")).collect();
+    let offered: Vec<String> = read(1).into_iter().filter(|n| !n.ends_with("--force")).collect();
+    assert_eq!(offered, attached, "{said}");
+    assert_eq!(read(2), HOSTILE, "{said}");
+    assert_eq!((read(3), read(4)), (vec![HOSTILE[0].to_owned()], vec![HOSTILE[1].to_owned()]));
+    assert_eq!((read(5), read(6)), (read(3), read(3)), "{said}");
+    assert_eq!(read(7), ["title,number"], "{said}");
+    assert_eq!(read(8), ["--json=title,number"], "{said}");
+    assert!(answers[9]["read"].to_string().contains("x"), "{said}");
+    let left: Vec<_> =
+        std::fs::read_dir(here.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left, ["keep.txt"], "a TAB ran something on the line");
+    assert_eq!(std::fs::read_to_string(here.path().join("keep.txt")).unwrap(), "kept");
 }

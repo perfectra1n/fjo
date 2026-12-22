@@ -653,8 +653,9 @@ fn may_be_alias(endpoint: &str) -> bool {
 
 // --------------------------------------------------------------------------------- completion
 
-/// The installed completion scripts, each judged by the marker on its last line: one this
-/// version wrote is current, anything else describes another command tree.
+/// The installed completion scripts, each judged by its marker: one this version wrote is
+/// current, anything else describes another command tree. One with somebody's own lines in it is
+/// not written again for them: the command would lose those.
 pub fn completion(files: &[(String, PathBuf, Option<String>)], program: &str) -> Check {
     if files.is_empty() {
         return Check::skipped(
@@ -663,14 +664,23 @@ pub fn completion(files: &[(String, PathBuf, Option<String>)], program: &str) ->
         );
     }
     // Every script that needs writing again: one fjo cannot read (it is written as the default
-    // kind), and every stale one, each with the command that writes it.
+    // kind), and every stale one, with the command that writes it.
     let mut problems: Vec<String> = Vec::new();
     let mut fixes: Vec<Fix> = Vec::new();
     for (shell, path, text) in files {
-        let problem = match text.as_deref() {
-            None => format!("cannot read {}", path.display()),
-            Some(t) if crate::cmd::completion::is_current(t) => continue,
-            Some(_) => format!("{} was written by another version of fjo", path.display()),
+        let origin = text.as_deref().map(crate::cmd::completion::origin);
+        let path_shown = path.display();
+        let problem = match origin {
+            None => format!("cannot read {path_shown}"),
+            Some(o) if o.current => continue,
+            Some(o) if o.edited => {
+                problems.push(format!(
+                    "{path_shown} was written by another version of fjo and changed since: \
+                     replace fjo's part of it by hand"
+                ));
+                continue;
+            }
+            Some(_) => format!("{path_shown} was written by another version of fjo"),
         };
         problems.push(problem);
         let command = Fix::shell(&regenerate(program, shell, text.as_deref()));
@@ -690,8 +700,8 @@ pub fn completion(files: &[(String, PathBuf, Option<String>)], program: &str) ->
 /// one with no marker, which only a fjo writing static scripts left).
 fn regenerate<'a>(program: &'a str, shell: &'a str, installed: Option<&str>) -> Vec<&'a str> {
     // A script that cannot be read is written as the default kind.
-    let kind =
-        installed.map_or(crate::cmd::completion::Kind::Dynamic, crate::cmd::completion::kind_of);
+    let kind = installed
+        .map_or(crate::cmd::completion::Kind::Dynamic, |s| crate::cmd::completion::origin(s).kind);
     let mut words = vec![program];
     words.extend(crate::cmd::completion::regenerate_args(shell, kind));
     words
@@ -1085,21 +1095,25 @@ mod tests {
         assert!(ssh(l.git.as_ref(), &l).is_none());
     }
 
+    /// A whole script of `kind`, as `version` wrote it.
+    fn script(kind: crate::cmd::completion::Kind, version: &str) -> String {
+        let marker = crate::cmd::completion::marker(kind, "x\n");
+        format!("x\n{}\n", marker.replace(env!("CARGO_PKG_VERSION"), version))
+    }
+
     #[test]
     fn a_completion_file_from_an_older_version_warns_with_the_regenerate_command() {
         let path = PathBuf::from("/home/u/.local/share/bash-completion/completions/fjo");
-        let old = Some("complete -F _fjo fjo\n# fjo 0.0.1 dynamic completion\n".to_owned());
+        use crate::cmd::completion::Kind;
+        let old = Some(script(Kind::Dynamic, "0.0.1"));
         let c = completion(&[("bash".to_owned(), path.clone(), old)], "fjo");
         assert_eq!(c.status, Status::Warning);
         let fix = c.fix.unwrap().to_string();
         assert!(fix.contains("fjo completion bash >"), "{fix}");
-        let now = Some(format!(
-            "script\n{}\n",
-            crate::cmd::completion::marker(crate::cmd::completion::Kind::Dynamic)
-        ));
+        let now = Some(script(Kind::Dynamic, env!("CARGO_PKG_VERSION")));
         assert_eq!(completion(&[("bash".to_owned(), path, now)], "fjo").status, Status::Ok);
         assert_eq!(completion(&[], "fjo").status, Status::Skipped);
-        let old = || Some("x\n# fjo 0.0.1 dynamic completion\n".to_owned());
+        let old = || Some(script(Kind::Dynamic, "0.0.1"));
         let both = completion(
             &[
                 ("bash".to_owned(), PathBuf::from("/b/fjo"), old()),
@@ -1135,9 +1149,21 @@ mod tests {
             "fjo",
         );
         assert_eq!(unmarked.fix.unwrap().to_string(), "fjo completion bash --static > /b/fjo");
-        let static_old = Some("x\n# fjo 0.0.1 static completion\n".to_owned());
+        let static_old = Some(script(Kind::Static, "0.0.1"));
         let c = completion(&[("zsh".to_owned(), PathBuf::from("/f/_fjo"), static_old)], "fjo");
         assert_eq!(c.fix.unwrap().to_string(), "fjo completion zsh --static > /f/_fjo");
+        // One somebody changed is not written over, whatever else is.
+        let mine = Some(format!("{}alias f=fjo\n", script(Kind::Dynamic, "0.0.1")));
+        let c = completion(
+            &[
+                ("bash".to_owned(), PathBuf::from("/b/fjo"), mine),
+                ("fish".to_owned(), PathBuf::from("/f/fjo.fish"), old()),
+            ],
+            "fjo",
+        );
+        assert!(c.detail.contains("/b/fjo was written by another version"), "{}", c.detail);
+        assert!(c.detail.contains("changed since"), "{}", c.detail);
+        assert_eq!(c.fix.unwrap().to_string(), "fjo completion fish > /f/fjo.fish");
         // A script fjo cannot read is its own problem, written again as the default kind.
         let c = completion(&[("bash".to_owned(), PathBuf::from("/b/fjo"), None)], "fjo");
         assert_eq!(c.detail, "cannot read /b/fjo");

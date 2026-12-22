@@ -16,6 +16,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use forgejo_core::config::ColorPref;
 use forgejo_core::dry_run::DryRunLog;
@@ -49,6 +50,8 @@ struct Session {
     instance: Option<forgejo_core::config::HostFlag>,
     /// Set by [`begin_inspect`]: this process only looks. See there.
     inspect: Option<Arc<DryRunLog>>,
+    /// See [`give_git_until`].
+    git_until: Option<Instant>,
 }
 
 /// Which escape sequences in the output are fjo's own, and so may reach a terminal. Everything
@@ -129,6 +132,7 @@ pub fn begin(globals: &GlobalOpts) {
             escapes_allowed: false,
             instance: None,
             inspect: None,
+            git_until: None,
         }
     });
 }
@@ -184,6 +188,21 @@ pub fn begin_inspect() {
 /// Whether [`begin_inspect`] made this an invocation that only looks.
 pub fn inspecting() -> bool {
     CURRENT.with(|s| s.borrow().inspect.is_some())
+}
+
+/// Every git this thread runs from here on is stopped at `until`: a TAB has one end for all it
+/// looks up.
+pub fn give_git_until(until: Instant) {
+    CURRENT.with(|s| s.borrow_mut().git_until = Some(until));
+}
+
+/// How long a git run now may take: until [`give_git_until`]'s end, five seconds for anything
+/// else that only looks, and as long as it likes for a command.
+pub fn git_limit() -> Option<Duration> {
+    let until = CURRENT.with(|s| s.borrow().git_until);
+    until
+        .map(|until| until.saturating_duration_since(Instant::now()))
+        .or_else(|| inspecting().then_some(Duration::from_secs(5)))
 }
 
 /// The log every write is withheld into, when writes are withheld at all: a dry run's, or the

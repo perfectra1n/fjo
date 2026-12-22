@@ -45,7 +45,7 @@ use crate::runtime::{CredentialState, Inspect, Runtime, Staged};
 /// The most candidates one source offers, and the page size it asks for.
 pub const LIMIT: usize = 50;
 
-/// The longest a TAB waits for the instance, the credential lookup included.
+/// The longest a TAB waits, for git, the credential lookup and the instance together.
 pub const DEADLINE: Duration = Duration::from_millis(1500);
 
 /// What the line asks for beyond the repository: the scope of an organization- or user-level
@@ -119,7 +119,7 @@ impl State {
 }
 
 /// `source`'s values from the instance, for the value typed so far, `current`: whatever has
-/// arrived by [`DEADLINE`]. Each request's answer is sent back as it comes, so one slow request
+/// arrived by [`Context::until`]. Each request's answer is sent back as it comes, so one slow request
 /// loses only its own candidates.
 pub fn fetch(ctx: &Context, source: Source, id: &str, current: &str) -> Vec<Item> {
     let globals = ctx.globals.clone();
@@ -128,19 +128,20 @@ pub fn fetch(ctx: &Context, source: Source, id: &str, current: &str) -> Vec<Item
     let (tx, rx) = mpsc::channel::<Vec<Item>>();
     #[cfg(test)]
     let seam = crate::runtime::testing::Snapshot::take();
-    let started = Instant::now();
+    let git_until = ctx.git_until();
     let worker = std::thread::Builder::new().name("fjo-complete".into()).spawn(move || {
         #[cfg(test)]
         seam.restore();
         // The session is the worker's own (it is per thread): `--cwd`, then only looking.
         crate::session::begin(&globals);
+        crate::session::give_git_until(git_until);
         ask(&globals, source, &typed, &scope, &tx);
     });
     if worker.is_err() {
         return Vec::new();
     }
     let mut items = Vec::new();
-    while let Some(left) = DEADLINE.checked_sub(started.elapsed()) {
+    while let Some(left) = ctx.until.checked_duration_since(Instant::now()) {
         match rx.recv_timeout(left) {
             Ok(more) => items.extend(more),
             // Every request answered, or the deadline passed.
@@ -171,7 +172,8 @@ fn ask(
         }
         let repo = staged.repository(globals);
         planned = plan(source, current, repo.as_ref(), scope);
-        planned.is_some()
+        // A git that said nothing says nothing of the host this checkout belongs to either.
+        planned.is_some() && !forgejo_core::context::git::hung()
     };
     let Ok(Some(mut rt)) = Runtime::inspect_if(globals, how, gate) else { return };
     let Some(plan) = planned else { return };

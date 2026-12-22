@@ -972,7 +972,7 @@ fn checkout_git(dir: Option<&crate::session::ResolvedPath>) -> GitCli {
         Some(dir) => GitCli::in_dir(dir.as_path()),
         None => GitCli::default(),
     };
-    git.limited(crate::session::inspecting().then_some(Duration::from_secs(5)))
+    git.limited(crate::session::git_limit())
 }
 
 /// `cli`, to run: every git this crate runs for a command comes through here. In this crate's

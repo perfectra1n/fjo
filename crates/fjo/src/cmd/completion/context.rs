@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::time::{Duration, Instant};
 
 use clap::Command;
 use forgejo_core::Result;
@@ -28,6 +29,9 @@ pub struct Context {
     /// The values the line gave each argument of the leaf before the cursor, by argument id:
     /// the `ORG` of `team view ORG <TAB>`, the numbers `issue close 3 4 <TAB>` already has.
     values: BTreeMap<String, Vec<String>>,
+    /// When the shell has waited long enough: one end for everything this TAB looks up, however
+    /// many arguments the word could be.
+    pub until: Instant,
 }
 
 impl Context {
@@ -46,7 +50,20 @@ impl Context {
             }
             Err(_) => (GlobalOpts::default(), String::new(), BTreeMap::new()),
         };
-        Self { shell, globals: quiet(globals), leaf, words, index, values }
+        let until = Instant::now() + super::api::DEADLINE;
+        Self { shell, globals: quiet(globals), leaf, words, index, values, until }
+    }
+
+    /// When a git still running is given up on: early enough that it is stopped, not left behind.
+    pub fn git_until(&self) -> Instant {
+        self.until.checked_sub(Duration::from_millis(200)).unwrap_or(self.until)
+    }
+
+    /// Whether the word being completed, `current` as typed, is read as a flag, and so is not a
+    /// value for a positional: it starts with `-` and no `--` came before it.
+    pub fn is_flag(&self, current: &str) -> bool {
+        let before = self.words.get(..self.index).unwrap_or(&self.words);
+        current.starts_with('-') && !before.iter().any(|w| w == "--")
     }
 
     /// The first value the line gave argument `id`, if any.

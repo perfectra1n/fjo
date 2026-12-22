@@ -457,7 +457,7 @@ fn server_text_with_escapes_is_defanged_in_help_and_dropped_as_a_value() {
 /// Writes `found` as `shell`'s script reads it.
 fn written(shell: Shell, found: &[CompletionCandidate]) -> String {
     let mut out = Vec::new();
-    let protocol = Protocol { index: None, ifs: Some("\n".into()), bash: None };
+    let protocol = Protocol { ifs: Some("\n".into()), ..Protocol::default() };
     write(shell, found, Within::Bare, &protocol, &mut out).unwrap();
     String::from_utf8(out).unwrap()
 }
@@ -513,9 +513,9 @@ fn bash_reads_back_every_name_it_was_given() {
     for name in HOSTILE {
         for (open, within) in [("", Within::Bare), ("\"", Within::Double), ("'", Within::Single)] {
             let line = format!("fjo x {open}{}{open}", bash_word(name, within));
-            assert_eq!(bash(&line).words(), ["fjo", "x", *name], "{line}");
+            assert_eq!(bash(&line).read().words, ["fjo", "x", *name], "{line}");
         }
-        assert_eq!(bash(&format!("fjo x {}", bash_word(name, Within::Bare))).words().len(), 3);
+        assert_eq!(bash(&format!("fjo x {}", bash_word(name, Within::Bare))).read().words.len(), 3);
     }
     for plain in
         ["größe", "feature/café", "kind:bug", "v1.2.3", "a=b", "x@y", "feature#2", "a~b", "50%"]
@@ -537,9 +537,77 @@ fn a_word_typed_in_quotes_is_matched_without_them() {
         ("", ""),
     ] {
         let mut word = OsString::from(typed);
-        unquote(&mut word);
+        unquote(&mut word, Shell::Zsh);
         assert_eq!(word, read, "{typed}");
+        let mut word = OsString::from(typed);
+        unquote(&mut word, Shell::Fish);
+        assert_eq!(word, read, "fish: {typed}");
     }
+    // Where the shells differ: fish has escapes in single quotes and no backquotes in double
+    // ones, and zsh has `$'…'`.
+    for (typed, fish, zsh) in [
+        (r"'it\'s", "it's", r"it\s"),
+        (r"'back\\s", r"back\s", r"back\\s"),
+        (r"'a\", r"a\", r"a\"),
+        (r#""a\`b"#, r"a\`b", "a`b"),
+        (r"$'it\'s", r"$it's", "it's"),
+        (r#"$"a b"#, "$a b", "a b"),
+    ] {
+        for (shell, read) in [(Shell::Fish, fish), (Shell::Zsh, zsh)] {
+            let mut word = OsString::from(typed);
+            unquote(&mut word, shell);
+            assert_eq!(word, read, "{shell:?}: {typed}");
+        }
+    }
+}
+
+/// Bug this prevents: `$'` read as a `$` and a quote, so nothing matched what was typed in it. A
+/// name inserted there is escaped for it.
+#[test]
+fn bash_completes_inside_ansi_quotes() {
+    for name in HOSTILE {
+        let line = format!("fjo x $'{}'", bash_word(name, Within::Ansi));
+        assert_eq!(bash(&line).read().words, ["fjo", "x", *name], "{line}");
+    }
+    let open = bash("fjo x --l $'it\\'s").read();
+    assert_eq!((open.words[3].as_str(), open.kept, open.within), ("it's", 0, Within::Ansi));
+}
+
+/// Bug this prevents: `--body "" --add-label ` read without the empty word, so that the flag was
+/// the body and a positional was completed.
+#[test]
+fn an_empty_quoted_word_is_a_word() {
+    assert_eq!(bash("fjo --body \"\" --l ").read().words, ["fjo", "--body", "", "--l", ""]);
+    assert_eq!(bash("fjo '' x").read().words, ["fjo", "", "x"]);
+}
+
+/// Bug this prevents: `~` names inserted by fish without an escape, and read back as a home
+/// directory. After `--flag=` they are not at the start of a word, and are offered.
+#[test]
+fn fish_is_not_offered_a_name_it_would_misread() {
+    let names = ["~root", "\u{3000}ideo", "fine"].map(CompletionCandidate::new);
+    assert_eq!(written(Shell::Fish, &names), "fine\n");
+    assert_eq!(written(Shell::Zsh, &names).lines().count(), 3);
+    assert_eq!(written(Shell::Bash, &names).lines().count(), 3);
+    let attached = [CompletionCandidate::new("--add-label=~root")];
+    assert_eq!(written(Shell::Fish, &attached), "--add-label=~root\n");
+}
+
+/// Bug this prevents: `--repo=o` also completed as the value of every positional, which searched
+/// the instance for `--repo=o`. After `--` a word that starts so is a value.
+#[test]
+fn a_flag_is_not_looked_up_as_the_value_of_a_positional() {
+    let fake = silent();
+    tab(&["fjo", "repo", "view", "--repo=o"], &fake);
+    tab(&["fjo", "workflow", "view", "--repo="], &fake);
+    let asked: Vec<String> =
+        fake.calls().iter().map(|c| format!("{} {:?}", c.path, c.query)).collect();
+    assert!(!asked.iter().any(|u| u.contains("--repo") || u.contains("workflows")), "{asked:?}");
+    let fake = silent();
+    tab(&["fjo", "repo", "view", "--", "-o"], &fake);
+    let asked: Vec<String> =
+        fake.calls().iter().map(|c| format!("{} {:?}", c.path, c.query)).collect();
+    assert!(asked.iter().any(|u| u.contains("-o")), "{asked:?}");
 }
 
 /// A name that starts with `-` is read as a flag however it is quoted, unless it is after
@@ -589,19 +657,34 @@ fn powershell_gets_splat_and_array_values_single_quoted() {
     assert_eq!(powershell_word("--help"), "--help");
 }
 
+/// PowerShell's words come in a variable, the one being completed last, and it keeps what is
+/// before the last comma of a list.
 #[test]
-fn with_no_words_the_registration_script_is_printed() {
-    let mut out = Vec::new();
-    respond(Shell::Bash, &words(&["fjo"]), &Protocol::default(), None, &mut out).unwrap();
-    let text = String::from_utf8(out).unwrap();
-    assert!(text.contains(VAR) && super::super::is_current(&text), "{text}");
+fn powershell_hands_over_its_words_and_what_it_keeps() {
+    let answer = |line: &[&str], kept: &str| {
+        let words = line.iter().map(ToString::to_string).collect();
+        let powershell = Some(PowerShellWords { words, kept: kept.to_owned() });
+        let protocol = Protocol { powershell, ..Protocol::default() };
+        let mut out = Vec::new();
+        let argv = words_of_the_script();
+        respond(Shell::PowerShell, &argv, &protocol, None, &mut out).unwrap();
+        crate::session::begin(&crate::global::GlobalOpts::default());
+        String::from_utf8(out).unwrap()
+    };
+    let words_seen = answer(&["fjo", "issue", "list", "--json=title,numb"], "--json=title,");
+    assert!(words_seen.starts_with("number\n"), "{words_seen}");
+    assert!(answer(&["fjo", "issue", "list", "--json=numb"], "").starts_with("--json=number\n"));
+}
+
+fn words_of_the_script() -> Vec<OsString> {
+    words(&["fjo", "--", "fjo"])
 }
 
 #[test]
 fn bash_reads_the_cursor_from_the_protocol() {
     seam::install(seam::Seam { transport: silent(), git: t::checkout });
     let mut out = Vec::new();
-    let protocol = Protocol { index: Some(2), ifs: Some("\u{b}".into()), bash: None };
+    let protocol = Protocol { index: Some(2), ifs: Some("\u{b}".into()), ..Protocol::default() };
     respond(Shell::Bash, &words(&["fjo", "--", "fjo", "issue", ""]), &protocol, None, &mut out)
         .unwrap();
     seam::clear();
@@ -613,17 +696,50 @@ fn bash_reads_the_cursor_from_the_protocol() {
 
 #[test]
 fn an_unknown_shell_is_a_usage_error() {
-    let e = answer(std::ffi::OsStr::new("tcsh"), &words(&["fjo", "--", "fjo", ""]))
+    let e = super::answer(std::ffi::OsStr::new("tcsh"), &words(&["fjo", "--", "fjo", ""]))
         .expect_err("refused");
     assert_eq!(e.exit_code(), 2);
     assert!(e.to_string().contains("FJO_COMPLETE") && e.to_string().contains("bash"), "{e}");
 }
 
+/// Bug this prevents: a session with the variable left set in it, where every `fjo` answered as a
+/// completion and exited 0 without doing anything.
 #[test]
-fn no_request_without_the_variable() {
-    if std::env::var_os(VAR).is_none() {
-        assert!(requested().is_none());
+fn only_a_line_the_scripts_send_is_a_request() {
+    let asks = |name: &str, line: &[&str]| asked(name.into(), &words(line)).is_some();
+    assert!(asks("bash", &["fjo", "--", "fjo", ""]));
+    for line in [
+        &["fjo"][..],
+        &["fjo", "--"],
+        &["fjo", "issue", "create", "--title", "x"],
+        &["fjo", "alias", "set", "x", "--", "issue"],
+    ] {
+        assert!(!asks("powershell", line), "{line:?}");
     }
+    assert!(!asks("", &["fjo", "--", "fjo"]) && !asks("0", &["fjo", "--", "fjo"]));
+}
+
+/// Bug this prevents: each argument the word could be waiting its own second and a half. What is
+/// left is one time for all of them, and git's ends before it.
+#[test]
+fn one_end_for_everything_a_tab_looks_up() {
+    let fake = Arc::new(t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/labels",
+        Canned::json(200, r#"[{"name":"bug"}]"#),
+    ));
+    seam::install(seam::Seam { transport: fake, git: t::checkout });
+    let line = words(&["fjo", "issue", "edit", "7", "--add-label", ""]);
+    let mut ctx = Context::read(Shell::Fish, line, 5, &super::super::root());
+    let label = |ctx: &Context| {
+        super::super::api::fetch(ctx, sources::Source::Label, "add_label", "").len()
+    };
+    assert_eq!(label(&ctx), 1);
+    assert!(ctx.git_until() < ctx.until);
+    ctx.until = std::time::Instant::now();
+    assert_eq!(label(&ctx), 0);
+    seam::clear();
 }
 
 /// Every leaf of the tree completes, at its first argument, without a panic, offers `--help`,
@@ -674,16 +790,19 @@ fn bash(line: &str) -> BashLine {
 #[test]
 fn bash_words_are_read_from_the_line_not_split_at_its_break_characters() {
     assert_eq!(
-        bash("fjo -R localhost:3000/o/r issue v").words(),
+        bash("fjo -R localhost:3000/o/r issue v").read().words,
         ["fjo", "-R", "localhost:3000/o/r", "issue", "v"]
     );
-    assert_eq!(bash("fjo issue list --json=num").words(), ["fjo", "issue", "list", "--json=num"]);
-    assert_eq!(bash("fjo issue view ").words(), ["fjo", "issue", "view", ""]);
-    assert_eq!(bash("fjo x 'good fi").words(), ["fjo", "x", "good fi"]);
-    assert_eq!(bash(r#"fjo x a\ b "c d" e"#).words(), ["fjo", "x", "a b", "c d", "e"]);
+    assert_eq!(
+        bash("fjo issue list --json=num").read().words,
+        ["fjo", "issue", "list", "--json=num"]
+    );
+    assert_eq!(bash("fjo issue view ").read().words, ["fjo", "issue", "view", ""]);
+    assert_eq!(bash("fjo x 'good fi").read().words, ["fjo", "x", "good fi"]);
+    assert_eq!(bash(r#"fjo x a\ b "c d" e"#).read().words, ["fjo", "x", "a b", "c d", "e"]);
     let mut cut = bash("fjo issue view 12");
     cut.point = "fjo issue".chars().count();
-    assert_eq!(cut.words(), ["fjo", "issue"]);
+    assert_eq!(cut.read().words, ["fjo", "issue"]);
     let kept = |line: &str| {
         let read = bash(line).read();
         read.words.last().map(|w| w[..read.kept].to_owned()).unwrap_or_default()
@@ -717,9 +836,9 @@ fn bash_breaks_only_where_readline_does() {
 /// newline.
 #[test]
 fn bash_keeps_a_backslash_inside_double_quotes_unless_it_escapes() {
-    assert_eq!(bash(r#"fjo x "a\b""#).words(), ["fjo", "x", r"a\b"]);
-    assert_eq!(bash(r#"fjo x "a\$b\"c""#).words(), ["fjo", "x", r#"a$b"c"#]);
-    assert_eq!(bash(r"fjo x a\b").words(), ["fjo", "x", "ab"]);
+    assert_eq!(bash(r#"fjo x "a\b""#).read().words, ["fjo", "x", r"a\b"]);
+    assert_eq!(bash(r#"fjo x "a\$b\"c""#).read().words, ["fjo", "x", r#"a$b"c"#]);
+    assert_eq!(bash(r"fjo x a\b").read().words, ["fjo", "x", "ab"]);
 }
 
 /// Bug this prevents: `--json=num<TAB>` in bash read as `--json`, `=`, `num`, and a candidate
@@ -731,6 +850,7 @@ fn bash_completes_after_a_break_character_as_readline_inserts_it() {
         index: Some(4),
         ifs: Some("\n".into()),
         bash: Some(bash("fjo issue list --json=numb")),
+        ..Protocol::default()
     };
     let mut out = Vec::new();
     let argv = words(&["fjo", "--", "fjo", "issue", "list", "--json", "=", "numb"]);
@@ -739,6 +859,7 @@ fn bash_completes_after_a_break_character_as_readline_inserts_it() {
         index: Some(3),
         ifs: Some("\n".into()),
         bash: Some(bash("fjo --repo=forge.test:o")),
+        ..Protocol::default()
     };
     let mut out2 = Vec::new();
     respond(Shell::Bash, &words(&["fjo", "--", "fjo"]), &protocol, None, &mut out2).unwrap();

@@ -292,17 +292,25 @@ impl GitCtx for GitCli {
     }
 }
 
+/// Whether a git was given up on: see [`GitCli::limited`].
+static HUNG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a git this process ran did not finish within its limit, so that what it would have
+/// said of the checkout is not known.
+pub fn hung() -> bool {
+    HUNG.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// [`Command::output`], with the process stopped after `limit`.
 fn output_within(cmd: &mut Command, limit: Duration) -> Result<std::process::Output> {
     use std::io::Read;
-    static HUNG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let hung = || {
+    let gave_up = || {
         HUNG.store(true, std::sync::atomic::Ordering::Relaxed);
         let said = format!("git did not finish within {} s", limit.as_secs());
         Error::new(ErrorKind::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, said)))
     };
-    if HUNG.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err(hung());
+    if hung() {
+        return Err(gave_up());
     }
     fn drain(pipe: Option<impl Read + Send + 'static>) -> std::sync::mpsc::Receiver<Vec<u8>> {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -323,7 +331,7 @@ fn output_within(cmd: &mut Command, limit: Duration) -> Result<std::process::Out
     let Ok((stdout, stderr)) = read else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(hung());
+        return Err(gave_up());
     };
     Ok(std::process::Output { status: child.wait().map_err(spawn_error)?, stdout, stderr })
 }
