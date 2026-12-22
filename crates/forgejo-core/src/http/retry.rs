@@ -270,6 +270,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | TwoFactorRequired { .. }
         | SignatureNotAccepted { .. }
         | SshSigning { .. }
+        | SignatureClock { .. }
         | BasicAuthRefused { .. }
         | PasswordRequired { .. }
         | KeyringUnavailable { .. }
@@ -341,13 +342,19 @@ pub fn retry_after(value: &str) -> Option<Duration> {
 
 /// The HTTP-date branch, with `now` injected so the test does not depend on the wall clock.
 fn http_date_delay(v: &str, now: jiff::Timestamp) -> Option<Duration> {
-    // HTTP-date's `GMT` is an obsolete RFC 2822 zone name. jiff accepts it, but a numeric
-    // offset is the safer parse, so try the rewrite as a fallback rather than relying on it.
-    let parsed = jiff::fmt::rfc2822::parse(v)
-        .or_else(|_| jiff::fmt::rfc2822::parse(&v.replace(" GMT", " +0000")))
-        .ok()?;
-    let delta_ms = parsed.timestamp().as_millisecond() - now.as_millisecond();
+    let delta_ms = http_date(v)?.as_millisecond() - now.as_millisecond();
     Some(Duration::from_millis(delta_ms.max(0) as u64))
+}
+
+/// An HTTP date: `Wed, 21 Oct 2015 07:28:30 GMT`.
+pub(super) fn http_date(value: &str) -> Option<jiff::Timestamp> {
+    // `GMT` is an obsolete RFC 2822 zone name. jiff accepts it, but a numeric offset is the
+    // safer parse, so try the rewrite as a fallback rather than relying on it.
+    let v = value.trim();
+    jiff::fmt::rfc2822::parse(v)
+        .or_else(|_| jiff::fmt::rfc2822::parse(&v.replace(" GMT", " +0000")))
+        .ok()
+        .map(|at| at.timestamp())
 }
 
 /// A jitter source that does not cost a `rand` dependency.

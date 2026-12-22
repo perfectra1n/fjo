@@ -397,9 +397,9 @@ impl ReqwestTransport {
         };
         let host = host_of(&req.url);
         let scheme = scheme_of(&req.url);
-        let headers = match &req.signer {
+        let (headers, signed_at) = match &req.signer {
             Some(signer) if !left => sign::signed_headers(signer, &req).await?,
-            _ => req.headers,
+            _ => (req.headers, None),
         };
         let mut rb = client.request(req.method.clone(), &req.url).headers(headers);
         if let Some(t) = req.timeout {
@@ -436,6 +436,10 @@ impl ReqwestTransport {
         .map_err(failed)?;
         let status = resp.status();
         let headers = resp.headers().clone();
+        if let Some(created) = signed_at {
+            let date = headers.get(http::header::DATE);
+            sign::check_clock(&host, date, created, jiff::Timestamp::now())?;
+        }
         // `bytes_stream` keeps large downloads out of RAM. A mid-body failure becomes a
         // `Timeout { phase: Body }` rather than a connect error, which matters because the
         // retry policy treats them differently: bytes already delivered means the request
@@ -1886,6 +1890,33 @@ mod tests {
             assert_eq!(resp.expect("the redirect").status, 303, "{location}");
             assert_eq!(seen.len(), 1, "{location}");
             sign::tests::verify("put /api/v1/start?page=2", |n| seen[0].header(n));
+        }
+    }
+
+    /// Bug this prevents: the answer to a signed request used although the server's clock shows
+    /// that the signature did not count, a write's as much as a read's. An unsigned request has
+    /// nothing to do with the clock.
+    #[tokio::test]
+    async fn an_answer_from_another_time_is_no_answer_to_a_signed_request() {
+        for (method, signed) in [(Method::GET, true), (Method::POST, true), (Method::GET, false)] {
+            // The answer's headers follow the location: a date in them is one the server gave.
+            let (port, seen) = recording_server(200, "x\r\nDate: Wed, 21 Oct 2015 07:28:00 GMT");
+            let mut req = signing(method.clone(), port, "", OutBody::Empty);
+            if !signed {
+                req.signer = None;
+            }
+            let (resp, seen) = send_in("", req, port, &seen).await;
+            assert_eq!(seen.len(), 1, "{method}");
+            match resp {
+                Ok(_) => assert!(!signed, "{method}"),
+                Err(e) => {
+                    assert!(signed, "{method}: {e:?}");
+                    let ErrorKind::SignatureClock { ahead_secs, .. } = e.kind() else {
+                        panic!("{e:?}")
+                    };
+                    assert!(*ahead_secs < -300_000_000, "{ahead_secs}");
+                }
+            }
         }
     }
 

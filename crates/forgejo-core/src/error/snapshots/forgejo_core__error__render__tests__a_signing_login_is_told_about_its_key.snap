@@ -36,6 +36,15 @@ what to do:
   a key added with ssh-add -c waits for you to confirm each signature; confirm
   it when asked, or check the agent answers at all:
   1. ssh-add -l
+error: each signature took too long to be made
+
+  host: git.example.org
+  key:  /home/me/my keys/id
+
+what to do:
+  a signature is good for a few seconds. A key added with ssh-add -c waits for
+  you to confirm each one; confirm it at once, or add the key without -c:
+  1. ssh-add -l
 error: ssh-agent signed with SHA-1, which Forgejo does not accept
 
   host: git.example.org
@@ -99,6 +108,17 @@ error: the SSH key cannot be used
 what to do:
   check the file, or log in again with another key:
   1. fjo auth login --host git.example.org --ssh-key ~/.ssh/id_ed25519
+error: the clock of git.example.org is 45s behind this machine's
+
+  host: git.example.org
+
+what to do:
+  Forgejo takes a request signed with an SSH key for about twenty seconds, and
+  answers any other as if there were no login, so its answer was not used. Set
+  the clock that is wrong, this machine's or the server's, then retry:
+  1. date -u  (what this machine thinks)
+  2. fjo auth status --host git.example.org
+  3. fjo auth login --host git.example.org --with-token  (a token does not depend on the clock)
 error: git.example.org did not accept the signature of your SSH key (HTTP 401)
 
   host:  git.example.org

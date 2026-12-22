@@ -100,6 +100,7 @@ impl Error {
             && match &*self.kind {
                 ErrorKind::Connect { .. }
                 | ErrorKind::Timeout { .. }
+                | ErrorKind::SignatureClock { .. }
                 | ErrorKind::Decode { .. } => true,
                 ErrorKind::ServerError { status, .. }
                 | ErrorKind::UnexpectedStatus { status, .. }
@@ -252,6 +253,7 @@ impl std::error::Error for Error {
             | TwoFactorRequired { .. }
             | SignatureNotAccepted { .. }
             | SshSigning { .. }
+            | SignatureClock { .. }
             | BasicAuthRefused { .. }
             | PasswordRequired { .. }
             | KeyringUnavailable { .. }
@@ -525,6 +527,9 @@ pub enum SignFailure {
     /// The agent took the request and gave no answer in time: a key added with `ssh-add -c`
     /// whose confirmation nobody gave, or an agent that is wedged.
     AgentNoAnswer,
+    /// Every signature came so long after it was asked for that Forgejo might not take it any more:
+    /// a key whose use somebody confirms slowly each time.
+    AgentTooSlow,
     /// The agent signed an RSA key with SHA-1 (`ssh-rsa`) rather than `rsa-sha2-512`: an
     /// OpenSSH older than 7.2, or an agent that ignores the flag asking for SHA-512.
     AgentNoRsaSha512,
@@ -1149,6 +1154,14 @@ pub enum ErrorKind {
         key: String,
         failure: SignFailure,
     },
+    /// The answer to a signed request shows that the server's clock and this machine's are too far
+    /// apart for its signature to count: Forgejo takes one for about twenty seconds, and answers
+    /// anything else as if there were no login. So the answer is not used.
+    SignatureClock {
+        host: String,
+        /// How far the server's clock is ahead of this machine's; negative when it is behind.
+        ahead_secs: i64,
+    },
     KeyringUnavailable {
         cause: KeyringCause,
     },
@@ -1703,6 +1716,7 @@ impl ErrorKind {
             | TwoFactorRequired { .. }
             | SignatureNotAccepted { .. }
             | SshSigning { .. }
+            | SignatureClock { .. }
             | BasicAuthRefused { .. }
             | PasswordRequired { .. }
             | NoHostConfigured
@@ -1887,6 +1901,7 @@ impl ErrorKind {
             | TwoFactorRequired { .. }
             | SignatureNotAccepted { .. }
             | SshSigning { .. }
+            | SignatureClock { .. }
             | BasicAuthRefused { .. }
             | PasswordRequired { .. }
             | NoHostConfigured

@@ -571,6 +571,10 @@ pub fn headline(kind: &ErrorKind) -> String {
         SignatureNotAccepted { host, .. } => {
             format!("{host} did not accept the signature of your SSH key (HTTP 401)")
         }
+        SignatureClock { host, ahead_secs } => {
+            let way = if *ahead_secs < 0 { "behind" } else { "ahead of" };
+            format!("the clock of {host} is {} {way} this machine's", span(*ahead_secs))
+        }
         SshSigning { failure, .. } => match failure {
             SignFailure::AgentUnavailable => {
                 "ssh-agent is not running or cannot be reached".to_owned()
@@ -580,6 +584,7 @@ pub fn headline(kind: &ErrorKind) -> String {
             }
             SignFailure::AgentRefused => "ssh-agent did not sign the request".to_owned(),
             SignFailure::AgentNoAnswer => "ssh-agent did not answer in time".to_owned(),
+            SignFailure::AgentTooSlow => "each signature took too long to be made".to_owned(),
             SignFailure::AgentNoRsaSha512 => {
                 "ssh-agent signed with SHA-1, which Forgejo does not accept".to_owned()
             }
@@ -1478,6 +1483,11 @@ fn here_command(
     command_with(words, &[], ctx.instance.as_deref().or(fallback), repo)
 }
 
+/// A number of seconds, as `1h2m5s`.
+fn span(secs: i64) -> String {
+    HttpTimeout::after(std::time::Duration::from_secs(secs.unsigned_abs())).to_string()
+}
+
 /// `fjo auth login` for the instance the command ran against, or for `host` until that is known.
 fn sign_in(ctx: &RequestCtx, host: &str) -> Command {
     here_command(ctx, Some(host), "auth login", None)
@@ -2323,6 +2333,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                          confirm it when asked, or check the agent answers at all:",
                     ))
                     .todo(Line::step(1, "ssh-add -l")),
+                SignFailure::AgentTooSlow => a
+                    .todo(Line::text(
+                        "a signature is good for a few seconds. A key added with ssh-add -c waits \
+                         for you to confirm each one; confirm it at once, or add the key without -c:",
+                    ))
+                    .todo(Line::step(1, "ssh-add -l")),
                 SignFailure::AgentNoRsaSha512 => a
                     .todo(Line::text(
                         "the agent cannot sign RSA with SHA-512; upgrade it (OpenSSH 7.2 or later), or use an ed25519 key:",
@@ -2353,6 +2369,31 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .fact("reason", reason)
                     .todo(Line::text("check the file, or log in again with another key:"))
                     .todo(Line::step(1, file_login())),
+            }
+        }
+
+        SignatureClock { host, .. } => {
+            let write = ctx.method.as_deref().is_some_and(|m| !matches!(m, "GET" | "HEAD"));
+            let a = a
+                .fact("host", host)
+                .todo(Line::text(
+                    "Forgejo takes a request signed with an SSH key for about twenty seconds, and \
+                     answers any other as if there were no login, so its answer was not used. \
+                     Set the clock that is wrong, this machine's or the server's, then retry:",
+                ))
+                .todo(Line::step(1, "date -u").and_text("  (what this machine thinks)"))
+                .todo(Line::step(2, here(ctx, Some(host), "auth status", None)))
+                .todo(
+                    Line::step(3, sign_in(ctx, host).flag("--with-token"))
+                        .and_text("  (a token does not depend on the clock)"),
+                );
+            if write {
+                a.todo(Line::note(
+                    "the server may have carried this request out, or refused it as nobody's. \
+                     Check before you repeat it.",
+                ))
+            } else {
+                a
             }
         }
 
@@ -3851,6 +3892,7 @@ mod tests {
             PasswordRequired { .. } => "PasswordRequired",
             SignatureNotAccepted { .. } => "SignatureNotAccepted",
             SshSigning { .. } => "SshSigning",
+            SignatureClock { .. } => "SignatureClock",
             KeyringUnavailable { .. } => "KeyringUnavailable",
             CredFilePermissions { .. } => "CredFilePermissions",
             Warning { .. } => "Warning",
@@ -4188,6 +4230,7 @@ mod tests {
                 key: "SHA256:abc".into(),
                 failure: SignFailure::AgentNoAnswer,
             },
+            SignatureClock { host: "git.example.org".into(), ahead_secs: 3_725 },
             KeyringUnavailable { cause: KeyringCause::NoBackend },
             KeyringUnavailable { cause: KeyringCause::Timeout },
             CredFilePermissions {
@@ -5871,6 +5914,7 @@ mod tests {
             SignFailure::AgentUnsupported,
             SignFailure::AgentRefused,
             SignFailure::AgentNoAnswer,
+            SignFailure::AgentTooSlow,
             SignFailure::AgentNoRsaSha512,
             SignFailure::KeyNotInAgent,
             SignFailure::AgentKeyAmbiguous(vec!["SHA256:first".into(), "SHA256:second".into()]),
@@ -5887,6 +5931,7 @@ mod tests {
                 failure,
             })
             .collect();
+        kinds.push(ErrorKind::SignatureClock { host: host(), ahead_secs: -45 });
         kinds.push(ErrorKind::SignatureNotAccepted { host: host(), login: Some("me".into()) });
         kinds.push(ErrorKind::RepoNotFound {
             slug: "o/r".into(),

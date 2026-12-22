@@ -49,6 +49,7 @@ PasswordRequired             4
 SignatureNotAccepted         4
 SshSigning                   4
 SshSigning                   4
+SignatureClock               4
 KeyringUnavailable           1
 KeyringUnavailable           1
 CredFilePermissions          1

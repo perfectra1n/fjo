@@ -36,7 +36,8 @@
 //! * `(created)` and `(expires)` (ten seconds later) limit replay: the verifier refuses a
 //!   `created` more than ten seconds in the future and an `expires` more than ten seconds in the
 //!   past, so a captured signature works for at most about twenty seconds, for the same method,
-//!   path and query, with any body.
+//!   path and query, with any body. One made too slowly is made again, and an answer whose `Date`
+//!   shows a clock too far off is an error ([`check_clock`]): neither is an answer to a login.
 //! * `sudo` and `x-forgejo-otp` are covered whenever they are sent, since they change who the
 //!   request acts as.
 //!
@@ -63,6 +64,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
+use jiff::Timestamp;
 use reqwest::Url;
 use sha2::{Digest as _, Sha512};
 
@@ -77,6 +79,16 @@ pub use key::FileSigner;
 
 /// How long a signature is good for.
 const EXPIRES_IN_SECS: i64 = 10;
+
+/// How old a signature may be when it is made: one an agent's user took longer to confirm is made
+/// again, since Forgejo might take it no more and go on without a login.
+const FRESH_SECS: i64 = 5;
+
+/// How often a signature that came too late is asked for.
+const ATTEMPTS: usize = 3;
+
+/// How far apart the two clocks may be: see [`check_clock`].
+const SKEW_SECS: i64 = 10;
 
 /// Something that signs bytes as an SSH key would, for HTTP signatures.
 pub trait SshSigner: Send + Sync {
@@ -180,7 +192,7 @@ enum BodyForDigest {
 const API: &str = "/api/v1/";
 
 /// `req`'s headers with the signature for its own method, URL and body added, and the `Digest`
-/// of a buffered body. Unchanged when `req` is not for its instance's API, which is all Forgejo
+/// of a buffered body, and when it was signed. Unchanged when `req` is not for its instance's API, which is all Forgejo
 /// reads a signature on.
 ///
 /// Signing can take a while (ssh-agent may ask its user first), so it is done off the runtime's
@@ -188,11 +200,13 @@ const API: &str = "/api/v1/";
 pub(crate) async fn signed_headers(
     signer: &Arc<dyn SshSigner>,
     req: &HttpRequest,
-) -> Result<HeaderMap> {
+) -> Result<(HeaderMap, Option<Timestamp>)> {
     let mut headers = req.headers.clone();
-    let Ok(url) = Url::parse(&req.url) else { return Ok(headers) };
+    let Ok(url) = Url::parse(&req.url) else { return Ok((headers, None)) };
     let root = req.instance.clone().unwrap_or_else(|| InstanceRoot::of_origin(&url));
-    let Some((host, path_and_query)) = request_target(&url, &root) else { return Ok(headers) };
+    let Some((host, path_and_query)) = request_target(&url, &root) else {
+        return Ok((headers, None));
+    };
     let (signer, method) = (Arc::clone(signer), req.method.clone());
     let body = match &req.body {
         OutBody::Bytes { data, .. } => BodyForDigest::Buffered(data.clone()),
@@ -201,13 +215,62 @@ pub(crate) async fn signed_headers(
     };
     let sign = move || {
         let target = SignTarget { method, path_and_query, host, body };
-        sign_request(signer.as_ref(), &target, jiff::Timestamp::now(), &mut headers)?;
-        Ok(headers)
+        let created = sign_fresh(signer.as_ref(), &target, Timestamp::now, &mut headers)?;
+        Ok((headers, Some(created)))
     };
     tokio::task::spawn_blocking(sign)
         .await
         .map_err(|e| local_failure("the request could not be signed", e))?
         .map_err(Error::unsent)
+}
+
+/// [`sign_request`] at a time `clock` says, again when making it took longer than [`FRESH_SECS`].
+/// Returns the time that was signed.
+fn sign_fresh(
+    signer: &dyn SshSigner,
+    target: &SignTarget,
+    clock: impl Fn() -> Timestamp,
+    headers: &mut HeaderMap,
+) -> Result<Timestamp> {
+    for _ in 0..ATTEMPTS {
+        let now = clock();
+        sign_request(signer, target, now, headers)?;
+        if clock().as_second() - now.as_second() <= FRESH_SECS {
+            return Ok(now);
+        }
+    }
+    Err(Error::new(ErrorKind::SshSigning {
+        host: target.host.clone(),
+        key: signer.key_id().to_string(),
+        failure: SignFailure::AgentTooSlow,
+    }))
+}
+
+/// An error when `date`, an answer's `Date`, shows that the signature made at `created` did not
+/// count, or that the next one may not: the server's clock is more than [`SKEW_SECS`] from this
+/// machine's, at `now`. Forgejo says nothing of a signature it does not take, and an empty list
+/// for nobody reads like an empty list.
+///
+/// The server wrote the date between the two times, however long it took to answer, so a date
+/// inside them (or no date) proves nothing.
+pub(crate) fn check_clock(
+    host: &str,
+    date: Option<&HeaderValue>,
+    created: Timestamp,
+    now: Timestamp,
+) -> Result<()> {
+    let Some(at) = date.and_then(|d| d.to_str().ok()).and_then(super::retry::http_date) else {
+        return Ok(());
+    };
+    let (behind, ahead) = (at.as_second() - created.as_second(), at.as_second() - now.as_second());
+    let ahead_secs = if behind < -SKEW_SECS {
+        behind
+    } else if ahead > SKEW_SECS {
+        ahead
+    } else {
+        return Ok(());
+    };
+    Err(Error::new(ErrorKind::SignatureClock { host: host.to_owned(), ahead_secs }))
 }
 
 /// What the server will rebuild for `host` and `(request-target)`, for `url` on the instance at
@@ -265,7 +328,7 @@ fn percent_decode(path: &str) -> String {
 fn sign_request(
     signer: &dyn SshSigner,
     target: &SignTarget,
-    now: jiff::Timestamp,
+    now: Timestamp,
     headers: &mut HeaderMap,
 ) -> Result<()> {
     let created = now.as_second();
@@ -386,6 +449,68 @@ pub(crate) mod tests {
             s,
             "(request-target): post /api/v1/user/repos?limit=1\n(created): 100\n(expires): 110\nhost: h:3000\ndigest: SHA-512=abc"
         );
+    }
+
+    /// Bug this prevents: a signature whose use the agent's user took a while to confirm sent all
+    /// the same. Forgejo takes it no more and answers as to nobody, which looks like success.
+    #[test]
+    fn a_signature_that_took_too_long_is_made_again() {
+        let signed = |takes: &'static [i64]| {
+            let (asked, time) = (std::cell::Cell::new(0), std::cell::Cell::new(1_000));
+            let clock = || {
+                // Called before and after each signature.
+                let n = asked.replace(asked.get() + 1);
+                if n % 2 == 1 {
+                    time.set(time.get() + takes[n / 2]);
+                }
+                Timestamp::from_second(time.get()).unwrap()
+            };
+            let mut h = HeaderMap::new();
+            let created = sign_fresh(
+                &test_signer(),
+                &target(Method::GET, BodyForDigest::None),
+                clock,
+                &mut h,
+            );
+            created.map(|at| {
+                let sig = h.get("signature").unwrap().to_str().unwrap();
+                assert!(sig.contains(&format!("created={},", at.as_second())), "{sig}");
+                at.as_second()
+            })
+        };
+        assert_eq!(signed(&[5]).unwrap(), 1_000);
+        assert_eq!(signed(&[6, 1]).unwrap(), 1_006);
+        let e = signed(&[6, 60, 7]).unwrap_err();
+        let ErrorKind::SshSigning { failure, .. } = e.kind() else { panic!("{e:?}") };
+        assert_eq!(*failure, SignFailure::AgentTooSlow);
+    }
+
+    /// Bug this prevents: an answer to a request whose signature did not count used as the
+    /// account's, and a slow answer taken for a clock that is off.
+    #[test]
+    fn a_clock_too_far_off_is_told_from_a_slow_answer() {
+        let at = |s: i64| Timestamp::from_second(1_445_412_480 + s).unwrap();
+        // The answer to a request signed at 0 came at 60.
+        for (date, off) in [
+            ("Wed, 21 Oct 2015 07:28:00 GMT", None),
+            ("Wed, 21 Oct 2015 07:27:50 GMT", None),
+            ("Wed, 21 Oct 2015 07:29:10 GMT", None),
+            ("Wed, 21 Oct 2015 07:27:49 GMT", Some(-11)),
+            ("Wed, 21 Oct 2015 07:29:11 GMT", Some(11)),
+            ("Wed, 21 Oct 2015 08:29:00 GMT", Some(3_600)),
+            ("yesterday", None),
+        ] {
+            let header = HeaderValue::from_str(date).unwrap();
+            let found = check_clock("h", Some(&header), at(0), at(60)).err().map(|e| {
+                assert_eq!(e.exit_code(), 4);
+                match e.kind() {
+                    ErrorKind::SignatureClock { ahead_secs, .. } => *ahead_secs,
+                    other => panic!("{other:?}"),
+                }
+            });
+            assert_eq!(found, off, "{date}");
+        }
+        assert!(check_clock("h", None, at(0), at(60)).is_ok());
     }
 
     #[test]
