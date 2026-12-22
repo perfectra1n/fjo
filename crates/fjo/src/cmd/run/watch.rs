@@ -247,6 +247,19 @@ mod tests {
         assert_eq!(resume(e), format!("{on} --timeout 1m"));
     }
 
+    /// Bug this prevents: a passed run of last week's commit read as this one's success.
+    #[test]
+    fn the_command_refuses_a_run_of_another_commit() {
+        let watched = |sha: &str| {
+            let fake = t::transport().on_sequence(method("GET"), RUN, vec![reads("success")]);
+            let argv = ["run", "watch", "7", "--exit-status", "--expect-head", sha];
+            t::run_captured(&argv, Arc::new(fake), t::checkout).0
+        };
+        watched(SHA).unwrap();
+        let e = watched(&"0".repeat(40)).unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::RunHeadMismatch { .. }), "{e:?}");
+    }
+
     /// A run of another commit is refused before any wait, and so is one with no commit.
     #[test]
     fn a_run_of_another_commit_is_refused() {

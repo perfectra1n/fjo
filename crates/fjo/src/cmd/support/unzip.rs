@@ -286,6 +286,19 @@ pub(crate) mod tests {
         unpack(b"<html>502</html>", tmp.path(), &Save::default()).expect_err("no archive");
     }
 
+    /// Bug this prevents: one file of the archive silently replacing another whose name is
+    /// written differently and means the same place.
+    #[test]
+    fn two_entries_in_one_place_are_refused() {
+        for again in ["./a.txt", "sub/../a.txt", ".//a.txt"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let bytes = archive(&[("a.txt", "first"), (again, "second")]);
+            let e = unpack(&bytes, tmp.path(), &Save::default()).expect_err(again);
+            assert!(e.to_string().contains("a.txt twice; nothing was unpacked"), "{again}: {e}");
+            assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0, "{again}");
+        }
+    }
+
     #[test]
     fn a_file_already_there_is_treated_as_every_download_treats_it() {
         let tmp = tempfile::tempdir().unwrap();
