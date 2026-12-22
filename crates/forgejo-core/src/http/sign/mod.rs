@@ -41,7 +41,7 @@
 //! * `sudo` and `x-forgejo-otp` are covered whenever they are sent, since they change who the
 //!   request acts as.
 //!
-//! The transport makes the signature as it sends the request ([`signed_headers`]), so a retry
+//! The transport makes the signature as it sends the request (`signed_headers`), so a retry
 //! and each redirect on the instance get one of their own, and nothing before the wire holds it.
 //!
 //! SSH certificates (`x-ssh-certificate`, which needs `SSH_TRUSTED_USER_CA_KEYS` on the server)
