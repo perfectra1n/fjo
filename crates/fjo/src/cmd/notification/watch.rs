@@ -2,8 +2,8 @@
 //!
 //! The first poll prints the threads that match now, so a script sees the state before the
 //! changes; every later poll prints a thread that is new or has moved since (keyed by id and
-//! `updated_at`), each once. Polls ask only for what moved since the newest `updated_at` seen,
-//! less a second of overlap that the key de-duplicates.
+//! `updated_at`), each once. Polls ask only for what moved since the last one, less an overlap
+//! ([`OVERLAP`]) that the key de-duplicates.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -14,7 +14,8 @@ use forgejo_core::error::render::{Command, error_line};
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::types::Timestamp;
 use forgejo_model::NotificationThread;
-use futures::{StreamExt, TryStreamExt};
+use futures::{Stream, TryStreamExt};
+use tokio::time::Instant;
 
 use super::Filters;
 use super::list::row;
@@ -32,6 +33,10 @@ const MIN_REQUEST_TIME: Duration = Duration::from_secs(30);
 
 /// How far past `--timeout` a check that has started may run before its requests give up.
 const DEADLINE_GRACE: Duration = Duration::from_secs(10);
+
+/// How far back each check looks again. Forgejo stamps a thread before the change is committed, and
+/// to the second, so one can appear with a time that the last check had already read past.
+const OVERLAP: jiff::SignedDuration = jiff::SignedDuration::from_secs(30);
 
 #[derive(Debug, ClapArgs)]
 #[command(after_long_help = WATCH_HELP)]
@@ -91,31 +96,23 @@ pub(super) async fn watch(
         emit.done("Watching notifications; press Ctrl-C to stop");
     }
     // Only the first poll is capped: it is the state now, newest first, and `--limit` says how
-    // much of it to show, so it reads one more than that (to know whether it left any out) and
-    // stops. Every later poll asks only for what moved and is walked and printed whole, or
-    // `since` would move past threads that were never printed.
+    // much of it to show. Every later poll asks only for what moved and is walked and printed
+    // whole, or `since` would move past threads that were never printed.
     let mut first = Some(Window::new(globals).cap());
     let mut outage = Outage::every(args.interval);
     let mut seen = Seen::default();
     loop {
         let cap = first;
-        let read = cap.map_or(usize::MAX, |cap| cap.saturating_add(1));
-        // One copy of each thread (at one `updated_at`) per walk, before the cap counts them: a
-        // same-second tie Forgejo repeats across a page boundary must not fill the cap's `+ 1`.
-        let mut walked = BTreeSet::new();
-        let stream = args
-            .filters
-            .threads(api, globals, seen.next_since())
-            .try_filter(move |t| std::future::ready(walked.insert((t.id, t.updated_at))))
-            .take(read);
+        let started = Instant::now();
         // Never cut short by the deadline: a check that has started is walked to its end (each
         // request has its own timeout) and printed, and the deadline then stops the watch before
         // the next one. Cutting it would leave the threads on the pages it never reached unseen.
-        let walked: Result<Vec<NotificationThread>> = stream.try_collect().await;
+        let walked = walk(args.filters.threads(api, globals, seen.next_since()), cap).await;
         if let Some(batch) = outage.record(walked)? {
             // Only a poll that answered uses up the cap: after a failed first poll, the next one
             // is still the first look at the inbox and must stay capped.
             first = None;
+            seen.answered(&batch, started);
             print(emit, &mut seen, batch, cap)?;
         }
         match ticker.next(outage.asked_to_wait()).await {
@@ -132,17 +129,51 @@ pub(super) async fn watch(
     }
 }
 
-/// Print the threads of `batch` not printed yet, oldest first (the newest `cap` of them on the
-/// first poll), and remember them.
+/// The threads of one poll, one copy of each (at one `updated_at`): a same-second tie Forgejo
+/// repeats across a page boundary must not fill the cap.
+///
+/// With a `cap`, one more than that, to know whether any were left out, and every one the next
+/// poll will read again ([`OVERLAP`]): it has to know those from what arrives.
+async fn walk(
+    mut threads: impl Stream<Item = Result<NotificationThread>> + Unpin,
+    cap: Option<usize>,
+) -> Result<Vec<NotificationThread>> {
+    let mut copies = BTreeSet::new();
+    let mut walked: Vec<NotificationThread> = Vec::new();
+    while let Some(thread) = threads.try_next().await? {
+        if !copies.insert((thread.id, thread.updated_at)) {
+            continue;
+        }
+        let newest = walked.first().unwrap_or(&thread).updated_at;
+        let read_again = thread.updated_at >= newest.and_then(overlapping);
+        walked.push(thread);
+        if cap.is_some_and(|cap| walked.len() > cap) && !read_again {
+            break;
+        }
+    }
+    Ok(walked)
+}
+
+/// [`OVERLAP`] before `at`.
+fn overlapping(at: Timestamp) -> Option<Timestamp> {
+    at.as_jiff().checked_sub(OVERLAP).ok().map(Timestamp::from_jiff)
+}
+
+/// Print the threads of `batch` not seen yet, oldest first (the newest `cap` of them on the first
+/// poll), and remember them all: one that `cap` left out has not arrived since.
 fn print(
     emit: &mut Emit,
     seen: &mut Seen,
     batch: Vec<NotificationThread>,
     cap: Option<usize>,
 ) -> Result<()> {
-    for thread in &shown(seen.fresh(batch), cap) {
-        emit.record(thread, |term| watch_line(thread, term))?;
-        seen.printed(thread);
+    let fresh = seen.fresh(batch);
+    let left_out = left_out(fresh.len(), cap);
+    for (n, thread) in fresh.iter().enumerate() {
+        if n >= left_out {
+            emit.record(thread, |term| watch_line(thread, term))?;
+        }
+        seen.note(thread);
     }
     Ok(())
 }
@@ -247,17 +278,14 @@ fn resume(globals: &GlobalOpts, args: &WatchArgs, timeout: Timeout) -> Command {
     cmd
 }
 
-/// The newest `cap` of `fresh` (oldest first) when a cap applies, saying on stderr that more
-/// were left out.
-fn shown(mut fresh: Vec<NotificationThread>, cap: Option<usize>) -> Vec<NotificationThread> {
-    let Some(cap) = cap.filter(|cap| fresh.len() > *cap) else { return fresh };
-    let extra = fresh.len() - cap;
-    fresh.drain(..extra);
+/// How many of `fresh` threads, the oldest, a cap leaves out, saying so on stderr.
+fn left_out(fresh: usize, cap: Option<usize>) -> usize {
+    let Some(cap) = cap.filter(|cap| fresh > *cap) else { return 0 };
     support::warn(&format!(
         "showing the newest {cap} threads that match now, and more match; raise --limit to see \
          more"
     ));
-    fresh
+    fresh - cap
 }
 
 /// Until interrupted when the output goes to a terminal; a minute when nobody is watching it (a
@@ -266,32 +294,48 @@ fn default_timeout(emit: &Emit) -> Timeout {
     if emit.term().tty { Timeout::NEVER } else { Timeout::after(PIPED_TIMEOUT) }
 }
 
-/// What a watch has already printed: thread id → the `updated_at` it was printed at.
+/// What a watch has already seen.
 #[derive(Debug, Default)]
-struct Seen(BTreeMap<i64, Option<Timestamp>>);
+struct Seen {
+    /// Thread id → the `updated_at` it was seen at.
+    threads: BTreeMap<i64, Option<Timestamp>>,
+    /// The newest `updated_at` of any answer, and when that answer was in: the server's clock had
+    /// reached the one by the other.
+    newest: Option<(Timestamp, Instant)>,
+    /// When the last poll that answered began.
+    polled: Option<Instant>,
+}
 
 impl Seen {
-    /// The threads of `batch` not yet printed at their current `updated_at`, oldest first.
+    /// The threads of `batch` not yet seen at their current `updated_at`, oldest first.
     fn fresh(&self, mut batch: Vec<NotificationThread>) -> Vec<NotificationThread> {
-        batch.retain(|t| self.0.get(&t.id) != Some(&t.updated_at));
-        // Sorted by id within a second too, so that every copy of a thread a walk returned twice
-        // (Forgejo orders same-second ties unstably across pages) sits next to the others.
+        batch.retain(|t| self.threads.get(&t.id) != Some(&t.updated_at));
         batch.sort_by_key(|t| (t.updated_at, t.id));
-        batch.dedup_by_key(|t| (t.id, t.updated_at));
         batch
     }
 
-    /// Record that `thread` was printed at its current `updated_at`.
-    fn printed(&mut self, thread: &NotificationThread) {
-        self.0.insert(thread.id, thread.updated_at);
+    /// Record `thread` at its current `updated_at`.
+    fn note(&mut self, thread: &NotificationThread) {
+        self.threads.insert(thread.id, thread.updated_at);
     }
 
-    /// `since` for the next poll: the newest `updated_at` printed, less one second of overlap, so a
-    /// thread updated in the same second as the last one is not missed.
+    /// Record that a poll begun at `started` answered with `batch`, just now.
+    fn answered(&mut self, batch: &[NotificationThread], started: Instant) {
+        self.polled = Some(started);
+        let newest = batch.iter().filter_map(|t| t.updated_at).max();
+        if let Some(at) = newest.filter(|at| self.newest.is_none_or(|(known, _)| *at > known)) {
+            self.newest = Some((at, Instant::now()));
+        }
+    }
+
+    /// `since` for the next poll: the time on the server when the last one began, as far as its
+    /// answers tell, less [`OVERLAP`]. It moves on while nothing arrives, so the threads that a
+    /// "mark all as read" left with one time are not read again for as long as the watch runs.
     fn next_since(&self) -> Option<Timestamp> {
-        let newest = self.0.values().flatten().max()?;
-        let earlier = newest.as_jiff().checked_sub(jiff::SignedDuration::from_secs(1)).ok()?;
-        Some(Timestamp::from_jiff(earlier))
+        let (newest, answered) = self.newest?;
+        let since_then = self.polled?.saturating_duration_since(answered).as_secs();
+        let passed = jiff::SignedDuration::from_secs(i64::try_from(since_then).ok()?);
+        overlapping(Timestamp::from_jiff(newest.as_jiff().checked_add(passed).ok()?))
     }
 }
 
@@ -310,8 +354,6 @@ mod tests {
     use forgejo_core::http::FakeTransport;
     use forgejo_core::http::transport::Canned;
     use serde_json::{Value, json};
-
-    use tokio::time::Instant;
 
     use super::*;
     use crate::args::ThreadState;
@@ -342,33 +384,100 @@ mod tests {
         // Oldest first, whatever order the server sent.
         let fresh = seen.fresh(vec![typed(2, T2), typed(1, T1)]);
         assert_eq!(ids(&fresh), [1, 2]);
-        fresh.iter().for_each(|t| seen.printed(t));
+        fresh.iter().for_each(|t| seen.note(t));
         assert!(seen.fresh(vec![typed(2, T2), typed(1, T1)]).is_empty(), "nothing moved");
         assert_eq!(ids(&seen.fresh(vec![typed(1, "2026-01-01T11:00:00Z")])), [1], "1 changed");
     }
 
     /// Bug this prevents: a walk whose same-second ties move between pages returning a thread
     /// twice with others between the copies, and the watch printing it twice.
-    #[test]
-    fn a_thread_two_pages_returned_is_printed_once() {
-        let seen = Seen::default();
-        let batch = vec![typed(1, T1), typed(2, T1), typed(1, T1), typed(3, T1)];
-        let ids: Vec<i64> = seen.fresh(batch).iter().map(|t| t.id).collect();
+    #[tokio::test]
+    async fn a_thread_two_pages_returned_is_printed_once() {
+        let batch = [typed(1, T1), typed(2, T1), typed(1, T1), typed(3, T1)];
+        let threads = futures::stream::iter(batch.map(Ok));
+        let ids: Vec<i64> = walk(threads, None).await.unwrap().iter().map(|t| t.id).collect();
         assert_eq!(ids, [1, 2, 3]);
     }
 
-    #[test]
-    fn next_since_overlaps_by_a_second() {
+    /// Each poll looks 30 seconds back from the server's time at the last one, which its answers
+    /// give: that of the newest thread, and however long it has been the newest since.
+    #[tokio::test(start_paused = true)]
+    async fn next_since_overlaps_and_moves_on() {
+        let since = |seen: &Seen| seen.next_since().map(|t| t.to_string()).unwrap_or_default();
+        let after = |secs| tokio::time::advance(Duration::from_secs(secs));
         let mut seen = Seen::default();
         assert_eq!(seen.next_since(), None);
-        // Only what was printed moves it.
-        let fresh = seen.fresh(vec![typed(1, T1), typed(2, T2)]);
-        assert_eq!(seen.next_since(), None);
-        fresh.iter().for_each(|t| seen.printed(t));
-        assert_eq!(
-            seen.next_since().map(|t| t.to_string()).as_deref(),
-            Some("2026-01-01T10:04:59Z")
-        );
+        seen.answered(&[], Instant::now());
+        assert_eq!(seen.next_since(), None, "an empty inbox says nothing of the time");
+        // The walk took 5s: when it began, the server may not have been at T2 yet.
+        let started = Instant::now();
+        after(5).await;
+        seen.answered(&[typed(2, T2), typed(1, T1)], started);
+        assert_eq!(since(&seen), "2026-01-01T10:04:30Z");
+        after(60).await;
+        assert_eq!(since(&seen), "2026-01-01T10:04:30Z", "only an answer moves it");
+        seen.answered(&[], Instant::now());
+        assert_eq!(since(&seen), "2026-01-01T10:05:30Z");
+        seen.answered(&[typed(1, "2026-01-01T10:07:00Z")], Instant::now());
+        assert_eq!(since(&seen), "2026-01-01T10:06:30Z");
+    }
+
+    /// An inbox of `threads`, newest first in pages of `per_page`, which answers `since`.
+    fn paging(threads: Vec<(i64, &'static str)>, per_page: usize) -> Arc<FakeTransport> {
+        let settings = Canned::json(200, r#"{"max_response_items":50}"#);
+        let fake = t::on(t::transport(), "GET", "/api/v1/settings/api", settings);
+        Arc::new(t::on_fn(fake, "GET", "/api/v1/notifications", move |c| {
+            let since = c.query_param("since").map(|s| s.replace("%3A", ":")).unwrap_or_default();
+            let page: usize = c.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+            let rows: Vec<Value> = threads
+                .iter()
+                .filter(|(_, at)| since.as_str() <= *at)
+                .skip((page - 1) * per_page)
+                .take(per_page)
+                .map(|(id, at)| thread(*id, at))
+                .collect();
+            Canned::json(200, Value::Array(rows).to_string())
+        }))
+    }
+
+    fn printed(out: &str) -> Vec<&str> {
+        out.lines().filter_map(|l| l.split('\t').next()).collect()
+    }
+
+    /// Bug this prevents: a thread that `--limit` left out of the first check, close to the
+    /// newest, printed by the second as one that just arrived.
+    #[tokio::test(start_paused = true)]
+    async fn what_the_limit_left_out_does_not_arrive_later() {
+        let near = "2026-01-01T10:04:45Z";
+        let fake = paging(vec![(6, T2), (5, T2), (4, T2), (3, near), (2, near), (1, T1)], 2);
+        let globals = GlobalOpts { limit: Some(1), ..GlobalOpts::default() };
+        let said = crate::output::capture::install_stderr();
+        let (result, out) = run_watch(fake, &globals, &args("12")).await;
+        crate::output::capture::release_stderr();
+        result.unwrap();
+        assert_eq!(printed(&out), ["6"], "{out}");
+        let said = said.text();
+        assert_eq!(said.matches("showing the newest 1 threads").count(), 1, "{said}");
+        assert!(said.contains("raise --limit"), "{said}");
+    }
+
+    /// Bug this prevents: every check of a quiet inbox reading each thread that a "mark all as
+    /// read" had left with the newest time, page after page, for as long as the watch ran.
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_inbox_is_not_read_again_for_ever() {
+        let fake = paging((1..=40).map(|id| (id, T2)).collect(), 10);
+        let (result, out) = run_watch(Arc::clone(&fake), &GlobalOpts::default(), &args("5m")).await;
+        result.unwrap();
+        assert_eq!(out.lines().count(), 30, "the first check's --limit");
+        let per_check = |n: usize| {
+            t::calls(&fake, "GET", "/api/v1/notifications")
+                .iter()
+                .rev()
+                .take(n)
+                .filter(|c| c.query_param("page").is_none_or(|p| p == "1"))
+                .count()
+        };
+        assert_eq!(per_check(20), 20, "one request a check, once the overlap has passed");
     }
 
     /// Answers from the request: no `since` is the first poll (thread 1); a later poll, asking
@@ -428,7 +537,7 @@ mod tests {
             .collect();
         assert_eq!(
             sinces,
-            [None, Some("2026-01-01T09:59:59Z".into()), Some("2026-01-01T10:04:59Z".into())]
+            [None, Some("2026-01-01T09:59:30Z".into()), Some("2026-01-01T10:04:30Z".into())]
         );
     }
 
