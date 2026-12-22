@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
-use forgejo_core::error::{Error, Result};
+use forgejo_core::error::{Error, Resource, Result};
 use forgejo_core::http::{ByteStream, Part, Progress, redact};
 use forgejo_model::{Attachment, AttachmentType};
 use futures::StreamExt;
@@ -420,15 +420,24 @@ async fn web_get(api: &Api, asset: &Attachment, debug: bool) -> Result<(String, 
             super::warn(&format!("debug: GET {}", redact::url(url)));
         }
     };
-    let (mime, body) = if asset.r#type == AttachmentType::External {
+    let answer = if asset.r#type == AttachmentType::External {
         trace(given);
-        client.external_bytes(given).await?
+        client.external_bytes(given).await
     } else {
         let url = own_asset_path(given, &asset.uuid)
             .map_or_else(|| given.clone(), |path| format!("{}/{path}", client.web_base()));
         trace(&url);
-        client.web_bytes(&url).await?
+        client.web_bytes(&url).await
     };
+    // The address was listed a moment ago, so a 404 is about the file and not about a page this
+    // server lacks, which is what the path alone says.
+    let (mime, body) = answer.map_err(|e| match e.is_not_found() {
+        true => e.retarget_not_found(Resource::Other("file"), &asset.name, None).with_hint(
+            "it is listed, but its address answers that nothing is there: the file is gone, or \
+             you may not read it",
+        ),
+        false => e,
+    })?;
     Ok((mime.as_str().to_owned(), body))
 }
 
@@ -454,6 +463,7 @@ fn own_asset_path(url: &str, uuid: &str) -> Option<String> {
 mod tests {
     use std::sync::Arc;
 
+    use forgejo_core::error::render::{Color, render};
     use forgejo_core::http::transport::Canned;
     use forgejo_core::http::{Auth, Client, FakeTransport};
 
@@ -636,6 +646,30 @@ mod tests {
             assert!(e.to_string().contains("will not send your token"), "{e}");
         }
         assert_eq!(fake.call_count(), sent, "not one byte is sent anywhere");
+    }
+
+    /// Bug this prevents: a file that was deleted meanwhile, or that you may not read, reported as
+    /// an endpoint that this Forgejo lacks.
+    #[tokio::test]
+    async fn a_listed_file_that_is_not_there_is_no_missing_endpoint() {
+        let page = Canned::html(404, "<html>404</html>");
+        for answer in [page, Canned::new(404)] {
+            let fake = Arc::new(FakeTransport::new().fallback(answer));
+            let client = Client::builder("https://git.example.org", Auth::token("t"));
+            let api = Api::new(client.transport(fake).build().unwrap());
+            for (url, kind) in [
+                ("https://git.example.org/attachments/6f1c", AttachmentType::Attachment),
+                ("https://git.example.org/o/r/releases/download/v1/x", AttachmentType::Attachment),
+                ("https://files.example.net/x", AttachmentType::External),
+            ] {
+                let asset = Attachment { name: "x.tgz".to_owned(), ..asset(url, kind) };
+                let Err(e) = web_get(&api, &asset, false).await else { panic!("{url}") };
+                let said = render(&e, Color::Never);
+                let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(said.contains("there is no file x.tgz (HTTP 404)"), "{said}");
+                assert!(said.contains("the file is gone") && !said.contains("endpoint"), "{said}");
+            }
+        }
     }
 
     fn asset(url: &str, r#type: AttachmentType) -> Attachment {
