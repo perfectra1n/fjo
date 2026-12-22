@@ -1168,6 +1168,8 @@ async fn upload(
                         // Another file now under that name: rerunning cannot store this one.
                         let next = if held == Held::Different || e.ctx.status == Some(409) {
                             Rerun::Futile
+                        } else if quota(&e, &owner).is_some() {
+                            Rerun::Never
                         } else {
                             Rerun::Converges
                         };
@@ -1229,6 +1231,9 @@ async fn upload_failed(
     if held == Held::Different || e.ctx.status == Some(409) {
         return immutable(reach, owner, name, version, &file.name);
     }
+    if let Some(hint) = quota(&e, owner) {
+        return e.with_hint(hint);
+    }
     match e.ctx.status {
         Some(401) if token_works(api).await => {
             let client = api.client();
@@ -1244,14 +1249,40 @@ async fn upload_failed(
                  write:package scope"
             ))
         }
-        Some(413) => e.with_hint(format!(
-            "Forgejo answers 413 when {owner} is over its storage quota; so does a reverse proxy in \
-             front of it for a file over the proxy's own limit"
-        )),
         Some(404) => e.with_hint(format!(
             "check the owner {owner:?}, and that this instance has its package registry switched on"
         )),
         _ => explain(e, owner),
+    }
+}
+
+/// What to do about an upload refused for its size or for what `owner` stores already, or `None`
+/// for any other failure. The registry's own limits are a 403 told apart by its message
+/// (Forgejo's `ErrQuotaTypeSize`, `ErrQuotaTotalSize` and `ErrQuotaTotalCount`), which without
+/// this reads as a missing permission.
+fn quota(e: &Error, owner: &str) -> Option<String> {
+    let said = e.kind().server_message().unwrap_or_default();
+    match e.ctx.status {
+        Some(413) => Some(format!(
+            "Forgejo answers 413 when {owner} is over its storage quota; so does a reverse proxy in \
+             front of it for a file over the proxy's own limit"
+        )),
+        Some(403) if said.contains("maximum allowed package type size") => Some(
+            "the file is larger than this instance takes in a generic package; split it, or ask \
+             the site administrator to raise LIMIT_SIZE_GENERIC"
+                .to_owned(),
+        ),
+        Some(403) if said.contains("maximum allowed package storage quota") => Some(format!(
+            "the packages of {owner} would take more space than this instance allows one owner; \
+             delete versions no longer needed, or ask the site administrator to raise \
+             LIMIT_TOTAL_OWNER_SIZE"
+        )),
+        Some(403) if said.contains("maximum allowed package count") => Some(format!(
+            "{owner} has as many package versions as this instance allows one owner; delete \
+             versions no longer needed, or ask the site administrator to raise \
+             LIMIT_TOTAL_OWNER_COUNT"
+        )),
+        _ => None,
     }
 }
 
@@ -1289,6 +1320,7 @@ fn partly_uploaded(
             }
             _ => Vec::new(),
         },
+        Rerun::Never => Vec::new(),
         Rerun::Converges => vec![upload_command(target, rest, reach).into()],
     };
     Error::new(ErrorKind::PartlyDone {
@@ -1323,6 +1355,8 @@ enum Rerun {
     Converges,
     /// Another file is now under the failed one's name, so a rerun is refused the same way.
     Futile,
+    /// Over a quota or a size limit: nothing more is taken until that changes.
+    Never,
 }
 
 /// A file the version already holds: packages are immutable, so the answer is a new version.
@@ -2768,6 +2802,51 @@ mod whole_package {
         assert!(
             failed[0].1.hint.as_deref().is_some_and(|h| h.contains("quota") && h.contains("proxy"))
         );
+    }
+
+    /// Bug this prevents: a file over the registry's quota, a 403, reported as a missing
+    /// permission with a command that is refused the same way every time.
+    #[test]
+    fn an_upload_over_the_quota_says_so_and_prints_no_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files_in(&dir, &["a.bin", "b.bin", "c.bin"]);
+        for (status, said, says) in [
+            (403, "maximum allowed package type size exceeded", "LIMIT_SIZE_GENERIC"),
+            (403, "maximum allowed package storage quota exceeded", "LIMIT_TOTAL_OWNER_SIZE"),
+            (403, "maximum allowed package count exceeded", "LIMIT_TOTAL_OWNER_COUNT"),
+            (413, "quota exceeded", "over its storage quota"),
+        ] {
+            let mut answer = Canned::new(status);
+            answer.body = said.into();
+            for stored in [false, true] {
+                let fake = t::on(
+                    t::transport(),
+                    "GET",
+                    "/api/v1/packages/acme/generic/tool/1.0/files",
+                    if stored {
+                        Canned::json(200, holding("a.bin"))
+                    } else {
+                        Canned::json(404, NO_VERSION)
+                    },
+                );
+                let refused = if stored { "b.bin" } else { "a.bin" };
+                let path = format!("/api/packages/acme/generic/tool/1.0/{refused}");
+                let (result, _) =
+                    run(&upload_argv(&files), t::on(fake, "PUT", &path, answer.clone()));
+                let err = result.unwrap_err();
+                let hint = match err.kind() {
+                    ErrorKind::PartlyDone { failed, retry, .. } => {
+                        assert!(stored && retry.is_empty(), "{retry:?}");
+                        failed[0].1.hint.clone()
+                    }
+                    _ => {
+                        assert!(!stored, "{err:?}");
+                        err.ctx.hint.clone()
+                    }
+                };
+                assert!(hint.as_deref().is_some_and(|h| h.contains(says)), "{said}: {hint:?}");
+            }
+        }
     }
 
     /// The registry answers a working token without `write:package` with 401; that is a scope
