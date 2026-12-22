@@ -279,6 +279,7 @@ Visibility follows `fjo repo create`: `--public` or `--private`, or the prompt, 
 - **`--update-existing`** updates instead of leaving alone or refusing, on `label create`, `label import` and `label clone` (which called it `--overwrite`, still accepted). Without it, `label create` refuses a name the scope already has, ignoring case. Forgejo would accept the duplicate, and `fjo` addresses labels by name. `gh label create --force` updates in the same way; `--force` is a global flag in `fjo`.
 - **`fjo label list -S/--search TEXT --sort created|name --order asc|desc -w`** filter and sort after reading every label, because Forgejo's label routes have no search and cannot sort by creation. `gh label list` has the same flags.
 - **`fjo label delete a b`** takes several labels. All of them are looked up before the first is deleted.
+- **`fjo label edit` and `fjo label delete` take the exact name**, upper and lower case included, and suggest the close one. A repository can have `bug` and `Bug`, and a `delete` typed twice would otherwise take the other one. GitHub has no two such labels.
 
 ## 16. Releases: names, assets and drafts
 
@@ -297,7 +298,7 @@ Visibility follows `fjo repo create`: `--public` or `--private`, or the prompt, 
 - **`fjo project edit TITLE --title/--description/--card-type`** changes a board. The form behind it replaces all three together, so `fjo` reads it first and sends back what you did not name. An empty description is refused, because Forgejo ignores it and reports success. Forgejo also opens a closed board of an organisation or a user when it is edited, so `fjo` closes it again.
 - **`fjo project create`** refuses a title that a board already has, ignoring case. `--update-existing` changes that board's description and card type instead.
 - **`fjo project card remove ISSUE`** takes an issue off its board. An issue is on at most one, so naming it is optional; `--project` makes sure it is the one you mean. `gh project item-delete` takes an item id.
-- **`fjo project close|reopen|delete A B`** take several boards, and find all of them before the first is changed.
+- **`fjo project close|reopen|delete A B`** take several boards, and find all of them before the first is changed. `delete` and `edit` take the exact title, upper and lower case included, for the same reason as `fjo label delete`.
 - **The card type is shown by the board's edit form only**, so `fjo project view --json` does not have it.
 
 ## 18. Actions runs: finding, waiting for, downloading and cancelling them
@@ -313,7 +314,7 @@ Visibility follows `fjo repo create`: `--public` or `--private`, or the prompt, 
 
 ## 19. Runners, workflows, secrets and variables
 
-- **`fjo runner list|view|create|delete|token`** works on this repository's runners, or with `--org`, `--user` or `--admin` on an organization's, yours or the instance's. `gh` has no such group. A runner is named by its id or its name; a name two runners share is refused with both ids. Bare digits are an id: only `view` falls back to a runner with that name, and says so, so `delete 12` never takes the runner named 12 (`name:12` does). `create` prints the token one runner connects with, and Forgejo shows it only once. `token` prints the older registration token, which Forgejo 15 deprecated. Forgejo cannot rename, enable or disable a runner.
+- **`fjo runner list|view|create|delete|token`** works on this repository's runners, or with `--org`, `--user` or `--admin` on an organization's, yours or the instance's. `gh` has no such group. A runner is named by its id or its name; a name two runners share is refused with both ids. `delete` takes the exact name, upper and lower case included. Bare digits are an id: only `view` falls back to a runner with that name, and says so, so `delete 12` never takes the runner named 12 (`name:12` does). `create` prints the token one runner connects with, and Forgejo shows it only once. `token` prints the older registration token, which Forgejo 15 deprecated. Forgejo cannot rename, enable or disable a runner.
 - **A workflow is named by its file or its name** on `workflow view`, `run`, `enable`, `disable` and `run list -W`. Two workflows of one name are refused with their files.
 - **`fjo workflow enable` and `disable` need a web session** (`fjo auth login --with-password`), because Forgejo's API has no route for them, and none that says which workflows are disabled. A disabled workflow can still be started with `workflow run`.
 - **`fjo workflow run --follow`** prints the logs of the run it started, then exits 1 unless the run passed, or 8 at `--timeout`. On a terminal, inputs that were left out are asked for, as in `gh`, but not those the workflow gives a default: Forgejo applies it.

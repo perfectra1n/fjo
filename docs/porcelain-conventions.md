@@ -152,7 +152,7 @@ A loop that polls until something finishes takes `-i/--interval` as `support::In
 
 The corollary `fjo milestone` established holds here too: an **ambiguous** title is refused, not guessed. Forgejo does not require titles to be unique — real testing found two milestones called `1.0` on the same repository — and `fjo milestone` answers that by listing the colliding ids and naming the `fjo api` routes that rename or delete one by id (a name-based `edit` or `delete` would be refused the same way); it will not guess which was meant. `fjo project` lists the matches the same way, and adds the one thing `fjo milestone` does not have: `--id`, on `view`, `edit`, `close`, `reopen` and `delete`, picks one of the ids the error just listed. The title is still given, and must be that board's: `--id` tells boards apart and never overrides what was typed. The commands without `--id` (`column` and `card`) print the `fjo project edit --id` that renames one of the boards.
 
-Board titles match ignoring case and an exact match wins, as labels do; column titles match exactly. So do the names of milestones, attachments and release assets where a command edits or deletes one: a second run must not take the one that differs only in case. A command that would give a board a title another one answers to (`create`, `edit --title`) refuses, because Forgejo would accept it.
+Board titles match ignoring case and an exact match wins, as labels do; column titles match exactly. So does every name where a command deletes or renames what it names (labels, boards, milestones, runners, attachments, release assets): a second run must not take the one that differs only in case. `cmd/exact_name_tests.rs` holds every command that deletes, edits or renames to it, or has the reason why a twin cannot be taken. A command that would give a board a title another one answers to (`create`, `edit --title`) refuses, because Forgejo would accept it.
 
 ## Flags every command shares
 
@@ -238,6 +238,7 @@ Every command routes through `support::Emit`. Never `println!` a result directly
 
 ## Errors
 
+- A write that Forgejo answers with success and does not make, as its answer or a read afterwards shows, is `support::not_made` (exit 1), never `usage`: the command line was right.
 - Report through `forgejo_core::Error`. Do not build strings and do not print your own diagnostics: `error::render` owns presentation, and it guarantees every error carries a "what to do" section.
 - A refusal made before any request is `support::usage`, exit 2. A 404 for something the user named keeps its kind, exit code, request and server message: re-point it with `retarget_not_found`, and add the command's own explanation with `with_hint` rather than rewriting the error.
 - If a call fails in a way the taxonomy cannot express, **add a variant** rather than degrading to `Usage` or a bare message. The taxonomy is the product here.

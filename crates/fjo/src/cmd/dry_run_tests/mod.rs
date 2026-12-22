@@ -1008,7 +1008,7 @@ fn required_args(leaf: &str) -> Vec<std::ffi::OsString> {
 }
 
 /// The porcelain leaves, as `porcelain_inventory.rs` counts them.
-fn porcelain_leaves() -> Vec<String> {
+pub(super) fn porcelain_leaves() -> Vec<String> {
     let root = crate::cli::command();
     let mut out = Vec::new();
     for group in root.get_subcommands() {

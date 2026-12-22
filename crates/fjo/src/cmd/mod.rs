@@ -35,6 +35,8 @@ pub mod deploy_key;
 pub mod diff_view;
 #[cfg(test)]
 mod dry_run_tests;
+#[cfg(test)]
+mod exact_name_tests;
 pub mod git_hook;
 pub mod help;
 pub mod issue;
