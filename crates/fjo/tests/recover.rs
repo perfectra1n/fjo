@@ -157,17 +157,28 @@ fn times_arrived(said: &str) -> usize {
 /// in the error itself.
 #[test]
 fn a_comment_from_the_editor_that_may_have_arrived_is_said_to_once() {
-    let server = Server::start();
-    let (_dir, home) = home(&server);
-    let failed = hermetic(fjo(), &home)
-        .args(["issue", "comment", "4", "-e", "--no-retry", "--host", &server.url, "-R", "o/r"])
-        .env("FORGEJO_HOST", &server.url)
-        .env("FJO_EDITOR", "echo hello >>")
-        .assert()
-        .failure();
-    let stderr = String::from_utf8_lossy(&failed.get_output().stderr).into_owned();
-    assert!(stderr.contains("what you wrote in the editor may have arrived"), "{stderr}");
-    assert_eq!(times_arrived(&stderr), 1, "{stderr}");
+    let comment = |format: &str| {
+        let server = Server::start();
+        let (_dir, home) = home(&server);
+        let failed = hermetic(fjo(), &home)
+            .args(["issue", "comment", "4", "-e", "--no-retry", "--host", &server.url, "-R", "o/r"])
+            .env("FORGEJO_HOST", &server.url)
+            .env("FJO_EDITOR", "echo hello >>")
+            .env("FJO_ERROR_FORMAT", format)
+            .assert()
+            .failure();
+        String::from_utf8_lossy(&failed.get_output().stderr).into_owned()
+    };
+    // A format there is no such is said, and the error is text.
+    for format in ["text", "yaml"] {
+        let stderr = comment(format);
+        assert!(stderr.contains("what you wrote in the editor may have arrived"), "{stderr}");
+        assert_eq!(times_arrived(&stderr), 1, "{stderr}");
+    }
+    // A program reads the JSON alone, which has to say it too.
+    let stderr = comment("json");
+    let json = stderr.lines().find(|line| line.starts_with('{')).expect("the error as JSON");
+    assert_eq!(times_arrived(json), 1, "{stderr}");
 }
 
 /// Bug this prevents: a retry that leaves out the branch the checkout supplied, so it is refused
