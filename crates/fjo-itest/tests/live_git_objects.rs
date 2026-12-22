@@ -427,6 +427,38 @@ fn commit_pr_finds_the_pull_request_that_merged_a_commit() {
         .assert_says("merged as");
 }
 
+/// Forgejo resolves `heads/x` to the branch `x` also where a branch is really called `heads/x`, and
+/// takes the full `refs/heads/heads/x` for that one, both where a commit is read and where a branch
+/// is made: what the refusal suggests works.
+#[test]
+fn a_branch_that_is_really_called_heads_x_needs_its_full_name() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["branch create"], hits: ["repoCreateBranch", "repoGetSingleCommit"]);
+    let repo = TestRepo::create_initialized(inst, "heads-x");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let clone = dir.path().join("clone");
+    repo.clone_to(&clone);
+    let head = git(&clone, &["rev-parse", "HEAD"]);
+    git(&clone, &["push", "--quiet", "origin", "HEAD:refs/heads/x"]);
+    commit_and_push(&clone, "heads/x", "literal.txt", "literal\n", "the other one");
+    let literal = git(&clone, &["rev-parse", "HEAD"]);
+    let create = |name: &str, from: &str| {
+        fjo_r(inst, &repo, dir.path(), &["branch", "create", name, "-s", from])
+    };
+    create("none", "heads/x")
+        .assert_code(2, "either could be meant")
+        .assert_says("refs/heads/heads/x");
+    let (code, _) = repo.api("GET", "branches/none", None);
+    assert_eq!(code, 404, "nothing is made");
+    for (name, from, sha) in
+        [("from-x", "refs/heads/x", &head), ("from-literal", "refs/heads/heads/x", &literal)]
+    {
+        create(name, from).assert_ok(from);
+        let (_, body) = repo.api("GET", &format!("branches/{name}"), None);
+        assert!(body.contains(sha.trim()), "{from}: {body}");
+    }
+}
+
 #[test]
 fn a_branch_is_created_listed_viewed_renamed_and_deleted() {
     let inst = instance_or_skip!();
