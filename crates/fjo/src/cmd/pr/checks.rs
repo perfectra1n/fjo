@@ -15,7 +15,7 @@ use forgejo_core::{Error, ErrorKind, Result};
 use forgejo_model::{PullRequest, StateType};
 
 use super::common;
-use crate::args::PrSelector;
+use crate::args::{MatchHead, PrSelector, PrState};
 use crate::cmd::status_checks::{self, Checked, Reading, Required, Scope, Verdict};
 use crate::cmd::support::poll::changes;
 use crate::cmd::support::{self, Emit, Interval, Outage, Tick, Ticker, Timeout};
@@ -38,12 +38,18 @@ it requires none, that is a pass.
 --watch waits until every check has finished, stopping at the first failure, and follows the
 pull request when someone pushes to it. While no check has reported it waits too, since CI
 starts a moment after a push; in a repository without CI, that is until --timeout. It exits 8
-when --timeout comes first.
+when --timeout comes first, and 1 when the pull request is merged or closed meanwhile.
+
+Checks that pass are for the head there is by then. To merge what you looked at and
+nothing else, name it: with --match-head-commit, a push ends the wait with exit 1.
+current is the head as it is when the wait starts, and --json sha says which it was.
 
   fjo pr checks
   fjo pr checks 42
   fjo pr checks --json state,statuses
-  fjo pr checks --watch --required && fjo pr merge
+  fjo pr checks --watch --required
+  sha=$(git rev-parse HEAD)
+  fjo pr checks --watch --match-head-commit $sha && fjo pr merge --match-head-commit $sha
   fjo pr checks; case $? in 0) echo green;; 8) echo waiting;; *) echo red;; esac")]
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
@@ -61,6 +67,11 @@ pub struct Args {
     /// Wait until every check has finished, stopping at the first failure
     #[arg(long)]
     pub watch: bool,
+
+    /// Only while this commit is the head: exit 1 when it is not, or no longer (or `current`)
+    #[arg(long, value_name = "SHA", value_parser = crate::args::refusing::<MatchHead>,
+        conflicts_with = "web")]
+    pub match_head_commit: Option<MatchHead>,
 
     /// Seconds between polls (or 30s, 1m)
     #[arg(short = 'i', long, value_name = "SECONDS", default_value = "5", requires = "watch")]
@@ -101,12 +112,13 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             found.pr.number
         ));
     };
+    let n = found.pr.number;
+    common::check_head(n, args.match_head_commit.as_ref(), Some(sha.as_str()))?;
     let mut watched = Watched {
-        api: &api,
-        slug: &found.slug,
-        index: found.index(),
         scope: if args.required { Scope::Required } else { Scope::All },
-        rule: None,
+        only: args.match_head_commit.as_ref().map(|_| sha.clone()),
+        was_open: PrState::from(&found.pr).is_open(),
+        ..Watched::of(&api, &found.slug, found.index())
     };
     let at = |sha| Checked {
         host: rt.host(),
@@ -124,6 +136,9 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let Some(Seen { sha, checks }) = &ended.last else {
         return Err(timed_out(args, &found, &ended));
     };
+    if args.watch || args.match_head_commit.is_some() {
+        support::note(rt.term(), &format!("the head of #{n} is {sha}"));
+    }
     if ended.timed_out.is_some() {
         status_checks::print(rt, emit, checks, &at(sha))?;
         return Err(timed_out(args, &found, &ended));
@@ -151,6 +166,10 @@ struct Watched<'a> {
     slug: &'a RepoSlug,
     index: i64,
     scope: Scope,
+    /// `--match-head-commit`: a head other than this ends it.
+    only: Option<CommitSha>,
+    /// Whether the pull request was open when this began: being merged or closed then ends a watch.
+    was_open: bool,
     /// What the base branch read last requires, and that branch: another one is asked anew.
     rule: Option<(String, Required)>,
 }
@@ -171,7 +190,34 @@ struct Ended {
     failed: Option<Error>,
 }
 
-impl Watched<'_> {
+impl<'a> Watched<'a> {
+    /// All checks of whatever the head is.
+    fn of(api: &'a Api, slug: &'a RepoSlug, index: i64) -> Self {
+        Self { api, slug, index, scope: Scope::All, only: None, was_open: false, rule: None }
+    }
+
+    /// Why a watch ends though the checks have not: what it waits for is not what `pr` is any more.
+    fn over(&self, pr: &PullRequest, head: Option<&CommitSha>) -> Option<Error> {
+        let (n, state) = (pr.number, PrState::from(pr));
+        let (state, why) = match &self.only {
+            _ if self.was_open && !state.is_open() => {
+                let how = if pr.merged { "merged" } else { "closed without a merge" };
+                (Some(state.as_str().to_owned()), format!("#{n} was {how} while its checks ran"))
+            }
+            Some(only) if head != Some(only) => {
+                let now = head.map_or("gone", CommitSha::short);
+                let only = only.short();
+                (None, format!("somebody pushed to #{n}: its head was {only} and is {now} now"))
+            }
+            _ => return None,
+        };
+        Some(Error::new(ErrorKind::StateConflict {
+            resource: Some(format!("pull request #{n}")),
+            state,
+            server_message: why,
+        }))
+    }
+
     /// Whether [`Scope::Required`] leaves nothing to look at.
     fn requires_nothing(&self) -> bool {
         self.scope == Scope::Required && matches!(self.rule, Some((_, Required::Nothing)))
@@ -209,7 +255,11 @@ impl Watched<'_> {
     async fn look(&mut self) -> Result<Option<Seen>> {
         let pr =
             self.api.repo().get_pull_request(&self.slug.owner, &self.slug.name, self.index).await?;
-        let Some(sha) = head_sha(&pr) else { return Ok(None) };
+        let sha = head_sha(&pr);
+        if let Some(over) = self.over(&pr, sha.as_ref()) {
+            return Err(over);
+        }
+        let Some(sha) = sha else { return Ok(None) };
         let checks = self.read(&pr, &sha).await?;
         Ok(Some(Seen { sha, checks }))
     }
@@ -267,6 +317,11 @@ fn timed_out(args: &Args, found: &common::Found, ended: &Ended) -> Error {
         resume = resume.flag("--required");
     }
     resume = resume.flag("--watch");
+    if args.match_head_commit.is_some()
+        && let Some(sha) = common::head_sha(&found.pr)
+    {
+        resume = resume.flag_value("--match-head-commit", &sha);
+    }
     resume = resume.flag(&format!("-i {}", args.interval));
     Error::new(ErrorKind::StillPending {
         what: format!("a check on #{}", found.pr.number),
@@ -354,7 +409,7 @@ async fn status_for(api: &Api, found: &common::Found, wanted: bool) -> Option<Re
     }
     let sha = head_sha(&found.pr)?;
     let (slug, index) = (&found.slug, found.index());
-    let mut watched = Watched { api, slug, index, scope: Scope::All, rule: None };
+    let mut watched = Watched::of(api, slug, index);
     watched.read(&found.pr, &sha).await.ok()
 }
 
@@ -549,7 +604,7 @@ mod tests {
     ) -> (Result<Ended>, Vec<String>) {
         let api = testing::api(fake);
         let slug = RepoSlug::new("o", "r");
-        let mut watched = Watched { api: &api, slug: &slug, index: 7, scope, rule: None };
+        let mut watched = Watched { scope, was_open: true, ..Watched::of(&api, &slug, 7) };
         let interval: Interval = "5".parse().unwrap();
         let ticker = Ticker::start(interval, timeout.parse().unwrap()).unwrap();
         let mut said = Vec::new();
@@ -639,6 +694,63 @@ mod tests {
         );
         assert_eq!(code, 8);
         assert!(out.contains("ci\tpending"), "{out}");
+    }
+
+    fn rendered(e: &Error) -> String {
+        forgejo_core::error::render::render(e, forgejo_core::error::render::Color::Never)
+    }
+
+    /// Bug this prevents: `pr checks --watch && pr merge` merging commits pushed while it waited,
+    /// which nobody looked at. With the head named, the push ends the wait.
+    #[test]
+    fn a_push_ends_a_watch_that_is_for_one_head() {
+        const PASSED: &str = r#"[{"id":1,"context":"ci","status":"success"}]"#;
+        const WAITS: &str = r#"[{"id":1,"context":"ci","status":"pending"}]"#;
+        let run = |flags: &[&str], fake| {
+            let argv = [&["pr", "checks", "7", "-R", "o/r"], flags].concat();
+            testing::run_captured(&argv, fake, testing::checkout)
+        };
+        for head in [SHA, "current"] {
+            let pushed = forge(None, |n| if n < 3 { (SHA, WAITS) } else { (MOVED, PASSED) });
+            let flags = ["--watch", "-i", "1", "--match-head-commit", head];
+            let e = run(&flags, pushed).0.unwrap_err();
+            assert_eq!(e.exit_code(), 1, "{e}");
+            let said = rendered(&e);
+            assert!(said.contains("its head was f36d1a7 and is 1111111 now"), "{said}");
+        }
+        // Not the one looked at to begin with, with or without a wait.
+        for flags in
+            [&["--match-head-commit", MOVED][..], &["--match-head-commit", MOVED, "--watch"]]
+        {
+            let e = run(flags, forge(None, |_| (SHA, PASSED))).0.unwrap_err();
+            assert_eq!(e.exit_code(), 1, "{e}");
+        }
+        let flags = ["--watch", "--match-head-commit", "current", "--json", "sha"];
+        let (result, out) = run(&flags, forge(None, |_| (SHA, PASSED)));
+        result.unwrap();
+        assert!(out.contains(SHA), "{out}");
+    }
+
+    /// Bug this prevents: a wait that goes on for checks nobody needs any more, or passes for a pull
+    /// request that is closed.
+    #[tokio::test]
+    async fn a_watch_ends_when_the_pull_request_does() {
+        let slug = RepoSlug::new("o", "r");
+        let api = testing::api(std::sync::Arc::new(testing::transport()));
+        let open = Watched { was_open: true, ..Watched::of(&api, &slug, 7) };
+        let pr = |state: &str, merged: bool| -> PullRequest {
+            let pr = serde_json::json!({"number": 7, "state": state, "merged": merged});
+            serde_json::from_value(pr).unwrap()
+        };
+        let why = |w: &Watched<'_>, pr| w.over(&pr, None).map(|e| (e.exit_code(), rendered(&e)));
+        let (code, said) = why(&open, pr("closed", true)).unwrap();
+        assert!(code == 1 && said.contains("#7 was merged while its checks ran"), "{said}");
+        let (_, said) = why(&open, pr("closed", false)).unwrap();
+        assert!(said.contains("closed without a merge"), "{said}");
+        assert_eq!(why(&open, pr("open", false)), None);
+        // One that was over before is looked at all the same.
+        let before = Watched::of(&api, &slug, 7);
+        assert_eq!(why(&before, pr("closed", true)), None);
     }
 
     #[test]

@@ -80,7 +80,7 @@ impl Strategy {
                 return refused(
                     "--match-head-commit does not apply to --auto: Forgejo merges whatever the \
                      head is once the checks pass, also a later push; wait for them first (pr \
-                     checks --watch), then merge with --match-head-commit",
+                     checks --watch, with the same --match-head-commit), then merge",
                 );
             }
             return Ok(Self::Merge(Merge {

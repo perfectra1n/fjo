@@ -16,7 +16,10 @@ that another pull request needs, or that is protected, is kept.
 
 --auto has Forgejo merge once every check the base branch requires has passed,
 whatever the head is by then; --disable-auto takes that back. To merge what you
-see now, wait here instead: fjo pr checks --watch && fjo pr merge
+see now, wait here instead, for the commit you looked at:
+
+  sha=$(git rev-parse HEAD)
+  fjo pr checks --watch --match-head-commit $sha && fjo pr merge --match-head-commit $sha
 
 -s manually-merged records a pull request whose change already reached the base
 branch outside Forgejo; --commit names the commit that landed it. The repository
