@@ -742,3 +742,55 @@ fn a_scheduled_merge_says_what_it_waits_for_and_can_be_taken_back() {
     });
     assert!(merged.is_some(), "the next check makes it look");
 }
+
+/// `pr clean` deletes a merged pull request's branches here and on the server and brings the base
+/// up; with an unpushed commit, or a push after the merge, it deletes neither.
+#[test]
+fn clean_deletes_both_branches_or_neither() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr clean"], hits: ["repoDeleteBranch", "repoGetPullRequest"]);
+    let repo = TestRepo::create_initialized(inst, "pr-clean");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let clone = dir.path().join("clone");
+    let clean = |words: &[&str]| fjo_r(inst, &repo, &clone, &[&["pr", "clean"], words].concat());
+    let there = |branch: &str| repo.api("GET", &format!("branches/{branch}"), None).0 == 200;
+    let here = |branch: &str| !git(&clone, &["branch", "--list", branch]).trim().is_empty();
+    let merge = |n: i64| {
+        let body = Some(r#"{"Do":"squash"}"#);
+        let merged = fjo_itest::eventually(Duration::from_secs(20), || {
+            (repo.api("POST", &format!("pulls/{n}/merge"), body).0 == 200).then_some(())
+        });
+        assert!(merged.is_some(), "#{n} was not merged");
+    };
+
+    let first = open_pull_request(&repo, &clone, "first", "a.txt");
+    clean(&[&first.to_string()]).assert_code(2, "refused").assert_says("still open");
+    merge(first);
+    // On the branch, and by it.
+    clean(&[]).assert_ok("fjo pr clean");
+    assert!(!there("first") && !here("first"), "deleted in both places");
+    assert_eq!(git(&clone, &["branch", "--show-current"]).trim(), "main");
+    assert!(clone.join("a.txt").exists(), "main was brought up to the merge");
+    clean(&[&first.to_string()]).assert_ok("again, with nothing left to delete");
+
+    let second = open_pull_request(&repo, &clone, "second", "b.txt");
+    merge(second);
+    std::fs::write(clone.join("b.txt"), "more\n").expect("write a file in the clone");
+    git(&clone, &["commit", "--quiet", "-am", "not pushed"]);
+    clean(&[&second.to_string()]).assert_code(2, "refused").assert_says("git branch -D second");
+    assert!(there("second") && here("second"), "kept in both places");
+    git(&clone, &["push", "--quiet", "origin", "second"]);
+    clean(&[&second.to_string()]).assert_code(2, "refused").assert_says("is not at the commit");
+    assert!(there("second") && here("second"), "kept in both places");
+
+    let third = open_pull_request(&repo, &clone, "third", "c.txt");
+    let (code, said) = repo.api("PATCH", &format!("pulls/{third}"), Some(r#"{"state":"closed"}"#));
+    assert_eq!(code, 201, "{said}");
+    git(&clone, &["checkout", "--quiet", "main"]);
+    git(&clone, &["branch", "-m", "third", "renamed"]);
+    clean(&[&third.to_string()]).assert_code(2, "refused").assert_says("--yes");
+    clean(&[&third.to_string(), "--yes", "--ignore-sha"]).assert_ok("by name only");
+    assert!(!there("third") && here("renamed"), "the renamed one was not looked for");
+    clean(&[&third.to_string(), "--yes"]).assert_ok("by the head commit");
+    assert!(!here("renamed"));
+}

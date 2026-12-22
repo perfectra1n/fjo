@@ -13,7 +13,22 @@ const APPROVED: &str = r#"{"id":9,"state":"APPROVED","user":{"login":"bob"}}"#;
 const DISMISSED: &str = r#"{"id":9,"state":"APPROVED","dismissed":true,"user":{"login":"bob"}}"#;
 const DRAFTS: &str = r#"[{"id":9,"state":"PENDING","body":"nits","user":{"login":"me"}}]"#;
 
+const MERGED: &str = r#"{"number":5,"title":"t","state":"closed","merged":true,"head":{"ref":"topic","label":"topic","sha":"abc","repo":{"full_name":"o/r","default_branch":"main"}},"base":{"ref":"main","label":"main","sha":"def","repo":{"full_name":"o/r","default_branch":"main"}}}"#;
+
 pub const CASES: &[Case] = &[
+    Case {
+        argv: &["pr", "clean", "5", "-R", "o/r"],
+        reads: &[
+            ("/api/v1/repos/o/r/pulls/5", MERGED),
+            ("/api/v1/repos/o/r/branches/topic", r#"{"name":"topic"}"#),
+            (
+                "/api/v1/repos/o/r/git/refs/pull/5/head",
+                r#"[{"ref":"refs/pull/5/head","object":{"sha":"abc"}}]"#,
+            ),
+            ("/api/v1/repos/o/r/pulls", "[]"),
+        ],
+        git: checkout,
+    },
     Case {
         argv: &["pr", "delete", "5", "-R", "o/r", "--yes"],
         reads: &[("/api/v1/repos/o/r/pulls/5", PR)],

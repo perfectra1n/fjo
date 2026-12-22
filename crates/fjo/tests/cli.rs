@@ -716,6 +716,7 @@ const TYPED_LEAVES: &[&[&str]] = &[
     &["pr", "attachment", "upload"],
     &["pr", "checkout"],
     &["pr", "checks"],
+    &["pr", "clean"],
     &["pr", "close"],
     &["pr", "comment"],
     &["pr", "create"],

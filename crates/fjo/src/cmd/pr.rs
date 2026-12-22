@@ -29,6 +29,7 @@
 
 pub mod checkout;
 pub mod checks;
+pub mod clean;
 pub mod cleanup;
 pub mod common;
 pub mod create;
@@ -120,6 +121,10 @@ pub enum Cmd {
     Pin(pin::PinArgs),
     #[command(about = "Unpin a pull request")]
     Unpin(pin::UnpinArgs),
+    #[command(
+        about = "Delete the branches of a merged or closed pull request, here and on the server"
+    )]
+    Clean(clean::Args),
     #[command(about = "Delete pull requests permanently")]
     Delete(delete::DeleteArgs),
     /// Files attached to a pull request, or to a comment on it
@@ -162,6 +167,7 @@ impl Cmd {
             Self::Diff(_) => FieldTable::Prose("`pr diff` prints the diff itself, not a document"),
             Self::Checkout(_)
             | Self::Merge(_)
+            | Self::Clean(_)
             | Self::Close(_)
             | Self::Reopen(_)
             | Self::Lock(_)
@@ -272,6 +278,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Unpin(a) => {
             in_runtime(globals, emit, async |rt, out| pin::run_unpin(rt, globals, a, out).await)
         }
+        Cmd::Clean(a) => in_runtime(globals, emit, async |rt, _| clean::run(rt, globals, a).await),
         Cmd::Delete(a) => {
             in_runtime(globals, emit, async |rt, out| delete::run(rt, globals, a, out).await)
         }
