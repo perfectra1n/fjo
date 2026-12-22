@@ -202,3 +202,34 @@ fn mirror_of<'a>(inst: &'a Instance, source: &TestRepo<'_>, prefix: &str) -> Mir
     assert!((200..300).contains(&code), "could not mirror {from}: {code} {said}");
     Mirror { inst, slug: format!("{}/{name}", inst.user) }
 }
+
+/// The three answers of `--check` against the server's two: yes, no, and no such repository.
+#[test]
+fn a_star_and_a_watch_are_asked_about_and_listed() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["user star", "user unstar", "user watch", "user unwatch", "user watches"],
+        hits: ["userCurrentCheckStarring", "userCurrentCheckSubscription", "userCurrentListSubscriptions", "userListSubscriptions"]
+    );
+    let repo = TestRepo::create_initialized(inst, "marks");
+    let slug = repo.slug();
+    for (on, off, state) in [("star", "unstar", "starred"), ("watch", "unwatch", "watched")] {
+        let user = |verb: &str| inst.fjo(["user", verb, &slug]);
+        let check = || inst.fjo(["user", on, "--check", &slug]);
+        user(on).assert_ok(on);
+        assert_eq!(check().assert_ok("yes").stdout, format!("{slug} is {state}\n"));
+        if on == "watch" {
+            for whose in [&["user", "watches"][..], &["user", "watches", &inst.user]] {
+                let listed = inst.fjo([whose, &["--jq", ".[].full_name"]].concat());
+                listed.assert_ok("user watches");
+                assert!(listed.stdout.lines().any(|l| l == slug), "{}", listed.stdout);
+            }
+        }
+        user(off).assert_ok(off);
+        let no = check();
+        no.assert_code(1, "no");
+        assert_eq!((no.stdout, no.stderr), (format!("{slug} is not {state}\n"), String::new()));
+        let missing = format!("{}/not-there", inst.user);
+        inst.fjo(["user", on, "--check", &missing]).assert_code(5, "no such repository");
+    }
+}

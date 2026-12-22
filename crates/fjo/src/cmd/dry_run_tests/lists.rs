@@ -368,6 +368,7 @@ const LISTS: &[List] = &[
     list(&["user", "ssh-key", "list"], "/api/v1/user/keys", ID),
     list(&["user", "stars"], "/api/v1/user/starred", REPO),
     list(&["user", "token", "list"], "/api/v1/users/me/tokens", NAMED).reads(&[ME]),
+    list(&["user", "watches"], "/api/v1/user/subscriptions", REPO),
     list(
         &["variable", "list"],
         "/api/v1/repos/o/r/actions/variables",

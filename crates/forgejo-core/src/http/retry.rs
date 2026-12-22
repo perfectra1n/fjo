@@ -332,6 +332,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | GitFailed { .. }
         | AgitRefused { .. }
         | UpdateAvailable { .. }
+        | AnsweredNo
         | Upgrade(_)
         | Io(_)
         | TargetsFailed { .. }

@@ -789,6 +789,7 @@ pub fn headline(kind: &ErrorKind) -> String {
             failed.len(),
             if failed.len() == 1 { "" } else { "s" }
         ),
+        AnsweredNo => "the answer is no".to_owned(),
         Cancelled { .. } => "cancelled".to_owned(),
         DryRunWithheld { what } => format!("dry run: withheld {what}"),
     }
@@ -3608,6 +3609,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "an available update returns exit code 3; 0 means this is the newest release.",
             )),
 
+        AnsweredNo => a.todo(Line::note("0 means yes, and 1 means no.")),
+
         Upgrade(problem) => advise_upgrade(a, problem),
 
         Io(e) => a
@@ -4201,6 +4204,7 @@ mod tests {
             GitFailed { .. } => "GitFailed",
             AgitRefused { .. } => "AgitRefused",
             UpdateAvailable { .. } => "UpdateAvailable",
+            AnsweredNo => "AnsweredNo",
             Upgrade(_) => "Upgrade",
             Io(_) => "Io",
             TargetsFailed { .. } => "TargetsFailed",
@@ -4862,6 +4866,7 @@ mod tests {
                 stderr: String::new(),
             },
             UpdateAvailable { current: "0.3.4".into(), latest: "0.3.5".into() },
+            AnsweredNo,
             Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied")),
             TargetsFailed {
                 phase: TargetsPhase::Act,

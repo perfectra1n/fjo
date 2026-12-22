@@ -8,7 +8,7 @@ Usage: fjo user stars [OPTIONS] [USER]
 
 Arguments:
   [USER]
-          Whose stars; defaults to you
+          Whose list; defaults to you
 
 Options:
   -h, --help

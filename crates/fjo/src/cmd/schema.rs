@@ -274,6 +274,7 @@ pub const SCHEMA: &[(&str, FieldTable)] = &[
     ("user token create", FieldTable::Model(f::FIELDS_ACCESS_TOKEN)),
     ("user token list", FieldTable::Model(f::FIELDS_ACCESS_TOKEN)),
     ("user view", FieldTable::Model(f::FIELDS_USER)),
+    ("user watches", FieldTable::Model(f::FIELDS_REPOSITORY)),
     ("variable get", FieldTable::Model(f::FIELDS_ACTION_VARIABLE)),
     ("variable list", FieldTable::Model(f::FIELDS_ACTION_VARIABLE)),
     ("webhook create", FieldTable::Model(f::FIELDS_HOOK)),

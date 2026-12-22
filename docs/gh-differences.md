@@ -152,7 +152,7 @@ Output is space-padded columns with no borders, which is `gh`'s look. There is e
 | code | meaning |
 | --- | --- |
 | 0 | success — **including an empty result set** |
-| 1 | generic failure |
+| 1 | generic failure, or the answer is no (`user star --check`) |
 | 2 | usage error |
 | 3 | a newer release is available (`fjo upgrade --check`) |
 | 4 | authentication or authorization required |
@@ -191,6 +191,7 @@ And several groups have no GitHub counterpart to copy from, so their shape is `f
 - **`fjo commit note view|set|remove [REF]`** works on the git note of a commit (`refs/notes/commits`), which the commit's page shows under its message. `set` takes `-m`, `-F` or `-e`, and replaces a note that is there; without any of them it opens the editor on it. `view` exits 5 when there is no note. An empty text is refused, because Forgejo would remove the note for it.
 - **`fjo repo convert`** makes a mirror an ordinary repository, for good: it asks first, and says which address Forgejo stops fetching from. A repository that is no mirror is refused.
 - **`fjo repo flag list|add|remove|set|clear`** works on the flags a site administrator marks a repository with. Most instances have them switched off (`[repository] ENABLE_FLAGS`), and `fjo` says so, where Forgejo's answer is that of a repository that is not there.
+- **`fjo user star --check [REPO]`** and **`fjo user watch --check`** say whether you star or watch a repository, and exit 0 for yes and 1 for no. A repository that is not there exits 5: Forgejo's answer is the same 404 for both, so `fjo` looks which it is. `fjo user watches [USER]` lists what is watched, as `user stars` does what is starred.
 - **`fjo wiki clone`** clones the git repository a wiki is kept in, by the rules of `repo clone`: `--ssh`, `--https` or `git_protocol` for the address, the instance's TLS settings, and arguments for `git clone` after `--`. It goes into `NAME.wiki`, and the `fjo wiki` commands work inside it. A wiki that has no pages, is switched off or is kept on another site is refused with what to do.
 
 `fjo pr merge` also takes two styles `gh pr merge` has no counterpart for: `-s fast-forward-only`, and `-s manually-merged --commit <SHA>`, which records a pull request whose change already reached the base branch outside Forgejo as merged by that commit. The repository has to allow manual merges first (`fjo repo edit --allow-merge-style manually-merged`), and `--commit` takes a commit id, full or abbreviated (`git rev-parse origin/main`), not a branch name. `fjo` expands an abbreviated id to the full one before sending it. Forgejo's manual path skips the usual checks and the auto-merge schedule and deletes no branch, so `--auto`, `--subject`, `--body` and `-d` are refused with it. Delete the head branch yourself once anything based on it is retargeted: `git push <remote> --delete <head>`.

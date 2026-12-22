@@ -31,19 +31,19 @@
 //! from.
 
 mod keys;
+mod stars;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
 use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::http::{Auth, Credentials, RetryPolicy};
-use forgejo_core::types::RepoSlug;
 use forgejo_model::{
     AccessToken, CreateAccessTokenOption, CreateGpgKeyOption, CreateKeyOption, GpgKey, PublicKey,
-    Repository, User,
+    User,
 };
 
-use crate::args::{DefaultOwner, RepoArg, UserArg, YesArg};
+use crate::args::{UserArg, YesArg};
 use crate::cmd::support;
 use crate::cmd::support::render::{Blank, YesNo};
 use crate::cmd::support::{Emit, FieldTable, Prepared, Reach, Shown};
@@ -75,16 +75,18 @@ pub enum Cmd {
     Follow(UserArgs),
     /// Stop following a user
     Unfollow(UserArgs),
-    /// Star a repository
-    Star(RepoArgs),
+    /// Star a repository, or ask whether you have
+    Star(stars::MarkArgs),
     /// Unstar a repository
-    Unstar(RepoArgs),
+    Unstar(stars::RepoArgs),
     /// List starred repositories
-    Stars(StarsArgs),
-    /// Watch a repository
-    Watch(RepoArgs),
+    Stars(stars::ListArgs),
+    /// Watch a repository, or ask whether you do
+    Watch(stars::MarkArgs),
     /// Stop watching a repository
-    Unwatch(RepoArgs),
+    Unwatch(stars::RepoArgs),
+    /// List watched repositories
+    Watches(stars::ListArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -217,20 +219,6 @@ pub struct UserArgs {
     pub user: UserArg,
 }
 
-#[derive(Debug, ClapArgs)]
-pub struct RepoArgs {
-    /// The repository as `owner/name`; defaults to the one you are in
-    #[arg(value_name = "REPO")]
-    pub repo: Option<RepoArg>,
-}
-
-#[derive(Debug, ClapArgs)]
-pub struct StarsArgs {
-    /// Whose stars; defaults to you
-    #[arg(value_name = "USER")]
-    pub user: Option<UserArg>,
-}
-
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
@@ -266,12 +254,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Follow(a) => follow(rt, &api, a, true).await,
             Cmd::Unfollow(a) => follow(rt, &api, a, false).await,
 
-            Cmd::Star(a) => star(rt, globals, &api, a, true).await,
-            Cmd::Unstar(a) => star(rt, globals, &api, a, false).await,
-            Cmd::Stars(a) => stars(emit, globals, &api, a).await,
+            Cmd::Star(a) => stars::mark(rt, emit, globals, &api, stars::Mark::Star, a).await,
+            Cmd::Unstar(a) => stars::unmark(rt, globals, &api, stars::Mark::Star, a).await,
+            Cmd::Stars(a) => stars::list(emit, globals, &api, stars::Mark::Star, a).await,
 
-            Cmd::Watch(a) => watch(rt, globals, &api, a, true).await,
-            Cmd::Unwatch(a) => watch(rt, globals, &api, a, false).await,
+            Cmd::Watch(a) => stars::mark(rt, emit, globals, &api, stars::Mark::Watch, a).await,
+            Cmd::Unwatch(a) => stars::unmark(rt, globals, &api, stars::Mark::Watch, a).await,
+            Cmd::Watches(a) => stars::list(emit, globals, &api, stars::Mark::Watch, a).await,
         }
     })
 }
@@ -290,7 +279,7 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
         }
         Cmd::Token(TokenCmd::List(_)) => FieldTable::Op("userGetTokens"),
         Cmd::Token(TokenCmd::Create(_)) => FieldTable::Op("userCreateToken"),
-        Cmd::Stars(_) => FieldTable::Op("userCurrentListStarred"),
+        Cmd::Stars(_) | Cmd::Watches(_) => FieldTable::Op("userCurrentListStarred"),
         Cmd::SshKey(KeyCmd::Delete(_))
         | Cmd::GpgKey(GpgCmd::Delete(_))
         | Cmd::Token(TokenCmd::Delete(_))
@@ -836,92 +825,6 @@ async fn follow(rt: &Runtime, api: &Api, args: &UserArgs, add: bool) -> Result<(
         support::note(rt.term(), &format!("no longer following {user}"));
     }
     Ok(())
-}
-
-async fn star(
-    rt: &Runtime,
-    globals: &GlobalOpts,
-    api: &Api,
-    args: &RepoArgs,
-    add: bool,
-) -> Result<()> {
-    let slug = target_repo(rt, globals, api, args).await?;
-    if add {
-        api.user().current_put_star(&slug.owner, &slug.name).await?;
-        support::note(rt.term(), &format!("starred {slug}"));
-    } else {
-        api.user().current_delete_star(&slug.owner, &slug.name).await?;
-        support::note(rt.term(), &format!("unstarred {slug}"));
-    }
-    Ok(())
-}
-
-async fn stars(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &StarsArgs) -> Result<()> {
-    let window = support::Window::new(globals);
-    let repos: Vec<Repository> = match args.user.as_ref().and_then(UserArg::login) {
-        Some(u) => {
-            let q = query::UserListStarredQuery::default();
-            window.drain(api.user().list_starred(u, &q)).await?
-        }
-        None => {
-            let q = query::UserCurrentListStarredQuery::default();
-            window.drain(api.user().current_list_starred(&q)).await?
-        }
-    };
-
-    let shown = Shown::truncated("starred repositories").window(window);
-    emit.list_value(support::to_value(&repos)?, repos.len(), shown, |t| {
-        t.headers(["REPOSITORY", "STARS", "DESCRIPTION", "UPDATED"]);
-        for r in &repos {
-            t.row([
-                r.full_name.clone(),
-                r.stars_count.to_string(),
-                r.description.clone(),
-                support::render::ago(r.updated_at.as_ref(), Blank::Empty),
-            ]);
-        }
-    })
-}
-
-async fn watch(
-    rt: &Runtime,
-    globals: &GlobalOpts,
-    api: &Api,
-    args: &RepoArgs,
-    add: bool,
-) -> Result<()> {
-    let slug = target_repo(rt, globals, api, args).await?;
-    if add {
-        let info = api.user().current_put_subscription(&slug.owner, &slug.name).await?;
-        support::note(
-            rt.term(),
-            &format!(
-                "watching {slug}{}",
-                if info.subscribed {
-                    String::new()
-                } else {
-                    " (the server reports otherwise)".to_owned()
-                }
-            ),
-        );
-    } else {
-        api.user().current_delete_subscription(&slug.owner, &slug.name).await?;
-        support::note(rt.term(), &format!("no longer watching {slug}"));
-    }
-    Ok(())
-}
-
-/// The repository a star/watch acts on: the argument, then `-R`, then the checkout.
-async fn target_repo(
-    rt: &Runtime,
-    globals: &GlobalOpts,
-    api: &Api,
-    args: &RepoArgs,
-) -> Result<RepoSlug> {
-    match &args.repo {
-        Some(r) => r.complete(rt.host_of(r)?, api, DefaultOwner::Me).await,
-        None => Ok(rt.repo(globals)?.slug.clone()),
-    }
 }
 
 /// The type prefix of an OpenSSH public key, for the listing's TYPE column.

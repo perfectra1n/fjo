@@ -339,6 +339,7 @@ impl std::error::Error for Error {
             | GitFailed { .. }
             | AgitRefused { .. }
             | UpdateAvailable { .. }
+            | AnsweredNo
             | Upgrade(_)
             | TargetsFailed { .. }
             | PartlyDone { .. }
@@ -1766,6 +1767,10 @@ pub enum ErrorKind {
         current: String,
         latest: String,
     },
+    /// The answer to a question a command was asked (`fjo user star --check`) is no. The command
+    /// has said so on stdout, so nothing is reported; an error, as [`ErrorKind::UpdateAvailable`]
+    /// is, so that the exit code comes from [`ErrorKind::exit_code`].
+    AnsweredNo,
     /// `fjo upgrade` could not, or would not, replace the running binary.
     Upgrade(UpgradeProblem),
     Io(std::io::Error),
@@ -1976,6 +1981,7 @@ impl ErrorKind {
             | RunHeadMismatch { .. }
             | CiFailed { .. }
             | GitFailed { .. }
+            | AnsweredNo
             | AgitRefused { .. } => 1,
             // Some of several targets failed: the exit class they share, so a script that
             // branches on one target's code reads the same code for several, or 1 when they
@@ -2177,6 +2183,7 @@ impl ErrorKind {
             | GitFailed { .. }
             | AgitRefused { .. }
             | UpdateAvailable { .. }
+            | AnsweredNo
             | Upgrade(_)
             | TargetsFailed { .. }
             | PartlyDone { .. }

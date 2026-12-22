@@ -139,6 +139,10 @@ fn settle(result: Result<(), Fail>, dry_run: bool) -> Settled {
             }
             Settled::Quiet(0)
         }
+        // The command has printed its answer; the status is the rest of it.
+        Err(Fail::Run(e)) if matches!(e.kind(), ErrorKind::AnsweredNo) => {
+            Settled::Quiet(u8::try_from(e.exit_code()).unwrap_or(1))
+        }
         // Named once, here, rather than by every command: a remedy's `-R` is only as good as
         // the host it reaches.
         Err(Fail::Run(e)) => Settled::Printed(Printed::Run(match crate::session::instance() {

@@ -4,7 +4,8 @@
          stream (notification watch) that reached its --timeout after a check that
          answered (one whose latest checks were failing exits with that failure's code)
     1    the command failed, including a failed check (pr checks, commit status), failed
-         CI (ci), or a run of another commit than run watch --expect-head names
+         CI (ci), or a run of another commit than run watch --expect-head names; or the
+         answer is no (user star --check, user watch --check)
     2    usage error: an unknown command or flag, a missing or invalid argument, or a
          combination that cannot work (--csv with --jq, --page on a command without pages)
     3    a newer release is available (upgrade --check); nothing failed
