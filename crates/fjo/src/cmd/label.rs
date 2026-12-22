@@ -737,7 +737,7 @@ mod tests {
     fn server_colours_are_shown_with_a_hash_and_in_lowercase() {
         assert_eq!(shown("E11D21"), "#e11d21");
         assert_eq!(shown("#e11d21"), "#e11d21");
-        assert_eq!(shown("fff"), "#fff");
+        assert_eq!(shown("fff"), "#ffffff");
         assert_eq!(shown(""), "");
     }
 

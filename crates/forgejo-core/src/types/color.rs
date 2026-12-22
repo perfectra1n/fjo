@@ -9,12 +9,12 @@ use serde::{Deserialize, Serialize};
 ///
 /// Held as `#` plus the digits in lowercase, which is the form Forgejo answers with once the `#`
 /// is added, so a colour read from `fjo label list` pastes straight back into `-c`. Three digits
-/// stay three digits: Forgejo accepts both widths, and expanding one on the way in would change
-/// what the server stores. [`rgb`](Self::rgb) expands them for painting.
+/// are held as the six they stand for (`f80` is `ff8800`), as Forgejo stores a label's; a project
+/// column's colour it takes in no other form.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct HexColor {
-    /// `#` and three or six lowercase hex digits.
+    /// `#` and six lowercase hex digits.
     text: String,
 }
 
@@ -24,14 +24,12 @@ impl HexColor {
         &self.text
     }
 
-    /// The colour's red, green and blue components. A three-digit colour has each digit
-    /// doubled, as CSS reads it: `f80` is `ff8800`.
+    /// The colour's red, green and blue components.
     pub fn rgb(&self) -> (u8, u8, u8) {
         let digits: Vec<u8> = self.text.bytes().skip(1).filter_map(hex_value).collect();
         match digits.as_slice() {
-            [r, g, b] => (r * 17, g * 17, b * 17),
             [r1, r0, g1, g0, b1, b0] => (r1 * 16 + r0, g1 * 16 + g0, b1 * 16 + b0),
-            // Unreachable by construction: `from_str` admits three or six hex digits only.
+            // Unreachable by construction: `from_str` holds six hex digits.
             _ => (0, 0, 0),
         }
     }
@@ -72,11 +70,16 @@ impl FromStr for HexColor {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let hex = s.trim();
         let hex = hex.strip_prefix('#').unwrap_or(hex);
-        if (hex.len() == 3 || hex.len() == 6) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            Ok(Self { text: format!("#{}", hex.to_ascii_lowercase()) })
-        } else {
-            Err(ParseColorError { input: s.to_owned() })
+        let each = match hex.len() {
+            3 => 2,
+            6 => 1,
+            _ => 0,
+        };
+        if each == 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ParseColorError { input: s.to_owned() });
         }
+        let digits = hex.chars().flat_map(|c| std::iter::repeat_n(c.to_ascii_lowercase(), each));
+        Ok(Self { text: std::iter::once('#').chain(digits).collect() })
     }
 }
 
@@ -104,7 +107,8 @@ mod tests {
 
     #[test]
     fn the_api_form_is_a_hash_and_lowercase_digits_whatever_was_typed() {
-        assert_eq!(color("f00").as_api(), "#f00");
+        // A project column's colour must match `^#[0-9a-fA-F]{6}$`; a label's may be shorter.
+        assert_eq!(color("f80").as_api(), "#ff8800");
         assert_eq!(color("#E11D21").as_api(), "#e11d21");
         assert_eq!(color(" e11d21 ").to_string(), "#e11d21");
     }
@@ -128,7 +132,7 @@ mod tests {
 
     #[test]
     fn serializes_as_the_api_form() {
-        assert_eq!(serde_json::to_string(&color("F00")).unwrap(), r##""#f00""##);
+        assert_eq!(serde_json::to_string(&color("F00")).unwrap(), r##""#ff0000""##);
         assert_eq!(serde_json::from_str::<HexColor>(r#""e11d21""#).unwrap(), color("#e11d21"));
         assert!(serde_json::from_str::<HexColor>(r#""red""#).is_err());
     }
