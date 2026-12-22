@@ -90,6 +90,11 @@ A leaf that edits text opens the editor between 4 and 6 (`BodyOpts::resolve`, or
 | Compare two names ignoring case (labels, boards, logins, owners) | `support::resolve::same_name_ci(a, b)`, the one rule (Unicode-aware) `pick`'s `Matching::IgnoreCase` and `Compare::IgnoreCase` apply |
 | A label, milestone or team by name | `support::resolve::{label, label_ids, milestone, milestone_id(.., IdFallback::Refuse), team}`; any other name: `resolve::pick(items, name, key, Matching::…)` and `Miss::into_error` |
 | The branch to act on | `resolve::current_branch(git, "-H/--head")`, `current_or_default_branch`, `default_branch`; its pull request: `resolve::pr_for_branch` |
+| A branch, tag or commit to look up on the server | `args::RevArg` as the clap value type, then `resolve::commit_of(api, slug, &rev)`, which names a missing one as typed |
+| The commit you are on | `resolve::here(git, instead)` in a checkout `repo::is_checkout_of` the repository; then for a branch `resolve::branch_tip` and `resolve::note_if_local_differs`. `cmd::commit::target` does all of it, with the default branch anywhere else |
+| A short SHA a user typed | `forgejo_core::types::AbbrevSha`, then `resolve::expand_sha(local, api, slug, &short)`, with the local `git` only when it is the repository's |
+| A commit's checks, exit 0/1/8 | `cmd::status_checks::show(rt, emit, api, Checked { host, slug, sha, subject })`; for a summary in a view, `combined` and `summary` |
+| A diff | `cmd::diff_view::show(rt, emit, request, Look::new(emit.term(), allow_escapes))` |
 | `--add-X` / `--remove-X` | `support::SetEdit::new(&add, &remove)`, `.validate(flag, Compare::…)` before the runtime, `.apply(current, ..)` for a replace-only route |
 | A title and body | flatten `support::BodyOpts` (`-b`, `-F`, `-e`) and `resolve(rt, seed)`; other flag names: `editor::BodySource` |
 | Open the editor | `Interact::of(rt).edit(seed, Ext::Markdown, holds)` (the editor is `interact::EditorCmd`'s choice) |

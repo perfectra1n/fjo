@@ -1567,6 +1567,7 @@ fn list_command(
         Resource::Issue => "issue list --state all",
         Resource::Release => "release list",
         Resource::Label => "label list",
+        Resource::Commit => "commit list",
         Resource::Milestone => "milestone list",
         Resource::WorkflowRun => "run list",
         // `team list` lists one organization's teams, so without one it is the organizations.
@@ -1587,7 +1588,6 @@ fn list_command(
         | Resource::BranchProtection
         | Resource::Collaborator
         | Resource::Comment
-        | Resource::Commit
         | Resource::File
         | Resource::GpgKey
         | Resource::Job

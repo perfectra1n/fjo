@@ -1,7 +1,8 @@
 # Exit codes
 
     0    success, including an empty list, and a --dry-run that stopped at a write
-    1    the command failed, including a failed check (pr checks) or failed CI (ci)
+    1    the command failed, including a failed check (pr checks, commit status) or
+         failed CI (ci)
     2    usage error: an unknown command or flag, a missing or invalid argument, or a
          combination that cannot work (--csv with --jq, --page on a command without pages)
     3    a newer release is available (upgrade --check); nothing failed

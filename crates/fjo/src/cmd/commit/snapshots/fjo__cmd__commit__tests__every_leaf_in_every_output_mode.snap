@@ -1,0 +1,168 @@
+---
+source: crates/fjo/src/cmd/commit/tests.rs
+assertion_line: 441
+expression: "t::output_report(runs, &fake, t::checkout)"
+---
+$ fjo commit list
+f36d1a7	Add the thing	alice	
+-> ok
+
+$ fjo commit list --json sha
+[{"sha":"f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed"}]
+-> ok
+
+$ fjo commit list --jq .[].sha
+f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
+-> ok
+
+$ fjo commit list --json
+author
+commit
+committer
+created
+files
+html_url
+parents
+sha
+stats
+url
+-> ok
+
+$ fjo commit list -R o/empty
+-> ok
+
+$ fjo commit list -R o/empty --json sha
+[]
+-> ok
+
+$ fjo commit view main
+commit	f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
+author	Alice <alice@example.org> (@alice)
+committer	Alice <alice@example.org>
+date	2026-01-02
+parents	0123456
+signature	unsigned
+stats	+3 -1
+
+Add the thing
+
+Why it matters.
+
+modified	src/a.rs
+-> ok
+
+$ fjo commit view main --json sha,stats
+{"sha":"f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed","stats":{"additions":3,"deletions":1,"total":4}}
+-> ok
+
+$ fjo commit view main --jq .files[].filename
+src/a.rs
+-> ok
+
+$ fjo commit view --json
+author
+commit
+committer
+created
+files
+html_url
+parents
+sha
+stats
+url
+-> ok
+
+$ fjo commit diff f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
+diff --git a/x b/x
++contents]0;owned
+-> ok
+
+$ fjo commit compare main...feature
+f36d1a7	Add the thing	alice	
+-> ok
+
+$ fjo commit compare main feature --json total_commits
+{"total_commits":1}
+-> ok
+
+$ fjo commit compare feature...main
+-> ok
+
+$ fjo commit compare a...b --json
+commits
+files
+total_commits
+-> ok
+
+$ fjo commit status main
+ci/build	success		https://ci.test/ci/build
+lint	skipped		https://ci.test/lint
+-> ok
+
+$ fjo commit status main --json state,sha
+{"state":"","sha":"f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed"}
+-> ok
+
+$ fjo commit status --json
+commit_url
+repository
+sha
+state
+statuses
+total_count
+url
+-> ok
+
+$ fjo commit pr f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
+Add the thing #5
+merged • alice wants to merge into main from feature • +0 -0
+
+No description provided.
+
+View this pull request on the web: https://forge.test/o/r/pulls/5
+-> ok
+
+$ fjo commit pr f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed --json number,merged
+{"number":5,"merged":true}
+-> ok
+
+$ fjo commit pr f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed --json
+additions
+allow_maintainer_edit
+assignee
+assignees
+base
+body
+changed_files
+closed_at
+comments
+created_at
+deletions
+diff_url
+draft
+due_date
+flow
+head
+html_url
+id
+is_locked
+labels
+merge_base
+merge_commit_sha
+mergeable
+merged
+merged_at
+merged_by
+milestone
+number
+patch_url
+pin_order
+requested_reviewers
+requested_reviewers_teams
+review_comments
+state
+title
+updated_at
+url
+user
+-> ok

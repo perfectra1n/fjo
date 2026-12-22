@@ -27,7 +27,7 @@ use futures::{StreamExt, TryStreamExt};
 
 use super::set_edit::SetEdit;
 use super::{not_found, usage};
-use crate::args::StateFilter;
+use crate::args::{RevArg, StateFilter};
 
 /// How a typed name is matched against what exists. Each caller states its rule; nothing is
 /// guessed.
@@ -671,6 +671,24 @@ pub async fn named_commit(api: &Api, slug: &RepoSlug, rev: &str) -> Result<Strin
     server_commit(api, slug, rev).await.map_err(|e| {
         if e.answered_not_found() { not_found(Resource::Commit, rev, slug) } else { e }
     })
+}
+
+/// The commit `rev` names in `slug`: a branch, a tag or a commit id, full or short, whichever the
+/// server finds. One nothing there has is `ResourceNotFound` naming it as typed.
+pub async fn commit_of(api: &Api, slug: &RepoSlug, rev: &RevArg) -> Result<CommitSha> {
+    let missing = || not_found(ref_kind(rev), rev, slug);
+    let id = match server_commit(api, slug, rev.as_str()).await {
+        Ok(id) => id,
+        Err(e) if e.answered_not_found() => return Err(missing()),
+        Err(e) => return Err(e),
+    };
+    id.parse().map_err(|_| missing())
+}
+
+/// What a `rev` nothing has is said to be: a commit when it is written like the id of one, else a
+/// ref, which is a branch or a tag.
+pub fn ref_kind(rev: &RevArg) -> Resource {
+    if AbbrevSha::looks_like(rev.as_str()) { Resource::Commit } else { Resource::Ref }
 }
 
 // ------------------------------------------------------------------ the commit you are on

@@ -437,7 +437,12 @@ pub mod capture {
     impl Buffer {
         /// What was written, as text.
         pub fn text(&self) -> String {
-            String::from_utf8_lossy(&self.0.borrow()).into_owned()
+            String::from_utf8_lossy(&self.bytes()).into_owned()
+        }
+
+        /// What was written, byte for byte.
+        pub fn bytes(&self) -> Vec<u8> {
+            self.0.borrow().clone()
         }
     }
 

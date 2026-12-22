@@ -34,6 +34,11 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("ci logs", "one log"),
     ("ci status", "a summary of one commit"),
     ("ci watch", "a summary of one commit"),
+    ("commit compare", "one comparison; a cut list would say HEAD has less than it has"),
+    ("commit diff", "one diff"),
+    ("commit pr", "one pull request"),
+    ("commit status", "every check of one commit; a cut list would hide a failure"),
+    ("commit view", "one commit"),
     ("completion", "one script"),
     ("config get", "one value"),
     ("deploy-key view", "one key"),
@@ -132,6 +137,11 @@ const PULL: &[(&str, &str)] = &[(
     "/api/v1/repos/o/r/pulls/4",
     r#"{"number":4,"title":"t","state":"open","head":{"ref":"f"},"base":{"ref":"main"}}"#,
 )];
+/// The branch the test's checkout is on, which a list of its commits starts from.
+const FEATURE: (&str, &str) = (
+    "/api/v1/repos/o/r/branches/feature",
+    r#"{"name":"feature","commit":{"id":"f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed"}}"#,
+);
 const WORKFLOWS: &[(&str, &str)] = &[
     ("/api/v1/repos/o/r/raw/.forgejo/workflows/w1.yml", "on: push"),
     ("/api/v1/repos/o/r/raw/.forgejo/workflows/w2.yml", "on: push"),
@@ -166,6 +176,9 @@ const LISTS: &[List] = &[
     list(&["admin", "runner", "list"], "/api/v1/admin/actions/runners", NAMED),
     list(&["admin", "user", "list"], "/api/v1/admin/users", LOGIN),
     list(&["block", "list"], "/api/v1/user/list_blocked", r#"{"block_id":#}"#).key(".block_id"),
+    list(&["commit", "list"], "/api/v1/repos/o/r/commits", r#"{"sha":"c#"}"#)
+        .key(".sha")
+        .reads(&[FEATURE]),
     list(
         &["deploy-key", "list"],
         "/api/v1/repos/o/r/keys",

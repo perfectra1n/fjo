@@ -153,14 +153,14 @@ Two of those are subtle enough to be worth stating, because each was a real bug:
 | code | meaning |
 | --- | --- |
 | 0 | success — **including an empty result set**, and a `--dry-run` that stopped at a withheld write |
-| 1 | generic failure, including a failed check (`pr checks`), failed CI (`ci`), or several targets that failed in different ways (failures that share a code exit with it, as a single target does) |
+| 1 | generic failure, including a failed check (`pr checks`, `commit status`), failed CI (`ci`), or several targets that failed in different ways (failures that share a code exit with it, as a single target does) |
 | 2 | usage error |
 | 3 | a newer release is available (`upgrade --check`) — nothing failed |
 | 4 | authentication or authorization required |
 | 5 | not found |
 | 6 | network or transport failure |
 | 7 | server error (5xx) |
-| 8 | rate limited, checks/CI still pending (`pr checks`, `ci`), or no CI run appeared in time (`ci watch`) — all mean "no result yet; wait and retry" |
+| 8 | rate limited, checks/CI still pending (`pr checks`, `commit status`, `ci`), or no CI run appeared in time (`ci watch`) — all mean "no result yet; wait and retry" |
 | 130 | interrupted |
 
 A command given several targets ends with the code its failures share, or 1 when they differ; the failures that stop it before the rest are tried (see "Several targets, one document" above: credential, transport, a 502/503/504 gateway error, rate limit, a prompt left with Ctrl-C) end it with their own code instead. A 403 or another 5xx on one target does not stop the others.

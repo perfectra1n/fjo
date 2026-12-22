@@ -1,0 +1,263 @@
+//! Commits, driven against a real Forgejo.
+//!
+//! What only a server can say here: that `/git/commits/{ref}` resolves a branch name, that the
+//! compare route takes `BASE...HEAD` and a fork as `OWNER:REF`, that `/commits/{sha}/pull` answers for a merge commit, and
+//! that a commit status posted from outside moves `fjo commit status` through its exit codes.
+
+use std::path::Path;
+
+use std::time::Duration;
+
+use fjo_itest::{Instance, TestRepo, commit_and_push, cover, eventually, git, instance_or_skip};
+
+/// `fjo <args> -R <repo>`, in `cwd`.
+fn fjo_r(inst: &Instance, repo: &TestRepo<'_>, cwd: &Path, args: &[&str]) -> fjo_itest::Run {
+    let mut all: Vec<String> = args.iter().map(ToString::to_string).collect();
+    all.extend(repo.flag());
+    inst.fjo_in(cwd, all)
+}
+
+/// The HTTP status of a web page, fetched anonymously with `curl` following redirects: whether
+/// a `-w` address really is a page.
+fn page_status(url: &str) -> String {
+    let out = std::process::Command::new("curl")
+        .args(["-sS", "-L", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "30", url])
+        .output()
+        .expect("curl should run");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Make the repository public, so its web pages can be fetched without a session.
+fn publish(inst: &Instance, repo: &TestRepo<'_>) {
+    let (code, body) =
+        inst.api("PATCH", &format!("repos/{}", repo.slug()), Some(r#"{"private":false}"#));
+    assert!((200..300).contains(&code), "could not make the repository public: {body}");
+}
+
+/// `-w` in a pipe prints the address; assert it is a page the server serves.
+fn assert_page(inst: &Instance, repo: &TestRepo<'_>, cwd: &Path, args: &[&str]) {
+    let run = fjo_r(inst, repo, cwd, args);
+    let url = run.assert_ok("a -w address").stdout.trim().to_owned();
+    assert_eq!(page_status(&url), "200", "{args:?} opened {url}");
+}
+
+/// Post a commit status `state` for `context` on `sha`, as external CI would.
+fn post_status(repo: &TestRepo<'_>, sha: &str, context: &str, state: &str) {
+    let (code, body) = repo.api(
+        "POST",
+        &format!("statuses/{sha}"),
+        Some(&format!(r#"{{"state":"{state}","context":"{context}"}}"#)),
+    );
+    assert!((200..300).contains(&code), "could not post a status: HTTP {code}: {body}");
+}
+
+#[test]
+fn commits_are_listed_viewed_diffed_and_compared() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["commit list", "commit view", "commit diff", "commit compare"]);
+    let repo = TestRepo::create_initialized(inst, "commit-read");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let clone = dir.path().join("clone");
+    repo.clone_to(&clone);
+    commit_and_push(&clone, "feature", "f1.txt", "one\n", "First change");
+    commit_and_push(&clone, "feature", "f2.txt", "contents\n", "Second change");
+    let head = git(&clone, &["rev-parse", "HEAD"]).trim().to_owned();
+    let here = dir.path();
+
+    let listed =
+        fjo_r(inst, &repo, here, &["commit", "list", "feature", "-L", "1", "--json", "sha"]);
+    assert_eq!(listed.assert_ok("commit list").json()[0]["sha"], head.as_str());
+
+    let by_path = fjo_r(
+        inst,
+        &repo,
+        here,
+        &["commit", "list", "feature", "--path", "f2.txt", "--json", "sha"],
+    );
+    let by_path = by_path.assert_ok("commit list --path").json();
+    assert_eq!(by_path.as_array().map(Vec::len), Some(1), "{by_path}");
+
+    // Forgejo answers a path no commit changed with a 404, and an unknown ref with a 500.
+    let untouched = ["commit", "list", "feature", "--path", "no-such-file", "--json", "sha"];
+    let untouched = fjo_r(inst, &repo, here, &untouched);
+    assert_eq!(untouched.assert_ok("a path no commit changed").json(), serde_json::json!([]));
+    let untouched = ["commit", "list", "--path", "no-such-file", "--json", "sha"];
+    let untouched = fjo_r(inst, &repo, here, &untouched);
+    assert_eq!(untouched.assert_ok("the same, without a REF").json(), serde_json::json!([]));
+    fjo_r(inst, &repo, here, &["commit", "list", "feature", "--not", "nope"])
+        .assert_code(5, "an unknown --not")
+        .assert_says("nope");
+    let only_new = ["commit", "list", "feature", "--not", "main", "--json", "sha,files"];
+    let only_new = fjo_r(inst, &repo, here, &only_new);
+    let only_new = only_new.assert_ok("commit list --not").json();
+    assert_eq!(only_new.as_array().map(Vec::len), Some(2), "{only_new}");
+    assert_eq!(only_new[0]["files"][0]["filename"], "f2.txt", "{only_new}");
+
+    // Without a REF, in the checkout: the branch it is on, as the server has it.
+    let here_list = inst.fjo_in(&clone, ["commit", "list", "-L", "1", "--json", "sha"]);
+    assert_eq!(here_list.assert_ok("commit list here").json()[0]["sha"], head.as_str());
+
+    let viewed = fjo_r(inst, &repo, here, &["commit", "view", &head, "--json", "files"]);
+    viewed.assert_ok("commit view").assert_says("f2.txt");
+    fjo_r(inst, &repo, here, &["commit", "view", "feature"]).assert_ok("commit view by branch");
+
+    // A `/` and a `#` in a branch's name, and a tag of the same name as a branch.
+    commit_and_push(&clone, "feat/x#1", "f3.txt", "three\n", "Third change");
+    let third = git(&clone, &["rev-parse", "HEAD"]).trim().to_owned();
+    git(&clone, &["tag", "feat/x#1", &head]);
+    git(&clone, &["push", "--quiet", "origin", "refs/tags/feat/x#1"]);
+    let on_it = inst.fjo_in(&clone, ["commit", "list", "-L", "1", "--json", "sha"]);
+    assert_eq!(on_it.assert_ok("the branch, not the tag").json()[0]["sha"], third.as_str());
+    let viewed = inst.fjo_in(&clone, ["commit", "view", "--json", "sha"]);
+    assert_eq!(viewed.assert_ok("the same").json()["sha"], third.as_str());
+    let named = fjo_r(inst, &repo, here, &["commit", "view", "feat/x#1", "--json", "sha"]);
+    named.assert_ok("a name with a slash");
+    fjo_r(inst, &repo, here, &["commit", "compare", "main", "feat/x#1"])
+        .assert_ok("compare a name with a slash");
+    git(&clone, &["checkout", "--quiet", "feature"]);
+
+    // A detached HEAD nobody pushed is not a commit without checks.
+    git(&clone, &["checkout", "--quiet", "--detach"]);
+    git(&clone, &["commit", "--quiet", "--allow-empty", "-m", "Never pushed"]);
+    inst.fjo_in(&clone, ["commit", "status"]).assert_code(5, "unpushed").assert_says("push it");
+    git(&clone, &["checkout", "--quiet", "feature"]);
+
+    fjo_r(inst, &repo, here, &["commit", "diff", &head])
+        .assert_ok("commit diff")
+        .assert_says("+contents");
+    fjo_r(inst, &repo, here, &["commit", "diff", "feature", "--patch"])
+        .assert_ok("commit diff --patch")
+        .assert_says("Second change");
+
+    let compared = fjo_r(
+        inst,
+        &repo,
+        here,
+        &["commit", "compare", "main...feature", "--json", "total_commits"],
+    );
+    assert_eq!(compared.assert_ok("commit compare").json()["total_commits"], 2);
+    fjo_r(inst, &repo, here, &["commit", "compare", "main", "feature"])
+        .assert_ok("two positionals");
+    fjo_r(inst, &repo, here, &["commit", "compare", "main..feature"]).assert_code(2, "two dots");
+    fjo_r(inst, &repo, here, &["commit", "compare", "main...no-such-ref"])
+        .assert_code(5, "an unknown side")
+        .assert_says("no-such-ref");
+    let owned = format!("main...{}:feature", repo.owner);
+    let owned = fjo_r(inst, &repo, here, &["commit", "compare", &owned, "--json", "commits"]);
+    let owned = owned.assert_ok("OWNER:REF").json();
+    assert_eq!(owned["commits"][0]["files"][0]["filename"], "f2.txt", "{owned}");
+
+    fjo_r(inst, &repo, here, &["commit", "view", "no-such-ref"]).assert_code(5, "an unknown ref");
+
+    publish(inst, &repo);
+    assert_page(inst, &repo, here, &["commit", "list", "feature", "-w"]);
+    assert_page(inst, &repo, here, &["commit", "list", "-w"]);
+    assert_page(inst, &repo, here, &["commit", "list", "feature", "--path", "f1.txt", "-w"]);
+    assert_page(inst, &repo, &clone, &["commit", "list", "-w"]);
+    assert_page(inst, &repo, here, &["commit", "view", "feature", "-w"]);
+    assert_page(inst, &repo, here, &["commit", "compare", "main...feature", "-w"]);
+
+    // A file in Latin-1: `\xe9` is not UTF-8 on its own. A patch saved with `--output` keeps
+    // that byte, where a decoded one would hold U+FFFD and no longer apply with `git am`.
+    std::fs::write(clone.join("latin1.txt"), b"caf\xe9\n").expect("write a Latin-1 file");
+    git(&clone, &["add", "latin1.txt"]);
+    git(&clone, &["commit", "--quiet", "-m", "Latin-1 file"]);
+    git(&clone, &["push", "--quiet", "origin", "feature"]);
+    let latin1 = git(&clone, &["rev-parse", "HEAD"]).trim().to_owned();
+    let saved = dir.path().join("latin1.patch");
+    let saved_arg = saved.to_string_lossy().into_owned();
+    fjo_r(inst, &repo, here, &["commit", "diff", &latin1, "--patch", "--output", &saved_arg])
+        .assert_ok("commit diff --patch --output");
+    let bytes = std::fs::read(&saved).expect("the saved patch");
+    assert!(bytes.windows(5).any(|w| w == b"caf\xe9\n"), "the Latin-1 byte was not kept");
+    assert!(!bytes.windows(3).any(|w| w == "\u{fffd}".as_bytes()), "a byte was replaced");
+}
+
+#[test]
+fn commit_status_follows_external_statuses_with_the_checks_exit_codes() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["commit status"], hits: ["repoCreateStatus"]);
+    let repo = TestRepo::create_initialized(inst, "commit-status");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let clone = dir.path().join("clone");
+    repo.clone_to(&clone);
+    commit_and_push(&clone, "main", "a.txt", "a\n", "Checked commit");
+    let sha = git(&clone, &["rev-parse", "HEAD"]).trim().to_owned();
+    let here = dir.path();
+
+    post_status(&repo, &sha, "ci/x", "pending");
+    fjo_r(inst, &repo, here, &["commit", "status", &sha])
+        .assert_code(8, "pending")
+        .assert_says("ci/x");
+    // Without a REF, in the checkout on `main`: the same commit.
+    inst.fjo_in(&clone, ["commit", "status"]).assert_code(8, "pending, here");
+
+    post_status(&repo, &sha, "ci/y", "failure");
+    fjo_r(inst, &repo, here, &["commit", "status", "main"]).assert_code(1, "a failure");
+    let json = fjo_r(inst, &repo, here, &["commit", "status", "main", "--json", "sha,statuses"]);
+    json.assert_code(1, "a failure under --json");
+    assert_eq!(json.json()["sha"], sha.as_str());
+
+    post_status(&repo, &sha, "ci/x", "success");
+    post_status(&repo, &sha, "ci/y", "success");
+    fjo_r(inst, &repo, here, &["commit", "status", &sha]).assert_ok("all green");
+
+    // Forgejo pages the statuses, at most 50 at a time: a failure among 60 is found, whichever
+    // page it is on.
+    commit_and_push(&clone, "main", "many.txt", "b\n", "Many checks");
+    let many = git(&clone, &["rev-parse", "HEAD"]).trim().to_owned();
+    for n in 0..60 {
+        let state = if n == 0 || n == 59 { "failure" } else { "success" };
+        post_status(&repo, &many, &format!("ci/{n:02}"), state);
+    }
+    let run = fjo_r(inst, &repo, here, &["commit", "status", &many, "--json", "statuses,state"]);
+    let all = run.assert_code(1, "a failure on some page").json();
+    assert_eq!(all["statuses"].as_array().map(Vec::len), Some(60));
+    assert_eq!(all["state"], "failure");
+    post_status(&repo, &many, "ci/00", "success");
+    post_status(&repo, &many, "ci/59", "success");
+    fjo_r(inst, &repo, here, &["commit", "status", &many]).assert_ok("60 green checks");
+
+    commit_and_push(&clone, "main", "b.txt", "b\n", "Unchecked commit");
+    let none = fjo_r(inst, &repo, here, &["commit", "status", "main"]);
+    assert_eq!(none.assert_ok("no checks").stdout, "", "no checks prints no table");
+}
+
+#[test]
+fn commit_pr_finds_the_pull_request_that_merged_a_commit() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["commit pr"]);
+    let repo = TestRepo::create_initialized(inst, "commit-pr-porcelain");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let clone = dir.path().join("clone");
+    repo.clone_to(&clone);
+    commit_and_push(&clone, "topic", "t.txt", "t\n", "A change to merge");
+    let (code, body) =
+        repo.api("POST", "pulls", Some(r#"{"title":"merge me","head":"topic","base":"main"}"#));
+    assert_eq!(code, 201, "could not open a pull request: {body}");
+    let number =
+        serde_json::from_str::<serde_json::Value>(&body).expect("a pull request")["number"]
+            .as_u64()
+            .expect("a number");
+    // Forgejo refuses the merge until it has checked for conflicts.
+    eventually(Duration::from_secs(60), || {
+        let merge = Some(r#"{"Do":"merge"}"#);
+        let (code, _) = repo.api("POST", &format!("pulls/{number}/merge"), merge);
+        (200..300).contains(&code).then_some(())
+    })
+    .expect("the pull request is merged");
+    let (_, body) = repo.api("GET", &format!("pulls/{number}"), None);
+    let merged = serde_json::from_str::<serde_json::Value>(&body).expect("a pull request");
+    let merge_sha = merged["merge_commit_sha"].as_str().expect("a merge commit").to_owned();
+
+    let found =
+        fjo_r(inst, &repo, dir.path(), &["commit", "pr", &merge_sha[..7], "--json", "number"]);
+    assert_eq!(found.assert_ok("commit pr").json()["number"], number);
+    fjo_r(inst, &repo, dir.path(), &["commit", "pr", &merge_sha[..7]]).assert_ok("human view");
+
+    // The commit it brought in finds nothing, as the help says.
+    let brought = git(&clone, &["rev-parse", "HEAD"]).trim().to_owned();
+    fjo_r(inst, &repo, dir.path(), &["commit", "pr", &brought])
+        .assert_code(5, "a commit the pull request brought in")
+        .assert_says("merged as");
+}
