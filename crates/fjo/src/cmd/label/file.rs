@@ -1,9 +1,12 @@
 //! The label file, which `label export` writes and `label import` reads.
 //!
 //! One label per line, `#rrggbb name ; description ; flags`. The description and the flags
-//! (`exclusive`, `archived`, or both comma-separated, always the last field) are optional. Blank
-//! lines and comments are skipped. A comment is a `#` followed by a space, a tab, another `#`
-//! or nothing, which is what tells it apart from a row whose colour starts with `#`: so
+//! (`exclusive`, `archived`, or both comma-separated) are optional. The flags are the last field
+//! and never the second, which is the description whatever it says; with flags, an empty
+//! description is one the row does not set, so `#rrggbb name ; ; archived` leaves it alone.
+//!
+//! Blank lines and comments are skipped. A comment is a `#` followed by a space, a tab, another
+//! `#` or nothing, which is what tells it apart from a row whose colour starts with `#`: so
 //! `#00ff0 typo` is a bad row, not a comment.
 //!
 //! # Who else reads it
@@ -55,7 +58,7 @@ impl LabelColor {
 pub struct LabelSpec {
     pub name: String,
     pub color: LabelColor,
-    /// Set by a row with a `;` after the name, even an empty one.
+    /// Set by a row with a `;` after the name, even an empty one when no flags follow it.
     pub description: Option<String>,
     /// Set, both of them, by a row with a flags field.
     pub exclusive: Option<bool>,
@@ -91,7 +94,7 @@ impl LabelSpec {
         if [&self.name, description].iter().any(|t| t.contains(['\r', '\n'])) {
             return Err("its name or description has a line break".to_owned());
         }
-        if flags(description).is_some() {
+        if description.rsplit_once(';').is_some_and(|(_, last)| flags(last).is_some()) {
             return Err(format!("its description {description:?} would read back as flags"));
         }
         let mut row = format!("{color} {}", self.name);
@@ -253,19 +256,20 @@ fn parse_row(text: &str, line: usize) -> Result<Option<LabelSpec>> {
     let mut spec = LabelSpec { name, color, description: None, exclusive: None, archived: None };
     if let Some(rest) = rest {
         let mut fields: Vec<&str> = rest.split(';').collect();
-        // The flags are the last field, and may be the only one: `name ;exclusive`.
-        if let Some((exclusive, archived)) = fields.last().and_then(|f| flags(f)) {
+        // The flags are the last field, after the description, which may be empty.
+        if let Some((exclusive, archived)) = fields[1..].last().and_then(|f| flags(f)) {
             (spec.exclusive, spec.archived) = (Some(exclusive), Some(archived));
             fields.pop();
         }
-        if fields.iter().any(|f| flags(f).is_some()) {
+        if fields[1..].iter().any(|f| flags(f).is_some()) {
             return Err(bad(
                 "write the flags as one last field, such as ` ;exclusive,archived`".to_owned()
             ));
         }
-        // `name ;exclusive` sets the flags and says nothing about the description.
-        if !fields.is_empty() {
-            spec.description = Some(fields.join(";").trim().to_owned());
+        // `name ; ;exclusive` sets the flags and says nothing about the description.
+        let description = fields.join(";").trim().to_owned();
+        if spec.exclusive.is_none() || !description.is_empty() {
+            spec.description = Some(description);
         }
     }
     Ok(Some(spec))
@@ -331,7 +335,7 @@ mod tests {
     #[test]
     fn a_row_sets_only_the_fields_it_has() {
         let file: LabelFile =
-            "#123456 good first issue ;archived,exclusive\n#123456 plain\n#123456 empty ;\n"
+            "#123456 good first issue ; ;archived,exclusive\n#123456 plain\n#123456 empty ;\n"
                 .parse()
                 .unwrap();
         let [flagged, plain, empty] = file.specs() else { panic!("three rows") };
@@ -344,6 +348,24 @@ mod tests {
         assert_eq!(empty.description.as_deref(), Some(""));
     }
 
+    /// Bug this prevents: a label whose description is the word `archived` archived by an import,
+    /// a template file of Forgejo's or tea's included, and refused by an export.
+    #[test]
+    fn a_description_that_is_the_name_of_a_flag_is_a_description() {
+        for (description, exclusive) in [("archived", false), ("exclusive", true)] {
+            let labels = [label("old", "e11d21", description, exclusive)];
+            let text = LabelFile::render(&labels, "x").unwrap();
+            let file: LabelFile = text.parse().unwrap();
+            assert_eq!(
+                file.specs()[0].effective(),
+                LabelSpec::from(&labels[0]).effective(),
+                "{text}"
+            );
+        }
+        let file: LabelFile = "#e11d21 old ; archived\n".parse().unwrap();
+        assert_eq!(file.specs(), [spec("old", "e11d21", Some("archived"))]);
+    }
+
     #[test]
     fn a_bad_colour_names_its_line() {
         let e = "#00ff00 fine\n#00ff0 typo\n".parse::<LabelFile>().unwrap_err();
@@ -351,7 +373,7 @@ mod tests {
         assert!(e.to_string().starts_with("line 2: \"#00ff0\" is not a colour"), "{e}");
         let e = "\n\n#00ff00\n".parse::<LabelFile>().unwrap_err();
         assert!(e.to_string().starts_with("line 3: "), "{e}");
-        let e = "#00ff00 x ;exclusive ;more".parse::<LabelFile>().unwrap_err();
+        let e = "#00ff00 x ;d ;exclusive ;more".parse::<LabelFile>().unwrap_err();
         assert!(e.to_string().contains("one last field"), "{e}");
         assert!("# only a comment\n".parse::<LabelFile>().is_err(), "no labels at all");
     }
@@ -429,7 +451,7 @@ mod tests {
         for (bad, why) in [
             (label("a;b", "e11d21", "", false), "contains ';'"),
             (label("x", "e11d21", "two\nlines", false), "line break"),
-            (label("y", "e11d21", "exclusive", false), "would read back as flags"),
+            (label("y", "e11d21", "fixed; archived", false), "would read back as flags"),
             (label(" padded", "e11d21", "", false), "starts or ends with a space"),
             (label("z", "red", "", false), "is not RRGGBB hex"),
         ] {

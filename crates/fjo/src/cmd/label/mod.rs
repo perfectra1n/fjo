@@ -63,8 +63,9 @@ Use --org to manage organization labels. They are available to the organization'
 repositories but are only listed here with --org.
 
 A label file has one label per line, `#rrggbb name ; description ; exclusive,archived`,
-the last two optional. Forgejo's label templates and tea's files (the first two fields) import
-as they are.
+the last two optional. The second field is always the description; leave it empty to set only
+the flags: `#rrggbb name ; ; archived`. Forgejo's label templates and tea's files (the first two
+fields) import as they are.
 
   fjo label list
   fjo label list -S bug --sort name --order desc
