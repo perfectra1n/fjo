@@ -2036,8 +2036,9 @@ fn migrating_the_wiki_or_the_releases_switches_the_other_off() {
 }
 
 /// A failed import leaves the new repository there: Forgejo's handler means to delete it, and has
-/// lost it by then. `repo migrate` says so, with the command that deletes it, and the import then
-/// goes through.
+/// lost it by then. `repo migrate` says so, with the command that deletes it while it holds
+/// nothing, and the import then goes through. Of one that did, the next refusal says only that it
+/// is there.
 #[test]
 fn a_failed_import_leaves_a_repository_that_is_named_and_can_be_deleted() {
     let inst = instance_or_skip!();
@@ -2052,6 +2053,8 @@ fn a_failed_import_leaves_a_repository_that_is_named_and_can_be_deleted() {
     assert!(!run.ok(), "an import of a private repository succeeded:\n{}", run.stdout);
     let said = run.stderr.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(said.contains(&format!("fjo repo delete {dest}")), "{said}");
+    assert!(said.contains("still running"), "{said}");
+    assert!(said.contains("reachable from the server"), "{said}");
     assert!(exists(inst, &dest), "Forgejo deletes it itself now: `migrate::explain` can go");
 
     // Importing again is a conflict, which says the same.
@@ -2060,9 +2063,19 @@ fn a_failed_import_leaves_a_repository_that_is_named_and_can_be_deleted() {
     assert!(!run.ok(), "{}", run.stdout);
     let said = run.stderr.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(said.contains(&format!("fjo repo delete {dest}")), "{said}");
+    assert!(!said.contains("reachable from the server"), "{said}");
 
     inst.fjo(["repo", "delete", &dest, "--yes"]).assert_ok("fjo repo delete of what was left");
     inst.fjo(import).assert_ok("the import, once what was left is deleted");
+
+    // A finished import from the same address is not one to delete.
+    for argv in [&import[..], &["repo", "create", &name, "--mirror-from", &url, "--private"]] {
+        let run = inst.fjo(argv);
+        assert!(!run.ok(), "{}", run.stdout);
+        let said = run.stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(said.contains(&format!("fjo repo view {dest}")), "{said}");
+        assert!(!said.contains("repo delete"), "{said}");
+    }
     let _ = inst.api("DELETE", &format!("repos/{dest}"), None);
 }
 

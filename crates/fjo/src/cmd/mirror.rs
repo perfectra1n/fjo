@@ -623,11 +623,9 @@ mod tests {
     /// (`time: invalid duration ""`).
     #[test]
     fn a_new_mirror_always_sends_an_interval() {
-        for (given, sent) in [
-            (&[][..], "8h0m0s"),
-            (&["--interval", "30m"], "0h30m0s"),
-            (&["--interval", "0"], "0s"),
-        ] {
+        for (given, sent) in
+            [(&[][..], "8h0m0s"), (&["--interval", "30m"], "0h30m0s"), (&["--interval", "0"], "0s")]
+        {
             let fake = adding();
             let argv = [&["mirror", "add", "https://h.test/o/r"], given].concat();
             t::run_said(&argv, &fake, t::checkout).result.unwrap();

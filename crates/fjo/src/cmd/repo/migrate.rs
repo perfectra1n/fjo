@@ -17,11 +17,12 @@
 //!
 //! # The answer comes when the import has ended
 //!
-//! Forgejo imports while the request waits, for as long as that takes, and deletes the new
-//! repository again when it fails. So a request whose answer was lost says how to find out
-//! ([`explain`]): the import may be running still.
+//! Forgejo imports while the request waits, for as long as that takes, and goes on when the
+//! request is lost. It makes the new repository first and leaves it there when the import fails.
+//! So a failure says how to find out what became of it ([`explain`]).
 
 use clap::Args as ClapArgs;
+use forgejo_core::error::NotFound;
 use forgejo_core::types::RepoSlug;
 use forgejo_core::{Error, ErrorKind, Result};
 use forgejo_model::{MigrateRepoOptions, MigrateRepoOptionsService, Repository};
@@ -381,9 +382,11 @@ pub(crate) async fn post(
     body: &MigrateRepoOptions,
 ) -> Result<Repository> {
     let target = Target { owner: body.repo_owner.clone(), name: body.repo_name.clone() };
+    // Asked first, because afterwards nothing tells what this import left from what was there.
+    let before = Before::of(api, &target).await;
     match api.repo().migrate(body).await {
         Ok(repo) => Ok(repo),
-        Err(e) => Err(explain(api, e, &target, &body.clone_addr).await),
+        Err(e) => Err(explain(api, e, &target, &body.clone_addr, before).await),
     }
 }
 
@@ -415,13 +418,23 @@ fn lfs_endpoint(s: &str) -> std::result::Result<CloneUrl, crate::args::Refusal> 
 /// look for what was left. Any failure that may have come after the request arrived (the
 /// connection lost, a proxy that would wait no longer) says nothing of an import that goes on
 /// without it. Decided by the error's kind, never its wording.
-async fn explain(api: &forgejo_client::Api, e: Error, target: &Target, from: &str) -> Error {
+///
+/// What is found there is the import's own (`before` is [`Before::Absent`]), or one an earlier
+/// request started, which may have finished or be running: the repository's origin proves the
+/// address and no more. Deleting it is named only for one that holds nothing yet.
+async fn explain(
+    api: &forgejo_client::Api,
+    e: Error,
+    target: &Target,
+    from: &str,
+    before: Before,
+) -> Error {
     if forgejo_core::dry_run::withheld(&e) {
         return e;
     }
     let own = matches!(e.kind(), ErrorKind::ServerError { status: 500, .. });
-    let refused = matches!(e.kind(), ErrorKind::Validation { .. } | ErrorKind::Conflict { .. });
-    if !own && !refused {
+    let taken = matches!(e.kind(), ErrorKind::Conflict { .. });
+    if !own && !taken && !matches!(e.kind(), ErrorKind::Validation { .. }) {
         if !e.may_have_arrived() {
             return e;
         }
@@ -431,9 +444,14 @@ async fn explain(api: &forgejo_client::Api, e: Error, target: &Target, from: &st
              done: look with `{view}` before importing again, which fails while {target} is there"
         ));
     }
-    let left = left_behind(api, target, from).await;
+    // A refusal that comes before anything is made says nothing of a repository already there.
+    let there = match before {
+        Before::Absent => imported_from(api, target, from).await,
+        Before::Unknown if taken => imported_from(api, target, from).await,
+        Before::Unknown => None,
+    };
     let mut said = Vec::new();
-    if left.is_some() || own {
+    if own || (there.is_some() && !taken) {
         said.push(
             "Forgejo clones the address itself, so it must be reachable from the server".into(),
         );
@@ -442,33 +460,83 @@ async fn explain(api: &forgejo_client::Api, e: Error, target: &Target, from: &st
         from.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme))
     });
     // Refused before the repository is made.
-    if own && left.is_none() && plain_text {
+    if own && there.is_none() && plain_text {
         said.push(
             "An instance may refuse http:// and git:// addresses ([migrations] \
              ALLOW_UNENCRYPTED): use https:// where the source has it"
                 .into(),
         );
     }
-    if let Some(slug) = left {
+    if let Some((slug, repo)) = there {
         let view = support::command("repo view").operand(&slug.to_string());
-        let delete = support::command("repo delete").operand(&slug.to_string());
-        said.push(format!(
-            "{slug} is there, made by an import from this address, and it keeps the name: look \
-             with `{view}`, and delete it with `{delete}` before importing again"
-        ));
+        said.push(match (taken, repo.empty) {
+            (true, false) => format!(
+                "An import from this address is there as {slug}, and may be complete or still \
+                 running: look at it with `{view}`"
+            ),
+            (false, false) => format!(
+                "The import left {slug} there, and what it copied may be incomplete: look at it \
+                 with `{view}`"
+            ),
+            (_, true) => {
+                let delete = support::command("repo delete").operand(&slug.to_string());
+                format!(
+                    "An import from this address is there as {slug}, with nothing in it: it \
+                     failed, or is still running. Look again later with `{view}`. Once it is \
+                     known to have failed, `{delete}` frees the name; deleting does not stop an \
+                     import that is still running"
+                )
+            }
+        });
     }
     if said.is_empty() { e } else { e.with_hint(said.join(". ")) }
 }
 
-/// The repository an import from `from` made at `target`, when there is one: a repository of
-/// another origin is not this import's. Nothing is said when it cannot be read.
-async fn left_behind(api: &forgejo_client::Api, target: &Target, from: &str) -> Option<RepoSlug> {
+/// What was at an import's target before it was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Before {
+    /// The server said that nothing is there, or nothing you can see.
+    Absent,
+    /// Something was there, or it could not be asked.
+    Unknown,
+}
+
+impl Before {
+    async fn of(api: &forgejo_client::Api, target: &Target) -> Self {
+        let Some(slug) = slug_of(api, target).await else { return Self::Unknown };
+        match api.repo().get(&slug.owner, &slug.name).await {
+            Err(e)
+                if matches!(
+                    e.not_found(),
+                    Some(NotFound::Object | NotFound::Unprobed | NotFound::Repository)
+                ) =>
+            {
+                Self::Absent
+            }
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// `target` with its owner, who is you when none was named. `None` when that cannot be asked.
+async fn slug_of(api: &forgejo_client::Api, target: &Target) -> Option<RepoSlug> {
     let owner = match &target.owner {
         Some(owner) => owner.clone(),
         None => crate::args::user::me(api).await.ok()?,
     };
-    let repo = api.repo().get(&owner, &target.name).await.ok()?;
-    (repo.original_url == from).then(|| RepoSlug::new(owner, target.name.clone()))
+    Some(RepoSlug::new(owner, target.name.clone()))
+}
+
+/// The repository at `target` when an import from `from` made it: one of another origin is not
+/// this address's. Nothing is said when it cannot be read.
+async fn imported_from(
+    api: &forgejo_client::Api,
+    target: &Target,
+    from: &str,
+) -> Option<(RepoSlug, Repository)> {
+    let slug = slug_of(api, target).await?;
+    let repo = api.repo().get(&slug.owner, &slug.name).await.ok()?;
+    (repo.original_url == from).then_some((slug, repo))
 }
 
 /// Import `args.url`.
@@ -734,18 +802,36 @@ mod tests {
         assert!(body.get("auth_username").is_none());
     }
 
+    /// A repository of origin `origin`, with or without anything in it.
+    fn from(origin: &str, empty: bool) -> Option<serde_json::Value> {
+        let repo = serde_json::json!({
+            "id": 4, "full_name": "o/b", "original_url": origin, "empty": empty,
+        });
+        Some(repo)
+    }
+
     /// The error of an import of `address` the server answered with `reply`, as it is printed,
-    /// with a repository of origin `left` at its name.
-    fn failed_with(address: &str, reply: Canned, left: Option<&str>) -> String {
-        let fake = t::on(t::transport(), "POST", "/api/v1/repos/migrate", reply);
-        let there = match left {
-            Some(origin) => {
-                let repo = serde_json::json!({"id": 4, "full_name": "o/b", "original_url": origin});
-                Canned::json(200, repo.to_string())
+    /// with `before` and then `after` at its name.
+    fn failed_with(
+        address: &str,
+        reply: Canned,
+        before: Option<serde_json::Value>,
+        after: Option<serde_json::Value>,
+    ) -> String {
+        let posted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&posted);
+        let fake = t::on_fn(t::transport(), "POST", "/api/v1/repos/migrate", move |_| {
+            posted.store(true, std::sync::atomic::Ordering::SeqCst);
+            reply.clone()
+        });
+        let fake = t::on_fn(fake, "GET", "/api/v1/repos/o/b", move |_| {
+            let there =
+                if seen.load(std::sync::atomic::Ordering::SeqCst) { &after } else { &before };
+            match there {
+                Some(repo) => Canned::json(200, repo.to_string()),
+                None => Canned::json(404, r#"{"message":"not found"}"#),
             }
-            None => Canned::json(404, r#"{"message":"not found"}"#),
-        };
-        let fake = t::on(fake, "GET", "/api/v1/repos/o/b", there);
+        });
         let argv = ["repo", "migrate", address, "o/b", "--private"];
         let (result, _) = t::run_captured(&argv, Arc::new(fake), t::checkout);
         let e = result.expect_err("refused");
@@ -755,7 +841,7 @@ mod tests {
     }
 
     fn failed(address: &str, reply: Canned) -> String {
-        failed_with(address, reply, None)
+        failed_with(address, reply, None, None)
     }
 
     /// The explanation follows the error's kind: a server failure, a lost answer, or a refusal
@@ -786,23 +872,71 @@ mod tests {
         }
     }
 
+    const VIEW: &str = "`fjo repo view o/b --host forge.test`";
+    const DELETE: &str = "`fjo repo delete o/b --host forge.test`";
+
+    fn answer(status: u16) -> Canned {
+        Canned::json(status, r#"{"message":"Migration failed: Clone: exit status 128"}"#)
+    }
+
     /// Bug this prevents: the repository Forgejo leaves behind when a clone fails not mentioned,
-    /// so that the corrected import is refused with 409; or one that is not this import's offered
-    /// for deletion.
+    /// so that the corrected import is refused with 409.
     #[test]
-    fn what_a_failed_import_left_is_named_with_the_command_that_deletes_it() {
-        for status in [422, 500, 409] {
-            let reply = || {
-                Canned::json(status, r#"{"message":"Migration failed: Clone: exit status 128"}"#)
-            };
-            let left = failed_with("http://h/a/b", reply(), Some("http://h/a/b"));
-            assert!(left.contains("`fjo repo delete o/b --host forge.test`"), "{status}: {left}");
+    fn what_a_failed_import_left_is_named() {
+        let here = "http://h/a/b";
+        for status in [422, 500] {
+            let left = failed_with(here, answer(status), None, from(here, true));
+            assert!(left.contains(VIEW) && left.contains(DELETE), "{status}: {left}");
+            assert!(left.contains("still running"), "deleting it is not safe yet: {left}");
+            assert!(left.contains("reachable from the server"), "{status}: {left}");
             assert!(!left.contains("ALLOW_UNENCRYPTED"), "it was cloned from: {left}");
+            // The git data arrived and a later step failed.
+            let half = failed_with(here, answer(status), None, from(here, false));
+            assert!(half.contains(VIEW) && half.contains("incomplete"), "{status}: {half}");
+            assert!(!half.contains("repo delete"), "{status}: {half}");
             for origin in ["", "https://elsewhere.test/a/b"] {
-                let other = failed_with("http://h/a/b", reply(), Some(origin));
+                let other = failed_with(here, answer(status), None, from(origin, true));
                 assert!(!other.contains("repo delete"), "{status} {origin}: {other}");
             }
         }
+    }
+
+    /// Bug this prevents: a finished import offered for deletion because it came from the same
+    /// address. The answer to the first request can be lost while the import goes on, and the
+    /// next one is then refused with 409.
+    #[test]
+    fn a_repository_that_was_there_already_is_not_offered_for_deletion() {
+        let here = "https://h/a/b";
+        let whole = || from(here, false);
+        let taken = failed_with(here, answer(409), whole(), whole());
+        assert!(taken.contains(VIEW), "{taken}");
+        assert!(taken.contains("may be complete or still running"), "{taken}");
+        assert!(!taken.contains("repo delete"), "{taken}");
+        assert!(!taken.contains("reachable from the server"), "it was not asked: {taken}");
+
+        let empty = failed_with(here, answer(409), from(here, true), from(here, true));
+        assert!(empty.contains(VIEW) && empty.contains(DELETE), "{empty}");
+        assert!(empty.contains("or is still running"), "{empty}");
+        assert!(!empty.contains("reachable from the server"), "{empty}");
+
+        // A limit or a name is refused before anything is made, whatever is there.
+        for (status, empty) in [(422, false), (422, true), (500, true)] {
+            let there = || from(here, empty);
+            let said = failed_with(here, answer(status), there(), there());
+            assert!(!said.contains("repo delete") && !said.contains("repo view"), "{said}");
+        }
+    }
+
+    /// `repo create --mirror-from` is the same import, with the same answer when it fails.
+    #[test]
+    fn a_mirror_that_was_there_already_is_not_offered_for_deletion() {
+        let repo = from("https://h/a/b", false).unwrap().to_string();
+        let fake = t::on(t::transport(), "POST", "/api/v1/repos/migrate", answer(409));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/b", Canned::json(200, repo));
+        let argv = ["repo", "create", "o/b", "--private", "--mirror-from", "https://h/a/b"];
+        let e = t::run_captured(&argv, Arc::new(fake), t::checkout).0.expect_err("refused");
+        let said = e.ctx.hint.unwrap_or_default();
+        assert!(said.contains(VIEW) && !said.contains("repo delete"), "{said}");
     }
 
     /// Bug this prevents: the password of `--auth-user` printed with Forgejo's refusal of an
