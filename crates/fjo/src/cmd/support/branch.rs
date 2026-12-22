@@ -19,8 +19,9 @@ pub enum Deleted {
 /// branch is asked for, and the deletion is repeated only while it is there.
 pub async fn delete_branch(api: &Api, slug: &RepoSlug, branch: &str) -> Result<Deleted> {
     let (owner, name) = (&slug.owner, &slug.name);
-    let once = Api::new(api.client().without_retries());
+    let once = Api::new(api.client().repeating_only_refused());
     let mut deleted = once.repo().delete_branch(owner, name, branch).await;
+    // A 429 was waited out already, as often as it may be.
     let mut left = api.client().retries();
     loop {
         match deleted {
@@ -35,7 +36,7 @@ pub async fn delete_branch(api: &Api, slug: &RepoSlug, branch: &str) -> Result<D
                     return Err(e);
                 }
             }
-            Err(e) if left && e.kind().is_transient() => {}
+            Err(e) if left && e.never_sent() => {}
             Err(e) => return Err(e),
         }
         left = false;
@@ -46,6 +47,7 @@ pub async fn delete_branch(api: &Api, slug: &RepoSlug, branch: &str) -> Result<D
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use forgejo_core::http::transport::Canned;
@@ -54,12 +56,17 @@ mod tests {
     use super::*;
     use crate::cmd::support::testing;
 
+    const PATH: &str = "/api/v1/repos/o/r/branches/fix%2Fa";
+
     /// What `delete_branch` makes of `answer`, with a client that repeats what failed, and how
     /// often the deletion was sent.
     async fn deleting(answer: Canned, there: Canned) -> (Result<Deleted>, usize) {
-        let path = "/api/v1/repos/o/r/branches/fix%2Fa";
-        let fake = testing::on(FakeTransport::new(), "DELETE", path, answer);
-        let fake = Arc::new(testing::on(fake, "GET", path, there));
+        let fake = testing::on(FakeTransport::new(), "DELETE", PATH, answer);
+        delete_with(testing::on(fake, "GET", PATH, there)).await
+    }
+
+    async fn delete_with(fake: FakeTransport) -> (Result<Deleted>, usize) {
+        let fake = Arc::new(fake);
         let client = Client::builder(testing::BASE, Auth::token("t"))
             .transport(fake.clone())
             .retry(RetryPolicy { base: Duration::from_millis(1), ..RetryPolicy::default() })
@@ -94,6 +101,20 @@ mod tests {
         failed.unwrap_err();
         let (gone, _) = deleting(Canned::json(404, "{}"), page()).await;
         assert_eq!(gone.unwrap(), Deleted::Before);
+    }
+
+    /// Bug this prevents: a rate limit, which refuses before anything is done, ending the command.
+    #[tokio::test]
+    async fn a_deletion_is_sent_again_after_a_rate_limit() {
+        let sent = AtomicUsize::new(0);
+        let fake = testing::on_fn(FakeTransport::new(), "DELETE", PATH, move |_| {
+            match sent.fetch_add(1, Ordering::Relaxed) {
+                0 => Canned::json(429, "{}").with_header("retry-after", "0"),
+                _ => testing::empty(),
+            }
+        });
+        let (gone, sent) = delete_with(fake).await;
+        assert_eq!((gone.unwrap(), sent), (Deleted::Now, 2));
     }
 
     /// A refusal is the answer: nothing is asked for and nothing is sent again.

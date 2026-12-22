@@ -36,15 +36,15 @@ $ fjo milestone list -R o/empty --json title
 []
 -> ok
 
-$ fjo milestone create 1.0
+$ fjo milestone create 3.0
 Created milestone "1.0" (closed, due 2026-12-31)
 -> ok
 
-$ fjo milestone create 1.0 --json id,title
+$ fjo milestone create 3.0 --json id,title
 {"id":7,"title":"1.0"}
 -> ok
 
-$ fjo milestone create 1.0 --jq .due_on
+$ fjo milestone create 3.0 --jq .due_on
 2026-12-31T00:00:00Z
 -> ok
 
@@ -146,4 +146,57 @@ $ fjo milestone issues 2.0
 
 $ fjo milestone issues 2.0 --json number
 []
+-> ok
+
+$ fjo milestone create 1.0 -s closed --update-existing
+Updated milestone "1.0" (closed, due 2026-12-31)
+-> ok
+
+$ fjo milestone issues 1.0 --kind all
+#42	issue	open	It broke	bug	—
+-> ok
+
+$ fjo milestone view 1.0
+Title	1.0
+State	open
+Due	2026-12-31
+Open	2
+Closed	3
+Progress	60%
+Description	first stable release
+URL	https://forge.test/o/r/milestone/7
+-> ok
+
+$ fjo milestone view 1.0 --json title,open_issues
+{"title":"1.0","open_issues":2}
+-> ok
+
+$ fjo milestone view 2.0
+Title	2.0
+State	open
+Due	—
+Open	0
+Closed	0
+Progress	—
+Description	—
+URL	https://forge.test/o/r/milestone/8
+-> ok
+
+$ fjo milestone view 2.0 -w
+https://forge.test/o/r/milestone/8
+-> ok
+
+$ fjo milestone issue add 1.0 1 2 3
+#1 (t1) is already in milestone "1.0"
+Added #2 (t2) to milestone "1.0"
+Added #3 (t3) to milestone "1.0"
+-> ok
+
+$ fjo milestone issue add 1.0 1 2 --json number
+[{"number":1},{"number":2}]
+-> ok
+
+$ fjo milestone issue remove 1.0 1 2
+Removed #1 (t1) from milestone "1.0"
+#2 (t2) is not in milestone "1.0"
 -> ok

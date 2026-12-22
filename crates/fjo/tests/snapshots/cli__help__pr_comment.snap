@@ -2,7 +2,17 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Comment on a pull request
+Add a comment to a pull request, or edit or delete one that is there.
+
+Use -b for text, -F for a file (- for stdin), or -e to open an editor. A comment
+to edit or delete is named by its id, as `fjo pr view --comments` prints it, or
+is your last one. --attachment adds files to the comment that is written.
+Comments on lines of the diff are `fjo pr threads` and `fjo pr reply`.
+
+  fjo pr comment -b 'rebased onto main'
+  fjo pr comment 42 -F notes.md
+  fjo pr comment 42 --edit-last -e
+  fjo pr comment 42 --delete 1234
 
 Usage: fjo pr comment [OPTIONS] [PR]
 
@@ -12,13 +22,32 @@ Arguments:
 
 Options:
   -b, --body <TEXT>
-          Body text
+          Comment body
 
   -F, --body-file <FILE>
-          Read the body from a file; `-` reads stdin
+          Read the comment from a file; '-' reads stdin
 
   -e, --editor
           Open the editor; the whole buffer is the body
+
+      --edit <COMMENT-ID>
+          Edit this comment instead of adding one. This is a comment id, not an issue number, as
+          `view --comments` prints it
+
+      --edit-last
+          Edit your last comment on it
+
+      --delete <COMMENT-ID>
+          Delete this comment: a comment id, as --edit takes
+
+      --delete-last
+          Delete your last comment on it
+
+      --attachment <FILE>
+          Attach this file. Repeatable
+
+      --yes
+          Skip the confirmation
 
   -h, --help
           Print help (see a summary with '-h')

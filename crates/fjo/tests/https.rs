@@ -10,6 +10,9 @@ use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::{ServerConfig, ServerConnection, StreamOwned, crypto};
 
+mod common;
+use common::kept_in;
+
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../forgejo-core/tests/fixtures/tls").join(name)
 }
@@ -97,7 +100,11 @@ fn save(dir: &Path, hosts: &str) {
 /// CA is one the system trusts.
 fn fjo(dir: &Path, args: &[&str], stdin: &str) -> (i32, String, String) {
     let mut c = fjo_testenv::command(env!("CARGO_BIN_EXE_fjo"));
-    c.env_clear().env("HOME", dir).env("FJO_CONFIG_DIR", dir).env("FJO_CREDENTIAL_STORE", "file");
+    c.env_clear()
+        .env("HOME", dir)
+        .env("FJO_CONFIG_DIR", dir)
+        .envs(kept_in(dir))
+        .env("FJO_CREDENTIAL_STORE", "file");
     c.env("PATH", std::env::var_os("PATH").unwrap_or_default());
     c.env("SSL_CERT_FILE", fixture("ca.pem")).current_dir(dir).args(args);
     c.stdin(std::process::Stdio::piped());

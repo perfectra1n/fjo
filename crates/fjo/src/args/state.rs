@@ -35,6 +35,44 @@ impl fmt::Display for StateFilter {
     }
 }
 
+/// Which of the issue routes' two kinds a list shows: `issues` (the default everywhere),
+/// `pulls`, or `all`. `GET /issues` answers with pull requests too unless told otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum IssueKind {
+    #[default]
+    Issues,
+    Pulls,
+    All,
+}
+
+impl IssueKind {
+    /// The `type` query value, or `None` for both kinds (the parameter left out).
+    pub fn as_query(self) -> Option<&'static str> {
+        match self {
+            Self::Issues => Some("issues"),
+            Self::Pulls => Some("pulls"),
+            Self::All => None,
+        }
+    }
+
+    /// Whether the list may hold pull requests.
+    pub fn includes_pulls(self) -> bool {
+        match self {
+            Self::Issues => false,
+            Self::Pulls | Self::All => true,
+        }
+    }
+
+    /// What one row of the list is called, singular and plural.
+    pub fn noun(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Issues => ("issue", "issues"),
+            Self::Pulls => ("pull request", "pull requests"),
+            Self::All => ("issue or pull request", "issues and pull requests"),
+        }
+    }
+}
+
 /// The state an issue, pull request or milestone can be set to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]

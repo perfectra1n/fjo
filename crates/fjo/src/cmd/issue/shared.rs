@@ -53,9 +53,7 @@ use forgejo_client::Api;
 use forgejo_core::config::HostKey;
 use forgejo_core::error::{Error, ErrorKind, NotFound, Resource, Result};
 use forgejo_core::http::Request;
-use forgejo_core::types::ids::{
-    AttachmentId, CommentId, IssueIndex, LabelId, MilestoneId, ReleaseId,
-};
+use forgejo_core::types::ids::{AttachmentId, CommentId, IssueIndex, MilestoneId, ReleaseId};
 use forgejo_core::types::{RepoSlug, Timestamp};
 use forgejo_model::{Comment, Issue, Label, Milestone, Release};
 use futures::TryStreamExt;
@@ -164,6 +162,11 @@ impl Cx {
         }
     }
 
+    /// Where the steps after a write are taken.
+    pub fn at(&self) -> Result<super::meta::At<'_>> {
+        Ok(super::meta::At { api: &self.api, slug: self.repo()?, term: &self.term })
+    }
+
     pub fn trace(&self, message: &str) {
         if self.debug {
             support::warn(&format!("debug: {message}"));
@@ -188,10 +191,8 @@ pub struct IssuePatch {
     pub assignees: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub milestone: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub due_date: Option<Timestamp>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub unset_due_date: Option<bool>,
+    #[serde(flatten)]
+    pub due: Option<super::meta::Due>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r#ref: Option<String>,
 }
@@ -284,88 +285,6 @@ pub async fn patch_issue(cx: &Cx, index: IssueIndex, patch: &IssuePatch) -> Resu
         index
     );
     cx.api.client().json(Request::patch(path).json_body(patch)?).await
-}
-
-/// `POST /repos/{owner}/{repo}/issues/{index}/labels` with label **ids**.
-///
-/// The generated `IssueLabelsOption` carries names only, and a name lets the server choose
-/// between a repository label and an organization label of that name; an id is the label meant.
-pub async fn add_labels(cx: &Cx, index: IssueIndex, ids: &[LabelId]) -> Result<Vec<Label>> {
-    let path = format!(
-        "/repos/{}/{}/issues/{}/labels",
-        forgejo_core::http::encode::seg(cx.owner()?)?,
-        forgejo_core::http::encode::seg(cx.name()?)?,
-        index
-    );
-    let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
-    let body = serde_json::json!({ "labels": ids });
-    cx.api.client().json(Request::post(path).json_body(&body)?).await
-}
-
-/// Take `label` off the issue or pull request that carries `attached`.
-///
-/// Forgejo's `DELETE …/labels/{identifier}` reads the identifier as a repository label's name,
-/// then an organization label's name, and only then as a repository label's id. So the name is
-/// what is sent: the id of `bug` may be the name of another label. The id is for a repository's
-/// label whose name another attached one shares, which the name does not tell apart, and only
-/// while no attached label is named that number.
-///
-/// The name of a label may also be another one's that is not attached, which only the issue shows
-/// afterwards: see [`detach_label_by_id`]. `.` and `..` can be no part of a path, so a label
-/// called that goes there directly.
-pub async fn detach_label(
-    cx: &Cx,
-    index: IssueIndex,
-    label: &Label,
-    attached: &[Label],
-) -> Result<()> {
-    if forgejo_core::http::encode::seg(&label.name).is_err()
-        && detach_label_by_id(cx, index, label).await?
-    {
-        return Ok(());
-    }
-    let id = label.id.to_string();
-    let shared = attached
-        .iter()
-        .any(|l| l.id != label.id && forgejo_core::types::same_name_ci(&l.name, &label.name));
-    let by_id = shared
-        && !is_an_organizations(label)
-        && !attached.iter().any(|l| forgejo_core::types::same_name_ci(&l.name, &id));
-    let identifier = if by_id { id } else { label.name.clone() };
-    let body = forgejo_model::DeleteLabelsOption::default();
-    cx.api.issue().remove_label(cx.owner()?, cx.name()?, index.get(), &identifier, &body).await
-}
-
-/// Take `label` off by its id, or answer `false`, having sent nothing, when Forgejo would not read
-/// it as one: it looks an organization's label up by name alone, and takes a number for the name
-/// of any label called that before it takes it for an id.
-pub async fn detach_label_by_id(cx: &Cx, index: IssueIndex, label: &Label) -> Result<bool> {
-    let id = label.id.to_string();
-    if is_an_organizations(label)
-        || !support::resolve::no_label_is_named(&cx.api, cx.repo()?, &id).await?
-    {
-        return Ok(false);
-    }
-    let body = forgejo_model::DeleteLabelsOption::default();
-    cx.api.issue().remove_label(cx.owner()?, cx.name()?, index.get(), &id, &body).await?;
-    Ok(true)
-}
-
-/// Whether a label is an organization's rather than the repository's, by the route it is at.
-fn is_an_organizations(label: &Label) -> bool {
-    label.url.contains("/api/v1/orgs/")
-}
-
-/// A label [`detach_label`] was asked to take off and the issue still carries: Forgejo took the
-/// identifier for another label, and answers a removal of one that is not attached with success.
-pub fn still_attached(cx: &Cx, index: IssueIndex, label: &Label) -> Error {
-    support::usage(format!(
-        "label {:?} is still attached to #{index}: another label of {} has that name or number, \
-         and Forgejo resolves a removal to it. Rename one of the two, or remove the label in a \
-         browser",
-        label.name,
-        cx.repo().map_or_else(|_| "this repository".to_owned(), ToString::to_string),
-    ))
 }
 
 pub async fn patch_milestone(

@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex};
 
 use assert_cmd::Command;
 
+mod common;
+use common::kept_in;
+
 /// The environment's token, which no server but the expected one may see.
 const TOKEN: &str = "env-token";
 
@@ -283,7 +286,7 @@ impl World {
                 c.env_remove(&var);
             }
         }
-        c.env("FJO_CONFIG_DIR", config.path());
+        c.env("FJO_CONFIG_DIR", config.path()).envs(kept_in(config.path()));
         match whose {
             Whose::Users => c.env("FORGEJO_TOKEN", TOKEN).env("GITHUB_TOKEN", "the-runners"),
             Whose::TheJobs => c.env("FORGEJO_TOKEN", TOKEN).env("GITHUB_TOKEN", TOKEN),

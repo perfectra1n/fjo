@@ -15,6 +15,9 @@ use std::process::{Command as StdCommand, Stdio};
 use assert_cmd::Command;
 use predicates::str::contains;
 
+mod common;
+use common::kept_in;
+
 /// A configuration directory with nothing in it, plus every environment variable that could
 /// otherwise leak the developer's real setup into the test.
 ///
@@ -26,6 +29,7 @@ fn cmd(dir: &std::path::Path) -> Command {
     // Never the checkout the tests are run from: a command could act on it and its remotes.
     c.current_dir(dir);
     c.env("FJO_CONFIG_DIR", dir)
+        .envs(kept_in(dir))
         .env("FJO_CREDENTIAL_STORE", "env")
         .env_remove("FJO_HOST")
         .env_remove("FORGEJO_HOST")
@@ -677,17 +681,28 @@ const TYPED_LEAVES: &[&[&str]] = &[
     &["ci"],
     &["deploy-key", "delete"],
     &["git-hook", "disable"],
+    &["issue", "attachment"],
+    &["issue", "attachment", "delete"],
+    &["issue", "attachment", "download"],
+    &["issue", "attachment", "edit"],
+    &["issue", "attachment", "upload"],
+    &["issue", "close"],
+    &["issue", "comment"],
     &["issue", "create"],
     &["issue", "delete"],
     &["issue", "edit"],
     &["issue", "list"],
+    &["issue", "lock"],
+    &["issue", "timeline"],
     &["label", "clone"],
     &["label", "delete"],
     &["milestone", "create"],
     &["milestone", "delete"],
     &["milestone", "edit"],
+    &["milestone", "issue", "add"],
     &["milestone", "issues"],
     &["milestone", "list"],
+    &["milestone", "view"],
     &["mirror", "delete"],
     &["notification", "list"],
     &["org", "create"],
@@ -698,6 +713,7 @@ const TYPED_LEAVES: &[&[&str]] = &[
     &["package", "files"],
     &["package", "list"],
     &["package", "view"],
+    &["pr", "attachment", "upload"],
     &["pr", "checkout"],
     &["pr", "checks"],
     &["pr", "close"],
@@ -707,6 +723,7 @@ const TYPED_LEAVES: &[&[&str]] = &[
     &["pr", "edit"],
     &["pr", "files"],
     &["pr", "list"],
+    &["pr", "lock"],
     &["pr", "merge"],
     &["pr", "ready"],
     &["pr", "reopen"],
@@ -715,6 +732,7 @@ const TYPED_LEAVES: &[&[&str]] = &[
     &["pr", "review"],
     &["pr", "status"],
     &["pr", "threads"],
+    &["pr", "timeline"],
     &["pr", "unresolve"],
     &["pr", "view"],
     &["project", "card", "add"],

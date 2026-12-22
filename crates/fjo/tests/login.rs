@@ -14,6 +14,9 @@ use assert_cmd::Command;
 use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
 
+mod common;
+use common::kept_in;
+
 /// One request as it arrived.
 #[derive(Debug, Clone, Default)]
 struct Asked {
@@ -141,6 +144,7 @@ fn cmd_std(dir: &Path) -> std::process::Command {
     let mut c = fjo_testenv::command(assert_cmd::cargo::cargo_bin!("fjo"));
     c.current_dir(dir)
         .env("FJO_CONFIG_DIR", dir)
+        .envs(kept_in(dir))
         .env("HOME", dir)
         .env("FJO_CREDENTIAL_STORE", "file")
         .env("FJO_PROMPT_DISABLED", "1")

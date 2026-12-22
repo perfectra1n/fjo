@@ -1,0 +1,129 @@
+---
+source: crates/fjo/tests/cli.rs
+expression: help
+---
+Add a comment to an issue, or edit or delete one that is there.
+
+Use -b for text, -F for a file (- for stdin), or -e to open an editor. A comment
+to edit or delete is named by its id, as `fjo issue view --comments` prints it,
+or is your last one. --attachment adds files to the comment that is written.
+
+  fjo issue comment 42 -b 'fixed on main'
+  fjo issue comment 42 -b 'it looks like this' --attachment shot.png
+  fjo issue comment 42 --edit-last -e
+  fjo issue comment 42 --delete 1234
+
+Usage: fjo issue comment [OPTIONS] <NUMBER>
+
+Arguments:
+  <NUMBER>
+          Issue number, as you would write it: 42 or '#42'
+
+Options:
+  -b, --body <TEXT>
+          Comment body
+
+  -F, --body-file <FILE>
+          Read the comment from a file; '-' reads stdin
+
+  -e, --editor
+          Open the editor; the whole buffer is the body
+
+      --edit <COMMENT-ID>
+          Edit this comment instead of adding one. This is a comment id, not an issue number, as
+          `view --comments` prints it
+
+      --edit-last
+          Edit your last comment on it
+
+      --delete <COMMENT-ID>
+          Delete this comment: a comment id, as --edit takes
+
+      --delete-last
+          Delete your last comment on it
+
+      --attachment <FILE>
+          Attach this file. Repeatable
+
+      --yes
+          Skip the confirmation
+
+  -w, --web
+          Open the issue in a browser to comment there
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Global options:
+      --host <HOST>
+          Forgejo server to use [env: FJO_HOST, FORGEJO_HOST]
+
+      --login <USER>
+          Account to use on the selected host [env: FJO_USER, FORGEJO_USER]
+
+  -R, --repo <OWNER/NAME>
+          Repository to act on: owner/name, host/owner/name, or a URL
+
+      --json [<FIELDS>]
+          Comma-separated fields to output as JSON; bare --json lists the fields
+
+  -q, --jq <EXPR>
+          Filter JSON output with a jq expression
+
+  -t, --template <TEMPLATE>
+          Format the JSON output with a Go template
+
+      --color <WHEN>
+          When to colourise output
+          
+          [possible values: auto, always, never]
+
+      --sudo <USER>
+          Act as another user (admin only)
+
+      --otp <CODE>
+          Two-factor code, sent as X-FORGEJO-OTP
+
+      --debug
+          Print context and request details to stderr
+
+      --no-retry
+          Send each request exactly once
+
+      --max-retries <N>
+          Retry a retryable failure at most N times
+
+      --insecure-skip-tls-verify
+          Do not verify the Forgejo instance's TLS certificate, for this command only: its API and
+          web routes, and git's clone, fetch and push of its repositories. A proxy with an https://
+          address is not verified either. Other hosts are still verified, and git follows no
+          redirect unless your git configuration turns redirects on for a more specific URL. Not
+          honoured by the git credential helper (which git runs, not fjo) or by `fjo upgrade`.
+          Prefer trusting the instance's CA with its `ca_file` setting; see `fjo config --help`.
+
+      --paginate
+          Follow pagination to the last page
+
+  -L, --limit <N>
+          Stop after N items in total, across all pages
+
+      --output <FILE>
+          Write the response body to FILE instead of stdout
+
+      --force
+          Allow writing binary output to a terminal
+
+      --dry-run
+          Show the writes the command would make, and make none of them
+
+      --csv [<FIELDS>]
+          Comma-separated fields to output as CSV; bare --csv lists the fields
+
+      --page <N>
+          Show page N of a list, --limit items per page
+
+      --no-input
+          Never prompt or open an editor; fail with what to pass instead
+
+      --cwd <DIR>
+          Run git in DIR: find the checkout there, and resolve checkout paths against it

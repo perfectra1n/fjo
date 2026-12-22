@@ -17,6 +17,21 @@ Options:
       --description <TEXT>
           What the milestone is for
 
+  -F, --description-file <FILE>
+          Read the description from a file; '-' reads stdin
+
+  -e, --editor
+          Write the description in the editor, starting from the one given or the one it has
+
+  -s, --state <STATE>
+          Whether it is open, which is the default, or already closed
+          
+          [possible values: open, closed]
+
+      --update-existing
+          When a milestone with exactly this title exists, change it to what the other flags say
+          instead of refusing
+
   -h, --help
           Print help (see a summary with '-h')
 

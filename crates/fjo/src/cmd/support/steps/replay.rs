@@ -35,12 +35,18 @@ impl Forge {
     fn new(refused: Option<usize>) -> Self {
         let label = |id: i64, name: &str| json!({"id": id, "name": name, "color": "ff0000"});
         let state = json!({
-            "issues": {"5": issue(5, &[label(1, "bug"), label(2, "to do")])},
+            "issues": {"5": issue(5, &[label(1, "bug"), label(2, "to do")]), "6": issue(6, &[]),
+                "7": issue(7, &[]), "8": issue(8, &[])},
+            // `[a, b]`: issue a waits for issue b.
+            "waits": [["5", "8"]],
             "labels": {"o/r": [label(1, "bug"), label(2, "to do"), label(3, "new")],
                        "x/y": [label(1, "bug"), label(2, "a b"), label(3, "c")]},
             "comments": [],
+            // `[on, file]`: the number of an issue, or `comments` for the one comment there is.
+            "files": [["5", {"id": 1, "name": "Cargo.toml"}], ["5", {"id": 2, "name": "b"}]],
             "pull": {"id": 60, "number": 6, "title": "T", "state": "open",
                 "html_url": "https://forge.test/o/r/pulls/6",
+                "milestone": {"id": 4, "title": "1.0"},
                 "head": side("fix/a"), "base": side("main")},
             "branches": ["main", "fix/a"],
             "reviewers": [],
@@ -68,7 +74,11 @@ impl Forge {
     fn answer(&mut self, call: &RecordedCall) -> Canned {
         let web = !call.path.starts_with("/api/");
         if self.refuses() {
-            return if web { Canned::html(400, "<p>no</p>") } else { Canned::json(403, NO) };
+            // Forgejo refuses to delete a branch by a rule that no other command gets round, so
+            // what stops this one is a failure.
+            let branch = call.method.as_str() == "DELETE" && call.path.contains("/branches/");
+            let status = if branch { 500 } else { 403 };
+            return if web { Canned::html(400, "<p>no</p>") } else { Canned::json(status, NO) };
         }
         let method = call.method.to_string();
         let body = call.body_str();
@@ -110,54 +120,26 @@ impl Forge {
             ("GET", ["user"]) => (200, json!({"id": 1, "login": "ann"})),
             ("GET", ["repos", owner, name]) => (200, repo(owner, name)),
 
-            ("GET", ["repos", "o", "r", "issues", n]) => return ok(&s["issues"][*n]),
-            ("PATCH", ["repos", "o", "r", "issues", n]) => {
-                let issue = &mut s["issues"][*n];
-                for (key, value) in sent.as_object()? {
-                    issue[key] = match key.as_str() {
-                        "assignees" => {
-                            value.as_array()?.iter().map(|u| json!({"login": u})).collect()
-                        }
-                        _ => value.clone(),
-                    };
-                }
-                (201, issue.clone())
+            ("GET", ["repos", "o", "r", "issues"]) => {
+                (200, json!([{"id": 10, "number": 1, "created_at": "2026-01-02T03:04:05Z"}]))
             }
-            ("POST", ["repos", "o", "r", "issues", n, "comments"]) => {
-                push(&mut s["comments"], json!([n, sent["body"]]));
-                (201, json!({"id": 1}))
+            ("GET", ["repos", "o", "r", "issues", "comments", "1"]) => {
+                // On the issue that was commented on last.
+                let last = s["comments"].as_array()?.last();
+                let on = last.and_then(|c| c[0].as_str()).unwrap_or("5");
+                let url = format!("https://forge.test/o/r/issues/{on}");
+                (200, json!({"id": 1, "body": "B", "issue_url": url}))
             }
-            ("POST", ["repos", "o", "r", "issues", n, "labels"]) => {
-                let known = s["labels"]["o/r"].as_array()?.clone();
-                for id in sent["labels"].as_array()? {
-                    let label = known.iter().find(|l| l["id"] == *id)?;
-                    push(&mut s["issues"][*n]["labels"], label.clone());
-                }
-                return ok(&s["issues"][*n]["labels"]);
+            ("PATCH", ["repos", "o", "r", "issues", "comments", "1"]) => {
+                push(&mut s["comments"], json!(["5", sent["body"], "edited"]));
+                (200, json!({"id": 1}))
             }
-            // By name, as Forgejo reads it before it takes it for an id.
-            ("DELETE", ["repos", "o", "r", "issues", n, "labels", name]) => {
-                let name = name.replace("%20", " ");
-                return if take(&mut s["issues"][*n]["labels"], |l| l["name"] == *name) {
-                    done
-                } else {
-                    gone
-                };
+            (_, ["repos", "o", "r", "issues", on, rest @ ..]) if rest.contains(&"assets") => {
+                return attachments(&mut s["files"], method, on, rest.last()?, call);
             }
-            ("POST", ["repos", "o", "r", "issues", n, "pin"]) => {
-                if s["issues"][*n]["pin_order"] != 0 {
-                    return Some((400, json!({"message": "already pinned"})));
-                }
-                s["issues"][*n]["pin_order"] = json!(1);
-                return done;
-            }
-            ("DELETE", ["repos", "o", "r", "issues", n, "pin"]) => {
-                s["issues"][*n]["pin_order"] = json!(0);
-                return done;
-            }
-            ("PATCH", ["repos", "o", "r", "issues", n, "pin", at]) => {
-                s["issues"][*n]["pin_order"] = json!(at.parse::<i64>().ok()?);
-                return done;
+
+            (_, ["repos", "o", "r", "issues", rest @ ..]) => {
+                return issues(s, method, rest, sent);
             }
 
             ("GET", ["repos", owner, name, "labels"]) => {
@@ -179,9 +161,15 @@ impl Forge {
                 (200, label.clone())
             }
 
+            ("GET", ["repos", "o", "r", "pulls"]) => {
+                let open = (s["pull"]["state"] == "open").then(|| s["pull"].clone());
+                (200, open.into_iter().collect())
+            }
             ("GET", ["repos", "o", "r", "pulls", "6"]) => return ok(&s["pull"]),
             ("PATCH", ["repos", "o", "r", "pulls", "6"]) => {
-                s["pull"]["state"] = sent["state"].clone();
+                for (key, value) in sent.as_object()? {
+                    s["pull"][key] = value.clone();
+                }
                 (201, s["pull"].clone())
             }
             ("POST", ["repos", "o", "r", "pulls"]) => {
@@ -225,6 +213,9 @@ impl Forge {
                 return if there { Some((200, json!({"name": name}))) } else { gone };
             }
 
+            ("GET", ["repos", "o", "r", "git", "refs", "pull", "6", "head"]) => {
+                (200, json!([{"ref": "refs/pull/6/head", "object": {"sha": SHA}}]))
+            }
             ("GET", ["repos", "o", "r", "git", "refs", "tags"]) => {
                 let tags = s["tags"].as_array()?.iter();
                 let refs =
@@ -441,6 +432,7 @@ fn run(s: &Value, id: i64) -> Value {
 fn repo(owner: &str, name: &str) -> Value {
     let at = format!("https://forge.test/{owner}/{name}");
     let mut repo = json!({"id": 9, "name": name, "full_name": format!("{owner}/{name}"),
+        "created_at": "2026-01-02T03:04:05Z",
         "html_url": at, "clone_url": format!("{at}.git"), "mirror": true,
         "owner": {"login": owner}});
     if owner == "me" {
@@ -448,6 +440,143 @@ fn repo(owner: &str, name: &str) -> Value {
         repo["parent"] = self::repo("o", name);
     }
     repo
+}
+
+/// The files of issue or comment `on`; the last part of the path is one's id.
+fn attachments(
+    files: &mut Value,
+    method: &str,
+    on: &str,
+    id: &str,
+    call: &RecordedCall,
+) -> Option<(u16, Value)> {
+    Some(match method {
+        "GET" => {
+            let there = files.as_array()?.iter().filter(|f| f[0] == *on);
+            (200, there.map(|f| f[1].clone()).collect())
+        }
+        "POST" => {
+            let id = 20 + call.query.len();
+            let file = json!({"id": id, "name": call.query_param("name")?});
+            push(files, json!([on, file]));
+            files.as_array_mut()?.sort_by_key(Value::to_string);
+            (201, file)
+        }
+        _ if take(files, |f| f[0] == *on && is_id(&f[1]["id"], id)) => (204, Value::Null),
+        _ => (404, json!({"message": "not there"})),
+    })
+}
+
+/// The routes below `repos/o/r/issues`.
+fn issues(s: &mut Value, method: &str, parts: &[&str], sent: &Value) -> Option<(u16, Value)> {
+    let ok = |v: &Value| Some((200, v.clone()));
+    let gone = Some((404, json!({"message": "not there"})));
+    let done = Some((204, Value::Null));
+    Some(match (method, parts) {
+        ("GET", [n]) => return ok(&s["issues"][*n]),
+        ("PATCH", [n]) => {
+            let issue = &mut s["issues"][*n];
+            for (key, value) in sent.as_object()? {
+                issue[key] = match key.as_str() {
+                    "assignees" => value.as_array()?.iter().map(|u| json!({"login": u})).collect(),
+                    "milestone" if *value == 0 => Value::Null,
+                    _ => value.clone(),
+                };
+            }
+            let issue = issue.clone();
+            if *n == "6" && sent["milestone"] == 0 {
+                s["pull"]["milestone"] = Value::Null;
+            }
+            (201, issue)
+        }
+        ("POST", []) => {
+            let mut made = issue(9, &[]);
+            made["title"] = sent["title"].clone();
+            s["issues"]["9"] = made.clone();
+            (201, made)
+        }
+        (_, [n, side @ ("dependencies" | "blocks")]) => {
+            return dependencies(s, method, (n, side), sent);
+        }
+        ("POST", [n, "comments"]) => {
+            push(&mut s["comments"], json!([n, sent["body"]]));
+            (201, json!({"id": 1}))
+        }
+        ("POST", [n, "labels"]) => {
+            let known = s["labels"]["o/r"].as_array()?.clone();
+            for id in sent["labels"].as_array()? {
+                let label = known.iter().find(|l| l["id"] == *id)?;
+                push(&mut s["issues"][*n]["labels"], label.clone());
+            }
+            return ok(&s["issues"][*n]["labels"]);
+        }
+        // By name, as Forgejo reads it before it takes it for an id.
+        ("DELETE", [n, "labels", name]) => {
+            let name = name.replace("%20", " ");
+            return if take(&mut s["issues"][*n]["labels"], |l| l["name"] == *name) {
+                done
+            } else {
+                gone
+            };
+        }
+        ("POST", [n, "pin"]) => {
+            if s["issues"][*n]["pin_order"] != 0 {
+                return Some((400, json!({"message": "already pinned"})));
+            }
+            s["issues"][*n]["pin_order"] = json!(1);
+            return done;
+        }
+        ("DELETE", [n, "pin"]) => {
+            s["issues"][*n]["pin_order"] = json!(0);
+            return done;
+        }
+        ("PATCH", [n, "pin", at]) => {
+            s["issues"][*n]["pin_order"] = json!(at.parse::<i64>().ok()?);
+            return done;
+        }
+        ("PUT", [n, "lock"]) => {
+            if s["issues"][*n]["is_locked"] == true {
+                return Some((409, Value::Null));
+            }
+            s["issues"][*n]["is_locked"] = json!(true);
+            return done;
+        }
+        _ => return None,
+    })
+}
+
+/// What issue `n` waits for (`dependencies`) or holds up (`blocks`).
+fn dependencies(
+    s: &mut Value,
+    method: &str,
+    (n, side): (&str, &str),
+    sent: &Value,
+) -> Option<(u16, Value)> {
+    let pair = |a: &str, b: &str| match side {
+        "dependencies" => json!([a, b]),
+        _ => json!([b, a]),
+    };
+    let waits = s["waits"].as_array()?;
+    if method == "GET" {
+        let issues = s["issues"].as_object()?.iter();
+        let there = issues.filter(|(other, _)| waits.contains(&pair(n, other)));
+        return Some((200, there.map(|(_, i)| i.clone()).collect()));
+    }
+    let pair = pair(n, &sent["index"].to_string());
+    let there = waits.contains(&pair);
+    Some(match method {
+        "POST" if there => (500, json!({"message": "issue dependency does already exist"})),
+        "POST" => {
+            push(&mut s["waits"], pair);
+            // One made late is the same dependency.
+            s["waits"].as_array_mut()?.sort_by_key(Value::to_string);
+            (201, s["issues"][n].clone())
+        }
+        _ => {
+            take(&mut s["waits"], |w| *w == pair);
+            (200, s["issues"][n].clone())
+        }
+    })
 }
 
 fn push(list: &mut Value, item: Value) {
@@ -595,6 +724,10 @@ fn printed(e: &Error) -> Option<Vec<String>> {
     }
 }
 
+/// Two files there are where the tests run.
+const FILE: &str = "Cargo.toml";
+const OTHER: &str = "src/lib.rs";
+
 /// A command line, and the checkout it runs in.
 type Case<'a> = (&'a [&'a str], fn() -> FakeGit);
 
@@ -619,6 +752,15 @@ fn the_commands_a_partly_done_report_prints_finish_what_the_command_began() {
     };
     let cases: &[Case] = &[
         (&["issue", "close", "5", "-c", "done"], clone),
+        (&["issue", "lock", "5", "-r", "resolved", "--json", "number"], clone),
+        (
+            &["issue", "create", "--title", "T", "-b", "", "--blocks", "8", "--attachment", FILE],
+            clone,
+        ),
+        (&["issue", "comment", "5", "-b", "x", "--attachment", FILE, "--attachment", OTHER], clone),
+        (&["pr", "comment", "6", "-b", "x", "--attachment", FILE, "--attachment", OTHER], clone),
+        (&["issue", "comment", "5", "--edit", "1", "-b", "x", "--attachment", FILE], clone),
+        (&["issue", "attachment", "upload", "5", FILE, OTHER, "--clobber"], clone),
         (
             &[
                 "issue",
@@ -649,6 +791,46 @@ fn the_commands_a_partly_done_report_prints_finish_what_the_command_began() {
             ],
             clone,
         ),
+        (
+            &[
+                "issue",
+                "create",
+                "--title",
+                "T",
+                "-b",
+                "x",
+                "--blocked-by",
+                "7",
+                "--blocks",
+                "8",
+                "-p",
+                "board",
+            ],
+            clone,
+        ),
+        (
+            &[
+                "issue",
+                "edit",
+                "5",
+                "--add-label",
+                "new",
+                "--remove-label",
+                "bug",
+                "--deadline",
+                "2026-12-31",
+                "--ref",
+                "main",
+                "--remove-blocked-by",
+                "8",
+                "--add-blocks",
+                "8",
+                "--add-blocked-by",
+                "7",
+                "--remove-project",
+            ],
+            clone,
+        ),
         (&["issue", "pin", "5", "--position", "2"], clone),
         (&["issue", "unpin", "5", "--json", "number"], clone),
         (&["pr", "close", "6", "-c", "done", "-d"], clone),
@@ -656,6 +838,48 @@ fn the_commands_a_partly_done_report_prints_finish_what_the_command_began() {
             &[
                 "pr", "create", "-B", "main", "-H", "fix/a", "--title", "T", "-b", "", "-r", "@me",
                 "-r", "bob",
+            ],
+            clone,
+        ),
+        (
+            &[
+                "pr",
+                "create",
+                "-B",
+                "main",
+                "-H",
+                "fix/a",
+                "--title",
+                "T",
+                "-b",
+                "",
+                "-r",
+                "bob",
+                "--blocked-by",
+                "7",
+                "--blocks",
+                "8",
+                "--project",
+                "Board",
+            ],
+            clone,
+        ),
+        (&["pr", "edit", "6", "--add-label", "new", "--title", "N", "--add-blocks", "8"], clone),
+        (
+            &[
+                "pr",
+                "edit",
+                "6",
+                "-m",
+                "",
+                "--deadline",
+                "2026-12-31",
+                "--add-blocked-by",
+                "7",
+                "--add-blocks",
+                "8",
+                "-p",
+                "Board",
             ],
             clone,
         ),

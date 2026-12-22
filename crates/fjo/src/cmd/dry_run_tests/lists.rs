@@ -52,6 +52,7 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("issue view", "one issue"),
     ("label export", "a whole file; a cut one would import as all there is"),
     ("man", "a page of text"),
+    ("milestone view", "one milestone"),
     ("mirror status", "a summary of one repository"),
     ("nodeinfo", "one document"),
     ("nodeinfo limits", "one document"),
@@ -216,13 +217,25 @@ const LISTS: &[List] = &[
     list(&["git-hook", "list"], "/api/v1/repos/o/r/hooks/git", r#"{"name":"h#"}"#)
         .key(".name")
         .serves(Serves::Whole),
+    list(&["issue", "attachment", "list", "4"], "/api/v1/repos/o/r/issues/4/assets", NAMED)
+        .serves(Serves::Whole),
     list(&["issue", "depends", "list", "4"], "/api/v1/repos/o/r/issues/4/dependencies", ISSUE)
         .key(".number")
         .reads(&[("/api/v1/repos/o/r/issues/4/blocks", "[]")]),
     list(&["issue", "list"], "/api/v1/repos/o/r/issues", ISSUE),
+    list(
+        &["issue", "timeline", "4"],
+        "/api/v1/repos/o/r/issues/4/timeline",
+        r#"{"id":#,"type":"pin"}"#,
+    )
+    .serves(Serves::Whole),
     list(&["label", "list"], "/api/v1/repos/o/r/labels", r#"{"id":#,"name":"n#","color":"fff"}"#),
-    list(&["milestone", "issues", "m"], "/api/v1/repos/o/r/issues", ISSUE)
-        .reads(&[("/api/v1/repos/o/r/milestones", r#"[{"id":3,"title":"m"}]"#)]),
+    list(
+        &["milestone", "issues", "m"],
+        "/api/v1/repos/o/r/issues",
+        r#"{"id":#,"number":#,"title":"t#","state":"open","milestone":{"id":3}}"#,
+    )
+    .reads(&[("/api/v1/repos/o/r/milestones", r#"[{"id":3,"title":"m"}]"#)]),
     list(&["milestone", "list"], "/api/v1/repos/o/r/milestones", r#"{"id":#,"title":"t#"}"#),
     list(
         &["mirror", "list"],
@@ -253,10 +266,20 @@ const LISTS: &[List] = &[
         "/api/v1/packages/o",
         r#"{"id":#,"name":"p","version":"1.#","type":"generic"}"#,
     ),
+    list(&["pr", "attachment", "list", "4"], "/api/v1/repos/o/r/issues/4/assets", NAMED)
+        .reads(PULL)
+        .serves(Serves::Whole),
     list(&["pr", "files", "4"], "/api/v1/repos/o/r/pulls/4/files", r#"{"filename":"f#"}"#)
         .key(".filename")
         .reads(PULL),
     list(&["pr", "list"], "/api/v1/repos/o/r/pulls", ISSUE),
+    list(
+        &["pr", "timeline", "4"],
+        "/api/v1/repos/o/r/issues/4/timeline",
+        r#"{"id":#,"type":"pin"}"#,
+    )
+    .reads(PULL)
+    .serves(Serves::Whole),
     list(&["project", "list"], "/o/r/projects", "").serves(Serves::Cards),
     list(&["quota", "groups", "list", "--all"], "/api/v1/admin/quota/groups", r#"{"name":"g#"}"#)
         .key(".name")

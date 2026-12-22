@@ -12,7 +12,7 @@ use super::{Archive, DeleteAssetArgs, DownloadArgs, EditAssetArgs, UploadArgs};
 use crate::args::bytes;
 use crate::cmd::issue::shared::{self, Cx};
 use crate::cmd::support;
-use crate::cmd::support::resolve::{self, Matching, Noun};
+use crate::cmd::support::resolve::{self, Noun};
 use crate::cmd::support::steps::{self, Steps};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::transfer::{self, Holder};
@@ -27,14 +27,14 @@ fn part(release: &Release) -> String {
     format!("releases/{}/assets", release.id)
 }
 
-/// The one asset of `release` that `name` names, by the rule every lookup by name follows.
+/// The one asset of `release` called exactly `name`.
 /// Forgejo accepts two of one name, which no name tells apart: they are refused, with the
 /// commands that reach one by its id.
 fn named<'a>(cx: &Cx, release: &'a Release, name: &str) -> Result<&'a Attachment> {
     let collection = format!("repos/{}/{}", cx.repo()?, part(release));
-    let holder = Holder { noun: ASSET, name: &release.tag_name, collection: &collection };
-    resolve::pick(&release.assets, name, |a| a.name.as_str(), Matching::IgnoreCase)
-        .map_err(|miss| holder.refuse(miss, name))
+    let apart = |id: &str| resolve::by_id(ASSET, &collection, id);
+    let holder = Holder { noun: ASSET, name: &release.tag_name, apart: &apart };
+    holder.named(&release.assets, name)
 }
 
 pub(super) async fn delete(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
@@ -380,7 +380,8 @@ pub(super) async fn download(cx: &mut Cx, globals: &GlobalOpts, a: &DownloadArgs
     }
     let release = shared::release_for(cx, a.target.tag.as_deref()).await?;
     let collection = format!("repos/{}/{}", cx.repo()?, part(&release));
-    let holder = Holder { noun: ASSET, name: &release.tag_name, collection: &collection };
+    let apart = |id: &str| resolve::by_id(ASSET, &collection, id);
+    let holder = Holder { noun: ASSET, name: &release.tag_name, apart: &apart };
     if release.assets.is_empty() && a.pattern.is_empty() {
         // Not an error: there is nothing wrong with a release that has none.
         support::note(&cx.term, &format!("{} has no assets", release.tag_name));

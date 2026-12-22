@@ -2,7 +2,17 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Change a pull request's title, body, base or metadata
+Edit a pull request: its text, base branch, labels, assignees, milestone, due date,
+dependencies or project board.
+
+Use --add-label/--remove-label and --add-assignee/--remove-assignee to change sets.
+Use --title for titles; -t is reserved for output templates.
+
+  fjo pr edit --title 'Teach the parser about tabs'
+  fjo pr edit 42 --add-label bug --remove-label needs-triage
+  fjo pr edit 42 -B main
+  fjo pr edit 42 --deadline 2026-12-31 --add-blocked-by 41
+  fjo pr edit 42 -e
 
 Usage: fjo pr edit [OPTIONS] [PR]
 
@@ -41,6 +51,30 @@ Options:
 
   -m, --milestone <TITLE>
           Milestone, by title. An empty value clears it
+
+      --deadline <DATE>
+          Set the due date: YYYY-MM-DD, or an RFC 3339 timestamp, of which the date is kept
+
+      --remove-deadline
+          Clear the due date
+
+      --add-blocked-by <NUMBER>
+          Make it wait for this issue or pull request. Repeatable
+
+      --remove-blocked-by <NUMBER>
+          Stop it waiting for this issue or pull request. Repeatable
+
+      --add-blocks <NUMBER>
+          Make this issue or pull request wait for it. Repeatable
+
+      --remove-blocks <NUMBER>
+          Stop this issue or pull request waiting for it. Repeatable
+
+  -p, --project <TITLE>
+          Put it on this project board, by title, and take it off the one it is on
+
+      --remove-project
+          Take it off its project board
 
   -h, --help
           Print help (see a summary with '-h')

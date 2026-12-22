@@ -13,17 +13,35 @@ Options:
           [default: open]
           [possible values: open, closed, all]
 
+      --kind <KIND>
+          Issues, pull requests, or both
+          
+          [default: issues]
+          [possible values: issues, pulls, all]
+
   -a, --assignee <USER>
           Only issues assigned to this user; '@me' is you
+
+      --no-assignee
+          Only issues nobody is assigned to
 
   -A, --author <USER>
           Only issues opened by this user; '@me' is you
 
+      --mention <USER>
+          Only issues that mention this user; '@me' is you
+
   -l, --label <NAME>
-          Only issues with this label. Repeatable
+          Only issues with this label, upper and lower case as it is written. Repeatable
 
   -m, --milestone <TITLE>
-          Only issues in this milestone, by title
+          Only issues in this milestone, by title. Repeatable: in any of them
+
+      --since <WHEN>
+          Only issues updated since: a date, an RFC 3339 instant, or a duration ago (7d)
+
+      --until <WHEN>
+          Only issues last updated up to this point, as --since takes; a date includes that day
 
   -S, --search <QUERY>
           Search issue titles and bodies

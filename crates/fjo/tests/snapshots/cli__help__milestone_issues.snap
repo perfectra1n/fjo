@@ -2,7 +2,7 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-List the issues in a milestone
+List the issues or pull requests in a milestone
 
 Usage: fjo milestone issues [OPTIONS] <TITLE>
 
@@ -16,6 +16,12 @@ Options:
           
           [default: open]
           [possible values: open, closed, all]
+
+      --kind <KIND>
+          Issues, pull requests, or both: a milestone holds either
+          
+          [default: issues]
+          [possible values: issues, pulls, all]
 
   -h, --help
           Print help (see a summary with '-h')

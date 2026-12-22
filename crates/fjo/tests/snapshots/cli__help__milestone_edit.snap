@@ -18,7 +18,13 @@ Options:
           New due date: YYYY-MM-DD, or a full RFC 3339 timestamp
 
       --description <TEXT>
-          New description
+          What the milestone is for
+
+  -F, --description-file <FILE>
+          Read the description from a file; '-' reads stdin
+
+  -e, --editor
+          Write the description in the editor, starting from the one given or the one it has
 
   -s, --state <STATE>
           Set the state directly, instead of using close/reopen

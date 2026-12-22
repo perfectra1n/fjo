@@ -16,6 +16,9 @@ use assert_cmd::Command;
 use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
 
+mod common;
+use common::kept_in;
+
 /// A token that is easy to grep for and obviously not real.
 const PLANTED_TOKEN: &str = "f1cc0nly-planted-token-9d2b7a4e";
 
@@ -29,6 +32,7 @@ fn cmd(dir: &Path) -> Command {
     // Never the checkout the tests are run from: a command could act on it and its remotes.
     c.current_dir(dir);
     c.env("FJO_CONFIG_DIR", dir)
+        .envs(kept_in(dir))
         .env("FJO_CREDENTIAL_STORE", "file")
         .env("FJO_PROMPT_DISABLED", "1")
         .env("NO_COLOR", "1")

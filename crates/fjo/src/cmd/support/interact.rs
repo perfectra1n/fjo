@@ -25,6 +25,7 @@ use std::io::{IsTerminal, Write as _};
 
 use forgejo_core::config::{Config, Prompt};
 use forgejo_core::context::GitCtx;
+use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, ErrorKind, Result};
 
 use super::usage;
@@ -753,6 +754,8 @@ impl Interact {
 pub enum Holds {
     /// A body, whole: what `--body-file` reads.
     Body,
+    /// The description of a milestone: what `--description-file` reads.
+    Description,
     /// The notes of a release: what `--notes-file` reads.
     Notes,
     /// A title on the first line, for `--title`, then a body.
@@ -810,7 +813,7 @@ impl Written {
         use forgejo_core::error::render::flag_and_value;
         let (mut flags, mut end) = (String::new(), String::new());
         let body = match self.holds {
-            Holds::Body | Holds::Notes => self.text,
+            Holds::Body | Holds::Description | Holds::Notes => self.text,
             Holds::TitleAndBody => {
                 let split = super::split_editor_text(&self.text);
                 if let Some(title) = split.title {
@@ -830,7 +833,11 @@ impl Written {
                 page.to_owned()
             }
         };
-        let file = if self.holds == Holds::Notes { "--notes-file" } else { "--body-file" };
+        let file = match self.holds {
+            Holds::Description => "--description-file",
+            Holds::Notes => "--notes-file",
+            Holds::Body | Holds::TitleAndBody | Holds::NameAndPage => "--body-file",
+        };
         let path = shell_word(&save_body(&body, self.ext)?);
         Some(format!("`{flags}{file} {path}` in place of -e{end}"))
     }
@@ -842,6 +849,23 @@ pub fn save_body(body: &str, ext: Ext) -> Option<String> {
     let target = super::fs::Target::Fresh { prefix: "fjo-body", ext: ext.extension() };
     let path = super::fs::write_private(target, body.as_bytes()).ok()?;
     Some(path.display().to_string())
+}
+
+/// `cmd` with the flag that gives it `body` again: `file`, where it was read from one, `--body` for
+/// one that was `typed` on the command line and has one line, and otherwise a new file.
+pub fn body_again(cmd: Command, body: &str, file: Option<&str>, typed: bool) -> Command {
+    match file.filter(|file| *file != "-") {
+        Some(file) => cmd.flag_value("--body-file", file),
+        None if typed && !body.contains('\n') => cmd.flag_value("--body", body),
+        None => match save_body(body, Ext::Markdown) {
+            Some(saved) => {
+                delivered();
+                cmd.flag_value("--body-file", &saved)
+            }
+            // Long, but whole.
+            None => cmd.flag_value("--body", body),
+        },
+    }
 }
 
 /// Open a URL in the user's browser — `browser` is the configured one, `None` the platform's
@@ -1581,6 +1605,7 @@ mod tests {
             "cmd/auth/login.rs",
             "cmd/deploy_key.rs",
             "cmd/git_hook.rs",
+            "cmd/issue/comment.rs",
             "cmd/issue/ops.rs",
             "cmd/release.rs",
             "cmd/support/editor.rs",

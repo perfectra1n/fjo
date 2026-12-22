@@ -2,13 +2,13 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Delete an issue permanently
+Delete one or more issues permanently
 
-Usage: fjo issue delete [OPTIONS] <NUMBER>
+Usage: fjo issue delete [OPTIONS] <NUMBER>...
 
 Arguments:
-  <NUMBER>
-          Issue number, as you would write it: 42 or '#42'
+  <NUMBER>...
+          Issue numbers, as you would write them: 42 or '#42'. All are checked before any is changed
 
 Options:
       --yes

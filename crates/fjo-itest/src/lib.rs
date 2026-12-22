@@ -806,6 +806,23 @@ pub fn federated() -> Result<Option<&'static Instance>, String> {
     }
 }
 
+/// An instance whose own clock is not UTC, for what depends on the zone it writes its timestamps in.
+///
+/// A container of its own rather than a setting of [`shared`], whose clock is what most
+/// installations have. With `FJO_TEST_HOST` it is that one, whatever its zone.
+pub fn in_new_york() -> Result<Option<&'static Instance>, String> {
+    if std::env::var_os("FJO_TEST_HOST").is_some() {
+        return shared();
+    }
+    static ZONED: OnceLock<Result<Option<Instance>, String>> = OnceLock::new();
+    let zone = ("FORGEJO__time__DEFAULT_UI_LOCATION", "America/New_York");
+    match ZONED.get_or_init(|| Instance::acquire(&[zone])) {
+        Ok(Some(i)) => Ok(Some(i)),
+        Ok(None) => Ok(None),
+        Err(e) => Err(e.clone()),
+    }
+}
+
 /// What a single health probe found, kept distinct so the failure can name itself.
 ///
 /// curl's exit codes are the source: 7 is "could not connect", 28 is a timeout, 22 is `-f`
