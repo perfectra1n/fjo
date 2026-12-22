@@ -21,7 +21,7 @@ use forgejo_client::{Api, query};
 use forgejo_core::error::{Error, ErrorKind, Resource, Result, usage};
 use forgejo_core::http::{Paging, redact};
 use forgejo_core::types::{RepoSlug, same_name_ci};
-use forgejo_model::{Issue, Label, Milestone};
+use forgejo_model::{Issue, Label, Milestone, User};
 
 use super::resolve::{self, LABEL, MILESTONE, Matching, Noun, pick};
 use super::warn;
@@ -306,20 +306,13 @@ impl Wanted<'_> {
 }
 
 /// Refuse `found` unless every item is by `login`: nothing is found late under another author, so
-/// one item by somebody else says that Forgejo did not search by this one.
+/// one item by somebody else says that Forgejo did not search by this one. The user is looked up
+/// only then, to say why.
 pub async fn by_author(api: &Api, login: &str, found: &[Issue]) -> Result<()> {
-    let theirs = |i: &Issue| i.user.as_ref().is_some_and(|u| same_name_ci(&u.login, login));
-    if found.iter().all(theirs) {
-        return Ok(());
+    match found.iter().all(|i| Role::Author.is(i, login)) {
+        true => Ok(()),
+        false => Err(not_searched_by(api, Role::Author, login).await),
     }
-    Err(match who_is_missing(api, login).await {
-        Some(e) => e,
-        None => usage(format!(
-            "the server did not search by the author {}: another name in the query may not exist, \
-             or the server is too old to know author:",
-            redact::name(login)
-        )),
-    })
 }
 
 /// A 404 of a repository's list, which is also Forgejo's answer to an author nobody has: `e`, or
@@ -328,34 +321,121 @@ pub async fn blame_the_author(api: &Api, e: Error, login: &str) -> Error {
     if !e.answered_not_found() {
         return e;
     }
-    who_is_missing(api, login).await.unwrap_or(e)
-}
-
-/// Refuse the names a search's own words filter by (`assignee:ada`, `review:ada`) when one does
-/// not exist, which Forgejo would skip. One lookup for each, and none for a query without any.
-pub async fn users_in_query(api: &Api, words: &[String]) -> Result<()> {
-    let mut asked: Vec<String> = Vec::new();
-    for name in user_filters(words) {
-        if asked.iter().any(|a| same_name_ci(a, &name)) {
-            continue;
-        }
-        if let Some(e) = who_is_missing(api, &name).await {
-            return Err(e);
-        }
-        asked.push(name);
+    match look_up(api, login).await {
+        Account::Missing => no_user(login),
+        Account::Refused(why) => why,
+        Account::Exists | Account::Unknown(_) => e,
     }
-    Ok(())
 }
 
-/// The users the words of a query filter by, whatever the filter.
-fn user_filters(words: &[String]) -> Vec<String> {
-    const BY: &[&str] = &["author:", "assignee:", "review:", "mentions:"];
-    terms(&words.join(" "))
-        .iter()
-        .filter_map(|t| BY.iter().find_map(|by| t.strip_prefix(by)))
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
-        .collect()
+/// What a user is to an item in Forgejo's query language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Author,
+    Assignee,
+    Review,
+    Mentions,
+}
+
+impl Role {
+    const ALL: [Self; 4] = [Self::Author, Self::Assignee, Self::Review, Self::Mentions];
+
+    /// The word before the colon.
+    fn word(self) -> &'static str {
+        match self {
+            Self::Author => "author",
+            Self::Assignee => "assignee",
+            Self::Review => "review",
+            Self::Mentions => "mentions",
+        }
+    }
+
+    /// Whether `i` shows `login` in this role. It never shows who reviewed it or whom it mentions.
+    fn is(self, i: &Issue, login: &str) -> bool {
+        let named = |u: &User| same_name_ci(&u.login, login);
+        match self {
+            Self::Author => i.user.as_ref().is_some_and(named),
+            Self::Assignee => i.assignees.iter().chain(&i.assignee).any(named),
+            Self::Review | Self::Mentions => false,
+        }
+    }
+}
+
+/// The users a search's own words filter by (`assignee:ada`, `review:ada`). Forgejo skips one that
+/// does not exist, and reads the next login in its place.
+#[derive(Debug)]
+pub struct UsersInQuery(Vec<(Role, String)>);
+
+impl UsersInQuery {
+    pub fn of(words: &[String]) -> Self {
+        let mut users: Vec<(Role, String)> = Vec::new();
+        for term in terms(&words.join(" ")) {
+            let Some((word, login)) = term.split_once(':') else { continue };
+            let role = Role::ALL.into_iter().find(|r| r.word() == word);
+            if let Some(role) = role.filter(|_| !login.is_empty())
+                && !users.iter().any(|(r, l)| *r == role && same_name_ci(l, login))
+            {
+                users.push((role, login.to_owned()));
+            }
+        }
+        Self(users)
+    }
+
+    /// Before the search: refuse a `review:` or `mentions:` of a user that is not there, or that
+    /// nobody could look up, because no result shows whether it was filtered by one. One request
+    /// for each.
+    pub async fn look_up(&self, api: &Api) -> Result<()> {
+        for (role, login) in &self.0 {
+            if !matches!(role, Role::Review | Role::Mentions) {
+                continue;
+            }
+            let (word, name) = (role.word(), redact::name(login));
+            match look_up(api, login).await {
+                Account::Exists => {}
+                // A user with a limited or private profile is found by a search all the same.
+                Account::Missing => {
+                    return Err(no_user(login).with_hint(format!(
+                        "user {name} does not exist, or you cannot see it, so nothing would show \
+                         whether the server searched by {word}:{name}"
+                    )));
+                }
+                Account::Refused(e) => return Err(e),
+                Account::Unknown(e) => {
+                    return Err(e.with_hint(format!(
+                        "{word}:{name} could not be checked; the server leaves out a user it does \
+                         not know, and nothing in its results would show that"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// After it: the items of `found`, what the search `q` answered, that match `author:` and
+    /// `assignee:`. They show by themselves whether it was filtered, so a user is looked up only
+    /// to say why it was not.
+    pub async fn kept(
+        &self,
+        api: &Api,
+        q: Option<&str>,
+        mut found: Vec<Issue>,
+    ) -> Result<Vec<Issue>> {
+        for (role, login) in &self.0 {
+            match role {
+                Role::Author => by_author(api, login, &found).await?,
+                Role::Assignee => {
+                    let theirs = found.iter().filter(|i| role.is(i, login)).count();
+                    let stale = theirs > 0 && q.is_some_and(searches_text);
+                    if theirs < found.len() && !stale {
+                        return Err(not_searched_by(api, *role, login).await);
+                    }
+                    found = without_stale(q, found, |i| role.is(i, login))?;
+                }
+                Role::Review | Role::Mentions => {}
+            }
+        }
+        Ok(found)
+    }
 }
 
 /// Whether the query itself filters by author (`author:ada`), as Forgejo would read it.
@@ -432,19 +512,52 @@ fn tokens(query: &str) -> Vec<Token> {
     }
 }
 
-/// Why nothing can be found by `login`, when the server says that there is no such user. `None`
-/// when there is one, or nobody can tell.
-async fn who_is_missing(api: &Api, login: &str) -> Option<Error> {
+/// What the server says of a login.
+enum Account {
+    Exists,
+    /// Nobody has this name, or the user who has it may not be seen: the server answers the same.
+    Missing,
+    /// There is something by this name that no search finds, and why.
+    Refused(Error),
+    /// Nobody can tell: the lookup itself failed.
+    Unknown(Error),
+}
+
+async fn look_up(api: &Api, login: &str) -> Account {
     // Not in the database, so no search can name them (`models/user/user_system.go`).
     const SYSTEM: &[&str] = &["Ghost", "forgejo-actions"];
     match api.user().get(login).await {
+        Ok(user) if same_name_ci(&user.login, login) => Account::Exists,
+        // The server sends an earlier name on to the user it was; a search does not.
+        Ok(user) => Account::Refused(usage(format!(
+            "{} is now called {}, and the server searches only by the name a user has now",
+            redact::name(login),
+            redact::name(&user.login)
+        ))),
         Err(e) if e.answered_not_found() => match SYSTEM.iter().find(|s| same_name_ci(s, login)) {
-            Some(system) => Some(usage(format!(
+            Some(system) => Account::Refused(usage(format!(
                 "Forgejo cannot search by {system}: it is no account, only what stands in for one"
             ))),
-            None => Some(no_user(login)),
+            None => Account::Missing,
         },
-        _ => None,
+        Err(e) => Account::Unknown(e),
+    }
+}
+
+/// Why a search did not keep to the items `login` is the `role` of, as its results show.
+async fn not_searched_by(api: &Api, role: Role, login: &str) -> Error {
+    let (word, name) = (role.word(), redact::name(login));
+    match look_up(api, login).await {
+        Account::Missing => no_user(login),
+        Account::Refused(e) => e,
+        Account::Exists => usage(format!(
+            "the server did not search by the {word} {name}: another name in the query may not \
+             exist, or the server is too old to know {word}:"
+        )),
+        Account::Unknown(e) => e.with_hint(format!(
+            "the server did not search by the {word} {name}, and whether there is such a user \
+             could not be checked"
+        )),
     }
 }
 

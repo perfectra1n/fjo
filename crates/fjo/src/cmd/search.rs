@@ -38,7 +38,7 @@ use forgejo_model::{Issue, Repository, TopicResponse, User};
 use crate::args::{EndBound, RepoSort, TimeBound, UserArg, open_enum};
 use crate::args::{SortOrder, StateFilter};
 use crate::cmd::support;
-use crate::cmd::support::filters::{self, InstanceFilters, RepoFilters};
+use crate::cmd::support::filters::{self, InstanceFilters, RepoFilters, UsersInQuery};
 use crate::cmd::support::render::Blank;
 use crate::cmd::support::usage;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
@@ -498,6 +498,7 @@ async fn issues(
     if let (Where::Repo(slug), Some(owner)) = (place, &owner) {
         same_owner(owner, slug)?;
     }
+    let users = UsersInQuery::of(&args.query);
     let found: Vec<Issue> = match place {
         Where::Instance => {
             // No login has one of these, and the query would read the name as something else.
@@ -507,7 +508,7 @@ async fn issues(
                 return Err(filters::no_user(login));
             }
             let named = InstanceFilters::new(&args.labels, &args.milestones)?;
-            filters::users_in_query(api, &args.query).await?;
+            users.look_up(api).await?;
             if named.any_of_several_labels() {
                 support::note(
                     emit.console(),
@@ -519,10 +520,11 @@ async fn issues(
             if let Some(Author::Login(login)) = &author {
                 filters::by_author(api, login, &found).await?;
             }
+            let found = users.kept(api, q.q.as_deref(), found).await?;
             named.kept(api, &q, found).await?
         }
         Where::Repo(slug) => {
-            filters::users_in_query(api, &args.query).await?;
+            users.look_up(api).await?;
             let named = RepoFilters::resolve(api, slug, &args.labels, &args.milestones).await?;
             let q = repo_query(args, kind, me.as_deref(), author.as_ref(), &named);
             let listed = window.drain(api.issue().list_issues(&slug.owner, &slug.name, &q)).await;
@@ -535,6 +537,7 @@ async fn issues(
             if let Some(Author::Login(login)) = &author {
                 filters::by_author(api, login, &found).await?;
             }
+            let found = users.kept(api, q.q.as_deref(), found).await?;
             named.kept(q.q.as_deref(), found)?
         }
     };
@@ -819,6 +822,8 @@ mod tests {
         labels: &'static [&'static str],
         indexed: Option<&'static str>,
         milestone: Option<(i64, &'static str)>,
+        /// Whom it is assigned to, and whom the search index still has for it.
+        assigned: (&'static [&'static str], Option<&'static str>),
     }
 
     const HELD: &[Held] = &[
@@ -828,18 +833,44 @@ mod tests {
             labels: &["a", "b"],
             indexed: None,
             milestone: Some((7, "v1")),
+            assigned: (&["ada", "Bob"], None),
         },
-        Held { number: 5, by: "Bob", labels: &["a", "b"], indexed: None, milestone: None },
+        Held {
+            number: 5,
+            by: "Bob",
+            labels: &["a", "b"],
+            indexed: None,
+            milestone: None,
+            assigned: (&["ada"], Some("bob")),
+        },
         Held {
             number: 6,
             by: "ada",
             labels: &["a"],
             indexed: Some("b"),
             milestone: Some((8, "V2")),
+            assigned: (&["shy"], None),
         },
-        Held { number: 7, by: "ada", labels: &[], indexed: None, milestone: Some((9, "twice")) },
-        Held { number: 8, by: "ada", labels: &[], indexed: None, milestone: Some((10, "twice")) },
+        Held {
+            number: 7,
+            by: "ada",
+            labels: &[],
+            indexed: None,
+            milestone: Some((9, "twice")),
+            assigned: (&[], None),
+        },
+        Held {
+            number: 8,
+            by: "shy",
+            labels: &[],
+            indexed: None,
+            milestone: Some((10, "twice")),
+            assigned: (&[], None),
+        },
     ];
+    /// The users there are. `/users/shy` is a 404 for this token, and `/users/old` leads to `ada`,
+    /// who was called that once.
+    const USERS: &[&str] = &["bob", "ada", "shy"];
     const MILESTONES: &[(i64, &str)] =
         &[(7, "v1"), (8, "V2"), (9, "twice"), (10, "twice"), (11, "x,y")];
     /// `rare` is on no issue.
@@ -868,6 +899,8 @@ mod tests {
             serde_json::json!({
                 "id": self.number, "number": self.number, "title": "Too heavy", "state": "open",
                 "user": { "id": 2, "login": self.by },
+                "assignees": self.assigned.0.iter().map(|u| serde_json::json!({ "id": 2, "login": u }))
+                    .collect::<Vec<_>>(),
                 "labels": self.labels.iter().map(|l| serde_json::json!({ "id": 1, "name": l }))
                     .collect::<Vec<_>>(),
                 "milestone": self.milestone.map(|(id, title)| {
@@ -902,6 +935,32 @@ mod tests {
             .map_or_else(Vec::new, |v| v.split(',').map(str::to_owned).collect())
     }
 
+    /// Whether `h` passes the users a query filters by, as Forgejo reads them (`qstring.go`): a
+    /// login that does not exist is dropped, and the ones after it take the filter before theirs.
+    fn passes(h: &Held, q: &[(String, String)]) -> bool {
+        let filters: Vec<(&str, &str)> = param(q, "q")
+            .unwrap_or_default()
+            .split(' ')
+            .filter_map(|w| w.strip_prefix('+').unwrap_or(w).split_once(':'))
+            .filter(|(role, login)| {
+                ["author", "assignee", "review", "mentions"].contains(role) && !login.is_empty()
+            })
+            .collect();
+        let known = filters.iter().map(|(_, login)| *login);
+        let known = known.filter(|login| USERS.iter().any(|u| same_name_ci(u, login)));
+        // Of two for one role, the last.
+        let by_role: std::collections::BTreeMap<_, _> =
+            filters.iter().map(|(role, _)| *role).zip(known).collect();
+        by_role.into_iter().all(|(role, login)| match role {
+            "author" => same_name_ci(h.by, login),
+            "assignee" => {
+                let late = h.assigned.1.filter(|_| !text(q).is_empty());
+                h.assigned.0.iter().chain(&late).any(|u| same_name_ci(u, login))
+            }
+            _ => true,
+        })
+    }
+
     /// `GET /repos/issues/search` as Forgejo answers it (`SearchIssues`): any label, exactly; any
     /// milestone, whatever the case; and every name that does not exist left out of the filter.
     fn instance_route(c: &forgejo_core::http::transport::RecordedCall) -> Canned {
@@ -910,16 +969,13 @@ mod tests {
         labels.retain(|l| LABELS.contains(&l.as_str()));
         let mut milestones = listing(&q, "milestones");
         milestones.retain(|m| MILESTONES.iter().any(|(_, title)| same_name_ci(title, m)));
-        let author = param(&q, "q")
-            .and_then(|q| q.split(' ').find_map(|w| w.strip_prefix("author:")))
-            .filter(|login| ["bob", "ada"].iter().any(|u| same_name_ci(u, login)));
         listed(c, |h| {
             h.reads(&text(&q))
                 && (labels.is_empty() || labels.iter().any(|l| h.has(l, &text(&q))))
                 && (milestones.is_empty()
                     || h.milestone
                         .is_some_and(|(_, t)| milestones.iter().any(|m| same_name_ci(m, t))))
-                && author.is_none_or(|login| same_name_ci(h.by, login))
+                && passes(h, &q)
         })
     }
 
@@ -937,7 +993,7 @@ mod tests {
             })
             .collect();
         let author = param(&q, "created_by");
-        if author.is_some_and(|a| !["bob", "ada"].iter().any(|u| same_name_ci(u, a))) {
+        if author.is_some_and(|a| !USERS.iter().any(|u| same_name_ci(u, a))) {
             return Canned::json(404, r#"{"message":"The target couldn't be found."}"#);
         }
         listed(c, |h| {
@@ -946,6 +1002,7 @@ mod tests {
                 && (milestones.is_empty()
                     || h.milestone.is_some_and(|(id, _)| milestones.contains(&id)))
                 && author.is_none_or(|login| same_name_ci(h.by, login))
+                && passes(h, &q)
         })
     }
 
@@ -971,11 +1028,11 @@ mod tests {
         });
         let missing = || Canned::json(404, r#"{"message":"no such name"}"#);
         let mut fake = t::on(fake, "GET", "/api/v1/orgs/o/labels", missing());
-        for user in ["bob", "ada", "BOB"] {
-            let body = format!(r#"{{"id":2,"login":"{user}"}}"#);
+        for (user, login) in [("bob", "Bob"), ("ada", "ada"), ("BOB", "Bob"), ("old", "ada")] {
+            let body = format!(r#"{{"id":2,"login":"{login}"}}"#);
             fake = t::on(fake, "GET", &format!("/api/v1/users/{user}"), Canned::json(200, body));
         }
-        for nobody in ["nobody", "ghost", "forgejo-actions"] {
+        for nobody in ["nobody", "shy", "ghost", "forgejo-actions"] {
             fake = t::on(fake, "GET", &format!("/api/v1/users/{nobody}"), missing());
         }
         Arc::new(t::on(fake, "GET", "/api/v1/user", Canned::json(200, r#"{"id":1,"login":"ada"}"#)))
@@ -1085,7 +1142,7 @@ mod tests {
         // Without words the database answers: what it lists shows by itself that the name was
         // ignored, however many there are.
         for window in [&["-L", "2"][..], &["-L", "2", "--page", "2"], &[]] {
-            for word in [&[][..], &["author:ada"], &["is:all"], &["--", "sort:x", "-is:closed"]] {
+            for word in [&[][..], &["is:open"], &["is:all"], &["--", "sort:x", "-is:closed"]] {
                 let argv = [&on(&["-l", "typo"])[..], window, word].concat();
                 let fake = refused(&argv, 2, "there is no label called \"typo\"");
                 assert_eq!(searches(&fake).len(), 1, "{argv:?}");
@@ -1106,6 +1163,7 @@ mod tests {
             assert_eq!(param(&alone, "q"), None, "{alone:?}");
             assert_eq!(param(&alone, "state"), Some("all"), "{alone:?}");
         }
+        assert_eq!(searches(&refused(&on(&["-l", "typo", "author:ada"]), 2, "typo")).len(), 1);
         // The repositories searched stay the ones asked for.
         let fake = refused(&on(&["heavy", "-l", "typo", "--owner", "o", "--team", "x"]), 2, "typo");
         let alone = params(&searches(&fake)[1].query);
@@ -1335,13 +1393,23 @@ mod tests {
     /// exist, and reading the next login in its place.
     #[test]
     fn a_user_in_the_query_must_exist() {
-        for by in ["author", "assignee", "review", "mentions"] {
-            let word = format!("+{by}:nobody");
-            for place in [&[][..], &["-R", "o/r"]] {
-                let argv = [&["search", "issues", "x", &word][..], place].concat();
-                let fake = refused(&argv, 5, "nobody");
-                assert_eq!(t::requests(&fake), ["GET /api/v1/users/nobody"], "{argv:?}");
+        for place in [&[][..], &["-R", "o/r"]] {
+            let on =
+                |words: &[&'static str]| [&["search", "issues", "x"][..], words, place].concat();
+            for word in ["+author:nobody", "+assignee:nobody", "+review:nobody", "+mentions:nobody"]
+            {
+                let fake = refused(&on(&[word]), 5, "there is no user nobody");
+                assert_eq!(t::calls(&fake, "GET", "/api/v1/users/nobody").len(), 1, "{word}");
             }
+            // Read as `author:ada`, whose issues are not nobody's.
+            refused(&on(&["author:nobody", "assignee:ada"]), 5, "there is no user nobody");
+            // Only the results show an author or an assignee was ignored, and only a lookup a
+            // reviewer or a mention: before the search, which it would spoil.
+            for word in ["review:nobody", "mentions:nobody"] {
+                let fake = refused(&on(&[word]), 5, "does not exist, or you cannot see it");
+                assert_eq!(t::requests(&fake), ["GET /api/v1/users/nobody"], "{word}");
+            }
+            refused(&on(&["review:shy"]), 5, "does not exist, or you cannot see it");
         }
         // Text, not filters: what is in quotes, left out with `-`, or names nobody.
         for words in ["\"author:nobody\"", "\"x author:nobody y\"", "x -author:nobody", "author:"] {
@@ -1351,9 +1419,92 @@ mod tests {
         }
         // A phrase before it does not hide one, and one name is looked up once.
         refused(&["search", "issues", "\"a phrase\" assignee:nobody"], 5, "nobody");
-        let (result, fake) = search(&["search", "issues", "author:bob", "assignee:bob"]);
+        let (result, fake) = search(&["search", "issues", "review:bob", "x review:BOB"]);
         result.unwrap();
-        assert_eq!(t::calls(&fake, "GET", "/api/v1/users/bob").len(), 1);
+        assert_eq!(t::requests(&fake).iter().filter(|r| r.contains("/users/")).count(), 1);
+    }
+
+    /// The results show an author and an assignee by themselves, so nobody is looked up while they
+    /// match. Bug this prevents: a user whose profile is private refused as missing, though the
+    /// search finds what is theirs.
+    #[test]
+    fn a_user_the_results_show_is_not_looked_up() {
+        for place in [&[][..], &["-R", "o/r"]] {
+            for (words, found) in [
+                (&["-A", "shy"][..], &[8][..]),
+                (&["author:shy"], &[8]),
+                (&["assignee:SHY"], &[6]),
+                (&["x", "author:bob", "assignee:ada"], &[4, 5]),
+                (&["author:shy", "assignee:shy"], &[]),
+            ] {
+                let fake = issue_server();
+                let argv = [&["search", "issues"][..], words, place].concat();
+                let (numbers, said) =
+                    numbers(&argv, &fake).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+                assert_eq!((numbers.as_slice(), said.as_str()), (found, ""), "{argv:?}");
+                assert!(!t::requests(&fake).iter().any(|r| r.contains("/users/")), "{argv:?}");
+            }
+            // The index still has bob on an issue he was taken off.
+            let argv = [&["search", "issues", "x", "assignee:bob"][..], place].concat();
+            let (found, said) = numbers(&argv, &issue_server()).unwrap();
+            assert_eq!(found, [4], "{argv:?}");
+            assert!(said.contains("left out 1 that no longer matches"), "{argv:?}: {said}");
+        }
+        // The last of two is the one Forgejo searches by.
+        refused(&["search", "issues", "author:ada", "author:bob"], 2, "by the author ada");
+        refused(&["search", "issues", "assignee:bob", "assignee:ada"], 2, "by the assignee bob");
+    }
+
+    /// Bug this prevents: an earlier name, which the server sends on to the user it was, taken for
+    /// a user the search knows, and everybody's issues printed as theirs.
+    #[test]
+    fn an_earlier_name_is_refused_with_the_one_it_has_now() {
+        for place in [&[][..], &["-R", "o/r"]] {
+            for words in [
+                &["-A", "old"][..],
+                &["author:old"],
+                &["assignee:old"],
+                &["review:old"],
+                &["mentions:old"],
+            ] {
+                let argv = [&["search", "issues"][..], words, place].concat();
+                refused(&argv, 2, "old is now called ada");
+            }
+        }
+    }
+
+    /// Bug this prevents: a lookup that failed read as a user who exists. What the results show
+    /// needs none; for the rest the failure is the answer, with what could not be checked.
+    #[test]
+    fn a_user_nobody_could_look_up_is_not_taken_to_exist() {
+        let answers = [
+            (Canned::json(403, r#"{"message":"no"}"#), 1),
+            (Canned::json(500, r#"{"message":"broken"}"#), 7),
+        ];
+        for (answer, code) in answers {
+            let run = |words: &[&str], place: &[&str]| {
+                let settings = Canned::json(200, r#"{"max_response_items":50}"#);
+                let mut fake = t::on(t::transport(), "GET", "/api/v1/settings/api", settings);
+                for user in ["bob", "nobody"] {
+                    let at = format!("/api/v1/users/{user}");
+                    fake = t::on(fake, "GET", &at, answer.clone());
+                }
+                let fake = t::on_fn(fake, "GET", "/api/v1/repos/issues/search", instance_route);
+                let fake = Arc::new(t::on_fn(fake, "GET", "/api/v1/repos/o/r/issues", repo_route));
+                numbers(&[&["search", "issues"][..], words, place].concat(), &fake)
+            };
+            for place in [&[][..], &["-R", "o/r"]] {
+                assert_eq!(run(&["author:bob"], place).unwrap().0, [4, 5]);
+                for word in ["author:nobody", "assignee:nobody", "review:bob", "mentions:bob"] {
+                    let e = run(&[word], place).expect_err(word);
+                    assert_eq!(e.exit_code(), code, "{word}: {e}");
+                    let hint = e.ctx.hint.clone().unwrap_or_default();
+                    assert!(hint.contains("could not be checked"), "{word}: {hint}");
+                }
+            }
+            assert_eq!(run(&["-A", "bob"], &[]).unwrap().0, [4, 5]);
+            assert_eq!(run(&["-A", "nobody"], &[]).unwrap_err().exit_code(), code);
+        }
     }
 
     /// Several labels mean something else instance-wide, which a person is told.
