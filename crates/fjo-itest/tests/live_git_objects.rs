@@ -738,15 +738,48 @@ fn tag_protection_resolves_patterns_to_ids() {
 /// The patterns `fjo` refuses are those Forgejo cannot read, and only those: a tag rule it cannot
 /// read makes it fail every tag that is then made.
 #[test]
-fn the_globs_fjo_refuses_are_the_ones_forgejo_cannot_read() {
+fn the_patterns_fjo_refuses_are_the_ones_forgejo_cannot_read() {
     let inst = instance_or_skip!();
     let repo = TestRepo::create_initialized(inst, "globs");
     let dir = tempfile::tempdir().expect("a scratch directory");
-    let globs = [
-        "v[", "[a", "[]", "[!]", "[z-a]", "[a-z0-9]", "[a-]", r"[\]", "{a", "a}", "a]", "[!a-z]x",
-        "[-a]", r"[\]]", r"[\!]", r"\[", "a\\", "**", "{a,b}",
+    let patterns = [
+        "v[",
+        "[a",
+        "[]",
+        "[!]",
+        "[z-a]",
+        "[a-z0-9]",
+        "[a-]",
+        r"[\]",
+        "{a",
+        "a}",
+        "a]",
+        "[!a-z]x",
+        "[-a]",
+        r"[\]]",
+        r"[\!]",
+        r"\[",
+        "a\\",
+        "**",
+        "{a,b}",
+        "/",
+        "//",
+        "/v[/",
+        "/(v/",
+        "/v)/",
+        "/*v/",
+        "/v**/",
+        "/(?=v)/",
+        "/(?i)v/",
+        "/(?x)v/",
+        r"/\u0041/",
+        r"/\Q.*\E/",
+        "/v{/",
+        "/v{1001}/",
+        "/[[a]/",
+        r"/\pL/",
     ];
-    for (n, glob) in globs.iter().enumerate() {
+    for (n, glob) in patterns.iter().enumerate() {
         let body = serde_json::json!({"name_pattern": glob, "whitelist_usernames": [inst.user]});
         let (code, said) = repo.api("POST", "tag_protections", Some(&body.to_string()));
         assert_eq!(code, 201, "{glob}: {said}");

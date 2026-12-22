@@ -13,6 +13,7 @@
 //!   allow-list of the repository.
 
 pub mod glob;
+mod regexp;
 
 use std::fmt;
 use std::iter;
@@ -46,13 +47,18 @@ impl RulePattern {
         Ok(Self(raw.to_owned()))
     }
 
-    /// The pattern of a tag rule to create: a glob, or a regular expression between slashes. A glob
+    /// The pattern of a tag rule to create: a glob, or a regular expression between slashes. One
     /// Forgejo could not read is refused: it would keep the rule, and then fail every tag anybody
     /// makes in the repository.
     pub fn of_tags(raw: &str) -> std::result::Result<Self, Refusal> {
         let pattern = Self::as_stored(raw)?;
-        let regex = pattern.0.len() >= 2 && pattern.0.starts_with('/') && pattern.0.ends_with('/');
-        if regex { Ok(pattern) } else { Self::glob(&pattern.0) }
+        let Some(regex) = pattern.0.strip_prefix('/').and_then(|p| p.strip_suffix('/')) else {
+            return Self::glob(&pattern.0);
+        };
+        regexp::readable(regex).map_err(|why| {
+            Refusal::new(format!("Forgejo cannot read the regular expression {pattern}: {why}"))
+        })?;
+        Ok(pattern)
     }
 
     /// The pattern of a rule there is, readable or not, so that any can be removed. Forgejo trims
@@ -485,6 +491,18 @@ mod tests {
 
     fn name(s: &str) -> RefName {
         s.parse().expect("a valid name")
+    }
+
+    /// Bug this prevents: a rule Forgejo keeps and cannot read, after which nobody can make any tag.
+    #[test]
+    fn a_tag_pattern_forgejo_cannot_read_is_refused() {
+        for bad in ["/^v[0-9/", "/(v/", "/v**/", "v["] {
+            let said = RulePattern::of_tags(bad).expect_err(bad).to_string();
+            assert!(said.contains("Forgejo cannot read the"), "{bad}: {said}");
+        }
+        for good in ["/^v[0-9]+$/", "/", "v*", "/v[a]"] {
+            assert_eq!(RulePattern::of_tags(good).expect(good).as_str(), good);
+        }
     }
 
     #[test]

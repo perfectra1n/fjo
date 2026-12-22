@@ -32,7 +32,8 @@ matches.
 A tag that several rules match may be created by anybody one of them allows, so a second rule
 can only let more people in: to let fewer in, use --remove-allowed on each rule that matches.
 
-A PATTERN is a glob, or a regular expression between slashes, such as '/^v[0-9]+/'.
+A PATTERN is a glob, or a regular expression between slashes, such as '/^v[0-9]+/',
+in the syntax of Go. One Forgejo could not read is refused, because it would break every tag.
 
   fjo tag protect 'v*' --add-allowed @me
   fjo tag protect 'v*' --add-allowed acme/release --remove-allowed alice
