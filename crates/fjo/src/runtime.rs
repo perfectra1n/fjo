@@ -797,14 +797,21 @@ pub fn locate(
         // Of several hosts the checkout may be on, `hosts.toml` picks one for a command about no
         // repository. That it was a pick is kept, for one that names a repository after all.
         Err(e) => {
-            let tied = e.kind().tie();
+            let mut tied = e.kind().tie();
             // Remotes on one instance: which is the repository is open, and where it is, is not.
+            // One that is saved twice cannot be used, which only a command about a repository has
+            // to know.
             if tied.is_none()
                 && job.is_none()
                 && matches!(e.kind(), ErrorKind::AmbiguousRemote { .. })
-                && let Some(host) = forgejo_core::context::host_from_remotes(hosts, git)?
             {
-                return Ok((Chosen::new(host, HostFrom::Checkout, hosts, env), None));
+                match forgejo_core::context::host_from_remotes(hosts, git) {
+                    Ok(Some(host)) => {
+                        return Ok((Chosen::new(host, HostFrom::Checkout, hosts, env), None));
+                    }
+                    Ok(None) => {}
+                    Err(e) => tied = Some(Tie::Unusable(render::error_line(&e))),
+                }
             }
             match resolve_host(globals.host.as_deref(), hosts, env) {
                 Ok(chosen) => Ok((Chosen { tied, ..chosen }, None)),
@@ -1910,6 +1917,41 @@ mod tests {
             assert_eq!((chosen.host.as_str(), chosen.tied.is_some()), (host, tied));
             assert!(ctx.is_none(), "which of the two repositories is still open");
         }
+    }
+
+    /// Bug this prevents: `fjo api user` and `fjo repo list`, which are about no repository, stopped
+    /// in a checkout whose remotes are on an instance that is saved twice. A command that names a
+    /// repository has to know which one, so for that it is kept.
+    #[test]
+    fn remotes_on_an_instance_saved_twice_stop_only_what_needs_them() {
+        use forgejo_core::config::MapEnv;
+        use forgejo_core::context::git::FakeGit;
+        let twin = r#"active = "active.example"
+
+[[hosts]]
+name = "127.0.0.1:4102"
+url = "http://127.0.0.1:4102"
+
+[[hosts]]
+name = "http://127.0.0.1:4102"
+url = "http://127.0.0.1:4102"
+
+[[hosts]]
+name = "active.example"
+url = "https://active.example"
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        std::fs::write(&path, twin).unwrap();
+        let mut hosts = Hosts::load_at(&path).unwrap();
+        let git = FakeGit::repo()
+            .with_remote("aa", "http://127.0.0.1:4102/me/proj.git")
+            .with_remote("bb", "http://127.0.0.1:4102/them/proj.git");
+        let found = locate(&GlobalOpts::default(), &mut hosts, &git, &MapEnv::new());
+        let (chosen, _) = found.expect("the host is the active one's");
+        assert_eq!(chosen.host.as_str(), "active.example");
+        let e = settled(chosen.tied.as_ref()).expect_err("a repository could be on either");
+        assert!(e.to_string().contains("for the same instance"), "{e}");
     }
 
     /// Bug this prevents: `-R unknown.example/o/r` quietly going to the active host instead.

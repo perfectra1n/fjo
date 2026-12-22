@@ -435,8 +435,11 @@ pub struct SharedName {
 pub enum Tie {
     /// One remote, on a name they share.
     Name(SharedName),
-    /// Remotes that rank the same, each on its own.
-    Remotes(Vec<RemoteCandidate>),
+    /// Remotes that rank the same, each on its own. `saved` is
+    /// [`ErrorKind::AmbiguousRemote`]'s.
+    Remotes { candidates: Vec<RemoteCandidate>, saved: Option<String> },
+    /// Remotes on one instance that cannot be used as it is saved, for the reason here.
+    Unusable(String),
 }
 
 impl Tie {
@@ -444,7 +447,10 @@ impl Tie {
     pub fn error(&self) -> Error {
         Error::new(match self {
             Self::Name(shared) => ErrorKind::RemoteOnSeveralHosts(shared.clone()),
-            Self::Remotes(all) => ErrorKind::AmbiguousRemote { candidates: all.clone() },
+            Self::Remotes { candidates, saved } => {
+                ErrorKind::AmbiguousRemote { candidates: candidates.clone(), saved: saved.clone() }
+            }
+            Self::Unusable(why) => return usage(why.as_str()),
         })
     }
 }
@@ -1436,6 +1442,9 @@ pub enum ErrorKind {
     },
     AmbiguousRemote {
         candidates: Vec<RemoteCandidate>,
+        /// The `owner/name` this checkout has as its default without the host it is on, which is
+        /// then what is open.
+        saved: Option<String>,
     },
     /// An SSH remote on a name that several saved hosts go by. Not a guess to make: a pick would
     /// send a write to the wrong instance.
@@ -1856,9 +1865,10 @@ impl ErrorKind {
     pub fn tie(&self) -> Option<Tie> {
         match self {
             Self::RemoteOnSeveralHosts(shared) => Some(Tie::Name(shared.clone())),
-            Self::AmbiguousRemote { candidates } => {
+            Self::AmbiguousRemote { candidates, saved } => {
                 let several = candidates.windows(2).any(|two| two[0].host != two[1].host);
-                several.then(|| Tie::Remotes(candidates.clone()))
+                several
+                    .then(|| Tie::Remotes { candidates: candidates.clone(), saved: saved.clone() })
             }
             _ => None,
         }

@@ -2882,22 +2882,32 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(2, "fjo repo set-default").and_text("  (remember it for this checkout)"))
             .todo(Line::note("-R also accepts host/owner/name and a full URL.")),
 
-        AmbiguousRemote { candidates } => {
+        AmbiguousRemote { candidates, saved } => {
             let mut a = a;
             for (i, RemoteCandidate { remote, host, slug }) in candidates.iter().enumerate() {
                 let text = format!("{remote} → {host}/{slug}");
                 a = if i == 0 { a.fact("remotes", text) } else { a.cont(text) };
             }
-            let a = a.todo(Line::text("choose which remote repository to use."));
+            let a = match saved {
+                Some(slug) => a
+                    .fact("default", format!("{slug}, saved without its host"))
+                    .todo(Line::text("say which instance the default is on.")),
+                None => a.todo(Line::text("choose which remote repository to use.")),
+            };
             match candidates.first() {
                 // A repository without its host is looked up on the checkout's, which is the
                 // question, and `repo set-default` offers what is on one host.
                 Some(first) if kind.tie().is_some() => {
                     let once = format!("--host {}", crate::dry_run::shell_word(&first.host));
-                    let save = candidates.iter().enumerate().map(|(i, c)| {
-                        let save = Command::new("repo set-default").operand(&c.slug);
-                        Line::step(i + 2, save.with_host(&c.host))
-                    });
+                    let mut save: Vec<Command> = Vec::new();
+                    for c in candidates {
+                        let slug = saved.as_deref().unwrap_or(&c.slug);
+                        let one = Command::new("repo set-default").operand(slug).with_host(&c.host);
+                        if !save.contains(&one) {
+                            save.push(one);
+                        }
+                    }
+                    let save = save.into_iter().enumerate().map(|(i, c)| Line::step(i + 2, c));
                     a.todo(again_with(1, &once).and_text("  (for one command)"))
                         .todo(Line::text("or save the choice in Git config, with one of these:"))
                         .todos(save)
@@ -4606,6 +4616,7 @@ mod tests {
                         slug: "perf3ct/fjo".into(),
                     },
                 ],
+                saved: Some("o/r".into()),
             },
             RemoteOnSeveralHosts(SharedName {
                 remote: "origin".into(),
@@ -7252,6 +7263,7 @@ mod tests {
                         slug: "perf3ct/fjo".into(),
                     },
                 ],
+                saved: None,
             },
             RequestCtx::default()
         ));
@@ -7263,7 +7275,27 @@ mod tests {
         });
         insta::assert_snapshot!(
             "ambiguous_remote_on_one_host",
-            snap(ErrorKind::AmbiguousRemote { candidates: on_one.into() }, RequestCtx::default())
+            snap(
+                ErrorKind::AmbiguousRemote { candidates: on_one.into(), saved: None },
+                RequestCtx::default()
+            )
+        );
+        // Two of the three are on one host, which is offered once, with the default as saved.
+        let three = ["git.example.org", "codeberg.org", "git.example.org"];
+        let three = three.iter().enumerate().map(|(i, host)| RemoteCandidate {
+            remote: format!("r{i}"),
+            host: (*host).to_owned(),
+            slug: format!("me/r{i}"),
+        });
+        insta::assert_snapshot!(
+            "ambiguous_remote_for_a_default_without_its_host",
+            snap(
+                ErrorKind::AmbiguousRemote {
+                    candidates: three.collect(),
+                    saved: Some("o/r".into())
+                },
+                RequestCtx::default()
+            )
         );
     }
 

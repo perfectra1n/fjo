@@ -117,6 +117,7 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
     // `fjo repo set-default` is the documented escape hatch, so it has to be able to move the
     // host as well as the repository.
     let configured = git.config_get_regexp(&format!(r"^remote\..*\.{RESOLVED_SUFFIX}$"))?;
+    let mut saved = None;
     for remote in &remotes {
         let key = resolved_key(&remote.name);
         let Some((_, value)) = configured.iter().find(|(k, _)| *k == key) else {
@@ -135,14 +136,15 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
             // repository, so it is no answer to *this* question and the walk continues — which
             // is also what keeps this function from recursing back into `host_from_pref`.
             other => {
-                if let Ok(r) = other.parse::<RepoRef>()
-                    && let Some(key) = match hosts.resolve_repo(&r) {
-                        // On an instance fjo does not know: it says nothing here.
-                        Err(e) if matches!(e.kind(), ErrorKind::UnknownHost { .. }) => None,
-                        on => on?,
+                let Ok(r) = other.parse::<RepoRef>() else { continue };
+                match hosts.resolve_repo(&r) {
+                    // On an instance fjo does not know: it says nothing here.
+                    Err(e) if matches!(e.kind(), ErrorKind::UnknownHost { .. }) => {}
+                    Err(e) => return Err(e),
+                    Ok(Some(key)) => return Ok(Some(key)),
+                    Ok(None) => {
+                        saved.get_or_insert(r.slug);
                     }
-                {
-                    return Ok(Some(key));
                 }
             }
         }
@@ -161,7 +163,10 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
     }
     if top.windows(2).any(|two| !hosts.same_instance(&two[0].0, &two[1].0)) {
         let candidates = top.iter().map(|(host, remote, slug)| candidate(remote, host, slug));
-        return Err(Error::new(ErrorKind::AmbiguousRemote { candidates: candidates.collect() }));
+        return Err(Error::new(ErrorKind::AmbiguousRemote {
+            candidates: candidates.collect(),
+            saved: saved.map(|slug| slug.to_string()),
+        }));
     }
     Ok(top.into_iter().next().map(|(host, ..)| host))
 }
@@ -537,6 +542,7 @@ fn find_repo(
                 .iter()
                 .map(|(_, remote, host, slug)| candidate(remote, host, slug))
                 .collect(),
+            saved: None,
         }));
     }
 
@@ -851,12 +857,35 @@ mod tests {
         let hosts = hosts_with(&["git.example.org"]);
         let err = resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap_err();
         match &*err.kind {
-            ErrorKind::AmbiguousRemote { candidates } => {
+            ErrorKind::AmbiguousRemote { candidates, .. } => {
                 assert_eq!(candidates.len(), 2);
                 assert_eq!(candidates[0].remote, "alpha");
                 assert_eq!(candidates[1].slug, "b/x");
             }
             other => panic!("wrong kind: {other:?}"),
+        }
+    }
+
+    /// Bug this prevents: a checkout with a default saved without its host, and remotes on two
+    /// instances, told to save one of the two remotes' repositories instead of the default.
+    #[test]
+    fn a_default_without_its_host_is_named_when_the_remotes_leave_the_host_open() {
+        let git = FakeGit::repo()
+            .with_remote("aa", "https://git.example.org/a/x.git")
+            .with_remote("bb", "https://codeberg.org/b/x.git");
+        let hosts = hosts_with(&["git.example.org", "codeberg.org"]);
+        for (value, want) in [(None, None), (Some("o/r"), Some("o/r"))] {
+            let git = match value {
+                Some(value) => git.clone().with_config(&resolved_key("bb"), value),
+                None => git.clone(),
+            };
+            let e = resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap_err();
+            let ErrorKind::AmbiguousRemote { candidates, saved } = e.kind() else {
+                panic!("wrong kind: {e:?}")
+            };
+            assert_eq!((candidates.len(), saved.as_deref()), (2, want));
+            let Some(Tie::Remotes { saved, .. }) = e.kind().tie() else { panic!("{e:?}") };
+            assert_eq!(saved.as_deref(), want, "a command that goes on keeps it");
         }
     }
 
@@ -1469,7 +1498,7 @@ mod tests {
         };
         let two = git("code.example", "bb");
         let e = ask(&two, "them/other").unwrap_err();
-        let Some(Tie::Remotes(all)) = e.kind().tie() else { panic!("{e:?}") };
+        let Some(Tie::Remotes { candidates: all, .. }) = e.kind().tie() else { panic!("{e:?}") };
         let hosts_named: Vec<&str> = all.iter().map(|c| c.host.as_str()).collect();
         assert_eq!(hosts_named, ["other.example", "code.example"]);
         assert_eq!(ask(&two, "code.example/them/other").unwrap(), "code.example");
