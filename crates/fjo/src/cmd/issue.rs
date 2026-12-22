@@ -29,6 +29,7 @@
 pub mod attachment;
 pub mod board;
 pub mod comment;
+pub mod label_edit;
 pub mod list;
 pub mod lock;
 pub mod meta;

@@ -387,9 +387,6 @@ pub struct LabelChange {
     pub add: Vec<LabelId>,
     /// The labels it carries whose name a `--remove-label` names.
     pub remove: Vec<LabelId>,
-    /// The set after the edit: the current ids less [`remove`](Self::remove), then
-    /// [`add`](Self::add).
-    pub result: Vec<LabelId>,
 }
 
 /// The label edit `labels` makes to an issue or pull request carrying `current`, in `slug`, and
@@ -422,11 +419,10 @@ pub async fn plan_label_change(
         .collect();
     let unattached: Vec<String> = labels.remove.iter().filter(|n| !attached(n)).cloned().collect();
     let missing: Vec<String> = labels.add.iter().filter(|n| !attached(n)).cloned().collect();
-    let mut result: Vec<LabelId> =
-        current.iter().map(|l| l.id).filter(|id| !remove.contains(id)).collect();
+    let kept = |id: &LabelId| current.iter().any(|l| l.id == *id) && !remove.contains(id);
     let looked_up: Vec<String> = unattached.iter().chain(&missing).cloned().collect();
     if looked_up.is_empty() {
-        return Ok((LabelChange { add: Vec::new(), remove, result }, Vec::new()));
+        return Ok((LabelChange { add: Vec::new(), remove }, Vec::new()));
     }
     let (repo, org, unread) = usable_labels(api, slug, &looked_up, Matching::IgnoreCase).await?;
 
@@ -440,8 +436,7 @@ pub async fn plan_label_change(
     }
     let mut add = Vec::new();
     for id in ids_among(&repo, &org, slug, &missing).map_err(|e| or_unread(e, unread))? {
-        if !result.contains(&id) {
-            result.push(id);
+        if !kept(&id) && !add.contains(&id) {
             add.push(id);
         }
     }
@@ -449,7 +444,7 @@ pub async fn plan_label_change(
         .iter()
         .map(|name| format!("label {name:?} is not attached; nothing to remove"))
         .collect();
-    Ok((LabelChange { add, remove, result }, notes))
+    Ok((LabelChange { add, remove }, notes))
 }
 
 // ------------------------------------------------------------------------------- milestones
@@ -1367,19 +1362,18 @@ mod tests {
         let ids = |ids: &[i64]| ids.iter().copied().map(LabelId::new).collect::<Vec<_>>();
 
         let c = change(&["org-only"], &[]).await.unwrap();
-        assert_eq!(c.result, ids(&[10, 2, 3, 11]));
         assert_eq!((c.add, c.remove), (ids(&[11]), ids(&[])));
 
         // Removing by name takes off every attached label called that, and reads nothing.
         let before = fake.calls().len();
         let c = change(&[], &["DUP"]).await.unwrap();
-        assert_eq!((c.result, c.add, c.remove), (ids(&[10]), ids(&[]), ids(&[2, 3])));
+        assert_eq!((c.add, c.remove), (ids(&[]), ids(&[2, 3])));
         assert_eq!(fake.calls().len(), before, "a removal needs no lookup");
 
         // Adding a name already attached is a no-op, rather than an ambiguous `dup`; removing a
         // label that exists but is not attached removes nothing.
         let c = change(&["dup", "bug"], &["org-only"]).await.unwrap();
-        assert_eq!((c.result, c.add, c.remove), (ids(&[10, 2, 3]), ids(&[]), ids(&[])));
+        assert_eq!((c.add, c.remove), (ids(&[]), ids(&[])));
 
         // Removing a name no label has is refused, naming the labels there are.
         let err = change(&[], &["nope"]).await.unwrap_err();

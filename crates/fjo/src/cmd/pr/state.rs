@@ -21,8 +21,8 @@
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
+use forgejo_core::error::render::Command;
 use forgejo_core::types::RepoSlug;
-use forgejo_core::types::ids::LabelId;
 use forgejo_core::{Error, Result, http::Request, http::encode};
 use forgejo_model::{CreateIssueCommentOption, PullRequest, StateType};
 use serde_json::{Map, Value};
@@ -33,6 +33,7 @@ use crate::args::{PrSelector, UserArg, resolve_users};
 use crate::cmd::issue::attachment::{self, AttachmentCmd};
 use crate::cmd::issue::board::{BoardEdit, Move};
 use crate::cmd::issue::comment::{self, CommentOpts, On};
+use crate::cmd::issue::label_edit::LabelEdit;
 use crate::cmd::issue::meta::{
     Asked, At, DueEdit, Got, Link, Links, LinksEdit, Rest, Written, not_made,
 };
@@ -514,8 +515,8 @@ pub async fn run_edit(
     emit.line(&updated.html_url)
 }
 
-/// `pr edit`'s work: resolve every flag, send the one `PATCH`, and answer the pull request as it
-/// now is with the notes about the edit (a `--remove-label` naming a label that is not attached).
+/// `pr edit`'s work: resolve every flag, send the writes, and answer the pull request as it now is
+/// with the notes about the edit (a `--remove-label` naming a label that is not attached).
 /// The notes come back only once every lookup has succeeded and the `PATCH` has too, so a
 /// refused edit prints no note about a change it never made.
 async fn edit(
@@ -526,6 +527,7 @@ async fn edit(
 ) -> Result<(PullRequest, Vec<String>)> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    refuse_new_base_once_merged(&found.pr, args.base.as_deref())?;
     // The milestone title, the label names and the `@me` assignees are three independent
     // read-only lookups made before the patch is sent, so they run at the same time, and before
     // an editor opens, so that a name that is not there costs no text.
@@ -548,14 +550,8 @@ async fn edit(
             }
         }
     };
-    let resolve_labels = async {
-        if labels.is_empty() {
-            return Ok(None);
-        }
-        support::resolve::plan_label_change(&api, &found.slug, &found.pr.labels, labels)
-            .await
-            .map(|(change, notes)| Some((change.result, notes)))
-    };
+    let relabels = !labels.is_empty();
+    let resolve_labels = LabelEdit::plan(&api, &found.slug, &found.pr.labels, labels);
     let resolve_assignees = async {
         if assignees.is_empty() {
             return Ok::<_, Error>(None);
@@ -575,7 +571,7 @@ async fn edit(
         Ok(Some(names))
     };
     let resolved = futures::join!(resolve_milestone, resolve_labels, resolve_assignees);
-    let (milestone, label_ids, assignee_names) = (resolved.0?, resolved.1?, resolved.2?);
+    let (milestone, labels, assignees) = (resolved.0?, resolved.1?, resolved.2?);
     let links = Links::find(&api, &found.slug, Some(found.pr.number), links).await?;
     let board = Move::asked(rt, &found.slug, &args.board).await?;
     let issue = match &board {
@@ -625,50 +621,55 @@ async fn edit(
         let (name, value) = due.property();
         body.insert(name.to_owned(), value);
     }
-    let (mut notes, mut label_ids_sent) = (Vec::new(), Vec::new());
-    if let Some((ids, label_notes)) = label_ids {
-        label_ids_sent.clone_from(&ids);
-        let ids: Vec<i64> = ids.into_iter().map(LabelId::get).collect();
-        body.insert("labels".to_owned(), Value::from(ids));
-        notes = label_notes;
-    }
-    let names_sent = assignee_names.clone();
-    if let Some(names) = assignee_names {
-        body.insert("assignees".to_owned(), Value::from(names));
+    if let Some(names) = &assignees {
+        body.insert("assignees".to_owned(), Value::from(names.clone()));
     }
 
-    if body.is_empty() && milestone.is_none() && links.is_empty() && board.is_none() {
+    let nothing = !relabels && body.is_empty() && milestone.is_none();
+    if nothing && links.is_empty() && board.is_none() {
         return Err(usage(
             "no changes specified; see `fjo pr edit --help` for settings".to_owned(),
         ));
     }
 
     let asked = Asked {
-        labels: body.get("labels").map(|_| label_ids_sent),
+        labels: None,
         milestone: milestone.filter(|id| *id != 0),
-        assignees: names_sent,
-        // Set for whoever may edit the pull request at all.
-        due: false,
+        assignees,
+        due: args.due.change(),
+        base: args.base.clone(),
     };
     let (slug, number) = (&found.slug, found.pr.number);
-    let mut steps = Steps::default();
+    let at = At { api: &api, slug, term: rt.term() };
+    let edit = support::Reach::of(globals).in_repo("pr edit", slug).operand(&number.to_string());
+    let mut rest = Rest::after(Steps::default(), edit);
     let before = Got::from(&found.pr);
-    let mut updated = found.pr;
+    let (mut updated, mut answered) = (found.pr, false);
+    labels.write(at, number, &mut rest).await?;
     if !body.is_empty() {
-        let others =
-            body.keys().any(|k| !["labels", "milestone", "assignees"].contains(&k.as_str()));
-        updated = patch(rt, slug, number.get(), Value::Object(body)).await?;
-        support::interact::delivered();
-        let left = asked.left_out(&before, &Got::from(&updated));
-        if left.is_none() || others {
-            steps.done(format!("#{number} was updated"));
+        let text = body.contains_key("title") || body.contains_key("body");
+        let flags = |cmd| edit_flags(cmd, args, &body);
+        match patch(rt, slug, number.get(), Value::Object(body.clone())).await {
+            Ok(pr) => {
+                (updated, answered) = (pr, true);
+                support::interact::delivered();
+                came_of(slug, &asked, text, (&before, &updated), &mut rest)?;
+            }
+            Err(e) => rest.failed(format!("make the other changes to #{number}"), e, flags)?,
         }
-        if let Some(left) = left {
-            return Err(steps.failed(format!("change the {left}"), not_made(&left, slug), []));
+    } else if !labels.is_empty() {
+        match api.repo().get_pull_request(&slug.owner, &slug.name, number.get()).await {
+            Ok(pr) => (updated, answered) = (pr, true),
+            Err(e) => {
+                let view = support::Reach::of(globals).in_repo("pr view", slug);
+                let view = view.operand(&number.to_string()).into();
+                rest.failed_apart(&format!("read #{number} back"), e, Some(view))?;
+            }
         }
     }
-    let edit = support::Reach::of(globals).in_repo("pr edit", slug).operand(&number.to_string());
-    let mut rest = Rest::after(steps, edit);
+    if answered {
+        updated.labels = labels.settle(at, number, updated.labels, &mut rest).await?;
+    }
     if clears {
         let path = format!(
             "/repos/{}/{}/issues/{number}",
@@ -686,14 +687,70 @@ async fn edit(
             })?,
         }
     }
-    links
-        .write(At { api: &api, slug, term: rt.term() }, number, Written::Before, &mut rest)
-        .await?;
+    links.write(at, number, Written::Before, &mut rest).await?;
     if let (Some(board), Some(id)) = (&board, issue) {
         board.write(rt, slug, (number, id), &mut rest).await?;
     }
     rest.finish()?;
-    Ok((updated, notes))
+    Ok((updated, labels.notes))
+}
+
+/// Forgejo leaves the base branch of a merged pull request as it is, and answers with success.
+fn refuse_new_base_once_merged(pr: &PullRequest, base: Option<&str>) -> Result<()> {
+    let now = pr.base.as_ref().map(|b| b.r#ref.as_str());
+    match base.filter(|base| pr.merged && Some(*base) != now) {
+        None => Ok(()),
+        Some(base) => Err(usage(format!(
+            "#{} is merged already, so its base branch cannot be changed to {base}",
+            pr.number
+        ))),
+    }
+}
+
+/// Record in `rest` what became of the `PATCH` that `asked`, and changed the `text`, going by the
+/// pull request before it and in its answer.
+fn came_of(
+    slug: &RepoSlug,
+    asked: &Asked,
+    text: bool,
+    (before, now): (&Got, &PullRequest),
+    rest: &mut Rest,
+) -> Result<()> {
+    let left = asked.left_out(Some(before), &Got::from(now));
+    if text || asked.made_any(left.as_ref()) {
+        rest.done(format!("#{} was updated", now.number));
+    }
+    let Some(left) = left else { return Ok(()) };
+    rest.failed_apart(&format!("change the {left}"), not_made(&left, slug), None)
+}
+
+/// `cmd`, a `pr edit`, with the flags that ask for `body` again.
+fn edit_flags(mut cmd: Command, args: &EditArgs, body: &Map<String, Value>) -> Command {
+    let text = |name| body.get(name).and_then(Value::as_str);
+    if let Some(title) = text("title") {
+        cmd = cmd.flag_value("--title", title);
+    }
+    if let Some(text) = text("body") {
+        // `-e` is given without the other two.
+        let file = args.body.body_file.as_deref();
+        cmd = support::interact::body_again(cmd, text, file, args.body.body.is_some());
+    }
+    if let Some(base) = &args.base {
+        cmd = cmd.flag_value("--base", base);
+    }
+    if let Some(title) = args.milestone.as_ref().filter(|_| body.contains_key("milestone")) {
+        cmd = cmd.flag_value("--milestone", title);
+    }
+    for user in &args.add_assignee {
+        cmd = cmd.flag_value("--add-assignee", user.as_ref());
+    }
+    for user in &args.remove_assignee {
+        cmd = cmd.flag_value("--remove-assignee", user.as_ref());
+    }
+    match args.due.change() {
+        Some(due) => due.flag(cmd),
+        None => cmd,
+    }
 }
 
 /// `PATCH /repos/{owner}/{repo}/pulls/{index}` with a body we built. See the module docs.

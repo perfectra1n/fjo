@@ -89,6 +89,66 @@ fn a_conversation_is_locked_once_and_unlocked_once() {
     assert!(!locked(&pr));
 }
 
+/// Forgejo leaves the assignees and the due date of a locked issue as they are, for its owner too,
+/// and answers with success; and of two labels of an exclusive scope it keeps the one added.
+#[test]
+fn an_edit_says_what_forgejo_left_as_it_was() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["issue edit", "pr edit"], hits: ["issueAddLabel", "issueRemoveLabel"]);
+    let repo = TestRepo::create_initialized(inst, "leftout");
+    let slug = repo.slug();
+    let one = seed_issue(&repo, "one");
+    let due = || read(&repo, &format!("issues/{one}"))["due_date"].clone();
+    let edit = |flags: &[&str]| {
+        inst.fjo(["issue", "edit", &one, "-R", &slug].iter().copied().chain(flags.iter().copied()))
+    };
+    edit(&["--deadline", "2030-05-06"]).assert_ok("issue edit --deadline");
+    let first = due();
+    inst.fjo(["issue", "lock", &one, "-r", "resolved", "-R", &slug]).assert_ok("issue lock");
+    for flags in [&["--deadline", "2031-01-01"][..], &["--remove-deadline"]] {
+        let run = edit(flags);
+        assert!(!run.ok(), "{flags:?} on a locked issue: {}", run.stdout);
+        assert!(run.stderr.contains("is locked"), "{}", run.stderr);
+        assert_eq!(due(), first);
+    }
+    let owner = repo.owner.clone();
+    let run = edit(&["--add-assignee", &owner, "--title", "new"]);
+    assert!(!run.ok() && run.stderr.contains("issue unlock"), "{}", run.stderr);
+    assert_eq!(read(&repo, &format!("issues/{one}"))["title"], "new");
+    inst.fjo(["issue", "unlock", &one, "-R", &slug]).assert_ok("issue unlock");
+    edit(&["--remove-deadline"]).assert_ok("issue edit --remove-deadline, unlocked");
+    assert_eq!(due(), Value::Null);
+
+    let scratch = Scratch::new("leftout");
+    repo.clone_to(scratch.path());
+    commit_and_push(scratch.path(), "feature", "f.txt", "f\n", "add f");
+    let pr = seed_pull(&repo, "feature", "main");
+    for name in ["prio/high", "prio/low"] {
+        let label = json!({"name": name, "color": "#ff0000", "exclusive": true});
+        sent(&repo, "POST", "labels", &label);
+    }
+    let labels = || -> Vec<String> {
+        let found = read(&repo, &format!("pulls/{pr}"))["labels"].clone();
+        let name = |l: &Value| l["name"].as_str().expect("a name").to_owned();
+        found.as_array().expect("a list").iter().map(name).collect()
+    };
+    for name in ["prio/low", "prio/high"] {
+        inst.fjo(["pr", "edit", &pr, "--add-label", name, "-R", &slug]).assert_ok("pr edit");
+        assert_eq!(labels(), [name]);
+    }
+    inst.fjo(["pr", "edit", &pr, "--remove-label", "prio/high", "-R", &slug]).assert_ok("pr edit");
+    assert_eq!(labels(), [""; 0]);
+
+    git(scratch.path(), &["push", "--quiet", "origin", "main:dev"]);
+    let merged = eventually(std::time::Duration::from_secs(30), || {
+        repo.api("POST", &format!("pulls/{pr}/merge"), Some(r#"{"Do":"merge"}"#));
+        (read(&repo, &format!("pulls/{pr}"))["merged"] == true).then_some(())
+    });
+    assert!(merged.is_some(), "the pull request was not merged");
+    let run = inst.fjo(["pr", "edit", &pr, "-B", "dev", "-R", &slug]);
+    assert!(!run.ok() && run.stderr.contains("is merged already"), "{}", run.stderr);
+}
+
 #[test]
 fn several_issues_are_changed_and_a_pull_request_among_them_is_not() {
     let inst = instance_or_skip!();

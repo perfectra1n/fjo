@@ -853,6 +853,7 @@ fn the_commands_a_partly_done_report_prints_finish_what_the_command_began() {
             ],
             clone,
         ),
+        (&["pr", "edit", "6", "--add-label", "new", "--title", "N", "--add-blocks", "8"], clone),
         (
             &[
                 "pr",

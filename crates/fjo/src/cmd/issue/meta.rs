@@ -6,6 +6,7 @@
 //! do not need one another: [`Rest`] takes them all and reports the ones that failed together,
 //! with one command that makes exactly those.
 
+use std::fmt;
 use std::str::FromStr;
 
 use clap::Args as ClapArgs;
@@ -13,7 +14,7 @@ use forgejo_client::Api;
 use forgejo_core::error::render::{Carried, Command};
 use forgejo_core::error::{Error, Result};
 use forgejo_core::types::ids::{IssueIndex, LabelId};
-use forgejo_core::types::{RepoSlug, same_name_ci};
+use forgejo_core::types::{RepoSlug, Timestamp, same_name_ci};
 use forgejo_model::{Issue, IssueMeta, PullRequest};
 use futures::TryStreamExt;
 use serde::ser::SerializeMap;
@@ -547,6 +548,16 @@ impl Rest {
         self.steps.done(step);
     }
 
+    /// Take back a `step` that turned out not to have happened after all.
+    pub fn not_done(&mut self, step: &str) {
+        self.steps.not_done(step);
+    }
+
+    /// Whether `step` was done.
+    pub fn did(&self, step: &str) -> bool {
+        self.steps.did(step)
+    }
+
     /// `step` failed with `e`; `flags` adds to the `edit` command what asks for it again.
     ///
     /// The error itself, at once, when nothing at all was done: running the command again repeats
@@ -561,6 +572,23 @@ impl Rest {
             self.again = flags(self.again.clone());
             self.asked = true;
         }
+        Ok(())
+    }
+
+    /// [`Rest::failed`] for a step the later ones do not wait for even when it is the first: they
+    /// are tried too, unless `e` would stop them as well (the credential, the connection).
+    pub fn failed_first(
+        &mut self,
+        step: String,
+        e: Error,
+        flags: impl FnOnce(Command) -> Command,
+    ) -> Result<()> {
+        if forgejo_core::dry_run::withheld(&e) || self.steps.reports(&e) || e.stops_a_batch() {
+            return self.failed(step, e, flags);
+        }
+        self.failed.push((step, e));
+        self.again = flags(self.again.clone());
+        self.asked = true;
         Ok(())
     }
 
@@ -605,15 +633,18 @@ impl Rest {
 
 // ----------------------------------------------------------------------- what came of it
 
-/// The part of a write that Forgejo leaves out, with a success, when the caller may not write to
-/// the repository's issues or pull requests (`CreateIssue` and `EditPullRequest` in
-/// `routers/api/v1/repo`).
+/// The part of a write that Forgejo can leave out with a success: what the caller may not write
+/// (`CreateIssue` and `EditPullRequest` in `routers/api/v1/repo`), the assignees and the due date
+/// of a locked issue whoever asks (`hackEditIssue` in `routers/api/v1/api.go`), and the base of a
+/// merged pull request.
 #[derive(Debug, Default)]
 pub struct Asked {
     pub labels: Option<Vec<LabelId>>,
+    /// 0 for none.
     pub milestone: Option<i64>,
     pub assignees: Option<Vec<String>>,
-    pub due: bool,
+    pub due: Option<Due>,
+    pub base: Option<String>,
 }
 
 /// The same part of an issue or pull request as it is.
@@ -622,7 +653,8 @@ pub struct Got {
     labels: Vec<LabelId>,
     milestone: i64,
     assignees: Vec<String>,
-    due: bool,
+    due: Option<Timestamp>,
+    base: String,
 }
 
 impl From<&Issue> for Got {
@@ -631,7 +663,8 @@ impl From<&Issue> for Got {
             labels: issue.labels.iter().map(|l| l.id).collect(),
             milestone: issue.milestone.as_ref().map_or(0, |m| m.id.get()),
             assignees: issue.assignees.iter().map(|u| u.login.clone()).collect(),
-            due: issue.due_date.is_some_and(|t| !t.is_unset()),
+            due: issue.due_date.filter(|t| !t.is_unset()),
+            base: String::new(),
         }
     }
 }
@@ -642,37 +675,85 @@ impl From<&PullRequest> for Got {
             labels: pr.labels.iter().map(|l| l.id).collect(),
             milestone: pr.milestone.as_ref().map_or(0, |m| m.id.get()),
             assignees: pr.assignees.iter().map(|u| u.login.clone()).collect(),
-            due: pr.due_date.is_some_and(|t| !t.is_unset()),
+            due: pr.due_date.filter(|t| !t.is_unset()),
+            base: pr.base.as_ref().map(|b| b.r#ref.clone()).unwrap_or_default(),
         }
     }
 }
 
+/// One part of an [`Asked`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Labels,
+    Milestone,
+    Assignees,
+    Due,
+    Base,
+}
+
+/// The parts of a write that were not made, never none. Shown as `labels, milestone`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LeftOut(pub Vec<Part>);
+
+impl fmt::Display for LeftOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let words = self.0.iter().map(|part| match part {
+            Part::Labels => "labels",
+            Part::Milestone => "milestone",
+            Part::Assignees => "assignees",
+            Part::Due => "due date",
+            Part::Base => "base branch",
+        });
+        f.write_str(&words.collect::<Vec<_>>().join(", "))
+    }
+}
+
 impl Asked {
-    /// What was to change and is `now` as it was `before`: `labels, milestone`. `None` when
-    /// nothing is. A set that somebody else changed meanwhile counts as changed.
-    pub fn left_out(&self, before: &Got, now: &Got) -> Option<String> {
+    /// The parts that are not `now` as asked, but as they were `before`; `None` when nothing is.
+    /// One that somebody else changed meanwhile counts as changed, where `before` is known.
+    pub fn left_out(&self, before: Option<&Got>, now: &Got) -> Option<LeftOut> {
         let ids = |a: &[LabelId], b: &[LabelId]| same_set(a, b, |a, b| a == b);
         let names = |a: &[String], b: &[String]| same_set(a, b, |a, b| same_name_ci(a, b));
-        let labels = self
-            .labels
-            .as_ref()
-            .is_some_and(|asked| !ids(asked, &before.labels) && ids(&now.labels, &before.labels));
-        let assignees = self.assignees.as_ref().is_some_and(|asked| {
-            !names(asked, &before.assignees) && names(&now.assignees, &before.assignees)
-        });
-        let milestone = self
-            .milestone
-            .is_some_and(|asked| asked != before.milestone && now.milestone == before.milestone);
-        let left: Vec<&str> = [
-            ("labels", labels),
-            ("milestone", milestone),
-            ("assignees", assignees),
-            ("due date", self.due && !now.due),
-        ]
-        .into_iter()
-        .filter_map(|(what, left)| left.then_some(what))
-        .collect();
-        (!left.is_empty()).then(|| left.join(", "))
+        // Whether a part is `now` as asked, and whether it is as it was.
+        let left = |made: Option<bool>, as_it_was: &dyn Fn(&Got) -> bool| {
+            made == Some(false) && before.is_none_or(as_it_was)
+        };
+        let due = |due: &Due| match due {
+            Due::On(day) => now.due == Some(day.instant()),
+            Due::Never => now.due.is_none(),
+        };
+        let parts = [
+            (
+                Part::Labels,
+                left(self.labels.as_ref().map(|a| ids(a, &now.labels)), &|b| {
+                    ids(&b.labels, &now.labels)
+                }),
+            ),
+            (
+                Part::Milestone,
+                left(self.milestone.map(|a| a == now.milestone), &|b| b.milestone == now.milestone),
+            ),
+            (
+                Part::Assignees,
+                left(self.assignees.as_ref().map(|a| names(a, &now.assignees)), &|b| {
+                    names(&b.assignees, &now.assignees)
+                }),
+            ),
+            (Part::Due, left(self.due.as_ref().map(due), &|b| b.due == now.due)),
+            (Part::Base, left(self.base.as_ref().map(|a| *a == now.base), &|b| b.base == now.base)),
+        ];
+        let left: Vec<Part> = parts.into_iter().filter_map(|(p, left)| left.then_some(p)).collect();
+        (!left.is_empty()).then_some(LeftOut(left))
+    }
+
+    /// Whether any part was made, `left` not being so.
+    pub fn made_any(&self, left: Option<&LeftOut>) -> bool {
+        let Self { labels, milestone, assignees, due, base } = self;
+        [labels.is_some(), milestone.is_some(), assignees.is_some(), due.is_some(), base.is_some()]
+            .into_iter()
+            .filter(|asked| *asked)
+            .count()
+            > left.map_or(0, |left| left.0.len())
     }
 }
 
@@ -681,8 +762,17 @@ fn same_set<T>(a: &[T], b: &[T], same: impl Fn(&T, &T) -> bool) -> bool {
     within(a, b) && within(b, a)
 }
 
+/// The error of an edit that Forgejo answered with success and left `what` out of, on a locked
+/// issue that `unlock` unlocks.
+pub fn not_made_while_locked(what: &LeftOut, this: IssueIndex, unlock: &Command) -> Error {
+    support::usage(format!(
+        "the {what} did not change: #{this} is locked, and Forgejo ignores that part of an edit to \
+         a locked issue, and answers with success, whoever asks. Unlock it first with `{unlock}`"
+    ))
+}
+
 /// The error of an edit that Forgejo answered with success and left `what` out of.
-pub fn not_made(what: &str, slug: &RepoSlug) -> Error {
+pub fn not_made(what: impl fmt::Display, slug: &RepoSlug) -> Error {
     support::usage(format!(
         "the {what} did not change: Forgejo ignores that part of an edit, and answers with \
          success, for an account that cannot write to {slug}"
@@ -695,7 +785,7 @@ mod tests {
 
     use forgejo_core::error::ErrorKind;
     use forgejo_core::http::FakeTransport;
-    use forgejo_core::http::transport::Canned;
+    use forgejo_core::http::transport::{Canned, RecordedCall};
     use serde_json::json;
 
     use super::*;
@@ -715,12 +805,17 @@ mod tests {
     }
 
     fn with_dependencies(on: bool) -> FakeTransport {
-        let mut fake = t::transport().fallback(Canned::json(404, r#"{"message":"no"}"#));
+        with(t::transport(), on)
+    }
+
+    /// `fake`, whose own routes come first, with the rest of [`server`].
+    fn with(fake: FakeTransport, on: bool) -> FakeTransport {
+        let mut fake = fake.fallback(Canned::json(404, r#"{"message":"no"}"#));
         for n in [5, 7, 8] {
             let issue = json!({"id": n * 10, "number": n, "title": "T", "state": "open",
                 "repository": {"owner": "O", "name": "R", "full_name": "O/R"}});
             fake = t::on(fake, "GET", &at(&n.to_string()), Canned::json(200, issue.to_string()));
-            fake = t::on(fake, "PATCH", &at(&n.to_string()), Canned::json(201, issue.to_string()));
+            fake = t::on_fn(fake, "PATCH", &at(&n.to_string()), patched(issue));
         }
         let repo = format!(r#"{{"internal_tracker":{{"enable_issue_dependencies":{on}}}}}"#);
         fake = t::on(fake, "GET", "/api/v1/repos/o/r", Canned::json(200, repo));
@@ -735,11 +830,27 @@ mod tests {
         }
         let pull = r#"{"id":60,"number":6,"title":"T","state":"open","html_url":"https://forge.test/o/r/pulls/6","milestone":{"id":4,"title":"1.0"}}"#;
         let fake = t::on(fake, "GET", PULL, Canned::json(200, pull));
-        let fake = t::on(fake, "PATCH", PULL, Canned::json(201, pull));
+        let fake = t::on_fn(fake, "PATCH", PULL, patched(serde_json::from_str(pull).unwrap()));
         let fake = t::on(fake, "PATCH", &at("6"), Canned::json(201, r#"{"id":61,"number":6}"#));
         t::on_fn(fake, "GET", "/api/v1/repos/o/r/labels", |c| {
             t::paged(c, r#"[{"id":2,"name":"bug"}]"#)
         })
+    }
+
+    /// `was` with the texts and the due date a `PATCH` sends: what Forgejo leaves out for some is
+    /// left out here for everybody.
+    fn patched(was: serde_json::Value) -> impl Fn(&RecordedCall) -> Canned + Send + Sync {
+        move |call| {
+            let mut now = was.clone();
+            let sent: serde_json::Value = serde_json::from_str(&call.body_str()).unwrap();
+            let locked = was["is_locked"] == true;
+            let kept =
+                |key: &str| ["title", "body"].contains(&key) || (key == "due_date" && !locked);
+            for (key, value) in sent.as_object().unwrap().iter().filter(|(key, _)| kept(key)) {
+                now[key] = value.clone();
+            }
+            Canned::json(201, now.to_string())
+        }
     }
 
     /// `METHOD path body` of each write.
@@ -908,15 +1019,157 @@ mod tests {
         assert!(printed.contains("issues/9"), "{printed}");
         assert!(said.contains("without its labels, assignees, due date"), "{said}");
 
-        let (ran, ..) = run(&["pr", "edit", "6", "--add-label", "bug"]);
-        let e = ran.expect_err("nothing changed");
-        assert_eq!(e.exit_code(), 2, "{e:?}");
-        assert!(e.to_string().contains("labels"), "{e}");
+        for (what, flags) in
+            [("assignees", ["--add-assignee", "ann"]), ("base branch", ["--base", "dev"])]
+        {
+            let argv: Vec<&str> = ["pr", "edit", "6"].into_iter().chain(flags).collect();
+            let (ran, ..) = run(&argv);
+            let e = ran.expect_err("nothing changed");
+            assert_eq!(e.exit_code(), 2, "{e:?}");
+            assert!(e.to_string().contains(&format!("the {what} did not change")), "{e}");
 
-        let (ran, ..) = run(&["pr", "edit", "6", "--add-label", "bug", "--title", "N"]);
-        let e = ran.expect_err("the label did not change");
-        let ErrorKind::PartlyDone { what, failed, .. } = e.kind() else { panic!("{e:?}") };
-        assert_eq!((what.as_str(), failed[0].0.as_str()), ("#6 was updated", "change the labels"));
+            let argv: Vec<&str> = argv.into_iter().chain(["--title", "N"]).collect();
+            let (ran, ..) = run(&argv);
+            let e = ran.expect_err("one part did not change");
+            let ErrorKind::PartlyDone { what: done, failed, .. } = e.kind() else {
+                panic!("{e:?}")
+            };
+            assert_eq!(
+                (done.as_str(), &failed[0].0),
+                ("#6 was updated", &format!("change the {what}"))
+            );
+        }
+    }
+
+    /// Bug this prevents: "Updated" for the assignees and the due date of a locked issue, which
+    /// Forgejo leaves as they are whoever asks, and "cannot write to o/r" said to its owner.
+    #[test]
+    fn what_forgejo_leaves_out_of_an_edit_to_a_locked_issue_is_said() {
+        let issue = json!({"id": 90, "number": 9, "title": "T", "state": "open", "is_locked": true,
+            "due_date": "2026-01-01T10:59:59Z", "assignees": [{"id": 3, "login": "bob"}]});
+        let run = |flags: &[&str]| {
+            let fake = t::on(server(), "GET", &at("9"), Canned::json(200, issue.to_string()));
+            let fake = t::on_fn(fake, "PATCH", &at("9"), patched(issue.clone()));
+            let argv: Vec<&str> =
+                ["issue", "edit", "9", "-R", "o/r"].iter().chain(flags).copied().collect();
+            t::run_said(&argv, Arc::new(fake), t::checkout).0
+        };
+        for (flags, what) in [
+            (&["--deadline", "2026-12-31"][..], "due date"),
+            (&["--remove-deadline"], "due date"),
+            (&["--add-assignee", "ann"], "assignees"),
+            (&["--remove-assignee", "bob", "--deadline", "2026-12-31"], "assignees, due date"),
+        ] {
+            let e = run(flags).expect_err("nothing changed");
+            assert_eq!(e.exit_code(), 2, "{e:?}");
+            let said = e.to_string();
+            assert!(said.contains(&format!("the {what} did not change: #9 is locked")), "{said}");
+            assert!(said.contains("with `fjo issue unlock 9 "), "{said}");
+
+            let flags: Vec<&str> = flags.iter().copied().chain(["--title", "N"]).collect();
+            let e = run(&flags).expect_err("one part did not change");
+            let ErrorKind::PartlyDone { what: done, retry, .. } = e.kind() else { panic!("{e:?}") };
+            assert_eq!(done, "the other changes were made to #9");
+            let retry = retry[0].to_string();
+            assert!(retry.ends_with(&flags[..flags.len() - 2].join(" ")), "{retry}");
+        }
+        // What is as asked already did not fail to change.
+        run(&["--deadline", "2026-01-01", "--title", "N"]).expect("nothing was left out");
+    }
+
+    /// Bug this prevents: `pr edit -B` on a merged pull request saying "Updated", for a base that
+    /// Forgejo leaves as it is.
+    #[test]
+    fn the_base_of_a_merged_pull_request_is_refused_before_anything_is_written() {
+        let merged = r#"{"id":70,"number":7,"title":"T","state":"closed","merged":true,"base":{"ref":"main"}}"#;
+        let run = |flags: &[&str]| {
+            let path = "/api/v1/repos/o/r/pulls/7";
+            let fake = t::on(server(), "GET", path, Canned::json(200, merged));
+            let fake = t::on(fake, "PATCH", path, Canned::json(201, merged));
+            let fake = Arc::new(fake);
+            let argv: Vec<&str> =
+                ["pr", "edit", "7", "-R", "o/r"].iter().chain(flags).copied().collect();
+            (t::run_said(&argv, fake.clone(), t::checkout).0, writes(&fake).len())
+        };
+        let (ran, wrote) = run(&["--title", "N", "-B", "dev"]);
+        let e = ran.expect_err("refused");
+        assert_eq!((e.exit_code(), wrote), (2, 0), "{e:?}");
+        assert!(e.to_string().contains("#7 is merged already"), "{e}");
+        let (ran, wrote) = run(&["--title", "N", "-B", "main"]);
+        ran.expect("the base is as asked");
+        assert_eq!(wrote, 1);
+    }
+
+    /// Bug this prevents: `pr edit --add-label prio/high` sending the whole set, of which Forgejo
+    /// keeps the last of an exclusive scope: the new label was lost and the account blamed. And a
+    /// label that was refused keeping the title, the dependencies and the board from being tried.
+    #[test]
+    fn a_label_goes_through_its_own_route_and_stops_nothing() {
+        for (command, number) in [("pr", "6"), ("issue", "5")] {
+            let path = format!("{}/labels", at(number));
+            let argv = [
+                command,
+                "edit",
+                number,
+                "--add-label",
+                "bug",
+                "--title",
+                "N",
+                "--add-blocks",
+                "7",
+                "-R",
+                "o/r",
+            ];
+            for (status, body) in
+                [(200, r#"[{"id":2,"name":"bug"}]"#), (403, r#"{"message":"no"}"#)]
+            {
+                let fake = Arc::new(t::on(server(), "POST", &path, Canned::json(status, body)));
+                let ran = t::run_said(&argv, fake.clone(), t::checkout).0;
+                let wrote = writes(&fake);
+                assert_eq!(wrote.len(), 3, "{wrote:?}");
+                assert!(wrote[0].ends_with(r#"/labels {"labels":[2]}"#), "{wrote:?}");
+                assert!(!wrote[1].contains("labels"), "{wrote:?}");
+                if status == 200 {
+                    ran.expect("all of it was done");
+                    continue;
+                }
+                let e = ran.expect_err("the label was refused");
+                let ErrorKind::PartlyDone { failed, retry, .. } = e.kind() else { panic!("{e:?}") };
+                assert_eq!((failed.len(), retry.len()), (1, 1), "{e:?}");
+                let retry = retry[0].to_string();
+                assert!(retry.ends_with(&String::from("-R o/r --add-label bug")), "{retry}");
+            }
+        }
+    }
+
+    /// Bug this prevents: an answer that could not be read back after a label was changed ending
+    /// the command, with the dependencies it had not come to named nowhere.
+    #[test]
+    fn a_failed_read_back_does_not_stop_what_is_left() {
+        for (command, number, read) in [("pr", "6", PULL), ("issue", "5", &at("5"))] {
+            let labels = format!("{}/labels", at(number));
+            let there = json!({"id": 60, "number": 6, "title": "T", "state": "open"}).to_string();
+            let fake = t::transport().on_sequence(
+                "GET".parse().unwrap(),
+                read,
+                vec![Canned::json(200, there), Canned::json(500, r#"{"message":"no"}"#)],
+            );
+            let fake = with(fake, true);
+            let fake = Arc::new(t::on(fake, "POST", &labels, Canned::json(200, "[]")));
+            let argv =
+                [command, "edit", number, "--add-label", "bug", "--add-blocks", "7", "-R", "o/r"];
+            let e = t::run_said(&argv, fake.clone(), t::checkout).0.expect_err("not read back");
+            let ErrorKind::PartlyDone { done, failed, retry, .. } = e.kind() else {
+                panic!("{e:?}")
+            };
+            assert_eq!(done.len(), 1, "the dependency too: {e:?}");
+            assert_eq!(failed[0].0, format!("read #{number} back"));
+            assert!(
+                retry[0].to_string().contains(&format!("{command} view {number}")),
+                "{retry:?}"
+            );
+            assert_eq!(writes(&fake).len(), 2);
+        }
     }
 
     /// A set changed by somebody else as well is not one that was left out.
@@ -927,9 +1180,9 @@ mod tests {
             ..Got::default()
         };
         let asked = |ids: &[i64]| Asked { labels: Some(labels(ids).labels), ..Asked::default() };
-        assert_eq!(asked(&[1, 2]).left_out(&labels(&[1]), &labels(&[2, 1, 3])), None);
-        assert_eq!(asked(&[1]).left_out(&labels(&[1]), &labels(&[1])), None);
-        let gone = asked(&[]).left_out(&labels(&[1]), &labels(&[1]));
-        assert_eq!(gone.as_deref(), Some("labels"));
+        assert_eq!(asked(&[1, 2]).left_out(Some(&labels(&[1])), &labels(&[2, 1, 3])), None);
+        assert_eq!(asked(&[1]).left_out(Some(&labels(&[1])), &labels(&[1])), None);
+        let gone = asked(&[]).left_out(Some(&labels(&[1])), &labels(&[1]));
+        assert_eq!(gone, Some(LeftOut(Vec::from([Part::Labels]))));
     }
 }
