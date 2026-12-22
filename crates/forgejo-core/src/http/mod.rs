@@ -388,6 +388,9 @@ pub struct RawResponse {
     /// Forgejo's 404 to a `DELETE` sent again because the answer to the first was lost: the first
     /// probably deleted it. See [`ClientBuilder::on_gone`].
     pub gone: bool,
+    /// Whether this answers a request that was sent before, may have been carried out then, and
+    /// whose answer was lost.
+    pub may_be_done: bool,
 }
 
 impl RawResponse {
@@ -587,13 +590,14 @@ impl Client {
     pub async fn raw(&self, req: Request) -> Result<RawResponse> {
         let mut answer = self.dispatch(&req, None).await?;
         let gone = self.was_deleted(&req, &mut answer).await?;
+        let may_be_done = answer.may_be_done;
         let (status, headers, body) = answer.resp.into_parts();
         let headers = headers
             .iter()
             .map(|(n, v)| (n.as_str().to_owned(), v.to_str().unwrap_or("<non-utf8>").to_owned()))
             .collect();
         let body = collect(body).await?;
-        Ok(RawResponse { status: status.as_u16(), headers, body, gone })
+        Ok(RawResponse { status: status.as_u16(), headers, body, gone, may_be_done })
     }
 
     /// Turn a non-2xx [`RawResponse`] into the error it represents, so `-i` can print the
@@ -610,7 +614,7 @@ impl Client {
                 headers.append(n, v);
             }
         }
-        Some(self.error_from(req, resp.status, &headers, &resp.body).await)
+        Some(self.refused(req, resp.status, &headers, &resp.body, resp.may_be_done).await)
     }
 
     /// A streamed body plus its media type, for `zip`, `octet-stream`, and `gzip` responses.
@@ -733,7 +737,8 @@ impl Client {
         fields: Vec<(String, String)>,
     ) -> Result<RawResponse> {
         let (req, url) = self.web_form_request(url, fields)?;
-        let resp = self.dispatch(&req, Some(url.as_str())).await.map_err(|e| on_web(&req, e))?.resp;
+        let Answer { resp, may_be_done } =
+            self.dispatch(&req, Some(url.as_str())).await.map_err(|e| on_web(&req, e))?;
         let (status, headers, body) = resp.into_parts();
         let headers = headers
             .iter()
@@ -744,6 +749,7 @@ impl Client {
             headers,
             body: collect(body).await.map_err(|e| on_web(&req, e))?,
             gone: false,
+            may_be_done,
         })
     }
 
@@ -1118,22 +1124,39 @@ impl Client {
         }
         let (status, headers, body) = resp.into_parts();
         let bytes = collect(body).await.unwrap_or_default();
-        let e = self.error_from(req, status.as_u16(), &headers, &bytes).await;
-        if may_be_done && req.method == Method::DELETE && status == http::StatusCode::NOT_FOUND {
-            return Err(e.with_hint(
+        Err(self.refused(req, status.as_u16(), &headers, &bytes, may_be_done).await)
+    }
+
+    /// The error of an answer that is no success, with what this client knows of how it came
+    /// about: see [`RawResponse::may_be_done`].
+    async fn refused(
+        &self,
+        req: &Request,
+        status: u16,
+        headers: &HeaderMap,
+        body: &[u8],
+        may_be_done: bool,
+    ) -> Error {
+        let e = self.error_from(req, status, headers, body).await;
+        if may_be_done && req.method == Method::DELETE && status == 404 {
+            return e.with_hint(
                 "it was sent more than once, because an earlier answer was lost, and may have been \
                  carried out then: look whether what it deletes is still there",
-            ));
+            );
         }
         let to = headers.get(http::header::LOCATION).and_then(|to| to.to_str().ok());
-        Err(match to {
-            Some(to) if matches!(req.redirects, Redirects::Never) && status.is_redirection() => e.with_hint(format!(
-                "the server redirected this to {}, and fjo does not follow a redirect of it; use \
-                 the address the instance itself uses",
-                redact::url(to)
-            )),
+        match to {
+            Some(to)
+                if matches!(req.redirects, Redirects::Never) && (300..400).contains(&status) =>
+            {
+                e.with_hint(format!(
+                    "the server redirected this to {}, and fjo does not follow a redirect of it; \
+                     use the address the instance itself uses",
+                    redact::url(to)
+                ))
+            }
             _ => e,
-        })
+        }
     }
 
     /// Send with retry, returning whatever status came back.
@@ -2509,7 +2532,10 @@ mod tests {
             assert_eq!(*told.lock().unwrap(), usize::from(done), "{said}");
             let raw = c.raw(Request::delete(path)).await.unwrap();
             assert_eq!((raw.status, raw.is_success()), (404, done), "{said}: `fjo api`");
-            if let Err(e) = result {
+            // A script that deletes with `fjo api` has to know as well.
+            let classified = c.classify_raw(&Request::delete(path), &raw).await;
+            assert_eq!(classified.is_none(), done, "{said}: `fjo api`");
+            for e in result.err().into_iter().chain(classified) {
                 assert_eq!(e.exit_code(), 5, "{said}: {e:?}");
                 assert!(e.ctx.hint.iter().any(|h| h.contains("may have been")), "{said}: {e:?}");
             }
