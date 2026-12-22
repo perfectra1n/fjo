@@ -470,10 +470,14 @@ impl Emit {
     }
 
     /// The destination itself, for bytes that arrive in pieces or are not text (a diff on its way
-    /// to `git apply`, a response's body). Flush it when done. Not for a command that has a
+    /// to `git apply`, a response's body): everything the command prints, up to
+    /// [`output::Whole::finish`], which puts it in `--output`'s file. Not for a command that has a
     /// document: nothing here looks at `--json`.
-    pub fn writer(&mut self) -> Result<&mut dyn Write> {
-        open(&mut self.dest)
+    pub fn whole(&mut self) -> Result<output::Whole<'_>> {
+        if let Dest::Lazy { sink: Sink::Output(Some(path)), open: None } = &self.dest {
+            return Ok(output::Whole::open(&output::Dest::File(path.clone()))?);
+        }
+        Ok(output::Whole::direct(Box::new(open(&mut self.dest)?)))
     }
 
     /// An empty answer (no topics, a page past the end, an empty script): `message` on stderr,

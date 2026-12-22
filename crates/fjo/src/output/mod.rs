@@ -23,6 +23,7 @@
 //! | [`tty`] | TTY / width / color / hyperlink detection |
 //! | [`color`] | styling, and the ANSI-aware width primitives |
 //! | [`escape`] | control characters in server data, made visible on a terminal |
+//! | [`whole`] | a streamed body, which replaces a file only once all of it is there |
 //! | [`pager`] | `FJO_PAGER` → `PAGER` → config |
 //!
 //! The **Table / TSV** branch is driven by the command layer rather than by [`Pipeline`]:
@@ -39,6 +40,7 @@ pub mod project;
 pub mod table;
 pub mod template;
 pub mod tty;
+pub mod whole;
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -53,6 +55,7 @@ pub use project::{FieldKind, FieldSpec, Selection};
 pub use table::Table;
 pub use template::Template;
 pub use tty::{Env, MapEnv, Term};
+pub use whole::Whole;
 
 /// What a command produced.
 ///
@@ -276,13 +279,13 @@ pub fn write_bytes(
 ) -> Result<u64, Error> {
     let mut out = open_body(mime, dest, term, force)?;
     let n = io::copy(body, &mut out)?;
-    out.flush()?;
+    out.finish()?;
     Ok(n)
 }
 
 /// The destination for a body the server sent as it is, once it is known that it may go there:
 /// binary data is refused on a terminal ([`guard_binary`]), and text is shown on one without any
-/// of its escapes.
+/// of its escapes. A file is replaced by [`Whole::finish`], once all of the body is there.
 ///
 /// `--force` is for binary data, which then goes out untouched.
 pub fn open_body(
@@ -290,12 +293,12 @@ pub fn open_body(
     dest: &Dest,
     term: &Term,
     force: bool,
-) -> Result<Box<dyn Write>, Error> {
+) -> Result<Whole<'static>, Error> {
     guard_binary(mime, term, dest, force)?;
     Ok(match dest {
-        Dest::Stdout if !is_text_mime(mime) => unguarded_stdout(),
-        Dest::Stdout => server_text(open_dest(dest)?, term),
-        Dest::File(_) => open_dest(dest)?,
+        Dest::Stdout if !is_text_mime(mime) => Whole::direct(unguarded_stdout()),
+        Dest::Stdout => Whole::direct(server_text(open_dest(dest)?, term)),
+        Dest::File(_) => Whole::open(dest)?,
     })
 }
 

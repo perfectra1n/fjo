@@ -302,7 +302,7 @@ fn write_response(
     let mut out = output::open_body(mime.as_str(), &dest, rt.term(), globals.force)?;
     out.write_all(&text)?;
     out.write_all(body)?;
-    Ok(out.flush()?)
+    Ok(out.finish()?)
 }
 
 /// `head`, then `body` as server text, on `dest`.

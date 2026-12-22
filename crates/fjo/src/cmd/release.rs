@@ -932,7 +932,7 @@ async fn write_stream(
         sink.write_all(&chunk)?;
         bar.set(total, None);
     }
-    sink.flush()?;
+    sink.finish()?;
     Ok(total)
 }
 

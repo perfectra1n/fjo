@@ -192,11 +192,16 @@ async fn execute(
         Produces::Text | Produces::Html => {
             let (_, mut body) = rt.client().bytes(req).await?;
             let dest = output::dest_for(globals.output.as_deref());
-            let mut out = output::server_text(output::open_dest(&dest)?, rt.term());
+            let mut out = match dest {
+                output::Dest::Stdout => {
+                    output::Whole::direct(output::server_text(output::stdout(), rt.term()))
+                }
+                output::Dest::File(_) => output::Whole::open(&dest)?,
+            };
             while let Some(chunk) = body.next().await {
                 out.write_all(&chunk?)?;
             }
-            out.flush()?;
+            out.finish()?;
             Ok(())
         }
 
@@ -213,7 +218,7 @@ async fn execute(
                 total += chunk.len() as u64;
                 out.write_all(&chunk)?;
             }
-            out.flush()?;
+            out.finish()?;
             rt.trace(&format!("wrote {total} byte(s) of {mime}"));
             Ok(())
         }

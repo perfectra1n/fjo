@@ -1575,10 +1575,10 @@ fn an_output_that_cannot_be_written_is_refused_before_anything_is_sent() {
     assert_eq!(std::fs::read_to_string(&file).expect("still there"), "yesterday");
 }
 
-/// Bug this prevents: `pr diff --output F` replacing F with the part of the diff that arrived
-/// before the connection broke.
+/// Bug this prevents: `pr diff --output F`, or a `raw` operation that answers with a file,
+/// replacing F with the part that arrived before the connection broke.
 #[test]
-fn a_diff_cut_short_leaves_the_output_file_alone() {
+fn a_body_cut_short_leaves_the_output_file_alone() {
     use std::io::{BufRead, BufReader, Write};
     const PR: &str = r#"{"id":50,"number":5,"title":"t","state":"open","user":{"login":"a"},"head":{"ref":"f","sha":"abc"},"base":{"ref":"main","sha":"def"}}"#;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -1589,7 +1589,7 @@ fn a_diff_cut_short_leaves_the_output_file_alone() {
             let request = lines.next().and_then(Result::ok).unwrap_or_default();
             while lines.next().and_then(Result::ok).is_some_and(|line| !line.is_empty()) {}
             let (body, promised) =
-                if request.contains(".diff") { ("diff --git", 4096) } else { (PR, PR.len()) };
+                if request.contains("/pulls/5 ") { (PR, PR.len()) } else { ("diff --git", 4096) };
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 X\r\nConnection: close\r\nContent-Type: application/json\r\n\
@@ -1597,17 +1597,71 @@ fn a_diff_cut_short_leaves_the_output_file_alone() {
             );
         }
     });
+    for words in [
+        &["pr", "diff", "5", "-R", "o/r"][..],
+        &["raw", "misc", "get-signing-key"],
+        &["raw", "repo", "get-raw-file", "o", "r", "f.bin"],
+    ] {
+        let dir = tmp();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        std::fs::write(&old, "yesterday").expect("a file");
+        for file in [&old, &new] {
+            cmd(dir.path())
+                .env("FJO_HOST", &host)
+                .env("FJO_TOKEN", "t")
+                .args(["--max-retries", "0"])
+                .args(words)
+                .arg("--output")
+                .arg(file)
+                .assert()
+                .failure()
+                .stderr(contains("cannot write").not());
+        }
+        assert_eq!(std::fs::read_to_string(&old).expect("still there"), "yesterday", "{words:?}");
+        assert!(!new.exists(), "{words:?}");
+    }
+}
+
+/// Bug this prevents: `pr diff --output` naming a FIFO collecting the whole diff before its reader
+/// gets any of it. Only a regular file has to wait for the end.
+#[cfg(unix)]
+#[test]
+fn a_diff_for_a_pipe_is_written_as_it_arrives() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    const PR: &str = r#"{"id":50,"number":5,"title":"t","state":"open","user":{"login":"a"},"head":{"ref":"f","sha":"abc"},"base":{"ref":"main","sha":"def"}}"#;
+    let (first_read, wait) = std::sync::mpsc::channel::<()>();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let host = format!("http://{}", listener.local_addr().expect("an address"));
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut lines = BufReader::new(stream.try_clone().expect("a clone")).lines();
+            let request = lines.next().and_then(Result::ok).unwrap_or_default();
+            while lines.next().and_then(Result::ok).is_some_and(|line| !line.is_empty()) {}
+            let head = "HTTP/1.1 200 X\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n";
+            if request.contains("/pulls/5 ") {
+                let _ = write!(stream, "{head}{PR}");
+                continue;
+            }
+            let _ = writeln!(stream, "{head}first");
+            let read = wait.recv_timeout(std::time::Duration::from_secs(60)).is_ok();
+            let _ = writeln!(stream, "{}", if read { "second" } else { "too late" });
+        }
+    });
     let dir = tmp();
-    let file = dir.path().join("file");
-    std::fs::write(&file, "yesterday").expect("a file");
-    cmd(dir.path())
-        .env("FJO_HOST", &host)
-        .env("FJO_TOKEN", "t")
-        .args(["--max-retries", "0", "pr", "diff", "5", "-R", "o/r", "--output"])
-        .arg(&file)
-        .assert()
-        .failure();
-    assert_eq!(std::fs::read_to_string(&file).expect("still there"), "yesterday");
+    let pipe = dir.path().join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status().expect("mkfifo runs");
+    assert!(made.success());
+    let mut diff = cmd(dir.path());
+    diff.env("FJO_HOST", &host).env("FJO_TOKEN", "t");
+    diff.args(["pr", "diff", "5", "-R", "o/r", "--output"]).arg(&pipe);
+    let run = std::thread::spawn(move || diff.assert().success());
+    let mut reader = BufReader::new(std::fs::File::open(&pipe).expect("the pipe"));
+    let mut text = String::new();
+    reader.read_line(&mut text).expect("a line");
+    let _ = first_read.send(());
+    reader.read_to_string(&mut text).expect("the rest");
+    run.join().expect("fjo");
+    assert_eq!(text, "first\nsecond\n");
 }
 
 /// Bug this prevents: a write whose answer could not be printed (a full disk, a `--jq` that fails

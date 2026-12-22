@@ -28,6 +28,8 @@ use std::borrow::Cow;
 use clap::Args as ClapArgs;
 use forgejo_core::Result;
 use forgejo_core::http::{Accept, Request, encode};
+use std::io::Write as _;
+
 use futures::StreamExt;
 
 use super::common;
@@ -81,10 +83,6 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
     let look = Look::new(emit.term(), args.allow_escape_sequences);
-    // Stdout is written as the answer arrives; `--output`'s file once all of it has, so an answer
-    // cut short leaves the file as it was.
-    let streams = globals.output.is_none();
-
     if args.name_only {
         let query = forgejo_client::query::RepoGetPullRequestFilesQuery::default();
         let mut stream = api.repo().get_pull_request_files(
@@ -93,21 +91,15 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             found.index(),
             &query,
         );
-        let mut names = String::new();
+        let mut out = emit.whole()?;
         while let Some(item) = stream.next().await {
             // Sanitised as well: a *filename* can carry an escape sequence just as a hunk can,
             // and this is the path that would otherwise print it raw.
             let file = item?;
-            let name = look.text(&file.filename);
-            if streams {
-                emit.line(&name)?;
-            } else {
-                names.push_str(&name);
-                names.push('\n');
-            }
+            writeln!(out, "{}", look.text(&file.filename))?;
+            out.flush()?;
         }
-        // For a file this is where a pull request that changes nothing writes its empty list.
-        return if streams { Ok(()) } else { emit.text(&names) };
+        return Ok(out.finish()?);
     }
 
     let mut query = forgejo_client::query::RepoDownloadPullDiffOrPatchQuery::default();
@@ -125,19 +117,16 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let request = Request::get(path).scope("read:repository").accept(Accept::Text);
     let (_, mut body) = rt.client().bytes(query.apply(request)).await?;
 
-    if look.is_exact() && streams {
-        let out = emit.writer()?;
+    if look.is_exact() {
+        let mut out = emit.whole()?;
         while let Some(chunk) = body.next().await {
             out.write_all(&chunk?)?;
         }
-        return Ok(out.flush()?);
+        return Ok(out.finish()?);
     }
     let mut diff = Vec::new();
     while let Some(chunk) = body.next().await {
         diff.extend_from_slice(&chunk?);
-    }
-    if look.is_exact() {
-        return emit.render_text(|out| out.write_all(&diff));
     }
     emit.text(&render(&String::from_utf8_lossy(&diff), look))
 }
