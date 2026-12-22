@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use fjo_itest::{TestRepo, commit_and_push, cover, git, instance_or_skip};
+use fjo_itest::{TestRepo, commit_and_push, cover, eventually, git, instance_or_skip};
 use serde_json::{Value, json};
 
 /// A scratch directory that cleans up after itself, for the tests that need files or a checkout.
@@ -277,6 +277,66 @@ fn a_comment_is_edited_and_deleted_by_id_or_as_your_last() {
     let refused = inst.fjo(["pr", "comment", &pr, "--delete", &review, "--yes", "-R", &slug]);
     assert_eq!(refused.code, Some(2), "{}", refused.stderr);
     refused.assert_says("is a review");
+}
+
+/// Forgejo splits the milestone filter at its commas, trims titles, takes a second milestone of
+/// one title, and drops a milestone from the edit of somebody who may not set it.
+#[test]
+fn a_milestone_is_filled_listed_and_kept_the_only_one_of_its_title() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: [
+            "milestone view", "milestone issue add", "milestone issue remove", "milestone create",
+            "milestone edit", "milestone issues"
+        ],
+        hits: ["issueEditIssue", "issueListIssues"]
+    );
+    let repo = TestRepo::create_initialized(inst, "milestones");
+    let slug = repo.slug();
+    let scratch = Scratch::new("milestones");
+    let dir = scratch.path();
+    repo.clone_to(dir);
+    commit_and_push(dir, "feature", "f.txt", "f\n", "add f");
+    let (one, two) = (seed_issue(&repo, "one"), seed_issue(&repo, "two"));
+    let pr = seed_pull(&repo, "feature", "main");
+    let fjo = |args: &[&str]| inst.fjo(["milestone"].iter().chain(args).chain(&["-R", &slug]));
+    let run = |args: &[&str]| {
+        let out = fjo(args);
+        out.assert_ok(&args.join(" "));
+        out
+    };
+    let numbers = |args: &[&str]| {
+        let args: Vec<&str> = args.iter().copied().chain(["--jq", "map(.number)|sort"]).collect();
+        run(&args).json()
+    };
+    let json = |all: &[&String]| {
+        Value::from(all.iter().map(|n| n.parse::<i64>().expect("a number")).collect::<Vec<_>>())
+    };
+
+    let title = "soon, or later";
+    run(&["create", "  soon, or later ", "-s", "closed", "--description", "first"]);
+    assert_eq!(fjo(&["create", title]).code, Some(2), "a second one");
+    let made = ["create", title, "--update-existing", "-s", "open", "--json", "state,description"];
+    assert_eq!(run(&made).json(), json!({"state": "open", "description": "first"}));
+
+    run(&["issue", "add", title, &one, &pr]);
+    // By its title, which is split into two that are not there, this lists the whole repository.
+    assert_eq!(numbers(&["issues", title]), json(&[&one]));
+    assert_eq!(numbers(&["issues", title, "--kind", "pulls"]), json(&[&pr]));
+    assert_eq!(numbers(&["issues", title, "--kind", "all"]), json(&[&one, &pr]));
+    // Forgejo counts them again in the background.
+    let counted = eventually(std::time::Duration::from_secs(30), || {
+        let shown = run(&["view", title, "--json", "open_issues"]).json();
+        (shown == json!({"open_issues": 2})).then_some(())
+    });
+    assert!(counted.is_some(), "{}", run(&["view", title]).stdout);
+
+    run(&["create", "next"]);
+    assert_eq!(fjo(&["edit", "next", "--title", title]).code, Some(2), "a second one");
+    run(&["issue", "add", "next", &one, &two]);
+    run(&["issue", "remove", title, &one, &pr]);
+    assert_eq!(numbers(&["issues", title, "--kind", "all"]), json!([]));
+    assert_eq!(numbers(&["issues", "next", "--kind", "all"]), json(&[&one, &two]));
 }
 
 /// Forgejo closes the open pull requests that have a deleted branch as their head or base, and a

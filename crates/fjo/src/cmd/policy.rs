@@ -170,6 +170,7 @@ pub const READ_ONLY: &[Reads] = &[
     Reads { leaf: "man", writes_with: &["dir"] },
     Reads::only("milestone issues"),
     Reads::only("milestone list"),
+    Reads::only("milestone view"),
     Reads::only("mirror list"),
     Reads::only("mirror status"),
     Reads::only("nodeinfo"),

@@ -2340,6 +2340,7 @@ fn a_failure_after_the_editor_closed_keeps_what_was_typed() {
         (&["pr", "comment", "5", "-e"], TYPED, "--body-file"),
         (&["pr", "review", "5", "--approve", "-e"], TYPED, "--body-file"),
         (&["pr", "reply", "5", "--to", "123", "-e"], TYPED, "--body-file"),
+        (&["milestone", "create", "1.0", "-e"], TYPED, "`--description-file"),
         (&["wiki", "create", "-e"], TYPED, "`'First line' --body-file"),
         (&["wiki", "create", "New", "-e"], TYPED, "--body-file"),
         (&["wiki", "edit", "Home", "-e"], TYPED, "--body-file"),

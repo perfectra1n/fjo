@@ -462,7 +462,7 @@ pub enum IdFallback {
 
 /// Every milestone of `slug`, open and closed: closing a milestone must not stop
 /// `fjo issue list -m 1.0` from working.
-async fn milestones(api: &Api, slug: &RepoSlug) -> Result<Vec<Milestone>> {
+pub async fn milestones(api: &Api, slug: &RepoSlug) -> Result<Vec<Milestone>> {
     let q = forgejo_client::query::IssueGetMilestonesListQuery::default()
         .with_state(StateFilter::All.as_query());
     api.issue().get_milestones_list(&slug.owner, &slug.name, &q).try_collect().await
@@ -477,7 +477,16 @@ async fn milestones(api: &Api, slug: &RepoSlug) -> Result<Vec<Milestone>> {
 /// object.
 pub async fn milestone(api: &Api, slug: &RepoSlug, title: &str) -> Result<Milestone> {
     let all = milestones(api, slug).await?;
-    pick(&all, title, milestone_title, Matching::IgnoreCase).cloned().map_err(|miss| {
+    milestone_among(&all, slug, title).cloned()
+}
+
+/// [`milestone`] among `all` of `slug`'s, for a command that asks more of them.
+pub fn milestone_among<'a>(
+    all: &'a [Milestone],
+    slug: &RepoSlug,
+    title: &str,
+) -> Result<&'a Milestone> {
+    pick(all, title, milestone_title, Matching::IgnoreCase).map_err(|miss| {
         miss.into_error(MILESTONE, title, slug, &milestones_route(slug), |m| m.id.to_string())
     })
 }

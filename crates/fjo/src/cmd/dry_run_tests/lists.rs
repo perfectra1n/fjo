@@ -42,6 +42,7 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("help", "a page of text"),
     ("issue view", "one issue"),
     ("man", "a page of text"),
+    ("milestone view", "one milestone"),
     ("mirror status", "a summary of one repository"),
     ("nodeinfo", "one document"),
     ("nodeinfo limits", "one document"),

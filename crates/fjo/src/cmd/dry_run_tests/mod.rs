@@ -204,8 +204,10 @@ fn a_write_without_a_document_refuses_the_output_flags_and_keeps_its_dry_run_rep
 /// a row in `fjo schema` for a command that then answers `--jq` with nothing at all.
 #[test]
 fn a_write_with_fields_prints_its_document() {
-    // What a canned server cannot give them: a password, and a timer that has started running.
-    const NOT_HERE: &[&str] = &["user token create", "stopwatch start"];
+    // What a canned server cannot give them: a password, a timer that has started running, and an
+    // issue that has changed its milestone.
+    const NOT_HERE: &[&str] =
+        &["milestone issue add", "milestone issue remove", "stopwatch start", "user token create"];
     let mut silent = Vec::new();
     for case in all_cases() {
         let leaf = parse(case.argv).leaf_path();

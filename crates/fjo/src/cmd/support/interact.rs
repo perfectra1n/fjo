@@ -750,6 +750,8 @@ impl Interact {
 pub enum Holds {
     /// A body, whole: what `--body-file` reads.
     Body,
+    /// The description of a milestone: what `--description-file` reads.
+    Description,
     /// A title on the first line, for `--title`, then a body.
     TitleAndBody,
     /// The name of a wiki page on the first line, an operand, then the page as it is.
@@ -805,7 +807,7 @@ impl Written {
         use forgejo_core::error::render::flag_and_value;
         let (mut flags, mut end) = (String::new(), String::new());
         let body = match self.holds {
-            Holds::Body => self.text,
+            Holds::Body | Holds::Description => self.text,
             Holds::TitleAndBody => {
                 let split = super::split_editor_text(&self.text);
                 if let Some(title) = split.title {
@@ -825,8 +827,12 @@ impl Written {
                 page.to_owned()
             }
         };
+        let file = match self.holds {
+            Holds::Description => "--description-file",
+            Holds::Body | Holds::TitleAndBody | Holds::NameAndPage => "--body-file",
+        };
         let path = shell_word(&save_body(&body, self.ext)?);
-        Some(format!("`{flags}--body-file {path}` in place of -e{end}"))
+        Some(format!("`{flags}{file} {path}` in place of -e{end}"))
     }
 }
 
