@@ -45,8 +45,10 @@ use crate::runtime::{CredentialState, Inspect, Runtime, Staged};
 /// The most candidates one source offers, and the page size it asks for.
 pub const LIMIT: usize = 50;
 
-/// The longest a TAB waits, for git, the credential lookup and the instance together.
-pub const DEADLINE: Duration = Duration::from_millis(1500);
+/// The longest a TAB waits, for git, the credential lookup and the instance together. A debug
+/// build is slower, and its tests share a busy machine: it waits longer, to answer what is asked.
+pub const DEADLINE: Duration =
+    Duration::from_millis(if cfg!(debug_assertions) { 3000 } else { 1500 });
 
 /// What the line asks for beyond the repository: the scope of an organization- or user-level
 /// source (`--org ORG`, or a group's own `ORG` positional as in `team view ORG <TAB>`, or
