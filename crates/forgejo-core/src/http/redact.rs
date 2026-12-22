@@ -278,6 +278,53 @@ pub fn urls_in_text(s: &str) -> Cow<'_, str> {
     then(schemed_urls_masked(s), bare_userinfo_masked)
 }
 
+/// `s` with every string masked that JSON in it holds under a secret's key, for an error that
+/// quotes an answer it could not read: Forgejo answers with secrets too, such as a new runner's
+/// `token` or a new access token's `sha1`.
+///
+/// Read as text rather than parsed, since what is quoted is often not whole: the value of a body
+/// that was cut short is masked up to where it ends.
+pub fn secrets_in_json_text(s: &str) -> Cow<'_, str> {
+    let mut spans = Vec::new();
+    // The key the next value is under, kept through a list: `"tokens": ["…", "…"]`.
+    let mut key = "";
+    let mut listed = false;
+    let mut at = 0;
+    while let Some(open) = s[at..].find('"').map(|i| at + i) {
+        for b in s[at..open].bytes() {
+            match b {
+                b'[' => listed = true,
+                b'{' | b'}' | b']' => (key, listed) = ("", false),
+                b',' if !listed => key = "",
+                _ => {}
+            }
+        }
+        let start = open + 1;
+        let end = string_end(s, start);
+        let text = &s[start..end];
+        at = (end + 1).min(s.len());
+        if s[at..].trim_start().starts_with(':') {
+            (key, listed) = (text, false);
+        } else if !text.is_empty()
+            && (key.eq_ignore_ascii_case("sha1") || is_sensitive_body_key(key, Some(text)))
+        {
+            spans.push(start..end);
+        }
+    }
+    masked(s, spans)
+}
+
+/// Where the JSON string that starts at `start` ends: its closing quote, or the end of `s`.
+fn string_end(s: &str, start: usize) -> usize {
+    let mut escaped = false;
+    let end = s[start..].bytes().position(|b| {
+        let closes = b == b'"' && !escaped;
+        escaped = b == b'\\' && !escaped;
+        closes
+    });
+    end.map_or(s.len(), |i| start + i)
+}
+
 fn schemed_urls_masked(s: &str) -> Cow<'_, str> {
     if !s.contains("://") {
         return Cow::Borrowed(s);
@@ -1059,6 +1106,28 @@ pub fn text<'a>(s: &'a str, secrets: &[&str]) -> Cow<'a, str> {
 mod tests {
     use super::*;
 
+    /// Bug this prevents: the token of a runner just created printed in the error about its answer,
+    /// which is what gets pasted into an issue.
+    #[test]
+    fn a_quoted_answer_loses_the_secrets_in_it() {
+        for (body, want) in [
+            (r#"{"id":"x","token":"abc"}"#, r#"{"id":"x","token":"<redacted>"}"#),
+            (r#"{"token" : "a\"b", "name":"n"}"#, r#"{"token" : "<redacted>", "name":"n"}"#),
+            (r#"[{"sha1":"abc","sha":"def"}]"#, r#"[{"sha1":"<redacted>","sha":"def"}]"#),
+            (
+                r#"{"tokens":["a","b"],"n":"c"}"#,
+                r#"{"tokens":["<redacted>","<redacted>"],"n":"c"}"#,
+            ),
+            // Cut short in the middle of it.
+            (r#"{"token":"abc"#, r#"{"token":"<redacted>"#),
+            (r#"{"token":null,"name":"n","code":404}"#, r#"{"token":null,"name":"n","code":404}"#),
+            (r#"{"message":"token is \"expired\""}"#, r#"{"message":"token is \"expired\""}"#),
+            ("say \"token\" or \"x\"", "say \"token\" or \"x\""),
+        ] {
+            assert_eq!(secrets_in_json_text(body), want);
+        }
+    }
+
     /// Bug this prevents: a crash on a path with a character of several bytes before a `//`, as
     /// in `fjo api 'repos/o/r/contents/日本a//b%20c'`. Everything here cuts strings at places it
     /// found, so every mix of what it looks for with what is several bytes wide is tried.
@@ -1070,6 +1139,10 @@ mod tests {
         ];
         let try_all = |s: &str| {
             let _ = (url(s), name(s), typed(s), userinfo(s), urls_in_text(s), argument(s));
+            let _ = (
+                secrets_in_json_text(s),
+                secrets_in_json_text(&format!("{{\"token\":\"{s}")).len(),
+            );
             let _ = (without_credentials(s), without_userinfo(s), text(s, &["é"]));
             let _ = (header_value("location", s), is_actions_secret_route(s), is_single_url(s));
             let _ = (is_sensitive_query(s, s), is_sensitive_body_key(s, Some(s)));
