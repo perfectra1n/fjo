@@ -59,6 +59,7 @@ use forgejo_core::context::RepoContext;
 use forgejo_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx};
 use forgejo_core::dry_run::shell_word;
 use forgejo_core::error::render::Carried;
+use forgejo_core::error::{ErrorKind, StepFailure};
 use forgejo_core::http::encode;
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::LabelId;
@@ -240,7 +241,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     }
     let opening =
         Opening { rt, globals, api: &api, args, slug: &slug, base: &base, head: head.as_deref() };
-    let (pr, reviewers) = match opening.open(draft, remote, &mut recovery).await {
+    let Opened { pr, reviewers, unread } = match opening.open(draft, remote, &mut recovery).await {
         Ok(opened) => opened,
         Err(e) => {
             recovery.offer(&e, &repo.command(&replay(args, head.as_deref())));
@@ -249,10 +250,26 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     };
     recovery.discard();
 
+    if let Some(Unread { number }) = unread
+        && !reviewers.is_empty()
+    {
+        let number = number.map_or_else(|| "NUMBER".to_owned(), |n| n.to_string());
+        let why = "the pull request could not be read back, so no review was requested";
+        return Err(Error::new(ErrorKind::PartlyDone {
+            what: "the pull request was opened by the push".to_owned(),
+            done: Vec::new(),
+            failed: vec![("request the reviews".to_owned(), StepFailure::from(why))],
+            retry: ask_reviewers(&reviewers, &slug, &number).into_iter().collect(),
+        }));
+    }
     request_reviews(&api, &reviewers, &slug, &pr).await.map_err(|e| {
         let mut steps = Steps::default();
         steps.done(format!("#{} was opened ({})", pr.number, pr.html_url));
-        steps.failed("request the reviews", e, ask_reviewers(&reviewers, &slug, &pr))
+        steps.failed(
+            "request the reviews",
+            e,
+            ask_reviewers(&reviewers, &slug, &pr.number.to_string()),
+        )
     })?;
     emit.one_text(&pr, |_| format!("{}\n", pr.html_url))
 }
@@ -277,6 +294,20 @@ enum Route {
     Agit { remote: String, to: AgitRef, topic: String },
 }
 
+/// The pull request [`Opening::open`] opened, and who is to review it.
+struct Opened {
+    pr: PullRequest,
+    reviewers: Vec<String>,
+    unread: Option<Unread>,
+}
+
+/// An AGit push went through and the pull request it opened could not be read back, so that the
+/// `pr` beside this is an empty one.
+struct Unread {
+    /// Its number, where git's output named it.
+    number: Option<i64>,
+}
+
 impl Opening<'_> {
     /// Look up what the flags name, let the user write the text, and open the pull request.
     ///
@@ -287,7 +318,7 @@ impl Opening<'_> {
         mut draft: Draft,
         remote: Option<String>,
         recovery: &mut Recovery<'_>,
-    ) -> Result<(PullRequest, Vec<String>)> {
+    ) -> Result<Opened> {
         let args = self.args;
         // `@me` is looked up before anything is sent too.
         let reviewers = resolve_users(self.api, &args.reviewer).await?;
@@ -304,22 +335,20 @@ impl Opening<'_> {
         if args.draft {
             draft.title = common::add_wip(&draft.title);
         }
-        let pr = match route {
+        let (pr, unread) = match route {
             Route::Branch(body) => {
                 let body = CreatePullRequestOption {
                     title: Some(draft.title),
                     body: Some(draft.body),
                     ..*body
                 };
-                self.api
-                    .repo()
-                    .create_pull_request(&self.slug.owner, &self.slug.name, &body)
-                    .await?
+                let api = self.api.repo();
+                (api.create_pull_request(&self.slug.owner, &self.slug.name, &body).await?, None)
             }
             Route::Agit { remote, to, topic } => self.agit(&draft, &remote, to, &topic).await?,
         };
         support::interact::delivered();
-        Ok((pr, reviewers))
+        Ok(Opened { pr, reviewers, unread })
     }
 }
 
@@ -692,9 +721,9 @@ fn head_for(rt: &Runtime, repo: &RepoContext, args: &Args) -> Result<String> {
 
 /// The request [`request_reviews`] sends, as a command: no other one asks for a review. `None`
 /// for a repository no path can hold, which no request held either.
-fn ask_reviewers(reviewers: &[String], slug: &RepoSlug, pr: &PullRequest) -> Option<Carried> {
+fn ask_reviewers(reviewers: &[String], slug: &RepoSlug, number: &str) -> Option<Carried> {
     let (owner, name) = (encode::seg(&slug.owner).ok()?, encode::seg(&slug.name).ok()?);
-    let path = format!("repos/{owner}/{name}/pulls/{}/requested_reviewers", pr.number);
+    let path = format!("repos/{owner}/{name}/pulls/{number}/requested_reviewers");
     let mut cmd = support::command("api -X POST").operand(&path);
     for user in reviewers {
         cmd = cmd.flag_value("-f", &format!("reviewers[]={user}"));
@@ -708,7 +737,7 @@ async fn request_reviews(
     slug: &RepoSlug,
     pr: &PullRequest,
 ) -> Result<()> {
-    if reviewers.is_empty() || pr.number.get() == 0 {
+    if reviewers.is_empty() {
         return Ok(());
     }
     // A separate endpoint: `CreatePullRequestOption` has no reviewers field, so this is the second
@@ -746,7 +775,7 @@ impl Opening<'_> {
         remote: &str,
         to: AgitRef,
         topic: &str,
-    ) -> Result<PullRequest> {
+    ) -> Result<(PullRequest, Option<Unread>)> {
         let Self { rt, globals, args, slug, base, .. } = *self;
         // The refspec, the push options and the three rules above all live in
         // `forgejo_core::context::git::agit`, so the shape of an AGit push is described in one place
@@ -798,13 +827,14 @@ impl Opening<'_> {
         // successfully. That was fixed in the decoder, and the same shape reappeared one call
         // further out, where every other possible error reaches it too. Fixing the decoder fixed one
         // error; this fixes the position.
+        let unread = Some(Unread { number: outcome.pull_index });
         match locate(&support::api(rt), slug, outcome.pull_index, base, topic).await {
-            Ok(Some(pr)) => Ok(pr),
+            Ok(Some(pr)) => Ok((pr, None)),
             // The push succeeded, so the pull request exists; we just could not identify which one.
             // Reporting that honestly beats failing a command that did what it was asked.
             Ok(None) => {
                 support::warn("pushed; could not identify the pull request the server created");
-                Ok(PullRequest::default())
+                Ok((PullRequest::default(), unread))
             }
             // Distinct from the case above and worth its own words: there we could not work out
             // WHICH pull request, here we know which and could not read it. Neither fails.
@@ -817,7 +847,7 @@ impl Opening<'_> {
                         "push succeeded and the pull request exists, but fetching it failed. No result on stdout: {e}"
                     ),
                 });
-                Ok(PullRequest::default())
+                Ok((PullRequest::default(), unread))
             }
         }
     }
@@ -1037,6 +1067,37 @@ mod tests {
         let shown = render::render(&err, render::Color::Never);
         assert!(shown.contains("--force-push"), "{shown}");
         assert!(shown.contains("non-fast-forward"), "{shown}");
+    }
+
+    /// Bug this prevents: `--agit -r bob` ending well with nobody asked, because the pull request
+    /// the push opened could not be read back.
+    #[test]
+    fn reviews_an_unread_agit_pull_request_did_not_get_are_said() {
+        use crate::cmd::support::testing;
+        use forgejo_core::http::transport::Canned;
+        fn pushed(said: &str) -> FakeGit {
+            let pushed = GitOutput { stderr: said.to_owned(), ..GitOutput::success() };
+            testing::checkout().with_response(pushed)
+        }
+        let created = || pushed("remote:   https://forge.test/o/r/pulls/12\n");
+        let unnamed = || pushed("remote: done\n");
+        let argv = "pr create --agit -B main --topic t --title T -b B -R o/r";
+        let run = |git: fn() -> FakeGit, reviewers: &str| {
+            let gone = Canned::json(502, "{}");
+            let fake = testing::on(testing::transport(), "GET", "/api/v1/repos/o/r/pulls/12", gone);
+            let argv = format!("{argv}{reviewers}");
+            let argv: Vec<&str> = argv.split(' ').collect();
+            testing::run_argv(&argv, std::sync::Arc::new(fake), git)
+        };
+        run(created, "").expect("the pull request is open, which is all that was asked");
+        for (git, number) in [(created as fn() -> FakeGit, "12"), (unnamed, "NUMBER")] {
+            let e = run(git, " -r bob").expect_err("nobody was asked for a review");
+            assert_eq!(e.exit_code(), 1, "{e:?}");
+            let said =
+                forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
+            let command = format!("repos/o/r/pulls/{number}/requested_reviewers");
+            assert!(said.contains(&command) && said.contains("reviewers[]=bob"), "{said}");
+        }
     }
 
     /// `--head` and `--agit` are contradictory: AGit has no head branch at all.
