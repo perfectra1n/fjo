@@ -621,11 +621,11 @@ pub fn headline(kind: &ErrorKind) -> String {
         InsecureRedirectRefused { to, .. } => {
             format!("refused to follow a redirect to {to} with certificate verification off")
         }
-        RedirectLeftInstance { write: true, .. } => {
+        RedirectNotFollowed { write: true, .. } => {
             "the instance redirected this change to another address, and fjo did not follow"
                 .to_owned()
         }
-        RedirectLeftInstance { write: false, .. } => {
+        RedirectNotFollowed { write: false, .. } => {
             "the instance redirected this request to another address, and fjo did not follow"
                 .to_owned()
         }
@@ -634,6 +634,9 @@ pub fn headline(kind: &ErrorKind) -> String {
         }
         RedirectRefused { reason: RedirectRefusal::NotHttp { scheme }, .. } => {
             format!("refused to follow a redirect to a {scheme}: URL")
+        }
+        RedirectRefused { reason: RedirectRefusal::SignedUpgrade { root }, .. } => {
+            format!("the instance sent this on to {root}")
         }
         RedirectRefused { reason: RedirectRefusal::Signed { renamed: Some(to) }, .. } => {
             format!("the repository is now called {to}")
@@ -2678,11 +2681,11 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                  instance before using it: this answer was not verified.",
             )),
 
-        RedirectLeftInstance { from, to, write } => a
+        RedirectNotFollowed { from, to, write } => a
             .fact("from", from)
             .fact("to", to)
             .todo(Line::text(if *write {
-                "only the instance itself is sent a change. It answered with a redirect, not a \
+                "fjo sends a change on only to the same place on the instance. This was a redirect, not a \
                  result, so nothing says that the change was made."
             } else {
                 "an answer from another server is not the instance's, so fjo does not use it."
@@ -2739,6 +2742,13 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "the instance or a proxy in front of it sets a redirect like this; its \
                  administrator can say why.",
             )),
+
+        RedirectRefused { reason: RedirectRefusal::SignedUpgrade { root }, .. } => a
+            .todo(Line::text(
+                "nothing was done: this login signs its requests with an SSH key, for the address \
+                 it was made at. Log in at the new one:",
+            ))
+            .todo(Line::step(1, login_at(root))),
 
         RedirectRefused { reason: RedirectRefusal::Signed { renamed: Some(to) }, location } => a
             .fact("redirected to", location)
@@ -4081,7 +4091,7 @@ mod tests {
             TlsVerificationDisabled { .. } => "TlsVerificationDisabled",
             ConnectionSetting { .. } => "ConnectionSetting",
             InsecureRedirectRefused { .. } => "InsecureRedirectRefused",
-            RedirectLeftInstance { .. } => "RedirectLeftInstance",
+            RedirectNotFollowed { .. } => "RedirectNotFollowed",
             RedirectRefused { .. } => "RedirectRefused",
             NotAGitRepo => "NotAGitRepo",
             RepoNotResolved { .. } => "RepoNotResolved",
@@ -4450,7 +4460,7 @@ mod tests {
                 from: "https://git.example.org:443".into(),
                 to: "https://elsewhere.example:443".into(),
             },
-            RedirectLeftInstance {
+            RedirectNotFollowed {
                 from: "https://git.example.org/sub/api/v1/repos/o/r/issues".into(),
                 to: "https://elsewhere.example/api/v1/repos/o/r/issues".into(),
                 write: true,
@@ -4462,6 +4472,10 @@ mod tests {
             RedirectRefused {
                 reason: RedirectRefusal::NotHttp { scheme: "file".into() },
                 location: "file:///etc/forgejo/app.ini".into(),
+            },
+            RedirectRefused {
+                reason: RedirectRefusal::SignedUpgrade { root: "https://git.example.org/sub".into() },
+                location: "https://git.example.org/sub/api/v1/user/emails".into(),
             },
             RedirectRefused {
                 reason: RedirectRefusal::Signed { renamed: None },
@@ -6879,9 +6893,9 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_redirect_left_instance() {
+    fn snapshot_redirect_not_followed() {
         let left = |method: &str| {
-            let kind = ErrorKind::RedirectLeftInstance {
+            let kind = ErrorKind::RedirectNotFollowed {
                 from: "https://git.example.org/api/v1/repos/perf3ct/example/issues".into(),
                 to: "https://elsewhere.example/api/v1/repos/perf3ct/example/issues".into(),
                 write: method != "GET",
@@ -6909,10 +6923,13 @@ mod tests {
             let location = format!("https://git.example.org/api/v1/{to}");
             snap(ErrorKind::RedirectRefused { reason, location }, ctx())
         };
+        let upgrade = RedirectRefusal::SignedUpgrade { root: "https://git.example.org".into() };
+        let location = "https://git.example.org/api/v1/repos/perf3ct/new/issues".to_owned();
         insta::assert_snapshot!(format!(
-            "{}\n{}",
+            "{}\n{}\n{}",
             refused(None, "user/emails"),
             refused(Some("perf3ct/new"), "repos/perf3ct/new/issues"),
+            snap(ErrorKind::RedirectRefused { reason: upgrade, location }, ctx()),
         ));
     }
 

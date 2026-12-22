@@ -92,9 +92,14 @@ impl Server {
         Self::start(move |_| Answer::user(login))
     }
 
-    /// The requests since the last call.
+    /// The requests since the last call, without a login's first: whether the instance is at
+    /// `https://`, asked as nobody.
     fn take(&self) -> Vec<Asked> {
-        std::mem::take(&mut *self.seen.lock().expect("the log"))
+        let mut asked = std::mem::take(&mut *self.seen.lock().expect("the log"));
+        asked.retain(|a| {
+            !(a.path.ends_with("/api/v1/version") && a.header("authorization").is_none())
+        });
+        asked
     }
 }
 
@@ -609,6 +614,93 @@ fn a_signature_goes_to_its_own_instance_alone() {
     let (asked, said) = fjo(&["api", "-X", "DELETE", "repos/o/r", "--host", &one, "--dry-run"]);
     assert!(asked.iter().all(|a| a.method == "GET"), "{asked:?}");
     assert!(!said.to_ascii_lowercase().contains("signature"), "{said}");
+}
+
+/// Bug this prevents: a login over plain http, where the token, the password or a signature can be
+/// read on the way, saying so for one way of logging in and not for the others; or saying so of
+/// this machine, which nobody is on the way to.
+#[test]
+fn every_way_to_log_in_warns_of_plain_http() {
+    // `git.test` is reached through the proxy, this server, which then answers for it.
+    let server = Server::start(|asked| match asked.path.strip_prefix("http://git.test") {
+        Some("/user/login") => Answer(200, Vec::new(), "wrong".into()),
+        _ => Answer::user("ada"),
+    });
+    let key = ssh_fixture("ed25519");
+    for args in [
+        &["--with-token"][..],
+        &["--with-password", "--login", "ada"],
+        &["--with-password", "--create-token", "--login", "ada"],
+        &["--ssh-key", &key],
+    ] {
+        for (host, warned) in [("http://git.test", 1), (server.base.as_str(), 0)] {
+            let dir = tmp();
+            let out = cmd(dir.path())
+                .env("HTTP_PROXY", &server.base)
+                .env("NO_PROXY", "127.0.0.1")
+                .args(["auth", "login", "--host", host])
+                .args(args)
+                .write_stdin("hunter2\n")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(said.matches("is plain http").count(), warned, "{host} {args:?}: {said}");
+            assert!(!server.take().is_empty(), "{host} {args:?}: {said}");
+        }
+    }
+}
+
+/// Bug this prevents: a login at `http://` of an instance that redirects to `https://` sending the
+/// token or password unencrypted, and every later command doing it again. The login goes on at
+/// `https://`; here nobody answers there, and nothing was sent before.
+#[test]
+fn a_login_follows_the_instance_to_https_before_it_sends_anything() {
+    let server = Server::start(|asked| Answer::to(asked.path.replacen("http://", "https://", 1)));
+    let key = ssh_fixture("ed25519");
+    for args in [
+        &["--with-token"][..],
+        &["--with-password", "--login", "ada"],
+        &["--with-password", "--create-token", "--login", "ada"],
+        &["--ssh-key", &key],
+    ] {
+        let dir = tmp();
+        let moved = "note: http://git.test redirects to https://git.test; fjo logs in there";
+        cmd(dir.path())
+            .env("HTTP_PROXY", &server.base)
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .args(["auth", "login", "--host", "http://git.test"])
+            .args(args)
+            .write_stdin("hunter2\n")
+            .assert()
+            .failure()
+            .stderr(contains(moved).and(contains("plain http").not()));
+        assert!(server.take().is_empty(), "{args:?}");
+    }
+}
+
+/// A signed write to an address that moved to `https://` would have to be signed again, for what
+/// the server chose; it is not, and the error has the login that ends it.
+#[test]
+fn a_signed_write_to_an_address_that_moved_says_how_to_log_in_again() {
+    let server = Server::start(|asked| match asked.path.as_str() {
+        "/api/v1/user" => Answer::user("ada"),
+        _ => Answer::to("https://git.test/api/v1/moved"),
+    });
+    let dir = tmp();
+    let key = ssh_fixture("ed25519");
+    let login = ["auth", "login", "--host", &server.base, "--ssh-key", &key];
+    cmd(dir.path()).args(login).assert().success();
+    let host = server.base.trim_start_matches("http://");
+    let moved = hosts_toml(dir.path()).replace(host, "git.test");
+    std::fs::write(dir.path().join("hosts.toml"), moved).unwrap();
+    server.take();
+    cmd(dir.path())
+        .env("HTTP_PROXY", &server.base)
+        .args(["api", "-X", "DELETE", "moved"])
+        .assert()
+        .code(1)
+        .stderr(contains("fjo auth login --host https://git.test"));
+    assert_eq!(server.take().len(), 1);
 }
 
 /// Bug this prevents: a server a signed request goes to choosing with a redirect what else the key

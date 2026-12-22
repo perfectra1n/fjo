@@ -7,7 +7,7 @@ use clap::Args as ClapArgs;
 use forgejo_core::config::{EnvSecrets, Grant, HeaderSpec, HostEntry, HostKey, InstanceKey};
 use forgejo_core::error::render::Command;
 use forgejo_core::error::{ErrorKind, Proof, Result, TokenSource, WarningFix};
-use forgejo_core::http::Connection;
+use forgejo_core::http::{Connection, Credentials as HttpCredentials, redact};
 use forgejo_core::types::Scope;
 use secrecy::{ExposeSecret, SecretString};
 
@@ -239,16 +239,65 @@ pub(super) struct Target {
     pub(super) connection: Connection,
 }
 
+impl Target {
+    /// The secret `ask` gives, with the address it is going to settled: before it is asked for
+    /// where somebody can still stop, and otherwise only once there is one to send. `exposed` is
+    /// what others can read on the way if that address is plain http.
+    pub(super) fn before_sending<T>(
+        &mut self,
+        setup: &mut Setup,
+        exposed: &str,
+        ask: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        if self.interactive {
+            self.settle_address(setup, exposed)?;
+            return ask(self);
+        }
+        let secret = ask(self)?;
+        self.settle_address(setup, exposed)?;
+        Ok(secret)
+    }
+
+    /// An instance that redirects `http://` to `https://` is logged in to there, and saved so:
+    /// every request would go out unencrypted first, with the credential, to be sent on.
+    fn settle_address(&mut self, setup: &mut Setup, exposed: &str) -> Result<()> {
+        if !self.url.starts_with("http://") {
+            return Ok(());
+        }
+        let nobody = HttpCredentials::default();
+        let client =
+            crate::runtime::client_builder(&setup.hosts, &self.url, nobody, &self.connection)
+                .build()?;
+        let ask = async move { Ok::<_, forgejo_core::Error>(client.https_address().await) };
+        if let Some(https) = crate::runtime::block_on_value(ask)? {
+            support::warn(&format!(
+                "note: {} redirects to {https}; fjo logs in there and keeps that address",
+                redact::url(&self.url)
+            ));
+            let entry = setup.hosts.add_host(&https)?;
+            self.url.clone_from(&entry.url);
+            self.settings_url = entry.token_settings_url();
+        } else if setup.hosts.get(&self.key).is_some_and(HostEntry::is_clear_text) {
+            support::warn(&format!(
+                "warning: {} is plain http, so anyone on the network path can read {exposed}; use \
+                 https",
+                redact::url(&self.url)
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// The login proper, by method, once the host and its connection are settled.
 fn login_with(
     globals: &GlobalOpts,
     args: &Args,
-    setup: Setup,
+    mut setup: Setup,
     term: Term,
-    target: Target,
+    mut target: Target,
 ) -> Result<()> {
     if args.create_token {
-        return mint::run(globals, args, setup, &target);
+        return mint::run(globals, args, setup, target);
     }
 
     if args.with_password {
@@ -258,19 +307,7 @@ fn login_with(
                 "note: --scopes is ignored for --with-password; a web session is not scoped",
             );
         }
-        let Target { key, url, interactive, connection, .. } = target;
-        return web_password::run(
-            globals,
-            setup,
-            web_password::Ctx {
-                key,
-                url,
-                interactive,
-                otp: globals.otp.as_deref(),
-                login: globals.login.as_deref(),
-                connection,
-            },
-        );
+        return web_password::run(globals, setup, target);
     }
 
     if args.web {
@@ -283,6 +320,7 @@ fn login_with(
                  OAuth token",
             );
         }
+        target.before_sending(&mut setup, "the tokens of the session", |_| Ok(()))?;
         let Target { key, url, interactive, connection, .. } = target;
         return web_login::run(
             setup,
@@ -309,10 +347,13 @@ fn login_with(
                  rights",
             );
         }
-        return ssh_login::run(globals, args, setup, &target, key);
+        return ssh_login::run(globals, args, setup, target, key);
     }
 
-    let token = read_token(args, &target.settings_url, target.interactive, &term)?;
+    let token =
+        target.before_sending(&mut setup, "the token, now and with every command", |t| {
+            read_token(args, &t.settings_url, t.interactive, &term)
+        })?;
     let scopes = args.scopes.clone();
     store_token(globals, args, setup, &target, &token.into(), scopes, globals.login.as_deref())
 }

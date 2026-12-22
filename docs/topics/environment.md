@@ -120,6 +120,12 @@ a read with `fjo api`, which warns: without the token and any `-H` header. For a
 else it is an error, since another server's answer is not the instance's. If the
 instance has moved, log in to its new address.
 
+An instance that redirects `http://` to `https://`, on the same port or from 80 to 443,
+is still the same one. `fjo auth login` asks for that before it sends anything, logs in
+there and saves the `https://` address. A host saved with `http://` before sends each
+request, token included, over the open network first; fjo warns, with the login that ends
+it. Where there is only `http://`, every way of logging in warns, except on this machine.
+
 ## Instance settings
 
 How to reach an instance is kept on its entry in hosts.toml and used by every command

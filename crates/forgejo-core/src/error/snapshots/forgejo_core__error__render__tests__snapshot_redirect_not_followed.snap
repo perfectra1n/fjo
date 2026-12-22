@@ -9,8 +9,8 @@ error: the instance redirected this change to another address, and fjo did not f
   to:      https://elsewhere.example/api/v1/repos/perf3ct/example/issues
 
 what to do:
-  only the instance itself is sent a change. It answered with a redirect, not a
-  result, so nothing says that the change was made.
+  fjo sends a change on only to the same place on the instance. This was a
+  redirect, not a result, so nothing says that the change was made.
   if the instance has moved, log in there. If not, whoever runs it can say why
   it, or a proxy in front of it, sends requests to that address. What it answers
   without a login:

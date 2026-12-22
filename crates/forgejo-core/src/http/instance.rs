@@ -27,8 +27,6 @@ pub struct InstanceRoot {
     url: Url,
     /// The instances below this one on the same host.
     neighbours: Vec<Url>,
-    /// The origins of the instances at another scheme or port of the same host.
-    beside: Vec<String>,
 }
 
 impl InstanceRoot {
@@ -36,12 +34,11 @@ impl InstanceRoot {
         let url = Url::parse(base).ok().filter(Url::has_host).ok_or_else(|| {
             usage(format!("{:?} is not the address of an instance", redact::typed(base)))
         })?;
-        Ok(Self { url, neighbours: Vec::new(), beside: Vec::new() })
+        Ok(Self { url, neighbours: Vec::new() })
     }
 
     /// Told of the other instances fjo knows, by their addresses: what is on one of those is not
-    /// on this one, although its path is below this one's, and what is at the origin of one is not
-    /// this one moved to `https`.
+    /// on this one, although its path is below this one's.
     #[must_use]
     pub fn with_neighbours<'a>(mut self, urls: impl IntoIterator<Item = &'a str>) -> Self {
         let own = split_segments(self.url.path()).len();
@@ -49,15 +46,7 @@ impl InstanceRoot {
             .into_iter()
             .filter_map(|url| Url::parse(url).ok())
             .filter(|url| url.host_str() == self.url.host_str());
-        for url in here {
-            let origin = origin_of(&url);
-            if origin != origin_of(&self.url) {
-                self.beside.push(origin);
-            }
-            if split_segments(url.path()).len() > own {
-                self.neighbours.push(url);
-            }
-        }
+        self.neighbours.extend(here.filter(|url| split_segments(url.path()).len() > own));
         self
     }
 
@@ -67,7 +56,7 @@ impl InstanceRoot {
         url.set_path("/");
         url.set_query(None);
         url.set_fragment(None);
-        Self { url, neighbours: Vec::new(), beside: Vec::new() }
+        Self { url, neighbours: Vec::new() }
     }
 
     /// Whether `url`, as the HTTP client will send it, is on this instance.
@@ -126,13 +115,12 @@ impl InstanceRoot {
     }
 
     /// The instance a redirect to `next` stays on: this one, or this one over `https` when it was
-    /// asked over `http`. `None` when it leaves, which it does for the origin of another instance:
-    /// `http://host:3000` and `https://host`, both known, are two, not one that moved.
+    /// asked over `http`. `None` when it leaves.
     pub(crate) fn follow(&self, next: &Url) -> Option<Self> {
         if self.contains(next) {
             return Some(self.clone());
         }
-        if !is_upgrade(&self.url, next) || self.beside.contains(&origin_of(next)) {
+        if !is_upgrade(&self.url, next) {
             return None;
         }
         let mut upgraded = next.clone();
@@ -183,6 +171,11 @@ impl InstanceRoot {
         url.path().strip_prefix(root).filter(|rest| rest.is_empty() || rest.starts_with('/'))
     }
 
+    /// The root as it is typed: `https://host/prefix`.
+    pub(crate) fn address(&self) -> &str {
+        self.url.as_str().trim_end_matches('/')
+    }
+
     /// The path and query of `url`, a URL on this instance, below its root: `/` for the root.
     pub(crate) fn path_below(&self, url: &Url) -> String {
         let path = self.below(url).filter(|p| !p.is_empty()).unwrap_or("/");
@@ -204,13 +197,17 @@ fn is_scheme_relative(text: &str) -> bool {
     slash(chars.next()) && slash(chars.next())
 }
 
-/// The same host moving from `http` to `https`: on the default https port, or on the port it was
-/// already on. Any other port on that host is another service.
+/// The same host moving from `http` to `https`: from the default port of the one to that of the
+/// other, or on the port it was already on. Any other port is another service: what answers on
+/// `https://host` need not be what `http://host:3000` is.
 pub(crate) fn is_upgrade(from: &Url, to: &Url) -> bool {
     from.scheme() == "http"
         && to.scheme() == "https"
         && from.host_str() == to.host_str()
-        && (to.port_or_known_default() == Some(443) || to.port() == from.port())
+        && match (from.port_or_known_default(), to.port_or_known_default()) {
+            (Some(80), Some(443)) => true,
+            (from, to) => from == to,
+        }
 }
 
 /// `scheme://host:port`, with the port made explicit so `https://h` and `https://h:443` agree.
@@ -308,17 +305,20 @@ mod tests {
         assert!(InstanceRoot::parse("http://h").unwrap().admit("http://h/f1/x").is_some());
     }
 
-    /// Bug this prevents: `http://host:3000` redirecting to `https://host`, another instance the
-    /// user has, and its token going along because that looked like the first one moved to https.
+    /// Bug this prevents: `http://host:3000` redirecting to `https://host`, where something else
+    /// is, and its token going along because that looked like the instance moved to https.
     #[test]
-    fn the_origin_of_another_instance_is_no_upgrade() {
-        let to = Url::parse("https://h/api/v1/user").unwrap();
-        let root = || InstanceRoot::parse("http://h:3000").unwrap();
-        assert!(root().follow(&to).is_some(), "one instance, moved");
-        for other in ["https://h", "https://h/forgejo"] {
-            let root = root().with_neighbours(["http://h:3000", other]);
-            assert!(root.follow(&to).is_none(), "{other}");
-            assert!(root.follow(&Url::parse("https://h:3000/x").unwrap()).is_some(), "{other}");
+    fn another_port_is_no_upgrade() {
+        for (from, to, same) in [
+            ("http://h", "https://h/x", true),
+            ("http://h:80", "https://h:443/x", true),
+            ("http://h:3000", "https://h:3000/x", true),
+            ("http://h:3000", "https://h/x", false),
+            ("http://h", "https://h:3000/x", false),
+            ("https://h", "http://h/x", false),
+        ] {
+            let root = InstanceRoot::parse(from).unwrap();
+            assert_eq!(root.follow(&Url::parse(to).unwrap()).is_some(), same, "{from} {to}");
         }
     }
 

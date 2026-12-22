@@ -105,7 +105,7 @@ impl Error {
                 | ErrorKind::SignatureClock { .. }
                 | ErrorKind::BodyCut { .. }
                 | ErrorKind::Decode { .. }
-                | ErrorKind::RedirectLeftInstance { .. } => true,
+                | ErrorKind::RedirectNotFollowed { .. } => true,
                 ErrorKind::ServerError { status, .. }
                 | ErrorKind::UnexpectedStatus { status, .. }
                 | ErrorKind::WebRefused { status, .. } => *status >= 500,
@@ -277,7 +277,7 @@ impl std::error::Error for Error {
             | TlsVerificationDisabled { .. }
             | ConnectionSetting { .. }
             | InsecureRedirectRefused { .. }
-            | RedirectLeftInstance { .. }
+            | RedirectNotFollowed { .. }
             | RedirectRefused { .. }
             | OauthNotSupported { .. }
             | OauthAuthorizationDenied { .. }
@@ -734,6 +734,9 @@ pub enum NotSaved {
 pub enum RedirectRefusal {
     /// More than `limit` redirects in a row: a loop, most often.
     TooMany { limit: usize },
+    /// A signed request that the instance, reached over `http`, sent on to its `https` address
+    /// `root`, for which it would have to be signed again.
+    SignedUpgrade { root: String },
     /// A redirect to a `scheme:` URL. fjo follows only `http` and `https`: another scheme could
     /// read a local file or hand the request to another program.
     NotHttp { scheme: String },
@@ -1325,10 +1328,10 @@ pub enum ErrorKind {
         from: String,
         to: String,
     },
-    /// The server redirected a request to somewhere outside the instance, and it is not one that
-    /// may leave ([`crate::http::transport::Redirects`]): a write is for the instance alone, and
-    /// an answer from elsewhere is not the instance's.
-    RedirectLeftInstance {
+    /// The server redirected a request somewhere fjo does not follow: outside the instance, unless
+    /// it is one that may leave ([`crate::http::transport::Redirects`]), since an answer from
+    /// elsewhere is not the instance's; or, for a write, to anything but the same request.
+    RedirectNotFollowed {
         from: String,
         to: String,
         write: bool,
@@ -1968,7 +1971,7 @@ impl ErrorKind {
             // not follow to another origin.
             TlsVerificationDisabled { .. } | InsecureRedirectRefused { .. } => 1,
             // A redirect fjo will not follow: the server's answer, not the network's.
-            RedirectRefused { .. } | RedirectLeftInstance { .. } => 1,
+            RedirectRefused { .. } | RedirectNotFollowed { .. } => 1,
             // The repository context could not be settled from the checkout.
             NotAGitRepo
             | RepoNotResolved { .. }
@@ -2090,7 +2093,7 @@ impl ErrorKind {
             // A setting of the instance's that cannot be used fails every request to it.
             | ConnectionSetting { .. }
             | InsecureRedirectRefused { .. }
-            | RedirectLeftInstance { .. }
+            | RedirectNotFollowed { .. }
             | RedirectRefused { .. }
             | RateLimited { .. } => true,
             // A gateway before the instance failing, or the instance down behind it: the next

@@ -237,7 +237,12 @@ impl Runtime {
             // A wait nobody announced reads as a hang, and the user reaches for Ctrl-C in the
             // middle of a retry that was about to succeed.
             .on_wait(|n: &WaitNotice| support::warn(&wait_line(n)))
-            .on_gone(|path: &str| support::warn(&gone_line(path)));
+            .on_gone(|path: &str| support::warn(&gone_line(path)))
+            .on_upgrade({
+                let saved = entry.url.clone();
+                let said = std::sync::Once::new();
+                move |root: &str| said.call_once(|| support::warn(&upgraded_line(&saved, root)))
+            });
         if let Some(source) = token_source.clone() {
             // So a 401 can say *which* token was rejected — the keyring entry, `hosts.toml`,
             // or `$FORGEJO_TOKEN` — which is the whole difference between an actionable auth
@@ -1192,6 +1197,16 @@ fn gone_line(path: &str) -> String {
     format!(
         "DELETE {path} was sent twice, because the answer to the first was lost, and the second \
          found nothing: the first probably worked"
+    )
+}
+
+/// Said once for a host saved with `http://` that sends every request on to `https://`.
+fn upgraded_line(saved: &str, root: &str) -> String {
+    format!(
+        "warning: {} redirects to {root}: each request goes out unencrypted first, with your \
+         credential. Log in at that address and fjo uses it from the start: `{}`",
+        forgejo_core::http::redact::url(saved),
+        render::Command::new("auth login").with_host(root)
     )
 }
 

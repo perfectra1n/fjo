@@ -89,6 +89,11 @@ async fn serve(client: ClientCert, answer: Answer) -> (u16, Log) {
             let Ok((tcp, _)) = listener.accept().await else { return };
             let (acceptor, seen) = (acceptor.clone(), Arc::clone(&seen));
             tokio::spawn(async move {
+                // Asked in plain HTTP, it sends the request on to itself over TLS.
+                let mut first = [0u8; 1];
+                if tcp.peek(&mut first).await.unwrap_or(0) == 1 && first[0].is_ascii_alphabetic() {
+                    return send_on(tcp, port).await;
+                }
                 let Ok(mut tls) = acceptor.accept(tcp).await else { return };
                 let mut buf = [0u8; 4096];
                 let read = tls.read(&mut buf).await.unwrap_or(0);
@@ -138,6 +143,20 @@ async fn serve(client: ClientCert, answer: Answer) -> (u16, Log) {
     (port, log)
 }
 
+/// Answer one plain request with a `307` to the same place over `https`.
+async fn send_on(mut tcp: tokio::net::TcpStream, port: u16) {
+    let mut buf = [0u8; 4096];
+    let read = tcp.read(&mut buf).await.unwrap_or(0);
+    let request = String::from_utf8_lossy(&buf[..read]);
+    let target = request.split_whitespace().nth(1).unwrap_or_default();
+    let head = format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: https://localhost:{port}{target}\r\n\
+         Content-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    let _ = tcp.write_all(head.as_bytes()).await;
+    let _ = tcp.shutdown().await;
+}
+
 fn connection(settings: &InstanceSettings, timeout: HttpTimeout) -> Connection {
     let host = HostKey::parse("localhost").expect("host");
     let spec = ConnectionSpec {
@@ -172,6 +191,28 @@ async fn an_untrusted_server_fails_without_ca_file_and_works_with_it() {
     let settings = InstanceSettings { ca_file: Some(fixture("ca.pem")), ..Default::default() };
     let v = version(port, connection(&settings, HttpTimeout::NONE)).await.expect("trusted");
     assert_eq!(v["version"], "1.0");
+}
+
+/// An instance reached over `http` that answers over `https` is told of with the address to use,
+/// path prefix included, and one reached over `https` is not.
+#[tokio::test]
+async fn an_answer_that_came_over_https_after_all_is_told_of() {
+    let (port, log) = serve(ClientCert::NotAsked, Answer::Json).await;
+    let settings = InstanceSettings { ca_file: Some(fixture("ca.pem")), ..Default::default() };
+    for (scheme, told) in
+        [("http", vec![format!("https://localhost:{port}/f1")]), ("https", vec![])]
+    {
+        let said = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heard = Arc::clone(&said);
+        let client = Client::builder(&format!("{scheme}://localhost:{port}/f1"), Auth::None)
+            .connection(connection(&settings, HttpTimeout::NONE))
+            .on_upgrade(move |root: &str| heard.lock().expect("said").push(root.to_owned()))
+            .build()
+            .expect("client");
+        client.value(Request::get("/version")).await.expect("answered");
+        assert_eq!(*said.lock().expect("said"), told, "{scheme}");
+    }
+    assert_eq!(log.lock().expect("log").len(), 2);
 }
 
 #[tokio::test]

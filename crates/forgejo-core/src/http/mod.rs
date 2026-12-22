@@ -455,6 +455,7 @@ struct Inner {
     caps_gate: tokio::sync::Mutex<()>,
     on_wait: Option<WaitSink>,
     on_gone: Option<GoneSink>,
+    on_upgrade: Option<GoneSink>,
     /// Certificate checks, the CA, the client certificate and the headers for this instance.
     connection: Connection,
     /// The user agent for a client of another host, when `transport` must not be used for one:
@@ -491,6 +492,7 @@ pub struct ClientBuilder {
     probe_404: bool,
     on_wait: Option<WaitSink>,
     on_gone: Option<GoneSink>,
+    on_upgrade: Option<GoneSink>,
     on_write: Option<Signal>,
     connection: Connection,
     dry_run: Option<Arc<crate::dry_run::DryRunLog>>,
@@ -519,6 +521,7 @@ impl Client {
             probe_404: true,
             on_wait: None,
             on_gone: None,
+            on_upgrade: None,
             on_write: None,
             connection: Connection::default(),
             dry_run: None,
@@ -787,6 +790,20 @@ impl Client {
         )))
     }
 
+    /// Where the instance is over `https`, if it is asked over `http` and redirects there: found
+    /// out with a request that carries no login's credential. Anything else that comes back, a failure
+    /// included, says nothing of it.
+    pub async fn https_address(&self) -> Option<String> {
+        let mut req = Request::get("/version");
+        req.redirects = Redirects::Never;
+        let asked = self.without_retries().anonymous().dispatch(&req, None).await.ok()?.resp;
+        let at = reqwest::Url::parse(&self.url_for(&req, &[])).ok()?;
+        let to = at.join(asked.header("location")?).ok()?;
+        let root = self.inner.root.follow(&to).filter(|_| asked.status.is_redirection())?;
+        let moved = at.scheme() == "http" && to.scheme() == "https" && at.path() == to.path();
+        moved.then(|| root.address().to_owned())
+    }
+
     /// The absolute URL of a web-root path: [`Client::web_base`] followed by `path`.
     pub fn root_url(&self, path: &RootPath) -> String {
         format!("{}{}", self.inner.web_base, path.as_str())
@@ -899,6 +916,7 @@ impl Client {
                 caps_gate: tokio::sync::Mutex::new(()),
                 on_wait: self.inner.on_wait.clone(),
                 on_gone: self.inner.on_gone.clone(),
+                on_upgrade: self.inner.on_upgrade.clone(),
                 connection: self.inner.connection.clone(),
                 elsewhere: self.inner.elsewhere.clone(),
             }),
@@ -1093,6 +1111,9 @@ impl Client {
 
             match self.inner.transport.execute(http).await {
                 Ok(mut resp) => {
+                    if let (Some(root), Some(tell)) = (&resp.upgraded, &self.inner.on_upgrade) {
+                        tell(root);
+                    }
                     let status = resp.status.as_u16();
                     let after = resp.header("retry-after").and_then(retry::retry_after);
                     let decision = self.inner.retry.on_status(
@@ -1524,6 +1545,13 @@ impl ClientBuilder {
         self
     }
 
+    /// Called with the instance's `https` address for each request that went out over `http` and
+    /// was redirected there.
+    pub fn on_upgrade<F: Fn(&str) + Send + Sync + 'static>(mut self, f: F) -> Self {
+        self.on_upgrade = Some(Arc::new(f));
+        self
+    }
+
     /// Called for each write as it is sent, whatever comes back: from then on the command may
     /// have changed something. A write a dry run withholds is not sent.
     pub fn on_write<F: Fn() + Send + Sync + 'static>(mut self, f: F) -> Self {
@@ -1575,6 +1603,7 @@ impl ClientBuilder {
                 caps_gate: tokio::sync::Mutex::new(()),
                 on_wait: self.on_wait,
                 on_gone: self.on_gone,
+                on_upgrade: self.on_upgrade,
                 connection: self.connection,
                 elsewhere,
             }),
@@ -2337,11 +2366,8 @@ mod tests {
                     if let Some(e) = lost {
                         return Err(e);
                     }
-                    Ok(Response {
-                        status: http::StatusCode::NOT_FOUND,
-                        headers: HeaderMap::new(),
-                        body: transport::empty_stream(),
-                    })
+                    let gone = http::StatusCode::NOT_FOUND;
+                    Ok(Response::new(gone, HeaderMap::new(), transport::empty_stream()))
                 })
             }
         }

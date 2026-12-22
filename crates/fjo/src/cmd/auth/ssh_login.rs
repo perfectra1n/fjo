@@ -89,23 +89,17 @@ pub(super) fn run(
     globals: &GlobalOpts,
     args: &Args,
     mut setup: Setup,
-    target: &Target,
+    mut target: Target,
     choice: KeyChoice,
 ) -> Result<()> {
+    let exposed = "each signed request, and use its signature for a few seconds on any instance \
+                   that has the key";
+    let (signer, at) = target.before_sending(&mut setup, exposed, |t| choice.signer(t))?;
     let key = &target.key;
-    let (signer, at) = choice.signer(target)?;
     let stored = StoredSigner { key: at, key_id: signer.key_id().clone() };
 
     crate::runtime::block_on(async move {
         let entry = HostEntry::from_input(&target.url)?;
-        if entry.is_clear_text() {
-            support::warn(&format!(
-                "warning: {} is plain http, so anyone on the network path can read each signed \
-                 request, and use its signature for a few seconds on any instance that has the \
-                 key; use https",
-                entry.url
-            ));
-        }
         let client = crate::runtime::client_builder(
             &setup.hosts,
             &entry.url,

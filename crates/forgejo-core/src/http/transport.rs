@@ -33,7 +33,7 @@
 //!   unsigned. Any other redirect of one is refused.
 //! - **What leaves.** Only a download, or a read whose caller says so aloud: see [`Redirects`]. A
 //!   write, and an answer fjo would read as the instance's own, never comes from anywhere else
-//!   ([`ErrorKind::RedirectLeftInstance`]).
+//!   ([`ErrorKind::RedirectNotFollowed`]).
 
 use std::fmt;
 use std::pin::Pin;
@@ -209,6 +209,8 @@ pub struct Response {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: ByteStream,
+    /// The instance's address over `https`, when it was asked over `http` and answered there.
+    pub upgraded: Option<String>,
 }
 
 impl fmt::Debug for Response {
@@ -222,13 +224,13 @@ impl fmt::Debug for Response {
 
 impl Response {
     pub fn new(status: StatusCode, headers: HeaderMap, body: ByteStream) -> Self {
-        Self { status, headers, body }
+        Self { status, headers, body, upgraded: None }
     }
 
     /// Build a fully-buffered response. Used by fakes and by anything that has already read
     /// the body.
     pub fn from_bytes(status: StatusCode, headers: HeaderMap, body: Bytes) -> Self {
-        Self { status, headers, body: once_stream(body) }
+        Self::new(status, headers, once_stream(body))
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -540,6 +542,8 @@ struct Hop {
     req: HttpRequest,
     /// It is off the instance the request before it was on.
     leaves: bool,
+    /// The instance's address over `https`, when that is what it leads to from `http`.
+    upgraded: Option<String>,
 }
 
 /// A TLS failure on a host that is not the instance, said as one: the instance's settings are no
@@ -575,13 +579,15 @@ fn next_hop(
     location: Option<&http::HeaderValue>,
     insecure: bool,
 ) -> Result<Option<Hop>> {
-    // Which requests go on as a GET without a body, as browsers have it. A 301 or 302 does that to
-    // a POST only: Forgejo answers one for a renamed repository, and a DELETE that arrived there
-    // as a GET would report a success that never happened.
+    // Only a 303 says that the request was carried out and what to read is somewhere else. For any
+    // other the request itself goes on, a POST too, which browsers make a GET: Forgejo answers a
+    // 301 for a renamed repository, and the GET would report a success that never happened.
     let as_get = match status {
-        StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND => req.method == Method::POST,
         StatusCode::SEE_OTHER => req.method != Method::HEAD,
-        StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => false,
+        StatusCode::MOVED_PERMANENTLY
+        | StatusCode::FOUND
+        | StatusCode::TEMPORARY_REDIRECT
+        | StatusCode::PERMANENT_REDIRECT => false,
         _ => return Ok(None),
     };
     let current = &req.url;
@@ -601,9 +607,26 @@ fn next_hop(
     }
 
     let on = req.instance.clone().unwrap_or_else(|| InstanceRoot::of_origin(current));
-    if req.signer.is_some() && on.follow(&next).is_some() && !same_request(req, current, &next) {
-        let renamed = renamed(&on, current, &next);
-        return Err(redirect_refused(RedirectRefusal::Signed { renamed }, next.as_str()));
+    let followed = on.follow(&next);
+    let upgraded = followed.as_ref().filter(|_| current.scheme() != next.scheme());
+    let upgraded = upgraded.map(|root| root.address().to_owned());
+    let renamed = || renamed(&on, current, &next);
+    if req.signer.is_some() && followed.is_some() && !same_request(req, current, &next) {
+        let reason = match (&upgraded, renamed()) {
+            (Some(root), _) if current.path() == next.path() => {
+                RedirectRefusal::SignedUpgrade { root: root.clone() }
+            }
+            (_, renamed) => RedirectRefusal::Signed { renamed },
+        };
+        return Err(redirect_refused(reason, next.as_str()));
+    }
+    // A write that is sent on to a login page was not done. A 307 or 308 asks for the same again.
+    let ambiguous = matches!(status, StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND);
+    let itself = || {
+        renamed().is_some() || (current.path() == next.path() && current.query() == next.query())
+    };
+    if followed.is_some() && req.method == Method::POST && ambiguous && !itself() {
+        return Err(not_followed(current, &next, true));
     }
     let (method, body) =
         if as_get { (Method::GET, OutBody::Empty) } else { (req.method.clone(), req.body.clone()) };
@@ -612,7 +635,7 @@ fn next_hop(
         return Ok(None);
     }
 
-    let (headers, instance, signer, leaves) = match on.follow(&next) {
+    let (headers, instance, signer, leaves) = match followed {
         Some(on) => {
             let mut headers = req.headers.clone();
             if as_get {
@@ -629,11 +652,7 @@ fn next_hop(
             match req.redirects {
                 Redirects::Anywhere if read => {}
                 Redirects::Announced(tell) if read => tell(&to),
-                _ => {
-                    let from = redact::url(current.as_str()).into_owned();
-                    let write = !read;
-                    return Err(Error::new(ErrorKind::RedirectLeftInstance { from, to, write }));
-                }
+                _ => return Err(not_followed(current, &next, !read)),
             }
             next = without_echoed_sudo(next, current);
             (portable(&req.headers), InstanceRoot::of_origin(&next), None, true)
@@ -649,7 +668,7 @@ fn next_hop(
         signer,
         redirects: req.redirects,
     };
-    Ok(Some(Hop { req, leaves }))
+    Ok(Some(Hop { req, leaves, upgraded }))
 }
 
 /// Whether `next`, on the instance `req` was sent to at `current`, is `req` again, so that signing
@@ -712,6 +731,12 @@ fn redirect_refused(reason: RedirectRefusal, next: &str) -> Error {
     Error::new(ErrorKind::RedirectRefused { reason, location })
 }
 
+/// The refusal of a redirect from `from` to `to`, for a `write` or a read.
+fn not_followed(from: &Url, to: &Url, write: bool) -> Error {
+    let [from, to] = [from, to].map(|url| redact::url(url.as_str()).into_owned());
+    Error::new(ErrorKind::RedirectNotFollowed { from, to, write })
+}
+
 /// Whether a redirect from `start` to `next` stays on the host whose certificate is not checked:
 /// the same origin, or the same host moving from `http` to `https`.
 fn may_follow(start: &Url, next: &Url) -> bool {
@@ -730,17 +755,22 @@ impl Transport for ReqwestTransport {
             let mut req = req;
             // Once out, nothing comes back, even if the chain returns.
             let mut left = false;
+            let mut upgraded = None;
             for _ in 0..=MAX_REDIRECTS {
                 req.timeout = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-                let resp = self.send(req.clone(), left).await?;
+                let mut resp = self.send(req.clone(), left).await?;
                 let location = resp.headers.get(http::header::LOCATION);
                 match next_hop(&req, (&asked.0, &asked.1), resp.status, location, follow.insecure)?
                 {
                     Some(hop) => {
                         left |= hop.leaves;
+                        upgraded = upgraded.or(hop.upgraded);
                         req = hop.req;
                     }
-                    None => return Ok(resp),
+                    None => {
+                        resp.upgraded = upgraded;
+                        return Ok(resp);
+                    }
                 }
             }
             Err(redirect_refused(
@@ -1567,7 +1597,7 @@ mod tests {
     fn only_the_same_origin_or_an_https_upgrade_of_the_host_is_followed() {
         assert!(may_follow(&u("https://git.example.org/a"), &u("https://git.example.org:443/b")));
         assert!(may_follow(&u("http://git.example.org/a"), &u("https://git.example.org/b")));
-        assert!(may_follow(&u("http://git.example.org:8080/a"), &u("https://git.example.org/b")));
+        assert!(!may_follow(&u("http://git.example.org:8080/a"), &u("https://git.example.org/b")));
         assert!(may_follow(
             &u("http://git.example.org:8080/a"),
             &u("https://git.example.org:8080/")
@@ -1815,9 +1845,8 @@ mod tests {
         }
     }
 
-    /// Method and body across a redirect, as reqwest treated them: `303` becomes a `GET` without
-    /// the body, `307` repeats the method and the body, and a `POST` answered `301` or `302`
-    /// becomes a `GET` too.
+    /// Method and body across a redirect: `303` becomes a `GET` without the body, and any other
+    /// repeats the method and the body.
     #[tokio::test]
     async fn a_redirect_keeps_or_drops_the_method_and_body_by_status() {
         let json = || OutBody::Bytes {
@@ -1827,7 +1856,6 @@ mod tests {
         for (status, location, line, body, content_type) in [
             (303, "/next", "GET /next", "", None),
             (307, "/next", "POST /next", r#"{"a":1}"#, Some("application/json")),
-            (301, "/next", "GET /next", "", None),
         ] {
             let (port, seen) = recording_server(status, location);
             let req = credentialed(Method::POST, port, json());
@@ -2035,7 +2063,7 @@ mod tests {
             let (resp, seen) = send_in("", req, port, &seen).await;
 
             let e = resp.expect_err("refused");
-            assert!(matches!(e.kind(), ErrorKind::RedirectLeftInstance { .. }), "{e:?}");
+            assert!(matches!(e.kind(), ErrorKind::RedirectNotFollowed { .. }), "{e:?}");
             assert_eq!(seen.len(), 1, "{status} {method}: followed to {:?}", seen.last());
             assert!(seen[0].body.contains("hunter2"), "the instance got the body");
         }

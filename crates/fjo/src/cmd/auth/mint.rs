@@ -102,8 +102,12 @@ struct Minted {
     login: String,
 }
 
-pub(super) fn run(globals: &GlobalOpts, args: &Args, setup: Setup, target: &Target) -> Result<()> {
-    let key = &target.key;
+pub(super) fn run(
+    globals: &GlobalOpts,
+    args: &Args,
+    mut setup: Setup,
+    mut target: Target,
+) -> Result<()> {
     let user = web_password::ask_user(globals.login.as_deref(), target.interactive, "")?;
     let (scopes, said) = scopes_for(&args.scopes);
     if let Some(said) = said {
@@ -113,21 +117,23 @@ pub(super) fn run(globals: &GlobalOpts, args: &Args, setup: Setup, target: &Targ
     let name =
         args.token_name.clone().unwrap_or_else(|| TokenName::generated(jiff::Timestamp::now()));
     let again = Command::new("auth login --with-password --create-token")
-        .with_host(key.as_str())
+        .with_host(target.key.as_str())
         .with_login(&user);
-    let password = web_password::read_password(
-        target.interactive,
-        &format!("Password for {user}:"),
-        &format!("no password: pipe one in with `printf '%s' \"$PASS\" | {again}`"),
-    )?;
+    let password = target.before_sending(&mut setup, "the password and the token", |t| {
+        web_password::read_password(
+            t.interactive,
+            &format!("Password for {user}:"),
+            &format!("no password: pipe one in with `printf '%s' \"$PASS\" | {again}`"),
+        )
+    })?;
 
-    let minted = mint(globals, &setup, target, &user, &password, &name, &scopes)?;
+    let minted = mint(globals, &setup, &target, &user, &password, &name, &scopes)?;
     // The account's own login, by another case or an email address: the same account, so no
     // `--login` was ignored.
     if user != minted.login {
         support::warn(&format!("note: this login is saved as {}", minted.login));
     }
-    let stored = store_token(globals, args, setup, target, &minted.token, scopes, None);
+    let stored = store_token(globals, args, setup, &target, &minted.token, scopes, None);
     stored.map_err(|e| {
         e.with_hint(format!(
             "the token {} was made and is not saved here; delete it at {}",
