@@ -1438,8 +1438,30 @@ fn an_output_that_cannot_be_written_is_refused_before_anything_is_sent() {
     let dir = tmp();
     let file = dir.path().join("file");
     std::fs::write(&file, "yesterday").expect("a file");
-    let mut bad =
-        vec![dir.path().to_path_buf(), dir.path().join("missing").join("out"), file.join("out")];
+    let mut bad = vec![
+        dir.path().to_path_buf(),
+        dir.path().join("missing").join("out"),
+        dir.path().join("missing").join(""),
+        file.join("out"),
+    ];
+    #[cfg(unix)]
+    let to_nothing = {
+        let links = dir.path().join("links");
+        std::fs::create_dir(&links).expect("a directory");
+        let link = |name: &str, target: &str| {
+            let at = links.join(name);
+            std::os::unix::fs::symlink(target, &at).expect("a symlink");
+            at
+        };
+        bad.extend([
+            link("nowhere", "../missing/out"),
+            link("through", "nowhere"),
+            link("round", "about"),
+            link("about", "round"),
+        ]);
+        link("relative", "../made");
+        link("chained", "relative")
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1454,6 +1476,9 @@ fn an_output_that_cannot_be_written_is_refused_before_anything_is_sent() {
         // Root writes there all the same.
         if std::fs::write(locked.join("probe"), "").is_err() {
             bad.extend([locked.join("new"), locked.join("old")]);
+            let link = dir.path().join("to-locked");
+            std::os::unix::fs::symlink("locked/new", &link).expect("a symlink");
+            bad.push(link);
         }
     }
     let create = ["issue", "create", "-R", "o/r", "--title", "t", "--body", "b"];
@@ -1477,7 +1502,11 @@ fn an_output_that_cannot_be_written_is_refused_before_anything_is_sent() {
 
     // One that could be written is left alone until there is something to write.
     let fresh = dir.path().join("fresh");
-    for path in [&fresh, &file] {
+    #[cfg(unix)]
+    let writable = [&fresh, &file, &to_nothing];
+    #[cfg(not(unix))]
+    let writable = [&fresh, &file];
+    for path in writable {
         cmd(dir.path())
             .env("FJO_HOST", NOWHERE)
             .env("FJO_TOKEN", "t")
@@ -1486,9 +1515,11 @@ fn an_output_that_cannot_be_written_is_refused_before_anything_is_sent() {
             .arg("--output")
             .arg(path)
             .assert()
-            .failure();
+            .failure()
+            .stderr(contains("--output").not());
     }
     assert!(!fresh.exists());
+    assert!(!dir.path().join("made").exists());
     assert_eq!(std::fs::read_to_string(&file).expect("still there"), "yesterday");
 }
 

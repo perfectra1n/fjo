@@ -495,16 +495,36 @@ pub fn check_writable(path: &Path) -> Result<(), Error> {
             opened.map(drop).map_err(|e| refused(&e))
         }
         Ok(_) => Ok(()),
-        // A link to nothing yet: writing creates what it points at, wherever that is.
-        Err(_) if path.is_symlink() => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let parent = match path.parent() {
-                Some(parent) if parent != Path::new("") => parent,
-                _ => Path::new("."),
-            };
+            let target = end_of_links(path).map_err(|e| refused(&e))?;
+            if target.to_string_lossy().ends_with(std::path::is_separator) {
+                return Err(refused(&"there is no such directory"));
+            }
+            let parent = parent_of(&target);
             can_create_in(parent).map_err(|e| refused(&format!("{}: {e}", parent.display())))
         }
         Err(e) => Err(refused(&e)),
+    }
+}
+
+/// The file that writing `path` creates: `path` itself, or what the links there lead to.
+fn end_of_links(path: &Path) -> io::Result<PathBuf> {
+    let mut target = path.to_path_buf();
+    // As many as Linux follows. A loop is refused by the lookup before this one, unless the links
+    // change meanwhile.
+    for _ in 0..40 {
+        match std::fs::read_link(&target) {
+            Ok(next) => target = parent_of(&target).join(next),
+            Err(_) => return Ok(target),
+        }
+    }
+    Err(io::Error::other("too many levels of symbolic links"))
+}
+
+fn parent_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if parent != Path::new("") => parent,
+        _ => Path::new("."),
     }
 }
 
