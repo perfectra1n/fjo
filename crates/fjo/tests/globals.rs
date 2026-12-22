@@ -1956,3 +1956,40 @@ fn web_names_the_flags_its_page_cannot_be_given() {
         assert!(String::from_utf8_lossy(&out.get_output().stdout).starts_with("http"), "{argv:?}");
     }
 }
+
+/// Bug this prevents: a repository with a workflow said to have no workflow files, because the
+/// page asked for is past the end or none of them can be dispatched; and a cut list that does not
+/// say how many it left out.
+#[test]
+fn an_empty_workflow_list_says_why_it_is_empty() {
+    let dir = r#"[{"name":"a.yml","path":".forgejo/workflows/a.yml","type":"file"},
+                  {"name":"b.yml","path":".forgejo/workflows/b.yml","type":"file"}]"#;
+    let push = "on: push\njobs:\n  build:\n    runs-on: docker\n";
+    let base = stub(&[
+        ("/api/v1/repos/o/r/contents/.forgejo/workflows", dir),
+        ("/api/v1/repos/o/r/raw/.forgejo/workflows/a.yml", push),
+        ("/api/v1/repos/o/r/raw/.forgejo/workflows/b.yml", push),
+        ("/api/v1/repos/o/none/contents/.forgejo/workflows", "[]"),
+    ]);
+    let absent = "no workflow files in";
+    for (repo, flags, said) in [
+        ("o/r", &["--page", "3"][..], "page 3 is empty (2 total)"),
+        ("o/r", &["--dispatchable"], "no dispatchable workflows found"),
+        ("o/r", &["-L", "1"], "Showing 1 of 2 workflows"),
+        ("o/none", &[], absent),
+    ] {
+        let out = cmd(tmp().path())
+            .args(["--host", &base, "-R", repo, "workflow", "list"])
+            .args(flags)
+            .env("FJO_TOKEN", "t")
+            .env("FJO_FORCE_TTY", "80")
+            .env("PAGER", "cat")
+            .output()
+            .unwrap();
+        let all =
+            [out.stdout, out.stderr].map(|b| String::from_utf8_lossy(&b).into_owned()).concat();
+        assert!(out.status.success(), "{all}");
+        assert!(all.contains(said), "{flags:?}: {all}");
+        assert_eq!(all.contains(absent), said == absent, "{flags:?}: {all}");
+    }
+}

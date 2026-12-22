@@ -202,6 +202,7 @@ async fn list(
 
     // Before any fetching, so that `--limit` caps the requests and not only the rows printed.
     // With `--dispatchable` the files have to be read to know which ones count towards it.
+    let mut total = files.len();
     let mut entries: Vec<ContentsResponse> = files;
     if !args.dispatchable {
         window.apply_vec(&mut entries);
@@ -219,12 +220,15 @@ async fn list(
         .zip(parsed)
         .filter(|(_, p)| !args.dispatchable || p.dispatchable())
         .collect();
+    let noun = if args.dispatchable { "dispatchable workflows" } else { "workflows" };
+    let no_files = total == 0;
     if args.dispatchable {
+        total = rows.len();
         window.apply_vec(&mut rows);
     }
 
     let value = Value::Array(rows.iter().map(|(e, p)| as_json(e, p)).collect());
-    let shown = Shown::truncated("workflows").window(window);
+    let shown = Shown::truncated(noun).total(Some(total as u64)).window(window);
     emit.list_value(value, rows.len(), shown, |t| {
         t.headers(["NAME", "FILE", "DISPATCH", "RUNS-ON", "EVENTS", "JOBS"]);
         for (entry, parsed) in &rows {
@@ -238,7 +242,9 @@ async fn list(
             ]);
         }
     })?;
-    if rows.is_empty() {
+    // Only of the repository: a page past the end, or no file that can be dispatched, says so
+    // itself.
+    if no_files {
         support::note(
             rt.term(),
             &format!(
