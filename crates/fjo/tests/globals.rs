@@ -670,7 +670,7 @@ fn git_may_not_ask_when_fjo_may_not() {
         "#!/bin/sh\nprintf '%s\\n' \"$1 prompt=$GIT_TERMINAL_PROMPT askpass=${{GIT_ASKPASS-unset}}\" >> '{}'\nexit 1\n",
         log.display()
     );
-    let mut write = Command::new("sh");
+    let mut write = Command::from_std(fjo_testenv::command("sh"));
     write.args(["-c", "cat > \"$0\" && chmod +x \"$0\""]).arg(bin.path().join("git"));
     write.write_stdin(script).assert().success();
     let path = format!("{}:{}", bin.path().display(), std::env::var("PATH").unwrap_or_default());

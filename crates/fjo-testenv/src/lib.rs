@@ -10,14 +10,24 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The variables that point git at a repository.
-pub const REPOSITORY_VARS: [&str; 6] = [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
+/// The variables that belong to one repository, as `git rev-parse --local-env-vars` lists them:
+/// those that point git at it, and those that hand it that repository's settings.
+pub const REPOSITORY_VARS: [&str; 15] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
     "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
 ];
 
 /// `program`, without the variables that would point it at the repository of whoever runs the
@@ -35,9 +45,9 @@ pub fn git() -> Command {
     command("git")
 }
 
-/// Run the calling test binary's tests whose names contain one of `filters` again, with every one
-/// of [`REPOSITORY_VARS`] pointing at a throwaway repository, and check that they pass and leave
-/// that repository as it was.
+/// Run the calling test binary's tests whose names contain one of `filters` again, with the
+/// [`REPOSITORY_VARS`] pointing at a throwaway repository, and check that they pass and leave that
+/// repository as it was. The settings among them are ones git stops at.
 ///
 /// # Panics
 ///
@@ -61,6 +71,10 @@ pub fn assert_tests_leave_the_callers_repository_alone(filters: &[&str]) {
         .env("GIT_INDEX_FILE", dot_git.join("index"))
         .env("GIT_OBJECT_DIRECTORY", dot_git.join("objects"))
         .env("GIT_PREFIX", "sub/")
+        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", dot_git.join("objects"))
+        .env("GIT_SHALLOW_FILE", dot_git.join("shallow"))
+        .env("GIT_CONFIG_PARAMETERS", "not quoted")
+        .env("GIT_CONFIG_COUNT", "not a number")
         .output()
         .expect("this test binary runs again");
     let said = String::from_utf8_lossy(&out.stdout);

@@ -274,17 +274,18 @@ fn a_binary_still_open_for_writing_is_waited_for() {
     std::fs::copy("/bin/sh", &program).expect("copy a small program");
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     let writer = std::fs::OpenOptions::new().append(true).open(&program).expect("open for writing");
-    let busy = Command::new(&program).args(["-c", ":"]).output().expect_err("busy");
+    let busy = fjo_testenv::command(&program).args(["-c", ":"]).output().expect_err("busy");
     assert_eq!(busy.kind(), std::io::ErrorKind::ExecutableFileBusy);
     let closing = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(100));
         drop(writer);
     });
-    let out = run_a_fresh_copy(Command::new(&program).args(["-c", ":"])).expect("runs in the end");
+    let out = run_a_fresh_copy(fjo_testenv::command(&program).args(["-c", ":"]))
+        .expect("runs in the end");
     assert!(out.status.success());
     closing.join().expect("closed");
 
-    let missing = run_a_fresh_copy(&mut Command::new(dir.path().join("missing")));
+    let missing = run_a_fresh_copy(&mut fjo_testenv::command(dir.path().join("missing")));
     assert_eq!(missing.expect_err("no such file").kind(), std::io::ErrorKind::NotFound);
 }
 
@@ -352,7 +353,7 @@ fn upgrade_replaces_the_running_binary_with_the_released_one() {
     assert!(text(&out.stderr).contains("release URLs are overridden"), "{}", text(&out.stderr));
 
     // And it is now the new version, for real: run what is at the path.
-    let version = run_a_fresh_copy(Command::new(&sandbox.exe).arg("--version"));
+    let version = run_a_fresh_copy(fjo_testenv::command(&sandbox.exe).arg("--version"));
     let version = version.expect("run the new binary");
     assert_eq!(text(&version.stdout).trim(), format!("fjo {NEW} (Forgejo API 0.0.0)"));
 }

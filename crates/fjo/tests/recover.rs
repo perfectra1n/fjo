@@ -127,7 +127,7 @@ fn the_retry_a_failed_create_prints_works_as_printed() {
                 .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
         )
         .expect("a PATH");
-        let mut shell = Command::new("sh");
+        let mut shell = Command::from_std(fjo_testenv::command("sh"));
         shell.args(["-c", retry]).env("PATH", path);
         // The token is for the instance the environment names, as in the first run.
         hermetic(shell, &home).env("FORGEJO_HOST", &server.url).assert().success();
