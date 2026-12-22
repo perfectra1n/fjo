@@ -122,7 +122,7 @@ pub async fn run_close(rt: &Runtime, globals: &GlobalOpts, args: &CloseArgs) -> 
             close(rt, globals, &api, &found, args, &mut steps).await?;
         }
         match head {
-            Some(head) => head.carry_out(rt.term(), &api, &found.slug, &steps).await,
+            Some(head) => head.carry_out(rt.term(), &api, (&found.slug, number), &steps).await,
             None => Ok(()),
         }
     })

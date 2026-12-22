@@ -210,6 +210,9 @@ impl Forge {
                 return if there { Some((200, json!({"name": name}))) } else { gone };
             }
 
+            ("GET", ["repos", "o", "r", "git", "refs", "pull", "6", "head"]) => {
+                (200, json!([{"ref": "refs/pull/6/head", "object": {"sha": SHA}}]))
+            }
             ("GET", ["repos", "o", "r", "git", "refs", "tags"]) => {
                 let tags = s["tags"].as_array()?.iter();
                 let refs =

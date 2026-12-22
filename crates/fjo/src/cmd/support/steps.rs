@@ -360,11 +360,25 @@ mod tests {
                     ("GET repos/o/r/pulls/5", 200, PR),
                     ("GET repos/o/r/pulls", 200, "[]"),
                     ("PATCH repos/o/r/pulls/5", 201, PR),
-                    ("DELETE repos/o/r/branches/fix%2Fa", 403, NO),
+                    ("GET repos/o/r/branches/fix%2Fa", 200, r#"{"name":"fix/a"}"#),
+                    ("DELETE repos/o/r/branches/fix%2Fa", 500, NO),
                 ],
                 &["#5 was closed"],
                 "delete branch fix/a",
                 &["fjo branch delete fix/a -R o/r --yes"],
+            ),
+            // Not known to be free, so it is looked at again.
+            (
+                &["pr", "close", "5", "-d"],
+                &[
+                    ("GET repos/o/r/pulls/5", 200, PR),
+                    ("GET repos/o/r/pulls", 200, "[]"),
+                    ("PATCH repos/o/r/pulls/5", 201, PR),
+                    ("GET repos/o/r/branches/fix%2Fa", 500, NO),
+                ],
+                &["#5 was closed"],
+                "delete branch fix/a",
+                &["fjo pr close 5 -R o/r --delete-branch"],
             ),
             (
                 &[
