@@ -50,7 +50,7 @@ pub struct ImportArgs {
 pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
     require_web(globals, args.web, "export")?;
     let mut setup = Setup::load()?;
-    let (Chosen { host: key, env_secrets_for }, login) = resolve(&mut setup, globals)?;
+    let (Chosen { host: key, env_secrets_for, .. }, login) = resolve(&mut setup, globals)?;
 
     let mut creds = setup.credentials(&key, env_secrets_for);
     let found = creds.secret(&mut setup.hosts, &key, &login, Slot::Web)?;

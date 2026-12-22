@@ -291,6 +291,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         NotAGitRepo
         | RepoNotResolved { .. }
         | AmbiguousRemote { .. }
+        | RemoteOnSeveralHosts(_)
         | RemoteHostUnknown { .. }
         | ChecksPending { .. }
         | ChecksFailed { .. }

@@ -118,6 +118,9 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
     // would go is worked out from the configuration and the checkout alone.
     if let Some(dry_run) = crate::session::dry_run() {
         let place = crate::runtime::Located::find(globals, fjo_raw::wants_context(op, m))?;
+        if names_a_repository(op) {
+            place.settled()?;
+        }
         let plan = fjo_raw::bind(op, m, place.repo.as_ref(), &mut std::io::stdin())?;
         dry_run.log().withhold(plan.withheld(place.api_base.as_deref().unwrap_or("")));
         return Ok(());
@@ -125,6 +128,9 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
+        if names_a_repository(op) {
+            rt.repository_host()?;
+        }
 
         // `bind` wants the repository up front, and only operations with a `ctx_fill` parameter
         // can use one. A resolution failure is swallowed on purpose: `bind`'s own message names
@@ -136,6 +142,12 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
         let plan = fjo_raw::bind(op, m, repo.map(|r| &r.slug), &mut std::io::stdin())?;
         execute(&rt, globals, &plan, selected.as_deref()).await
     })
+}
+
+/// Whether the operation is about a repository named by its owner and name, which the host has to be
+/// certain for.
+fn names_a_repository(op: &OpMeta) -> bool {
+    op.path.starts_with("/repos/{")
 }
 
 async fn execute(

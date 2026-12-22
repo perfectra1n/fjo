@@ -287,6 +287,7 @@ impl std::error::Error for Error {
             | NotAGitRepo
             | RepoNotResolved { .. }
             | AmbiguousRemote { .. }
+            | RemoteOnSeveralHosts(_)
             | RemoteHostUnknown { .. }
             | RepoNotFound { .. }
             | ResourceNotFound { .. }
@@ -392,6 +393,21 @@ impl CheckSubject {
             Self::Commit { rev, .. } => ("commit status", rev),
         }
     }
+}
+
+/// What [`ErrorKind::RemoteOnSeveralHosts`] is about. Kept by a command that went on without a
+/// repository, for when it turns out to need the host after all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedName {
+    pub remote: String,
+    /// The name in the remote's URL.
+    pub name: String,
+    /// The hosts that go by it.
+    pub hosts: Vec<String>,
+    /// By an `ssh_host` setting, rather than by having it as their hostname.
+    pub aliased: bool,
+    /// The commands any one of which tells them apart.
+    pub settle: Vec<render::Command>,
 }
 
 /// When a [`ErrorKind::TargetsFailed`] failed: before anything was changed, or after.
@@ -1359,6 +1375,9 @@ pub enum ErrorKind {
     AmbiguousRemote {
         candidates: Vec<RemoteCandidate>,
     },
+    /// An SSH remote on a name that several saved hosts go by. Not a guess to make: a pick would
+    /// send a write to the wrong instance.
+    RemoteOnSeveralHosts(SharedName),
     RemoteHostUnknown {
         remote: String,
         host: String,
@@ -1934,6 +1953,7 @@ impl ErrorKind {
             NotAGitRepo
             | RepoNotResolved { .. }
             | AmbiguousRemote { .. }
+            | RemoteOnSeveralHosts(_)
             | RemoteHostUnknown { .. } => 1,
             // Something local went wrong: a reply that would not decode, the filesystem.
             Decode { .. } | Io(_) => 1,
@@ -2084,6 +2104,7 @@ impl ErrorKind {
             | NotAGitRepo
             | RepoNotResolved { .. }
             | AmbiguousRemote { .. }
+            | RemoteOnSeveralHosts(_)
             | RemoteHostUnknown { .. }
             | Usage(_)
             | UnknownJsonField { .. }

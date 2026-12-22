@@ -1088,3 +1088,143 @@ fn a_route_that_takes_a_password_leaves_the_token_its_good_name() {
         .stderr(contains("takes a password for this"))
         .stderr(contains("rejected").not());
 }
+
+// ------------------------------------------------------------------------ one hostname, two hosts
+
+/// Git in `dir`, on a configuration of its own.
+fn git(dir: &Path, args: &[&str]) {
+    let mut c = fjo_testenv::git();
+    c.current_dir(dir).env("HOME", dir).env("GIT_CONFIG_NOSYSTEM", "1").args(args);
+    let out = c.env_remove("XDG_CONFIG_HOME").output().expect("git runs");
+    assert!(out.status.success(), "{args:?}: {out:?}");
+}
+
+/// Bug this prevents: in a checkout whose SSH remote is on a hostname that two saved instances
+/// have, a repository named without its host looked up on the active one: `repo delete o/r` deleted
+/// another project's.
+#[test]
+fn a_checkout_on_one_of_two_hosts_never_falls_back_to_the_active_one() {
+    let repo = |asked: &Asked| match asked.path.as_str() {
+        "/api/v1/user" => Answer::user("ada"),
+        _ => Answer::ok(r#"{"id":7,"name":"r","full_name":"o/r","owner":{"login":"o"}}"#),
+    };
+    let (active, other) = (Server::start(repo), Server::start(repo));
+    let dir = tmp();
+    let host = |server: &Server| server.base.split_once("://").unwrap().1.to_owned();
+    let login = |name: &str| format!("[[hosts.logins]]\nuser = \"ada\"\ntoken = \"{name}\"\n");
+    let hosts = format!(
+        "[[hosts]]\nname = \"{}\"\nurl = \"{}\"\n{}[[hosts]]\nname = \"{}\"\nurl = \"{}\"\n{}",
+        host(&active),
+        active.base,
+        login("tok-a"),
+        host(&other),
+        other.base,
+        login("tok-b"),
+    );
+    let file = dir.path().join("hosts.toml");
+    let picked = format!("active = \"{}\"\n{hosts}", host(&active));
+    std::fs::write(&file, &picked).unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    git(&work, &["init", "--quiet"]);
+    git(&work, &["remote", "add", "origin", "git@127.0.0.1:o/r.git"]);
+    let run = |args: &[&str]| cmd(dir.path()).current_dir(&work).args(args).assert();
+    let settle = format!("fjo config set ssh_host 127.0.0.1 --host {}", host(&other));
+    let about_a_repository: [&[&str]; 14] = [
+        &["repo", "delete", "o/r", "--yes"],
+        &["repo", "view", "o/r"],
+        &["repo", "view"],
+        &["repo", "create", "new", "--public"],
+        &["repo", "create", "--source", ".", "--public"],
+        &["repo", "clone", "o/r"],
+        &["repo", "set-default", "o/r"],
+        &["issue", "list"],
+        &["issue", "list", "-R", "o/r"],
+        &["api", "-X", "DELETE", "repos/o/r"],
+        &["api", "repos/{owner}/{repo}"],
+        &["raw", "repo", "delete", "o", "r"],
+        &["raw", "repo", "delete", "o", "r", "--dry-run"],
+        &["raw", "repo", "get"],
+    ];
+    let refused = |args: &[&str]| {
+        let said = format!("127.0.0.1, which is {} and {}", host(&active), host(&other));
+        run(args).code(1).stderr(contains(said)).stderr(contains(&settle));
+        assert!(active.take().is_empty() && other.take().is_empty(), "{args:?}");
+    };
+    about_a_repository.iter().for_each(|args| refused(args));
+    // What is about no repository goes where it always did.
+    run(&["api", "user"]).success();
+    assert_eq!((active.take().len(), other.take().len()), (1, 0));
+    // The host named, on its own or with the repository.
+    run(&["repo", "view", "o/r", "--host", &host(&other)]).success();
+    run(&["issue", "view", "7", "-R", &format!("{}/o/r", host(&other))]);
+    let mut env = cmd(dir.path());
+    env.current_dir(&work).env("FJO_HOST", host(&other)).args(["repo", "view"]).assert().success();
+    assert!(active.take().is_empty() && other.take().len() >= 3);
+
+    // With no active host, the tie is the answer and not "no host configured".
+    std::fs::write(&file, &hosts).unwrap();
+    refused(&["repo", "view", "o/r"]);
+    refused(&["issue", "list"]);
+
+    // The command it names settles it.
+    std::fs::write(&file, &picked).unwrap();
+    run(&["config", "set", "ssh_host", "127.0.0.1", "--host", &host(&other)]).success();
+    run(&["repo", "view", "o/r"]).success();
+    run(&["repo", "view"]).success();
+    assert!(active.take().is_empty() && !other.take().is_empty());
+}
+
+/// Bug this prevents: a clone fjo itself made over SSH, of which it then could not say whose it is.
+#[test]
+fn an_ssh_clone_fjo_will_not_recognise_comes_with_the_command_that_names_its_host() {
+    let server = Server::start(|asked| match asked.path.as_str() {
+        "/api/v1/user" => Answer::user("ada"),
+        _ => Answer::ok(
+            r#"{"id":7,"name":"r","full_name":"o/r","owner":{"login":"o"},
+                "clone_url":"http://127.0.0.1:1/o/r.git",
+                "ssh_url":"ssh://git@127.0.0.1:2222/o/r.git"}"#,
+        ),
+    });
+    let dir = tmp();
+    let (_, host) = server.base.split_once("://").unwrap();
+    git(dir.path(), &["init", "--quiet", "--bare", "there.git"]);
+    let there = format!("url.{}.insteadOf", dir.path().join("there.git").display());
+    let reachable = |yes: bool| match yes {
+        true => {
+            git(dir.path(), &["config", "--global", &there, "ssh://git@127.0.0.1:2222/o/r.git"])
+        }
+        false => git(dir.path(), &["config", "--global", "--unset", &there]),
+    };
+    reachable(true);
+    let save = |also: &str| {
+        let file = format!(
+            "active = \"{host}\"\n[[hosts]]\nname = \"{host}\"\nurl = \"{}\"\n\
+             [[hosts.logins]]\nuser = \"ada\"\ntoken = \"tok\"\n{also}",
+            server.base
+        );
+        std::fs::write(dir.path().join("hosts.toml"), file).unwrap();
+    };
+    let clone = |to: &str| {
+        let mut c = cmd(dir.path());
+        c.args(["repo", "clone", "o/r", to, "--ssh"]).assert().success()
+    };
+    let name_it = format!("fjo config set ssh_host 127.0.0.1:2222 --host {host}");
+    save("");
+    clone("one").stderr(contains("ssh_host").not());
+    save("[[hosts]]\nname = \"127.0.0.1:1\"\nurl = \"http://127.0.0.1:1\"\n");
+    clone("two").stderr(contains(&name_it));
+    let two = dir.path().join("two");
+    let view = || {
+        let mut c = cmd(dir.path());
+        c.current_dir(&two).args(["repo", "view"]).assert()
+    };
+    // The rule stands for an SSH server, and git would answer with where it leads.
+    reachable(false);
+    view().code(1).stderr(contains(&name_it));
+    let words: Vec<&str> = name_it.split(' ').skip(1).collect();
+    cmd(dir.path()).args(words).assert().success();
+    view().success();
+    reachable(true);
+    clone("three").stderr(contains("ssh_host").not());
+}

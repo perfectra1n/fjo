@@ -8,8 +8,10 @@
 use clap::Args as ClapArgs;
 use forgejo_core::config::{GitProtocol, SshHost};
 use forgejo_core::context::remote_url::with_ssh_host;
+use forgejo_core::context::unfindable;
 use forgejo_model::Repository;
 
+use crate::cmd::support;
 use crate::runtime::Runtime;
 
 /// `--ssh` / `--https`, flattened into every command that adds a remote.
@@ -51,6 +53,18 @@ impl ProtocolArgs {
             (false, true) => GitProtocol::Https,
             (false, false) => configured(),
         }
+    }
+}
+
+/// Say that fjo will not know the checkout it just made a remote in for one of this host's, when
+/// nothing in `url` says so, and how to name the host for it.
+pub(super) fn warn_unfindable(rt: &Runtime, url: &str) {
+    let host = rt.host().key();
+    if let Some(name_it) = unfindable(rt.known_hosts(), host, url) {
+        support::warn(&format!(
+            "warning: fjo cannot tell from {url} that it is on {host}. So that commands in the \
+             checkout need no --host, run: {name_it}"
+        ));
     }
 }
 

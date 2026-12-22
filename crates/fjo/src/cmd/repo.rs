@@ -216,7 +216,7 @@ pub async fn target(
     arg: Option<&RepoArg>,
 ) -> Result<RepoSlug> {
     match arg {
-        Some(arg) => arg.complete(rt.host(), api, DefaultOwner::Me).await,
+        Some(arg) => arg.complete(rt.host_of(arg)?, api, DefaultOwner::Me).await,
         None => Ok(rt.repo(globals)?.slug.clone()),
     }
 }

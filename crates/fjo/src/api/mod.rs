@@ -443,7 +443,12 @@ fn endpoint_path(
         Some((path, qs)) => (path, split_query(qs)?),
         None => (trimmed, Vec::new()),
     };
-    Ok((strip_api_prefix(path), query))
+    let path = strip_api_prefix(path);
+    // A repository written out is on the checkout's host as well as one filled in.
+    if path.trim_start_matches('/').starts_with("repos/") {
+        rt.repository_host()?;
+    }
+    Ok((path, query))
 }
 
 /// A usage error for an endpoint written as a URL (`https://host/api/v1/user`, `//host/…`).

@@ -19,7 +19,7 @@ use forgejo_core::context::{RESOLVED_BASE, resolved_key};
 use forgejo_core::{Result, types::RepoSlug};
 use forgejo_model::Repository;
 
-use super::protocol::ProtocolArgs;
+use super::protocol::{ProtocolArgs, warn_unfindable};
 use crate::args::{DefaultOwner, RepoArg};
 use crate::cmd::support;
 use crate::cmd::support::steps::{self, Local, Steps};
@@ -65,7 +65,7 @@ pub struct Args {
 
 pub async fn run(rt: &Runtime, args: &Args) -> Result<()> {
     let api = support::api(rt);
-    let slug = args.repo.complete(rt.host(), &api, DefaultOwner::Me).await?;
+    let slug = args.repo.complete(rt.host_of(&args.repo)?, &api, DefaultOwner::Me).await?;
     let repo = api.repo().get(&slug.owner, &slug.name).await?;
     clone(rt, args, &slug, &repo)
 }
@@ -82,6 +82,7 @@ fn clone(rt: &Runtime, args: &Args, slug: &RepoSlug, repo: &Repository) -> Resul
     rt.learn_instance_root(repo);
     let dir = rt.git().clone_repo(&spec)?;
     let git = rt.git_in(&dir);
+    warn_unfindable(rt, &url);
 
     if !repo.fork {
         return Ok(());

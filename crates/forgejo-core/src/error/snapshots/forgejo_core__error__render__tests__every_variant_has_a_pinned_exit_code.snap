@@ -66,6 +66,8 @@ RedirectRefused              1
 NotAGitRepo                  1
 RepoNotResolved              1
 AmbiguousRemote              1
+RemoteOnSeveralHosts         1
+RemoteOnSeveralHosts         1
 RemoteHostUnknown            1
 RemoteHostUnknown            1
 RepoNotFound                 5

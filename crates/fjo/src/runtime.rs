@@ -48,7 +48,7 @@ use forgejo_core::context::{
     GitCli, GitCtx, RepoContext, RepoSource, ResolveOptions, resolve_repo,
 };
 use forgejo_core::dry_run::DryRunGit;
-use forgejo_core::error::{Error, ErrorKind, Result, TokenSource, render, usage};
+use forgejo_core::error::{Error, ErrorKind, Result, SharedName, TokenSource, render, usage};
 use forgejo_core::http::{
     Auth, Client, ClientBuilder, Connection, ConnectionSpec, ConnectionWarning,
     Credentials as HttpCredentials, InsecureSource, RetryPolicy, TlsPolicy, WaitNotice,
@@ -57,6 +57,7 @@ use forgejo_core::oauth::StoredOauth;
 use forgejo_core::types::{InstanceUrl, RepoRef, RepoSlug};
 use forgejo_core::web::{WebClient, WebCredential};
 
+use crate::args::RepoArg;
 use crate::cmd::support;
 use crate::exit;
 use crate::global::GlobalOpts;
@@ -106,6 +107,9 @@ pub struct Runtime {
     repo: OnceCell<RepoContext>,
     /// Whether [`Runtime::repo_of_url`] answered which repository this is about.
     named_by_url: Cell<bool>,
+    /// Several saved hosts that the checkout is on for all fjo can tell, and none of which was
+    /// named: [`Runtime::host`] is then no answer to where a repository is.
+    tied: Option<SharedName>,
 }
 
 impl Runtime {
@@ -127,7 +131,7 @@ impl Runtime {
         // only reads, so the plain context is enough here; the one commands get is built below,
         // once the TLS policy's trusted roots are known.
         let resolver = checkout_git(crate::session::checkout_path(None).as_ref());
-        let (Chosen { host, env_secrets_for }, resolved) =
+        let (Chosen { host, env_secrets_for, tied }, resolved) =
             locate(globals, &mut hosts, &plain(resolver.clone()), env)?;
         config.for_hosts(&hosts);
         warnings.extend(config.unusable().into_iter().map(Error::new));
@@ -269,6 +273,7 @@ impl Runtime {
             env_session: None,
             repo: seeded(resolved),
             named_by_url: Cell::new(false),
+            tied,
         };
 
         for warning in &warnings {
@@ -315,6 +320,25 @@ impl Runtime {
     /// what a URL or `host/owner/name` on the command line is held against.
     pub fn host(&self) -> &Instance {
         &self.host
+    }
+
+    /// The saved hosts.
+    pub fn known_hosts(&self) -> &Hosts {
+        &self.hosts
+    }
+
+    /// [`Runtime::host`] for a repository named on the command line without its host, which is on
+    /// the checkout's. An error when the checkout is on one of several hosts and nothing says which:
+    /// the active one would be a guess, and a deletion there somebody else's repository.
+    pub fn repository_host(&self) -> Result<&Instance> {
+        settled(self.tied.as_ref())?;
+        Ok(&self.host)
+    }
+
+    /// The host `arg`, a repository on the command line, is looked up on: see
+    /// [`Runtime::repository_host`]. One it names itself needs no checkout.
+    pub fn host_of(&self, arg: &RepoArg) -> Result<&Instance> {
+        if arg.host().is_some() { Ok(&self.host) } else { self.repository_host() }
     }
 
     /// The repository on this instance that `remote` alone, without `--host`, makes a command here
@@ -571,9 +595,15 @@ impl Runtime {
 pub struct Located {
     pub api_base: Option<String>,
     pub repo: Option<RepoSlug>,
+    tied: Option<SharedName>,
 }
 
 impl Located {
+    /// [`Runtime::repository_host`]'s refusal, for the dry run of a request about a repository.
+    pub fn settled(&self) -> Result<()> {
+        settled(self.tied.as_ref())
+    }
+
     /// `want_repo` is whether the operation takes the repository from here. Only then is one
     /// that cannot be used, or that contradicts the host, an error, as in the real run.
     pub fn find(globals: &GlobalOpts, want_repo: bool) -> Result<Self> {
@@ -583,11 +613,11 @@ impl Located {
         let git = plain(checkout_git(crate::session::checkout_path(None).as_ref()));
         // The same resolution `Runtime::new` runs, so this names the instance the real command
         // would contact.
-        let (Chosen { host, .. }, resolved) = match locate(globals, &mut hosts, &git, env) {
+        let (Chosen { host, tied, .. }, resolved) = match locate(globals, &mut hosts, &git, env) {
             Ok(found) => found,
             // Asking what a request would be before `auth login` is the point of a dry run.
             Err(e) if matches!(e.kind(), ErrorKind::NoHostConfigured) => {
-                return Ok(Self { api_base: None, repo: flagged });
+                return Ok(Self { api_base: None, repo: flagged, tied: None });
             }
             Err(e) => return Err(e),
         };
@@ -603,6 +633,7 @@ impl Located {
         Ok(Self {
             api_base: hosts.get(&host).map(HostEntry::api_base),
             repo: resolved.map(|c| c.slug),
+            tied,
         })
     }
 }
@@ -721,7 +752,31 @@ pub fn locate(
         // repository asks [`Runtime::repo`], which re-runs resolution and renders the full
         // "here is what I tried" list. Raising it here would replace that report with a
         // host complaint on commands that never asked.
-        Err(_) => Ok((resolve_host(globals.host.as_deref(), hosts, env)?, None)),
+        // Of several hosts the checkout may be on, `hosts.toml` picks one for a command about no
+        // repository. That it was a pick is kept, for one that names a repository after all.
+        Err(e) => {
+            let tied = match *e.kind {
+                ErrorKind::RemoteOnSeveralHosts(tied) => Some(tied),
+                _ => None,
+            };
+            match resolve_host(globals.host.as_deref(), hosts, env) {
+                Ok(chosen) => Ok((Chosen { tied, ..chosen }, None)),
+                // They are set up; what is missing is which.
+                Err(none) if matches!(none.kind(), ErrorKind::NoHostConfigured) => {
+                    settled(tied.as_ref())?;
+                    Err(none)
+                }
+                Err(e) => Err(e),
+            }
+        }
+    }
+}
+
+/// An error when `tied` says that the checkout is on one of several hosts.
+fn settled(tied: Option<&SharedName>) -> Result<()> {
+    match tied {
+        Some(tied) => Err(Error::new(ErrorKind::RemoteOnSeveralHosts(tied.clone()))),
+        None => Ok(()),
     }
 }
 
@@ -744,7 +799,7 @@ fn unless_unsaid<T>(found: Result<T>, globals: &GlobalOpts, env: &dyn Env) -> Re
     match found {
         Ok(repo) => Ok(Some(repo)),
         Err(e) => match e.kind() {
-            ErrorKind::Usage(_) => Err(e),
+            ErrorKind::Usage(_) | ErrorKind::RemoteOnSeveralHosts(_) => Err(e),
             _ if matches!(named_repo(globals, env), Ok(None)) => Ok(None),
             _ => Err(e),
         },
@@ -834,6 +889,8 @@ pub struct Chosen {
     /// nowhere when that instance is not known. The token the runner made for the job is for that
     /// instance whatever the user named.
     pub env_secrets_for: EnvSecrets,
+    /// Set when `host` is only the active one, in a checkout that is on one of several.
+    pub tied: Option<SharedName>,
 }
 
 impl Chosen {
@@ -857,7 +914,7 @@ impl Chosen {
                 EnvSecrets { token: by_the_user.clone(), web_session: by_the_user }
             }
         };
-        Self { host, env_secrets_for }
+        Self { host, env_secrets_for, tied: None }
     }
 }
 
@@ -1540,6 +1597,7 @@ pub mod testing {
             env_session: None,
             repo: OnceCell::new(),
             named_by_url: Cell::new(false),
+            tied: None,
         })
     }
 }

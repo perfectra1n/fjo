@@ -45,7 +45,7 @@ pub mod remote_url;
 
 use crate::config::{Env, HostKey, Hosts, Instance, NamedHost};
 use crate::error::render::Command;
-use crate::error::{Attempt, Error, ErrorKind, RemoteCandidate, Result, usage};
+use crate::error::{Attempt, Error, ErrorKind, RemoteCandidate, Result, SharedName, usage};
 use crate::http::redact;
 use crate::types::{RepoRef, RepoSlug};
 
@@ -662,18 +662,46 @@ fn remote_host_unknown(
 
 /// The refusal of `remote`, whose SSH `url` is on a name that all of `named` go by.
 fn remote_ambiguous(hosts: &Hosts, remote: &str, url: &RemoteUrl, named: &[&HostKey]) -> Error {
-    let has_alias = |key: &&&HostKey| hosts.get(key).is_some_and(|h| h.settings.ssh_host.is_some());
-    let names: Vec<&str> = named.iter().map(|key| key.as_str()).collect();
-    let undo = named.iter().find(has_alias).map_or_else(String::new, |key| {
-        let unset = Command::new("config unset ssh_host").with_host(key.as_str());
-        format!(", or take the name from one of them: `{unset}`")
-    });
-    usage(format!(
-        "the SSH remote {remote} is on {}, a name of both {}; pass --host to say which one is \
-         meant{undo}",
-        url.host,
-        names.join(" and ")
-    ))
+    let is_alias = |key: &&&HostKey| {
+        let entry = hosts.get(key);
+        entry.and_then(|h| h.settings.ssh_host.as_ref()).is_some_and(|a| url.matches_alias(a))
+    };
+    // Two that are called the same by their settings are told apart by taking the name from one;
+    // two on one hostname by giving it to one.
+    let aliased: Vec<&HostKey> = named.iter().filter(is_alias).copied().collect();
+    let settle = if aliased.is_empty() {
+        named.iter().map(|key| name_in_ssh(url, key)).collect()
+    } else {
+        let unset = |key: &&HostKey| Command::new("config unset ssh_host").with_host(key.as_str());
+        aliased.iter().map(unset).collect()
+    };
+    Error::new(ErrorKind::RemoteOnSeveralHosts(SharedName {
+        remote: remote.to_owned(),
+        name: url.host.clone(),
+        hosts: named.iter().map(ToString::to_string).collect(),
+        aliased: !aliased.is_empty(),
+        settle,
+    }))
+}
+
+/// The command that says that an SSH remote on `url`'s host and port is on `host`.
+fn name_in_ssh(url: &RemoteUrl, host: &HostKey) -> Command {
+    let name = match url.port {
+        Some(port) => format!("{}:{port}", url.host),
+        None => url.host.clone(),
+    };
+    Command::new("config set ssh_host").operand(&name).with_host(host.as_str())
+}
+
+/// The command that makes a remote at `url` one of `host`'s, when nothing in it says so: an SSH
+/// URL on a hostname that other saved hosts have too, or on one that is no host's. `None` when fjo
+/// finds `host` by it.
+pub fn unfindable(hosts: &Hosts, host: &HostKey, url: &str) -> Option<Command> {
+    let parsed = remote_url::parse(url).filter(RemoteUrl::is_ssh_like)?;
+    match remote_url::resolve(url, &hosts.remote_targets()) {
+        Resolution::Matched { host: found, .. } if hosts.same_instance(found, host) => None,
+        _ => Some(name_in_ssh(&parsed, host)),
+    }
 }
 
 /// How [`remote_elsewhere`] starts.
@@ -1397,9 +1425,10 @@ mod tests {
             ask(&git, ResolveOptions::default()).unwrap_err(),
             host_from_remotes(&hosts, &git).unwrap_err(),
         ] {
-            let said = err.to_string();
-            assert!(said.contains("code.example and other.example"), "{said}");
-            assert!(said.contains("--host") && said.contains("config unset ssh_host"), "{said}");
+            let ErrorKind::RemoteOnSeveralHosts(tie) = err.kind() else { panic!("{err:?}") };
+            assert_eq!(tie.hosts, ["code.example", "other.example"]);
+            let settle: Vec<String> = tie.settle.iter().map(ToString::to_string).collect();
+            assert_eq!(settle[1], "fjo config unset ssh_host --host other.example");
         }
         let named = ResolveOptions { host: Some("other.example"), ..Default::default() };
         assert_eq!(ask(&git, named).unwrap(), "other.example");

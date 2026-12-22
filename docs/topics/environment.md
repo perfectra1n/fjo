@@ -157,6 +157,11 @@ same one, port included; a remote on a name that two go by in an edited hosts.to
 refused, naming both, until `--host` says which. `git_protocol` in
 config.toml (`https` or `ssh`, for every host or one) chooses which kind those are.
 
+Two instances on one hostname, on two ports or under two path prefixes, look the same in an SSH
+remote. In such a checkout a command about a repository stops and names both hosts, rather than
+taking the active one. `--host`, `FJO_HOST` or `-R HOST/OWNER/NAME` say which for one command, and
+`ssh_host` for good. A command about no repository, such as `fjo api user`, uses the active host.
+
 A header value written `$NAME` (or `${NAME}`) is read from the environment variable NAME
 each time fjo runs, and is never written to disk; put it in single quotes, or the shell
 fills it in first. An unset variable drops the header with a warning. Any other value is

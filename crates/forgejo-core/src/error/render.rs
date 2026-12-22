@@ -29,8 +29,8 @@ use super::read_back::{ReadBack, read_back};
 use super::{
     AgitRemedy, Attempt, BasicRefusal, CallbackFailure, CheckSubject, CredentialKind, Error,
     ErrorKind, FailedCheck, FailedRun, FetchFailure, FieldError, KeyringCause, Phase, Proof,
-    RedirectRefusal, RemoteCandidate, RequestCtx, Resource, SignFailure, StepFailure, TargetsPhase,
-    TlsProblem, TokenSource, UpgradeProblem, WarningFix, WebAnswer,
+    RedirectRefusal, RemoteCandidate, RequestCtx, Resource, SharedName, SignFailure, StepFailure,
+    TargetsPhase, TlsProblem, TokenSource, UpgradeProblem, WarningFix, WebAnswer,
 };
 use crate::config::{HostFlag, InstanceKey};
 use crate::context::git::RedirectsOff;
@@ -656,6 +656,9 @@ pub fn headline(kind: &ErrorKind) -> String {
         NotAGitRepo => "not in a Git checkout; specify a repository with -R".to_owned(),
         RepoNotResolved { .. } => "could not determine the repository".to_owned(),
         AmbiguousRemote { .. } => "multiple Git remotes match; select a repository".to_owned(),
+        RemoteOnSeveralHosts(SharedName { remote, name, hosts, .. }) => {
+            format!("remote {remote} is on {name}, which is {}", hosts.join(" and "))
+        }
         RemoteHostUnknown { remote, host, .. } => {
             format!("remote {remote} uses unconfigured host {host}")
         }
@@ -2808,6 +2811,22 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(again_with(2, "-R OWNER/NAME").and_text("  (choose for one command)"))
         }
 
+        RemoteOnSeveralHosts(SharedName { remote, name, hosts, aliased, settle }) => {
+            let a = a.fact("remote", remote).fact("host", name);
+            let first = hosts.first().map_or("HOST", String::as_str);
+            let a = a
+                .todo(Line::text("say which one is meant:"))
+                .todo(again_with(1, &format!("--host {}", crate::dry_run::shell_word(first)))
+                    .and_text("  (for one command)"));
+            let lead = if *aliased {
+                "or take the name from one of them, with one of these:"
+            } else {
+                "or say for good whose SSH remotes these are, with one of these:"
+            };
+            a.todo(Line::text(lead))
+                .todos(settle.iter().enumerate().map(|(i, cmd)| Line::step(i + 2, cmd.clone())))
+        }
+
         RemoteHostUnknown { remote, host, ssh_alias_for: Some(configured) } => a
             .fact("remote", remote)
             .fact("host", host)
@@ -4031,6 +4050,7 @@ mod tests {
             NotAGitRepo => "NotAGitRepo",
             RepoNotResolved { .. } => "RepoNotResolved",
             AmbiguousRemote { .. } => "AmbiguousRemote",
+            RemoteOnSeveralHosts(_) => "RemoteOnSeveralHosts",
             RemoteHostUnknown { .. } => "RemoteHostUnknown",
             RepoNotFound { .. } => "RepoNotFound",
             ResourceNotFound { .. } => "ResourceNotFound",
@@ -4428,6 +4448,28 @@ mod tests {
                     },
                 ],
             },
+            RemoteOnSeveralHosts(SharedName {
+                remote: "origin".into(),
+                name: "git.example.org".into(),
+                hosts: vec!["git.example.org:3000".into(), "git.example.org:4000".into()],
+                aliased: false,
+                settle: vec![
+                    Command::new("config set ssh_host git.example.org")
+                        .with_host("git.example.org:3000"),
+                    Command::new("config set ssh_host git.example.org")
+                        .with_host("git.example.org:4000"),
+                ],
+            }),
+            RemoteOnSeveralHosts(SharedName {
+                remote: "origin".into(),
+                name: "work-forge".into(),
+                hosts: vec!["git.example.org".into(), "other.example".into()],
+                aliased: true,
+                settle: vec![
+                    Command::new("config unset ssh_host").with_host("git.example.org"),
+                    Command::new("config unset ssh_host").with_host("other.example"),
+                ],
+            }),
             RemoteHostUnknown {
                 remote: "origin".into(),
                 host: "work-forge".into(),

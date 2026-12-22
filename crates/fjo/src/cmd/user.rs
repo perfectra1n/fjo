@@ -919,7 +919,7 @@ async fn target_repo(
     args: &RepoArgs,
 ) -> Result<RepoSlug> {
     match &args.repo {
-        Some(r) => r.complete(rt.host(), api, DefaultOwner::Me).await,
+        Some(r) => r.complete(rt.host_of(r)?, api, DefaultOwner::Me).await,
         None => Ok(rt.repo(globals)?.slug.clone()),
     }
 }

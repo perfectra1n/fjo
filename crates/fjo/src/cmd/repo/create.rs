@@ -25,7 +25,10 @@ use forgejo_model::{
     MigrateRepoOptionsService, ObjectFormatName, Repository, Team,
 };
 
-use super::{migrate, protocol::ProtocolArgs};
+use super::{
+    migrate,
+    protocol::{ProtocolArgs, warn_unfindable},
+};
 use crate::args::{CloneUrl, DefaultOwner, Refusal, RepoArg, known_enum};
 use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::steps::{self, Local, Steps, Undone};
@@ -540,6 +543,7 @@ async fn name_for(rt: &Runtime, api: &Api, args: &Args) -> Result<(RepoSlug, Opt
     // `--source .` is the common shape, and `.` has no useful basename, so the *canonical* path
     // is what gets read. Without this the repository would be called ".".
     if let Some(source) = &args.source {
+        rt.repository_host()?;
         // Relative to `--cwd`, like every path that names a checkout.
         let source = crate::session::checkout_path(Some(source))
             .map_or_else(|| source.clone(), crate::session::ResolvedPath::into_path_buf);
@@ -561,7 +565,7 @@ async fn name_for(rt: &Runtime, api: &Api, args: &Args) -> Result<(RepoSlug, Opt
 
 /// What `arg` names, on this instance: yours, unless it says whose.
 async fn named(rt: &Runtime, api: &Api, arg: &RepoArg) -> Result<(RepoSlug, Option<String>)> {
-    let slug = arg.complete(rt.host(), api, DefaultOwner::Me).await?;
+    let slug = arg.complete(rt.host_of(arg)?, api, DefaultOwner::Me).await?;
     Ok((slug, arg.owner().map(str::to_owned)))
 }
 
@@ -663,6 +667,7 @@ fn local_steps<'a>(
                     format!("remote {remote} already exists; leaving it alone")
                 } else {
                     git.remote_add(remote, url)?;
+                    warn_unfindable(rt, url);
                     format!("added remote {remote} -> {url}")
                 };
                 support::note(rt.term(), &said);
@@ -694,6 +699,7 @@ fn local_steps<'a>(
                 .into(),
             act: Box::new(move || {
                 rt.git().clone_repo(&CloneSpec::new(url).into_dir(&repo.name))?;
+                warn_unfindable(rt, url);
                 Ok(())
             }),
         });

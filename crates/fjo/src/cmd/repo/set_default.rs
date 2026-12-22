@@ -110,7 +110,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     match &args.repo {
         Some(arg) => {
             let api = support::api(rt);
-            let slug = arg.complete(rt.host(), &api, DefaultOwner::Me).await?;
+            let slug = arg.complete(rt.host_of(arg)?, &api, DefaultOwner::Me).await?;
             record(rt, &candidates, &slug)
         }
         None => pick(rt, globals, &candidates),

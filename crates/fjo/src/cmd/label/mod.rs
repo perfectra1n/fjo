@@ -293,7 +293,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Edit(a) => edit(cx, &scope, a).await,
             Cmd::Delete(a) => delete(cx, &scope, a).await,
             Cmd::Clone(a) => {
-                let source = source_of(cx, rt.host(), &scope, a).await?;
+                let source = source_of(cx, rt.host_of(&a.source)?, &scope, a).await?;
                 clone_from(cx, &scope, &source, a).await
             }
             Cmd::Export(_) => export(cx, &scope).await,

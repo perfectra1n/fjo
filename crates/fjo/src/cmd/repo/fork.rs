@@ -26,7 +26,7 @@ use forgejo_core::types::RepoSlug;
 use forgejo_core::{ErrorKind, Result};
 use forgejo_model::{CreateForkOption, Repository};
 
-use super::protocol::ProtocolArgs;
+use super::protocol::{ProtocolArgs, warn_unfindable};
 use crate::args::RepoArg;
 use crate::cmd::support::steps::{self, Local, Steps};
 use crate::cmd::support::usage;
@@ -215,6 +215,7 @@ fn clone_the_fork(
             by: steps::git(None, &["clone", &url, &fork.name]),
             act: Box::new(|| {
                 let _ = landed.set(rt.git().clone_repo(&CloneSpec::new(&url).into_dir(dir))?);
+                warn_unfindable(rt, &url);
                 Ok(())
             }),
         },
@@ -383,6 +384,7 @@ fn rewire_here(
             act: Box::new(|| {
                 git.remote_add(name, &url)?;
                 support::note(rt.term(), &format!("added remote {name} -> {url}"));
+                warn_unfindable(rt, &url);
                 Ok(())
             }),
         });

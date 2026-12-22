@@ -208,7 +208,9 @@ pub(crate) fn called<'a, 'k>(
 /// An SSH URL says no more than a hostname and a port, so an `ssh_host` that names it is asked
 /// first: of two installs on one hostname it says which. A name that two hosts go by, by their
 /// `ssh_host` or because it is one's `ssh_host` and another's own, is
-/// [`Resolution::Ambiguous`]: a pick would send a write to the wrong instance.
+/// [`Resolution::Ambiguous`]: a pick would send a write to the wrong instance. So is a hostname
+/// that several hosts have, unless the path says which. The port of an SSH URL says nothing: it is
+/// the SSH server's, and a host's is its web server's.
 pub fn resolve<'a>(input: &str, known: &[RemoteTarget<'a>]) -> Resolution<'a> {
     let Some(url) = parse(input) else {
         return Resolution::Unparseable;
@@ -234,38 +236,46 @@ pub fn resolve<'a>(input: &str, known: &[RemoteTarget<'a>]) -> Resolution<'a> {
     // an SSH remote's port is not the API port, so `RemoteUrl::matches` compares hostnames
     // for SSH and `host:port` for HTTP(S). The prefix walk itself is shared, so the two
     // callers cannot drift apart.
-    let candidates =
-        known.iter().map(|t| t.key).filter(|k| url.matches(k)).map(|k| (k, k.read_subpath()));
-    if let Some((host, skip)) = hosts::longest_subpath_prefix(candidates, &segments) {
+    let on_host: Vec<&HostKey> = known.iter().map(|t| t.key).filter(|k| url.matches(k)).collect();
+    let candidates = on_host.iter().map(|k| (*k, k.read_subpath()));
+    let below = hosts::longest_subpath_prefix(candidates, &segments);
+    if url.is_ssh_like() && several(&on_host) {
+        // The one install whose prefix is written before an `owner/name` is said by the URL. Any
+        // other path is on whichever of them, whatever it begins with.
+        return match below {
+            Some((host, skip)) if skip > 0 && segments.len() == skip + 2 => {
+                repo_path(host, &segments[skip..])
+            }
+            _ => Resolution::Ambiguous { url, hosts: on_host },
+        };
+    }
+    if let Some((host, skip)) = below {
         // Forgejo's SSH paths never carry the subpath, so for an SSH remote a "subpath" that
         // leaves no `owner/name` behind was the owner: `git@example.org:forgejo/tea` is the
         // repository tea of the owner forgejo on the install at example.org/forgejo.
-        // Only when it is the one install saved on that host: with a root install beside it,
-        // `forgejo/tea` may as well be the root's, and nothing says which.
-        let alone = known.iter().filter(|t| url.matches(t.key)).count() == 1;
         return match repo_path(host, &segments[skip..]) {
-            Resolution::NotARepoPath { .. } if url.is_ssh_like() && skip > 0 && alone => {
+            Resolution::NotARepoPath { .. } if url.is_ssh_like() && skip > 0 => {
                 repo_path(host, &segments)
             }
             found => found,
         };
     }
 
-    // Forgejo's SSH paths are `owner/name` even on a subpath install, so an alias match takes
-    // the whole path, with no subpath to strip.
-    if let Some(t) = named.first() {
-        return repo_path(t.key, &segments);
+    // Forgejo's SSH paths are `owner/name` even on a subpath install, so an SSH remote on the
+    // install's alias or its own host takes the whole path, with no subpath to strip.
+    let on_it = named.first().map(|t| t.key).or(on_host.first().copied());
+    match on_it.filter(|_| url.is_ssh_like()) {
+        Some(host) => repo_path(host, &segments),
+        None => Resolution::UnknownHost { url },
     }
-    // And so does an SSH remote on the instance's own host: `git@example.org:o/r` is o/r on
-    // the install at example.org/forgejo. Only when one install on that host is saved: with two,
-    // nothing in the remote says which, and naming one with `ssh_host` does.
-    if url.is_ssh_like() {
-        let mut on_host = known.iter().map(|t| t.key).filter(|k| url.matches(k));
-        if let (Some(only), None) = (on_host.next(), on_host.next()) {
-            return repo_path(only, &segments);
-        }
-    }
-    Resolution::UnknownHost { url }
+}
+
+/// Whether `hosts` are more than one instance, rather than one saved under two names, which is
+/// refused as such where the host is looked up.
+fn several(hosts: &[&HostKey]) -> bool {
+    hosts.first().is_some_and(|first| {
+        hosts.iter().any(|other| !first.same_host(other.as_str(), HostPart::Site))
+    })
 }
 
 /// `segments` as exactly `owner/name` on `host`, or why not.
@@ -722,23 +732,50 @@ mod tests {
             matched(resolve("git@example.org:forgejo/tea.git", &known)),
             ("example.org/forgejo".to_owned(), "forgejo/tea".to_owned())
         );
-        // Not with a root install beside it: either could be meant.
-        let beside = [key("https://example.org/forgejo"), key("https://example.org")];
-        assert!(!matches!(
-            resolve("git@example.org:forgejo/tea.git", &plain(&beside)),
-            Resolution::Matched { .. }
-        ));
         // An HTTPS remote still has to carry the subpath.
         assert!(!matches!(
             resolve("https://example.org/owner/repo", &known),
             Resolution::Matched { .. }
         ));
-        // Two installs on the one host: the remote cannot say which.
-        let two = [key("https://example.org/a"), key("https://example.org/b")];
-        assert!(matches!(
-            resolve("git@example.org:owner/repo.git", &plain(&two)),
-            Resolution::UnknownHost { .. }
-        ));
+    }
+
+    /// Bug this prevents: an SSH remote on a hostname that two saved instances have, at two ports
+    /// or at the root and under a prefix, taken for the first one saved: a write to the other one's
+    /// repository went to it.
+    #[test]
+    fn two_installs_on_a_hostname_are_told_apart_or_not_at_all() {
+        let ports = [key("http://h.example:3000"), key("http://h.example:4000")];
+        let prefixed = [key("https://h.example"), key("https://h.example/f1")];
+        let prefixes = [key("https://h.example/f1"), key("https://h.example/f2")];
+        for (known, input, expected) in [
+            (&ports, "git@h.example:o/r.git", None),
+            (&ports, "ssh://git@h.example:2222/o/r.git", None),
+            // The web server's port is not the SSH server's.
+            (&ports, "ssh://git@h.example:4000/o/r.git", None),
+            (&ports, "http://h.example:4000/o/r.git", Some("h.example:4000 o/r")),
+            (&prefixed, "git@h.example:o/r.git", None),
+            (&prefixed, "git@h.example:f1/r.git", None),
+            (&prefixed, "ssh://git@h.example/f1/o/r.git", Some("h.example/f1 o/r")),
+            (&prefixed, "https://h.example/o/r", Some("h.example o/r")),
+            (&prefixes, "git@h.example:o/r.git", None),
+            (&prefixes, "git@h.example:f2/o/r.git", Some("h.example/f2 o/r")),
+            (&prefixes, "git@h.example:f1/../o/r.git", None),
+        ] {
+            let forwards = plain(known);
+            let backwards: Vec<_> = forwards.iter().rev().copied().collect();
+            for known in [&forwards, &backwards] {
+                let got = match resolve(input, known) {
+                    Resolution::Matched { host, slug } => Some(format!("{host} {slug}")),
+                    Resolution::Ambiguous { hosts, .. } => {
+                        assert_eq!(hosts.len(), 2, "{input}");
+                        None
+                    }
+                    other => panic!("{input}: {other:?}"),
+                };
+                let key = |s: &str| s.replace("h.example:4000", ports[1].as_str());
+                assert_eq!(got, expected.map(key), "{input}");
+            }
+        }
     }
 
     #[test]
