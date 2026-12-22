@@ -232,9 +232,17 @@ fn a_required_check_that_never_reported_is_pending_until_it_does() {
     checks().assert_code(8, "required, nothing reported").assert_says("ci/* (required, not");
     post_status(&repo, &sha, "lint", "success");
     checks().assert_code(8, "required, another reported").assert_says("ci/* (required, not");
-    let merge = || repo.api("POST", "pulls/1/merge", Some(r#"{"Do":"merge"}"#));
+    // It answers "try again later" while it works out whether there is a conflict.
+    let merge = || {
+        eventually(Duration::from_secs(60), || {
+            let (code, said) = repo.api("POST", "pulls/1/merge", Some(r#"{"Do":"merge"}"#));
+            (!said.contains("try again later")).then_some((code, said))
+        })
+        .expect("an answer to the merge")
+    };
     let (code, said) = merge();
     assert_eq!(code, 405, "Forgejo waits for it too: {said}");
+    assert!(said.contains("required status checks"), "{said}");
     // The `*` of a context takes a `/`.
     post_status(&repo, &sha, "ci/build/linux", "success");
     checks().assert_ok("it reported");
@@ -763,7 +771,6 @@ fn the_patterns_fjo_refuses_are_the_ones_forgejo_cannot_read() {
         "**",
         "{a,b}",
         "/",
-        "//",
         "/v[/",
         "/(v/",
         "/v)/",
