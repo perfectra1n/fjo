@@ -622,6 +622,11 @@ fn a_password_that_makes_no_token_says_why_and_saves_nothing() {
     assert!(two_factors.take().iter().all(|a| a.method == "GET"), "no token was made");
     assert!(!dir.path().join("hosts.toml").exists());
 
+    // A server that is down for a moment, where a token's request is tried again.
+    let busy = Server::start(|_| Answer(503, vec![("Retry-After", "0".into())], "{}".into()));
+    login(&busy, &[], "hunter2").failure();
+    assert_eq!(busy.take().len(), 1, "a password is not sent again unasked");
+
     // Made, and then not checkable: it is on the account, so it is said where to delete it.
     let broken = Server::start(|asked| match asked.header("authorization") {
         Some(auth) if auth.starts_with("token ") => Answer(403, Vec::new(), "{}".into()),
