@@ -176,6 +176,7 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("config path"),
     Reads::only("deploy-key list"),
     Reads::only("deploy-key view"),
+    Reads::only("doctor"),
     // A hidden spelling that only explains why there is no delete, then fails.
     Reads::only("git-hook delete"),
     Reads::only("git-hook list"),

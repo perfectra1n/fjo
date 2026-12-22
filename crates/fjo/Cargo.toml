@@ -22,6 +22,7 @@ fjo-raw.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 clap_mangen.workspace = true
+is_executable.workspace = true
 anstyle.workspace = true
 anstream.workspace = true
 terminal_size.workspace = true

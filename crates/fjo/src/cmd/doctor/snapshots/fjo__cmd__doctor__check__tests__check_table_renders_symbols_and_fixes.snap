@@ -1,0 +1,16 @@
+---
+source: crates/fjo/src/cmd/doctor/check.rs
+expression: "format!(\"--- tty ---\\n{}--- piped ---\\n{}\", tty.render_to_string(),\npiped.render_to_string())"
+---
+--- tty ---
+✓  fjo         fjo 0.3.6 (forgejo-api 17.0.2) at /usr/local/bin/fjo
+!  config      hosts.toml can be read by other users
+               → chmod 600 /home/u/.config/fjo/hosts.toml
+✗  account     the token was refused
+               → fjo auth login --host forge.test
+-  repository  the account check failed
+--- piped ---
+ok	fjo	fjo 0.3.6 (forgejo-api 17.0.2) at /usr/local/bin/fjo	
+warning	config	hosts.toml can be read by other users	chmod 600 /home/u/.config/fjo/hosts.toml
+failed	account	the token was refused	fjo auth login --host forge.test
+skipped	repository	the account check failed

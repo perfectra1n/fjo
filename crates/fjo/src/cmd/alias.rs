@@ -627,6 +627,7 @@ pub const COMMANDS: &[&str] = &[
     "completion",
     "config",
     "deploy-key",
+    "doctor",
     "git-hook",
     "help",
     "issue",
@@ -902,6 +903,23 @@ mod tests {
         let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
         let table = table(pairs);
         expand_words(name, &args, &table, &table).map(|(words, _)| words)
+    }
+
+    /// Bug this prevents: an alias chain (`d = doctor`) reaching a user alias that a command
+    /// added later has the name of, and running the alias in the command's place. The chain
+    /// stops at the command, and says which alias it passed over.
+    #[test]
+    fn a_chain_stops_at_a_command_an_old_alias_has_the_name_of() {
+        let user = table(&[("d", "doctor --offline"), ("doctor", "pr list")]);
+        let args: Vec<String> = Vec::new();
+        let (words, hidden) = expand_words("d", &args, &user, &user).unwrap();
+        assert_eq!(words, ["doctor", "--offline"]);
+        assert_eq!(hidden.as_deref(), Some("doctor"));
+        // An alias chain through names no command has still expands to the end.
+        let user = table(&[("a", "b x"), ("b", "pr list")]);
+        let (words, hidden) = expand_words("a", &args, &user, &user).unwrap();
+        assert_eq!(words, ["pr", "list", "x"]);
+        assert_eq!(hidden, None);
     }
 
     /// Bug this prevents: a command added to the tree and not to [`COMMANDS`], so an old alias

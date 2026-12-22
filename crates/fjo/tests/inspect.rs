@@ -211,6 +211,164 @@ fn checkout(dir: &Path, stub: &Stub) -> std::path::PathBuf {
     repo
 }
 
+// ------------------------------------------------------------------------------------ doctor
+
+/// Two saved hosts; the doctor is pointed at one. The other gets no request — not even a
+/// connection — and the configuration directory is exactly what it was.
+#[test]
+fn doctor_contacts_only_the_selected_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let chosen = Stub::healthy();
+    let other = Stub::healthy();
+    write_hosts(dir.path(), &other, &[host_entry(&chosen, PLANTED), host_entry(&other, PLANTED)]);
+    let before = snapshot(dir.path());
+
+    let out = cmd(dir.path())
+        .args(["doctor", "--host", chosen.name(), "--json", "name,status,detail"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}\n{}", text(&out.stdout), text(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = |n: &str| v.as_array().unwrap().iter().find(|c| c["name"] == n).cloned().unwrap();
+    assert_eq!(row("instance")["status"], "ok", "{v}");
+    assert_eq!(row("account")["status"], "ok", "{v}");
+    assert!(row("host")["detail"].as_str().unwrap().contains("from --host"), "{v}");
+    assert_eq!(chosen.seen(), ["GET /api/v1/version", "GET /api/v1/user"]);
+    assert!(other.seen().is_empty(), "the other host was contacted: {:?}", other.seen());
+    assert_eq!(snapshot(dir.path()), before, "doctor changed the configuration directory");
+}
+
+/// In a checkout, the repository is checked too, and `--dry-run` changes nothing: the same
+/// requests, no report, nothing written.
+#[test]
+fn doctor_and_dry_run_doctor_read_the_same_and_write_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::healthy();
+    write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
+    let repo = checkout(dir.path(), &stub);
+    let before = snapshot(dir.path());
+    let run = |dry: bool| {
+        let mut c = cmd(dir.path());
+        c.current_dir(&repo);
+        if dry {
+            c.arg("--dry-run");
+        }
+        c.args(["doctor", "--json", "name,status"]).output().unwrap()
+    };
+    let plain = run(false);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let first = stub.seen();
+    assert!(first.contains(&"GET /api/v1/repos/o/r".to_owned()), "{first:?}");
+    let dry = run(true);
+    assert!(dry.status.success(), "{}", text(&dry.stderr));
+    assert_eq!(text(&dry.stdout), text(&plain.stdout));
+    assert!(!text(&dry.stderr).contains("Dry run"), "{}", text(&dry.stderr));
+    assert_eq!(stub.seen()[first.len()..], first[..], "the dry run sent other requests");
+    assert!(stub.seen().iter().all(|r| r.starts_with("GET ")), "{:?}", stub.seen());
+    assert_eq!(snapshot(dir.path()), before, "doctor changed the configuration directory");
+}
+
+/// Bug this prevents: the doctor recording which credential store answered, as a command does
+/// (`hosts.toml` rewritten). A command here would rewrite it; the doctor must not.
+#[test]
+fn doctor_does_not_rewrite_hosts_toml() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::healthy();
+    // No `credential_store` recorded: finding the token in the file dirties the cache.
+    let entry = host_entry(&stub, PLANTED).replace("credential_store = \"file\"\n", "");
+    write_hosts(dir.path(), &stub, &[entry]);
+    // A preference, not `FJO_CREDENTIAL_STORE`: a store forced for one run is never cached.
+    std::fs::write(dir.path().join("config.toml"), "credential_store = \"file\"\n").unwrap();
+    let before = snapshot(dir.path());
+    cmd(dir.path()).env_remove("FJO_CREDENTIAL_STORE").args(["doctor"]).assert().success();
+    assert_eq!(snapshot(dir.path()), before, "doctor rewrote hosts.toml");
+    // The same configuration, under a command, is rewritten: the doctor's restraint is real.
+    cmd(dir.path()).env_remove("FJO_CREDENTIAL_STORE").args(["api", "user"]).assert().success();
+    assert_ne!(snapshot(dir.path()), before, "the cache was not dirty after all");
+}
+
+/// An OAuth session that lapses in seconds is reported, never renewed: no refresh request, and
+/// the stored session untouched.
+#[test]
+fn doctor_never_refreshes_an_expiring_oauth_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::healthy();
+    let soon = (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(10)).to_string();
+    let blob = format!(
+        r#"{{"v":1,"kind":"oauth2","access_token":"{PLANTED}","refresh_token":"r-{PLANTED}","expires_at":"{soon}","client_id":"c","token_endpoint":"{}/login/oauth/access_token"}}"#,
+        stub.base
+    );
+    write_hosts(dir.path(), &stub, &[host_entry(&stub, &blob)]);
+    let before = snapshot(dir.path());
+    let out = cmd(dir.path()).args(["doctor", "--json", "name,status"]).output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        !stub.seen().iter().any(|r| r.contains("/login/oauth")),
+        "refreshed: {:?}",
+        stub.seen()
+    );
+    assert_eq!(snapshot(dir.path()), before);
+}
+
+/// The token appears on no stream, in any form of the report.
+#[test]
+fn doctor_output_never_contains_the_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(&[
+        ("/api/v1/version", 200, r#"{"version":"999.0.0+gitea-1.22.0"}"#),
+        ("/api/v1/user", 401, r#"{"message":"token is invalid"}"#),
+    ]);
+    write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
+    for args in [
+        &["doctor"][..],
+        &["doctor", "--json"],
+        &["--debug", "doctor"],
+        &["doctor", "--csv", "name,detail,fix"],
+    ] {
+        let mut args = args.to_vec();
+        if args == ["doctor", "--json"] {
+            args.push("name,status,detail,fix");
+        }
+        let out = cmd(dir.path()).args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", text(&out.stderr));
+        for stream in [&out.stdout, &out.stderr] {
+            assert!(
+                !text(stream).contains(PLANTED),
+                "{args:?} printed the token:\n{}",
+                text(stream)
+            );
+        }
+    }
+    let out = cmd(dir.path()).args(["doctor"]).output().unwrap();
+    assert!(text(&out.stderr).contains("checks failed"), "{}", text(&out.stderr));
+}
+
+/// `--offline` sends nothing at all.
+#[test]
+fn doctor_offline_sends_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::healthy();
+    write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
+    let out = cmd(dir.path()).args(["doctor", "--offline"]).output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(stub.seen().is_empty(), "{:?}", stub.seen());
+}
+
+/// With nothing configured, the host check fails with the login command, and the checks that
+/// need no host still run.
+#[test]
+fn doctor_with_no_host_says_how_to_log_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = cmd(dir.path()).args(["doctor", "--json", "name,status,fix"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let host = v.as_array().unwrap().iter().find(|c| c["name"] == "host").unwrap();
+    assert_eq!(host["status"], "failed");
+    assert!(host["fix"].as_str().unwrap().contains("fjo auth login"), "{v}");
+    let git = v.as_array().unwrap().iter().find(|c| c["name"] == "git").unwrap();
+    assert_ne!(git["status"], "skipped", "{v}");
+}
+
 // -------------------------------------------------------------------------------- completion
 
 /// `FJO_COMPLETE=bash fjo -- <words>` as bash's script runs it, the cursor on the last word.
@@ -358,6 +516,37 @@ fn an_unknown_shell_is_refused() {
     // `0` and empty are "not completing": the command runs as usual.
     let out = cmd(dir.path()).env("FJO_COMPLETE", "0").arg("--version").output().unwrap();
     assert!(text(&out.stdout).starts_with("fjo "), "{}", text(&out.stdout));
+}
+
+/// A script `fjo completion` writes (as an install or `fjo upgrade` writes it) is one the doctor
+/// calls current; one an older fjo left is a warning with the command that regenerates it.
+#[test]
+fn doctor_tells_a_current_completion_script_from_a_stale_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = cmd(dir.path()).args(["completion", "bash"]).output().unwrap();
+    assert!(script.status.success());
+    let installed = dir.path().join("data/bash-completion/completions/fjo");
+    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    std::fs::write(&installed, &script.stdout).unwrap();
+    let row = |out: &std::process::Output| -> serde_json::Value {
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        v.as_array().unwrap().iter().find(|c| c["name"] == "completion").cloned().unwrap()
+    };
+    let args = ["doctor", "--offline", "--json", "name,status,fix"];
+    let current = row(&cmd(dir.path()).args(args).output().unwrap());
+    assert_eq!(current["status"], "ok", "{current}");
+    std::fs::write(&installed, "complete -F _fjo fjo\n# fjo 0.0.1 dynamic completion\n").unwrap();
+    let stale = row(&cmd(dir.path()).args(args).output().unwrap());
+    assert_eq!(stale["status"], "warning", "{stale}");
+    // `fjo`, or this executable's path when the `fjo` on PATH is another file.
+    let fix = stale["fix"].as_str().unwrap();
+    let fjo = assert_cmd::cargo::cargo_bin("fjo");
+    let program = fjo.to_string_lossy();
+    assert!(
+        fix.starts_with("fjo completion bash > ")
+            || fix.starts_with(&format!("{program} completion bash > ")),
+        "{stale}"
+    );
 }
 
 /// Bug this prevents: every TAB reading the keyring (a D-Bus round trip, perhaps a dialog) on a
@@ -549,6 +738,46 @@ fn checkout_repositories_on_another_host_carry_it() {
     // repository is bare, and `origin`'s carries its host.
     assert!(found.contains(&"them/r".to_owned()), "{found:?}");
     assert!(found.contains(&format!("{}/o/r", first.name())), "{found:?}");
+}
+
+/// Bug this prevents: an alias saved before fjo had a command of the same name (`doctor`)
+/// silently replacing the new command. The command runs, the alias is reported once with how to
+/// rename it, and completion neither expands nor offers it.
+#[test]
+fn an_alias_a_new_command_shadows_is_reported_and_not_expanded() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[aliases]\ndoctor = \"pr list\"\nd = \"doctor --offline\"\n",
+    )
+    .unwrap();
+    let out = cmd(dir.path())
+        .args(["doctor", "--offline", "--json", "name,status,detail,fix"])
+        .output()
+        .unwrap();
+    let stderr = text(&out.stderr);
+    assert_eq!(stderr.matches("the alias doctor is never used").count(), 1, "{stderr}");
+    assert!(stderr.contains("fjo alias delete doctor"), "{stderr}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("doctor ran");
+    let config = v.as_array().unwrap().iter().find(|c| c["name"] == "config").unwrap();
+    assert!(config["detail"].as_str().unwrap().contains("alias doctor"), "{v}");
+    // Its fix is both steps: save it under a free name, then remove it.
+    assert_eq!(
+        config["fix"].as_str(),
+        Some("fjo alias set doctor-alias 'pr list'; fjo alias delete doctor"),
+        "{v}"
+    );
+    // Reached through another alias, the command still wins, and says so.
+    let out = cmd(dir.path()).args(["d", "--json", "name"]).output().unwrap();
+    assert!(text(&out.stderr).contains("the alias doctor is never used"), "{}", text(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("doctor ran");
+    assert!(v.as_array().unwrap().iter().any(|c| c["name"] == "instance"), "{v}");
+
+    let out =
+        cmd(dir.path()).env("FJO_COMPLETE", "fish").args(["--", "fjo", "doc"]).output().unwrap();
+    assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+    let found = text(&out.stdout);
+    assert!(found.lines().any(|l| l.starts_with("doctor\t") && !l.contains("alias:")), "{found}");
 }
 
 /// Label names a server might hold, each of which a shell would split, expand or run as it stands.

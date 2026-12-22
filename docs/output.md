@@ -153,7 +153,7 @@ Two of those are subtle enough to be worth stating, because each was a real bug:
 | code | meaning |
 | --- | --- |
 | 0 | success — **including an empty result set**, and a `--dry-run` that stopped at a withheld write |
-| 1 | generic failure, including a failed check (`pr checks`, `commit status`), failed CI (`ci`), a run of another commit than `run watch --expect-head` names, or several targets that failed in different ways (failures that share a code exit with it, as a single target does) |
+| 1 | generic failure, including a failed check (`pr checks`, `commit status`, `doctor`), failed CI (`ci`), a run of another commit than `run watch --expect-head` names, or several targets that failed in different ways (failures that share a code exit with it, as a single target does) |
 | 2 | usage error |
 | 3 | a newer release is available (`upgrade --check`) — nothing failed |
 | 4 | authentication or authorization required |

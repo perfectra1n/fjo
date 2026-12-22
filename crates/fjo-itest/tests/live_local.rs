@@ -1575,6 +1575,8 @@ fn dynamic_completion_offers_values_from_the_instance() {
     assert!(!issues.contains(&number), "asked the instance with api_completion off: {issues:?}");
 }
 
+// ------------------------------------------------------------------------------------ doctor
+
 /// Every file of a directory and its bytes: what "nothing was written" is checked against.
 fn files_of(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     let mut out = std::collections::BTreeMap::new();
@@ -1585,6 +1587,85 @@ fn files_of(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
         }
     }
     out
+}
+
+/// The row of a `fjo doctor --json` report named `name`.
+fn doctor_row(run: &Run, name: &str) -> serde_json::Value {
+    run.json()
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["name"] == name).cloned())
+        .unwrap_or_else(|| panic!("no {name} row in {}", run.stdout))
+}
+
+/// `fjo doctor` in a checkout of a real repository: the instance, the account and the
+/// repository pass; a rejected token fails the account with the way out, without printing it;
+/// another saved host is never contacted; and a dry run writes nothing.
+#[test]
+fn doctor_reports_a_healthy_checkout_and_a_broken_token() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["doctor"], hits: ["getVersion", "userGetCurrent", "repoGet"]);
+
+    let repo = TestRepo::create_initialized(inst, "doctor");
+    let work = Scratch::new("doctor");
+    let dir = work.path().join("checkout");
+    repo.clone_to(&dir);
+    let cfg = Config::new("doctor");
+    login(inst, &cfg, &inst.token);
+    // The host comes from hosts.toml and the checkout, as a user's would.
+    let mut env = cfg.env();
+    env.extend([("FJO_HOST", ""), ("FJO_TOKEN", "")]);
+
+    let human = inst.fjo_env(&dir, &env, ["doctor"]);
+    human.assert_ok("fjo doctor in a healthy checkout");
+    for word in ["instance", "account", "repository", &repo.slug()] {
+        human.assert_says(word);
+    }
+    let report = inst.fjo_env(&dir, &env, ["doctor", "--json", "name,status"]);
+    report.assert_ok("fjo doctor --json");
+    for name in ["instance", "account", "repository", "host"] {
+        assert_eq!(doctor_row(&report, name)["status"], "ok", "{name}: {}", report.stdout);
+    }
+    assert!(!report.stdout.contains("\"failed\""), "{}", report.stdout);
+
+    // A rejected token from the environment, the CI pattern (FJO_HOST and FJO_TOKEN, nothing
+    // saved): the account fails, naming the variable, and the token itself appears nowhere.
+    let bogus = "bogus-doctor-token-5f0e";
+    let rejected =
+        inst.fjo_env(&dir, &[("FJO_TOKEN", bogus)], ["doctor", "--json", "name,status,fix"]);
+    rejected.assert_code(1, "fjo doctor with a rejected token");
+    let account = doctor_row(&rejected, "account");
+    assert_eq!(account["status"], "failed", "{}", rejected.stdout);
+    assert!(account["fix"].as_str().is_some_and(|f| f.contains("FJO_TOKEN")), "{account}");
+    no_token_anywhere(&rejected, bogus, "fjo doctor with a rejected token");
+
+    // Another saved host nothing listens on: never contacted, never named.
+    let hosts = cfg.dir.join("hosts.toml");
+    let mut text = cfg.read("hosts.toml");
+    text.push_str("\n[[hosts]]\nname = \"127.0.0.1:9\"\nurl = \"http://127.0.0.1:9\"\n");
+    std::fs::write(&hosts, text).expect("add a second host");
+    let two = inst.fjo_env(&dir, &env, ["doctor"]);
+    two.assert_ok("fjo doctor with a second, unreachable host saved");
+    assert!(
+        !two.stdout.contains("127.0.0.1:9") && !two.stderr.contains("127.0.0.1:9"),
+        "{}",
+        two.stdout
+    );
+
+    // A dry run writes nothing, and reports nothing withheld.
+    let before = files_of(&cfg.dir);
+    let dry = inst.fjo_env(&dir, &env, ["--dry-run", "doctor"]);
+    dry.assert_ok("fjo --dry-run doctor");
+    assert!(!dry.stderr.contains("Dry run"), "{}", dry.stderr);
+    assert_eq!(files_of(&cfg.dir), before, "fjo --dry-run doctor changed the configuration");
+
+    // Offline, against the unreachable host: nothing is asked of it.
+    let offline = inst.fjo_env(
+        &dir,
+        &env,
+        ["doctor", "--offline", "--host", "127.0.0.1:9", "--json", "name,status"],
+    );
+    offline.assert_ok("fjo doctor --offline on an unreachable host");
+    assert_eq!(doctor_row(&offline, "instance")["status"], "skipped", "{}", offline.stdout);
 }
 
 // ----------------------------------------------------------------------------------- upgrade

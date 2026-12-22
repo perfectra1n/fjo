@@ -89,6 +89,7 @@ pub const SCHEMA: &[(&str, FieldTable)] = &[
     ("deploy-key add", FieldTable::Model(f::FIELDS_DEPLOY_KEY)),
     ("deploy-key list", FieldTable::Model(f::FIELDS_DEPLOY_KEY)),
     ("deploy-key view", FieldTable::Model(f::FIELDS_DEPLOY_KEY)),
+    ("doctor", FieldTable::Local(super::doctor::FIELDS)),
     ("git-hook edit", FieldTable::Model(f::FIELDS_GIT_HOOK)),
     ("git-hook list", FieldTable::Model(f::FIELDS_GIT_HOOK)),
     ("git-hook view", FieldTable::Model(f::FIELDS_GIT_HOOK)),

@@ -537,6 +537,9 @@ mod tests {
         // The subject of a sentence, not something to run.
         ("raw.rs", "raw {} {}"),
         ("web.rs", "web takes"),
+        ("cmd/support/interact.rs", "doctor"),
+        // What made a value, said of one that is broken; which login it is for is not known.
+        ("cmd/doctor/offline.rs", "auth export --web"),
         ("cmd/run/list.rs", "ci finds"),
         ("cmd/nodeinfo.rs", "quota and AGit"),
         ("cmd/auth/status.rs", "web and"),

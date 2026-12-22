@@ -372,9 +372,18 @@ mod tests {
         assert!(names.contains(&"api".to_owned()), "{names:?}");
         assert!(names.contains(&"raw".to_owned()), "{names:?}");
         assert!(names.contains(&"x".to_owned()), "the hidden raw alias: {names:?}");
-        for group in
-            ["auth", "config", "alias", "completion", "upgrade", "status", "pr", "issue", "repo"]
-        {
+        for group in [
+            "auth",
+            "config",
+            "alias",
+            "completion",
+            "doctor",
+            "upgrade",
+            "status",
+            "pr",
+            "issue",
+            "repo",
+        ] {
             assert!(names.contains(&group.to_owned()), "{group} missing from {names:?}");
         }
     }

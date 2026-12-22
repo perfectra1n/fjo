@@ -50,7 +50,7 @@ const ISSUES: &str =
 #[test]
 fn completing_top_level_lists_groups_but_not_the_hidden_tea_aliases() {
     let found = tab(&["fjo", ""], &silent());
-    for group in ["pr", "issue", "raw", "api"] {
+    for group in ["pr", "issue", "doctor", "raw", "api"] {
         assert!(found.iter().any(|f| f == group), "{group} missing: {found:?}");
     }
     for (hidden, _) in crate::cmd::alias::BUILTIN {

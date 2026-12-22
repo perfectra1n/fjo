@@ -251,6 +251,8 @@ Repository Git hooks are available through `fjo git-hook list`, `view`, `edit`, 
 
 Errors include a description, relevant details, and suggested commands. Server error messages are preserved, with secrets redacted.
 
+When something does not work and the error does not say why, run `fjo doctor`. It checks the host a command in this directory would use (its connection settings, whether it answers, whether your credential works, the repository), git and its credential helper, SSH remotes and the installed completion scripts, and prints the command that fixes each problem it finds. It contacts only that host and changes nothing; `fjo auth status` checks every saved login.
+
 For repository-related 404 responses, `fjo` checks whether the repository is accessible before reporting a missing resource. If the repository itself is inaccessible, the error lists possible causes rather than assuming it was deleted.
 
 ## Limitations

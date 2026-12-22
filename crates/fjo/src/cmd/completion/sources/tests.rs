@@ -297,7 +297,7 @@ fn help_topics_and_commands_are_offered_to_help() {
         &super::super::root(),
     );
     let found: Vec<String> = local(Source::HelpTopic, &ctx).into_iter().map(|i| i.value).collect();
-    for want in ["environment", "exit-codes", "pr"] {
+    for want in ["environment", "exit-codes", "pr", "doctor"] {
         assert!(found.contains(&want.to_owned()), "{want}: {found:?}");
     }
 }

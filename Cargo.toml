@@ -66,6 +66,9 @@ clap = { version = "4.6", features = ["derive", "wrap_help", "env", "string"] }
 # PR, and the hermetic engine tests in `cmd/completion` catch a protocol change.
 clap_complete = { version = "=4.6.11", features = ["unstable-dynamic"] }
 clap_mangen = "0.3"
+# Already in the tree through clap_complete's engine, at this version; named so `fjo doctor` finds
+# `fjo` on PATH as a shell does: the execute bit on Unix, PATHEXT's extensions on Windows.
+is_executable = "1"
 anstyle = "1"
 anstream = "1"
 terminal_size = "0.4"

@@ -27,7 +27,8 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | package upload | none | `fjo package upload`, generic registry only | Other registries have their own clients; see 13 below |
 | webhook URLs | none | redacted for humans, `--reveal-url` shows them | A receiver's URL is often its credential; see 13 below |
 | `--select` on `repo list` | none | pick a row, then act on it | See 8 below |
-| completion of values | a few, through cobra | every value `fjo` can name, from the configuration and the instance; `--static` for a script that never runs `fjo` | See 22 below |
+| `doctor` | not in `gh` | `fjo doctor`; exits 1 when a check fails, `--json` or not | One command that says what is wrong with this setup; see 22 below |
+| completion of values | a few, through cobra | every value `fjo` can name, from the configuration and the instance; `--static` for a script that never runs `fjo` | See 23 below |
 | activity feeds | `gh api` | `fjo activity`, `fjo repo activity` | See 8 below |
 | import credentials | none | files, stdin or a prompt only | A value on the command line lands in shell history; see 14 below |
 | updating what exists | `label create --force` | `--update-existing` | `--force` is a global flag; see 15 below |
@@ -362,7 +363,15 @@ Visibility follows `fjo repo create`: `--public` or `--private`, or the prompt, 
 - **`pr checkout` never moves work it cannot put back.** A pull request from a fork, one that arrived over AGit, or one whose head is named like the base branch is checked out as `pr/NUMBER`, since a fork's `main` is not yours; `gh` names the local branch after the head. So is a head such as `fix/a` when a branch `fix` is in its way. Run again, it fast-forwards the branch, also the one you are on. A branch with commits of its own is refused without `-f`; `-f` refuses over uncommitted files, and nothing replaces an ignored file. In the middle of a rebase, merge, cherry-pick, revert or bisect it is refused altogether. Commits you made on a detached HEAD are named when you leave them, with the command that keeps them. `--worktree` leaves your checkout alone.
 - **A command without a number acts on the branch you are on**: the pull request `pr checkout` made the branch for, or else the one whose head it is. A fork's branch of the same name counts only when your branch tracks it or is at its commit. Name one with `OWNER:BRANCH`.
 
-## 22. Shell completion asks `fjo`, and the instance
+## 22. `fjo doctor`
+
+`gh` has no doctor. `fjo doctor` checks `config.toml` and `hosts.toml`, the environment, which host a command here would use and why, that host's connection settings (`ca_file`, `client_cert`, `headers`, `insecure`, `http_timeout`), whether the instance answers and is a Forgejo of the version `fjo` was built for, whether the credential works (a token, an OAuth session, an SSH key that signs, and the web session beside it), the repository, git and whether `fjo` is its credential helper for the host, where SSH remotes connect (`ssh_host`), and whether the installed completion scripts came from this version. A check that is not ok names a command that fixes it, where one does.
+
+It checks only the host a command here would use, chosen as every command chooses it; `fjo auth status` checks every saved login. In a checkout that is on either of two saved hosts for all `fjo` can tell, that is what it reports, with the command that settles it. It writes nothing: an OAuth session is reported, never renewed, the web session is read and not tried, `hosts.toml` is not rewritten, and nothing is asked, so an encrypted key is said to be one and not unlocked. `fjo upgrade --check` looks for a newer `fjo`; the doctor contacts nothing but the host.
+
+The report is a list of checks (`name`, `status`, `detail`, `fix`), so `--json`, `--csv`, `--jq` and `--template` work on it as on any list. It exits 1 when a check failed, with `--json` too, as `fjo pr checks` does. A warning alone exits 0.
+
+## 23. Shell completion asks `fjo`, and the instance
 
 `gh completion` prints a script that calls back into `gh`, and a few commands complete values. `fjo completion` does the same with clap's engine, and completes values wherever it can tell what an argument names: `fjo raw` operations and their flags, hosts, logins and aliases from the configuration, git remotes and branches, `--json`/`--csv` field names, and from the instance issue and pull request numbers, labels, milestones, branches, tags, releases, workflows, runs, secrets, variables, boards, users, organizations, teams, quota rules and groups, webhooks, wiki pages and more.
 
