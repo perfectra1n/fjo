@@ -58,11 +58,13 @@ pub fn refresh(binary: &Path, files: &[Installed]) -> Vec<(Installed, Result<(),
 }
 
 fn regenerate(binary: &Path, file: &Installed) -> Result<(), String> {
-    let output = Command::new(binary)
-        .args(["completion", file.shell])
+    let mut cmd = Command::new(binary);
+    cmd.args(["completion", file.shell])
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let output = super::verify::spawn(&mut cmd)
+        .and_then(std::process::Child::wait_with_output)
         .map_err(|e| format!("could not run the new binary: {e}"))?;
     // Checked before the file is opened: a failed generation must not truncate a script that
     // was working.
@@ -147,6 +149,26 @@ mod tests {
         assert!(!root.join(".local/share/bash-completion/completions/fjo").exists());
         assert!(!root.join(".local/share/zsh").exists());
         assert!(!root.join("fjo.completion.ps1").exists());
+    }
+
+    /// Bug this prevents: "text file busy" reported for a new binary that something still held
+    /// open for writing at the instant its completions were asked for.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_binary_still_open_for_writing_is_waited_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("fjo.fish");
+        std::fs::write(&path, "# old").unwrap();
+        let bin = fake_binary(tmp.path(), "echo '# new'");
+        let writer = std::fs::OpenOptions::new().append(true).open(&bin).unwrap();
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(writer);
+        });
+        let results = refresh(&bin, &[Installed { shell: "fish", path: path.clone() }]);
+        closing.join().unwrap();
+        assert!(results[0].1.is_ok(), "{results:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# new\n");
     }
 
     /// Bug this prevents: a new binary whose `completion` fails emptying a script that worked.

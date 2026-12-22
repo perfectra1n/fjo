@@ -35,7 +35,14 @@ pub fn runs_as(binary: &Path, expected: &str) -> Result<(), String> {
 }
 
 fn version_output(binary: &Path) -> Result<String, String> {
-    let mut child = spawn(binary).map_err(|e| format!("it could not be started: {e}"))?;
+    let mut child = spawn(
+        Command::new(binary)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .map_err(|e| format!("it could not be started: {e}"))?;
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -60,21 +67,15 @@ fn version_output(binary: &Path) -> Result<String, String> {
     Ok(stdout)
 }
 
-/// Start it, retrying "text file busy".
+/// Start a binary this process has just written, retrying "text file busy".
 ///
-/// The staged file was open for writing a moment ago. This process has closed it, but any child
+/// The file was open for writing a moment ago. This process has closed it, but any child
 /// forked in that window by another thread still holds the descriptor until its own `exec`, and
 /// until then the kernel refuses to run the file. It clears in milliseconds.
-fn spawn(binary: &Path) -> std::io::Result<std::process::Child> {
+pub(super) fn spawn(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     let mut tries = 0;
     loop {
-        let attempt = Command::new(binary)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
-        match attempt {
+        match cmd.spawn() {
             Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 40 => {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(25));
