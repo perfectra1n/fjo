@@ -744,6 +744,27 @@ fn a_tag_that_differs_only_in_case_is_not_deleted_for_another() {
     assert_eq!((view("draft"), tags()), (false.into(), vec!["V1".to_owned(), "W1".to_owned()]));
 }
 
+/// A deleted draft leaves its row in Forgejo's list of tags when git never had the tag. `DELETE
+/// /tags/v1` then finds the row of `V1`, removes that and answers 204, with `v1` still there.
+#[test]
+fn a_tag_that_stays_behind_a_deleted_draft_is_not_called_deleted() {
+    let inst = instance_or_skip!();
+    let repo = TestRepo::create_initialized(inst, "tag-row");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let clone = dir.path().join("clone");
+    repo.clone_to(&clone);
+    let g = |args: &[&str]| fjo_r(inst, &repo, &clone, args);
+    g(&["release", "create", "V1", "--draft"]).assert_ok("a draft whose tag git never had");
+    git(&clone, &["tag", "v1"]);
+    git(&clone, &["push", "--quiet", "origin", "refs/tags/v1"]);
+    g(&["release", "delete", "V1", "--yes"]).assert_ok("the draft");
+    let push = "git push origin --delete refs/tags/v1";
+    g(&["tag", "delete", "v1", "--yes"]).assert_code(1, "it stays").assert_says(push);
+    assert_eq!(repo.api("GET", "tags/v1", None).0, 200, "Forgejo answered 204 all the same");
+    git(&clone, &["push", "--quiet", "origin", "--delete", "refs/tags/v1"]);
+    g(&["tag", "view", "v1"]).assert_code(5, "as it says");
+}
+
 #[test]
 fn tag_protection_resolves_patterns_to_ids() {
     let inst = instance_or_skip!();

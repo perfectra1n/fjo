@@ -740,7 +740,7 @@ async fn delete(rt: &Runtime, cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
             other => other.map(|()| None)?,
         };
         let how = if tagged {
-            match delete_tag(cx, tag).await {
+            match delete_tag(rt, cx, tag).await {
                 Err(e) if withheld(&e) => "",
                 Err(e) => {
                     // Its release is one of those deleted, whatever the error says of the tag.
@@ -769,8 +769,8 @@ async fn delete(rt: &Runtime, cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
 
 /// Delete the git tag `tag`, whose release was just deleted, and answer how that ends the
 /// sentence about the release.
-async fn delete_tag(cx: &Cx, tag: &str) -> Result<&'static str> {
-    match cx.api.repo().delete_tag(cx.owner()?, cx.name()?, tag).await {
+async fn delete_tag(rt: &Runtime, cx: &Cx, tag: &str) -> Result<&'static str> {
+    match tags::delete(&cx.api, rt, cx.repo()?, tag).await {
         Ok(()) => Ok(" and its git tag"),
         Err(e) if e.not_found() == Some(NotFound::Object) => {
             support::note(&cx.term, &format!("there is no git tag {tag} to delete"));
@@ -779,7 +779,10 @@ async fn delete_tag(cx: &Cx, tag: &str) -> Result<&'static str> {
         Err(e) => {
             let mut steps = Steps::default();
             steps.done(format!("release {tag} was deleted"));
-            let retry = [steps::delete("tag delete", cx.repo()?, tag)];
+            // Of a tag that stayed, the error says how git deletes it, which `tag delete` cannot.
+            let stayed = matches!(e.kind(), forgejo_core::ErrorKind::StateConflict { .. });
+            let repo = cx.repo()?;
+            let retry = (!stayed).then(|| steps::delete("tag delete", repo, tag));
             Err(steps.failed(format!("delete the git tag {tag}"), e, retry))
         }
     }

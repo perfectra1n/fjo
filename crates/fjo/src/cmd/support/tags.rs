@@ -6,7 +6,7 @@
 
 use forgejo_client::Api;
 use forgejo_core::dry_run::shell_word;
-use forgejo_core::error::{Error, NotFound, Result};
+use forgejo_core::error::{Error, ErrorKind, NotFound, Result};
 use forgejo_core::types::RepoSlug;
 use futures::TryStreamExt;
 
@@ -136,6 +136,26 @@ impl TagNames {
             ));
         }
         text
+    }
+}
+
+/// Delete the git tag `tag`, and ask for it again: Forgejo keeps a row for a deleted draft whose tag
+/// git never had, which no route lists. Asked to delete `v1`, it can take the row of such a `V1`,
+/// and answers 204 with the tag still there.
+pub async fn delete(api: &Api, rt: &Runtime, slug: &RepoSlug, tag: &str) -> Result<()> {
+    api.repo().delete_tag(&slug.owner, &slug.name, tag).await?;
+    match api.repo().get_tag(&slug.owner, &slug.name, tag).await {
+        Ok(_) => Err(Error::new(ErrorKind::StateConflict {
+            resource: Some(format!("tag {tag}")),
+            state: None,
+            server_message: format!("Forgejo answered that it deleted {tag}, which is still there"),
+        })
+        .with_hint(format!("{} deletes it", by_git(rt, slug, tag)))),
+        Err(e) if e.answered_not_found() => Ok(()),
+        Err(e) => {
+            super::warn(&format!("could not check that the tag {tag} is gone: {e}"));
+            Ok(())
+        }
     }
 }
 

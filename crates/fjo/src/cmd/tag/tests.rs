@@ -1,6 +1,7 @@
 //! `fjo tag`, whole command lines against a fake server.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use forgejo_core::error::ErrorKind;
 use forgejo_core::http::FakeTransport;
@@ -51,7 +52,14 @@ fn server_from(fake: FakeTransport) -> FakeTransport {
         t::paged(c, &format!("[{},{}]", tag("v2", "Second\\n\\nmore"), tag("v1", "")))
     });
     let fake = t::on_fn(fake, "GET", "/api/v1/repos/o/empty/tags", |c| t::paged(c, "[]"));
-    let fake = t::on(fake, "GET", "/api/v1/repos/o/r/tags/v1", Canned::json(200, tag("v1", "")));
+    let deleted = Arc::new(AtomicBool::new(false));
+    let gone = Arc::clone(&deleted);
+    let fake = t::on_fn(fake, "GET", "/api/v1/repos/o/r/tags/v1", move |_| {
+        if gone.load(Ordering::Relaxed) {
+            return Canned::json(404, r#"{"message":"tag does not exist"}"#);
+        }
+        Canned::json(200, tag("v1", ""))
+    });
     let fake =
         t::on(fake, "GET", "/api/v1/repos/o/r/tags/v2", Canned::json(200, tag("v2", "Second")));
     let fake = t::on(
@@ -63,7 +71,10 @@ fn server_from(fake: FakeTransport) -> FakeTransport {
     let fake = t::on(fake, "GET", REFS, refs(&["v1", "v2"]));
     let fake = t::on(fake, "GET", RELEASES, t::one_page("[]"));
     let fake = t::on(fake, "POST", "/api/v1/repos/o/r/tags", Canned::json(201, tag("v3", "")));
-    let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/tags/v1", t::empty());
+    let fake = t::on_fn(fake, "DELETE", "/api/v1/repos/o/r/tags/v1", move |_| {
+        deleted.store(true, Ordering::Relaxed);
+        t::empty()
+    });
     let fake = t::on(
         fake,
         "DELETE",
@@ -239,6 +250,24 @@ fn a_tag_that_only_git_has_is_left_to_git() {
     let fake = Arc::new(server_from(fake));
     let e = t::run_captured(&["tag", "delete", "v1", "--yes"], fake, t::checkout).0.unwrap_err();
     let hint = e.ctx.hint.as_deref().unwrap_or_default();
+    assert!(hint.contains("`git push origin --delete refs/tags/v1` deletes it"), "{hint}");
+}
+
+/// Bug this prevents: `Deleted tag v1` with `v1` still there, after Forgejo took the row that the
+/// deleted draft `V1` left for it.
+#[test]
+fn a_tag_that_is_still_there_was_not_deleted() {
+    crate::runtime::testing::probe_404();
+    let there = Canned::json(200, tag("v1", ""));
+    let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r/tags/v1", there);
+    let (result, printed) = t::run_captured(
+        &["tag", "delete", "v1", "--yes"],
+        Arc::new(server_from(fake)),
+        t::checkout,
+    );
+    let e = result.unwrap_err();
+    let hint = e.ctx.hint.as_deref().unwrap_or_default();
+    assert_eq!((e.exit_code(), printed.as_str()), (1, ""));
     assert!(hint.contains("`git push origin --delete refs/tags/v1` deletes it"), "{hint}");
 }
 
