@@ -248,10 +248,16 @@ pub(crate) fn stopped(
     e: Error,
 ) -> Error {
     for (before, why) in &failed {
-        report(&match &why.server_message {
-            Some(said) => format!("failed: {before}: {}: {said}", why.reason),
-            None => format!("failed: {before}: {}", why.reason),
-        });
+        let mut line = format!("failed: {before}: {}", why.reason);
+        if let Some(said) = &why.server_message {
+            line = format!("{line}: {said}");
+        }
+        // The stopping error's advice says nothing of a target that was partly done.
+        if !why.finish.is_empty() {
+            let finish: Vec<String> = why.finish.iter().map(|cmd| format!("`{cmd}`")).collect();
+            line = format!("{line}; finish it with {}", finish.join(", then "));
+        }
+        report(&line);
     }
     let mut untried: Vec<&str> = Vec::with_capacity(rest.len());
     for r in rest {
@@ -297,6 +303,7 @@ mod tests {
 
     use forgejo_client::Api;
     use forgejo_core::dry_run::{DryRunLog, DryRunTransport};
+    use forgejo_core::error::render::Command;
     use forgejo_core::http::transport::Canned;
     use forgejo_core::http::{Auth, Client, FakeTransport, RetryPolicy};
     use forgejo_core::types::ids::IssueIndex;
@@ -675,6 +682,38 @@ mod tests {
         assert_eq!(failed[0]["server_message"], "this issue is locked");
         assert_eq!(failed[1]["request"], "DELETE /api/v1/repos/o/r/issues/3");
         assert_eq!(report["not_tried"], serde_json::json!(["4"]));
+    }
+
+    /// Bug this prevents: `release delete v1 v2 --cleanup-tag` whose tag `v1` was refused and which
+    /// a 502 then stopped at `v2`, losing the command that deletes the tag: `v1` is not there to
+    /// be named again.
+    #[tokio::test]
+    async fn a_target_partly_done_before_a_stop_keeps_its_finishing_commands() {
+        let targets = ["v1", "v2"].map(str::to_owned);
+        let plan = Plan::resolve(&targets, async |t: &String| Ok(t.clone()), String::clone).await;
+        let mut lines = Vec::new();
+        let e = plan
+            .unwrap()
+            .run_reporting(&mut |l| lines.push(l.to_owned()), async |tag| {
+                if tag == "v2" {
+                    let down = ErrorKind::ServerError { status: 502, server_message: "".into() };
+                    return Err(Error::new(down));
+                }
+                let mut steps = crate::cmd::support::steps::Steps::default();
+                steps.done("release v1 was deleted".to_owned());
+                let refused = Error::new(ErrorKind::Forbidden { server_message: "no".into() });
+                let finish = ["one", "two"].map(|cmd| Command::new(cmd).into());
+                Err(steps.failed("delete the git tag v1".to_owned(), refused, finish))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 7, "{e:?}");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("failed: v1: "), "{lines:?}");
+        assert!(lines[0].ends_with("; finish it with `fjo one`, then `fjo two`"), "{lines:?}");
+        let report = &crate::exit::error_json(&e)["error"]["failed"];
+        assert_eq!(report[0]["finish"], serde_json::json!(["fjo one", "fjo two"]));
+        assert_eq!(report[1]["finish"], serde_json::Value::Null);
     }
 
     /// Deleting issue 1 answering `status` with `body`, and issues 2 and 3 deleted: what a
