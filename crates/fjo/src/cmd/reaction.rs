@@ -31,7 +31,6 @@ use forgejo_core::types::ids::{CommentId, IssueIndex};
 
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Window};
 use crate::global::GlobalOpts;
-use crate::runtime::Runtime;
 
 const OP_LIST: &str = "issueGetIssueReactions";
 const OP_ONE: &str = "issuePostIssueReaction";
@@ -121,11 +120,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Add(c) | Cmd::Remove(c) => On::resolve(&c.target)?,
     };
 
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = Api::new(rt.client().clone());
+    support::in_runtime(globals, emit, async |rt, emit| {
+        let api = support::api(rt);
         let slug = rt.repo(globals)?.slug.clone();
-        let mut emit = emit.bind(rt.term());
 
         match &args.command {
             Cmd::List(_) => {

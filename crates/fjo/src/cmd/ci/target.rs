@@ -166,7 +166,7 @@ pub(crate) async fn resolve_target(
             // A number is handed back as the number; a URL as the URL, because it may name a
             // repository other than the one `-R`/the checkout resolves to.
             let selector = match sel.named() {
-                PrRef::Url(_) => pr_page(rt.client().web_base(), &found.slug, found.index()),
+                PrRef::Url(_) => pr_page(rt.client().web_base(), &found.slug, found.index())?,
                 PrRef::Number(_) | PrRef::Branch(_) => found.index().to_string(),
             };
             from_pr(found.slug, &found.pr, Some(selector))
@@ -202,9 +202,12 @@ pub(crate) async fn resolve_target(
 /// checked against, rebuilt from that instance and the pull request. The URL as typed may carry
 /// credentials (kept only masked, so a command naming it would not run) and a query; neither has
 /// any place in a command meant to be pasted.
-fn pr_page(web_base: &str, slug: &RepoSlug, index: i64) -> String {
-    let base = redact::without_credentials(web_base);
-    format!("{}/{}/{}/pulls/{index}", base.trim_end_matches('/'), slug.owner, slug.name)
+fn pr_page(web_base: &str, slug: &RepoSlug, index: i64) -> Result<String> {
+    support::WebUrl::from_server(&redact::without_credentials(web_base))
+        .repo(slug)?
+        .segment("pulls")?
+        .segment(&index.to_string())
+        .map(String::from)
 }
 
 /// A pull request's head commit.
@@ -570,8 +573,11 @@ mod tests {
     #[test]
     fn a_pull_request_url_is_named_by_its_page_on_the_checked_instance() {
         let slug = RepoSlug::new("o", "r");
-        assert_eq!(pr_page("https://h:3000/sub", &slug, 7), "https://h:3000/sub/o/r/pulls/7");
-        assert_eq!(pr_page("https://u:p@h/", &slug, 7), "https://h/o/r/pulls/7");
+        let page = |base: &str, slug: &RepoSlug| pr_page(base, slug, 7).unwrap();
+        assert_eq!(page("https://h:3000/sub", &slug), "https://h:3000/sub/o/r/pulls/7");
+        assert_eq!(page("https://u:p@h/", &slug), "https://h/o/r/pulls/7");
+        // Built as every other page is, so a name cannot end the path early.
+        assert_eq!(page("https://h", &RepoSlug::new("o", "r#x")), "https://h/o/r%23x/pulls/7");
     }
 
     /// Bug this prevents: a URL that names no pull request looked up as a branch of that name,

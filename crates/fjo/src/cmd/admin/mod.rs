@@ -48,12 +48,10 @@ pub mod scope;
 pub mod user;
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
 use forgejo_core::error::Result;
 
-use crate::cmd::support::{Emit, FieldTable, Prepared};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
-use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {
@@ -134,24 +132,22 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     };
 
-    crate::runtime::block_on(async move {
+    support::in_runtime(globals, emit, async |rt, emit| {
         // Deliberately never `rt.repo(globals)`: administering an instance is not something you
         // do from inside one of its clones.
-        let rt = Runtime::new(globals)?;
-        let api = Api::new(rt.client().clone());
+        let api = support::api(rt);
         let host = rt.client().host().to_owned();
         let settings = rt.client().settings_url();
-        let mut emit = emit.bind(rt.term());
 
         let outcome = match &args.command {
-            Cmd::User(c) => user::run(&api, globals, &mut emit, c).await,
-            Cmd::Org(c) => org::run(&api, globals, &mut emit, c).await,
-            Cmd::Repo(c) => repo::run(&api, globals, &mut emit, c).await,
-            Cmd::Cron(c) => cron::run(&api, globals, &mut emit, c).await,
-            Cmd::Adopt(c) => adopt::run(rt.host(), &api, globals, &mut emit, c).await,
-            Cmd::Runner(c) => runner::run(&api, globals, &mut emit, c).await,
-            Cmd::Email(c) => email::run(&api, globals, &mut emit, c).await,
-            Cmd::Quota(c) => quota::run(&api, globals, &mut emit, c).await,
+            Cmd::User(c) => user::run(&api, globals, emit, c).await,
+            Cmd::Org(c) => org::run(&api, globals, emit, c).await,
+            Cmd::Repo(c) => repo::run(&api, globals, emit, c).await,
+            Cmd::Cron(c) => cron::run(&api, globals, emit, c).await,
+            Cmd::Adopt(c) => adopt::run(rt.host(), &api, globals, emit, c).await,
+            Cmd::Runner(c) => runner::run(&api, globals, emit, c).await,
+            Cmd::Email(c) => email::run(&api, globals, emit, c).await,
+            Cmd::Quota(c) => quota::run(&api, globals, emit, c).await,
         };
         outcome.map_err(|e| scope::admin_scope(args.command.scope(), &host, &settings, e))
     })

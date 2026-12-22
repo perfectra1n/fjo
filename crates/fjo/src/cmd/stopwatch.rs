@@ -125,15 +125,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let Prepared::Ready(emit) = Emit::prepare(globals, args.command.fields())? else {
         return Ok(());
     };
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = Api::new(rt.client().clone());
-        let mut emit = emit.bind(rt.term());
+    support::in_runtime(globals, emit, async |rt, emit| {
+        let api = support::api(rt);
         match &args.command {
-            Cmd::Start(a) => start(&rt, &api, globals, a, &mut emit).await,
-            Cmd::Stop(a) => stop(&rt, &api, globals, a, &mut emit).await,
-            Cmd::Cancel(a) => cancel(&rt, &api, globals, a, &mut emit).await,
-            Cmd::Status => status(&api, &mut emit).await,
+            Cmd::Start(a) => start(rt, &api, globals, a, emit).await,
+            Cmd::Stop(a) => stop(rt, &api, globals, a, emit).await,
+            Cmd::Cancel(a) => cancel(rt, &api, globals, a, emit).await,
+            Cmd::Status => status(&api, emit).await,
         }
     })
 }

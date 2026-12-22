@@ -29,7 +29,6 @@
 //! deliberate — a missing `repo_transfer` is an answer, not a 404.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
 use forgejo_client::forgejo_model::{Repository, TransferRepoOption};
 use forgejo_core::error::Result;
 use forgejo_core::types::RepoSlug;
@@ -38,7 +37,6 @@ use crate::args::YesArg;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::Table;
-use crate::runtime::Runtime;
 
 const OP_REPO: &str = "repoGet";
 
@@ -97,11 +95,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     };
 
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = Api::new(rt.client().clone());
+    support::in_runtime(globals, emit, async |rt, emit| {
+        let api = support::api(rt);
         let slug = rt.repo(globals)?.slug.clone();
-        let mut emit = emit.bind(rt.term());
 
         match &args.command {
             Cmd::Start(a) => {

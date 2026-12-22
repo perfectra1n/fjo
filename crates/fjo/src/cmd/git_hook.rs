@@ -44,7 +44,6 @@
 //! `fjo raw` kept working. Guessing wrong costs one 404 that names the hook.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
 use forgejo_client::forgejo_model::{EditGitHookOption, GitHook};
 use forgejo_core::error::{Error, Result};
 
@@ -52,7 +51,6 @@ use crate::args::YesArg;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::Table;
-use crate::runtime::Runtime;
 
 /// The git hooks Forgejo ships. Advisory — see the module comment.
 pub const KNOWN_HOOKS: &[&str] = &["pre-receive", "update", "post-receive"];
@@ -161,17 +159,15 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         _ => None,
     };
 
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+    support::in_runtime(globals, emit, async |rt, emit| {
         // Settled again now that the host's `prompt` setting is in the session, and still before
         // any request.
         let given = match (given, &args.command) {
-            (Some(source), Cmd::Edit(a)) => Some(source.settle(support::can_prompt(&rt), &a.hook)?),
+            (Some(source), Cmd::Edit(a)) => Some(source.settle(support::can_prompt(rt), &a.hook)?),
             (given, _) => given,
         };
-        let api = Api::new(rt.client().clone());
+        let api = support::api(rt);
         let slug = rt.repo(globals)?.slug.clone();
-        let mut emit = emit.bind(rt.term());
 
         match &args.command {
             Cmd::List => {
@@ -211,7 +207,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                         let current =
                             api.repo().get_git_hook(&slug.owner, &slug.name, &a.hook).await?;
                         // `.sh`, so the editor highlights what is, in fact, a shell script.
-                        support::Interact::of(&rt).edit(&seed(&current), support::Ext::Shell)?
+                        support::Interact::of(rt).edit(&seed(&current), support::Ext::Shell)?
                     }
                 };
                 let body = EditGitHookOption { content: Some(content) };

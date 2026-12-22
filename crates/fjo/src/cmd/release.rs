@@ -42,7 +42,6 @@ use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::render::Blank;
 use crate::global::GlobalOpts;
 use crate::output::{self, Dest, Table, Term, escape};
-use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -291,9 +290,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     };
 
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let cx = &mut Cx::in_repo(&rt, globals, emit)?;
+    support::with_runtime(globals, async |rt| {
+        let cx = &mut Cx::in_repo(rt, globals, emit)?;
         match &args.cmd {
             Cmd::List(a) => list(cx, globals, a).await,
             Cmd::Create(a) => create(cx, a).await,

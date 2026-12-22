@@ -24,7 +24,6 @@
 use std::path::PathBuf;
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
 use forgejo_client::forgejo_model::{CreateKeyOption, DeployKey};
 use forgejo_core::error::Result;
 use forgejo_core::types::ids::KeyId;
@@ -33,7 +32,6 @@ use crate::args::YesArg;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::Table;
-use crate::runtime::Runtime;
 
 const OP_LIST: &str = "repoListKeys";
 const OP_ONE: &str = "repoGetKey";
@@ -109,11 +107,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         _ => None,
     };
 
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = Api::new(rt.client().clone());
+    support::in_runtime(globals, emit, async |rt, emit| {
+        let api = support::api(rt);
         let slug = rt.repo(globals)?.slug.clone();
-        let mut emit = emit.bind(rt.term());
 
         match &args.command {
             Cmd::List => {

@@ -31,7 +31,6 @@ use crate::cmd::support;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::resolve::{self, LabelScope};
 use crate::global::GlobalOpts;
-use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -174,8 +173,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     };
 
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+    support::with_runtime(globals, async |rt| {
         // `--org` genuinely needs no repository, and resolving one anyway would make
         // `fjo label list --org acme` fail outside a checkout for no reason.
         let scope_args = match &args.cmd {
@@ -186,8 +184,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Clone(a) => &a.scope,
         };
         let cx = &mut match &scope_args.org {
-            Some(_) => Cx::global(&rt, globals, emit),
-            None => Cx::in_repo(&rt, globals, emit)?,
+            Some(_) => Cx::global(rt, globals, emit),
+            None => Cx::in_repo(rt, globals, emit)?,
         };
         let scope = scope_of(cx, scope_args)?;
 

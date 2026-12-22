@@ -43,7 +43,6 @@ use forgejo_core::error::Result;
 use crate::args::UserArg;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Window};
 use crate::global::GlobalOpts;
-use crate::runtime::Runtime;
 
 const OP_LIST: &str = "userListBlockedUsers";
 
@@ -97,13 +96,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     };
     let Prepared::Ready(emit) = Emit::prepare(globals, table)? else { return Ok(()) };
 
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = Api::new(rt.client().clone());
-        let mut emit = emit.bind(rt.term());
+    support::in_runtime(globals, emit, async |rt, emit| {
+        let api = support::api(rt);
 
         match &args.command {
-            Cmd::List(scope) => list(&api, scope.org.as_deref(), globals, &mut emit).await,
+            Cmd::List(scope) => list(&api, scope.org.as_deref(), globals, emit).await,
             Cmd::Add(w) => {
                 let user = w.user.resolve(&api).await?;
                 match &w.scope.org {

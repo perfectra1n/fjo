@@ -29,7 +29,6 @@ use crate::args::{OpenClosed, UserArg, resolve_users};
 use crate::cmd::support::render::Blank;
 use crate::global::GlobalOpts;
 use crate::output::escape;
-use crate::runtime::Runtime;
 
 use super::shared::{self, Cx, IssuePatch};
 use super::{
@@ -54,9 +53,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     };
 
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let cx = &mut Cx::in_repo(&rt, globals, emit)?;
+    support::with_runtime(globals, async |rt| {
+        let cx = &mut Cx::in_repo(rt, globals, emit)?;
         match &args.cmd {
             Cmd::Create(a) => create(cx, a).await,
             Cmd::List(a) => list(cx, globals, a).await,
@@ -338,34 +336,21 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
         query = query.with_q(q);
     }
 
-    // `--paginate` with no explicit cap means "all of them"; otherwise 30, or `-L`/`--limit`,
-    // starting `--page`'s worth in.
-    let window = support::Window::new(globals);
-    let cap = window.cap();
-
-    // The typed stream, capped with `take`. `ItemStream` follows the collection properly —
-    // terminating on the `Link` header rather than on a short page — which matters because
-    // Forgejo silently clamps `limit` to `max_response_items`, so `-L 100` on an instance whose
-    // page size is 50 would otherwise stop at 50 and exit 0. See
-    // `forgejo_core::http::paginate`.
-    let issues: Vec<Issue> =
-        window.drain(cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query)).await?;
-    cx.trace(&format!("{} issue(s) after a cap of {cap}", issues.len()));
+    let support::Fetched { items: issues, total, window } = {
+        let (owner, name, ops) = (cx.owner()?, cx.name()?, cx.api.issue());
+        support::fetch(
+            globals,
+            support::Window::new(globals),
+            ops.list_issues(owner, name, &query),
+            |p| ops.list_issues_page(owner, name, &query, p),
+        )
+        .await?
+    };
+    cx.trace(&format!("{} issue(s) after a cap of {}", issues.len(), window.cap()));
 
     if cx.emit.machine() {
         return cx.emit.json(&issues);
     }
-    // The banner's one job is to admit what it withheld, and a capped `ItemStream` cannot say:
-    // it stopped at `cap` and never reported how many were behind it. Scoped so the borrow of
-    // `cx.api` ends before the table is written.
-    let total = {
-        let (owner, name) = (cx.owner()?, cx.name()?);
-        let ops = cx.api.issue();
-        support::total_if_truncated(issues.len(), window, |p| {
-            ops.list_issues_page(owner, name, &query, p)
-        })
-        .await
-    };
     let repo = cx.repo()?.clone();
     if issues.is_empty() {
         let otherwise = format!("no {} issues in {repo}", a.state.as_query());

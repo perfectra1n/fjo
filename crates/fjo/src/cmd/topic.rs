@@ -53,7 +53,6 @@ use forgejo_core::types::RepoSlug;
 use crate::args::YesArg;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Window};
 use crate::global::GlobalOpts;
-use crate::runtime::Runtime;
 
 /// Forgejo's limit on one topic name, from its own model validation.
 pub const MAX_TOPIC_LEN: usize = 35;
@@ -121,30 +120,28 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::List => Vec::new(),
     };
 
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = Api::new(rt.client().clone());
+    support::in_runtime(globals, emit, async |rt, emit| {
+        let api = support::api(rt);
         let slug = rt.repo(globals)?.slug.clone();
-        let mut emit = emit.bind(rt.term());
 
         match &args.command {
             Cmd::List => {
                 let window = Window::whole(globals);
-                show(&mut emit, window, &fetch(&api, &slug, window).await?)
+                show(emit, window, &fetch(&api, &slug, window).await?)
             }
             Cmd::Add(_) => {
                 for name in &names {
                     api.repo().add_topic(&slug.owner, &slug.name, name).await?;
                 }
                 emit.done(&plural("added", &names));
-                show(&mut emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
+                show(emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
             }
             Cmd::Remove(_) => {
                 for name in &names {
                     api.repo().delete_topic(&slug.owner, &slug.name, name).await?;
                 }
                 emit.done(&plural("removed", &names));
-                show(&mut emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
+                show(emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
             }
             Cmd::Set(a) => {
                 if names.is_empty() {
@@ -156,7 +153,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 let body = RepoTopicOptions { topics: Some(names.clone()) };
                 api.repo().update_topics(&slug.owner, &slug.name, &body).await?;
                 emit.done(&format!("{slug} now has {}", plural_count(names.len())));
-                show(&mut emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
+                show(emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
             }
         }
     })

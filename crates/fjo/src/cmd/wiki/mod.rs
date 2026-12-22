@@ -220,18 +220,15 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let Prepared::Ready(emit) = Emit::prepare(globals, args.command.fields())? else {
         return Ok(());
     };
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = Api::new(rt.client().clone());
+    support::in_runtime(globals, emit, async |rt, emit| {
+        let api = support::api(rt);
         let slug = rt.repo(globals)?.slug.clone();
-        let mut emit = emit.bind(rt.term());
-        let emit = &mut emit;
         match &args.command {
             Cmd::List => list(&api, globals, &slug, emit).await,
-            Cmd::View(a) => view(&rt, &api, globals, &slug, a, emit).await,
-            Cmd::Create(a) => create(&rt, &api, &slug, a, emit).await,
-            Cmd::Edit(a) => edit(&rt, &api, &slug, a, emit).await,
-            Cmd::Delete(a) => delete(&rt, &api, &slug, a).await,
+            Cmd::View(a) => view(rt, &api, globals, &slug, a, emit).await,
+            Cmd::Create(a) => create(rt, &api, &slug, a, emit).await,
+            Cmd::Edit(a) => edit(rt, &api, &slug, a, emit).await,
+            Cmd::Delete(a) => delete(rt, &api, &slug, a).await,
             Cmd::Revisions(a) => revisions(&api, globals, &slug, a, emit).await,
         }
     })

@@ -335,7 +335,7 @@ pub fn truncation_banner(shown: usize, total: Option<usize>, noun: &str) -> Opti
 /// `max_response_items`, so `-L 100` on a 50-item instance would quietly return 50. The lists here
 /// follow the `Link` header through `ItemStream` precisely to avoid that, and keeping the total on
 /// a separate probe is what lets them keep doing so. [`fetch`] puts the two together.
-pub async fn total_if_truncated<T, F, Fut>(shown: usize, window: Window, probe: F) -> Option<u64>
+async fn total_if_truncated<T, F, Fut>(shown: usize, window: Window, probe: F) -> Option<u64>
 where
     F: FnOnce(Paging) -> Fut,
     Fut: std::future::Future<Output = Result<(Vec<T>, PageInfo)>>,

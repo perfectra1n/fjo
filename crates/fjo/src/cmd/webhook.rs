@@ -244,31 +244,29 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         _ => BTreeMap::new(),
     };
 
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = Api::new(rt.client().clone());
-        let mut emit = emit.bind(rt.term());
+    support::in_runtime(globals, emit, async |rt, emit| {
+        let api = support::api(rt);
 
         match &args.command {
             Cmd::List(a) => {
-                let target = a.scope.resolve(&rt, globals)?;
-                list(&api, &target, globals, &mut emit).await
+                let target = a.scope.resolve(rt, globals)?;
+                list(&api, &target, globals, emit).await
             }
             Cmd::View(a) => {
-                let target = a.scope.resolve(&rt, globals)?;
+                let target = a.scope.resolve(rt, globals)?;
                 let hook = get(&api, &target, a.id).await?;
                 emit.one(&hook, |t| detail(t, &hook))
             }
             Cmd::Create(a) => {
-                let target = a.scope.resolve(&rt, globals)?;
-                create(&api, &target, a, config, &mut emit).await
+                let target = a.scope.resolve(rt, globals)?;
+                create(&api, &target, a, config, emit).await
             }
             Cmd::Edit(a) => {
-                let target = a.scope.resolve(&rt, globals)?;
-                edit(&api, &target, a, config, &mut emit).await
+                let target = a.scope.resolve(rt, globals)?;
+                edit(&api, &target, a, config, emit).await
             }
             Cmd::Delete(a) => {
-                let target = a.scope.resolve(&rt, globals)?;
+                let target = a.scope.resolve(rt, globals)?;
                 support::confirm(
                     a.yes,
                     support::Action::Fragment(&format!("delete webhook {} on {}", a.id, target)),

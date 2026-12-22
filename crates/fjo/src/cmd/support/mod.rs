@@ -74,7 +74,7 @@ pub use emit::{Emit, FieldTable, Prepared, Shown, Sink, no_document};
 pub use interact::{Action, Ext, Interact, can_prompt, confirm, may_prompt, open_url};
 pub use page::{
     DEFAULT_LIMIT, Fetched, Walked, Window, banner, envelope, fetch, limit, plural_s,
-    total_if_truncated, truncation_banner,
+    truncation_banner,
 };
 pub use set_edit::{Compare, SetEdit};
 pub use web::{ListPage, WebUrl, left_behind};
@@ -137,10 +137,21 @@ pub fn in_runtime(
     emit: Emit,
     verb: impl AsyncFnOnce(&mut crate::runtime::Runtime, &mut Emit) -> forgejo_core::Result<()>,
 ) -> forgejo_core::Result<()> {
+    with_runtime(globals, async |rt| {
+        let mut emit = emit.bind(rt.term());
+        verb(rt, &mut emit).await
+    })
+}
+
+/// [`in_runtime`] for a group that binds its [`Emit`] itself: one whose verbs share a context
+/// that owns it (`issue`'s `Cx`), or one that prints after the runtime is gone (`status`).
+pub fn with_runtime(
+    globals: &crate::global::GlobalOpts,
+    verb: impl AsyncFnOnce(&mut crate::runtime::Runtime) -> forgejo_core::Result<()>,
+) -> forgejo_core::Result<()> {
     crate::runtime::block_on(async move {
         let mut rt = crate::runtime::Runtime::new(globals)?;
-        let mut emit = emit.bind(rt.term());
-        verb(&mut rt, &mut emit).await
+        verb(&mut rt).await
     })
 }
 

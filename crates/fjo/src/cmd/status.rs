@@ -157,13 +157,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let mut board = Dashboard::empty();
     let mut term = Term::detect();
 
-    // `board` and `term` are filled by reference: `runtime::block_on` is typed
-    // `Future<Output = Result<()>>` and borrows nothing, so an out-parameter is the whole
-    // adaptation needed.
-    crate::runtime::block_on(async {
-        let rt = crate::runtime::Runtime::new(globals)?;
+    // `board` and `term` are filled by reference, as a verb answers nothing but its failure.
+    support::with_runtime(globals, async |rt| {
         term = *rt.term();
-        let org = UserArg::resolve_opt(args.org.as_ref(), &support::api(&rt)).await?;
+        let org = UserArg::resolve_opt(args.org.as_ref(), &support::api(rt)).await?;
         board = fetch(rt.client(), org.as_deref(), limit).await?;
         Ok(())
     })?;
