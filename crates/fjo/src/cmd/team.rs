@@ -190,7 +190,8 @@ pub struct EditArgs {
     /// Give the team every repository in the organization
     #[arg(long = "all-repositories", overrides_with = "no_all_repositories")]
     pub all_repositories: bool,
-    /// Stop giving the team every repository in the organization
+    /// Stop giving the team repositories created from now on. It keeps every one it has: take each
+    /// away with `fjo team repo remove`
     #[arg(long = "no-all-repositories", overrides_with = "all_repositories")]
     pub no_all_repositories: bool,
     /// Let members create repositories in the organization
@@ -396,12 +397,36 @@ async fn edit(
     if is_owners(&current) && narrows(args, &current) {
         return Err(owners_refusal(reach, &args.org, &current));
     }
+    let keeps = keeps_repositories(args, &current, reach);
     let before = current.units_map.clone();
     let team = api.org().edit_team(current.id.get(), &merge_edit(args, current)?).await?;
     for change in level_changes(&before, &team.units_map) {
         support::warn(&change);
     }
+    if let Some(keeps) = keeps {
+        support::warn(&keeps);
+    }
     detail(emit, &team)
+}
+
+/// What an edit that ends a team's access to every repository leaves it with: Forgejo only stops
+/// adding the new ones, and takes none away.
+fn keeps_repositories(
+    args: &EditArgs,
+    current: &Team,
+    reach: &support::Reach<'_>,
+) -> Option<String> {
+    let ends = args.no_all_repositories && current.includes_all_repositories;
+    let name = args.name.as_ref().unwrap_or(&current.name);
+    let on = |verb: &str| reach.command(verb).operand(&args.org).operand(name);
+    ends.then(|| {
+        format!(
+            "{name} still reaches every repository it had: see them with `{}`, and take one away \
+             with `{}`",
+            on("team repo list"),
+            on("team repo remove").operand("REPO"),
+        )
+    })
 }
 
 /// `repo.wiki: read -> write` for each unit whose level is not what it was, in name order: a level
@@ -918,6 +943,24 @@ mod tests {
         });
         let units = merge_edit(&down, all_admin).unwrap().units_map.unwrap();
         assert_eq!((&*units["repo.code"], &*units["repo.wiki"]), ("read", "write"));
+    }
+
+    /// Bug this prevents: `--no-all-repositories` read as taking the repositories away, on a team
+    /// that still reaches all of them.
+    #[test]
+    fn ending_all_repositories_says_the_team_keeps_them() {
+        let globals = GlobalOpts { host: Some("forge.test".into()), ..Default::default() };
+        let reach = support::Reach::of(&globals);
+        let all = || Team { includes_all_repositories: true, ..dev() };
+        let ends = edit_args(|a| {
+            a.no_all_repositories = true;
+            a.name = Some("Core".into());
+        });
+        let said = keeps_repositories(&ends, &all(), &reach).unwrap();
+        assert!(said.contains("Core still reaches every repository"), "{said}");
+        assert!(said.contains("`fjo team repo remove acme Core REPO --host forge.test`"), "{said}");
+        assert_eq!(keeps_repositories(&ends, &dev(), &reach), None, "it had no such access");
+        assert_eq!(keeps_repositories(&edit_args(|_| {}), &all(), &reach), None);
     }
 
     #[test]

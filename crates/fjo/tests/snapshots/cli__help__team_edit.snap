@@ -36,7 +36,8 @@ Options:
           Give the team every repository in the organization
 
       --no-all-repositories
-          Stop giving the team every repository in the organization
+          Stop giving the team repositories created from now on. It keeps every one it has: take
+          each away with `fjo team repo remove`
 
       --can-create-repos
           Let members create repositories in the organization

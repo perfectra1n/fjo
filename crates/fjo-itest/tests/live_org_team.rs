@@ -927,7 +927,9 @@ fn a_team_reaches_only_the_repositories_it_has_been_given() {
     remove(&granted)
         .assert_code(2, "fjo team repo remove from a team with every repository")
         .assert_says("--no-all-repositories");
-    edit("--no-all-repositories").assert_ok("fjo team edit --no-all-repositories");
+    edit("--no-all-repositories")
+        .assert_ok("fjo team edit --no-all-repositories")
+        .assert_says("still reaches every repository");
     let (code, body) = inst.api("GET", &format!("teams/{id}/repos/{}/{granted}", org.name()), None);
     assert_eq!(code, 200, "ending the setting took a repository away: {body}");
     remove(&granted).assert_ok("fjo team repo remove, once the setting is off");
