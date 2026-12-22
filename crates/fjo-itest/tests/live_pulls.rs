@@ -106,18 +106,9 @@ fn collaborator(inst: &Instance, repo: &TestRepo<'_>, prefix: &str) -> ScopedUse
 /// request's `head.sha` moves synchronously while the commit list served for it is recomputed by a
 /// background job. Polling is the honest way to wait for that — a fixed sleep is flaky on a loaded
 /// runner and wasted on an idle one, and dropping the assertion would leave the operation untested.
-fn eventually<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        if let Some(value) = f() {
-            return value;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "waited twenty seconds for {what} and it never happened"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(250));
-    }
+fn eventually<T>(what: &str, f: impl FnMut() -> Option<T>) -> T {
+    fjo_itest::eventually(std::time::Duration::from_secs(20), f)
+        .unwrap_or_else(|| panic!("waited twenty seconds for {what} and it never happened"))
 }
 
 /// The pull request, straight from the server.

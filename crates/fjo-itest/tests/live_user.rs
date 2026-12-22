@@ -28,7 +28,7 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use fjo_itest::{Instance, Run, TestRepo, cover, instance_or_skip};
 
@@ -198,16 +198,7 @@ fn logins(v: &serde_json::Value) -> BTreeSet<String> {
 /// "a later read can see it" are different moments. A fixed sleep is either flaky or slow; this
 /// is neither.
 fn wait_until(secs: u64, mut f: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    loop {
-        if f() {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
+    fjo_itest::eventually(Duration::from_secs(secs), || f().then_some(())).is_some()
 }
 
 // --------------------------------------------------------------------------- identity

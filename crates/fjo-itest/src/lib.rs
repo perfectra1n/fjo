@@ -909,6 +909,29 @@ macro_rules! instance_or_skip {
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+/// How often [`eventually`] asks again.
+const POLL: Duration = Duration::from_millis(250);
+
+/// Ask `f` until it answers `Some`, for at most `within`; `None` when it never did.
+///
+/// For what Forgejo does from a queue after acknowledging a write (a job's log upload, a commit
+/// status, a search index): "the write landed" and "a later read can see it" are different
+/// moments. A fixed sleep is flaky on a loaded machine and wasted on an idle one; this is
+/// bounded and returns as soon as the answer is there. The caller panics with what it waited
+/// for, and what it last saw.
+pub fn eventually<T>(within: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(value) = f() {
+            return Some(value);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
 /// The `fjo` executable built alongside these tests.
 ///
 /// `env!("CARGO_BIN_EXE_…")` only works inside the package that declares the binary, and
