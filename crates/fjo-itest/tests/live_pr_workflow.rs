@@ -221,6 +221,52 @@ fn a_head_branch_called_like_an_option_costs_no_work() {
     assert_eq!(kept, "mine\n", "the edit is still there");
 }
 
+/// A checkout is refused while git is in the middle of a merge here, and a new worktree is not. A
+/// `post-checkout` hook that fails is no failed checkout: the branch gets its upstream and is found
+/// again. Commits made on the detached HEAD it leaves are named.
+#[test]
+fn a_checkout_minds_what_is_going_on_in_the_clone() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr checkout", "pr view"], hits: ["repoGetPullRequest"]);
+    let repo = TestRepo::create_initialized(inst, "prco-amid");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let clone = dir.path().join("clone");
+    let slug = repo.slug();
+    let index = open_pull_request(&repo, &clone, "feature", "f.txt").to_string();
+    git(&clone, &["checkout", "--quiet", "--detach", "main"]);
+    git(&clone, &["branch", "--quiet", "-D", "feature"]);
+    git(&clone, &["commit", "--quiet", "--allow-empty", "-m", "made on no branch"]);
+    let made = git(&clone, &["rev-parse", "HEAD"]).trim().to_owned();
+    git(&clone, &["merge", "--quiet", "--no-ff", "--no-commit", "origin/feature"]);
+
+    let checkout = |extra: &[&str]| {
+        let argv = [&["pr", "checkout", index.as_str(), "-R", slug.as_str()], extra].concat();
+        inst.fjo_in(&clone, argv)
+    };
+    for extra in [&[][..], &["-f"], &["--detach"]] {
+        let refused = checkout(extra);
+        refused.assert_code(2, "in the middle of a merge");
+        assert!(refused.stderr.contains("a merge is in progress here"), "{}", refused.stderr);
+        assert_eq!(git(&clone, &["rev-parse", "HEAD"]).trim(), made, "HEAD stays");
+    }
+    let beside = dir.path().join("beside").display().to_string();
+    checkout(&["-b", "beside", "--worktree", &beside]).assert_ok("a worktree of its own");
+    git(&clone, &["merge", "--abort"]);
+
+    let hook = clone.join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(hook.parent().expect("a directory")).expect("the hooks directory");
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").expect("write the hook");
+    let mut mode = std::fs::metadata(&hook).expect("the hook").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+    std::fs::set_permissions(&hook, mode).expect("make it run");
+    let out = checkout(&[]);
+    out.assert_ok("a checkout whose hook fails");
+    assert!(out.stderr.contains("the checkout was made"), "{}", out.stderr);
+    assert!(out.stderr.contains(&format!("git branch NAME {made}")), "{}", out.stderr);
+    assert_eq!(git(&clone, &["branch", "--show-current"]).trim(), "feature");
+    assert_eq!(git(&clone, &["config", "branch.feature.merge"]).trim(), "refs/heads/feature");
+}
+
 /// Bug this prevents: `fjo pr checkout` (a fast-forward, and `-f`'s reset) silently replacing an
 /// ignored local file that the pull request starts tracking. Real git decides what is ignored,
 /// so this runs against a real clone.

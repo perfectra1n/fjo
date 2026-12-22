@@ -221,6 +221,62 @@ fn hook_failed(what: &str, e: &forgejo_core::Error) {
     ));
 }
 
+/// The commits that only a detached HEAD holds, looked up before it is moved.
+///
+/// What was fetched last does not count: after `pr checkout --detach` that is the pull request,
+/// whose commits are the server's.
+#[derive(Debug, Default)]
+pub struct Adrift {
+    head: Option<String>,
+    fetched: Option<String>,
+}
+
+impl Adrift {
+    pub fn of(git: &dyn GitCtx) -> Result<Self> {
+        if git.current_branch()?.is_some() {
+            return Ok(Self::default());
+        }
+        let commit = |rev: &str| -> Result<Option<String>> {
+            let out = git.try_run(&["rev-parse", "--verify", "--quiet", rev])?;
+            Ok(out.ok.then(|| out.stdout.trim().to_owned()).filter(|id| !id.is_empty()))
+        };
+        Ok(Self { head: commit("HEAD^{commit}")?, fetched: commit("FETCH_HEAD^{commit}")? })
+    }
+
+    /// Now that HEAD is elsewhere, name the commits that nothing leads to any more, and the
+    /// command that keeps them. git names them as well, where fjo's user does not see it.
+    pub fn report(&self, git: &dyn GitCtx) {
+        if let Some(said) = self.left_behind(git) {
+            super::warn(&said);
+        }
+    }
+
+    fn left_behind(&self, git: &dyn GitCtx) -> Option<String> {
+        const SHOWN: usize = 5;
+        let head = self.head.as_ref()?;
+        let mut argv = vec!["log", "--format=%h %s", head, "--not", "HEAD", "--glob=refs/*"];
+        argv.extend(self.fetched.as_deref());
+        argv.push("--");
+        // Best effort: the checkout is made, and git's reflog has the commit.
+        let left = git.stdout_of(&argv).ok()?;
+        let left: Vec<&str> = left.lines().collect();
+        let (what, them) = match left.len() {
+            0 => return None,
+            1 => ("a commit made there is".to_owned(), "it"),
+            n => (format!("{n} commits made there are"), "them"),
+        };
+        let mut list: Vec<String> = left.iter().take(SHOWN).map(|c| format!("  {c}")).collect();
+        if left.len() > SHOWN {
+            list.push(format!("  and {} more", left.len() - SHOWN));
+        }
+        Some(format!(
+            "HEAD was detached, and {what} on no branch now:\n{}\n`{}` keeps {them}",
+            list.join("\n"),
+            super::steps::git(None, &["branch", "NAME", head])
+        ))
+    }
+}
+
 /// `moved`, with git's refusal to overwrite untracked or ignored files (fjo's checkouts and
 /// fast-forwards run with `--no-overwrite-ignore`) as a usage error that names them and says
 /// what to do. `what` is git's word for the move: `checkout`, `fast-forward`. Any other
@@ -489,6 +545,39 @@ mod tests {
         made_worktree(&git, &dir.path().join("two"), &other, made).expect_err("in use");
         std::fs::write(dir.path().join("a"), "mine\n").unwrap();
         switch(&git, &Checkout::Detach(Rev::new("other").unwrap())).expect_err("an edit");
+    }
+
+    /// Bug this prevents: commits made on a detached HEAD left behind without a word, because git's
+    /// own warning is not shown.
+    #[test]
+    fn commits_only_a_detached_head_holds_are_named() {
+        use crate::cmd::support::testing::git_in;
+        let (dir, git) = two_branches();
+        let at = |args: &[&str]| git_in(dir.path(), args);
+        let left = |adrift: &Adrift| adrift.left_behind(&git);
+
+        assert_eq!(left(&Adrift::of(&git).unwrap()), None, "on a branch");
+        at(&["checkout", "-q", "--detach", "other"]);
+        let on_a_branch = Adrift::of(&git).unwrap();
+        for n in 1..=7 {
+            at(&["commit", "-q", "--allow-empty", "-m", &format!("mine {n}")]);
+        }
+        let head = at(&["rev-parse", "HEAD"]);
+        let mine = Adrift::of(&git).unwrap();
+        assert_eq!(left(&mine), None, "HEAD is still there");
+        at(&["checkout", "-q", "main"]);
+        assert_eq!(left(&on_a_branch), None, "other has that commit");
+        let said = left(&mine).expect("seven commits");
+        assert!(said.contains("7 commits made there are on no branch now"), "{said}");
+        assert!(said.contains("mine 7") && said.contains("and 2 more"), "{said}");
+        assert!(said.contains(&format!("git branch NAME {head}")), "{said}");
+
+        // A pull request that was looked at with --detach is the server's to keep.
+        at(&["fetch", "-q", ".", &head]);
+        at(&["checkout", "-q", "--detach", &head]);
+        let looked_at = Adrift::of(&git).unwrap();
+        at(&["checkout", "-q", "main"]);
+        assert_eq!(left(&looked_at), None);
     }
 
     /// Files git would remove are said as removed, not as overwritten.

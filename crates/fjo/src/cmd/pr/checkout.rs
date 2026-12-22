@@ -109,11 +109,13 @@ fn checkout(
         // No local ref at all: fetch the pull request's head and detach onto its commit, named by
         // id rather than through `FETCH_HEAD`, which a dry run's fetch does not write. `--detach`
         // is for reading and testing, and leaving a branch behind after it would be litter.
+        let adrift = tree_moves::Adrift::of(git)?;
         let head = fetch_head_commit(git, remote, &pull_ref, pr, &again)?;
         tree_moves::in_the_way(
             tree_moves::switch(git, &Checkout::Detach(Rev::new(head)?)),
             "checkout",
         )?;
+        adrift.report(git);
         support::note(rt.term(), &format!("checked out #{index} at a detached HEAD"));
         return post(rt, git, args);
     }
@@ -129,9 +131,11 @@ fn checkout(
         return post(rt, rt.git_in(path).as_ref(), args);
     }
     refuse_checked_out_elsewhere(git, branch.as_str(), index)?;
+    let adrift = tree_moves::Adrift::of(git)?;
     let before = git.ref_id(&branch.full())?;
     update_branch(git, remote, pr, &branch, args.force, &again)?;
     place(rt.term(), git, remote, slug, pr, &branch, before.as_deref())?;
+    adrift.report(git);
     support::note(rt.term(), &format!("checked out #{index} as {branch}"));
     post(rt, git, args)
 }
