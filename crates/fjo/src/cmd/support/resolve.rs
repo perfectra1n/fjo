@@ -642,59 +642,44 @@ pub async fn current_or_default_branch(
 
 // --------------------------------------------------------------------- a branch's pull request
 
-/// How [`pr_for_branch`] looks for a branch's pull request.
+/// How [`prs_for_branch`] looks for a branch's pull requests.
 #[derive(Debug, Clone, Copy)]
 pub struct PrForBranch {
     /// The states that count.
     pub states: StateFilter,
-    /// Only a pull request whose head branch lives in the repository it targets. A fork opening
-    /// a pull request from its own `main` has a head labelled `main` too, and is not "the pull
-    /// request for `main`" when the question is about the base repository's branch.
-    pub base_repo_only: bool,
     /// How many pull requests to look at, newest first. Forgejo filters the listing by head
     /// branch, but an instance too old to know the filter ignores it and lists them all, and
     /// walking thousands of them would take a minute.
     pub scan: usize,
 }
 
-/// The pull request whose head is `branch`, if any: an open one over a closed one, and among
-/// equals the highest number.
-///
-/// A branch that has been reused — merged once, then reopened for a follow-up — has several pull
-/// requests, and acting on the merged one is a silent mistake. Newest-open-first is what a human
-/// means by "the pull request for this branch".
-pub async fn pr_for_branch(
-    api: &Api,
-    slug: &RepoSlug,
-    branch: &str,
-    how: PrForBranch,
-) -> Result<Option<PullRequest>> {
-    Ok(scan_for_branch(api, slug, branch, how).await?.pr)
-}
-
-/// What [`scan_for_branch`] found, and how much it looked at.
+/// What [`prs_for_branch`] found, and how much it looked at.
 #[derive(Debug)]
 pub struct BranchScan {
-    /// The branch's pull request, chosen as [`pr_for_branch`] chooses.
-    pub pr: Option<PullRequest>,
+    /// The pull requests whose head is the branch: open before closed, and among equals the
+    /// highest number first.
+    ///
+    /// A branch that has been reused — merged once, then reopened for a follow-up — has several
+    /// pull requests, and acting on the merged one is a silent mistake. Newest-open-first is what a
+    /// human means by "the pull request for this branch".
+    pub prs: Vec<PullRequest>,
     /// Whether the scan stopped at [`PrForBranch::scan`] rather than at the end of the
     /// collection, so that an older pull request may have the branch as its head.
     pub capped: bool,
 }
 
-/// [`pr_for_branch`], saying also whether the scan reached its cap: what a "no pull request has
-/// this branch" message needs, to claim only what was checked.
+/// The pull requests whose head is `branch`, in `slug` or in a fork of it, and whether the scan
+/// reached its cap: what a "no pull request has this branch" message needs, to claim only what was
+/// checked.
 ///
 /// A scan that took exactly [`PrForBranch::scan`] pull requests counts as capped even when the
 /// repository has no more; finding out would cost another page.
-pub async fn scan_for_branch(
+pub async fn prs_for_branch(
     api: &Api,
     slug: &RepoSlug,
     branch: &str,
     how: PrForBranch,
 ) -> Result<BranchScan> {
-    // The filter compares the branch name alone, wherever the branch lives, so a fork's pull
-    // request is listed too, and the checks below still have to tell the two apart.
     let q = forgejo_client::query::RepoListPullRequestsQuery::default()
         .with_state(how.states.as_query())
         .with_head(branch);
@@ -705,13 +690,14 @@ pub async fn scan_for_branch(
         .try_collect()
         .await?;
     let capped = scanned.len() >= how.scan;
-    let candidates = scanned
-        .into_iter()
-        .filter(|pr| {
-            head_matches(pr, branch) && (!how.base_repo_only || head_is_base_repo(pr, slug))
-        })
-        .collect();
-    Ok(BranchScan { pr: newest_open_first(candidates), capped })
+    let prs = scanned.into_iter().filter(|pr| head_matches(pr, branch)).collect();
+    Ok(BranchScan { prs: newest_open_first(prs), capped })
+}
+
+/// Open before closed; among equals, the highest number.
+fn newest_open_first(mut prs: Vec<PullRequest>) -> Vec<PullRequest> {
+    prs.sort_by_key(|pr| (pr.state != StateType::Open, std::cmp::Reverse(pr.number.get())));
+    prs
 }
 
 /// Whether a pull request's head is `branch`, in either of the two forms Forgejo reports.
@@ -723,13 +709,15 @@ pub fn head_matches(pr: &PullRequest, branch: &str) -> bool {
         || head.label.rsplit_once(':').is_some_and(|(_, b)| b == branch)
 }
 
-/// Whether the pull request's head branch lives in the repository it targets — not a fork's.
+/// Whether the pull request's head branch lives in the repository it targets — not a fork's. A fork
+/// opening a pull request from its own `main` has a head labelled `main` too, and is not "the pull
+/// request for `main`" when the question is about the base repository's branch.
 ///
 /// Repository ids when the server sends both (a renamed or transferred repository keeps its id);
 /// otherwise the head repository's `full_name` against `slug`, case-insensitively as Forgejo's names
 /// are. When neither is known the answer is no: a wrong yes would report another repository's
 /// branch as this one's.
-fn head_is_base_repo(pr: &PullRequest, slug: &RepoSlug) -> bool {
+pub fn head_is_base_repo(pr: &PullRequest, slug: &RepoSlug) -> bool {
     let Some(head) = &pr.head else { return false };
     let base_id = pr.base.as_ref().map_or(0, |b| b.repo_id);
     let head_id = head.repo.as_ref().map_or(head.repo_id, |r| r.id.get());
@@ -737,14 +725,6 @@ fn head_is_base_repo(pr: &PullRequest, slug: &RepoSlug) -> bool {
         return base_id == head_id;
     }
     head.repo.as_ref().is_some_and(|r| slug.is_full_name(&r.full_name))
-}
-
-/// Open before closed; among equals, the highest number.
-fn newest_open_first(candidates: Vec<PullRequest>) -> Option<PullRequest> {
-    candidates.into_iter().min_by_key(|pr| {
-        let closed = pr.state != StateType::Open;
-        (closed, std::cmp::Reverse(pr.number.get()))
-    })
 }
 
 #[cfg(test)]
@@ -1244,7 +1224,7 @@ mod tests {
             on_branch(9, "closed", "feature"),
             on_branch(4, "open", "feature"),
         ]);
-        assert_eq!(chosen.unwrap().number.get(), 4);
+        assert_eq!(chosen[0].number.get(), 4);
     }
 
     /// With nothing open, the newest closed one is the answer — not the oldest.
@@ -1254,8 +1234,8 @@ mod tests {
             on_branch(4, "closed", "feature"),
             on_branch(9, "closed", "feature"),
         ]);
-        assert_eq!(chosen.unwrap().number.get(), 9);
-        assert!(newest_open_first(Vec::new()).is_none());
+        assert_eq!(chosen[0].number.get(), 9);
+        assert!(newest_open_first(Vec::new()).is_empty());
     }
 
     /// Bug this prevents: a pull request from a fork not being found by its branch name, because
@@ -1284,10 +1264,9 @@ mod tests {
         assert!(!head_is_base_repo(&unknown, &slug), "unknown is not ours");
     }
 
-    /// The scan keeps only the branch's pull requests, and with `base_repo_only` only those
-    /// whose head is in the base repository.
+    /// The scan keeps only the branch's pull requests, a fork's among them, newest open first.
     #[tokio::test]
-    async fn a_forks_pull_request_counts_only_when_forks_are_allowed() {
+    async fn a_branchs_pull_requests_are_told_from_others_and_from_forks() {
         use crate::cmd::support::testing;
         let fake = testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/pulls", |c| {
             testing::paged(
@@ -1299,13 +1278,11 @@ mod tests {
         });
         let api = testing::api(std::sync::Arc::new(fake));
         let slug = RepoSlug::new("o", "r");
-        let how = PrForBranch { states: StateFilter::Open, base_repo_only: true, scan: 200 };
-        let found = pr_for_branch(&api, &slug, "main", how).await.unwrap();
-        assert_eq!(found.unwrap().number.get(), 3);
-        let how = PrForBranch { base_repo_only: false, ..how };
-        let found = pr_for_branch(&api, &slug, "main", how).await.unwrap();
-        assert_eq!(found.unwrap().number.get(), 9);
-        let found = pr_for_branch(&api, &slug, "gone", how).await.unwrap();
-        assert!(found.is_none());
+        let how = PrForBranch { states: StateFilter::Open, scan: 200 };
+        let found = prs_for_branch(&api, &slug, "main", how).await.unwrap().prs;
+        let numbered: Vec<_> =
+            found.iter().map(|pr| (pr.number.get(), head_is_base_repo(pr, &slug))).collect();
+        assert_eq!(numbered, [(9, false), (3, true)]);
+        assert!(prs_for_branch(&api, &slug, "gone", how).await.unwrap().prs.is_empty());
     }
 }

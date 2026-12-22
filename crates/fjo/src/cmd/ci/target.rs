@@ -15,7 +15,7 @@
 //! | nothing | here | the current branch's, as the server has it (detached: local `HEAD`) |
 //! | `42`, `#42`, a pull request URL | pull request | its `head.sha` |
 //! | 7–64 hex characters with a letter in them | commit | that commit, expanded if short |
-//! | anything else | branch | its open pull request's head, else the branch's tip, else the open pull request of a fork's branch |
+//! | anything else | branch | its open pull request's head, else the branch's tip, else the open pull request of a fork's branch (of several forks', the one checked out) |
 //!
 //! A branch prefers its **open pull request** because that is what CI ran against: a branch with
 //! a pull request has `pull_request` runs keyed on the pull request's head, which is the same
@@ -184,7 +184,7 @@ pub(crate) async fn resolve_target(
         }
         Some(Target::Branch(b)) => {
             let slug = rt.repo(globals)?.slug.clone();
-            resolve_branch(api, &slug, b, Some(b.clone())).await
+            resolve_branch(api, &slug, b, Some(b.clone()), None).await
         }
         Some(Target::Commit(c)) => {
             let ctx = rt.repo(globals)?;
@@ -229,25 +229,38 @@ fn from_pr(slug: RepoSlug, pr: &PullRequest, selector: Option<String>) -> Result
 
 /// A branch: its open pull request's head when it has one, else its tip. One this repository
 /// does not have is a fork's, and is its open pull request's here.
+///
+/// `local` is the checkout's `HEAD` when the branch is the one checked out: it says which fork's
+/// is meant when several have an open pull request from a branch called that.
 async fn resolve_branch(
     api: &Api,
     slug: &RepoSlug,
     branch: &str,
     selector: Option<String>,
+    local: Option<&CommitSha>,
 ) -> Result<Found> {
+    let how = PrForBranch { states: StateFilter::Open, scan: OPEN_PR_SCAN };
+    let mut open = support::resolve::prs_for_branch(api, slug, branch, how).await?.prs;
     // A fork's pull request is never the pull request of a branch that is here: a fork opening
     // one from its own `main` has a head labelled `main` too, and matching on the name alone made
     // `fjo ci main` report the fork's commit as the base repository's `main`.
-    let how = PrForBranch { states: StateFilter::Open, base_repo_only: true, scan: OPEN_PR_SCAN };
-    if let Some(pr) = support::resolve::pr_for_branch(api, slug, branch, how).await? {
-        return from_pr(slug.clone(), &pr, selector);
+    if let Some(pr) = open.iter().find(|pr| support::resolve::head_is_base_repo(pr, slug)) {
+        return from_pr(slug.clone(), pr, selector);
     }
     let found = match api.repo().get_branch(&slug.owner, &slug.name, branch).await {
         Ok(b) => b,
         Err(e) if e.answered_not_found() => {
-            let how = PrForBranch { base_repo_only: false, ..how };
-            return match support::resolve::pr_for_branch(api, slug, branch, how).await? {
-                Some(pr) => from_pr(slug.clone(), &pr, selector),
+            let head = |pr: &PullRequest| pr.head.as_ref().map(|h| h.sha.clone());
+            if let Some(local) = local
+                && let Some(at) =
+                    open.iter().position(|pr| head(pr).is_some_and(|sha| sha == local.as_str()))
+            {
+                open.swap(0, at);
+            } else if open.iter().any(|pr| head(pr) != head(&open[0])) {
+                return Err(several_forks(slug, branch, &open));
+            }
+            return match open.first() {
+                Some(pr) => from_pr(slug.clone(), pr, selector),
                 None => {
                     Err(support::not_found(forgejo_core::error::Resource::Branch, branch, slug))
                 }
@@ -259,6 +272,24 @@ async fn resolve_branch(
         return Err(support::not_found(forgejo_core::error::Resource::Branch, branch, slug));
     };
     Ok(Found { slug: slug.clone(), label: format!("branch {branch}"), sha, selector })
+}
+
+/// The refusal of a branch name that is the head of several forks' pull requests, at different
+/// commits: which one is meant takes its number.
+fn several_forks(slug: &RepoSlug, branch: &str, open: &[PullRequest]) -> forgejo_core::Error {
+    let whose = |pr: &PullRequest| {
+        let owner = pr.head.as_ref().and_then(|h| h.repo.as_ref()).and_then(|r| r.owner.as_ref());
+        match owner.or(pr.user.as_ref()) {
+            Some(user) => format!("#{} ({})", pr.number, user.login),
+            None => format!("#{}", pr.number),
+        }
+    };
+    support::usage(format!(
+        "{slug} has no branch {branch}, and {} open pull requests come from a fork's branch of that \
+         name: {}; pass the number of the one you mean",
+        open.len(),
+        open.iter().rev().map(whose).collect::<Vec<_>>().join(", ")
+    ))
 }
 
 /// A commit, expanded to its full SHA.
@@ -279,7 +310,8 @@ async fn resolve_commit(
             Ok(full) => full,
             Err(e) if e.answered_not_found() => {
                 let branch = given.as_str();
-                return match resolve_branch(api, slug, branch, Some(branch.to_owned())).await {
+                return match resolve_branch(api, slug, branch, Some(branch.to_owned()), None).await
+                {
                     Ok(r) => Ok(r),
                     // Neither: report the commit, which is what the input looked like.
                     Err(b) if b.answered_not_found() => {
@@ -379,8 +411,9 @@ fn local_head(git: &dyn GitCtx) -> Option<CommitSha> {
 async fn resolve_here(git: &dyn GitCtx, api: &Api, slug: &RepoSlug, here: Here) -> Result<Found> {
     match here {
         Here::Branch(branch) => {
-            let resolved = resolve_branch(api, slug, &branch, None).await?;
-            if let Some(local) = local_head(git).filter(|l| *l != resolved.sha) {
+            let head = local_head(git);
+            let resolved = resolve_branch(api, slug, &branch, None, head.as_ref()).await?;
+            if let Some(local) = head.filter(|l| *l != resolved.sha) {
                 support::warn(&format!(
                     "note: local HEAD {} is not what the server has for {branch} ({}); \
                          showing the server's. Push to run CI on your commits.",
@@ -622,6 +655,7 @@ mod tests {
             &slug(),
             "renovate/zip-9.x",
             Some("renovate/zip-9.x".into()),
+            None,
         )
         .await
         .unwrap();
@@ -648,7 +682,7 @@ mod tests {
             "/api/v1/repos/o/r/branches/main",
             Canned::json(200, format!(r#"{{"name":"main","commit":{{"id":"{SHA}"}}}}"#)),
         ));
-        let r = resolve_branch(&testing::api(fake), &slug(), "main", Some("main".into()))
+        let r = resolve_branch(&testing::api(fake), &slug(), "main", Some("main".into()), None)
             .await
             .unwrap();
         assert_eq!((r.sha.as_str(), r.label.as_str()), (SHA, "branch main"));
@@ -671,9 +705,55 @@ mod tests {
             Canned::json(404, r#"{"message":"branch does not exist"}"#),
         ));
         let api = testing::api(fake);
-        let r = resolve_branch(&api, &slug(), "feat", Some("feat".into())).await.unwrap();
+        let r = resolve_branch(&api, &slug(), "feat", Some("feat".into()), None).await.unwrap();
         assert_eq!(r.sha.as_str(), OTHER);
         assert!(r.label.starts_with("PR #9 "), "{}", r.label);
+    }
+
+    /// Bug this prevents: `fjo ci patch-1`, the name the web editor gives every fork's branch,
+    /// reporting whichever fork's pull request is newest as if it were the only one.
+    #[tokio::test]
+    async fn a_branch_several_forks_have_is_the_one_checked_out_or_refused() {
+        let from = |number: i64, owner: &str, sha: &str| {
+            format!(
+                r#"{{"number":{number},"state":"open","base":{{"ref":"main","repo_id":1}},"head":{{"ref":"patch-1","label":"patch-1","sha":"{sha}","repo_id":{number},"repo":{{"id":{number},"full_name":"{owner}/r","owner":{{"login":"{owner}"}}}}}}}}"#
+            )
+        };
+        let list = format!("[{},{}]", from(9, "bob", OTHER), from(8, "alice", SHA));
+        let ask = async |list: String, local: Option<&str>| {
+            let fake = on(
+                on_fn(
+                    with_settings(testing::transport()),
+                    "GET",
+                    "/api/v1/repos/o/r/pulls",
+                    move |c| paged(c, &list),
+                ),
+                "GET",
+                "/api/v1/repos/o/r/branches/patch-1",
+                Canned::json(404, "{}"),
+            );
+            let fake = Arc::new(fake);
+            let local = local.map(|sha| sha.parse::<CommitSha>().unwrap());
+            let api = testing::api(fake.clone());
+            let found = resolve_branch(&api, &slug(), "patch-1", None, local.as_ref()).await;
+            let pages = testing::calls(&fake, "GET", "/api/v1/repos/o/r/pulls");
+            let listed = pages.iter().filter(|c| !c.query.contains("page=")).count();
+            assert_eq!(listed, 1, "the one listing answers both questions: {pages:?}");
+            found
+        };
+        for (local, number) in [(SHA, "PR #8 "), (OTHER, "PR #9 ")] {
+            let found = ask(list.clone(), Some(local)).await.unwrap();
+            assert!(found.sha.as_str() == local && found.label.starts_with(number), "{found:?}");
+        }
+        let elsewhere = "abcdef0123456789abcdef0123456789abcdef01";
+        for local in [None, Some(elsewhere)] {
+            let e = ask(list.clone(), local).await.unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{e}");
+            assert!(e.to_string().contains("#8 (alice), #9 (bob)"), "{e}");
+        }
+        // At one commit there is one answer, whichever is meant.
+        let same = format!("[{},{}]", from(9, "bob", SHA), from(8, "alice", SHA));
+        assert_eq!(ask(same, None).await.unwrap().sha.as_str(), SHA);
     }
 
     #[tokio::test]
@@ -686,7 +766,7 @@ mod tests {
             "/api/v1/repos/o/r/branches/main",
             Canned::json(200, format!(r#"{{"name":"main","commit":{{"id":"{SHA}"}}}}"#)),
         ));
-        let r = resolve_branch(&testing::api(fake), &slug(), "main", Some("main".into()))
+        let r = resolve_branch(&testing::api(fake), &slug(), "main", Some("main".into()), None)
             .await
             .unwrap();
         assert_eq!((r.sha.as_str(), r.label.as_str()), (SHA, "branch main"));
@@ -702,7 +782,8 @@ mod tests {
             "/api/v1/repos/o/r/branches/nope",
             Canned::json(404, r#"{"message":"branch does not exist"}"#),
         ));
-        let err = resolve_branch(&testing::api(fake), &slug(), "nope", None).await.unwrap_err();
+        let err =
+            resolve_branch(&testing::api(fake), &slug(), "nope", None, None).await.unwrap_err();
         assert_eq!(err.exit_code(), 5, "{err}");
         assert!(err.to_string().contains("branch nope"), "{err}");
     }

@@ -120,11 +120,12 @@ async fn locate(
 }
 
 /// The pull request whose head branch is `branch`, open or closed, from this repository or a
-/// fork: see [`resolve::pr_for_branch`].
+/// fork: see [`resolve::prs_for_branch`].
 async fn by_branch(api: &Api, slug: &RepoSlug, branch: &str) -> Result<PullRequest> {
-    let how = PrForBranch { states: StateFilter::All, base_repo_only: false, scan: BRANCH_SCAN };
-    let scan = resolve::scan_for_branch(api, slug, branch, how).await?;
-    scan.pr.ok_or_else(|| no_pull_request_for(slug, branch, scan.capped))
+    let how = PrForBranch { states: StateFilter::All, scan: BRANCH_SCAN };
+    let scan = resolve::prs_for_branch(api, slug, branch, how).await?;
+    let newest = scan.prs.into_iter().next();
+    newest.ok_or_else(|| no_pull_request_for(slug, branch, scan.capped))
 }
 
 /// The id is the branch alone, a name the headline can show as one; what it is the head of is
