@@ -973,29 +973,45 @@ fn a_notification_thread_walks_unread_read_pinned_and_back() {
         hits: ["notifyGetList", "notifyGetRepoList", "notifyReadThread", "notifyGetThread"]
     );
 
-    let (code, body) = inst.api_as(
-        &reporter.token,
-        "POST",
-        &format!("repos/{}/issues", repo.slug()),
-        Some(r#"{"title":"a thread to walk"}"#),
-    );
-    assert!((200..300).contains(&code), "seeding the issue failed: HTTP {code}: {body}");
+    // Two issues, so two threads: `pin` and `unpin` take several ids.
+    for title in ["a thread to walk", "a second thread"] {
+        let (code, body) = inst.api_as(
+            &reporter.token,
+            "POST",
+            &format!("repos/{}/issues", repo.slug()),
+            Some(&format!(r#"{{"title":"{title}"}}"#)),
+        );
+        assert!((200..300).contains(&code), "seeding the issue failed: HTTP {code}: {body}");
+    }
 
-    let listed_ids = || -> Vec<i64> {
-        let run = inst.fjo(["notification", "list", "-R", &repo.slug(), "--json", "id"]);
+    let slug = repo.slug();
+    let listed_with = |extra: &[&str]| -> Vec<i64> {
+        let mut args = vec!["notification", "list", "-R", &slug, "--json", "id"];
+        args.extend(extra);
+        let run = inst.fjo(&args);
         run.json()
             .as_array()
             .map(|a| a.iter().filter_map(|n| n["id"].as_i64()).collect())
             .unwrap_or_default()
     };
+    let listed_ids = || listed_with(&[]);
     assert!(
-        wait_until(60, || !listed_ids().is_empty()),
+        wait_until(60, || listed_ids().len() >= 2),
         "the instance never delivered a notification, so this test would have proved nothing \
          about changing one's state.\n{}",
         inst.logs()
     );
-    let id = listed_ids()[0];
+    let ids = listed_ids();
+    let (id, second) = (ids[0], ids[1]);
     let id_s = id.to_string();
+    let second_s = second.to_string();
+
+    // `--type` is the subject's type, filtered by the server.
+    assert!(listed_with(&["--type", "issue"]).contains(&id), "--type issue lost an issue thread");
+    assert!(listed_with(&["--type", "pull"]).is_empty(), "--type pull kept issue threads");
+    // The server ignores a type it has no word for, and would list them all.
+    let refused = inst.fjo(["notification", "list", "--type", "commit"]);
+    refused.assert_code(2, "fjo notification list --type commit");
 
     // Out of band, every time: each of these commands answers with the thread it just patched,
     // so reading the command's own output would only prove the server echoed itself.
@@ -1029,6 +1045,29 @@ fn a_notification_thread_walks_unread_read_pinned_and_back() {
         "pin reported success and changed nothing"
     );
 
+    // Several ids at once: both pinned, then both unpinned (unread again).
+    let pinned_of = |thread_id: i64| -> serde_json::Value {
+        expect_json(
+            &format!("GET /notifications/threads/{thread_id}"),
+            inst.api("GET", &format!("notifications/threads/{thread_id}"), None),
+        )["pinned"]
+            .clone()
+    };
+    let both = inst.fjo(["notification", "pin", &id_s, &second_s, "--json", "id,pinned"]);
+    both.assert_ok("fjo notification pin <a> <b> --json id,pinned");
+    // Several ids print one array, in the order given.
+    assert_eq!(
+        both.json(),
+        serde_json::json!([{"id": id, "pinned": true}, {"id": second, "pinned": true}]),
+        "pin <a> <b> --json"
+    );
+    assert_eq!(pinned_of(second), serde_json::json!(true), "the second id was not pinned");
+    assert_eq!(pinned_of(id), serde_json::json!(true), "the first id was not pinned");
+    inst.fjo(["notification", "unpin", &second_s, &id_s])
+        .assert_ok("fjo notification unpin <b> <a>");
+    assert_eq!(pinned_of(second), serde_json::json!(false), "the second id is still pinned");
+    inst.fjo(["notification", "pin", &id_s]).assert_ok("fjo notification pin <id>, again");
+
     // `notification list` with no `-R` is a different endpoint (`/notifications`, not
     // `/repos/{o}/{r}/notifications`), so the pinned thread has to be findable through it too.
     let pinned =
@@ -1054,6 +1093,70 @@ fn a_notification_thread_walks_unread_read_pinned_and_back() {
     );
 
     inst.fjo(["raw", "notify", "get-thread", &id_s]).assert_ok("fjo raw notify get-thread");
+}
+
+/// `view` reads a thread and the latest comment on it without marking it read, unless asked.
+#[test]
+fn viewing_a_notification() {
+    let inst = instance_or_skip!();
+    let reporter = inst
+        .scoped_user("notifviewer", &["all"])
+        .unwrap_or_else(|e| panic!("a second account is needed to fill the inbox: {e}"));
+    let repo = TestRepo::create_initialized(inst, "notif-view");
+    repo.api("PATCH", "", Some(r#"{"private":false}"#));
+    cover!(
+        porcelain: ["notification view"],
+        hits: ["notifyGetThread", "issueGetComment"]
+    );
+
+    let slug = repo.slug();
+    let (code, body) = inst.api_as(
+        &reporter.token,
+        "POST",
+        &format!("repos/{slug}/issues"),
+        Some(r#"{"title":"a thread to view"}"#),
+    );
+    assert!((200..300).contains(&code), "seeding the issue failed: HTTP {code}: {body}");
+    let issue: serde_json::Value = serde_json::from_str(&body).expect("an issue");
+    let number = issue["number"].as_i64().expect("an issue number");
+    let marker = format!("latest-comment-{}", std::process::id());
+    let (code, body) = inst.api_as(
+        &reporter.token,
+        "POST",
+        &format!("repos/{slug}/issues/{number}/comments"),
+        Some(&format!(r#"{{"body":"{marker}"}}"#)),
+    );
+    assert!((200..300).contains(&code), "seeding the comment failed: HTTP {code}: {body}");
+
+    let thread_id = || -> Option<i64> {
+        let run = inst.fjo(["notification", "list", "-R", &slug, "--json", "id"]);
+        run.json().as_array().and_then(|a| a.first()).and_then(|n| n["id"].as_i64())
+    };
+    assert!(wait_until(60, || thread_id().is_some()), "no notification arrived\n{}", inst.logs());
+    let id = thread_id().expect("a thread");
+    let id_s = id.to_string();
+    let unread = || -> serde_json::Value {
+        expect_json(
+            &format!("GET /notifications/threads/{id}"),
+            inst.api("GET", &format!("notifications/threads/{id}"), None),
+        )["unread"]
+            .clone()
+    };
+
+    // The latest comment can lag the thread by a moment; poll for it.
+    assert!(
+        wait_until(30, || inst.fjo(["notification", "view", &id_s]).stdout.contains(&marker)),
+        "`notification view` never showed the latest comment"
+    );
+    assert_eq!(
+        unread(),
+        serde_json::json!(true),
+        "view marked the thread read without --mark-read"
+    );
+
+    inst.fjo(["notification", "view", &id_s, "--mark-read"])
+        .assert_ok("fjo notification view --mark-read");
+    assert_eq!(unread(), serde_json::json!(false), "--mark-read did not mark the thread read");
 }
 
 // --------------------------------------------------------------------------- search

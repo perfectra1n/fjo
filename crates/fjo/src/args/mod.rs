@@ -33,7 +33,9 @@ pub use refusal::{Refusal, account_name, ref_name, refusing, repo_path, topic_na
 pub use repo::{DefaultOwner, RepoArg};
 pub use scope::OwnerScope;
 pub use select::{PrRef, PrSelector};
-pub use state::{OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter, ThreadState};
+pub use state::{
+    OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter, SubjectKind, ThreadState,
+};
 pub use user::{UserArg, resolve_users};
 pub use vocab::{HookContentType, PackageType, RepoSort, UserSort};
 pub use when::{Deadline, EndBound, TimeBound, check_window};

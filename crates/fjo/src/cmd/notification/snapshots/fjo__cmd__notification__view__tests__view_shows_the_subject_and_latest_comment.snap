@@ -1,0 +1,22 @@
+---
+source: crates/fjo/src/cmd/notification/view.rs
+expression: "t::output_report(&runs, &fake, t::checkout)"
+---
+$ fjo notification view 5
+Anvils fall too slowly
+Repository: o/r
+Type: Issue
+State: open
+Thread: unread
+URL: https://forge.test/o/r/issues/3
+
+─── bob commented
+Have you tried a **heavier** anvil?
+-> ok
+
+$ fjo notification view 5 --json id,unread --jq .
+{"id":5,"unread":true}
+-> ok
+
+$ fjo notification view 9
+-> exit 5: there is no notification thread 9 (HTTP 404)
