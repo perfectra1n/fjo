@@ -190,6 +190,8 @@ pub async fn run(
     let draft = to_join(&found, mine, args, !checked.comments.is_empty())?;
     let commit = match &args.commit {
         Some(short) => Some(commit_of(&api, &found, short).await?.to_string()),
+        // The head whose lines the comments are checked against: one pushed meanwhile has others.
+        None if !checked.comments.is_empty() => head_sha(&found.pr),
         None => None,
     };
     let written = if args.in_editor {
@@ -432,12 +434,9 @@ async fn comments_on_diff(
     editor: &Interact,
 ) -> Result<(Vec<LineComment>, Option<String>)> {
     let (owner, name, n) = (&found.slug.owner, &found.slug.name, found.pr.number);
-    let sha = |pr: &forgejo_model::PullRequest| {
-        pr.head.as_ref().map(|h| h.sha.clone()).filter(|sha| !sha.is_empty())
-    };
-    let commit = sha(&found.pr);
+    let commit = head_sha(&found.pr);
     let diff = diff_of(api, found).await?;
-    let now = sha(&api.repo().get_pull_request(owner, name, found.index()).await?);
+    let now = head_sha(&api.repo().get_pull_request(owner, name, found.index()).await?);
     if now != commit {
         return Err(super::conflict(
             format!("pull request #{n}"),
@@ -453,6 +452,10 @@ async fn comments_on_diff(
         .map_err(|refused| usage(format!("{refused}. Nothing was sent")))?;
     keep(&ReviewStateType::Comment, &comments, commit.as_deref());
     Ok((comments, commit))
+}
+
+fn head_sha(pr: &forgejo_model::PullRequest) -> Option<String> {
+    pr.head.as_ref().map(|h| h.sha.clone()).filter(|sha| !sha.is_empty())
 }
 
 /// Keep `comments`, just written in an editor, in the form that sends them again.
@@ -933,6 +936,15 @@ deleted file mode 100644
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("not a commit of #42"), "{e}");
         assert_eq!(posts(&fake), 1);
+    }
+
+    /// Bug this prevents: comments checked against one head and filed on the lines of the next,
+    /// pushed in between.
+    #[test]
+    fn inline_comments_name_the_head_they_were_checked_against() {
+        let fake = fake();
+        review(&["--line", "README.md:2=x"], &fake).result.unwrap();
+        assert_eq!(sent(&fake)["commit_id"], "abc1234000000000000000000000000000000000");
     }
 
     /// Where each comment is sent, or why it is not.
