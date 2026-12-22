@@ -172,6 +172,16 @@ pub fn remote_for(rt: &Runtime, slug: &RepoSlug) -> Result<Option<String>> {
     remote_in(rt.git(), rt.host(), slug)
 }
 
+/// The name of every git remote that points at `slug`, as `git remote` lists them.
+pub(crate) fn remotes_in(
+    git: &dyn GitCtx,
+    host: &Instance,
+    slug: &RepoSlug,
+) -> Result<Vec<String>> {
+    let names_it = |remote: &Remote| matches!(host.remote_on(remote), RemoteOn::This(Some(there)) if there.same_repo(slug));
+    Ok(git.remotes()?.into_iter().filter(names_it).map(|remote| remote.name).collect())
+}
+
 /// [`remote_for`] against an explicit git and host, so it can be tested without a runtime.
 ///
 /// When several remotes name the repository, the current branch's upstream wins over the first
@@ -183,9 +193,7 @@ pub(crate) fn remote_in(
     host: &Instance,
     slug: &RepoSlug,
 ) -> Result<Option<String>> {
-    let names_it = |remote: &Remote| matches!(host.remote_on(remote), RemoteOn::This(Some(there)) if there.same_repo(slug));
-    let matching: Vec<String> =
-        git.remotes()?.into_iter().filter(names_it).map(|remote| remote.name).collect();
+    let matching = remotes_in(git, host, slug)?;
     if matching.len() > 1
         && let Some(branch) = git.current_branch()?
         && let Some(upstream) = git.config_get(&format!("branch.{branch}.remote"))?

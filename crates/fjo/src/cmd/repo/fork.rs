@@ -270,7 +270,12 @@ impl Rewiring {
     fn plan(rt: &Runtime, args: &Args, source: &RepoSlug) -> Result<Self> {
         forgejo_core::context::require_git_repo(rt.git())?;
         let upstream = &args.upstream_name;
-        let existing = super::remote_for(rt, source)?;
+        // Of several remotes that are the source, one of that name already is all that is needed.
+        let named = super::remotes_in(rt.git(), rt.host(), source)?.contains(upstream);
+        let existing = match named {
+            true => Some(upstream.clone()),
+            false => super::remote_for(rt, source)?,
+        };
         if existing.as_ref() != Some(upstream) && rt.git().remote_exists(upstream)? {
             let wanted = match existing {
                 Some(existing) => format!("remote {existing} points at {source} and should become"),

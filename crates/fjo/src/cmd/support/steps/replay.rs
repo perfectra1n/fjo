@@ -539,6 +539,8 @@ fn the_commands_a_partly_done_report_prints_finish_what_the_command_began() {
         || FakeGit::repo().with_branch("main").with_remote("mine", "https://forge.test/z/z.git");
     let other_origin: fn() -> FakeGit =
         || FakeGit::repo().with_branch("main").with_remote("origin", "https://forge.test/z/z.git");
+    let two_of_it: fn() -> FakeGit =
+        || testing::checkout().with_remote("upstream", "https://forge.test/o/r.git");
     let older_default: fn() -> FakeGit = || {
         testing::checkout()
             .with_remote("upstream", "https://forge.test/them/proj.git")
@@ -627,6 +629,9 @@ fn the_commands_a_partly_done_report_prints_finish_what_the_command_began() {
         (&["repo", "fork", "o/r", "--remote"], clone),
         (&["repo", "fork", "o/r", "--remote"], elsewhere),
         (&["repo", "fork", "o/r", "--remote"], other_origin),
+        // The branch follows `origin`, and `upstream` is the repository as well.
+        (&["repo", "fork", "o/r", "--remote"], two_of_it),
+        (&["repo", "fork", "o/r", "--remote", "--remote-name", "me"], two_of_it),
         (&["repo", "set-default", "o/r"], older_default),
         (&["repo", "set-default", "p/q"], older_default),
         (&["repo", "fork", "o/r", "--remote", "--upstream-name", "zz"], older_default),
