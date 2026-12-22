@@ -272,6 +272,7 @@ const POWERSHELL: &str = r#"Register-ArgumentCompleter -Native -CommandName fjo 
     }
     foreach ($line in $found) {
         $value, $help = $line -split "`t", 2
+        if (-not $value) { continue }
         if (-not $help) { $help = $value }
         [System.Management.Automation.CompletionResult]::new($value, $value, 'ParameterValue', $help)
     }

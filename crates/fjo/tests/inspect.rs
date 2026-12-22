@@ -1688,6 +1688,8 @@ foreach ($line in [IO.File]::ReadAllLines("$PSScriptRoot/lines")) {
         "fjo issue list --json \"$x,ti|".to_owned(),
         "fjo issue list --json=$x,ti|".to_owned(),
         format!("{edit} --add-label \"$x|"),
+        format!("{edit} --add-label='a go|"),
+        format!("{edit} --add-label 'a go'|"),
     ];
     std::fs::write(dir.path().join("lines"), lines.join("\n")).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_fjo")).parent().unwrap().display().to_string();
@@ -1730,6 +1732,7 @@ foreach ($line in [IO.File]::ReadAllLines("$PSScriptRoot/lines")) {
     // PowerShell replaces such a string whole, and only it knows what is in the variable.
     assert!(read(11).is_empty() && read(13).is_empty(), "{said}");
     assert_eq!(read(12), ["--json=$x,title"], "{said}");
+    assert_eq!((read(14), read(15)), (vec![attached[0].clone()], read(3)), "{said}");
     assert!(answers.iter().all(|a| a["made"] == false && a["errors"] == 0), "{said}");
     let left: Vec<_> =
         std::fs::read_dir(here.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
