@@ -5,7 +5,8 @@
 //! the comments before it. So each is held against the diff before anything is sent.
 //!
 //! The diff is that of the commit the review is of, from the merge base to it, as the pull
-//! request's page has it. For the head, Forgejo serves it. For another commit no route of its API
+//! request's page has it. For the head as the pull request's own ref has it, Forgejo serves it
+//! ([`super::last_look`]). For another commit no route of its API
 //! does, so it is made here, from the two versions of each file that has a comment.
 
 use forgejo_client::Api;
@@ -16,6 +17,7 @@ use futures::StreamExt;
 use super::super::common::{self, Found};
 use super::create::{LineComment, Side};
 use super::diff_review;
+use super::last_look::Heads;
 use crate::cmd::diff_view::{self, Change};
 use crate::cmd::support::usage;
 
@@ -61,9 +63,12 @@ impl Shown {
         if comments.is_empty() {
             return Ok(Self { commit: Some(commit.to_owned()), files: Vec::new() });
         }
+        // The diff Forgejo serves is of the pull request's own ref, whatever the branch is at.
         if common::head_sha(&found.pr).as_deref() == Some(commit) {
-            let (head, diff) = head_diff(api, found).await?;
-            return Ok(Self::of_diff(head, &diff));
+            let diffed = head_diff(api, found).await?;
+            if diffed.heads.own.as_deref() == Some(commit) {
+                return Ok(diffed.shown());
+            }
         }
         let paths: std::collections::BTreeSet<&str> =
             comments.iter().map(|c| c.path.as_str()).collect();
@@ -207,24 +212,41 @@ async fn file_at(api: &Api, found: &Found, path: &str, commit: &str) -> Result<O
     Ok(Some(all))
 }
 
-/// The head of the pull request and its diff.
+/// The diff of a pull request that Forgejo serves, and the heads it had then: the diff is of
+/// `heads.own`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diffed {
+    pub heads: Heads,
+    pub diff: String,
+}
+
+impl Diffed {
+    pub fn shown(&self) -> Shown {
+        Shown::of_diff(self.heads.own.clone(), &self.diff)
+    }
+}
+
+/// The diff of the pull request, once Forgejo has caught up with the last push.
 ///
 /// A head that moved while the diff was read is refused, as the two could be of different commits.
-pub async fn head_diff(api: &Api, found: &Found) -> Result<(Option<String>, String)> {
+pub async fn head_diff(api: &Api, found: &Found) -> Result<Diffed> {
     let query = forgejo_client::query::RepoDownloadPullDiffOrPatchQuery::default();
-    let (owner, name, n) = (&found.slug.owner, &found.slug.name, found.pr.number);
-    let head = common::head_sha(&found.pr);
+    let (slug, n) = (&found.slug, found.pr.number);
+    let (owner, name) = (&slug.owner, &slug.name);
+    let heads = Heads::settled(api, slug, &found.pr).await?;
     let diff =
         api.repo().download_pull_diff_or_patch(owner, name, found.index(), "diff", &query).await?;
     let now = api.repo().get_pull_request(owner, name, found.index()).await?;
-    if common::head_sha(&now) != head {
+    if common::head_sha(&now) != common::head_sha(&found.pr)
+        || Heads::of(api, slug, &now).await? != heads
+    {
         return Err(super::conflict(
             format!("pull request #{n}"),
             "changed",
             format!("a push moved the head of #{n} while its diff was read; run the review again"),
         ));
     }
-    Ok((head, diff))
+    Ok(Diffed { heads, diff })
 }
 
 #[cfg(test)]

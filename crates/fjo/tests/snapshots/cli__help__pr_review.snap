@@ -15,6 +15,9 @@ inline comments and no verdict, the review is a comment.
 An approval or a change request is refused if somebody pushes before it is sent.
 --match-head-commit SHA reviews only the commit you looked at.
 
+--commit SHA reviews an older commit. An approval of one counts for the head too,
+unless the base branch ignores stale approvals, so fjo asks before it sends a verdict.
+
 --pending keeps inline comments to yourself until fjo pr review submit, which also
 takes the text. The first one needs a web session (fjo auth login --with-password):
 Forgejo's API cannot start a pending review without sending it to everybody who

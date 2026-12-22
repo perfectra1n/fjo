@@ -1646,6 +1646,7 @@ fn a_body_cut_short_leaves_the_output_file_alone() {
 fn a_diff_for_a_pipe_is_written_as_it_arrives() {
     use std::io::{BufRead, BufReader, Read, Write};
     const PR: &str = r#"{"id":50,"number":5,"title":"t","state":"open","user":{"login":"a"},"head":{"ref":"f","sha":"abc"},"base":{"ref":"main","sha":"def"}}"#;
+    const OWN_REF: &str = r#"[{"ref":"refs/pull/5/head","object":{"sha":"abc"}}]"#;
     let (first_read, wait) = std::sync::mpsc::channel::<()>();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let host = format!("http://{}", listener.local_addr().expect("an address"));
@@ -1655,8 +1656,13 @@ fn a_diff_for_a_pipe_is_written_as_it_arrives() {
             let request = lines.next().and_then(Result::ok).unwrap_or_default();
             while lines.next().and_then(Result::ok).is_some_and(|line| !line.is_empty()) {}
             let head = "HTTP/1.1 200 X\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n";
-            if request.contains("/pulls/5 ") {
-                let _ = write!(stream, "{head}{PR}");
+            let answer = match request.split(' ').nth(1).and_then(|path| path.split_once("/o/r/")) {
+                Some((_, "pulls/5")) => PR,
+                Some((_, "git/refs/pull/5/head")) => OWN_REF,
+                _ => "",
+            };
+            if !answer.is_empty() {
+                let _ = write!(stream, "{head}{answer}");
                 continue;
             }
             let _ = writeln!(stream, "{head}first");
@@ -2388,6 +2394,11 @@ fn a_pending_review_is_submitted_from_its_own_text() {
         (
             "GET /api/v1/repos/o/r/pulls/5/reviews",
             r#"[{"id":9,"state":"PENDING","body":"What I saw.","commit_id":"abc","user":{"login":"me"}}]"#,
+        ),
+        ("GET /api/v1/repos/o/r/pulls/5/reviews/9", r#"{"id":9,"state":"PENDING"}"#),
+        (
+            "GET /api/v1/repos/o/r/git/refs/pull/5/head",
+            r#"[{"ref":"refs/pull/5/head","object":{"sha":"abc"}}]"#,
         ),
         ("POST /api/v1/repos/o/r/pulls/5/reviews/9", r#"{"id":9,"state":"COMMENT"}"#),
     ];

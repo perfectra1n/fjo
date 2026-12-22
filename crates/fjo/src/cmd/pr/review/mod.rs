@@ -17,11 +17,12 @@
 //! that person sends afterwards becomes part of it (`GetCurrentReview` in `services/pull/review.go`):
 //! an approval publishes the draft's comments and replaces its text. A comment that Forgejo fails
 //! to file leaves the ones before it in a pending review as well. So [`mine`] looks for one before
-//! anything is sent.
+//! anything is asked for, and [`last_look::look`] again right before anything is sent.
 
 pub mod comments_file;
 pub mod create;
 pub mod diff_review;
+pub mod last_look;
 pub mod lifecycle;
 pub mod pending;
 pub mod place;
@@ -55,6 +56,9 @@ inline comments and no verdict, the review is a comment.
 
 An approval or a change request is refused if somebody pushes before it is sent.
 --match-head-commit SHA reviews only the commit you looked at.
+
+--commit SHA reviews an older commit. An approval of one counts for the head too,
+unless the base branch ignores stale approvals, so fjo asks before it sends a verdict.
 
 --pending keeps inline comments to yourself until fjo pr review submit, which also
 takes the text. The first one needs a web session (fjo auth login --with-password):
@@ -244,6 +248,27 @@ fn moved(n: impl std::fmt::Display, old: &str, new: &str) -> Error {
             short(old)
         ),
     )
+}
+
+/// Say when `review`, a verdict just given, is not for `asked`, the commit it was meant for, or is
+/// stale without being `older` than the head on purpose.
+fn recorded(found: &Found, review: &PullReview, asked: Option<&str>, older: bool) {
+    let of = Some(review.commit_id.as_str()).filter(|sha| !sha.is_empty());
+    let as_it_is = match (of, asked) {
+        (Some(of), Some(asked)) if of != asked => {
+            format!("for {}, not {}", short(of), short(asked))
+        }
+        _ if review.stale && !older => "as stale: the head has other changes by now".to_owned(),
+        _ => return,
+    };
+    let (id, n) = (review.id, found.pr.number);
+    let back = found
+        .command("pr review delete")
+        .operand(&n.to_string())
+        .flag_value("--review", &id.to_string());
+    support::warn(&format!(
+        "Forgejo recorded review {id} on #{n} {as_it_is}; `{back}` takes it back"
+    ));
 }
 
 /// The first characters of a commit id, as Forgejo shows it.

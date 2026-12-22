@@ -682,11 +682,50 @@ fn a_verdict_is_not_given_to_commits_pushed_meanwhile() {
 
     review(&[&n, "--approve", "--match-head-commit", &old]).assert_code(1, "not the head");
     review(&[&n, "--approve", "--match-head-commit", &new[..12]]).assert_ok("the head");
-    review(&[&n, "--approve", "--commit", &old]).assert_ok("an older one, named");
+    let older = [&n, "--approve", "--commit", &old];
+    review(&older).assert_code(2, "it counts for the head too, and nobody can be asked");
+    review(&[&older[..], &["--yes"]].concat()).assert_ok("an older one, named");
     let (_, body) = repo.api("GET", &format!("pulls/{n}/reviews"), None);
     let all: serde_json::Value = serde_json::from_str(&body).expect("reviews");
     let of: Vec<_> = all.as_array().expect("a list").iter().map(|r| &r["commit_id"]).collect();
     assert_eq!(of, [&new, &new, &old], "{body}");
+}
+
+/// Forgejo serves the diff of the pull request's own ref, which no push moves once it is closed, and
+/// names the branch's tip as its head: a verdict is for the commit whose diff was read.
+#[test]
+fn a_verdict_on_a_closed_pull_request_is_for_the_diff_it_shows() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["pr review", "pr review submit"],
+        hits: ["repoListGitRefs", "repoCreatePullReview", "repoSubmitPullReview"]
+    );
+    let repo = TestRepo::create_initialized(inst, "pr-review-closed");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let clone = dir.path().join("clone");
+    let index = open_pull_request(&repo, &clone, "feature", "f.txt");
+    let (n, slug) = (index.to_string(), repo.slug());
+    let scopes = ["write:repository", "write:issue", "read:user"];
+    let reviewer = inst.scoped_user("closed", &scopes).expect("a second account");
+    let role = Some(r#"{"permission":"write"}"#);
+    let (code, body) = repo.api("PUT", &format!("collaborators/{}", reviewer.name), role);
+    assert_eq!(code, 204, "{body}");
+    let review = |words: &[&str]| {
+        inst.fjo_as(&reviewer.token, [&["pr", "review"], words, &["-R", &slug]].concat())
+    };
+    let old = head_sha(&repo, index);
+    let (code, body) = repo.api("PATCH", &format!("pulls/{n}"), Some(r#"{"state":"closed"}"#));
+    assert_eq!(code, 201, "{body}");
+    commit_on(&clone, "feature", "f.txt", "another first line\n", "after it was closed");
+    assert_ne!(old, head_sha(&repo, index), "the head is the branch's tip");
+
+    review(&[&n, "--approve", "--line", "f.txt:1=as shown"]).assert_ok("of what the diff shows");
+    review(&[&n, "--pending", "-b", "so far", "--yes"]).assert_ok("a pending review");
+    review(&["submit", &n, "--approve", "--match-head-commit", &old]).assert_ok("submit it");
+    let (_, body) = repo.api("GET", &format!("pulls/{n}/reviews"), None);
+    let all: serde_json::Value = serde_json::from_str(&body).expect("reviews");
+    let of: Vec<_> = all.as_array().expect("a list").iter().map(|r| &r["commit_id"]).collect();
+    assert_eq!(of, [&old, &old], "{body}");
 }
 
 /// Where Forgejo files an inline comment, or fails to: a renamed file has another name in each
