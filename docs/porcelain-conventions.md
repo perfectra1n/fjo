@@ -79,7 +79,7 @@ A leaf that edits text opens the editor between 4 and 6 (`BodyOpts::resolve`, or
 | A user flag that takes `@me` | `args::UserArg`; `UserArg::resolve` / `resolve_or_me`, or `args::resolve_users` for a list (one `GET /user`) |
 | A repository argument | `args::RepoArg` + `RepoArg::complete(host, api, DefaultOwner::Me \| Org(..))` |
 | Repo, org, user or instance scope | `args::OwnerScope::from_flags(org, mine, global, \|\| repo)` |
-| A deadline or a time window | `args::Deadline` (bare date = UTC midnight), `args::TimeBound` (bare date = local midnight) |
+| A deadline or a time window | `args::DueDay` or `args::Deadline` (bare date = the end of that day where the server is), `args::TimeBound` (bare date = local midnight) |
 | A tracked-time duration | `args::WorkDuration` (`1h25m`); `args::duration::format` to print one |
 | A value parser's refusal | `args::Refusal` as the `FromStr::Err`, so clap reports it as a `fjo` usage error |
 | `--yes` | flatten `args::YesArg`; `support::confirm(a.yes, Action::Fragment("delete webhook 4"))`, or `confirm_typed` for the one action with no undo |

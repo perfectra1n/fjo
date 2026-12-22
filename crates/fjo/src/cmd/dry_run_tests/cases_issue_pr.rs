@@ -24,6 +24,8 @@ fn on_the_head_branch() -> forgejo_core::context::git::FakeGit {
         .with_ancestor("refs/heads/feature", "abc^{commit}")
 }
 const ATTACHED: &str = r#"[{"id":3,"name":"a.txt"},{"id":6,"name":"Cargo.toml"}]"#;
+/// What the instance says it takes.
+pub const TAKES: (&str, &str) = ("/api/v1/settings/attachment", r#"{"enabled":true}"#);
 const FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
 
 pub const CASES: &[Case] = &[
@@ -40,7 +42,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         argv: &["issue", "attachment", "upload", "4", FILE, "--clobber", "-R", "o/r"],
-        reads: &[("/api/v1/repos/o/r/issues/4/assets", ATTACHED)],
+        reads: &[TAKES, ("/api/v1/repos/o/r/issues/4/assets", ATTACHED)],
         git: checkout,
     },
     Case {
@@ -147,6 +149,7 @@ pub const CASES: &[Case] = &[
     Case {
         argv: &["pr", "attachment", "upload", "5", FILE, "--clobber", "-R", "o/r"],
         reads: &[
+            TAKES,
             ("/api/v1/repos/o/r/pulls/5", PR),
             ("/api/v1/repos/o/r/issues/5/assets", ATTACHED),
         ],

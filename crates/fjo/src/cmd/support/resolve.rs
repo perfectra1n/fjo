@@ -126,12 +126,8 @@ pub const MILESTONE: Noun =
 
 impl<T> Miss<'_, T> {
     /// The convention's refusal (`docs/porcelain-conventions.md`): a `Usage` error naming
-    /// `place` and, when nothing matched, every name there is, sorted.
-    ///
-    /// `Usage` rather than `ResourceNotFound` because nothing was sent: this is a name the user
-    /// typed that does not exist, discovered locally, and the list of what does exist is the
-    /// useful part. `id_of` names each of several hits, so the user can tell them apart, and
-    /// [`by_id`] how to reach one of them at `collection`, the API route the hits live at.
+    /// `place` and, when nothing matched, every name there is, sorted. The way out of several of
+    /// one name is [`by_id`]'s.
     pub fn into_error(
         self,
         noun: Noun,
@@ -140,12 +136,33 @@ impl<T> Miss<'_, T> {
         collection: &str,
         id_of: impl Fn(&T) -> String,
     ) -> Error {
+        self.refusal(noun, name, place, id_of, |id| by_id(noun, collection, id))
+    }
+
+    /// [`Miss::into_error`] for things that commands of their own reach by an id: `apart` says
+    /// which, given the id of the first.
+    ///
+    /// `Usage` rather than `ResourceNotFound` because nothing was sent: this is a name the user
+    /// typed that does not exist, discovered locally, and the list of what does exist is the
+    /// useful part. `id_of` names each of several hits, so the user can tell them apart.
+    pub fn refusal(
+        self,
+        noun: Noun,
+        name: &str,
+        place: &dyn fmt::Display,
+        id_of: impl Fn(&T) -> String,
+        apart: impl Fn(&str) -> String,
+    ) -> Error {
         let name = redact::name(name);
         match self {
+            // Only a lookup by the exact name leaves one behind.
             Miss::None { mut known } => {
                 known.sort_unstable();
+                let near = near(&name, &known).map_or_else(String::new, |near| {
+                    format!(" (did you mean {near}? Upper and lower case differ here)")
+                });
                 usage(format!(
-                    "{place} has no {} {} {name:?}; it has: {}",
+                    "{place} has no {} {} {name:?}{near}; it has: {}",
                     noun.one,
                     noun.called,
                     if known.is_empty() { "none".to_owned() } else { known.join(", ") }
@@ -161,11 +178,23 @@ impl<T> Miss<'_, T> {
                     noun.called,
                     ids.join(", "),
                     noun.keys,
-                    by_id(noun, collection, ids.first().map_or("", String::as_str)),
+                    apart(ids.first().map_or("", String::as_str)),
                 ))
             }
         }
     }
+}
+
+/// The names of `known` that differ from `name` only in case, quoted.
+pub fn near(name: &str, known: &[&str]) -> Option<String> {
+    let mut near: Vec<String> = known
+        .iter()
+        .filter(|k| **k != name && same_name_ci(k, name))
+        .map(|k| format!("{k:?}"))
+        .collect();
+    near.sort_unstable();
+    near.dedup();
+    (!near.is_empty()).then(|| near.join(" or "))
 }
 
 /// The way out of two items sharing a name: rename or delete one by its id, at `collection`,
@@ -173,7 +202,7 @@ impl<T> Miss<'_, T> {
 ///
 /// Not `label edit` or `milestone delete`, which look the item up by the same name and are
 /// refused the same way. The commands go to the instance this command runs against.
-fn by_id(noun: Noun, collection: &str, id: &str) -> String {
+pub fn by_id(noun: Noun, collection: &str, id: &str) -> String {
     let api = |words: String| super::command(&words);
     let item = shell_word(&format!("{collection}/{id}"));
     let field = noun.field;
@@ -387,9 +416,6 @@ pub struct LabelChange {
     pub add: Vec<LabelId>,
     /// The labels it carries whose name a `--remove-label` names.
     pub remove: Vec<LabelId>,
-    /// The set after the edit: the current ids less [`remove`](Self::remove), then
-    /// [`add`](Self::add).
-    pub result: Vec<LabelId>,
 }
 
 /// The label edit `labels` makes to an issue or pull request carrying `current`, in `slug`, and
@@ -422,11 +448,10 @@ pub async fn plan_label_change(
         .collect();
     let unattached: Vec<String> = labels.remove.iter().filter(|n| !attached(n)).cloned().collect();
     let missing: Vec<String> = labels.add.iter().filter(|n| !attached(n)).cloned().collect();
-    let mut result: Vec<LabelId> =
-        current.iter().map(|l| l.id).filter(|id| !remove.contains(id)).collect();
+    let kept = |id: &LabelId| current.iter().any(|l| l.id == *id) && !remove.contains(id);
     let looked_up: Vec<String> = unattached.iter().chain(&missing).cloned().collect();
     if looked_up.is_empty() {
-        return Ok((LabelChange { add: Vec::new(), remove, result }, Vec::new()));
+        return Ok((LabelChange { add: Vec::new(), remove }, Vec::new()));
     }
     let (repo, org, unread) = usable_labels(api, slug, &looked_up, Matching::IgnoreCase).await?;
 
@@ -440,8 +465,7 @@ pub async fn plan_label_change(
     }
     let mut add = Vec::new();
     for id in ids_among(&repo, &org, slug, &missing).map_err(|e| or_unread(e, unread))? {
-        if !result.contains(&id) {
-            result.push(id);
+        if !kept(&id) && !add.contains(&id) {
             add.push(id);
         }
     }
@@ -449,7 +473,7 @@ pub async fn plan_label_change(
         .iter()
         .map(|name| format!("label {name:?} is not attached; nothing to remove"))
         .collect();
-    Ok((LabelChange { add, remove, result }, notes))
+    Ok((LabelChange { add, remove }, notes))
 }
 
 // ------------------------------------------------------------------------------- milestones
@@ -484,16 +508,19 @@ pub async fn milestones(api: &Api, slug: &RepoSlug) -> Result<Vec<Milestone>> {
 /// object.
 pub async fn milestone(api: &Api, slug: &RepoSlug, title: &str) -> Result<Milestone> {
     let all = milestones(api, slug).await?;
-    milestone_among(&all, slug, title).cloned()
+    milestone_among(&all, slug, title, Matching::IgnoreCase).cloned()
 }
 
-/// [`milestone`] among `all` of `slug`'s, for a command that asks more of them.
+/// [`milestone`] among `all` of `slug`'s, for a command that asks more of them. One that deletes
+/// or changes it takes the exact title: done again once the milestone is gone, it would otherwise
+/// be done to one whose title differs only in case.
 pub fn milestone_among<'a>(
     all: &'a [Milestone],
     slug: &RepoSlug,
     title: &str,
+    rule: Matching,
 ) -> Result<&'a Milestone> {
-    pick(all, title, milestone_title, Matching::IgnoreCase).map_err(|miss| {
+    pick(all, title, milestone_title, rule).map_err(|miss| {
         miss.into_error(MILESTONE, title, slug, &milestones_route(slug), |m| m.id.to_string())
     })
 }
@@ -1413,19 +1440,18 @@ mod tests {
         let ids = |ids: &[i64]| ids.iter().copied().map(LabelId::new).collect::<Vec<_>>();
 
         let c = change(&["org-only"], &[]).await.unwrap();
-        assert_eq!(c.result, ids(&[10, 2, 3, 11]));
         assert_eq!((c.add, c.remove), (ids(&[11]), ids(&[])));
 
         // Removing by name takes off every attached label called that, and reads nothing.
         let before = fake.calls().len();
         let c = change(&[], &["DUP"]).await.unwrap();
-        assert_eq!((c.result, c.add, c.remove), (ids(&[10]), ids(&[]), ids(&[2, 3])));
+        assert_eq!((c.add, c.remove), (ids(&[]), ids(&[2, 3])));
         assert_eq!(fake.calls().len(), before, "a removal needs no lookup");
 
         // Adding a name already attached is a no-op, rather than an ambiguous `dup`; removing a
         // label that exists but is not attached removes nothing.
         let c = change(&["dup", "bug"], &["org-only"]).await.unwrap();
-        assert_eq!((c.result, c.add, c.remove), (ids(&[10, 2, 3]), ids(&[]), ids(&[])));
+        assert_eq!((c.add, c.remove), (ids(&[]), ids(&[])));
 
         // Removing a name no label has is refused, naming the labels there are.
         let err = change(&[], &["nope"]).await.unwrap_err();

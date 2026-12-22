@@ -1,0 +1,211 @@
+//! `--add-label` and `--remove-label`, for `issue edit` and `pr edit`.
+//!
+//! The change goes through the label routes, never through a body with the whole set: a set would
+//! discard a label somebody else added between the read and the write, and of two labels of one
+//! exclusive scope (`prio/low` and `prio/high`) Forgejo keeps the last of a set, but the new one
+//! of an addition.
+
+use forgejo_core::error::{Error, Result};
+use forgejo_core::http::{Request, encode};
+use forgejo_core::types::ids::{IssueIndex, LabelId};
+use forgejo_core::types::{RepoSlug, same_name_ci};
+use forgejo_model::Label;
+
+use super::meta::{At, Rest};
+use crate::cmd::support::{self, SetEdit};
+
+/// The label part of an edit, every name looked up.
+#[derive(Debug, Default)]
+pub struct LabelEdit {
+    add: Vec<LabelId>,
+    /// `add` as the flags name them.
+    named: Vec<String>,
+    /// Every label on the issue before the edit.
+    attached: Vec<Label>,
+    /// Those of them to take off.
+    removing: Vec<Label>,
+    /// Notes about the edit (a label to take off that is not on), for the caller to print once its
+    /// last write has gone through.
+    pub notes: Vec<String>,
+}
+
+impl LabelEdit {
+    /// Look up what `labels` adds to and removes from an issue of `slug` that carries `attached`.
+    /// A name that is not there is refused here, before the first write.
+    pub async fn plan(
+        api: &forgejo_client::Api,
+        slug: &RepoSlug,
+        attached: &[Label],
+        labels: SetEdit<'_>,
+    ) -> Result<Self> {
+        if labels.is_empty() {
+            return Ok(Self::default());
+        }
+        let (change, notes) =
+            support::resolve::plan_label_change(api, slug, attached, labels).await?;
+        let on = |name: &&String| !attached.iter().any(|l| same_name_ci(name, &l.name));
+        let named = labels.add.iter().filter(on).cloned().collect();
+        let removing = attached.iter().filter(|l| change.remove.contains(&l.id)).cloned().collect();
+        Ok(Self { add: change.add, named, attached: attached.to_vec(), removing, notes })
+    }
+
+    /// Whether there is nothing to send: also when every label is as it was asked to be.
+    pub fn is_empty(&self) -> bool {
+        self.add.is_empty() && self.removing.is_empty()
+    }
+
+    /// Make the change on issue `this`, as steps of `rest`. One that fails stops nothing: the
+    /// labels do not need one another, and nothing else needs them.
+    pub async fn write(&self, at: At<'_>, this: IssueIndex, rest: &mut Rest) -> Result<()> {
+        if !self.add.is_empty() {
+            match add(at, this, &self.add).await {
+                Ok(()) => rest.done(format!("the new labels were added to #{this}")),
+                Err(e) => rest.failed_first(format!("add labels to #{this}"), e, |cmd| {
+                    self.named.iter().fold(cmd, |cmd, name| cmd.flag_value("--add-label", name))
+                })?,
+            }
+        }
+        for label in &self.removing {
+            match detach(at, this, label, &self.attached).await {
+                Ok(()) => rest.done(removed(label)),
+                Err(e) => rest.failed_first(remove(label), e, |cmd| {
+                    cmd.flag_value("--remove-label", &label.name)
+                })?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Take off by id what is still among `now`, the labels of `this` after [`LabelEdit::write`]:
+    /// the name went to another label called that, which the issue does not carry. Answers the
+    /// labels as they then are. One that no request takes off is a failed step.
+    pub async fn settle(
+        &self,
+        at: At<'_>,
+        this: IssueIndex,
+        now: Vec<Label>,
+        rest: &mut Rest,
+    ) -> Result<Vec<Label>> {
+        let missed = |now: &[Label], rest: &Rest| -> Vec<Label> {
+            let taken = |l: &&Label| self.removing.iter().any(|r| r.id == l.id);
+            now.iter().filter(taken).filter(|l| rest.did(&removed(l))).cloned().collect()
+        };
+        let left = missed(&now, rest);
+        for label in &left {
+            rest.not_done(&removed(label));
+        }
+        let mut again = false;
+        for label in &left {
+            let e = match detach_by_id(at, this, label).await {
+                Ok(true) => {
+                    again = true;
+                    rest.done(removed(label));
+                    continue;
+                }
+                Ok(false) => still_attached(at.slug, this, label),
+                Err(e) => e,
+            };
+            rest.failed_apart(&remove(label), e, None)?;
+        }
+        if !again {
+            return Ok(now);
+        }
+        let (owner, name) = (&at.slug.owner, &at.slug.name);
+        let now = match at.api.issue().get_issue(owner, name, this.get()).await {
+            Ok(issue) => issue.labels,
+            Err(e) => {
+                let view = support::command("issue view").operand(&this.to_string());
+                let view = view.with_repo(at.slug).into();
+                rest.failed_apart(&format!("read #{this} back"), e, Some(view))?;
+                return Ok(now);
+            }
+        };
+        for label in missed(&now, rest) {
+            rest.not_done(&removed(&label));
+            rest.failed_apart(&remove(&label), still_attached(at.slug, this, &label), None)?;
+        }
+        Ok(now)
+    }
+}
+
+/// `label` coming off, as the steps of an edit name it.
+fn removed(label: &Label) -> String {
+    format!("label {} was removed", label.name)
+}
+
+/// The step that takes `label` off.
+fn remove(label: &Label) -> String {
+    format!("remove label {}", label.name)
+}
+
+/// `POST /repos/{owner}/{repo}/issues/{index}/labels` with label **ids**.
+///
+/// The generated `IssueLabelsOption` carries names only, and a name lets the server choose
+/// between a repository label and an organization label of that name; an id is the label meant.
+async fn add(at: At<'_>, this: IssueIndex, ids: &[LabelId]) -> Result<()> {
+    let (owner, name) = (encode::seg(&at.slug.owner)?, encode::seg(&at.slug.name)?);
+    let path = format!("/repos/{owner}/{name}/issues/{this}/labels");
+    let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
+    let body = serde_json::json!({ "labels": ids });
+    let _: Vec<Label> = at.api.client().json(Request::post(path).json_body(&body)?).await?;
+    Ok(())
+}
+
+/// Take `label` off the issue or pull request that carries `attached`.
+///
+/// Forgejo's `DELETE …/labels/{identifier}` reads the identifier as a repository label's name,
+/// then an organization label's name, and only then as a repository label's id. So the name is
+/// what is sent: the id of `bug` may be the name of another label. The id is for a repository's
+/// label whose name another attached one shares, which the name does not tell apart, and only
+/// while no attached label is named that number.
+///
+/// The name of a label may also be another one's that is not attached, which only the issue shows
+/// afterwards: see [`detach_by_id`]. `.` and `..` can be no part of a path, so a label called that
+/// goes there directly.
+async fn detach(at: At<'_>, this: IssueIndex, label: &Label, attached: &[Label]) -> Result<()> {
+    if encode::seg(&label.name).is_err() && detach_by_id(at, this, label).await? {
+        return Ok(());
+    }
+    let id = label.id.to_string();
+    let shared = attached.iter().any(|l| l.id != label.id && same_name_ci(&l.name, &label.name));
+    let by_id = shared
+        && !is_an_organizations(label)
+        && !attached.iter().any(|l| same_name_ci(&l.name, &id));
+    send_removal(at, this, if by_id { &id } else { &label.name }).await
+}
+
+/// Take `label` off by its id, or answer `false`, having sent nothing, when Forgejo would not read
+/// it as one: it looks an organization's label up by name alone, and takes a number for the name
+/// of any label called that before it takes it for an id.
+async fn detach_by_id(at: At<'_>, this: IssueIndex, label: &Label) -> Result<bool> {
+    let id = label.id.to_string();
+    if is_an_organizations(label)
+        || !support::resolve::no_label_is_named(at.api, at.slug, &id).await?
+    {
+        return Ok(false);
+    }
+    send_removal(at, this, &id).await?;
+    Ok(true)
+}
+
+async fn send_removal(at: At<'_>, this: IssueIndex, identifier: &str) -> Result<()> {
+    let body = forgejo_model::DeleteLabelsOption::default();
+    let (owner, name) = (&at.slug.owner, &at.slug.name);
+    at.api.issue().remove_label(owner, name, this.get(), identifier, &body).await
+}
+
+/// Whether a label is an organization's rather than the repository's, by the route it is at.
+fn is_an_organizations(label: &Label) -> bool {
+    label.url.contains("/api/v1/orgs/")
+}
+
+/// A label [`detach`] was asked to take off and the issue still carries: Forgejo took the
+/// identifier for another label, and answers a removal of one that is not attached with success.
+fn still_attached(slug: &RepoSlug, this: IssueIndex, label: &Label) -> Error {
+    support::usage(format!(
+        "label {:?} is still attached to #{this}: another label of {slug} has that name or \
+         number, and Forgejo resolves a removal to it. Rename one of the two, or remove the label \
+         in a browser",
+        label.name,
+    ))
+}

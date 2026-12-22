@@ -11,18 +11,64 @@
 //! Unparseable timestamps also become `None` rather than a hard error: a malformed date in
 //! one field of one row must not fail the whole command.
 
+use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::str::FromStr;
 
 use jiff::Timestamp as JiffTimestamp;
+use jiff::civil::Date;
+use jiff::fmt::temporal::Pieces;
+use jiff::tz::Offset;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// An instant in time, serialized as RFC 3339.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Timestamp(JiffTimestamp);
+/// An instant in time, serialized as RFC 3339 in UTC.
+///
+/// It remembers the UTC offset it was written with, which two of one instant may differ in and
+/// are equal all the same: Forgejo writes every timestamp in its own zone (`DefaultUILocation` in
+/// its `modules/setting/time.go`), and only there is the day of a due date the day somebody chose.
+#[derive(Debug, Clone, Copy)]
+pub struct Timestamp(JiffTimestamp, Option<Offset>);
+
+impl PartialEq for Timestamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for Timestamp {}
+
+impl PartialOrd for Timestamp {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Timestamp {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.cmp(&other.0)
+    }
+}
+
+impl Hash for Timestamp {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl FromStr for Timestamp {
+    type Err = jiff::Error;
+
+    fn from_str(text: &str) -> Result<Self, jiff::Error> {
+        let at = text.parse::<JiffTimestamp>()?;
+        let offset = Pieces::parse(text).ok().and_then(|pieces| pieces.to_numeric_offset());
+        Ok(Self(at, offset))
+    }
+}
 
 impl Timestamp {
     pub const fn from_jiff(t: JiffTimestamp) -> Self {
-        Self(t)
+        Self(t, None)
     }
 
     pub const fn as_jiff(self) -> JiffTimestamp {
@@ -30,7 +76,18 @@ impl Timestamp {
     }
 
     pub fn now() -> Self {
-        Self(JiffTimestamp::now())
+        Self::from_jiff(JiffTimestamp::now())
+    }
+
+    /// The UTC offset it was written with, when it was read from text.
+    pub const fn offset(self) -> Option<Offset> {
+        self.1
+    }
+
+    /// The day it was written as: `2026-12-31` for `2026-12-31T23:59:59-05:00`, which is in the
+    /// next year in UTC.
+    pub fn day(self) -> Date {
+        self.1.unwrap_or(Offset::UTC).to_datetime(self.0).date()
     }
 
     /// True for Go's zero time and the unix epoch, both of which Forgejo uses to mean
@@ -51,7 +108,7 @@ impl Default for Timestamp {
     /// `Default` here, that one field would make its struct — and therefore the container-level
     /// `#[serde(default)]` the whole forward-compatibility story rests on — impossible to derive.
     fn default() -> Self {
-        Self(JiffTimestamp::UNIX_EPOCH)
+        Self::from_jiff(JiffTimestamp::UNIX_EPOCH)
     }
 }
 
@@ -63,7 +120,7 @@ impl fmt::Display for Timestamp {
 
 impl From<JiffTimestamp> for Timestamp {
     fn from(t: JiffTimestamp) -> Self {
-        Self(t)
+        Self::from_jiff(t)
     }
 }
 
@@ -76,7 +133,7 @@ impl Serialize for Timestamp {
 impl<'de> Deserialize<'de> for Timestamp {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        s.parse::<JiffTimestamp>().map(Self).map_err(serde::de::Error::custom)
+        s.parse().map_err(serde::de::Error::custom)
     }
 }
 
@@ -94,11 +151,8 @@ where
     if s.is_empty() {
         return Ok(None);
     }
-    match s.parse::<JiffTimestamp>() {
-        Ok(t) => {
-            let t = Timestamp(t);
-            Ok(if t.is_unset() { None } else { Some(t) })
-        }
+    match s.parse::<Timestamp>() {
+        Ok(t) => Ok(if t.is_unset() { None } else { Some(t) }),
         Err(_) => {
             crate::error::compat::note_unparsed("timestamp", s);
             Ok(None)
@@ -155,6 +209,21 @@ mod tests {
         // `Foo::default()`. If it were "now" or some arbitrary date, a caller who never set the
         // field would send a real deadline to the server.
         assert!(Timestamp::default().is_unset());
+    }
+
+    /// Bug this prevents: a due date at the end of December 31 in New York shown as January 1.
+    #[test]
+    fn a_day_is_the_one_written_and_an_instant_is_one_however_it_is_written() {
+        let here = de(r#"{"t":"2026-12-31T23:59:59-05:00"}"#).unwrap();
+        let utc = de(r#"{"t":"2027-01-01T04:59:59Z"}"#).unwrap();
+        assert_eq!(here, utc);
+        assert_eq!(here.cmp(&utc), Ordering::Equal);
+        assert_eq!((here.day().to_string(), utc.day().to_string()), {
+            ("2026-12-31".to_owned(), "2027-01-01".to_owned())
+        });
+        assert_eq!((here.offset(), utc.offset()), (Some(jiff::tz::offset(-5)), Some(Offset::UTC)));
+        assert_eq!(serde_json::to_string(&here).unwrap(), r#""2027-01-01T04:59:59Z""#);
+        assert_eq!(Timestamp::now().offset(), None);
     }
 
     #[test]

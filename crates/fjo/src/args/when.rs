@@ -1,15 +1,15 @@
 //! Points in time on the command line: deadlines and the bounds of a time window.
 //!
 //! The two read a bare date differently, on purpose. A [`Deadline`] is stored on the server and
-//! shown to everybody, so a bare date is midnight UTC, which is what Forgejo's own date picker
-//! sends. A [`TimeBound`] narrows what *you* are shown, so a bare date is your own local midnight:
+//! shown to everybody, so a bare date is that day in the server's zone, to its end, which is what
+//! Forgejo's own date picker makes of one. A [`TimeBound`] narrows what *you* are shown, so a bare date is your own local midnight:
 //! somebody in UTC+13 asking for "since 2026-09-01" means their first of September.
 
 use std::fmt;
 use std::str::FromStr;
 
 use forgejo_core::types::Timestamp;
-use jiff::tz::TimeZone;
+use jiff::tz::{Offset, TimeZone};
 
 use super::Refusal;
 use super::duration;
@@ -60,34 +60,63 @@ fn is_bare_date(text: &str) -> bool {
         })
 }
 
-/// A deadline: a full RFC 3339 timestamp, or a bare `YYYY-MM-DD` meaning midnight UTC.
+/// The due date of a milestone: a full RFC 3339 timestamp, or a bare `YYYY-MM-DD`, which is a
+/// [`DueDay`].
 ///
 /// A bare date is not valid RFC 3339, so without this the server answers `parsing time
 /// "2026-12-31" as "2006-01-02T15:04:05Z07:00": cannot parse`, which tells a user nothing about
 /// what to write instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Deadline(pub Timestamp);
+pub enum Deadline {
+    At(Timestamp),
+    On(DueDay),
+}
 
 impl FromStr for Deadline {
     type Err = Refusal;
 
     fn from_str(text: &str) -> Result<Self, Refusal> {
-        let trimmed = text.trim();
-        match Written::read(trimmed)? {
-            Some(Written::Instant(ts)) => return Ok(Self(Timestamp::from_jiff(ts))),
-            Some(Written::Date(date)) => {
-                let zoned = date.to_zoned(TimeZone::UTC).map_err(|e| {
-                    Refusal::new(format!("{trimmed:?} is not a date fjo can use: {e}"))
-                })?;
-                return Ok(Self(Timestamp::from_jiff(zoned.timestamp())));
-            }
-            None => {}
+        Ok(match written_date(text.trim())? {
+            Written::Instant(ts) => Self::At(Timestamp::from_jiff(ts)),
+            Written::Date(day) => Self::On(DueDay { day, server: None }),
+        })
+    }
+}
+
+impl Deadline {
+    /// The same on a server at `offset`: see [`DueDay::on_server`].
+    pub fn on_server(self, offset: Option<Offset>) -> Self {
+        match self {
+            Self::At(_) => self,
+            Self::On(day) => Self::On(day.on_server(offset)),
         }
-        Err(Refusal::new(format!(
+    }
+
+    /// The instant to send.
+    pub fn instant(self) -> Timestamp {
+        match self {
+            Self::At(at) => at,
+            Self::On(day) => day.instant(),
+        }
+    }
+
+    /// Whether `there` is it already.
+    pub fn is(self, there: Timestamp) -> bool {
+        match self {
+            Self::At(at) => at == there,
+            Self::On(day) => day.is(there),
+        }
+    }
+}
+
+/// [`Written::read`], and a refusal of what is neither form.
+fn written_date(trimmed: &str) -> Result<Written, Refusal> {
+    Written::read(trimmed)?.ok_or_else(|| {
+        Refusal::new(format!(
             "{trimmed:?} is not a date; write it as YYYY-MM-DD (e.g. 2026-12-31) or as a full RFC \
              3339 timestamp"
-        )))
-    }
+        ))
+    })
 }
 
 /// A calendar day, as the activity routes take it: `YYYY-MM-DD`, in the server's time zone.
@@ -124,16 +153,19 @@ impl FromStr for CalendarDay {
 /// timestamp whose own date is the day (`2026-12-31T22:00:00-05:00` is the 31st, though it is the
 /// 1st in UTC). The time of day is dropped: Forgejo shows a due date as a day.
 ///
-/// It shows it in the server's zone, and stores the instant a create sends, but moves the one an
-/// edit sends to 23:59:59 of its day in the offset it is written in. Both are therefore sent as
-/// 23:59:59 at UTC+13, which is 10:59:59 UTC and on that day from UTC-10 to UTC+13, and which an
-/// edit leaves where it is. A milestone's due date is a [`Deadline`].
+/// It shows it in its own zone, and counts it as overdue from the instant on. A create stores the
+/// instant it is sent; an edit moves it to 23:59:59 of its day in the offset it is written in. So
+/// both are sent as 23:59:59 of the day in an offset one hour east of the server's
+/// ([`DueDay::on_server`]): the server may be an hour further east on that day than it is now, for
+/// daylight saving, and the day must be the same. It is overdue one or two hours before it ends.
+///
+/// For a server whose offset is not known it is UTC+13: 10:59:59 UTC, which is on that day from
+/// UTC-10 to UTC+13.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(into = "String", try_from = "String")]
 pub struct DueDay {
     day: jiff::civil::Date,
-    /// The instant as given, for a day whose own is past what a timestamp holds.
-    at: Timestamp,
+    server: Option<Offset>,
 }
 
 impl From<DueDay> for String {
@@ -154,34 +186,48 @@ impl FromStr for DueDay {
     type Err = Refusal;
 
     fn from_str(text: &str) -> Result<Self, Refusal> {
-        // The same forms, and the same refusal, as a deadline.
-        let Deadline(at) = text.parse()?;
         let trimmed = text.trim();
-        // A timestamp's date as written, in its own offset; a bare date is itself.
-        let written = trimmed
-            .parse::<jiff::civil::DateTime>()
-            .map(|dt| dt.date())
-            .or_else(|_| trimmed.parse::<jiff::civil::Date>());
-        let day = written.unwrap_or_else(|_| at.as_jiff().to_zoned(TimeZone::UTC).date());
-        Ok(Self { day, at })
+        let day = match written_date(trimmed)? {
+            Written::Date(day) => day,
+            // Its date as written, in its own offset.
+            Written::Instant(at) => trimmed
+                .parse::<Timestamp>()
+                .map_or_else(|_| Timestamp::from_jiff(at).day(), Timestamp::day),
+        };
+        Ok(Self { day, server: None })
     }
 }
 
 impl DueDay {
-    /// The offset a due date is sent in, in hours.
-    const AT: i8 = 13;
+    /// The same day on a server that writes its timestamps with `offset`.
+    pub fn on_server(self, offset: Option<Offset>) -> Self {
+        Self { server: offset, ..self }
+    }
+
+    /// The offset it is sent in.
+    fn sent_in(self) -> Offset {
+        let east = |o: Offset| o.checked_add(jiff::SignedDuration::from_hours(1)).ok();
+        self.server.and_then(east).unwrap_or(jiff::tz::offset(13))
+    }
 
     /// The due date as a create sends it.
     pub fn instant(self) -> Timestamp {
-        self.day
-            .at(23, 59, 59, 0)
-            .to_zoned(TimeZone::fixed(jiff::tz::offset(Self::AT)))
-            .map_or(self.at, |end| Timestamp::from_jiff(end.timestamp()))
+        // The last days a timestamp can hold end past the last instant it can.
+        let end = self.sent_in().to_timestamp(self.day.at(23, 59, 59, 0));
+        Timestamp::from_jiff(end.unwrap_or(jiff::Timestamp::MAX))
     }
 
     /// The same instant as an edit sends it, in the offset that keeps it.
     pub fn edit_form(self) -> String {
-        format!("{}T23:59:59+{:02}:00", self.day, Self::AT)
+        let minutes = self.sent_in().seconds() / 60;
+        let sign = if minutes < 0 { '-' } else { '+' };
+        let (hours, minutes) = (minutes.abs() / 60, minutes.abs() % 60);
+        format!("{}T23:59:59{sign}{hours:02}:{minutes:02}", self.day)
+    }
+
+    /// Whether `there`, a due date as the server writes it, is on this day.
+    pub fn is(self, there: Timestamp) -> bool {
+        there.day() == self.day || there == self.instant()
     }
 }
 
@@ -324,14 +370,17 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_deadline_is_midnight_utc() {
+    fn a_bare_deadline_is_a_day() {
         // Bug this prevents: passing `2026-12-31` straight to the API, which answers with a Go
         // time-parsing error naming a layout string no user has ever seen.
-        let Deadline(ts) = "2026-12-31".parse().unwrap();
-        assert_eq!(ts.as_jiff().to_string(), "2026-12-31T00:00:00Z");
+        let sent = |text: &str, server: i8| {
+            let due = text.parse::<Deadline>().unwrap().on_server(Some(jiff::tz::offset(server)));
+            due.instant().to_string()
+        };
+        assert_eq!(sent("2026-12-31", 0), "2026-12-31T22:59:59Z");
+        assert_eq!(sent("2026-12-31", -5), "2027-01-01T03:59:59Z");
         // A full timestamp still works, and keeps its time of day.
-        let Deadline(ts) = "2026-12-31T13:45:00Z".parse().unwrap();
-        assert_eq!(ts.as_jiff().to_string(), "2026-12-31T13:45:00Z");
+        assert_eq!(sent("2026-12-31T13:45:00Z", -5), "2026-12-31T13:45:00Z");
 
         let e = forgejo_core::Error::from("next tuesday".parse::<Deadline>().unwrap_err());
         assert_eq!(e.exit_code(), 2);
@@ -401,8 +450,8 @@ mod tests {
             assert!(e.to_string().contains("offset"), "{input}: {e}");
         }
         // With an offset, the time of day is kept.
-        let Deadline(ts) = "2026-12-31T13:45:00+02:00".parse().unwrap();
-        assert_eq!(ts.as_jiff().to_string(), "2026-12-31T11:45:00Z");
+        let ts = "2026-12-31T13:45:00+02:00".parse::<Deadline>().unwrap().instant();
+        assert_eq!(ts.to_string(), "2026-12-31T11:45:00Z");
         assert_eq!(bound("2026-09-01T09:00:00+02:00").unwrap(), "2026-09-01T07:00:00Z");
         // Only a bare YYYY-MM-DD is a date; nothing else shaped like one is.
         for input in ["garbage", "2026-13-01", "2026-02-30", "20261231"] {
@@ -455,10 +504,36 @@ mod tests {
         assert!(e.to_string().contains("YYYY-MM-DD"), "{e}");
     }
 
+    /// Bug this prevents: a due date that is overdue from noon on, and one on the day after, when
+    /// the server's clock is an hour further on that day than it is now.
+    #[test]
+    fn a_due_day_lasts_to_its_end_where_the_server_is() {
+        let due = "2026-07-01".parse::<DueDay>().unwrap();
+        for minutes in [-11 * 60, -5 * 60, 0, 5 * 60 + 45, 13 * 60, 14 * 60] {
+            let now = Offset::from_seconds(minutes * 60).unwrap();
+            let sent = due.on_server(Some(now));
+            for later in [-1, 0, 1] {
+                let then = now.checked_add(jiff::SignedDuration::from_hours(later)).unwrap();
+                let seen = then.to_datetime(sent.instant().as_jiff());
+                assert_eq!(seen.date().to_string(), "2026-07-01", "{now} {later}");
+                assert!(seen.hour() >= 21, "{now} {later}: {seen}");
+            }
+            let edited: jiff::Timestamp = sent.edit_form().parse().unwrap();
+            assert_eq!(edited, sent.instant().as_jiff(), "an edit lands where a create does");
+        }
+        assert_eq!(due.on_server(Some(jiff::tz::offset(-5))).edit_form(), {
+            "2026-07-01T23:59:59-04:00"
+        });
+        let nepal = Offset::from_seconds((5 * 60 + 45) * 60).unwrap();
+        assert_eq!(due.on_server(Some(nepal)).edit_form(), "2026-07-01T23:59:59+06:45");
+        assert!(due.is("2026-07-01T23:59:59-05:00".parse().unwrap()));
+        assert!(!due.is("2026-07-02T00:00:00-05:00".parse().unwrap()));
+    }
+
     /// Bug this prevents: `--deadline 2026-12-31` sent as 23:59:59 UTC, which a server in any
     /// zone east of UTC shows as January 1, or a create and an edit storing two instants.
     #[test]
-    fn a_due_day_stays_on_its_day_in_every_zone() {
+    fn a_due_day_for_a_server_whose_zone_is_not_known_stays_on_its_day_in_most() {
         let due = "2026-12-31".parse::<DueDay>().unwrap();
         let at = due.instant().as_jiff();
         assert_eq!(at.to_string(), "2026-12-31T10:59:59Z");

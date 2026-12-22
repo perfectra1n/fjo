@@ -199,6 +199,51 @@ pub fn find_in<'b>(
     })
 }
 
+/// The board called `title` that an issue of `slug` can be on, and whose it is: one of the
+/// repository's, or of its owner's. The rule is [`find_in`]'s over both: closed boards are searched
+/// too, a title that matches exactly wins over one that differs in case, wherever it is, and
+/// several that nothing tells apart are refused.
+pub async fn for_issues_of(
+    rt: &mut Runtime,
+    slug: &RepoSlug,
+    title: &str,
+) -> Result<(ProjectRef, String)> {
+    let mut read: Vec<(String, Vec<ProjectRef>)> = Vec::new();
+    let mut unread = String::new();
+    for (whose, index) in
+        [(slug.to_string(), index_of_repo(slug)), (slug.owner.clone(), index_of_owner(&slug.owner))]
+    {
+        match list_at(rt, &index, StateFilter::All).await {
+            Ok(boards) => {
+                let exact = boards.iter().any(|b| b.title == title);
+                read.push((whose, boards));
+                if exact {
+                    break;
+                }
+            }
+            // Boards can be switched off for a repository and for an owner, and either may be
+            // closed to the caller.
+            Err(e) if matches!(e.kind(), ErrorKind::WebRefused { status: 403 | 404, .. }) => {
+                unread = format!(". The boards of {whose} could not be read: {e}");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    for rule in [Matching::Exact, Matching::IgnoreCase] {
+        for (whose, boards) in &read {
+            match pick(boards, title, |b| b.title.as_str(), rule) {
+                Ok(board) => return Ok((board.clone(), whose.clone())),
+                Err(Miss::None { .. }) => {}
+                Err(Miss::Ambiguous { hits }) => {
+                    let several = several(title, &hits);
+                    return Err(usage(format!("in {whose}, {several}. Rename one of them")));
+                }
+            }
+        }
+    }
+    Err(usage(format!("no board of {slug} or of {} is called {title:?}{unread}", slug.owner)))
+}
+
 /// The board that answers to `title`, before one is given it: a second would leave both
 /// reachable only by id. When several do already, that is refused here.
 pub fn taken<'b>(

@@ -1,19 +1,22 @@
 //! What `fjo pr close --delete-branch` does with the head branch.
 //!
-//! Forgejo closes every open pull request that has a deleted branch as its head *or its base*, in
-//! the branch's repository and in the one it was forked from (`CloseBranchPulls` in its
-//! `services/pull/pull.go`). Deleting the branch at the bottom of a stack would close the rest of
-//! it, so a branch another open pull request uses is kept. A pull request that was closed before
-//! this command may also have a branch that has moved on since, which is kept too.
+//! Forgejo closes every open pull request that has a deleted branch as its head *or its base*
+//! (`CloseBranchPulls` in its `services/pull/pull.go`), and one that has it as its head may be in
+//! the branch's repository, in the one that was forked from, or in a fork. Deleting the branch at
+//! the bottom of a stack would close the rest of it, so a branch another open pull request uses is
+//! kept, and so is one that cannot be told to be free: a fork may be closed to the caller. The
+//! default branch is kept because Forgejo refuses to delete it, and a branch with commits the pull
+//! request was not closed with because they would be lost.
 //!
-//! All of it is read before the pull request is touched, so a read that fails changes nothing.
+//! All of it is read before the pull request is touched, so a read that fails changes nothing. The
+//! branch is read once more right before it is deleted.
 
 use forgejo_client::Api;
-use forgejo_client::query::RepoListPullRequestsQuery;
-use forgejo_core::Result;
+use forgejo_client::query::{ListForksQuery, RepoListPullRequestsQuery};
 use forgejo_core::types::RepoSlug;
+use forgejo_core::{Error, Result};
 use forgejo_model::{PrBranchInfo, PullRequest};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 
 use super::common;
 use crate::args::StateFilter;
@@ -25,12 +28,17 @@ use crate::output::Term;
 /// What to do with the head branch once its pull request is closed.
 #[derive(Debug, PartialEq, Eq)]
 pub enum HeadBranch {
-    Delete(String),
+    /// It goes, while it is still `at` this commit.
+    Delete { branch: String, at: String },
     /// There is none this command could delete, which is why.
     None(&'static str),
     /// It stays, though `--delete-branch` was given, and why.
     Kept(String),
 }
+
+/// How many forks are asked for pull requests, and how many at a time.
+const FORKS: usize = 50;
+const FORKS_AT_ONCE: usize = 8;
 
 /// When the pull request was closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +66,12 @@ impl HeadBranch {
         if *branch == own_ref(pr) {
             return Ok(Self::None("the head branch was already gone"));
         }
+        let of = head.repo.as_ref();
+        if of.is_some_and(|repo| repo.default_branch == *branch) {
+            return Ok(Self::Kept(format!(
+                "branch {branch} was kept: it is the default branch of {slug}"
+            )));
+        }
         // `head.sha` follows the branch while there is one. The pull request's own ref stays where
         // the pull request was closed.
         if closed == Closed::Before
@@ -69,7 +83,8 @@ impl HeadBranch {
             )));
         }
         let mut users = open_with(api, slug, pr, branch).await?;
-        if let Some(repo) = head.repo.as_ref().filter(|repo| repo.fork) {
+        let mut elsewhere: Vec<RepoSlug> = Vec::new();
+        if let Some(repo) = of.filter(|repo| repo.fork) {
             let parent = repo.parent.as_ref().and_then(|p| p.full_name.parse::<RepoSlug>().ok());
             let Some(parent) = parent else {
                 return Ok(Self::Kept(format!(
@@ -77,19 +92,36 @@ impl HeadBranch {
                      so an open pull request there may come from it"
                 )));
             };
-            match open_from(api, &parent, slug, branch).await {
-                Ok(there) => users.extend(there),
+            elsewhere.push(parent);
+        }
+        if let Some(count) = of.and_then(|repo| usize::try_from(repo.forks_count).ok()) {
+            match forks(api, slug, count).await? {
+                Ok(forks) => elsewhere.extend(forks),
+                Err(why) => {
+                    return Ok(Self::Kept(format!(
+                        "branch {branch} was kept: {why}, and an open pull request in one may come \
+                         from it"
+                    )));
+                }
+            }
+        }
+        let asked = futures::stream::iter(&elsewhere)
+            .map(|there| async move { (there, open_from(api, there, slug, branch).await) })
+            .buffered(FORKS_AT_ONCE);
+        for (there, open) in asked.collect::<Vec<_>>().await {
+            match open {
+                Ok(open) => users.extend(open),
                 Err(e) if e.stops_a_batch() => return Err(e),
                 Err(_) => {
                     return Ok(Self::Kept(format!(
-                        "branch {branch} was kept: the pull requests of {parent}, which {slug} is \
-                         a fork of, cannot be read, and an open one may come from it"
+                        "branch {branch} was kept: the pull requests of {there} cannot be read, \
+                         and an open one may come from it"
                     )));
                 }
             }
         }
         if users.is_empty() {
-            return Ok(Self::Delete(branch.clone()));
+            return Ok(Self::Delete { branch: branch.clone(), at: head.sha.clone() });
         }
         Ok(Self::Kept(format!(
             "branch {branch} was kept: deleting it would close {} as well",
@@ -105,8 +137,8 @@ impl HeadBranch {
         slug: &RepoSlug,
         steps: &Steps,
     ) -> Result<()> {
-        let branch = match self {
-            Self::Delete(branch) => branch,
+        let (branch, at) = match self {
+            Self::Delete { branch, at } => (branch, at),
             Self::None(why) => {
                 support::note(term, why);
                 return Ok(());
@@ -116,18 +148,69 @@ impl HeadBranch {
                 return Ok(());
             }
         };
+        let gone = format!("branch {branch} was already gone");
+        let failed = |e: Error, retry: bool| {
+            let retry = retry.then(|| steps::delete("branch delete", slug, &branch));
+            steps.failed(format!("delete branch {branch}"), e, retry)
+        };
+        // As late as can be: somebody may have pushed to it since it was looked at.
+        let now = match api.repo().get_branch(&slug.owner, &slug.name, &branch).await {
+            Ok(now) => now,
+            Err(e) if e.answered_not_found() => {
+                support::note(term, &gone);
+                return Ok(());
+            }
+            Err(e) => return Err(failed(e, true)),
+        };
+        if now.commit.is_some_and(|c| c.id != at) {
+            support::warn(&format!("branch {branch} was kept: somebody has just pushed to it"));
+            return Ok(());
+        }
+        if now.protected {
+            support::warn(&format!("branch {branch} was kept: it is protected"));
+            return Ok(());
+        }
         let said = match branch::delete_branch(api, slug, &branch).await {
             Ok(Deleted::Now) => format!("deleted branch {branch}"),
             // By whoever owns it or with an earlier close: as asked.
-            Ok(Deleted::Before) => format!("branch {branch} was already gone"),
+            Ok(Deleted::Before) => gone,
             Err(e) => {
-                let retry = [steps::delete("branch delete", slug, &branch)];
-                return Err(steps.failed(format!("delete branch {branch}"), e, retry));
+                // A rule of Forgejo's refused it, and `branch delete` would meet the same one.
+                let refused = e.ctx.status == Some(403);
+                return Err(failed(e, !refused));
             }
         };
         support::note(term, &said);
         Ok(())
     }
+}
+
+/// The forks of `slug`, which says it has `count`, or why they cannot all be asked. A fork the
+/// caller may not see is in the count and not in the list.
+async fn forks(
+    api: &Api,
+    slug: &RepoSlug,
+    count: usize,
+) -> Result<std::result::Result<Vec<RepoSlug>, String>> {
+    if count == 0 {
+        return Ok(Ok(Vec::new()));
+    }
+    if count > FORKS {
+        return Ok(Err(format!("{slug} has {count} forks, too many to ask each")));
+    }
+    let query = ListForksQuery::default();
+    let listed = api.repo().list_forks(&slug.owner, &slug.name, &query).try_collect().await;
+    let listed: Vec<forgejo_model::Repository> = match listed {
+        Ok(listed) => listed,
+        Err(e) if e.stops_a_batch() => return Err(e),
+        Err(_) => return Ok(Err(format!("the forks of {slug} cannot be read"))),
+    };
+    let named: Vec<RepoSlug> = listed.iter().filter_map(|r| r.full_name.parse().ok()).collect();
+    if named.len() < count {
+        let seen = named.len();
+        return Ok(Err(format!("{slug} has {count} forks and you can see {seen} of them")));
+    }
+    Ok(Ok(named))
 }
 
 fn own_ref(pr: &PullRequest) -> String {
@@ -217,6 +300,7 @@ async fn listed(
 mod tests {
     use std::sync::Arc;
 
+    use forgejo_core::error::ErrorKind;
     use forgejo_core::http::FakeTransport;
     use forgejo_core::http::transport::Canned;
     use serde_json::{Value, json};
@@ -242,6 +326,10 @@ mod tests {
         open: Vec<Value>,
         parent: Canned,
         own_ref: Canned,
+        /// What a list of its forks answers, and what the branch does, once closed.
+        forks: Canned,
+        branch: Canned,
+        delete: Canned,
     }
 
     impl Default for Server {
@@ -252,6 +340,9 @@ mod tests {
                 open: Vec::new(),
                 parent: Canned::json(200, "[]"),
                 own_ref: Canned::json(200, own.to_string()),
+                forks: t::one_page("[]"),
+                branch: Canned::json(200, r#"{"name":"fix","commit":{"id":"aaa"}}"#),
+                delete: t::empty(),
             }
         }
     }
@@ -275,7 +366,9 @@ mod tests {
             let fake = t::on(fake, "GET", &own, self.own_ref);
             let comments = format!("{at}/issues/5/comments");
             let fake = t::on(fake, "POST", &comments, Canned::json(201, r#"{"id":1}"#));
-            Arc::new(t::on(fake, "DELETE", &format!("{at}/branches/fix"), t::empty()))
+            let fake = t::on(fake, "GET", &format!("{at}/forks"), self.forks);
+            let fake = t::on(fake, "GET", &format!("{at}/branches/fix"), self.branch);
+            Arc::new(t::on(fake, "DELETE", &format!("{at}/branches/fix"), self.delete))
         }
 
         /// The writes of `pr close 5 -d`, and what it said on stderr.
@@ -344,6 +437,68 @@ mod tests {
         }
         let (sent, _) = Server { pr: into(&fork), ..Server::default() }.close();
         assert_eq!(sent, [COMMENT, CLOSE, DELETE]);
+    }
+
+    /// Bug this prevents: a pull request in a fork closed by deleting the branch it comes from: only
+    /// this repository and the one it was forked from were asked. (`up/r` is a fork here.)
+    #[test]
+    fn a_branch_a_pull_request_into_a_fork_comes_from_is_kept() {
+        let with = |forks: usize| {
+            let head = json!({"full_name": "o/r", "fork": false, "forks_count": forks});
+            pull(5, "open", side(&head, "fix"), side(&head, "main"))
+        };
+        let there = pull(3, "open", side(&repo("o/r"), "fix"), side(&repo("up/r"), "main"));
+        let there = || Canned::json(200, json!([there]).to_string());
+        let none = || Canned::json(200, "[]");
+        let one = || t::one_page(r#"[{"full_name":"up/r"}]"#);
+        for (count, forks, pulls, says) in [
+            (1, one(), there(), "would close up/r#3"),
+            (1, one(), Canned::json(403, "{}"), "the pull requests of up/r cannot be read"),
+            (2, one(), none(), "has 2 forks and you can see 1 of them"),
+            (1, Canned::json(500, "{}"), none(), "the forks of o/r cannot be read"),
+            (51, one(), none(), "51 forks, too many"),
+        ] {
+            let server = Server { pr: with(count), forks, parent: pulls, ..Server::default() };
+            let (sent, said) = server.close();
+            assert_eq!(sent, [COMMENT, CLOSE], "{says}");
+            assert!(said.contains(says), "{said}");
+        }
+        let server = Server { pr: with(1), forks: one(), parent: none(), ..Server::default() };
+        assert_eq!(server.close().0, [COMMENT, CLOSE, DELETE]);
+    }
+
+    /// Bug this prevents: work pushed while the pull request was being closed deleted with the
+    /// branch, and a branch Forgejo will not delete tried all the same, with a `branch delete` it
+    /// refuses as well named as the way out.
+    #[test]
+    fn a_branch_that_moved_or_that_forgejo_keeps_is_kept() {
+        let at = |id: &str, protected: bool| {
+            let branch = json!({"name": "fix", "protected": protected, "commit": {"id": id}});
+            Canned::json(200, branch.to_string())
+        };
+        for (branch, says) in [
+            (at("bbb", false), "just pushed to it"),
+            (at("aaa", true), "is protected"),
+            (Canned::json(404, "{}"), ""),
+        ] {
+            let (sent, said) = Server { branch, ..Server::default() }.close();
+            assert_eq!(sent, [COMMENT, CLOSE], "{says}");
+            assert!(said.contains(says), "{said}");
+        }
+        let head = json!({"full_name": "o/r", "default_branch": "fix"});
+        let pr = pull(5, "open", side(&head, "fix"), side(&head, "main"));
+        let (sent, said) = Server { pr, ..Server::default() }.close();
+        assert_eq!(sent, [COMMENT, CLOSE]);
+        assert!(said.contains("it is the default branch of o/r"), "{said}");
+
+        for (status, offers) in [(403, 0), (500, 1)] {
+            let delete = Canned::json(status, r#"{"message":"no"}"#);
+            let fake = Server { delete, ..Server::default() }.start();
+            let argv = ["pr", "close", "5", "-d", "-R", "o/r"];
+            let e = t::run_argv(&argv, fake, t::checkout).unwrap_err();
+            let ErrorKind::PartlyDone { retry, .. } = e.kind() else { panic!("{e:?}") };
+            assert_eq!(retry.len(), offers, "{status}: {retry:?}");
+        }
     }
 
     /// Bug this prevents: the branch of the same name in this repository deleted for a pull request

@@ -5,15 +5,13 @@
 //! is written. An issue is on one board at most: putting it on a second takes it off the first.
 
 use clap::Args as ClapArgs;
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::Result;
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::{IssueId, IssueIndex, ProjectId};
 
 use super::meta::Rest;
-use crate::args::StateFilter;
 use crate::cmd::project::ops as project;
-use crate::cmd::support::resolve::{Matching, Miss, pick};
-use crate::cmd::support::usage;
+use crate::cmd::support;
 use crate::runtime::Runtime;
 
 /// `-p/--project` on `edit`, or its removal.
@@ -37,7 +35,12 @@ impl BoardEdit {
 /// Where an issue goes, its board found.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Move {
-    On { id: ProjectId, title: String },
+    On {
+        id: ProjectId,
+        title: String,
+        /// `owner/name` or `owner`.
+        whose: String,
+    },
     Off,
 }
 
@@ -45,23 +48,8 @@ impl Move {
     /// The board called `title`: one of `slug`'s, or else one of its owner's.
     pub async fn onto(rt: &mut Runtime, slug: &RepoSlug, title: &str) -> Result<Self> {
         crate::web::require_session(rt)?;
-        let mut unread = String::new();
-        for (whose, index) in [
-            (slug.to_string(), project::index_of_repo(slug)),
-            (slug.owner.clone(), project::index_of_owner(&slug.owner)),
-        ] {
-            match among(rt, &whose, &index, title).await {
-                Ok(Some(found)) => return Ok(found),
-                Ok(None) => {}
-                // Boards can be switched off for a repository and for an owner, and either may be
-                // closed to the caller.
-                Err(e) if matches!(e.kind(), ErrorKind::WebRefused { status: 403 | 404, .. }) => {
-                    unread = format!(". The boards of {whose} could not be read: {e}");
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Err(usage(format!("no board of {slug} or of {} is called {title:?}{unread}", slug.owner)))
+        let (board, whose) = project::for_issues_of(rt, slug, title).await?;
+        Ok(Self::On { id: board.id, title: board.title, whose })
     }
 
     /// What the flags of an `edit` ask for.
@@ -89,10 +77,10 @@ impl Move {
         rest: &mut Rest,
     ) -> Result<()> {
         let (board, step, done) = match self {
-            Self::On { id, title } => (
+            Self::On { id, title, whose } => (
                 Some(*id),
                 format!("put #{this} on board {title:?}"),
-                format!("#{this} was put on board {title:?}"),
+                format!("#{this} was put on board {title:?} of {whose} (id {id})"),
             ),
             Self::Off => (
                 None,
@@ -101,7 +89,11 @@ impl Move {
             ),
         };
         match project::assign_cards(rt, slug, board, &[id]).await {
-            Ok(()) => rest.done(done),
+            Ok(()) => {
+                // Which one, since the title may be that of several, or differ in case.
+                support::note(rt.term(), &done);
+                rest.done(done);
+            }
             Err(e) => rest.failed(step, e, |cmd| self.flag(cmd))?,
         }
         Ok(())
@@ -117,33 +109,6 @@ impl Move {
             Self::Off => cmd.flag("--remove-project"),
         }
     }
-}
-
-/// The board on the page `index` called `title`, an open one before a closed one.
-async fn among(
-    rt: &mut Runtime,
-    whose: &str,
-    index: &str,
-    title: &str,
-) -> std::result::Result<Option<Move>, Error> {
-    for state in [StateFilter::Open, StateFilter::Closed] {
-        let boards = project::list_at(rt, index, state).await?;
-        match pick(&boards, title, |b| b.title.as_str(), Matching::IgnoreCase) {
-            Ok(board) => {
-                return Ok(Some(Move::On { id: board.id, title: board.title.clone() }));
-            }
-            Err(Miss::None { .. }) => {}
-            Err(Miss::Ambiguous { hits }) => {
-                let ids: Vec<String> = hits.iter().map(|b| b.id.to_string()).collect();
-                return Err(usage(format!(
-                    "{} boards of {whose} are called {title:?} (ids {}); rename one of them",
-                    hits.len(),
-                    ids.join(", ")
-                )));
-            }
-        }
-    }
-    Ok(None)
 }
 
 #[cfg(test)]
@@ -166,8 +131,8 @@ mod tests {
         Canned::html(200, format!(r#"<div class="milestone-list">{cards}</div>"#))
     }
 
-    /// `o/r` has the open boards Roadmap (1) and two called Twice, and the closed Old (4); `o` has
-    /// Roadmap (8) and Ours (9). Issue 5 is database id 50, and pull request 6 is issue id 61.
+    /// `o/r` has the open boards Roadmap (1) and two called Twice, and the closed Old (4) and
+    /// ROADMAP (5); `o` has Roadmap (8), Ours (9), twice (10) and old (11). Issue 5 is database id 50, and pull request 6 is issue id 61.
     fn server() -> FakeTransport {
         beside(t::transport())
     }
@@ -179,13 +144,15 @@ mod tests {
                 (Some("open"), Some("1")) => {
                     boards("o/r", &[(1, "Roadmap"), (2, "Twice"), (3, "Twice")])
                 }
-                (Some("closed"), Some("1")) => boards("o/r", &[(4, "Old")]),
+                (Some("closed"), Some("1")) => boards("o/r", &[(4, "Old"), (5, "ROADMAP")]),
                 _ => boards("o/r", &[]),
             }
         });
         let fake = t::on_fn(fake, "GET", "/o/-/projects", |c| {
             match (c.query_param("state"), c.query_param("page")) {
-                (Some("open"), Some("1")) => boards("o/-", &[(8, "Roadmap"), (9, "Ours")]),
+                (Some("open"), Some("1")) => {
+                    boards("o/-", &[(8, "Roadmap"), (9, "Ours"), (10, "twice"), (11, "old")])
+                }
                 _ => boards("o/-", &[]),
             }
         });
@@ -213,14 +180,19 @@ mod tests {
         (ran, sent.collect())
     }
 
-    /// Bug this prevents: an issue put on the owner's board while the repository has one of that
+    /// Bug this prevents: an issue put on `Roadmap` when there is a closed board called `roadmap` as
+    /// was typed; an issue put on the owner's board while the repository has one of that
     /// name, or a board of the owner's that cannot be named; and the id of a pull request sent for
     /// the issue it is, which is another issue's.
     #[test]
     fn a_board_is_the_repositorys_or_else_the_owners() {
         for (argv, sent) in [
             (["issue", "edit", "5", "-p", "Roadmap"], "id=1 issue_ids=50"),
-            (["issue", "edit", "5", "-p", "roadmap"], "id=1 issue_ids=50"),
+            // An exact title first, closed or the owner's as it may be, and then ignoring case.
+            (["issue", "edit", "5", "-p", "ROADMAP"], "id=5 issue_ids=50"),
+            (["issue", "edit", "5", "-p", "twice"], "id=10 issue_ids=50"),
+            (["issue", "edit", "5", "-p", "old"], "id=11 issue_ids=50"),
+            (["issue", "edit", "5", "-p", "OLD"], "id=4 issue_ids=50"),
             (["issue", "edit", "5", "-p", "Old"], "id=4 issue_ids=50"),
             (["issue", "edit", "5", "-p", "Ours"], "id=9 issue_ids=50"),
             (["pr", "edit", "6", "-p", "Ours"], "id=9 issue_ids=61"),
@@ -237,7 +209,9 @@ mod tests {
     /// Bug this prevents: an issue created, and then no board to put it on.
     #[test]
     fn a_board_that_is_not_there_is_refused_before_anything_is_written() {
-        for (title, says) in [("Nope", "no board of o/r or of o"), ("Twice", "ids 2, 3")] {
+        for (title, says) in
+            [("Nope", "no board of o/r or of o"), ("Twice", "ids 2, 3"), ("roadmap", "ids 1, 5")]
+        {
             for argv in [
                 &["issue", "create", "--title", "T", "-b", "x", "-p", title][..],
                 &["issue", "edit", "5", "--title", "N", "-p", title],
@@ -250,6 +224,21 @@ mod tests {
                 assert!(e.to_string().contains(says), "{argv:?}: {e}");
             }
         }
+    }
+
+    /// Bug this prevents: nothing on stdout for a pull request that is open and got no board.
+    #[test]
+    fn a_pull_request_is_printed_when_its_board_is_refused() {
+        let refused = Canned::html(400, "<p>no</p>");
+        let fake = beside(t::on(t::transport(), "POST", "/o/r/issues/projects", refused));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/pulls", t::one_page("[]"));
+        let pr = r#"{"id":60,"number":6,"html_url":"https://forge.test/o/r/pulls/6"}"#;
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/pulls", Canned::json(201, pr));
+        let argv = "pr create -B main -H x --title T --body= -p Ours -R o/r";
+        let argv: Vec<&str> = argv.split(' ').collect();
+        let said = t::run_both(&argv, &Arc::new(fake), t::checkout);
+        said.result.expect_err("the board was refused");
+        assert_eq!(said.out, "https://forge.test/o/r/pulls/6\n");
     }
 
     /// A repository without boards of its own leaves the owner's, and one that cannot be read is

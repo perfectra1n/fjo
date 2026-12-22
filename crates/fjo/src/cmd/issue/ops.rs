@@ -18,7 +18,7 @@ use forgejo_client::query::{
 use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, Result};
 use forgejo_core::types::ids::{IssueIndex, LabelId};
-use forgejo_model::{Comment, Issue, Label};
+use forgejo_model::{Comment, Issue};
 use futures::TryStreamExt;
 
 use crate::args::{DueDay, UserArg, resolve_users};
@@ -30,9 +30,11 @@ use crate::runtime::Runtime;
 
 use super::attachment::{self, Files, Host};
 use super::comment::On;
+use super::label_edit::LabelEdit;
 use super::list::list;
 use super::meta::{
-    Asked, At, Change, Direction, Got, IssueRef, Link, Links, LinksArg, Rest, Written, explained,
+    self, Asked, At, Change, Direction, Due, Got, IssueRef, Link, Links, LinksArg, Part, Rest,
+    Written, explained,
 };
 use super::shared::{self, Cx, IssuePatch};
 use super::{
@@ -147,7 +149,7 @@ async fn create(cx: &mut Cx, rt: &mut Runtime, a: &CreateArgs) -> Result<()> {
         ensure_title(&mut draft)?;
     }
     // Looked up before the editor opens: a label that is not there must not cost the text.
-    let option = create_option(cx, &draft).await?;
+    let option = create_option(cx, &mut draft).await?;
     let links = Links::find(&cx.api, cx.repo()?, None, draft.links.links()?).await?;
     let board = match &draft.project {
         Some(title) => Some(board::Move::onto(rt, cx.repo()?, title).await?),
@@ -155,16 +157,18 @@ async fn create(cx: &mut Cx, rt: &mut Runtime, a: &CreateArgs) -> Result<()> {
     };
     let attachments = draft.attachments.clone();
     let files = Files::named(&attachments, None)?;
+    files.refuse_unwanted(&cx.api).await?;
     let asked = Asked {
         labels: option.labels.clone().map(|ids| ids.into_iter().map(LabelId::new).collect()),
         milestone: option.milestone,
         assignees: option.assignees.clone(),
-        due: option.due_date.is_some(),
+        due: draft.deadline.map(Due::On),
+        base: None,
     };
     if a.editor {
         edit_draft(cx, &mut draft)?;
     }
-    let issue = match file_issue(cx, &mut draft, option).await {
+    let mut issue = match file_issue(cx, &mut draft, option).await {
         Ok(i) => i,
         // A dry run's withheld request is not a failure: there is no draft to rescue.
         Err(e) if forgejo_core::dry_run::withheld(&e) => return Err(e),
@@ -188,7 +192,7 @@ async fn create(cx: &mut Cx, rt: &mut Runtime, a: &CreateArgs) -> Result<()> {
         }
     };
     support::interact::delivered();
-    if let Some(left) = asked.left_out(&Got::default(), &Got::from(&issue)) {
+    if let Some(left) = asked.left_out(Some(&Got::default()), &Got::from(&issue)) {
         support::warn(&format!(
             "#{} was created without its {left}: Forgejo leaves them out, without an error, for \
              an account that cannot write to the issues of {}",
@@ -206,7 +210,8 @@ async fn create(cx: &mut Cx, rt: &mut Runtime, a: &CreateArgs) -> Result<()> {
         board.write(rt, cx.repo()?, (issue.number, issue.id), &mut rest).await?;
     }
     let on = On { at: cx.at()?, index: issue.number, group: "issue" };
-    files.attach(Host { on, comment: None }, None, &mut rest).await?;
+    let attached = files.attach(Host { on, comment: None }, None, &mut rest).await?;
+    issue.assets.extend(attached);
     // It is there whatever failed after it, so it is printed before the error.
     state::emit(cx, &issue, "Created")?;
     rest.finish()
@@ -346,7 +351,7 @@ fn ensure_title(draft: &mut Draft) -> Result<()> {
 ///
 /// Named labels and a named milestone are resolved before anything is written, so a typo is a
 /// validation error naming the labels that do exist rather than a half-created issue.
-async fn create_option(cx: &Cx, draft: &Draft) -> Result<forgejo_model::CreateIssueOption> {
+async fn create_option(cx: &Cx, draft: &mut Draft) -> Result<forgejo_model::CreateIssueOption> {
     // All three are read-only lookups that depend on nothing but the command line, so they run
     // at the same time. `join!` with a fixed unwrap order rather than `try_join!`, and that is a
     // correctness choice: today a bad label name always beats a bad milestone title because the
@@ -369,6 +374,12 @@ async fn create_option(cx: &Cx, draft: &Draft) -> Result<forgejo_model::CreateIs
     let label_ids = resolved.0?;
     let milestone = resolved.1?;
     let assignees = resolved.2?;
+    if let Some(due) = &mut draft.deadline {
+        *due = due.on_server(meta::offset_of(&cx.api, cx.repo()?, None).await);
+    }
+    if let Some(name) = &draft.refers_to {
+        name.check(&cx.api, cx.repo()?).await?;
+    }
 
     Ok(forgejo_model::CreateIssueOption {
         assignees: Some(assignees),
@@ -526,7 +537,7 @@ fn view_text(term: &crate::output::Term, issue: &Issue, comments: Option<&[Comme
         text.push_str(&format!("Assignees: {}\n", who.join(", ")));
     }
     if let Some(due) = issue.due_date.filter(|t| !t.is_unset()) {
-        text.push_str(&format!("Due: {}\n", support::render::date(Some(&due), Blank::EmDash)));
+        text.push_str(&format!("Due: {}\n", support::render::due(Some(&due), Blank::EmDash)));
     }
     if issue.pin_order > 0 {
         text.push_str(&format!("Pinned at position {}\n", issue.pin_order));
@@ -624,103 +635,144 @@ async fn apply_edit(cx: &mut Cx, rt: &mut Runtime, a: &EditArgs) -> Result<(Issu
         patch.assignees = Some(edited_assignees(cx, &assignees, &mut current).await?);
     }
 
-    patch.due = a.due.change();
+    if let Some(due) = a.due.change() {
+        let known = current.get(cx).await?.created_at;
+        patch.due = Some(due.on_server(meta::offset_of(&cx.api, cx.repo()?, known).await));
+    }
+    if let Some(name) = &a.refers_to.set {
+        name.check(&cx.api, cx.repo()?).await?;
+    }
     patch.r#ref = a.refers_to.change();
 
-    let labels = plan_labels(cx, a, &mut current).await?;
+    let names = SetEdit::new(&a.add_label, &a.remove_label);
+    let labels = if names.is_empty() {
+        LabelEdit::default()
+    } else {
+        let attached = &current.get(cx).await?.labels;
+        LabelEdit::plan(&cx.api, cx.repo()?, attached, names).await?
+    };
+    // A board takes the issue's database id.
+    let on_board = match board {
+        Some(board) => Some((board, current.get(cx).await?.id)),
+        None => None,
+    };
     edit_text(cx, a, &mut current, &mut patch).await?;
 
-    let mut steps = Steps::default();
-    let edit = Edit { args: a, patch: &patch, links: &links, board: board.as_ref() };
-    edit_labels(cx, &edit, &labels, &mut steps).await?;
-
-    let issue = if patch.is_empty() {
-        shared::get_issue(cx, number).await.map_err(|e| {
-            let retry = cx.command("issue view").operand(&number.to_string());
-            steps.failed(format!("read #{number} back"), e, [retry.into()])
-        })?
+    let before = current.issue.as_ref().map(Got::from);
+    let mut rest =
+        Rest::after(Steps::default(), cx.command("issue edit").operand(&number.to_string()));
+    labels.write(cx.at()?, number, &mut rest).await?;
+    let edit = Edit { args: a, patch: &patch };
+    let written = if patch.is_empty() {
+        shared::get_issue(cx, number).await.map_err(|e| (format!("read #{number} back"), e))
     } else {
-        let issue = shared::patch_issue(cx, number, &patch).await.map_err(|e| {
-            let retry = steps.reports(&e).then(|| edit.rest(cx, &[]).into());
-            steps.failed(format!("make the other changes to #{number}"), e, retry)
-        })?;
-        support::interact::delivered();
-        steps.done(format!("the other changes were made to #{number}"));
-        issue
+        let sent = shared::patch_issue(cx, number, &patch).await;
+        sent.map_err(|e| (format!("make the other changes to #{number}"), e))
     };
-    let detached = &labels.change.remove;
-    let issue = detach_missed(cx, number, issue, detached, &mut steps).await?;
-    let mut rest = Rest::after(steps, cx.command("issue edit").operand(&number.to_string()));
+    let mut issue = match written {
+        Ok(issue) => Some(issue),
+        // What is left does not need the answer.
+        Err((step, e)) if patch.is_empty() => {
+            let view = cx.command("issue view").operand(&number.to_string());
+            rest.failed_apart(&step, e, Some(view.into()))?;
+            None
+        }
+        Err((step, e)) => {
+            rest.failed(step, e, |cmd| edit.flags(cmd))?;
+            None
+        }
+    };
+    if let Some(issue) = &mut issue {
+        if !patch.is_empty() {
+            support::interact::delivered();
+            edit.came_of(cx, before.as_ref(), issue, &mut rest)?;
+        }
+        let now = std::mem::take(&mut issue.labels);
+        issue.labels = labels.settle(cx.at()?, number, now, &mut rest).await?;
+    }
     links.write(cx.at()?, number, Written::Before, &mut rest).await?;
-    if let Some(board) = &board {
-        board.write(rt, cx.repo()?, (number, issue.id), &mut rest).await?;
+    if let Some((board, id)) = &on_board {
+        board.write(rt, cx.repo()?, (number, *id), &mut rest).await?;
     }
     rest.finish()?;
+    let issue = match issue {
+        Some(issue) => issue,
+        None => shared::get_issue(cx, number).await?,
+    };
     Ok((issue, labels.notes))
 }
 
-/// `label` coming off, as the [`Steps`] of an edit name it.
-fn label_removed(label: &Label) -> String {
-    format!("label {} was removed", label.name)
-}
-
-/// An edit once everything it names is looked up, but for its labels.
+/// The part of an edit that one request makes.
 struct Edit<'a> {
     args: &'a EditArgs,
     patch: &'a IssuePatch,
-    links: &'a Links,
-    board: Option<&'a board::Move>,
 }
 
 impl Edit<'_> {
-    /// The command that does what is left of the edit once its new labels are on: take `labels`
-    /// off, and make its other changes. A body that is in no file and does not fit on the
-    /// command line (it came from the editor or a pipe, or has several lines) is saved in one.
-    fn rest(&self, cx: &Cx, labels: &[Label]) -> Command {
-        let Self { args: a, patch, links, board } = *self;
-        let mut cmd = cx.command("issue edit").operand(&a.target.number.to_string());
-        for label in labels {
-            cmd = cmd.flag_value("--remove-label", &label.name);
-        }
+    /// `cmd`, an `edit`, with the flags that ask for it.
+    fn flags(&self, mut cmd: Command) -> Command {
+        let Self { args: a, patch } = *self;
         if let Some(title) = &patch.title {
             cmd = cmd.flag_value("--title", title);
         }
         if let Some(body) = &patch.body {
-            let file = a.body_file.as_deref().filter(|f| *f != "-" && !a.editor);
-            cmd = match file {
-                Some(file) => cmd.flag_value("--body-file", file),
-                None if a.body.is_some() && !a.editor && !body.contains('\n') => {
-                    cmd.flag_value("--body", body)
-                }
-                None => match support::interact::save_body(body, support::Ext::Markdown) {
-                    Some(saved) => {
-                        support::interact::delivered();
-                        cmd.flag_value("--body-file", &saved)
-                    }
-                    // Long, but whole.
-                    None => cmd.flag_value("--body", body),
-                },
-            };
+            let file = a.body_file.as_deref().filter(|_| !a.editor);
+            let typed = a.body.is_some() && !a.editor;
+            cmd = support::interact::body_again(cmd, body, file, typed);
         }
-        if let Some(title) = &a.milestone {
-            cmd = cmd.flag_value("--milestone", title);
+        let parts = [Part::Milestone, Part::Assignees, Part::Due];
+        a.refers_to.flag(self.part_flags(cmd, &parts))
+    }
+
+    /// `cmd` with the flags of `parts` alone.
+    fn part_flags(&self, mut cmd: Command, parts: &[Part]) -> Command {
+        let a = self.args;
+        if parts.contains(&Part::Milestone) {
+            if let Some(title) = &a.milestone {
+                cmd = cmd.flag_value("--milestone", title);
+            }
+            if a.remove_milestone {
+                cmd = cmd.flag("--remove-milestone");
+            }
         }
-        if a.remove_milestone {
-            cmd = cmd.flag("--remove-milestone");
+        if parts.contains(&Part::Assignees) {
+            for user in &a.add_assignee {
+                cmd = cmd.flag_value("--add-assignee", user.as_ref());
+            }
+            for user in &a.remove_assignee {
+                cmd = cmd.flag_value("--remove-assignee", user.as_ref());
+            }
         }
-        for user in &a.add_assignee {
-            cmd = cmd.flag_value("--add-assignee", user.as_ref());
-        }
-        for user in &a.remove_assignee {
-            cmd = cmd.flag_value("--remove-assignee", user.as_ref());
-        }
-        if let Some(due) = patch.due {
-            cmd = due.flag(cmd);
-        }
-        let cmd = links.flags(a.refers_to.flag(cmd));
-        match board {
-            Some(board) => board.flag(cmd),
+        match self.patch.due.filter(|_| parts.contains(&Part::Due)) {
+            Some(due) => due.flag(cmd),
             None => cmd,
+        }
+    }
+
+    /// Record in `rest` what became of it, going by `now`, Forgejo's answer.
+    fn came_of(&self, cx: &Cx, before: Option<&Got>, now: &Issue, rest: &mut Rest) -> Result<()> {
+        let number = self.args.target.number;
+        let IssuePatch { title, body, state, assignees, milestone, due, r#ref } = self.patch;
+        let asked = Asked {
+            labels: None,
+            milestone: *milestone,
+            assignees: assignees.clone(),
+            due: *due,
+            base: None,
+        };
+        let text = title.is_some() || body.is_some() || state.is_some() || r#ref.is_some();
+        let left = asked.left_out(before, &Got::from(now));
+        if text || asked.made_any(left.as_ref()) {
+            rest.done(format!("the other changes were made to #{number}"));
+        }
+        let Some(left) = left else { return Ok(()) };
+        let step = format!("change the {left}");
+        if now.is_locked {
+            let unlock = cx.command("issue unlock").operand(&number.to_string());
+            let e = meta::not_made_while_locked(&left, number, &unlock);
+            rest.failed(step, e, |cmd| self.part_flags(cmd, &left.0))
+        } else {
+            rest.failed_apart(&step, meta::not_made(&left, cx.repo()?), None)
         }
     }
 }
@@ -808,105 +860,6 @@ async fn edited_assignees(
     resolved.validate("assignee", Compare::IgnoreCase)?;
     let who = issue.assignees.iter().map(|u| u.login.clone()).collect();
     Ok(resolved.apply(who, Compare::IgnoreCase))
-}
-
-/// Resolve the labels `a` adds and removes. Every name is resolved before the first write, so a
-/// typo in the second name changes nothing.
-async fn plan_labels(cx: &Cx, a: &EditArgs, current: &mut Current) -> Result<LabelEdit> {
-    let labels = SetEdit::new(&a.add_label, &a.remove_label);
-    if labels.is_empty() {
-        return Ok(LabelEdit::default());
-    }
-    let attached = current.get(cx).await?.labels.clone();
-    let (change, notes) =
-        support::resolve::plan_label_change(&cx.api, cx.repo()?, &attached, labels).await?;
-    let removing = attached.iter().filter(|l| change.remove.contains(&l.id)).cloned().collect();
-    Ok(LabelEdit { change, attached, removing, notes })
-}
-
-/// Make the change of `labels` through the label endpoints. `PUT /labels` would replace the set,
-/// which is exactly the silent data loss `--add-label` exists to avoid.
-///
-/// What goes through is recorded in `steps`; `edit` is for the command that finishes it when a
-/// removal fails.
-async fn edit_labels(
-    cx: &Cx,
-    edit: &Edit<'_>,
-    labels: &LabelEdit,
-    steps: &mut Steps,
-) -> Result<()> {
-    let a = edit.args;
-    if !labels.change.add.is_empty() {
-        shared::add_labels(cx, a.target.number, &labels.change.add).await?;
-        steps.done(format!("the new labels were added to #{}", a.target.number));
-    }
-    for (i, label) in labels.removing.iter().enumerate() {
-        shared::detach_label(cx, a.target.number, label, &labels.attached).await.map_err(|e| {
-            let left = &labels.removing[i..];
-            let retry = steps.reports(&e).then(|| edit.rest(cx, left).into());
-            steps.failed(format!("remove label {}", label.name), e, retry)
-        })?;
-        steps.done(label_removed(label));
-    }
-    Ok(())
-}
-
-/// The label part of an edit, planned.
-#[derive(Debug, Default)]
-struct LabelEdit {
-    change: support::resolve::LabelChange,
-    /// Every label on the issue before the edit.
-    attached: Vec<Label>,
-    /// Those of them to take off.
-    removing: Vec<Label>,
-    /// Notes about the edit, for the caller to print once its last write has gone through.
-    notes: Vec<String>,
-}
-
-/// Take off by id what is left on `issue` of the labels `detached` by name: the name went to
-/// another label called that, which the issue does not carry. Answers the issue as it then is,
-/// or the refusal of a label that no request takes off.
-async fn detach_missed(
-    cx: &Cx,
-    index: IssueIndex,
-    issue: Issue,
-    detached: &[LabelId],
-    steps: &mut Steps,
-) -> Result<Issue> {
-    let left = |issue: &Issue| -> Vec<forgejo_model::Label> {
-        issue.labels.iter().filter(|l| detached.contains(&l.id)).cloned().collect()
-    };
-    let missed = left(&issue);
-    if missed.is_empty() {
-        return Ok(issue);
-    }
-    for label in &missed {
-        steps.not_done(&label_removed(label));
-    }
-    let failed = |steps: &mut Steps, label: &Label, e: Error| {
-        steps.failed(format!("remove label {}", label.name), e, [])
-    };
-    for label in &missed {
-        match shared::detach_label_by_id(cx, index, label).await {
-            Ok(true) => steps.done(label_removed(label)),
-            Ok(false) => {
-                let e = shared::still_attached(cx, index, label);
-                return Err(failed(steps, label, e));
-            }
-            Err(e) => return Err(failed(steps, label, e)),
-        }
-    }
-    let issue = shared::get_issue(cx, index).await.map_err(|e| {
-        let retry = cx.command("issue view").operand(&index.to_string());
-        steps.failed(format!("read #{index} back"), e, [retry.into()])
-    })?;
-    match left(&issue).first() {
-        Some(label) => {
-            steps.not_done(&label_removed(label));
-            Err(failed(steps, label, shared::still_attached(cx, index, label)))
-        }
-        None => Ok(issue),
-    }
 }
 
 /// The issue as the server has it now, read at most once and only when a flag needs it.

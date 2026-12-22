@@ -229,8 +229,12 @@ const LISTS: &[List] = &[
     )
     .serves(Serves::Whole),
     list(&["label", "list"], "/api/v1/repos/o/r/labels", r#"{"id":#,"name":"n#","color":"fff"}"#),
-    list(&["milestone", "issues", "m"], "/api/v1/repos/o/r/issues", ISSUE)
-        .reads(&[("/api/v1/repos/o/r/milestones", r#"[{"id":3,"title":"m"}]"#)]),
+    list(
+        &["milestone", "issues", "m"],
+        "/api/v1/repos/o/r/issues",
+        r#"{"id":#,"number":#,"title":"t#","state":"open","milestone":{"id":3}}"#,
+    )
+    .reads(&[("/api/v1/repos/o/r/milestones", r#"[{"id":3,"title":"m"}]"#)]),
     list(&["milestone", "list"], "/api/v1/repos/o/r/milestones", r#"{"id":#,"title":"t#"}"#),
     list(
         &["mirror", "list"],

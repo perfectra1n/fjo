@@ -89,6 +89,66 @@ fn a_conversation_is_locked_once_and_unlocked_once() {
     assert!(!locked(&pr));
 }
 
+/// Forgejo leaves the assignees and the due date of a locked issue as they are, for its owner too,
+/// and answers with success; and of two labels of an exclusive scope it keeps the one added.
+#[test]
+fn an_edit_says_what_forgejo_left_as_it_was() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["issue edit", "pr edit"], hits: ["issueAddLabel", "issueRemoveLabel"]);
+    let repo = TestRepo::create_initialized(inst, "leftout");
+    let slug = repo.slug();
+    let one = seed_issue(&repo, "one");
+    let due = || read(&repo, &format!("issues/{one}"))["due_date"].clone();
+    let edit = |flags: &[&str]| {
+        inst.fjo(["issue", "edit", &one, "-R", &slug].iter().copied().chain(flags.iter().copied()))
+    };
+    edit(&["--deadline", "2030-05-06"]).assert_ok("issue edit --deadline");
+    let first = due();
+    inst.fjo(["issue", "lock", &one, "-r", "resolved", "-R", &slug]).assert_ok("issue lock");
+    for flags in [&["--deadline", "2031-01-01"][..], &["--remove-deadline"]] {
+        let run = edit(flags);
+        assert!(!run.ok(), "{flags:?} on a locked issue: {}", run.stdout);
+        assert!(run.stderr.contains("is locked"), "{}", run.stderr);
+        assert_eq!(due(), first);
+    }
+    let owner = repo.owner.clone();
+    let run = edit(&["--add-assignee", &owner, "--title", "new"]);
+    assert!(!run.ok() && run.stderr.contains("issue unlock"), "{}", run.stderr);
+    assert_eq!(read(&repo, &format!("issues/{one}"))["title"], "new");
+    inst.fjo(["issue", "unlock", &one, "-R", &slug]).assert_ok("issue unlock");
+    edit(&["--remove-deadline"]).assert_ok("issue edit --remove-deadline, unlocked");
+    assert_eq!(due(), Value::Null);
+
+    let scratch = Scratch::new("leftout");
+    repo.clone_to(scratch.path());
+    commit_and_push(scratch.path(), "feature", "f.txt", "f\n", "add f");
+    let pr = seed_pull(&repo, "feature", "main");
+    for name in ["prio/high", "prio/low"] {
+        let label = json!({"name": name, "color": "#ff0000", "exclusive": true});
+        sent(&repo, "POST", "labels", &label);
+    }
+    let labels = || -> Vec<String> {
+        let found = read(&repo, &format!("pulls/{pr}"))["labels"].clone();
+        let name = |l: &Value| l["name"].as_str().expect("a name").to_owned();
+        found.as_array().expect("a list").iter().map(name).collect()
+    };
+    for name in ["prio/low", "prio/high"] {
+        inst.fjo(["pr", "edit", &pr, "--add-label", name, "-R", &slug]).assert_ok("pr edit");
+        assert_eq!(labels(), [name]);
+    }
+    inst.fjo(["pr", "edit", &pr, "--remove-label", "prio/high", "-R", &slug]).assert_ok("pr edit");
+    assert_eq!(labels(), [""; 0]);
+
+    git(scratch.path(), &["push", "--quiet", "origin", "main:dev"]);
+    let merged = eventually(std::time::Duration::from_secs(30), || {
+        repo.api("POST", &format!("pulls/{pr}/merge"), Some(r#"{"Do":"merge"}"#));
+        (read(&repo, &format!("pulls/{pr}"))["merged"] == true).then_some(())
+    });
+    assert!(merged.is_some(), "the pull request was not merged");
+    let run = inst.fjo(["pr", "edit", &pr, "-B", "dev", "-R", &slug]);
+    assert!(!run.ok() && run.stderr.contains("is merged already"), "{}", run.stderr);
+}
+
 #[test]
 fn several_issues_are_changed_and_a_pull_request_among_them_is_not() {
     let inst = instance_or_skip!();
@@ -339,6 +399,26 @@ fn a_milestone_is_filled_listed_and_kept_the_only_one_of_its_title() {
     assert_eq!(numbers(&["issues", "next", "--kind", "all"]), json(&[&one, &two]));
 }
 
+/// Forgejo takes the number in a milestone's path for an id and then for a title. So a deletion
+/// that is sent twice deletes another milestone, which is why `milestone delete` sends it once.
+#[test]
+fn a_milestone_titled_with_the_id_of_another_survives_its_deletion() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["milestone delete"], hits: ["issueDeleteMilestone"]);
+    let repo = TestRepo::create_initialized(inst, "milestone-ids");
+    let slug = repo.slug();
+    let titles = || {
+        let args = ["milestone", "list", "--state", "all", "--jq", "map(.title)", "-R", &slug];
+        inst.fjo(args).json()
+    };
+    let first = sent(&repo, "POST", "milestones", &json!({"title": "first"}))["id"].to_string();
+    sent(&repo, "POST", "milestones", &json!({"title": first}));
+    inst.fjo(["milestone", "delete", "first", "--yes", "-R", &slug]).assert_ok("deleted");
+    assert_eq!(titles(), json!([first]), "the other one is there");
+    assert_eq!(repo.api("DELETE", &format!("milestones/{first}"), None).0, 204);
+    assert_eq!(titles(), json!([]), "and is what the same request deletes next");
+}
+
 /// Forgejo closes the open pull requests that have a deleted branch as their head or base, and a
 /// closed one's `head.sha` follows its branch while `refs/pull/N/head` does not. Both are why
 /// `pr close -d` keeps a branch.
@@ -380,6 +460,58 @@ fn closing_a_pull_request_keeps_a_branch_that_is_still_in_use() {
     git(dir, &["push", "--quiet", "--force", "origin", "bottom~1:bottom"]);
     inst.fjo(["pr", "close", &bottom, "-d", "-R", &slug]).assert_ok("pr close -d, at last");
     assert!(!there("bottom"));
+}
+
+/// Forgejo closes a pull request into a fork whose branch, in the repository forked from, is
+/// deleted, and refuses to delete a protected branch.
+#[test]
+fn closing_a_pull_request_keeps_a_branch_that_a_fork_waits_for() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr close"], hits: ["listForks", "createFork"]);
+    let repo = TestRepo::create_initialized(inst, "forked");
+    let slug = repo.slug();
+    let scratch = Scratch::new("forked");
+    repo.clone_to(scratch.path());
+    commit_and_push(scratch.path(), "feature", "a.txt", "a\n", "add a");
+    commit_and_push(scratch.path(), "ruled", "b.txt", "b\n", "add b");
+    let (first, second) = (seed_pull(&repo, "feature", "main"), seed_pull(&repo, "ruled", "main"));
+    let there = |branch: &str| repo.api("GET", &format!("branches/{branch}"), None).0 == 200;
+
+    let org = format!("{}-forks", repo.name);
+    let made = |path: &str, body: Value| {
+        let (code, said) = inst.api("POST", path, Some(&body.to_string()));
+        assert!((200..300).contains(&code), "{path}: HTTP {code}: {said}");
+        serde_json::from_str::<Value>(&said).expect("JSON")
+    };
+    made("orgs", json!({"username": org}));
+    let fork = made(&format!("repos/{slug}/forks"), json!({"organization": org}));
+    let fork = fork["full_name"].as_str().expect("a name").to_owned();
+    let into = json!({"title": "T", "head": format!("{}:feature", repo.owner), "base": "main"});
+    let waiting = made(&format!("repos/{fork}/pulls"), into)["number"].to_string();
+    let state = || {
+        let (_, said) = inst.api("GET", &format!("repos/{fork}/pulls/{waiting}"), None);
+        serde_json::from_str::<Value>(&said).expect("JSON")["state"].clone()
+    };
+
+    let kept = inst.fjo(["pr", "close", &first, "-d", "-R", &slug]);
+    kept.assert_ok("pr close -d of a branch a fork waits for");
+    kept.assert_says(&format!("would close {fork}#{waiting}"));
+    assert!(there("feature") && state() == "open");
+
+    sent(&repo, "POST", "branch_protections", &json!({"rule_name": "ruled"}));
+    let kept = inst.fjo(["pr", "close", &second, "-d", "-R", &slug]);
+    kept.assert_ok("pr close -d of a protected branch");
+    kept.assert_says("is protected");
+    assert!(there("ruled"));
+
+    // What the check is for.
+    let (code, said) = repo.api("DELETE", "branches/feature", None);
+    assert_eq!(code, 204, "{said}");
+    let closed =
+        eventually(std::time::Duration::from_secs(30), || (state() == "closed").then_some(()));
+    assert!(closed.is_some(), "deleting the branch closes the pull request in the fork");
+    inst.api("DELETE", &format!("repos/{fork}"), None);
+    inst.api("DELETE", &format!("orgs/{org}"), None);
 }
 
 /// Forgejo cuts a page first and leaves out what may not be seen after, and sends what is left of
@@ -600,6 +732,53 @@ fn a_due_date_a_branch_and_dependencies_are_set_and_cleared() {
     ];
     inst.fjo(cleared).assert_ok("pr edit");
     assert_eq!((milestone(&pr), due(&pr), blockers(&pr).len()), (Value::Null, Value::Null, 0));
+}
+
+/// Forgejo writes every timestamp in its own zone, and the day of a due date is the one it has
+/// there. In New York, whose clocks are an hour further on in summer than in winter, the end of a
+/// day is the next one in UTC.
+#[test]
+fn a_due_date_is_the_day_that_was_asked_for_where_the_server_is() {
+    let inst = match fjo_itest::in_new_york() {
+        Ok(Some(i)) => i,
+        // The tests above say why, and fail where an instance is required.
+        Ok(None) => return,
+        Err(e) => panic!("{e}"),
+    };
+    let repo = TestRepo::create_initialized(inst, "zone");
+    let slug = repo.slug();
+    let one = seed_issue(&repo, "one");
+    let run = |args: &[&str]| {
+        let out = inst.fjo(args.iter().copied().chain(["-R", &slug]));
+        out.assert_ok(&args.join(" "));
+        out.stdout
+    };
+    let written = |path: &str, field: &str| -> String {
+        read(&repo, path)[field].as_str().expect("a timestamp").to_owned()
+    };
+    let created = written(&format!("issues/{one}"), "created_at");
+    if std::env::var_os("FJO_TEST_HOST").is_none() {
+        assert!(created.ends_with("-05:00") || created.ends_with("-04:00"), "{created}");
+    }
+    // Winter and summer, one of which has another offset than today.
+    for day in ["2030-01-15", "2030-07-15"] {
+        let made = run(&["issue", "create", "--title", "x", "-b", "", "--deadline", day]);
+        let made = made.trim().rsplit('/').next().expect("a number").to_owned();
+        run(&["issue", "edit", &one, "--deadline", day]);
+        run(&["milestone", "create", day, "--deadline", day]);
+        let stone = run(&["milestone", "view", day, "--json", "id", "--jq", ".id"]);
+        for due in [
+            written(&format!("issues/{made}"), "due_date"),
+            written(&format!("issues/{one}"), "due_date"),
+            written(&format!("milestones/{}", stone.trim()), "due_on"),
+        ] {
+            let late = due.starts_with(&format!("{day}T2"));
+            assert!(late, "{due} is not the evening of {day}");
+        }
+        for shown in [run(&["issue", "view", &one]), run(&["milestone", "view", day])] {
+            assert!(shown.contains("Due") && shown.contains(day), "{shown}");
+        }
+    }
 }
 
 /// Forgejo opens an issue for anybody who can read the repository, and leaves out what they may

@@ -181,6 +181,7 @@ pub async fn run(
 ) -> Result<()> {
     let issues = on.at.api.issue();
     let files = Files::named(&opts.attach.files, None)?;
+    files.refuse_unwanted(on.at.api).await?;
     let (owner, repo) = (&on.at.slug.owner, &on.at.slug.name);
     let mut steps = Steps::default();
     // What a dry run withheld. Of a new comment nothing more can be shown: its id is not known.
@@ -207,7 +208,9 @@ pub async fn run(
                 let option = EditIssueCommentOption { body, ..Default::default() };
                 let edit = issues.edit_comment(owner, repo, old.id.get(), &option);
                 match edit.await {
-                    Ok(new) => {
+                    Ok(mut new) => {
+                        // Forgejo leaves the files out of its answer to an edit.
+                        new.assets = old.assets;
                         steps.done(format!("comment {} on #{} was edited", new.id, on.index));
                         written = true;
                         new

@@ -26,6 +26,11 @@ impl Steps {
         self.done.retain(|s| s != step);
     }
 
+    /// Whether `step` was done.
+    pub fn did(&self, step: &str) -> bool {
+        self.done.iter().any(|s| s == step)
+    }
+
     /// Whether [`Steps::failed`] reports the steps done, rather than `e` alone: asked first by a
     /// caller whose `retry` is more than words (a body saved in a file).
     pub fn reports(&self, e: &Error) -> bool {
@@ -761,6 +766,7 @@ mod tests {
                     ("GET repos/o/r/pulls/5", 200, PR),
                     ("GET repos/o/r/pulls", 200, "[]"),
                     ("PATCH repos/o/r/pulls/5", 201, PR),
+                    ("GET repos/o/r/branches/fix%2Fa", 200, r#"{"name":"fix/a"}"#),
                     ("DELETE repos/o/r/branches/fix%2Fa", 404, NO),
                 ],
             ),
