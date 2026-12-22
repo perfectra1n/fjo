@@ -12,10 +12,11 @@
 //! A setting a hand edit got wrong must not lock the user out of `fjo config unset`, which has
 //! to load `hosts.toml` to fix it, nor fail every command that reaches the host. So loading
 //! leaves out, with a warning naming the setting and how to set it again, any setting no request
-//! could use, and a save writes it back as it was: a value of the wrong type, a relative path, an `ssh_host` that is not a host, a
-//! `client_key` with no `client_cert`, and a header with an invalid or reserved name or a
-//! literal value no request can carry. `fjo config set` refuses bad input. What only a run can tell (a file gone
-//! or unparsable, a `$NAME` header value) is reported by building a connection
+//! could use, and a save writes it back as it was: a value of the wrong type, a relative path,
+//! an `ssh_host` that is not a host, a `client_key` with no `client_cert`, and a header with an
+//! invalid or reserved name or a literal value no request can carry. `fjo config set` refuses
+//! bad input. What only a run can tell (a file gone or unparsable, a `$NAME` header value) is
+//! reported by building a connection
 //! ([`crate::http::Connection::resolve`]) with the command that removes it.
 
 use std::collections::BTreeMap;
