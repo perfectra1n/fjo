@@ -9,14 +9,14 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::{Error, Result};
 use forgejo_model::{CreateEmailOption, DeleteEmailOption, Email};
 
 use crate::args::{Refusal, YesArg};
 use crate::cmd::support::render::YesNo;
 use crate::cmd::support::resolve::{Matching, Miss, Noun, pick};
 use crate::cmd::support::targets::Plan;
-use crate::cmd::support::{self, Emit, FieldTable, Reach, usage};
+use crate::cmd::support::{self, Emit, FieldTable, Reach, command, not_made, usage};
 use crate::global::GlobalOpts;
 
 pub const FIELDS: FieldTable = FieldTable::Model(forgejo_client::fields::FIELDS_EMAIL);
@@ -33,13 +33,12 @@ const ADDRESS: Noun = Noun {
 pub enum Cmd {
     /// List your email addresses
     List,
-    // Its help is on `AddArgs`: a line here would hide the longer text there.
+    #[command(about = "Add email addresses to your account")]
     Add(AddArgs),
     /// Delete email addresses from your account; the primary one stays
     Delete(Unwanted),
 }
 
-/// Add email addresses to your account
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
 Add email addresses to your account.
@@ -158,11 +157,10 @@ async fn add(api: &Api, emit: &mut Emit, args: &AddArgs) -> Result<()> {
         // The answer is every address of the account.
         let all = api.user().add_email(&body).await?;
         let Ok(added) = pick(&all, &email, |e| &e.email, Matching::IgnoreCase) else {
-            return Err(Error::new(ErrorKind::Decode {
-                pointer: String::new(),
-                expected: format!("{email} among the addresses of the account"),
-                body_excerpt: String::new(),
-            }));
+            return Err(not_made(format!(
+                "{email} was not added: Forgejo answered without it among your addresses"
+            ))
+            .look_with(command("user email list")));
         };
         emit.done(&format!("added {}", added.email));
         if !added.verified {
@@ -308,7 +306,11 @@ mod tests {
     #[test]
     fn an_answer_without_the_address_is_an_error() {
         let argv = ["user", "email", "add", "new@x.test"];
-        assert!(t::run_captured(&argv, server(), t::checkout).0.is_err());
+        let e = t::run_captured(&argv, server(), t::checkout).0.unwrap_err();
+        assert_eq!(e.exit_code(), 1, "{e:?}");
+        let said =
+            forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
+        assert!(said.contains("fjo user email list --host forge.test"), "{said}");
     }
 
     #[test]

@@ -16,11 +16,10 @@ use forgejo_model::{UserSettings, UserSettingsOptions};
 
 use crate::args::{Refusal, Switch};
 use crate::cmd::support::steps::Steps;
-use crate::cmd::support::{self, Emit, FieldTable, Reach, usage};
+use crate::cmd::support::{self, Emit, FieldTable, Reach, command, not_made, usage};
 
 pub const FIELDS: FieldTable = FieldTable::Model(forgejo_client::fields::FIELDS_USER_SETTINGS);
 
-/// Change your profile and preferences, touching only what you name
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
 Change your profile and preferences, touching only what you name.
@@ -138,17 +137,24 @@ pub async fn edit(api: &Api, emit: &mut Emit, args: &Args, reach: Reach<'_>) -> 
     let mut now = api.user().update_user_settings(&asked).await?;
     let mut steps = Steps::default();
     steps.done("Forgejo accepted the edit of your account");
-    if asked.theme.as_deref().is_some_and(|theme| !theme.is_empty()) {
+    let ended = if asked.theme.as_deref().is_some_and(|theme| !theme.is_empty()) {
         // The answer repeats the theme asked for, whether or not there is one.
-        now = api
-            .user()
-            .get_user_settings()
-            .await
-            .map_err(|e| steps.failed("check that the instance has that theme", e, []))?;
-    }
-    not_taken(&asked, &now, steps, reach)?;
+        match api.user().get_user_settings().await {
+            Ok(read) => {
+                now = read;
+                not_taken(&asked, &now, steps, reach)
+            }
+            Err(e) => Err(steps.failed("check that the instance has that theme", e, [])),
+        }
+    } else {
+        not_taken(&asked, &now, steps, reach)
+    };
+    support::print_and_end(ended, || show(emit, &now))
+}
+
+fn show(emit: &mut Emit, now: &UserSettings) -> Result<()> {
     emit.detail(
-        support::to_value(&now)?,
+        support::to_value(now)?,
         vec![
             ("name".to_owned(), now.full_name.clone()),
             ("description".to_owned(), now.description.clone()),
@@ -173,6 +179,7 @@ fn not_taken(
     steps: Steps,
     reach: Reach<'_>,
 ) -> Result<()> {
+    let left_out = |why: String| not_made(why).look_with(command("api").operand("user/settings"));
     let mut failed: Vec<(String, Error)> = Vec::new();
     for (what, asked, now) in [
         ("full name", &asked.full_name, &now.full_name),
@@ -186,11 +193,12 @@ fn not_taken(
         if let Some(asked) = asked
             && asked != now
         {
-            failed.push((format!("set the {what} to {asked:?}"), usage(format!("it is {now:?}"))));
+            failed
+                .push((format!("set the {what} to {asked:?}"), left_out(format!("it is {now:?}"))));
         }
     }
     if let Some(theme) = asked.theme.as_deref().filter(|t| !t.is_empty() && *t != now.theme) {
-        let why = usage(format!(
+        let why = left_out(format!(
             "this instance has no such theme and shows its default, {}; the ones it has are under \
              your account's settings on the web, and `{}` keeps the default",
             now.theme,
@@ -211,7 +219,7 @@ fn not_taken(
     ] {
         if let Some(asked) = asked.filter(|asked| *asked != now) {
             let doing = if asked { on } else { off };
-            failed.push((doing.to_owned(), usage("it is as it was".to_owned())));
+            failed.push((doing.to_owned(), left_out("it is as it was".to_owned())));
         }
     }
     if failed.is_empty() {
@@ -317,14 +325,35 @@ mod tests {
         assert_eq!(out, "forgejo-dark\n");
 
         let unknown = server(json!({"theme": "nope", "full_name": "F"}), json!({"full_name": "F"}));
-        let (result, _) = edit(&["--theme", "nope", "--full-name", "F"], &unknown);
+        let (result, out) =
+            edit(&["--theme", "nope", "--full-name", "F", "--jq", ".full_name"], &unknown);
+        assert_eq!(out, "F\n", "what was taken is shown all the same");
         let e = result.unwrap_err();
         assert_eq!(e.exit_code(), 1, "{e}");
         let said =
             forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
         assert!(said.contains("set the theme to \"nope\""), "{said}");
         assert!(said.contains("fjo user edit --host forge.test --theme forgejo-auto"), "{said}");
+        assert!(said.contains("fjo api user/settings --host forge.test"), "{said}");
         assert!(!said.contains("full name"), "{said}");
+    }
+
+    /// Bug this prevents: an edit that was made, and nothing of it shown, because the read that
+    /// checks the theme failed.
+    #[test]
+    fn an_edit_is_shown_when_the_theme_cannot_be_read_back() {
+        let fake = t::on(
+            t::transport(),
+            "PATCH",
+            AT,
+            Canned::json(200, now(json!({"theme": "forgejo-dark", "location": "Rome"}))),
+        );
+        let fake = Arc::new(t::on(fake, "GET", AT, Canned::json(500, "{}")));
+        let flags = ["--theme", "forgejo-dark", "--location", "Rome", "--jq", ".location"];
+        let (result, out) = edit(&flags, &fake);
+        assert_eq!(out, "Rome\n");
+        let e = format!("{:?}", result.unwrap_err());
+        assert!(e.contains("check that the instance has that theme"), "{e}");
     }
 
     /// Bug this prevents: a setting an older Forgejo does not know, passed over in its answer,

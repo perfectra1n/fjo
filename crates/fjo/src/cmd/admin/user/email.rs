@@ -14,7 +14,7 @@ use crate::global::GlobalOpts;
 pub enum Cmd {
     /// List an account's email addresses
     List(ListArgs),
-    // Its help is on `DeleteArgs`: a line here would hide the longer text there.
+    #[command(about = "Delete email addresses of an account; the primary one stays")]
     Delete(DeleteArgs),
 }
 
@@ -25,7 +25,6 @@ pub struct ListArgs {
     pub username: UserArg,
 }
 
-/// Delete email addresses of an account; the primary one stays
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
 Delete email addresses of an account. The primary one stays: `fjo admin user edit USERNAME --email

@@ -67,7 +67,7 @@ pub enum Cmd {
     View(ViewArgs),
     /// Search the instance's users
     List(ListArgs),
-    // Its help is on `profile::Args`: a line here would hide the longer text there.
+    #[command(about = "Change your profile and preferences, touching only what you name")]
     Edit(Box<profile::Args>),
     /// Your email addresses
     #[command(subcommand)]

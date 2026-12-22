@@ -56,7 +56,7 @@ pub enum Cmd {
     Create(CreateArgs),
     /// Change an organization's details
     Edit(EditArgs),
-    // Its help is on `RenameArgs`: a line here would hide the longer text there.
+    #[command(about = "Rename an organization; its repositories move with it")]
     Rename(RenameArgs),
     /// Delete an organization and everything in it
     Delete(DeleteArgs),
@@ -166,7 +166,6 @@ pub struct EditArgs {
     pub no_repo_admins_change_team_access: bool,
 }
 
-/// Rename an organization; its repositories move with it
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
 Rename an organization; its repositories move with it.

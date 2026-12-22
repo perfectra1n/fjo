@@ -214,6 +214,7 @@ pub enum GroupsCmd {
     List(GroupsListArgs),
     /// One group and its rules (admin)
     View(NameArgs),
+    #[command(about = "Create a group, optionally with rules already attached (admin)")]
     Create(GroupCreateArgs),
     /// Delete a group; its members lose the quota it applied (admin)
     Delete(DeleteNameArgs),
@@ -229,7 +230,6 @@ pub enum GroupsCmd {
     Users(GroupUsersArgs),
 }
 
-/// Create a group, optionally with rules already attached (admin)
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
 Create a quota group (admin required).

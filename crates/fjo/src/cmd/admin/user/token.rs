@@ -35,7 +35,7 @@ const TOKEN: Noun = Noun {
 pub enum Cmd {
     /// List an account's access tokens
     List(ListArgs),
-    // Its help is on `CreateArgs`: a line here would hide the longer text there.
+    #[command(about = "Create an access token for an account and print it once")]
     Create(CreateArgs),
     /// Delete an account's access tokens, by name or with --id
     Delete(DeleteArgs),
@@ -48,7 +48,6 @@ pub struct ListArgs {
     pub username: UserArg,
 }
 
-/// Create an access token for an account and print it once
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
 Create an access token for an account and print it. Forgejo shows a token only this once.
