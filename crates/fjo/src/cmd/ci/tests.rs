@@ -15,8 +15,9 @@ use forgejo_model::ActionRunJob;
 use serde_json::json;
 
 use super::view::{self, RunView};
-use super::watch::{Poll, follow};
+use super::watch::{Poll, follow, states};
 use super::*;
+use crate::cmd::support::poll::changes;
 use crate::cmd::support::testing::{self, on, on_fn};
 
 const SHA: &str = "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed";
@@ -156,13 +157,18 @@ fn logs_all_and_job_are_exclusive() {
 fn the_watch_interval_cannot_be_zero_and_defaults_are_as_documented() {
     assert!(parse(&["watch", "--interval", "0"]).is_err());
     let Some(Cmd::Watch(w)) = parse(&["watch"]).unwrap().command else { panic!("watch") };
-    assert_eq!((w.interval, w.appear_timeout), (5, 60));
+    assert_eq!((w.interval.get(), w.appear_timeout), (Duration::from_secs(5), 60));
     let Some(Cmd::Watch(w)) =
         parse(&["watch", "-i", "2", "--appear-timeout", "0"]).unwrap().command
     else {
         panic!("watch")
     };
-    assert_eq!((w.interval, w.appear_timeout), (2, 0));
+    assert_eq!((w.interval.get(), w.appear_timeout), (Duration::from_secs(2), 0));
+    // The duration grammar works too, and the help is unchanged: SECONDS, default 5.
+    let Some(Cmd::Watch(w)) = parse(&["watch", "-i", "1m"]).unwrap().command else {
+        panic!("watch")
+    };
+    assert_eq!(w.interval.get(), Duration::from_secs(60));
 }
 
 #[test]
@@ -746,6 +752,28 @@ async fn watch_follows_a_run_that_appears_late() {
     assert_eq!((fake.call_count(), sleeps.get()), (3, 2));
 }
 
+/// Bug this prevents: transitions matched across polls by display name. When a run of the same
+/// `ci.yml` for another event appears, the first one's name gains a qualifier; matched by name it
+/// would read as a brand-new run.
+#[test]
+fn watch_matches_runs_across_polls_by_identity_not_name() {
+    let at = |id: i64, event: &str, status: &str| run_with(id, "ci.yml", event, status, json!({}));
+    let waiting = at(1, "push", "waiting");
+    let before = states(&[&waiting]);
+    let running = at(1, "push", "running");
+    let other = at(2, "pull_request", "waiting");
+    let now = states(&[&running, &other]);
+    assert_eq!(
+        changes(&before, &now),
+        ["ci.yml (push): waiting → running", "ci.yml (pull_request): waiting"]
+    );
+
+    // Both present on both polls, only one moves: the transition lands on the right one.
+    let failed = at(2, "pull_request", "failure");
+    let later = states(&[&running, &failed]);
+    assert_eq!(changes(&now, &later), ["ci.yml (pull_request): waiting → failure"]);
+}
+
 /// An appear timeout of 0 gives up on the first empty poll, without sleeping.
 #[tokio::test]
 async fn watch_with_no_appear_timeout_gives_up_at_once() {
@@ -836,46 +864,32 @@ async fn rerun_asks_for_the_failed_jobs_of_failed_runs_only() {
     assert_eq!(said, ["reran build of ci.yml (run 6442)"]);
 }
 
+/// A server with one failed job in each of `runs`: `(run id, job id, the answer to rerunning it)`.
+fn with_failed_jobs(runs: &[(i64, i64, Canned)]) -> FakeTransport {
+    let mut fake = testing::transport();
+    for (run, id, answer) in runs {
+        let build = job(*id, "build", "failure");
+        let one = format!("/api/v1/repos/o/r/actions/jobs/{id}");
+        let body = jobs_body(std::slice::from_ref(&build));
+        fake = on(fake, "GET", &jobs_path(*run), Canned::json(200, body));
+        fake = on(fake, "GET", &one, Canned::json(200, json!(build).to_string()));
+        fake = on(fake, "POST", &format!("{one}/rerun"), answer.clone());
+    }
+    fake
+}
+
+/// Forgejo refusing to rerun a job of a workflow that is switched off.
+fn disabled() -> Canned {
+    Canned::json(400, r#"{"message":"workflow is disabled"}"#)
+}
+
 /// Bug this prevents: one disabled workflow stopping `fjo ci rerun` before it reruns the
-/// others. The refused run is reported, the next one is still rerun, and the refusal is what the
-/// command exits with.
+/// others. Every failed run is tried, and the refusal fails the command afterwards, said once: in
+/// that error, naming the run, as the target executor lists a failed target, not as it happens as
+/// well.
 #[tokio::test]
 async fn rerun_carries_on_past_a_run_the_server_refuses() {
-    let mut legacy = job(11, "old", "failure");
-    legacy.attempt = 1;
-    let mut build = job(21, "build", "failure");
-    build.attempt = 1;
-    let fake = Arc::new(on(
-        on(
-            on(
-                on(
-                    on(
-                        on(
-                            testing::transport(),
-                            "GET",
-                            &jobs_path(10),
-                            Canned::json(200, jobs_body(&[legacy.clone()])),
-                        ),
-                        "GET",
-                        "/api/v1/repos/o/r/actions/jobs/11",
-                        Canned::json(200, json!(legacy).to_string()),
-                    ),
-                    "POST",
-                    "/api/v1/repos/o/r/actions/jobs/11/rerun",
-                    Canned::json(400, r#"{"message":"workflow is disabled"}"#),
-                ),
-                "GET",
-                &jobs_path(20),
-                Canned::json(200, jobs_body(&[build.clone()])),
-            ),
-            "GET",
-            "/api/v1/repos/o/r/actions/jobs/21",
-            Canned::json(200, json!(build).to_string()),
-        ),
-        "POST",
-        "/api/v1/repos/o/r/actions/jobs/21/rerun",
-        testing::empty(),
-    ));
+    let fake = Arc::new(with_failed_jobs(&[(10, 11, disabled()), (20, 21, testing::empty())]));
     let runs = [run(10, "a-legacy.yml", "failure"), run(20, "ci.yml", "failure")];
     let selected: Vec<&ActionRun> = runs.iter().collect();
     let mut said = Vec::new();
@@ -883,12 +897,43 @@ async fn rerun_carries_on_past_a_run_the_server_refuses() {
         rerun_failed(&testing::api(fake.clone()), &slug(), &selected, |l| said.push(l.to_owned()))
             .await;
     assert_eq!(done.reran, 1);
-    assert_eq!(done.refused.len(), 1);
-    assert!(
-        said.iter().any(|l| l.starts_with("could not rerun a-legacy.yml (run 10)")),
-        "{said:?}"
+    assert_eq!(said, ["reran build of ci.yml (run 20)"]);
+    let err = done.into_result(&resolved(None), None, None).unwrap_err();
+    assert_eq!(err.exit_code(), 1, "{err}");
+    let ErrorKind::TargetsFailed { failed, total, .. } = err.kind() else { panic!("{err:?}") };
+    assert_eq!((failed.len(), *total), (1, 2), "{err}");
+    let text = rendered(&err);
+    assert_eq!(text.matches("a-legacy.yml (run 10)").count(), 1, "{text}");
+}
+
+/// Bug this prevents: a refusal said as it happened, then lost when a refused token stopped
+/// the loop on a later run, since the token's error is the answer. As the target executor
+/// does, what failed before the stop and what was not tried are said beside that error.
+#[tokio::test]
+async fn a_refusal_before_a_stop_is_said_beside_it() {
+    let fake = Arc::new(with_failed_jobs(&[
+        (6442, 11, disabled()),
+        (6445, 21, Canned::json(401, r#"{"message":"token is required"}"#)),
+    ]));
+    let runs = [
+        run(6442, "ci.yml", "failure"),
+        run(6445, "docs.yml", "failure"),
+        run(6446, "lint.yml", "failure"),
+    ];
+    let selected: Vec<&ActionRun> = runs.iter().collect();
+    let mut said = Vec::new();
+    let reruns =
+        rerun_failed(&testing::api(fake.clone()), &slug(), &selected, |l| said.push(l.to_owned()))
+            .await;
+    assert!(testing::calls(&fake, "GET", &jobs_path(6446)).is_empty(), "{:?}", fake.calls());
+    let err = reruns.into_result(&resolved(None), None, None).unwrap_err();
+    assert_eq!(err.exit_code(), 4, "{err}");
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].starts_with("failed: ci.yml (run 6442): "), "{said:?}");
+    assert_eq!(
+        said[1],
+        "not tried: lint.yml (run 6446), which would fail the same way as docs.yml (run 6445)"
     );
-    assert!(said.contains(&"reran build of ci.yml (run 20)".to_owned()), "{said:?}");
 }
 
 /// Bug this prevents: `fjo ci status -R o/r --host other.example` printing `fjo ci logs -R o/r`
@@ -1157,10 +1202,18 @@ async fn an_auth_failure_stops_the_reruns_and_keeps_the_ones_before_it() {
             said.push(l.to_owned())
         })
         .await;
-        assert_eq!(said, ["reran build of ci.yml (run 6442)"], "{status}");
+        assert_eq!(
+            said,
+            [
+                "reran build of ci.yml (run 6442)",
+                "not tried: lint.yml (run 6446), which would fail the same way as docs.yml (run 6445)",
+            ],
+            "{status}"
+        );
         assert_eq!(reruns.reran, 1, "{status}");
         assert!(testing::calls(&fake, "GET", &jobs_path(6446)).is_empty(), "{status}");
-        let err = reruns.into_result().expect_err("the second run's failure");
+        let err =
+            reruns.into_result(&resolved(None), None, None).expect_err("the second run's failure");
         assert_eq!(err.exit_code(), exit, "{status}: {err}");
     }
 }
@@ -1256,21 +1309,26 @@ async fn a_failed_run_with_no_failed_job_is_not_a_success() {
         let selected = select(&runs, false, None);
         let mut said = Vec::new();
         let api = testing::api(fake.clone());
-        let mut done = rerun_failed(&api, &slug(), &selected, |l| said.push(l.to_owned())).await;
-        let repo = repo_flag(
-            &resolved(None),
-            &GlobalOpts { repo: Some("o/r".parse().unwrap()), ..GlobalOpts::default() },
-            FollowUp::Run,
+        rerun_failed(&api, &slug(), &selected, |l| said.push(l.to_owned())).await;
+        // A failure is the command's answer; a run that is going again is only said.
+        assert_eq!(said.len(), usize::from(code == 0), "{now}: {said:?}");
+        assert!(
+            said.iter().all(|line| line.starts_with("ci.yml (run 6442) was rerun")),
+            "{said:?}"
         );
-        done.refuse_stuck(&resolved(None), repo, |l| said.push(l.to_owned()));
-        let [line] = said.as_slice() else { panic!("{now}: {said:?}") };
-        assert!(line.contains("ci.yml (run 6442)"), "{line}");
-        assert_eq!(line.contains("`fjo run rerun 6442 --host"), code == 1, "{now}: {line}");
 
         let result = tokio::task::spawn_blocking(move || {
             testing::run_argv(&["ci", "rerun", SHA], fake, testing::checkout)
         });
-        let exit = result.await.unwrap().map_or_else(|e| e.exit_code(), |()| 0);
+        let exit = result.await.unwrap().map_or_else(
+            |e| {
+                let said = rendered(&e).split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(said.contains("run 6442 ended in"), "{said}");
+                assert!(said.contains("`fjo run rerun 6442 --host forge.test -R o/r`"), "{said}");
+                e.exit_code()
+            },
+            |()| 0,
+        );
         assert_eq!(exit, code, "{now}");
     }
 }
@@ -1299,4 +1357,58 @@ fn a_refused_rerun_is_the_answer_even_when_nothing_can_be_printed() {
     assert_eq!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/actions/jobs/11/rerun").len(), 1);
     assert!(said.contains("workflow is disabled"), "{said}");
     assert!(!said.contains("succeeded"), "{said}");
+}
+
+/// Two runs refused are reported as the target executor reports several failed targets: exit 1,
+/// naming each run and why, out of how many were tried. One refusal stays its own error.
+#[tokio::test]
+async fn several_refused_reruns_are_targets_failed() {
+    let fake = Arc::new(with_failed_jobs(&[
+        (6442, 11, disabled()),
+        (6445, 21, disabled()),
+        (6446, 31, testing::empty()),
+    ]));
+    let runs = [
+        run(6442, "ci.yml", "failure"),
+        run(6445, "lint.yml", "failure"),
+        run(6446, "docs.yml", "failure"),
+    ];
+    let selected: Vec<&ActionRun> = runs.iter().collect();
+    let reruns = rerun_failed(&testing::api(fake.clone()), &slug(), &selected, |_| {}).await;
+    assert_eq!(reruns.reran, 1);
+    let err = reruns.into_result(&resolved(None), None, None).unwrap_err();
+    assert_eq!(err.exit_code(), 1, "{err}");
+    let ErrorKind::TargetsFailed { failed, total, .. } = err.kind() else { panic!("{err:?}") };
+    assert_eq!(*total, 3);
+    let named: Vec<&str> = failed.iter().map(|(label, _)| label.as_str()).collect();
+    assert_eq!(named, ["ci.yml (run 6442)", "lint.yml (run 6445)"]);
+
+    let only = rerun_failed(&testing::api(fake), &slug(), &selected[..1], |_| {}).await;
+    let err = only.into_result(&resolved(None), None, None).unwrap_err();
+    assert!(!matches!(err.kind(), ErrorKind::TargetsFailed { .. }), "{err:?}");
+}
+
+/// Bug this prevents: the retry for several refused reruns naming the runs' labels
+/// (`ci.yml (run 6442)`) as if `fjo ci rerun` took them, unquoted. The retry is `fjo ci rerun`
+/// for the same target and workflow filter, which reruns whatever is still failed; refusals that
+/// share an exit class keep it (`TargetsFailed`'s own tests pin the rule).
+#[tokio::test]
+async fn several_refused_reruns_retry_the_rerun_for_the_same_target() {
+    let fake = Arc::new(with_failed_jobs(&[(6442, 11, disabled()), (6445, 21, disabled())]));
+    let runs = [run(6442, "ci.yml", "failure"), run(6445, "lint.yml", "failure")];
+    let selected: Vec<&ActionRun> = runs.iter().collect();
+    let reruns = rerun_failed(&testing::api(fake), &slug(), &selected, |_| {}).await;
+    let err = reruns.into_result(&resolved(Some("main")), None, Some("ci.yml")).unwrap_err();
+    assert_eq!(err.exit_code(), 1, "{err}");
+    let ErrorKind::TargetsFailed { retry, .. } = err.kind() else { panic!("{err:?}") };
+    let retry = retry.as_ref().map(ToString::to_string).unwrap_or_default();
+    assert!(retry.starts_with("fjo ci rerun main "), "{retry}");
+    for flag in ["--host git.example.org", "ci.yml"] {
+        assert!(retry.contains(flag), "{retry}");
+    }
+    let text = rendered(&err);
+    assert!(text.contains(&format!("1. {retry}")), "{text}");
+    assert!(!text.contains("1. ci.yml"), "{text}");
+    // The retry reruns whatever is still failed for the target, not only the runs named.
+    assert!(!text.contains("only these"), "{text}");
 }

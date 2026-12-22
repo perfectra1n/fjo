@@ -28,6 +28,7 @@ use forgejo_core::context::GitCtx;
 use forgejo_core::error::{Error, ErrorKind, Result};
 
 use super::usage;
+use super::value_file::{self, FileArg, Shape};
 use crate::args::YesArg;
 use crate::output::Term;
 use crate::output::escape::visible;
@@ -234,6 +235,9 @@ pub enum Action<'a> {
     Fragment(&'a str),
     /// A whole question, `"Log ada out of git.example.org?"`, asked as written.
     Question(&'a str),
+    /// Several fragments confirmed by one answer, one per target of a multi-target command
+    /// (see [`super::targets::Plan::confirm`]).
+    Several(&'a [String]),
 }
 
 impl Action<'_> {
@@ -241,6 +245,14 @@ impl Action<'_> {
         match self {
             Self::Fragment(action) => format!("{action}?"),
             Self::Question(question) => question.to_owned(),
+            Self::Several(actions) => {
+                let mut q = format!("{} changes:\n", actions.len());
+                for action in actions {
+                    q.push_str(&format!("  {action}\n"));
+                }
+                q.push_str(&format!("Go ahead with all {}?", actions.len()));
+                q
+            }
         }
     }
 
@@ -250,6 +262,11 @@ impl Action<'_> {
         match self {
             Self::Fragment(action) => format!("{action} is destructive; pass --yes to confirm"),
             Self::Question(question) => format!("{question} Pass --yes to confirm."),
+            Self::Several(actions) => format!(
+                "these {} changes are destructive ({}); pass --yes to confirm",
+                actions.len(),
+                actions.join("; ")
+            ),
         }
     }
 }
@@ -409,7 +426,7 @@ impl EditorStdio {
 fn editor_command(editor: &str, file: &std::path::Path) -> Result<std::process::Command> {
     if editor.trim().is_empty() {
         return Err(usage(
-            "no editor is configured; set FJO_EDITOR, or `fjo config set editor <cmd>`; `fjo help environment` lists the order",
+            "no editor is configured; set FJO_EDITOR, or `fjo config set editor CMD`; `fjo help environment` lists the order",
         ));
     }
     if cfg!(windows) {
@@ -726,7 +743,7 @@ pub fn open_url(term: &Term, browser: Option<&str>, url: &str) -> Result<()> {
     };
     result.map_err(|e| {
         usage(format!(
-            "could not open a browser for {url}: {e}\nset one with `fjo config set browser <cmd>`"
+            "could not open a browser for {url}: {e}\nset one with `fjo config set browser CMD`"
         ))
     })
 }
@@ -764,14 +781,16 @@ pub fn choose(
     may_prompt: bool,
     question: &str,
     flag: &str,
-    mut options: Vec<String>,
+    options: Vec<String>,
 ) -> Result<String> {
-    match options.len() {
-        0 => Err(usage(format!("no choices available for {flag}"))),
+    match <[String; 1]>::try_from(options) {
+        Err(options) if options.is_empty() => {
+            Err(usage(format!("no choices available for {flag}")))
+        }
         // Not ambiguous, so do not ask. Prompting for a single option trains people to hit
         // Enter without reading, which is how the *next* prompt gets answered wrongly.
-        1 => Ok(options.into_iter().next().expect("length checked")),
-        _ => {
+        Ok([only]) => Ok(only),
+        Err(mut options) => {
             if !may_prompt || !prompting(None).allowed() {
                 return Err(usage(format!(
                     "{question} Select with {flag}. Choices: {}",
@@ -784,13 +803,58 @@ pub fn choose(
     }
 }
 
-/// Read a secret from the terminal without echoing it.
+/// A yes/no question defaulting to no. Unlike [`confirm`], "no" is an answer, not a
+/// cancellation: the caller decides what it means.
+pub fn ask_yes_no(needed: Needed<'_>, question: &str) -> Result<bool> {
+    ensure_allowed(needed)?;
+    prompted(needed, inquire::Confirm::new(question).with_default(false).prompt())
+}
+
+/// Read a secret that will be stored and can never be read back, entered twice and compared, so
+/// a typo is caught here rather than discovered when the receiver rejects it. Empty is returned
+/// as-is after one entry: what emptiness means is the caller's question to ask (a webhook's
+/// header left empty is "it has none"). Callers check the gate first.
+pub fn secret_confirmed(needed: Needed<'_>, prompt: &str) -> Result<String> {
+    confirmed_by(prompt, &mut |p| hidden(needed, p, None))
+}
+
+/// [`secret_confirmed`], with the hidden prompt a parameter: the seam a test answers through.
+fn confirmed_by(prompt: &str, secret: &mut dyn FnMut(&str) -> Result<String>) -> Result<String> {
+    loop {
+        let first = secret(prompt)?;
+        if first.is_empty() || secret("Enter it again to confirm:")? == first {
+            return Ok(first);
+        }
+        super::warn("the two entries differ; enter it again");
+    }
+}
+
+/// Read a secret from the terminal without echoing it, refusing an empty answer: Enter on an
+/// empty prompt is never a secret anyone meant to send or store.
 pub fn secret(needed: Needed<'_>, prompt: &str) -> Result<String> {
     secret_with_help(needed, prompt, None)
 }
 
 /// [`secret`], with a help line under the question.
 pub fn secret_with_help(needed: Needed<'_>, prompt: &str, help: Option<&str>) -> Result<String> {
+    secret_by(needed, || hidden(needed, prompt, help))
+}
+
+/// [`secret`], with the hidden prompt a parameter: the seam a test answers through.
+fn secret_by(needed: Needed<'_>, ask: impl FnOnce() -> Result<String>) -> Result<String> {
+    non_empty(needed, ask()?)
+}
+
+/// `value`, or the usage error that `needed` cannot be empty.
+fn non_empty(needed: Needed<'_>, value: String) -> Result<String> {
+    if value.is_empty() {
+        return Err(usage(format!("{needed} cannot be empty")));
+    }
+    Ok(value)
+}
+
+/// The hidden prompt itself, which takes any answer, empty included.
+fn hidden(needed: Needed<'_>, prompt: &str, help: Option<&str>) -> Result<String> {
     ensure_allowed(needed)?;
     let prompt = visible(prompt);
     let mut q = inquire::Password::new(&prompt)
@@ -804,45 +868,102 @@ pub fn secret_with_help(needed: Needed<'_>, prompt: &str, help: Option<&str>) ->
     prompted(needed, q.prompt())
 }
 
-/// A secret the command line did not carry: a hidden prompt when one may be shown, else stdin
-/// when something is piped into it, else a usage error saying how to supply it.
-///
-/// The one place a command falls back to stdin for a missing value. Reading stdin "to EOF" when
-/// it is a terminal looks exactly like a hang — which is what `--no-input` and `--dry-run` used to
-/// produce in every command that hand-rolled this fallback. One trailing newline is removed, as
-/// `printf '%s\n' "$TOKEN" |` adds one; `missing` must name the flag or the pipe to use.
-pub fn secret_or_stdin(
-    may_prompt: bool,
-    needed: Needed<'_>,
-    prompt: &str,
-    missing: &str,
-    piped: Piped,
-) -> Result<String> {
-    if may_prompt && prompting(None).allowed() {
-        return secret(needed, prompt);
-    }
-    let value = match piped {
-        Piped::Whole => strip_one_newline(&piped_stdin(missing)?),
-        Piped::Line => piped_line(missing)?,
-    };
-    if value.is_empty() { Err(usage(missing)) } else { Ok(value) }
-}
-
-/// How much of a pipe a secret is.
+/// How a secret is asked for on a terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Piped {
-    /// The first line, without its line ending: a password, which cannot contain one, and which
-    /// may be followed by more input meant for something else.
-    Line,
-    /// Everything up to end of file, less one trailing newline: a secret's value, which may span
-    /// lines (a key, a certificate) and must otherwise arrive byte for byte.
-    Whole,
+pub enum Ask {
+    /// Once: a value that is being sent to be checked (a password to sign in with), so a typo
+    /// is reported by the server at once.
+    Once,
+    /// Twice and compared ([`secret_confirmed`]), and never empty: a value that will be stored
+    /// and can never be read back (a new account's password), so a typo would only be found
+    /// when it is next needed.
+    Confirmed,
 }
 
-/// The first line piped into stdin, without its line ending; a usage error saying `missing`
-/// when stdin is a terminal.
-fn piped_line(missing: &str) -> Result<String> {
-    first_line(&mut piped_input().ok_or_else(|| usage(missing))?)
+/// What a dry run of a write does with a secret the command line did not carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InDryRun {
+    /// Read nothing and answer [`forgejo_core::http::redact::MASK`]: the request the secret would
+    /// travel in is withheld, so the preview must not cost the user a secret, consume stdin, or
+    /// fail on a file it would never send. The default for every secret.
+    Mask,
+    /// Read it as usual: the secret authenticates a *read* the dry run really sends (`user
+    /// token list`'s Basic auth), where a mask would be a real request with a wrong credential.
+    Read,
+}
+
+/// A secret the command line carried, one way or another.
+#[derive(Debug, Clone, Copy)]
+pub enum SecretSource<'a> {
+    /// The value itself, from a flag such as `-b/--body` or `--password` (the caller warns that
+    /// it lands in shell history).
+    Value(&'a str),
+    /// A file flag, `-` meaning stdin, read through [`value_file::read_value`].
+    File { flag: &'a str, file: &'a FileArg, shape: Shape },
+}
+
+/// How to get a secret the command line did not carry: everything [`read_secret`] needs after
+/// the given value and the file.
+#[derive(Debug, Clone, Copy)]
+pub struct SecretAsk<'a> {
+    /// The caller's own gate, usually [`can_prompt`]; the global gate is checked as well.
+    pub may_prompt: bool,
+    /// What a refused or failed prompt names.
+    pub needed: Needed<'a>,
+    /// The prompt's wording.
+    pub prompt: &'a str,
+    /// The usage error when nothing can be read: it names the file flag or the pipe to use.
+    pub missing: &'a str,
+    /// How much of a pipe is the secret: [`Shape::FirstLine`] for a password,
+    /// [`Shape::TrimNewline`] for a token or a value that may span lines.
+    pub piped: Shape,
+    /// Once, or twice and compared.
+    pub ask: Ask,
+    /// What a dry run of a write does.
+    pub in_dry_run: InDryRun,
+}
+
+/// A secret, from the first of these that has one:
+///
+/// 1. the value given on the command line ([`SecretSource::Value`]);
+/// 2. a file flag, or `-` for stdin ([`SecretSource::File`], shaped by its own [`Shape`]);
+/// 3. a hidden prompt, when one may be shown: once, or confirmed by a second entry ([`Ask`]),
+///    and refused when empty either way;
+/// 4. stdin, when something is piped into it, shaped by `how.piped`;
+/// 5. otherwise a usage error saying `how.missing`.
+///
+/// Under a dry run of a write, steps 2 to 5 read nothing and answer the redaction mask, unless
+/// `how.in_dry_run` is [`InDryRun::Read`]. Step 1's value is returned as given: it is already
+/// on the command line, and the report masks it with the request.
+///
+/// The one place a command falls back to stdin for a missing secret. Reading stdin "to EOF" when
+/// it is a terminal looks exactly like a hang — which is what `--no-input` and `--dry-run` used to
+/// produce in every command that hand-rolled this fallback.
+pub fn read_secret(given: Option<SecretSource<'_>>, how: &SecretAsk<'_>) -> Result<String> {
+    if let Some(SecretSource::Value(value)) = given {
+        return Ok(value.to_owned());
+    }
+    if how.in_dry_run == InDryRun::Mask && crate::session::previews_writes() {
+        return Ok(forgejo_core::http::redact::MASK.to_owned());
+    }
+    if let Some(SecretSource::File { flag, file, shape }) = given {
+        return value_file::read_value(flag, file, shape);
+    }
+    if how.may_prompt && prompting(None).allowed() {
+        return asked(how, &mut |prompt| hidden(how.needed, prompt, None));
+    }
+    value_file::read_piped(how.missing, how.piped)
+}
+
+/// The secret `how` asks for at a hidden prompt, `secret` being that prompt: once or confirmed,
+/// and refused when empty either way, since Enter on an empty prompt is never a secret anyone
+/// meant to send or store.
+fn asked(how: &SecretAsk<'_>, secret: &mut dyn FnMut(&str) -> Result<String>) -> Result<String> {
+    let value = match how.ask {
+        Ask::Once => secret(how.prompt)?,
+        Ask::Confirmed => confirmed_by(how.prompt, secret)?,
+    };
+    non_empty(how.needed, value)
 }
 
 /// What is piped into this process, or `None` when stdin is a terminal and nothing is.
@@ -859,21 +980,41 @@ fn piped_input() -> Option<impl std::io::BufRead> {
     tests::PIPED.with(|piped| piped.take()).map(std::io::Cursor::new)
 }
 
-/// The first line of `input`, every trailing `\r` and `\n` removed.
-fn first_line(input: &mut impl std::io::BufRead) -> Result<String> {
-    let mut line = String::new();
-    input.read_line(&mut line).map_err(|e| usage(format!("could not read stdin: {e}")))?;
-    Ok(line.trim_end_matches(['\n', '\r']).to_owned())
+/// What is piped into stdin, as bytes: only the first line (with its line ending) for
+/// [`Shape::FirstLine`], leaving the rest for whatever reads stdin next, otherwise everything.
+/// A usage error saying `missing` when stdin is a terminal, so nobody is left waiting on a read
+/// that only Ctrl-D would end.
+pub fn piped_bytes(missing: &str, shape: Shape) -> Result<Vec<u8>> {
+    match piped_input() {
+        Some(mut input) => piped_from(false, &mut input, missing, shape),
+        None => piped_from(true, &mut std::io::empty(), missing, shape),
+    }
 }
 
-/// Everything piped into stdin, or a usage error saying `missing` when stdin is a terminal (so
-/// nobody is left waiting on a read that only Ctrl-D would end).
-pub fn piped_stdin(missing: &str) -> Result<String> {
-    let mut input = piped_input().ok_or_else(|| usage(missing))?;
+/// [`piped_bytes`], with the terminal test and the stream as parameters, for tests.
+pub(crate) fn piped_from(
+    terminal: bool,
+    input: &mut dyn std::io::BufRead,
+    missing: &str,
+    shape: Shape,
+) -> Result<Vec<u8>> {
+    if terminal {
+        return Err(usage(missing));
+    }
     let mut buf = Vec::new();
-    std::io::Read::read_to_end(&mut input, &mut buf)
-        .map_err(|e| usage(format!("could not read stdin: {e}")))?;
-    String::from_utf8(buf).map_err(|_| usage("stdin is not UTF-8 text"))
+    let read = match shape {
+        Shape::FirstLine => input.read_until(b'\n', &mut buf),
+        Shape::Verbatim | Shape::TrimNewline => input.read_to_end(&mut buf),
+    };
+    read.map_err(|e| usage(format!("could not read stdin: {e}")))?;
+    Ok(buf)
+}
+
+/// Everything piped into stdin, as text, or a usage error saying `missing` when stdin is a
+/// terminal. For a value that is not secret and has no file flag (a piped body).
+pub fn piped_stdin(missing: &str) -> Result<String> {
+    String::from_utf8(piped_bytes(missing, Shape::Verbatim)?)
+        .map_err(|_| usage("stdin is not UTF-8 text"))
 }
 
 /// Remove exactly one trailing newline (and its `\r`), never more.
@@ -921,6 +1062,24 @@ mod tests {
 
         // `--yes` never prompts, whatever the gate says.
         assert!(confirm(YesArg { yes: true }, Action::Fragment("delete webhook 4")).is_ok());
+    }
+
+    /// Several targets are confirmed by one answer that lists each of them, and the refusal
+    /// names every one, so a script's log says what `--yes` would have done.
+    #[test]
+    fn several_actions_are_listed_in_one_question_and_one_refusal() {
+        let each = ["delete webhook 4".to_owned(), "delete webhook 5".to_owned()];
+        assert_eq!(
+            Action::Several(&each).question(),
+            "2 changes:\n  delete webhook 4\n  delete webhook 5\nGo ahead with all 2?"
+        );
+        let e = confirm(YesArg::default(), Action::Several(&each)).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert_eq!(
+            e.to_string(),
+            "these 2 changes are destructive (delete webhook 4; delete webhook 5); pass --yes to \
+             confirm"
+        );
     }
 
     /// Bug this prevents: `prompt = "disabled"` for a host being honoured by the commands that
@@ -1253,6 +1412,59 @@ mod tests {
         assert!(offenders.is_empty(), "ask through support::interact:\n{}", offenders.join("\n"));
     }
 
+    /// Bug this prevents: a command reading a value from stdin itself, and so reading a
+    /// terminal to end of file (a hang) or a value with no flag named in its errors. `user.rs`
+    /// and `variable.rs` both did. A value goes through `value_file` or `read_secret`; the files
+    /// here pass stdin as a reader to a parser of their own (a body, a request, a credential
+    /// helper's protocol), and a new one is added on purpose.
+    #[test]
+    fn nothing_outside_its_owners_reads_stdin() {
+        const MAY_READ_STDIN: &[&str] = &[
+            "api/mod.rs",
+            "cmd/alias.rs",
+            "cmd/auth/git_credential.rs",
+            "cmd/auth/login.rs",
+            "cmd/deploy_key.rs",
+            "cmd/git_hook.rs",
+            "cmd/issue/ops.rs",
+            "cmd/release.rs",
+            "cmd/support/editor.rs",
+            "cmd/support/interact.rs",
+            "cmd/workflow.rs",
+            "output/tty.rs",
+            "raw.rs",
+            "web.rs",
+        ];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut stack = vec![src.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let rel = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                if !rel.ends_with(".rs") || MAY_READ_STDIN.contains(&rel.as_str()) {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (n, line) in text.lines().enumerate() {
+                    let code = line.split("//").next().unwrap_or("");
+                    if code.contains("io::stdin()") {
+                        offenders.push(format!("{rel}:{}: {}", n + 1, line.trim()));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "read values through support::value_file:\n{}",
+            offenders.join("\n")
+        );
+    }
+
     /// `open::` as a path of its own, not the tail of another name (`reopen::`).
     fn opens_a_browser(code: &str) -> bool {
         code.match_indices("open::")
@@ -1265,24 +1477,26 @@ mod tests {
     #[test]
     fn a_missing_secret_with_no_prompt_is_read_from_a_pipe_or_refused() {
         crate::session::begin(&crate::global::GlobalOpts { no_input: true, ..Default::default() });
-        let read = |stdin: Option<&str>, piped: Piped| {
+        let read = |stdin: Option<&str>, piped: Shape| {
             PIPED.with(|p| p.replace(stdin.map(str::to_owned)));
-            let missing = "pass --password or pipe it";
-            secret_or_stdin(true, Needed::Flag("--password"), "Password", missing, piped)
+            read_secret(None, &SecretAsk { piped, ..ask_for_password() })
         };
         for stdin in [None, Some("")] {
-            for piped in [Piped::Line, Piped::Whole] {
+            for piped in [Shape::FirstLine, Shape::TrimNewline] {
                 let e = read(stdin, piped).unwrap_err();
-                assert!(e.to_string().contains("pass --password or pipe it"), "{e}");
+                assert!(e.to_string().contains("pass --password-file or pipe it"), "{e}");
             }
         }
-        assert_eq!(read(Some("hunter2\nmore\n"), Piped::Line).unwrap(), "hunter2");
-        assert_eq!(read(Some("a\nkey\n"), Piped::Whole).unwrap(), "a\nkey");
+        assert_eq!(read(Some("hunter2\nmore\n"), Shape::FirstLine).unwrap(), "hunter2");
+        assert_eq!(read(Some("a\nkey\n"), Shape::TrimNewline).unwrap(), "a\nkey");
         crate::session::begin(&crate::global::GlobalOpts::default());
         assert_eq!(strip_one_newline("hunter2\r\n"), "hunter2");
-        // A password is one line: what follows it, and any line ending, is not the password.
+        // A password is one line: what follows it, and any line ending, is not the password,
+        // and is left unread for whatever reads stdin next.
         let mut piped = std::io::Cursor::new("hunter2\r\n\nnext input\n");
-        assert_eq!(first_line(&mut piped).unwrap(), "hunter2");
+        let line = piped_from(false, &mut piped, "m", Shape::FirstLine).unwrap();
+        assert_eq!(Shape::FirstLine.apply(std::str::from_utf8(&line).unwrap()), "hunter2");
+        assert_eq!(std::io::read_to_string(piped).unwrap(), "\nnext input\n");
         assert_eq!(strip_one_newline("a\n\n"), "a\n");
     }
 
@@ -1301,6 +1515,82 @@ mod tests {
         assert!(!after(GlobalOpts { no_input: true, ..GlobalOpts::default() }, false));
         let effect = crate::global::Effect::ReadOnly;
         assert!(!after(GlobalOpts { dry_run: true, effect, ..GlobalOpts::default() }, false));
+    }
+
+    fn ask_for_password() -> SecretAsk<'static> {
+        SecretAsk {
+            may_prompt: true,
+            needed: Needed::Flag("--password"),
+            prompt: "Password",
+            missing: "pass --password-file or pipe it",
+            piped: Shape::FirstLine,
+            ask: Ask::Confirmed,
+            in_dry_run: InDryRun::Mask,
+        }
+    }
+
+    /// Bug this prevents: Enter at a hidden prompt for a password or a secret's value sending
+    /// an empty one, which `Ask::Once` accepted although an empty answer is refused for every
+    /// secret asked for at a prompt. Both ways of asking refuse it; a typed value is kept.
+    #[test]
+    fn an_empty_answer_at_a_secret_prompt_is_refused() {
+        for ask in [Ask::Once, Ask::Confirmed] {
+            let how = SecretAsk { ask, ..ask_for_password() };
+            let e = asked(&how, &mut |_| Ok(String::new())).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{ask:?}");
+            assert_eq!(e.to_string(), "--password cannot be empty", "{ask:?}");
+            assert_eq!(asked(&how, &mut |_| Ok("hunter2".into())).unwrap(), "hunter2");
+        }
+    }
+
+    /// Bug this prevents: Enter at `admin user create`'s password prompt, or at a mirror's
+    /// password prompt, sending an empty secret, because they ask through [`secret`] rather
+    /// than [`read_secret`]. Every hidden prompt that asks once refuses an empty answer itself.
+    #[test]
+    fn a_secret_asked_once_is_never_empty() {
+        let n = Needed::Flag("--password");
+        let e = secret_by(n, || Ok(String::new())).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert_eq!(e.to_string(), "--password cannot be empty");
+        assert_eq!(secret_by(n, || Ok("hunter2".into())).unwrap(), "hunter2");
+    }
+
+    /// The order is the command line's value, then its file, and only then a prompt or a pipe;
+    /// a file is shaped by its own flag's rule, not the pipe's.
+    #[test]
+    fn a_given_secret_or_file_wins_over_asking() {
+        crate::session::begin(&crate::global::GlobalOpts { no_input: true, ..Default::default() });
+        let how = ask_for_password();
+        assert_eq!(read_secret(Some(SecretSource::Value("pw")), &how).unwrap(), "pw");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pw");
+        std::fs::write(&path, "hunter2\nignored\n").unwrap();
+        let file = FileArg::Path(path);
+        let from = |shape| SecretSource::File { flag: "--password-file", file: &file, shape };
+        assert_eq!(read_secret(Some(from(Shape::FirstLine)), &how).unwrap(), "hunter2");
+        assert_eq!(read_secret(Some(from(Shape::TrimNewline)), &how).unwrap(), "hunter2\nignored");
+        crate::session::begin(&crate::global::GlobalOpts::default());
+    }
+
+    /// Bug this prevents: a dry run of a write reading a secret it will never send, which costs
+    /// the user a prompt, consumes stdin, or fails on a file. The value is the mask instead; a
+    /// given value is returned as typed, and a secret that authenticates a real read is read.
+    #[test]
+    fn a_dry_run_of_a_write_reads_no_secret() {
+        use crate::global::GlobalOpts;
+        crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
+        let how = ask_for_password();
+        let mask = forgejo_core::http::redact::MASK;
+        assert_eq!(read_secret(None, &how).unwrap(), mask);
+        let gone = FileArg::Path("/no/such/password".into());
+        let file =
+            SecretSource::File { flag: "--password-file", file: &gone, shape: Shape::FirstLine };
+        assert_eq!(read_secret(Some(file), &how).unwrap(), mask);
+        assert_eq!(read_secret(Some(SecretSource::Value("pw")), &how).unwrap(), "pw");
+        let read = SecretAsk { in_dry_run: InDryRun::Read, ..how };
+        let e = read_secret(Some(file), &read).unwrap_err();
+        assert!(e.to_string().starts_with("--password-file /no/such/password"), "{e}");
+        crate::session::begin(&GlobalOpts::default());
     }
 
     /// `--no-input` and `--dry-run` turn prompting off with a reason a refusal can quote, and a

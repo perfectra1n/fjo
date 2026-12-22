@@ -44,6 +44,7 @@ use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::HookId;
 
 use crate::args::{HookContentType, OwnerScope, YesArg, open_enum};
+use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Compare, Emit, FieldTable, Prepared, SetEdit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -62,17 +63,17 @@ pub struct Args {
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
     /// List webhooks
-    List(Common),
+    List(CommonArgs),
     /// Create a webhook
-    Create(Create),
+    Create(CreateArgs),
     /// Show one webhook, with its whole configuration
-    View(One),
+    View(OneArgs),
     /// Change a webhook, leaving everything you did not name alone
-    Edit(Edit),
+    Edit(EditArgs),
     /// Delete a webhook
-    Delete(Delete),
+    Delete(DeleteArgs),
     /// Ask the server to deliver a synthetic push event (repository scope only)
-    Test(Test),
+    Test(TestArgs),
 }
 
 /// Which of the four collections to act on.
@@ -80,7 +81,7 @@ pub enum Cmd {
 /// `--repo` is not declared here: it is the global `-R/--repo`, and the repository scope is what
 /// you get when none of these is given.
 #[derive(Debug, Clone, ClapArgs)]
-pub struct Scope {
+pub struct ScopeArgs {
     /// Act on an organization's webhooks
     #[arg(long, value_name = "NAME", value_parser = crate::args::account_name, conflicts_with_all = ["user", "global"])]
     pub org: Option<String>,
@@ -95,32 +96,32 @@ pub struct Scope {
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Common {
+pub struct CommonArgs {
     #[command(flatten)]
-    pub scope: Scope,
+    pub scope: ScopeArgs,
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct One {
+pub struct OneArgs {
     /// The webhook's numeric id, as shown by `fjo webhook list`
     #[arg(value_parser = crate::args::refusing::<HookId>, value_name = "ID")]
     pub id: HookId,
     #[command(flatten)]
-    pub scope: Scope,
+    pub scope: ScopeArgs,
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Delete {
+pub struct DeleteArgs {
     #[arg(value_parser = crate::args::refusing::<HookId>, value_name = "ID")]
     pub id: HookId,
     #[command(flatten)]
-    pub scope: Scope,
+    pub scope: ScopeArgs,
     #[command(flatten)]
     pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Test {
+pub struct TestArgs {
     #[arg(value_parser = crate::args::refusing::<HookId>, value_name = "ID")]
     pub id: HookId,
     /// Pretend the push was to this ref
@@ -129,7 +130,7 @@ pub struct Test {
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Create {
+pub struct CreateArgs {
     /// Where to POST the payload
     #[arg(long, value_name = "URL")]
     pub url: String,
@@ -166,11 +167,11 @@ pub struct Create {
     pub inactive: bool,
 
     #[command(flatten)]
-    pub scope: Scope,
+    pub scope: ScopeArgs,
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Edit {
+pub struct EditArgs {
     #[arg(value_parser = crate::args::refusing::<HookId>, value_name = "ID")]
     pub id: HookId,
 
@@ -211,10 +212,10 @@ pub struct Edit {
     pub inactive: bool,
 
     #[command(flatten)]
-    pub scope: Scope,
+    pub scope: ScopeArgs,
 }
 
-impl Scope {
+impl ScopeArgs {
     /// The collection the flags name. Only the repository scope needs `git`, so `--global` works
     /// outside a checkout.
     fn resolve(&self, rt: &Runtime, globals: &GlobalOpts) -> Result<OwnerScope> {
@@ -241,7 +242,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             SetEdit::new(&a.add_event, &a.remove_event).validate("event", Compare::Exact)?;
             config_from(&a.field)?
         }
-        _ => BTreeMap::new(),
+        Cmd::List(_) | Cmd::View(_) | Cmd::Delete(_) | Cmd::Test(_) => BTreeMap::new(),
     };
 
     support::in_runtime(globals, emit, async |rt, emit| {
@@ -267,13 +268,15 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             }
             Cmd::Delete(a) => {
                 let target = a.scope.resolve(rt, globals)?;
-                support::confirm(
-                    a.yes,
-                    support::Action::Fragment(&format!("delete webhook {} on {}", a.id, target)),
-                )?;
-                delete(&api, &target, a.id).await?;
-                emit.done(&format!("deleted webhook {}", a.id));
-                Ok(())
+                // An id is acted on as typed: the delete is what finds a missing one.
+                let plan = Plan::resolve(&[a.id], async |id: &HookId| Ok(*id), |id| *id).await?;
+                plan.confirm(a.yes, |id| format!("delete webhook {id} on {target}"))?;
+                plan.run(async |id| {
+                    delete(&api, &target, id).await?;
+                    emit.done(&format!("deleted webhook {id}"));
+                    Ok(())
+                })
+                .await
             }
             Cmd::Test(a) => {
                 let slug = &rt.repo(globals)?.slug;
@@ -360,7 +363,7 @@ async fn delete(api: &Api, target: &OwnerScope, id: HookId) -> Result<()> {
 async fn create(
     api: &Api,
     target: &OwnerScope,
-    args: &Create,
+    args: &CreateArgs,
     mut config: BTreeMap<String, String>,
     emit: &mut Emit,
 ) -> Result<()> {
@@ -411,7 +414,7 @@ async fn create(
 async fn edit(
     api: &Api,
     target: &OwnerScope,
-    args: &Edit,
+    args: &EditArgs,
     config: BTreeMap<String, String>,
     emit: &mut Emit,
 ) -> Result<()> {
@@ -427,8 +430,8 @@ async fn edit(
     carry_slack_meta(&current, &mut config);
 
     // Event names are matched exactly by the server, so they are compared exactly here.
-    let events = SetEdit::new(&args.add_event, &args.remove_event)
-        .apply(current.events.clone(), Compare::Exact);
+    let events =
+        SetEdit::new(&args.add_event, &args.remove_event).apply(current.events, Compare::Exact);
 
     let active = match (args.active, args.inactive) {
         (true, _) => true,
@@ -439,13 +442,9 @@ async fn edit(
     let body = EditHookOption {
         active: Some(active),
         authorization_header: Some(
-            args.authorization_header
-                .clone()
-                .unwrap_or_else(|| current.authorization_header.clone()),
+            args.authorization_header.clone().unwrap_or(current.authorization_header),
         ),
-        branch_filter: Some(
-            args.branch_filter.clone().unwrap_or_else(|| current.branch_filter.clone()),
-        ),
+        branch_filter: Some(args.branch_filter.clone().unwrap_or(current.branch_filter)),
         config: (!config.is_empty()).then_some(config),
         events: Some(events),
     };
@@ -537,8 +536,8 @@ mod tests {
     use forgejo_core::http::transport::Canned;
     use std::sync::Arc;
 
-    fn scope(org: Option<&str>, user: bool, global: bool) -> Scope {
-        Scope { org: org.map(str::to_owned), user, global }
+    fn scope(org: Option<&str>, user: bool, global: bool) -> ScopeArgs {
+        ScopeArgs { org: org.map(str::to_owned), user, global }
     }
 
     fn repo_target() -> OwnerScope {
@@ -595,7 +594,7 @@ mod tests {
             Canned::json(201, r#"{"id":9,"type":"forgejo","active":true,"events":["push"]}"#),
         ));
         let api = testing::api(fake.clone());
-        let args = Create {
+        let args = CreateArgs {
             url: "https://ci.example/hook".into(),
             kind: "forgejo".into(),
             event: Vec::new(),
@@ -636,7 +635,7 @@ mod tests {
             Canned::json(201, r#"{"id":1}"#),
         ));
         let api = testing::api(fake.clone());
-        let args = Create {
+        let args = CreateArgs {
             url: "https://real.example/hook".into(),
             kind: "matrix".into(),
             event: vec!["push".into()],
@@ -690,7 +689,7 @@ mod tests {
             Canned::json(200, r#"{"id":4,"active":true}"#),
         ));
         let api = testing::api(fake.clone());
-        let args = Edit {
+        let args = EditArgs {
             id: HookId::new(4),
             url: Some("https://new.example".into()),
             content_type: None,

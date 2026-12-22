@@ -3,6 +3,7 @@
 use clap::Args as ClapArgs;
 use forgejo_core::Result;
 use forgejo_core::config::{Credentials, HostKey, Hosts, Origin};
+use forgejo_core::error::{ErrorKind, WarningFix};
 
 use super::common::{self, Setup};
 use crate::args::YesArg;
@@ -84,12 +85,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 /// A token in the environment outlives any logout: say so, since fjo keeps using it.
 fn warn_if_token_exported() {
-    if forgejo_core::config::secrets::TOKEN_VARS.iter().any(|v| common::env().get(v).is_some()) {
-        common::warn(&forgejo_core::Error::new(forgejo_core::ErrorKind::Usage(format!(
-            "a token is still exported in your environment ({}), and no process can unset a \
-             variable in its parent shell; unset it yourself or fjo will keep using it",
-            forgejo_core::config::secrets::TOKEN_VARS.join(" or ")
-        ))));
+    let exported: Vec<String> = forgejo_core::config::secrets::TOKEN_VARS
+        .iter()
+        .filter(|v| common::env().get(v).is_some())
+        .map(|v| (*v).to_owned())
+        .collect();
+    if !exported.is_empty() {
+        common::warn(&forgejo_core::Error::new(token_still_exported(exported)));
     }
 }
 
@@ -122,6 +124,19 @@ fn remove_bare_host(
     }
     Emit::plain(globals).line(&format!("{key} had no logins and was removed from hosts.toml"))?;
     Ok(())
+}
+
+/// The warning for token variables, `vars`, still exported after a logout: fjo keeps using
+/// them, and only the shell that set them can clear them.
+pub(crate) fn token_still_exported(vars: Vec<String>) -> ErrorKind {
+    ErrorKind::Warning {
+        problem: format!(
+            "a token is still exported in your environment ({}), and fjo keeps using it: no \
+             process can unset a variable in its parent shell",
+            vars.join(" and ")
+        ),
+        fix: WarningFix::Unset(vars),
+    }
 }
 
 /// Removes `key`, a saved host with no login, after forgetting whatever is filed under the login

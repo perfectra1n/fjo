@@ -25,8 +25,9 @@ use forgejo_model::ActionRun;
 
 use super::target::{self, Resolved};
 use super::view::names;
-use super::{WatchArgs, report, select};
+use super::{Shown, WatchArgs, report, select};
 use crate::args::ActionsOutcome;
+use crate::cmd::support::poll::{Observation, changes};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -42,14 +43,16 @@ pub(super) async fn run(
     let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let poll = Poll {
         workflow: args.workflow.as_deref(),
-        interval: Duration::from_secs(args.interval),
+        interval: args.interval.get(),
         appear_timeout: Duration::from_secs(args.appear_timeout),
     };
     let runs =
         follow(api, &resolved, &poll, tokio::time::sleep, |line| support::note(rt.term(), line))
             .await?;
     let selected = select(&runs, false, poll.workflow);
-    report(rt, emit, globals, api, &resolved, &runs, &selected, poll.workflow).await
+    let shown =
+        Shown { resolved: &resolved, runs: &runs, selected: &selected, workflow: poll.workflow };
+    report(rt, emit, globals, api, &shown).await
 }
 
 /// How [`follow`] polls.
@@ -77,7 +80,7 @@ where
     S: FnMut(Duration) -> F,
     F: Future<Output = ()>,
 {
-    let mut seen: Option<Vec<(String, String)>> = None;
+    let mut seen: Option<Vec<State>> = None;
     let mut waited = Duration::ZERO;
     let mut announced = false;
     loop {
@@ -118,19 +121,20 @@ where
     }
 }
 
-/// Each selected run's name and outcome word.
-fn states(selected: &[&ActionRun]) -> Vec<(String, String)> {
-    names(selected).into_iter().zip(selected).map(|(name, r)| (name, r.status.clone())).collect()
-}
+/// One selected run as of one poll, keyed by `(workflow, event)`: the key
+/// [`super::target::latest_per_workflow`] selects on. Stable across polls, unlike the display
+/// name ([`names`]'s), which gains a qualifier the moment a same-named sibling appears.
+pub(crate) type State = Observation<(String, String)>;
 
-/// One line per run whose state moved since the last poll: `ci.yml: running → failure`, or
-/// `ci.yml: waiting` for a run that was not there before.
-fn changes(before: &[(String, String)], now: &[(String, String)]) -> Vec<String> {
-    now.iter()
-        .filter_map(|(name, state)| match before.iter().find(|(n, _)| n == name) {
-            Some((_, was)) if was == state => None,
-            Some((_, was)) => Some(format!("{name}: {was} → {state}")),
-            None => Some(format!("{name}: {state}")),
+/// Each selected run's identity, name and outcome word.
+pub(crate) fn states(selected: &[&ActionRun]) -> Vec<State> {
+    names(selected)
+        .into_iter()
+        .zip(selected)
+        .map(|(name, r)| State {
+            key: (r.workflow_id.clone(), r.event.clone()),
+            name,
+            outcome: r.status.clone(),
         })
         .collect()
 }

@@ -45,6 +45,7 @@
 
 use std::io::Write;
 
+use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, ErrorKind, Resource};
 use forgejo_core::http::redact;
 use forgejo_core::types::RepoSlug;
@@ -59,11 +60,14 @@ pub mod fs;
 pub mod interact;
 pub mod machine;
 pub mod page;
+pub mod poll;
 pub mod render;
 pub mod resolve;
 pub mod set_edit;
+pub mod targets;
 #[cfg(test)]
 pub mod testing;
+pub mod value_file;
 pub mod web;
 
 pub use editor::{
@@ -76,7 +80,9 @@ pub use page::{
     DEFAULT_LIMIT, Fetched, Walked, Window, banner, envelope, fetch, limit, plural_s,
     truncation_banner,
 };
+pub use poll::{Interval, Outage, Tick, Ticker, Timeout};
 pub use set_edit::{Compare, SetEdit};
+pub use value_file::{FileArg, Shape};
 pub use web::{ListPage, WebUrl, left_behind};
 
 /// A usage error: exit 2, and the message is the whole content.
@@ -224,6 +230,122 @@ pub fn warn(message: &str) {
     let _ = writeln!(crate::output::stderr(), "{message}");
 }
 
+/// How a `fjo` command printed in a hint or a retry reaches the instance and the identity this
+/// one ran as: a [`Command`] from the shared builder with `--host`, then `--login` and `--sudo`
+/// as typed, each added with [`Command::flag_value`] so a value is quoted (and joined with `=`
+/// when it starts with `-`).
+///
+/// The caller adds the rest in parts: data the user or the server named as
+/// [`Command::operand`] or [`Command::flag_value`], constant flags with [`Command::flag`]. So a
+/// value is never pasted into the command's words, and an operand starting with `-` is put
+/// behind `--`, where it is not read as a flag.
+///
+/// `--host` is the instance as `hosts.toml` saves it once the command has picked one
+/// ([`crate::session::instance`]); before that, the host typed with `--host`, or named only by
+/// `-R HOST/OWNER/NAME` (the retry need not repeat `-R`).
+#[derive(Debug, Clone, Copy)]
+pub struct Reach<'a> {
+    globals: &'a crate::global::GlobalOpts,
+}
+
+impl<'a> Reach<'a> {
+    /// The reach of a command run with `globals`.
+    pub fn of(globals: &'a crate::global::GlobalOpts) -> Self {
+        Self { globals }
+    }
+
+    /// `fjo <words>` reaching the same instance as the same user. `words` are the verb, pasted
+    /// as given; data goes in through the returned [`Command`].
+    pub fn command(&self, words: &str) -> Command {
+        self.build(words, Who::Caller)
+    }
+
+    /// [`Reach::command`] in the repository typed with `-R` too: what a refusal made before the
+    /// runtime exists names, when nothing but the flags typed says where the command acts.
+    /// Pasted where this command ran, it reaches the same instance and repository.
+    pub fn typed(&self, words: &str) -> Command {
+        let cmd = self.command(words);
+        match &self.globals.repo {
+            Some(repo) => cmd.with_repo(&repo.slug),
+            None => cmd,
+        }
+    }
+
+    /// [`Reach::command`] in `repo`, the repository this command acted on: `-R` always, so the
+    /// command means the same wherever it is pasted.
+    pub fn in_repo(&self, words: &str, repo: &RepoSlug) -> Command {
+        self.command(words).with_repo(repo)
+    }
+
+    /// `fjo <words>` for someone else to run: the same instance, but none of this command's
+    /// identity flags, since `--login` names one of the caller's saved accounts and `--sudo`
+    /// would act as whoever the caller named, not as the one asked to run it.
+    pub fn for_another(&self, words: &str) -> Command {
+        self.build(words, Who::Another)
+    }
+
+    /// `fjo <words>` as the caller, for a command that refuses `--sudo` (a package registry
+    /// write acts as the token's own user): `--host` and `--login`, no `--sudo`.
+    pub fn without_sudo(&self, words: &str) -> Command {
+        self.build(words, Who::TokenOwner)
+    }
+
+    fn build(&self, words: &str, who: Who) -> Command {
+        let g = self.globals;
+        let host = crate::session::instance().or_else(|| g.host.clone()).or_else(|| {
+            g.repo.as_ref()?.host.as_ref().map(forgejo_core::config::NamedHost::as_flag)
+        });
+        let cmd = Command::new(words);
+        let cmd = match &host {
+            Some(h) => cmd.with_host(h),
+            None => cmd,
+        };
+        let identity = Identity::of(g);
+        let identity = match who {
+            Who::Caller => identity,
+            Who::TokenOwner => Identity { sudo: None, ..identity },
+            Who::Another => Identity::default(),
+        };
+        identity.on(cmd)
+    }
+}
+
+/// Who a printed command acts as: the `--login` and `--sudo` this one was run with. Whatever is
+/// per user (a stopwatch, tracked time, notifications, keys, the author of an issue) means
+/// someone else's without them. [`Reach`] adds it; so does a retry that names its own repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Identity {
+    login: Option<String>,
+    sudo: Option<String>,
+}
+
+impl Identity {
+    /// The identity flags of a command run with `globals`.
+    pub fn of(globals: &crate::global::GlobalOpts) -> Self {
+        Self { login: globals.login.clone(), sudo: globals.sudo.clone() }
+    }
+
+    /// `cmd` with `--login` and `--sudo` as typed, each value quoted as a value.
+    pub fn on(&self, cmd: Command) -> Command {
+        [("--login", &self.login), ("--sudo", &self.sudo)].into_iter().fold(
+            cmd,
+            |cmd, (flag, value)| match value {
+                Some(v) => cmd.flag_value(flag, v),
+                None => cmd,
+            },
+        )
+    }
+}
+
+/// Who a printed command is for: the one who ran this command, or someone the hint asks.
+#[derive(Debug, Clone, Copy)]
+enum Who {
+    Caller,
+    /// The caller, as the token's own user rather than whoever `--sudo` named.
+    TokenOwner,
+    Another,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +409,54 @@ mod tests {
         assert_eq!(failed.len(), cases.len(), "only these failed: {failed:#?}");
         let e = not_found(Resource::Branch, url, &"o/r".parse().unwrap());
         assert!(!e.to_string().contains("hunter2"), "{e}");
+    }
+
+    /// A retry carries the instance and identity flags as typed, quoted, and nothing else.
+    #[test]
+    fn a_reached_command_carries_host_login_and_sudo() {
+        let mut g = crate::global::GlobalOpts::default();
+        assert_eq!(Reach::of(&g).command("org list").to_string(), "fjo org list");
+        g.host = Some("staging.example".to_owned());
+        g.login = Some("ops".to_owned());
+        g.sudo = Some("bob smith".to_owned());
+        assert_eq!(
+            Reach::of(&g).command("org view").operand("acme").to_string(),
+            "fjo org view acme --host staging.example --login ops --sudo 'bob smith'"
+        );
+        // A command for someone else to run keeps the instance and none of the identity.
+        assert_eq!(
+            Reach::of(&g).for_another("org list").to_string(),
+            "fjo org list --host staging.example"
+        );
+        // A command that refuses --sudo keeps the account and drops whoever --sudo named.
+        assert_eq!(
+            Reach::of(&g).without_sudo("package upload").to_string(),
+            "fjo package upload --host staging.example --login ops"
+        );
+
+        // A host named only by -R is carried as --host.
+        let g = crate::global::GlobalOpts {
+            repo: Some(forgejo_core::types::RepoRef {
+                host: Some(forgejo_core::config::NamedHost::parse("git.b.example").unwrap()),
+                slug: "acme/thing".parse().unwrap(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            Reach::of(&g).command("org list").to_string(),
+            "fjo org list --host git.b.example"
+        );
+    }
+
+    /// Bug this prevents: an identity value or an operand starting with `-` read as a flag when
+    /// the printed command is pasted.
+    #[test]
+    fn a_reached_command_keeps_dashed_values_values() {
+        let g = crate::global::GlobalOpts { login: Some("-ops".to_owned()), ..Default::default() };
+        assert_eq!(
+            Reach::of(&g).command("org view").operand("-acme").to_string(),
+            "fjo org view --login=-ops -- -acme"
+        );
     }
 
     #[test]

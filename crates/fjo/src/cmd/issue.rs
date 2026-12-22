@@ -42,7 +42,7 @@ use crate::args::{StateFilter, UserArg, YesArg};
 #[command(long_about = LONG_ABOUT)]
 pub struct Args {
     #[command(subcommand)]
-    pub cmd: Cmd,
+    pub command: Cmd,
 }
 
 const LONG_ABOUT: &str = "\

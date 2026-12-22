@@ -1161,7 +1161,7 @@ fn the_retry_of_an_issue_names_its_instance_and_repository() {
     let said = String::from_utf8_lossy(&out.assert().failure().get_output().stderr).into_owned();
     let retry = said.split("retry with `").nth(1).and_then(|s| s.split('`').next());
     let retry = retry.unwrap_or_else(|| panic!("{said}"));
-    assert!(retry.starts_with("fjo issue create --recover "), "{retry}");
+    assert!(retry.starts_with("fjo issue create ") && retry.contains(" --recover "), "{retry}");
     assert!(retry.contains("--host 127.0.0.1:1") && retry.contains("-R o/r"), "{retry}");
 }
 

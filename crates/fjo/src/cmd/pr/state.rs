@@ -30,6 +30,7 @@ use serde_json::{Map, Value};
 use super::common;
 use crate::args::{PrSelector, UserArg, resolve_users};
 use crate::cmd::support::resolve::IdFallback;
+use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, BodyOpts, Compare, Emit, SetEdit, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -74,39 +75,77 @@ pub struct ReopenArgs {
 
 pub async fn run_close(rt: &Runtime, globals: &GlobalOpts, args: &CloseArgs) -> Result<()> {
     let api = support::api(rt);
-    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-    if found.pr.merged {
-        return Err(usage(format!("#{} is merged, so there is nothing to close", found.pr.number)));
-    }
-    // The comment goes first, so a failure to close does not leave an explanation for something
-    // that is still open — and so the explanation is never lost to a failed close.
-    if let Some(text) = &args.comment {
-        let body = CreateIssueCommentOption { body: text.clone(), ..Default::default() };
-        api.issue()
-            .create_comment(&found.slug.owner, &found.slug.name, found.index(), &body)
-            .await?;
-    }
-    patch(rt, &found.slug, found.index(), serde_json::json!({ "state": "closed" })).await?;
-    support::note(rt.term(), &format!("Closed #{}", found.pr.number));
+    let plan = Plan::resolve(
+        &[Named(args.pr.as_ref())],
+        async |named: &Named<'_>| {
+            let found = common::find(rt, globals, &api, named.0).await?;
+            if found.pr.merged {
+                return Err(usage(format!(
+                    "#{} is merged, so there is nothing to close",
+                    found.pr.number
+                )));
+            }
+            Ok(found)
+        },
+        |found| found.pr.id,
+    )
+    .await?;
+    plan.run(async |found| {
+        // The comment goes first, so a failure to close does not leave an explanation for
+        // something that is still open — and so the explanation is never lost to a failed close.
+        if let Some(text) = &args.comment {
+            let body = CreateIssueCommentOption { body: text.clone(), ..Default::default() };
+            api.issue()
+                .create_comment(&found.slug.owner, &found.slug.name, found.index(), &body)
+                .await?;
+        }
+        patch(rt, &found.slug, found.index(), serde_json::json!({ "state": "closed" })).await?;
+        support::note(rt.term(), &format!("Closed #{}", found.pr.number));
 
-    if args.delete_branch {
-        delete_head_branch(rt, &api, &found.slug, &found.pr).await;
-    }
-    Ok(())
+        if args.delete_branch {
+            delete_head_branch(rt, &api, &found.slug, &found.pr).await;
+        }
+        Ok(())
+    })
+    .await
 }
 
 pub async fn run_reopen(rt: &Runtime, globals: &GlobalOpts, args: &ReopenArgs) -> Result<()> {
     let api = support::api(rt);
-    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-    if found.pr.merged {
-        return Err(usage(format!(
-            "#{} was merged, and a merged pull request cannot be reopened; open a new one",
-            found.pr.number
-        )));
+    let plan = Plan::resolve(
+        &[Named(args.pr.as_ref())],
+        async |named: &Named<'_>| {
+            let found = common::find(rt, globals, &api, named.0).await?;
+            if found.pr.merged {
+                return Err(usage(format!(
+                    "#{} was merged, and a merged pull request cannot be reopened; open a new one",
+                    found.pr.number
+                )));
+            }
+            Ok(found)
+        },
+        |found| found.pr.id,
+    )
+    .await?;
+    plan.run(async |found| {
+        patch(rt, &found.slug, found.index(), serde_json::json!({ "state": "open" })).await?;
+        support::note(rt.term(), &format!("Reopened #{}", found.pr.number));
+        Ok(())
+    })
+    .await
+}
+
+/// A pull request as the user named it, for a failure report: the selector they typed, or the
+/// current branch's when they typed none.
+struct Named<'a>(Option<&'a PrSelector>);
+
+impl std::fmt::Display for Named<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(selector) => selector.fmt(f),
+            None => f.write_str("the current branch's pull request"),
+        }
     }
-    patch(rt, &found.slug, found.index(), serde_json::json!({ "state": "open" })).await?;
-    support::note(rt.term(), &format!("Reopened #{}", found.pr.number));
-    Ok(())
 }
 
 /// Delete the head branch on the server after closing. Best-effort and quiet.

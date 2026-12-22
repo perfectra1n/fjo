@@ -210,7 +210,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     };
     support::in_runtime(globals, emit, async |rt, emit| {
-        let api = Api::new(rt.client().clone());
+        let api = support::api(rt);
         match &args.command {
             Cmd::List(a) => list(emit, globals, &api, a).await,
             Cmd::View(a) => view(emit, &api, a).await,
@@ -343,7 +343,7 @@ async fn create(rt: &Runtime, emit: &mut Emit, api: &Api, args: &CreateArgs) -> 
 
 async fn edit(emit: &mut Emit, api: &Api, args: &EditArgs) -> Result<()> {
     let current = resolve::team(api, &args.org, &args.team).await?;
-    let team = api.org().edit_team(current.id.get(), &merge_edit(args, &current)?).await?;
+    let team = api.org().edit_team(current.id.get(), &merge_edit(args, current)?).await?;
     detail(emit, &team)
 }
 
@@ -357,7 +357,7 @@ async fn edit(emit: &mut Emit, api: &Api, args: &EditArgs) -> Result<()> {
 /// below-admin level from the map whenever one is present, so `--permission` without `--unit` is
 /// applied by re-levelling the units the team can already reach. Units at `none` stay at `none`:
 /// changing a level must not quietly grant access to a unit the team was kept out of.
-fn merge_edit(args: &EditArgs, current: &Team) -> Result<EditTeamOption> {
+fn merge_edit(args: &EditArgs, current: Team) -> Result<EditTeamOption> {
     let team_level = Some(&current.permission)
         .filter(|p| **p != TeamPermission::None)
         .map(TeamPermission::as_str);
@@ -385,11 +385,11 @@ fn merge_edit(args: &EditArgs, current: &Team) -> Result<EditTeamOption> {
                 .collect(),
         )
     } else {
-        Some(current.units_map.clone())
+        Some(current.units_map)
     };
     Ok(EditTeamOption {
-        name: args.name.clone().unwrap_or_else(|| current.name.clone()),
-        description: Some(args.description.clone().unwrap_or_else(|| current.description.clone())),
+        name: args.name.clone().unwrap_or(current.name),
+        description: Some(args.description.clone().unwrap_or(current.description)),
         // Always sent, `none` included: Forgejo applies `includes_all_repositories` only when a
         // permission is in the body, so leaving it out made `--all-repositories` a silent no-op
         // on a team whose units are all `none`. With a map present, Forgejo recomputes a
@@ -637,7 +637,7 @@ mod tests {
             all_repositories: false,
             no_all_repositories: false,
         };
-        let body = merge_edit(&args, &current).unwrap();
+        let body = merge_edit(&args, current.clone()).unwrap();
         assert_eq!(body.name, "Dev", "an omitted --name must not rename the team to \"\"");
         assert_eq!(body.description.as_deref(), Some("new"));
         assert_eq!(body.permission, Some(PermissionLevel::Write));
@@ -645,7 +645,10 @@ mod tests {
         assert_eq!(body.includes_all_repositories, Some(true), "an omitted flag is not `false`");
         // And the explicit negative form does change it.
         let args = EditArgs { no_all_repositories: true, ..args };
-        assert_eq!(merge_edit(&args, &current).unwrap().includes_all_repositories, Some(false));
+        assert_eq!(
+            merge_edit(&args, current.clone()).unwrap().includes_all_repositories,
+            Some(false)
+        );
     }
 
     /// Bug this prevents: `team edit --unit` and `--permission` doing nothing on a non-admin
@@ -673,12 +676,12 @@ mod tests {
             all_repositories: false,
             no_all_repositories: false,
         };
-        let wire = serde_json::to_value(merge_edit(&args, &current).unwrap()).unwrap();
+        let wire = serde_json::to_value(merge_edit(&args, current.clone()).unwrap()).unwrap();
         assert!(wire.get("units").is_none(), "the deprecated list rode along: {wire}");
 
         // --permission re-levels the reachable units and leaves the excluded one excluded.
         let relevel = EditArgs { permission: Some(PermissionLevel::Read), ..args };
-        let body = merge_edit(&relevel, &current).unwrap();
+        let body = merge_edit(&relevel, current.clone()).unwrap();
         let map = body.units_map.unwrap();
         assert_eq!(map["repo.code"], "read", "the requested level did not reach the map");
         assert_eq!(map["repo.wiki"], "none", "a level change granted access");
@@ -689,7 +692,7 @@ mod tests {
             units: vec!["repo.issues".into()],
             ..relevel
         };
-        let body = merge_edit(&replace, &current).unwrap();
+        let body = merge_edit(&replace, current.clone()).unwrap();
         assert_eq!(body.units_map, Some(units_at(&["repo.issues".into()], "read")));
         assert_eq!(body.permission, Some(PermissionLevel::Read));
     }
@@ -711,10 +714,13 @@ mod tests {
             all_repositories: false,
             no_all_repositories: false,
         };
-        assert_eq!(merge_edit(&args, &current).unwrap_err().exit_code(), 2);
+        assert_eq!(merge_edit(&args, current.clone()).unwrap_err().exit_code(), 2);
         let wire = serde_json::to_value(
-            merge_edit(&EditArgs { units: vec![], all_repositories: true, ..args }, &current)
-                .unwrap(),
+            merge_edit(
+                &EditArgs { units: vec![], all_repositories: true, ..args },
+                current.clone(),
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(wire["permission"], "none", "{wire}");
@@ -729,7 +735,7 @@ mod tests {
         #[derive(Parser)]
         struct H {
             #[command(subcommand)]
-            cmd: Cmd,
+            command: Cmd,
         }
         let parse = |argv: &[&str]| H::try_parse_from(argv.iter().copied());
         assert!(

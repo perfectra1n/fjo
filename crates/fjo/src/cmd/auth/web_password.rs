@@ -105,12 +105,12 @@ fn ask_user(ctx: &Ctx<'_>) -> Result<String> {
         return Ok(named.to_owned());
     }
     if !ctx.interactive {
-        return Err(usage(
-            "no username to sign in as: pass --login <USER>, or run this on a terminal. In CI, \
+        return Err(usage(format!(
+            "no username to sign in as: pass --login USER, or run this on a terminal. In CI, \
              prefer setting FJO_WEB_SESSION from a session exported with \
-             `fjo auth export --web`."
-                .to_owned(),
-        ));
+             `fjo auth export --web --host {}`.",
+            ctx.key
+        )));
     }
     crate::cmd::support::interact::ask(
         crate::cmd::support::interact::Needed::Flag("--login"),
@@ -121,13 +121,22 @@ fn ask_user(ctx: &Ctx<'_>) -> Result<String> {
 }
 
 /// Hidden on a terminal, a line from stdin otherwise, so CI can pipe one in.
+///
+/// Signing in sends the password for real (the leaves that do it refuse a dry run as a whole), so
+/// it is read even in a dry run ([`InDryRun::Read`](crate::cmd::support::interact::InDryRun::Read)) rather than masked.
 fn read_password(ctx: &Ctx<'_>) -> Result<String> {
-    crate::cmd::support::interact::secret_or_stdin(
-        ctx.interactive,
-        crate::cmd::support::interact::Needed::Value("the password"),
-        "Password:",
-        "no password: pipe one in, or run this on a terminal",
-        crate::cmd::support::interact::Piped::Line,
+    use crate::cmd::support::interact::{Ask, InDryRun, Needed, SecretAsk, read_secret};
+    read_secret(
+        None,
+        &SecretAsk {
+            may_prompt: ctx.interactive,
+            needed: Needed::Value("the password"),
+            prompt: "Password:",
+            missing: "no password: pipe one in, or run this on a terminal",
+            piped: crate::cmd::support::Shape::FirstLine,
+            ask: Ask::Once,
+            in_dry_run: InDryRun::Read,
+        },
     )
 }
 

@@ -23,12 +23,13 @@
 //! name, which clap answers with a panic. So `fjo pr diff --color never` works, and there is no
 //! per-command flag to keep in step with it.
 
+use std::io::Write as _;
+
 use std::borrow::Cow;
 
 use clap::Args as ClapArgs;
 use forgejo_core::Result;
 use forgejo_core::http::{Accept, Request, encode};
-use std::io::Write as _;
 
 use futures::StreamExt;
 

@@ -81,6 +81,8 @@ pub struct Cx {
     /// The instance, as `hosts.toml` names it.
     pub host: HostKey,
     repo: Option<RepoSlug>,
+    /// Who a printed command acts as: whoever this one does.
+    identity: support::Identity,
     /// The editor, resolved — `git config core.editor` and all — only when one is opened, and
     /// the browser for `-w/--web`.
     pub interact: support::Interact,
@@ -95,14 +97,15 @@ impl Cx {
     }
 
     /// For a command that works without one — `fjo label list --org acme`.
-    pub fn global(rt: &Runtime, _globals: &GlobalOpts, emit: Emit) -> Self {
+    pub fn global(rt: &Runtime, globals: &GlobalOpts, emit: Emit) -> Self {
         Self {
-            api: Api::new(rt.client().clone()),
+            api: support::api(rt),
             term: *rt.term(),
             emit: emit.bind(rt.term()),
             web: support::WebUrl::root(rt),
             host: rt.host().key().clone(),
             repo: None,
+            identity: support::Identity::of(globals),
             interact: support::Interact::of(rt),
             debug: rt.is_debug(),
         }
@@ -131,6 +134,7 @@ impl Cx {
             term,
             emit: emit.bind(&term).to(Sink::Buffer(buf.clone())),
             repo: slug,
+            identity: support::Identity::of(globals),
             interact: support::Interact::for_test("true"),
             debug: false,
         }
@@ -150,6 +154,18 @@ impl Cx {
 
     pub fn name(&self) -> Result<&str> {
         Ok(self.repo()?.name.as_str())
+    }
+
+    /// `fjo <words>` on this instance and repository, as this caller: a retry or a next step to
+    /// print. The caller adds data in parts, so a value is quoted.
+    pub fn command(&self, words: &str) -> forgejo_core::error::render::Command {
+        let cmd = forgejo_core::error::render::command_with(
+            words,
+            &[],
+            crate::session::instance().as_deref(),
+            self.repo.as_ref(),
+        );
+        self.identity.on(cmd)
     }
 
     pub fn trace(&self, message: &str) {

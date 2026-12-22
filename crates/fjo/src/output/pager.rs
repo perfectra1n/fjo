@@ -11,7 +11,7 @@
 //! `BrokenPipe`-means-success handling below one level deeper than we can see.
 
 use std::io::{self, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 
 use forgejo_core::config::Presence;
 
@@ -108,7 +108,37 @@ pub fn split_command(s: &str) -> Vec<String> {
 
 /// A running pager, or a passthrough to stdout.
 pub struct Pager {
-    child: Option<Child>,
+    child: Option<Running>,
+}
+
+/// A spawned pager and the pipe to it, held apart so writing never has to ask whether the
+/// pipe exists.
+struct Running {
+    child: Child,
+    stdin: ChildStdin,
+}
+
+impl Running {
+    fn spawn(cmd: &mut Command) -> Option<Self> {
+        let mut child = cmd.spawn().ok()?;
+        match child.stdin.take() {
+            Some(stdin) => Some(Self { child, stdin }),
+            // Not reachable with a piped stdin; reap it rather than leave it waiting on a
+            // terminal it shares with us.
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                None
+            }
+        }
+    }
+
+    /// Close the pipe, so the pager sees end of input, and wait for the user to quit it.
+    fn close(self) {
+        let Self { mut child, stdin } = self;
+        drop(stdin);
+        let _ = child.wait();
+    }
 }
 
 impl Pager {
@@ -134,7 +164,7 @@ impl Pager {
 
         cmd.envs(injected_env(env));
 
-        Self { child: cmd.spawn().ok() }
+        Self { child: Running::spawn(&mut cmd) }
     }
 
     /// A `Pager` that never pages. For tests and for `--output <file>`.
@@ -155,13 +185,13 @@ impl Pager {
     where
         F: FnOnce(&mut dyn Write) -> io::Result<()>,
     {
-        let result = match self.child.as_mut() {
-            Some(child) => {
-                let stdin = child.stdin.take().expect("stdin was piped");
+        let result = match self.child.take() {
+            Some(mut running) => {
                 // Told to pass colours through, a pager passes everything else through as well.
-                let mut stdin = super::escape::Guard::new(stdin);
+                let mut stdin = super::escape::Guard::new(&mut running.stdin);
                 let r = write(&mut stdin).and_then(|()| stdin.flush());
                 drop(stdin);
+                running.close();
                 r
             }
             None => {
@@ -169,9 +199,6 @@ impl Pager {
                 write(&mut out).and_then(|()| out.flush())
             }
         };
-        if let Some(mut child) = self.child.take() {
-            let _ = child.wait();
-        }
         match result {
             Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
             other => other,
@@ -183,9 +210,8 @@ impl Drop for Pager {
     /// If `finish` was never called (an error path unwound past it), still reap the child so
     /// the terminal is handed back rather than left in the pager's alternate screen.
     fn drop(&mut self) {
-        if let Some(child) = self.child.as_mut() {
-            drop(child.stdin.take());
-            let _ = child.wait();
+        if let Some(running) = self.child.take() {
+            running.close();
         }
     }
 }

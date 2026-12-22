@@ -171,16 +171,16 @@ impl Parser<'_> {
     }
 }
 
+/// What [`range_decls`] splits off: the index variable, the element variable, and the tokens
+/// after `:=` (all of `rest` when nothing was declared).
+type RangeDecls<'a> = (Option<String>, Option<String>, &'a [Token]);
+
 /// Split `range` variable declarations off the front: `$i, $v := …` or `$v := …`.
 ///
 /// With one variable Go binds the **element**; with two it binds index and element. Matching
 /// that is the point — a user copying a `gh` template must not silently get the index where
 /// they expected the value.
-#[allow(clippy::type_complexity)]
-fn range_decls(
-    rest: &[Token],
-    line: usize,
-) -> Result<(Option<String>, Option<String>, &[Token]), Error> {
+fn range_decls(rest: &[Token], line: usize) -> Result<RangeDecls<'_>, Error> {
     let define = rest.iter().position(|t| *t == Token::Define);
     let Some(define) = define else {
         return Ok((None, None, rest));

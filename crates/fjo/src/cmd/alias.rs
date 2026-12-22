@@ -26,7 +26,7 @@ use std::ffi::OsString;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_core::config::Config;
-use forgejo_core::error::Result;
+use forgejo_core::error::{Error, ErrorKind, Result, WarningFix};
 use serde_json::{Value, json};
 
 use super::auth::common::{self};
@@ -138,16 +138,16 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         support::no_document(globals, support::emit::REPORTS)?;
     }
     match &args.command {
-        Cmd::Set(a) => set(globals, a),
+        Cmd::Set(a) => set(a),
         Cmd::List(a) => list(globals, a),
-        Cmd::Delete(a) => delete(globals, a),
-        Cmd::Import(a) => import(globals, a),
+        Cmd::Delete(a) => delete(a),
+        Cmd::Import(a) => import(a),
     }
 }
 
 // ------------------------------------------------------------------------------------ set
 
-fn set(_globals: &GlobalOpts, args: &SetArgs) -> Result<()> {
+fn set(args: &SetArgs) -> Result<()> {
     let mut config = Config::load(common::env())?;
     let name = args.name.trim();
     let expansion = args.expansion.trim();
@@ -248,6 +248,9 @@ fn find_cycle(start: &str, table: &BTreeMap<String, String>) -> Option<Vec<Strin
 
 // ----------------------------------------------------------------------------------- list
 
+/// `alias list`'s note when there is none.
+const NO_ALIASES: &str = "no aliases configured. Add one with `fjo alias set NAME 'COMMAND'`.";
+
 fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Local(FIELDS))? else {
         return Ok(());
@@ -269,10 +272,7 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     // Emptiness is not an error, and the note goes to stderr so `fjo alias list | wc -l` stays
     // honest.
     if aliases.is_empty() && !emit.machine() {
-        let note = window.empty_note(
-            Some(total),
-            "no aliases configured. Add one with `fjo alias set <name> '<command>'`.".to_owned(),
-        );
+        let note = window.empty_note(Some(total), NO_ALIASES.to_owned());
         if window.skips() {
             return emit.empty(&note);
         }
@@ -288,7 +288,7 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
 
 // --------------------------------------------------------------------------------- delete
 
-fn delete(_globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
+fn delete(args: &DeleteArgs) -> Result<()> {
     let mut config = Config::load(common::env())?;
     let name = args.name.trim();
     let Some(expansion) = config.alias(name) else {
@@ -304,7 +304,7 @@ fn delete(_globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
 
 // --------------------------------------------------------------------------------- import
 
-fn import(_globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
+fn import(args: &ImportArgs) -> Result<()> {
     let text = if args.file == "-" {
         support::read_stdin("", &mut std::io::stdin())?
     } else {
@@ -324,12 +324,12 @@ fn import(_globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
         // twenty-nine, not zero.
         let existing = config.aliases();
         if existing.contains_key(name) && !args.clobber {
-            skipped.push(format!("{name}: already set (pass --clobber to replace it)"));
+            skipped.push(already_set(name, &args.file));
             continue;
         }
         if let Err(e) = check_name(name).and_then(|()| check_expansion(name, expansion, &existing))
         {
-            skipped.push(format!("{name}: {e}"));
+            skipped.push(refused(name, &e, &args.file));
             continue;
         }
         config.set_alias(name, expansion)?;
@@ -339,13 +339,29 @@ fn import(_globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
     if added > 0 {
         config.save()?;
     }
-    for line in &skipped {
-        common::warn(&forgejo_core::Error::new(forgejo_core::ErrorKind::Usage(format!(
-            "skipped {line}"
-        ))));
+    for kind in skipped {
+        common::warn(&forgejo_core::Error::new(kind));
     }
     support::note(&term, &format!("imported {added} of {} alias(es)", incoming.len()));
     Ok(())
+}
+
+/// The warning for an imported alias skipped because one by that name exists; importing `file`
+/// again with `--clobber` replaces it.
+pub(crate) fn already_set(name: &str, file: &str) -> ErrorKind {
+    ErrorKind::Warning {
+        problem: format!("skipped {name}: an alias by that name exists"),
+        fix: WarningFix::ReplaceAlias { file: file.to_owned() },
+    }
+}
+
+/// The warning for an imported alias refused for `why`; correcting it in `file` and importing
+/// again installs it.
+pub(crate) fn refused(name: &str, why: &Error, file: &str) -> ErrorKind {
+    ErrorKind::Warning {
+        problem: format!("skipped {name}: {why}"),
+        fix: WarningFix::CorrectAlias { name: name.to_owned(), file: file.to_owned() },
+    }
 }
 
 /// Both shapes a hand-written file takes: a bare table of `name = "expansion"`, and one wrapped in
@@ -662,6 +678,12 @@ fn split(input: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `fjo alias set <name>` in the note, which a shell reads as a redirect.
+    #[test]
+    fn the_no_aliases_note_pastes() {
+        crate::cmd::support::testing::assert_pasteable(NO_ALIASES);
+    }
 
     fn table(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()

@@ -129,7 +129,7 @@ impl Window {
 
     /// Walk a search endpoint through the window: one whose typed method answers a single page
     /// inside an envelope (`{"data": [...]}`), for which there is no
-    /// [`ItemStream`](forgejo_core::http::ItemStream).
+    /// [`ItemStream`].
     ///
     /// `fetch` is that method, given `page` and `limit`, and returns the page's items with the
     /// collection's size if the envelope holds one. Also returns that size.

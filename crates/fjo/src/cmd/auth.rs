@@ -22,8 +22,8 @@
 pub mod callback;
 pub mod common;
 mod git_credential;
-mod login;
-mod logout;
+pub(crate) mod login;
+pub(crate) mod logout;
 mod setup_git;
 pub(crate) mod status;
 mod switch;

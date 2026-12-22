@@ -31,9 +31,12 @@
 //! and `view-16.0.5.facts.json` beside it is what this must produce from it. That pair is the
 //! whole reason this can be trusted: it is a recording of the real template, not a guess at it.
 
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::{Error, Result, usage};
 use forgejo_core::types::ids::{ColumnId, IssueId, IssueIndex, ProjectId};
 use forgejo_core::web::{VERIFIED_AGAINST, decode_entities};
+
+use crate::cmd::support;
+use crate::global::GlobalOpts;
 
 /// A board, as read from its page.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -259,12 +262,14 @@ fn attr_value<'a>(hay: &'a str, name: &str) -> Option<&'a str> {
 /// mentioning: a board that parses fine needs no commentary about which Forgejo it came from.
 /// The caller adds the server's own version, which it can only learn by asking.
 fn rotted(what: &str) -> Error {
-    Error::new(ErrorKind::Usage(format!(
+    let page = support::Reach::of(&GlobalOpts::default())
+        .command("web GET")
+        .operand("OWNER/REPO/projects/ID");
+    usage(format!(
         "could not find {what} on the board page. `fjo project` reads Forgejo's own board \
          template, which is not a documented API and changes between releases; it was verified \
-         against Forgejo {VERIFIED_AGAINST}. Use `fjo web GET <owner>/<repo>/projects/<id>` to \
-         see the page itself."
-    )))
+         against Forgejo {VERIFIED_AGAINST}. Use `{page}` to see the page itself."
+    ))
 }
 
 #[cfg(test)]

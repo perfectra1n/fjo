@@ -30,13 +30,14 @@ use crate::cmd::issue::shared::{self, Cx, LabelPatch};
 use crate::cmd::support;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::resolve::{self, LabelScope};
+use crate::cmd::support::targets::Plan;
 use crate::global::GlobalOpts;
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
 pub struct Args {
     #[command(subcommand)]
-    pub cmd: Cmd,
+    pub command: Cmd,
 }
 
 const LONG_ABOUT: &str = "\
@@ -176,7 +177,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     support::with_runtime(globals, async |rt| {
         // `--org` genuinely needs no repository, and resolving one anyway would make
         // `fjo label list --org acme` fail outside a checkout for no reason.
-        let scope_args = match &args.cmd {
+        let scope_args = match &args.command {
             Cmd::List(a) => &a.scope,
             Cmd::Create(a) => &a.scope,
             Cmd::Edit(a) => &a.scope,
@@ -189,7 +190,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         };
         let scope = scope_of(cx, scope_args)?;
 
-        match &args.cmd {
+        match &args.command {
             Cmd::List(a) => list(cx, globals, &scope, a).await,
             Cmd::Create(a) => create(cx, &scope, a).await,
             Cmd::Edit(a) => edit(cx, &scope, a).await,
@@ -339,21 +340,28 @@ async fn edit(cx: &mut Cx, scope: &LabelScope, a: &EditArgs) -> Result<()> {
 // -------------------------------------------------------------------------------- delete
 
 async fn delete(cx: &mut Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
-    let existing = resolve::label(&cx.api, scope, &a.name).await?;
-    support::confirm(
-        a.yes,
-        support::Action::Fragment(&format!(
+    let plan = Plan::resolve(
+        &[a.name.as_str()],
+        async |name: &&str| resolve::label(&cx.api, scope, name).await,
+        |label| label.id,
+    )
+    .await?;
+    plan.confirm(a.yes, |existing| {
+        format!(
             "Delete label {:?} from {scope} (it is removed from every issue using it)",
             existing.name
-        )),
-    )?;
-    match scope {
-        LabelScope::Repo(slug) => {
-            cx.api.issue().delete_label(&slug.owner, &slug.name, existing.id.get()).await?
+        )
+    })?;
+    plan.run(async |existing| {
+        match scope {
+            LabelScope::Repo(slug) => {
+                cx.api.issue().delete_label(&slug.owner, &slug.name, existing.id.get()).await?
+            }
+            LabelScope::Org(org) => cx.api.org().delete_label(org, existing.id.get()).await?,
         }
-        LabelScope::Org(org) => cx.api.org().delete_label(org, existing.id.get()).await?,
-    }
-    cx.emit.one_text(&existing, |_| format!("Deleted label {:?} from {scope}\n", existing.name))
+        cx.emit.one_text(&existing, |_| format!("Deleted label {:?} from {scope}\n", existing.name))
+    })
+    .await
 }
 
 // --------------------------------------------------------------------------------- clone

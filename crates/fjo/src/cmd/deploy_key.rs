@@ -29,6 +29,7 @@ use forgejo_core::error::Result;
 use forgejo_core::types::ids::KeyId;
 
 use crate::args::YesArg;
+use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -47,15 +48,15 @@ pub enum Cmd {
     /// List the repository's deploy keys and what each one may do
     List,
     /// Add a deploy key, read-only unless --allow-write is given
-    Add(Add),
+    Add(AddArgs),
     /// Show one deploy key
-    View(View),
+    View(ViewArgs),
     /// Remove a deploy key
-    Delete(Delete),
+    Delete(DeleteArgs),
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Add {
+pub struct AddArgs {
     /// A file holding one OpenSSH public key; `-` reads stdin
     #[arg(value_name = "KEY-FILE")]
     pub key_file: PathBuf,
@@ -77,14 +78,14 @@ pub struct Add {
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct View {
+pub struct ViewArgs {
     /// The key's numeric id, as shown by `fjo deploy-key list`
     #[arg(value_parser = crate::args::refusing::<KeyId>, value_name = "ID")]
     pub id: KeyId,
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Delete {
+pub struct DeleteArgs {
     #[arg(value_parser = crate::args::refusing::<KeyId>, value_name = "ID")]
     pub id: KeyId,
     #[command(flatten)]
@@ -102,17 +103,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // The key is read before the runtime exists: a missing file should be reported as a missing
     // file, not preceded by a complaint about configuration. Reading stdin here also keeps it out
     // of the async block, where a blocking read would stall the reactor.
-    let pending = match &args.command {
-        Cmd::Add(a) => Some(Pending::read(a, &mut std::io::stdin())?),
-        _ => None,
-    };
+    let ready = Ready::read(&args.command, &mut std::io::stdin())?;
 
     support::in_runtime(globals, emit, async |rt, emit| {
         let api = support::api(rt);
         let slug = rt.repo(globals)?.slug.clone();
 
-        match &args.command {
-            Cmd::List => {
+        match ready {
+            Ready::List => {
                 let q = forgejo_client::query::RepoListKeysQuery::default();
                 let ops = api.repo();
                 let keys = support::fetch(
@@ -137,29 +135,50 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 })
             }
 
-            Cmd::Add(_) => {
-                let pending = pending.expect("Add always reads its key");
+            Ready::Add(pending) => {
                 let key = api.repo().create_key(&slug.owner, &slug.name, &pending.option).await?;
                 emit.done(&format!("added {} deploy key {} ({})", access(&key), key.id, key.title));
                 emit.one(&key, |t| detail(t, &key))
             }
 
-            Cmd::View(a) => {
+            Ready::View(a) => {
                 let key = api.repo().get_key(&slug.owner, &slug.name, a.id.get()).await?;
                 emit.one(&key, |t| detail(t, &key))
             }
 
-            Cmd::Delete(a) => {
-                support::confirm(
-                    a.yes,
-                    support::Action::Fragment(&format!("delete deploy key {} from {slug}", a.id)),
-                )?;
-                api.repo().delete_key(&slug.owner, &slug.name, a.id.get()).await?;
-                emit.done(&format!("deleted deploy key {}", a.id));
-                Ok(())
+            Ready::Delete(a) => {
+                // An id is acted on as typed: the delete is what finds a missing one.
+                let plan = Plan::resolve(&[a.id], async |id: &KeyId| Ok(*id), |id| *id).await?;
+                plan.confirm(a.yes, |id| format!("delete deploy key {id} from {slug}"))?;
+                plan.run(async |id| {
+                    api.repo().delete_key(&slug.owner, &slug.name, id.get()).await?;
+                    emit.done(&format!("deleted deploy key {id}"));
+                    Ok(())
+                })
+                .await
             }
         }
     })
+}
+
+/// A subcommand with what it reads locally already read, so an `add` whose key file is missing
+/// fails before the runtime starts.
+enum Ready<'a> {
+    List,
+    Add(Pending),
+    View(&'a ViewArgs),
+    Delete(&'a DeleteArgs),
+}
+
+impl<'a> Ready<'a> {
+    fn read(command: &'a Cmd, stdin: &mut dyn std::io::Read) -> Result<Self> {
+        Ok(match command {
+            Cmd::List => Self::List,
+            Cmd::Add(a) => Self::Add(Pending::read(a, stdin)?),
+            Cmd::View(a) => Self::View(a),
+            Cmd::Delete(a) => Self::Delete(a),
+        })
+    }
 }
 
 /// A validated `add`, assembled before any network or runtime work happens.
@@ -169,7 +188,7 @@ struct Pending {
 }
 
 impl Pending {
-    fn read(args: &Add, stdin: &mut dyn std::io::Read) -> Result<Self> {
+    fn read(args: &AddArgs, stdin: &mut dyn std::io::Read) -> Result<Self> {
         let raw = support::editor::read_source(&args.key_file, stdin)?;
         let key = raw.trim();
         if key.is_empty() {
@@ -235,8 +254,8 @@ mod tests {
 
     const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI deploy@ci";
 
-    fn add(title: Option<&str>, allow_write: bool) -> Add {
-        Add {
+    fn add(title: Option<&str>, allow_write: bool) -> AddArgs {
+        AddArgs {
             key_file: PathBuf::from("-"),
             title: title.map(str::to_owned),
             read_only: false,

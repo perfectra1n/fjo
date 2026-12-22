@@ -22,6 +22,7 @@ use forgejo_model::{ActionVariable, CreateVariableOption, UpdateVariableOption};
 use crate::args::YesArg;
 use crate::cmd::secret::{Scope, ScopeArgs};
 use crate::cmd::support;
+use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -71,7 +72,7 @@ pub struct SetArgs {
     pub scope: ScopeArgs,
     /// Read the value from a file; `-` means stdin
     #[arg(short = 'F', long = "body-file", value_name = "FILE", conflicts_with = "value")]
-    pub body_file: Option<String>,
+    pub body_file: Option<support::FileArg>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -90,7 +91,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     };
     support::in_runtime(globals, emit, async |rt, emit| {
-        let api = Api::new(rt.client().clone());
+        let api = support::api(rt);
         match &args.command {
             Cmd::List(a) => list(rt, emit, globals, &api, a).await,
             Cmd::Get(a) => get(rt, emit, globals, &api, a).await,
@@ -194,19 +195,26 @@ async fn set(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &SetArgs) -> R
 
 async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
-    support::confirm(
-        args.yes,
-        support::Action::Fragment(&format!("delete the variable {} from {scope}", args.name)),
-    )?;
-    match &scope {
-        Scope::Repo(slug) => {
-            api.repo().delete_repo_variable(&slug.owner, &slug.name, &args.name).await?
+    // A name is acted on as typed: the delete is what finds a missing one.
+    let plan = Plan::resolve(
+        &[args.name.as_str()],
+        async |name: &&str| Ok(*name),
+        |name| name.to_ascii_uppercase(),
+    )
+    .await?;
+    plan.confirm(args.yes, |name| format!("delete the variable {name} from {scope}"))?;
+    plan.run(async |name| {
+        match &scope {
+            Scope::Repo(slug) => {
+                api.repo().delete_repo_variable(&slug.owner, &slug.name, name).await?
+            }
+            Scope::Org(org) => api.org().delete_org_variable(org, name).await?,
+            Scope::User => api.user().delete_user_variable(name).await?,
         }
-        Scope::Org(org) => api.org().delete_org_variable(org, &args.name).await?,
-        Scope::User => api.user().delete_user_variable(&args.name).await?,
-    }
-    support::note(rt.term(), &format!("deleted {} from {}", args.name, scope));
-    Ok(())
+        support::note(rt.term(), &format!("deleted {name} from {scope}"));
+        Ok(())
+    })
+    .await
 }
 
 async fn fetch(api: &Api, scope: &Scope, name: &str) -> Result<ActionVariable> {
@@ -225,32 +233,21 @@ fn read_value(args: &SetArgs) -> Result<String> {
     if let Some(v) = &args.value {
         return Ok(v.clone());
     }
-    let missing = format!(
-        "no value for {}: pass it as an argument, with --body-file <path>, or on stdin",
-        args.name
-    );
-    let bytes = match args.body_file.as_deref() {
-        // An explicit `--body-file -` reads stdin whatever it is; an absent value reads it only
-        // when something is piped in, so a terminal is told what to pass instead of waiting.
-        Some("-") => {
-            let mut buf = Vec::new();
-            std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)
-                .map_err(|e| support::usage(format!("could not read the value from stdin: {e}")))?;
-            buf
-        }
-        None => support::interact::piped_stdin(&missing)?.into_bytes(),
-        Some(path) => {
-            std::fs::read(path).map_err(|e| support::usage(format!("--body-file {path}: {e}")))?
-        }
-    };
-    if bytes.is_empty() {
-        return Err(support::usage(missing));
+    // One trailing newline removed, by the same rule as a piped secret: `echo x | …` is the
+    // common shape, and the newline would otherwise become part of the value.
+    let shape = support::Shape::TrimNewline;
+    match &args.body_file {
+        Some(file) => support::value_file::read_value("--body-file", file, shape),
+        // An absent value reads stdin only when something is piped in, so a terminal is told
+        // what to pass instead of waiting.
+        None => support::value_file::read_piped(
+            &format!(
+                "no value for {}: pass it as an argument, with --body-file <path>, or on stdin",
+                args.name
+            ),
+            shape,
+        ),
     }
-    let text = String::from_utf8(bytes)
-        .map_err(|_| support::usage("a variable's value must be valid UTF-8".to_owned()))?;
-    // One trailing newline removed, by the same rule as `secret set`: `echo x | …` is the common
-    // shape, and the newline would otherwise become part of the value.
-    Ok(crate::cmd::secret::strip_one_newline(&text))
 }
 
 #[cfg(test)]
@@ -381,7 +378,7 @@ mod tests {
         let path = dir.path().join("v.txt");
         std::fs::write(&path, "ghcr.io\n").unwrap();
         let mut args = set_args(None);
-        args.body_file = Some(path.to_str().unwrap().to_owned());
+        args.body_file = Some(support::FileArg::Path(path));
         // The trailing newline `echo` (or an editor) added is not part of the value.
         assert_eq!(read_value(&args).unwrap(), "ghcr.io");
     }

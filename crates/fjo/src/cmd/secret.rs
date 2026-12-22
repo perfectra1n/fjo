@@ -29,6 +29,7 @@ use forgejo_model::CreateOrUpdateSecretOption;
 use crate::args::YesArg;
 use crate::cmd::support;
 use crate::cmd::support::render::Blank;
+use crate::cmd::support::targets::Plan;
 use crate::cmd::support::usage;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
@@ -122,7 +123,7 @@ pub struct SetArgs {
     pub body: Option<String>,
     /// Read the value from a file; `-` means stdin. Bytes are sent verbatim
     #[arg(short = 'F', long = "body-file", value_name = "FILE")]
-    pub body_file: Option<String>,
+    pub body_file: Option<support::FileArg>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -147,18 +148,18 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Refused before anything else: it needs no host and no network to be wrong, and what it
     // should be instead is the answer whatever output flag came with it.
     if let Cmd::Get(a) = &args.command {
-        return Err(cannot_read(&a.name));
+        return Err(cannot_read(globals, &a.name));
     }
     let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
     };
     support::in_runtime(globals, emit, async |rt, emit| {
-        let api = Api::new(rt.client().clone());
+        let api = support::api(rt);
         match &args.command {
             Cmd::List(a) => list(rt, emit, globals, &api, a).await,
             Cmd::Set(a) => set(rt, globals, &api, a).await,
             Cmd::Delete(a) => delete(rt, globals, &api, a).await,
-            Cmd::Get(a) => Err(cannot_read(&a.name)),
+            Cmd::Get(a) => Err(cannot_read(globals, &a.name)),
         }
     })
 }
@@ -171,11 +172,16 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
     }
 }
 
-/// The one honest answer to `fjo secret get`.
-fn cannot_read(name: &str) -> Error {
+/// The one honest answer to `fjo secret get`, answered before the runtime: the commands it names
+/// carry the `--host` and `-R` typed.
+fn cannot_read(globals: &GlobalOpts, name: &str) -> Error {
     usage(format!(
-        "secret {name} cannot be read back. Use `fjo secret list` to list names or `fjo secret set {}` to replace it. Workflows access it as ${{{{ secrets.{name} }}}}. Use `fjo variable` for readable values.",
-        forgejo_core::dry_run::shell_word(name)
+        "secret {name} cannot be read back. Use `{}` to list names or `{}` to replace it. \
+         Workflows access it as ${{{{ secrets.{name} }}}}. Use `{}` for readable \
+         values.",
+        support::Reach::of(globals).typed("secret list"),
+        support::Reach::of(globals).typed("secret set").operand(name),
+        support::Reach::of(globals).typed("variable list"),
     ))
 }
 
@@ -232,19 +238,26 @@ async fn set(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &SetArgs) -> R
 
 async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
-    support::confirm(
-        args.yes,
-        support::Action::Fragment(&format!("delete the secret {} from {scope}", args.name)),
-    )?;
-    match &scope {
-        Scope::Repo(slug) => {
-            api.repo().delete_repo_secret(&slug.owner, &slug.name, &args.name).await?
+    // A name is acted on as typed: the delete is what finds a missing one.
+    let plan = Plan::resolve(
+        &[args.name.as_str()],
+        async |name: &&str| Ok(*name),
+        |name| name.to_ascii_uppercase(),
+    )
+    .await?;
+    plan.confirm(args.yes, |name| format!("delete the secret {name} from {scope}"))?;
+    plan.run(async |name| {
+        match &scope {
+            Scope::Repo(slug) => {
+                api.repo().delete_repo_secret(&slug.owner, &slug.name, name).await?
+            }
+            Scope::Org(org) => api.org().delete_org_secret(org, name).await?,
+            Scope::User => api.user().delete_user_secret(name).await?,
         }
-        Scope::Org(org) => api.org().delete_org_secret(org, &args.name).await?,
-        Scope::User => api.user().delete_user_secret(&args.name).await?,
-    }
-    support::note(rt.term(), &format!("deleted {} from {}", args.name, scope));
-    Ok(())
+        support::note(rt.term(), &format!("deleted {name} from {scope}"));
+        Ok(())
+    })
+    .await
 }
 
 /// Where a secret's value comes from, in order.
@@ -258,48 +271,42 @@ async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs
 /// overwhelmingly common shape, and a trailing `\n` inside a token is invisible, ends up in an
 /// `Authorization` header, and fails with a 401 that nobody connects to this command. Anyone who
 /// needs the bytes exactly says `--body-file -`, which trims nothing.
+///
+/// Steps 2 to 4 are [`support::interact::read_secret`]'s: an empty value is refused, and a dry
+/// run reads none of them.
 fn read_value(term: &Term, may_prompt: bool, args: &SetArgs) -> Result<String> {
-    if let Some(b) = &args.body {
+    use support::interact::{Ask, InDryRun, Needed, SecretAsk, SecretSource};
+    let given = if let Some(b) = &args.body {
         support::note(
             term,
             "note: -b puts the secret in your shell history; prefer piping it, or --body-file",
         );
-        return Ok(b.clone());
-    }
-    if let Some(path) = &args.body_file {
-        let bytes = if path == "-" {
-            support::read_stdin_bytes("--body-file -", &mut std::io::stdin())?
-        } else {
-            std::fs::read(path).map_err(|e| support::usage(format!("--body-file {path}: {e}")))?
-        };
-        return String::from_utf8(bytes).map_err(|_| {
-            // The API field is a JSON string, so a non-UTF-8 secret cannot be sent at all —
-            // better to say why than to send replacement characters.
-            support::usage(format!(
-                "--body-file {path} is not valid UTF-8, and Forgejo's secret value is a JSON \
-                 string; base64-encode the file first"
-            ))
-        });
-    }
+        Some(SecretSource::Value(b))
+    } else {
+        args.body_file.as_ref().map(|file| SecretSource::File {
+            flag: "--body-file",
+            file,
+            shape: support::Shape::Verbatim,
+        })
+    };
     // The value a dry run would send is withheld with the request, so it is not asked for — as
     // with `admin user create`'s password. The report shows the field masked either way.
-    if crate::session::previews_writes() {
-        return Ok(forgejo_core::http::redact::MASK.to_owned());
-    }
-    support::interact::secret_or_stdin(
-        may_prompt,
-        support::interact::Needed::Flag("-b/--body"),
-        &format!("Value for {}", args.name),
-        &format!(
-            "no value for {}: pass -b <value>, --body-file <path> (or -), or pipe it in",
-            args.name
-        ),
-        support::interact::Piped::Whole,
+    support::interact::read_secret(
+        given,
+        &SecretAsk {
+            may_prompt,
+            needed: Needed::Flag("-b/--body"),
+            prompt: &format!("Value for {}", args.name),
+            missing: &format!(
+                "no value for {}: pass -b <value>, --body-file <path> (or -), or pipe it in",
+                args.name
+            ),
+            piped: support::Shape::TrimNewline,
+            ask: Ask::Once,
+            in_dry_run: InDryRun::Mask,
+        },
     )
 }
-
-/// Shared with [`crate::cmd::variable`] so the two commands treat a piped value identically.
-pub(crate) use crate::cmd::support::interact::strip_one_newline;
 
 #[cfg(test)]
 mod tests {
@@ -396,17 +403,6 @@ mod tests {
         assert_eq!(announced, "set TOKEN for o/r");
     }
 
-    /// stdin is the shape a script uses, and `echo` appends a newline that would otherwise become
-    /// part of the token — an invisible byte producing a 401 nobody connects to this command.
-    #[test]
-    fn one_trailing_newline_is_stripped_and_no_more() {
-        assert_eq!(strip_one_newline("hunter2\n"), "hunter2");
-        assert_eq!(strip_one_newline("hunter2\r\n"), "hunter2");
-        assert_eq!(strip_one_newline("hunter2\n\n"), "hunter2\n");
-        assert_eq!(strip_one_newline("multi\nline"), "multi\nline");
-        assert_eq!(strip_one_newline(""), "");
-    }
-
     /// `--body-file` sends bytes verbatim — no trimming — because that is the flag for a PEM key,
     /// whose trailing newline is part of the file. Bug this prevents: applying stdin's
     /// newline-trimming rule to a file and silently truncating a key.
@@ -420,7 +416,7 @@ mod tests {
             name: "KEY".to_owned(),
             scope: ScopeArgs { org: None, user: false },
             body: None,
-            body_file: Some(path.to_str().unwrap().to_owned()),
+            body_file: Some(support::FileArg::Path(path)),
         };
         assert_eq!(read_value(&Term::piped(), false, &args).unwrap(), PEM);
     }
@@ -441,14 +437,20 @@ mod tests {
     /// `secret get` must explain rather than 404, and must point at the two things that do work.
     #[test]
     fn get_explains_that_secrets_cannot_be_read() {
-        let e = cannot_read("TOKEN");
+        let e = cannot_read(&GlobalOpts::default(), "TOKEN");
         assert_eq!(e.exit_code(), 2);
         let msg = e.to_string();
         assert!(msg.contains("cannot be read back"), "{msg}");
         assert!(msg.contains("fjo secret list"), "{msg}");
         assert!(msg.contains("fjo variable"), "{msg}");
-        let typed = cannot_read("a;b").to_string();
-        assert!(typed.contains("`fjo secret set 'a;b'`"), "{typed}");
+        // Bug this prevents: the commands named without the `--host` and `-R` typed.
+        let typed = GlobalOpts {
+            host: Some("forge.test".into()),
+            repo: Some("o/r".parse().unwrap()),
+            ..GlobalOpts::default()
+        };
+        let msg = cannot_read(&typed, "TOKEN").to_string();
+        assert!(msg.contains("`fjo secret set TOKEN --host forge.test -R o/r`"), "{msg}");
     }
 
     /// Bug this prevents: `list --user` refused as something Forgejo cannot do, which it can.
@@ -476,13 +478,13 @@ mod tests {
         #[derive(Parser)]
         struct Harness {
             #[command(subcommand)]
-            cmd: Cmd,
+            command: Cmd,
         }
         let e =
             Harness::command().try_get_matches_from(["fjo", "set", "A", "--org", "acme", "--user"]);
         assert!(e.is_err(), "--org and --user are two different owners");
         let m = Harness::try_parse_from(["fjo", "set", "A", "--org", "acme"]).unwrap();
-        let Cmd::Set(s) = m.cmd else { panic!("set") };
+        let Cmd::Set(s) = m.command else { panic!("set") };
         assert_eq!(s.scope.org.as_deref(), Some("acme"));
     }
 }

@@ -139,7 +139,7 @@ pub struct KeyListArgs {
 pub struct KeyAddArgs {
     /// A file containing one public key; `-` reads stdin
     #[arg(value_name = "FILE")]
-    pub file: String,
+    pub file: support::FileArg,
     /// A label for the key; defaults to the key's own comment
     #[arg(long, value_name = "TEXT")]
     pub title: Option<String>,
@@ -149,10 +149,10 @@ pub struct KeyAddArgs {
 pub struct GpgAddArgs {
     /// A file containing an armoured public key; `-` reads stdin
     #[arg(value_name = "FILE")]
-    pub file: String,
+    pub file: support::FileArg,
     /// An armoured signature, when the instance asks you to prove the key is yours
     #[arg(long, value_name = "FILE")]
-    pub signature: Option<String>,
+    pub signature: Option<support::FileArg>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -222,7 +222,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     };
     support::in_runtime(globals, emit, async |rt, emit| {
-        let api = Api::new(rt.client().clone());
+        let api = support::api(rt);
         match &args.command {
             Cmd::View(a) => view(emit, &api, a).await,
             Cmd::List(a) => list(emit, globals, &api, a).await,
@@ -382,7 +382,7 @@ async fn ssh_add(
     api: &Api,
     args: &KeyAddArgs,
 ) -> Result<()> {
-    let material = read_key(&args.file)?;
+    let material = support::value_file::read_value("<FILE>", &args.file, support::Shape::Verbatim)?;
     let key = ssh_key_body(&material, args.title.as_deref())?;
     let created = match api.user().current_post_key(&key).await {
         Err(e) if token_refused(&e) => {
@@ -390,7 +390,7 @@ async fn ssh_add(
             // token that can still name its owner is a good one, so only then is a password asked
             // for; otherwise the refusal stands.
             let Ok(username) = UserArg::Me.resolve(api).await else { return Err(e) };
-            if args.file == "-" && !support::can_prompt(rt) {
+            if args.file == support::FileArg::Stdin && !support::can_prompt(rt) {
                 return Err(support::usage(format!(
                     "this server needs {username}'s password to add an SSH key (a token is refused \
                      there by design), and stdin already carried the key; pass the key as a file \
@@ -506,16 +506,22 @@ async fn gpg_list(
 }
 
 async fn gpg_add(rt: &Runtime, emit: &mut Emit, api: &Api, args: &GpgAddArgs) -> Result<()> {
-    let armored = read_key(&args.file)?;
+    support::value_file::one_stdin(&[
+        ("<FILE>", Some(&args.file)),
+        ("--signature", args.signature.as_ref()),
+    ])?;
+    let armored = support::value_file::read_value("<FILE>", &args.file, support::Shape::Verbatim)?;
     if !armored.contains("BEGIN PGP PUBLIC KEY BLOCK") {
         return Err(support::usage(
             "that does not look like an armoured PGP public key; export one with \
-             `gpg --armor --export <key-id>`"
+             `gpg --armor --export KEY-ID`"
                 .to_owned(),
         ));
     }
     let signature = match &args.signature {
-        Some(path) => read_key(path)?,
+        Some(file) => {
+            support::value_file::read_value("--signature", file, support::Shape::Verbatim)?
+        }
         None => String::new(),
     };
     let created = api
@@ -733,16 +739,26 @@ fn basic_api(rt: &Runtime, globals: &GlobalOpts, username: &str, then: Then) -> 
 }
 
 /// The password: a hidden prompt, or stdin when there is no terminal.
+///
+/// Read even in a dry run ([`InDryRun::Read`](support::interact::InDryRun::Read)): the caller asks
+/// for it only when a request it authenticates is really sent.
 fn read_password(rt: &Runtime, username: &str) -> Result<String> {
-    support::interact::secret_or_stdin(
-        support::can_prompt(rt),
-        support::interact::Needed::Value("the password"),
-        &format!("Password for {username}"),
-        &format!(
-            "this endpoint needs {username}'s password (a token is refused there by design), and \
-             fjo cannot ask for it here; pipe it in: printf '%s' \"$PASS\" | fjo user …"
-        ),
-        support::interact::Piped::Line,
+    use support::interact::{Ask, InDryRun, Needed, SecretAsk};
+    support::interact::read_secret(
+        None,
+        &SecretAsk {
+            may_prompt: support::can_prompt(rt),
+            needed: Needed::Value("the password"),
+            prompt: &format!("Password for {username}"),
+            missing: &format!(
+                "this endpoint needs {username}'s password (a token is refused there by design), \
+                 and fjo cannot ask for it here; pipe it in: printf '%s' \"$PASS\" | fjo user \
+                 token …"
+            ),
+            piped: support::Shape::FirstLine,
+            ask: Ask::Once,
+            in_dry_run: InDryRun::Read,
+        },
     )
 }
 
@@ -849,16 +865,6 @@ async fn target_repo(
 /// The type prefix of an OpenSSH public key, for the listing's TYPE column.
 fn key_type(key: &str) -> String {
     key.split_whitespace().next().unwrap_or_default().to_owned()
-}
-
-fn read_key(path: &str) -> Result<String> {
-    if path == "-" {
-        let mut buf = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
-            .map_err(|e| support::usage(format!("could not read the key from stdin: {e}")))?;
-        return Ok(buf);
-    }
-    std::fs::read_to_string(path).map_err(|e| support::usage(format!("{path}: {e}")))
 }
 
 #[cfg(test)]

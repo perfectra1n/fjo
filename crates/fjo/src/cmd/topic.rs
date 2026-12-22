@@ -73,22 +73,22 @@ pub enum Cmd {
     /// List the repository's topics
     List,
     /// Add topics, leaving the existing ones alone
-    Add(Names),
+    Add(NamesArgs),
     /// Remove topics, leaving the rest alone
-    Remove(Names),
+    Remove(NamesArgs),
     /// Replace the whole topic list with exactly these names
-    Set(Set),
+    Set(SetArgs),
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Names {
+pub struct NamesArgs {
     /// One or more topic names. Names are lowercased for you, as Forgejo does.
     #[arg(value_name = "TOPIC", value_parser = crate::args::topic_name, required = true)]
     pub topics: Vec<String>,
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Set {
+pub struct SetArgs {
     /// The complete new topic list. Pass none, with --yes, to clear every topic.
     #[arg(value_name = "TOPIC", value_parser = crate::args::topic_name)]
     pub topics: Vec<String>,

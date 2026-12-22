@@ -17,12 +17,14 @@ pub mod parse;
 
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 
+use forgejo_core::error::render::Command;
 use forgejo_core::error::{Result, usage};
 use forgejo_core::types::ids::{IssueId, IssueIndex, ProjectId};
 
 pub use parse::{Board, Card, Column, ProjectRef, parse_board, parse_index, parse_issue_id};
 
 use crate::args::{ColorEdit, StateFilter, YesArg};
+use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown, Window};
 use crate::global::GlobalOpts;
 use crate::output::project::{FieldKind, FieldSpec};
@@ -33,7 +35,7 @@ use ops::Scope;
 #[command(long_about = LONG_ABOUT)]
 pub struct Args {
     #[command(subcommand)]
-    pub cmd: Cmd,
+    pub command: Cmd,
 }
 
 const LONG_ABOUT: &str = "\
@@ -332,7 +334,7 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Before the runtime, so a bare `fjo project list --json` lists the fields with no host,
     // no session and no request.
-    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.cmd))? else {
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
     };
     support::in_runtime(globals, emit, async |rt, emit| dispatch(rt, globals, args, emit).await)
@@ -344,7 +346,7 @@ async fn dispatch(
     args: &Args,
     emit: &mut Emit,
 ) -> Result<()> {
-    match &args.cmd {
+    match &args.command {
         Cmd::List(a) => cmd_list(rt, globals, a, emit).await,
         Cmd::View(a) => cmd_view(rt, globals, a, emit).await,
         Cmd::Create(a) => {
@@ -423,9 +425,12 @@ async fn set_state(
     emit: &mut Emit,
 ) -> Result<()> {
     let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
-    let found = ops::find(rt, &scope, &a.title, a.id).await?;
-    ops::set_state(rt, &scope, found.id, action).await?;
-    emit.line(&format!("✓ {said} board {:?}", found.title))
+    let plan = boards(rt, &scope, a).await?;
+    plan.run(async |found| {
+        ops::set_state(rt, &scope, found.id, action).await?;
+        emit.line(&format!("✓ {said} board {:?}", found.title))
+    })
+    .await
 }
 
 async fn cmd_delete(
@@ -435,15 +440,25 @@ async fn cmd_delete(
     emit: &mut Emit,
 ) -> Result<()> {
     let scope = Scope::resolve(rt, globals, a.name.scope.owner.as_deref())?;
-    let found = ops::find(rt, &scope, &a.name.title, a.name.id).await?;
+    let plan = boards(rt, &scope, &a.name).await?;
     // Deleting a board destroys its columns and its cards' placement. Confirming is the house
     // rule for a destructive verb, and `--yes` is how a script says it meant it.
-    support::confirm(
-        a.yes,
-        support::Action::Fragment(&format!("delete board {:?} and its columns", found.title)),
-    )?;
-    ops::set_state(rt, &scope, found.id, "delete").await?;
-    emit.line(&format!("✓ deleted board {:?}", found.title))
+    plan.confirm(a.yes, |found| format!("delete board {:?} and its columns", found.title))?;
+    plan.run(async |found| {
+        ops::set_state(rt, &scope, found.id, "delete").await?;
+        emit.line(&format!("✓ deleted board {:?}", found.title))
+    })
+    .await
+}
+
+/// Every board named, found before any is changed.
+async fn boards(rt: &mut Runtime, scope: &Scope, a: &NameArgs) -> Result<Plan<ProjectRef>> {
+    Plan::resolve(
+        &[a.title.as_str()],
+        async |title: &&str| ops::find(rt, scope, title, a.id).await,
+        |board| board.id,
+    )
+    .await
 }
 
 async fn cmd_column(
@@ -541,7 +556,15 @@ async fn cmd_card(
             // An issue sits on at most one board per repository, so naming the board is
             // unnecessary when it can be found -- which is what makes
             // `fjo project card move 42 --to Done` a one-liner in CI.
-            let (found, board) = locate(rt, &scope, a.project.as_deref(), internal).await?;
+            let add = support::Reach::of(globals)
+                .typed("project card add")
+                .operand(&a.issue.to_string())
+                .flag_value("--project", "TITLE");
+            let add = match a.scope.owner.as_deref() {
+                Some(owner) => add.flag_value("--owner", owner),
+                None => add,
+            };
+            let (found, board) = locate(rt, &scope, a.project.as_deref(), internal, &add).await?;
             let column = ops::column_of(&board, &a.to)?.id;
             ops::move_cards(rt, &scope, found.id, column, &[internal]).await?;
             emit.line(&format!("✓ moved #{} to {:?} on {:?}", a.issue, a.to, board.title))
@@ -549,12 +572,13 @@ async fn cmd_card(
     }
 }
 
-/// The board an issue is already on, or the one the user named.
+/// The board an issue is already on, or the one the user named. `add` is how to put it on one.
 async fn locate(
     rt: &mut Runtime,
     scope: &Scope,
     named: Option<&str>,
     internal: IssueId,
+    add: &Command,
 ) -> Result<(ProjectRef, Board)> {
     if let Some(title) = named {
         let found = ops::find(rt, scope, title, None).await?;
@@ -567,10 +591,10 @@ async fn locate(
             return Ok((found, board));
         }
     }
-    Err(usage(
-        "that issue is not on any open board. Put it on one with `fjo project card add`, or \
-         name the board with --project.",
-    ))
+    Err(usage(format!(
+        "that issue is not on any open board. Put it on one with `{add}`, or name the board with \
+         --project."
+    )))
 }
 
 /// The issue's internal database id, which the move endpoint wants and the user never sees.

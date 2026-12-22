@@ -43,7 +43,8 @@ mod watch;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::render::Command;
+use forgejo_core::error::{Error, ErrorKind, Result, StepFailure, TargetsPhase};
 use forgejo_core::http::redact;
 use forgejo_core::types::{RepoRef, RepoSlug};
 use forgejo_model::ActionRun;
@@ -52,7 +53,7 @@ use crate::args::{ActionsOutcome, Verdict};
 use crate::cmd::run::{RUN_FIELDS, rerun_failed_jobs, warn_if_actions_disabled};
 use crate::cmd::run_ref::JobRef;
 use crate::cmd::support;
-use crate::cmd::support::{Emit, FieldTable, Prepared};
+use crate::cmd::support::{Emit, FieldTable, Interval, Prepared};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -189,9 +190,8 @@ pub struct WatchArgs {
     #[arg(value_name = "TARGET")]
     pub target: Option<Target>,
     /// Seconds between polls
-    #[arg(short = 'i', long, value_name = "SECONDS", default_value_t = 5,
-          value_parser = clap::value_parser!(u64).range(1..=3600))]
-    pub interval: u64,
+    #[arg(short = 'i', long, value_name = "SECONDS", default_value = "5")]
+    pub interval: Interval,
     /// Seconds to wait for a first run to appear before giving up
     #[arg(long = "appear-timeout", value_name = "SECONDS", default_value_t = 60,
           value_parser = clap::value_parser!(u64).range(0..=86400))]
@@ -282,14 +282,24 @@ pub(crate) fn hint(
     workflow: Option<&str>,
 ) -> String {
     let repo = repo_flag(resolved, globals, FollowUp::Ci);
+    command(verb, resolved, repo.as_ref(), workflow).to_string()
+}
+
+/// [`hint`], with the `-R` decision ([`repo_flag`]) already made, kept in parts for an error to
+/// carry.
+fn command(
+    verb: &str,
+    resolved: &Resolved,
+    repo: Option<&RepoRef>,
+    workflow: Option<&str>,
+) -> Command {
     forgejo_core::error::render::ci_command(
         verb,
         resolved.selector.as_deref(),
         workflow,
         Some(&resolved.host.to_string()),
-        repo.as_ref().map(|r| &r.slug),
+        repo.map(|r| &r.slug),
     )
-    .to_string()
 }
 
 /// The command a hint or an error's advice names next, for [`repo_flag`].
@@ -387,7 +397,25 @@ async fn status(
     let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let runs = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await?;
     let selected = select(&runs, args.all, args.workflow.as_deref());
-    report(rt, emit, globals, api, &resolved, &runs, &selected, args.workflow.as_deref()).await
+    let shown = Shown {
+        resolved: &resolved,
+        runs: &runs,
+        selected: &selected,
+        workflow: args.workflow.as_deref(),
+    };
+    report(rt, emit, globals, api, &shown).await
+}
+
+/// The runs a commit has, and which of them a status view shows.
+pub(crate) struct Shown<'a> {
+    /// The commit the runs belong to.
+    pub resolved: &'a Resolved,
+    /// Every run of that commit.
+    pub runs: &'a [ActionRun],
+    /// The ones to show: a subset of `runs`.
+    pub selected: &'a [&'a ActionRun],
+    /// The `--workflow` filter, when one was given.
+    pub workflow: Option<&'a str>,
 }
 
 /// Print the status view (or `--json`) for `selected`, and turn it into the exit code.
@@ -399,17 +427,14 @@ async fn status(
 /// `selected` that a newer one superseded is marked as such in the human view and ignored by
 /// both. An empty `selected` is success: a listing with nothing in it is not an error, and
 /// gating on "CI looked at this commit" is `fjo ci watch`'s job.
-#[allow(clippy::too_many_arguments, reason = "the status view needs every one of them")]
 pub(crate) async fn report(
     rt: &Runtime,
     emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
-    resolved: &Resolved,
-    runs: &[ActionRun],
-    selected: &[&ActionRun],
-    workflow: Option<&str>,
+    shown: &Shown<'_>,
 ) -> Result<()> {
+    let Shown { resolved, runs, selected, workflow } = *shown;
     let machine = emit.machine();
     // The waiting diagnosis costs requests and only the human view prints it.
     let views = view::gather(api, &resolved.slug, selected, !machine).await?;
@@ -450,9 +475,7 @@ async fn rerun(
         return emit.nothing();
     }
     let workflow = args.workflow.as_deref();
-    let mut reruns = rerun_failed(api, &resolved.slug, &selected, support::warn).await;
-    let repo = repo_flag(&resolved, globals, FollowUp::Run);
-    reruns.refuse_stuck(&resolved, repo, support::warn);
+    let reruns = rerun_failed(api, &resolved.slug, &selected, support::warn).await;
     let underway = reruns.underway;
     // The reruns that went through are worth watching even when another was refused, or the
     // token or the connection failed on a later one.
@@ -463,7 +486,8 @@ async fn rerun(
     };
     // What stopped a rerun comes before a line that could not be printed: that error says the
     // command itself succeeded.
-    let reran = reruns.into_result()?;
+    let repo = repo_flag(&resolved, globals, FollowUp::Ci);
+    let reran = reruns.into_result(&resolved, repo.as_ref(), workflow)?;
     printed?;
     if reran == 0 {
         // Nothing printed, but `--output`'s file must still hold this run's empty answer.
@@ -484,14 +508,15 @@ async fn rerun(
 pub(crate) struct Reruns {
     /// The runs with at least one job rerun.
     pub reran: usize,
-    /// What stopped the loop: a failure no other run would fare better against (a token
-    /// refused, a permission missing, the connection gone), after the reruns before it.
+    /// What stopped the loop: a failure no other run would fare better against
+    /// ([`stops_the_reruns`]), after the reruns before it.
     stopped: Option<Error>,
-    /// Each run the server refused to rerun (fully), in order; each was reported as it happened.
-    refused: Vec<Error>,
-    /// The runs that failed and still have, with no failed job to rerun: the run failed before its
-    /// jobs did, or each was rerun meanwhile. [`Reruns::refuse_stuck`] answers for them.
-    stuck: Vec<ActionRun>,
+    /// How many failed runs were tried.
+    tried: usize,
+    /// Each run the server refused to rerun (fully), named, in order. Said nowhere as it
+    /// happened: the error [`Reruns::into_result`] answers lists each, as the target executor
+    /// lists a failed target.
+    refused: Vec<(String, Error)>,
     /// Whether a run that had failed was found rerun by someone else; it was reported.
     underway: bool,
     /// The first rerun a dry run withheld, which is the command's answer when nothing failed.
@@ -499,55 +524,75 @@ pub(crate) struct Reruns {
 }
 
 impl Reruns {
-    /// Count each stuck run as refused, and say what does rerun it: the whole run.
-    fn refuse_stuck(
-        &mut self,
+    /// How many runs were rerun; or what stopped the loop; or the dry run's withheld write; or,
+    /// once every run was tried, the refusals: the only run tried refused is its own error, and
+    /// otherwise they are [`ErrorKind::TargetsFailed`] (naming each run, under the exit code they
+    /// share or 1, retried by `fjo ci rerun` for the same target), as the target executor reports
+    /// one target or several.
+    ///
+    /// `repo` is what [`repo_flag`] says, and `workflow` the `-W` the runs were selected with.
+    pub(crate) fn into_result(
+        self,
         resolved: &Resolved,
-        repo: Option<RepoRef>,
-        mut say: impl FnMut(&str),
-    ) {
-        for run in std::mem::take(&mut self.stuck) {
-            let whole = forgejo_core::error::render::command(
-                &format!("run rerun {}", run.id),
-                Some(&resolved.host.to_string()),
-                repo.as_ref().map(|r| &r.slug),
-            );
-            say(&format!(
-                "could not rerun {} (run {}): it ended {}, but no failed job is left in it to \
-                 rerun; `{whole}` reruns every job",
-                run.workflow_id, run.id, run.status
-            ));
-            self.refused.push(Error::new(ErrorKind::RunFailed {
-                repo: repo.clone(),
-                run: run.id.to_string(),
-                conclusion: run.status,
-                failed_jobs: Vec::new(),
-                url: Some(run.html_url).filter(|url| !url.is_empty()),
-            }));
+        repo: Option<&RepoRef>,
+        workflow: Option<&str>,
+    ) -> Result<usize> {
+        if let Some(stopped) = self.stopped {
+            return Err(stopped);
         }
+        let mut refused = self.refused;
+        if refused.is_empty() {
+            return self.withheld.map_or(Ok(self.reran), Err);
+        }
+        if self.tried == 1
+            && let Some((_, only)) = refused.pop()
+        {
+            return Err(only);
+        }
+        // The runs' labels are not arguments `fjo ci rerun` takes; the command for the same
+        // target is the retry, as it reruns whatever is still failed and leaves the rest.
+        Err(Error::new(ErrorKind::TargetsFailed {
+            phase: TargetsPhase::Act,
+            failed: refused.into_iter().map(|(run, e)| (run, StepFailure::from(&e))).collect(),
+            total: self.tried,
+            retry: Some(command("rerun", resolved, repo, workflow)),
+        }))
     }
+}
 
-    /// How many runs were rerun, or what stopped the loop, or the first refusal once every run
-    /// was tried (its own exit code: 1 for a run the server will not rerun), or the dry run's
-    /// withheld write.
-    pub(crate) fn into_result(self) -> Result<usize> {
-        let error = self.stopped.or(self.refused.into_iter().next()).or(self.withheld);
-        error.map_or(Ok(self.reran), Err)
-    }
+/// Whether a failed rerun stops the reruns after it: what stops any batch
+/// ([`Error::stops_a_batch`]), and also a 403 and every 5xx.
+///
+/// Stricter than the target executor's rule on purpose. There a 403 or a 500 can be about the
+/// one object a target named, so the next target is tried. Here every request is the same
+/// rerun route on the same repository: the permission to rerun is the repository's, not one
+/// run's, so a 403 for one run is a 403 for all of them, and a server failing to rerun one run
+/// is failing on the route every other run would take.
+fn stops_the_reruns(e: &Error) -> bool {
+    e.stops_a_batch()
+        || matches!(
+            e.kind(),
+            ErrorKind::Forbidden { .. }
+                | ErrorKind::ServerError { .. }
+                | ErrorKind::UnexpectedStatus { status: 403 | 500..=599, .. }
+        )
 }
 
 /// Rerun the failed jobs of every failed run in `selected`, saying so for each as it goes.
 ///
 /// Only a [`Verdict::Failed`] run is rerun. A run that passed or is still going is not touched:
 /// rerunning a green workflow is not what "rerun CI" means, and Forgejo refuses a job that has not
-/// finished. A rerun the server refuses for that run alone ([`refuses_only_this_run`]: a disabled
-/// or invalid workflow) is said and the next run is tried, because one dead workflow must not
-/// stand between the user and rerunning the others; any other failure — a token refused, a
-/// permission missing, the connection gone — would fail every run alike, so it stops the loop and
-/// is [`Reruns::into_result`]'s answer, with the reruns before it still counted.
+/// finished. A failure that every run would meet alike ([`stops_the_reruns`]: a token refused or
+/// short of a scope, a 403, the connection gone, the server failing, the rate limit) stops the
+/// loop and is [`Reruns::into_result`]'s answer, with the reruns before it still counted, and the
+/// refusals before it and the runs not tried said through `say` as the target executor says them.
+/// Any other refusal (a disabled or invalid workflow) is about that run, so the next one is tried:
+/// one dead workflow must not stand between the user and rerunning the others. A refusal is not
+/// said as it happens: [`Reruns::into_result`]'s error lists it, once.
 ///
-/// A run with nothing to rerun is read again: still failed, it is [`Reruns::stuck`], and otherwise
-/// it is being rerun already, which is only said.
+/// A run with nothing to rerun is read again: still failed, it is a refusal that names the command
+/// for the whole run (it failed before its jobs did, or each was rerun and failed meanwhile), and
+/// otherwise it is being rerun already, which is only said.
 pub(crate) async fn rerun_failed(
     api: &Api,
     slug: &RepoSlug,
@@ -555,26 +600,27 @@ pub(crate) async fn rerun_failed(
     mut say: impl FnMut(&str),
 ) -> Reruns {
     let mut reruns = Reruns::default();
-    for run in selected.iter().filter(|r| r.verdict() == Verdict::Failed) {
+    let failing: Vec<&ActionRun> =
+        selected.iter().copied().filter(|r| r.verdict() == Verdict::Failed).collect();
+    let label = |run: &ActionRun| format!("{} (run {})", run.workflow_id, run.id);
+    for (i, run) in failing.iter().enumerate() {
+        reruns.tried += 1;
         let (reran, mut error) = match rerun_failed_jobs(api, slug, run).await {
             Ok(done) => (done.reran, done.error),
             Err(e) => (Vec::new(), Some(e)),
         };
         if reran.is_empty() && error.is_none() {
             match api.run().view(&slug.owner, &slug.name, run.id.get()).await {
-                Ok(now) if now.verdict() == Verdict::Failed => reruns.stuck.push(now),
+                Ok(now) if now.verdict() == Verdict::Failed => error = Some(stuck(slug, now)),
                 Ok(now) => {
-                    say(&format!(
-                        "{} (run {}) was rerun already; it is {} now",
-                        run.workflow_id, run.id, now.status
-                    ));
+                    say(&format!("{} was rerun already; it is {} now", label(run), now.status));
                     reruns.underway = true;
                 }
                 Err(e) => error = Some(e),
             }
         }
         if !reran.is_empty() {
-            say(&format!("reran {} of {} (run {})", reran.join(", "), run.workflow_id, run.id));
+            say(&format!("reran {} of {}", reran.join(", "), label(run)));
             reruns.reran += 1;
         }
         match error {
@@ -583,40 +629,34 @@ pub(crate) async fn rerun_failed(
             Some(e) if forgejo_core::dry_run::withheld(&e) => {
                 reruns.withheld.get_or_insert(e);
             }
-            Some(e) if !refuses_only_this_run(&e) => {
+            Some(e) if stops_the_reruns(&e) => {
+                let before: Vec<(String, StepFailure)> =
+                    reruns.refused.iter().map(|(l, e)| (l.clone(), StepFailure::from(e))).collect();
+                let rest: Vec<String> = failing[i + 1..].iter().map(|r| label(r)).collect();
+                support::targets::say_stopped(&mut say, &before, &rest, &label(run));
                 reruns.stopped = Some(e);
                 break;
             }
-            Some(e) => {
-                say(&format!(
-                    "could not rerun {} (run {}): {}",
-                    run.workflow_id,
-                    run.id,
-                    forgejo_core::error::render::error_line(&e)
-                ));
-                reruns.refused.push(e);
-            }
+            Some(e) => reruns.refused.push((label(run), e)),
         }
     }
     reruns
 }
 
-/// Whether `e` is the server refusing to rerun one run — it is not in a state to rerun, it is
-/// gone, the request about it was invalid — rather than refusing the caller or not being reached,
-/// which no other run would fare better against.
-fn refuses_only_this_run(e: &Error) -> bool {
-    match e.kind() {
-        ErrorKind::Conflict { .. }
-        | ErrorKind::StateConflict { .. }
-        | ErrorKind::Validation { .. }
-        | ErrorKind::ResourceNotFound { .. } => true,
-        ErrorKind::UnexpectedStatus { status, .. } => {
-            (400..500).contains(status) && !matches!(status, 401 | 403 | 407 | 429)
-        }
-        // Authentication and permission, transport, rate limits, the server failing, and
-        // anything a rerun's answer cannot otherwise be: the same for every run.
-        _ => false,
-    }
+/// The refusal for a failed `run` with no failed job left in it to rerun.
+fn stuck(slug: &RepoSlug, run: ActionRun) -> Error {
+    let host = crate::session::instance();
+    let host = host.as_deref();
+    let words = format!("run rerun {}", run.id);
+    let whole = forgejo_core::error::render::command(&words, host, Some(slug));
+    Error::new(ErrorKind::RunFailed {
+        repo: Some(RepoRef { host: None, slug: slug.clone() }),
+        run: run.id.to_string(),
+        conclusion: run.status,
+        failed_jobs: Vec::new(),
+        url: Some(run.html_url).filter(|url| !url.is_empty()),
+    })
+    .with_hint(format!("no failed job is left in it to rerun; `{whole}` reruns every job"))
 }
 
 #[cfg(test)]

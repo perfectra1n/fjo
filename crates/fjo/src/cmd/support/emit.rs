@@ -18,8 +18,10 @@
 //! for as a pipe is, whatever terminal the command runs on: `fjo pr diff 5 --output fix.patch`
 //! is read by `git apply`, not by a person, so it gets no colour, padding or banner.
 
+use std::cell::RefCell;
 use std::io::Write;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use forgejo_client::meta_types::FieldSpec as GenSpec;
 use forgejo_core::error::{Error, Result};
@@ -195,8 +197,8 @@ pub(crate) enum Dest {
 }
 
 impl Dest {
-    fn sink(sink: Sink) -> Self {
-        Self::Lazy { sink, open: None }
+    fn shared(sink: Sink) -> Rc<RefCell<Self>> {
+        Rc::new(RefCell::new(Self::Lazy { sink, open: None }))
     }
 
     /// The terminal output written here is drawn for, on a command running on `console`: the
@@ -219,13 +221,16 @@ pub struct Emit {
     term: Term,
     /// The terminal the command runs on, which the stderr notes are for.
     console: Term,
-    /// Boxed: a compiled filter and template are large, and an `Emit` is moved around by value.
-    triad: Box<Triad>,
+    /// Shared, not copied: a compiled filter and template are large, an `Emit` is moved around by
+    /// value, and a document [`held`] for a plan's one array is printed through this triad.
+    triad: Rc<Triad>,
     /// The flag that asked for machine output, as typed, for a refusal to name.
     machine_flag: &'static str,
     /// Whether what is printed answers a write: a failure to print it then says what was done.
     after_write: bool,
-    dest: Dest,
+    /// Shared with the documents [`held`] for a plan's one array, which are printed here after
+    /// the last target.
+    dest: Rc<RefCell<Dest>>,
 }
 
 impl Emit {
@@ -247,10 +252,10 @@ impl Emit {
             // Until `bind`: the plainest form, so nothing styled reaches an unknown destination.
             term: Term::piped(),
             console: Term::piped(),
-            triad: Box::new(triad),
+            triad: Rc::new(triad),
             machine_flag: globals.machine_flag(),
             after_write: changes_things(globals),
-            dest: Dest::sink(Sink::Output(globals.output.clone())),
+            dest: Dest::shared(Sink::Output(globals.output.clone())),
         }))
     }
 
@@ -261,10 +266,10 @@ impl Emit {
         Emit {
             term: Term::piped(),
             console: Term::piped(),
-            triad: Box::default(),
+            triad: Rc::default(),
             machine_flag: globals.machine_flag(),
             after_write: changes_things(globals),
-            dest: Dest::sink(Sink::Output(globals.output.clone())),
+            dest: Dest::shared(Sink::Output(globals.output.clone())),
         }
     }
 
@@ -273,15 +278,15 @@ impl Emit {
     #[must_use]
     pub fn bind(mut self, term: &Term) -> Self {
         self.console = *term;
-        self.term = self.dest.drawn_for(term);
+        self.term = self.dest.borrow().drawn_for(term);
         self
     }
 
-    /// Write somewhere other than `--output`/stdout: a test's [`Sink::Buffer`].
+    /// Write somewhere other than `--output`/stdout: a test's `Sink::Buffer`.
     #[must_use]
     pub fn to(mut self, sink: Sink) -> Self {
-        self.dest = Dest::sink(sink);
-        self.term = self.dest.drawn_for(&self.console);
+        self.dest = Dest::shared(sink);
+        self.term = self.dest.borrow().drawn_for(&self.console);
         self
     }
 }
@@ -474,10 +479,11 @@ impl Emit {
     /// [`output::Whole::finish`], which puts it in `--output`'s file. Not for a command that has a
     /// document: nothing here looks at `--json`.
     pub fn whole(&mut self) -> Result<output::Whole<'_>> {
-        if let Dest::Lazy { sink: Sink::Output(Some(path)), open: None } = &self.dest {
+        if let Dest::Lazy { sink: Sink::Output(Some(path)), open: None } = &*self.dest.borrow() {
             return Ok(output::Whole::open(&output::Dest::File(path.clone()))?);
         }
-        Ok(output::Whole::direct(Box::new(open(&mut self.dest)?)))
+        open(&mut self.dest.borrow_mut())?;
+        Ok(output::Whole::direct(Box::new(Pieces(Rc::clone(&self.dest)))))
     }
 
     /// An empty answer (no topics, a page past the end, an empty script): `message` on stderr,
@@ -503,10 +509,12 @@ impl Emit {
         note(&self.console, message);
     }
 
-    /// The pipeline half.
+    /// The pipeline half: the document through the compiled triad to the destination, or, while
+    /// a plan acts on several targets, [`held`] to be printed with the others as one array.
     fn render_machine(&mut self, value: Value) -> Result<()> {
+        let Some(value) = held::offer(value, self) else { return Ok(()) };
         let answered = if self.after_write { made(&value) } else { None };
-        print_document(&self.triad, value, &self.term, &mut self.dest)
+        print_document(&self.triad, value, &self.term, &mut self.dest.borrow_mut())
             .map_err(|e| self.unprinted(e, || answered))
     }
 
@@ -521,7 +529,7 @@ impl Emit {
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        write_all(&mut self.dest, bytes)
+        write_all(&mut self.dest.borrow_mut(), bytes)
     }
 }
 
@@ -615,6 +623,124 @@ fn open(dest: &mut Dest) -> Result<&mut dyn Write> {
             };
             Ok(open.insert(writer).as_mut())
         }
+    }
+}
+
+/// What [`Emit::whole`] writes to stdout with: the destination, borrowed for one write at a time, so a
+/// caller may wait for its next piece in between.
+struct Pieces(Rc<RefCell<Dest>>);
+
+impl Pieces {
+    fn with<T>(&self, f: impl FnOnce(&mut dyn Write) -> std::io::Result<T>) -> std::io::Result<T> {
+        f(open(&mut self.0.borrow_mut()).map_err(std::io::Error::other)?)
+    }
+}
+
+impl Write for Pieces {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.with(|out| out.write(buf))
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.with(|out| out.write_all(buf))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.with(|out| out.flush())
+    }
+}
+
+/// The documents a command acting on several targets prints as **one** array.
+///
+/// Each target's step prints through [`Emit`] exactly as it does for a single target, so no
+/// group words its output twice; while a [`Plan`](super::targets::Plan) runs over several
+/// targets, the machine path holds each document here instead, and the plan prints them, in
+/// order, as one array through the same `--json`/`--jq`/`--template`/`--csv` pipeline once the
+/// last target is done. A script reads one JSON document, as it does from a list, rather than
+/// one per target. With one target nothing is held: the document is printed as it always was.
+pub(super) mod held {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use forgejo_core::error::Result;
+    use serde_json::Value;
+
+    use super::{Dest, Emit, Triad, print_document};
+    use crate::output::Term;
+
+    /// The documents held for one destination, with the triad and terminal to print them by.
+    struct Batch {
+        term: Term,
+        triad: Rc<Triad>,
+        dest: Rc<RefCell<Dest>>,
+        docs: Vec<Value>,
+    }
+
+    thread_local! {
+        /// `Some` while a plan over several targets runs: what it has held so far.
+        static HELD: RefCell<Option<Vec<Batch>>> = const { RefCell::new(None) };
+    }
+
+    /// Holding, from [`hold`] until [`Holding::print`]; dropped unprinted, what was held is
+    /// discarded rather than left for a later command.
+    #[must_use = "the held documents are printed by `print`"]
+    pub(in crate::cmd::support) struct Holding {
+        /// False for a plan inside another's: the outer one prints.
+        owner: bool,
+    }
+
+    /// Start holding the documents [`Emit`] would print.
+    pub(in crate::cmd::support) fn hold() -> Holding {
+        let owner = HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            let fresh = h.is_none();
+            if fresh {
+                *h = Some(Vec::new());
+            }
+            fresh
+        });
+        Holding { owner }
+    }
+
+    impl Holding {
+        /// Print what was held, one array per destination, and stop holding. Nothing at all
+        /// when no target printed a document (every one failed, or the command prints none).
+        pub(in crate::cmd::support) fn print(self) -> Result<()> {
+            if !self.owner {
+                return Ok(());
+            }
+            let batches = HELD.with(|h| h.borrow_mut().take()).unwrap_or_default();
+            for Batch { term, triad, dest, docs } in batches {
+                print_document(&triad, Value::Array(docs), &term, &mut dest.borrow_mut())?;
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for Holding {
+        fn drop(&mut self) {
+            if self.owner {
+                HELD.with(|h| h.borrow_mut().take());
+            }
+        }
+    }
+
+    /// `value`, back to be printed now, or `None` once it is held.
+    pub(super) fn offer(value: Value, emit: &Emit) -> Option<Value> {
+        HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            let Some(batches) = h.as_mut() else { return Some(value) };
+            match batches.iter_mut().find(|b| Rc::ptr_eq(&b.dest, &emit.dest)) {
+                Some(batch) => batch.docs.push(value),
+                None => batches.push(Batch {
+                    term: emit.term,
+                    triad: Rc::clone(&emit.triad),
+                    dest: Rc::clone(&emit.dest),
+                    docs: vec![value],
+                }),
+            }
+            None
+        })
     }
 }
 

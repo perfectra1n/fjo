@@ -61,6 +61,7 @@ use crate::cmd::run_ref::{Fallback, JobRef, RunRef, job_at, repo_of, resolve_job
 
 use crate::args::{ActionsOutcome, OwnerScope, RunStatusFilter, Verdict, YesArg};
 use crate::cmd::support;
+use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 
 /// How many job logs [`print_logs`] fetches at once.
@@ -203,9 +204,8 @@ pub struct WatchArgs {
     /// The run: an id (6442), a run number (#3623), or the run's URL
     pub run: RunRef,
     /// Seconds between polls
-    #[arg(short = 'i', long, value_name = "SECONDS", default_value_t = 3,
-          value_parser = clap::value_parser!(u64).range(1..=3600))]
-    pub interval: u64,
+    #[arg(short = 'i', long, value_name = "SECONDS", default_value = "3")]
+    pub interval: support::Interval,
     /// Exit non-zero unless the run passed (success or skipped)
     #[arg(long = "exit-status")]
     pub exit_status: bool,
@@ -243,7 +243,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     };
     support::in_runtime(globals, emit, async |rt, emit| {
-        let api = Api::new(rt.client().clone());
+        let api = support::api(rt);
         match &args.command {
             Cmd::List(a) => list(rt, emit, globals, &api, a).await,
             Cmd::View(a) => view(rt, emit, globals, &api, a).await,
@@ -311,8 +311,12 @@ async fn list(
     if runs.iter().any(|r| r.run_status().is_queued()) {
         support::note(
             rt.term(),
-            "some runs are waiting for a runner. `fjo run view <id>` names the labels each job \
-             asks for, and `fjo run runners` shows the labels your runners offer.",
+            &format!(
+                "some runs are waiting for a runner. `{}` names the labels each job asks for, and \
+                 `{}` shows the labels your runners offer.",
+                here(rt, globals)?.command_with("run view ID", &[]),
+                here(rt, globals)?.command_with("run runners", &[]),
+            ),
         );
     }
 
@@ -716,32 +720,41 @@ async fn cancel_run(api: &Api, here: &RepoContext, r: &RunRef) -> Result<ActionR
 }
 
 async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs) -> Result<()> {
-    let run = delete_run(api, &repo_of(rt, globals, &args.run)?, &args.run, |prompt| {
-        support::confirm(args.yes, support::Action::Fragment(prompt))
+    let here = &repo_of(rt, globals, &args.run)?;
+    delete_runs(api, here, std::slice::from_ref(&args.run), args.yes, |run| {
+        support::note(rt.term(), &format!("deleted run {} (#{})", run.id, run.index_in_repo));
     })
-    .await?;
-    support::note(rt.term(), &format!("deleted run {} (#{})", run.id, run.index_in_repo));
-    Ok(())
+    .await
 }
 
-/// Resolve the run, confirm, delete it.
+/// Resolve every run, confirm once, delete each, and tell `deleted` about each one that went.
 ///
 /// Resolved before the prompt, so what is confirmed is the run that will go — by its id and its
-/// number, whichever of the two the user typed. [`Fallback::Never`]: `fjo run delete 6442 --yes`,
-/// run again after 6442 is gone, must stop at the 404 rather than delete the unrelated run
-/// *numbered* #6442, where a warning would be too late. Split from [`delete`] so a
-/// `FakeTransport` test can assert no `DELETE` is ever sent for such an id.
-async fn delete_run(
+/// number, whichever of the two the user typed. [`Fallback::Never`], because `--yes` skips that
+/// prompt: `fjo run delete 6442 --yes` run a second time, after 6442 is gone, would otherwise
+/// delete the unrelated run numbered #6442. Split from [`delete`] (with the report passed in) so
+/// a `FakeTransport` test can assert no `DELETE` is ever sent for such an id.
+async fn delete_runs(
     api: &Api,
     here: &RepoContext,
-    r: &RunRef,
-    confirm: impl FnOnce(&str) -> Result<()>,
-) -> Result<ActionRun> {
+    runs: &[RunRef],
+    yes: YesArg,
+    mut deleted: impl FnMut(&ActionRun),
+) -> Result<()> {
     let slug = &here.slug;
-    let run = resolve_run(api, here, r, Fallback::Never).await?;
-    confirm(&delete_prompt(&run, slug))?;
-    api.run().delete(&slug.owner, &slug.name, run.id.get()).await?;
-    Ok(run)
+    let plan = Plan::resolve(
+        runs,
+        async |r: &RunRef| resolve_run(api, here, r, Fallback::Never).await,
+        |run| run.id,
+    )
+    .await?;
+    plan.confirm(yes, |run| delete_prompt(run, slug))?;
+    plan.run(async |run| {
+        api.run().delete(&slug.owner, &slug.name, run.id.get()).await?;
+        deleted(&run);
+        Ok(())
+    })
+    .await
 }
 
 fn delete_prompt(run: &ActionRun, slug: &RepoSlug) -> String {
@@ -953,7 +966,6 @@ pub(crate) async fn fetch_logs(
 async fn watch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &WatchArgs) -> Result<()> {
     let here = &repo_of(rt, globals, &args.run)?;
     let slug = &here.slug;
-    let interval = std::time::Duration::from_secs(args.interval);
     // The first poll is the resolution itself; every later one is by the resolved id.
     let mut run = resolve_run(api, here, &args.run, Fallback::ToNumber).await?;
     let id = run.id.get();
@@ -979,7 +991,7 @@ async fn watch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &WatchArgs) 
             announced_wait = true;
         }
         support::note(rt.term(), &format!("run {} is {} …", run.id, run.status));
-        tokio::time::sleep(interval).await;
+        tokio::time::sleep(args.interval.get()).await;
         run = api.run().view(&slug.owner, &slug.name, id).await?;
     }
 }
@@ -1220,7 +1232,12 @@ pub(crate) async fn warn_if_actions_disabled(rt: &Runtime, api: &Api, slug: &Rep
         support::note(
             rt.term(),
             &format!(
-                "Actions is disabled for {slug}. Enable it in repository settings or with `fjo repo edit --enable-actions` if supported."
+                "Actions is disabled for {slug}. Enable it in repository settings or with `{}` if supported.",
+                forgejo_core::error::render::command(
+                    "repo edit --enable-actions",
+                    crate::session::instance().as_deref(),
+                    Some(slug)
+                )
             ),
         );
     }
@@ -1506,7 +1523,7 @@ mod tests {
         #[derive(Parser)]
         struct Harness {
             #[command(subcommand)]
-            cmd: Cmd,
+            command: Cmd,
         }
         assert!(
             Harness::command()
@@ -1514,8 +1531,8 @@ mod tests {
                 .is_err()
         );
         let m = Harness::try_parse_from(["fjo", "watch", "1"]).unwrap();
-        let Cmd::Watch(w) = m.cmd else { panic!("watch") };
-        assert_eq!(w.interval, 3);
+        let Cmd::Watch(w) = m.command else { panic!("watch") };
+        assert_eq!(w.interval.to_string(), "3s");
     }
 
     /// Bug this prevents: `run view` growing a second round trip for the jobs it was always going
@@ -1834,6 +1851,9 @@ mod tests {
         }
     }
 
+    /// `--yes`: what a script passes, so no prompt would have named the run about to go.
+    const YES: YesArg = YesArg { yes: true };
+
     /// Bug this prevents: a run URL on another instance shown, rerun, cancelled or deleted as the
     /// run with its number here, which is some other run. Every route refuses it before any request.
     #[tokio::test]
@@ -1844,7 +1864,7 @@ mod tests {
         let usage = |e: Error| assert_eq!(e.exit_code(), 2, "{e}");
         usage(fetch_view(&api, &here(), &r).await.unwrap_err());
         usage(cancel_run(&api, &here(), &r).await.unwrap_err());
-        usage(delete_run(&api, &here(), &r, |_| Ok(())).await.unwrap_err());
+        usage(delete_runs(&api, &here(), std::slice::from_ref(&r), YES, |_| {}).await.unwrap_err());
         for failed in [false, true] {
             let args = RerunArgs { run: r.clone(), failed, job: None };
             usage(rerun_run(&api, &here(), &args).await.unwrap_err());
@@ -1871,7 +1891,7 @@ mod tests {
         let api = api_for(fake.clone());
         let r = RunRef::Bare(RunId::new(3623));
         let gone = |e: Error| assert_eq!(e.exit_code(), 5, "{e}");
-        gone(delete_run(&api, &here(), &r, |_| panic!("asked to confirm")).await.unwrap_err());
+        gone(delete_runs(&api, &here(), std::slice::from_ref(&r), YES, |_| {}).await.unwrap_err());
         gone(cancel_run(&api, &here(), &r).await.unwrap_err());
         for failed in [false, true] {
             let args = RerunArgs { run: r.clone(), failed, job: None };
@@ -1904,10 +1924,10 @@ mod tests {
         #[derive(Parser)]
         struct Harness {
             #[command(subcommand)]
-            cmd: Cmd,
+            command: Cmd,
         }
         let m = Harness::try_parse_from(["fjo", "view", "#3623", "--log", "-j", "lint"]).unwrap();
-        let Cmd::View(v) = m.cmd else { panic!("view") };
+        let Cmd::View(v) = m.command else { panic!("view") };
         assert_eq!(v.run, RunRef::Number(RunNumber::new(3623)));
         assert_eq!(v.job, Some(JobRef::Name("lint".into())));
         for sub in ["view", "cancel", "delete", "logs", "watch", "jobs", "artifacts"] {

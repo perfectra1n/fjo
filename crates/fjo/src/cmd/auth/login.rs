@@ -3,8 +3,8 @@
 use std::io::Write;
 
 use clap::Args as ClapArgs;
-use forgejo_core::config::{EnvSecrets, Grant, HostEntry};
-use forgejo_core::error::{Result, TokenSource};
+use forgejo_core::config::{EnvSecrets, Grant, HostEntry, HostKey};
+use forgejo_core::error::{ErrorKind, Result, TokenSource, WarningFix};
 use forgejo_core::types::Scope;
 
 use super::common::{self, Setup};
@@ -97,23 +97,15 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // `FJO_PROMPT_DISABLED` alone does not refuse it: that switches off fjo's questions, and here
     // the browser asks, within `--timeout`. `--no-input` promises that nobody is needed.
     if args.web && crate::session::no_input() {
-        return Err(support::usage(
+        return Err(support::usage(format!(
             "--web needs you to authorize fjo in a browser, and --no-input was given; create a \
-             token in the web UI and pipe it in with `fjo auth login --with-token` instead",
-        ));
+             token in the web UI and pipe it in with `{}` instead",
+            support::Reach::of(globals).for_another("auth login --with-token")
+        )));
     }
     let interactive = support::interact::may_prompt_for(&setup.config, globals.host.as_deref());
 
-    let host_input = match globals.host.clone() {
-        Some(h) => h,
-        None if interactive => ask_host()?,
-        None => {
-            return Err(support::usage(
-                "no host to log in to: pass --host <HOST> (a bare hostname, host:port, or a full \
-                 URL for a subpath install)",
-            ));
-        }
-    };
+    let host_input = host_input(globals, interactive)?;
 
     // Registering the host now gives us its canonical URL for the token-creation hint, and the
     // name it is saved under: a host already saved under another spelling keeps its name. Nothing
@@ -172,14 +164,37 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     }
 
     let token = read_token(args, &settings_url, interactive, &term)?;
-    let scopes: Vec<Scope> = args.scopes.iter().map(|s| Scope::from(s.trim())).collect();
+    store_token(globals, args, setup, &key, &url, &token)
+}
 
+/// `--host`, or the question when one may be asked.
+fn host_input(globals: &GlobalOpts, interactive: bool) -> Result<String> {
+    match globals.host.clone() {
+        Some(h) => Ok(h),
+        None if interactive => ask_host(),
+        None => Err(support::usage(
+            "no host to log in to: pass --host <HOST> (a bare hostname, host:port, or a full \
+             URL for a subpath install)",
+        )),
+    }
+}
+
+/// Verify `token` against the server, then file it under the account it authenticates as.
+fn store_token(
+    globals: &GlobalOpts,
+    args: &Args,
+    mut setup: Setup,
+    key: &HostKey,
+    url: &str,
+    token: &str,
+) -> Result<()> {
+    let scopes: Vec<Scope> = args.scopes.iter().map(|s| Scope::from(s.trim())).collect();
     crate::runtime::block_on(async move {
-        let entry = HostEntry::from_input(&url)?;
+        let entry = HostEntry::from_input(url)?;
         let client = common::client_for(
             &setup.hosts,
             &entry,
-            &token,
+            token,
             TokenSource::Flag,
             crate::runtime::tls_policy(globals),
         )?;
@@ -191,25 +206,16 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         {
             // Not fatal: the token is valid and we know whose it is. Silence would be worse —
             // the user would later wonder why `--login` names an account that is not there.
-            common::warn(&forgejo_core::Error::new(forgejo_core::ErrorKind::Usage(format!(
-                "--login {asked} was ignored: this token belongs to {}, and a token is always \
-                 filed under the account it actually authenticates as",
-                me.login
-            ))));
+            common::warn(&forgejo_core::Error::new(login_ignored(asked, &me.login, key)));
         }
 
         let mut creds =
-            setup.credentials(&key, EnvSecrets::default()).insecure_storage(args.insecure_storage);
-        let source = creds.store(
-            &mut setup.hosts,
-            &key,
-            &me.login,
-            &token.as_str().into(),
-            Grant::pat(scopes),
-        )?;
+            setup.credentials(key, EnvSecrets::default()).insecure_storage(args.insecure_storage);
+        let source =
+            creds.store(&mut setup.hosts, key, &me.login, &token.into(), Grant::pat(scopes))?;
 
-        setup.hosts.set_active(&key)?;
-        setup.hosts.select_login(&key, &me.login)?;
+        setup.hosts.set_active(key)?;
+        setup.hosts.select_login(key, &me.login)?;
         setup.hosts.save_if_dirty()?;
 
         // Printed after the store attempt, so a keyring that could not be reached is reported
@@ -297,6 +303,18 @@ fn read_stdin_token() -> Result<String> {
     match buf.lines().map(str::trim).find(|l| !l.is_empty()) {
         Some(t) => Ok(t.to_owned()),
         None => Err(support::usage("--with-token: stdin was empty")),
+    }
+}
+
+/// The warning for `--login asked` given a token that authenticates as `actual`: the token is
+/// filed under `actual`, and one filed under `asked` is a token `asked` created.
+pub(crate) fn login_ignored(asked: &str, actual: &str, host: &HostKey) -> ErrorKind {
+    ErrorKind::Warning {
+        problem: format!(
+            "--login {asked} was ignored: this token belongs to {actual}, and a token is always \
+             filed under the account it actually authenticates as"
+        ),
+        fix: WarningFix::LogInAs { asked: asked.to_owned(), host: host.to_string() },
     }
 }
 

@@ -263,7 +263,7 @@ pub fn guard_binary(mime: &str, term: &Term, dest: &Dest, force: bool) -> Result
     }
     Err(usage(format!(
         "refusing to write {mime} to the terminal; it would likely corrupt your session.\n\
-         redirect it with `--output <file>`, pipe it somewhere, or pass --force to override"
+         redirect it with `--output FILE`, pipe it somewhere, or pass --force to override"
     )))
 }
 
@@ -322,7 +322,7 @@ pub fn server_text<'a>(out: Box<dyn Write + 'a>, term: &Term) -> Box<dyn Write +
 /// command, to [`process_stdout`]; whatever the command prints on the way here (a table, a "nothing
 /// to do" line) goes to stderr instead, where a person still sees it.
 ///
-/// Under test, a thread that installed a [`capture::Buffer`] gets that instead, which is how a
+/// Under test, a thread that installed a `capture::Buffer` gets that instead, which is how a
 /// whole command run in-process has what it printed asserted on.
 pub fn stdout() -> Box<dyn Write> {
     #[cfg(test)]
@@ -779,41 +779,15 @@ mod tests {
     /// stdout.
     #[test]
     fn nothing_outside_the_output_module_writes_to_stdout_itself() {
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut offenders = Vec::new();
-        let mut stack = vec![src.clone()];
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-                let rel = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
-                // Whole files that are test modules (`mod tests;` behind `#[cfg(test)]`).
-                let test_file = rel.ends_with("/tests.rs") || rel.contains("_tests/");
-                if !rel.ends_with(".rs") || test_file || rel.starts_with("output/") {
-                    continue;
-                }
-                let text = std::fs::read_to_string(&path).unwrap();
-                let lines: Vec<&str> = text.lines().collect();
-                for (n, line) in lines.iter().enumerate() {
-                    // A test module may print what it likes, and it comes last; shipping code
-                    // is held to the rule. (A `#[cfg(test)]` on an item is not a test module.)
-                    let next = lines.get(n + 1).map_or("", |l| l.trim());
-                    if line.trim() == "#[cfg(test)]"
-                        && next.starts_with("mod ")
-                        && next.ends_with('{')
-                    {
-                        break;
-                    }
-                    let code = line.split("//").next().unwrap_or("");
-                    if code.contains("io::stdout") || prints(code) {
-                        offenders.push(format!("{rel}:{}: {}", n + 1, line.trim()));
-                    }
-                }
-            }
-        }
+        let offenders: Vec<String> = crate::cmd::support::testing::shipping_source()
+            .into_iter()
+            .filter(|line| !line.file.starts_with("output/"))
+            .filter(|line| {
+                let code = line.text.split("//").next().unwrap_or("");
+                code.contains("io::stdout") || prints(code)
+            })
+            .map(|line| format!("{}:{}: {}", line.file, line.number, line.text))
+            .collect();
         assert!(
             offenders.is_empty(),
             "print through crate::output::stdout or the output facade:\n{}",
