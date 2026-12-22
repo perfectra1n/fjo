@@ -497,7 +497,10 @@ pub fn check_writable(path: &Path) -> Result<(), Error> {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let target = end_of_links(path).map_err(|e| refused(&e))?;
-            if target.to_string_lossy().ends_with(std::path::is_separator) {
+            // As written: `Path` drops a last `.`, and would read `missing/.` as a file to create.
+            let written = target.to_string_lossy();
+            let last = written.rsplit(std::path::is_separator).next().unwrap_or_default();
+            if matches!(last, "" | "." | "..") {
                 return Err(refused(&"there is no such directory"));
             }
             let parent = parent_of(&target);

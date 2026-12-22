@@ -1491,6 +1491,8 @@ fn an_output_that_cannot_be_written_is_refused_before_anything_is_sent() {
         dir.path().to_path_buf(),
         dir.path().join("missing").join("out"),
         dir.path().join("missing").join(""),
+        dir.path().join("missing/."),
+        dir.path().join("missing/.."),
         file.join("out"),
     ];
     #[cfg(unix)]
@@ -1504,6 +1506,7 @@ fn an_output_that_cannot_be_written_is_refused_before_anything_is_sent() {
         };
         bad.extend([
             link("nowhere", "../missing/out"),
+            link("dotted", "../missing/."),
             link("through", "nowhere"),
             link("round", "about"),
             link("about", "round"),
