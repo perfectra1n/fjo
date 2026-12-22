@@ -25,6 +25,7 @@
 //! has to ask for one with `FJO_FORCE_TTY` — under plain `cargo test` stdout is a pipe and
 //! nothing is refused.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use fjo_itest::{TestRepo, cover, instance_or_skip};
@@ -1426,7 +1427,7 @@ fn a_slack_webhook_lists_views_and_keeps_its_metadata_through_an_edit() {
 
     inst.fjo(["webhook", "view", &id, "-R", &slug])
         .assert_ok("fjo webhook view of a Slack hook")
-        .assert_says("http://example.invalid/slack")
+        .assert_says("http://example.invalid/<redacted>")
         .assert_says("#ci");
 
     let read = || -> serde_json::Value {
@@ -1555,8 +1556,17 @@ fn the_webhook_porcelain_creates_reads_edits_tests_and_deletes_a_hook() {
     inst.fjo(["webhook", "delete", &second, "-R", &repo.slug(), "--yes"])
         .assert_ok("fjo webhook delete, the second hook");
 
+    // A URL on another host than the instance is shown with its path masked, since the path
+    // may be the receiver's credential; `--reveal-url` shows it whole.
     let viewed = inst.fjo(["webhook", "view", &id, "-R", &repo.slug()]);
     viewed.assert_ok("fjo webhook view");
+    assert!(
+        viewed.stdout.contains("http://example.invalid/<redacted>"),
+        "the view does not show the hook's destination: {}",
+        viewed.stdout
+    );
+    let viewed = inst.fjo(["webhook", "view", &id, "-R", &repo.slug(), "--reveal-url"]);
+    viewed.assert_ok("fjo webhook view --reveal-url");
     assert!(
         viewed.stdout.contains("http://example.invalid/hook"),
         "the view does not show the hook's URL, which is the thing it exists to show: {}",
@@ -1622,6 +1632,152 @@ fn the_webhook_porcelain_creates_reads_edits_tests_and_deletes_a_hook() {
         .assert_ok("fjo webhook delete");
     let (code, _) = repo.api("GET", &format!("hooks/{id}"), None);
     assert_eq!(code, 404, "the hook survived its own deletion");
+}
+
+/// A hook given its secret and Authorization header from files, then shown with its
+/// URL's credentials redacted for humans and whole for `--reveal-url` and `--json`; and an edit
+/// that carries a secret refused, because Forgejo's `editHook` ignores it.
+#[test]
+fn a_webhook_takes_its_secrets_from_files_and_hides_its_url_from_humans() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["webhook create", "webhook edit", "webhook view", "webhook list"]);
+    let repo = TestRepo::create_initialized(inst, "hookfiles");
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let secret = dir.path().join("secret");
+    let header = dir.path().join("header");
+    std::fs::write(&secret, "itest-signing-secret\n").expect("write the secret");
+    std::fs::write(&header, "Bearer itest-header\n").expect("write the header");
+    let other = dir.path().join("other");
+    std::fs::write(&other, "Bearer replaced\n").expect("write the second header");
+    let other = other.display().to_string();
+    let (secret, header) = (secret.display().to_string(), header.display().to_string());
+    let url = "https://user:pw@example.invalid/hook?token=abc";
+
+    let made = inst.fjo([
+        "webhook",
+        "create",
+        "--url",
+        url,
+        "--secret-file",
+        &secret,
+        "--authorization-header-file",
+        &header,
+        "-R",
+        &repo.slug(),
+        "--json",
+        "id",
+    ]);
+    made.assert_ok("fjo webhook create with the two files");
+    let id = made.json()["id"].as_u64().expect("a hook has an id").to_string();
+
+    let listed = inst.fjo(["webhook", "list", "-R", &repo.slug()]);
+    listed.assert_ok("fjo webhook list");
+    assert!(listed.stdout.contains("https://example.invalid/<redacted>"), "{}", listed.stdout);
+    assert!(
+        !listed.stdout.contains("pw") && !listed.stdout.contains("abc"),
+        "the list shows the URL's credentials: {}",
+        listed.stdout
+    );
+
+    let viewed = inst.fjo(["webhook", "view", &id, "-R", &repo.slug()]);
+    viewed.assert_ok("fjo webhook view");
+    assert!(!viewed.stdout.contains("abc"), "{}", viewed.stdout);
+    inst.fjo(["webhook", "view", &id, "-R", &repo.slug(), "--reveal-url"])
+        .assert_ok("fjo webhook view --reveal-url")
+        .assert_says(url);
+    let raw = inst.fjo(["webhook", "view", &id, "-R", &repo.slug(), "--json", "config"]);
+    raw.assert_ok("fjo webhook view --json config");
+    assert_eq!(raw.json()["config"]["url"], url, "--json keeps the API's value");
+
+    let (code, body) = repo.api("GET", &format!("hooks/{id}"), None);
+    assert_eq!(code, 200, "{body}");
+    let hook: serde_json::Value = serde_json::from_str(&body).expect("a hook");
+    assert_eq!(hook["authorization_header"], "Bearer itest-header", "{hook}");
+
+    inst.fjo([
+        "webhook",
+        "edit",
+        &id,
+        "-R",
+        &repo.slug(),
+        "--authorization-header-file",
+        &other,
+        "--active",
+    ])
+    .assert_ok("fjo webhook edit --authorization-header-file");
+    let (_, body) = repo.api("GET", &format!("hooks/{id}"), None);
+    let hook: serde_json::Value = serde_json::from_str(&body).expect("a hook");
+    assert_eq!(hook["authorization_header"], "Bearer replaced", "{hook}");
+
+    // Forgejo ignores an empty header on an edit; success would hide that the old one is sent.
+    let cleared =
+        inst.fjo(["webhook", "edit", &id, "-R", &repo.slug(), "--authorization-header", ""]);
+    assert!(!cleared.ok(), "the header is still stored: {}", cleared.stdout);
+    let (_, body) = repo.api("GET", &format!("hooks/{id}"), None);
+    let hook: serde_json::Value = serde_json::from_str(&body).expect("a hook");
+    assert_eq!(hook["authorization_header"], "Bearer replaced", "{hook}");
+
+    inst.fjo(["webhook", "edit", &id, "-R", &repo.slug(), "--secret-file", &secret])
+        .assert_code(2, "fjo webhook edit with a secret")
+        .assert_says("recreate");
+
+    inst.fjo(["webhook", "delete", &id, "-R", &repo.slug(), "--yes"])
+        .assert_ok("fjo webhook delete");
+}
+
+/// The events of a hook across edits. Forgejo takes `pull_request` for the whole family of
+/// events and reads each member back by a name of its own, so sending back what was read would
+/// widen the hook; and it answers success for a name it does not know.
+#[test]
+fn a_webhook_keeps_its_events_through_an_edit_and_an_unknown_one_is_reported() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["webhook create", "webhook edit"]);
+    let repo = TestRepo::create_initialized(inst, "hookevents");
+    let slug = repo.slug();
+    let made = inst.fjo([
+        "webhook",
+        "create",
+        "--url",
+        "http://example.invalid/hook",
+        "-e",
+        "pull_request_only",
+        "-R",
+        &slug,
+        "--json",
+        "id",
+    ]);
+    made.assert_ok("fjo webhook create -e pull_request_only");
+    let id = made.json()["id"].as_u64().expect("a hook has an id").to_string();
+    let events = || -> BTreeSet<String> {
+        let (code, body) = repo.api("GET", &format!("hooks/{id}"), None);
+        assert_eq!(code, 200, "{body}");
+        let hook: serde_json::Value = serde_json::from_str(&body).expect("a hook");
+        let events = hook["events"].as_array().cloned().unwrap_or_default();
+        events.iter().filter_map(|e| e.as_str().map(str::to_owned)).collect()
+    };
+    let set = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<BTreeSet<_>>();
+    assert_eq!(events(), set(&["pull_request"]));
+
+    let edit = |flags: &[&str]| {
+        let mut words = vec!["webhook", "edit", id.as_str(), "-R", slug.as_str()];
+        words.extend(flags);
+        inst.fjo(words)
+    };
+    edit(&["--add-event", "release"]).assert_ok("fjo webhook edit --add-event release");
+    assert_eq!(events(), set(&["pull_request", "release"]), "the edit widened the hook");
+    edit(&["--add-event", "issues"]).assert_ok("fjo webhook edit --add-event issues");
+    edit(&["--remove-event", "issues"]).assert_ok("fjo webhook edit --remove-event issues");
+    assert_eq!(events(), set(&["pull_request", "release"]), "a group is removed as it was added");
+
+    let unknown = edit(&["--add-event", "itest_unknown"]);
+    assert!(!unknown.ok(), "an event Forgejo ignored was reported as added: {}", unknown.stdout);
+    unknown.assert_says("itest_unknown");
+    assert_eq!(events(), set(&["pull_request", "release"]));
+
+    // Without its last event the hook has none, rather than the `push` an empty list means.
+    edit(&["--remove-event", "pull_request", "--remove-event", "release"])
+        .assert_ok("fjo webhook edit removing every event");
+    assert_eq!(events(), set(&[]));
 }
 
 // ---------------------------------------------------------------------------- deploy keys

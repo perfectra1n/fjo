@@ -24,6 +24,7 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | `--paginate` | `gh api` only | every list too | One way to say "all of it"; see 11 below |
 | `--web` in a pipe | opens a browser | prints the URL | A script has no browser; see 11 below |
 | accounts, teams, keys | none | `admin user`, `team`, `user gpg-key verify` | Edits merge, the owners team is guarded, passwords come from files; see 12 below |
+| webhook URLs | none | redacted for humans, `--reveal-url` shows them | A receiver's URL is often its credential; see 13 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
@@ -203,3 +204,11 @@ In `gh`, `--paginate` belongs to `gh api`, and a list is read in full by giving 
 - **`org member publicize|conceal`** default to your own membership, the only one Forgejo lets you change: not even an owner of the organization or a site administrator may publicize another member. A refusal says so. A site administrator can act as the member with `--sudo`.
 - **Keys are viewed by id or by name**: `user ssh-key view` takes an id or a title, `user gpg-key view` an id or the GPG key id, matched ignoring case with an exact match winning.
 - **`user gpg-key token` and `verify`** prove a GPG key is yours in one pipe: `fjo user gpg-key token | gpg -a --default-key KEY-ID --detach-sig | fjo user gpg-key verify KEY-ID -`.
+
+## 13. Packages: generic upload only; webhooks: redacted URLs and no secret on edit
+
+`gh` has neither a package registry nor webhook commands, so these follow Forgejo:
+
+- **Webhook delivery URLs are redacted in human output.** A receiver's URL is often its credential, so `webhook list`, `webhook view`, and the hook printed after `create` and `edit` show a URL on any other host than the instance as `scheme://host/<redacted>`, whatever the hook's type; a URL on the instance itself loses any `user:password@` and shows a query as `?…`. `fjo webhook view ID --reveal-url` shows the URL whole. `--json` is the API's document and keeps the URL as the server sent it.
+- **`fjo webhook edit` refuses a new signing secret.** Forgejo reads a hook's secret only when the hook is created, and ignores one in an edit without a word. `webhook edit --secret-file`, and `-f secret=…` on edit, are therefore usage errors that say to delete and recreate the hook. `webhook create --secret-file FILE` reads the secret from a file, and `--authorization-header-file FILE` the header, on `edit` too (`-` reads stdin, at most one `-` per command), so they stay out of your shell history.
+- **A webhook's events are checked after the write.** Forgejo answers success for an event it does not know, and for the few its API cannot change on an existing hook, so `fjo` compares the hook it gets back with what you asked for, and exits 1 naming each event that was left as it was. The hook itself is made or changed all the same. `issues` and `pull_request` stand for every event of their kind; `issues_only` and `pull_request_only` for the bare one.
