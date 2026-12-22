@@ -34,6 +34,7 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
+use forgejo_core::dry_run::shell_word;
 use forgejo_core::error::{Error, ErrorKind, Resource, Result};
 use forgejo_model::Package;
 
@@ -568,7 +569,8 @@ fn explain_missing(
         _ => name.to_owned(),
     };
     e.with_hint(format!(
-        "{owner} has no package {what}. Check the user or organization name, then run `fjo package list {owner}`."
+        "{owner} has no package {what}. Check the user or organization name, then run `fjo package list {}`.",
+        shell_word(owner)
     ))
 }
 
@@ -596,16 +598,6 @@ fn warn_unknown_type(rt: &Runtime, given: &PackageType) {
                 PackageType::KNOWN.join(", ")
             ),
         );
-    }
-}
-
-fn shell_word(s: &str) -> String {
-    if !s.is_empty()
-        && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '@'))
-    {
-        s.to_owned()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
     }
 }
 
@@ -827,5 +819,14 @@ mod tests {
         assert_eq!(shell_word("v1.0.0-rc.1+build"), "v1.0.0-rc.1+build");
         assert_eq!(shell_word("1.0 beta"), "'1.0 beta'");
         assert_eq!(shell_word(""), "''");
+        let gone = served_404(ErrorKind::ResourceNotFound {
+            kind: Resource::Package,
+            id: "x".to_owned(),
+            slug: None,
+            org: None,
+            server_message: None,
+        });
+        let e = explain_missing(gone, "a;b", "x", None, None);
+        assert!(rendered(&e).contains("`fjo package list 'a;b'`"), "{}", rendered(&e));
     }
 }

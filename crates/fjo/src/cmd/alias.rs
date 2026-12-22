@@ -208,7 +208,8 @@ fn check_expansion(name: &str, expansion: &str, existing: &BTreeMap<String, Stri
     if !known_command && !known_alias {
         return Err(support::usage(format!(
             "{head:?} is not a real fjo command or an existing alias, so {name:?} could never run; \
-             `fjo --help` lists the commands and `fjo raw search {head}` searches the API"
+             `fjo --help` lists the commands and `fjo raw search {}` searches the API",
+            forgejo_core::dry_run::shell_word(head)
         )));
     }
 

@@ -172,7 +172,8 @@ fn fields_for(cmd: &Cmd) -> Fields {
 /// The one honest answer to `fjo secret get`.
 fn cannot_read(name: &str) -> Error {
     usage(format!(
-        "secret {name} cannot be read back. Use `fjo secret list` to list names or `fjo secret set {name}` to replace it. Workflows access it as ${{{{ secrets.{name} }}}}. Use `fjo variable` for readable values."
+        "secret {name} cannot be read back. Use `fjo secret list` to list names or `fjo secret set {}` to replace it. Workflows access it as ${{{{ secrets.{name} }}}}. Use `fjo variable` for readable values.",
+        forgejo_core::dry_run::shell_word(name)
     ))
 }
 
@@ -446,6 +447,8 @@ mod tests {
         assert!(msg.contains("cannot be read back"), "{msg}");
         assert!(msg.contains("fjo secret list"), "{msg}");
         assert!(msg.contains("fjo variable"), "{msg}");
+        let typed = cannot_read("a;b").to_string();
+        assert!(typed.contains("`fjo secret set 'a;b'`"), "{typed}");
     }
 
     /// Bug this prevents: `list --user` refused as something Forgejo cannot do, which it can.

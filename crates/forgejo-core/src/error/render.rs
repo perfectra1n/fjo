@@ -1513,7 +1513,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("file", path.display().to_string())
             .fact("mode", format!("{mode:04o}"))
             .todo(Line::text("restrict the token file to your account:"))
-            .todo(Line::step(1, format!("chmod 600 {}", path.display())))
+            .todo(Line::step(1, format!(
+                "chmod 600 {}",
+                crate::dry_run::shell_word(&path.display().to_string())
+            )))
             .todo(Line::note("fjo will not read the file until its permissions are restricted.")),
 
         // The headline says what is wrong with the name; the remedy is specific to it, never
@@ -2361,7 +2364,9 @@ fn installer_command(tag: Option<&str>, dir: Option<&std::path::Path>, windows: 
             let _ = write!(vars, "$env:FJO_VERSION='{t}'; ");
         }
         if let Some(d) = dir {
-            let _ = write!(vars, "$env:FJO_INSTALL_DIR='{}'; ", d.display());
+            // PowerShell writes a quote inside single quotes twice.
+            let d = d.display().to_string().replace('\'', "''");
+            let _ = write!(vars, "$env:FJO_INSTALL_DIR='{d}'; ");
         }
         return format!("{vars}irm {INSTALL_PS1} | iex");
     }
@@ -3302,6 +3307,22 @@ mod tests {
         assert_eq!(installer_command(None, None, false), format!("curl -fsSL {INSTALL_SH} | sh"));
         let win = installer_command(Some("v0.3.4"), None, true);
         assert_eq!(win, format!("$env:FJO_VERSION='v0.3.4'; irm {INSTALL_PS1} | iex"));
+        let win =
+            installer_command(None, Some(std::path::Path::new(r"C:\Users\O'Brien\bin")), true);
+        assert_eq!(
+            win,
+            format!(r"$env:FJO_INSTALL_DIR='C:\Users\O''Brien\bin'; irm {INSTALL_PS1} | iex")
+        );
+    }
+
+    /// Bug this prevents: `chmod 600` advice that, pasted, changes the mode of other files,
+    /// because the configuration directory has a space in its name.
+    #[test]
+    fn the_chmod_advice_is_one_word_for_the_path() {
+        let path = PathBuf::from("/home/u/my dir's/hosts.toml");
+        let e = ErrorKind::CredFilePermissions { path, mode: 0o644 };
+        let text = snap(e, RequestCtx::default());
+        assert!(text.contains(r"chmod 600 '/home/u/my dir'\''s/hosts.toml'"), "{text}");
     }
 
     #[test]

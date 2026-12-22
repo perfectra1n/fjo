@@ -28,6 +28,7 @@ pub(crate) mod subject;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
+use forgejo_core::dry_run::shell_word;
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_model::{QuotaGroup, QuotaInfo, QuotaRuleInfo};
 
@@ -483,16 +484,7 @@ async fn rules(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &RulesCmd) ->
                 subjects: Some(a.subject.clone()),
             };
             let rule = api.admin().create_quota_rule(&body).await.map_err(explain)?;
-            porcelain::note(
-                rt.term(),
-                &format!(
-                    "Created rule {} ({} on {}). Apply it with `fjo quota groups add-rule <group> {}`.",
-                    rule.name,
-                    bytes::human(rule.limit),
-                    rule.subjects.join(", "),
-                    rule.name
-                ),
-            );
+            porcelain::note(rt.term(), &created_rule(&rule));
             report_rule(rt, globals, &rule)
         }
         RulesCmd::Edit(a) => {
@@ -659,13 +651,7 @@ async fn groups(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &GroupsCmd) 
                 rules: Some(Vec::new()),
             };
             let group = api.admin().create_quota_group(&body).await.map_err(explain)?;
-            porcelain::note(
-                rt.term(),
-                &format!(
-                    "Created group {}. Add a rule with `fjo quota groups add-rule {} <rule>`.",
-                    group.name, group.name
-                ),
-            );
+            porcelain::note(rt.term(), &created_group(&group));
             match Machine::compile(globals, GROUP_FIELDS)? {
                 Some(m) => m.write(globals, rt.term(), porcelain::json_of(&group)?),
                 None => Ok(()),
@@ -831,6 +817,24 @@ fn summary(info: &QuotaInfo) -> serde_json::Value {
     })
 }
 
+fn created_rule(rule: &forgejo_model::QuotaRuleInfo) -> String {
+    format!(
+        "Created rule {} ({} on {}). Apply it with `fjo quota groups add-rule <group> {}`.",
+        rule.name,
+        bytes::human(rule.limit),
+        rule.subjects.join(", "),
+        shell_word(&rule.name)
+    )
+}
+
+fn created_group(group: &forgejo_model::QuotaGroup) -> String {
+    format!(
+        "Created group {}. Add a rule with `fjo quota groups add-rule {} <rule>`.",
+        group.name,
+        shell_word(&group.name)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -856,6 +860,15 @@ mod tests {
                   "packages":{"all":209715200}}
       }}
     }"#;
+
+    /// Bug this prevents: a next step that names another group, or two, as printed.
+    #[test]
+    fn the_next_step_after_creating_is_one_word_for_the_name() {
+        let rule = serde_json::from_str(r#"{"name":"no lfs","limit":0,"subjects":[]}"#).unwrap();
+        assert!(created_rule(&rule).contains("add-rule <group> 'no lfs'`"));
+        let group = serde_json::from_str(r#"{"name":"free tier","rules":[]}"#).unwrap();
+        assert!(created_group(&group).contains("add-rule 'free tier' <rule>`"));
+    }
 
     fn quota() -> QuotaInfo {
         serde_json::from_str(QUOTA).expect("the fixture is valid QuotaInfo JSON")

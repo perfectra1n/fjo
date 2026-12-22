@@ -347,6 +347,7 @@ fn code(rt: &Runtime, args: &CodeArgs) -> Result<()> {
 
 /// Why `search code` cannot search.
 fn no_code_api(query: &str) -> Error {
+    let query = forgejo_core::dry_run::shell_word(query);
     usage(format!(
         "Forgejo code search is only available in the web interface. Open it with:\n  fjo search code {query} --web\nor search repository names and descriptions:\n  fjo search repos {query}"
     ))
@@ -459,7 +460,9 @@ mod tests {
         let msg = e.to_string();
         assert!(msg.contains("code search is only available in the web interface"), "{msg}");
         assert!(msg.contains("--web"), "{msg}");
-        assert!(msg.contains("fjo search repos"), "{msg}");
+        assert!(msg.contains("fjo search repos anvil"), "{msg}");
+        let typed = no_code_api("a && b").to_string();
+        assert!(typed.contains("fjo search code 'a && b' --web"), "{typed}");
     }
 
     #[test]

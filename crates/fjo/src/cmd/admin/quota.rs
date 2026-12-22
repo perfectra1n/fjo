@@ -28,6 +28,7 @@ use forgejo_client::Api;
 use forgejo_client::forgejo_model::{
     CreateQuotaGroupOptions, CreateQuotaRuleOptions, QuotaGroup, QuotaRuleInfo,
 };
+use forgejo_core::dry_run::shell_word;
 use forgejo_core::error::Result;
 use forgejo_core::http::{Request, encode};
 use serde_json::{Map, Value};
@@ -313,14 +314,7 @@ async fn group(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Group
             };
             let created = api.admin().create_quota_group(&body).await?;
             if created.rules.is_empty() {
-                support::note(
-                    emit.term(),
-                    &format!(
-                        "note: {} has no rules, so it limits nothing yet — attach one with \
-                         `fjo admin quota group add-rule {} <RULE>`",
-                        created.name, created.name
-                    ),
-                );
+                support::note(emit.term(), &no_rules_yet(&created.name));
             }
             emit.done(&format!("created quota group {}", created.name));
             emit.one(&created, |t| group_detail(t, &created))
@@ -402,6 +396,14 @@ fn group_detail(table: &mut Table, g: &QuotaGroup) {
     }
 }
 
+fn no_rules_yet(group: &str) -> String {
+    format!(
+        "note: {group} has no rules, so it limits nothing yet — attach one with \
+         `fjo admin quota group add-rule {} <RULE>`",
+        shell_word(group)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,6 +412,11 @@ mod tests {
     use forgejo_core::http::FakeTransport;
     use forgejo_core::http::transport::Canned;
     use std::sync::Arc;
+
+    #[test]
+    fn the_next_step_after_creating_is_one_word_for_the_name() {
+        assert!(no_rules_yet("free tier").contains("add-rule 'free tier' <RULE>`"));
+    }
 
     fn emit_to<'a>(buf: &'a mut Vec<u8>, globals: &GlobalOpts) -> Emit<'a> {
         Emit::new(globals, None, &crate::output::Term::piped(), buf).unwrap()

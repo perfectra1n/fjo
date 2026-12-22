@@ -194,7 +194,8 @@ fn fast_forward(
         return Err(usage(format!(
             "{branch} cannot be fast-forwarded to {target}: it has commits {target} does not.\n\
              pass -f to reset {branch} to {target} and lose them, or rebase them yourself with \
-             `git rebase {target}`"
+             `git rebase {}`",
+            forgejo_core::dry_run::shell_word(&target)
         )));
     }
     // Refusing to throw away *uncommitted* work even under `-f`: the flag is about the branch's
@@ -233,6 +234,17 @@ mod tests {
         assert!(message.contains("diverged"), "{message}");
         assert!(message.contains("4 commit(s) behind"), "{message}");
         assert!(message.contains("fjo repo sync"), "{message}");
+    }
+
+    /// Bug this prevents: advice that, pasted, runs what a branch is called.
+    #[test]
+    fn the_rebase_a_divergence_suggests_is_one_word_for_the_branch() {
+        use crate::cmd::support::testing;
+        let git = || testing::checkout().with_branch("a&b").with_diverged_branch();
+        let fake = std::sync::Arc::new(testing::transport());
+        let e = testing::run_argv(&["repo", "sync", "-b", "a&b"], fake, git)
+            .expect_err("it has diverged");
+        assert!(e.to_string().contains("`git rebase 'origin/a&b'`"), "{e}");
     }
 
     #[test]

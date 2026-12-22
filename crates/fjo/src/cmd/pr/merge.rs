@@ -217,6 +217,11 @@ fn delete_head_command(pr: &PullRequest, host: &str) -> Option<String> {
     Some(forgejo_core::error::render::command(&words, Some(host), None))
 }
 
+/// The command that deletes the local branch `branch`, which git lets hold `;`, `&` and `$`.
+fn delete_by_hand(branch: &str) -> String {
+    format!("git branch -D {}", forgejo_core::dry_run::shell_word(branch))
+}
+
 /// Hex digits in a full SHA-1 id; anything shorter is an abbreviation.
 const FULL_SHA1: usize = 40;
 
@@ -440,15 +445,16 @@ fn prune_local(git: &dyn GitCtx, term: &Term, found: &common::Found, remote: Opt
     if !head_commit_available(git, pr, remote) {
         support::warn(&format!(
             "warning: kept local branch {branch}: could not fetch the pull request's head commit \
-             to check it against; delete it with `git branch -D {branch}` if nothing on it is \
-             unpushed"
+             to check it against; delete it with `{}` if nothing on it is unpushed",
+            delete_by_hand(branch)
         ));
         return;
     }
     if !git.is_ancestor(&local, &head.sha).unwrap_or(false) {
         support::warn(&format!(
             "warning: kept local branch {branch}: it has commits that are not in the merged pull \
-             request; delete it with `git branch -D {branch}` once they are safe"
+             request; delete it with `{}` once they are safe",
+            delete_by_hand(branch)
         ));
         return;
     }
@@ -510,6 +516,13 @@ mod tests {
         <Harness as clap::Parser>::try_parse_from(words)
             .unwrap_or_else(|e| panic!("{words:?}: {e}"))
             .args
+    }
+
+    /// Bug this prevents: advice that, pasted, runs what somebody called a branch.
+    #[test]
+    fn the_advised_branch_deletion_is_one_word_for_the_branch() {
+        assert_eq!(delete_by_hand("fix/7"), "git branch -D fix/7");
+        assert_eq!(delete_by_hand("x;reboot"), "git branch -D 'x;reboot'");
     }
 
     /// Bug this prevents: `--squash` being accepted and ignored, so a repository's history gains a
