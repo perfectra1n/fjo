@@ -610,8 +610,8 @@ fn plain(cli: GitCli) -> GitCli {
 }
 
 #[cfg(test)]
-fn plain(_: GitCli) -> testing::TestGit {
-    testing::TestGit::new()
+fn plain(cli: GitCli) -> testing::TestGit {
+    testing::TestGit::new(&cli)
 }
 
 /// A git context as commands get it: behind [`DryRunGit`] during a dry run, so every write it
@@ -1274,6 +1274,7 @@ fn withholding(client: WebClient) -> WebClient {
 pub mod testing {
     use std::cell::{Cell, RefCell};
     use std::path::Path;
+    use std::rc::Rc;
     use std::sync::Arc;
 
     use forgejo_core::config::{Config, Hosts};
@@ -1300,6 +1301,17 @@ pub mod testing {
         static PROBE_404: Cell<bool> = const { Cell::new(false) };
         static TERM: RefCell<Option<Term>> = const { RefCell::new(None) };
         static SETTINGS: RefCell<Vec<(&'static str, String)>> = const { RefCell::new(Vec::new()) };
+        static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
+    }
+
+    /// Told of each git command as it is about to run, with the directory it runs in. What it
+    /// answers is the outcome instead: a command that fails.
+    pub type Watch = Rc<dyn Fn(Option<&Path>, &[String]) -> Option<GitOutput>>;
+
+    /// Have `watch` see every git command on this thread until it is replaced. [`clear`] leaves
+    /// it, so it can follow several command lines.
+    pub fn watch_git(watch: Option<Watch>) {
+        WATCH.with(|w| *w.borrow_mut() = watch);
     }
 
     /// Ask for the repository after a 404 under it, as a real client does, until [`clear`]. Off
@@ -1367,22 +1379,39 @@ pub mod testing {
     }
 
     /// The only git a unit test can run: the installed seam's, or none. See [`plain`].
-    pub struct TestGit(Option<FakeGit>);
+    pub struct TestGit {
+        fake: Option<FakeGit>,
+        dir: Option<PathBuf>,
+    }
 
     impl TestGit {
-        pub(super) fn new() -> Self {
-            Self(installed().map(|seam| (seam.git)()))
+        pub(super) fn new(cli: &GitCli) -> Self {
+            Self {
+                fake: installed().map(|seam| (seam.git)()),
+                dir: cli.dir().map(Path::to_path_buf),
+            }
         }
 
         #[track_caller]
         fn fake(&self) -> &FakeGit {
-            self.0.as_ref().expect("a unit test ran git with no fake installed")
+            self.fake.as_ref().expect("a unit test ran git with no fake installed")
         }
+    }
+
+    /// `git <argv>` in `dir`, on the checkout `git`: a command as pasted after a run.
+    pub fn run_git(dir: Option<&Path>, git: fn() -> FakeGit, argv: &[&str]) -> Result<()> {
+        let git = TestGit { fake: Some(git()), dir: dir.map(Path::to_path_buf) };
+        git.run(argv).map(|_| ())
     }
 
     impl GitCtx for TestGit {
         fn exec(&self, argv: &[OsString], io: GitIo) -> Result<GitOutput> {
-            self.fake().exec(argv, io)
+            let words: Vec<String> = argv.iter().map(|w| w.to_string_lossy().into()).collect();
+            let watch = WATCH.with(|w| w.borrow().clone());
+            match watch.and_then(|watch| watch(self.dir.as_deref(), &words)) {
+                Some(answer) => Ok(answer),
+                None => self.fake().exec(argv, io),
+            }
         }
         fn git_dir(&self) -> Result<Option<PathBuf>> {
             self.fake().git_dir()
@@ -1397,7 +1426,7 @@ pub mod testing {
             self.fake().config_get_regexp(pattern)
         }
         fn config_set_local(&self, key: &str, value: &str) -> Result<()> {
-            self.fake().config_set_local(key, value)
+            self.run(&["config", "--local", key, value]).map(|_| ())
         }
         fn config_unset_local(&self, key: &str) -> Result<()> {
             self.fake().config_unset_local(key)

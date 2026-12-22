@@ -853,7 +853,7 @@ struct Route {
 /// branch on `?page=`.
 pub struct FakeTransport {
     routes: Vec<Route>,
-    fallback: Option<Canned>,
+    fallback: Option<Handler>,
     calls: Mutex<Vec<RecordedCall>>,
 }
 
@@ -906,8 +906,17 @@ impl FakeTransport {
 
     /// Answer anything unmatched. Without this, an unmatched request is a loud error naming the
     /// registered routes.
-    pub fn fallback(mut self, canned: Canned) -> Self {
-        self.fallback = Some(canned);
+    pub fn fallback(self, canned: Canned) -> Self {
+        self.fallback_fn(move |_| canned.clone())
+    }
+
+    /// Answer anything unmatched from a closure that sees the whole request: a server that keeps
+    /// what it is sent, where paths made up as it goes (`…/labels/7`) cannot be listed first.
+    pub fn fallback_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&RecordedCall) -> Canned + Send + Sync + 'static,
+    {
+        self.fallback = Some(Box::new(f));
         self
     }
 
@@ -963,7 +972,7 @@ impl Transport for FakeTransport {
             .iter()
             .find(|r| r.method == req.method && r.path == path)
             .map(|r| (r.handler)(&call))
-            .or_else(|| self.fallback.clone());
+            .or_else(|| self.fallback.as_ref().map(|f| f(&call)));
 
         Box::pin(async move {
             let Some(reply) = reply else {
