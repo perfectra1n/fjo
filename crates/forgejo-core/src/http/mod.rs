@@ -826,10 +826,11 @@ impl Client {
         self.but(Credentials::default(), None, self.inner.retry)
     }
 
-    /// The same client, sending each request once: for a failure that only the caller can tell
-    /// from an answer.
-    pub fn without_retries(&self) -> Client {
-        self.but(self.inner.creds.clone(), self.inner.token_source.clone(), RetryPolicy::none())
+    /// The same client, repeating every request as it would a `POST`, only after a `429`: for a
+    /// failure that only the caller can tell from an answer.
+    pub fn repeating_only_refused(&self) -> Client {
+        let retry = RetryPolicy { only_refused: true, ..self.inner.retry };
+        self.but(self.inner.creds.clone(), self.inner.token_source.clone(), retry)
     }
 
     /// Whether a request that fails may be sent again.
@@ -1038,12 +1039,13 @@ impl Client {
             let http = self.prepare(req, url, started)?;
             let replayable = http.body.is_replayable();
             let method = http.method.clone();
+            let policy = self.inner.retry.for_route(&method, &req.path);
 
             match self.inner.transport.execute(http).await {
                 Ok(mut resp) => {
                     let status = resp.status.as_u16();
                     let after = resp.header("retry-after").and_then(retry::retry_after);
-                    let decision = self.inner.retry.on_status(
+                    let decision = policy.on_status(
                         &method,
                         status,
                         after,
@@ -1074,7 +1076,7 @@ impl Client {
                     }
                 }
                 Err(e) => {
-                    let decision = self.inner.retry.on_transport(
+                    let decision = policy.on_transport(
                         &method,
                         e.kind(),
                         attempt,

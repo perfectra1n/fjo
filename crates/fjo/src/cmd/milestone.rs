@@ -464,20 +464,20 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
         )
     })?;
     plan.run(async |existing| {
-        delete_once(&cx.api, cx.repo()?, &existing).await?;
+        delete_one(&cx.api, cx.repo()?, &existing).await?;
         cx.emit.one_text(&existing, |_| format!("Deleted milestone {:?}\n", existing.title))
     })
     .await
 }
 
-/// Delete `milestone`, with a request that is never repeated. Forgejo takes the number in its path
-/// for an id and, when no milestone has that, for a title. Sent again after it was carried out and
-/// the answer lost, it would delete the milestone that is titled with that number.
-async fn delete_once(api: &Api, slug: &RepoSlug, milestone: &Milestone) -> Result<()> {
+/// Delete `milestone`, and look whether it is gone when the answer is lost: the request is not sent
+/// again then, since that could delete another ([`RetryPolicy::for_route`]).
+///
+/// [`RetryPolicy::for_route`]: forgejo_core::http::retry::RetryPolicy::for_route
+async fn delete_one(api: &Api, slug: &RepoSlug, milestone: &Milestone) -> Result<()> {
     let id = milestone.id;
     let command = |words: &str| support::command(words).with_repo(slug);
-    let once = Api::new(api.client().without_retries());
-    match once.issue().delete_milestone(&slug.owner, &slug.name, id.get()).await {
+    match api.issue().delete_milestone(&slug.owner, &slug.name, id.get()).await {
         Err(e) if e.may_have_arrived() => match support::resolve::milestones(api, slug).await {
             Ok(all) if all.iter().all(|m| m.id != id) => Ok(()),
             Ok(_) => Err(e.with_hint(format!(
@@ -990,6 +990,7 @@ mod output_contract {
 #[cfg(test)]
 mod writes {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use forgejo_client::Api;
@@ -1246,14 +1247,23 @@ mod writes {
         let at = format!("{STONES}/7");
         let both = r#"[{"id":7,"title":"Beta"},{"id":8,"title":"7"}]"#;
         let down = || Canned::json(502, r#"{"message":"down"}"#);
+        let slow = || Canned::json(429, "{}").with_header("retry-after", "0");
         for (answer, after, says) in [
             (t::empty(), Canned::json(403, "{}"), None),
             (Canned::lost(), t::one_page(r#"[{"id":8,"title":"7"}]"#), None),
+            (slow(), t::one_page(both), None),
             (down(), t::one_page(both), Some("is still there; `fjo milestone delete Beta ")),
             (Canned::lost(), Canned::json(403, "{}"), Some("may have been deleted all the same")),
         ] {
             let fake = t::on(t::transport(), "GET", STONES, after);
-            let fake = Arc::new(t::on(fake, "DELETE", &at, answer));
+            let slow = answer.status == 429;
+            let sent = AtomicUsize::new(0);
+            let fake = Arc::new(t::on_fn(fake, "DELETE", &at, move |_| {
+                match slow && sent.fetch_add(1, Ordering::Relaxed) > 0 {
+                    true => t::empty(),
+                    false => answer.clone(),
+                }
+            }));
             let client = Client::builder(t::BASE, Auth::token("t"))
                 .transport(fake.clone())
                 .retry(RetryPolicy { base: Duration::from_millis(1), ..RetryPolicy::default() })
@@ -1262,8 +1272,8 @@ mod writes {
                 .expect("test client");
             let beta = serde_json::from_str(r#"{"id":7,"title":"Beta"}"#).expect("a milestone");
             let slug = RepoSlug::new("o", "r");
-            let ended = super::delete_once(&Api::new(client), &slug, &beta).await;
-            assert_eq!(t::calls(&fake, "DELETE", &at).len(), 1);
+            let ended = super::delete_one(&Api::new(client), &slug, &beta).await;
+            assert_eq!(t::calls(&fake, "DELETE", &at).len(), if slow { 2 } else { 1 });
             let Some(says) = says else {
                 ended.expect("deleted");
                 continue;
