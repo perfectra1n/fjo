@@ -47,6 +47,12 @@ impl Input {
     pub(crate) fn kind_or_default(&self) -> &str {
         if self.kind.is_empty() { "string" } else { &self.kind }
     }
+
+    /// The only values it takes, or none when it takes any: `options` mean something to Forgejo
+    /// for the type `choice` alone.
+    pub(crate) fn choices(&self) -> &[String] {
+        if self.kind == "choice" { &self.options } else { &[] }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -101,6 +107,7 @@ pub(crate) fn parse(source: &str) -> Parsed {
     let mut on_at: Option<usize> = None;
     let mut jobs_at: Option<usize> = None;
     let mut dispatch_at: Option<usize> = None;
+    let mut dispatch_child_at: Option<usize> = None;
     let mut inputs_at: Option<usize> = None;
     let mut input_at: Option<usize> = None;
     let mut options_at: Option<usize> = None;
@@ -113,9 +120,14 @@ pub(crate) fn parse(source: &str) -> Parsed {
             continue;
         }
         // Close every block this line has dedented out of. A single line can close several.
-        for block in
-            [&mut on_child_at, &mut input_at, &mut inputs_at, &mut dispatch_at, &mut jobs_at]
-        {
+        for block in [
+            &mut on_child_at,
+            &mut input_at,
+            &mut inputs_at,
+            &mut dispatch_child_at,
+            &mut dispatch_at,
+            &mut jobs_at,
+        ] {
             if block.is_some_and(|at| line.indent <= at) {
                 *block = None;
             }
@@ -149,7 +161,8 @@ pub(crate) fn parse(source: &str) -> Parsed {
 
         // `runs-on:` is read wherever it appears: a matrix or a reusable-workflow shape can nest
         // it deeper than a plain job, and every occurrence is a label a runner must carry.
-        if line.key == Some("runs-on") {
+        // Below `on:` it is the name of an input.
+        if line.key == Some("runs-on") && on_at.is_none() {
             push_labels(&mut out.runs_on, inline_list(line.value));
             // `runs-on:` with nothing after it opens a block sequence whose items follow.
             runs_on_at = line.value.is_empty().then_some(line.indent);
@@ -179,8 +192,11 @@ pub(crate) fn parse(source: &str) -> Parsed {
         }
 
         // ------------------------------------------------------- the dispatch inputs subtree
+        //
+        // Only the first level below `workflow_dispatch:` holds its `inputs:`; one may have that name.
         if let (Some(d_at), Some(key)) = (dispatch_at, line.key)
             && line.indent > d_at
+            && line.indent == *dispatch_child_at.get_or_insert(line.indent)
             && key == "inputs"
         {
             inputs_at = Some(line.indent);
@@ -224,12 +240,12 @@ fn on_is_plain(source: &str) -> bool {
     let mut inside = false;
     // The indentation of the events, and of `workflow_dispatch` while inside it.
     let mut events: Option<usize> = None;
-    let mut dispatch: Option<usize> = None;
+    let mut dispatch: Option<Dispatch> = None;
     // The key whose value the lines below, indented deeper than this, go on with.
     let mut going_on: Option<(usize, &str)> = None;
     for (n, raw) in source.lines().enumerate() {
         let Some(line) = split_line(raw) else { continue };
-        let marker = raw.trim_end();
+        let marker = end_trimmed(raw);
         if n > 0 && (marker == "..." || marker == "---" && seen) {
             return false;
         }
@@ -257,19 +273,19 @@ fn on_is_plain(source: &str) -> bool {
         if raw.trim_start_matches(' ').starts_with('\t') {
             return false;
         }
-        if dispatch.is_some_and(|at| line.indent <= at) {
+        if dispatch.as_ref().is_some_and(|d| line.indent <= d.at) {
             dispatch = None;
         }
         let event = *events.get_or_insert(line.indent) == line.indent;
         if !(event || dispatch.is_some()) {
             continue;
         }
-        if !plain_line(&line, raw) {
+        if !plain_line(&line, raw) || dispatch.as_mut().is_some_and(|d| !d.holds(&line)) {
             return false;
         }
         if let (Some(key), None) = (line.key, line.item) {
             if event && key == "workflow_dispatch" {
-                dispatch = Some(line.indent);
+                dispatch = Some(Dispatch { at: line.indent, ..Dispatch::default() });
             }
             if !line.value.is_empty() {
                 going_on = Some((line.indent, key));
@@ -277,6 +293,48 @@ fn on_is_plain(source: &str) -> bool {
         }
     }
     seen
+}
+
+/// Where a line stands below `workflow_dispatch`: its keys, below `inputs` the names, below a name
+/// its fields, and below `options` a list. The depths are those of the first line of each.
+#[derive(Debug, Default)]
+struct Dispatch {
+    /// The indentation of `workflow_dispatch` itself.
+    at: usize,
+    key: Option<usize>,
+    in_inputs: bool,
+    name: Option<usize>,
+    field: Option<usize>,
+    in_options: bool,
+    item: Option<usize>,
+}
+
+impl Dispatch {
+    /// Whether `line` is in a place this scanner reads. What is below any other key is not: whether
+    /// Forgejo reads it, or what it makes of the file then, is not known here.
+    fn holds(&mut self, line: &Line<'_>) -> bool {
+        if line.item.is_some() {
+            return self.in_options
+                && self.field.is_some_and(|at| line.indent >= at)
+                && line.indent == *self.item.get_or_insert(line.indent);
+        }
+        let empty = matches!(line.value, "" | "{}");
+        if line.indent <= *self.key.get_or_insert(line.indent) {
+            self.in_inputs = line.key == Some("inputs");
+            (self.name, self.field, self.in_options) = (None, None, false);
+            return self.key == Some(line.indent) && (empty || !self.in_inputs);
+        }
+        if !self.in_inputs {
+            return false;
+        }
+        if line.indent <= *self.name.get_or_insert(line.indent) {
+            (self.field, self.in_options) = (None, false);
+            return self.name == Some(line.indent) && empty;
+        }
+        self.in_options = line.key == Some("options") && line.value.is_empty();
+        self.item = None;
+        line.indent == *self.field.get_or_insert(line.indent)
+    }
 }
 
 /// Fields of an input whose text decides nothing.
@@ -287,7 +345,7 @@ fn free_text(key: &str) -> bool {
 /// Whether [`parse`] reads this line, of an event or of what is under `workflow_dispatch`, as YAML
 /// does.
 fn plain_line(line: &Line<'_>, raw: &str) -> bool {
-    let content = strip_comment(raw.trim_start());
+    let content = strip_comment(raw.trim_start_matches(BLANK));
     if let Some(item) = line.item {
         // `- a: b` is a map, where a name or an option was expected; `- a:b` is one word.
         return !item.contains(": ") && !item.ends_with(':') && plain(item);
@@ -308,12 +366,13 @@ fn plain_line(line: &Line<'_>, raw: &str) -> bool {
 fn plain(value: &str) -> bool {
     let word = |v: &str| {
         !v.starts_with(['{', '[', ']', '}', '&', '*', '!', '|', '>', '%', '@', '`', '?', ','])
+            && !(v == "-" || v.starts_with("- "))
             && readable(v).is_some()
     };
-    let v = value.trim();
+    let v = trimmed(value);
     match v.strip_prefix('[') {
         Some(rest) => {
-            rest.strip_suffix(']').is_some_and(|all| all.split(',').all(|p| word(p.trim())))
+            rest.strip_suffix(']').is_some_and(|all| all.split(',').all(|p| word(trimmed(p))))
         }
         None => v.is_empty() || v == "{}" || word(v),
     }
@@ -336,13 +395,13 @@ fn indent_step(lines: &[Line<'_>], at: usize) -> usize {
 /// Split one line into indent plus key/value or sequence item, or `None` when it is blank or a
 /// comment.
 fn split_line(raw: &str) -> Option<Line<'_>> {
-    let indent = raw.len() - raw.trim_start().len();
-    let content = strip_comment(raw.trim_start());
+    let indent = raw.len() - raw.trim_start_matches(BLANK).len();
+    let content = strip_comment(raw.trim_start_matches(BLANK));
     if content.is_empty() {
         return None;
     }
     if let Some(item) = content.strip_prefix("- ").or_else(|| content.strip_prefix('-')) {
-        let item = item.trim();
+        let item = trimmed(item);
         // `- key: value` is both an item and a mapping; the key half is what callers want.
         if let Some((k, v)) = split_key(item) {
             return Some(Line { indent, key: Some(k), value: v, item: Some(item) });
@@ -360,31 +419,63 @@ fn split_line(raw: &str) -> Option<Line<'_>> {
 /// such workflow as having no triggers.
 fn split_key(content: &str) -> Option<(&str, &str)> {
     let (key, value) = content.split_once(':')?;
-    let key = key.trim().trim_matches('"').trim_matches('\'');
+    let key = trimmed(key).trim_matches('"').trim_matches('\'');
     if key.is_empty() || key.contains(' ') && !key.contains('-') {
         // `foo bar: x` is not a key we understand; treat the line as opaque rather than
         // inventing a key with a space in it.
         return None;
     }
-    Some((key, value.trim()))
+    Some((key, trimmed(value)))
 }
 
+/// `s` without the comment at its end. A quote opens a string only where a value or a key starts:
+/// in `it's` and `5" wide` it is a letter.
 fn strip_comment(s: &str) -> &str {
     let bytes = s.as_bytes();
+    let blank = |i: usize| bytes.get(i).is_none_or(|b| matches!(b, b' ' | b'\t'));
     let mut quote: Option<u8> = None;
-    for (i, b) in bytes.iter().enumerate() {
-        match (quote, b) {
-            (None, b'"') | (None, b'\'') => quote = Some(*b),
-            (Some(q), b) if *b == q => quote = None,
+    let mut starts = true;
+    // How many `[` and `{` are open, in which a `,` ends a value.
+    let mut flow = 0usize;
+    let mut i = 0;
+    while let Some(b) = bytes.get(i) {
+        match (quote, *b) {
+            // `\"` and `''` are a quote within the string.
+            (Some(b'"'), b'\\') => i += 1,
+            (Some(b'\''), b'\'') if bytes.get(i + 1) == Some(&b'\'') => i += 1,
+            (Some(q), b) if q == b => quote = None,
+            (Some(_), _) | (None, b' ' | b'\t') => {}
             // A `#` only starts a comment at the start of the line or after whitespace, which is
             // what keeps `url: http://x/#frag` intact.
-            (None, b'#') if i == 0 || bytes[i - 1].is_ascii_whitespace() => {
-                return s[..i].trim_end();
+            (None, b'#') if i == 0 || blank(i - 1) => return end_trimmed(&s[..i]),
+            (None, b @ (b'"' | b'\'')) if starts => {
+                quote = Some(b);
+                starts = false;
             }
-            _ => {}
+            (None, b'[' | b'{') if starts => flow += 1,
+            (None, b']' | b'}') => {
+                flow = flow.saturating_sub(1);
+                starts = false;
+            }
+            (None, b',') => starts = flow > 0,
+            (None, b':') => starts = blank(i + 1),
+            (None, b'-') => starts = starts && blank(i + 1),
+            (None, _) => starts = false,
         }
+        i += 1;
     }
-    s.trim_end()
+    end_trimmed(s)
+}
+
+/// What YAML calls white space, which a no-break space is not.
+const BLANK: [char; 2] = [' ', '\t'];
+
+fn trimmed(s: &str) -> &str {
+    s.trim_matches(BLANK)
+}
+
+fn end_trimmed(s: &str) -> &str {
+    s.trim_end_matches(BLANK)
 }
 
 /// Where the text of a value written on its key's line goes on (`name: CI`, `description: |`,
@@ -470,7 +561,7 @@ fn read_field<'a>(
 
 /// Whether `value` opens a block scalar (`|`, `>-`, `|2`, …), whose text is on the lines below.
 fn opens_block(value: &str) -> bool {
-    let v = value.trim();
+    let v = trimmed(value);
     (v.starts_with('|') || v.starts_with('>'))
         && v[1..].chars().all(|c| matches!(c, '-' | '+' | '0'..='9'))
 }
@@ -478,7 +569,7 @@ fn opens_block(value: &str) -> bool {
 /// A scalar this line scanner reads faithfully, its quotes removed; `None` for a block scalar,
 /// a quoted one holding escapes, or a quoted one that goes on past its line.
 fn readable(value: &str) -> Option<&str> {
-    let v = value.trim();
+    let v = trimmed(value);
     let block = opens_block(v);
     let unclosed =
         (v.starts_with('"') || v.starts_with('\'')) && (v.len() < 2 || !v.ends_with(&v[..1]));
@@ -489,7 +580,7 @@ fn readable(value: &str) -> Option<&str> {
 
 /// A scalar with its quotes removed.
 fn scalar(value: &str) -> &str {
-    let v = value.trim();
+    let v = trimmed(value);
     if v.len() >= 2
         && (v.starts_with('"') && v.ends_with('"') || v.starts_with('\'') && v.ends_with('\''))
     {
@@ -500,7 +591,7 @@ fn scalar(value: &str) -> &str {
 
 /// A value that may be a scalar, or an inline flow sequence `[a, b]`.
 fn inline_list(value: &str) -> Vec<String> {
-    let v = value.trim();
+    let v = trimmed(value);
     if v.is_empty() {
         return Vec::new();
     }
@@ -649,6 +740,7 @@ jobs:
             inputs("      env:\n        <<: *env\n"),
             inputs("      env:\n        options: *envs\n"),
             inputs("      env:\n        options:\n          - *prod\n"),
+            inputs("      env:\n        options:\n          - - prod\n"),
             inputs("      env:\n        options: [\"a,b\", c]\n"),
             inputs("      env:\n        options: [a,\n          b]\n"),
             inputs("      env:\n        required: yes\n"),
@@ -670,6 +762,68 @@ jobs:
         ] {
             assert!(parse(&plain).on_understood, "{plain}");
         }
+    }
+
+    /// Files with what Forgejo's own reader makes of the inputs of each (its Go types, read with the
+    /// YAML library it uses): `=== name | whether fjo understands it | inputs`.
+    const CASES: &str = include_str!("testdata/dispatch_inputs.txt");
+
+    /// Bug this prevents: a dispatch refused for what the file does not say. What is understood is
+    /// what Forgejo reads, and a file is not left to the server that could be checked here.
+    #[test]
+    fn what_is_understood_is_what_forgejo_reads() {
+        let mut cases: Vec<(String, String)> = CASES
+            .split("=== ")
+            .skip(1)
+            .map(|case| case.split_once('\n').map(|(a, b)| (a.into(), b.into())).unwrap())
+            .collect();
+        // The line endings of Windows, and the mark some editors put first.
+        let (head, file) = cases[0].clone();
+        cases.push((format!("crlf-{head}"), file.replace('\n', "\r\n")));
+        assert!(cases.len() > 90, "{}", cases.len());
+        let mut wrong = Vec::new();
+        for (head, file) in &cases {
+            let mut head = head.splitn(3, " | ");
+            let mut next = || head.next().unwrap_or_else(|| panic!("{file}"));
+            let (name, understood, truth) = (next(), next() == "yes", next());
+            let parsed = parse(&format!("{file}jobs:\n  a:\n    runs-on: docker\n"));
+            if parsed.on_understood != understood {
+                wrong.push(format!("{name}: understood {}", parsed.on_understood));
+            }
+            if !parsed.on_understood {
+                continue;
+            }
+            assert_eq!(parsed.runs_on, ["docker"], "{name}");
+            let read = parsed.dispatch.map(|mut inputs| {
+                inputs.sort_by(|a, b| a.name.cmp(&b.name));
+                inputs
+            });
+            let shown = |default: &dyn Fn(&Input) -> bool| match &read {
+                None => "none".to_owned(),
+                Some(inputs) => {
+                    let each = inputs.iter().map(|i| {
+                        let some = i.choices().iter().filter(|o| !o.is_empty());
+                        let options: Vec<String> = some.map(|o| format!("{o:?}")).collect();
+                        format!(
+                            "{}:{}:req={}:def={}:[{}]",
+                            i.name,
+                            i.kind,
+                            i.required,
+                            default(i),
+                            options.join(", ")
+                        )
+                    });
+                    each.collect::<Vec<_>>().join(" ; ")
+                }
+            };
+            // Forgejo counts an empty default as none, where fjo leaves the input to the server.
+            let read = shown(&|i| i.default_declared);
+            let empty = shown(&|_| false);
+            if read != truth && !(empty == truth && name.starts_with("default_")) {
+                wrong.push(format!("{name}: {read}, not {truth}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// Bug this prevents: `on:` with its list at its own indentation read as no triggers at all.

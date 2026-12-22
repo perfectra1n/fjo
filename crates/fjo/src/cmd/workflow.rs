@@ -505,9 +505,8 @@ fn ask_input(input: &yaml::Input) -> Result<String> {
     let needed = support::interact::Needed::Flag("-f NAME=VALUE");
     let two = ["false".to_owned(), "true".to_owned()];
     let options: &[String] = match input.kind_or_default() {
-        "choice" => &input.options,
         "boolean" => &two,
-        _ => &[],
+        _ => input.choices(),
     };
     if options.is_empty() {
         let help = Some(input.description.as_str()).filter(|d| !d.is_empty());
@@ -662,7 +661,7 @@ fn check_inputs(
         let options: Vec<&str> = if boolean {
             vec!["true", "false"]
         } else {
-            input.options.iter().map(String::as_str).collect()
+            input.choices().iter().map(String::as_str).collect()
         };
         // Forgejo reads `on`, which a form's checkbox sends, as true.
         let legal = options.contains(&value.as_str()) || boolean && value == "on";
@@ -693,10 +692,10 @@ fn flag_for(input: &yaml::Input) -> String {
     format!(
         "-f {}=VALUE{}",
         input.name,
-        if input.options.is_empty() {
+        if input.choices().is_empty() {
             String::new()
         } else {
-            format!(" (one of {})", input.options.join(", "))
+            format!(" (one of {})", input.choices().join(", "))
         }
     )
 }
@@ -1671,6 +1670,11 @@ mod tests {
         for (key, value) in [("environment", "prod"), ("force", "on"), ("environment", "")] {
             assert!(check(&file(""), key, value).unwrap().is_empty(), "{key}={value}");
         }
+        // `options` under another type limit nothing, and are not said to.
+        let free = "on:\n  workflow_dispatch:\n    inputs:\n      env:\n        required: true\n        options: [a]\n";
+        assert!(check(free, "env", "b").unwrap().is_empty());
+        let e = check(free, "env", "").unwrap_err();
+        assert!(!e.to_string().contains("one of"), "{e}");
         // A trigger with no inputs drops every one of them.
         let e = check("on: workflow_dispatch\n", "a", "b").unwrap_err();
         assert!(e.to_string().contains("it declares none"), "{e}");

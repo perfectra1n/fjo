@@ -1,0 +1,754 @@
+=== plain | yes | env:choice:req=false:def=false:["a", "b"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options: [a, b]
+=== bom | no | env:string:req=false:def=false:[]
+﻿on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: string
+=== bom_name | yes | env:string:req=false:def=false:[]
+﻿name: x
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: string
+=== comment_dedent | yes | env:choice:req=false:def=false:["a"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+# c
+        type: choice
+  # c
+        options:
+# c
+          - a
+=== dash_name | no | dry-run:boolean:req=false:def=false:[] ; my env:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        type: boolean
+      my env:
+        type: string
+=== dash_space_name | yes | a-b c:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      a-b c:
+        type: string
+=== default_anchor | yes | env::req=true:def=true:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        default: &a x
+        required: true
+=== default_apos_comment | yes | env::req=true:def=true:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        default: it's # x
+        required: true
+=== default_bare | yes | env::req=true:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        default:
+        required: true
+=== default_block | yes | env::req=true:def=true:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        default: |
+          a
+        required: true
+=== default_block_empty | yes | env::req=true:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        default: |
+        required: true
+=== default_comment | yes | env::req=true:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        default: # nothing
+        required: true
+=== default_empty | yes | env::req=true:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        default: ''
+        required: true
+=== default_list_next | no | env::req=true:def=true:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        default:
+          x
+        required: true
+=== default_null | yes | env::req=true:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        default: null
+        required: true
+=== default_tagged_null | yes | env::req=true:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        default: !!null
+        required: true
+=== desc_alias | yes | env::req=false:def=false:[]
+x: &d hi
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        description: *d
+=== desc_anchor | yes | env:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        description: &d hi
+        type: string
+=== desc_block | yes | env:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        description: |
+          options: x
+          required: true
+        type: string
+=== desc_block_blank | yes | env:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        description: >-
+
+          x: y
+
+          # not comment
+        type: string
+=== desc_colon_hash | yes | env:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        description: a # b: c
+        type: string
+=== desc_flowmap | no | env:choice:req=false:def=false:["a"]
+on:
+  workflow_dispatch:
+    inputs:
+      env: {type: choice, options: [a]}
+=== desc_flowseq | yes | env:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        description: '[a'
+        type: string
+=== desc_next_line | no | env:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        description:
+          some text
+        type: string
+=== desc_quoted_dedent | no | env:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        description: "a
+    type: b"
+        type: string
+=== desc_quoted_multi | yes | env:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        description: "a
+          type: b"
+        type: string
+=== desc_unclosed_same_indent | yes | env:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        description: "a
+        type: b"
+        type: string
+=== doc_start | yes | env:string:req=false:def=false:[]
+---
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: string
+=== doc_start_comment | yes | env:string:req=false:def=false:[]
+# x
+---
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: string
+=== dup_quote_in_middle | yes | env:choice:req=false:def=false:["a \"b\" c", "5' wide", "6\" wide"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options:
+          - a "b" c
+          - 5' wide
+          - 6" wide # big
+=== environment | yes | n:environment:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      n:
+        type: environment
+=== four | yes | env:choice:req=false:def=false:["a"]
+on:
+    workflow_dispatch:
+        inputs:
+            env:
+                type: choice
+                options:
+                    - a
+=== input_named_inputs | yes | inputs:string:req=true:def=false:[] ; other:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      inputs:
+        required: true
+        type: string
+      other:
+        type: string
+=== input_named_on | yes | on:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      on:
+        type: string
+=== input_named_options | yes | options:choice:req=false:def=false:["a"]
+on:
+  workflow_dispatch:
+    inputs:
+      options:
+        type: choice
+        options:
+          - a
+=== input_named_runson | yes | runs-on:choice:req=false:def=false:["a", "b"] ; z:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      runs-on:
+        type: choice
+        options:
+          - a
+          - b
+      z:
+        type: string
+=== input_named_type | yes | default:string:req=false:def=false:[] ; description:string:req=false:def=false:[] ; type:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      type:
+        type: string
+      default:
+        type: string
+      description:
+        type: string
+=== input_named_wd | yes | workflow_dispatch:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      workflow_dispatch:
+        type: string
+=== inputs_empty | yes | 
+on:
+  workflow_dispatch:
+    inputs:
+=== inputs_flow | yes | 
+on:
+  workflow_dispatch:
+    inputs: {}
+=== key_quote_apos | yes | env:choice:req=false:def=false:["a"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        "type": choice
+        'options':
+          - a
+=== name_block | yes | env:string:req=false:def=false:[]
+name: |
+  on:
+    push
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: string
+=== num_name | yes | 1:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      1:
+        type: string
+=== number | yes | n:number:req=false:def=true:[]
+on:
+  workflow_dispatch:
+    inputs:
+      n:
+        type: number
+        default: 1
+=== on_event_flowmap | no | 
+on:
+  push: {branches: [main]}
+  workflow_dispatch: {}
+=== on_event_flowmap2 | yes | 
+on:
+  push:
+    branches: [main,
+      dev]
+  workflow_dispatch:
+=== on_event_flowmultiline_dedent | no | none
+on:
+  push:
+    branches: [main,
+  workflow_dispatch]
+=== on_flow_multi | no | 
+on: [push,
+  workflow_dispatch]
+=== on_flow_nextline | no | 
+on:
+  [push, workflow_dispatch]
+=== on_flowmap | no | 
+on: {workflow_dispatch: {}}
+=== on_list | yes | 
+on:
+  - push
+  - workflow_dispatch
+=== on_list_same | yes | 
+on:
+- push
+- workflow_dispatch
+=== on_merge | no | 
+x: &x
+  workflow_dispatch:
+on:
+  <<: *x
+  push:
+=== on_nextline | no | 
+on:
+  workflow_dispatch
+=== on_push_flow_wd | no | 
+on:
+  push:
+    branches: [
+  a, b,
+  c ]
+  workflow_dispatch:
+=== on_push_list_same | yes | 
+on:
+  push:
+    branches:
+    - main
+  workflow_dispatch:
+=== on_push_only_flow_dedent | yes | none
+on:
+  push:
+    branches: [
+      main
+    ]
+=== on_quoted | yes | env:string:req=false:def=false:[]
+"on":
+  "workflow_dispatch":
+    "inputs":
+      "env":
+        "type": "string"
+=== on_scalar | yes | 
+on: workflow_dispatch
+=== on_schedule | yes | none
+on:
+  schedule:
+    - cron: '0 0 * * *'
+=== on_schedule_same | no | 
+on:
+  schedule:
+  - cron: '0 0 * * *'
+  workflow_dispatch:
+=== on_schedule_same2 | no | e:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      e:
+        type: string
+  schedule:
+  - cron: '0 0 * * *'
+=== on_schedule_wd | yes | 
+on:
+  schedule:
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+=== on_space_colon | yes | env:string:req=false:def=false:[]
+on :
+  workflow_dispatch :
+    inputs :
+      env :
+        type : string
+=== on_sq | yes | 
+'on': [push, 'workflow_dispatch']
+=== on_types | yes | b:string:req=false:def=false:[]
+on:
+  issues:
+    types: [opened]
+  workflow_call:
+    inputs:
+      a:
+        type: string
+  workflow_dispatch:
+    inputs:
+      b:
+        type: string
+=== on_wd_anchor | no | e:string:req=false:def=false:[]
+on:
+  workflow_dispatch: &a
+    inputs:
+      e:
+        type: string
+=== on_wd_null | yes | 
+on:
+  push:
+  workflow_dispatch: null
+=== on_wd_tilde | yes | 
+on:
+  workflow_dispatch: ~
+=== one | yes | env:choice:req=false:def=false:["a"]
+on:
+ workflow_dispatch:
+  inputs:
+   env:
+    type: choice
+    options:
+    - a
+=== opt_apostrophe_comment | yes | env:choice:req=false:def=false:["it's", "b"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options:
+          - it's # note
+          - b
+=== opt_backslash | yes | env:choice:req=false:def=false:["C:\\x", "C:\\y"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options:
+          - C:\x
+          - 'C:\y'
+=== opt_bool_input | yes | env:boolean:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: boolean
+        options: [a]
+=== opt_dash_only_next | no | env:choice:req=false:def=false:["a", "b"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options:
+          -
+            a
+          - b
+=== opt_dashdash | yes | env:choice:req=false:def=false:["--fast", "-x"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options:
+          - --fast
+          - -x
+=== opt_empty_item | yes | env:choice:req=false:def=false:["b"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options:
+          - ''
+          - b
+=== opt_inline_apos | yes | env:choice:req=false:def=false:["it's", "b"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options: [it's, b] # don't
+=== opt_inline_empty | yes | env:choice:req=false:def=false:["b"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options: ['', b]
+=== opt_inline_hash | yes | env:choice:req=false:def=false:["a#1", "b"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options: [a#1, b]
+=== opt_inline_multi | no | env:choice:req=false:def=false:["a", "b"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options: [a,
+          b]
+=== opt_inline_quote_ends | no | env:choice:req=false:def=false:["x", "a,b"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options: ['x', 'a,b']
+=== opt_inline_quotes_comma | no | env:choice:req=false:def=false:["a, b", "c"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options: ['a, b', c]
+=== opt_list_same | yes | env:choice:req=false:def=false:["a", "b"] ; z:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options:
+        - a
+        - b
+      z:
+        type: string
+=== opt_multi_plain | no | env:choice:req=false:def=false:["a b", "c"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options:
+          - a
+            b
+          - c
+=== opt_percent | yes | env:choice:req=false:def=false:["100%", "50%", "=x"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options:
+          - 100%
+          - "50%"
+          - =x
+=== opt_quote_esc | no | env:choice:req=false:def=false:["it's", "a\tb"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options:
+          - 'it''s'
+          - "a\tb"
+=== opt_quoted_comment | yes | env:choice:req=false:def=false:["a", "b"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options:
+          - 'a' # note
+          - "b"
+=== opt_scalar | yes | env:choice:req=false:def=false:["1.0", "true", "0x10", "-1", "2026-01-01"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options:
+          - 1.0
+          - true
+          - 0x10
+          - -1
+          - 2026-01-01
+=== opt_tab_comment | yes | env:choice:req=false:def=false:["a"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options:
+          - a	# x
+=== opt_trailing_colon | yes | env:choice:req=false:def=false:["a:", "c"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options:
+          - 'a:'
+          - c
+=== opt_unicode | yes | env:choice:req=false:def=false:["hé", "\u{a0}x"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options:
+          - hé
+          -  x
+=== opt_url | yes | env:choice:req=false:def=false:["http://x", "a:b"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options:
+          - http://x
+          - a:b
+=== opt_wide_dash | yes | env:choice:req=false:def=false:["a", "b c"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options:
+          -   a
+          -   "b c"
+=== options_no_type | yes | env::req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        options: [a, b]
+=== push_paths_anchor | yes | none
+on:
+  push:
+    paths: &p
+      - a
+  pull_request:
+    paths: *p
+=== quoted_name_space | no | a b:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      "a b":
+        type: string
+=== required_True | no | env::req=true:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        required: True
+=== required_yes | no | env::req=true:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        required: yes
+=== string_with_options | yes | env:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: string
+        options: [a, b]
+=== tail_after_options | yes | env:choice:req=true:def=false:["a"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        options:
+          - a
+        type: choice
+        required: true
+=== type_quoted_comment | yes | env:choice:req=false:def=false:["a"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: 'choice' # it's
+        options: ["a"]   # it's
+=== types_ellipsis | yes | 
+on:
+  push:
+    paths:
+      - '**.go'
+      - '!x'
+  workflow_dispatch:
+=== unknown_field | no | env:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        foo: |
+          options:
+        type: string
+=== unknown_field_map | no | env:string:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        x-meta:
+          required: true
+          options: [z]
+        type: string
+=== upper_type | yes | env:Boolean:req=false:def=false:[]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: Boolean
+=== value_space_tab | no | env:choice:req=false:def=false:["a"]
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type:	choice
+        options:	[a]
+=== wd_wrong_case | yes | none
+on:
+  Workflow_Dispatch:
