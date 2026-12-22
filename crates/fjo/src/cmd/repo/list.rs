@@ -150,7 +150,7 @@ pub async fn run(
         if org && let Some(topic) = &args.topic {
             support::warn(&format!(
                 "Forgejo's page of an organization's repositories cannot search topics alone; it \
-                 opens on {topic} in names as well as topics"
+                 opens on {topic} in names, descriptions and topics"
             ));
         }
         if args.language.is_some() {
@@ -302,8 +302,8 @@ impl Selectable for Row<'_> {
 }
 
 /// The filters as the owner's page takes them, on each of its tabs. A user's page searches topics
-/// only with `topic`; an organization's (`org`) does not know it, and searches names and topics
-/// for `q`.
+/// only with `topic`; an organization's (`org`) does not know it, and searches names,
+/// descriptions and topics for `q`.
 fn page_query(args: &Args, org: bool) -> Vec<(&'static str, &str)> {
     let mut query = vec![("tab", args.source().tab())];
     let kind = args.kind;
@@ -672,7 +672,7 @@ mod tests {
             let said = t::run_said(&argv, &fake, t::checkout);
             said.result.unwrap_or_else(|e| panic!("{who}: {e}"));
             assert_eq!(said.out.trim(), format!("https://forge.test/{page}"));
-            let warns = said.err.contains("it opens on cli in names as well as topics");
+            let warns = said.err.contains("it opens on cli in names, descriptions and topics");
             assert_eq!(warns, warned, "{who}: {}", said.err);
             assert!(!said.err.contains("cannot be given"), "{}", said.err);
         }

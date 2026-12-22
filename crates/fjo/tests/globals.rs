@@ -2145,8 +2145,8 @@ fn web_names_the_flags_its_page_cannot_be_given() {
         let stdout = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
         assert!(stdout.starts_with("http") && !stdout.contains("body="), "{argv:?}: {stdout}");
     }
-    // A user's page has a search for topics. An organization's searches names with them, so the
-    // topic is carried, and what that search is like is said.
+    // A user's page has a search for topics. An organization's searches names and
+    // descriptions with them, so the topic is carried, and what that search is like is said.
     for (owner, query, warned) in
         [("alice", "topic=true&q=cli", false), ("acme", "tab=repositories&q=cli", true)]
     {
@@ -2158,7 +2158,11 @@ fn web_names_the_flags_its_page_cannot_be_given() {
             .stdout(contains(query))
             .stderr(contains("cannot be given").not());
         let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
-        assert_eq!(stderr.contains("cli in names as well as topics"), warned, "{owner}: {stderr}");
+        assert_eq!(
+            stderr.contains("cli in names, descriptions and topics"),
+            warned,
+            "{owner}: {stderr}"
+        );
     }
     // A template that is text is filled in like a blank issue.
     cmd(tmp().path())
