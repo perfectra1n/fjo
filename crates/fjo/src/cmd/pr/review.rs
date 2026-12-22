@@ -146,6 +146,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         .repo()
         .create_pull_review(&found.slug.owner, &found.slug.name, found.index(), &options)
         .await?;
+    support::interact::delivered();
 
     if emit.machine() {
         return emit.json(&review);

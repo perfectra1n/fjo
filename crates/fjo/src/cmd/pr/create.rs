@@ -228,38 +228,26 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         None
     };
 
-    let draft = Draft::assemble(rt, args, &slug, &base, remote.as_deref(), server_base.as_deref())?;
+    let mut draft =
+        Draft::from_flags(rt, args, &slug, &base, remote.as_deref(), server_base.as_deref())?;
+    if !args.body.editor {
+        draft.ensure_title(rt)?;
+    }
 
-    // `@me` is looked up before anything is sent too.
-    let reviewers = resolve_users(&api, &args.reviewer).await?;
-    // Written before anything is sent, so a 422 five lines below cannot destroy an editor
-    // session. Removed again on success. A dry run sends nothing and so has nothing to lose.
-    let recovery = match crate::session::dry_run() {
-        Some(_) => None,
-        None => draft.save(rt, &slug),
-    };
-
-    let created = match head {
-        None => agit(rt, globals, args, &slug, &base, &draft, remote.as_deref()).await,
-        Some(ref head) => classic(&api, args, &slug, &base, head.clone(), &draft).await,
-    };
-
-    let pr = match created {
-        Ok(pr) => pr,
+    let mut recovery = Recovery::new(rt, &slug);
+    if !args.body.editor {
+        recovery.save(&draft);
+    }
+    let opening =
+        Opening { rt, globals, api: &api, args, slug: &slug, base: &base, head: head.as_deref() };
+    let (pr, reviewers) = match opening.open(draft, remote, &mut recovery).await {
+        Ok(opened) => opened,
         Err(e) => {
-            if let Some(path) = &recovery {
-                support::warn(&format!(
-                    "your title and body were saved ({}); retry with `{}`",
-                    path.display(),
-                    repo.command(&replay(args, head.as_deref()))
-                ));
-            }
+            recovery.offer(&e, &repo.command(&replay(args, head.as_deref())));
             return Err(e);
         }
     };
-    if let Some(path) = recovery {
-        let _ = std::fs::remove_file(path);
-    }
+    recovery.discard();
 
     request_reviews(&api, &reviewers, &slug, &pr).await.map_err(|e| {
         let mut steps = Steps::default();
@@ -267,6 +255,115 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         steps.failed("request the reviews", e, ask_reviewers(&reviewers, &slug, &pr))
     })?;
     emit.one_text(&pr, |_| format!("{}\n", pr.html_url))
+}
+
+/// One run of the command, with what it knows once its base branch is known.
+struct Opening<'a> {
+    rt: &'a Runtime,
+    globals: &'a GlobalOpts,
+    api: &'a Api,
+    args: &'a Args,
+    slug: &'a RepoSlug,
+    base: &'a str,
+    /// The branch it is from; `None` over AGit, which pushes what is checked out.
+    head: Option<&'a str>,
+}
+
+/// How the pull request is opened: everything but its title and body, looked up and checked.
+enum Route {
+    /// A request naming the branches, assignees, labels and milestone.
+    Branch(Box<CreatePullRequestOption>),
+    /// A push to the magic ref.
+    Agit { remote: String, to: AgitRef, topic: String },
+}
+
+impl Opening<'_> {
+    /// Look up what the flags name, let the user write the text, and open the pull request.
+    ///
+    /// The order matters: whatever can fail without the text fails before the editor opens, and
+    /// the text is saved the moment the editor closes, before anything else can fail.
+    async fn open(
+        &self,
+        mut draft: Draft,
+        remote: Option<String>,
+        recovery: &mut Recovery<'_>,
+    ) -> Result<(PullRequest, Vec<String>)> {
+        let args = self.args;
+        // `@me` is looked up before anything is sent too.
+        let reviewers = resolve_users(self.api, &args.reviewer).await?;
+        let route = match self.head {
+            None => self.agit_route(remote)?,
+            Some(head) => self.branch_route(head).await?,
+        };
+        if args.body.editor {
+            draft.edit(self.rt, args)?;
+            recovery.save(&draft);
+            draft.ensure_title(self.rt)?;
+            recovery.save(&draft);
+        }
+        if args.draft {
+            draft.title = common::add_wip(&draft.title);
+        }
+        let pr = match route {
+            Route::Branch(body) => {
+                let body = CreatePullRequestOption {
+                    title: Some(draft.title),
+                    body: Some(draft.body),
+                    ..*body
+                };
+                self.api
+                    .repo()
+                    .create_pull_request(&self.slug.owner, &self.slug.name, &body)
+                    .await?
+            }
+            Route::Agit { remote, to, topic } => self.agit(&draft, &remote, to, &topic).await?,
+        };
+        support::interact::delivered();
+        Ok((pr, reviewers))
+    }
+}
+
+/// The recovery file of one run: written before anything is sent, so that no failure costs the
+/// text, and removed once the pull request is open.
+struct Recovery<'a> {
+    rt: &'a Runtime,
+    slug: &'a RepoSlug,
+    path: Option<PathBuf>,
+}
+
+impl<'a> Recovery<'a> {
+    fn new(rt: &'a Runtime, slug: &'a RepoSlug) -> Self {
+        Self { rt, slug, path: None }
+    }
+
+    /// Save `draft`, unless there is nothing in it. A dry run sends nothing and so has nothing
+    /// to lose; a failure to save is not fatal.
+    fn save(&mut self, draft: &Draft) {
+        let blank = draft.title.trim().is_empty() && draft.body.trim().is_empty();
+        if blank || crate::session::dry_run().is_some() {
+            return;
+        }
+        if let Some(path) = draft.save(self.rt, self.slug) {
+            self.path = Some(path);
+            support::interact::delivered();
+        }
+    }
+
+    /// Say where the text is and that `retry` sends it, for the run that ends with `e`.
+    fn offer(&self, e: &Error, retry: &str) {
+        if let Some(path) = self.path.as_ref().filter(|_| !forgejo_core::dry_run::withheld(e)) {
+            support::warn(&format!(
+                "your title and body were saved ({}); retry with `{retry}`",
+                path.display()
+            ));
+        }
+    }
+
+    fn discard(self) {
+        if let Some(path) = self.path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 // -------------------------------------------------------------------------------- title and body
@@ -279,12 +376,12 @@ pub struct Draft {
 }
 
 impl Draft {
-    /// Resolve the title and body from every source, in precedence order.
+    /// The title and body from every source but the user's hands, in precedence order.
     ///
-    /// `--recover` first because it is a replay of a previous decision; then the explicit flags;
-    /// then `--fill`; then a prompt. The editor is last among the flags because its *first line is
-    /// the title* and that has to be able to override a `--fill`ed one.
-    fn assemble(
+    /// `--recover` first because it is a replay of a previous decision; then `--fill`; then the
+    /// explicit flags. [`Draft::edit`] comes after them, because the editor's *first line is the
+    /// title* and that has to be able to override a `--fill`ed one; and a prompt is last.
+    fn from_flags(
         rt: &Runtime,
         args: &Args,
         slug: &RepoSlug,
@@ -318,36 +415,50 @@ impl Draft {
             }
         }
 
-        let supplied = args.body.resolve(rt, &draft.body)?;
-        if let Some(title) = supplied.title {
-            draft.title = title;
-        }
-        if let Some(body) = supplied.body {
+        if !args.body.editor
+            && let Some(body) = args.body.resolve(rt, "")?.body
+        {
             draft.body = body;
         }
-        // The explicit flag wins over everything, including the editor's first line: somebody who
-        // passed both said the quiet part out loud.
         if let Some(title) = &args.title {
             draft.title = title.clone();
         }
+        Ok(draft)
+    }
 
-        if draft.title.trim().is_empty() {
-            if !support::can_prompt(rt) {
-                return Err(support::missing(
-                    "--title (or -f/--fill, or -e/--editor)",
-                    "a pull request title",
-                ));
-            }
-            draft.title =
-                support::interact::ask(support::interact::Needed::Flag("--title"), "Title", None)?;
+    /// Open the editor on the draft.
+    fn edit(&mut self, rt: &Runtime, args: &Args) -> Result<()> {
+        // The first line of the buffer is the title, so a title there already goes on it: left
+        // out, the first line of the body would take its place.
+        let seed = match self.title.is_empty() {
+            true => self.body.clone(),
+            false => support::editor_seed(&self.title, &self.body),
+        };
+        let supplied = args.body.resolve(rt, &seed)?;
+        self.body = supplied.body.unwrap_or_default();
+        // The explicit flag wins over everything, including the editor's first line: somebody who
+        // passed both said the quiet part out loud.
+        self.title = args.title.clone().or(supplied.title).unwrap_or_default();
+        Ok(())
+    }
+
+    /// Refuse a draft with no title, asking for one first where a prompt is allowed.
+    fn ensure_title(&mut self, rt: &Runtime) -> Result<()> {
+        if !self.title.trim().is_empty() {
+            return Ok(());
         }
-        if draft.title.trim().is_empty() {
+        if !support::can_prompt(rt) {
+            return Err(support::missing(
+                "--title (or -f/--fill, or -e/--editor)",
+                "a pull request title",
+            ));
+        }
+        self.title =
+            support::interact::ask(support::interact::Needed::Flag("--title"), "Title", None)?;
+        if self.title.trim().is_empty() {
             return Err(support::interact::cancelled());
         }
-        if args.draft {
-            draft.title = common::add_wip(&draft.title);
-        }
-        Ok(draft)
+        Ok(())
     }
 
     /// Write the recovery file, returning where it went. Failure is not fatal.
@@ -395,7 +506,9 @@ fn load(rt: &Runtime, slug: &RepoSlug) -> Result<Draft> {
 /// `None` for one over AGit.
 fn replay(args: &Args, head: Option<&str>) -> String {
     let mut words = "pr create --recover".to_owned();
-    for (flag, set) in [("--agit", args.agit), ("--force-push", args.force_push)] {
+    for (flag, set) in
+        [("--draft", args.draft), ("--agit", args.agit), ("--force-push", args.force_push)]
+    {
         if set {
             words.push_str(&format!(" {flag}"));
         }
@@ -520,47 +633,44 @@ fn fill_range(
 
 // ------------------------------------------------------------------------------- the classic path
 
-async fn classic(
-    api: &Api,
-    args: &Args,
-    slug: &RepoSlug,
-    base: &str,
-    head: String,
-    draft: &Draft,
-) -> Result<PullRequest> {
-    let mut body = CreatePullRequestOption {
-        title: Some(draft.title.clone()),
-        body: Some(draft.body.clone()),
-        base: Some(base.to_owned()),
-        head: Some(head),
-        ..CreatePullRequestOption::default()
-    };
-    // Three read-only lookups that depend on nothing but the command line, so they run at the
-    // same time instead of back to back.
-    //
-    // `join!` with a fixed unwrap order rather than `try_join!`, and that is a correctness
-    // choice, not a stylistic one: `try_join!` returns the first error to *occur*, so
-    // `-a nobody -l nope` would report a different problem depending on which response the
-    // network delivered first. Unwrapped in the order the requests used to be made in, the
-    // command reports exactly what it always reported.
-    let resolve_assignees = resolve_users(api, &args.assignee);
-    let resolve_labels = support::resolve::label_ids(api, slug, &args.label);
-    let resolve_milestone = async {
-        match &args.milestone {
-            Some(title) => {
-                support::resolve::milestone_id(api, slug, title, IdFallback::Accept).await.map(Some)
+impl Opening<'_> {
+    /// The request for a pull request between two branches, but for its title and body.
+    async fn branch_route(&self, head: &str) -> Result<Route> {
+        let args = self.args;
+        let mut body = CreatePullRequestOption {
+            base: Some(self.base.to_owned()),
+            head: Some(head.to_owned()),
+            ..CreatePullRequestOption::default()
+        };
+        // Three read-only lookups that depend on nothing but the command line, so they run at the
+        // same time instead of back to back.
+        //
+        // `join!` with a fixed unwrap order rather than `try_join!`, and that is a correctness
+        // choice, not a stylistic one: `try_join!` returns the first error to *occur*, so
+        // `-a nobody -l nope` would report a different problem depending on which response the
+        // network delivered first. Unwrapped in the order the requests used to be made in, the
+        // command reports exactly what it always reported.
+        let resolve_assignees = resolve_users(self.api, &args.assignee);
+        let resolve_labels = support::resolve::label_ids(self.api, self.slug, &args.label);
+        let resolve_milestone = async {
+            match &args.milestone {
+                Some(title) => {
+                    support::resolve::milestone_id(self.api, self.slug, title, IdFallback::Accept)
+                        .await
+                        .map(Some)
+                }
+                None => Ok(None),
             }
-            None => Ok(None),
+        };
+        let resolved = futures::join!(resolve_assignees, resolve_labels, resolve_milestone);
+        body.assignees = Some(resolved.0?);
+        body.labels = Some(resolved.1?.into_iter().map(LabelId::get).collect());
+        if let Some(id) = resolved.2? {
+            body.milestone = Some(id.get());
         }
-    };
-    let resolved = futures::join!(resolve_assignees, resolve_labels, resolve_milestone);
-    body.assignees = Some(resolved.0?);
-    body.labels = Some(resolved.1?.into_iter().map(LabelId::get).collect());
-    if let Some(id) = resolved.2? {
-        body.milestone = Some(id.get());
-    }
 
-    api.repo().create_pull_request(&slug.owner, &slug.name, &body).await
+        Ok(Route::Branch(Box::new(body)))
+    }
 }
 
 /// The head branch, as the API wants it.
@@ -612,92 +722,99 @@ async fn request_reviews(
 
 // ------------------------------------------------------------------------------------------ AGit
 
-async fn agit(
-    rt: &Runtime,
-    globals: &GlobalOpts,
-    args: &Args,
-    slug: &RepoSlug,
-    base: &str,
-    draft: &Draft,
-    remote: Option<&str>,
-) -> Result<PullRequest> {
-    let topic = topic_for(rt, args)?;
-    let remote = remote.ok_or_else(|| {
+impl Opening<'_> {
+    /// Where an AGit push goes: checked before the text is written, since none of it needs the text.
+    fn agit_route(&self, remote: Option<String>) -> Result<Route> {
+        let topic = topic_for(self.rt, self.args)?;
+        let remote = remote.ok_or_else(|| {
         usage(format!(
             "an AGit pull request is created by pushing, and no git remote in this checkout points \
-             at {slug}; add one, or pass --remote"
+             at {}; add one, or pass --remote",
+            self.slug
         ))
     })?;
-    // The refspec, the push options and the three rules above all live in
-    // `forgejo_core::context::git::agit`, so the shape of an AGit push is described in one place
-    // and a test can assert on the argv rather than on a real server's answer.
-    let push = AgitPush::new(remote, AgitRef::new(base, &topic)?)
-        .with_title(&draft.title)
-        .with_body(&draft.body)
-        .forced(args.force_push);
+        Ok(Route::Agit { remote, to: AgitRef::new(self.base, &topic)?, topic })
+    }
 
-    if !args.assignee.is_empty() || !args.label.is_empty() || args.milestone.is_some() {
-        // Said once, plainly, rather than silently dropping the flags: AGit carries only the title
-        // and description, and the rest have to be applied afterwards.
-        support::note(
-            rt.term(),
-            &format!(
-                "AGit push options carry only the title and description; apply assignees, labels \
+    async fn agit(
+        &self,
+        draft: &Draft,
+        remote: &str,
+        to: AgitRef,
+        topic: &str,
+    ) -> Result<PullRequest> {
+        let Self { rt, globals, args, slug, base, .. } = *self;
+        // The refspec, the push options and the three rules above all live in
+        // `forgejo_core::context::git::agit`, so the shape of an AGit push is described in one place
+        // and a test can assert on the argv rather than on a real server's answer.
+        let push = AgitPush::new(remote, to)
+            .with_title(&draft.title)
+            .with_body(&draft.body)
+            .forced(args.force_push);
+
+        if !args.assignee.is_empty() || !args.label.is_empty() || args.milestone.is_some() {
+            // Said once, plainly, rather than silently dropping the flags: AGit carries only the title
+            // and description, and the rest have to be applied afterwards.
+            support::note(
+                rt.term(),
+                &format!(
+                    "AGit push options carry only the title and description; apply assignees, labels \
                  and the milestone with `{}` once the pull request exists",
-                support::Reach::of(globals).in_repo("pr edit", slug).operand("NUMBER")
-            ),
-        );
-    }
-
-    // Under `--dry-run` the push below is withheld by `rt.git()` and reported with the rest.
-    let argv = render_argv(&push.to_push_spec().argv());
-    rt.trace(&format!("agit: git {argv}"));
-    let outcome = rt.git().push_agit(&push)?;
-    // Relayed verbatim on success. Forgejo's answer to an accepted AGit push — the pull request
-    // URL, the "Processed 1 references" line — arrives on git's stderr as `remote:` lines, and a
-    // wrapper that swallowed them would be the `tea` bug in a new place. A *refusal* is relayed
-    // too, but through the error `push_agit` returns rather than ahead of it, so that its text is
-    // redacted first — see "Where a refusal is printed" in the module docs.
-    if !outcome.stderr.trim().is_empty() {
-        // Verbatim: `warn` supplies the newline git's own output already ends with.
-        support::warn(outcome.stderr.strip_suffix('\n').unwrap_or(&outcome.stderr));
-    }
-
-    // Everything past this point is a READ, and the write already succeeded. Nothing here may
-    // fail the command.
-    //
-    // `locate` used to be `?`, so any error reading the pull request back — a 401, a decode, a
-    // dropped connection — exited non-zero for a push the server had already accepted. Measured
-    // with an invalid API token against a live Forgejo (git auth is separate, so the push still
-    // lands): exit 4, "refused your token", and the caller above then printing "your title and
-    // body were saved; re-run with --recover" — inviting a retry of work that was done. The
-    // pull request URL is in git's own output three lines further up.
-    //
-    // This is the bug the AGit integration test's `#[ignore]` was originally about: a null
-    // `merge_commit_sha` failed the decode of a pull request that had just been created
-    // successfully. That was fixed in the decoder, and the same shape reappeared one call
-    // further out, where every other possible error reaches it too. Fixing the decoder fixed one
-    // error; this fixes the position.
-    match locate(&support::api(rt), slug, outcome.pull_index, base, &topic).await {
-        Ok(Some(pr)) => Ok(pr),
-        // The push succeeded, so the pull request exists; we just could not identify which one.
-        // Reporting that honestly beats failing a command that did what it was asked.
-        Ok(None) => {
-            support::warn("pushed; could not identify the pull request the server created");
-            Ok(PullRequest::default())
+                    support::Reach::of(globals).in_repo("pr edit", slug).operand("NUMBER")
+                ),
+            );
         }
-        // Distinct from the case above and worth its own words: there we could not work out
-        // WHICH pull request, here we know which and could not read it. Neither fails.
-        Err(e) => {
-            support::warn(&match outcome.pull_index {
-                Some(n) => format!(
-                    "push succeeded and pull request #{n} was created, but fetching it failed. No result on stdout: {e}"
-                ),
-                None => format!(
-                    "push succeeded and the pull request exists, but fetching it failed. No result on stdout: {e}"
-                ),
-            });
-            Ok(PullRequest::default())
+
+        // Under `--dry-run` the push below is withheld by `rt.git()` and reported with the rest.
+        let argv = render_argv(&push.to_push_spec().argv());
+        rt.trace(&format!("agit: git {argv}"));
+        let outcome = rt.git().push_agit(&push)?;
+        // Relayed verbatim on success. Forgejo's answer to an accepted AGit push — the pull request
+        // URL, the "Processed 1 references" line — arrives on git's stderr as `remote:` lines, and a
+        // wrapper that swallowed them would be the `tea` bug in a new place. A *refusal* is relayed
+        // too, but through the error `push_agit` returns rather than ahead of it, so that its text is
+        // redacted first — see "Where a refusal is printed" in the module docs.
+        if !outcome.stderr.trim().is_empty() {
+            // Verbatim: `warn` supplies the newline git's own output already ends with.
+            support::warn(outcome.stderr.strip_suffix('\n').unwrap_or(&outcome.stderr));
+        }
+
+        // Everything past this point is a READ, and the write already succeeded. Nothing here may
+        // fail the command.
+        //
+        // `locate` used to be `?`, so any error reading the pull request back — a 401, a decode, a
+        // dropped connection — exited non-zero for a push the server had already accepted. Measured
+        // with an invalid API token against a live Forgejo (git auth is separate, so the push still
+        // lands): exit 4, "refused your token", and the caller above then printing "your title and
+        // body were saved; re-run with --recover" — inviting a retry of work that was done. The
+        // pull request URL is in git's own output three lines further up.
+        //
+        // This is the bug the AGit integration test's `#[ignore]` was originally about: a null
+        // `merge_commit_sha` failed the decode of a pull request that had just been created
+        // successfully. That was fixed in the decoder, and the same shape reappeared one call
+        // further out, where every other possible error reaches it too. Fixing the decoder fixed one
+        // error; this fixes the position.
+        match locate(&support::api(rt), slug, outcome.pull_index, base, topic).await {
+            Ok(Some(pr)) => Ok(pr),
+            // The push succeeded, so the pull request exists; we just could not identify which one.
+            // Reporting that honestly beats failing a command that did what it was asked.
+            Ok(None) => {
+                support::warn("pushed; could not identify the pull request the server created");
+                Ok(PullRequest::default())
+            }
+            // Distinct from the case above and worth its own words: there we could not work out
+            // WHICH pull request, here we know which and could not read it. Neither fails.
+            Err(e) => {
+                support::warn(&match outcome.pull_index {
+                    Some(n) => format!(
+                        "push succeeded and pull request #{n} was created, but fetching it failed. No result on stdout: {e}"
+                    ),
+                    None => format!(
+                        "push succeeded and the pull request exists, but fetching it failed. No result on stdout: {e}"
+                    ),
+                });
+                Ok(PullRequest::default())
+            }
         }
     }
 }

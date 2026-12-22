@@ -816,7 +816,7 @@ fn stub<B: AsRef<[u8]> + Copy + Send + 'static>(routes: &[(&'static str, B)]) ->
             let _ = write!(
                 stream,
                 "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Type: {kind}\r\n\
-                 Content-Length: {}\r\n\r\n",
+                 Link: <http://{path}?page=1>; rel=\"first\"\r\nContent-Length: {}\r\n\r\n",
                 body.len()
             );
             let _ = stream.write_all(body);
@@ -2216,4 +2216,124 @@ fn api_placeholders_are_filled_from_the_repository_or_refused_by_name() {
     run("repos/{owner}/{repo")
         .code(2)
         .stderr(contains("\"repos/{owner}/{repo\" has an unclosed '{'"));
+}
+
+/// An issue, a pull request, a comment thread and a wiki page, read only: any write is a 404.
+#[cfg(unix)]
+const READABLE: &[(&str, &str)] = &[
+    ("GET /api/v1/repos/o/r", r#"{"id":1,"default_branch":"main","full_name":"o/r"}"#),
+    ("GET /api/v1/repos/o/r/labels", r#"[{"id":1,"name":"bug"}]"#),
+    ("GET /api/v1/repos/o/r/milestones", "[]"),
+    ("GET /api/v1/repos/o/r/issues/5", r#"{"number":5,"title":"old","body":"old","state":"open"}"#),
+    (
+        "GET /api/v1/repos/o/r/pulls/5",
+        r#"{"number":5,"title":"old","body":"old","state":"open","head":{"ref":"a","sha":"b"}}"#,
+    ),
+    ("GET /api/v1/repos/o/r/pulls/5/reviews", r#"[{"id":9,"state":"COMMENT","comments_count":1}]"#),
+    (
+        "GET /api/v1/repos/o/r/pulls/5/reviews/9/comments",
+        r#"[{"id":123,"pull_request_review_id":9,"path":"a.rs","position":1}]"#,
+    ),
+    ("GET /api/v1/repos/o/r/wiki/page/Home", r#"{"title":"Home","content_base64":"b2xk"}"#),
+    ("GET /api/v1/repos/o/r/hooks/git/update", r#"{"name":"update","content":"old"}"#),
+];
+
+/// `fjo <argv> -R o/r` on [`READABLE`], in an editor that writes `typed`: what it says on
+/// standard error, and whether the editor ran.
+#[cfg(unix)]
+fn write_in_an_editor(dir: &std::path::Path, argv: &[&str], typed: &str) -> (String, bool) {
+    let (text, ran) = (dir.join("typed"), dir.join("ran"));
+    std::fs::write(&text, typed).expect("the text");
+    let _ = std::fs::remove_file(&ran);
+    let editor = format!("touch {}; cp {}", ran.display(), text.display());
+    let out = cmd(dir)
+        .env("FJO_HOST", stub(READABLE))
+        .env("FJO_TOKEN", "t")
+        .env("TMPDIR", dir)
+        .env("FJO_EDITOR", editor)
+        .args(argv)
+        .args(["-R", "o/r"])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "{argv:?}: {said}");
+    (said, ran.exists())
+}
+
+/// Bug this prevents: what was typed in the editor lost with the request that was to carry it, or
+/// with a mistake noticed only after the editor closed. Whatever fails from then on, the text is
+/// in a file and the message says how to send it.
+#[cfg(unix)]
+#[test]
+fn a_failure_after_the_editor_closed_keeps_what_was_typed() {
+    const TYPED: &str = "First line\n\nSecond paragraph\n";
+    const UNTITLED: &str = "\n\nSecond paragraph\n";
+    let cases: &[(&[&str], &str, &str)] = &[
+        (&["issue", "create", "-e"], TYPED, "--recover"),
+        (&["issue", "create", "-e"], UNTITLED, "--recover"),
+        (&["issue", "edit", "5", "-e"], TYPED, "--title 'First line' --body-file"),
+        (&["issue", "edit", "5", "-e"], UNTITLED, "--body-file"),
+        (&["issue", "comment", "5", "-e"], TYPED, "--body-file"),
+        (&["issue", "comment", "5", "-e", "--dry-run", "--jq", ".["], TYPED, ""),
+        (&["pr", "create", "-H", "a", "-B", "main", "-e"], TYPED, "--recover"),
+        (&["pr", "create", "-H", "a", "-B", "main", "-e"], UNTITLED, "--recover"),
+        (&["pr", "edit", "5", "-e"], TYPED, "--title 'First line' --body-file"),
+        (&["pr", "comment", "5", "-e"], TYPED, "--body-file"),
+        (&["pr", "review", "5", "--approve", "-e"], TYPED, "--body-file"),
+        (&["pr", "reply", "5", "--to", "123", "-e"], TYPED, "--body-file"),
+        (&["wiki", "create", "-e"], TYPED, "`'First line' --body-file"),
+        (&["wiki", "create", "New", "-e"], TYPED, "--body-file"),
+        (&["wiki", "edit", "Home", "-e"], TYPED, "--body-file"),
+        (&["git-hook", "edit", "update", "-e"], TYPED, "--body-file"),
+    ];
+    for (argv, typed, how) in cases {
+        let dir = tmp();
+        let (said, ran) = write_in_an_editor(dir.path(), argv, typed);
+        if how.is_empty() {
+            assert!(!ran, "{argv:?}: {said}");
+            continue;
+        }
+        assert!(ran && said.contains(how), "{argv:?}: {said}");
+        // The path it names holds the text.
+        let from = dir.path().to_str().expect("UTF-8");
+        let path = said
+            .split(['`', ' ', '(', ')', '\n'])
+            .find(|w| w.starts_with(from) && !w.ends_with("typed") && !w.ends_with("ran"));
+        let path = path.unwrap_or_else(|| panic!("{argv:?}: {said}"));
+        let kept = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        assert!(kept.contains("Second paragraph"), "{argv:?}: {kept}");
+        let titled = said.contains("--title 'First line'") || said.contains("`'First line'");
+        assert!(typed == &UNTITLED || titled || kept.contains("First line"), "{argv:?}: {kept}");
+    }
+}
+
+/// Bug this prevents: a label or a login that is not there noticed only once the text was
+/// written. What the flags name is looked up before the editor opens.
+#[cfg(unix)]
+#[test]
+fn a_mistake_in_a_flag_is_found_before_the_editor_opens() {
+    let create = &["pr", "create", "-H", "a", "-B", "main", "-e"][..];
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["issue", "create", "-e"], &["-l", "nope"]),
+        (&["issue", "create", "-e"], &["-m", "nope"]),
+        (&["issue", "create", "-e"], &["-a", "@me"]),
+        (&["issue", "edit", "5", "-e"], &["--add-label", "nope"]),
+        (&["issue", "edit", "5", "-e"], &["-m", "nope"]),
+        (&["issue", "edit", "5", "-e"], &["--add-assignee", "@me"]),
+        (create, &["-l", "nope"]),
+        (create, &["-m", "nope"]),
+        (create, &["-a", "@me"]),
+        (create, &["-r", "@me"]),
+        (&["pr", "create", "-B", "main", "-e"], &[]),
+        (&["pr", "create", "-B", "main", "-e", "--agit", "--topic", "t"], &[]),
+        (&["pr", "edit", "5", "-e"], &["--add-label", "nope"]),
+        (&["pr", "edit", "5", "-e"], &["-m", "nope"]),
+        (&["pr", "edit", "5", "-e"], &["--add-assignee", "@me"]),
+    ];
+    for (argv, flags) in cases {
+        let dir = tmp();
+        let argv = [*argv, *flags].concat();
+        let (said, ran) = write_in_an_editor(dir.path(), &argv, "First line\n\nText\n");
+        assert!(!ran, "{argv:?}: {said}");
+    }
 }

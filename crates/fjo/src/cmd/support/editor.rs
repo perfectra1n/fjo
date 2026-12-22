@@ -26,7 +26,7 @@ use forgejo_core::error::Result;
 
 use crate::runtime::Runtime;
 
-use super::interact::{Ext, Interact};
+use super::interact::{Ext, Holds, Interact};
 use super::usage;
 
 /// A title and a body, however they were supplied.
@@ -146,7 +146,8 @@ impl BodyOpts {
     /// Only `--editor` can produce a title, and it always may: that is the documented contract of
     /// the flag, and it is why this returns a pair rather than just a body.
     pub fn resolve(&self, rt: &Runtime, template: &str) -> Result<TitleBody> {
-        Ok(match self.text(rt, template, Ext::Markdown)? {
+        let holds = Holds::TitleAndBody { title: Some("--title") };
+        Ok(match self.text(rt, template, Ext::Markdown, holds)? {
             Some(Text::Given(body)) => TitleBody { title: None, body: Some(body) },
             Some(Text::Edited(text)) => split_editor_text(&text),
             None => TitleBody::default(),
@@ -159,10 +160,10 @@ impl BodyOpts {
     /// the editor session, which is what makes `wiki edit -e` an edit rather than a retype; `ext`
     /// is the buffer's kind, which decides whether it is tidied ([`prose`]) or kept as saved.
     pub fn read(&self, rt: &Runtime, seed: &str, ext: Ext) -> Result<Option<String>> {
-        Ok(self.text(rt, seed, ext)?.map(Text::whole))
+        Ok(self.text(rt, seed, ext, Holds::Body)?.map(Text::whole))
     }
 
-    fn text(&self, rt: &Runtime, seed: &str, ext: Ext) -> Result<Option<Text>> {
+    fn text(&self, rt: &Runtime, seed: &str, ext: Ext, holds: Holds) -> Result<Option<Text>> {
         let given = BodySource {
             text: self.body.as_deref(),
             file: self.body_file.as_deref(),
@@ -172,7 +173,7 @@ impl BodyOpts {
             return Ok(Some(Text::Given(text)));
         }
         if self.editor {
-            return Ok(Some(Text::Edited(Interact::of(rt).edit(seed, ext)?)));
+            return Ok(Some(Text::Edited(Interact::of(rt).edit(seed, ext, holds)?)));
         }
         Ok(None)
     }

@@ -295,6 +295,7 @@ pub async fn run_comment(
         .issue()
         .create_comment(&found.slug.owner, &found.slug.name, found.index(), &option)
         .await?;
+    support::interact::delivered();
 
     if emit.machine() {
         return emit.json(&comment);
@@ -402,33 +403,9 @@ async fn edit(
 ) -> Result<(PullRequest, Vec<String>)> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-    // Seeded with the current title and body, so `-e` opens what is there rather than a blank
-    // buffer — an editor that discards the existing description is a trap, not a convenience —
-    // and its first line is the title, as `-e` promises and `issue edit -e` does.
-    let title = args.title.as_deref().unwrap_or(&found.pr.title);
-    let supplied = args.body.resolve(rt, &support::editor_seed(title, &found.pr.body))?;
-    // After an editor session the buffer is the title and the whole description: its first line
-    // is the title over `--title`, which only seeded it, and a body deleted there is cleared
-    // rather than left as it was. A buffer with no title is refused, as `issue edit -e` refuses
-    // it, before anything is sent.
-    let (title, text) = if args.body.editor {
-        let (title, text) = supplied.edited()?;
-        (Some(title), Some(text))
-    } else {
-        (args.title.clone(), supplied.body)
-    };
-    let mut body = Map::new();
-    if let Some(title) = title {
-        body.insert("title".to_owned(), Value::String(title));
-    }
-    if let Some(text) = text {
-        body.insert("body".to_owned(), Value::String(text));
-    }
-    if let Some(base) = &args.base {
-        body.insert("base".to_owned(), Value::String(base.clone()));
-    }
     // The milestone title, the label names and the `@me` assignees are three independent
-    // read-only lookups made before the patch is sent, so they run at the same time.
+    // read-only lookups made before the patch is sent, so they run at the same time, and before
+    // an editor opens, so that a name that is not there costs no text.
     //
     // `join!` with a fixed unwrap order rather than `try_join!`: today a bad milestone title
     // always beats a bad label name because the milestone was looked up first, and
@@ -475,19 +452,45 @@ async fn edit(
         Ok(Some(names))
     };
     let resolved = futures::join!(resolve_milestone, resolve_labels, resolve_assignees);
+    let (milestone, label_ids, assignee_names) = (resolved.0?, resolved.1?, resolved.2?);
 
+    // Seeded with the current title and body, so `-e` opens what is there rather than a blank
+    // buffer — an editor that discards the existing description is a trap, not a convenience —
+    // and its first line is the title, as `-e` promises and `issue edit -e` does.
+    let title = args.title.as_deref().unwrap_or(&found.pr.title);
+    let supplied = args.body.resolve(rt, &support::editor_seed(title, &found.pr.body))?;
+    // After an editor session the buffer is the title and the whole description: its first line
+    // is the title over `--title`, which only seeded it, and a body deleted there is cleared
+    // rather than left as it was. A buffer with no title is refused, as `issue edit -e` refuses
+    // it, before anything is sent.
+    let (title, text) = if args.body.editor {
+        let (title, text) = supplied.edited()?;
+        (Some(title), Some(text))
+    } else {
+        (args.title.clone(), supplied.body)
+    };
+    let mut body = Map::new();
+    if let Some(title) = title {
+        body.insert("title".to_owned(), Value::String(title));
+    }
+    if let Some(text) = text {
+        body.insert("body".to_owned(), Value::String(text));
+    }
+    if let Some(base) = &args.base {
+        body.insert("base".to_owned(), Value::String(base.clone()));
+    }
     // Inserted in the order the serial version inserted them, so the patch body is
     // byte-identical.
-    if let Some(id) = resolved.0? {
+    if let Some(id) = milestone {
         body.insert("milestone".to_owned(), Value::from(id));
     }
     let mut notes = Vec::new();
-    if let Some((ids, label_notes)) = resolved.1? {
+    if let Some((ids, label_notes)) = label_ids {
         let ids: Vec<i64> = ids.into_iter().map(LabelId::get).collect();
         body.insert("labels".to_owned(), Value::from(ids));
         notes = label_notes;
     }
-    if let Some(names) = resolved.2? {
+    if let Some(names) = assignee_names {
         body.insert("assignees".to_owned(), Value::from(names));
     }
 
@@ -498,6 +501,7 @@ async fn edit(
     }
 
     let updated = patch(rt, &found.slug, found.index(), Value::Object(body)).await?;
+    support::interact::delivered();
     Ok((updated, notes))
 }
 

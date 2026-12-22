@@ -215,6 +215,7 @@ pub(crate) async fn run_reply(
             &reply_to(root, body),
         )
         .await?;
+    support::interact::delivered();
 
     if args.resolve {
         set_resolved(rt, &found.slug, thread, true).await.map_err(|e| {

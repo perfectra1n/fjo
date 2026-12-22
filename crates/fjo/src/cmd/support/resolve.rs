@@ -374,7 +374,7 @@ fn label_name(label: &Label) -> &str {
 
 /// An `--add-label`/`--remove-label` edit, worked out against the labels an issue or pull request
 /// carries now.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LabelChange {
     /// The `--add-label` labels it does not carry yet, resolved as [`label_ids`] resolves them.
     pub add: Vec<LabelId>,

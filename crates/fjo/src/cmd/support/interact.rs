@@ -723,13 +723,96 @@ impl Interact {
 
     /// Open the editor on `seed`, as an `ext` file, and return what came back: a post without what
     /// the editor added to it ([`super::editor::prose`]), a file kept in git exactly as saved.
-    pub fn edit(&self, seed: &str, ext: Ext) -> Result<String> {
+    ///
+    /// Until [`delivered`] says that it went out, the text is kept, and a command that fails
+    /// saves it ([`rescue`]). `holds` is what it is, for the flags that would send it again.
+    pub fn edit(&self, seed: &str, ext: Ext, holds: Holds) -> Result<String> {
         let saved = edit_text(&self.editor.resolve(self.git.as_ref())?, seed, ext)?;
-        Ok(match ext {
+        let changed = saved != seed;
+        let text = match ext {
             Ext::Markdown => super::editor::prose(&saved),
             Ext::Page | Ext::Shell => saved,
-        })
+        };
+        if changed && !text.trim().is_empty() {
+            let kept = Written { text: text.clone(), ext, holds };
+            WRITTEN.with(|w| *w.borrow_mut() = Some(kept));
+        }
+        Ok(text)
     }
+}
+
+/// What the text of an editor session is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holds {
+    /// A body, whole: what `--body-file` reads.
+    Body,
+    /// A title on the first line, then a body. The title is given again with this flag, or as an
+    /// operand where it is one (`wiki create TITLE`).
+    TitleAndBody { title: Option<&'static str> },
+}
+
+/// Text from an editor that has not gone out yet.
+struct Written {
+    text: String,
+    ext: Ext,
+    holds: Holds,
+}
+
+thread_local! {
+    static WRITTEN: std::cell::RefCell<Option<Written>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The text of the last editor session went out, or is saved elsewhere.
+pub fn delivered() {
+    WRITTEN.with(|w| w.borrow_mut().take());
+}
+
+/// `result`, having saved what was written in an editor when the command failed before the text
+/// went out: a refusal, a lost connection or a mistake in another flag must not cost it. Every
+/// command ends here.
+pub fn rescue(result: Result<()>) -> Result<()> {
+    let written = WRITTEN.with(|w| w.borrow_mut().take());
+    // A dry run's withheld request is not a failure: it printed the text it would have sent.
+    if let Err(e) = &result
+        && !forgejo_core::dry_run::withheld(e)
+        && let Some(written) = written
+        && let Some(flags) = written.save()
+    {
+        super::warn(&format!(
+            "what you wrote in the editor was not sent, and is saved; run the command again with \
+             `{flags}` in place of -e"
+        ));
+    }
+    result
+}
+
+impl Written {
+    /// Save it in a new private file, and answer the flags that send it. `None` when it cannot
+    /// be saved, which is not to replace the command's own error.
+    fn save(self) -> Option<String> {
+        use forgejo_core::dry_run::shell_word;
+        let (title, body) = match self.holds {
+            Holds::Body => (None, self.text),
+            Holds::TitleAndBody { title: flag } => {
+                let split = super::split_editor_text(&self.text);
+                let title = split.title.map(|t| match flag {
+                    Some(flag) => format!("{flag} {} ", shell_word(&t)),
+                    None => format!("{} ", shell_word(&t)),
+                });
+                (title, split.body.unwrap_or_default())
+            }
+        };
+        let path = save_body(&body, self.ext)?;
+        Some(format!("{}--body-file {}", title.unwrap_or_default(), shell_word(&path)))
+    }
+}
+
+/// `body` in a new private file, for a command that sends it again: its path, or `None` when it
+/// cannot be written.
+pub fn save_body(body: &str, ext: Ext) -> Option<String> {
+    let target = super::fs::Target::Fresh { prefix: "fjo-body", ext: ext.extension() };
+    let path = super::fs::write_private(target, body.as_bytes()).ok()?;
+    Some(path.display().to_string())
 }
 
 /// Open a URL in the user's browser — `browser` is the configured one, `None` the platform's

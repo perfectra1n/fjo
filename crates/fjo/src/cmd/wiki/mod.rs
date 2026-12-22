@@ -398,7 +398,8 @@ async fn create(
     // silently delete a heading.
     let (title, content) = match (&args.title, args.body.editor) {
         (None, true) => {
-            let buffer = support::Interact::of(rt).edit("", support::Ext::Page)?;
+            let holds = support::interact::Holds::TitleAndBody { title: None };
+            let buffer = support::Interact::of(rt).edit("", support::Ext::Page, holds)?;
             split_title(&buffer)?
         }
         (Some(t), _) => {
@@ -428,6 +429,7 @@ async fn create(
         .create_wiki_page(&slug.owner, &slug.name, &body)
         .await
         .map_err(|e| explain(e, slug, Some(&title)))?;
+    support::interact::delivered();
     report(emit, &page, &format!("Created {} in {slug}'s wiki", page.title))
 }
 
@@ -471,6 +473,7 @@ async fn edit(
         .edit_wiki_page(&slug.owner, &slug.name, &wire_name(&args.page), &body)
         .await
         .map_err(|e| explain(e, slug, Some(&args.page)))?;
+    support::interact::delivered();
 
     let what = match &args.title {
         Some(t) => format!("Renamed {} to {t}", current.title),

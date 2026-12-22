@@ -207,6 +207,10 @@ pub enum Porcelain {
 
 impl Porcelain {
     pub fn run(&self, globals: &GlobalOpts) -> Result<()> {
+        support::interact::rescue(self.group(globals))
+    }
+
+    fn group(&self, globals: &GlobalOpts) -> Result<()> {
         match self {
             Self::Auth(a) => auth::run(globals, a),
             Self::Config(a) => config::run(globals, a),

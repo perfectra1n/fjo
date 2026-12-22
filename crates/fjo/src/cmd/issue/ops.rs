@@ -35,7 +35,7 @@ use super::{
 };
 use crate::cmd::support::editor::BodySource;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
-use crate::cmd::support::interact::Needed;
+use crate::cmd::support::interact::{Holds, Needed};
 use crate::cmd::support::resolve::{IdFallback, Matching, Miss, pick};
 use crate::cmd::support::steps::Steps;
 use crate::cmd::support::targets::Plan;
@@ -104,11 +104,20 @@ struct Draft {
 async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     let (mut draft, template) = compose(cx, a).await?;
     if a.web {
+        if a.editor {
+            edit_draft(cx, &mut draft)?;
+        }
         return open_new_issue(cx, a, &draft, template.as_ref()).await;
     }
-    ensure_title(&mut draft)?;
-    let body = create_option(cx, &draft).await?;
-    let issue = match cx.api.issue().create_issue(cx.owner()?, cx.name()?, &body).await {
+    if !a.editor {
+        ensure_title(&mut draft)?;
+    }
+    // Looked up before the editor opens: a label that is not there must not cost the text.
+    let option = create_option(cx, &draft).await?;
+    if a.editor {
+        edit_draft(cx, &mut draft)?;
+    }
+    let issue = match file_issue(cx, &mut draft, option).await {
         Ok(i) => i,
         // A dry run's withheld request is not a failure: there is no draft to rescue.
         Err(e) if forgejo_core::dry_run::withheld(&e) => return Err(e),
@@ -116,6 +125,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             // Never swallow the server's reason; add the draft path and re-raise.
             let target = support::fs::Target::Fresh { prefix: "fjo-issue-draft", ext: "json" };
             if let Some(path) = support::drafts::save(target, &cx.host, cx.repo()?, &draft) {
+                support::interact::delivered();
                 let shown = path.display().to_string();
                 let retry = recover(cx, &shown);
                 support::warn(&format!(
@@ -125,11 +135,39 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             return Err(e);
         }
     };
+    support::interact::delivered();
     emit_issue(cx, &issue, "Created")
 }
 
+/// What an issue's editor buffer is: its title, then its body.
+const TITLED: Holds = Holds::TitleAndBody { title: Some("--title") };
+
+/// Send `draft` with the rest of its request, looked up already.
+async fn file_issue(
+    cx: &Cx,
+    draft: &mut Draft,
+    option: forgejo_model::CreateIssueOption,
+) -> Result<Issue> {
+    ensure_title(draft)?;
+    let body = forgejo_model::CreateIssueOption {
+        title: draft.title.clone(),
+        body: Some(draft.body.clone()),
+        ..option
+    };
+    cx.api.issue().create_issue(cx.owner()?, cx.name()?, &body).await
+}
+
+/// Open the editor on `draft`: its title on the first line, so that `-t 'x' -e` opens on `x`
+/// rather than on an empty buffer.
+fn edit_draft(cx: &Cx, draft: &mut Draft) -> Result<()> {
+    let seed = support::editor_seed(&draft.title, &draft.body);
+    let text = cx.interact.edit(&seed, support::Ext::Markdown, TITLED)?;
+    (draft.title, draft.body) = support::split_editor_text(&text).parts();
+    Ok(())
+}
+
 /// The draft the flags describe, layered in order: a recovered draft, then a template, then the
-/// body and title flags, then the editor, then a prompt for a title still missing.
+/// body and title flags. The editor, and a prompt for a title still missing, come after it.
 async fn compose(
     cx: &mut Cx,
     a: &CreateArgs,
@@ -166,17 +204,6 @@ async fn compose(
     }
     if let Some(title) = &a.title {
         draft.title = title.clone();
-    }
-
-    if a.editor {
-        // The first line is the title. Seeded with whatever we already have so that
-        // `-t 'x' -e` opens an editor with `x` on line one rather than an empty buffer.
-        let text = cx
-            .interact
-            .edit(&support::editor_seed(&draft.title, &draft.body), support::Ext::Markdown)?;
-        let (title, body) = support::split_editor_text(&text).parts();
-        draft.title = title;
-        draft.body = body;
     }
 
     Ok((draft, template))
@@ -228,7 +255,7 @@ fn ensure_title(draft: &mut Draft) -> Result<()> {
     Ok(())
 }
 
-/// The request body for `draft`, its names resolved to ids.
+/// The request body for `draft` but for its text, its names resolved to ids.
 ///
 /// Named labels and a named milestone are resolved before anything is written, so a typo is a
 /// validation error naming the labels that do exist rather than a half-created issue.
@@ -257,8 +284,6 @@ async fn create_option(cx: &Cx, draft: &Draft) -> Result<forgejo_model::CreateIs
     let assignees = resolved.2?;
 
     Ok(forgejo_model::CreateIssueOption {
-        title: draft.title.clone(),
-        body: Some(draft.body.clone()),
         assignees: Some(assignees),
         labels: Some(label_ids.into_iter().map(LabelId::get).collect()),
         milestone: milestone.map(|m| m.get()),
@@ -623,7 +648,7 @@ async fn comment(cx: &mut Cx, a: &CommentArgs) -> Result<()> {
             Some(id) => existing_comment(cx, id).await?.body,
             None => body.clone(),
         };
-        body = cx.interact.edit(&seed, support::Ext::Markdown)?;
+        body = cx.interact.edit(&seed, support::Ext::Markdown, Holds::Body)?;
     }
     if body.trim().is_empty() {
         if !support::may_prompt() {
@@ -659,6 +684,7 @@ async fn comment(cx: &mut Cx, a: &CommentArgs) -> Result<()> {
                 .await?
         }
     };
+    support::interact::delivered();
 
     cx.emit.one_text(&comment, |_| format!("{}\n", comment.html_url))
 }
@@ -690,9 +716,9 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
         current.get(cx).await?;
     }
 
+    // Everything the flags name is looked up before the text is read, so that no mistake in them
+    // costs what is typed in the editor.
     let mut patch = IssuePatch::default();
-    edit_text(cx, a, &mut current, &mut patch).await?;
-
     if let Some(title) = &a.milestone {
         patch.milestone = Some(
             support::resolve::milestone_id(&cx.api, cx.repo()?, title, IdFallback::Refuse)
@@ -710,8 +736,11 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
         patch.assignees = Some(edited_assignees(cx, &assignees, &mut current).await?);
     }
 
+    let labels = plan_labels(cx, a, &mut current).await?;
+    edit_text(cx, a, &mut current, &mut patch).await?;
+
     let mut steps = Steps::default();
-    let labels = edit_labels(cx, a, &mut current, &patch, &mut steps).await?;
+    edit_labels(cx, a, &labels, &patch, &mut steps).await?;
 
     let number = a.target.number;
     let issue = if patch.is_empty() {
@@ -724,10 +753,12 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
             let retry = rest_of_edit(cx, a, &[], &patch);
             steps.failed(format!("make the other changes to #{number}"), e, [retry.into()])
         })?;
+        support::interact::delivered();
         steps.done(format!("the other changes were made to #{number}"));
         issue
     };
-    Ok((detach_missed(cx, number, issue, &labels.detached, &mut steps).await?, labels.notes))
+    let detached = &labels.change.remove;
+    Ok((detach_missed(cx, number, issue, detached, &mut steps).await?, labels.notes))
 }
 
 /// `label` coming off, as the [`Steps`] of an edit name it.
@@ -738,7 +769,7 @@ fn label_removed(label: &Label) -> String {
 /// The command that does what is left of the edit `a` once its new labels are on: take `labels`
 /// off, and make the changes of `patch`. A body that is not on the command line or in a file (it
 /// came from the editor or a pipe, or has several lines) is left for the user to name.
-fn rest_of_edit(cx: &Cx, a: &EditArgs, labels: &[&Label], patch: &IssuePatch) -> Command {
+fn rest_of_edit(cx: &Cx, a: &EditArgs, labels: &[Label], patch: &IssuePatch) -> Command {
     let mut cmd = cx.command("issue edit").operand(&a.target.number.to_string());
     for label in labels {
         cmd = cmd.flag_value("--remove-label", &label.name);
@@ -821,7 +852,7 @@ async fn edit_text(
             patch.body.as_deref().unwrap_or(&issue.body),
         );
         let (title, body) =
-            support::split_editor_text(&cx.interact.edit(&seed, support::Ext::Markdown)?)
+            support::split_editor_text(&cx.interact.edit(&seed, support::Ext::Markdown, TITLED)?)
                 .edited()?;
         patch.title = Some(title);
         patch.body = Some(body);
@@ -848,19 +879,9 @@ async fn edited_assignees(
     Ok(resolved.apply(who, Compare::IgnoreCase))
 }
 
-/// Add and remove the named labels through the label endpoints. `PUT /labels` would replace the
-/// set, which is exactly the silent data loss `--add-label` exists to avoid. Every name is
-/// resolved before the first write, so a typo in the second name changes nothing.
-///
-/// What goes through is recorded in `steps`; `patch` is the rest of the edit, for the command
-/// that finishes it when a removal fails.
-async fn edit_labels(
-    cx: &Cx,
-    a: &EditArgs,
-    current: &mut Current,
-    patch: &IssuePatch,
-    steps: &mut Steps,
-) -> Result<LabelEdit> {
+/// Resolve the labels `a` adds and removes. Every name is resolved before the first write, so a
+/// typo in the second name changes nothing.
+async fn plan_labels(cx: &Cx, a: &EditArgs, current: &mut Current) -> Result<LabelEdit> {
     let labels = SetEdit::new(&a.add_label, &a.remove_label);
     if labels.is_empty() {
         return Ok(LabelEdit::default());
@@ -868,26 +889,44 @@ async fn edit_labels(
     let attached = current.get(cx).await?.labels.clone();
     let (change, notes) =
         support::resolve::plan_label_change(&cx.api, cx.repo()?, &attached, labels).await?;
-    if !change.add.is_empty() {
-        shared::add_labels(cx, a.target.number, &change.add).await?;
+    let removing = attached.iter().filter(|l| change.remove.contains(&l.id)).cloned().collect();
+    Ok(LabelEdit { change, attached, removing, notes })
+}
+
+/// Make the change of `labels` through the label endpoints. `PUT /labels` would replace the set,
+/// which is exactly the silent data loss `--add-label` exists to avoid.
+///
+/// What goes through is recorded in `steps`; `patch` is the rest of the edit, for the command
+/// that finishes it when a removal fails.
+async fn edit_labels(
+    cx: &Cx,
+    a: &EditArgs,
+    labels: &LabelEdit,
+    patch: &IssuePatch,
+    steps: &mut Steps,
+) -> Result<()> {
+    if !labels.change.add.is_empty() {
+        shared::add_labels(cx, a.target.number, &labels.change.add).await?;
         steps.done(format!("the new labels were added to #{}", a.target.number));
     }
-    let removing: Vec<&Label> = attached.iter().filter(|l| change.remove.contains(&l.id)).collect();
-    for (i, label) in removing.iter().enumerate() {
-        shared::detach_label(cx, a.target.number, label, &attached).await.map_err(|e| {
-            let retry = rest_of_edit(cx, a, &removing[i..], patch);
+    for (i, label) in labels.removing.iter().enumerate() {
+        shared::detach_label(cx, a.target.number, label, &labels.attached).await.map_err(|e| {
+            let retry = rest_of_edit(cx, a, &labels.removing[i..], patch);
             steps.failed(format!("remove label {}", label.name), e, [retry.into()])
         })?;
         steps.done(label_removed(label));
     }
-    Ok(LabelEdit { detached: change.remove, notes })
+    Ok(())
 }
 
-/// What [`edit_labels`] did.
+/// The label part of an edit, planned.
 #[derive(Debug, Default)]
 struct LabelEdit {
-    /// The labels asked off the issue, for the caller to check against the issue's last answer.
-    detached: Vec<LabelId>,
+    change: support::resolve::LabelChange,
+    /// Every label on the issue before the edit.
+    attached: Vec<Label>,
+    /// Those of them to take off.
+    removing: Vec<Label>,
     /// Notes about the edit, for the caller to print once its last write has gone through.
     notes: Vec<String>,
 }

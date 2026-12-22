@@ -206,12 +206,17 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                         let current =
                             api.repo().get_git_hook(&slug.owner, &slug.name, &a.hook).await?;
                         // `.sh`, so the editor highlights what is, in fact, a shell script.
-                        support::Interact::of(rt).edit(&seed(&current), support::Ext::Shell)?
+                        support::Interact::of(rt).edit(
+                            &seed(&current),
+                            support::Ext::Shell,
+                            support::interact::Holds::Body,
+                        )?
                     }
                 };
                 let body = EditGitHookOption { content: Some(content) };
                 let hook =
                     api.repo().edit_git_hook(&slug.owner, &slug.name, &a.hook, &body).await?;
+                support::interact::delivered();
                 emit.done(&format!("{} is now {} ({})", hook.name, active(&hook), summary(&hook)));
                 emit.one(&hook, |t| detail(t, &hook))
             }
