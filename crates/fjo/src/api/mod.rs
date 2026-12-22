@@ -28,7 +28,9 @@ use std::io::Write;
 use clap::{ArgMatches, Args};
 use forgejo_core::error::classify::excerpt;
 use forgejo_core::error::{Error, ErrorKind, Result, usage};
-use forgejo_core::http::{Accept, Body, Client, Mime, RawResponse, Request, encode, redact};
+use forgejo_core::http::{
+    Accept, Body, Client, Mime, RawResponse, Redirects, Request, encode, redact,
+};
 use serde_json::Value;
 
 use crate::cmd::support::{self, machine::Triad};
@@ -148,6 +150,8 @@ async fn execute(
     let (path, endpoint_query) = endpoint_path(&args.endpoint, rt, globals)?;
     let mut req = Request::get(path).accept(Accept::Json);
     set_method(&mut req, method)?;
+    // An endpoint fjo does not know may be a file, which an instance may keep somewhere else.
+    req.redirects = Redirects::Announced(warn_elsewhere);
 
     // Before the `-f`/`-F` fields, so the order on the wire matches the order the user typed.
     for (key, value) in endpoint_query {
@@ -187,6 +191,17 @@ async fn execute(
         return paginated(rt, globals, args, &req, &pipeline).await;
     }
     single(rt, globals, args, req, &pipeline).await
+}
+
+/// Said once, however many pages come from there.
+fn warn_elsewhere(to: &str) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        crate::cmd::support::warn(&format!(
+            "warning: the instance redirected this to {to}; what is printed comes from there, not \
+             from the instance (no credential goes with it)"
+        ));
+    });
 }
 
 /// The `--json`/`--jq`/`--template`/`--csv` pipeline for an arbitrary endpoint.

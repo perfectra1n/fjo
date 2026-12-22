@@ -27,7 +27,7 @@ use std::io::Write;
 use std::time::Duration;
 
 use forgejo_core::error::{FetchFailure, UpgradeProblem, usage};
-use forgejo_core::http::{HttpRequest, Method, OutBody, Transport};
+use forgejo_core::http::{HttpRequest, Method, OutBody, Redirects, Transport};
 use forgejo_core::{Error, ErrorKind, Result};
 use futures::StreamExt;
 use serde::Deserialize;
@@ -205,7 +205,7 @@ impl Source<'_> {
             timeout: Some(timeout),
             instance: None,
             signer: None,
-            no_redirects: false,
+            redirects: Redirects::Anywhere,
         };
         // The one header beyond the transport's `User-Agent`. No `Authorization`, ever.
         if let Ok(accept) =

@@ -540,7 +540,6 @@ mod tests {
         ("cmd/auth/status.rs", "project"),
         ("error/render.rs", "pr checks does"),
         // To be given the address the message names.
-        ("error/render.rs", "auth login"),
     ];
 
     /// The commands a line of source names, each without its `fjo`: what follows it in backticks,

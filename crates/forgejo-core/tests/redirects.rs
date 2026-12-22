@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use forgejo_core::ErrorKind;
 use forgejo_core::config::{InstanceSettings, MapEnv};
 use forgejo_core::http::{
-    Auth, Client, Connection, ConnectionSpec, Credentials, Request, RetryPolicy,
+    Auth, Client, Connection, ConnectionSpec, Credentials, Redirects, Request, RetryPolicy,
 };
 use forgejo_core::oauth::Endpoints;
 use serde_json::json;
@@ -139,14 +139,18 @@ async fn the_root_instance_keeps_its_credentials_from_one_below_it() {
             .expect("a client")
     };
     for path in ["found", "kept"] {
-        client().value(with_headers(Request::get(format!("/{path}")))).await.expect("followed");
+        let req = with_headers(Request::get(format!("/{path}")));
+        let e = client().value(req.clone()).await.expect_err("not the instance's answer");
+        assert!(matches!(e.kind(), ErrorKind::RedirectLeftInstance { write: false, .. }), "{e:?}");
+        assert_eq!(server.take().len(), 1, "{path}");
+        drop(client().bytes(req).await.expect("a download is followed"));
         let seen = server.take();
         assert_eq!(seen.len(), 2, "{path}: {seen:?}");
         assert_eq!(leaks(&seen[1]), [""; 0], "{path}: {seen:?}");
     }
     let body = Request::post("/kept").json_body(&json!({"title": "x-secret"})).expect("a body");
     let e = client().value(body).await.expect_err("nothing the user wrote goes there");
-    assert!(matches!(e.kind(), ErrorKind::RedirectedBodyRefused { .. }), "{e:?}");
+    assert!(matches!(e.kind(), ErrorKind::RedirectLeftInstance { .. }), "{e:?}");
     server.take();
     assert!(client().web_bytes(&server.url("/f1/attachments/1")).await.is_err());
     assert!(client().web_bytes(&server.url("/x/../f1/attachments/1")).await.is_err());
@@ -202,7 +206,7 @@ async fn a_redirect_out_of_the_instance_carries_no_credential() {
     ]);
     for path in ["same-host", "climb", "hidden-climb", "other-host", "there-and-back"] {
         let req = with_headers(Request::get(format!("/{path}")));
-        server.client().value(req).await.expect("followed all the same");
+        drop(server.client().bytes(req).await.expect("followed all the same"));
         let seen = server.take();
         assert_eq!(leaks(&seen[0]), SECRETS, "{path}: the instance itself is sent them");
         assert!(seen.len() > 1, "{path}");
@@ -240,26 +244,54 @@ async fn a_body_is_never_sent_on_out_of_the_instance() {
         ("/f1/api/v1/same-host", 307, "/f2/steal"),
         ("/f1/api/v1/other-host", 308, "http://localhost:{port}/f1/api/v1/x"),
         ("/f1/login/oauth/access_token", 307, "http://localhost:{port}/login"),
-        ("/f1/api/v1/as-a-get", 302, "/f2/get"),
     ]);
     for path in ["same-host", "other-host"] {
         let req = Request::post(format!("/{path}")).json_body(&json!({"body": "x-secret"}));
         let e = server.client().value(req.expect("json")).await.expect_err("refused");
-        assert!(matches!(e.kind(), ErrorKind::RedirectedBodyRefused { .. }), "{e:?}");
+        assert!(matches!(e.kind(), ErrorKind::RedirectLeftInstance { .. }), "{e:?}");
         assert_eq!(server.take().len(), 1, "{path}");
     }
     let form = vec![("code".to_owned(), "x-secret".to_owned())];
     let url = server.url("/f1/login/oauth/access_token");
     let e = server.client().anonymous().web_form_raw(&url, form).await.expect_err("refused");
-    assert!(matches!(e.kind(), ErrorKind::RedirectedBodyRefused { .. }), "{e:?}");
+    assert!(matches!(e.kind(), ErrorKind::RedirectLeftInstance { .. }), "{e:?}");
     assert_eq!(server.take().len(), 1);
+}
 
-    // A 302 asks for a GET, which has no body to send.
-    let req = Request::post("/as-a-get").json_body(&json!({"body": "x-secret"}));
-    server.client().value(req.expect("json")).await.expect("followed");
-    let seen = server.take();
-    assert!(seen[1].line.starts_with("GET /f2/get"), "{seen:?}");
-    assert!(leaks(&seen[1]).is_empty(), "{seen:?}");
+/// Bug this prevents: what another server answered reported as the instance's: a write answered
+/// `302`, followed with a `GET` whose 200 said that it was done, and a list read from anywhere the
+/// redirect led. Neither is asked of another server, however the request was made.
+#[tokio::test]
+async fn only_a_download_is_answered_from_outside_the_instance() {
+    let server = Server::start(&[
+        ("/f1/api/v1/away", 302, "/f2/there"),
+        ("/f1/api/v1/gone", 303, "http://localhost:{port}/f2/there"),
+        ("/f1/api/v1/first", 302, "/f1/api/v1/away"),
+    ]);
+    for path in ["/away", "/gone", "/first"] {
+        let post = || Request::post(path).json_body(&json!({"a": 1})).expect("json");
+        let mut said_so = Request::delete(path);
+        said_so.redirects = Redirects::Anywhere;
+        let client = server.client();
+        for (e, write) in [
+            (client.empty(post()).await.expect_err("a write"), true),
+            (client.value(post()).await.expect_err("a write"), true),
+            (client.empty(said_so).await.expect_err("a write"), true),
+            (client.value(Request::get(path)).await.expect_err("a read"), false),
+            (client.json::<Vec<u8>>(Request::get(path)).await.expect_err("a read"), false),
+            (client.raw(Request::get(path)).await.expect_err("a read"), false),
+        ] {
+            let ErrorKind::RedirectLeftInstance { to, write: said, .. } = e.kind() else {
+                panic!("{path}: {e:?}")
+            };
+            assert!(*said == write && to.ends_with("/f2/there"), "{path}: {e:?}");
+            assert_eq!(e.may_have_arrived(), write, "{path}");
+        }
+        let seen = server.take();
+        assert!(seen.iter().all(|s| !s.line.contains("/f2/")), "{seen:?}");
+        drop(server.client().bytes(Request::get(path)).await.expect("a download"));
+        assert!(server.take().last().is_some_and(|s| s.line.contains("/f2/there")), "{path}");
+    }
 }
 
 /// Bug this prevents: a release asset whose `browser_download_url` starts with the instance's

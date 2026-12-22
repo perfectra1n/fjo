@@ -223,6 +223,45 @@ fn a_login_header_is_for_its_instance_and_its_secret_is_never_written() {
     assert!(!there.whole().contains(SECRET) && !there.whole().contains("tok"), "{there:?}");
 }
 
+/// Bug this prevents: an answer from wherever a redirect led printed as the instance's, or taken
+/// for the success of a write that nobody carried out. `fjo api` alone goes there, for a read, and
+/// says so; what it asks there carries no token.
+#[test]
+fn an_answer_from_outside_the_instance_is_not_the_instances() {
+    let other = Server::start(|_| {
+        let total = ("X-Total-Count", "1".to_owned());
+        Answer(200, vec![total], r#"[{"login":"somebody"}]"#.to_owned())
+    });
+    let away = format!("{}/api/v1/user", other.base);
+    let server = Server::start(move |asked| match asked.path.as_str() {
+        "/api/v1/user" if asked.header("authorization") == Some("token tok") => Answer::user("me"),
+        _ => Answer::to(&away),
+    });
+    let dir = tmp();
+    let login = ["auth", "login", "--host", &server.base, "--with-token"];
+    cmd(dir.path()).args(login).write_stdin("tok\n").assert().success();
+    server.take();
+    for args in [
+        &["repo", "view", "me/r"][..],
+        &["label", "create", "bug", "-c", "ff0000", "-R", "me/r"],
+        &["api", "-X", "DELETE", "repos/me/r"],
+        &["api", "-f", "a=b", "repos/me/r"],
+    ] {
+        let out = cmd(dir.path()).args(args).assert().code(1).stdout("");
+        let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+        assert!(err.contains("fjo did not follow") && err.contains(&other.base), "{args:?}: {err}");
+        assert!(err.contains("log in there") && !err.contains("auth login"), "{args:?}: {err}");
+        assert!(other.take().is_empty(), "{args:?}");
+    }
+    for args in [&["api", "moved"][..], &["api", "--paginate", "moved"]] {
+        let warned = contains("warning: the instance redirected this to").count(1);
+        let ok = cmd(dir.path()).args(args).assert().success().stderr(warned);
+        ok.stdout(contains("somebody"));
+        let there = other.take();
+        assert!(!there.is_empty() && !there[0].whole().contains("tok"), "{there:?}");
+    }
+}
+
 /// A header given by its value works, and is said to be stored now.
 #[test]
 fn a_login_header_given_by_value_is_said_to_be_stored() {

@@ -39,7 +39,7 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::error::{Result, local_failure, usage};
 use crate::http::connection::Connection;
-use crate::http::transport::{HttpRequest, OutBody, ReqwestTransport, Transport};
+use crate::http::transport::{HttpRequest, OutBody, Redirects, ReqwestTransport, Transport};
 use crate::http::{InstanceRoot, encode, redact};
 
 /// One cookie to present. The value is secret: a session cookie is a bearer credential.
@@ -374,7 +374,7 @@ impl WebClient {
             timeout: None,
             instance: Some(self.root()?),
             signer: None,
-            no_redirects: false,
+            redirects: Redirects::Never,
         };
         let resp = self.transport.execute(req).await?;
         let status = resp.status;

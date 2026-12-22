@@ -31,7 +31,9 @@
 //!   A signature ([`super::sign`]) is made only for what fjo asked itself: a signed request goes on
 //!   to the same path and query over `https` or with a slash more or less, and off the instance
 //!   unsigned. Any other redirect of one is refused.
-//! - **A body** never leaves the instance ([`ErrorKind::RedirectedBodyRefused`]).
+//! - **What leaves.** Only a download, or a read whose caller says so aloud: see [`Redirects`]. A
+//!   write, and an answer fjo would read as the instance's own, never comes from anywhere else
+//!   ([`ErrorKind::RedirectLeftInstance`]).
 
 use std::fmt;
 use std::pin::Pin;
@@ -95,16 +97,31 @@ pub struct HttpRequest {
     /// Whole-request deadline. `None` means "use the transport's default", which is what
     /// downloads want, since a 2 GB asset legitimately takes minutes.
     pub timeout: Option<Duration>,
-    /// The instance the headers are for. A redirect that leaves it is followed without them and
-    /// never with the body. `None` means the whole origin of `url`.
+    /// The instance the headers are for: `redirects` says whether one that leaves it is followed.
+    /// `None` means the whole origin of `url`.
     pub instance: Option<InstanceRoot>,
     /// Signs the request for the API of `instance`: see [`super::sign`]. The signature is made
     /// here, for what is really sent, and is in no [`HttpRequest`]: a write a dry run withholds is
     /// never signed, a retry and each redirect on the instance are signed afresh, and a request
     /// that left the instance is not signed at all.
     pub signer: Option<Arc<dyn SshSigner>>,
-    /// Take a redirect as the answer rather than follow it.
-    pub no_redirects: bool,
+    pub redirects: Redirects,
+}
+
+/// Which redirects a request follows, decided where it is made. One that leaves the instance goes
+/// on without anything of the user's, and only for a `GET` or a `HEAD`, whatever is said here.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum Redirects {
+    /// Those that stay on the instance. For everything the instance itself has to answer: from
+    /// another server, a list of issues would be printed, and scripted with, as the instance's.
+    #[default]
+    Within,
+    /// Those to other servers as well: a download, which an instance may keep in object storage.
+    Anywhere,
+    /// As [`Redirects::Anywhere`], calling this with the masked address of each that leaves.
+    Announced(fn(&str)),
+    /// None: the redirect is the answer.
+    Never,
 }
 
 impl fmt::Debug for HttpRequest {
@@ -542,16 +559,18 @@ pub(super) fn tls_elsewhere(e: Error) -> Error {
 /// The request that follows `req`'s redirect, or `None` when the response is the answer.
 ///
 /// Within the instance the request goes on as it was: a renamed repository, an upgrade to
-/// `https`. Anywhere else it goes on with nothing of the user's but what it accepts — a release
-/// asset served by object storage is downloaded, and object storage learns no token. A body is
-/// never sent there.
+/// `https`. Anywhere else a download goes on with nothing of the user's but what it accepts — a
+/// release asset served by object storage is downloaded, and object storage learns no token — and
+/// anything else is refused ([`Redirects`]).
 ///
 /// With verification off, a redirect is followed only where [`may_follow`] allows.
 /// `--insecure-skip-tls-verify` is a statement about one instance's certificate; following a
 /// redirect elsewhere with checks still off would extend it to a host nobody vouched for.
+///
+/// `asked` is the method and address the chain started with.
 fn next_hop(
     req: &HttpRequest,
-    start: &Url,
+    (asked, start): (&Method, &Url),
     status: StatusCode,
     location: Option<&http::HeaderValue>,
     insecure: bool,
@@ -603,14 +622,19 @@ fn next_hop(
             }
             (headers, on, req.signer.clone(), false)
         }
-        None if !matches!(body, OutBody::Empty) => {
-            return Err(Error::new(ErrorKind::RedirectedBodyRefused {
-                from: redact::url(current.as_str()).into_owned(),
-                to: redact::url(next.as_str()).into_owned(),
-            }));
-        }
         // Once out, nothing comes back, even if the chain returns.
         None => {
+            let to = redact::url(next.as_str()).into_owned();
+            let read = matches!(*asked, Method::GET | Method::HEAD);
+            match req.redirects {
+                Redirects::Anywhere if read => {}
+                Redirects::Announced(tell) if read => tell(&to),
+                _ => {
+                    let from = redact::url(current.as_str()).into_owned();
+                    let write = !read;
+                    return Err(Error::new(ErrorKind::RedirectLeftInstance { from, to, write }));
+                }
+            }
             next = without_echoed_sudo(next, current);
             (portable(&req.headers), InstanceRoot::of_origin(&next), None, true)
         }
@@ -623,7 +647,7 @@ fn next_hop(
         timeout: req.timeout,
         instance: Some(instance),
         signer,
-        no_redirects: req.no_redirects,
+        redirects: req.redirects,
     };
     Ok(Some(Hop { req, leaves }))
 }
@@ -697,10 +721,11 @@ fn may_follow(start: &Url, next: &Url) -> bool {
 impl Transport for ReqwestTransport {
     fn execute(&self, req: HttpRequest) -> BoxFuture<'_, Result<Response>> {
         Box::pin(async move {
-            let Some(follow) = self.follow.as_ref().filter(|_| !req.no_redirects) else {
+            let follow = self.follow.as_ref();
+            let Some(follow) = follow.filter(|_| !matches!(req.redirects, Redirects::Never)) else {
                 return self.send(req, false).await;
             };
-            let start = req.url.clone();
+            let asked = (req.method.clone(), req.url.clone());
             let deadline = req.timeout.map(|t| Instant::now() + t);
             let mut req = req;
             // Once out, nothing comes back, even if the chain returns.
@@ -709,7 +734,8 @@ impl Transport for ReqwestTransport {
                 req.timeout = deadline.map(|d| d.saturating_duration_since(Instant::now()));
                 let resp = self.send(req.clone(), left).await?;
                 let location = resp.headers.get(http::header::LOCATION);
-                match next_hop(&req, &start, resp.status, location, follow.insecure)? {
+                match next_hop(&req, (&asked.0, &asked.1), resp.status, location, follow.insecure)?
+                {
                     Some(hop) => {
                         left |= hop.leaves;
                         req = hop.req;
@@ -1673,7 +1699,7 @@ mod tests {
             timeout: None,
             instance: None,
             signer: None,
-            no_redirects: false,
+            redirects: Redirects::Anywhere,
         }
     }
 
@@ -1791,7 +1817,7 @@ mod tests {
 
     /// Method and body across a redirect, as reqwest treated them: `303` becomes a `GET` without
     /// the body, `307` repeats the method and the body, and a `POST` answered `301` or `302`
-    /// becomes a `GET` too, which off the instance is followed like any download.
+    /// becomes a `GET` too.
     #[tokio::test]
     async fn a_redirect_keeps_or_drops_the_method_and_body_by_status() {
         let json = || OutBody::Bytes {
@@ -1801,8 +1827,7 @@ mod tests {
         for (status, location, line, body, content_type) in [
             (303, "/next", "GET /next", "", None),
             (307, "/next", "POST /next", r#"{"a":1}"#, Some("application/json")),
-            (303, "http://localhost:{port}/next", "GET /next", "", None),
-            (301, "http://localhost:{port}/next", "GET /next", "", None),
+            (301, "/next", "GET /next", "", None),
         ] {
             let (port, seen) = recording_server(status, location);
             let req = credentialed(Method::POST, port, json());
@@ -1938,7 +1963,7 @@ mod tests {
         for location in ["/api/v1/next", "http://localhost:{port}/next"] {
             let (port, seen) = recording_server(303, location);
             let mut req = signing(Method::PUT, port, "", OutBody::Empty);
-            req.no_redirects = true;
+            req.redirects = Redirects::Never;
             let (resp, seen) = send_in("", req, port, &seen).await;
 
             assert_eq!(resp.expect("the redirect").status, 303, "{location}");
@@ -2010,7 +2035,7 @@ mod tests {
             let (resp, seen) = send_in("", req, port, &seen).await;
 
             let e = resp.expect_err("refused");
-            assert!(matches!(e.kind(), ErrorKind::RedirectedBodyRefused { .. }), "{e:?}");
+            assert!(matches!(e.kind(), ErrorKind::RedirectLeftInstance { .. }), "{e:?}");
             assert_eq!(seen.len(), 1, "{status} {method}: followed to {:?}", seen.last());
             assert!(seen[0].body.contains("hunter2"), "the instance got the body");
         }
@@ -2025,7 +2050,7 @@ mod tests {
             timeout: None,
             instance: None,
             signer: None,
-            no_redirects: false,
+            redirects: Redirects::Anywhere,
         }
     }
 
@@ -2093,7 +2118,7 @@ mod tests {
             timeout: None,
             instance: None,
             signer: None,
-            no_redirects: false,
+            redirects: Redirects::Anywhere,
         };
         let d = format!("{req:?}");
         assert!(!d.contains("s3cret"), "{d}");

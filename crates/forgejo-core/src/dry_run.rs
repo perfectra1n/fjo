@@ -871,7 +871,7 @@ fn skip_global_options(words: &[String]) -> &[String] {
 mod tests {
     use super::*;
     use crate::context::git::FakeGit;
-    use crate::http::transport::{Canned, FakeTransport};
+    use crate::http::transport::{Canned, FakeTransport, Redirects};
     use bytes::Bytes;
     use http::HeaderMap;
 
@@ -914,7 +914,7 @@ mod tests {
             timeout: None,
             instance: None,
             signer: None,
-            no_redirects: false,
+            redirects: Redirects::default(),
         }
     }
 

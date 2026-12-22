@@ -1,0 +1,31 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "format!(\"{}\\n{}\", left(\"POST\"), left(\"GET\"))"
+---
+error: the instance redirected this change to another address, and fjo did not follow
+
+  request: POST /api/v1/repos/perf3ct/fjo/issues
+  from:    https://git.example.org/api/v1/repos/perf3ct/example/issues
+  to:      https://elsewhere.example/api/v1/repos/perf3ct/example/issues
+
+what to do:
+  only the instance itself is sent a change. It answered with a redirect, not a
+  result, so nothing says that the change was made.
+  if the instance has moved, log in there. If not, whoever runs it can say why
+  it, or a proxy in front of it, sends requests to that address. What it answers
+  without a login:
+  1. curl -sSI https://git.example.org/api/v1/repos/perf3ct/example/issues
+  note: the request may have arrived: check with
+        `fjo api repos/perf3ct/fjo/issues` before sending it again.
+error: the instance redirected this request to another address, and fjo did not follow
+
+  request: GET /api/v1/repos/perf3ct/fjo/issues
+  from:    https://git.example.org/api/v1/repos/perf3ct/example/issues
+  to:      https://elsewhere.example/api/v1/repos/perf3ct/example/issues
+
+what to do:
+  an answer from another server is not the instance's, so fjo does not use it.
+  if the instance has moved, log in there. If not, whoever runs it can say why
+  it, or a proxy in front of it, sends requests to that address. What it answers
+  without a login:
+  1. curl -sSI https://git.example.org/api/v1/repos/perf3ct/example/issues

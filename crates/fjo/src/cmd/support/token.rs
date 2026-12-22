@@ -3,7 +3,7 @@
 
 use forgejo_core::error::classify::WITHHELD;
 use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_core::http::{Client, Request, encode};
+use forgejo_core::http::{Client, Redirects, Request, encode};
 use forgejo_model::{AccessToken, CreateAccessTokenOption};
 
 /// `POST /users/{login}/tokens` on a password-authenticated `client`.
@@ -21,7 +21,7 @@ pub async fn create(
         .scope("write:user")
         .answers_secret()
         .json_body(body)?;
-    req.no_redirects = true;
+    req.redirects = Redirects::Never;
     let ctx = client.request_ctx(&req);
     let made = client.json::<AccessToken>(req).await.and_then(|made| {
         if made.sha1.trim().is_empty() {

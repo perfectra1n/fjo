@@ -111,8 +111,11 @@ which path it is asking about; `fjo auth setup-git` sets that up.
 A token goes to the instance's own address and path prefix only. An instance at the root
 of an address owns every path there except those of the other instances in hosts.toml;
 with only the root configured it owns the whole address, so add each of several
-instances that share one. A redirect that leaves them is followed without the token and
-any `-H` header, and not at all when it would send the contents of your request again.
+instances that share one. A redirect that leaves the instance is followed only for a
+download (a release file, an archive, a log, which it may keep in object storage) and for
+a read with `fjo api`, which warns: without the token and any `-H` header. For anything
+else it is an error, since another server's answer is not the instance's. If the
+instance has moved, log in to its new address.
 
 ## Instance settings
 
@@ -131,7 +134,7 @@ the first login, which already needs them, and stores them when it succeeds. A `
 a header is read from the environment by each command and is never written to disk.
 
 They are the instance's alone, by the rule for its token above: another instance on the
-same address gets none of them, and a redirect that leaves the instance is followed
+same address gets none of them, and a download redirected off the instance is fetched
 without the headers and the client certificate, trusting the system's CAs only. git
 follows no redirect at all for an instance with a certificate setting, since it would
 take the setting along; update a remote that still uses a renamed repository's old

@@ -233,7 +233,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         // A refused redirect is refused again on every attempt; the warning is not a transport
         // failure at all.
         InsecureRedirectRefused { .. }
-        | RedirectedBodyRefused { .. }
+        | RedirectLeftInstance { .. }
         | RedirectRefused { .. }
         | TlsVerificationDisabled { .. }
         // A setting that cannot be used: nothing was sent.

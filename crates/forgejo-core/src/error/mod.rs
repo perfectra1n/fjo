@@ -104,7 +104,8 @@ impl Error {
                 | ErrorKind::Timeout { .. }
                 | ErrorKind::SignatureClock { .. }
                 | ErrorKind::BodyCut { .. }
-                | ErrorKind::Decode { .. } => true,
+                | ErrorKind::Decode { .. }
+                | ErrorKind::RedirectLeftInstance { .. } => true,
                 ErrorKind::ServerError { status, .. }
                 | ErrorKind::UnexpectedStatus { status, .. }
                 | ErrorKind::WebRefused { status, .. } => *status >= 500,
@@ -275,7 +276,7 @@ impl std::error::Error for Error {
             | TlsVerificationDisabled { .. }
             | ConnectionSetting { .. }
             | InsecureRedirectRefused { .. }
-            | RedirectedBodyRefused { .. }
+            | RedirectLeftInstance { .. }
             | RedirectRefused { .. }
             | OauthNotSupported { .. }
             | OauthAuthorizationDenied { .. }
@@ -1308,11 +1309,13 @@ pub enum ErrorKind {
         from: String,
         to: String,
     },
-    /// The server redirected a request that carries a body to somewhere outside the instance, and
-    /// asked for the body to be sent again: what the user wrote is for their instance only.
-    RedirectedBodyRefused {
+    /// The server redirected a request to somewhere outside the instance, and it is not one that
+    /// may leave ([`crate::http::transport::Redirects`]): a write is for the instance alone, and
+    /// an answer from elsewhere is not the instance's.
+    RedirectLeftInstance {
         from: String,
         to: String,
+        write: bool,
     },
     /// A redirect chain fjo would not follow to its end: it ran past the redirect limit, or
     /// pointed at a URL that is neither `http` nor `https`. The server answers the same way
@@ -1948,7 +1951,7 @@ impl ErrorKind {
             // not follow to another origin.
             TlsVerificationDisabled { .. } | InsecureRedirectRefused { .. } => 1,
             // A redirect fjo will not follow: the server's answer, not the network's.
-            RedirectRefused { .. } | RedirectedBodyRefused { .. } => 1,
+            RedirectRefused { .. } | RedirectLeftInstance { .. } => 1,
             // The repository context could not be settled from the checkout.
             NotAGitRepo
             | RepoNotResolved { .. }
@@ -2069,7 +2072,7 @@ impl ErrorKind {
             // A setting of the instance's that cannot be used fails every request to it.
             | ConnectionSetting { .. }
             | InsecureRedirectRefused { .. }
-            | RedirectedBodyRefused { .. }
+            | RedirectLeftInstance { .. }
             | RedirectRefused { .. }
             | RateLimited { .. } => true,
             // A gateway before the instance failing, or the instance down behind it: the next

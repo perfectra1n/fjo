@@ -611,8 +611,13 @@ pub fn headline(kind: &ErrorKind) -> String {
         InsecureRedirectRefused { to, .. } => {
             format!("refused to follow a redirect to {to} with certificate verification off")
         }
-        RedirectedBodyRefused { .. } => {
-            "refused to send this request on to an address outside the instance".to_owned()
+        RedirectLeftInstance { write: true, .. } => {
+            "the instance redirected this change to another address, and fjo did not follow"
+                .to_owned()
+        }
+        RedirectLeftInstance { write: false, .. } => {
+            "the instance redirected this request to another address, and fjo did not follow"
+                .to_owned()
         }
         RedirectRefused { reason: RedirectRefusal::TooMany { limit }, .. } => {
             format!("gave up after {limit} redirects")
@@ -1535,12 +1540,6 @@ fn reach_with(ctx: &RequestCtx, host: &str, lead: &str, key: InstanceKey) -> Lin
 /// `n. run it again with <flag>`, for a remedy that is the user's own command and one more flag.
 fn again_with(n: usize, flag: &str) -> Line {
     Line::text(format!("{n}. ")).and_again("run it again with ").and_cmd(flag)
-}
-
-/// The root an API request to `url` was sent under: what comes before `/api/v1/` in it.
-fn served_root(url: &str) -> Option<&str> {
-    let path = &url[..url.find(['?', '#']).unwrap_or(url.len())];
-    path.find("/api/v1/").map(|at| &url[..at])
 }
 
 /// A `fjo` command a variant carries ([`ErrorKind::TargetsFailed`]'s retry,
@@ -2649,18 +2648,24 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                  instance before using it: this answer was not verified.",
             )),
 
-        RedirectedBodyRefused { from, to } => a
+        RedirectLeftInstance { from, to, write } => a
             .fact("from", from)
             .fact("to", to)
+            .todo(Line::text(if *write {
+                "only the instance itself is sent a change. It answered with a redirect, not a \
+                 result, so nothing says that the change was made."
+            } else {
+                "an answer from another server is not the instance's, so fjo does not use it."
+            }))
             .todo(Line::text(
-                "the server answered with a redirect that asks for the request's contents to be \
-                 sent to another address. If that address is the instance itself, log in to it by \
-                 that name:",
+                "if the instance has moved, log in there. If not, whoever runs it can say why it, \
+                 or a proxy in front of it, sends requests to that address. What it answers \
+                 without a login:",
             ))
-            .todo(match served_root(to) {
-                Some(root) => Line::step(1, login_at(root)),
-                None => Line::text("1. ").and_cmd("fjo auth login").and_text(", with --host naming it"),
-            }),
+            .todo(
+                Line::text("1. ")
+                    .and_cmd(format!("curl -sSI {}", crate::dry_run::shell_word(from))),
+            ),
 
         RedirectRefused { reason: RedirectRefusal::TooMany { limit }, location } => a
             .fact("last to", location)
@@ -4045,7 +4050,7 @@ mod tests {
             TlsVerificationDisabled { .. } => "TlsVerificationDisabled",
             ConnectionSetting { .. } => "ConnectionSetting",
             InsecureRedirectRefused { .. } => "InsecureRedirectRefused",
-            RedirectedBodyRefused { .. } => "RedirectedBodyRefused",
+            RedirectLeftInstance { .. } => "RedirectLeftInstance",
             RedirectRefused { .. } => "RedirectRefused",
             NotAGitRepo => "NotAGitRepo",
             RepoNotResolved { .. } => "RepoNotResolved",
@@ -4406,9 +4411,10 @@ mod tests {
                 from: "https://git.example.org:443".into(),
                 to: "https://elsewhere.example:443".into(),
             },
-            RedirectedBodyRefused {
-                from: "https://git.example.org/api/v1/repos/o/r/issues".into(),
+            RedirectLeftInstance {
+                from: "https://git.example.org/sub/api/v1/repos/o/r/issues".into(),
                 to: "https://elsewhere.example/api/v1/repos/o/r/issues".into(),
+                write: true,
             },
             RedirectRefused {
                 reason: RedirectRefusal::TooMany { limit: 10 },
@@ -6820,14 +6826,16 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_redirected_body_refused() {
-        insta::assert_snapshot!(snap(
-            ErrorKind::RedirectedBodyRefused {
-                from: "https://git.example.org/api/v1/repos/o/r/issues".into(),
-                to: "https://elsewhere.example/api/v1/repos/o/r/issues".into(),
-            },
-            RequestCtx::default()
-        ));
+    fn snapshot_redirect_left_instance() {
+        let left = |method: &str| {
+            let kind = ErrorKind::RedirectLeftInstance {
+                from: "https://git.example.org/api/v1/repos/perf3ct/example/issues".into(),
+                to: "https://elsewhere.example/api/v1/repos/perf3ct/example/issues".into(),
+                write: method != "GET",
+            };
+            snap(kind, RequestCtx { method: Some(method.into()), ..ctx() })
+        };
+        insta::assert_snapshot!(format!("{}\n{}", left("POST"), left("GET")));
     }
 
     #[test]

@@ -80,7 +80,8 @@ pub use paginate::{PageInfo, Paginator, StopReason};
 pub use retry::{RetryPolicy, WaitNotice};
 pub use root_path::RootPath;
 pub use transport::{
-    ByteStream, FakeTransport, HttpRequest, OutBody, ReqwestTransport, Response, Transport,
+    ByteStream, FakeTransport, HttpRequest, OutBody, Redirects, ReqwestTransport, Response,
+    Transport,
 };
 
 /// A media type. A newtype rather than a `String` so that `essence()` — the type without its
@@ -222,8 +223,9 @@ pub struct Request {
     /// Byte counter for uploads. Default counts nothing.
     pub progress: Progress,
     pub timeout: Option<Duration>,
-    /// Take a redirect as the answer: see [`Client::root_empty`].
-    pub no_redirects: bool,
+    /// Which redirects it follows. A download says for itself that it may leave the instance
+    /// ([`Client::bytes`], [`Client::web_bytes`]).
+    pub redirects: Redirects,
     /// The token scope this operation is documented to need, e.g. `write:repository`.
     ///
     /// This is the *authoritative* value: codegen derives it from the specification's `tags[0]`
@@ -609,8 +611,10 @@ impl Client {
 
     /// A streamed body plus its media type, for `zip`, `octet-stream`, and `gzip` responses.
     ///
-    /// Nothing is buffered: this is the path a multi-gigabyte release-asset download takes.
-    pub async fn bytes(&self, req: Request) -> Result<(Mime, ByteStream)> {
+    /// Nothing is buffered: this is the path a multi-gigabyte release-asset download takes. The
+    /// instance may keep the file in object storage, and redirect there.
+    pub async fn bytes(&self, mut req: Request) -> Result<(Mime, ByteStream)> {
+        req.redirects = Redirects::Anywhere;
         let resp = self.send(&req, None).await?;
         let mime = Mime::new(resp.content_type().unwrap_or("application/octet-stream"));
         Ok((mime, resp.body))
@@ -633,7 +637,8 @@ impl Client {
     /// following one blindly would let a server aim an `Authorization`-bearing client at a host
     /// of its choosing and harvest the token.
     pub async fn web_bytes(&self, url: &str) -> Result<(Mime, ByteStream)> {
-        let (req, url) = self.web_request(Method::GET, url)?;
+        let (mut req, url) = self.web_request(Method::GET, url)?;
+        req.redirects = Redirects::Anywhere;
         let resp = self.web_send(&req, &url).await?;
         let mime = Mime::new(resp.content_type().unwrap_or("application/octet-stream"));
         // Its path has no `/api/v1` in front, in a failure partway through either.
@@ -824,7 +829,7 @@ impl Client {
         let (mut req, url) = self.web_request(method, &self.root_url(path))?;
         req.body = body;
         req.scope = Some(scope);
-        req.no_redirects = true;
+        req.redirects = Redirects::Never;
         let once = self.without_retries();
         let resp = once.dispatch(&req, Some(url.as_str())).await.map_err(|e| on_web(&req, e))?.resp;
         let (status, headers, body) = resp.into_parts();
@@ -1063,7 +1068,7 @@ impl Client {
         let e = self.error_from(req, status.as_u16(), &headers, &bytes).await;
         let to = headers.get(http::header::LOCATION).and_then(|to| to.to_str().ok());
         Err(match to {
-            Some(to) if req.no_redirects && status.is_redirection() => e.with_hint(format!(
+            Some(to) if matches!(req.redirects, Redirects::Never) && status.is_redirection() => e.with_hint(format!(
                 "the server redirected this to {}, and fjo does not follow a redirect of it; use \
                  the address the instance itself uses",
                 redact::url(to)
@@ -1239,7 +1244,7 @@ impl Client {
             timeout: bound::timeout_for(started, req.timeout),
             instance: Some(self.inner.root.clone()),
             signer,
-            no_redirects: req.no_redirects,
+            redirects: req.redirects,
         })
     }
 
