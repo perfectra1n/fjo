@@ -8,7 +8,7 @@ use forgejo_model::ActionRun;
 use super::OneArgs;
 use super::pick::{Pickable, run_or_pick};
 use super::run_ref::{Fallback, RunRef, resolve_run};
-use crate::args::ActionsOutcome;
+use crate::args::{ActionsOutcome, RunStatus};
 use crate::cmd::support::steps::Steps;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
@@ -38,14 +38,24 @@ pub(super) async fn cancel(
         })?;
         return emit.json(&now);
     }
-    let ended = match now {
-        Ok(now) if now.run_status().is_finished() => format!("; it ended {}", now.status),
-        Ok(now) => format!("; it is {}", now.status),
-        Err(_) => String::new(),
-    };
-    let n = run.index_in_repo;
-    support::note(rt.term(), &format!("cancelled run {} (#{n}) of {slug}{ended}", run.id));
+    let which = format!("run {} (#{}) of {slug}", run.id, run.index_in_repo);
+    support::note(rt.term(), &outcome(&which, now.ok().as_ref()));
     Ok(())
+}
+
+/// What the cancel did to `which`, by how the run reads after it (`None`: it could not be read).
+/// Forgejo accepts the request for a run in any state, so only the state says what came of it.
+fn outcome(which: &str, now: Option<&ActionRun>) -> String {
+    let Some(now) = now else {
+        return format!("cancelled {which}; fjo could not read back how it ended");
+    };
+    match now.run_status() {
+        RunStatus::Cancelled => format!("cancelled {which}"),
+        // A job that had failed by then decides the run's status.
+        s if s.is_failure() => format!("cancelled {which}; it ended {}", now.status),
+        s if s.is_finished() => format!("{which} ended {} before it was cancelled", now.status),
+        _ => format!("asked Forgejo to cancel {which}; it still reads {}", now.status),
+    }
 }
 
 /// Resolve the run and cancel what of it has not ended.
@@ -126,6 +136,20 @@ mod tests {
         let fake = run_7(vec![reads("failure"), reads("failure")], "running");
         cancelled(&fake, &[]).0.unwrap();
         assert_eq!(t::calls(&fake, "POST", CANCEL).len(), 1);
+    }
+
+    /// Bug this prevents: `cancelled run 7` for a run that passed while the request was on its way.
+    #[test]
+    fn what_is_said_is_what_the_run_reads_afterwards() {
+        let said = |status: &str| {
+            let run = ActionRun { status: status.to_owned(), ..Default::default() };
+            outcome("run 7", Some(&run))
+        };
+        assert_eq!(said("cancelled"), "cancelled run 7");
+        assert_eq!(said("failure"), "cancelled run 7; it ended failure");
+        assert_eq!(said("success"), "run 7 ended success before it was cancelled");
+        assert_eq!(said("running"), "asked Forgejo to cancel run 7; it still reads running");
+        assert!(outcome("run 7", None).contains("could not read back"));
     }
 
     /// Bug this prevents: a run that was cancelled and could not be read back reported as though
