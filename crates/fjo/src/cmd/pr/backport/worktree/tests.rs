@@ -204,3 +204,37 @@ async fn an_undone_backport_takes_only_what_the_run_made() {
     let dir = record.worktree.expect("still being picked");
     assert!(dir.join("meanwhile").exists());
 }
+
+/// Bug this prevents: the lines of a message that begin with `#` dropped, as if somebody had been
+/// asked for it in an editor.
+#[tokio::test]
+async fn the_message_and_the_author_stay_as_they_were() {
+    const MESSAGE: &str = "add b\n\n# Why\n#12 needs it.";
+    let mut scene = merged();
+    let clone = &scene.0;
+    // Of the two picked, each has such a line; the second is picked by going on.
+    clone.sh(&["checkout", "-q", "--detach", "origin/release/2"]);
+    let mut picks = Vec::new();
+    for file in ["b", "c"] {
+        std::fs::write(clone.here().join(file), "x\n").unwrap();
+        clone.sh(&["add", file]);
+        let author = "--author=Ada <ada@example.org>";
+        clone.sh(&["commit", "-q", "--cleanup=verbatim", author, "-m", MESSAGE]);
+        picks.push(clone.sh(&["rev-parse", "HEAD"]));
+    }
+    clone.sh(&["checkout", "-q", "main"]);
+    conflicting(clone, "release/1");
+    clone.sh(&["config", "commit.cleanup", "strip"]);
+    scene.2 = picks;
+    make(&scene, "back", true, &accepting()).await.unwrap_err();
+    let record = Record::unfinished(&scene.0.git(), None).unwrap();
+    let dir = record.worktree.clone().unwrap();
+    let stopped = Stopped { scene, record, dir };
+    stopped.resolve();
+    stopped.go_on().unwrap();
+    for (rev, of) in [("HEAD~1", 0), ("HEAD", 1)] {
+        let made = stopped.there(&["log", "-1", "--format=%an%n%B", rev]);
+        let picked = &stopped.scene.2[of];
+        assert_eq!(made, format!("Ada\n{MESSAGE}\n\n(cherry picked from commit {picked})"));
+    }
+}

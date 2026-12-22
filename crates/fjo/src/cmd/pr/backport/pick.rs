@@ -1,8 +1,15 @@
 //! Running `git cherry-pick` to its end, however often it stops on the way.
 
-use forgejo_core::context::git::GitCtx;
+use std::path::Path;
+
+use forgejo_core::context::git::{GitCtx, Operation};
 use forgejo_core::{Error, ErrorKind, Result};
 
+use crate::cmd::support::fs::{Target, write_private};
+
+/// The message of a commit is kept as it is. git would drop the lines that begin with `#` from the
+/// one of a pick that it goes on with, and a `commit.cleanup` of the user's from every one.
+const PICK: [&str; 3] = ["-c", "commit.cleanup=whitespace", "cherry-pick"];
 /// Without a program of the user's that shows differences, which has a say in the answer.
 const NOTHING_STAGED: [&str; 6] = ["diff", "--no-ext-diff", "--cached", "--quiet", "HEAD", "--"];
 
@@ -25,7 +32,8 @@ pub fn cherry_pick(tree: &dyn GitCtx, picks: &[String]) -> Result<(), Stopped> {
     // A commit that was made empty is kept; one that the target has already stops the pick.
     // What rerere resolves from memory has to be looked at like any other conflict: staged, it would
     // pass for a commit that changes nothing here.
-    let mut argv = vec!["cherry-pick", "-x", "--allow-empty", "--no-rerere-autoupdate"];
+    let mut argv = PICK.to_vec();
+    argv.extend(["-x", "--allow-empty", "--no-rerere-autoupdate"]);
     argv.extend(picks.iter().map(String::as_str));
     pick_with(tree, &argv)
 }
@@ -34,7 +42,7 @@ pub fn cherry_pick(tree: &dyn GitCtx, picks: &[String]) -> Result<(), Stopped> {
 fn pick_with(tree: &dyn GitCtx, argv: &[&str]) -> Result<(), Stopped> {
     let failed = |argv: &[&str], stderr: &str, status: Option<i32>| {
         Error::new(ErrorKind::GitFailed {
-            command: format!("git {}", argv.join(" ")),
+            command: format!("git {}", argv.strip_prefix(&PICK[..2]).unwrap_or(argv).join(" ")),
             stderr: stderr.trim().to_owned(),
             status,
             redirects_off: tree.redirects_off(),
@@ -54,7 +62,7 @@ fn pick_with(tree: &dyn GitCtx, argv: &[&str]) -> Result<(), Stopped> {
         if at.is_none() || !tree.succeeds(&NOTHING_STAGED)? {
             return failure;
         }
-        out = tree.try_run(&["cherry-pick", "--skip"])?;
+        out = tree.try_run(&[&PICK[..], &["--skip"]].concat())?;
         if !out.ok && stopped_at(tree)? == at {
             return failure;
         }
@@ -68,8 +76,73 @@ fn stopped_at(tree: &dyn GitCtx) -> Result<Option<String>> {
     Ok(out.ok.then(|| out.stdout.trim().to_owned()))
 }
 
-/// Pick the rest in `tree`, now that what the pick stopped at is resolved.
-pub fn go_on(tree: &dyn GitCtx) -> Result<(), Stopped> {
-    // No editor: the message is the one of the commit that is picked.
-    pick_with(tree, &["cherry-pick", "--continue", "--no-edit"])
+/// Commit what a pick stopped at in `tree`, at `dir`, now that it is resolved, and pick the rest.
+///
+/// `cherry-pick --continue` would commit it as well, and drop every line of the message that begins
+/// with `#`, along with the note about the conflicts it is meant for.
+pub fn go_on(tree: &dyn GitCtx, dir: &Path) -> Result<(), Stopped> {
+    if stopped_at(tree)?.is_some() {
+        let message = tree.stdout_of(&["rev-parse", "--git-path", "MERGE_MSG"])?;
+        let message = dir.join(message);
+        if let Ok(text) = std::fs::read(&message) {
+            write_private(Target::Replace(&message), without_conflict_note(&text))
+                .map_err(|e| Error::new(ErrorKind::Io(e)))?;
+        }
+        // No editor: the message is the one of the commit that is picked, as is its author.
+        pick_with(tree, &["commit", "--no-edit", "--cleanup=whitespace"])?;
+    }
+    if tree.operation()? == Some(Operation::CherryPick) {
+        pick_with(tree, &[&PICK[..], &["--continue", "--no-edit"]].concat())?;
+    }
+    Ok(())
+}
+
+/// `message` without what git appends to it at a conflict, in whatever its comments begin with:
+///
+/// ```text
+/// # Conflicts:
+/// #\tsrc/lib.rs
+/// ```
+fn without_conflict_note(message: &[u8]) -> &[u8] {
+    let mut kept = message;
+    let mut comment: Option<&[u8]> = None;
+    for line in message.split_inclusive(|b| *b == b'\n').rev() {
+        kept = &kept[..kept.len() - line.len()];
+        let line = line.trim_ascii_end();
+        if let Some(title) = line.strip_suffix(b" Conflicts:") {
+            return if comment == Some(title) { kept } else { message };
+        }
+        let Some(tab) = line.iter().position(|b| *b == b'\t').filter(|at| *at > 0) else {
+            if line.is_empty() && comment.is_none() {
+                continue;
+            }
+            return message;
+        };
+        if comment.is_some_and(|comment| comment != &line[..tab]) {
+            return message;
+        }
+        comment = Some(&line[..tab]);
+    }
+    message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_gits_own_note_is_cut_from_a_message() {
+        for (message, kept) in [
+            ("a\n\n# b\n\n# Conflicts:\n#\tx\n#\ty z\n", "a\n\n# b\n\n"),
+            ("a\n\n; Conflicts:\n;\tx\n\n", "a\n\n"),
+            ("a\n\n# Conflicts:\n", "a\n\n# Conflicts:\n"),
+            ("a\n# Conflicts:\n;\tx\n", "a\n# Conflicts:\n;\tx\n"),
+            ("a\n\n# Conflicts:\n#\tx\nb\n", "a\n\n# Conflicts:\n#\tx\nb\n"),
+            ("a\n#\tx\n", "a\n#\tx\n"),
+            ("", ""),
+        ] {
+            let cut = without_conflict_note(message.as_bytes());
+            assert_eq!(std::str::from_utf8(cut).unwrap(), kept);
+        }
+    }
 }

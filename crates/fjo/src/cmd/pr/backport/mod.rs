@@ -448,7 +448,7 @@ fn finish_picking(
     open: impl Fn(&Path) -> Box<dyn GitCtx>,
 ) -> Result<String> {
     if let (Some(tree), Some(dir)) = (record.to_go_on_in(open)?, &record.worktree) {
-        pick::go_on(tree.as_ref()).map_err(|stopped| match stopped {
+        pick::go_on(tree.as_ref(), dir).map_err(|stopped| match stopped {
             Stopped::AtConflict(e) => left_open(record, e),
             Stopped::Failed(e) => e,
         })?;
