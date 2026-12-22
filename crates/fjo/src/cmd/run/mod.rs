@@ -49,6 +49,7 @@ use forgejo_core::error::Result;
 use forgejo_core::types::RepoSlug;
 
 use crate::args::{EndBound, LocalRev, RunStatusFilter, TimeBound, UserArg, YesArg};
+use crate::cmd::support::transfer::Save;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -58,6 +59,7 @@ mod artifacts;
 mod cancel;
 mod commit;
 mod delete;
+mod download;
 mod follow;
 mod jobs;
 mod list;
@@ -129,6 +131,19 @@ Needs Forgejo 17 or later: earlier releases have no rerun route.
     Jobs(OneArgs),
     /// List artifacts of a run, or of the whole repository
     Artifacts(ArtifactsArgs),
+    /// Download a run's artifacts, or the archive of its logs
+    #[command(long_about = "\
+Download a run's artifacts. Each is unpacked into a directory of its own name below --dir, or
+into --dir itself when one -n picks a single artifact; --zip keeps the archives as they are.
+Nothing is written unless everything can be, and nothing outside --dir.
+
+--logs downloads the archive of the run's logs instead, with every attempt of every job.
+`fjo run logs` prints the logs of the latest attempts.
+
+  fjo run download 6442
+  fjo run download 6442 -n dist -D build
+  fjo run download '#3623' --logs")]
+    Download(DownloadArgs),
     /// List the runners that could pick up this repository's jobs, and their labels
     Runners(RunnersArgs),
 }
@@ -272,6 +287,23 @@ pub struct ArtifactsArgs {
 }
 
 #[derive(Debug, ClapArgs)]
+pub struct DownloadArgs {
+    /// The run: an id (6442), a run number (#3623), or the run's URL; omit to pick one
+    pub run: Option<RunRef>,
+    /// Only the artifact with this name; repeatable
+    #[arg(short = 'n', long, value_name = "NAME")]
+    pub name: Vec<String>,
+    /// Keep each artifact as its ZIP archive instead of unpacking it
+    #[arg(long, conflicts_with = "logs")]
+    pub zip: bool,
+    /// Download the archive of the run's logs, a ZIP, instead of its artifacts
+    #[arg(long, conflicts_with = "name")]
+    pub logs: bool,
+    #[command(flatten)]
+    pub dest: Save,
+}
+
+#[derive(Debug, ClapArgs)]
 pub struct RunnersArgs {
     /// Runners of an organization instead of this repository
     #[arg(long, value_name = "ORG", value_parser = crate::args::account_name, conflicts_with_all = ["user", "admin"])]
@@ -304,6 +336,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Watch(a) => watch::watch(rt, globals, &api, a).await,
             Cmd::Jobs(a) => jobs::jobs(rt, emit, globals, &api, a).await,
             Cmd::Artifacts(a) => artifacts::artifacts(rt, emit, globals, &api, a).await,
+            Cmd::Download(a) => download::download(rt, emit, globals, &api, a).await,
             Cmd::Runners(a) => runners::runners(rt, emit, globals, &api, a).await,
         }
     })
@@ -321,6 +354,7 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
         Cmd::Artifacts(_) => FieldTable::Op("ListActionRunArtifacts"),
         Cmd::Runners(_) => FieldTable::Op("getRepoRunners"),
         Cmd::Logs(_) => FieldTable::Prose(LOGS_ARE_TEXT),
+        Cmd::Download(_) => FieldTable::Prose("it writes files and prints no document"),
         Cmd::Rerun(_) | Cmd::Delete(_) | Cmd::Watch(_) => {
             FieldTable::Prose("this command reports on stderr and prints no document")
         }

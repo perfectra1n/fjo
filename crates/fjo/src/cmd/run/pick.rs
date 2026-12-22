@@ -191,7 +191,7 @@ mod tests {
     #[test]
     fn no_run_where_nothing_can_be_asked_names_run_list() {
         let fake = Arc::new(testing::transport());
-        for verb in ["view", "logs", "jobs", "watch", "rerun", "cancel"] {
+        for verb in ["view", "logs", "jobs", "watch", "rerun", "cancel", "download"] {
             let argv = ["run", verb, "-R", "o/r"];
             let (result, out) = testing::run_captured(&argv, Arc::clone(&fake), testing::checkout);
             let err = result.expect_err(verb);

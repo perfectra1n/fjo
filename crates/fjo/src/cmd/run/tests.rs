@@ -881,7 +881,7 @@ fn run_positionals_take_ids_numbers_and_urls() {
     let Cmd::View(v) = m.command else { panic!("view") };
     assert_eq!(v.run, Some(RunRef::Number(RunNumber::new(3623))));
     assert_eq!(v.job, Some(JobRef::Name("lint".into())));
-    for sub in ["view", "cancel", "delete", "logs", "watch", "jobs", "artifacts"] {
+    for sub in ["view", "cancel", "delete", "logs", "watch", "jobs", "artifacts", "download"] {
         let ok =
             Harness::try_parse_from(["fjo", sub, "https://git.example.org/o/r/actions/runs/7"]);
         assert!(ok.is_ok(), "{sub}");

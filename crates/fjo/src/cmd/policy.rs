@@ -61,6 +61,7 @@ pub const DRY_RUN_REFUSED: &[Refused] = &[
     Refused::always("config set", "it edits config.toml"),
     Refused::always("config unset", "it edits config.toml"),
     Refused::always("release download", "it writes the assets to disk"),
+    Refused::always("run download", "it writes the artifacts or the logs to disk"),
     // `--check` only asks GitHub for the newest release.
     Refused { leaf: "upgrade", unless: &["check"], why: "it replaces the fjo executable" },
 ];
