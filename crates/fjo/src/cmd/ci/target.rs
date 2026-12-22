@@ -316,10 +316,8 @@ async fn resolve_commit(
 
 /// A short SHA as a full one: local `git` first (when given), the server second.
 ///
-/// `<sha>^{commit}` rather than the bare SHA, because `git rev-parse --verify` succeeds for any
-/// well-formed 40-hex string whether or not the object exists, and for a short one it would
-/// happily resolve a tree or a blob. A local miss is not final — the commit may simply not have
-/// been fetched — so it falls through to the server rather than failing.
+/// A local miss is not final — the commit may simply not have been fetched — so it falls through
+/// to the server rather than failing.
 ///
 /// Both answers must **start with what was typed**. `rev-parse` (and the server's commit lookup)
 /// resolve ref names too, so a hex-looking branch `deadbeef` would otherwise come back as that
@@ -334,23 +332,12 @@ async fn expand_sha(
     let expands =
         |full: &str| full.parse::<CommitSha>().ok().filter(|full| short.is_prefix_of(full));
     if let Some(git) = git
-        && git.git_dir()?.is_some()
+        && let Some(found) = support::resolve::local_commit(git, short.as_str())?
+        && let Some(full) = expands(found.as_str())
     {
-        let out = git.try_run(&["rev-parse", "--verify", &format!("{short}^{{commit}}")])?;
-        if out.ok
-            && let Some(full) = expands(&out.stdout)
-        {
-            return Ok(full);
-        }
+        return Ok(full);
     }
-    // Only the SHA is wanted, so skip the parts of the answer that cost the server most.
-    let q = query::RepoGetSingleCommitQuery {
-        files: Some(false),
-        stat: Some(false),
-        verification: Some(false),
-    };
-    let commit = api.repo().get_single_commit(&slug.owner, &slug.name, short.as_str(), &q).await?;
-    expands(&commit.sha)
+    expands(&support::resolve::server_commit(api, slug, short.as_str()).await?)
         .ok_or_else(|| support::not_found(forgejo_core::error::Resource::Commit, short, slug))
 }
 

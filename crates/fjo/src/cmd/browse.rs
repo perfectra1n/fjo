@@ -58,7 +58,7 @@ pub struct Args {
     /// Browse a branch other than the current one
     #[arg(short = 'b', long, value_name = "BRANCH", value_parser = crate::args::ref_name, conflicts_with = "commit")]
     pub branch: Option<String>,
-    /// Browse one commit
+    /// Browse one commit: an id, or anything that names one, such as `HEAD` or a tag
     #[arg(short = 'c', long, value_name = "SHA", value_parser = crate::args::ref_name)]
     pub commit: Option<String>,
 }
@@ -104,8 +104,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// branch. Only the last of these costs a request, and it is reached only when someone browses a
 /// file from outside a checkout — otherwise the command stays offline.
 async fn resolve_ref(rt: &Runtime, args: &Args, repo: &RepoContext) -> Result<Ref> {
-    if let Some(sha) = &args.commit {
-        return Ok(Ref::Commit(sha.clone()));
+    if let Some(rev) = &args.commit {
+        return Ok(Ref::Commit(commit_id(rt, rev, repo).await?));
     }
     if let Some(b) = &args.branch {
         return Ok(Ref::Branch(b.clone()));
@@ -118,6 +118,29 @@ async fn resolve_ref(rt: &Runtime, args: &Args, repo: &RepoContext) -> Result<Re
     let branch =
         support::resolve::current_or_default_branch(rt.git(), &support::api(rt), repo).await?;
     Ok(Ref::Branch(branch))
+}
+
+/// The id of the commit `--commit` names, which is all Forgejo's commit pages take: `HEAD`, a tag
+/// or `main~2` is a revision to git and a missing page there.
+///
+/// An id is one already, whole or short as those pages take it (4 to 64 hex digits, in lower
+/// case), and costs nothing. Anything else is looked up in the checkout when it is `repo`'s, and
+/// otherwise, or when the checkout does not know it, on the server.
+async fn commit_id(rt: &Runtime, rev: &str, repo: &RepoContext) -> Result<String> {
+    if (4..=64).contains(&rev.len()) && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(rev.to_ascii_lowercase());
+    }
+    if repo.source.is_checkout()
+        && let Some(id) = support::resolve::local_commit(rt.git(), rev)?
+    {
+        return Ok(id.into());
+    }
+    support::resolve::server_commit(&support::api(rt), &repo.slug, rev).await.map_err(|e| {
+        if e.answered_not_found() {
+            return support::not_found(forgejo_core::error::Resource::Commit, rev, &repo.slug);
+        }
+        e
+    })
 }
 
 /// Where a path that starts at `.` or `..` starts: the working directory's place in the
@@ -527,6 +550,47 @@ mod output_contract {
         );
         result.expect("-R");
         assert_eq!(printed, format!("{tree}/x.md\n"));
+    }
+
+    /// Bug this prevents: `browse -c HEAD` printing `/commit/HEAD`, a page Forgejo does not have.
+    /// The checkout answers for its own repository, the server for any other and for what the
+    /// checkout does not know; an id is taken as it is.
+    #[test]
+    fn a_commit_is_browsed_by_its_id_whatever_named_it() {
+        fn knows_it() -> forgejo_core::context::git::FakeGit {
+            let answer = forgejo_core::context::git::GitOutput::success();
+            t::checkout().with_response(answer.with_stdout(format!("{HERE}\n")))
+        }
+        fn does_not() -> forgejo_core::context::git::FakeGit {
+            let answer = forgejo_core::context::git::GitOutput::failure(128, "fatal: no such ref");
+            t::checkout().with_response(answer)
+        }
+        const HERE: &str = "1111111111111111111111111111111111111111";
+        const THERE: &str = "2222222222222222222222222222222222222222";
+        let found = Canned::json(200, format!(r#"{{"sha":"{THERE}"}}"#));
+        let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r/git/commits/HEAD", found);
+        let missing = Canned::json(404, r#"{"message":"not found"}"#);
+        let fake = Arc::new(t::on(fake, "GET", "/api/v1/repos/o/r/git/commits/v9", missing));
+
+        let run = |argv: &[&str], git| {
+            let (result, printed) = t::run_captured(argv, Arc::clone(&fake), git);
+            result.map(|()| printed)
+        };
+        let at = |id: &str| format!("https://forge.test/o/r/commit/{id}\n");
+        assert_eq!(run(&["browse", "-c", "HEAD", "-n"], knows_it).unwrap(), at(HERE));
+        assert_eq!(fake.call_count(), 0, "the checkout knew");
+        assert_eq!(run(&["browse", "-c", "HEAD", "-n"], does_not).unwrap(), at(THERE));
+        assert_eq!(run(&["browse", "-c", "HEAD", "-n", "-R", "o/r"], knows_it).unwrap(), at(THERE));
+        assert_eq!(
+            run(&["browse", "a.rs:3", "-c", "HEAD", "-n"], knows_it).unwrap(),
+            format!("https://forge.test/o/r/src/commit/{HERE}/a.rs#L3\n")
+        );
+        let calls = fake.call_count();
+        assert_eq!(run(&["browse", "-c", "ABC123", "-n"], knows_it).unwrap(), at("abc123"));
+        assert_eq!(fake.call_count(), calls, "an id needs no looking up");
+        let e = run(&["browse", "-c", "v9", "-n"], does_not).expect_err("no such commit");
+        assert_eq!(e.exit_code(), 5, "{e}");
+        assert!(e.to_string().contains("v9"), "{e}");
     }
 
     const WEB_RUNS: &[&[&str]] = &[

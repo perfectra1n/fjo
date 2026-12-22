@@ -241,16 +241,8 @@ async fn full_commit(
     slug: &RepoSlug,
     typed: &AbbrevSha,
 ) -> Result<CommitSha> {
-    let cheap = forgejo_client::query::RepoGetSingleCommitQuery::default()
-        .with_stat(false)
-        .with_verification(false)
-        .with_files(false);
-    let commit = match api
-        .repo()
-        .get_single_commit(&slug.owner, &slug.name, typed.as_str(), &cheap)
-        .await
-    {
-        Ok(commit) => commit,
+    let found = match support::resolve::server_commit(api, slug, typed.as_str()).await {
+        Ok(found) => found,
         Err(e) if e.ctx.status == Some(404) => {
             return Err(support::usage(format!(
                 "--commit {typed} is not a commit in {slug}; push it first, or pass the full id \
@@ -270,12 +262,12 @@ async fn full_commit(
         }
         Err(e) => return Err(e),
     };
-    match commit.sha.parse::<CommitSha>() {
+    match found.parse::<CommitSha>() {
         Ok(full) if typed.is_prefix_of(&full) => Ok(full),
         _ => Err(support::usage(format!(
             "--commit {typed} resolved to {:?} in {slug}, which is not a commit starting with \
              {typed} (a branch or tag of that name?); pass the full id from `git rev-parse`",
-            commit.sha
+            found
         ))),
     }
 }
