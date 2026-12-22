@@ -630,6 +630,11 @@ pub fn headline(kind: &ErrorKind) -> String {
             "" => format!("workflow run {run} did not succeed"),
             c => format!("workflow run {run} ended in {c}"),
         },
+        RunHeadMismatch { run, run_sha, expected, .. } => format!(
+            "workflow run {run} is of commit {}, not the expected {}",
+            crate::types::sha::abbreviate(run_sha, crate::types::CommitSha::SHORT),
+            expected.short()
+        ),
         CiFailed { sha, failed, .. } => match failed.len() {
             0 => format!("CI did not pass for commit {}", sha.short()),
             1 => format!("1 workflow run failed for commit {}", sha.short()),
@@ -1600,6 +1605,12 @@ fn list_command(
         }
         Resource::User => return here(ctx, None, "api users/search --jq '.data[].login'", None),
         Resource::Org => return here(ctx, None, "org list", None),
+        // Without a repository these are an organization's or an account's, whose flag is not
+        // known here.
+        Resource::Runner if slug.is_some() => "runner list",
+        Resource::Secret if slug.is_some() => "secret list",
+        Resource::Variable if slug.is_some() => "variable list",
+        Resource::Workflow if slug.is_some() => "workflow list",
         // No porcelain lists these on its own, so point at what does exist.
         Resource::Asset
         | Resource::Attachment
@@ -2375,7 +2386,11 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // ------------------------------------------------------------------ git context
         // Raised only where a clone itself is needed, so naming a repository does not help.
         NotAGitRepo => a
-            .todo(Line::text("cd into a clone of the repository, or clone it first, and run it there.")),
+            .todo(Line::text("1. cd into a clone of the repository and run it there"))
+            .todo(
+                Line::step(2, here(ctx, None, "repo clone OWNER/NAME", None))
+                    .and_text("  (make one first)"),
+            ),
 
         RepoNotResolved { tried } => attempts(a, tried)
             .todo(Line::text("specify a repository or save a default for this checkout."))
@@ -2720,6 +2735,26 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "cancelled or timed-out runs may not have started. Check runner availability:",
             ))
             .todo(Line::text("      ").and_cmd(command("run runners", host, slug)))
+        }
+
+        // Watching this run would report on another commit's CI. The run for the expected
+        // commit may not exist yet (it was never pushed, or Forgejo has not started it).
+        RunHeadMismatch { repo, run, run_sha, expected } => {
+            let (host, slug) = addressed(repo.as_ref(), ctx);
+            let host = host.as_deref();
+            let list = command(&format!("run list --commit {}", expected.as_str()), host, slug);
+            a.fact("run", run)
+                .fact("run's commit", run_sha.as_str())
+                .fact("expected", expected.as_str())
+                .todo(Line::text("this run is not the one for your commit."))
+                .todo(
+                    Line::step(1, "git push")
+                        .and_text("  (if the commit is not on the server yet)"),
+                )
+                .todo(
+                    Line::step(2, list)
+                        .and_text("  (find the run of the expected commit)"),
+                )
         }
 
         // The commands are the whole remedy, and the first is a `fjo ci` one rather than one
@@ -3587,6 +3622,7 @@ mod tests {
             ChecksPending { .. } => "ChecksPending",
             ChecksFailed { .. } => "ChecksFailed",
             RunFailed { .. } => "RunFailed",
+            RunHeadMismatch { .. } => "RunHeadMismatch",
             CiFailed { .. } => "CiFailed",
             CiPending { .. } => "CiPending",
             CiNoRuns { .. } => "CiNoRuns",
@@ -4057,6 +4093,12 @@ mod tests {
                 conclusion: String::new(),
                 failed_jobs: vec![],
                 url: None,
+            },
+            RunHeadMismatch {
+                repo: Some(RepoSlug::new("perf3ct", "fjo").into()),
+                run: "918".into(),
+                run_sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
+                expected: "0000000c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
             },
             CiFailed {
                 repo: Some(RepoSlug::new("perf3ct", "fjo").into()),
@@ -5472,6 +5514,32 @@ mod tests {
             },
             c
         ));
+    }
+
+    /// `run watch --expect-head` on a run of another commit: both commits named, and the way to
+    /// the right run.
+    #[test]
+    fn snapshot_run_head_mismatch() {
+        let out = snap(
+            ErrorKind::RunHeadMismatch {
+                repo: Some(RepoSlug::new("perf3ct", "fjo").into()),
+                run: "918".into(),
+                run_sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed"
+                    .parse()
+                    .expect("a whole commit id"),
+                expected: "0000000c0ffee0ddba11f00dfeedface0b5e55ed"
+                    .parse()
+                    .expect("a whole commit id"),
+            },
+            RequestCtx::default(),
+        );
+        assert!(
+            out.contains(
+                "fjo run list --commit 0000000c0ffee0ddba11f00dfeedface0b5e55ed -R perf3ct/fjo"
+            ),
+            "{out}"
+        );
+        insta::assert_snapshot!(out);
     }
 
     /// A red commit with two failed workflows: the headline counts them, each is a fact with its

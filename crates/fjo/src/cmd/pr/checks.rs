@@ -222,7 +222,8 @@ impl Watched<'_> {
         mut say: impl FnMut(&str),
     ) -> Result<Ended> {
         let _bounded = ticker.bound_requests();
-        let mut outage = Outage::every(interval);
+        // The pull request was read once already, to find its number.
+        let mut outage = Outage::every(interval).answered();
         let mut last: Option<Seen> = None;
         loop {
             if let Some(Some(now)) = outage.record(self.look().await)? {

@@ -16,7 +16,7 @@ use super::target::{self, Resolved};
 use super::view::{self, RunView};
 use super::{FollowUp, LogsArgs, no_runs, repo_flag, select};
 use crate::args::{ActionsOutcome, Verdict};
-use crate::cmd::run::{LOG_CONCURRENCY, concat_logs, fetch_logs};
+use crate::cmd::run::{LOG_CONCURRENCY, Part, concat_logs, fetch_logs};
 use crate::cmd::run_ref::{JobRef, pick_job};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
@@ -37,7 +37,7 @@ pub(super) async fn run(
     let runs = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await?;
     let selected = select(&runs, false, args.workflow.as_deref());
     if selected.is_empty() {
-        no_runs(rt, api, &resolved, &runs, args.workflow.as_deref()).await?;
+        no_runs(api, &resolved, &runs, args.workflow.as_deref()).await?;
         return emit.nothing();
     }
     let picked = pick(api, &resolved.slug, &selected, args.all, args.job.as_ref()).await?;
@@ -49,7 +49,7 @@ pub(super) async fn run(
         return view::verdict(&resolved, &bare(&selected), advice, args.workflow.as_deref());
     }
     let wanted: Vec<&ActionRunJob> = picked.iter().map(|(_, j)| j).collect();
-    let logs = fetch_logs(api, &resolved.slug, &wanted).await?;
+    let logs = fetch_logs(api, &resolved.slug, &wanted, Part::Whole, args.shape).await?;
     emit.text(&assemble(&picked, &logs))
 }
 
@@ -57,15 +57,15 @@ fn bare<'a>(selected: &[&'a ActionRun]) -> Vec<RunView<'a>> {
     selected.iter().map(|r| RunView::bare(r)).collect()
 }
 
-/// Every log under its header: `==> ci.yml / build (run 6442, job 11) <==`.
+/// Every log there is under its header: `==> ci.yml / build (run 6442, job 11) <==`.
 ///
 /// Always headed, even for one job: the header is the only place the output says which
 /// workflow and run the log came from, and with several workflows per push that is not obvious.
-pub(crate) fn assemble(picked: &[Picked<'_>], logs: &[String]) -> String {
-    concat_logs(picked.iter().zip(logs).map(|((run, job), text)| {
+pub(crate) fn assemble(picked: &[Picked<'_>], logs: &[Option<String>]) -> String {
+    concat_logs(picked.iter().zip(logs).filter_map(|((run, job), text)| {
         let header =
             format!("==> {} / {} (run {}, job {}) <==", run.workflow_id, job.name, run.id, job.id);
-        (Some(header), text.as_str())
+        Some((Some(header), text.as_deref()?))
     }))
 }
 

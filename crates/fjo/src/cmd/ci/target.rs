@@ -339,7 +339,10 @@ pub(crate) async fn runs_for_sha(
     slug: &RepoSlug,
     sha: &CommitSha,
 ) -> Result<Vec<ActionRun>> {
-    let scan = scan_runs_for_sha(api, slug, sha).await?;
+    let scan = match scan_runs_for_sha(api, slug, sha).await {
+        Ok(scan) => scan,
+        Err(e) => return Err(crate::cmd::run::or_actions_are_off(api, slug, e).await),
+    };
     if scan.capped {
         support::warn(&format!(
             "warning: {slug} appears to ignore the head_sha filter; read {RUNS_SCAN_PAGES} pages \

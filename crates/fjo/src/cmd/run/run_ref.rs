@@ -876,6 +876,8 @@ mod tests {
             for slug in ["x/y", "o/r"] {
                 let path = format!("/api/v1/repos/{slug}/actions/runs/6442");
                 fake = testing::on(fake, "DELETE", &path, testing::empty());
+                let ended = r#"{"id":6442,"status":"success"}"#;
+                fake = testing::on(fake, "GET", &path, Canned::json(200, ended));
             }
             Arc::new(fake)
         };
@@ -894,7 +896,7 @@ mod tests {
             &["run", "view", url][..],
             &["run", "rerun", url],
             &["run", "cancel", url],
-            &["run", "watch", url],
+            &["run", "watch", url, "-i", "1"],
             &["run", "logs", url],
             &["run", "jobs", url],
             &["run", "artifacts", url],

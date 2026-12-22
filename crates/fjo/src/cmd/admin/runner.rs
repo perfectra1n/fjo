@@ -13,9 +13,9 @@ use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_client::forgejo_model::{ActionRunner, ActionRunnerStatus};
 use forgejo_core::error::Result;
-use futures::TryStreamExt;
 
-use crate::args::{YesArg, open_enum};
+use crate::args::{OwnerScope, YesArg, open_enum};
+use crate::cmd::runner::{RunnerRef, Runners};
 use crate::cmd::support::{self, Emit, FieldTable};
 use crate::global::GlobalOpts;
 
@@ -28,8 +28,8 @@ pub enum Cmd {
 
     /// Remove a runner's registration, so it can no longer pick up jobs
     ///
-    /// This does not stop the runner process; it revokes its registration. A running job is not
-    /// interrupted, but nothing new is handed to it.
+    /// This does not stop the runner process; it revokes its registration. Nothing new is handed to
+    /// it, and what a job it is running still reports is refused.
     Delete(DeleteArgs),
 }
 
@@ -46,9 +46,9 @@ pub struct ListArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
-    /// The runner's numeric id, as shown by `fjo admin runner list`
-    #[arg(value_name = "RUNNER-ID")]
-    pub id: String,
+    /// The runners: each an id or a name (`name:12` for a name that is all digits)
+    #[arg(value_name = "RUNNER", required = true)]
+    pub runners: Vec<RunnerRef>,
 
     #[command(flatten)]
     pub yes: YesArg,
@@ -68,27 +68,9 @@ pub fn writes(cmd: &Cmd) -> bool {
 pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) -> Result<()> {
     match cmd {
         Cmd::List(a) => {
-            // `visible=false` is the API's way of saying "only what the instance owns directly",
-            // which reads backwards on the wire and is why the flag is spelled the other way here.
-            let q = forgejo_client::query::GetAdminRunnersQuery::default()
-                .with_visible(!a.instance_only);
             let window = support::Window::new(globals);
-            let ops = api.admin();
-            let stream = ops.get_admin_runners(&q);
-            let runners = match &a.status {
-                // Filtered before the window, which counts the runners shown. How many there are
-                // with that status is known only when the walk reached the end.
-                Some(want) => {
-                    let wanted = stream.try_filter(|r| {
-                        std::future::ready(r.status.as_str().eq_ignore_ascii_case(want.as_str()))
-                    });
-                    support::Fetched { items: window.drain(wanted).await?, total: None, window }
-                }
-                None => {
-                    let probe = |p| ops.get_admin_runners_page(&q, p);
-                    support::fetch(globals, window, stream, probe).await?
-                }
-            };
+            let at = Runners { api, scope: OwnerScope::Global };
+            let runners = at.list(globals, window, !a.instance_only, a.status.as_ref()).await?;
             let shown = runners.counted("runners");
             let runners = runners.items;
             emit.list(&runners, shown, |table| {
@@ -107,20 +89,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
         }
 
         Cmd::Delete(a) => {
-            support::confirm(
-                a.yes,
-                support::Action::Fragment(&format!(
-                    "unregister runner {} from this instance",
-                    a.id
-                )),
-            )?;
-            api.admin().delete_admin_runner(&a.id).await?;
-            emit.done(&format!(
-                "unregistered runner {}; the runner process is still running but will get no new \
-                 jobs",
-                a.id
-            ));
-            Ok(())
+            Runners { api, scope: OwnerScope::Global }.delete(emit, &a.runners, a.yes).await
         }
     }
 }

@@ -350,10 +350,11 @@ fn as_message(v: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// The start of a body, for an error that quotes it. Its URLs lose their credentials before it is
-/// cut: in half a userinfo nothing says that it is one.
+/// The start of a body, for an error that quotes it. Its URLs lose their credentials, and its JSON
+/// the values of its secrets, before it is cut: in half a userinfo nothing says that it is one.
 pub fn excerpt(body: &str) -> String {
-    let s = &*redact::urls_in_text(body.trim());
+    let s = redact::secrets_in_json_text(body.trim());
+    let s = &*redact::urls_in_text(&s);
     if s.chars().count() <= EXCERPT {
         return s.to_owned();
     }

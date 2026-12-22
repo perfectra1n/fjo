@@ -51,7 +51,7 @@ use forgejo_core::types::{RepoRef, RepoSlug};
 use forgejo_model::ActionRun;
 
 use crate::args::{ActionsOutcome, Verdict};
-use crate::cmd::run::{RUN_FIELDS, rerun_failed_jobs, warn_if_actions_disabled};
+use crate::cmd::run::{LogShape, RUN_FIELDS, rerun_failed_jobs};
 use crate::cmd::run_ref::JobRef;
 use crate::cmd::support;
 use crate::cmd::support::steps::Steps;
@@ -185,6 +185,8 @@ pub struct LogsArgs {
     /// Only runs of this workflow file, e.g. `ci.yml`
     #[arg(short = 'W', long, value_name = "FILE")]
     pub workflow: Option<String>,
+    #[command(flatten)]
+    pub shape: LogShape,
 }
 
 #[derive(Debug, Clone, ClapArgs)]
@@ -350,7 +352,6 @@ pub(crate) fn repo_flag(
 /// Refused, with the same note as the hint, when `workflow` names no file there is: no run of a
 /// mistyped name is not a commit that passed.
 pub(crate) async fn no_runs(
-    rt: &Runtime,
     api: &Api,
     resolved: &Resolved,
     runs: &[ActionRun],
@@ -364,9 +365,6 @@ pub(crate) async fn no_runs(
         return Err(e.with_hint(note));
     }
     support::warn(&note);
-    if runs.is_empty() {
-        warn_if_actions_disabled(rt, api, &resolved.slug).await;
-    }
     Ok(())
 }
 
@@ -406,7 +404,7 @@ async fn status(
         selected: &selected,
         workflow: args.workflow.as_deref(),
     };
-    report(rt, emit, globals, api, &shown).await
+    report(emit, globals, api, &shown).await
 }
 
 /// The runs a commit has, and which of them a status view shows.
@@ -431,7 +429,6 @@ pub(crate) struct Shown<'a> {
 /// both. An empty `selected` is success: a listing with nothing in it is not an error, and
 /// gating on "CI looked at this commit" is `fjo ci watch`'s job.
 pub(crate) async fn report(
-    rt: &Runtime,
     emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
@@ -449,7 +446,7 @@ pub(crate) async fn report(
         emit.text(&view::render(resolved, &views, &drawn, next.as_deref()))?;
     }
     if selected.is_empty() {
-        no_runs(rt, api, resolved, runs, workflow).await?;
+        no_runs(api, resolved, runs, workflow).await?;
     }
     view::verdict(resolved, &views, repo_flag(resolved, globals, FollowUp::Ci), workflow)
 }
@@ -474,7 +471,7 @@ async fn rerun(
     };
     let selected = select(&runs, false, id.as_deref());
     if selected.is_empty() {
-        no_runs(rt, api, &resolved, &runs, args.workflow.as_deref()).await?;
+        no_runs(api, &resolved, &runs, args.workflow.as_deref()).await?;
         return emit.nothing();
     }
     let workflow = args.workflow.as_deref();
