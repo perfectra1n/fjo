@@ -21,11 +21,11 @@ Options:
           Only this user's entries; `@me` is you
 
       --from <WHEN>
-          Only entries updated at or after this point: 2026-09-01, an RFC 3339 instant, or a
+          Only entries recorded at or after this point: 2026-09-01, an RFC 3339 instant, or a
           duration meaning "ago" (7d)
 
       --until <WHEN>
-          Only entries updated up to this point, same formats as --from; a date includes that day
+          Only entries recorded up to this point, same formats as --from; a date includes that day
 
       --total
           Print the sum instead of the entries
