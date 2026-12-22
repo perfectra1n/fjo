@@ -504,16 +504,19 @@ fn edit_on(stdio: &EditorStdio, command: &str, seed: &str, ext: &str) -> Result<
 /// picks its highlighting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ext {
-    /// A body, a comment, a wiki page: `.md`.
+    /// The text of an issue, a pull request, a comment or a review: `.md`, sent without what the
+    /// editor added to it ([`super::editor::prose`]).
     Markdown,
-    /// A git hook's script: `.sh`.
+    /// A wiki page: `.md` as well, but a file in git, so it is sent byte for byte as saved.
+    Page,
+    /// A git hook's script: `.sh`, sent byte for byte as saved.
     Shell,
 }
 
 impl Ext {
     fn extension(self) -> &'static str {
         match self {
-            Self::Markdown => "md",
+            Self::Markdown | Self::Page => "md",
             Self::Shell => "sh",
         }
     }
@@ -688,13 +691,13 @@ impl Interact {
         open_url(&term, self.browser.as_deref(), url.as_str())
     }
 
-    /// Open the editor on `seed`, as an `ext` file, and return what came back: prose without what
-    /// the editor added to it ([`super::editor::prose`]), a script exactly as saved.
+    /// Open the editor on `seed`, as an `ext` file, and return what came back: a post without what
+    /// the editor added to it ([`super::editor::prose`]), a file kept in git exactly as saved.
     pub fn edit(&self, seed: &str, ext: Ext) -> Result<String> {
         let saved = edit_text(&self.editor.resolve(self.git.as_ref())?, seed, ext)?;
         Ok(match ext {
             Ext::Markdown => super::editor::prose(&saved),
-            Ext::Shell => saved,
+            Ext::Page | Ext::Shell => saved,
         })
     }
 }

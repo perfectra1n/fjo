@@ -395,11 +395,11 @@ async fn create(
     // silently delete a heading.
     let (title, content) = match (&args.title, args.body.editor) {
         (None, true) => {
-            let buffer = support::Interact::of(rt).edit("", support::Ext::Markdown)?;
+            let buffer = support::Interact::of(rt).edit("", support::Ext::Page)?;
             split_title(&buffer)?
         }
         (Some(t), _) => {
-            let content = args.body.read(rt, "", support::Ext::Markdown)?.ok_or_else(|| {
+            let content = args.body.read(rt, "", support::Ext::Page)?.ok_or_else(|| {
                 support::usage(
                     "a new page needs content; pass -b <text>, -F <file> (or -F - for stdin), \
                      or -e to write it in your editor",
@@ -444,11 +444,15 @@ async fn edit(
     // Read before writing, always. `PATCH …/wiki/page/{name}` replaces the whole page, so a
     // rename with no body would commit an empty one — and `-e` needs the current text to edit.
     let current = fetch(api, slug, &args.page).await?;
-    let existing = b64::decode(&current.content_base64);
-    let content = args.body.read(rt, &existing, support::Ext::Markdown)?.unwrap_or(existing);
+    let seed = if args.body.editor { editable(&current)? } else { String::new() };
+    let content = match args.body.read(rt, &seed, support::Ext::Page)? {
+        Some(content) => b64::encode(content),
+        // As the server sent it: decoding it to text would change a page that is not UTF-8.
+        None => current.content_base64.clone(),
+    };
 
     let body = CreateWikiPageOptions {
-        content_base64: Some(b64::encode(&content)),
+        content_base64: Some(content),
         message: Some(args.message.clone().unwrap_or_else(|| {
             format!("Update {}", args.title.as_deref().unwrap_or(&current.title))
         })),
@@ -549,20 +553,32 @@ fn wire_name(title: &str) -> String {
     title.trim().replace(' ', "-")
 }
 
-/// The title and body of an editor buffer whose first line is the title.
+/// The title and the page of an editor buffer whose first line is the title. Everything after that
+/// line is the page, byte for byte: it is a file in git.
 fn split_title(buffer: &str) -> Result<(String, String)> {
-    let mut lines = buffer.lines();
-    let title = lines.next().unwrap_or("").trim().to_owned();
+    let (first, page) = buffer.split_once('\n').unwrap_or((buffer, ""));
+    let title = first.trim_start_matches('\u{feff}').trim();
     if title.is_empty() {
         return Err(support::usage(
             "the editor buffer's first line is the page title, and it was empty; nothing was sent",
         ));
     }
-    let rest: Vec<&str> = lines.collect();
-    // Drop one leading blank line, which is how everyone separates a title from a body.
-    let body =
-        rest.iter().skip_while(|l| l.trim().is_empty()).copied().collect::<Vec<_>>().join("\n");
-    Ok((title, body))
+    Ok((title.to_owned(), page.to_owned()))
+}
+
+/// The text of a page as an editor session starts from it. One that is not UTF-8 cannot be edited
+/// as text without replacing the bytes that are not, so it is refused.
+fn editable(page: &WikiPage) -> Result<String> {
+    match b64::decode_bytes(&page.content_base64) {
+        Some(bytes) => String::from_utf8(bytes).map_err(|_| {
+            support::usage(format!(
+                "the wiki page {:?} is not UTF-8 text, so the editor would change it; \
+                 replace it with -F <file>",
+                page.title
+            ))
+        }),
+        None => Ok(page.content_base64.clone()),
+    }
 }
 
 fn report(emit: &mut Emit, page: &WikiPage, what: &str) -> Result<()> {
@@ -825,11 +841,62 @@ mod tests {
     fn the_editor_buffers_first_line_is_the_title() {
         let (title, body) = split_title("Release Process\n\nStep one.\nStep two.\n").unwrap();
         assert_eq!(title, "Release Process");
-        assert_eq!(body, "Step one.\nStep two.");
+        assert_eq!(body, "\nStep one.\nStep two.\n", "only the title line is not the page's");
+        let (title, body) = split_title("\u{feff}Home\r\n# Hi\r\n").unwrap();
+        assert_eq!((title.as_str(), body.as_str()), ("Home", "# Hi\r\n"));
         // A title-only buffer is legal: an empty page is a real thing to create.
         let (title, body) = split_title("Home\n").unwrap();
         assert_eq!((title.as_str(), body.as_str()), ("Home", ""));
         assert!(split_title("\n\nbody only").is_err());
+    }
+
+    /// The page content `fjo wiki <argv>` sent, with an editor that saves `saved`, on a wiki
+    /// whose page `Home` holds `held`.
+    fn sent_page(argv: &[&str], saved: &[u8], held: &[u8]) -> forgejo_core::Result<Vec<u8>> {
+        use crate::cmd::support::testing as t;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let buffer = dir.path().join("saved");
+        std::fs::write(&buffer, saved).unwrap();
+        let mut page: serde_json::Value = serde_json::from_str(&page_json("Home", "")).unwrap();
+        page["content_base64"] = b64::encode(held).into();
+        let answer = Canned::json(200, page.to_string());
+        let wiki = "/api/v1/repos/o/r/wiki";
+        let fake = t::on(t::transport(), "GET", &format!("{wiki}/page/Home"), answer.clone());
+        let fake = t::on(fake, "PATCH", &format!("{wiki}/page/Home"), answer.clone());
+        let fake = Arc::new(t::on(fake, "POST", &format!("{wiki}/new"), answer));
+        crate::runtime::testing::configure("editor", &format!("cp '{}'", buffer.display()));
+        t::run_argv(argv, Arc::clone(&fake), t::checkout)?;
+        let writes: Vec<_> = fake.calls().into_iter().filter(|c| c.method != "GET").collect();
+        let [write] = writes.as_slice() else { panic!("one write: {writes:?}") };
+        let sent: serde_json::Value = serde_json::from_str(&write.body_str()).expect("JSON");
+        let content = sent["content_base64"].as_str().expect("the content").to_owned();
+        Ok(b64::decode_bytes(&content).expect("base64"))
+    }
+
+    /// Bug this prevents: a wiki page, which is a file in git, losing its final newline and its
+    /// line endings because somebody opened it in an editor.
+    #[cfg(unix)]
+    #[test]
+    fn a_page_from_the_editor_is_sent_byte_for_byte() {
+        let saved = b"# Home\r\n\r\n  indented  \r\n\r\n";
+        for argv in [&["wiki", "edit", "Home", "-e"][..], &["wiki", "create", "Home", "-e"]] {
+            assert_eq!(sent_page(argv, saved, b"x").unwrap(), saved, "{argv:?}");
+        }
+        let titled = [b"Home\r\n".as_slice(), saved].concat();
+        assert_eq!(sent_page(&["wiki", "create", "-e"], &titled, b"x").unwrap(), saved);
+    }
+
+    /// Bug this prevents: a rename or an edit replacing every byte of a page that is not UTF-8
+    /// with a replacement character.
+    #[cfg(unix)]
+    #[test]
+    fn a_page_that_is_not_utf8_is_renamed_as_it_is_and_not_edited() {
+        let held = b"caf\xe9\r\n";
+        let rename = ["wiki", "edit", "Home", "--title", "Start"];
+        assert_eq!(sent_page(&rename, b"", held).unwrap(), held);
+        let e = sent_page(&["wiki", "edit", "Home", "-e"], b"new", held).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("not UTF-8"), "{e}");
     }
 
     #[test]

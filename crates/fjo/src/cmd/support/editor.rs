@@ -62,6 +62,7 @@ impl TitleBody {
 
 /// The text of an editor session, without what an editor adds that nobody typed: the byte order
 /// mark and the carriage returns of Windows editors, and the newline (or blank lines) at the end.
+/// For posts only: a file kept in git (a wiki page, a hook) is sent as it was saved.
 ///
 /// Nothing else goes: a line starting with `#` is a Markdown heading, not a comment.
 pub fn prose(saved: &str) -> String {
@@ -154,8 +155,9 @@ impl BodyOpts {
 
     /// The body alone, or `None` when no source was named: for a command whose title is not in
     /// the editor buffer (`wiki edit`, a comment, a review, a reply), which gets the buffer whole.
-    /// [`BodyOpts::resolve`] would split its first line off as a title and lose it. `seed` starts the editor session, which is what makes
-    /// `wiki edit -e` an edit rather than a retype; `ext` is the buffer's kind.
+    /// [`BodyOpts::resolve`] would split its first line off as a title and lose it. `seed` starts
+    /// the editor session, which is what makes `wiki edit -e` an edit rather than a retype; `ext`
+    /// is the buffer's kind, which decides whether it is tidied ([`prose`]) or kept as saved.
     pub fn read(&self, rt: &Runtime, seed: &str, ext: Ext) -> Result<Option<String>> {
         Ok(self.text(rt, seed, ext)?.map(Text::whole))
     }
