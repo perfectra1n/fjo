@@ -463,9 +463,8 @@ async fn rules(api: &Api, globals: &GlobalOpts, cmd: &RulesCmd, emit: &mut Emit)
                 "No quota rules on this instance. Quotas are off unless [quota] ENABLED = true."
             } else {
                 &format!(
-                    "No quota rules apply to this account. Quotas may be disabled. Admins can list \
-                     all rules with `{}`.",
-                    support::Reach::of(globals).command("quota rules list --all")
+                    "No quota rules apply to this account. Quotas may be disabled. {}",
+                    admins_can("rules", support::Reach::of(globals))
                 )
             };
             write_rules(emit, Window::whole(globals).of_whole(rules), empty)
@@ -543,6 +542,13 @@ fn write_rules(emit: &mut Emit, rules: Fetched<QuotaRuleInfo>, empty: &str) -> R
     emit.list(&rules.items, shown, |t| fill_rules(t, &rules.items))
 }
 
+/// Where every one of `what` on the instance is listed: by an admin, so not as the account this
+/// run was told to act as.
+fn admins_can(what: &str, reach: support::Reach<'_>) -> String {
+    let all = reach.for_another(&format!("quota {what} list --all"));
+    format!("Admins can list all {what} with `{all}`.")
+}
+
 /// The `rules list` table.
 ///
 /// A rule's `name` is admin-only in the API, so a non-admin sees `-` in that column. Said in the
@@ -589,8 +595,8 @@ async fn groups(api: &Api, globals: &GlobalOpts, cmd: &GroupsCmd, emit: &mut Emi
                 "No quota groups on this instance. Quotas are off unless [quota] ENABLED = true."
             } else {
                 &format!(
-                    "This account has no quota groups. Admins can list all groups with `{}`.",
-                    support::Reach::of(globals).command("quota groups list --all")
+                    "This account has no quota groups. {}",
+                    admins_can("groups", support::Reach::of(globals))
                 )
             };
             write_groups(emit, Window::whole(globals).of_whole(groups), empty)
@@ -977,6 +983,23 @@ mod tests {
         let msg = e.ctx.hint.as_deref().unwrap_or_default();
         assert!(msg.contains("off by default"), "{msg}");
         assert!(msg.contains("[quota] ENABLED"), "{msg}");
+    }
+
+    /// Bug this prevents: an account with no rules told that an admin can list them all with a
+    /// command that carries this account's own `--login` and `--sudo`, which is refused.
+    #[test]
+    fn what_an_admin_can_list_is_not_asked_for_as_this_account() {
+        let globals = GlobalOpts {
+            host: Some("git.example.org".into()),
+            login: Some("bot".into()),
+            sudo: Some("bob".into()),
+            ..GlobalOpts::default()
+        };
+        let said = admins_can("rules", support::Reach::of(&globals));
+        assert_eq!(
+            said,
+            "Admins can list all rules with `fjo quota rules list --all --host git.example.org`."
+        );
     }
 
     /// A 403 on an admin-only quota endpoint must name the three commands that do work without
