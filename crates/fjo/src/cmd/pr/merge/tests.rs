@@ -541,6 +541,30 @@ fn a_head_branch_that_is_needed_is_kept() {
     }
 }
 
+/// Bug this prevents: `-d` of no use for a fork whose pull requests are turned off or not ours to
+/// see. A server that failed to answer is another matter: nothing is merged before that is known.
+#[test]
+fn a_fork_that_shows_no_pull_requests_does_not_keep_its_branch() {
+    let fork = json!({"head": {"repo": {"full_name": "al/fork", "permissions": {"push": true}}}});
+    let merging = |status: u16| {
+        let fake =
+            Arc::into_inner(forge(&[pull(fork.clone()), gone()], &[(200, "")], &[])).unwrap();
+        let there = "/api/v1/repos/al/fork";
+        let topic = Canned::json(200, r#"{"name":"topic"}"#);
+        let fake = testing::on(fake, "GET", &format!("{there}/branches/topic"), topic);
+        let none = Canned::json(status, r#"{"message":"no"}"#);
+        let fake = Arc::new(testing::on(fake, "GET", &format!("{there}/pulls"), none));
+        ran(&["--merge", "-d"], &fake)
+    };
+    for status in [403, 404] {
+        let (code, said, sent) = merging(status);
+        assert_eq!((code, &sent[0]["delete_branch_after_merge"]), (0, &json!(true)), "{said}");
+        assert!(said.contains("al/fork into topic could not be looked for"), "{said}");
+    }
+    let (code, said, sent) = merging(500);
+    assert_eq!((code, sent.len()), (7, 0), "{said}");
+}
+
 #[test]
 fn what_forgejo_did_with_the_branch_is_read_back() {
     // It keeps the branch without a word when a pull request elsewhere comes from it.

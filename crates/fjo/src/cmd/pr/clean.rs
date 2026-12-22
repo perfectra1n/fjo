@@ -331,8 +331,19 @@ mod tests {
 
     /// [`forge`], where the pull request reads as `first` once and as `then` from there on.
     fn forge_where(first: Value, then: Value, branch: &str, open: &[Value]) -> Arc<FakeTransport> {
+        forge_after(testing::transport(), first, then, branch, open)
+    }
+
+    /// [`forge_where`], after the routes of `fake`.
+    fn forge_after(
+        fake: FakeTransport,
+        first: Value,
+        then: Value,
+        branch: &str,
+        open: &[Value],
+    ) -> Arc<FakeTransport> {
         let read = AtomicUsize::new(0);
-        let fake = testing::on_fn(testing::transport(), "GET", PULL, move |_| {
+        let fake = testing::on_fn(fake, "GET", PULL, move |_| {
             let pr = if read.fetch_add(1, Ordering::SeqCst) == 0 { &first } else { &then };
             Canned::json(200, pr.to_string())
         });
@@ -427,6 +438,25 @@ mod tests {
         let (git, fake) = (clone(), plain(&pr));
         let result = clean(&git, &fake, Match::HeadCommit).await;
         untouched(result, "not at the commit #7 was closed with", &git, &fake);
+    }
+
+    /// Bug this prevents: a branch that could not be looked at left to `branch delete`, which does
+    /// not look, or to `pr close`.
+    #[tokio::test]
+    async fn a_failed_look_at_the_branch_is_left_to_the_same_command() {
+        let read = AtomicUsize::new(0);
+        let fake = testing::on_fn(testing::transport(), "GET", BRANCH, move |_| {
+            match read.fetch_add(1, Ordering::SeqCst) {
+                0 => Canned::json(200, r#"{"name":"topic"}"#),
+                _ => Canned::json(500, r#"{"message":"no"}"#),
+            }
+        });
+        let (git, fake) = (clone(), forge_after(fake, merged(), merged(), "{}", &[]));
+        let e = clean(&git, &fake, Match::HeadCommit).await.unwrap_err();
+        let ErrorKind::PartlyDone { retry, .. } = e.kind() else { panic!("{e:?}") };
+        let retry: Vec<String> = retry.iter().map(ToString::to_string).collect();
+        assert_eq!(retry, ["fjo pr clean 7 -R o/r"]);
+        assert!(!deleted_on_server(&fake));
     }
 
     /// Bug this prevents: another pull request closed, because Forgejo closes those that come
