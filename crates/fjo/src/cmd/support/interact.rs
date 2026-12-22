@@ -498,6 +498,8 @@ fn split_windows_command(s: &str) -> Vec<String> {
 /// error saying nothing was sent.
 fn edit_text(editor: &Editor, seed: &str, ext: Ext) -> Result<String> {
     editor_allowed()?;
+    #[cfg(test)]
+    assert!(editor.source.is_chosen(), "a unit test opened the real editor {}", editor.command);
     let stdio = editor_stdio(
         std::io::stdin().is_terminal(),
         crate::output::tty::stdout_is_terminal(),
@@ -633,7 +635,7 @@ pub struct EditorCmd {
 impl EditorCmd {
     /// The chain for the runtime's host and the process environment.
     pub fn of(rt: &Runtime) -> Self {
-        Self::from_env(&crate::env::PROCESS, rt.config().editor(Some(rt.host().as_str())))
+        Self::from_env(crate::env::programs(), rt.config().editor(Some(rt.host().as_str())))
     }
 
     /// The chain from an environment and the configured editor, minus the `core.editor` link
@@ -696,7 +698,7 @@ impl Interact {
         Self {
             editor: EditorCmd::of(rt),
             git: rt.git_here(),
-            browser: rt.config().resolved_browser(Some(rt.host().as_str()), &crate::env::PROCESS),
+            browser: rt.config().resolved_browser(Some(rt.host().as_str()), crate::env::programs()),
             term: *rt.term(),
         }
     }

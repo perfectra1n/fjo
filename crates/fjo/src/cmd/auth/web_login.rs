@@ -183,7 +183,7 @@ fn open_and_wait(setup: &Setup, ctx: &Ctx<'_>, callback: &Callback, url: &str) -
     let _ = writeln!(err, "Open this URL to authorize fjo:\n\n  {url}\n");
     drop(err);
 
-    let browser = setup.config.resolved_browser(Some(ctx.key.as_str()), &crate::env::PROCESS);
+    let browser = setup.config.resolved_browser(Some(ctx.key.as_str()), crate::env::programs());
     if let Err(e) = support::open_url(&ctx.term, browser.as_deref(), url) {
         // Not fatal: the URL is already on screen, so a browser that will not start costs the
         // user a copy and paste rather than the login.
