@@ -941,7 +941,7 @@ impl Client {
                     );
                     match decision {
                         retry::Decision::Retry { after, reason } => {
-                            may_be_done = true;
+                            may_be_done |= !e.never_sent();
                             self.wait(attempt, after, reason).await;
                             attempt += 1;
                         }
@@ -1092,6 +1092,7 @@ impl Client {
             // A dry run's withheld body is the dry-run transport's to attach, and survives this.
             withheld_body: None,
             batch: None,
+            unsent: false,
             // `req.path` is under the API root; `web_send` marks a web-root request as it leaves.
             route: crate::error::Route::Api,
         }
@@ -1946,15 +1947,13 @@ mod tests {
             assert!(c.classify_raw(&delete(), &raw).await.is_none());
         }
         // The connection lost after the request went out, which is the case that matters most.
-        struct LosesTheFirst(std::sync::atomic::AtomicBool);
+        struct LosesTheFirst(Mutex<Option<Error>>);
         impl transport::Transport for LosesTheFirst {
             fn execute(&self, _: HttpRequest) -> futures::future::BoxFuture<'_, Result<Response>> {
-                let lost = !self.0.swap(true, std::sync::atomic::Ordering::Relaxed);
+                let lost = self.0.lock().unwrap().take();
                 Box::pin(async move {
-                    if lost {
-                        let phase = crate::error::Phase::Headers;
-                        let (host, after) = ("git.example.org".into(), Duration::from_secs(1));
-                        return Err(Error::new(ErrorKind::Timeout { host, phase, after }));
+                    if let Some(e) = lost {
+                        return Err(e);
                     }
                     Ok(Response {
                         status: http::StatusCode::NOT_FOUND,
@@ -1964,12 +1963,30 @@ mod tests {
                 })
             }
         }
-        let c = Client::builder("https://git.example.org", Auth::token("t"))
-            .transport(Arc::new(LosesTheFirst(false.into())))
-            .retry(RetryPolicy { base: Duration::ZERO, jitter: 0.0, ..RetryPolicy::default() })
-            .build()
-            .unwrap();
-        c.empty(delete()).await.unwrap();
+        let host = || "git.example.org".to_owned();
+        let connect = || {
+            let (cause, scheme) = ("closed".to_owned(), "https".to_owned());
+            Error::new(ErrorKind::Connect { host: host(), port: 443, cause, scheme })
+        };
+        let timeout = |phase| {
+            Error::new(ErrorKind::Timeout { host: host(), phase, after: Duration::from_secs(1) })
+        };
+        for (lost, may_be_done) in [
+            (timeout(crate::error::Phase::Headers), true),
+            (connect(), true),
+            // Nothing went out: the 404 is the answer to the only request the server saw.
+            (connect().unsent(), false),
+            (timeout(crate::error::Phase::Connect), false),
+            (Error::new(ErrorKind::Dns { host: host() }), false),
+        ] {
+            let said = format!("{lost:?}");
+            let c = Client::builder("https://git.example.org", Auth::token("t"))
+                .transport(Arc::new(LosesTheFirst(Mutex::new(Some(lost)))))
+                .retry(RetryPolicy { base: Duration::ZERO, jitter: 0.0, ..RetryPolicy::default() })
+                .build()
+                .unwrap();
+            assert_eq!(c.empty(delete()).await.is_ok(), may_be_done, "{said}");
+        }
 
         for first in [404, 429] {
             let (c, told) = answers(first);

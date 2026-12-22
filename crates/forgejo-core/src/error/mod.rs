@@ -52,8 +52,25 @@ impl Error {
         let instance = ctx.instance.or_else(|| self.ctx.instance.take());
         let withheld_body = ctx.withheld_body.or_else(|| self.ctx.withheld_body.take());
         let batch = ctx.batch.or_else(|| self.ctx.batch.take());
-        self.ctx = Box::new(RequestCtx { hint, instance, withheld_body, batch, ..ctx });
+        let unsent = ctx.unsent || self.ctx.unsent;
+        self.ctx = Box::new(RequestCtx { hint, instance, withheld_body, batch, unsent, ..ctx });
         self
+    }
+
+    /// Record that the connection never opened, so the request did not go out.
+    pub fn unsent(mut self) -> Self {
+        self.ctx.unsent = true;
+        self
+    }
+
+    /// Whether the request certainly did not go out: no address for the host, or no connection
+    /// to it. Any other failure may have come after the server had done what was asked.
+    pub fn never_sent(&self) -> bool {
+        self.ctx.unsent
+            || matches!(
+                *self.kind,
+                ErrorKind::Dns { .. } | ErrorKind::Timeout { phase: Phase::Connect, .. }
+            )
     }
 
     /// Record that this failure ended a command acting on several targets before it reached them
@@ -368,6 +385,8 @@ pub struct RequestCtx {
     /// The targets of a command this failure ended, from [`Error::ending`]. Said on stderr by
     /// the command, and in the JSON error report.
     pub batch: Option<Box<Batch>>,
+    /// Whether the connection never opened, from [`Error::unsent`]. See [`Error::never_sent`].
+    pub unsent: bool,
     /// Which root the request was sent under: what decides whether a remedy can name a
     /// `fjo api` command for it.
     pub route: Route,

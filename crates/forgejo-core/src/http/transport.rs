@@ -379,7 +379,10 @@ impl ReqwestTransport {
             }
         };
 
-        let resp = rb.send().await.map_err(|e| classify_reqwest(&e, &host, &scheme))?;
+        let resp = rb.send().await.map_err(|e| {
+            let error = classify_reqwest(&e, &host, &scheme);
+            if e.is_connect() { error.unsent() } else { error }
+        })?;
         let status = resp.status();
         let headers = resp.headers().clone();
         // `bytes_stream` keeps large downloads out of RAM. A mid-body failure becomes a
@@ -1202,6 +1205,28 @@ mod tests {
         let policy = crate::http::retry::RetryPolicy::default();
         let decision = policy.on_transport(&http::Method::GET, err.kind(), 1, true, 0.5);
         assert!(!decision.is_retry(), "{decision:?}");
+    }
+
+    /// A refused connection sent nothing, and one that closes once the request is in may have
+    /// been sent anything: what decides whether a repeated `DELETE`'s 404 means it worked.
+    #[tokio::test]
+    async fn only_a_connection_that_never_opened_sent_nothing() {
+        use std::io::Read;
+        let t =
+            ReqwestTransport::with_tls("forgejo-core/test", TlsPolicy::Verify).expect("transport");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a connection");
+            let _ = stream.read(&mut [0u8; 512]);
+        });
+        let url = format!("http://127.0.0.1:{port}/");
+        let lost = t.execute(get(&url)).await.expect_err("no answer");
+        assert!(!lost.never_sent(), "{lost:?}");
+        // The listener is gone with its thread, so nothing answers there now.
+        server.join().expect("the server");
+        let refused = t.execute(get(&url)).await.expect_err("refused");
+        assert!(refused.never_sent(), "{refused:?}");
     }
 
     /// Bug this prevents: a connection that never finished opening reported as a timeout waiting

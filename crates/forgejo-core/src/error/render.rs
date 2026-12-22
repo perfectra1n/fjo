@@ -3208,6 +3208,7 @@ mod tests {
             hint: None,
             withheld_body: None,
             batch: None,
+            unsent: false,
             route: crate::error::Route::Api,
         }
     }
