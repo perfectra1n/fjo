@@ -27,6 +27,8 @@ pub struct InstanceRoot {
     url: Url,
     /// The instances below this one on the same host.
     neighbours: Vec<Url>,
+    /// The origins of the instances at another scheme or port of the same host.
+    beside: Vec<String>,
 }
 
 impl InstanceRoot {
@@ -34,20 +36,28 @@ impl InstanceRoot {
         let url = Url::parse(base).ok().filter(Url::has_host).ok_or_else(|| {
             usage(format!("{:?} is not the address of an instance", redact::typed(base)))
         })?;
-        Ok(Self { url, neighbours: Vec::new() })
+        Ok(Self { url, neighbours: Vec::new(), beside: Vec::new() })
     }
 
     /// Told of the other instances fjo knows, by their addresses: what is on one of those is not
-    /// on this one, although its path is below this one's.
+    /// on this one, although its path is below this one's, and what is at the origin of one is not
+    /// this one moved to `https`.
     #[must_use]
     pub fn with_neighbours<'a>(mut self, urls: impl IntoIterator<Item = &'a str>) -> Self {
         let own = split_segments(self.url.path()).len();
-        self.neighbours = urls
+        let here = urls
             .into_iter()
             .filter_map(|url| Url::parse(url).ok())
-            .filter(|url| url.host_str() == self.url.host_str())
-            .filter(|url| split_segments(url.path()).len() > own)
-            .collect();
+            .filter(|url| url.host_str() == self.url.host_str());
+        for url in here {
+            let origin = origin_of(&url);
+            if origin != origin_of(&self.url) {
+                self.beside.push(origin);
+            }
+            if split_segments(url.path()).len() > own {
+                self.neighbours.push(url);
+            }
+        }
         self
     }
 
@@ -57,7 +67,7 @@ impl InstanceRoot {
         url.set_path("/");
         url.set_query(None);
         url.set_fragment(None);
-        Self { url, neighbours: Vec::new() }
+        Self { url, neighbours: Vec::new(), beside: Vec::new() }
     }
 
     /// Whether `url`, as the HTTP client will send it, is on this instance.
@@ -116,19 +126,20 @@ impl InstanceRoot {
     }
 
     /// The instance a redirect to `next` stays on: this one, or this one over `https` when it was
-    /// asked over `http`. `None` when it leaves.
+    /// asked over `http`. `None` when it leaves, which it does for the origin of another instance:
+    /// `http://host:3000` and `https://host`, both known, are two, not one that moved.
     pub(crate) fn follow(&self, next: &Url) -> Option<Self> {
         if self.contains(next) {
             return Some(self.clone());
         }
-        if !is_upgrade(&self.url, next) {
+        if !is_upgrade(&self.url, next) || self.beside.contains(&origin_of(next)) {
             return None;
         }
         let mut upgraded = next.clone();
         upgraded.set_path(self.url.path());
         upgraded.set_query(None);
         upgraded.set_fragment(None);
-        let upgraded = Self { url: upgraded, neighbours: self.neighbours.clone() };
+        let upgraded = Self { url: upgraded, ..self.clone() };
         upgraded.contains(next).then_some(upgraded)
     }
 
@@ -295,6 +306,20 @@ mod tests {
         assert!(below.admit("http://h/f1/x").is_some());
         // Nothing says that this is another instance's.
         assert!(InstanceRoot::parse("http://h").unwrap().admit("http://h/f1/x").is_some());
+    }
+
+    /// Bug this prevents: `http://host:3000` redirecting to `https://host`, another instance the
+    /// user has, and its token going along because that looked like the first one moved to https.
+    #[test]
+    fn the_origin_of_another_instance_is_no_upgrade() {
+        let to = Url::parse("https://h/api/v1/user").unwrap();
+        let root = || InstanceRoot::parse("http://h:3000").unwrap();
+        assert!(root().follow(&to).is_some(), "one instance, moved");
+        for other in ["https://h", "https://h/forgejo"] {
+            let root = root().with_neighbours(["http://h:3000", other]);
+            assert!(root.follow(&to).is_none(), "{other}");
+            assert!(root.follow(&Url::parse("https://h:3000/x").unwrap()).is_some(), "{other}");
+        }
     }
 
     #[test]
