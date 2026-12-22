@@ -339,21 +339,39 @@ async fn log_from(api: &Api, slug: &RepoSlug, job: JobId, from: u64) -> Result<L
     let path = format!("/repos/{owner}/{name}/actions/jobs/{job}/logs");
     let whole = Request::get(path).scope("read:repository").accept(Accept::Text);
     if from > 0 {
-        let rest = whole.clone().header("range", format!("bytes={from}-"));
+        // A range of the compressed log would be another part of it.
+        let rest = whole
+            .clone()
+            .header("range", format!("bytes={from}-"))
+            .header("accept-encoding", "identity");
         let answer = api.client().raw(rest).await?;
-        let starts = format!("bytes {from}-");
         let range = answer.header("content-range").unwrap_or_default();
         match answer.status {
-            206 if range.starts_with(&starts) => {
+            206 if is_rest(range, from, answer.body.len()) => {
                 return Ok(LogPart { from, bytes: answer.body.to_vec() });
             }
-            // Another range, or none this long: the whole log tells.
+            // Another part, or no log this long: the whole log tells.
             206 | 416 => {}
             _ => return all(api, &whole, answer).await,
         }
     }
     let answer = api.client().raw(whole.clone()).await?;
     all(api, &whole, answer).await
+}
+
+/// Whether `range`, the `Content-Range` of an answer of `len` bytes, is all of the log from byte
+/// `from` on. One that ends earlier would drop the end of the log of a job that is done.
+fn is_rest(range: &str, from: u64, len: usize) -> bool {
+    let parts = range.strip_prefix("bytes ").and_then(|r| r.split_once('/'));
+    let Some(((start, end), total)) = parts.and_then(|(r, t)| Some((r.split_once('-')?, t))) else {
+        return false;
+    };
+    let number = |s: &str| s.trim().parse::<u64>().ok();
+    let past = number(end).and_then(|end| end.checked_add(1));
+    number(start) == Some(from)
+        && past.is_some()
+        && past == number(total)
+        && past == from.checked_add(len as u64)
 }
 
 /// The whole log, which `answer` to `asked` is unless it is an error.
@@ -690,7 +708,9 @@ mod tests {
     /// that sends all of it anyway, and one whose log is shorter now, are read as they are.
     #[test]
     fn a_poll_asks_for_what_follows_the_last_line() {
-        let ran = |third: fn(Option<&str>) -> Canned| {
+        fn ran(
+            third: impl Fn(Option<&str>) -> Canned + Send + Sync + 'static,
+        ) -> (Result<()>, String) {
             let polls = std::sync::atomic::AtomicUsize::new(0);
             let logs = move |call: &forgejo_core::http::transport::RecordedCall| {
                 let range = call.header("range");
@@ -698,6 +718,7 @@ mod tests {
                     0 => Canned::text(200, "one\ntwo\n"),
                     1 => {
                         assert_eq!(range, Some("bytes=4-"));
+                        assert_eq!(call.header("accept-encoding"), Some("identity"));
                         Canned::text(206, "two\nthree\n")
                             .with_header("content-range", "bytes 4-13/14")
                     }
@@ -713,7 +734,7 @@ mod tests {
                 )
                 .on_fn(method("GET"), &format!("{JOBS}/11/logs"), logs);
             followed(on(fake, "GET", &format!("{RUN}/jobs"), Canned::json(200, listed)), &[])
-        };
+        }
         let (result, out) = ran(|range| {
             assert_eq!(range, Some("bytes=8-"));
             Canned::text(206, "three\nend").with_header("content-range", "bytes 8-16/17")
@@ -723,6 +744,17 @@ mod tests {
         let (result, out) = ran(|_| Canned::text(200, "one\ntwo\nthree\n"));
         result.unwrap();
         assert_eq!(out, "one\ntwo\nthree\n");
+        // Bug this prevents: another part of the log, or a part that ends before the log does, taken
+        // for the rest of it, and the end of the log lost.
+        for part in ["bytes 9-16/17", "bytes 8-16/20", "bytes 8-16/*", "bytes 8-15/16", ""] {
+            let fake = move |range: Option<&str>| match range {
+                Some(_) => Canned::text(206, "three\nend").with_header("content-range", part),
+                None => Canned::text(200, "one\ntwo\nthree\nend\nlast\n"),
+            };
+            let (result, out) = ran(fake);
+            result.unwrap();
+            assert_eq!(out, "one\ntwo\nthree\nend\nlast\n", "{part:?}");
+        }
         let (result, _) = ran(|range| match range {
             Some(_) => Canned::text(416, "invalid range"),
             None => Canned::text(200, "other\n"),
