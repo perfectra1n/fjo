@@ -153,8 +153,22 @@ async fn unpack(
     let dir = sink.save.dir.clone().unwrap_or_else(|| PathBuf::from("."));
     let mut taken = Taken::default();
     let mut planned = Vec::with_capacity(chosen.len());
+    let mut places = Vec::with_capacity(chosen.len());
     for artifact in chosen {
         let into = if one { dir.clone() } else { dir.join(directory(&artifact.name)?) };
+        // Whoever uploaded it chose the name, and with it which link in `-D` would be followed.
+        // `-D` is the user's own choice.
+        if !one && into.is_symlink() {
+            return Err(usage(format!(
+                "{} is a link, which is not followed; move it, or pick {} with -n to unpack it \
+                 into -D itself",
+                into.display(),
+                artifact.name
+            )));
+        }
+        places.push(into);
+    }
+    for (artifact, into) in chosen.iter().zip(places) {
         let id = artifact.id.get();
         note_download(sink.term, artifact);
         let (_, body) = api.artifact().download(&slug.owner, &slug.name, id).await?;
@@ -314,6 +328,27 @@ mod tests {
         let named: &[Upload<'_>] = &[("..", false, &[("a", "1")])];
         download(run_with(named), &dir, &[]).0.unwrap_err();
         assert!(!dir.exists());
+    }
+
+    /// Bug this prevents: an artifact named like a link in the directory (`current`, `latest`)
+    /// written over what the link points at.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_named_like_an_artifact_is_not_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, outside) = (tmp.path().join("d"), tmp.path().join("outside"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("report")).unwrap();
+        for more in [&["--clobber"][..], &["-n", "dist", "-n", "report"]] {
+            let e = download(run_with(TWO), &dir, more).0.unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{e}");
+            assert!(e.to_string().contains("report is a link"), "{e}");
+            assert_eq!(files(tmp.path()), Vec::<String>::new(), "{more:?}");
+        }
+        // The directory given is followed, whatever it is.
+        download(run_with(TWO), &dir.join("report"), &["-n", "report"]).0.unwrap();
+        assert_eq!(files(&outside), ["a"]);
     }
 
     /// Bug this prevents: a script told its files were downloaded when there were none.
