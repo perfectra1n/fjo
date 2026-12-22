@@ -1530,6 +1530,36 @@ fn a_release_whose_tag_differs_in_case_is_not_the_one_asked_for() {
     inst.fjo(["release", "view", "v1-rc", "-R", &slug]).assert_ok("fjo release view");
 }
 
+/// A release and its twin in another case: while both are there, the tag of the one cannot be
+/// deleted by name, though the other is a draft without one. Once `v1` is deleted, its tag is what
+/// Forgejo finds for `V1`, and it answers 404 for a release that is there.
+#[test]
+fn a_release_behind_a_tag_of_another_case_is_still_found() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["release view", "release edit", "release delete"],
+        hits: ["repoGetReleaseByTag", "repoListReleases", "repoListAllGitRefs"]
+    );
+    let repo = TestRepo::create_initialized(inst, "release-twin");
+    let slug = repo.slug();
+    inst.fjo(["release", "create", "v1-rc", "-R", &slug]).assert_ok("fjo release create");
+    inst.fjo(["release", "create", "other", "--draft", "-R", &slug]).assert_ok("create a draft");
+    inst.fjo(["release", "edit", "other", "--tag", "V1-RC", "-R", &slug])
+        .assert_ok("fjo release edit --tag");
+
+    let delete = ["release", "delete", "v1-rc", "--yes", "-R", &slug];
+    let refused = inst.fjo(delete.into_iter().chain(["--cleanup-tag"]));
+    assert_eq!(refused.code, Some(2), "{}", refused.stderr);
+    assert!(refused.stderr.contains("a release V1-RC"), "{}", refused.stderr);
+
+    inst.fjo(delete).assert_ok("fjo release delete");
+    let (code, body) = repo.api("GET", "releases/tags/V1-RC", None);
+    assert_eq!(code, 404, "Forgejo now looks past a tag without a release: {body}");
+    let found = inst.fjo(["release", "view", "V1-RC", "-R", &slug, "--json", "tag_name"]);
+    found.assert_ok("fjo release view");
+    assert_eq!(found.json()["tag_name"], "V1-RC", "{}", found.stdout);
+}
+
 // ----------------------------------------------------------------------------------- wiki
 
 /// `fjo wiki` end to end.
