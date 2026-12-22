@@ -1128,6 +1128,7 @@ impl Client {
             withheld_body: None,
             batch: None,
             unsent: false,
+            retry_after: None,
             // `req.path` is under the API root; `web_send` marks a web-root request as it leaves.
             route: crate::error::Route::Api,
         }
@@ -1180,7 +1181,9 @@ impl Client {
         }
 
         let kind = classify::classify(status, headers, body, &cctx);
-        Error::new(kind).with_ctx(self.ctx(req, Some(status)))
+        let retry_after =
+            headers.get("retry-after").and_then(|v| v.to_str().ok()).and_then(retry::retry_after);
+        Error::new(kind).with_ctx(RequestCtx { retry_after, ..self.ctx(req, Some(status)) })
     }
 
     // ------------------------------------------------------------------------------ decoding

@@ -10,7 +10,7 @@
 //!     if let Some(now) = outage.record(observe(api).await)? {
 //!         // say what changed, and return once it has settled
 //!     }
-//!     match ticker.next().await {
+//!     match ticker.next(outage.asked_to_wait()).await {
 //!         Tick::Poll => continue,
 //!         Tick::TimedOut => return Err(still_pending(ticker.waited())),
 //!     }
@@ -224,10 +224,11 @@ impl Ticker {
         Ok(Self { interval: interval.get(), started, deadline })
     }
 
-    /// Sleep one interval, cut short by the deadline, then say whether to poll again.
-    pub async fn next(&mut self) -> Tick {
+    /// Sleep one interval, or `least` when that is longer ([`Outage::asked_to_wait`]), cut short
+    /// by the deadline, then say whether to poll again.
+    pub async fn next(&mut self, least: Option<Duration>) -> Tick {
         // Checked, as the deadline is: an instant the clock cannot count is never reached.
-        let wake = Instant::now().checked_add(self.interval);
+        let wake = Instant::now().checked_add(self.interval.max(least.unwrap_or_default()));
         match (self.deadline, wake) {
             (Some(deadline), Some(wake)) if wake < deadline => {
                 tokio::time::sleep_until(wake).await;
@@ -281,6 +282,9 @@ pub struct Outage {
     /// Whether any poll has succeeded.
     answered: bool,
     since: Option<Instant>,
+    /// How much of the outage the server asked for (`Retry-After`): a server that says when to
+    /// come back is not down.
+    asked: Duration,
     /// The latest failure of the outage under way, for a loop that ends inside it.
     last: Option<Error>,
 }
@@ -290,7 +294,7 @@ impl Outage {
     /// three intervals of them when those are longer.
     pub fn every(interval: Interval) -> Self {
         let grace = interval.get().saturating_mul(OUTAGE_INTERVALS).max(OUTAGE_GRACE);
-        Self { grace, answered: false, since: None, last: None }
+        Self { grace, answered: false, since: None, asked: Duration::ZERO, last: None }
     }
 
     /// `Some(value)` after a success. After a failure that may pass, `None` (warning once on
@@ -322,6 +326,7 @@ impl Outage {
             Ok(value) => {
                 self.answered = true;
                 self.since = None;
+                self.asked = Duration::ZERO;
                 self.last = None;
                 Ok(Some(value))
             }
@@ -332,13 +337,21 @@ impl Outage {
                     warn(&e);
                     now
                 });
-                if now.duration_since(since) >= self.grace {
+                if now.duration_since(since).saturating_sub(self.asked) >= self.grace {
                     return Err(e);
                 }
                 self.last = Some(e);
+                self.asked = self.asked.saturating_add(self.asked_to_wait().unwrap_or_default());
                 Ok(None)
             }
         }
+    }
+
+    /// How long the server asked to be left alone when it refused the last poll (`Retry-After`),
+    /// at most [`MAX_INTERVAL`]: for [`Ticker::next`]. That time does not count as an outage.
+    pub fn asked_to_wait(&self) -> Option<Duration> {
+        let asked = self.last.as_ref().and_then(Error::retry_after)?;
+        Some(asked.min(MAX_INTERVAL))
     }
 
     /// The latest failure, when the last poll failed and was ridden out: what a loop that stops
@@ -439,7 +452,7 @@ mod tests {
         let far = timeout(&u64::MAX.to_string());
         assert_eq!(far.get(), Some(Duration::from_secs(u64::MAX)));
         let mut ticker = Ticker::start(interval("5"), far).unwrap();
-        assert_eq!(ticker.next().await, Tick::Poll);
+        assert_eq!(ticker.next(None).await, Tick::Poll);
     }
 
     /// Bug this prevents: `--timeout 400ms` rounding to 0, which means no deadline, so a wait
@@ -480,7 +493,7 @@ mod tests {
     async fn ticker_polls_every_interval() {
         let mut ticker = Ticker::start(interval("5"), Timeout::NEVER).unwrap();
         for n in 1..=1_000 {
-            assert_eq!(ticker.next().await, Tick::Poll);
+            assert_eq!(ticker.next(None).await, Tick::Poll);
             assert_eq!(ticker.waited(), Duration::from_secs(5 * n));
         }
     }
@@ -489,14 +502,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn ticker_times_out_at_the_deadline() {
         let mut ticker = Ticker::start(interval("4"), timeout("10")).unwrap();
-        assert_eq!(ticker.next().await, Tick::Poll);
-        assert_eq!(ticker.next().await, Tick::Poll);
-        assert_eq!(ticker.next().await, Tick::TimedOut);
+        assert_eq!(ticker.next(None).await, Tick::Poll);
+        assert_eq!(ticker.next(None).await, Tick::Poll);
+        assert_eq!(ticker.next(None).await, Tick::TimedOut);
         assert_eq!(ticker.waited(), Duration::from_secs(10));
         // A deadline on an interval boundary is a timeout, not one more poll at the deadline.
         let mut ticker = Ticker::start(interval("5"), timeout("10")).unwrap();
-        assert_eq!(ticker.next().await, Tick::Poll);
-        assert_eq!(ticker.next().await, Tick::TimedOut);
+        assert_eq!(ticker.next(None).await, Tick::Poll);
+        assert_eq!(ticker.next(None).await, Tick::TimedOut);
         assert_eq!(ticker.waited(), Duration::from_secs(10));
     }
 
@@ -542,6 +555,42 @@ mod tests {
         tokio::time::advance(OUTAGE_GRACE).await;
         let e = outage.record_with(Err::<(), _>(down()), |_| ()).unwrap_err();
         assert!(matches!(e.kind(), ErrorKind::ServerError { status: 502, .. }), "{e:?}");
+    }
+
+    fn limited(after: Option<u64>) -> Error {
+        let retry_after = after.map(Duration::from_secs);
+        Error::new(ErrorKind::RateLimited { host: "h".into(), retry_after })
+    }
+
+    /// Bug this prevents: polling every few seconds a server that said when to come back, and
+    /// giving up on it as if it were down.
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_waits_as_long_as_the_server_asked() {
+        let mut ticker = Ticker::start(interval("5"), timeout("20m")).unwrap();
+        let mut outage = Outage::every(interval("5"));
+        assert_eq!(outage.asked_to_wait(), None);
+        for n in 1..=9 {
+            outage.record_with(Err::<(), _>(limited(Some(120))), |_| ()).unwrap();
+            assert_eq!(ticker.next(outage.asked_to_wait()).await, Tick::Poll);
+            assert_eq!(ticker.waited(), Duration::from_secs(120 * n));
+        }
+        // The deadline cuts it short, and a shorter wait than the interval changes nothing.
+        outage.record_with(Err::<(), _>(limited(Some(3_000))), |_| ()).unwrap();
+        assert_eq!(ticker.next(outage.asked_to_wait()).await, Tick::TimedOut);
+        assert_eq!(ticker.waited(), Duration::from_secs(1_200));
+        let mut ticker = Ticker::start(interval("5"), Timeout::NEVER).unwrap();
+        outage.record_with(Err::<(), _>(limited(Some(1))), |_| ()).unwrap();
+        assert_eq!(ticker.next(outage.asked_to_wait()).await, Tick::Poll);
+        assert_eq!(ticker.waited(), Duration::from_secs(5));
+        // No server is waited for longer than the longest interval.
+        outage.record_with(Err::<(), _>(limited(Some(1_000_000))), |_| ()).unwrap();
+        assert_eq!(outage.asked_to_wait(), Some(MAX_INTERVAL));
+        // An answer clears it; one that does not say when is an outage like any other.
+        outage.record_with(Ok(()), |_| ()).unwrap();
+        assert_eq!(outage.asked_to_wait(), None);
+        outage.record_with(Err::<(), _>(limited(None)), |_| ()).unwrap();
+        tokio::time::advance(OUTAGE_GRACE).await;
+        outage.record_with(Err::<(), _>(limited(None)), |_| ()).expect_err("an outage");
     }
 
     /// Bug this prevents: a watch every 10 minutes given up at its second failure, because the

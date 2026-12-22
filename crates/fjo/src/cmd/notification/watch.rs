@@ -66,7 +66,8 @@ with that failure's code (6 network, 7 server error, ...). If no check answered 
 
 Once a check has answered, a 404 or a page that is not JSON counts as such an outage too: a proxy
 answers so while its server restarts. An outage ends the watch after 5 minutes, or three intervals
-when those are longer; a refused token ends it at once.
+when those are longer; a refused token ends it at once. A server that says when to come back
+(Retry-After) is not asked again before that, and the wait does not count as an outage.
 
   fjo notification watch
   fjo notification watch --type pull -R owner/repo
@@ -117,7 +118,7 @@ pub(super) async fn watch(
             first = None;
             print(emit, &mut seen, batch, cap)?;
         }
-        match ticker.next().await {
+        match ticker.next(outage.asked_to_wait()).await {
             Tick::Poll => {}
             Tick::TimedOut => {
                 let waited = timeout.get().unwrap_or_default().max(ticker.waited());
@@ -898,8 +899,9 @@ mod tests {
 
     /// Bug this prevents: with no deadline (`--timeout 0`), nothing bounded a request's retries,
     /// so one `Retry-After: 120` held a check for two minutes though the help says each request
-    /// gives up after its bound, retries included. The rate-limited check fails at once; the
-    /// next, five seconds later, ends the watch with its own (non-transient) answer.
+    /// gives up after its bound, retries included. The rate-limited check fails at once, and it is
+    /// the next check that waits as long as the server asked (here a 503, whose `Retry-After`
+    /// counts as a 429's does); it ends the watch with its own (non-transient) answer.
     #[tokio::test(start_paused = true)]
     async fn a_retry_wait_cannot_stretch_a_request_past_its_bound_without_a_deadline() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -916,7 +918,7 @@ mod tests {
         let fake = Arc::new(t::on_fn(fake, "GET", "/api/v1/notifications", move |_| match counter
             .fetch_add(1, Ordering::SeqCst)
         {
-            0 => Canned::json(429, r#"{"message":"slow down"}"#).with_header("retry-after", "120"),
+            0 => Canned::json(503, r#"{"message":"slow down"}"#).with_header("retry-after", "120"),
             _ => Canned::json(404, r#"{"message":"gone"}"#),
         }));
         let client =
@@ -930,11 +932,14 @@ mod tests {
         let table = FieldTable::Model(forgejo_client::fields::FIELDS_NOTIFICATION_THREAD);
         let (mut emit, _buf) = t::buffered(&globals, table, &Term::piped());
         let started = Instant::now();
+        let said = crate::output::capture::install_stderr();
         let result = watch(&mut emit, &globals, &Api::new(client), &args("0")).await;
+        crate::output::capture::release_stderr();
         let took = started.elapsed();
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "the 429 was not retried: {result:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "the 503 was not retried: {result:?}");
         assert_eq!(result.expect_err("the second check is refused").exit_code(), 5);
-        assert_eq!(took, Duration::from_secs(5), "no two-minute wait");
+        assert_eq!(took, Duration::from_secs(120), "as long as the server asked");
+        assert!(said.text().contains("could not poll"), "the check itself ended: {}", said.text());
     }
 
     /// A check is due an interval after the last one, and none is started once that is past the

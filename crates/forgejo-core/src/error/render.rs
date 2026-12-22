@@ -3413,6 +3413,7 @@ mod tests {
             withheld_body: None,
             batch: None,
             unsent: false,
+            retry_after: None,
             route: crate::error::Route::Api,
         }
     }

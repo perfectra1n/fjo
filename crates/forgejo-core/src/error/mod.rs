@@ -53,7 +53,16 @@ impl Error {
         let withheld_body = ctx.withheld_body.or_else(|| self.ctx.withheld_body.take());
         let batch = ctx.batch.or_else(|| self.ctx.batch.take());
         let unsent = ctx.unsent || self.ctx.unsent;
-        self.ctx = Box::new(RequestCtx { hint, instance, withheld_body, batch, unsent, ..ctx });
+        let retry_after = ctx.retry_after.or(self.ctx.retry_after);
+        self.ctx = Box::new(RequestCtx {
+            hint,
+            instance,
+            withheld_body,
+            batch,
+            unsent,
+            retry_after,
+            ..ctx
+        });
         self
     }
 
@@ -175,6 +184,15 @@ impl Error {
     /// the same as answering "none").
     pub fn answered_not_found(&self) -> bool {
         matches!(self.not_found(), Some(NotFound::Object | NotFound::Unprobed))
+    }
+
+    /// How long the server asked to wait before it is asked again: the `Retry-After` of a 429 or
+    /// a 503, for a loop that asks later rather than retrying at once.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match *self.kind {
+            ErrorKind::RateLimited { retry_after: Some(after), .. } => Some(after),
+            _ => self.ctx.retry_after,
+        }
     }
 
     pub fn kind(&self) -> &ErrorKind {
@@ -433,6 +451,9 @@ pub struct RequestCtx {
     pub batch: Option<Box<Batch>>,
     /// Whether the connection never opened, from [`Error::unsent`]. See [`Error::never_sent`].
     pub unsent: bool,
+    /// How long the server asked to be left alone (`Retry-After`), on any status. Read by
+    /// [`Error::retry_after`].
+    pub retry_after: Option<Duration>,
     /// Which root the request was sent under: what decides whether a remedy can name a
     /// `fjo api` command for it.
     pub route: Route,
