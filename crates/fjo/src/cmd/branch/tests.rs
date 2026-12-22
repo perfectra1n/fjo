@@ -18,6 +18,15 @@ fn branch(name: &str, protected: bool) -> String {
     )
 }
 
+/// The branch `name`, to which the server applies `rule`: none when it is empty.
+fn ruled_by(name: &str, rule: &str) -> String {
+    let own = format!(r#""effective_branch_protection_name":"{name}""#);
+    let rule = rule.replace('\\', r"\\");
+    branch(name, true)
+        .replace(&own, &format!(r#""effective_branch_protection_name":"{rule}""#))
+        .replace(r#""protected":true"#, &format!(r#""protected":{}"#, !rule.is_empty()))
+}
+
 const MAIN_RULE: &str = r#"{"rule_name":"main","required_approvals":1,"enable_push":false,"enable_status_check":true,"status_check_contexts":["ci/build"],"push_whitelist_usernames":[],"push_whitelist_teams":[]}"#;
 const RELEASE_RULE: &str = r#"{"rule_name":"release/*","required_approvals":2,"enable_push":true,"enable_push_whitelist":true,"push_whitelist_usernames":["alice"],"push_whitelist_teams":["ops"],"status_check_contexts":[]}"#;
 
@@ -58,24 +67,18 @@ fn server_from(fake: FakeTransport) -> FakeTransport {
         "/api/v1/repos/o/r/branches/main",
         Canned::json(200, branch("main", true)),
     );
-    let fake = t::on(
-        fake,
-        "GET",
-        "/api/v1/repos/o/r/branches/feature",
-        Canned::json(200, branch("feature", false)),
-    );
-    let fake = t::on(
-        fake,
-        "GET",
-        "/api/v1/repos/o/r/branches/release%2F1",
-        Canned::json(
-            200,
-            branch("release/1", true).replace(
-                r#""effective_branch_protection_name":"release/1""#,
-                r#""effective_branch_protection_name":"release/*""#,
-            ),
-        ),
-    );
+    // The rule made last, which its branch has from then on.
+    let made = Arc::new(std::sync::Mutex::new(String::new()));
+    let fake = [("feature", "feature", ""), ("release/1", "release%2F1", "release/*")]
+        .into_iter()
+        .fold(fake, |fake, (name, path, covered)| {
+            let made = made.clone();
+            t::on_fn(fake, "GET", &format!("/api/v1/repos/o/r/branches/{path}"), move |_| {
+                let made = made.lock().unwrap();
+                let rule = if *made == name { name } else { covered };
+                Canned::json(200, ruled_by(name, rule))
+            })
+        });
     let fake = t::on(
         fake,
         "GET",
@@ -91,12 +94,11 @@ fn server_from(fake: FakeTransport) -> FakeTransport {
     let fake = t::on(fake, "PATCH", "/api/v1/repos/o/r/branches/feature", t::empty());
     let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/branches/feature", t::empty());
     let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/branch_protections/main", t::empty());
-    let fake = t::on(
-        fake,
-        "POST",
-        "/api/v1/repos/o/r/branch_protections",
-        Canned::json(201, r#"{"rule_name":"feature","required_approvals":1,"enable_push":false}"#),
-    );
+    let fake = t::on_fn(fake, "POST", "/api/v1/repos/o/r/branch_protections", move |c| {
+        let body: serde_json::Value = serde_json::from_str(&c.body_str()).unwrap();
+        *made.lock().unwrap() = body["rule_name"].as_str().unwrap().to_owned();
+        Canned::json(201, c.body_str())
+    });
     let fake = t::on(
         fake,
         "PATCH",
@@ -335,12 +337,12 @@ fn same_value_added_and_removed_is_refused_before_runtime() {
 /// A branch name with glob characters gets a rule for exactly that name.
 #[test]
 fn protect_branch_rule_name_escapes_globs() {
-    let fake = Arc::new(t::on(
-        server(),
-        "GET",
-        "/api/v1/repos/o/r/branches/feat%7Ba%2Cb%7D",
-        Canned::json(200, branch("feat{a,b}", false)),
-    ));
+    let asked = std::sync::atomic::AtomicBool::new(false);
+    let path = "/api/v1/repos/o/r/branches/feat%7Ba%2Cb%7D";
+    let fake = Arc::new(t::on_fn(server(), "GET", path, move |_| {
+        let again = asked.swap(true, std::sync::atomic::Ordering::Relaxed);
+        Canned::json(200, ruled_by("feat{a,b}", if again { r"feat\{a,b\}" } else { "" }))
+    }));
     let (result, _) =
         t::run_captured(&["branch", "protect", "feat{a,b}"], fake.clone(), t::checkout);
     result.unwrap();
@@ -505,6 +507,94 @@ fn a_pattern_never_finds_the_escaped_rule_of_a_branch() {
         t::calls(&fake, "PATCH", "/api/v1/repos/o/r/branch_protections/feat%5C%7Ba%2Cb%5C%7D")
             .is_empty()
     );
+}
+
+fn rendered(err: &forgejo_core::Error) -> String {
+    let text = forgejo_core::error::render::render(err, forgejo_core::error::render::Color::Never);
+    // A note wraps; the command in it is whole once the lines are joined.
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Bug this prevents: `branch protect main` where the stricter `**` protects it, and the new rule,
+/// which wins, asking for less.
+#[test]
+fn a_branch_a_glob_protects_gets_no_rule_of_its_own_unasked() {
+    for argv in [
+        &["branch", "protect", "release/1"][..],
+        &["branch", "protect", "release/1", "--required-approvals", "1"],
+        // Without a glob character it is that branch's rule.
+        &["branch", "protect", "--pattern", "release/1"],
+        // The branch need not be there yet.
+        &["branch", "protect", "release/9"],
+    ] {
+        let missing = Canned::json(404, r#"{"message":"branch does not exist"}"#);
+        let fake = t::on(server(), "GET", "/api/v1/repos/o/r/branches/release%2F9", missing);
+        let fake = Arc::new(fake);
+        let err = t::run_captured(argv, fake.clone(), t::checkout).0.expect_err("covered");
+        assert_eq!(err.exit_code(), 2, "{argv:?}");
+        let text = rendered(&err);
+        let edit = "fjo branch protect --host forge.test -R o/r --pattern 'release/*'";
+        assert!(text.contains(edit) && text.contains("--separate-rule"), "{text}");
+        assert!(writes(&fake).is_empty(), "{argv:?}: {:?}", writes(&fake));
+    }
+}
+
+/// A rule made on purpose starts where the one it replaces was, whatever no flag of this command
+/// names, and a flag changes what it says.
+#[test]
+fn a_separate_rule_starts_from_the_settings_of_the_covering_one() {
+    let strict = RELEASE_RULE.replace(
+        '{',
+        r#"{"enable_status_check":true,"block_on_rejected_reviews":true,"require_signed_commits":true,"apply_to_admins":true,"block_on_outdated_branch":true,"ignore_stale_approvals":true,"block_on_official_review_requests":true,"protected_file_patterns":"*.lock","unprotected_file_patterns":"docs/*","push_whitelist_deploy_keys":true,"enable_merge_whitelist":true,"merge_whitelist_usernames":["bob"],"merge_whitelist_teams":["core"],"enable_approvals_whitelist":true,"approvals_whitelist_username":["carol"],"approvals_whitelist_teams":["qa"],"#,
+    );
+    let strict =
+        strict.replace(r#""status_check_contexts":[]"#, r#""status_check_contexts":["ci"]"#);
+    let sent = |argv: &[&str]| {
+        let fake = with_main_rule(&strict);
+        let argv = [&["branch", "protect", "release/1", "--separate-rule"], argv].concat();
+        t::run_captured(&argv, fake.clone(), t::checkout).0.unwrap();
+        t::body(&fake, "POST", "/api/v1/repos/o/r/branch_protections")
+    };
+    let mut want: serde_json::Value = serde_json::from_str(&strict).unwrap();
+    want["rule_name"] = json!("release/1");
+    want["dismiss_stale_approvals"] = json!(false);
+    assert_eq!(sent(&[]), want);
+
+    want["required_approvals"] = json!(3);
+    want["push_whitelist_usernames"] = json!(["alice", "tester"]);
+    want["push_whitelist_teams"] = json!([]);
+    let flags = ["--required-approvals", "3", "--add-pusher", "@me", "--remove-pusher", "o/ops"];
+    let org = t::on(t::transport(), "GET", "/api/v1/orgs/o", Canned::json(200, r#"{"id":1}"#));
+    let rules = Canned::json(200, format!("[{strict}]"));
+    let fake = t::on(org, "GET", "/api/v1/repos/o/r/branch_protections", rules);
+    let fake = Arc::new(server_from(fake));
+    let argv = [&["branch", "protect", "release/1", "--separate-rule"], &flags[..]].concat();
+    t::run_captured(&argv, fake.clone(), t::checkout).0.unwrap();
+    assert_eq!(t::body(&fake, "POST", "/api/v1/repos/o/r/branch_protections"), want);
+
+    let (result, _, fake) = run(&["branch", "protect", "--pattern", "x*", "--separate-rule"]);
+    assert_eq!(result.unwrap_err().exit_code(), 2);
+    assert_eq!(fake.call_count(), 0);
+}
+
+/// Bug this prevents: a rule for `release-{a}` made and reported, and never applied: escaped, its
+/// name is a glob as well, and Forgejo goes by the older one.
+#[test]
+fn a_rule_an_older_glob_comes_before_is_refused_even_on_request() {
+    for name in ["release/{a}", "release/a}"] {
+        let missing = Canned::json(404, r#"{"message":"branch does not exist"}"#);
+        let path = format!(
+            "/api/v1/repos/o/r/branches/{}",
+            forgejo_core::http::encode::seg(name).unwrap()
+        );
+        let fake = Arc::new(t::on(server(), "GET", &path, missing));
+        let argv = ["branch", "protect", name, "--separate-rule"];
+        let err = t::run_captured(&argv, fake.clone(), t::checkout).0.expect_err("never applied");
+        assert_eq!(err.exit_code(), 2);
+        let text = rendered(&err);
+        assert!(text.contains("older release/* wins") && text.contains("--pattern"), "{text}");
+        assert!(writes(&fake).is_empty(), "{:?}", writes(&fake));
+    }
 }
 
 /// Two names for one target act once.

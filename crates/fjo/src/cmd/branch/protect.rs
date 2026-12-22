@@ -16,21 +16,27 @@
 //! `fjo branch protect main` makes a rule for exactly `main`. Forgejo reads every rule name as a
 //! glob, so a branch name with a glob character in it gets those characters escaped
 //! ([`RulePattern::exactly`]); `--pattern 'release/*'` is the way to ask for a glob.
+//!
+//! Forgejo applies one rule to a branch and never adds two up: a plain name before every glob, then
+//! the older glob ([`protection::applied`]). So a new rule for `main` where `**` protects it already
+//! would *replace* what `**` asks for, and is made only for `--separate-rule`, starting from the
+//! settings of `**`.
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
 use forgejo_core::context::RepoContext;
-use forgejo_core::error::Result;
-use forgejo_core::types::RepoSlug;
+use forgejo_core::error::{Error, Result};
 use forgejo_model::{BranchProtection, CreateBranchProtectionOption, EditBranchProtectionOption};
 
 use super::protection_hint;
 use super::read::{Pushers, required_checks, rule_rows, rules};
 use crate::args::{Principal, RefName, Switch, YesArg};
-use crate::cmd::protection::{self, AllowListEdit, Rule, RuleLookup, RulePattern, readable_glob};
+use crate::cmd::protection::{
+    self, AllowListEdit, Rule, RuleLookup, RulePattern, glob, readable_glob,
+};
 use crate::cmd::support::set_edit::{Compare, SetEdit};
 use crate::cmd::support::targets::Plan;
-use crate::cmd::support::{self, Emit, usage};
+use crate::cmd::support::{self, Emit, resolve, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -46,6 +52,10 @@ pushed. --pattern protects every branch matching a glob. A rule that exists is e
 only the settings named by a flag change. A new rule requires 1 approval and allows no direct
 pushes unless the flags say otherwise.
 
+Forgejo applies one rule to a branch: its own before any glob, then the oldest glob. So a BRANCH
+that a glob already protects is refused, naming the command that edits that rule.
+--separate-rule gives the branch its own instead, starting from the settings of the glob's.
+
 In a GLOB, '*' stops at a '/' and '**' does not.
 
 Adding or removing pushers turns the allow-list on (only those listed may push directly), or,
@@ -55,6 +65,7 @@ when it ends up empty, turns direct pushes off.
   fjo branch protect main --required-approvals 2 --add-status-check ci/build
   fjo branch protect main --add-pusher alice --add-pusher acme/release
   fjo branch protect --pattern 'release/*' --block-on-rejected-reviews
+  fjo branch protect release/2 --separate-rule --required-approvals 2
   fjo branch protect main --remove-status-check ci/build")]
 pub struct ProtectArgs {
     /// Branches to protect, each with a rule of its own
@@ -64,6 +75,10 @@ pub struct ProtectArgs {
     /// Protect every branch matching this glob, e.g. 'release/*'
     #[arg(long, value_name = "GLOB")]
     pub pattern: Option<RulePattern>,
+
+    /// Give a BRANCH that a glob protects a rule of its own, which replaces the glob's there
+    #[arg(long)]
+    pub separate_rule: bool,
 
     /// Approving reviews a pull request needs (a new rule defaults to 1)
     #[arg(long, value_name = "N")]
@@ -143,6 +158,11 @@ impl<'a> ProtectionChange<'a> {
         // Not a clap requirement, so a bare `--json` can list the fields first.
         if a.branches.is_empty() && a.pattern.is_none() {
             return Err(usage("pass the BRANCH to protect, or --pattern GLOB"));
+        }
+        if a.separate_rule && a.pattern.is_some() {
+            return Err(usage(
+                "--separate-rule is for a BRANCH; a --pattern is always its own rule",
+            ));
         }
         let pushers = SetEdit::new(&a.add_pusher, &a.remove_pusher);
         pushers.validate("pusher", Compare::IgnoreCase)?;
@@ -293,9 +313,11 @@ impl<'a> ProtectionChange<'a> {
 #[derive(Debug)]
 enum Action {
     /// No rule yet: create one with this body.
-    Create(CreateBranchProtectionOption),
+    Create(Box<CreateBranchProtectionOption>),
+    /// Create one with this body, which has the settings of the rule with this name.
+    Separate(Box<CreateBranchProtectionOption>, String),
     /// Edit the rule with this name.
-    Edit(String, EditBranchProtectionOption),
+    Edit(String, Box<EditBranchProtectionOption>),
     /// The rule exists and no flag names a setting: show it.
     Unchanged(Box<BranchProtection>),
 }
@@ -307,6 +329,16 @@ struct Target {
     action: Action,
 }
 
+/// What one `protect` works from: the rules there are, and what was asked of them.
+struct Work<'a> {
+    api: &'a Api,
+    ctx: &'a RepoContext,
+    rules: Vec<BranchProtection>,
+    change: &'a ProtectionChange<'a>,
+    pushers: AllowListEdit,
+    separate: bool,
+}
+
 pub async fn protect(
     rt: &Runtime,
     globals: &GlobalOpts,
@@ -315,103 +347,286 @@ pub async fn protect(
     emit: &mut Emit,
 ) -> Result<()> {
     let ctx = rt.repo(globals)?;
-    let slug = ctx.slug.clone();
-    let api = support::api(rt);
-    let all = rules(&api, &slug).await?;
+    let api = &support::api(rt);
+    let rules = rules(api, &ctx.slug).await?;
     // Every check that can refuse happens here, before the first write.
-    protection::check_teams(&api, &slug, &change.principals()).await?;
-    let pushers = change.pushers(&api).await?;
-    let decide = |pattern: RulePattern| -> Result<Target> {
-        let action = match protection::find(&all, RuleLookup::Pattern(&pattern), &slug)? {
-            None if change.removes() => {
-                return Err(usage(format!(
-                    "{pattern} has no protection rule yet, so there is nothing to remove; drop \
-                     --remove-pusher and --remove-status-check"
-                )));
-            }
-            None => Action::Create(change.create_body(&pushers, &pattern)),
-            Some(current) if change.is_empty() => Action::Unchanged(Box::new(current.clone())),
-            Some(current) => {
-                Action::Edit(current.key(), change.edit_body(&pushers, current, &pattern)?)
-            }
-        };
-        Ok(Target { pattern, action })
-    };
+    protection::check_teams(api, &ctx.slug, &change.principals()).await?;
+    let pushers = change.pushers(api).await?;
+    let work = Work { api, ctx, rules, change, pushers, separate: a.separate_rule };
     // Two names for one rule (`protect main main`) act once.
     let same_rule = |t: &Target| t.pattern.clone();
     let plan = match &a.pattern {
         Some(glob) => {
-            Plan::resolve(
-                std::slice::from_ref(glob),
-                async |g: &RulePattern| decide(g.clone()),
-                same_rule,
-            )
-            .await?
+            let globs = std::slice::from_ref(glob);
+            Plan::resolve(globs, async |g: &RulePattern| work.glob(g).await, same_rule).await?
         }
         None => {
-            Plan::resolve(
-                &a.branches,
-                async |b: &RefName| {
-                    // A rule is a pattern Forgejo applies to whatever branch has that name, so one
-                    // can be made before the branch exists; a missing branch is only said, in
-                    // case it is a typo.
-                    match api.repo().get_branch(&slug.owner, &slug.name, b.as_str()).await {
-                        Ok(_) => {}
-                        Err(e) if e.answered_not_found() => support::warn(&format!(
-                            "note: {slug} has no branch {b} yet; the rule protects it once it is \
-                             pushed"
-                        )),
-                        Err(e) => return Err(e),
-                    }
-                    decide(RulePattern::exactly(b))
-                },
-                same_rule,
-            )
-            .await?
+            Plan::resolve(&a.branches, async |b: &RefName| work.branch(b).await, same_rule).await?
         }
     };
-    plan.run(async |t| apply_one(&api, &slug, &pushers, t, emit).await).await
+    plan.run(async |t| work.apply(t, emit).await).await
 }
 
-/// Carry out what [`protect`] decided for one target.
-async fn apply_one(
-    api: &Api,
-    slug: &RepoSlug,
-    pushers: &AllowListEdit,
-    t: Target,
-    emit: &mut Emit,
-) -> Result<()> {
-    let ops = api.repo();
-    let rule = match t.action {
-        Action::Create(body) => {
-            let rule = ops.create_branch_protection(&slug.owner, &slug.name, &body).await?;
-            emit.done(&format!("Protected {} of {slug} ({})", t.pattern, summary(&rule)));
-            rule
+impl Work<'_> {
+    /// What to do for `--pattern`.
+    async fn glob(&self, pattern: &RulePattern) -> Result<Target> {
+        // Without a glob character it is the rule of one branch, and as able to weaken it.
+        if !glob::is_glob(pattern.as_str()) {
+            return self.branch(&pattern.as_str().parse()?).await;
         }
-        Action::Unchanged(current) => {
-            support::warn(&format!(
-                "{} of {slug} is already protected; pass the settings to change",
-                t.pattern
-            ));
-            return emit.detail(support::to_value(&current)?, rule_rows(&current));
+        let slug = &self.ctx.slug;
+        let target = match protection::find(&self.rules, RuleLookup::Pattern(pattern), slug)? {
+            Some(current) => self.edit(current)?,
+            None => self.create(pattern.clone())?,
+        };
+        Ok(target)
+    }
+
+    /// What to do for one BRANCH.
+    async fn branch(&self, name: &RefName) -> Result<Target> {
+        let slug = &self.ctx.slug;
+        let own = RulePattern::exactly(name);
+        // A rule is a pattern Forgejo applies to whatever branch has that name, so one can be made
+        // before the branch exists; a missing branch is only said, in case it is a typo.
+        let found = match self.api.repo().get_branch(&slug.owner, &slug.name, name.as_str()).await {
+            Ok(branch) => Some(branch),
+            Err(e) if e.answered_not_found() => {
+                support::warn(&format!(
+                    "note: {slug} has no branch {name} yet; the rule protects it once it is pushed"
+                ));
+                None
+            }
+            Err(e) => return Err(e),
+        };
+        // The server names the rule it applies; for a branch it has not, that is worked out.
+        let said = found.map(|b| b.effective_branch_protection_name).filter(|r| !r.is_empty());
+        let applied = match said {
+            Some(rule) => self.rules.iter().find(|r| r.rule_name == rule),
+            None => protection::applied(&self.rules, name.as_str()),
+        };
+        let its_own = protection::find(&self.rules, RuleLookup::Pattern(&own), slug)?;
+        match (applied, its_own) {
+            (Some(applied), Some(own)) if applied.rule_name == own.rule_name => self.edit(own),
+            (None, Some(own)) => self.edit(own),
+            (None, None) => self.create(own),
+            // The name of a branch with a glob character in it makes a rule that is a glob too.
+            (Some(applied), _) if glob::is_glob(own.as_str()) => Err(self.covered(
+                name,
+                applied,
+                format!("a rule of its own is a glob too, so the older {} wins", applied.rule_name),
+            )),
+            (Some(applied), None) if self.separate => self.separate(own, applied),
+            (Some(applied), _) => Err(self.covered(
+                name,
+                applied,
+                "a rule of its own would replace it there; --separate-rule makes one that starts \
+                 from its settings"
+                    .to_owned(),
+            )),
         }
-        Action::Edit(name, body) => {
-            let rule = ops.edit_branch_protection(&slug.owner, &slug.name, &name, &body).await?;
-            emit.done(&format!(
-                "Updated the protection of {} of {slug} ({})",
-                t.pattern,
-                summary(&rule)
-            ));
-            rule
+    }
+
+    /// The refusal of a rule for the branch `name`, which `applied` protects.
+    fn covered(&self, name: &RefName, applied: &BranchProtection, why: String) -> Error {
+        let rule = &applied.rule_name;
+        let edit = self.ctx.command_with("branch protect", &[]).flag_value("--pattern", rule);
+        usage(format!("{name} is protected by the rule {rule} already, and {why}")).with_hint(
+            format!(
+                "`{edit}` with the settings to change edits that rule, for every branch it matches"
+            ),
+        )
+    }
+
+    fn create(&self, pattern: RulePattern) -> Result<Target> {
+        if self.change.removes() {
+            return Err(usage(format!(
+                "{pattern} has no protection rule yet, so there is nothing to remove; drop \
+                 --remove-pusher and --remove-status-check"
+            )));
         }
-    };
-    pushers.warn_dropped(
-        &rule.push_whitelist_usernames,
-        &rule.push_whitelist_teams,
-        &rule.rule_name,
-        "a user needs write access to the repository, and a team needs access to it",
-    );
-    emit.detail(support::to_value(&rule)?, rule_rows(&rule))
+        let body = Box::new(self.change.create_body(&self.pushers, &pattern));
+        Ok(Target { pattern, action: Action::Create(body) })
+    }
+
+    fn edit(&self, current: &BranchProtection) -> Result<Target> {
+        // As stored, which for a name may be in another case than the branch.
+        let pattern = RulePattern::as_stored(&current.rule_name)?;
+        let action = if self.change.is_empty() {
+            Action::Unchanged(Box::new(current.clone()))
+        } else {
+            let body = self.change.edit_body(&self.pushers, current, &pattern)?;
+            Action::Edit(current.key(), Box::new(body))
+        };
+        Ok(Target { pattern, action })
+    }
+
+    /// A rule for `own` with the settings of `from` and the change on top.
+    fn separate(&self, own: RulePattern, from: &BranchProtection) -> Result<Target> {
+        let edit = self.change.edit_body(&self.pushers, from, &own)?;
+        let body = Box::new(copied(from, edit, &own));
+        Ok(Target { pattern: own, action: Action::Separate(body, from.key()) })
+    }
+
+    /// Carry out what was decided for one target.
+    async fn apply(&self, t: Target, emit: &mut Emit) -> Result<()> {
+        let slug = &self.ctx.slug;
+        let ops = self.api.repo();
+        let rule = match t.action {
+            Action::Create(body) => {
+                let rule = ops.create_branch_protection(&slug.owner, &slug.name, &body).await?;
+                emit.done(&format!("Protected {} of {slug} ({})", t.pattern, summary(&rule)));
+                rule
+            }
+            Action::Separate(body, from) => {
+                let rule = ops.create_branch_protection(&slug.owner, &slug.name, &body).await?;
+                emit.done(&format!(
+                    "Protected {} of {slug} with a rule of its own, from the settings of {from} \
+                     ({})",
+                    t.pattern,
+                    summary(&rule)
+                ));
+                warn_not_copied(&body, &rule, &from);
+                return emit.detail(support::to_value(&rule)?, rule_rows(&rule));
+            }
+            Action::Unchanged(current) => {
+                support::warn(&format!(
+                    "{} of {slug} is already protected; pass the settings to change",
+                    t.pattern
+                ));
+                return emit.detail(support::to_value(&current)?, rule_rows(&current));
+            }
+            Action::Edit(name, body) => {
+                let rule =
+                    ops.edit_branch_protection(&slug.owner, &slug.name, &name, &body).await?;
+                emit.done(&format!(
+                    "Updated the protection of {} of {slug} ({})",
+                    t.pattern,
+                    summary(&rule)
+                ));
+                rule
+            }
+        };
+        self.pushers.warn_dropped(
+            &rule.push_whitelist_usernames,
+            &rule.push_whitelist_teams,
+            &rule.rule_name,
+            WHO_MAY_BE_LISTED,
+        );
+        emit.detail(support::to_value(&rule)?, rule_rows(&rule))
+    }
+}
+
+/// Whom Forgejo keeps on a branch rule's allow-lists.
+const WHO_MAY_BE_LISTED: &str =
+    "a user needs write access to the repository, and a team needs access to it";
+
+/// The body that creates `own` with every setting of `from` the API shows, and `edit` on top.
+fn copied(
+    from: &BranchProtection,
+    edit: EditBranchProtectionOption,
+    own: &RulePattern,
+) -> CreateBranchProtectionOption {
+    let from = from.clone();
+    CreateBranchProtectionOption {
+        rule_name: Some(own.to_string()),
+        required_approvals: edit.required_approvals.or(Some(from.required_approvals)),
+        enable_push: edit.enable_push.or(Some(from.enable_push)),
+        enable_push_whitelist: edit.enable_push_whitelist.or(Some(from.enable_push_whitelist)),
+        push_whitelist_usernames: edit
+            .push_whitelist_usernames
+            .or(Some(from.push_whitelist_usernames)),
+        push_whitelist_teams: edit.push_whitelist_teams.or(Some(from.push_whitelist_teams)),
+        push_whitelist_deploy_keys: Some(from.push_whitelist_deploy_keys),
+        enable_status_check: edit.enable_status_check.or(Some(from.enable_status_check)),
+        status_check_contexts: edit.status_check_contexts.or(Some(from.status_check_contexts)),
+        block_on_rejected_reviews: edit
+            .block_on_rejected_reviews
+            .or(Some(from.block_on_rejected_reviews)),
+        dismiss_stale_approvals: edit
+            .dismiss_stale_approvals
+            .or(Some(from.dismiss_stale_approvals)),
+        enable_merge_whitelist: Some(from.enable_merge_whitelist),
+        merge_whitelist_usernames: Some(from.merge_whitelist_usernames),
+        merge_whitelist_teams: Some(from.merge_whitelist_teams),
+        enable_approvals_whitelist: Some(from.enable_approvals_whitelist),
+        approvals_whitelist_username: Some(from.approvals_whitelist_username),
+        approvals_whitelist_teams: Some(from.approvals_whitelist_teams),
+        block_on_official_review_requests: Some(from.block_on_official_review_requests),
+        block_on_outdated_branch: Some(from.block_on_outdated_branch),
+        ignore_stale_approvals: Some(from.ignore_stale_approvals),
+        require_signed_commits: Some(from.require_signed_commits),
+        protected_file_patterns: Some(from.protected_file_patterns),
+        unprotected_file_patterns: Some(from.unprotected_file_patterns),
+        apply_to_admins: Some(from.apply_to_admins),
+        ..Default::default()
+    }
+}
+
+/// Say what of the rule `from` is not in `rule`, made with `sent`: the names Forgejo did not keep,
+/// and, where the rule has an allow-list, those it does not show at all.
+fn warn_not_copied(sent: &CreateBranchProtectionOption, rule: &BranchProtection, from: &str) {
+    let lists = [
+        (
+            "push",
+            rule.enable_push_whitelist,
+            &sent.push_whitelist_usernames,
+            &rule.push_whitelist_usernames,
+            "",
+        ),
+        (
+            "push",
+            rule.enable_push_whitelist,
+            &sent.push_whitelist_teams,
+            &rule.push_whitelist_teams,
+            "team ",
+        ),
+        (
+            "merge",
+            rule.enable_merge_whitelist,
+            &sent.merge_whitelist_usernames,
+            &rule.merge_whitelist_usernames,
+            "",
+        ),
+        (
+            "merge",
+            rule.enable_merge_whitelist,
+            &sent.merge_whitelist_teams,
+            &rule.merge_whitelist_teams,
+            "team ",
+        ),
+        (
+            "approval",
+            rule.enable_approvals_whitelist,
+            &sent.approvals_whitelist_username,
+            &rule.approvals_whitelist_username,
+            "",
+        ),
+        (
+            "approval",
+            rule.enable_approvals_whitelist,
+            &sent.approvals_whitelist_teams,
+            &rule.approvals_whitelist_teams,
+            "team ",
+        ),
+    ];
+    for (list, _, sent, kept, team) in lists.iter().filter(|(_, on, ..)| *on) {
+        for name in sent.iter().flatten() {
+            if !kept.iter().any(|k| resolve::same_name_ci(k, name)) {
+                support::warn(&format!(
+                    "warning: {team}{name} is not on the {list} allow-list of {}; \
+                     {WHO_MAY_BE_LISTED}",
+                    rule.rule_name
+                ));
+            }
+        }
+    }
+    if lists.iter().any(|(_, on, ..)| *on) {
+        support::warn(&format!(
+            "note: Forgejo does not show the names on an allow-list who cannot read the \
+             repository, so any that {from} has are not on that of {}",
+            rule.rule_name
+        ));
+    }
 }
 
 /// The rule in a few words: `1 approval required, no direct pushes, checks ci/build`.

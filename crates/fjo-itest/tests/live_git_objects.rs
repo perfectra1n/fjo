@@ -440,6 +440,65 @@ fn branch_protection_is_created_then_patched_without_losing_settings() {
     assert_eq!(still.assert_ok("nothing written").json(), serde_json::json!([]));
 }
 
+/// Forgejo applies one rule to a branch: which one decides whether a new rule adds anything, and is
+/// what `fjo` works out for itself for a branch that is not there.
+#[test]
+fn a_rule_is_not_made_where_it_would_weaken_another_or_never_apply() {
+    let inst = instance_or_skip!();
+    let repo = TestRepo::create_initialized(inst, "branch-rules");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let g = |args: &[&str]| fjo_r(inst, &repo, dir.path(), args);
+    let applied = |b: &str| {
+        let view = g(&["branch", "view", b, "--jq", ".effective_branch_protection_name"]);
+        view.assert_ok("view").stdout.trim().to_owned()
+    };
+    let branches = ["rel/1", "rel/{a}", "Rel/2", "rel/z/x", "Dev", "vb", "v-"];
+    for b in branches {
+        g(&["branch", "create", b]).assert_ok("a branch");
+    }
+
+    let strict = ["--required-approvals", "3", "--add-pusher", "@me", "--add-status-check", "ci"];
+    g(&[&["branch", "protect", "--pattern", "**"][..], &strict].concat()).assert_ok("cover all");
+    g(&["branch", "protect", "main"])
+        .assert_code(2, "a weaker rule of its own")
+        .assert_says("--pattern '**'")
+        .assert_says("--separate-rule");
+    g(&["branch", "protect", "not-there"]).assert_code(2, "nor before there is a branch");
+    g(&["branch", "protect", "rel/{a}", "--separate-rule"]).assert_code(2, "it never applies");
+    assert_eq!(applied("main"), "**");
+
+    let settings = "required_approvals,status_check_contexts,push_whitelist_usernames,enable_push";
+    let own =
+        g(&["branch", "protect", "main", "--separate-rule", "--required-approvals", "4", "--json"]
+            .iter()
+            .copied()
+            .chain([settings])
+            .collect::<Vec<_>>());
+    assert_eq!(
+        own.assert_ok("on purpose").assert_says("does not show").json(),
+        serde_json::json!({
+            "required_approvals": 4, "status_check_contexts": ["ci"],
+            "push_whitelist_usernames": [inst.user], "enable_push": true,
+        })
+    );
+    assert_eq!(applied("main"), "main");
+
+    // Which rule `fjo` works out for a branch that is not there is the one Forgejo names for one
+    // that is.
+    let bare = TestRepo::create_initialized(inst, "branch-rules-bare");
+    let none = |args: &[&str]| fjo_r(inst, &bare, dir.path(), args);
+    for rule in ["rel/*", "rel/**", "[!v]*", "{Dev,v[a-c]}", "v?", r"rel/\{*", "?el/{1,2}*", "**"] {
+        g(&["branch", "protect", "--pattern", rule]).assert_ok("one rule");
+        none(&["branch", "protect", "--pattern", rule]).assert_ok("the same");
+        for b in branches {
+            let refused = none(&["branch", "protect", b, "--dry-run"]);
+            assert_eq!(refused.code == Some(2), applied(b) == rule, "{rule} and {b}");
+        }
+        g(&["branch", "unprotect", rule, "--yes"]).assert_ok("remove it");
+        none(&["branch", "unprotect", rule, "--yes"]).assert_ok("remove it");
+    }
+}
+
 #[test]
 fn tags_are_created_listed_viewed_and_deleted() {
     let inst = instance_or_skip!();

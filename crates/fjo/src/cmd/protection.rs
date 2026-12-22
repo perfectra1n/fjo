@@ -12,6 +12,8 @@
 //! * [`check_teams`] refuses, before anything is written, an `ORG/TEAM` that cannot be on an
 //!   allow-list of the repository.
 
+pub mod glob;
+
 use std::fmt;
 use std::iter;
 use std::str::FromStr;
@@ -21,14 +23,11 @@ use forgejo_core::error::Result;
 use forgejo_core::types::RepoSlug;
 use forgejo_model::{BranchProtection, TagProtection};
 
+use self::glob::Matcher;
 use crate::args::{Principal, RefName, Refusal, UserArg, resolve_users};
 use crate::cmd::support::resolve::{self, Matching, Miss, Noun};
 use crate::cmd::support::set_edit::{Compare, SetEdit};
 use crate::cmd::support::usage;
-
-/// The characters Forgejo's glob matcher gives a meaning to, which a rule for one exact name has to
-/// escape.
-const GLOB_META: &[char] = &['*', '?', '[', ']', '{', '}', '\\'];
 
 /// A protection rule's pattern as Forgejo stores it: a glob over branch or tag names, or, for tags
 /// alone, a regular expression between slashes.
@@ -139,7 +138,7 @@ pub fn readable_glob(glob: &str) -> std::result::Result<(), Refusal> {
 fn escape(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 2);
     for c in name.chars() {
-        if GLOB_META.contains(&c) {
+        if glob::META.contains(&c) {
             out.push('\\');
         }
         out.push(c);
@@ -259,6 +258,13 @@ pub fn find<'a, R: Rule>(
         }
     }
     Ok(None)
+}
+
+/// The rule Forgejo applies to the branch `name` among `rules`, in the order it lists them: names
+/// before globs, then the older one first.
+pub fn applied<'a>(rules: &'a [BranchProtection], name: &str) -> Option<&'a BranchProtection> {
+    let name = Matcher::name(name);
+    rules.iter().find(|r| Matcher::of_branch_rule(&r.rule_name).overlaps(&name))
 }
 
 /// [`find`], with no rule a usage error that names `slug` and lists every pattern it has.
@@ -487,6 +493,17 @@ mod tests {
             Some(r"feat\{a,b\}")
         );
         assert!(find(&only_escaped, lit("main"), &slug()).unwrap().is_none());
+    }
+
+    /// Names before globs and the older glob first, as the server lists them; case matters to a glob
+    /// alone.
+    #[test]
+    fn the_rule_that_applies_is_the_first_listed_that_matches() {
+        let rules = ["Main", "release/**", "release/*", "v*"].map(branch_rule);
+        let applied = |name| applied(&rules, name).map(Rule::pattern);
+        assert_eq!(applied("main"), Some("Main"));
+        assert_eq!(applied("release/1"), Some("release/**"));
+        assert_eq!(applied("V1"), None);
     }
 
     /// `--pattern 'feat{a,b}'` (a glob for `feata` and `featb`) must not
