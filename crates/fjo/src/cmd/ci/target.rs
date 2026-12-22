@@ -36,7 +36,6 @@ use std::str::FromStr;
 
 use forgejo_client::{Api, query};
 use forgejo_core::config::HostKey;
-use forgejo_core::context::RepoSource;
 use forgejo_core::context::git::GitCtx;
 use forgejo_core::error::Result;
 use forgejo_core::http::redact;
@@ -185,7 +184,7 @@ pub(crate) async fn resolve_target(
         Some(Target::Commit(c)) => {
             let ctx = rt.repo(globals)?;
             // The checkout's objects only say anything about the checkout's repository.
-            let local = from_checkout(&ctx.source).then(|| rt.git());
+            let local = ctx.source.is_checkout().then(|| rt.git());
             resolve_commit(local, api, &ctx.slug, c).await
         }
     }?;
@@ -254,15 +253,6 @@ async fn resolve_branch(
         return Err(support::not_found(forgejo_core::error::Resource::Branch, branch, slug));
     };
     Ok(Found { slug: slug.clone(), label: format!("branch {branch}"), sha, selector })
-}
-
-/// Whether the repository was inferred from the current checkout's remotes, so that the
-/// checkout's objects are that repository's objects.
-///
-/// `-R` and `$FJO_REPO` can name any repository; expanding a short SHA against the local clone
-/// of a different one finds the wrong commit (or one the named repository does not have).
-fn from_checkout(source: &RepoSource) -> bool {
-    matches!(source, RepoSource::Remote { .. } | RepoSource::GitConfig { .. })
 }
 
 /// A commit, expanded to its full SHA.
@@ -510,6 +500,7 @@ mod tests {
     use super::*;
     use crate::args::Verdict;
     use crate::cmd::support::testing::{self, on, on_fn, paged};
+    use forgejo_core::context::RepoSource;
     use forgejo_core::context::git::{FakeGit, GitOutput};
     use forgejo_core::http::transport::Canned;
     use forgejo_core::types::ids::RunId;
@@ -792,9 +783,9 @@ mod tests {
             resolve_commit(None, &testing::api(fake), &slug(), &abbrev("f36d1a7")).await.unwrap();
         assert_eq!(r.sha.as_str(), SHA);
         assert!(git.command_lines().is_empty());
-        assert!(!from_checkout(&RepoSource::Flag));
-        assert!(!from_checkout(&RepoSource::Env { var: "FJO_REPO" }));
-        assert!(from_checkout(&RepoSource::Remote { remote: "origin".into(), score: 3 }));
+        assert!(!(RepoSource::Flag).is_checkout());
+        assert!(!(RepoSource::Env { var: "FJO_REPO" }).is_checkout());
+        assert!((RepoSource::Remote { remote: "origin".into(), score: 3 }).is_checkout());
     }
 
     /// A full SHA is used as it is: no git, no request.

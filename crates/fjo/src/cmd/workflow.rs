@@ -307,7 +307,9 @@ async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunArgs)
 
     let git_ref = match &args.git_ref {
         Some(r) => r.clone(),
-        None => support::resolve::current_or_default_branch(rt.git(), api, &slug).await?,
+        None => {
+            support::resolve::current_or_default_branch(rt.git(), api, rt.repo(globals)?).await?
+        }
     };
 
     // The name, not a path and not an id: that is what the endpoint takes. Looked up at the ref

@@ -178,6 +178,16 @@ pub enum RepoSource {
     Remote { remote: String, score: u8 },
 }
 
+impl RepoSource {
+    /// Whether the repository was inferred from the current checkout's remotes, so that the
+    /// checkout's objects and branches are that repository's.
+    ///
+    /// `-R`, `$FJO_REPO` and a URL can name any repository, whatever is checked out here.
+    pub fn is_checkout(&self) -> bool {
+        matches!(self, Self::Remote { .. } | Self::GitConfig { .. })
+    }
+}
+
 impl std::fmt::Display for RepoSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

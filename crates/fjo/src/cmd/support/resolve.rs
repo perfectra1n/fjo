@@ -11,7 +11,7 @@
 use std::fmt;
 
 use forgejo_client::Api;
-use forgejo_core::context::GitCtx;
+use forgejo_core::context::{GitCtx, RepoContext};
 use forgejo_core::dry_run::shell_word;
 use forgejo_core::error::{Error, ErrorKind, Resource, Result};
 use forgejo_core::types::RepoSlug;
@@ -266,8 +266,8 @@ pub async fn label_ids(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<V
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    let (repo, org) = usable_labels(api, slug, names).await?;
-    ids_among(&repo, &org, slug, names)
+    let (repo, org, unread) = usable_labels(api, slug, names).await?;
+    ids_among(&repo, &org, slug, names).map_err(|e| or_unread(e, unread))
 }
 
 /// The ids of the labels `names` name among `repo` and `org`, the labels [`usable_labels`] read:
@@ -307,23 +307,52 @@ fn ids_among(
 /// Only pay for the organization's labels if a name is still unaccounted for. On a user-owned
 /// repository the `/orgs/{owner}` call is a guaranteed 404, which means "no organization
 /// labels"; any other failure (a 401, a 500, a dropped connection) is reported, rather than
-/// passed off as a label that does not exist.
+/// passed off as a label that does not exist. A token that may not read them is neither: the name
+/// is still most likely a typo, so the third answer says, for [`or_unread`] to add to the refusal,
+/// that they were left out.
 async fn usable_labels(
     api: &Api,
     slug: &RepoSlug,
     names: &[String],
-) -> Result<(Vec<Label>, Vec<Label>)> {
+) -> Result<(Vec<Label>, Vec<Label>, Option<String>)> {
     let repo = labels(api, &LabelScope::Repo(slug.clone())).await?;
     let missing = |name: &String| {
         matches!(pick(&repo, name, label_name, Matching::IgnoreCase), Err(Miss::None { .. }))
     };
     if !names.iter().any(missing) {
-        return Ok((repo, Vec::new()));
+        return Ok((repo, Vec::new(), None));
     }
-    match labels(api, &LabelScope::Org(slug.owner.clone())).await {
-        Ok(org) => Ok((repo, org)),
-        Err(e) if e.is_not_found() => Ok((repo, Vec::new())),
-        Err(e) => Err(e),
+    let owner = &slug.owner;
+    match labels(api, &LabelScope::Org(owner.clone())).await {
+        Ok(org) => Ok((repo, org, None)),
+        Err(e) if e.is_not_found() => Ok((repo, Vec::new(), None)),
+        Err(e) => match e.kind() {
+            ErrorKind::InsufficientScope { needed, .. } => {
+                let needs = match needed.as_slice() {
+                    [] => "a scope it lacks".to_owned(),
+                    all => all.join(", "),
+                };
+                let unread = format!(
+                    "{owner}'s organization labels were not looked at: reading them takes a token \
+                     with {needs}"
+                );
+                Ok((repo, Vec::new(), Some(unread)))
+            }
+            ErrorKind::Forbidden { .. } => {
+                let unread =
+                    format!("{owner}'s organization labels may not be read with this login");
+                Ok((repo, Vec::new(), Some(unread)))
+            }
+            _ => Err(e),
+        },
+    }
+}
+
+/// A refused label name, with why a label of that name may have been missed.
+fn or_unread(e: Error, unread: Option<String>) -> Error {
+    match unread {
+        Some(unread) => e.with_hint(unread),
+        None => e,
     }
 }
 
@@ -385,19 +414,18 @@ pub async fn plan_label_change(
     if looked_up.is_empty() {
         return Ok((LabelChange { add: Vec::new(), remove, result }, Vec::new()));
     }
-    let (repo, org) = usable_labels(api, slug, &looked_up).await?;
+    let (repo, org, unread) = usable_labels(api, slug, &looked_up).await?;
 
     // A `--remove-label` that matches no attached label: a note for each label there is, and a
     // refusal for a name no label has.
     let exists = |name: &String| repo.iter().chain(&org).any(|l| same_name_ci(name, &l.name));
     if let Some(name) = unattached.iter().find(|n| !exists(n)) {
         let labels = LabelScope::Repo(slug.clone()).collection();
-        return Err(
-            no_label(&repo, &org).into_error(LABEL, name, slug, &labels, |l| l.id.to_string())
-        );
+        let e = no_label(&repo, &org).into_error(LABEL, name, slug, &labels, |l| l.id.to_string());
+        return Err(or_unread(e, unread));
     }
     let mut add = Vec::new();
-    for id in ids_among(&repo, &org, slug, &missing)? {
+    for id in ids_among(&repo, &org, slug, &missing).map_err(|e| or_unread(e, unread))? {
         if !result.contains(&id) {
             result.push(id);
             add.push(id);
@@ -563,20 +591,23 @@ pub fn current_branch(git: &dyn GitCtx, instead: &str) -> Result<String> {
     })
 }
 
-/// The branch checked out in `git`, else the repository's default branch.
+/// The branch checked out in `git` when it is a checkout of `repo`, else `repo`'s default branch.
 ///
-/// The request is made only when there is no checked-out branch, so a command run inside a
+/// Another repository's checkout says nothing about `repo`: under `-R other/repo` its branch
+/// would be one `repo` may not have, or has with something else on it. The request is made only when there is no checked-out branch, so a command run inside a
 /// checkout stays offline. Failing to ask git is the same as having no branch: the default is
 /// still a good answer.
 pub async fn current_or_default_branch(
     git: &dyn GitCtx,
     api: &Api,
-    slug: &RepoSlug,
+    repo: &RepoContext,
 ) -> Result<String> {
-    if let Ok(Some(branch)) = git.current_branch() {
+    let here = repo.source.is_checkout()
+        || crate::cmd::repo::remote_in(git, repo.host.key(), &repo.slug).is_ok_and(|r| r.is_some());
+    if here && let Ok(Some(branch)) = git.current_branch() {
         return Ok(branch);
     }
-    default_branch(api, slug).await
+    default_branch(api, &repo.slug).await
 }
 
 // --------------------------------------------------------------------- a branch's pull request
@@ -849,6 +880,19 @@ mod tests {
         let api = with_org(Canned::json(500, r#"{"message":"database is locked"}"#));
         let e = label_ids(&api, &slug, &names).await.unwrap_err();
         assert!(matches!(e.kind(), ErrorKind::ServerError { .. }), "{e:?}");
+
+        // Bug this prevents: a typo reported as a token without read:organization (exit 4), which
+        // is what a token without it then reads as for every typo.
+        let scope = "token does not have at least one of required scope(s): [read:organization]";
+        for said in [scope, "user should be an owner of organization"] {
+            let body = format!(r#"{{"message":"{said}"}}"#);
+            let e = label_ids(&with_org(Canned::json(403, body)), &slug, &names).await.unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{e:?}");
+            assert!(e.to_string().contains(r#"no label named "nope""#), "{e}");
+            let hint = e.ctx.hint.as_deref().unwrap_or_default();
+            assert!(hint.contains("o's organization labels"), "{hint}");
+            assert_eq!(hint.contains("read:organization"), said == scope, "{hint}");
+        }
     }
 
     fn attached(labels: &[(i64, &str)]) -> Vec<Label> {
@@ -1121,6 +1165,7 @@ mod tests {
     #[tokio::test]
     async fn the_default_branch_is_asked_for_only_without_a_current_one() {
         use crate::cmd::support::testing;
+        use forgejo_core::context::RepoSource;
         use forgejo_core::context::git::FakeGit;
         use forgejo_core::http::transport::Canned;
         let fake = std::sync::Arc::new(testing::on(
@@ -1130,12 +1175,23 @@ mod tests {
             Canned::json(200, r#"{"default_branch":"main"}"#),
         ));
         let api = testing::api(fake.clone());
-        let slug = RepoSlug::new("o", "r");
-        let here = FakeGit::repo().with_branch("feature");
-        assert_eq!(current_or_default_branch(&here, &api, &slug).await.unwrap(), "feature");
+        let mut repo = testing::here("o", "r");
+        let branch = async |git: &FakeGit, repo: &RepoContext| {
+            current_or_default_branch(git, &api, repo).await.unwrap()
+        };
+        let on_feature = || FakeGit::repo().with_branch("feature");
+        // Named with `-R`, in a checkout whose remote is it.
+        let of = |url| on_feature().with_remote("origin", url);
+        assert_eq!(branch(&of("https://git.example.org/o/r.git"), &repo).await, "feature");
+        repo.source = RepoSource::Remote { remote: "origin".into(), score: 3 };
+        assert_eq!(branch(&on_feature(), &repo).await, "feature");
         assert_eq!(fake.call_count(), 0);
-        assert_eq!(current_or_default_branch(&FakeGit::repo(), &api, &slug).await.unwrap(), "main");
+        assert_eq!(branch(&FakeGit::repo(), &repo).await, "main");
         assert_eq!(fake.call_count(), 1);
+        // Bug this prevents: `-R o/r` in a checkout of another repository taking the branch that
+        // is checked out there.
+        repo.source = RepoSource::Flag;
+        assert_eq!(branch(&of("https://git.example.org/me/other.git"), &repo).await, "main");
     }
 
     // ---------------------------------------------------------------- a branch's pull request

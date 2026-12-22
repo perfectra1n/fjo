@@ -19,9 +19,9 @@
 //!   issues and pull requests share one numbering sequence.
 
 use clap::Args as ClapArgs;
+use forgejo_core::context::RepoContext;
 use forgejo_core::error::Result;
 use forgejo_core::http::encode;
-use forgejo_core::types::RepoSlug;
 
 use crate::cmd::support::{self, listing as emit};
 use crate::global::GlobalOpts;
@@ -84,19 +84,20 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
-        let slug = rt.repo(globals)?.slug.clone();
-        let root = format!("{}/{}/{}", rt.client().web_base(), slug.owner, slug.name);
-        let url = build_url(&root, args, &resolve_ref(&rt, args, &slug).await?)?;
+        let repo = rt.repo(globals)?;
+        let root = format!("{}/{}/{}", rt.client().web_base(), repo.slug.owner, repo.slug.name);
+        let url = build_url(&root, args, &resolve_ref(&rt, args, repo).await?)?;
         open_or_print(&rt, &url, args.no_browser)
     })
 }
 
 /// Which branch or commit a file path is relative to.
 ///
-/// Order: `--commit`, `--branch`, the branch currently checked out, the repository's default
+/// Order: `--commit`, `--branch`, the branch currently checked out in a checkout of the
+/// repository, the repository's default
 /// branch. Only the last of these costs a request, and it is reached only when someone browses a
 /// file from outside a checkout — otherwise the command stays offline.
-async fn resolve_ref(rt: &Runtime, args: &Args, slug: &RepoSlug) -> Result<Ref> {
+async fn resolve_ref(rt: &Runtime, args: &Args, repo: &RepoContext) -> Result<Ref> {
     if let Some(sha) = &args.commit {
         return Ok(Ref::Commit(sha.clone()));
     }
@@ -109,7 +110,7 @@ async fn resolve_ref(rt: &Runtime, args: &Args, slug: &RepoSlug) -> Result<Ref> 
         return Ok(Ref::None);
     }
     let branch =
-        support::resolve::current_or_default_branch(rt.git(), &support::api(rt), slug).await?;
+        support::resolve::current_or_default_branch(rt.git(), &support::api(rt), repo).await?;
     Ok(Ref::Branch(branch))
 }
 
