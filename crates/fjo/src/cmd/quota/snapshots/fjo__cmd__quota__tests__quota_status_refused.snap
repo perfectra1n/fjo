@@ -1,0 +1,24 @@
+---
+source: crates/fjo/src/cmd/quota/mod.rs
+expression: render(lfs)
+---
+Quota for ada on h
+
+used
+  repositories (public)   0 B
+  repositories (private)  0 B
+  Git LFS                 0 B
+  packages                0 B
+  release attachments     0 B
+  issue attachments       0 B
+  Actions artifacts       0 B
+  total                   0 B
+
+  Quotas include Git data, LFS objects, packages, and release assets.
+  Each rule applies to the storage categories listed under SUBJECT.
+
+rules
+  RULE  SUBJECT       LIMIT  USED  USAGE
+  -     size:git:lfs  0 B    0 B   nothing allowed
+
+Forgejo refuses this account what no rule of its quota groups covers: pushes and new repositories, merges, issue attachments, release attachments, Actions artifacts, packages, wiki changes. An administrator can add a rule on size:all to one of the groups.

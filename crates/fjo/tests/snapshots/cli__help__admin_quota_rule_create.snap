@@ -4,12 +4,17 @@ expression: help
 ---
 Create a quota rule (admin required).
 
-It limits nobody until a group with users in it has it: attach it with
+It applies to the users in the groups that have it: attach it with
 `fjo quota groups add-rule GROUP RULE`.
 
   fjo quota rules create small --bytes 1GiB --subject size:all
-  fjo quota rules create no-lfs --bytes 0 --subject size:git:lfs
   fjo quota rules create exempt --bytes unlimited --subject size:all
+
+Forgejo refuses the users of a group whatever none of its rules covers. So a rule
+on less than size:all belongs in a group that has one on size:all as well:
+
+  fjo quota rules create no-lfs --bytes 0 --subject size:git:lfs
+  fjo quota groups create no-lfs-users --rule exempt --rule no-lfs
 
 Usage: fjo admin quota rule create [OPTIONS] --bytes <SIZE> <NAME>
 
@@ -27,7 +32,7 @@ Options:
       --subject <SUBJECT>
           What it covers, e.g. size:all or size:git:lfs; repeatable. `fjo quota --help` lists them
           
-          A rule without one limits nothing until `quota rules edit --subject` gives it some.
+          A group in which no rule has a subject refuses its users every push and upload.
 
   -h, --help
           Print help (see a summary with '-h')

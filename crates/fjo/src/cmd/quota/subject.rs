@@ -149,6 +149,58 @@ impl Used {
     }
 }
 
+/// What Forgejo asks a quota about before it stores something, and what is refused with it.
+const ASKED: &[(&str, &str)] = &[
+    ("size:repos:all", "pushes and new repositories"),
+    ("size:git:all", "merges"),
+    ("size:git:lfs", "LFS objects"),
+    ("size:assets:attachments:issues", "issue attachments"),
+    ("size:assets:attachments:releases", "release attachments"),
+    ("size:assets:artifacts", "Actions artifacts"),
+    ("size:assets:packages:all", "packages"),
+    ("size:assets:wiki", "wiki changes"),
+];
+
+/// The subject a rule on which covers `subject` as well (`subjectToParent` in Forgejo).
+fn parent(subject: &str) -> Option<&'static str> {
+    match subject {
+        "size:git:all" | "size:assets:all" => Some("size:all"),
+        "size:git:lfs" | "size:repos:all" => Some("size:git:all"),
+        "size:assets:attachments:issues" | "size:assets:attachments:releases" => {
+            Some("size:assets:attachments:all")
+        }
+        "size:assets:attachments:all"
+        | "size:assets:artifacts"
+        | "size:assets:packages:all"
+        | "size:assets:wiki" => Some("size:assets:all"),
+        _ => None,
+    }
+}
+
+/// What Forgejo refuses an account whose groups have rules on `subjects` and no others: an
+/// account in a group may do only what a rule of its groups covers.
+pub fn refused(subjects: &[&str]) -> Option<String> {
+    let covered = |subject: &str| {
+        let mut at = Some(subject);
+        while let Some(subject) = at {
+            if subjects.contains(&subject) {
+                return true;
+            }
+            at = parent(subject);
+        }
+        false
+    };
+    let left: Vec<&str> =
+        ASKED.iter().filter(|(subject, _)| !covered(subject)).map(|(_, what)| *what).collect();
+    match left.len() {
+        0 => None,
+        n if n == ASKED.len() => {
+            Some("everything that takes storage, pushes and uploads included".to_owned())
+        }
+        _ => Some(left.join(", ")),
+    }
+}
+
 /// True when a subject is one this build knows. Used only to warn, never to refuse.
 pub fn is_known(subject: &str) -> bool {
     let s = subject.trim().to_ascii_lowercase();
@@ -219,6 +271,29 @@ mod tests {
             with_extras.for_subject("size:repos:all"),
             Some(1_000),
             "the repository subject must NOT include them — that is the distinction"
+        );
+    }
+
+    /// Bug this prevents: a rule on LFS alone taken for a limit on LFS alone. Forgejo refuses the
+    /// members of its group everything the rule does not cover.
+    #[test]
+    fn what_no_rule_covers_is_refused() {
+        assert_eq!(refused(&["size:all"]), None);
+        assert_eq!(refused(&["size:git:all", "size:assets:all"]), None);
+        let everything = "everything that takes storage, pushes and uploads included";
+        // No request asks about the public repositories alone.
+        for none in [&[][..], &["none"], &["size:repos:public"]] {
+            assert_eq!(refused(none).as_deref(), Some(everything));
+        }
+        let lfs = refused(&["size:git:lfs"]).unwrap();
+        assert!(lfs.starts_with("pushes and new repositories, merges, issue"), "{lfs}");
+        assert_eq!(
+            refused(&["size:git:lfs", "size:repos:all", "size:assets:all"]).unwrap(),
+            "merges"
+        );
+        assert_eq!(
+            refused(&["size:git:all", "size:assets:attachments:all"]).unwrap(),
+            "Actions artifacts, packages, wiki changes"
         );
     }
 

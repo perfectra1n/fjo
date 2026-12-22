@@ -17,6 +17,5 @@ used
   Quotas include Git data, LFS objects, packages, and release assets.
   Each rule applies to the storage categories listed under SUBJECT.
 
-No quota rules apply to you.
-This account has no applicable limits, or quotas are disabled.
-Quotas default to off: [quota] ENABLED = false in app.ini.
+No quota group applies to you, so the instance's default limit does. No API route
+tells what that is: it is unlimited unless [quota.default] TOTAL is set in app.ini.

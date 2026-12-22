@@ -20,7 +20,7 @@ used
 rules
   RULE    SUBJECT                LIMIT      USED       USAGE
   small   size:all               1.0 GiB    801.0 MiB  [########--]  78%
-  no-lfs  size:git:lfs           0 B        100 MiB    unlimited
+  no-lfs  size:git:lfs           0 B        100 MiB    nothing allowed
   exempt  size:assets:artifacts  unlimited  1.0 MiB    unlimited
 
 groups  default
