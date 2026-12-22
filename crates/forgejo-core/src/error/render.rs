@@ -256,14 +256,15 @@ impl Line {
 const WRAP: usize = 80;
 
 /// Greedy word wrap. A word longer than `width` (a URL, a long path) gets its own line rather
-/// than being broken, because breaking it would make it unusable.
+/// than being broken, because breaking it would make it unusable. What is in backticks is one word
+/// for the same reason: a command broken over two lines is two commands once pasted.
 fn wrap(s: &str, width: usize) -> Vec<String> {
     if s.chars().count() <= width {
         return vec![s.to_owned()];
     }
     let mut lines = Vec::new();
     let mut cur = String::new();
-    for word in s.split(' ') {
+    for word in words(s) {
         if cur.is_empty() {
             cur.push_str(word);
         } else if cur.chars().count() + 1 + word.chars().count() <= width {
@@ -278,6 +279,25 @@ fn wrap(s: &str, width: usize) -> Vec<String> {
         lines.push(cur);
     }
     lines
+}
+
+/// `s` split at its spaces, except those between two backticks. A backtick nothing closes quotes
+/// nothing.
+fn words(s: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    let (mut start, mut quoted) = (0, false);
+    for (i, c) in s.char_indices() {
+        match c {
+            '`' => quoted = !quoted && s[i + 1..].contains('`'),
+            ' ' if !quoted => {
+                words.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    words.push(&s[start..]);
+    words
 }
 
 /// The facts and the remedy for one error.
@@ -3144,6 +3164,19 @@ mod tests {
             withheld_body: None,
             route: crate::error::Route::Api,
         }
+    }
+
+    /// Bug this prevents: `fjo pr checkout 5 -R o/r` broken over two lines of a note, which pastes
+    /// as two commands. Prose still wraps, and a stray backtick does not stop it.
+    #[test]
+    fn a_command_in_backticks_is_not_broken_over_two_lines() {
+        assert_eq!(
+            wrap("see what is there with `fjo raw search issue`, then try it again", 30),
+            ["see what is there with", "`fjo raw search issue`, then", "try it again"]
+        );
+        assert_eq!(wrap("a `b c d e f` g", 5), ["a", "`b c d e f`", "g"]);
+        assert_eq!(wrap("one ` two three", 8), ["one `", "two", "three"]);
+        assert_eq!(wrap("`a` b c ` d e", 5), ["`a` b", "c ` d", "e"]);
     }
 
     /// Names every variant, and is **exhaustive on purpose**: adding an `ErrorKind` variant makes
