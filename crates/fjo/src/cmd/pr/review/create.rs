@@ -585,7 +585,7 @@ fn body(rt: &Runtime, args: &Args, event: &ReviewStateType, inline: bool) -> Res
         return super::words(rt, &args.body, "Review body", &why);
     }
     // The whole buffer: a review has no title for an editor's first line to become.
-    Ok(args.body.read(rt, "", Ext::Markdown)?.unwrap_or_default())
+    Ok(super::given(rt, &args.body, "")?.unwrap_or_default())
 }
 
 /// Whether Forgejo will reject this review without a body.
@@ -1232,5 +1232,13 @@ mod tests {
             "{said}"
         );
         assert_eq!(comments_file::parse(&text).unwrap(), comments);
+
+        interact::hold("typed", interact::Whence::Prompt);
+        let (said, text) = rescued(usage("no"));
+        assert!(
+            said.contains("what you typed was not sent") && !said.contains("in place"),
+            "{said}"
+        );
+        assert_eq!(text, "typed");
     }
 }

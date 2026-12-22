@@ -26,7 +26,7 @@ use super::read::{get, missing_review, reviewer};
 use super::{Verdict, conflict};
 use crate::args::{MatchHead, PrSelector, PrState, YesArg};
 use crate::cmd::support::targets::Plan;
-use crate::cmd::support::{self, BodyOpts, Emit, Ext, interact, usage};
+use crate::cmd::support::{self, BodyOpts, Emit, interact, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -162,14 +162,14 @@ pub async fn run_submit(
         false if !review.body.trim().is_empty() => review.body.clone(),
         // Forgejo puts the text sent in place of the review's own.
         true if args.body.editor && !review.body.trim().is_empty() => {
-            let text = args.body.read(rt, &review.body, Ext::Markdown)?.unwrap_or_default();
+            let text = super::given(rt, &args.body, &review.body)?.unwrap_or_default();
             if text.trim().is_empty() {
                 return Err(interact::cancelled());
             }
             text
         }
         _ if event == ReviewStateType::Approved => {
-            args.body.read(rt, "", Ext::Markdown)?.unwrap_or_default()
+            super::given(rt, &args.body, "")?.unwrap_or_default()
         }
         _ => {
             let why = format!("Forgejo requires a body for a {} review", event.as_str());

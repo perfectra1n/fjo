@@ -38,7 +38,7 @@ use forgejo_model::{PullReview, ReviewStateType};
 use futures::TryStreamExt;
 
 use super::common::Found;
-use crate::cmd::support::interact::{self, Needed};
+use crate::cmd::support::interact::{self, Needed, Whence};
 use crate::cmd::support::{self, BodyOpts, Emit, Ext, FieldTable, in_runtime, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -190,16 +190,31 @@ impl Verdict {
 /// editor, or asked for. Empty from `-b` or `-F` is a usage error; emptied in the editor or at the
 /// prompt it is "never mind". `why` is the sentence when nobody can be asked.
 fn words(rt: &Runtime, body: &BodyOpts, prompt: &str, why: &str) -> Result<String> {
+    let ask = || -> Result<String> {
+        let typed = interact::ask(Needed::Flag("--body"), prompt, None)?;
+        interact::hold(&typed, Whence::Prompt);
+        Ok(typed)
+    };
     let ways = "-b/--body, -F/--body-file, or -e/--editor";
-    let text = match body.read(rt, "", Ext::Markdown)? {
+    let text = match given(rt, body, "")? {
         Some(text) if text.trim().is_empty() && !body.editor => {
             return Err(usage(format!("{why}, and it is empty; give it with {ways}")));
         }
         Some(text) => text,
-        None if support::can_prompt(rt) => interact::ask(Needed::Flag("--body"), prompt, None)?,
+        None if support::can_prompt(rt) => ask()?,
         None => return Err(usage(format!("{why}; pass {ways}"))),
     };
     if text.trim().is_empty() { Err(interact::cancelled()) } else { Ok(text) }
+}
+
+/// The text that `body` names, or `None`, with `seed` to start an editor session. Forgejo is asked
+/// again before it is sent, so what no file has is kept for a command that fails by then.
+fn given(rt: &Runtime, body: &BodyOpts, seed: &str) -> Result<Option<String>> {
+    let text = body.read(rt, seed, Ext::Markdown)?;
+    if let (Some(text), Some("-")) = (&text, body.body_file.as_deref()) {
+        interact::hold(text, Whence::Stdin);
+    }
+    Ok(text)
 }
 
 /// The pending reviews of the account fjo acts as, on this pull request.
