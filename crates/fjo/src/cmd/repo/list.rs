@@ -147,7 +147,12 @@ pub async fn run(
         let matters = args.topic.is_some() || args.source() != Source::Owned;
         let named = args.owner.as_ref().and_then(UserArg::login).is_some();
         let org = matters && named && is_org(&api, args, &who).await?;
-        support::left_behind("page of an organization's repositories", &[("--topic", org)]);
+        if org && let Some(topic) = &args.topic {
+            support::warn(&format!(
+                "Forgejo's page of an organization's repositories cannot search topics alone; it \
+                 opens on {topic} in names as well as topics"
+            ));
+        }
         if args.language.is_some() {
             support::note(
                 rt.term(),
@@ -657,6 +662,19 @@ mod tests {
             let (r, out) = run(argv);
             r.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
             assert_eq!(out.trim(), format!("https://forge.test/{page}"), "{argv:?}");
+        }
+        // An organization's page has no search for topics alone: the word goes to its one search.
+        for (who, page, warned) in [
+            ("acme", "acme?tab=repositories&q=cli", true),
+            ("ann", "ann?tab=repositories&topic=true&q=cli", false),
+        ] {
+            let argv = ["repo", "list", "-w", who, "--topic", "cli"];
+            let said = t::run_said(&argv, &fake, t::checkout);
+            said.result.unwrap_or_else(|e| panic!("{who}: {e}"));
+            assert_eq!(said.out.trim(), format!("https://forge.test/{page}"));
+            let warns = said.err.contains("it opens on cli in names as well as topics");
+            assert_eq!(warns, warned, "{who}: {}", said.err);
+            assert!(!said.err.contains("cannot be given"), "{}", said.err);
         }
         for (argv, why) in [
             (&["acme", "--starred"][..], "acme is an organization"),
