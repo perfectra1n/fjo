@@ -157,7 +157,7 @@ impl FromStr for CalendarDay {
 /// instant it is sent; an edit moves it to 23:59:59 of its day in the offset it is written in. So
 /// both are sent as 23:59:59 of the day in an offset one hour east of the server's
 /// ([`DueDay::on_server`]): the server may be an hour further east on that day than it is now, for
-/// daylight saving, and the day must be the same. It is overdue one or two hours before it ends.
+/// daylight saving, and the day must be the same. It is overdue up to two hours before it ends.
 ///
 /// For a server whose offset is not known it is UTC+13: 10:59:59 UTC, which is on that day from
 /// UTC-10 to UTC+13.
