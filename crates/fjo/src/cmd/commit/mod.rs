@@ -48,17 +48,17 @@ pub struct Args {
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// List commits, newest first
+    #[command(about = "List commits, newest first")]
     List(list::Args),
-    /// Show a commit: author, signature, stats, message and files
+    #[command(about = "Show a commit: author, signature, stats, message and files")]
     View(view::Args),
-    /// Show a commit's diff, or its patch
+    #[command(about = "Show a commit's diff, or its patch")]
     Diff(diff::Args),
-    /// List the commits one ref has that another has not
+    #[command(about = "List the commits one ref has that another has not")]
     Compare(compare::Args),
-    /// Show a commit's CI checks; exits 1 when one failed, 8 while one is pending
+    #[command(about = "Show a commit's CI checks; exits 1 when one failed, 8 while one is pending")]
     Status(status::Args),
-    /// Show the pull request that was merged as a commit
+    #[command(about = "Show the pull request that was merged as a commit")]
     Pr(pr::Args),
 }
 

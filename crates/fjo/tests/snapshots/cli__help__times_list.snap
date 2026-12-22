@@ -2,7 +2,15 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-List recorded time, for an issue, a repository, or every repository
+List recorded time.
+
+Specify an issue number for one issue, omit it for this repository, or use --all
+for all accessible repositories. --total shows a sum instead of entries; JSON
+totals contain duration, entries, and seconds.
+
+  fjo times list 42     # one issue
+  fjo times list        # every issue in this repository
+  fjo times list --all  # every repository you can see — works outside a checkout
 
 Usage: fjo times list [OPTIONS] [ISSUE]
 

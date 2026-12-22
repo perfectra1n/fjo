@@ -2,7 +2,14 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Create a page
+Create a wiki page.
+
+Supply the body with -b, -F (file or - for stdin), or -e (the editor).
+With -e and no title argument, the editor's first line becomes the title.
+
+  fjo wiki create Home -b 'Welcome.'
+  fjo wiki create 'Release Process' -F release.md
+  cat notes.md | fjo wiki create Notes -F -
 
 Usage: fjo wiki create [OPTIONS] [TITLE]
 

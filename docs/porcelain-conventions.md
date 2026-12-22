@@ -136,6 +136,7 @@ A loop that polls until something finishes takes `-i/--interval` as `support::In
 - **Dry runs need nothing new.** Do not check `--dry-run` to print "would …" yourself; the report is written for you. The only dry-run code a leaf may hold is what [Writing a command that honours `--dry-run`](#writing-a-command-that-honours---dry-run) lists.
 - **`--page` only through `Window`.** A list that honours it is added to `cmd::policy::PAGED`; every other leaf refuses it for you.
 - **Every new leaf comes with:** a live itest in `crates/fjo-itest/tests/live_*.rs` carrying `cover!(porcelain: ["group verb"])` (the porcelain coverage budget is zero); a dry-run `Case` in `cmd/dry_run_tests/`, or a `cmd::policy::READ_ONLY` entry for a read; and, if it takes `--json`, a `cmd::schema::SCHEMA` row naming the same `FieldTable`.
+- **Long help goes in `long_about` on the arguments, and the one line of the list in `#[command(about = "…")]` on the variant.** A doc comment on the variant hides the `long_about` of what it holds. `cmd/long_help_tests.rs` checks that over the whole tree, and that every `fjo` line in a long help parses.
 
 ## Naming
 

@@ -41,6 +41,8 @@ pub mod git_hook;
 pub mod help;
 pub mod issue;
 pub mod label;
+#[cfg(test)]
+mod long_help_tests;
 pub mod man;
 pub mod milestone;
 pub mod mirror;
@@ -86,6 +88,9 @@ use forgejo_core::Result;
 use crate::global::GlobalOpts;
 
 /// Every layer-3 group.
+///
+/// A doc comment here or on any other variant hides the `long_about` of the arguments it holds, so
+/// a group with one says its line with `about`. `long_help_tests` checks the whole tree.
 #[derive(Debug, Subcommand)]
 pub enum Porcelain {
     /// Authenticate with a Forgejo instance
@@ -112,29 +117,24 @@ pub enum Porcelain {
     /// Pull requests, including AGit
     #[command(name = "pr")]
     Pr(pr::Args),
-    /// Issues
-    #[command(name = "issue")]
+    #[command(name = "issue", about = "Issues")]
     Issue(issue::Args),
-    /// Labels
-    #[command(name = "label")]
+    #[command(name = "label", about = "Labels")]
     Label(label::Args),
-    /// Milestones
-    #[command(name = "milestone")]
+    #[command(name = "milestone", about = "Milestones")]
     Milestone(milestone::Args),
-    /// Project boards (kanban)
-    #[command(name = "project")]
+    #[command(name = "project", about = "Project boards (kanban)")]
     Project(project::Args),
-    /// Releases and their assets
-    #[command(name = "release")]
+    #[command(name = "release", about = "Releases and their assets")]
     Release(release::Args),
-    /// Branches on the server, and the rules that protect them
-    #[command(name = "branch")]
+    #[command(name = "branch", about = "Branches on the server, and the rules that protect them")]
     Branch(branch::Args),
-    /// Tags on the server, and the rules that say who may create them
-    #[command(name = "tag")]
+    #[command(
+        name = "tag",
+        about = "Tags on the server, and the rules that say who may create them"
+    )]
     Tag(tag::Args),
-    /// Commits: list, view, diff, compare, CI status
-    #[command(name = "commit")]
+    #[command(name = "commit", about = "Commits: list, view, diff, compare, CI status")]
     Commit(commit::Args),
     /// Forgejo Actions runs
     #[command(name = "run")]
@@ -169,32 +169,26 @@ pub enum Porcelain {
     /// Search repositories, issues and users
     #[command(name = "search")]
     Search(search::Args),
-    /// Open a repository or resource in a browser
-    #[command(name = "browse")]
+    #[command(name = "browse", about = "Open a repository or resource in a browser")]
     Browse(browse::Args),
-    /// What happened around you, a user, an organization or a team
-    #[command(name = "activity")]
+    #[command(
+        name = "activity",
+        about = "What happened around you, a user, an organization or a team"
+    )]
     Activity(activity::Args),
-    /// Tracked time on issues
-    #[command(name = "times")]
+    #[command(name = "times", about = "Tracked time on issues")]
     Times(times::Args),
-    /// A running timer on an issue
-    #[command(name = "stopwatch")]
+    #[command(name = "stopwatch", about = "A running timer on an issue")]
     Stopwatch(stopwatch::Args),
-    /// Wiki pages and revisions
-    #[command(name = "wiki")]
+    #[command(name = "wiki", about = "Wiki pages and revisions")]
     Wiki(wiki::Args),
-    /// Push and pull mirrors
-    #[command(name = "mirror")]
+    #[command(name = "mirror", about = "Push and pull mirrors")]
     Mirror(mirror::Args),
-    /// Storage quotas
-    #[command(name = "quota")]
+    #[command(name = "quota", about = "Storage quotas")]
     Quota(quota::Args),
-    /// The package registry
-    #[command(name = "package")]
+    #[command(name = "package", about = "The package registry")]
     Package(package::Args),
-    /// What kind of instance this is
-    #[command(name = "nodeinfo")]
+    #[command(name = "nodeinfo", about = "What kind of instance this is")]
     Nodeinfo(nodeinfo::Args),
     /// Webhooks at repository, org, user and global scope
     #[command(name = "webhook")]

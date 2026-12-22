@@ -44,9 +44,8 @@ use crate::global::GlobalOpts;
 /// surface.
 ///
 /// Not a style choice: clap's derive gives an enum *variant*'s doc comment precedence over the
-/// payload struct's `long_about`, and every layer-3 variant in [`super::Porcelain`] carries one. A
-/// `long_about` set here is therefore silently discarded — the kind of thing that looks fine in the
-/// source and is missing from `--help`. `after_long_help` survives, appears only under `--help` (so
+/// payload struct's `long_about`, and the variants of [`super::Porcelain`] for this surface have one.
+/// `after_long_help` survives it, appears only under `--help` (so
 /// `-h` stays terse), and clap advertises it with "see more with '--help'".
 #[derive(Debug, ClapArgs)]
 #[command(after_long_help = LONG_HELP)]

@@ -79,11 +79,11 @@ pub struct Args {
 pub enum Cmd {
     /// List this repository's push mirrors
     List,
-    /// Add a push mirror
+    #[command(about = "Add a push mirror")]
     Add(AddArgs),
     /// Remove a push mirror
     Delete(DeleteArgs),
-    /// Sync now, rather than waiting for the interval
+    #[command(about = "Sync now, rather than waiting for the interval")]
     Sync(SyncArgs),
     /// Mirror configuration and the last result for each
     Status,

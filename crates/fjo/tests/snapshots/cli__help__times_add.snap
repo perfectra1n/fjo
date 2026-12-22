@@ -2,7 +2,12 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Record time already spent on an issue
+Record time spent on an issue.
+
+Include a duration unit: 1h25m, 90m, 2h, 45s, 1.5h, or 3d.
+
+  fjo times add 42 1h25m
+  fjo times add '#42' 90m --user bob
 
 Usage: fjo times add [OPTIONS] <ISSUE> <DURATION>
 

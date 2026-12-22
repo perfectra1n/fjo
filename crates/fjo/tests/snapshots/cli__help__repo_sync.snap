@@ -2,7 +2,19 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Bring a fork's branch up to date with its upstream
+Update a fork from its source repository.
+
+Without a destination, fetches and fast-forwards the current checkout.
+-f moves a branch that has diverged to the source's, dropping the commits only it
+has. Uncommitted changes are never dropped: the command stops instead.
+
+With a destination, asks Forgejo to sync that fork. That only ever
+fast-forwards, and does not support -f.
+
+  fjo repo sync                     # this checkout, from upstream
+  fjo repo sync -b main -f
+  fjo repo sync me/proj             # my fork, on the server
+  fjo repo sync -s forgejo/forgejo  # from a specific base
 
 Usage: fjo repo sync [OPTIONS] [DESTINATION]
 

@@ -2,7 +2,17 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Clone a repository locally, wiring up `upstream` for a fork
+Clone a repository.
+
+Accepts owner/name, a name in your account, or a URL. For forks, adds the parent
+as `upstream` and uses it as the default base for pull requests; --no-upstream
+leaves the parent out.
+Arguments after -- are passed to git clone.
+
+  fjo repo clone forgejo/forgejo
+  fjo repo clone my-thing ~/src/my-thing
+  fjo repo clone forgejo/forgejo -- --depth 1 --filter=blob:none
+  fjo repo clone me/fork --no-upstream
 
 Usage: fjo repo clone [OPTIONS] <REPOSITORY> [DIRECTORY] [-- <GIT-ARGS>...]
 

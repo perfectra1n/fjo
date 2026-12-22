@@ -97,21 +97,42 @@ pub struct Args {
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// List an owner's packages
+    #[command(about = "List an owner's packages")]
     List(ListArgs),
-    /// Show one package version
+    #[command(about = "Show one package version")]
     View(SelectArgs),
-    /// A package version's files
+    #[command(
+        about = "A package version's files",
+        long_about = "\
+List the files of a package version.
+
+The type and version are selected automatically when only one matches.
+If several match, specify one from the listed candidates."
+    )]
     Files(SelectArgs),
-    /// List a package's versions
+    #[command(
+        about = "List a package's versions",
+        long_about = "\
+List the versions of a package.
+
+The type is selected automatically when only one registry has a package of this
+name. If several do, pass --type."
+    )]
     Versions(PackageArgs),
-    /// Link a package to a repository of its owner
+    #[command(about = "Link a package to a repository of its owner")]
     Link(LinkArgs),
-    /// Unlink a package from its repository
+    #[command(
+        about = "Unlink a package from its repository",
+        long_about = "\
+Unlink a package, every version of it, from its repository.
+
+The type is selected automatically when only one registry has a package of this
+name. If several do, pass --type."
+    )]
     Unlink(PackageArgs),
-    /// Upload files to a generic package
+    #[command(about = "Upload files to a generic package")]
     Upload(UploadArgs),
-    /// Delete a package version, or every version with --all
+    #[command(about = "Delete a package version, or every version with --all")]
     Delete(DeleteArgs),
 }
 
@@ -171,11 +192,6 @@ pub struct SelectArgs {
 
 /// A package, every version of it: the name, and whose and which registry's it is.
 #[derive(Debug, ClapArgs)]
-#[command(long_about = "\
-Act on a package as a whole, every version of it.
-
-The type is selected automatically when only one registry has a package of this
-name. If several do, pass --type.")]
 pub struct PackageArgs {
     /// Package name
     #[arg(value_name = "NAME")]

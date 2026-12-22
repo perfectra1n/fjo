@@ -2,7 +2,10 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Un-archive a repository
+Un-archive a repository, so that it can be written to again.
+
+  fjo repo unarchive
+  fjo repo unarchive them/proj --yes
 
 Usage: fjo repo unarchive [OPTIONS] [REPOSITORY]
 

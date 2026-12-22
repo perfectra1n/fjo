@@ -102,7 +102,7 @@ or is your last one. --attachment adds files to the comment that is written.
     Pin(PinArgs),
     /// Unpin an issue
     Unpin(TargetArgs),
-    /// Show what happened on an issue, oldest first
+    #[command(about = "Show what happened on an issue, oldest first")]
     Timeline(TimelineArgs),
     /// Lock the conversation on one or more issues, so only collaborators can comment
     Lock(LockArgs),

@@ -40,8 +40,8 @@ use crate::runtime::Runtime;
 Change repository settings.
 
 Only specified settings are changed, and one that Forgejo passes over is an
-error. Use paired flags such as --enable-issues
-and --disable-issues to turn features on or off.
+error. Use paired flags such as --enable-issues and --disable-issues to turn
+features on or off.
 
   fjo repo edit --description 'A thing that does things'
   fjo repo edit --default-branch main --delete-branch-on-merge

@@ -2,7 +2,15 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Show a repository, with its README on a terminal
+Show repository details.
+
+In a terminal, includes the README. Piped output omits it.
+Use --json to select repository fields.
+
+  fjo repo view
+  fjo repo view forgejo/forgejo
+  fjo repo view -w
+  fjo repo view --json full_name,stars_count,default_branch
 
 Usage: fjo repo view [OPTIONS] [REPOSITORY]
 
