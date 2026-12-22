@@ -484,7 +484,12 @@ set -eu
 #     honest additions (raise the budget, and record the measurement here).
 VERSION_BUDGET_MS=25
 HELP_BUDGET_MS=40
-SIZE_BUDGET=14680064   # 14 MiB; measured 12652544 (2026-10-10), ~2 MiB of headroom
+#
+# Raised 2026-12-22 after `cargo bloat --crates`: many commands, no step change. The release
+# before logins that sign with an SSH key was 14238112; those added 0.5 MiB, of which the SSH
+# and ed25519 crates are ~150 KiB (ssh_key 51, sha2 29, curve25519_dalek 19, aes 19) and the rest
+# is `fjo` and `forgejo_core` themselves; the organization and package commands added the rest.
+SIZE_BUDGET=16252928   # 15.5 MiB; measured 15038360 (2026-12-22), ~1.2 MiB of headroom
 
 BIN=target/release/fjo
 CSV=$(mktemp)
