@@ -187,7 +187,8 @@ Options:
           Rename the branch the wiki is kept on
           
           Forgejo then points the HEAD of the repository itself at that branch too, so this asks
-          first when that would change what a new clone checks out.
+          first when that would change what a new clone checks out. A wiki that has a branch of that
+          name already shows that one, and nothing is renamed.
 
       --mirror-interval <DURATION>
           How often a mirror fetches, such as 8h; 0 for only when asked

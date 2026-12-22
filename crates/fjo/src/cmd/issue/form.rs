@@ -2,8 +2,9 @@
 //! the issue that Forgejo's own page makes of the answers.
 //!
 //! The API has no way to send the answers of a form. It lists the fields, and takes a body. So the
-//! body is made here, to the byte the way the web page's is (`RenderToMarkdown` in
-//! `modules/issue/template/template.go`), for whatever reads issues by their headings.
+//! body is made here, the way the web page's is (`RenderToMarkdown` in
+//! `modules/issue/template/template.go`), for whatever reads issues by their headings. One thing
+//! differs: a browser sends an answer of several lines with carriage returns, and none are here.
 //!
 //! As text, each field starts with a comment that names it, so that a file or an editor can hold
 //! the answers and nothing of the form's own wording ends up in one:
@@ -13,6 +14,9 @@
 //! - [ ] Firefox
 //! - [x] Chrome
 //! ```
+//!
+//! A line of an answer that starts as such a comment does is written with a backslash in front,
+//! which is taken off again. Read as a comment it would take the answers after it along.
 
 use forgejo_core::Result;
 use forgejo_model::{IssueFormField, IssueFormFieldType, IssueFormFieldVisible, IssueTemplate};
@@ -24,6 +28,8 @@ use crate::cmd::support::{self, usage};
 const FIELD: &str = "<!-- fjo-field ";
 const WORDS: &str = "<!-- fjo-text";
 const END: &str = "-->";
+/// What both comments start with.
+const MARK: &str = "<!-- fjo-";
 
 /// The fields of a template that is a form.
 pub struct Form {
@@ -125,9 +131,15 @@ impl Form {
         (!fields.is_empty()).then(|| Self { name: template.name.clone(), fields })
     }
 
-    /// Whether `text` is a form filled in, of whatever template.
+    /// Whether `text` holds fields of a form, of whatever template.
     pub fn is_filled_in(text: &str) -> bool {
-        text.lines().any(|line| line.starts_with(FIELD))
+        without_mark(text).lines().any(|line| line.starts_with(FIELD))
+    }
+
+    /// Whether `text` starts as a form does. One that holds a field further down may be about forms.
+    pub fn starts(text: &str) -> bool {
+        let first = without_mark(text).trim_start();
+        first.starts_with(FIELD) || first.starts_with(WORDS)
     }
 
     /// The labels of the fields that have to be filled in.
@@ -156,12 +168,15 @@ impl Form {
     pub fn read(&self, text: &str) -> Result<String> {
         let mut answers: Vec<Option<Answer>> = self.fields.iter().map(|_| None).collect();
         let mut problems = Vec::new();
-        for (id, said) in self.sections(text)? {
-            let at = id.and_then(|id| self.fields.iter().position(|f| f.on_form && f.id == id));
+        for (id, said) in self.sections(without_mark(text))? {
+            // Forgejo numbers a text of the form that has no id, and a field may have that number.
+            let asked = |f: &Field| f.on_form && !matches!(f.kind, Kind::Words(_));
+            let at = id.and_then(|id| self.fields.iter().position(|f| asked(f) && f.id == id));
             let Some((at, slot)) = at.and_then(|at| Some((at, answers.get_mut(at)?))) else {
                 match (id, said.trim()) {
-                    (_, "") => {}
-                    (Some(id), _) => problems.push(format!("it has no field {id:?}")),
+                    // Also with nothing under it: it may be a line of the answer before it.
+                    (Some(id), _) => problems.push(format!("it has no field {id:?}{ESCAPE}")),
+                    (None, "") => {}
                     (None, said) => problems.push(format!(
                         "{:?} is not under any field",
                         said.lines().next().unwrap_or_default()
@@ -211,17 +226,38 @@ impl Form {
             parts.push((id, &rest[..next.unwrap_or(rest.len())]));
             let Some(at) = next else { return Ok(parts) };
             let mark = &rest[at..];
-            let Some(end) = mark.find(END) else {
+            let within = mark.find(END).map(|end| (end, &mark[..end]));
+            // One that ends only after the next has started has lost its own end.
+            let whole = within.filter(|(_, comment)| marker(&comment[MARK.len()..]).is_none());
+            let Some((end, comment)) = whole else {
                 return Err(usage(format!(
-                    "the issue form {:?} has a comment with no {END} at its end",
-                    self.name
+                    "the issue form {:?} has a comment with no {END} at its end: {:?}{ESCAPE}",
+                    self.name,
+                    mark.lines().next().unwrap_or_default()
                 )));
             };
-            id = mark[..end]
+            id = comment
                 .strip_prefix(FIELD)
                 .map(|named| named.split_once(':').map_or(named, |(id, _)| id).trim());
+            if let Some(words) = comment.strip_prefix(WORDS)
+                && !self.says(words)
+            {
+                return Err(usage(format!(
+                    "the issue form {:?} has no such text: {:?}{ESCAPE}",
+                    self.name,
+                    mark.lines().next().unwrap_or_default()
+                )));
+            }
             rest = &mark[end + END.len()..];
         }
+    }
+
+    /// Whether `words`, of a comment, are a text of the form.
+    fn says(&self, words: &str) -> bool {
+        self.fields.iter().filter(|f| f.on_form).any(|f| match &f.kind {
+            Kind::Words(own) => one_line(&within(own)) == one_line(words),
+            _ => false,
+        })
     }
 
     /// Ask each field in turn with `ask`, until it is answered right.
@@ -250,7 +286,7 @@ impl Form {
         Ok(self.body(&answers))
     }
 
-    /// The body Forgejo's page makes of `answers`, to the byte.
+    /// The body Forgejo's page makes of `answers`.
     fn body(&self, answers: &[Answer]) -> String {
         let mut out = String::new();
         for (field, answer) in self.fields.iter().zip(answers) {
@@ -260,6 +296,40 @@ impl Form {
         }
         out
     }
+}
+
+/// What to do about a line of an answer that is read as a comment of the form.
+const ESCAPE: &str =
+    " (a line of an answer that starts with `<!-- fjo-` needs a backslash before it)";
+
+/// `text` without the byte order mark that some editors start a file with.
+fn without_mark(text: &str) -> &str {
+    text.trim_start_matches('\u{feff}')
+}
+
+/// `text`, of the form, as it can stand in a comment.
+fn within(text: &str) -> String {
+    text.trim().replace(END, "-- >")
+}
+
+/// Whether `line` is a comment of the form behind some backslashes, or none.
+fn looks_marked(line: &str) -> bool {
+    line.trim_start_matches('\\').starts_with(MARK)
+}
+
+/// `answer` with a backslash more in front of each line that would be read as a comment.
+fn escaped(answer: &str) -> String {
+    let line = |l: &str| if looks_marked(l) { format!("\\{l}") } else { l.to_owned() };
+    answer.split_inclusive('\n').map(line).collect()
+}
+
+/// `text` with the backslash that [`escaped`] put there taken off.
+fn unescaped(text: &str) -> String {
+    let line = |l: &str| match l.strip_prefix('\\') {
+        Some(rest) if looks_marked(rest) => rest.to_owned(),
+        _ => l.to_owned(),
+    };
+    text.split_inclusive('\n').map(line).collect()
 }
 
 /// Where the next comment of the form starts: at the start of a line.
@@ -385,7 +455,6 @@ impl Field {
     }
 
     fn write(&self, answer: &Answer, out: &mut String) {
-        let within = |text: &str| text.trim().replace(END, "-- >");
         if let Kind::Words(words) = &self.kind {
             out.push_str(&format!("{WORDS}\n{}\n{END}\n\n", within(words)));
             return;
@@ -408,7 +477,7 @@ impl Field {
         });
         match answer {
             Answer::Text(text) if text.is_empty() => out.push('\n'),
-            Answer::Text(text) => out.push_str(&format!("{}\n\n", text.trim_end())),
+            Answer::Text(text) => out.push_str(&format!("{}\n\n", escaped(text.trim_end()))),
             Answer::Picked(on) => {
                 for (i, option) in self.choices().iter().enumerate().filter(|(_, o)| o.on_form) {
                     let mark = if on.contains(&i) { "x" } else { " " };
@@ -423,7 +492,9 @@ impl Field {
     fn parse(&self, said: &str) -> std::result::Result<Answer, String> {
         let choices = self.choices();
         if choices.is_empty() {
-            return Ok(Answer::Text(said.trim().to_owned()));
+            return Ok(Answer::Text(
+                unescaped(said.trim_start_matches(['\r', '\n'])).trim().to_owned(),
+            ));
         }
         let mut on = Vec::new();
         let mut seen = Vec::new();
@@ -515,10 +586,18 @@ impl Field {
                 if *number && !text.parse::<f64>().is_ok_and(f64::is_finite) {
                     return Some(format!("{label:?} is a number, not {text:?}"));
                 }
-                if !pattern.is_empty() && !matches(pattern, text) {
-                    return Some(format!("{label:?} does not match {pattern}"));
+                match matches(pattern, text) {
+                    _ if pattern.is_empty() => None,
+                    Some(true) => None,
+                    Some(false) => Some(format!("{label:?} does not match {pattern}")),
+                    None => {
+                        support::warn(&format!(
+                            "note: {label:?} should match {pattern}, a pattern fjo cannot read, so \
+                             the answer was not checked against it"
+                        ));
+                        None
+                    }
                 }
-                None
             }
             (Answer::Text(text), Kind::Line { .. } | Kind::Text { .. }) => (self.required
                 && text.trim().is_empty())
@@ -595,14 +674,15 @@ fn fence(text: &str) -> String {
     "`".repeat(longest.map_or(3, |n| n + 1))
 }
 
-/// Whether the whole of `text` is what `pattern` says. A pattern that cannot be read passes
-/// everything, as it does in a browser.
-fn matches(pattern: &str, text: &str) -> bool {
+/// Whether the whole of `text` is what `pattern` says; `None` for a pattern that cannot be read here.
+/// A browser reads some of those, with a look ahead for one.
+fn matches(pattern: &str, text: &str) -> Option<bool> {
     let test = r#". as $it | $it.text | test("^(?:" + $it.pattern + ")$")"#;
     let input = serde_json::json!({ "text": text, "pattern": pattern });
     crate::output::Filter::compile(test)
         .and_then(|filter| filter.run(&input))
-        .map_or(true, |said| said != [Value::Bool(false)])
+        .ok()
+        .map(|said| said != [Value::Bool(false)])
 }
 
 fn one_line(text: &str) -> String {
@@ -792,6 +872,51 @@ Option 1 of dropdown, Option 2 of dropdown
         assert_eq!(f.read(&text).unwrap(), "### What -->\n\n<!-- mine -->\nyes\n\n");
     }
 
+    /// Bug this prevents: an answer cut off at a line that reads as a comment of the form, with
+    /// exit 0, and the field after it gone with the rest.
+    #[test]
+    fn a_line_of_an_answer_that_reads_as_a_comment_is_kept_or_refused() {
+        let f = form(json!([
+            {"type": "markdown", "id": "0", "attributes": {"value": "Thanks!"}},
+            {"type": "textarea", "id": "log", "attributes": {"label": "Log"}},
+            {"type": "input", "id": "v", "attributes": {"label": "Version"}},
+        ]));
+        for (line, says) in [
+            ("<!-- fjo-field a: X (required, matching v[0-9]", "no --> at its end"),
+            ("<!-- fjo-field a: X -->", "no field \"a\""),
+            ("<!-- fjo-text mine -->", "no such text"),
+        ] {
+            let answer = format!("I ran it and got:\n{line}");
+            let text = |line: &str| {
+                f.blank().replace("Log -->\n", &format!("Log -->\nI ran it and got:\n{line}\n"))
+            };
+            let said = f.read(&text(line)).unwrap_err().to_string();
+            assert!(said.contains(says) && said.contains("needs a backslash"), "{said}");
+            // As the error says, and as the form is written with the answer in it.
+            let body = format!("### Log\n\n{answer}\n\n### Version\n\n_No response_\n\n");
+            assert_eq!(f.read(&text(&format!("\\{line}"))).unwrap(), body);
+            let given = [Answer::Text(String::new()), Answer::Text(answer)];
+            assert_eq!(f.read(&f.text(&given)).unwrap(), body);
+        }
+        // A backslash that was there stays.
+        let given = [Answer::Text(String::new()), Answer::Text("\\<!-- fjo-text -->".into())];
+        assert!(f.read(&f.text(&given)).unwrap().contains("\n\\<!-- fjo-text -->\n"));
+    }
+
+    /// Bug this prevents: the answer to a field called `1` taken for one to the text of the form
+    /// that Forgejo gives that number, and lost.
+    #[test]
+    fn a_field_is_told_from_a_text_of_the_same_id() {
+        let f = form(json!([
+            {"type": "markdown", "id": "1", "attributes": {"value": "Thanks!"}},
+            {"type": "input", "id": "1", "attributes": {"label": "One"}},
+        ]));
+        let text = f.blank().replace("One -->\n", "One -->\nhere\n");
+        assert_eq!(f.read(&text).unwrap(), "### One\n\nhere\n\n");
+        // Some editors start a file with a byte order mark.
+        assert_eq!(f.read(&format!("\u{feff}{text}")).unwrap(), "### One\n\nhere\n\n");
+    }
+
     #[test]
     fn a_fence_is_longer_than_any_in_the_text() {
         assert_eq!(fence("a\n`text`"), "```");
@@ -802,7 +927,7 @@ Option 1 of dropdown, Option 2 of dropdown
     /// A pattern no browser could read stops nobody there either.
     #[test]
     fn a_pattern_is_for_the_whole_answer() {
-        assert!(matches("a|b", "b") && !matches("a|b", "ab"));
-        assert!(matches("(", "anything"));
+        assert_eq!((matches("a|b", "b"), matches("a|b", "ab")), (Some(true), Some(false)));
+        assert_eq!((matches("(", "anything"), matches("(?!foo).*", "foobar")), (None, None));
     }
 }

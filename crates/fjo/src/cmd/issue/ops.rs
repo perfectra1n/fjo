@@ -264,10 +264,10 @@ fn to_fill_in(
 ) -> Result<Option<Form>> {
     let filled_in = Form::is_filled_in(&draft.body);
     let Some(form) = template.and_then(Form::of) else {
-        return match filled_in {
+        return match filled_in && Form::starts(&draft.body) {
             true => Err(support::usage(
                 "the body is an issue form filled in; name its template with -T, so that the issue \
-                 is made of the answers",
+                 is made of the answers. To send the text as it is, start it with a line of your own",
             )),
             false => Ok(None),
         };
@@ -290,8 +290,15 @@ fn to_fill_in(
 struct Composed {
     draft: Draft,
     template: Option<forgejo_model::IssueTemplate>,
-    /// The labels of the draft that only the template names.
-    offered: Vec<String>,
+    offered: Offered,
+}
+
+/// What the draft has from the template alone. Nobody typed it, so none of it stops the issue.
+#[derive(Default)]
+struct Offered {
+    labels: Vec<String>,
+    /// The template says what the issue refers to.
+    refers_to: bool,
 }
 
 /// The draft the flags describe, layered in order: a recovered draft, then a template, then the
@@ -321,7 +328,7 @@ async fn compose(cx: &mut Cx, a: &CreateArgs) -> Result<Composed> {
     // The page fills in a template by itself, its labels with it.
     let offered = match template.clone().filter(|_| !a.web) {
         Some(chosen) => apply_template(&mut draft, chosen),
-        None => Vec::new(),
+        None => Offered::default(),
     };
 
     if let Some(body) = (BodySource {
@@ -362,21 +369,25 @@ fn recovered(cx: &Cx, a: &CreateArgs, path: &std::path::Path) -> Result<Draft> {
     })
 }
 
-/// Fill what the draft lacks from `template`, and add its labels to the draft's. Returns those
-/// that were not there yet.
-fn apply_template(draft: &mut Draft, template: forgejo_model::IssueTemplate) -> Vec<String> {
+/// Fill what the draft lacks from `template`, and add its labels to the draft's. Returns what was
+/// not there yet.
+fn apply_template(draft: &mut Draft, template: forgejo_model::IssueTemplate) -> Offered {
     if draft.title.is_empty() {
         draft.title = template.title;
     }
     if draft.body.is_empty() {
         draft.body = template.content;
     }
-    let mut offered = Vec::new();
+    let mut offered = Offered::default();
     for label in template.labels {
         if !draft.labels.iter().any(|l| crate::cmd::support::resolve::same_name_ci(l, &label)) {
             draft.labels.push(label.clone());
-            offered.push(label);
+            offered.labels.push(label);
         }
+    }
+    if draft.refers_to.is_none() {
+        draft.refers_to = template.r#ref.parse().ok();
+        offered.refers_to = draft.refers_to.is_some();
     }
     offered
 }
@@ -402,12 +413,12 @@ fn ensure_title(draft: &mut Draft) -> Result<()> {
 /// The request body for `draft` but for its text, its names resolved to ids.
 ///
 /// Named labels and a named milestone are resolved before anything is written, so a typo is a
-/// validation error naming the labels that do exist rather than a half-created issue. A label that
-/// only the template names (`offered`) is left out with a note when there is none, as the page does.
+/// validation error naming the labels that do exist rather than a half-created issue. What only the
+/// template asks for (`offered`) is left out with a note when it cannot be had.
 async fn create_option(
     cx: &Cx,
     draft: &mut Draft,
-    offered: &[String],
+    offered: &Offered,
 ) -> Result<forgejo_model::CreateIssueOption> {
     // All three are read-only lookups that depend on nothing but the command line, so they run
     // at the same time. `join!` with a fixed unwrap order rather than `try_join!`, and that is a
@@ -416,7 +427,7 @@ async fn create_option(
     // `-l nope -m nope` would report a different problem depending on which response the network
     // delivered first.
     let resolve_labels =
-        support::resolve::labels_that_are_there(&cx.api, cx.repo()?, &draft.labels, offered);
+        support::resolve::labels_with_offered(&cx.api, cx.repo()?, &draft.labels, &offered.labels);
     let resolve_milestone = async {
         match &draft.milestone {
             Some(title) => {
@@ -429,28 +440,47 @@ async fn create_option(
     };
     let resolve_assignees = resolve_users(&cx.api, &draft.assignees);
     let resolved = futures::join!(resolve_labels, resolve_milestone, resolve_assignees);
-    let (label_ids, missing) = resolved.0?;
+    let labels = resolved.0?;
     let milestone = resolved.1?;
     let assignees = resolved.2?;
-    if !missing.is_empty() {
+    if !labels.missing.is_empty() {
         support::warn(&format!(
             "note: the template asks for labels that {} does not have, and the issue goes without: \
              {}",
             cx.repo()?,
-            missing.join(", ")
+            labels.missing.join(", ")
         ));
-        draft.labels.retain(|label| !missing.contains(label));
     }
+    for name in &labels.excluded {
+        support::warn(&format!(
+            "note: the issue goes without the template's label {name}: another label of its scope \
+             takes its place"
+        ));
+    }
+    draft.labels.retain(|name| !labels.missing.contains(name) && !labels.excluded.contains(name));
     if let Some(due) = &mut draft.deadline {
         *due = due.on_server(meta::offset_of(&cx.api, cx.repo()?, None).await);
     }
     if let Some(name) = &draft.refers_to {
-        name.check(&cx.api, cx.repo()?).await?;
+        match name.check(&cx.api, cx.repo()?).await {
+            Err(e)
+                if offered.refers_to
+                    && matches!(e.kind(), forgejo_core::error::ErrorKind::Usage(_)) =>
+            {
+                support::warn(&format!(
+                    "note: the template has the issue refer to {}, which is not there, so it goes \
+                     without",
+                    name.as_str()
+                ));
+                draft.refers_to = None;
+            }
+            checked => checked?,
+        }
     }
 
     Ok(forgejo_model::CreateIssueOption {
         assignees: Some(assignees),
-        labels: Some(label_ids.into_iter().map(LabelId::get).collect()),
+        labels: Some(labels.ids.into_iter().map(LabelId::get).collect()),
         milestone: milestone.map(|m| m.get()),
         due_date: draft.deadline.map(DueDay::instant),
         r#ref: draft.refers_to.as_ref().map(|r| r.as_str().to_owned()),

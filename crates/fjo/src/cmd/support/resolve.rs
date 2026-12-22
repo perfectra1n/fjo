@@ -310,27 +310,59 @@ pub async fn label_ids(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<V
 /// [`label_ids`] for what a new issue or pull request is to carry: refuses two labels that
 /// exclude each other, of which Forgejo would keep the last and say nothing.
 pub async fn labels_to_set(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<Vec<LabelId>> {
-    Ok(labels_that_are_there(api, slug, names, &[]).await?.0)
+    Ok(labels_with_offered(api, slug, names, &[]).await?.ids)
 }
 
-/// [`labels_to_set`], where those of `names` that are in `offered` too may be missing: they were
-/// not typed, and come from a template. Returns the ids, and which of `offered` there are none of.
-pub async fn labels_that_are_there(
+/// The labels of a new issue, some of which come from its template.
+#[derive(Debug, Default)]
+pub struct Labels {
+    pub ids: Vec<LabelId>,
+    /// Those offered that there are none of.
+    pub missing: Vec<String>,
+    /// Those offered that another one excludes.
+    pub excluded: Vec<String>,
+}
+
+/// [`labels_to_set`], where those of `names` that are in `offered` too were not typed, and come from
+/// a template. None of these is an error: of several with one name the first is taken, as the page
+/// does, and one that is not there or that excludes another is left out. Of two that exclude each
+/// other a typed one stays, else the last, as with labels set one after the other.
+pub async fn labels_with_offered(
     api: &Api,
     slug: &RepoSlug,
     names: &[String],
     offered: &[String],
-) -> Result<(Vec<LabelId>, Vec<String>)> {
+) -> Result<Labels> {
     if names.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Labels::default());
     }
     let (repo, org, unread) = usable_labels(api, slug, names, Matching::IgnoreCase).await?;
-    let there = |name: &String| repo.iter().chain(&org).any(|l| same_name_ci(&l.name, name));
-    let (missing, names): (Vec<String>, Vec<String>) =
-        names.iter().cloned().partition(|name| offered.contains(name) && !there(name));
-    let named = among(&repo, &org, slug, &names).map_err(|e| or_unread(e, unread))?;
-    refuse_exclusive(&named)?;
-    Ok((named.into_iter().map(|l| l.id).collect(), missing))
+    let (offered, typed): (Vec<String>, Vec<String>) =
+        names.iter().cloned().partition(|name| offered.contains(name));
+    let typed = among(&repo, &org, slug, &typed).map_err(|e| or_unread(e, unread))?;
+    refuse_exclusive(&typed)?;
+    let mut labels = Labels::default();
+    let mut chosen: Vec<&Label> = Vec::new();
+    for name in offered.into_iter().rev() {
+        let Some(label) = repo.iter().chain(&org).find(|l| same_name_ci(&l.name, &name)) else {
+            labels.missing.push(name);
+            continue;
+        };
+        if typed.iter().chain(&chosen).any(|other| excludes(other, label)) {
+            labels.excluded.push(name);
+        } else {
+            chosen.push(label);
+        }
+    }
+    labels.missing.reverse();
+    labels.excluded.reverse();
+    labels.ids = typed.into_iter().chain(chosen.into_iter().rev()).map(|l| l.id).collect();
+    Ok(labels)
+}
+
+/// Whether an issue carries only one of the two.
+fn excludes(a: &Label, b: &Label) -> bool {
+    a.id != b.id && exclusive_scope(a).is_some_and(|scope| exclusive_scope(b) == Some(scope))
 }
 
 /// Refuse `labels`, which one command adds, when two are of one exclusive scope: an issue carries
@@ -338,9 +370,7 @@ pub async fn labels_that_are_there(
 fn refuse_exclusive(labels: &[&Label]) -> Result<()> {
     for (i, label) in labels.iter().enumerate() {
         let Some(scope) = exclusive_scope(label) else { continue };
-        let other = labels[..i]
-            .iter()
-            .find(|other| other.id != label.id && exclusive_scope(other) == Some(scope));
+        let other = labels[..i].iter().find(|other| excludes(other, label));
         if let Some(other) = other {
             return Err(usage(format!(
                 "labels {:?} and {:?} exclude each other: Forgejo keeps one label of {scope:?} on \

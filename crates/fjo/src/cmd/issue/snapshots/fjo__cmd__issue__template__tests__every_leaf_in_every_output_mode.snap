@@ -4,11 +4,12 @@ expression: "t::output_report(&[&[\"issue\", \"template\", \"list\"],\n&[\"issue
 ---
 $ fjo issue template list
 Idea	An idea	text	wish, gone	.forgejo/ISSUE_TEMPLATE/idea.md
+Plan		text	Wish, p/low, p/high	plan.md
 Bug	A bug	form		.forgejo/ISSUE_TEMPLATE/bug.yaml
 -> ok
 
 $ fjo issue template list --json name,labels
-[{"name":"Idea","labels":["wish","gone"]},{"name":"Bug","labels":[]}]
+[{"name":"Idea","labels":["wish","gone"]},{"name":"Plan","labels":["Wish","p/low","p/high"]},{"name":"Bug","labels":[]}]
 -> ok
 
 $ fjo issue template list --json

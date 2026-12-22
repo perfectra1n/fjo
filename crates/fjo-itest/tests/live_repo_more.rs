@@ -357,7 +357,8 @@ body:
           visible: [content]
 "#;
 
-/// The issue made of a form is the one the web page makes of the same answers, to the byte.
+/// The issue made of a form is the one the web page makes of the same answers, to the byte
+/// where they are sent with the same line ends.
 #[test]
 fn a_form_filled_in_makes_the_issue_the_page_makes() {
     let inst = instance_or_skip!();

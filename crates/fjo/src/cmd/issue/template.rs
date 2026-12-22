@@ -200,10 +200,17 @@ pub(super) fn prompt(interact: &Interact, field: &Question<'_>) -> Result<Answer
             Answer::Text(interact::ask_with_help(FIELD, label, given(default).as_deref(), help)?)
         }
         What::Text { default } => {
-            let how = format!("one line, or {EDITOR} for the editor");
-            let help = help.map_or(how.clone(), |help| format!("{help}; {how}"));
             // Of a text with several lines a prompt would show the first.
             let one = given(default).filter(|text| !text.trim_end().contains('\n'));
+            let how = match one.is_none() && !default.trim().is_empty() {
+                true => format!(
+                    "one line, {EDITOR} for the editor, or nothing to keep the {} lines the form \
+                     starts with",
+                    default.trim_end().lines().count()
+                ),
+                false => format!("one line, or {EDITOR} for the editor"),
+            };
+            let help = help.map_or(how.clone(), |help| format!("{help}; {how}"));
             let said = interact::ask_with_help(FIELD, label, one.as_deref(), Some(&help))?;
             Answer::Text(match said.trim() {
                 EDITOR => interact.edit(default, Ext::Markdown, Holds::Body)?,
@@ -238,6 +245,8 @@ mod tests {
         json!([
             {"name": "Idea", "about": "An idea", "title": "idea: ", "labels": ["wish", "gone"],
              "content": "What is it?\n", "file_name": ".forgejo/ISSUE_TEMPLATE/idea.md"},
+            {"name": "Plan", "title": "plan", "labels": ["Wish", "p/low", "p/high"],
+             "content": "x", "ref": "refs/heads/next", "file_name": "plan.md"},
             {"name": "Bug", "about": "A bug", "title": "bug: ", "labels": null, "content": "",
              "file_name": ".forgejo/ISSUE_TEMPLATE/bug.yaml", "body": [
                 {"type": "input", "id": "v", "validations": {"required": true},
@@ -246,13 +255,22 @@ mod tests {
     }
 
     fn server(config: Value, checked: Value) -> Arc<FakeTransport> {
+        server_with(config, checked, 404)
+    }
+
+    /// [`server`], which answers `next` for the branch that the template "Plan" names.
+    fn server_with(config: Value, checked: Value, next: u16) -> Arc<FakeTransport> {
         let on = |fake, method, rest: &str, code, body: Value| {
             t::on(fake, method, &format!("{REPO}{rest}"), Canned::json(code, body.to_string()))
         };
         let fake = on(t::transport(), "GET", "/issue_templates", 200, templates());
         let fake = on(fake, "GET", "/issue_config", 200, config);
+        let fake = on(fake, "GET", "/branches/next", next, json!({"name": "next"}));
         let fake = on(fake, "GET", "/issue_config/validate", 200, checked);
-        let labels = t::one_page(r#"[{"id": 7, "name": "wish"}]"#);
+        let labels = t::one_page(
+            r#"[{"id": 7, "name": "wish"}, {"id": 8, "name": "p/low", "exclusive": true},
+                {"id": 9, "name": "p/high", "exclusive": true}, {"id": 10, "name": "WISH"}]"#,
+        );
         let fake = t::on(fake, "GET", &format!("{REPO}/labels"), labels);
         let none = Canned::json(404, r#"{"message": "no such organization"}"#);
         let fake = t::on(fake, "GET", "/api/v1/orgs/o/labels", none);
@@ -274,7 +292,7 @@ mod tests {
         let argv = ["issue", "template", "list", "-R", "o/r", "--jq", ".[].name"];
         let said = t::run_both(&argv, &server(config, json!({"valid": true})), t::checkout);
         said.result.unwrap();
-        assert_eq!(said.out, "Idea\nBug\n");
+        assert_eq!(said.out, "Idea\nPlan\nBug\n");
         assert!(said.err.contains("no issue without a template"), "{}", said.err);
         assert!(said.err.contains("Chat: Ask here (https://chat.test)"), "{}", said.err);
 
@@ -313,7 +331,7 @@ mod tests {
         let e = view("nope").0.unwrap_err();
         let said = forgejo_core::error::render::render(&e, Default::default());
         assert_eq!(e.exit_code(), 5);
-        assert!(said.contains("it has: Bug, Idea"), "{said}");
+        assert!(said.contains("it has: Bug, Idea, Plan"), "{said}");
     }
 
     /// `fjo issue create -R o/r <argv>`: how it ended, and the issue that was sent.
@@ -341,6 +359,11 @@ mod tests {
         let (said, sent) = create(&["--title", "x", "-b", "<!-- fjo-field v: Version -->\n1"]);
         let e = said.result.unwrap_err();
         assert!(sent.is_none() && e.to_string().contains("with -T"), "{e}");
+        // One that is about such a form is an issue like any other.
+        let about = "It prints:\n```\n<!-- fjo-field v: Version -->\n```";
+        let (said, sent) = create(&["--title", "x", "-b", about]);
+        said.result.unwrap();
+        assert_eq!(sent.expect("an issue")["body"], about);
     }
 
     #[test]
@@ -366,5 +389,27 @@ mod tests {
         assert!(said.err.contains("goes without: gone"), "{}", said.err);
         let (said, sent) = create(&["-T", "idea", "--title", "x", "-l", "gone"]);
         assert_eq!((said.result.unwrap_err().exit_code(), sent), (2, None));
+    }
+
+    /// Bug this prevents: no issue from a template whose labels are two of one name or of one scope,
+    /// or whose branch is gone, about which whoever files the issue can do nothing.
+    #[test]
+    fn what_only_the_template_asks_for_never_stops_the_issue() {
+        let (said, sent) = create(&["-T", "plan"]);
+        said.result.unwrap();
+        let sent = sent.expect("an issue");
+        assert_eq!((&sent["labels"], &sent["ref"]), (&json!([7, 9]), &Value::Null));
+        assert!(said.err.contains("p/low: another label of its scope"), "{}", said.err);
+        assert!(said.err.contains("refs/heads/next, which is not there"), "{}", said.err);
+        // A label that was typed comes before the template's.
+        let (said, sent) = create(&["-T", "plan", "-l", "p/low"]);
+        said.result.unwrap();
+        assert_eq!(sent.expect("an issue")["labels"], json!([8, 7]));
+        assert!(said.err.contains("p/high: another label of its scope"), "{}", said.err);
+
+        let fake = server_with(json!({}), json!({"valid": true}), 200);
+        let argv = ["issue", "create", "-R", "o/r", "-T", "plan"];
+        t::run_both(&argv, &fake, t::checkout).result.unwrap();
+        assert_eq!(t::body(&fake, "POST", &format!("{REPO}/issues"))["ref"], "refs/heads/next");
     }
 }

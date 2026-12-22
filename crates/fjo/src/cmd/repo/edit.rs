@@ -258,7 +258,7 @@ pub async fn run(
             .map_err(|e| settings::halfway(e, &sending))?,
     };
     if head_moves && body.wiki_branch.as_ref() != Some(&repo.default_branch) {
-        support::warn(&settings::how_to_restore_head(&slug, &repo.default_branch));
+        support::warn(&settings::how_to_restore_head(&slug, &repo));
     }
     let ended = applied::check(&slug, body, before.as_ref(), &repo);
     support::print_and_end(ended, || if emit.machine() { emit.json(&repo) } else { Ok(()) })?;

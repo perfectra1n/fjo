@@ -349,11 +349,12 @@ pub fn ask_with_help(
     ensure_allowed(needed)?;
     let prompt = visible(prompt);
     let shown = default.map(visible);
+    let help = help.map(visible);
     let mut q = inquire::Text::new(&prompt);
     if let Some(d) = &shown {
         q = q.with_default(d);
     }
-    if let Some(h) = help {
+    if let Some(h) = &help {
         q = q.with_help_message(h);
     }
     let answer = prompted(needed, q.prompt())?;
@@ -1026,8 +1027,9 @@ pub fn select_from(
     let start = start.min(options.len().saturating_sub(1));
     let options = options.iter().map(|o| visible(o).into_owned()).collect();
     let prompt = visible(prompt);
+    let help = help.map(visible);
     let mut q = inquire::Select::new(&prompt, options).with_starting_cursor(start);
-    if let Some(h) = help {
+    if let Some(h) = &help {
         q = q.with_help_message(h);
     }
     prompted(needed, q.raw_prompt()).map(|chosen| chosen.index)
@@ -1045,8 +1047,9 @@ pub fn select_many(
     ensure_allowed(needed)?;
     let options = options.iter().map(|o| visible(o).into_owned()).collect();
     let prompt = visible(prompt);
+    let help = help.map(visible);
     let mut q = inquire::MultiSelect::new(&prompt, options).with_default(on);
-    if let Some(h) = help {
+    if let Some(h) = &help {
         q = q.with_help_message(h);
     }
     let mut chosen: Vec<usize> =
@@ -1124,12 +1127,13 @@ fn non_empty(needed: Needed<'_>, value: String) -> Result<String> {
 fn hidden(needed: Needed<'_>, prompt: &str, help: Option<&str>) -> Result<String> {
     ensure_allowed(needed)?;
     let prompt = visible(prompt);
+    let help = help.map(visible);
     let mut q = inquire::Password::new(&prompt)
         // The value is being sent to a server, not chosen: a confirmation prompt would ask
         // the user to type a secret they are copy-pasting twice.
         .without_confirmation()
         .with_display_mode(inquire::PasswordDisplayMode::Masked);
-    if let Some(h) = help {
+    if let Some(h) = &help {
         q = q.with_help_message(h);
     }
     prompted(needed, q.prompt())

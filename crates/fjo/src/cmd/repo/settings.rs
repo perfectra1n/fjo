@@ -107,7 +107,7 @@ pub struct Settings {
     pub external_tracker_pattern: Option<String>,
 
     /// Link to the wiki at URL in place of the built-in one, which --enable-wiki brings back
-    #[arg(long, value_name = "URL", conflicts_with = "disable_wiki")]
+    #[arg(long, value_name = "URL", conflicts_with_all = ["enable_wiki", "disable_wiki"])]
     pub external_wiki: Option<String>,
 
     /// Let everyone who is signed in edit the wiki
@@ -123,7 +123,8 @@ pub struct Settings {
     /// Rename the branch the wiki is kept on
     ///
     /// Forgejo then points the HEAD of the repository itself at that branch too, so this
-    /// asks first when that would change what a new clone checks out.
+    /// asks first when that would change what a new clone checks out. A wiki that has a branch of
+    /// that name already shows that one, and nothing is renamed.
     #[arg(long, value_name = "BRANCH", value_parser = crate::args::ref_name)]
     pub wiki_branch: Option<String>,
 
@@ -143,7 +144,8 @@ pub struct Settings {
 }
 
 /// The flags an external tracker has no use for.
-const INTERNAL: [&str; 7] = [
+const INTERNAL: [&str; 8] = [
+    "enable_issues",
     "disable_issues",
     "enable_time_tracking",
     "disable_time_tracking",
@@ -237,10 +239,10 @@ impl Settings {
 }
 
 /// Whether the settings in `body` can only be sent once the repository was read: those here, and
-/// a unit switched on, which is where an external one would be lost.
+/// the tracker or the wiki switched on or off, which is where an external one is lost.
 pub(super) fn needs_the_repository(body: &EditRepoOption) -> bool {
-    body.has_issues == Some(true)
-        || body.has_wiki == Some(true)
+    body.has_issues.is_some()
+        || body.has_wiki.is_some()
         || body.internal_tracker.is_some()
         || body.external_tracker.is_some()
         || body.external_wiki.is_some()
@@ -305,6 +307,16 @@ fn settle_tracker(
 ) -> Result<()> {
     if let Some(asked) = &mut sending.external_tracker {
         let held = now.external_tracker.clone().unwrap_or_default();
+        let moved = asked.external_tracker_url.is_some()
+            && asked.external_tracker_url != held.external_tracker_url;
+        let format = held.external_tracker_format.as_deref().unwrap_or_default();
+        if moved && asked.external_tracker_format.is_none() && !format.is_empty() {
+            return Err(usage(format!(
+                "{slug} links an issue by its number to {}, which --external-tracker does not \
+                 change; also pass --external-tracker-format, with '' for no such links",
+                redact::argument(format)
+            )));
+        }
         keep(&mut asked.external_tracker_url, held.external_tracker_url);
         keep(&mut asked.external_tracker_format, held.external_tracker_format);
         keep(&mut asked.external_tracker_style, held.external_tracker_style);
@@ -352,9 +364,18 @@ fn settle_tracker(
         );
         keep(&mut asked.enable_issue_dependencies, held.enable_issue_dependencies.or(Some(true)));
     }
-    let held = now.external_tracker.as_ref().and_then(|t| t.external_tracker_url.as_deref());
-    if let (Some(true), Some(url)) = (sending.has_issues, held) {
-        replaced("tracker", url);
+    if let (Some(on), Some(held)) = (sending.has_issues, &now.external_tracker) {
+        let parts = [
+            ("format", &held.external_tracker_format),
+            ("style", &held.external_tracker_style),
+            ("pattern", &held.external_tracker_regexp_pattern),
+        ];
+        let rest: Vec<String> = parts
+            .into_iter()
+            .filter_map(|(what, value)| Some((what, value.as_deref().filter(|v| !v.is_empty())?)))
+            .map(|(what, value)| format!("{what} {}", redact::argument(value)))
+            .collect();
+        dropped(on, "tracker", held.external_tracker_url.as_deref().unwrap_or_default(), &rest);
     }
     Ok(())
 }
@@ -365,11 +386,12 @@ fn settle_wiki(slug: &RepoSlug, now: &Repository, sending: &mut EditRepoOption) 
         return Ok(());
     }
     let held = now.external_wiki.as_ref().map(|w| w.external_wiki_url.as_deref().unwrap_or(""));
-    if sending.has_wiki == Some(true) {
-        if let Some(url) = held {
-            replaced("wiki", url);
-        }
-    } else if sending.globally_editable_wiki.is_some() && (held.is_some() || !now.has_wiki) {
+    if let (Some(on), Some(url)) = (sending.has_wiki, held) {
+        dropped(on, "wiki", url, &[]);
+    } else if sending.has_wiki != Some(true)
+        && sending.globally_editable_wiki.is_some()
+        && (held.is_some() || !now.has_wiki)
+    {
         let what = if held.is_some() { "is kept elsewhere" } else { "is switched off" };
         return Err(usage(format!(
             "the wiki of {slug} {what}, so Forgejo would not keep who may edit it; add \
@@ -385,19 +407,26 @@ fn keep<T>(asked: &mut Option<T>, held: Option<T>) {
     }
 }
 
-/// The address is kept nowhere else.
-fn replaced(what: &str, url: &str) {
-    support::warn(&format!(
-        "note: the built-in {what} takes the place of the external one at {}",
-        redact::url(url)
-    ));
+/// Say which external tracker or wiki goes, with the `rest` of what it was set to: Forgejo forgets it
+/// when the unit is switched on, and when it is switched off too, and it is kept nowhere else.
+fn dropped(on: bool, what: &str, url: &str, rest: &[String]) {
+    let url = redact::url(url);
+    let rest = if rest.is_empty() { String::new() } else { format!(" ({})", rest.join(", ")) };
+    support::warn(&match on {
+        true => {
+            format!("note: the built-in {what} takes the place of the external one at {url}{rest}")
+        }
+        false => format!("note: Forgejo forgets the external {what} at {url}{rest}"),
+    });
 }
 
 /// Check a rename of the wiki's branch to `to`, and ask first where it moves the HEAD of the
 /// repository itself, which is what comes back.
 ///
 /// Forgejo points that HEAD at the new name once it has renamed the branch (`NormalizeWikiBranch`):
-/// not for a wiki with no pages, and to no effect when the default branch has that name.
+/// not for a wiki with no pages, and to no effect when the default branch has that name. It does so
+/// in an empty repository too, and a first push of the instance's default branch leaves it there. Not
+/// where the wiki has a branch of the new name, but no route says which ones it has.
 pub(super) async fn rename_wiki_branch(
     api: &Api,
     slug: &RepoSlug,
@@ -412,7 +441,7 @@ pub(super) async fn rename_wiki_branch(
     }
     // Forgejo makes another branch the default before it gets to the wiki's.
     let stays = args.default_branch.as_deref().is_none_or(|default| default == now.default_branch);
-    if now.empty || now.wiki_branch == to || (stays && now.default_branch == to) {
+    if now.wiki_branch == to || (stays && now.default_branch == to) {
         return Ok(false);
     }
     if !has_pages(api, slug, now).await? {
@@ -421,21 +450,24 @@ pub(super) async fn rename_wiki_branch(
     let question = format!(
         "Rename the wiki's branch to {to}? Forgejo then points the HEAD of {slug} itself at {to} \
          too, so a new clone checks out that branch, or nothing where there is none, until the \
-         default branch is changed."
+         default branch is changed. (A wiki that has a branch {to} already shows that one instead, \
+         and nothing else changes.)"
     );
     support::confirm(args.settings.yes, support::Action::Question(&question))?;
     Ok(true)
 }
 
 /// How to undo what [`rename_wiki_branch`] asks about. The default branch sent as it is changes
-/// nothing.
-pub(super) fn how_to_restore_head(slug: &RepoSlug, default_branch: &str) -> String {
+/// nothing, and neither does any sent for an empty repository.
+pub(super) fn how_to_restore_head(slug: &RepoSlug, now: &Repository) -> String {
+    let default_branch = now.default_branch.as_str();
+    let first = if now.empty { "once something is pushed to it, " } else { "" };
     let back = support::command("repo edit")
         .operand(&slug.to_string())
         .flag_value("--default-branch", default_branch);
     format!(
-        "note: the HEAD of {slug} is no longer {default_branch}. To put it back, make another \
-         branch the default, and then run `{back}`"
+        "note: the HEAD of {slug} may no longer be {default_branch}. If a new clone does not check \
+         that out, {first}make another branch the default, and then run `{back}`"
     )
 }
 
@@ -642,19 +674,69 @@ mod tests {
         }
     }
 
-    /// Bug this prevents: the address of an external tracker gone for good without a word.
+    /// Bug this prevents: the address of an external tracker gone for good without a word. Forgejo
+    /// forgets it when the tracker is switched off too.
     #[test]
-    fn a_unit_switched_on_says_which_external_one_it_replaces() {
-        let before = json!({
-            "external_tracker": {"external_tracker_url": "https://me:s3cret@bugs.test/x"},
-            "external_wiki": {"external_wiki_url": "https://wiki.test"},
-        });
-        let (said, sent) = edit(&["--enable-issues", "--enable-wiki"], before, json!({}));
-        said.result.unwrap();
-        assert_eq!(sent, Some(json!({"has_issues": true, "has_wiki": true})));
-        assert!(said.err.contains("bugs.test/x"), "{}", said.err);
-        assert!(said.err.contains("the external one at https://wiki.test"), "{}", said.err);
-        assert!(!said.err.contains("s3cret"), "{}", said.err);
+    fn a_unit_switched_on_or_off_says_which_external_one_goes() {
+        for (argv, on) in [
+            (["--enable-issues", "--enable-wiki"], true),
+            (["--disable-issues", "--disable-wiki"], false),
+        ] {
+            let before = json!({
+                "external_tracker": {
+                    "external_tracker_url": "https://me:s3cret@bugs.test/x",
+                    "external_tracker_format": "https://me:s3cret@bugs.test/x/{index}",
+                    "external_tracker_style": "regexp",
+                    "external_tracker_regexp_pattern": "BUG-([0-9]+)",
+                },
+                "external_wiki": {"external_wiki_url": "https://wiki.test"},
+            });
+            let after = json!({"has_issues": on, "has_wiki": on});
+            let (said, sent) = edit(&argv, before, after.clone());
+            said.result.unwrap();
+            assert_eq!(sent, Some(after));
+            for part in [
+                "bugs.test/x (format https://",
+                "bugs.test/x/{index}, style regexp, pattern BUG-([0-9]+))",
+                "https://wiki.test\n",
+            ] {
+                assert!(said.err.contains(part), "{part}: {}", said.err);
+            }
+            assert!(!said.err.contains("s3cret"), "{}", said.err);
+        }
+    }
+
+    /// Bug this prevents: a new tracker whose issues are still linked to the old one.
+    #[test]
+    fn a_tracker_that_moves_does_not_keep_the_old_links() {
+        let held = || {
+            json!({"external_tracker": {
+                "external_tracker_url": "https://old.test", "external_tracker_style": "numeric",
+                "external_tracker_format": "https://old.test/{index}",
+            }})
+        };
+        let said = refused(&["--external-tracker", "https://new.test"], held());
+        assert!(said.contains("to https://old.test/{index}"), "{said}");
+        assert!(said.contains("--external-tracker-format"), "{said}");
+        let format = "--external-tracker-format=https://new.test/{index}";
+        for argv in [
+            &["--external-tracker=https://new.test", format][..],
+            &["--external-tracker=https://new.test", "--external-tracker-format="],
+            &["--external-tracker=https://old.test"],
+        ] {
+            assert!(edit(argv, held(), held()).1.is_some(), "{argv:?}");
+        }
+        // The built-in one and another at once is not a thing to ask for.
+        for argv in [
+            ["--external-tracker=https://x.test", "--enable-issues"],
+            ["--external-wiki=https://x.test", "--enable-wiki"],
+        ] {
+            let argv = [&["repo", "edit", "o/r"][..], &argv].concat();
+            let parsed =
+                <crate::cli::Cli as clap::Parser>::try_parse_from([&["fjo"], &argv[..]].concat());
+            let Err(e) = parsed else { panic!("{argv:?} is taken") };
+            assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict, "{argv:?}: {e}");
+        }
     }
 
     /// Bug this prevents: a repository whose clones check out nothing, because Forgejo points its
@@ -677,15 +759,17 @@ mod tests {
         let said = refused(&both, json!({"has_wiki_contents": true, "wiki_branch": "pages"}));
         assert!(said.contains("HEAD of o/r"), "{said}");
 
-        // Nothing moves for an empty repository, nor where the default branch has that name.
-        for before in [
-            json!({"has_wiki_contents": true, "empty": true}),
-            json!({"has_wiki_contents": true, "default_branch": "pages"}),
-        ] {
-            let (said, sent) = edit(&argv, before, after());
-            said.result.unwrap();
-            assert_eq!((sent, said.err.as_str()), (Some(json!({"wiki_branch": "pages"})), ""));
-        }
+        // Nor does a first push of the instance's default branch put it right.
+        let empty = || json!({"has_wiki_contents": true, "empty": true});
+        assert!(refused(&argv, empty()).contains("HEAD of o/r"));
+        let (said, _) = edit(&yes, empty(), json!({"wiki_branch": "pages", "empty": true}));
+        assert!(said.err.contains("once something is pushed to it, make another"), "{}", said.err);
+
+        // Nothing moves where the default branch has that name.
+        let before = json!({"has_wiki_contents": true, "default_branch": "pages"});
+        let (said, sent) = edit(&argv, before, after());
+        said.result.unwrap();
+        assert_eq!((sent, said.err.as_str()), (Some(json!({"wiki_branch": "pages"})), ""));
     }
 
     /// Bug this prevents: a password in the address of a tracker printed by --debug.

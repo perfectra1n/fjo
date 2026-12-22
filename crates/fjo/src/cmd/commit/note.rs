@@ -66,7 +66,11 @@ clone: git fetch origin refs/notes/commits:refs/notes/commits
   fjo commit note set f36d1a7 -e")]
 #[command(
     mut_arg("body", |a| {
-        a.help("Text of the note").visible_short_alias('m').visible_alias("message")
+        // `- item` is a text, and git's own -m takes it.
+        a.help("Text of the note")
+            .visible_short_alias('m')
+            .visible_alias("message")
+            .allow_hyphen_values(true)
     }),
     mut_arg("body_file", |a| a.help("Read the note from a file; `-` reads stdin")),
     mut_arg("editor", |a| a.help("Open the editor on the note as it is"))
