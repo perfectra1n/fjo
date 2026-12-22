@@ -3,15 +3,15 @@
 //! `pr diff --name-only` gives the names; this gives the names *with* their status and their line
 //! counts, which is the table you want when deciding whether a change is a one-line fix or a
 //! rewrite. Filenames are sanitised the same way a diff's contents are — see
-//! [`crate::cmd::pr::diff`] for why that is a security property and not a formatting one.
+//! [`crate::cmd::diff_view`] for why that is a security property and not a formatting one.
 
 use clap::Args as ClapArgs;
 use forgejo_core::Result;
 use forgejo_model::ChangedFile;
 
 use super::common;
-use super::diff::Look;
 use crate::args::PrSelector;
+use crate::cmd::diff_view::Look;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;

@@ -154,7 +154,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut cmd = Command::new(fjo_itest::fjo_bin());
+    let mut cmd = fjo_testenv::command(fjo_itest::fjo_bin());
     cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     for (k, v) in inst.child_env() {
         cmd.env(k, v);

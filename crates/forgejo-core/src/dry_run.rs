@@ -1205,7 +1205,7 @@ mod tests {
     fn a_dry_run_fetch_changes_no_ref_in_a_real_repository() {
         use crate::context::git::GitCli;
         let run = |dir: &std::path::Path, args: &[&str]| {
-            let out = std::process::Command::new("git")
+            let out = fjo_testenv::git()
                 .current_dir(dir)
                 .args([
                     "-c",
@@ -1367,5 +1367,13 @@ mod tests {
             "git -C /work/r push 'https://<redacted>@h/o/r.git' HEAD:refs/for/main/topic"
         );
         assert!(withheld(&git.config_set_local("fjo.repo", "o/r").unwrap_err()));
+    }
+
+    /// The tests here run a real git, and are often run by one, which then names its repository.
+    #[test]
+    fn the_callers_repository_is_left_alone() {
+        fjo_testenv::assert_tests_leave_the_callers_repository_alone(&[
+            "a_dry_run_fetch_changes_no_ref",
+        ]);
     }
 }
