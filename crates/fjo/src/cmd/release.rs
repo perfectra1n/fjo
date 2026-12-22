@@ -905,7 +905,8 @@ mod tests {
                     "/api/v1/repos/perf3ct/fjo/releases/tags/v9",
                     Canned::json(404, r#"{"message":"Not Found"}"#),
                 )
-                .on(method!("GET"), "/api/v1/repos/perf3ct/fjo", Canned::json(200, "{}")),
+                .on(method!("GET"), "/api/v1/repos/perf3ct/fjo", Canned::json(200, "{}"))
+                .on(method!("GET"), "/api/v1/repos/perf3ct/fjo/releases", Canned::json(200, "[]")),
         );
         let buf = Buffer::default();
         let globals = GlobalOpts::default();

@@ -51,7 +51,7 @@
 
 use forgejo_client::Api;
 use forgejo_core::config::HostKey;
-use forgejo_core::error::{Error, ErrorKind, Resource, Result};
+use forgejo_core::error::{Error, ErrorKind, NotFound, Resource, Result};
 use forgejo_core::http::Request;
 use forgejo_core::types::ids::{
     AttachmentId, CommentId, IssueIndex, LabelId, MilestoneId, ReleaseId,
@@ -425,19 +425,18 @@ pub async fn patch_label(
 ///
 /// Forgejo looks a tag up by its lower case and answers with whichever release that finds first
 /// (`GetRelease` in `models/repo/release.go`), though a repository can have both `v1` and `V1`.
-/// So an answer for another tag is not one: the release is then looked for in the list, and one
-/// that is not there is refused, naming what Forgejo found instead.
+/// So an answer for another tag is not one, and neither is a 404, which it also gives when what it
+/// finds first is a tag without a release: the release is then looked for in the list, and one that
+/// is not there is refused, naming what Forgejo found instead.
 pub async fn release_by_tag(cx: &Cx, tag: &str) -> Result<Release> {
     let (owner, name) = (cx.owner()?, cx.name()?);
-    let found = cx
-        .api
-        .repo()
-        .get_release_by_tag(owner, name, tag)
-        .await
-        .map_err(|e| e.retarget_not_found(Resource::Release, tag, cx.repo().ok()))?;
-    if found.tag_name == tag {
-        return Ok(found);
-    }
+    let found = match cx.api.repo().get_release_by_tag(owner, name, tag).await {
+        Ok(found) if found.tag_name == tag => return Ok(found),
+        Err(e) if e.not_found() != Some(NotFound::Object) => {
+            return Err(e.retarget_not_found(Resource::Release, tag, cx.repo().ok()));
+        }
+        other => other,
+    };
     let query = forgejo_client::query::RepoListReleasesQuery::default();
     let mut all = std::pin::pin!(cx.api.repo().list_releases(owner, name, &query));
     while let Some(release) = all.try_next().await? {
@@ -445,6 +444,7 @@ pub async fn release_by_tag(cx: &Cx, tag: &str) -> Result<Release> {
             return Ok(release);
         }
     }
+    let found = found.map_err(|e| e.retarget_not_found(Resource::Release, tag, cx.repo().ok()))?;
     let none = Error::new(ErrorKind::ResourceNotFound {
         kind: Resource::Release,
         id: forgejo_core::http::redact::name(tag).into_owned(),

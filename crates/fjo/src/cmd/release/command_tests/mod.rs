@@ -141,6 +141,28 @@ fn a_release_is_found_by_its_exact_tag_alone() {
     assert_eq!(printed, "Deleted release V1\n");
 }
 
+/// Bug this prevents: a release `V1` not found, because Forgejo comes to the tag `v1` first, whose
+/// release was deleted, and answers 404 for a tag without one.
+#[test]
+fn a_release_behind_a_tag_of_another_case_is_found() {
+    let missing = || {
+        let gone = Canned::json(404, r#"{"message":"not found"}"#);
+        let fake = t::on(t::transport(), "GET", &format!("{TAGS}/V1"), gone);
+        crate::runtime::testing::probe_404();
+        t::on(fake, "GET", "/api/v1/repos/o/r", Canned::json(200, "{}"))
+    };
+    let releases = "/api/v1/repos/o/r/releases";
+    let upper = r#"[{"id":9,"tag_name":"V1"}]"#;
+    let fake = t::on(missing(), "GET", releases, t::one_page(upper));
+    let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/releases/9", t::empty());
+    let (result, printed, _) = run(&["delete", "V1", "--yes"], fake);
+    result.expect("the exact one, by its id");
+    assert_eq!(printed, "Deleted release V1\n");
+
+    let fake = t::on(missing(), "GET", releases, t::one_page(&format!("[{V2}]")));
+    refused(&["view", "V1"], fake, 5, "there is no release V1");
+}
+
 /// Bug this prevents: the deletion of the git tag of `v1` taking `V1`'s, and `create V1` making
 /// the release for the tag `v1`.
 #[test]
