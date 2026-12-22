@@ -635,16 +635,9 @@ async fn apply_edit(cx: &mut Cx, rt: &mut Runtime, a: &EditArgs) -> Result<(Issu
     let mut rest =
         Rest::after(Steps::default(), cx.command("issue edit").operand(&number.to_string()));
     labels.write(cx.at()?, number, &mut rest).await?;
-    let edit = Edit { args: a, patch: &patch };
+    let edit = Edit { args: a, patch: &patch, labels: &labels };
     let mut issue = edit.send(cx, number, &mut rest).await?;
-    if let Some(issue) = &mut issue {
-        if !patch.is_empty() {
-            support::interact::delivered();
-            edit.came_of(cx, before.as_ref(), issue, &mut rest)?;
-        }
-        let now = std::mem::take(&mut issue.labels);
-        issue.labels = labels.settle(cx.at()?, number, now, &mut rest).await?;
-    }
+    edit.settle(cx, before.as_ref(), issue.as_mut(), &mut rest).await?;
     links.write(cx.at()?, number, Written::Before, &mut rest).await?;
     if let Some((board, id)) = &on_board {
         board.write(rt, cx.repo()?, (number, *id), &mut rest).await?;
@@ -693,10 +686,11 @@ async fn looked_up(
     Ok(patch)
 }
 
-/// The part of an edit that one request makes.
+/// The part of an edit that one request makes, and the labels that were changed before it.
 struct Edit<'a> {
     args: &'a EditArgs,
     patch: &'a IssuePatch,
+    labels: &'a LabelEdit,
 }
 
 impl Edit<'_> {
@@ -705,7 +699,8 @@ impl Edit<'_> {
     async fn send(&self, cx: &Cx, number: IssueIndex, rest: &mut Rest) -> Result<Option<Issue>> {
         let patch = self.patch;
         let written = if patch.is_empty() {
-            shared::get_issue(cx, number).await.map_err(|e| (format!("read #{number} back"), e))
+            let read = shared::get_issue(cx, number).await;
+            read.map_err(|e| (self.labels.read_back(number, rest), e))
         } else {
             let sent = shared::patch_issue(cx, number, patch).await;
             sent.map_err(|e| (format!("make the other changes to #{number}"), e))
@@ -725,9 +720,34 @@ impl Edit<'_> {
         }
     }
 
+    /// Record what became of it and of the labels, going by `issue`, what [`Edit::send`] answered.
+    async fn settle(
+        &self,
+        cx: &Cx,
+        before: Option<&Got>,
+        issue: Option<&mut Issue>,
+        rest: &mut Rest,
+    ) -> Result<()> {
+        let (number, sent) = (self.args.target.number, !self.patch.is_empty());
+        let Some(issue) = issue else {
+            // Without a patch it was the reading that failed.
+            return match sent {
+                true => self.labels.settle_unanswered(cx.at()?, number, rest).await,
+                false => Ok(()),
+            };
+        };
+        if sent {
+            support::interact::delivered();
+            self.came_of(cx, before, issue, rest)?;
+        }
+        let now = std::mem::take(&mut issue.labels);
+        issue.labels = self.labels.settle(cx.at()?, number, now, rest).await?;
+        Ok(())
+    }
+
     /// `cmd`, an `edit`, with the flags that ask for it.
     fn flags(&self, mut cmd: Command) -> Command {
-        let Self { args: a, patch } = *self;
+        let Self { args: a, patch, .. } = *self;
         if let Some(title) = &patch.title {
             cmd = cmd.flag_value("--title", title);
         }

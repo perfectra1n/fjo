@@ -216,20 +216,25 @@ mod tests {
     /// A status for [`serving`]: the request arrives and its answer does not.
     const LOST: u16 = 0;
 
+    /// A server with `routes`. One given twice answers the first request with the first reply and
+    /// those after it with the second.
     fn serving(routes: Routes) -> Arc<FakeTransport> {
-        let fake = routes.iter().fold(testing::transport(), |fake, (route, status, body)| {
-            let (method, path) = route.split_once(' ').expect("METHOD path");
-            let path = match path.strip_prefix('~') {
-                Some(web) => format!("/o/r{web}"),
-                None => format!("/api/v1/{path}"),
-            };
+        let reply = |(_, status, body): &(&str, u16, &'static str)| {
             let reply = match (status, body.starts_with('<')) {
                 (&LOST, _) => Canned::lost(),
                 (_, true) => Canned::html(*status, *body),
                 (_, false) => Canned::json(*status, *body),
             };
-            let reply = reply.with_header("link", "<https://forge.test/x?page=1>; rel=\"first\"");
-            testing::on(fake, method, &path, reply)
+            reply.with_header("link", "<https://forge.test/x?page=1>; rel=\"first\"")
+        };
+        let fake = routes.iter().fold(testing::transport(), |fake, (route, ..)| {
+            let (method, path) = route.split_once(' ').expect("METHOD path");
+            let path = match path.strip_prefix('~') {
+                Some(web) => format!("/o/r{web}"),
+                None => format!("/api/v1/{path}"),
+            };
+            let replies = routes.iter().filter(|(other, ..)| other == route).map(reply).collect();
+            fake.on_sequence(method.parse().expect("a method"), &path, replies)
         });
         Arc::new(fake)
     }
@@ -253,6 +258,9 @@ mod tests {
 
     const NO: &str = r#"{"message":"not allowed"}"#;
     const ISSUE: &str = r#"{"id":50,"number":5,"title":"T","state":"open","labels":[{"id":1,"name":"bug"},{"id":2,"name":"to do"}]}"#;
+    /// [`ISSUE`] once its label `bug` was taken off.
+    const NO_BUG: &str =
+        r#"{"id":50,"number":5,"title":"T","state":"open","labels":[{"id":2,"name":"to do"}]}"#;
     const LABELS: &str = r#"[{"id":1,"name":"bug","color":"ff0000"},{"id":2,"name":"to do","color":"00ff00"},{"id":3,"name":"new","color":"00ff00"}]"#;
     const PR: &str = r#"{"id":50,"number":5,"title":"T","state":"open","html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"fix/a","sha":"abc","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"}}},"base":{"ref":"main","sha":"def","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"}}}}"#;
     const RELEASE: &str = r#"{"id":7,"tag_name":"v1","html_url":"https://forge.test/o/r/releases/tag/v1","assets":[{"id":1,"name":"Cargo.toml"}]}"#;
@@ -301,6 +309,7 @@ mod tests {
                 ],
                 &[
                     ("GET repos/o/r/issues/5", 200, ISSUE),
+                    ("GET repos/o/r/issues/5", 200, NO_BUG),
                     ("GET repos/o/r/labels", 200, LABELS),
                     ("GET orgs/o/labels", 404, NO),
                     ("POST repos/o/r/issues/5/labels", 200, "[]"),
@@ -325,6 +334,7 @@ mod tests {
                 ],
                 &[
                     ("GET repos/o/r/issues/5", 200, ISSUE),
+                    ("GET repos/o/r/issues/5", 200, NO_BUG),
                     ("GET repos/o/r/labels", 200, LABELS),
                     ("GET orgs/o/labels", 404, NO),
                     ("DELETE repos/o/r/issues/5/labels/bug", 204, ""),

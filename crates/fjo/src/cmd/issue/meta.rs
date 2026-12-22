@@ -851,6 +851,7 @@ mod tests {
 
     const ISSUES: &str = "/api/v1/repos/o/r/issues";
     const PULL: &str = "/api/v1/repos/o/r/pulls/6";
+    const LABELS: &str = "/api/v1/repos/o/r/labels";
 
     fn at(n: &str) -> String {
         format!("{ISSUES}/{n}")
@@ -890,9 +891,7 @@ mod tests {
         let fake = t::on(fake, "GET", PULL, Canned::json(200, pull));
         let fake = t::on_fn(fake, "PATCH", PULL, patched(serde_json::from_str(pull).unwrap()));
         let fake = t::on(fake, "PATCH", &at("6"), Canned::json(201, r#"{"id":61,"number":6}"#));
-        t::on_fn(fake, "GET", "/api/v1/repos/o/r/labels", |c| {
-            t::paged(c, r#"[{"id":2,"name":"bug"}]"#)
-        })
+        t::on_fn(fake, "GET", LABELS, |c| t::paged(c, r#"[{"id":2,"name":"bug"}]"#))
     }
 
     /// `was` with the texts and the due date a `PATCH` sends: what Forgejo leaves out for some is
@@ -1309,6 +1308,59 @@ mod tests {
                 assert_eq!(e.exit_code(), failed[0].1.exit);
                 let asked = argv[5..].join(" ");
                 assert!(retry.to_string().ends_with(&asked), "{retry}");
+            }
+        }
+    }
+
+    /// Bug this prevents: a label reported as removed, and still there, when the other request of
+    /// the edit was not answered: only the issue says so, and it was not read.
+    #[test]
+    fn a_removal_is_confirmed_without_the_answer_to_the_patch() {
+        let labels = |on: bool| {
+            let on: &[_] = if on { &[json!({"id": 3, "name": "old"})] } else { &[] };
+            json!({"id": 60, "number": 6, "title": "T", "state": "open", "labels": on}).to_string()
+        };
+        for (command, number) in [("pr", "6"), ("issue", "5")] {
+            let own = if command == "pr" { PULL.to_owned() } else { at("5") };
+            // What the reading after the failed request says, and the step that fails for it.
+            let cases = [
+                (Canned::json(200, labels(false)), None),
+                (Canned::json(200, labels(true)), Some("remove label old".to_owned())),
+                (
+                    Canned::json(500, r#"{"message":"no"}"#),
+                    Some(format!("confirm that #{number} no longer has label old")),
+                ),
+            ];
+            for (after, step) in cases {
+                let get = || "GET".parse().unwrap();
+                let first = Canned::json(200, labels(true));
+                let fake = if command == "pr" {
+                    let fake = t::on(t::transport(), "GET", PULL, first);
+                    t::on(fake, "GET", &at("6"), after)
+                } else {
+                    t::transport().on_sequence(get(), &own, vec![first, after])
+                };
+                let fake = t::on(fake, "PATCH", &own, Canned::json(500, r#"{"message":"no"}"#));
+                let gone = format!("{}/labels/old", at(number));
+                let fake = t::on(fake, "DELETE", &gone, t::empty());
+                // Another label is called by its number, so it cannot be taken off by that.
+                let named = r#"[{"id":3,"name":"old"},{"id":9,"name":"3"}]"#;
+                let fake = t::on_fn(fake, "GET", LABELS, move |c| t::paged(c, named));
+                let fake = Arc::new(with(fake, true));
+                let argv = [command, "edit", number, "--remove-label", "old", "--title", "N"];
+                let argv: Vec<&str> = argv.into_iter().chain(["-R", "o/r"]).collect();
+                let e = t::run_said(&argv, fake, t::checkout).0.expect_err("no answer");
+                let failed: Vec<&str> = match (e.kind(), &step) {
+                    (ErrorKind::PartlyDone { failed, .. }, _)
+                    | (ErrorKind::TargetsFailed { failed, .. }, Some(_)) => {
+                        failed.iter().map(|(step, _)| step.as_str()).collect()
+                    }
+                    _ => panic!("{e:?}"),
+                };
+                let patch = format!("make the other changes to #{number}");
+                let wanted: Vec<&str> =
+                    [Some(patch.as_str()), step.as_deref()].into_iter().flatten().collect();
+                assert_eq!(failed, wanted, "{e:?}");
             }
         }
     }

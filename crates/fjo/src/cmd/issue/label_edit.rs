@@ -5,6 +5,7 @@
 //! exclusive scope (`prio/low` and `prio/high`) Forgejo keeps the last of a set, but the new one
 //! of an addition.
 
+use forgejo_core::error::render::Carried;
 use forgejo_core::error::{Error, Result};
 use forgejo_core::http::{Request, encode};
 use forgejo_core::types::ids::{IssueIndex, LabelId};
@@ -76,6 +77,38 @@ impl LabelEdit {
         Ok(())
     }
 
+    /// [`LabelEdit::settle`] for an edit whose other request was not answered, so that nothing
+    /// says which labels `this` has: it is read once, when a label was taken off.
+    pub async fn settle_unanswered(
+        &self,
+        at: At<'_>,
+        this: IssueIndex,
+        rest: &mut Rest,
+    ) -> Result<()> {
+        if self.taken_off(rest).is_empty() {
+            return Ok(());
+        }
+        match read(at, this).await {
+            Ok(now) => self.settle(at, this, now, rest).await.map(|_| ()),
+            Err(e) => rest.failed_apart(&self.read_back(this, rest), e, Some(view(at, this))),
+        }
+    }
+
+    /// The labels that a request was sent for to take them off, and that was answered.
+    fn taken_off(&self, rest: &Rest) -> Vec<&str> {
+        let done = self.removing.iter().filter(|l| rest.did(&removed(l)));
+        done.map(|l| l.name.as_str()).collect()
+    }
+
+    /// The step that reads `this` after the edit, as one that failed is named: what was taken off
+    /// may still be on, which only the issue shows.
+    pub fn read_back(&self, this: IssueIndex, rest: &Rest) -> String {
+        match self.taken_off(rest).as_slice() {
+            [] => format!("read #{this} back"),
+            off => format!("confirm that #{this} no longer has label {}", off.join(", ")),
+        }
+    }
+
     /// Take off by id what is still among `now`, the labels of `this` after [`LabelEdit::write`]:
     /// the name went to another label called that, which the issue does not carry. Answers the
     /// labels as they then are. One that no request takes off is a failed step.
@@ -110,13 +143,10 @@ impl LabelEdit {
         if !again {
             return Ok(now);
         }
-        let (owner, name) = (&at.slug.owner, &at.slug.name);
-        let now = match at.api.issue().get_issue(owner, name, this.get()).await {
-            Ok(issue) => issue.labels,
+        let now = match read(at, this).await {
+            Ok(now) => now,
             Err(e) => {
-                let view = support::command("issue view").operand(&this.to_string());
-                let view = view.with_repo(at.slug).into();
-                rest.failed_apart(&format!("read #{this} back"), e, Some(view))?;
+                rest.failed_apart(&self.read_back(this, rest), e, Some(view(at, this)))?;
                 return Ok(now);
             }
         };
@@ -126,6 +156,17 @@ impl LabelEdit {
         }
         Ok(now)
     }
+}
+
+/// The labels of `this` as they are.
+async fn read(at: At<'_>, this: IssueIndex) -> Result<Vec<Label>> {
+    let (owner, name) = (&at.slug.owner, &at.slug.name);
+    Ok(at.api.issue().get_issue(owner, name, this.get()).await?.labels)
+}
+
+/// The command that shows `this`.
+fn view(at: At<'_>, this: IssueIndex) -> Carried {
+    support::command("issue view").operand(&this.to_string()).with_repo(at.slug).into()
 }
 
 /// `label` coming off, as the steps of an edit name it.

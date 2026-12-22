@@ -658,12 +658,14 @@ async fn edit(
             Err(e) => {
                 let view = support::Reach::of(globals).in_repo("pr view", slug);
                 let view = view.operand(&number.to_string()).into();
-                rest.failed_apart(&format!("read #{number} back"), e, Some(view))?;
+                rest.failed_apart(&labels.read_back(number, &rest), e, Some(view))?;
             }
         }
     }
     if answered {
         updated.labels = labels.settle(at, number, updated.labels, &mut rest).await?;
+    } else if !body.is_empty() {
+        labels.settle_unanswered(at, number, &mut rest).await?;
     }
     if clears {
         let path = format!(
