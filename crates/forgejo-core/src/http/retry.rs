@@ -441,6 +441,8 @@ mod tests {
         let kind =
             ErrorKind::Timeout { host: "h".into(), after: Duration::ZERO, phase: Phase::Body };
         assert_eq!(p.on_transport(&Method::GET, &kind, 1, true, MID), Decision::Fail);
+        let kind = ErrorKind::BodyCut { host: "h".into(), cause: "eof".into() };
+        assert_eq!(p.on_transport(&Method::GET, &kind, 1, true, MID), Decision::Fail);
     }
 
     /// Bug this prevents: a certificate the client does not trust being retried with backoff,

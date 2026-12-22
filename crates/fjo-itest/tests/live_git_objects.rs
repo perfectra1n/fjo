@@ -693,6 +693,57 @@ fn tags_are_created_listed_viewed_and_deleted() {
     assert_page(inst, &repo, here, &["tag", "view", "v4", "-w"]);
 }
 
+/// Forgejo looks the tag to delete up by its lower case: with `v1` and `V1` there, `DELETE
+/// /tags/V1` deleted `v1`.
+#[test]
+fn a_tag_that_differs_only_in_case_is_not_deleted_for_another() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["tag delete", "tag create", "release delete"]);
+    let repo = TestRepo::create_initialized(inst, "tag-twin");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let clone = dir.path().join("clone");
+    repo.clone_to(&clone);
+    let g = |args: &[&str]| fjo_r(inst, &repo, &clone, args);
+    let push = |args: &[&str]| git(&clone, &[&["push", "--quiet", "origin"], args].concat());
+    let tags = || {
+        let refs = git(&clone, &["ls-remote", "--tags", "origin"]);
+        let names = refs.lines().filter_map(|l| l.split_once("refs/tags/"));
+        names.map(|(_, name)| name.to_owned()).collect::<Vec<_>>()
+    };
+    for tag in ["v1", "V1", "w1"] {
+        git(&clone, &["tag", tag]);
+        push(&[&format!("refs/tags/{tag}")]);
+    }
+
+    let by_git = |tag: &str| format!("git push origin --delete refs/tags/{tag}");
+    for (tag, twin) in [("v1", "V1"), ("V1", "v1")] {
+        g(&["tag", "delete", tag, "--yes"])
+            .assert_code(2, "another differs only in case")
+            .assert_says(&format!("also has a git tag {twin}"))
+            .assert_says(&by_git(tag));
+    }
+    assert_eq!(tags(), ["V1", "v1", "w1"], "neither was deleted");
+    push(&["--delete", "refs/tags/v1"]);
+    assert_eq!(tags(), ["V1", "w1"], "the one it was asked for");
+
+    // The release of another tag, which the deletion with git makes a draft.
+    g(&["release", "create", "other", "--draft"]).assert_ok("a draft");
+    g(&["release", "edit", "other", "--tag", "W1", "--draft=false"]).assert_ok("publish it");
+    let view = |field: &str| g(&["release", "view", "W1", "--json", field]).json()[field].clone();
+    assert_eq!((view("tag_name"), view("draft")), ("W1".into(), false.into()));
+    g(&["tag", "delete", "w1", "--yes"])
+        .assert_code(2, "a release with a tag that differs only in case")
+        .assert_says(&by_git("w1"))
+        .assert_says("fjo release edit W1");
+    push(&["--delete", "refs/tags/w1"]);
+    assert_eq!(tags(), ["V1", "W1"], "the tag of the release stays");
+    // What Forgejo does about a push, it does after git was answered.
+    let drafted = || (view("draft") == true).then_some(());
+    assert!(eventually(Duration::from_secs(60), drafted).is_some(), "the release is a draft");
+    g(&["release", "edit", "W1", "--draft=false"]).assert_ok("as it says");
+    assert_eq!((view("draft"), tags()), (false.into(), vec!["V1".to_owned(), "W1".to_owned()]));
+}
+
 #[test]
 fn tag_protection_resolves_patterns_to_ids() {
     let inst = instance_or_skip!();

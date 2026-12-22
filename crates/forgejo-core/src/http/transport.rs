@@ -773,6 +773,7 @@ pub struct Canned {
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
     lost: bool,
+    cut_off: bool,
 }
 
 impl Canned {
@@ -787,7 +788,14 @@ impl Canned {
             headers: Vec::new(),
             body: Bytes::new(),
             lost: false,
+            cut_off: false,
         }
+    }
+
+    /// The connection closes after the body given, with more of it promised.
+    pub fn cut_off(mut self) -> Self {
+        self.cut_off = true;
+        self
     }
 
     pub fn json(status: u16, body: impl Into<String>) -> Self {
@@ -1015,6 +1023,14 @@ impl Transport for FakeTransport {
                     http::HeaderName::from_bytes(n.as_bytes()).expect("test header name"),
                     http::HeaderValue::from_str(v).expect("test header value"),
                 );
+            }
+            if reply.cut_off {
+                let rest = Err(Error::new(ErrorKind::BodyCut {
+                    host: host_of(&req.url),
+                    cause: "end of file before message length reached".to_owned(),
+                }));
+                let body = futures::stream::iter([Ok(reply.body), rest]).boxed();
+                return Ok(Response::new(reply.status, headers, body));
             }
             Ok(Response::from_bytes(reply.status, headers, reply.body))
         })
@@ -1249,6 +1265,32 @@ mod tests {
         server.join().expect("the server");
         let refused = t.execute(get(&url)).await.expect_err("refused");
         assert!(refused.never_sent(), "{refused:?}");
+    }
+
+    /// Bug this prevents: a download whose connection broke reported as a failed local file
+    /// operation (exit 1), with advice to look for disk space.
+    #[tokio::test]
+    async fn a_body_that_stops_partway_is_a_network_failure() {
+        use std::io::{Read, Write};
+        let t =
+            ReqwestTransport::with_tls("forgejo-core/test", TlsPolicy::Verify).expect("transport");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for (length, body) in
+                [("Content-Length: 100", "half"), ("Transfer-Encoding: chunked", "64\r\nhalf")]
+            {
+                let (mut stream, _) = listener.accept().expect("a connection");
+                let _ = stream.read(&mut [0u8; 512]);
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\n{length}\r\n\r\n{body}");
+            }
+        });
+        for _ in 0..2 {
+            let head = t.execute(get(&format!("http://127.0.0.1:{port}/"))).await.expect("a head");
+            let cut = head.bytes().await.expect_err("a part of a body");
+            assert!(matches!(cut.kind(), ErrorKind::BodyCut { .. }), "{cut:?}");
+            assert_eq!(cut.exit_code(), 6);
+        }
     }
 
     /// Bug this prevents: a connection that never finished opening reported as a timeout waiting

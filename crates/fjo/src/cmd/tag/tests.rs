@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use forgejo_core::error::ErrorKind;
 use forgejo_core::http::FakeTransport;
 use forgejo_core::http::transport::Canned;
 use serde_json::json;
@@ -16,6 +17,14 @@ fn tag(name: &str, message: &str) -> String {
 
 const V_RULE: &str =
     r#"{"id":7,"name_pattern":"v*","whitelist_usernames":["alice"],"whitelist_teams":[]}"#;
+
+const REFS: &str = "/api/v1/repos/o/r/git/refs/tags";
+const RELEASES: &str = "/api/v1/repos/o/r/releases";
+
+fn refs(tags: &[&str]) -> Canned {
+    let refs: Vec<_> = tags.iter().map(|t| json!({"ref": format!("refs/tags/{t}")})).collect();
+    Canned::json(200, serde_json::Value::from(refs).to_string())
+}
 
 fn server() -> FakeTransport {
     server_from(t::transport())
@@ -51,6 +60,8 @@ fn server_from(fake: FakeTransport) -> FakeTransport {
         "/api/v1/repos/o/r/tags/nope",
         Canned::json(404, r#"{"message":"tag does not exist"}"#),
     );
+    let fake = t::on(fake, "GET", REFS, refs(&["v1", "v2"]));
+    let fake = t::on(fake, "GET", RELEASES, t::one_page("[]"));
     let fake = t::on(fake, "POST", "/api/v1/repos/o/r/tags", Canned::json(201, tag("v3", "")));
     let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/tags/v1", t::empty());
     let fake = t::on(
@@ -145,6 +156,113 @@ fn delete_two_with_one_missing_deletes_nothing() {
     // The one failure is a missing tag, so the command exits as one would (5).
     assert_eq!(result.unwrap_err().exit_code(), 5);
     assert!(writes(&fake).is_empty(), "{:?}", writes(&fake));
+}
+
+/// The refusal of `argv`, with its advice, after which nothing was written.
+#[track_caller]
+fn refused(argv: &[&str], fake: FakeTransport, code: i32) -> String {
+    let fake = Arc::new(server_from(fake));
+    let e = t::run_captured(argv, fake.clone(), t::checkout).0.expect_err("a refusal");
+    assert_eq!(e.exit_code(), code, "{argv:?}: {e}");
+    let all = match e.kind() {
+        ErrorKind::TargetsFailed { .. } => {
+            let text =
+                forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        }
+        _ => format!("{e} {}", e.ctx.hint.as_deref().unwrap_or_default()),
+    };
+    t::assert_pasteable(&all);
+    assert!(writes(&fake).iter().all(|w| w.starts_with("POST ")), "{argv:?}: {:?}", writes(&fake));
+    all
+}
+
+/// Bug this prevents: `tag delete V1` deleting `v1` and saying it had deleted `V1`. Forgejo finds
+/// the tag to delete by its lower case, in no order.
+#[test]
+fn delete_refuses_a_tag_that_another_differs_from_only_in_case() {
+    let push = "`git push origin --delete refs/tags/v1` deletes the tag v1 alone";
+    let on = |tags: &[&str], releases: &str| {
+        let fake = t::on(t::transport(), "GET", REFS, refs(tags));
+        t::on(fake, "GET", RELEASES, t::one_page(releases))
+    };
+    let delete = ["tag", "delete", "v1", "--yes"];
+    let said = refused(&delete, on(&["V1", "v1"], "[]"), 2);
+    assert!(said.contains("also has a git tag V1") && said.contains(push), "{said}");
+    assert!(said.contains("V1 stays in git") && !said.contains("draft"), "{said}");
+
+    // git deletes the one tag, and Forgejo then makes a draft of the other's release.
+    let release = r#"[{"id":9,"tag_name":"V1"}]"#;
+    let said = refused(&delete, on(&["V1", "v1"], release), 2);
+    let again = "`fjo release edit V1 --host forge.test -R o/r --draft=false` publishes it again";
+    assert!(said.contains(push) && said.contains(again), "{said}");
+    assert!(!said.contains("stays in git"), "{said}");
+
+    // A draft has no git tag and stays as it is.
+    let draft = r#"[{"id":9,"tag_name":"V1","draft":true}]"#;
+    let said = refused(&delete, on(&["v1"], draft), 2);
+    assert!(said.contains("also has a release V1") && said.ends_with(push), "{said}");
+
+    // The release of the tag itself goes first, or it would become a draft too.
+    let own = r#"[{"id":7,"tag_name":"v1"}]"#;
+    let said = refused(&delete, on(&["v1", "V1"], own), 2);
+    let first = "`fjo release delete v1 --host forge.test -R o/r` deletes the release v1";
+    assert!(said.contains(&format!("{first} and leaves its tag. Then {push}")), "{said}");
+
+    // The last of several stops them all.
+    let several = ["tag", "delete", "v2", "v1", "--yes"];
+    let said = refused(&several, on(&["v1", "v2", "V1"], "[]"), 2);
+    assert!(said.contains("also has a git tag V1") && said.contains(push), "{said}");
+}
+
+/// Where releases are turned off, or not to be read, tags are deleted all the same.
+#[test]
+fn delete_does_not_need_the_releases() {
+    let no = Canned::json(403, r#"{"message":"no"}"#);
+    let fake = Arc::new(server_from(t::on(t::transport(), "GET", RELEASES, no)));
+    let argv = ["tag", "delete", "v1", "--yes"];
+    t::run_captured(&argv, fake.clone(), t::checkout).0.expect("deleted");
+    assert_eq!(writes(&fake), ["DELETE /api/v1/repos/o/r/tags/v1"]);
+
+    let no = Canned::json(400, r#"{"message":"no"}"#);
+    refused(&argv, t::on(t::transport(), "GET", RELEASES, no), 1);
+}
+
+/// Bug this prevents: "there is no tag v1" about the tag that was just shown, once the deletion
+/// of `V1` with git made Forgejo forget both.
+#[test]
+fn a_tag_that_only_git_has_is_left_to_git() {
+    crate::runtime::testing::probe_404();
+    let gone = Canned::json(404, r#"{"message":"not found"}"#);
+    let fake = t::on(t::transport(), "DELETE", "/api/v1/repos/o/r/tags/v1", gone);
+    let fake = t::on(fake, "GET", "/api/v1/repos/o/r", Canned::json(200, "{}"));
+    let fake = Arc::new(server_from(fake));
+    let e = t::run_captured(&["tag", "delete", "v1", "--yes"], fake, t::checkout).0.unwrap_err();
+    let hint = e.ctx.hint.as_deref().unwrap_or_default();
+    assert!(hint.contains("`git push origin --delete refs/tags/v1` deletes it"), "{hint}");
+}
+
+/// Bug this prevents: `create V1` pointing at `tag view V1`, which finds nothing, when it was the
+/// tag `v1` or a draft that stood in the way.
+#[test]
+fn create_names_what_has_the_tag() {
+    let on = |tags: &[&str], releases: &str| {
+        let there = Canned::json(409, r#"{"message":"tag already exists"}"#);
+        let fake = t::on(t::transport(), "POST", "/api/v1/repos/o/r/tags", there);
+        let fake = t::on(fake, "GET", REFS, refs(tags));
+        t::on(fake, "GET", RELEASES, t::one_page(releases))
+    };
+    let draft = r#"[{"id":9,"tag_name":"v1","draft":true}]"#;
+    for (tag, fake, said) in [
+        ("v1", on(&["V1", "v1"], "[]"), "`fjo tag view v1 --host forge.test -R o/r` shows the git"),
+        ("V1", on(&["v1"], "[]"), "has a git tag v1, and Forgejo ignores case"),
+        ("V1", on(&["v1"], "[]"), "`fjo tag view v1 --host forge.test -R o/r` shows it"),
+        ("v1", on(&[], draft), "`fjo release view v1 --host forge.test -R o/r` shows the draft"),
+        ("V1", on(&[], draft), "`fjo release view v1 --host forge.test -R o/r` shows it"),
+    ] {
+        let all = refused(&["tag", "create", tag], fake, 1);
+        assert!(all.contains(said), "{tag}: {all}");
+    }
 }
 
 /// A rule that allows nobody blocks everybody.

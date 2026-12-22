@@ -15,8 +15,8 @@ Options:
       --org <ORG>
           Work on this organization's labels instead of the repository's
 
-      --overwrite
-          Overwrite a label of the same name instead of leaving it alone
+      --update-existing
+          Update a label of the same name instead of leaving it alone
 
   -h, --help
           Print help (see a summary with '-h')

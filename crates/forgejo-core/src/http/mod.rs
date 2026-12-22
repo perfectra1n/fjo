@@ -42,7 +42,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use http::HeaderMap;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -610,7 +610,8 @@ impl Client {
         let (req, url) = self.web_request(Method::GET, url)?;
         let resp = self.web_send(&req, &url).await?;
         let mime = Mime::new(resp.content_type().unwrap_or("application/octet-stream"));
-        Ok((mime, resp.body))
+        // Its path has no `/api/v1` in front, in a failure partway through either.
+        Ok((mime, resp.body.map_err(move |e| on_web(&req, e)).boxed()))
     }
 
     /// GET a URL that is not the instance's, with none of its credentials: a release asset that
@@ -1039,7 +1040,7 @@ impl Client {
             let method = http.method.clone();
 
             match self.inner.transport.execute(http).await {
-                Ok(resp) => {
+                Ok(mut resp) => {
                     let status = resp.status.as_u16();
                     let after = resp.header("retry-after").and_then(retry::retry_after);
                     let decision = self.inner.retry.on_status(
@@ -1064,6 +1065,10 @@ impl Client {
                             if gone && let Some(tell) = &self.inner.on_gone {
                                 tell(&req.path);
                             }
+                            // So that a body cut off partway names its request as well.
+                            let ctx = self.ctx(req, None);
+                            let told = move |e: Error| e.with_ctx(ctx.clone());
+                            resp.body = resp.body.map_err(told).boxed();
                             return Ok(Answer { resp, gone });
                         }
                     }
@@ -2008,6 +2013,33 @@ mod tests {
         let (mime, body) = c.bytes(Request::get("/repos/o/r/archive/main.zip")).await.unwrap();
         assert_eq!(mime.essence(), "application/zip");
         assert_eq!(&collect(body).await.unwrap()[..], b"PK\x03\x04");
+    }
+
+    /// Bug this prevents: a write whose answer was cut off partway reported without its request, so
+    /// that nothing said that the write may have been carried out.
+    #[tokio::test]
+    async fn an_answer_cut_off_partway_names_its_request() {
+        let path = "/api/v1/repos/o/r/issues";
+        let half = || Canned::json(201, r#"{"id""#).cut_off();
+        let c = client(FakeTransport::new().on(Method::POST, path, half()).on(
+            Method::GET,
+            path,
+            half(),
+        ));
+        let write = Request::post("/repos/o/r/issues");
+        for cut in [c.value(write.clone()).await.err(), c.raw(write.clone()).await.err()] {
+            let cut = cut.expect("half an answer");
+            assert!(cut.may_have_arrived(), "{cut:?}");
+        }
+        assert!(c.empty(write).await.unwrap_err().may_have_arrived());
+        let read = c.value(Request::get("/repos/o/r/issues")).await.unwrap_err();
+        assert!(!read.may_have_arrived(), "{read:?}");
+        assert_eq!(read.ctx.path.as_deref(), Some(path));
+
+        let c = client(FakeTransport::new().on(Method::GET, "/attachments/x", half()));
+        let (_, body) = c.web_bytes("https://git.example.org/attachments/x").await.unwrap();
+        let file = collect(body).await.unwrap_err();
+        assert_eq!(file.ctx.path.as_deref(), Some("/attachments/x"));
     }
 
     /// `-i` exists to show what the server said. Classifying here would throw away the body the

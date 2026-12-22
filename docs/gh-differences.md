@@ -29,6 +29,8 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | `--select` on `repo list` | none | pick a row, then act on it | See 8 below |
 | activity feeds | `gh api` | `fjo activity`, `fjo repo activity` | See 8 below |
 | import credentials | none | files, stdin or a prompt only | A value on the command line lands in shell history; see 14 below |
+| updating what exists | `label create --force` | `--update-existing` | `--force` is a global flag; see 15 below |
+| replacing a release asset | deletes, then uploads | uploads, then deletes and renames | A failed upload leaves the old asset; see 16 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
@@ -253,7 +255,34 @@ What to copy besides the git data is asked for (`--issues`, `--wiki`, `--release
 
 Visibility follows `fjo repo create`: `--public` or `--private`, or the prompt, never a default.
 
-## 15. Pull requests: what `fjo` adds to `gh pr`
+## 15. Labels: files, several at once, and no silent duplicates
+
+- **`fjo label export` and `fjo label import FILE`** write and read a label file, one label per line: `#rrggbb name ; description ; exclusive,archived`. The flags are read from the third field on, so a description may be the word `archived`; `#rrggbb name ; ; archived` sets a flag and leaves the description alone. Its first two fields are the plain-text format of Forgejo's own label templates and of `tea labels create --file`, so their files import here, and an export of labels with neither flag is a file they read. The flags field and `#` comments come from Gitea's CLI (`gt label import`); Forgejo and `tea` would read a flags field as part of the description. `gh` has `gh label clone` only. Every row is checked before the first label is written, and an error names the line, as does a name given twice. Names that differ only in case are two labels to Forgejo: `import` makes both, `export` says so on stderr, and `fjo label clone` copies the one whose exact name the target has, or else the first. Importing the same file again changes nothing; `--update-existing` updates the labels that are there, in the fields each row sets.
+- **`--update-existing`** updates instead of leaving alone or refusing, on `label create`, `label import` and `label clone` (which called it `--overwrite`, still accepted). Without it, `label create` refuses a name the scope already has, ignoring case. Forgejo would accept the duplicate, and `fjo` addresses labels by name. `gh label create --force` updates in the same way; `--force` is a global flag in `fjo`.
+- **`fjo label list -S/--search TEXT --sort created|name --order asc|desc -w`** filter and sort after reading every label, because Forgejo's label routes have no search and cannot sort by creation. `gh label list` has the same flags.
+- **`fjo label delete a b`** takes several labels. All of them are looked up before the first is deleted.
+
+## 16. Releases: names, assets and drafts
+
+- **`fjo release view` and `fjo release download` without a tag** use the latest release that is neither a draft nor a prerelease, as in `gh`, and name it on stderr.
+- **A release is found by its exact tag.** Forgejo ignores case when it looks one up, so it can answer `V1` with `v1`. `fjo` refuses that answer and names the tag it found. For the same reason `fjo release create V1` is refused when there is a tag `v1`, and `fjo tag delete` and `fjo release delete --cleanup-tag` when another tag, or the tag of another release or draft, differs only in case. The refusal gives the `git push --delete` that deletes the one tag, and says what Forgejo does to the other afterwards: its release becomes a draft, which `fjo release edit --draft=false` publishes again.
+- **`fjo release edit-asset TAG NAME --name NEW-NAME`** renames an asset. `gh` has no such command.
+- **`fjo release upload --clobber`** uploads the new file under a temporary name, `fjo-replacing-NAME`, deletes the old asset and then renames the new one. `gh` deletes first, so a failed upload leaves the release without the asset. If a later step fails, `fjo` prints the commands that finish the replacement. An asset called `fjo-replacing-NAME` that is there already is what an interrupted replacement left; the next one deletes it with the old asset, once the new file is uploaded. Both files are on the server for a moment, so under a storage quota there must be room for both.
+- **`fjo release delete v1 v2` and `fjo release delete-asset v1 a.tgz b.tgz`** take several, and look all of them up before the first is deleted. An asset is found by its name whatever the case, and an exact match wins.
+- **`fjo release edit TAG -e` and `fjo release create TAG -e`** open the notes in the editor. `gh` does so only from its prompts. `fjo release edit` refuses empty notes or an empty title, because Forgejo ignores them and reports success.
+- **`fjo release list --order asc`** reads every release and reverses the list, because Forgejo has no order parameter.
+
+## 17. Boards: no API behind them
+
+`gh project` drives GitHub's Projects API. Forgejo has none, so `fjo project` uses the routes of the web interface, with the session that `fjo auth login --with-password` saves (see [layers.md](layers.md)).
+
+- **`fjo project edit TITLE --title/--description/--card-type`** changes a board. The form behind it replaces all three together, so `fjo` reads it first and sends back what you did not name. An empty description is refused, because Forgejo ignores it and reports success. Forgejo also opens a closed board of an organisation or a user when it is edited, so `fjo` closes it again.
+- **`fjo project create`** refuses a title that a board already has, ignoring case. `--update-existing` changes that board's description and card type instead.
+- **`fjo project card remove ISSUE`** takes an issue off its board. An issue is on at most one, so naming it is optional; `--project` makes sure it is the one you mean. `gh project item-delete` takes an item id.
+- **`fjo project close|reopen|delete A B`** take several boards, and find all of them before the first is changed.
+- **The card type is shown by the board's edit form only**, so `fjo project view --json` does not have it.
+
+## 18. Pull requests: what `fjo` adds to `gh pr`
 
 - **`pr list --local`** lists the branches of this clone instead, each with its pull request, its state and its checks. An open pull request comes before a closed one. It lists every branch, unless `-L` is given. `--json` has its own fields here: `branch`, `current`, `commit`, `number`, `state`, `title`, `url`, `head_sha` and `checks`.
 - **`pr list --milestone`, `--draft`, `--no-assignee` and `--sort`.** Forgejo's list knows neither drafts nor assignees, so `fjo` picks those out of what it answers, looks at ten pull requests for each one asked for, and says when it stopped there. Several `-l` mean all of them. A user or label nobody has is an error, not an empty list.

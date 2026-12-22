@@ -925,7 +925,7 @@ mod tests {
         let root = repo.path().join("main");
         std::fs::create_dir(&root).unwrap();
         let sh = |dir: &Path, args: &[&str]| {
-            let out = std::process::Command::new("git")
+            let out = fjo_testenv::git()
                 .current_dir(dir)
                 .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
                 .args(args)

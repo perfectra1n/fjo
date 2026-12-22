@@ -1,0 +1,6 @@
+---
+source: crates/fjo/src/cmd/label/mod.rs
+expression: text(&buf)
+---
+Copied 1 label from forgejo/forgejo to perf3ct/fjo
+Left bug alone because it already exists (pass --update-existing to update it)
