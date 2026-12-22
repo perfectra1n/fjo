@@ -671,7 +671,7 @@ fn explain(e: Error, slug: &RepoSlug, page: Option<&str>) -> Error {
     }
     let command = |words| {
         let host = crate::session::instance();
-        forgejo_core::error::render::command(words, host.as_deref(), Some(slug))
+        forgejo_core::error::render::command(words, host.as_ref().map(|h| h.as_str()), Some(slug))
     };
     let (kind, id, hint) = match page {
         Some(p) => (

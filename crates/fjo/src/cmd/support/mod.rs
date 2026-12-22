@@ -45,6 +45,7 @@
 
 use std::io::Write;
 
+use forgejo_core::config::HostFlag;
 use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, ErrorKind, Resource};
 use forgejo_core::http::redact;
@@ -243,15 +244,31 @@ pub fn warn(message: &str) {
 /// `--host` is the instance as `hosts.toml` saves it once the command has picked one
 /// ([`crate::session::instance`]); before that, the host typed with `--host`, or named only by
 /// `-R HOST/OWNER/NAME` (the retry need not repeat `-R`).
-#[derive(Debug, Clone, Copy)]
+///
+/// It holds the host as a [`HostFlag`], so a password typed into `--host` cannot reach a hint.
+#[derive(Debug, Clone)]
 pub struct Reach<'a> {
-    globals: &'a crate::global::GlobalOpts,
+    host: Option<HostFlag>,
+    /// The repository typed with `-R`.
+    repo: Option<&'a RepoSlug>,
+    identity: Identity,
 }
 
 impl<'a> Reach<'a> {
     /// The reach of a command run with `globals`.
     pub fn of(globals: &'a crate::global::GlobalOpts) -> Self {
-        Self { globals }
+        let named = || {
+            let repo = globals.repo.as_ref()?.host.as_ref()?;
+            Some(HostFlag::typed(&repo.as_flag()))
+        };
+        let host = crate::session::instance()
+            .or_else(|| globals.host.as_deref().map(HostFlag::typed))
+            .or_else(named);
+        Self {
+            host,
+            repo: globals.repo.as_ref().map(|repo| &repo.slug),
+            identity: Identity::of(globals),
+        }
     }
 
     /// `fjo <words>` reaching the same instance as the same user. `words` are the verb, pasted
@@ -265,8 +282,8 @@ impl<'a> Reach<'a> {
     /// Pasted where this command ran, it reaches the same instance and repository.
     pub fn typed(&self, words: &str) -> Command {
         let cmd = self.command(words);
-        match &self.globals.repo {
-            Some(repo) => cmd.with_repo(&repo.slug),
+        match self.repo {
+            Some(repo) => cmd.with_repo(repo),
             None => cmd,
         }
     }
@@ -291,16 +308,12 @@ impl<'a> Reach<'a> {
     }
 
     fn build(&self, words: &str, who: Who) -> Command {
-        let g = self.globals;
-        let host = crate::session::instance().or_else(|| g.host.clone()).or_else(|| {
-            g.repo.as_ref()?.host.as_ref().map(forgejo_core::config::NamedHost::as_flag)
-        });
         let cmd = Command::new(words);
-        let cmd = match &host {
-            Some(h) => cmd.with_host(h),
+        let cmd = match &self.host {
+            Some(h) => cmd.with_host(h.as_str()),
             None => cmd,
         };
-        let identity = Identity::of(g);
+        let identity = self.identity.clone();
         let identity = match who {
             Who::Caller => identity,
             Who::TokenOwner => Identity { sudo: None, ..identity },

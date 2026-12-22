@@ -314,7 +314,7 @@ async fn group(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Group) ->
             };
             let created = api.admin().create_quota_group(&body).await?;
             if created.rules.is_empty() {
-                emit.done(&no_rules_yet(support::Reach::of(globals), &created.name));
+                emit.done(&no_rules_yet(&support::Reach::of(globals), &created.name));
             }
             emit.done(&format!("created quota group {}", created.name));
             emit.one(&created, |t| group_detail(t, &created))
@@ -398,7 +398,7 @@ fn group_detail(table: &mut Table, g: &QuotaGroup) {
     }
 }
 
-fn no_rules_yet(reach: support::Reach<'_>, group: &str) -> String {
+fn no_rules_yet(reach: &support::Reach<'_>, group: &str) -> String {
     format!(
         "note: {group} has no rules, so it limits nothing yet — attach one with `{}`",
         reach.command("admin quota group add-rule").operand(group).operand("RULE")
@@ -419,7 +419,7 @@ mod tests {
     #[test]
     fn the_next_step_after_creating_is_one_word_for_the_name() {
         let globals = GlobalOpts::default();
-        let said = no_rules_yet(support::Reach::of(&globals), "free tier");
+        let said = no_rules_yet(&support::Reach::of(&globals), "free tier");
         assert!(said.contains("add-rule 'free tier' RULE`"), "{said}");
     }
 

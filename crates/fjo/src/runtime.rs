@@ -241,8 +241,7 @@ impl Runtime {
             None,
         );
         let term = term_for(globals, &config, &host);
-        spell_hosts(&hosts);
-        crate::session::ran_against(&host);
+        settle_on(&hosts, &host);
         crate::session::adopt_host_prompt(config.prompt(Some(host.as_str())));
         let rt = Self {
             config,
@@ -1087,11 +1086,18 @@ fn describe_source(source: Option<&TokenSource>) -> String {
     }
 }
 
+/// Record that this run is against `host`, one of `hosts`: what every hint and error it prints
+/// from now on names, so none falls back to the host as it was typed.
+pub fn settle_on(hosts: &Hosts, host: &HostKey) {
+    spell_hosts(hosts);
+    crate::session::ran_against(host);
+}
+
 /// Have every hint this run prints name a host whose saved name would read back with another
 /// scheme (a plain-http instance from `FJO_HOST`, or saved as `http://`) by its address, so a
 /// pasted `--host` reconnects as this run did. See
 /// [`render::spell_host_as`].
-fn spell_hosts(hosts: &Hosts) {
+pub fn spell_hosts(hosts: &Hosts) {
     for entry in hosts.hosts() {
         if let Some(address) = entry.host_flag() {
             forgejo_core::error::render::spell_host_as(entry.name.as_str(), &address);

@@ -1206,3 +1206,52 @@ fn local_leaves_write_to_output_what_they_would_print() {
         );
     }
 }
+
+/// Bug this prevents: a user name and password typed into `--host` printed in the command a
+/// message suggests, on the screen and in a CI log. Every command here suggests one, before the
+/// host is looked up, after it, and for a host that is not saved.
+#[test]
+fn a_password_typed_into_host_is_in_no_suggested_command() {
+    const SAVED: &str = "http://u:s3cretpw@127.0.0.1:9/sub";
+    const UNSAVED: &str = "http://u:s3cretpw@127.0.0.1:19/other";
+    let run = |host: &str, args: &[&str]| {
+        let dir = tmp();
+        with_saved_hosts(dir.path(), &[("127.0.0.1:9/sub", "http://127.0.0.1:9/sub")], None);
+        let mut c = cmd(dir.path());
+        c.args(args).args(["--host", host]).write_stdin("");
+        if args.contains(&"token") {
+            c.env("FJO_FORCE_TTY", "200");
+        }
+        let out = c.output().expect("fjo runs");
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    };
+    let commands: &[(&[&str], &str)] = &[
+        (&["git-hook", "delete", "update", "-R", "o/r"], "git-hook disable update"),
+        (&["auth", "import", "--web"], "auth export --web"),
+        (&["auth", "export"], "auth export"),
+        (&["auth", "token"], "auth token"),
+        (&["auth", "login", "--web", "--no-input"], "auth login --with-token"),
+        (&["auth", "login", "--with-password"], "auth export --web"),
+        (&["auth", "status"], "auth token"),
+        (&["pr", "merge", "3", "-s", "manually-merged", "-d", "-R", "o/r"], "api -X DELETE"),
+        (&["pr", "reply", "42", "-b", "x", "-R", "o/r"], "pr threads"),
+        (&["pr", "resolve", "42", "-R", "o/r"], "pr threads"),
+        (&["repo", "rename", "o/r", "x/y"], "transfer start"),
+        (&["secret", "get", "TOKEN", "-R", "o/r"], "secret list"),
+        (&["secret", "list", "--user"], "secret set"),
+        (&["project", "card", "move", "3", "--to", "Done", "-R", "o/r"], "--with-password"),
+        (&["stopwatch", "stop"], ""),
+        (&["api", "user"], ""),
+        (&["repo", "view", "o/r"], ""),
+        (&["config", "get", "pager"], ""),
+    ];
+    for (args, suggests) in commands {
+        for host in [SAVED, UNSAVED] {
+            let said = run(host, args);
+            assert!(!said.contains("s3cretpw"), "{args:?} {host}: {said}");
+            if host == SAVED {
+                assert!(said.contains(suggests), "{args:?}: suggests nothing: {said}");
+            }
+        }
+    }
+}

@@ -47,6 +47,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
         }
     };
     common::same_host(globals, &setup.hosts, &key)?;
+    crate::runtime::settle_on(&setup.hosts, &key);
 
     let logins: Vec<String> = setup
         .hosts

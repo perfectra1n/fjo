@@ -482,7 +482,7 @@ async fn rules(api: &Api, globals: &GlobalOpts, cmd: &RulesCmd, emit: &mut Emit)
                 subjects: Some(a.subject.clone()),
             };
             let rule = api.admin().create_quota_rule(&body).await.map_err(explain)?;
-            emit.done(&created_rule(support::Reach::of(globals), &rule));
+            emit.done(&created_rule(&support::Reach::of(globals), &rule));
             report(emit, &rule)
         }
         RulesCmd::Edit(a) => {
@@ -605,7 +605,7 @@ async fn groups(api: &Api, globals: &GlobalOpts, cmd: &GroupsCmd, emit: &mut Emi
                 rules: Some(Vec::new()),
             };
             let group = api.admin().create_quota_group(&body).await.map_err(explain)?;
-            emit.done(&created_group(support::Reach::of(globals), &group));
+            emit.done(&created_group(&support::Reach::of(globals), &group));
             report(emit, &group)
         }
         GroupsCmd::Delete(a) => {
@@ -701,7 +701,7 @@ pub(crate) fn explain(e: Error) -> Error {
     {
         let command = |words| {
             let host = crate::session::instance();
-            forgejo_core::error::render::command(words, host.as_deref(), None)
+            forgejo_core::error::render::command(words, host.as_ref().map(|h| h.as_str()), None)
         };
         return e.with_hint(format!(
             "that quota endpoint is administrator-only. Without admin you can still see what \
@@ -753,7 +753,7 @@ fn summary(info: &QuotaInfo) -> serde_json::Value {
     })
 }
 
-fn created_rule(reach: support::Reach<'_>, rule: &forgejo_model::QuotaRuleInfo) -> String {
+fn created_rule(reach: &support::Reach<'_>, rule: &forgejo_model::QuotaRuleInfo) -> String {
     format!(
         "Created rule {} ({} on {}). Apply it with `{}`.",
         rule.name,
@@ -763,7 +763,7 @@ fn created_rule(reach: support::Reach<'_>, rule: &forgejo_model::QuotaRuleInfo) 
     )
 }
 
-fn created_group(reach: support::Reach<'_>, group: &forgejo_model::QuotaGroup) -> String {
+fn created_group(reach: &support::Reach<'_>, group: &forgejo_model::QuotaGroup) -> String {
     format!(
         "Created group {}. Add a rule with `{}`.",
         group.name,
@@ -803,9 +803,9 @@ mod tests {
         let rule = serde_json::from_str(r#"{"name":"no lfs","limit":0,"subjects":[]}"#).unwrap();
         let globals = GlobalOpts::default();
         let reach = || support::Reach::of(&globals);
-        assert!(created_rule(reach(), &rule).contains("add-rule GROUP 'no lfs'`"));
+        assert!(created_rule(&reach(), &rule).contains("add-rule GROUP 'no lfs'`"));
         let group = serde_json::from_str(r#"{"name":"free tier","rules":[]}"#).unwrap();
-        assert!(created_group(reach(), &group).contains("add-rule 'free tier' RULE`"));
+        assert!(created_group(&reach(), &group).contains("add-rule 'free tier' RULE`"));
     }
 
     fn quota() -> QuotaInfo {

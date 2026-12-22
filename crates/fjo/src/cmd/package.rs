@@ -272,7 +272,7 @@ async fn view(
     let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     let found = resolve(
         api,
-        support::Reach::of(globals),
+        &support::Reach::of(globals),
         &owner,
         &args.name,
         args.version.as_deref(),
@@ -280,7 +280,7 @@ async fn view(
     )
     .await?;
 
-    emit.one_text(&found, |term| render_view(term, support::Reach::of(globals), &found))
+    emit.one_text(&found, |term| render_view(term, &support::Reach::of(globals), &found))
 }
 
 /// The `view` detail.
@@ -288,7 +288,7 @@ async fn view(
 /// The immutability note is printed every time rather than only on an attempted change, because
 /// "how do I edit this" is the next question and the answer — you cannot — is not the one people
 /// expect from a registry.
-pub(crate) fn render_view(term: &Term, reach: support::Reach<'_>, p: &Package) -> String {
+pub(crate) fn render_view(term: &Term, reach: &support::Reach<'_>, p: &Package) -> String {
     // `let _ =` throughout: `fmt::Write` on a `String` cannot fail.
     use std::fmt::Write as _;
     let mut o = String::new();
@@ -328,7 +328,7 @@ pub(crate) fn render_view(term: &Term, reach: support::Reach<'_>, p: &Package) -
 /// on the instance this command ran against, with each value quoted, and with `--` before a name
 /// that starts with `-`.
 fn package_command(
-    reach: support::Reach<'_>,
+    reach: &support::Reach<'_>,
     verb: &str,
     owner: Option<&str>,
     p: &Package,
@@ -351,7 +351,7 @@ async fn files(
     let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     let found = resolve(
         api,
-        support::Reach::of(globals),
+        &support::Reach::of(globals),
         &owner,
         &args.name,
         args.version.as_deref(),
@@ -404,7 +404,7 @@ async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs
     let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     let found = resolve(
         api,
-        support::Reach::of(globals),
+        &support::Reach::of(globals),
         &owner,
         &args.name,
         args.version.as_deref(),
@@ -488,7 +488,7 @@ async fn fetch(
 /// ambiguous.
 async fn resolve(
     api: &Api,
-    reach: support::Reach<'_>,
+    reach: &support::Reach<'_>,
     owner: &str,
     name: &str,
     version: Option<&str>,
@@ -541,7 +541,7 @@ async fn resolve(
 ///
 /// Lists them, because the user's next command is one of these lines and retyping the whole
 /// invocation from `--help` is friction they do not need.
-fn ambiguous(reach: support::Reach<'_>, owner: &str, name: &str, candidates: &[Package]) -> Error {
+fn ambiguous(reach: &support::Reach<'_>, owner: &str, name: &str, candidates: &[Package]) -> Error {
     let mut lines = String::new();
     for p in candidates.iter().take(20) {
         lines.push_str(&format!("\n  {}", package_command(reach, "view", Some(owner), p)));
@@ -560,7 +560,7 @@ fn ambiguous(reach: support::Reach<'_>, owner: &str, name: &str, candidates: &[P
 /// names.
 fn explain_missing(
     e: Error,
-    reach: support::Reach<'_>,
+    reach: &support::Reach<'_>,
     owner: &str,
     name: &str,
     version: Option<&str>,
@@ -704,7 +704,7 @@ mod tests {
         let api = testing::api(fake);
         let found = resolve(
             &api,
-            support::Reach::of(&GlobalOpts::default()),
+            &support::Reach::of(&GlobalOpts::default()),
             "acme",
             "mycrate",
             None,
@@ -735,7 +735,7 @@ mod tests {
         let api = testing::api(fake);
         let e = resolve(
             &api,
-            support::Reach::of(&GlobalOpts::default()),
+            &support::Reach::of(&GlobalOpts::default()),
             "acme",
             "mycrate",
             None,
@@ -759,7 +759,7 @@ mod tests {
         let api = testing::api(fake.clone());
         let found = resolve(
             &api,
-            support::Reach::of(&GlobalOpts::default()),
+            &support::Reach::of(&GlobalOpts::default()),
             "acme",
             "mycrate",
             Some("1.2.3"),
@@ -794,7 +794,7 @@ mod tests {
     fn the_view_states_immutability_every_time() {
         let out = render_view(
             &testing::term(),
-            support::Reach::of(&GlobalOpts::default()),
+            &support::Reach::of(&GlobalOpts::default()),
             &packages()[0],
         );
         assert!(out.contains("cannot be edited"), "{out}");
@@ -815,7 +815,7 @@ mod tests {
     #[test]
     fn an_ambiguous_name_refuses_and_lists_the_candidates() {
         let e = ambiguous(
-            support::Reach::of(&GlobalOpts::default()),
+            &support::Reach::of(&GlobalOpts::default()),
             "acme",
             "mycrate",
             &[pkg("mycrate", "1.2.3", "cargo"), pkg("mycrate", "1.3.0", "cargo")],
@@ -852,7 +852,7 @@ mod tests {
                 org: None,
                 server_message: None,
             }),
-            support::Reach::of(&GlobalOpts::default()),
+            &support::Reach::of(&GlobalOpts::default()),
             "acme",
             "mycrate",
             Some("1.0.0"),
@@ -883,7 +883,7 @@ mod tests {
     fn a_version_with_shell_metacharacters_is_quoted_in_the_hint() {
         let hint = |version: &str| {
             package_command(
-                support::Reach::of(&GlobalOpts::default()),
+                &support::Reach::of(&GlobalOpts::default()),
                 "view",
                 None,
                 &pkg("mycrate", version, "cargo"),

@@ -646,7 +646,7 @@ pub(crate) async fn rerun_failed(
 /// The refusal for a failed `run` with no failed job left in it to rerun.
 fn stuck(slug: &RepoSlug, run: ActionRun) -> Error {
     let host = crate::session::instance();
-    let host = host.as_deref();
+    let host = host.as_ref().map(|h| h.as_str());
     let words = format!("run rerun {}", run.id);
     let whole = forgejo_core::error::render::command(&words, host, Some(slug));
     Error::new(ErrorKind::RunFailed {

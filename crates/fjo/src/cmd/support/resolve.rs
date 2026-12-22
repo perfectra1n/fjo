@@ -175,7 +175,11 @@ impl<T> Miss<'_, T> {
 /// refused the same way. The commands go to the instance this command runs against.
 fn by_id(noun: Noun, collection: &str, id: &str) -> String {
     let api = |words: String| {
-        forgejo_core::error::render::command(&words, crate::session::instance().as_deref(), None)
+        forgejo_core::error::render::command(
+            &words,
+            crate::session::instance().as_ref().map(|h| h.as_str()),
+            None,
+        )
     };
     let item = shell_word(&format!("{collection}/{id}"));
     let field = noun.field;

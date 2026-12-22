@@ -374,6 +374,39 @@ impl std::fmt::Display for NamedHost {
     }
 }
 
+/// A host as a command fjo prints names it after `--host`: never with the user name or password a
+/// typed one may carry, which a suggestion would put on the screen and in a log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostFlag(String);
+
+impl HostFlag {
+    /// A host as someone typed it, spelled so it still names the same instance
+    /// ([`NamedHost::as_flag`]). One that does not read as a host is as typed, masked.
+    pub fn typed(input: &str) -> Self {
+        Self(match NamedHost::parse(input) {
+            Ok(named) => named.as_flag(),
+            Err(_) => crate::http::redact::typed(input.trim()),
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<HostFlag> for String {
+    fn from(flag: HostFlag) -> Self {
+        flag.0
+    }
+}
+
+impl From<&HostKey> for HostFlag {
+    /// A saved host, by its saved name.
+    fn from(saved: &HostKey) -> Self {
+        Self(saved.to_string())
+    }
+}
+
 /// The port `HOST` in a scheme-less `[user@]HOST[/subpath]` spells out, default or not.
 fn written_port(input: &str) -> Option<u16> {
     TypedUrl::parse(input).ok()?.written_port()
@@ -2673,5 +2706,25 @@ mod tests {
         // Two could answer to it: the one spelled the same does.
         let both = [("h", "https://h"), ("h:443", "http://h:443")];
         assert_eq!(active("h:443", &both).as_deref(), Some("http://h:443"));
+    }
+
+    /// Bug this prevents: `--host http://me:pw@h/f1` coming back, password and all, in the
+    /// commands fjo suggests. What is left still names the same instance.
+    #[test]
+    fn a_host_in_a_suggested_command_has_no_credentials() {
+        for (typed, flag) in [
+            ("http://me:pw@h/f1", "http://h/f1"),
+            ("https://me:pw@h:3000", "h:3000"),
+            ("me:pw@h/f1", "h/f1"),
+            ("me:p@w@h", "h"),
+            ("git@h", "h"),
+            ("h/f1", "h/f1"),
+        ] {
+            assert_eq!(HostFlag::typed(typed).as_str(), flag, "{typed}");
+        }
+        for unreadable in ["https://me:pw@", "ht!tp://me:pw@h h", "https://me:pw@h:notaport/x"] {
+            let flag = HostFlag::typed(unreadable);
+            assert!(!flag.as_str().contains("pw"), "{unreadable}: {flag:?}");
+        }
     }
 }

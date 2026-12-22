@@ -115,6 +115,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         (entry.name.clone(), entry.url.clone(), entry.token_settings_url())
     };
     common::same_host(globals, &setup.hosts, &key)?;
+    crate::runtime::settle_on(&setup.hosts, &key);
 
     if args.with_password {
         if !args.scopes.is_empty() {

@@ -32,6 +32,7 @@ use super::{
     Resource, StepFailure, TargetsPhase, TlsProblem, TokenSource, UpgradeProblem, WarningFix,
     WebAnswer,
 };
+use crate::config::HostFlag;
 use crate::types::{RepoRef, RepoSlug};
 
 /// Whether to emit ANSI styling.
@@ -882,7 +883,7 @@ impl Command {
 
     /// `--host <host>`, as saved, spelled by its address where [`spell_host_as`] says so and
     /// quoted; it replaces any `--host` already set. An empty `host` names none and changes
-    /// nothing.
+    /// nothing. Credentials in it are left out ([`HostFlag`]), wherever it came from.
     #[must_use]
     pub fn with_host(mut self, host: &str) -> Self {
         if !host.is_empty() {
@@ -995,7 +996,11 @@ pub fn spell_host_as(name: &str, address: &str) {
 fn host_word(name: &str) -> String {
     let spelled =
         ADDRESSES.with(|a| a.borrow().iter().find(|(n, _)| n == name).map(|(_, a)| a.clone()));
-    crate::dry_run::shell_word(spelled.as_deref().unwrap_or(name))
+    let word = spelled.as_deref().unwrap_or(name);
+    if word.contains('@') {
+        return crate::dry_run::shell_word(HostFlag::typed(word).as_str());
+    }
+    crate::dry_run::shell_word(word)
 }
 
 /// [`command`] for a command with operands: data the user named, which this quotes. `words` are

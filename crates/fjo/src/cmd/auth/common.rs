@@ -75,6 +75,7 @@ impl Setup {
     pub fn choose(&mut self, globals: &GlobalOpts) -> Result<Chosen> {
         let chosen = resolve_host(globals.host.as_deref(), &mut self.hosts, env())?;
         same_host(globals, &self.hosts, &chosen.host)?;
+        crate::runtime::settle_on(&self.hosts, &chosen.host);
         Ok(chosen)
     }
 

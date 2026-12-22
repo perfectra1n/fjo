@@ -162,7 +162,7 @@ impl Cx {
         let cmd = forgejo_core::error::render::command_with(
             words,
             &[],
-            crate::session::instance().as_deref(),
+            crate::session::instance().as_ref().map(|h| h.as_str()),
             self.repo.as_ref(),
         );
         self.identity.on(cmd)

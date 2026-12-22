@@ -389,7 +389,7 @@ fn explain(e: Error) -> Error {
              REQUIRE_SIGNIN_VIEW is on. Run `{}` first, or pass a token in $FORGEJO_TOKEN.",
                 forgejo_core::error::render::command(
                     "auth login",
-                    crate::session::instance().as_deref(),
+                    crate::session::instance().as_ref().map(|h| h.as_str()),
                     None
                 )
             ))

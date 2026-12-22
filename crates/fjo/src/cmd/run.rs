@@ -821,7 +821,7 @@ pub(crate) async fn print_logs(
         let run = jobs.first().map(|j| j.run_id).unwrap_or_default();
         let list = forgejo_core::error::render::command(
             &format!("run jobs {run}"),
-            crate::session::instance().as_deref(),
+            crate::session::instance().as_ref().map(|h| h.as_str()),
             Some(slug),
         );
         return Err(support::usage(format!("{why}; `{list}` lists the jobs and their ids")));
@@ -1235,7 +1235,7 @@ pub(crate) async fn warn_if_actions_disabled(rt: &Runtime, api: &Api, slug: &Rep
                 "Actions is disabled for {slug}. Enable it in repository settings or with `{}` if supported.",
                 forgejo_core::error::render::command(
                     "repo edit --enable-actions",
-                    crate::session::instance().as_deref(),
+                    crate::session::instance().as_ref().map(|h| h.as_str()),
                     Some(slug)
                 )
             ),

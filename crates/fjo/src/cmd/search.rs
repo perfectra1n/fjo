@@ -319,7 +319,7 @@ fn code(rt: &Runtime, args: &CodeArgs) -> Result<()> {
         let url = support::WebUrl::root(rt).path("explore/code").query(&[("q", &query)]);
         return support::Interact::of(rt).open(&url);
     }
-    Err(no_code_api(&args.query, crate::session::instance().as_deref()))
+    Err(no_code_api(&args.query, crate::session::instance().as_ref().map(|h| h.as_str())))
 }
 
 /// Why `search code` cannot search, with the two commands that can, for the same `words` on

@@ -579,7 +579,7 @@ fn explain_named(e: Error, slug: &RepoSlug, remote: &str) -> Error {
             "no push mirror named {remote:?}. Use the generated name from the REMOTE column of `{}`.",
             forgejo_core::error::render::command(
                 "mirror list",
-                crate::session::instance().as_deref(),
+                crate::session::instance().as_ref().map(|h| h.as_str()),
                 Some(slug)
             )
         )),

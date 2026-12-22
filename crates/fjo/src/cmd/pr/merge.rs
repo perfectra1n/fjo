@@ -206,7 +206,7 @@ fn deletes_a_head_by_hand(args: &Args) -> bool {
 /// repository the branch is in, a fork's for a pull request from one, and the branch by name.
 /// `None` when the pull request does not say, or has no branch.
 fn delete_head_command(
-    reach: support::Reach<'_>,
+    reach: &support::Reach<'_>,
     pr: &PullRequest,
     host: &str,
 ) -> Option<forgejo_core::error::render::Command> {
@@ -332,7 +332,7 @@ impl Requested {
                     let found = common::find(&rt, globals, &api, args.pr.as_ref()).await;
                     let host = rt.host().to_string();
                     match found.ok().and_then(|f| {
-                        delete_head_command(support::Reach::of(globals), &f.pr, &host)
+                        delete_head_command(&support::Reach::of(globals), &f.pr, &host)
                     }) {
                         Some(command) => refused.with_hint(format!("to delete it: `{command}`")),
                         None => refused,

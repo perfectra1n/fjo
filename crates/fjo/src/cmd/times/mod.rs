@@ -528,7 +528,7 @@ pub(crate) fn explain_not_found(e: Error, slug: &forgejo_core::types::RepoSlug) 
          Enable Time Tracking, or `{}`. Instance-wide it is [service] ENABLE_TIMETRACKING.",
         forgejo_core::error::render::command(
             "repo view --json has_issues",
-            crate::session::instance().as_deref(),
+            crate::session::instance().as_ref().map(|h| h.as_str()),
             Some(slug)
         )
     ))

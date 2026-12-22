@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{Error, Result, local_failure, usage};
 
 pub use hosts::longest_subpath_prefix;
-pub use hosts::{HostEntry, HostKey, HostPart, Hosts, Login, NamedHost, Origin};
+pub use hosts::{HostEntry, HostFlag, HostKey, HostPart, Hosts, Login, NamedHost, Origin};
 pub use instance::Instance;
 pub use secrets::{CredStore, CredentialStore, Credentials, EnvSecrets, Grant, Slot, Token};
 
