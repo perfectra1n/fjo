@@ -20,12 +20,12 @@
 //! that value *verbatim* rather than looking at the URL again.
 
 use clap::Args as ClapArgs;
-use forgejo_core::Result;
 use forgejo_core::context::{
     RESOLVED_BASE, RESOLVED_NONE, RESOLVED_SUFFIX, remote_score, resolved_key,
 };
 use forgejo_core::http::redact;
 use forgejo_core::types::RepoSlug;
+use forgejo_core::{Error, Result};
 
 use crate::args::{DefaultOwner, RepoArg};
 use crate::cmd::support;
@@ -225,13 +225,17 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
     }
     match &candidates[chosen].slug {
         Some(slug) => record(rt, candidates, slug),
-        None => Err(usage(format!(
-            "remote {} ({}) does not identify a repository on {}. Run `fjo repo set-default owner/name`.",
-            candidates[chosen].remote,
-            candidates[chosen].url,
-            rt.host()
-        ))),
+        None => Err(no_repository(&candidates[chosen], rt.host())),
     }
+}
+
+fn no_repository(chosen: &Candidate, host: &forgejo_core::config::HostKey) -> Error {
+    usage(format!(
+        "remote {} ({}) does not identify a repository on {host}. Run `fjo repo set-default \
+         owner/name`.",
+        chosen.remote,
+        redact::typed(&chosen.url)
+    ))
 }
 
 #[cfg(test)]
@@ -251,8 +255,11 @@ mod tests {
     #[test]
     fn a_candidate_is_named_without_its_password() {
         let url = "https://me:s3cret@git.example.org/weird".to_owned();
-        let label = Candidate { url, ..candidate("origin", None) }.label();
-        assert!(label.contains("@git.example.org/weird") && !label.contains("s3cret"), "{label}");
+        let chosen = Candidate { url, ..candidate("origin", None) };
+        let host = forgejo_core::config::HostKey::parse("git.example.org").unwrap();
+        for said in [chosen.label(), no_repository(&chosen, &host).to_string()] {
+            assert!(said.contains("@git.example.org/weird") && !said.contains("s3cret"), "{said}");
+        }
     }
 
     /// Bug this prevents: a picker whose first entry is not the choice the resolver would have made
