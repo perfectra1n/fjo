@@ -2003,10 +2003,13 @@ fn web_names_the_flags_its_page_cannot_be_given() {
             "/api/v1/repos/o/r/issue_templates",
             r#"[{"name":"Form","file_name":".forgejo/issue_template/form.yaml"},{"name":"Text","file_name":".forgejo/issue_template/text.md"}]"#,
         ),
+        ("/api/v1/orgs/acme", r#"{"id":4,"username":"acme"}"#),
     ]);
     let compare = ["pr", "create", "--web", "-B", "main", "-H", "x"];
     let form = ["issue", "create", "--web", "-T", "form"];
-    let runs: [(&[&str], &[&str], &str); 7] = [
+    let runs: [(&[&str], &[&str], &str); 9] = [
+        (&["pr", "list", "--web"], &["-s", "closed"], "--state closed"),
+        (&["repo", "list", "acme", "--web"], &["--topic", "cli"], "--topic"),
         (&form, &["-b", "text", "-l", "bug"], "--label, --body"),
         (&form, &["-F", "Cargo.toml"], "--body-file"),
         (&compare, &["--title", "t", "-b", "b", "--draft"], "--title, --body, --draft"),
@@ -2029,6 +2032,14 @@ fn web_names_the_flags_its_page_cannot_be_given() {
         let stdout = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
         assert!(stdout.starts_with("http") && !stdout.contains("body="), "{argv:?}: {stdout}");
     }
+    // A user's page has a search for topics.
+    cmd(tmp().path())
+        .args(["--host", &base, "repo", "list", "alice", "--web", "--topic", "cli"])
+        .env("FJO_TOKEN", "t")
+        .assert()
+        .success()
+        .stdout(contains("topic=true&q=cli"))
+        .stderr(contains("cannot be given").not());
     // A template that is text is filled in like a blank issue.
     cmd(tmp().path())
         .args(["--host", &base, "-R", "o/r", "issue", "create", "--web", "-T", "text", "-b", "b"])

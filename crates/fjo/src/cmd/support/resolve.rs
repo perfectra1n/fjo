@@ -668,6 +668,13 @@ pub async fn server_commit(api: &Api, slug: &RepoSlug, rev: &str) -> Result<Stri
     Ok(api.repo().get_single_commit(&slug.owner, &slug.name, rev, &only_the_id).await?.sha)
 }
 
+/// [`server_commit`] for a `rev` the user named, saying which commit is missing when there is none.
+pub async fn named_commit(api: &Api, slug: &RepoSlug, rev: &str) -> Result<String> {
+    server_commit(api, slug, rev).await.map_err(|e| {
+        if e.answered_not_found() { super::not_found(Resource::Commit, rev, slug) } else { e }
+    })
+}
+
 // --------------------------------------------------------------------- a branch's pull request
 
 /// How [`prs_for_branch`] looks for a branch's pull requests.

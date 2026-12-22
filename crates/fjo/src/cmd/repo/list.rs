@@ -83,7 +83,10 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             Some(o) => o.clone(),
             None => crate::args::user::me(&api).await?,
         };
-        let url = support::WebUrl::root(rt).segment(&who)?.query(&page_query(args));
+        // Asked only when it matters. An owner that cannot be read is taken for a user.
+        let org = args.topic.is_some() && owner.is_some() && api.org().get(&who).await.is_ok();
+        support::left_behind("page of an organization's repositories", &[("--topic", org)]);
+        let url = support::WebUrl::root(rt).segment(&who)?.query(&page_query(args, org));
         return support::Interact::of(rt).open(&url);
     }
 
@@ -101,8 +104,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
 }
 
 /// The filters as the owner's repository page takes them. A user's page searches topics only with
-/// `topic`; an organization's does not know it, and searches names and topics for `q`.
-fn page_query(args: &Args) -> Vec<(&'static str, &str)> {
+/// `topic`; an organization's (`org`) does not know it, and searches names and topics for `q`.
+fn page_query(args: &Args, org: bool) -> Vec<(&'static str, &str)> {
     let mut query = vec![("tab", "repositories")];
     for (name, yes, no) in [
         ("fork", args.fork, args.source),
@@ -114,7 +117,10 @@ fn page_query(args: &Args) -> Vec<(&'static str, &str)> {
         }
     }
     if let Some(topic) = &args.topic {
-        query.extend([("topic", "true"), ("q", topic.as_str())]);
+        if !org {
+            query.push(("topic", "true"));
+        }
+        query.push(("q", topic.as_str()));
     }
     query
 }

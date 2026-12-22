@@ -7,7 +7,7 @@
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
-use forgejo_core::types::RepoSlug;
+use forgejo_core::types::{CommitSha, RepoSlug};
 use forgejo_core::{Result, http::Mime};
 use forgejo_model::Repository;
 use futures::StreamExt;
@@ -39,7 +39,7 @@ pub struct Args {
     #[arg(short = 'w', long)]
     pub web: bool,
 
-    /// Read the README at this branch, tag or commit
+    /// Read the README, or with --web open the code, at this branch, tag or commit
     #[arg(long, value_name = "REF", value_parser = crate::args::ref_name)]
     pub r#ref: Option<String>,
 
@@ -55,7 +55,10 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     if args.web {
         // No repository fetch: the web URL is derivable, and `--web` should not fail because
         // the API is slow when all the user wanted was a browser tab.
-        let url = support::WebUrl::root(rt).repo(&slug)?;
+        let mut url = support::WebUrl::root(rt).repo(&slug)?;
+        if let Some(rev) = &args.r#ref {
+            url = source_at(url, &api, &slug, rev).await?;
+        }
         return support::Interact::of(rt).open(&url);
     }
 
@@ -74,6 +77,29 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let repo = escape::shown(&drawn, repo)?;
     let readme = readme.map(|text| escape::shown_text(&drawn, &text).into_owned());
     emit.text(&render(&repo, readme.as_deref(), &drawn))
+}
+
+/// The page of the code at `rev`, a branch, a tag or a commit, under the repository's page `root`.
+///
+/// Forgejo's `src/{ref}` finds out which of the two names `rev` is and redirects, but takes a
+/// commit only by its whole id. What may be a short id is looked up, and so is a name that starts
+/// as the address of one kind does (`branch/x`), which `src/` would read as that.
+async fn source_at(
+    root: support::WebUrl,
+    api: &Api,
+    slug: &RepoSlug,
+    rev: &str,
+) -> Result<support::WebUrl> {
+    if let Ok(id) = rev.parse::<CommitSha>() {
+        return root.path("src/commit").segment(id.as_str());
+    }
+    let short_id = rev.len() >= 4 && rev.bytes().all(|b| b.is_ascii_hexdigit());
+    let ambiguous = ["branch/", "tag/", "commit/"].iter().any(|kind| rev.starts_with(kind));
+    if short_id || ambiguous {
+        let id = support::resolve::named_commit(api, slug, rev).await?;
+        return root.path("src/commit").segment(&id);
+    }
+    root.segment("src")?.segment(rev)
 }
 
 /// The repository and, when a human is going to read it, its README — concurrently.

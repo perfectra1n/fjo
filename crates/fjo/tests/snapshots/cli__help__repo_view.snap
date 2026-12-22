@@ -15,7 +15,7 @@ Options:
           Open in a browser instead of printing
 
       --ref <REF>
-          Read the README at this branch, tag or commit
+          Read the README, or with --web open the code, at this branch, tag or commit
 
       --no-readme
           Do not print the README

@@ -170,12 +170,7 @@ async fn commit_id(rt: &Runtime, rev: &str, repo: &RepoContext) -> Result<String
             repo.slug
         )));
     }
-    support::resolve::server_commit(&support::api(rt), &repo.slug, rev).await.map_err(|e| {
-        if e.answered_not_found() {
-            return support::not_found(Resource::Commit, rev, &repo.slug);
-        }
-        e
-    })
+    support::resolve::named_commit(&support::api(rt), &repo.slug, rev).await
 }
 
 /// Whether `rev` is an expression (`HEAD~1`, `main^`, `main@{1}`) rather than a name or an id: it
@@ -738,6 +733,10 @@ mod output_contract {
         &["pr", "view", "5", "--web"],
         &["pr", "checks", "5", "--web"],
         &["repo", "view", "--web"],
+        &["repo", "view", "--web", "--ref", "feat/a b"],
+        &["repo", "view", "--web", "--ref", "20240115"],
+        &["repo", "view", "--web", "--ref", "branch/x"],
+        &["repo", "view", "--web", "--ref", "1111111111111111111111111111111111111111"],
         &["repo", "list", "acme", "--web"],
         &["repo", "list", "--web"],
         &["repo", "list", "--web", "--source", "--archived", "--public"],
@@ -773,6 +772,8 @@ mod output_contract {
                     r#"[{"name":"Bug","file_name":".forgejo/issue_template/bug.md","title":"[bug]","content":"steps","labels":["bug"]}]"#,
                 ),
             ),
+            ("repos/o/r/git/commits/20240115", json(r#"{"sha":"2222"}"#)),
+            ("repos/o/r/git/commits/branch%2Fx", json(r#"{"sha":"3333"}"#)),
             (
                 "repos/o/r/pulls/5",
                 json(r#"{"number":5,"html_url":"https://forge.test/o/r/pulls/5"}"#),

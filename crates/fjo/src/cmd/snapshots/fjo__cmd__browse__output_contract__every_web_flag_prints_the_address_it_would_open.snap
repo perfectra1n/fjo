@@ -77,6 +77,22 @@ $ fjo repo view --web
 https://forge.test/o/r
 -> ok
 
+$ fjo repo view --web --ref feat/a b
+https://forge.test/o/r/src/feat%2Fa%20b
+-> ok
+
+$ fjo repo view --web --ref 20240115
+https://forge.test/o/r/src/commit/2222
+-> ok
+
+$ fjo repo view --web --ref branch/x
+https://forge.test/o/r/src/commit/3333
+-> ok
+
+$ fjo repo view --web --ref 1111111111111111111111111111111111111111
+https://forge.test/o/r/src/commit/1111111111111111111111111111111111111111
+-> ok
+
 $ fjo repo list acme --web
 https://forge.test/acme?tab=repositories
 -> ok

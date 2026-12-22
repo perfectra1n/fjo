@@ -87,11 +87,12 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let slug = rt.repo(globals)?.slug.clone();
 
     if args.web {
-        // The web UI has no `merged` tab either; `closed` is where merged ones live.
+        // The page has no `merged` tab, and its `closed` one shows the merged ones as well.
         support::left_behind(
             "pull request list",
             &[
                 ("--state merged", args.state == PrStateFilter::Merged),
+                ("--state closed", args.state == PrStateFilter::Closed),
                 ("--base", args.base.is_some()),
                 ("--head", args.head.is_some()),
             ],
