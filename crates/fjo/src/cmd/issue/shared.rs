@@ -644,13 +644,21 @@ pub async fn patch_release(cx: &Cx, id: ReleaseId, patch: &ReleasePatch) -> Resu
     cx.api.client().json(Request::patch(path).json_body(patch)?).await
 }
 
-/// `PATCH /repos/{o}/{r}/labels/{id}` or `PATCH /orgs/{org}/labels/{id}`.
+/// `PATCH /repos/{o}/{r}/labels/{id}` or `PATCH /orgs/{org}/labels/{id}`, of `label`.
+///
+/// `is_archived` is always sent, as it is when `patch` leaves it alone: Forgejo reads a patch
+/// without it as one that takes the label out of the archive, whatever else it changes.
 pub async fn patch_label(
     cx: &Cx,
     scope: &LabelScope,
-    id: LabelId,
+    label: &Label,
     patch: &LabelPatch,
 ) -> Result<Label> {
+    let id = label.id;
+    let patch = &LabelPatch {
+        is_archived: Some(patch.is_archived.unwrap_or(label.is_archived)),
+        ..patch.clone()
+    };
     let path = match scope {
         LabelScope::Org(org) => {
             format!("/orgs/{}/labels/{}", forgejo_core::http::encode::seg(org)?, id)

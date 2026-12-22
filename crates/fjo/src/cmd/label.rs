@@ -333,7 +333,7 @@ async fn edit(cx: &Cx, scope: &LabelScope, a: &EditArgs) -> Result<()> {
     // also the check that the label exists: a PATCH against a guessed id would hit a *different*
     // label.
     let existing = resolve::label(&cx.api, scope, &a.name).await?;
-    let label = shared::patch_label(cx, scope, existing.id, &patch).await?;
+    let label = shared::patch_label(cx, scope, &existing, &patch).await?;
     emit(cx, &label, "Updated", scope)
 }
 
@@ -397,7 +397,7 @@ async fn clone_from(cx: &Cx, scope: &LabelScope, source: &RepoSlug, a: &CloneArg
                     exclusive: Some(label.exclusive),
                     ..LabelPatch::default()
                 };
-                updated.push(shared::patch_label(cx, scope, target.id, &patch).await?);
+                updated.push(shared::patch_label(cx, scope, target, &patch).await?);
             }
             (None, _) => {
                 let body = forgejo_model::CreateLabelOption {
@@ -644,14 +644,39 @@ mod tests {
 
         let patch = fake.calls_to(&method!("PATCH"), "/api/v1/orgs/acme/labels/4");
         assert_eq!(patch.len(), 1);
-        // Only the name: a full `EditLabelOption` would also send `color:""`, which Forgejo
+        // Only the name, and that it is still not archived: a full `EditLabelOption` would also send `color:""`, which Forgejo
         // rejects, and `exclusive:false`, which would un-exclusive the label.
-        assert_eq!(patch[0].body_str(), r#"{"name":"defect"}"#);
+        assert_eq!(patch[0].body_str(), r#"{"name":"defect","is_archived":false}"#);
         assert!(
             fake.calls().iter().all(|c| !c.path.contains("/repos/")),
             "an --org command must not touch the repository route: {:?}",
             fake.calls()
         );
+    }
+
+    /// Bug this prevents: an archived label taken out of the archive by an edit of its colour, or by
+    /// `clone --overwrite`: Forgejo reads a patch that does not say as one that says no.
+    #[test]
+    fn an_archived_label_stays_archived_through_an_edit() {
+        use crate::cmd::support::testing;
+        let old = r#"[{"id":4,"name":"old","color":"aaaaaa","is_archived":true}]"#;
+        let live = r#"[{"id":7,"name":"old","color":"ff0000","is_archived":false}]"#;
+        for (argv, archived) in [
+            (&["label", "edit", "old", "-c", "f00"][..], true),
+            (&["label", "edit", "old", "--archived", "false"], false),
+            (&["label", "clone", "them/src", "--overwrite"], true),
+        ] {
+            let path = "/api/v1/repos/o/r/labels";
+            let mut fake = testing::on(testing::transport(), "GET", path, testing::one_page(old));
+            fake =
+                testing::on(fake, "GET", "/api/v1/repos/them/src/labels", testing::one_page(live));
+            let one = format!("{path}/4");
+            fake = testing::on(fake, "PATCH", &one, Canned::json(200, r#"{"id":4,"name":"old"}"#));
+            let fake = Arc::new(fake);
+            testing::run_argv(argv, fake.clone(), testing::checkout).expect("the edit");
+            let sent = testing::calls(&fake, "PATCH", &one)[0].body_str();
+            assert!(sent.contains(&format!("\"is_archived\":{archived}")), "{argv:?}: {sent}");
+        }
     }
 
     /// Bug this prevents: `fjo label clone templates` inside `acme/web` copying from the
