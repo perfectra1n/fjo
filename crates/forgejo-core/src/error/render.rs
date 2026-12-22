@@ -513,6 +513,7 @@ pub fn headline(kind: &ErrorKind) -> String {
         Connect { host, .. } => format!("cannot connect to {host}"),
         Tls { host, .. } => format!("TLS connection to {host} failed"),
         Timeout { host, .. } => format!("timed out waiting for {host}"),
+        BodyCut { host, .. } => format!("the connection was lost partway through {host}'s answer"),
         Proxy { proxy, .. } => format!("proxy {proxy} rejected the request"),
 
         NoHostConfigured => "no Forgejo host configured".to_owned(),
@@ -641,6 +642,10 @@ pub fn headline(kind: &ErrorKind) -> String {
         CiNoRuns { sha, workflow, .. } => {
             let of = workflow.as_ref().map(|w| format!(" of {}", crate::http::redact::name(w)));
             format!("no Actions run{} appeared for commit {}", of.unwrap_or_default(), sha.short())
+        }
+        StillPending { what, waited, failed, .. } => {
+            let failed = failed.as_ref().map(|why| format!("; the latest request failed: {why}"));
+            format!("{what} is still pending after {}{}", span(*waited), failed.unwrap_or_default())
         }
         PaginationDidNotTerminate { pages, .. } => {
             format!("pagination stopped after {pages} pages without reaching the end")
@@ -1432,8 +1437,8 @@ fn served_root(url: &str) -> Option<&str> {
     path.find("/api/v1/").map(|at| &url[..at])
 }
 
-/// A `fjo` command a variant carries ([`ErrorKind::TargetsFailed`]'s retry), on the instance the
-/// command ran against: one that names no host gets `--host <instance>`, as every command
+/// A `fjo` command a variant carries ([`ErrorKind::TargetsFailed`]'s retry,
+/// [`ErrorKind::StillPending`]'s resume), on the instance the command ran against: one that names no host gets `--host <instance>`, as every command
 /// [`command`] builds does, through [`Command::with_host`], which spells the host as [`command`]
 /// does ([`spell_host_as`]) and keeps it before any `--` that ends the flags. One that names a host
 /// keeps it.
@@ -1495,6 +1500,16 @@ fn failed_run_line(run: &FailedRun) -> String {
         line.push_str(&format!(" — {u}"));
     }
     line
+}
+
+/// A wait's length as the duration grammar writes it, so it can be passed back as a
+/// `--timeout`: `45s`, `10m`, `1h30m`, `2h0m5s` reads `2h5s`. Whole seconds; zero is `0s`.
+fn span(d: std::time::Duration) -> String {
+    let secs = d.as_secs();
+    let parts = [(secs / 3600, "h"), (secs / 60 % 60, "m"), (secs % 60, "s")];
+    let text: String =
+        parts.iter().filter(|(n, _)| *n > 0).map(|(n, unit)| format!("{n}{unit}")).collect();
+    if text.is_empty() { "0s".to_owned() } else { text }
 }
 
 fn quoted(server_message: &str) -> String {
@@ -1774,6 +1789,19 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 Phase::Headers => "the request was sent, so a write may have completed. Read-only requests are safe to retry.",
                 Phase::Body => "the response had started. Check the result before retrying a write.",
             })),
+
+        BodyCut { host, cause } => a
+            .fact("host", host)
+            .fact("cause", cause)
+            // What the request was is not known here: its answer is read after it was sent.
+            .todo(Line::text(
+                "the answer is incomplete. A request that only reads can be repeated. Check the \
+                 result before retrying a write.",
+            ))
+            .todo(
+                Line::step(1, here(ctx, Some(host), "api version", None))
+                    .and_text("  (check server availability)"),
+            ),
 
         Proxy { proxy, cause } => a
             .fact("proxy", proxy)
@@ -2751,6 +2779,14 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 )
                 .todo(Line::note("no CI result returns exit code 8, as pending CI does."))
         }
+        // The loop knows how to resume. What failed may pass, or it would have ended the wait.
+        StillPending { resume, failed, .. } => a
+            .todo(Line::text(match failed {
+                Some(_) => "the server has not answered yet; it may need more time.",
+                None => "nothing has failed yet; it needs more time.",
+            }))
+            .todo(Line::step(1, reaching(ctx, resume)).and_text("  (keep waiting)"))
+            .todo(Line::note("still pending returns exit code 8. Rate limits also use this code.")),
 
         // The content of this advice is load-bearing: `http::paginate`'s rule-(f) test asserts
         // that the rendering names the page count, a `?page`-ignoring instance, a
@@ -3442,6 +3478,7 @@ mod tests {
             withheld_body: None,
             batch: None,
             unsent: false,
+            retry_after: None,
             route: crate::error::Route::Api,
         }
     }
@@ -3503,6 +3540,7 @@ mod tests {
             Connect { .. } => "Connect",
             Tls { .. } => "Tls",
             Timeout { .. } => "Timeout",
+            BodyCut { .. } => "BodyCut",
             Proxy { .. } => "Proxy",
             NoHostConfigured => "NoHostConfigured",
             UnknownHost { .. } => "UnknownHost",
@@ -3549,6 +3587,7 @@ mod tests {
             CiFailed { .. } => "CiFailed",
             CiPending { .. } => "CiPending",
             CiNoRuns { .. } => "CiNoRuns",
+            StillPending { .. } => "StillPending",
             RateLimited { .. } => "RateLimited",
             Forbidden { .. } => "Forbidden",
             ServerError { .. } => "ServerError",
@@ -3702,6 +3741,10 @@ mod tests {
                 host: "git.example.org".into(),
                 after: Duration::from_secs(30),
                 phase: Phase::Headers,
+            },
+            BodyCut {
+                host: "git.example.org".into(),
+                cause: "unexpected EOF during chunk size line".into(),
             },
             Proxy {
                 proxy: "proxy.corp:3128".into(),
@@ -4052,6 +4095,12 @@ mod tests {
                 target: Some("main".into()),
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 workflow: Some("ci.yml".into()),
+            },
+            StillPending {
+                what: "the first check".into(),
+                waited: Duration::from_secs(600),
+                failed: None,
+                resume: Command::new("notification watch --timeout 10m"),
             },
             PaginationDidNotTerminate { pages: 10_000, items: 500_000 },
             RateLimited {
@@ -5528,6 +5577,54 @@ mod tests {
         );
         assert!(out.contains("fjo ci watch feature/x --appear-timeout 300"), "{out}");
         insta::assert_snapshot!(out);
+    }
+
+    /// A wait that reached its deadline: the headline says what and for how long, in the
+    /// duration grammar, and the remedy is the command that resumes it.
+    #[test]
+    fn snapshot_still_pending() {
+        let out = snap(
+            ErrorKind::StillPending {
+                what: "the first check".into(),
+                waited: Duration::from_secs(3_900),
+                failed: None,
+                resume: Command::new("notification watch --timeout 1h5m"),
+            },
+            RequestCtx::default(),
+        );
+        assert!(out.contains("the first check is still pending after 1h5m"), "{out}");
+        assert!(out.contains("fjo notification watch --timeout 1h5m"), "{out}");
+        insta::assert_snapshot!(out);
+    }
+
+    /// Bug this prevents: "nothing has failed yet" said of a wait whose every request failed.
+    #[test]
+    fn a_wait_that_only_saw_failures_names_the_last_one() {
+        let e = Error::new(ErrorKind::StillPending {
+            what: "the first check".into(),
+            waited: Duration::from_secs(60),
+            failed: Some("server error (HTTP 503)".into()),
+            resume: Command::new("notification watch --timeout 2m"),
+        });
+        assert_eq!(
+            error_headline(&e),
+            "the first check is still pending after 1m; the latest request failed: server error \
+             (HTTP 503)"
+        );
+        let out = render(&e, Color::Never);
+        assert!(!out.contains("nothing has failed"), "{out}");
+        assert!(out.contains("fjo notification watch --timeout 2m"), "{out}");
+        assert_eq!(e.exit_code(), 8);
+    }
+
+    #[test]
+    fn a_span_is_written_as_a_duration_flag_takes_it() {
+        let secs = |n| span(Duration::from_secs(n));
+        assert_eq!(secs(0), "0s");
+        assert_eq!(secs(45), "45s");
+        assert_eq!(secs(600), "10m");
+        assert_eq!(secs(5_400), "1h30m");
+        assert_eq!(secs(7_205), "2h5s");
     }
 
     /// A [`Command`] keeps its flags before the `--` that ends them and its operands after it, so

@@ -276,7 +276,7 @@ mod tests {
         fn close(self) -> (Vec<String>, String) {
             let fake = self.start();
             let argv = ["pr", "close", "5", "-d", "-c", "bye", "-R", "o/r"];
-            let (result, _, said) = t::run_heard(&argv, fake.clone(), t::checkout);
+            let (result, said) = t::run_said(&argv, fake.clone(), t::checkout);
             result.unwrap_or_else(|e| panic!("{e:?}"));
             let mut sent = t::requests(&fake);
             sent.retain(|r| !r.starts_with("GET"));

@@ -241,7 +241,7 @@ mod tests {
         let run = |argv: &[&str]| {
             let fake = server();
             let argv = [argv, &["-R", "o/r"]].concat();
-            let (result, out, err) = t::run_heard(&argv, fake.clone(), t::checkout);
+            let t::Said { result, out, err } = t::run_both(&argv, &fake, t::checkout);
             result.unwrap_or_else(|e| panic!("{argv:?}: {e:?}"));
             (writes(&fake), out, err)
         };
@@ -320,7 +320,7 @@ mod tests {
             t::on(t::transport(), "GET", at, Canned::json(200, issue(4, r#""state":"open""#)));
         let fake = t::on(fake, "PUT", &format!("{at}/lock"), Canned::new(409));
         let argv = ["issue", "lock", "4", "-r", "spam", "-R", "o/r"];
-        let (result, out, _) = t::run_heard(&argv, Arc::new(fake), t::checkout);
+        let t::Said { result, out, .. } = t::run_both(&argv, &Arc::new(fake), t::checkout);
         result.unwrap();
         assert!(out.starts_with("Issue #4 (T4) is already locked\n"), "{out}");
     }

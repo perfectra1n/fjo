@@ -193,12 +193,41 @@ impl<'a> Pipeline<'a> {
     /// On a terminal, control characters in the data are made visible (see [`escape`]); a pipe
     /// and a file get them as they are.
     pub fn render(&self, value: Value, term: &Term, out: &mut impl Write) -> Result<(), Error> {
+        self.write(value, term, Shape::Document, out)
+    }
+
+    /// Transform and render one record of an open-ended stream: like [`Pipeline::render`], but
+    /// JSON is always one compact line (NDJSON, so `while read -r line` works on a terminal too),
+    /// and CSV writes its header only when `header` says so.
+    pub fn render_record(
+        &self,
+        value: Value,
+        term: &Term,
+        header: csv::Header,
+        out: &mut impl Write,
+    ) -> Result<(), Error> {
+        self.write(value, term, Shape::Record(header), out)
+    }
+
+    fn write(
+        &self,
+        value: Value,
+        term: &Term,
+        shape: Shape,
+        out: &mut impl Write,
+    ) -> Result<(), Error> {
         let results = self.transform(value)?;
         if let Some(template) = self.template {
             for value in &results {
                 let shown = escape::guarded(term).then(|| escape::visible_value(value));
-                let value = shown.as_ref().unwrap_or(value);
-                out.write_all(template.render(value, term)?.as_bytes())?;
+                let text = template.render(shown.as_ref().unwrap_or(value), term)?;
+                out.write_all(text.as_bytes())?;
+                // A record is a line: a template that did not end its own gets one, or the next
+                // record would run on from it. One that printed nothing for this record (an
+                // `if` that did not hold) prints no empty line either.
+                if matches!(shape, Shape::Record(_)) && !text.is_empty() && !text.ends_with('\n') {
+                    out.write_all(b"\n")?;
+                }
             }
             return Ok(());
         }
@@ -208,16 +237,35 @@ impl<'a> Pipeline<'a> {
             return Ok(());
         }
         if let (Encoding::Csv, Some(fields)) = (self.encoding, self.fields) {
+            let header = match shape {
+                Shape::Document => csv::Header::Write,
+                Shape::Record(header) => header,
+            };
             for value in &results {
-                csv::write(value, fields, term, out)?;
+                csv::write_rows(value, fields, header, term, out)?;
             }
             return Ok(());
         }
         for value in &results {
-            write_json(value, term, out)?;
+            match shape {
+                Shape::Document => write_json(value, term, out)?,
+                Shape::Record(_) => {
+                    let line = serde_json::to_string(value).map_err(io::Error::other)?;
+                    let shown = escape::guarded(term).then(|| escape::visible_json(&line));
+                    out.write_all(shown.as_deref().unwrap_or(&line).as_bytes())?;
+                    out.write_all(b"\n")?;
+                }
+            }
         }
         Ok(())
     }
+}
+
+/// What [`Pipeline`] is writing: a whole document, or one record of a stream.
+#[derive(Debug, Clone, Copy)]
+enum Shape {
+    Document,
+    Record(csv::Header),
 }
 
 /// Serialize a JSON document: **pretty on a TTY, compact when piped.**
@@ -374,6 +422,8 @@ pub fn process_stdout() -> Box<dyn Write> {
 /// Standard error, likewise: the one place it is taken, and guarded on a terminal.
 ///
 /// `FJO_FORCE_TTY` counts as a terminal here too: someone reads what it is set for.
+///
+/// Under test, a thread inside `capture::said_by` writes to that instead.
 pub fn stderr() -> Box<dyn Write> {
     #[cfg(test)]
     if let Some(buf) = capture::said() {
@@ -427,7 +477,7 @@ pub fn write_rendered(
     Ok(out.flush()?)
 }
 
-/// A shared byte buffer standing in for standard output, so tests can read what a command wrote.
+/// A shared byte buffer standing in for a standard stream, so tests can read what a command wrote.
 #[cfg(test)]
 pub mod capture {
     use std::cell::RefCell;
@@ -666,6 +716,7 @@ mod tests {
         let (jq, nested) =
             (Filter::compile(".[].title").unwrap(), Filter::compile("map(.title)").unwrap());
         let template = Template::parse("{{range .}}{{.title}}{{tablerow .title}}{{end}}").unwrap();
+        let record = Template::parse("{{.title}}").unwrap();
         let pipelines = [
             Pipeline::new().fields(Some(&fields)),
             Pipeline::new().fields(Some(&fields)).encoding(Encoding::Csv),
@@ -680,6 +731,19 @@ mod tests {
                 let mut buf = Vec::new();
                 p.render(doc.clone(), &term, &mut buf).unwrap();
                 let shown = String::from_utf8(buf).unwrap();
+                assert!(!shown.chars().any(|c| c.is_control() && c != '\n'), "{shown:?}");
+                assert!(shown.contains("]0;x"), "still legible: {shown:?}");
+            }
+            // One record of a stream, in each of its forms.
+            let records = [
+                Pipeline::new(),
+                Pipeline::new().fields(Some(&fields)).encoding(Encoding::Csv),
+                Pipeline::new().template(Some(&record)),
+            ];
+            for p in &records {
+                let mut buf = Vec::new();
+                p.render_record(doc[0].clone(), &term, csv::Header::Skip, &mut buf).unwrap();
+                let shown = strip_ansi(&String::from_utf8(buf).unwrap());
                 assert!(!shown.chars().any(|c| c.is_control() && c != '\n'), "{shown:?}");
                 assert!(shown.contains("]0;x"), "still legible: {shown:?}");
             }

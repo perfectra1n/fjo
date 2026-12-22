@@ -252,7 +252,7 @@ mod tests {
     fn run(flags: &[&str]) -> (Result<Vec<i64>>, String, Arc<FakeTransport>) {
         let fake = server();
         let argv = [&["issue", "list", "--json", "number"], flags].concat();
-        let (result, out, said) = t::run_heard(&argv, Arc::clone(&fake), t::checkout);
+        let t::Said { result, out, err: said } = t::run_both(&argv, &fake, t::checkout);
         let numbers = result.map(|()| {
             let rows: Vec<serde_json::Value> = serde_json::from_str(&out).expect("a JSON list");
             rows.iter().map(|r| r["number"].as_i64().expect("a number")).collect()
@@ -308,7 +308,7 @@ mod tests {
     fn the_page_is_the_one_for_the_kind_and_says_what_it_cannot_show() {
         let open = |flags: &[&str]| {
             let argv = [&["issue", "list", "-w"], flags].concat();
-            let (result, out, said) = t::run_heard(&argv, server(), t::checkout);
+            let t::Said { result, out, err: said } = t::run_both(&argv, &server(), t::checkout);
             result.unwrap();
             (out, said)
         };

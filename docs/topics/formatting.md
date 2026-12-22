@@ -10,6 +10,10 @@ fields a command has, with their types, without contacting the server. A field t
 does not exist is a usage error that suggests the nearest one. JSON is pretty-printed
 on a terminal and one line per document in a pipe.
 
+A stream (`fjo notification watch`) prints each item as it comes: one compact JSON object
+per line, on a terminal too. `--jq` and `--template` run on each item, and `--csv` writes
+its header once.
+
 `fjo schema` prints the fields of the commands at once, as JSON. It leaves out the
 `fjo raw` operations; a bare `--json` on one lists its fields.
 

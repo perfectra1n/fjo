@@ -24,6 +24,7 @@
 
 pub mod auth;
 pub mod base64;
+mod bound;
 pub mod encode;
 pub mod instance;
 pub mod multipart;
@@ -66,6 +67,7 @@ use crate::error::{CredentialKind, Error, ErrorKind, RequestCtx, Result, TokenSo
 pub use http::Method;
 
 pub use auth::{Auth, Credentials, SudoStyle};
+pub use bound::{Bounded, bound_requests};
 pub use instance::InstanceRoot;
 pub use multipart::{Part, Progress};
 pub use paginate::{PageInfo, Paginator, StopReason};
@@ -505,6 +507,11 @@ impl Client {
 
     pub fn host(&self) -> &str {
         &self.inner.host
+    }
+
+    /// Whether requests carry a credential: `false` for a client built with [`Auth::None`].
+    pub fn is_authenticated(&self) -> bool {
+        !self.inner.creds.auth.is_none()
     }
 
     /// The account this client is acting as, when one is known.
@@ -1023,8 +1030,11 @@ impl Client {
         // Whether an earlier attempt may have been carried out, its answer lost. A rate limit
         // refuses before anything is done.
         let mut may_be_done = false;
+        // When the first attempt began: a bound held ([`bound_requests`]) counts the request's
+        // time, retries included, from here.
+        let started = tokio::time::Instant::now();
         loop {
-            let http = self.prepare(req, url)?;
+            let http = self.prepare(req, url, started)?;
             let replayable = http.body.is_replayable();
             let method = http.method.clone();
 
@@ -1041,12 +1051,15 @@ impl Client {
                         retry::Jitter::sample(),
                     );
                     match decision {
-                        retry::Decision::Retry { after, reason } => {
+                        // A bound that this wait would cross ends the request with this answer.
+                        retry::Decision::Retry { after, reason }
+                            if bound::may_retry(started, after) =>
+                        {
                             may_be_done |= reason != retry::RetryReason::RateLimited;
                             self.wait(attempt, after, reason).await;
                             attempt += 1;
                         }
-                        retry::Decision::Fail => {
+                        retry::Decision::Retry { .. } | retry::Decision::Fail => {
                             let gone = may_be_done && method == Method::DELETE && status == 404;
                             if gone && let Some(tell) = &self.inner.on_gone {
                                 tell(&req.path);
@@ -1064,12 +1077,14 @@ impl Client {
                         retry::Jitter::sample(),
                     );
                     match decision {
-                        retry::Decision::Retry { after, reason } => {
+                        retry::Decision::Retry { after, reason }
+                            if bound::may_retry(started, after) =>
+                        {
                             may_be_done |= !e.never_sent();
                             self.wait(attempt, after, reason).await;
                             attempt += 1;
                         }
-                        retry::Decision::Fail => {
+                        retry::Decision::Retry { .. } | retry::Decision::Fail => {
                             return Err(e.with_ctx(self.ctx(req, None)));
                         }
                     }
@@ -1095,7 +1110,12 @@ impl Client {
     }
 
     /// Build the wire request. The **only** place headers and URLs are assembled.
-    fn prepare(&self, req: &Request, url_override: Option<&str>) -> Result<HttpRequest> {
+    fn prepare(
+        &self,
+        req: &Request,
+        url_override: Option<&str>,
+        started: tokio::time::Instant,
+    ) -> Result<HttpRequest> {
         let mut headers = HeaderMap::new();
         headers.insert(http::header::ACCEPT, http::HeaderValue::from_str(req.accept.header())?);
 
@@ -1151,7 +1171,7 @@ impl Client {
             url,
             headers,
             body,
-            timeout: req.timeout,
+            timeout: bound::timeout_for(started, req.timeout),
             instance: Some(self.inner.root.clone()),
             no_redirects: req.no_redirects,
         })
@@ -1218,6 +1238,7 @@ impl Client {
             withheld_body: None,
             batch: None,
             unsent: false,
+            retry_after: None,
             // `req.path` is under the API root; `web_send` marks a web-root request as it leaves.
             route: crate::error::Route::Api,
         }
@@ -1270,7 +1291,9 @@ impl Client {
         }
 
         let kind = classify::classify(status, headers, body, &cctx);
-        Error::new(kind).with_ctx(self.ctx(req, Some(status)))
+        let retry_after =
+            headers.get("retry-after").and_then(|v| v.to_str().ok()).and_then(retry::retry_after);
+        Error::new(kind).with_ctx(RequestCtx { retry_after, ..self.ctx(req, Some(status)) })
     }
 
     // ------------------------------------------------------------------------------ decoding

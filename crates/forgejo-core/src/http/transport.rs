@@ -651,7 +651,7 @@ fn classify_reqwest_body(e: &reqwest::Error, host: &str) -> Error {
             phase: Phase::Body,
         });
     }
-    Error::new(ErrorKind::Io(std::io::Error::other(masked_chain(e))))
+    Error::new(ErrorKind::BodyCut { host: host.to_owned(), cause: masked_chain(e) })
 }
 
 fn is_dns(lower: &str) -> bool {
@@ -832,6 +832,8 @@ pub struct RecordedCall {
     pub headers: Vec<(String, String)>,
     /// Present for buffered bodies; `None` for streamed ones, which the fake does not read.
     pub body: Option<Bytes>,
+    /// The time it was given, as [`HttpRequest::timeout`].
+    pub timeout: Option<Duration>,
 }
 
 impl RecordedCall {
@@ -979,6 +981,7 @@ impl Transport for FakeTransport {
                 OutBody::Bytes { data, .. } => Some(data.clone()),
                 _ => None,
             },
+            timeout: req.timeout,
         };
         self.calls.lock().expect("fake transport call log").push(call.clone());
 

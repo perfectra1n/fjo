@@ -122,14 +122,20 @@ pub fn state_cell(term: &Term, state: impl Display) -> String {
 /// **foreground** colour: as a background it would be unreadable against half the themes in
 /// use, since Forgejo does not record whether the label was designed for a light or dark one.
 pub fn label_chip(term: &Term, label: &Label) -> String {
-    match (term.color, label.color.parse::<HexColor>()) {
+    chip(term, &label.name, &label.color)
+}
+
+/// [`label_chip`] for a label that is not a [`Label`] (a label set's template): `name` painted in
+/// `color` on a colour terminal, plain otherwise.
+pub fn chip(term: &Term, name: &str, color: &str) -> String {
+    match (term.color, color.parse::<HexColor>()) {
         (true, Ok(color)) => {
             let (r, g, b) = color.rgb();
             let style = anstyle::Style::new()
                 .fg_color(Some(anstyle::Color::Rgb(anstyle::RgbColor(r, g, b))));
-            paint(term, style, &label.name)
+            paint(term, style, name)
         }
-        _ => label.name.clone(),
+        _ => name.to_owned(),
     }
 }
 

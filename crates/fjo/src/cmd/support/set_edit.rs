@@ -76,28 +76,35 @@ impl<'a, T: AsRef<str> + fmt::Display> SetEdit<'a, T> {
     /// `flag` is the noun after `--add-`, such as `label`. Call it before any request, so a
     /// contradictory command line costs nothing and changes nothing.
     pub fn validate(&self, flag: &str, cmp: Compare) -> Result<()> {
+        self.validate_flags(&format!("--add-{flag}"), &format!("--remove-{flag}"), cmp)
+    }
+
+    /// [`SetEdit::validate`], for a pair not spelled `--add-X`/`--remove-X`
+    /// (`--allow-merge-style`/`--disallow-merge-style`, `--copy`/`--no-copy`): `add` and `remove`
+    /// are the two flags in full.
+    pub fn validate_flags(&self, add: &str, remove: &str, cmp: Compare) -> Result<()> {
         let clash = self.add.iter().find_map(|a| {
             self.remove.iter().find(|r| cmp.same(a.as_ref(), r.as_ref())).map(|r| (a, r))
         });
         match clash {
             None => Ok(()),
-            Some((added, removed)) => Err(usage(format!(
-                "`--add-{flag} {added}` and `--remove-{flag} {removed}` cancel out; pass one"
-            ))),
+            Some((added, removed)) => {
+                Err(usage(format!("`{add} {added}` and `{remove} {removed}` cancel out; pass one")))
+            }
         }
     }
 }
 
-impl SetEdit<'_, String> {
+impl<T: Clone + AsRef<str>> SetEdit<'_, T> {
     /// The edited set: `current` minus the removals, then each addition not already present.
     ///
     /// Order-preserving, so an edit does not reshuffle a list for no reason, and idempotent:
     /// adding what is already there does not duplicate it.
-    pub fn apply(&self, current: Vec<String>, cmp: Compare) -> Vec<String> {
+    pub fn apply(&self, current: Vec<T>, cmp: Compare) -> Vec<T> {
         let mut out = current;
-        out.retain(|existing| !self.remove.iter().any(|r| cmp.same(r, existing)));
+        out.retain(|existing| !self.remove.iter().any(|r| cmp.same(r.as_ref(), existing.as_ref())));
         for value in self.add {
-            if !out.iter().any(|existing| cmp.same(existing, value)) {
+            if !out.iter().any(|existing| cmp.same(existing.as_ref(), value.as_ref())) {
                 out.push(value.clone());
             }
         }

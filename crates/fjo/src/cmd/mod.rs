@@ -19,6 +19,7 @@
 //! `fjo raw` command doing the same job. That is deliberate: every endpoint already works, so
 //! an unimplemented porcelain command is a missing convenience, never a missing capability.
 
+pub mod activity;
 pub mod admin;
 pub mod alias;
 pub mod auth;
@@ -164,6 +165,9 @@ pub enum Porcelain {
     /// Open a repository or resource in a browser
     #[command(name = "browse")]
     Browse(browse::Args),
+    /// What happened around you, a user, an organization or a team
+    #[command(name = "activity")]
+    Activity(activity::Args),
     /// Tracked time on issues
     #[command(name = "times")]
     Times(times::Args),
@@ -254,6 +258,7 @@ impl Porcelain {
             Self::Notification(a) => notification::run(globals, a),
             Self::Search(a) => search::run(globals, a),
             Self::Browse(a) => browse::run(globals, a),
+            Self::Activity(a) => activity::run(globals, a),
             Self::Times(a) => times::run(globals, a),
             Self::Stopwatch(a) => stopwatch::run(globals, a),
             Self::Wiki(a) => wiki::run(globals, a),

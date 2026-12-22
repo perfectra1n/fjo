@@ -756,7 +756,7 @@ mod tests {
     fn run(argv: &[&str]) -> (Result<()>, Vec<String>, String) {
         let fake = Arc::new(server());
         let argv: Vec<&str> = argv.iter().copied().chain(["-R", "o/r"]).collect();
-        let (ran, _, said) = t::run_heard(&argv, fake.clone(), t::checkout);
+        let (ran, said) = t::run_said(&argv, fake.clone(), t::checkout);
         (ran, writes(&fake), said)
     }
 
@@ -858,7 +858,7 @@ mod tests {
         for (argv, sent) in cases {
             let fake = Arc::new(with_dependencies(false));
             let argv: Vec<&str> = argv.iter().copied().chain(["-R", "o/r"]).collect();
-            let (ran, ..) = t::run_heard(&argv, fake.clone(), t::checkout);
+            let (ran, _) = t::run_said(&argv, fake.clone(), t::checkout);
             let e = ran.expect_err("refused");
             assert_eq!(e.exit_code(), 2, "{argv:?}: {e:?}");
             assert!(e.to_string().contains("switched off in o/r"), "{argv:?}: {e}");
@@ -902,7 +902,8 @@ mod tests {
         let argv = ["issue", "create", "--title", "T", "-b", "x", "-l", "bug", "-a", "ann"];
         let argv: Vec<&str> =
             argv.into_iter().chain(["--deadline", "2026-12-31", "-R", "o/r"]).collect();
-        let (ran, printed, said) = t::run_heard(&argv, Arc::new(fake), t::checkout);
+        let t::Said { result: ran, out: printed, err: said } =
+            t::run_both(&argv, &Arc::new(fake), t::checkout);
         ran.expect("the issue is there");
         assert!(printed.contains("issues/9"), "{printed}");
         assert!(said.contains("without its labels, assignees, due date"), "{said}");

@@ -58,6 +58,7 @@ pub mod drafts;
 pub mod editor;
 pub mod emit;
 pub mod fields;
+pub mod filters;
 pub mod fs;
 pub mod interact;
 pub mod machine;
@@ -65,6 +66,7 @@ pub mod page;
 pub mod poll;
 pub mod render;
 pub mod resolve;
+pub mod select;
 pub mod set_edit;
 pub mod steps;
 pub mod targets;
@@ -84,7 +86,7 @@ pub use page::{
     DEFAULT_LIMIT, Fetched, Walked, Window, banner, envelope, fetch, limit, plural_s,
     truncation_banner,
 };
-pub use poll::Interval;
+pub use poll::{Interval, Outage, Tick, Ticker, Timeout};
 pub use set_edit::{Compare, SetEdit};
 pub use value_file::{FileArg, Shape};
 pub use web::{ListPage, WebUrl, left_behind};

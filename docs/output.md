@@ -17,7 +17,7 @@ Projection happens **before** jq, matching `gh`. So `--json state --jq '.[].numb
 | | terminal | piped |
 | --- | --- | --- |
 | Table | space-padded columns, dim underlined header, `Showing N of M` banner | **TAB-separated, no header, no padding, no truncation, empty cells preserved** |
-| JSON | pretty-printed | compact |
+| JSON | pretty-printed, except a stream's items (`notification watch`): one line each | compact |
 | Colour | on unless disabled | off unless forced |
 | Pager | used | never |
 

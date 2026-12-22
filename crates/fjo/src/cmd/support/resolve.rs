@@ -267,7 +267,7 @@ pub async fn label_ids(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<V
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    let (repo, org, unread) = usable_labels(api, slug, names).await?;
+    let (repo, org, unread) = usable_labels(api, slug, names, Matching::IgnoreCase).await?;
     ids_among(&repo, &org, slug, names).map_err(|e| or_unread(e, unread))
 }
 
@@ -303,7 +303,7 @@ fn ids_among(
 }
 
 /// The labels `slug`'s issues can carry, as far as `names` need: the repository's, and its
-/// organization's only when one of `names` is not among the repository's.
+/// organization's only when one of `names`, compared by `rule`, is not among the repository's.
 ///
 /// Only pay for the organization's labels if a name is still unaccounted for. On a user-owned
 /// repository the `/orgs/{owner}` call is a guaranteed 404, which means "no organization
@@ -311,22 +311,28 @@ fn ids_among(
 /// passed off as a label that does not exist. A token that may not read them is neither: the name
 /// is still most likely a typo, so the third answer says, for [`or_unread`] to add to the refusal,
 /// that they were left out.
-async fn usable_labels(
+pub(super) async fn usable_labels(
     api: &Api,
     slug: &RepoSlug,
     names: &[String],
+    rule: Matching,
 ) -> Result<(Vec<Label>, Vec<Label>, Option<String>)> {
     let repo = labels(api, &LabelScope::Repo(slug.clone())).await?;
-    let missing = |name: &String| {
-        matches!(pick(&repo, name, label_name, Matching::IgnoreCase), Err(Miss::None { .. }))
-    };
+    let missing =
+        |name: &String| matches!(pick(&repo, name, label_name, rule), Err(Miss::None { .. }));
     if !names.iter().any(missing) {
         return Ok((repo, Vec::new(), None));
     }
-    let owner = &slug.owner;
-    match labels(api, &LabelScope::Org(owner.clone())).await {
-        Ok(org) => Ok((repo, org, None)),
-        Err(e) if e.is_not_found() => Ok((repo, Vec::new(), None)),
+    let (org, unread) = org_labels(api, &slug.owner).await?;
+    Ok((repo, org, unread))
+}
+
+/// The labels of the organization `owner`: none for a user, whose `/orgs/{owner}` is a 404. With
+/// a login that may not read them, none and why, which is no reason to stop.
+pub(super) async fn org_labels(api: &Api, owner: &str) -> Result<(Vec<Label>, Option<String>)> {
+    match labels(api, &LabelScope::Org(owner.to_owned())).await {
+        Ok(org) => Ok((org, None)),
+        Err(e) if e.is_not_found() => Ok((Vec::new(), None)),
         Err(e) => match e.kind() {
             ErrorKind::InsufficientScope { needed, .. } => {
                 let needs = match needed.as_slice() {
@@ -337,12 +343,12 @@ async fn usable_labels(
                     "{owner}'s organization labels were not looked at: reading them takes a token \
                      with {needs}"
                 );
-                Ok((repo, Vec::new(), Some(unread)))
+                Ok((Vec::new(), Some(unread)))
             }
             ErrorKind::Forbidden { .. } => {
                 let unread =
                     format!("{owner}'s organization labels may not be read with this login");
-                Ok((repo, Vec::new(), Some(unread)))
+                Ok((Vec::new(), Some(unread)))
             }
             _ => Err(e),
         },
@@ -352,7 +358,8 @@ async fn usable_labels(
 /// Whether nothing `slug`'s issues can carry is called `name`: neither a label of the repository
 /// nor one of its organization, whose labels must have been readable to say so.
 pub async fn no_label_is_named(api: &Api, slug: &RepoSlug, name: &str) -> Result<bool> {
-    let (repo, org, unread) = usable_labels(api, slug, &[name.to_owned()]).await?;
+    let (repo, org, unread) =
+        usable_labels(api, slug, &[name.to_owned()], Matching::IgnoreCase).await?;
     Ok(unread.is_none() && !repo.iter().chain(&org).any(|l| same_name_ci(&l.name, name)))
 }
 
@@ -422,7 +429,7 @@ pub async fn plan_label_change(
     if looked_up.is_empty() {
         return Ok((LabelChange { add: Vec::new(), remove, result }, Vec::new()));
     }
-    let (repo, org, unread) = usable_labels(api, slug, &looked_up).await?;
+    let (repo, org, unread) = usable_labels(api, slug, &looked_up, Matching::IgnoreCase).await?;
 
     // A `--remove-label` that matches no attached label: a note for each label there is, and a
     // refusal for a name no label has.
@@ -552,6 +559,37 @@ const TEAM_SCAN: usize = 1000;
 pub async fn teams(api: &Api, org: &str) -> Result<Vec<Team>> {
     let q = forgejo_client::query::OrgListTeamsQuery::default();
     api.org().list_teams(org, &q).take(TEAM_SCAN).try_collect().await
+}
+
+/// What an account name is, as `GET /orgs/{owner}` tells it.
+#[derive(Debug)]
+pub enum OwnerKind {
+    /// An organization, by its name as the server spells it.
+    Org(String),
+    /// Not an organization: a user, or nothing at all (the 404 is the answer, not an error).
+    User,
+    /// The server would not say: a token that may not read organizations (403, or a missing
+    /// scope). The error is kept for a caller that cannot go on without knowing; one that can
+    /// treats the name as a user's, whose route such a token can read, and a real organization
+    /// then fails there with its own not-found.
+    Unknown(Error),
+}
+
+/// Whether `owner` names an organization: one `GET /orgs/{owner}`.
+pub async fn owner_kind(api: &Api, owner: &str) -> Result<OwnerKind> {
+    match api.org().get(owner).await {
+        Ok(org) => Ok(OwnerKind::Org(org.name)),
+        Err(e) if e.is_not_found() => Ok(OwnerKind::User),
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::Forbidden { .. } | ErrorKind::InsufficientScope { .. }
+            ) =>
+        {
+            Ok(OwnerKind::Unknown(e))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// The team of `org` called `name`, ignoring case: Forgejo's own team names are display-cased

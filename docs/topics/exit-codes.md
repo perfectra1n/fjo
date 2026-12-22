@@ -1,6 +1,8 @@
 # Exit codes
 
-    0    success, including an empty list, and a --dry-run that stopped at a write
+    0    success, including an empty list, a --dry-run that stopped at a write, and a
+         stream (notification watch) that reached its --timeout after a check that
+         answered (one whose latest checks were failing exits with that failure's code)
     1    the command failed, including a failed check (pr checks, commit status) or
          failed CI (ci)
     2    usage error: an unknown command or flag, a missing or invalid argument, or a
@@ -11,10 +13,12 @@
     6    network or transport failure
     7    server error (5xx)
     8    no result yet: rate limited, checks or CI still pending, a check the base branch
-         requires not reported yet (pr checks), or no CI run appeared before
-         `ci watch --appear-timeout`; wait and retry
+         requires not reported yet (pr checks), no CI run appeared before
+         `ci watch --appear-timeout`, or `notification watch` reached its --timeout before
+         any check answered; wait and retry
     130  interrupted with Ctrl-C, also at a prompt
 
-0, 1, 2 and 4 match `gh`. An empty list is success, so `if fjo pr list …` tests
+`fjo status` prints the sections it could read and exits with the code of the first one it
+could not. 0, 1, 2 and 4 match `gh`. An empty list is success, so `if fjo pr list …` tests
 reachability rather than emptiness. With `FJO_ERROR_FORMAT=json` the same code is in
 the `code` field of the JSON on stderr (see `fjo help environment`).

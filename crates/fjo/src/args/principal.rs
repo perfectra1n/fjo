@@ -37,6 +37,27 @@ impl TeamRef {
     pub fn team(&self) -> &str {
         &self.full[self.slash + 1..]
     }
+
+    /// `raw` as `ORG/TEAM`: one `/`, and both halves there.
+    fn read(raw: &str) -> Option<Self> {
+        let (org, team) = raw.split_once('/')?;
+        let whole = !org.is_empty() && !team.is_empty() && !team.contains('/');
+        whole.then(|| Self { full: raw.to_owned(), slash: org.len() })
+    }
+}
+
+/// A team where nothing else can be named (`activity --team`).
+impl FromStr for TeamRef {
+    type Err = Refusal;
+
+    fn from_str(raw: &str) -> Result<Self, Refusal> {
+        Self::read(raw).ok_or_else(|| {
+            Refusal::new(format!(
+                "{:?} is not ORG/TEAM; a team is its organization, one '/', and its name",
+                forgejo_core::http::redact::typed(raw)
+            ))
+        })
+    }
 }
 
 impl Principal {
@@ -62,17 +83,15 @@ impl FromStr for Principal {
         if raw.trim().is_empty() {
             return Err(Refusal::new("the user or team is empty; pass USER or ORG/TEAM"));
         }
-        let Some(slash) = raw.find('/') else {
+        if !raw.contains('/') {
             return raw.parse().map(Self::User);
-        };
-        let (org, team) = (&raw[..slash], &raw[slash + 1..]);
-        if org.is_empty() || team.is_empty() || team.contains('/') {
-            return Err(Refusal::new(format!(
+        }
+        TeamRef::read(raw).map(Self::Team).ok_or_else(|| {
+            Refusal::new(format!(
                 "{raw:?} is neither USER nor ORG/TEAM; a team is its organization, one '/', and \
                  its name"
-            )));
-        }
-        Ok(Self::Team(TeamRef { full: raw.to_owned(), slash }))
+            ))
+        })
     }
 }
 
@@ -127,6 +146,18 @@ mod tests {
     fn a_url_is_refused_with_its_password_masked() {
         let refusal = "https://bob:hunter2@h.test/o".parse::<Principal>().expect_err("a URL");
         assert!(!refusal.to_string().contains("hunter2"), "{refusal}");
+    }
+
+    #[test]
+    fn a_team_is_its_organization_one_slash_and_its_name() {
+        let team: TeamRef = "acme/core".parse().unwrap();
+        assert_eq!((team.org(), team.team()), ("acme", "core"));
+        assert_eq!(team.to_string(), "acme/core");
+        for bad in ["acme", "acme/", "/core", "a/b/c", "", "/"] {
+            assert!(bad.parse::<TeamRef>().is_err(), "{bad:?}");
+        }
+        let said = "https://bob:hunter2@h.test/x".parse::<TeamRef>().unwrap_err().to_string();
+        assert!(!said.contains("hunter2"), "{said}");
     }
 
     #[test]
