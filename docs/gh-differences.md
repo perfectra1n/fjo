@@ -175,6 +175,8 @@ Per-host connection settings have no `gh` counterpart either. `fjo config set ca
 
 `fjo config path` prints where `config.toml` and `hosts.toml` live, and `fjo config get KEY --show-source` prints the value in effect and where it came from (`host`, `config`, `instance` or `default`). `gh` has neither. Bare `config get` prints the stored value only, so an unset key is an empty line.
 
+`fjo alias set` refuses to replace an alias that expands to something else unless `--clobber` is given, and `fjo alias delete` takes `--all`, as in `gh`; setting the same expansion again succeeds quietly. `fjo alias delete` also takes several names, checking all of them before deleting any, and `--all` asks first, so it needs `--yes` when there is no terminal.
+
 `git_protocol` is `gh`'s key with `gh`'s values (`https`, `ssh`; per host with `--host`). It chooses the URL of the remotes `repo clone`, `repo fork` and `repo create` add, and `--ssh` or `--https` on those commands overrides it for one run; `gh` has neither flag.
 
 `ssh_host` has no `gh` counterpart, because GitHub's SSH host is fixed. An instance is often reached over SSH through an `~/.ssh/config` alias (`git@work-forge:o/r.git`), which names no instance by itself. `fjo config set ssh_host work-forge --host git.example.org` says which: such remotes then resolve to that instance, and the SSH remotes `fjo` writes use the alias too, on the instance's advertised SSH port unless `ssh_host` names one (`work-forge:22`), since a port written in the remote outranks a `Port` in `~/.ssh/config`. `~/.ssh/config` itself is not read.

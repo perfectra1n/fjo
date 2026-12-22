@@ -30,7 +30,9 @@ use forgejo_core::error::{Error, ErrorKind, Result, WarningFix};
 use serde_json::{Value, json};
 
 use super::auth::common::{self};
+use crate::args::YesArg;
 use crate::cmd::support;
+use crate::cmd::support::Action;
 use crate::cmd::support::{Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::{Term, project::FieldKind, project::FieldSpec};
@@ -79,7 +81,8 @@ Manage command shortcuts stored in config.toml.
 
 Aliases can contain commands and flags. $1 through $9 substitute positional
 arguments; unused arguments are appended in order. Aliases cannot replace real
-commands or contain expansion cycles.
+commands or contain expansion cycles. `alias set` refuses to replace an alias
+that expands to something else unless you pass --clobber.
 
 Built-in aliases: pull -> pr, labels -> label, ms -> milestone, login -> auth login,
 whoami -> auth status. They are hidden from `alias list`; user aliases can replace them.
@@ -88,18 +91,20 @@ whoami -> auth status. They are hidden from `alias list`; user aliases can repla
   fjo prs                                          # runs the above
   fjo alias set co 'pr checkout $1'
   fjo co 42 --force                                # -> pr checkout 42 --force
+  fjo alias set co 'pr checkout $1 --force' --clobber
   fjo alias list
-  fjo alias delete co
+  fjo alias delete co prs
+  fjo alias delete --all --yes
   fjo alias import my-aliases.toml
   fjo alias import -                               # from stdin";
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// Create or replace an alias
+    /// Create an alias; --clobber replaces an existing one
     Set(SetArgs),
     /// Print every alias
     List(ListArgs),
-    /// Remove an alias
+    /// Remove aliases, or every alias with --all
     Delete(DeleteArgs),
     /// Add aliases from a TOML file; `-` reads stdin
     Import(ImportArgs),
@@ -112,6 +117,9 @@ pub struct SetArgs {
     /// The command it expands to, e.g. 'pr list --json number,title'
     #[arg(value_name = "EXPANSION")]
     pub expansion: String,
+    /// Replace an existing alias of the same name
+    #[arg(long)]
+    pub clobber: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -119,8 +127,14 @@ pub struct ListArgs {}
 
 #[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
-    #[arg(value_name = "NAME")]
-    pub name: String,
+    /// Aliases to delete
+    #[arg(value_name = "NAME", conflicts_with = "all")]
+    pub names: Vec<String>,
+    /// Delete every alias
+    #[arg(long)]
+    pub all: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -151,22 +165,51 @@ fn set(args: &SetArgs) -> Result<()> {
     let mut config = Config::load(common::env())?;
     let name = args.name.trim();
     let expansion = args.expansion.trim();
-
-    check_name(name)?;
-    check_expansion(name, expansion, &config.aliases())?;
-
-    let replacing = config.alias(name);
-    config.set_alias(name, expansion)?;
-    config.save()?;
-
-    let term = Term::detect();
-    match replacing {
-        Some(old) if old != expansion => {
-            support::note(&term, &format!("{name} was {old:?}, now {expansion:?}"));
-        }
-        _ => support::note(&term, &format!("{name} expands to {expansion:?}")),
+    let outcome = set_in(&mut config, name, expansion, args.clobber)?;
+    if outcome != Set::Unchanged {
+        config.save()?;
     }
+    let note = match outcome {
+        Set::Replaced { old } => format!("{name} was {old:?}, now {expansion:?}"),
+        Set::Added | Set::Unchanged => format!("{name} expands to {expansion:?}"),
+    };
+    support::note(&Term::detect(), &note);
     Ok(())
+}
+
+/// What `alias set` did.
+#[derive(Debug, PartialEq, Eq)]
+enum Set {
+    Added,
+    /// The alias already expanded to exactly this: nothing to write.
+    Unchanged,
+    /// `--clobber` replaced `old`.
+    Replaced {
+        old: String,
+    },
+}
+
+/// `alias set` against `config`, unsaved. Replacing an alias that expands to something else
+/// needs `clobber`: a script that reruns `alias set` must not silently rewrite one the user
+/// changed by hand, and `gh` refuses the same way.
+fn set_in(config: &mut Config, name: &str, expansion: &str, clobber: bool) -> Result<Set> {
+    check_name(name)?;
+    let outcome = match config.alias(name) {
+        None => Set::Added,
+        Some(old) if old == expansion => Set::Unchanged,
+        Some(old) if clobber => Set::Replaced { old },
+        Some(old) => {
+            return Err(support::usage(format!(
+                "{name:?} already expands to {old:?}; pass --clobber to replace it"
+            )));
+        }
+    };
+    // An expansion that is there already is checked too: config.toml can be edited by hand.
+    check_expansion(name, expansion, &config.aliases())?;
+    if outcome != Set::Unchanged {
+        config.set_alias(name, expansion)?;
+    }
+    Ok(outcome)
 }
 
 /// A usable alias name that does not collide with anything `fjo` already answers to.
@@ -290,16 +333,53 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
 
 fn delete(args: &DeleteArgs) -> Result<()> {
     let mut config = Config::load(common::env())?;
-    let name = args.name.trim();
-    let Some(expansion) = config.alias(name) else {
-        return Err(support::usage(format!(
-            "no alias {name:?}; `fjo alias list` shows the ones you have"
-        )));
+    let term = Term::detect();
+    let names: Vec<String> = if args.all {
+        let all: Vec<String> = config.aliases().into_keys().collect();
+        if all.is_empty() {
+            support::note(&term, "no aliases to delete");
+            return Ok(());
+        }
+        support::confirm(args.yes, Action::Fragment(&format!("delete all {} aliases", all.len())))?;
+        all
+    } else if args.names.is_empty() {
+        // Checked here rather than by clap's `required_unless_present`, which would also demand
+        // a NAME of `alias delete --dry-run`, a line the dry-run refusal exists to answer.
+        return Err(support::usage(
+            "name the aliases to delete, or pass --all; `fjo alias list` shows them",
+        ));
+    } else {
+        args.names.iter().map(|n| n.trim().to_owned()).collect()
     };
-    config.remove_aliases([name]);
+    let deleted = delete_in(&mut config, &names)?;
     config.save()?;
-    support::note(&Term::detect(), &format!("deleted {name} ({expansion:?})"));
+    for (name, expansion) in &deleted {
+        support::note(&term, &format!("deleted {name} ({expansion:?})"));
+    }
     Ok(())
+}
+
+/// Delete `names` from `config`, unsaved, returning each with the expansion it had. Every name is
+/// checked first: with any missing, nothing is deleted and the error names them all, so a typo in
+/// a list never leaves half of it done. A name given twice is acted on, and reported, once.
+fn delete_in(config: &mut Config, names: &[String]) -> Result<Vec<(String, String)>> {
+    let mut found = Vec::with_capacity(names.len());
+    let mut missing = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for name in names.iter().filter(|n| seen.insert(n.as_str())) {
+        match config.alias(name) {
+            Some(expansion) => found.push((name.clone(), expansion)),
+            None => missing.push(format!("{name:?}")),
+        }
+    }
+    if !missing.is_empty() {
+        return Err(support::usage(format!(
+            "no alias {}; nothing was deleted. `fjo alias list` shows the ones you have",
+            missing.join(", ")
+        )));
+    }
+    config.remove_aliases(found.iter().map(|(name, _)| name.as_str()));
+    Ok(found)
 }
 
 // --------------------------------------------------------------------------------- import
@@ -866,6 +946,98 @@ mod tests {
                 "{name} is a real command, so the built-in alias could never run"
             );
         }
+    }
+
+    /// An empty `config.toml` in a directory of its own, kept alive by the guard.
+    fn config() -> (tempfile::TempDir, Config) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::empty_at(dir.path());
+        (dir, config)
+    }
+
+    /// Bug this prevents: `alias set` silently overwriting an alias the user had tuned by hand,
+    /// with the old expansion gone and nothing said about it.
+    #[test]
+    fn set_refuses_to_replace_without_clobber_and_names_the_old_expansion() {
+        let (_dir, mut c) = config();
+        assert_eq!(set_in(&mut c, "co", "pr checkout $1", false).unwrap(), Set::Added);
+        let e = set_in(&mut c, "co", "issue view $1", false).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert_eq!(
+            e.to_string(),
+            r#""co" already expands to "pr checkout $1"; pass --clobber to replace it"#
+        );
+        assert_eq!(c.alias("co").as_deref(), Some("pr checkout $1"), "left as it was");
+    }
+
+    /// A provisioning script that sets the same alias twice must not fail the second time.
+    #[test]
+    fn set_same_expansion_is_a_quiet_success() {
+        let (_dir, mut c) = config();
+        set_in(&mut c, "prs", "pr list", false).unwrap();
+        assert_eq!(set_in(&mut c, "prs", "pr list", false).unwrap(), Set::Unchanged);
+    }
+
+    #[test]
+    fn clobber_replaces() {
+        let (_dir, mut c) = config();
+        set_in(&mut c, "prs", "pr list", true).unwrap();
+        assert_eq!(
+            set_in(&mut c, "prs", "issue list", true).unwrap(),
+            Set::Replaced { old: "pr list".to_owned() }
+        );
+        assert_eq!(c.alias("prs").as_deref(), Some("issue list"));
+        // `--clobber` does not waive the other checks.
+        assert_eq!(set_in(&mut c, "prs", "nonsense", true).unwrap_err().exit_code(), 2);
+        assert_eq!(c.alias("prs").as_deref(), Some("issue list"));
+    }
+
+    #[test]
+    fn delete_several_validates_all_first() {
+        let (_dir, mut c) = config();
+        set_in(&mut c, "a", "pr list", false).unwrap();
+        set_in(&mut c, "b", "issue list", false).unwrap();
+        let names = |n: &[&str]| n.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        let e = delete_in(&mut c, &names(&["a", "nope", "b", "gone"])).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        let msg = e.to_string();
+        assert!(msg.contains(r#""nope", "gone""#) && msg.contains("nothing was deleted"), "{msg}");
+        assert_eq!(c.aliases().len(), 2, "nothing deleted when one name is missing");
+
+        // A name given twice is deleted, and reported, once.
+        let deleted = delete_in(&mut c, &names(&["b", "a", "b"])).unwrap();
+        assert_eq!(
+            deleted,
+            [("b".to_owned(), "issue list".to_owned()), ("a".to_owned(), "pr list".to_owned())]
+        );
+        assert!(c.aliases().is_empty());
+    }
+
+    /// `--all` needs `--yes` when nobody can answer, and NAME and --all exclude each other.
+    #[test]
+    fn delete_all_needs_yes_without_a_prompt() {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: DeleteArgs,
+        }
+        let parse = |words: &[&str]| {
+            <Harness as clap::Parser>::try_parse_from(
+                std::iter::once("fjo").chain(words.iter().copied()),
+            )
+            .map(|h| h.args)
+        };
+        assert!(parse(&["a", "--all"]).is_err(), "not both");
+        let all = parse(&["--all"]).unwrap();
+        assert!(all.all && !all.yes.given());
+        assert_eq!(parse(&["a", "b"]).unwrap().names, ["a", "b"]);
+
+        crate::session::begin(&GlobalOpts { no_input: true, ..GlobalOpts::default() });
+        let e = support::confirm(all.yes, Action::Fragment("delete all 2 aliases")).unwrap_err();
+        crate::session::begin(&GlobalOpts::default());
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("--yes"), "{e}");
     }
 
     /// Bug this prevents: `alias list`'s `--json` field table drifting from the object it emits.

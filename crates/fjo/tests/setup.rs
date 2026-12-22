@@ -1138,6 +1138,57 @@ fn an_alias_that_shadows_a_real_command_is_refused_by_name() {
     cmd(dir.path()).args(["alias", "set", "raw", "api version"]).assert().code(2);
 }
 
+/// Bug this prevents: `alias set` silently replacing an alias someone tuned by hand.
+#[test]
+fn alias_set_over_a_different_expansion_needs_clobber() {
+    let dir = tmp();
+    cmd(dir.path()).args(["alias", "set", "shell", "completion fish"]).assert().success();
+    cmd(dir.path()).args(["alias", "set", "shell", "completion fish"]).assert().success();
+    cmd(dir.path())
+        .args(["alias", "set", "shell", "completion bash"])
+        .assert()
+        .code(2)
+        .stderr(contains("already expands to \"completion fish\""))
+        .stderr(contains("--clobber"));
+    cmd(dir.path()).arg("shell").assert().success().stdout(contains("complete -c fjo"));
+    cmd(dir.path())
+        .args(["alias", "set", "shell", "completion bash", "--clobber"])
+        .assert()
+        .success();
+    cmd(dir.path()).arg("shell").assert().success().stdout(contains("complete -c fjo").not());
+}
+
+/// `alias delete` checks every name before deleting any, and `--all` needs `--yes` with no
+/// terminal to ask.
+#[test]
+fn alias_delete_takes_several_names_or_all() {
+    let dir = tmp();
+    for (name, expansion) in [("a", "pr list"), ("b", "issue list"), ("c", "repo view")] {
+        cmd(dir.path()).args(["alias", "set", name, expansion]).assert().success();
+    }
+    let names = || {
+        let out = cmd(dir.path()).args(["alias", "list", "--json", "name"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    cmd(dir.path())
+        .args(["alias", "delete", "a", "nope", "b"])
+        .assert()
+        .code(2)
+        .stderr(contains("\"nope\""))
+        .stderr(contains("nothing was deleted"));
+    assert_eq!(names(), r#"[{"name":"a"},{"name":"b"},{"name":"c"}]"#.to_owned() + "\n");
+
+    cmd(dir.path()).args(["alias", "delete", "a", "b"]).assert().success();
+    assert_eq!(names(), "[{\"name\":\"c\"}]\n");
+
+    cmd(dir.path()).args(["alias", "delete", "--all"]).assert().code(2).stderr(contains("--yes"));
+    cmd(dir.path()).args(["alias", "delete", "--all", "--yes"]).assert().success();
+    assert_eq!(names(), "[]\n");
+    // Nothing left is not an error.
+    cmd(dir.path()).args(["alias", "delete", "--all"]).assert().success();
+    cmd(dir.path()).args(["alias", "delete"]).assert().code(2);
+}
+
 /// The worst failure this file guards against: an alias loop hanging the process before it prints
 /// anything. Detected at `set` time, and again at expansion time because `config.toml` can be
 /// hand-edited — which is exactly what this test does.

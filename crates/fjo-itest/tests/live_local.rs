@@ -779,6 +779,52 @@ fn an_ssh_alias_remote_resolves_once_ssh_host_names_it() {
 
 // ------------------------------------------------------------------------------------- alias
 
+/// `alias set` refuses to replace an alias silently, `--clobber` replaces it (and the new
+/// expansion really runs), and `alias delete` takes several names, all or nothing, or `--all`.
+#[test]
+fn aliases_refuse_silent_replacement_and_delete_in_bulk() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["alias set", "alias delete", "alias list", "issue list"],
+        hits: ["issueListIssues"],
+    );
+
+    let repo = TestRepo::create(inst, "alias-bulk");
+    let (code, body) = repo.api("POST", "issues", Some(r#"{"title":"only issue"}"#));
+    assert!((200..300).contains(&code), "seeding failed: HTTP {code}: {body}");
+    let cfg = Config::new("alias-bulk");
+    let env = cfg.env();
+    let fjo = |args: &[&str]| inst.fjo_env(Path::new("."), &env, args);
+    let prs = format!("pr list -R {}", repo.slug());
+    let issues = format!("issue list -R {}", repo.slug());
+
+    fjo(&["alias", "set", "prs", &prs]).assert_ok("fjo alias set prs");
+    fjo(&["alias", "set", "prs", &prs]).assert_ok("the same expansion again");
+    let refused = fjo(&["alias", "set", "prs", &issues]);
+    refused.assert_code(2, "fjo alias set over a different expansion");
+    refused.assert_says("--clobber");
+    fjo(&["alias", "set", "prs", &issues, "--clobber"]).assert_ok("fjo alias set --clobber");
+    let ran = fjo(&["prs", "--json", "number,title"]);
+    ran.assert_ok("fjo prs, now an alias for issue list");
+    assert_eq!(ran.json()[0]["title"].as_str(), Some("only issue"), "{}", ran.stdout);
+
+    let names = || {
+        let listed = fjo(&["alias", "list", "--json", "name"]);
+        listed.assert_ok("fjo alias list");
+        listed.json()
+    };
+    fjo(&["alias", "set", "a", &prs]).assert_ok("fjo alias set a");
+    fjo(&["alias", "delete", "prs", "a", "nope"]).assert_code(2, "a missing name deletes nothing");
+    assert_eq!(names(), serde_json::json!([{ "name": "a" }, { "name": "prs" }]));
+    fjo(&["alias", "delete", "prs", "a"]).assert_ok("fjo alias delete prs a");
+    assert_eq!(names(), serde_json::json!([]));
+
+    fjo(&["alias", "set", "b", &prs]).assert_ok("fjo alias set b");
+    fjo(&["alias", "delete", "--all"]).assert_code(2, "--all without --yes and no terminal");
+    fjo(&["alias", "delete", "--all", "--yes"]).assert_ok("fjo alias delete --all --yes");
+    assert_eq!(names(), serde_json::json!([]));
+}
+
 /// The claim the whole alias feature makes: `fjo alias set X '<command>'` then `fjo X` runs that
 /// command — including its positional placeholders — against the server.
 ///
