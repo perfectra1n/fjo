@@ -51,7 +51,7 @@ use forgejo_core::types::{RepoRef, RepoSlug};
 use forgejo_model::ActionRun;
 
 use crate::args::{ActionsOutcome, Verdict};
-use crate::cmd::run::{RUN_FIELDS, rerun_failed_jobs};
+use crate::cmd::run::{LogShape, RUN_FIELDS, rerun_failed_jobs};
 use crate::cmd::run_ref::JobRef;
 use crate::cmd::support;
 use crate::cmd::support::steps::Steps;
@@ -185,6 +185,8 @@ pub struct LogsArgs {
     /// Only runs of this workflow file, e.g. `ci.yml`
     #[arg(short = 'W', long, value_name = "FILE")]
     pub workflow: Option<String>,
+    #[command(flatten)]
+    pub shape: LogShape,
 }
 
 #[derive(Debug, Clone, ClapArgs)]

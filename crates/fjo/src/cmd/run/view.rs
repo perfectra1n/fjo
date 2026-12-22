@@ -6,8 +6,10 @@ use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::types::ids::JobId;
 use forgejo_model::{ActionRun, ActionRunJob};
 
-use super::logs::print_logs;
-use super::run_ref::{Fallback, JobRef, RunRef, job_at, repo_of, resolve_job, resolve_run};
+use super::log_shape::LogShape;
+use super::logs::{Pick, print_logs};
+use super::pick::{Pickable, run_or_pick};
+use super::run_ref::{Fallback, JobRef, RunRef, job_at, resolve_job, resolve_run};
 use super::runners::diagnose_waiting;
 use super::{ViewArgs, duration, labels};
 use crate::args::{ActionsOutcome, Verdict};
@@ -23,7 +25,12 @@ pub(super) async fn view(
     api: &Api,
     args: &ViewArgs,
 ) -> Result<()> {
-    let here = &repo_of(rt, globals, &args.run)?;
+    if !(args.log || args.log_failed) && args.shape != LogShape::default() {
+        return Err(support::usage(
+            "--timestamps and --tail are about a log; add --log or --log-failed",
+        ));
+    }
+    let (here, given) = &run_or_pick(rt, globals, api, args.run.as_ref(), Pickable::Any).await?;
     let slug = &here.slug;
 
     // `--web` is settled before anything overlaps, because it needs the run's URL and nothing
@@ -36,19 +43,24 @@ pub(super) async fn view(
                 ("--log", args.log),
                 ("--log-failed", args.log_failed),
                 ("--job", args.job.is_some()),
+                ("--no-jobs", args.no_jobs),
                 ("--exit-status", args.exit_status),
             ],
         );
-        let run = resolve_run(api, here, &args.run, Fallback::ToNumber).await?;
+        let run = resolve_run(api, here, given, Fallback::ToNumber).await?;
         return support::Interact::of(rt).open(&support::WebUrl::from_server(&run.html_url));
     }
 
-    // Every remaining path needs both.
-    let (run, jobs) = fetch_view(api, here, &args.run).await?;
+    let (run, jobs) = if args.no_jobs {
+        (resolve_run(api, here, given, Fallback::ToNumber).await?, Vec::new())
+    } else {
+        fetch_view(api, here, given).await?
+    };
 
     if args.log || args.log_failed {
-        let only = chosen_job(here, &jobs, &args.run, args.job.as_ref())?;
-        print_logs(emit, api, slug, &jobs, only, args.log_failed).await?;
+        let only = chosen_job(here, &jobs, given, args.job.as_ref())?;
+        let pick = Pick { only, failed: args.log_failed, shape: args.shape };
+        print_logs(emit, api, here, run.id, &jobs, pick).await?;
         return exit_status(args.exit_status, here, &run, &jobs);
     }
 

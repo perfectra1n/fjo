@@ -60,7 +60,9 @@ mod commit;
 mod delete;
 mod jobs;
 mod list;
+pub(crate) mod log_shape;
 mod logs;
+mod pick;
 mod rerun;
 pub(crate) mod run_ref;
 mod runners;
@@ -68,11 +70,12 @@ mod view;
 mod watch;
 
 pub(crate) use list::or_actions_are_off;
-pub(crate) use logs::{concat_logs, fetch_logs};
+pub(crate) use log_shape::LogShape;
+pub(crate) use logs::{Part, concat_logs, fetch_logs};
 pub(crate) use rerun::rerun_failed_jobs;
 pub(crate) use runners::diagnose_waiting;
 
-/// How many job logs [`print_logs`] fetches at once.
+/// How many job logs [`fetch_logs`] fetches at once.
 ///
 /// Bounded rather than "one per job": a matrix build has dozens of jobs, and an unbounded burst
 /// against a self-hosted instance behind a reverse proxy trips its rate limit — after which
@@ -162,12 +165,12 @@ pub struct ListArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct ViewArgs {
-    /// The run: an id (6442), a run number (#3623), or the run's URL
-    pub run: RunRef,
+    /// The run: an id (6442), a run number (#3623), or the run's URL; omit to pick one
+    pub run: Option<RunRef>,
     /// Print the run's logs instead of its summary
     #[arg(long)]
     pub log: bool,
-    /// Print only the logs of the jobs that failed
+    /// Print only what the failed steps of the jobs that failed wrote
     #[arg(long = "log-failed")]
     pub log_failed: bool,
     /// Only this job: its id, or its name (an unambiguous part of it)
@@ -179,12 +182,17 @@ pub struct ViewArgs {
     /// Open the run in a browser instead
     #[arg(short = 'w', long)]
     pub web: bool,
+    /// Show the run alone: no job rows, and one request instead of two
+    #[arg(long = "no-jobs", conflicts_with_all = ["log", "log_failed", "job"])]
+    pub no_jobs: bool,
+    #[command(flatten)]
+    pub shape: LogShape,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct RerunArgs {
-    /// The run: an id (6442), a run number (#3623), or the run's URL
-    pub run: RunRef,
+    /// The run: an id (6442), a run number (#3623), or the run's URL; omit to pick one
+    pub run: Option<RunRef>,
     /// Only the jobs that failed or were cancelled, and the jobs that depend on them
     #[arg(long, conflicts_with = "job")]
     pub failed: bool,
@@ -196,8 +204,8 @@ pub struct RerunArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct OneArgs {
-    /// The run: an id (6442), a run number (#3623), or the run's URL
-    pub run: RunRef,
+    /// The run: an id (6442), a run number (#3623), or the run's URL; omit to pick one
+    pub run: Option<RunRef>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -210,20 +218,22 @@ pub struct DeleteArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct LogsArgs {
-    /// The run: an id (6442), a run number (#3623), or the run's URL
-    pub run: RunRef,
+    /// The run: an id (6442), a run number (#3623), or the run's URL; omit to pick one
+    pub run: Option<RunRef>,
     /// Only this job: its id, or its name (an unambiguous part of it)
     #[arg(short = 'j', long, value_name = "JOB")]
     pub job: Option<JobRef>,
-    /// Only the logs of jobs that failed
+    /// Only the jobs that failed, and of each only the steps that failed
     #[arg(long)]
     pub failed: bool,
+    #[command(flatten)]
+    pub shape: LogShape,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct WatchArgs {
-    /// The run: an id (6442), a run number (#3623), or the run's URL
-    pub run: RunRef,
+    /// The run: an id (6442), a run number (#3623), or the run's URL; omit to pick one
+    pub run: Option<RunRef>,
     /// Seconds between polls
     #[arg(short = 'i', long, value_name = "SECONDS", default_value = "3")]
     pub interval: support::Interval,

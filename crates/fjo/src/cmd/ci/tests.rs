@@ -626,7 +626,7 @@ fn every_log_is_headed_with_its_workflow_run_and_job() {
     let runs = logs_runs();
     let picked =
         vec![(&runs[0], job(11, "build", "failure")), (&runs[1], job(21, "build", "success"))];
-    let out = logs::assemble(&picked, &["one".to_owned(), "two\n".to_owned()]);
+    let out = logs::assemble(&picked, &[Some("one".to_owned()), Some("two\n".to_owned())]);
     assert_eq!(
         out,
         "==> ci.yml / build (run 6442, job 11) <==\none\n==> release.yml / build (run 6450, job 21) <==\ntwo\n"

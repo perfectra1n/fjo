@@ -4,7 +4,8 @@ use forgejo_client::Api;
 use forgejo_core::error::Result;
 
 use super::WatchArgs;
-use super::run_ref::{Fallback, repo_of, resolve_run};
+use super::pick::{Pickable, run_or_pick};
+use super::run_ref::{Fallback, resolve_run};
 use super::runners::diagnose_waiting;
 use super::view::exit_status;
 use crate::args::ActionsOutcome;
@@ -29,10 +30,11 @@ pub(super) async fn watch(
     api: &Api,
     args: &WatchArgs,
 ) -> Result<()> {
-    let here = &repo_of(rt, globals, &args.run)?;
+    let (here, given) =
+        &run_or_pick(rt, globals, api, args.run.as_ref(), Pickable::Unfinished).await?;
     let slug = &here.slug;
     // The first poll is the resolution itself; every later one is by the resolved id.
-    let mut run = resolve_run(api, here, &args.run, Fallback::ToNumber).await?;
+    let mut run = resolve_run(api, here, given, Fallback::ToNumber).await?;
     let id = run.id.get();
     let mut announced_wait = false;
 

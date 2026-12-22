@@ -8,7 +8,8 @@ use forgejo_core::types::ids::{JobId, RunId};
 use forgejo_model::{ActionRun, ActionRunJob};
 
 use super::RerunArgs;
-use super::run_ref::{Fallback, repo_of, resolve_run};
+use super::pick::{Pickable, run_or_pick};
+use super::run_ref::{Fallback, RunRef, resolve_run};
 use super::view::chosen_job;
 use crate::args::ActionsOutcome;
 use crate::cmd::support;
@@ -22,8 +23,9 @@ pub(super) async fn rerun(
     api: &Api,
     args: &RerunArgs,
 ) -> Result<()> {
-    let here = &repo_of(rt, globals, &args.run)?;
-    let (run, what) = rerun_run(api, here, args).await?;
+    let (here, given) =
+        &run_or_pick(rt, globals, api, args.run.as_ref(), Pickable::Finished).await?;
+    let (run, what) = rerun_run(api, here, given, args).await?;
     let watch = here.command(&format!("run watch {run}"));
     support::note(rt.term(), &format!("requested a rerun of {what}; follow it with `{watch}`"));
     Ok(())
@@ -37,16 +39,17 @@ pub(super) async fn rerun(
 pub(super) async fn rerun_run(
     api: &Api,
     here: &RepoContext,
+    given: &RunRef,
     args: &RerunArgs,
 ) -> Result<(RunId, String)> {
     let slug = &here.slug;
-    let run = resolve_run(api, here, &args.run, Fallback::Never).await?;
+    let run = resolve_run(api, here, given, Fallback::Never).await?;
     // `--failed` is explicit, so it outranks a job URL; `--job` cannot be combined with it.
     let scope = if args.failed {
         Rerun::Failed
-    } else if args.job.is_some() || args.run.url_job(&here.host)?.is_some() {
+    } else if args.job.is_some() || given.url_job(&here.host)?.is_some() {
         let jobs = api.run().jobs(&slug.owner, &slug.name, run.id.get()).await?;
-        chosen_job(here, &jobs, &args.run, args.job.as_ref())?.map_or(Rerun::All, Rerun::Job)
+        chosen_job(here, &jobs, given, args.job.as_ref())?.map_or(Rerun::All, Rerun::Job)
     } else {
         Rerun::All
     };

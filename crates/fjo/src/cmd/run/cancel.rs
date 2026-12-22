@@ -6,7 +6,8 @@ use forgejo_core::error::Result;
 use forgejo_model::ActionRun;
 
 use super::OneArgs;
-use super::run_ref::{Fallback, RunRef, repo_of, resolve_run};
+use super::pick::{Pickable, run_or_pick};
+use super::run_ref::{Fallback, RunRef, resolve_run};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -17,9 +18,10 @@ pub(super) async fn cancel(
     api: &Api,
     args: &OneArgs,
 ) -> Result<()> {
-    let here = &repo_of(rt, globals, &args.run)?;
+    let (here, given) =
+        &run_or_pick(rt, globals, api, args.run.as_ref(), Pickable::Unfinished).await?;
     let slug = &here.slug;
-    let run = cancel_run(api, here, &args.run).await?;
+    let run = cancel_run(api, here, given).await?;
     // The endpoint answers 204 for a run that had already finished, so this deliberately does
     // not claim the run *was* running.
     support::note(

@@ -3,7 +3,7 @@
 use forgejo_client::Api;
 use forgejo_core::error::Result;
 
-use super::run_ref::repo_of;
+use super::pick::{Pickable, run_or_pick};
 use super::runners::diagnose_waiting;
 use super::view::fetch_view;
 use super::{OneArgs, labels};
@@ -19,9 +19,9 @@ pub(super) async fn jobs(
     api: &Api,
     args: &OneArgs,
 ) -> Result<()> {
-    let here = &repo_of(rt, globals, &args.run)?;
+    let (here, given) = &run_or_pick(rt, globals, api, args.run.as_ref(), Pickable::Any).await?;
     let slug = &here.slug;
-    let (_, jobs) = fetch_view(api, here, &args.run).await?;
+    let (_, jobs) = fetch_view(api, here, given).await?;
     // A run's jobs arrive whole.
     let jobs = support::Window::whole(globals).of_whole(jobs);
     let shown = Shown::truncated("jobs").total(jobs.total).window(jobs.window);

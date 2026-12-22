@@ -1,6 +1,7 @@
 use super::cancel::cancel_run;
 use super::delete::{delete_prompt, delete_runs};
 use super::list::{Filter, empty_ref_note, fetch_runs};
+use super::log_shape::LogShape;
 use super::logs::{job_header, logged_jobs};
 use super::rerun::{Rerun, request_rerun, rerun_run};
 use super::run_ref::{JobRef, RunRef};
@@ -331,9 +332,131 @@ async fn every_jobs_log_is_fetched_once_and_stays_in_job_order() {
         ActionRunJob { id: JobId::new(13), name: "lint".into(), ..Default::default() },
     ];
     let wanted: Vec<&ActionRunJob> = jobs.iter().collect();
-    let logs = fetch_logs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &wanted).await.unwrap();
-    assert_eq!(logs, ["first job\n", "second job\n", "third job\n"]);
+    let slug = RepoSlug::new("o", "r");
+    let logs = fetch_logs(&api_for(fake.clone()), &slug, &wanted, Part::Whole, LogShape::default())
+        .await
+        .unwrap();
+    assert_eq!(logs, ["first job\n", "second job\n", "third job\n"].map(|l| Some(l.to_owned())));
     assert_eq!(fake.call_count(), wanted.len(), "{:?}", fake.calls());
+}
+
+const RUNS: &str = "/api/v1/repos/o/r/actions/runs";
+const JOBS: &str = "/api/v1/repos/o/r/actions/jobs";
+
+/// Run 7 with the jobs `build` (11, failed), `lint` (12, passed) and `deploy` (13, skipped, so
+/// without a log), each log line under a timestamp.
+fn a_run_with_logs() -> FakeTransport {
+    let build = r#"{"id":11,"status":"failure","steps":[
+        {"number":0,"name":"Set up job","status":"success"},
+        {"number":1,"name":"compile","status":"success"},
+        {"number":2,"name":"test","status":"failure"},
+        {"number":3,"name":"upload","status":"cancelled"},
+        {"number":4,"name":"Complete job","status":"success"}]}"#;
+    a_run_whose_job_reads(Canned::json(200, build))
+}
+
+/// [`a_run_with_logs`], with this answer for its job 11.
+fn a_run_whose_job_reads(build: Canned) -> FakeTransport {
+    use crate::cmd::support::testing::{on, on_fn, transport};
+    let run = r#"{"id":7,"index_in_repo":3,"status":"failure"}"#;
+    let jobs = r#"[
+        {"id":11,"run_id":7,"name":"build","status":"failure","attempt":1},
+        {"id":12,"run_id":7,"name":"lint","status":"success","attempt":1},
+        {"id":13,"run_id":7,"name":"deploy","status":"skipped","attempt":1}]"#;
+    let at = "2026-09-10T12:00:00.0000000Z";
+    let fake = on(transport(), "GET", &format!("{RUNS}/7"), Canned::json(200, run));
+    let fake = on(fake, "GET", &format!("{RUNS}/7/jobs"), Canned::json(200, jobs));
+    let fake = on(fake, "GET", &format!("{JOBS}/11"), build);
+    let fake = on_fn(fake, "GET", &format!("{JOBS}/11/logs"), move |call| {
+        Canned::text(
+            200,
+            match call.query_param("step") {
+                None => format!("{at} compiled\n{at} ran 2 tests\n{at} one failed\n"),
+                Some("2") => format!("{at} ran 2 tests\n{at} one failed\n"),
+                Some(_) => String::new(),
+            },
+        )
+    });
+    let fake =
+        on(fake, "GET", &format!("{JOBS}/12/logs"), Canned::text(200, format!("{at} clean\n")));
+    let gone = r#"{"message":"job has not been executed yet"}"#;
+    on(fake, "GET", &format!("{JOBS}/13/logs"), Canned::json(404, gone))
+}
+
+fn printed(fake: FakeTransport, argv: &[&str]) -> (Result<()>, String) {
+    use crate::cmd::support::testing as t;
+    t::run_captured(argv, Arc::new(fake), t::checkout)
+}
+
+/// Bug this prevents: one job that never ran, whose log is a 404, costing the logs of every job
+/// that did. Alone, that 404 is the answer.
+#[test]
+fn a_job_without_a_log_does_not_cost_the_others_theirs() {
+    let (result, out) = printed(a_run_with_logs(), &["run", "logs", "7"]);
+    result.unwrap();
+    assert_eq!(
+        out,
+        "==> build (job 11, failure)\ncompiled\nran 2 tests\none failed\n\
+         ==> lint (job 12, success)\nclean\n"
+    );
+    let (result, out) = printed(a_run_with_logs(), &["run", "logs", "7", "-j", "deploy"]);
+    assert_eq!(result.unwrap_err().exit_code(), 5);
+    assert_eq!(out, "");
+}
+
+#[test]
+fn a_log_is_shaped_as_asked() {
+    for argv in
+        [&["run", "logs", "7", "-j", "build"][..], &["run", "view", "7", "--log", "-j", "build"]]
+    {
+        let with = |more: &[&str]| {
+            let (result, out) = printed(a_run_with_logs(), &[argv, more].concat());
+            result.unwrap();
+            out
+        };
+        let headed = |log: &str| format!("==> build (job 11, failure)\n{log}");
+        assert_eq!(with(&["--tail", "1"]), headed("one failed\n"));
+        let stamped = "2026-09-10T12:00:00.0000000Z one failed\n";
+        assert_eq!(with(&["--tail", "1", "--timestamps"]), headed(stamped));
+    }
+    let (result, _) = printed(a_run_with_logs(), &["run", "view", "7", "--tail", "1"]);
+    assert_eq!(result.unwrap_err().exit_code(), 2, "a summary has no lines to count");
+}
+
+/// `--failed` is what the failed steps wrote. A log that cannot be cut to them (the job failed
+/// outside its steps, the server has no route for one job) is printed whole: hiding why a job
+/// failed is worse than printing too much.
+#[test]
+fn failed_prints_the_failed_steps_and_the_whole_log_when_it_cannot() {
+    let whole = "compiled\nran 2 tests\none failed\n";
+    let answers = |code, body: &str| a_run_whose_job_reads(Canned::json(code, body.to_owned()));
+    let no_steps = || answers(200, r#"{"id":11,"status":"failure","steps":[]}"#);
+    let silent = r#"{"id":11,"status":"failure","steps":[{"number":3,"status":"cancelled"}]}"#;
+    let cases: [(&dyn Fn() -> FakeTransport, &str); 4] = [
+        (&a_run_with_logs, "ran 2 tests\none failed\n"),
+        (&no_steps, whole),
+        (&|| answers(200, silent), whole),
+        (&|| answers(404, "404 page not found"), whole),
+    ];
+    for (fake, want) in cases {
+        for argv in [["run", "logs", "7", "--failed"], ["run", "view", "7", "--log-failed"]] {
+            let (result, out) = printed(fake(), &argv);
+            result.unwrap();
+            assert_eq!(out, format!("==> build (job 11, failure)\n{want}"));
+        }
+    }
+}
+
+/// `--no-jobs` is one request, and no diagnosis of why a job waits.
+#[test]
+fn no_jobs_reads_the_run_alone() {
+    use crate::cmd::support::testing as t;
+    let fake = Arc::new(a_run_with_logs());
+    let argv = ["run", "view", "7", "--no-jobs"];
+    let (result, out) = t::run_captured(&argv, Arc::clone(&fake), t::checkout);
+    result.unwrap();
+    assert!(!out.contains("job build"), "{out}");
+    assert_eq!(t::requests(&fake), [format!("GET {RUNS}/7")]);
 }
 
 /// `run logs` must ask for each job's plaintext log rather than the run's zip, and must
@@ -664,8 +787,8 @@ async fn a_run_url_on_another_instance_sends_nothing() {
     usage(cancel_run(&api, &here(), &r).await.unwrap_err());
     usage(delete_runs(&api, &here(), std::slice::from_ref(&r), YES, |_| {}).await.unwrap_err());
     for failed in [false, true] {
-        let args = RerunArgs { run: r.clone(), failed, job: None };
-        usage(rerun_run(&api, &here(), &args).await.unwrap_err());
+        let args = RerunArgs { run: None, failed, job: None };
+        usage(rerun_run(&api, &here(), &r, &args).await.unwrap_err());
     }
     usage(chosen_job(&here(), &jobs_6442(), &r, None).unwrap_err());
     assert_eq!(fake.call_count(), 0, "{:?}", fake.calls());
@@ -692,8 +815,8 @@ async fn a_command_that_acts_never_falls_back_to_a_run_number() {
     gone(delete_runs(&api, &here(), std::slice::from_ref(&r), YES, |_| {}).await.unwrap_err());
     gone(cancel_run(&api, &here(), &r).await.unwrap_err());
     for failed in [false, true] {
-        let args = RerunArgs { run: r.clone(), failed, job: None };
-        gone(rerun_run(&api, &here(), &args).await.unwrap_err());
+        let args = RerunArgs { run: None, failed, job: None };
+        gone(rerun_run(&api, &here(), &r, &args).await.unwrap_err());
     }
     assert_eq!(fake.call_count(), 4, "{:?}", fake.calls());
     assert!(fake.calls().iter().all(|c| c.method == Method::GET), "{:?}", fake.calls());
@@ -726,7 +849,7 @@ fn run_positionals_take_ids_numbers_and_urls() {
     }
     let m = Harness::try_parse_from(["fjo", "view", "#3623", "--log", "-j", "lint"]).unwrap();
     let Cmd::View(v) = m.command else { panic!("view") };
-    assert_eq!(v.run, RunRef::Number(RunNumber::new(3623)));
+    assert_eq!(v.run, Some(RunRef::Number(RunNumber::new(3623))));
     assert_eq!(v.job, Some(JobRef::Name("lint".into())));
     for sub in ["view", "cancel", "delete", "logs", "watch", "jobs", "artifacts"] {
         let ok =
