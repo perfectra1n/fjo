@@ -32,6 +32,7 @@ pub(super) async fn run(
     api: &Api,
     args: &LogsArgs,
 ) -> Result<()> {
+    crate::cmd::workflow::note_other_directory(args.workflow.as_deref());
     let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let runs = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await?;
     let selected = select(&runs, false, args.workflow.as_deref());

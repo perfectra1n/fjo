@@ -287,6 +287,7 @@ fn here<'a>(rt: &'a Runtime, globals: &GlobalOpts) -> Result<&'a RepoContext> {
 
 async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
     let slug = slug(rt, globals)?;
+    super::workflow::note_other_directory(args.workflow.as_deref());
     let window = support::Window::new(globals);
     let (runs, total) = fetch_runs(api, slug, args, window).await?;
 

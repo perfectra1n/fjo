@@ -242,6 +242,33 @@ fn the_empty_note_says_why_and_names_the_workflows_a_filter_missed() {
     assert!(note.contains("no run of nope.yml") && note.ends_with("ci.yml, lint.yml"), "{note}");
 }
 
+/// Bug this prevents: `fjo ci rerun --workflow .github/workflows/ci.yml` rerunning the `ci.yml` of
+/// `.forgejo/workflows`, because a run records only the name.
+#[test]
+fn rerun_changes_no_run_of_another_file_of_the_same_name() {
+    let contents = "/api/v1/repos/o/r/contents/.forgejo/workflows";
+    let ci = r#"[{"name":"ci.yml","path":".forgejo/workflows/ci.yml","type":"file"}]"#;
+    for (given, listing, reruns) in [
+        ("ci.yml", Canned::json(200, ci), true),
+        (".forgejo/workflows/ci.yml", Canned::json(200, ci), true),
+        (".github/workflows/ci.yml", Canned::json(200, ci), false),
+        (".forgejo/workflows/ci.yml", Canned::json(403, "{}"), true),
+        (".github/workflows/ci.yml", Canned::json(403, "{}"), false),
+    ] {
+        let failed = Canned::json(200, runs_body(&[run(1, "ci.yml", "failure")]));
+        let fake = FakeTransport::new().fallback(Canned::json(404, "{}"));
+        let fake = on(fake, "GET", RUNS, failed);
+        let fake = on(fake, "GET", contents, listing);
+        let fake = Arc::new(fake);
+        let argv = ["ci", "rerun", SHA, "--workflow", given, "-R", "o/r"];
+        let result = testing::run_argv(&argv, fake.clone(), testing::checkout);
+        // The jobs are read only for a run that is about to be rerun.
+        let read = testing::calls(&fake, "GET", &jobs_path(1)).len();
+        assert_eq!(read, usize::from(reruns), "{given}: {result:?}");
+        assert!(result.is_err(), "{given}");
+    }
+}
+
 /// Bug this prevents: `fjo ci <sha> --workflow ./.forgejo/workflows/ci.yml`, or a mistyped file,
 /// saying "no run" of it and exiting 0 for a commit whose CI failed.
 #[test]

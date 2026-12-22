@@ -372,6 +372,7 @@ fn no_runs_message(resolved: &Resolved, runs: &[ActionRun], workflow: Option<&st
 // ----------------------------------------------------------------------------------- status
 
 async fn status(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &StatusArgs) -> Result<()> {
+    crate::cmd::workflow::note_other_directory(args.workflow.as_deref());
     let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let runs = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await?;
     let selected = select(&runs, args.all, args.workflow.as_deref());
@@ -425,7 +426,14 @@ fn listing<'a>(selected: &[&ActionRun]) -> Result<Listing<'a>> {
 async fn rerun(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RerunArgs) -> Result<()> {
     let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let runs = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await?;
-    let selected = select(&runs, false, args.workflow.as_deref());
+    let id = match &args.workflow {
+        Some(w) => {
+            let id = crate::cmd::workflow::id_to_change(api, &resolved.slug, w, &resolved.sha);
+            Some(id.await?)
+        }
+        None => None,
+    };
+    let selected = select(&runs, false, id.as_deref());
     if selected.is_empty() {
         return no_runs(rt, api, &resolved, &runs, args.workflow.as_deref()).await;
     }

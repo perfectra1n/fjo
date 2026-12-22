@@ -37,6 +37,7 @@ pub(super) async fn run(
     api: &Api,
     args: &WatchArgs,
 ) -> Result<()> {
+    crate::cmd::workflow::note_other_directory(args.workflow.as_deref());
     let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let poll = Poll {
         workflow: args.workflow.as_deref(),

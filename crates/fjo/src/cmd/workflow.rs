@@ -775,6 +775,47 @@ fn same_without_looking(given: &str, e: &Error) -> bool {
     !given.contains('/') || (in_the_first() && !e.is_not_found())
 }
 
+/// The id of the workflow whose runs a command is about to change, the file looked up at `sha`
+/// first: Forgejo keeps no directory with a run, so another file's path would select the runs of
+/// its namesake. A name is taken as it is.
+pub(crate) async fn id_to_change(
+    api: &Api,
+    slug: &RepoSlug,
+    given: &str,
+    sha: &CommitSha,
+) -> Result<String> {
+    let given = as_named(given);
+    if !given.contains('/') {
+        return Ok(given.to_owned());
+    }
+    match resolve_file(api, slug, given, Some(sha.as_str())).await {
+        Ok(file) => Ok(file.name),
+        Err(e) if same_without_looking(given, &e) => Ok(workflow_id(given).to_owned()),
+        Err(e) => Err(e),
+    }
+}
+
+/// What to say on stderr when runs are shown for a path in a directory Forgejo reads only when
+/// there is none before it: they may be another file's. Nothing is changed by showing them, so
+/// that costs no request.
+pub(crate) fn other_directory_note(given: &str) -> Option<String> {
+    let id = workflow_id(given);
+    let first = WORKFLOW_DIRS[0];
+    (id != as_named(given) && !Path::new(as_named(given)).starts_with(first)).then(|| {
+        format!(
+            "note: Forgejo records a run's workflow as {id}, without its directory; these are of \
+             {first}/{id} where the repository has {first}"
+        )
+    })
+}
+
+/// Say [`other_directory_note`] about a `--workflow`, if there is one to say.
+pub(crate) fn note_other_directory(given: Option<&str>) {
+    if let Some(note) = given.and_then(other_directory_note) {
+        support::warn(&note);
+    }
+}
+
 /// Refuse a `--workflow` that names no file: not at `sha`, the commit the runs were looked up
 /// for, and not on the default branch, whose files run for `pull_request_target`. A commit with
 /// no run of a workflow that is not there says nothing about the commit.
@@ -1117,6 +1158,19 @@ mod tests {
                 );
                 assert_eq!(result.is_ok(), starts, "{status} {given}: {result:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_path_that_may_be_another_files_is_said_to_be() {
+        for (given, noted) in [
+            ("ci.yml", false),
+            ("a/ci.yml", false),
+            ("./.forgejo/workflows/ci.yml", false),
+            (".gitea/workflows/ci.yml", true),
+            ("./.github/workflows/a/ci.yml", true),
+        ] {
+            assert_eq!(other_directory_note(given).is_some(), noted, "{given}");
         }
     }
 
