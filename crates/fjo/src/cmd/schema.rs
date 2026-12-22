@@ -116,6 +116,7 @@ pub const SCHEMA: &[(&str, FieldTable)] = &[
     ("org view", FieldTable::Model(f::FIELDS_ORGANIZATION)),
     ("package files", FieldTable::Model(f::FIELDS_PACKAGE_FILE)),
     ("package list", FieldTable::Model(f::FIELDS_PACKAGE)),
+    ("package versions", FieldTable::Model(f::FIELDS_PACKAGE)),
     ("package view", FieldTable::Model(f::FIELDS_PACKAGE)),
     ("pr checks", FieldTable::Model(f::FIELDS_COMBINED_STATUS)),
     ("pr comment", FieldTable::Model(f::FIELDS_COMMENT)),

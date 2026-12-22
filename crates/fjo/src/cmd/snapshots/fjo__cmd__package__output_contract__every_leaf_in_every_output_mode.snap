@@ -35,6 +35,26 @@ $ fjo package list nobody --json name
 []
 -> ok
 
+$ fjo package versions mycrate --owner acme --type cargo
+1.2.3	-	alice
+-> ok
+
+$ fjo package versions mycrate --owner acme --type cargo --json version,creator
+[{"version":"1.2.3","creator":{"active":false,"avatar_url":"","description":"","email":"","followers_count":0,"following_count":0,"full_name":"","html_url":"","id":0,"is_admin":false,"language":"","location":"","login":"alice","login_name":"","prohibit_login":false,"pronouns":"","restricted":false,"source_id":0,"starred_repos_count":0,"visibility":"","website":""}}]
+-> ok
+
+$ fjo package versions mycrate --json
+created_at
+creator
+html_url
+id
+name
+owner
+repository
+type
+version
+-> ok
+
 $ fjo package view mycrate 1.2.3 --owner acme --type cargo
 mycrate	1.2.3	cargo	acme/thing	https://git.example.org/acme/-/packages/cargo/mycrate/1.2.3
 -> ok

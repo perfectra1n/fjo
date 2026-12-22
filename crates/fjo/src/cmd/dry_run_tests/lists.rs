@@ -211,6 +211,11 @@ const LISTS: &[List] = &[
         "/api/v1/packages/o",
         r#"{"id":#,"name":"p#","version":"1","type":"generic"}"#,
     ),
+    list(
+        &["package", "versions", "p", "--owner", "o"],
+        "/api/v1/packages/o",
+        r#"{"id":#,"name":"p","version":"1.#","type":"generic"}"#,
+    ),
     list(&["pr", "files", "4"], "/api/v1/repos/o/r/pulls/4/files", r#"{"filename":"f#"}"#)
         .key(".filename")
         .reads(PULL),

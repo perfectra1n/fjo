@@ -24,6 +24,7 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | `--paginate` | `gh api` only | every list too | One way to say "all of it"; see 11 below |
 | `--web` in a pipe | opens a browser | prints the URL | A script has no browser; see 11 below |
 | accounts, teams, keys | none | `admin user`, `team`, `user gpg-key verify` | Edits merge, the owners team is guarded, passwords come from files; see 12 below |
+| package upload | none | `fjo package upload`, generic registry only | Other registries have their own clients; see 13 below |
 | webhook URLs | none | redacted for humans, `--reveal-url` shows them | A receiver's URL is often its credential; see 13 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
@@ -209,6 +210,13 @@ In `gh`, `--paginate` belongs to `gh api`, and a list is read in full by giving 
 
 `gh` has neither a package registry nor webhook commands, so these follow Forgejo:
 
+- **`fjo package upload NAME VERSION FILE…` uploads to the generic registry only.** Every other registry type has its own client (`cargo publish`, `npm publish`, `docker push`), and `fjo` does not wrap them. The generic registry is a plain HTTP `PUT` with no client of its own, so `fjo` is that client.
+  - A file cannot be changed once a version holds it. A file name the version already has (compared ignoring case, as Forgejo does) with other content is refused before anything is sent, and one with the same size and SHA-256 is skipped as already stored. Upload a new version instead, or delete the old one with `fjo package delete NAME VERSION`.
+  - Names the registry refuses are refused before any request, so an upload never stops halfway on one: a package name beyond ASCII letters, digits and `-_+.`, a file name beyond those, spaces and `=:;()[]{}~!@#$%^&`, and a leading or trailing space. So is a name or version starting with `-`, which every command `fjo` prints naming it would read as a flag.
+  - `--sudo` is refused: Forgejo reads it only on `/api/v1`, so the registry would store the file as the token's own user.
+  - Each file is one `PUT`, sent once and never retried, and any failure is checked against the version's listing. If one fails after others are stored, the error lists what the version now holds and the command that uploads the rest.
+  - A dry run takes each file's size from its metadata and never opens it, so a file of the same name and size already in the version is previewed as sent; the real run compares SHA-256.
+- **`fjo package delete NAME --all` deletes every version**, and asks you to type `OWNER/NAME` unless `--yes` is given. Forgejo has no route for a whole package, so it is one request per version, and the error of one that fails names the versions left.
 - **Webhook delivery URLs are redacted in human output.** A receiver's URL is often its credential, so `webhook list`, `webhook view`, and the hook printed after `create` and `edit` show a URL on any other host than the instance as `scheme://host/<redacted>`, whatever the hook's type; a URL on the instance itself loses any `user:password@` and shows a query as `?…`. `fjo webhook view ID --reveal-url` shows the URL whole. `--json` is the API's document and keeps the URL as the server sent it.
 - **`fjo webhook edit` refuses a new signing secret.** Forgejo reads a hook's secret only when the hook is created, and ignores one in an edit without a word. `webhook edit --secret-file`, and `-f secret=…` on edit, are therefore usage errors that say to delete and recreate the hook. `webhook create --secret-file FILE` reads the secret from a file, and `--authorization-header-file FILE` the header, on `edit` too (`-` reads stdin, at most one `-` per command), so they stay out of your shell history.
 - **A webhook's events are checked after the write.** Forgejo answers success for an event it does not know, and for the few its API cannot change on an existing hook, so `fjo` compares the hook it gets back with what you asked for, and exits 1 naming each event that was left as it was. The hook itself is made or changed all the same. `issues` and `pull_request` stand for every event of their kind; `issues_only` and `pull_request_only` for the bare one.
