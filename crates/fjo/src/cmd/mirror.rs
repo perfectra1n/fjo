@@ -278,8 +278,11 @@ async fn add(
         sync_on_commit: Some(args.sync_on_commit),
         use_ssh: Some(args.ssh),
     };
-    let mirror =
-        api.repo().add_push_mirror(&slug.owner, &slug.name, &body).await.map_err(explain)?;
+    let mirror = api
+        .repo()
+        .add_push_mirror(&slug.owner, &slug.name, &body)
+        .await
+        .map_err(|e| explain_added(e, args.interval))?;
 
     support::note(
         rt.term(),
@@ -535,6 +538,24 @@ fn explain(e: Error) -> Error {
     }
 }
 
+/// [`explain`], and a refusal without a reason: Forgejo compares the interval with the instance's
+/// shortest one and answers 400 with an error it does not have (`%!s(<nil>)`).
+fn explain_added(e: Error, interval: MirrorInterval) -> Error {
+    let ErrorKind::Validation { server_message, .. } = &*e.kind else { return explain(e) };
+    let said = server_message.as_deref().unwrap_or_default().trim();
+    // An empty `message` arrives as the raw body, the excerpt kept when nothing else was said.
+    let blank = serde_json::from_str::<serde_json::Value>(said)
+        .is_ok_and(|body| body["message"].as_str().is_some_and(|m| m.trim().is_empty()));
+    if !(blank || matches!(said, "" | "%!s(<nil>)")) || interval.is_never() {
+        return explain(e);
+    }
+    e.with_hint(format!(
+        "Forgejo gives no reason. The instance may ask for a longer interval than {interval}, the \
+         one sent ([mirror] MIN_INTERVAL in the server's app.ini): pass a longer one with \
+         --interval"
+    ))
+}
+
 fn explain_named(e: Error, slug: &RepoSlug, remote: &str) -> Error {
     match e.not_found() {
         Some(NotFound::Object) => e.with_hint(format!(
@@ -617,6 +638,28 @@ mod tests {
             }
             assert!(!said.err.contains("pw"), "the address is not repeated: {}", said.err);
         }
+    }
+
+    /// Bug this prevents: an interval shorter than the instance allows refused as
+    /// `%!s(<nil>)`, which is all Forgejo says, with nothing to go on.
+    #[test]
+    fn a_refusal_without_a_reason_points_at_the_interval() {
+        let hint = |status, said: &str, given: &[&str]| {
+            let body = serde_json::json!({"message": said, "url": "https://h.test/api/swagger"});
+            let body = body.to_string();
+            let path = "/api/v1/repos/o/r/push_mirrors";
+            let fake = t::on(t::transport(), "POST", path, Canned::json(status, body));
+            let argv = [&["mirror", "add", "https://h.test/o/r"], given].concat();
+            let e = t::run_argv(&argv, Arc::new(fake), t::checkout).expect_err("refused");
+            e.ctx.hint.unwrap_or_default()
+        };
+        for said in ["%!s(<nil>)", ""] {
+            assert!(hint(400, said, &[]).contains("a longer interval than 8h,"), "{said:?}");
+            let short = hint(400, said, &["--interval", "90s"]);
+            assert!(short.contains("than 1m30s,") && short.contains("--interval"), "{short}");
+        }
+        assert_eq!(hint(400, "%!s(<nil>)", &["--interval", "0"]), "", "never too short");
+        assert_eq!(hint(400, "SSH authentication not available.", &[]), "");
     }
 
     /// Bug this prevents: no interval sent when none is given, which Forgejo answers with 400

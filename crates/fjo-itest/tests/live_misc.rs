@@ -1075,6 +1075,11 @@ fn a_push_mirror_without_an_interval_gets_forgejos_default() {
     assert_eq!(code, 200, "{body}");
     let mirrors: serde_json::Value = serde_json::from_str(&body).expect("a mirror list");
     assert_eq!(mirrors[0]["interval"], "8h0m0s", "{body}");
+
+    // Shorter than the instance allows, which Forgejo refuses without saying why.
+    inst.fjo(["mirror", "add", UNROUTABLE_MIRROR, "--interval", "1m", "-R", &repo.slug()])
+        .assert_code(1, "an interval below the instance's shortest")
+        .assert_says("interval than 1m, the one sent");
 }
 
 /// `fjo mirror sync` decides which of two endpoints to call by reading the repository first,
