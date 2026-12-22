@@ -522,16 +522,17 @@ fn unreadable(e: &Error) -> bool {
         || matches!(e.kind(), ErrorKind::Forbidden { .. } | ErrorKind::InsufficientScope { .. })
 }
 
-/// The latest run of each workflow, event and ref, where that is a failure; newest first.
+/// The latest run of each workflow and ref, where that is a failure; newest first.
 ///
-/// `prettyref` is the branch, the tag or the pull request (`#3`). A cancelled run is not failing:
+/// Whatever started it: a push that failed is fixed by a run somebody dispatched since, on the same
+/// ref. `prettyref` is the branch, the tag or the pull request (`#3`). A cancelled run is not failing:
 /// somebody stopped it. One that waits or runs says nothing yet, and the failure before it is
 /// being looked at.
 fn failing(mut runs: Vec<ActionRun>) -> Vec<ActionRun> {
     // Ids are allocated in creation order, so the highest is the latest.
     runs.sort_by_key(|r| std::cmp::Reverse(r.id.get()));
     let mut seen = BTreeSet::new();
-    runs.retain(|r| seen.insert((r.workflow_id.clone(), r.event.clone(), r.prettyref.clone())));
+    runs.retain(|r| seen.insert((r.workflow_id.clone(), r.prettyref.clone())));
     runs.retain(|r| r.run_status() == RunStatus::Failure);
     runs
 }
@@ -837,7 +838,19 @@ mod tests {
     /// drops off, and two branches are two separate questions.
     #[test]
     fn failing_runs_keep_only_the_latest_per_workflow_and_ref() {
-        let cases: [(&str, Vec<ActionRun>, Vec<i64>); 7] = [
+        let started_by = |event: &str, mut run: ActionRun| {
+            run.event = event.to_owned();
+            run
+        };
+        let cases: [(&str, Vec<ActionRun>, Vec<i64>); 8] = [
+            (
+                "a run by hand fixes a push",
+                vec![
+                    started_by("workflow_dispatch", run(2, "ci.yml", "main", "success")),
+                    started_by("push", run(1, "ci.yml", "main", "failure")),
+                ],
+                vec![],
+            ),
             (
                 "fail then pass is fixed",
                 vec![run(2, "ci.yml", "main", "success"), run(1, "ci.yml", "main", "failure")],
