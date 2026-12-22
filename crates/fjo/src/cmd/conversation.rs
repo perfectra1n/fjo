@@ -56,6 +56,12 @@ pub async fn pin(
     let command = |verb: &str| cmd(&format!("{} {verb}", kind.group())).operand(&index.to_string());
     let issue = api.issue().get_issue(owner, name, index.get()).await?;
     let before = issue.pin_order;
+    let position = match position {
+        Some(position) if position > 1 => {
+            Some(position.min(last_position(api, slug, kind, before > 0).await?))
+        }
+        given => given,
+    };
     let mut steps = Steps::default();
     if before == 0 {
         there_is_room(api, slug, kind).await?;
@@ -78,6 +84,20 @@ pub async fn pin(
             steps.failed(format!("read #{index} back"), e, [command("view").into()])
         })?;
     Ok((issue, before))
+}
+
+/// The last position there is once the conversation is `pinned` too.
+///
+/// Forgejo takes one more (`MovePin` in `models/issues/issue.go` counts the one it moves twice),
+/// which leaves a gap in the order. It goes by the highest position for whether another fits, so
+/// each gap costs the repository a pin for good.
+async fn last_position(api: &Api, slug: &RepoSlug, kind: Kind, pinned: bool) -> Result<i64> {
+    let (api, owner, name) = (api.repo(), &slug.owner, &slug.name);
+    let count = match kind {
+        Kind::Issue => api.list_pinned_issues(owner, name).await?.len(),
+        Kind::Pull => api.list_pinned_pull_requests(owner, name).await?.len(),
+    };
+    Ok(i64::try_from(count).unwrap_or(i64::MAX).saturating_add(i64::from(!pinned)))
 }
 
 /// Refuse a pin past the most the instance allows, which Forgejo answers with a 500 that says
@@ -124,7 +144,13 @@ mod tests {
             "/api/v1/repos/o/r/new_pin_allowed",
             Canned::json(200, format!(r#"{{"issues":{room},"pull_requests":{room}}}"#)),
         );
-        Arc::new(testing::on(fake, "PATCH", &format!("{ROUTE}/pin/2"), testing::empty()))
+        let three = r#"[{"number":1},{"number":2},{"number":5}]"#;
+        let three = || Canned::json(200, three.to_owned());
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/pulls/pinned", three());
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/issues/pinned", three());
+        let moves =
+            |fake, to| testing::on(fake, "PATCH", &format!("{ROUTE}/pin/{to}"), testing::empty());
+        Arc::new(moves(moves(moves(fake, 2), 3), 4))
     }
 
     async fn pinned(fake: &Arc<FakeTransport>, position: Option<i64>) -> Result<(Issue, i64)> {
@@ -143,6 +169,18 @@ mod tests {
         pinned(&fake, Some(2)).await.unwrap();
         assert!(testing::calls(&fake, "POST", &format!("{ROUTE}/pin")).is_empty());
         assert_eq!(testing::calls(&fake, "PATCH", &format!("{ROUTE}/pin/2")).len(), 1);
+    }
+
+    /// Bug this prevents: `--position 9` with three pinned left at 4, so that Forgejo counted four.
+    #[tokio::test]
+    async fn a_position_past_the_last_is_the_last() {
+        for (before, kind, to) in [(3, Kind::Pull, 3), (3, Kind::Issue, 3), (0, Kind::Pull, 4)] {
+            let fake = serving(before, true);
+            let (api, slug) = (testing::api(fake.clone()), RepoSlug::new("o", "r"));
+            let index = IssueIndex::new(5);
+            pin(&api, &slug, kind, index, Some(9), support::command).await.unwrap();
+            assert_eq!(testing::calls(&fake, "PATCH", &format!("{ROUTE}/pin/{to}")).len(), 1);
+        }
     }
 
     /// Bug this prevents: the fourth pin answered with "Forgejo had an internal error".

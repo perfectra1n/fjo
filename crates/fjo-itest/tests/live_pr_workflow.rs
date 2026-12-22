@@ -139,8 +139,8 @@ fn pin_unpin_and_delete_a_pull_request() {
     // Past the last place is the last place, which is what is reported.
     let moved = inst.fjo(["pr", "pin", &n, "--position", "9", "-R", &repo.slug()]);
     moved.assert_ok("moving a pin");
-    let place = pull(&repo, index)["pin_order"].as_i64().unwrap_or(0);
-    assert!(moved.stdout.contains(&format!("to position {place}")), "{}", moved.stdout);
+    assert_eq!(pull(&repo, index)["pin_order"].as_i64(), Some(3), "Forgejo itself takes 4");
+    assert!(moved.stdout.contains("to position 3"), "{}", moved.stdout);
 
     inst.fjo(["pr", "delete", &n, "99999", "-R", &repo.slug(), "--yes"])
         .assert_code(5, "one missing target among two, with its not-found code");

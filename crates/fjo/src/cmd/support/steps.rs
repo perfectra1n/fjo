@@ -335,6 +335,7 @@ mod tests {
                 &["issue", "pin", "5", "--position", "2"],
                 &[
                     ("GET repos/o/r/issues/5", 200, ISSUE),
+                    ("GET repos/o/r/issues/pinned", 200, r#"[{"number":4}]"#),
                     ("POST repos/o/r/issues/5/pin", 204, ""),
                     ("PATCH repos/o/r/issues/5/pin/2", 403, NO),
                 ],

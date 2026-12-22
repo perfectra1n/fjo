@@ -472,6 +472,12 @@ fn issues(s: &mut Value, method: &str, parts: &[&str], sent: &Value) -> Option<(
     let gone = Some((404, json!({"message": "not there"})));
     let done = Some((204, Value::Null));
     Some(match (method, parts) {
+        // #4 is pinned beside whichever the world has.
+        ("GET", ["pinned"]) => {
+            let all = s["issues"].as_object()?.values();
+            let more = all.filter(|issue| issue["pin_order"].as_i64() > Some(0)).cloned();
+            (200, std::iter::once(json!({"number": 4})).chain(more).collect())
+        }
         ("GET", [n]) => return ok(&s["issues"][*n]),
         ("PATCH", [n]) => {
             let issue = &mut s["issues"][*n];
