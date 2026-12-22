@@ -562,32 +562,57 @@ async fn discover(
 ) -> Result<Vec<ContentsResponse>> {
     let mut unsure = None;
     for dir in WORKFLOW_DIRS {
-        let entries = match list_dir(api, slug, dir, git_ref).await {
-            Ok(entries) => entries,
-            Err(e) => match e.not_found() {
-                Some(NotFound::Object | NotFound::Route) => continue,
-                // Nothing says whether it is the directory or the repository that is missing.
-                Some(NotFound::Unprobed) => {
-                    unsure = unsure.or(Some(e));
-                    continue;
-                }
-                Some(NotFound::Repository) | None => return Err(e),
-            },
+        let Some(entries) = list_if_there(api, slug, dir, git_ref, &mut unsure).await? else {
+            continue;
         };
         let mut files = Vec::new();
-        let mut unread = entries;
-        while let Some(entry) = unread.pop() {
-            match entry.r#type.as_str() {
-                "dir" => unread.extend(list_dir(api, slug, &entry.path, git_ref).await?),
-                "file" if is_workflow_file(&entry.name) => files
-                    .push(ContentsResponse { name: workflow_id(&entry.path).to_owned(), ..entry }),
-                _ => {}
+        let mut level = entries;
+        // A level at a time, and [`READ_CONCURRENCY`] of its directories at once.
+        while !level.is_empty() {
+            let mut below = Vec::new();
+            for entry in level {
+                match entry.r#type.as_str() {
+                    "dir" => below.push(entry.path),
+                    "file" if is_workflow_file(&entry.name) => files.push(ContentsResponse {
+                        name: workflow_id(&entry.path).to_owned(),
+                        ..entry
+                    }),
+                    _ => {}
+                }
             }
+            let listed: Vec<Vec<ContentsResponse>> =
+                futures::stream::iter(below.iter().map(|dir| list_dir(api, slug, dir, git_ref)))
+                    .buffered(READ_CONCURRENCY)
+                    .try_collect()
+                    .await?;
+            level = listed.into_iter().flatten().collect();
         }
         files.sort_by(|a, b| a.path.cmp(&b.path));
         return Ok(files);
     }
     unsure.map_or(Ok(Vec::new()), Err)
+}
+
+/// [`list_dir`], or `None` for a directory that is not there. `unsure` keeps the first such answer
+/// that did not say whether it is the directory or the repository that is missing.
+async fn list_if_there(
+    api: &Api,
+    slug: &RepoSlug,
+    dir: &str,
+    git_ref: Option<&str>,
+    unsure: &mut Option<Error>,
+) -> Result<Option<Vec<ContentsResponse>>> {
+    match list_dir(api, slug, dir, git_ref).await {
+        Ok(entries) => Ok(Some(entries)),
+        Err(e) => match e.not_found() {
+            Some(NotFound::Object | NotFound::Route) => Ok(None),
+            Some(NotFound::Unprobed) => {
+                unsure.get_or_insert(e);
+                Ok(None)
+            }
+            Some(NotFound::Repository) | None => Err(e),
+        },
+    }
 }
 
 /// List one directory.
@@ -612,6 +637,9 @@ async fn list_dir(
 
 /// The file the user named, by its name or its whole path. A path names that file and no other:
 /// `.github/workflows/ci.yml` is not the `ci.yml` Forgejo runs from `.forgejo/workflows`.
+///
+/// Only the directory the file is in is listed, and one before it only to learn that it is not
+/// there.
 async fn resolve_file(
     api: &Api,
     slug: &RepoSlug,
@@ -619,18 +647,45 @@ async fn resolve_file(
     git_ref: Option<&str>,
 ) -> Result<ContentsResponse> {
     let given = as_named(given);
-    let files = discover(api, slug, git_ref).await?;
-    if let Some(hit) = files.into_iter().find(|e| e.path == given || e.name == given) {
-        return Ok(hit);
+    let id = workflow_id(given);
+    let missing = || {
+        Error::new(ErrorKind::ResourceNotFound {
+            kind: Resource::Workflow,
+            id: redact::typed(given),
+            slug: Some(slug.clone()),
+            org: None,
+            // Discovered locally: there was no server reply to quote.
+            server_message: None,
+        })
+    };
+    // No path in a repository, a URL included: there is no such directory to ask for.
+    if id.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return Err(missing());
     }
-    Err(Error::new(ErrorKind::ResourceNotFound {
-        kind: Resource::Workflow,
-        id: redact::typed(given),
-        slug: Some(slug.clone()),
-        org: None,
-        // Discovered locally: there was no server reply to quote.
-        server_message: None,
-    }))
+    let below = id.rsplit_once('/').map(|(dir, _)| dir);
+    let mut unsure = None;
+    for root in WORKFLOW_DIRS {
+        let path = format!("{root}/{id}");
+        // What is in another directory is not what was named, and what is in this one matters
+        // only for whether it is there.
+        let named = given == id || given == path;
+        let dir = match below.filter(|_| named) {
+            Some(below) => format!("{root}/{below}"),
+            None => root.to_owned(),
+        };
+        let mut listed = list_if_there(api, slug, &dir, git_ref, &mut unsure).await?;
+        if listed.is_none() && dir != root {
+            let there = list_if_there(api, slug, root, git_ref, &mut unsure).await?.is_some();
+            listed = there.then(Vec::new);
+        }
+        if let Some(entries) = listed {
+            let hit = entries
+                .into_iter()
+                .find(|e| named && e.path == path && e.r#type == "file" && is_workflow_file(&path));
+            return hit.map(|e| ContentsResponse { name: id.to_owned(), ..e }).ok_or_else(missing);
+        }
+    }
+    Err(unsure.unwrap_or_else(missing))
 }
 
 /// Read a workflow file's text.
@@ -896,6 +951,98 @@ mod tests {
         // Nor is a URL, whose password stays out of the error.
         let e = find("https://me:s3cret@forge.test/o/r/ci.yml").await.expect_err("a URL");
         assert!(!e.to_string().contains("s3cret"), "{e}");
+    }
+
+    /// Bug this prevents: a file named in full costing a request for every directory there is, one
+    /// after another.
+    #[tokio::test]
+    async fn a_named_file_lists_its_own_directory_and_no_other() {
+        let below = |dir: &str| format!("{FORGEJO}/{dir}");
+        let fake = || {
+            repo_with(&[
+                (FORGEJO, dir_of(".forgejo/workflows", &["ci.yml", "a", "b", "c"])),
+                (&below("a"), dir_of(".forgejo/workflows/a", &["ci.yml"])),
+                (&below("b"), dir_of(".forgejo/workflows/b", &["ci.yml"])),
+                (&below("c"), dir_of(".forgejo/workflows/c", &["ci.yml"])),
+            ])
+        };
+        for (given, listed) in [
+            ("ci.yml", vec![FORGEJO.to_owned()]),
+            (".forgejo/workflows/ci.yml", vec![FORGEJO.to_owned()]),
+            ("b/ci.yml", vec![below("b")]),
+            (".forgejo/workflows/b/ci.yml", vec![below("b")]),
+            ("b/no.yml", vec![below("b")]),
+            ("d/ci.yml", vec![below("d"), FORGEJO.to_owned()]),
+            (".github/workflows/b/ci.yml", vec![FORGEJO.to_owned()]),
+            ("https://me:s3cret@forge.test/ci.yml", vec![]),
+            ("../ci.yml", vec![]),
+        ] {
+            let fake = fake();
+            let slug = RepoSlug::new("o", "r");
+            let found = resolve_file(&api_for(fake.clone()), &slug, given, None).await;
+            assert_eq!(asked(&fake), listed, "{given}: {found:?}");
+        }
+        // Another root is read only once the ones before it are known not to be there.
+        let github = repo_with(&[
+            (GITHUB, dir_of(".github/workflows", &["n"])),
+            (&format!("{GITHUB}/n"), dir_of(".github/workflows/n", &["ci.yml"])),
+        ]);
+        let slug = RepoSlug::new("o", "r");
+        let file = ".github/workflows/n/ci.yml";
+        let found = resolve_file(&api_for(github.clone()), &slug, file, None).await.unwrap();
+        assert_eq!((found.path.as_str(), found.name.as_str()), (file, "n/ci.yml"));
+        assert_eq!(asked(&github), [FORGEJO, GITEA, &format!("{GITHUB}/n")]);
+    }
+
+    /// Bug this prevents: `workflow list` waiting for each directory before it asks for the next.
+    #[tokio::test]
+    async fn the_directories_of_a_level_are_listed_at_once() {
+        use forgejo_core::http::Transport;
+        use forgejo_core::http::transport::{HttpRequest, Response};
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        /// Counts the requests that are waiting for an answer.
+        struct Busy {
+            fake: Arc<FakeTransport>,
+            now: AtomicUsize,
+            most: AtomicUsize,
+        }
+        impl Transport for Busy {
+            fn execute(
+                &self,
+                req: HttpRequest,
+            ) -> futures::future::BoxFuture<'_, Result<Response>> {
+                Box::pin(async move {
+                    let now = self.now.fetch_add(1, Relaxed) + 1;
+                    self.most.fetch_max(now, Relaxed);
+                    tokio::task::yield_now().await;
+                    let answer = self.fake.execute(req).await;
+                    self.now.fetch_sub(1, Relaxed);
+                    answer
+                })
+            }
+        }
+
+        let dirs: Vec<String> = (0..10).map(|n| format!("d{n}")).collect();
+        let names: Vec<&str> = dirs.iter().map(String::as_str).collect();
+        let mut fake = FakeTransport::new().fallback(Canned::json(404, "{}")).on(
+            "GET".parse().unwrap(),
+            FORGEJO,
+            dir_of(".forgejo/workflows", &names),
+        );
+        for dir in &dirs {
+            let listing = dir_of(&format!(".forgejo/workflows/{dir}"), &["ci.yml"]);
+            fake = fake.on("GET".parse().unwrap(), &format!("{FORGEJO}/{dir}"), listing);
+        }
+        let busy = Arc::new(Busy {
+            fake: Arc::new(fake),
+            now: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
+        });
+        let found = discover(&api_for(busy.clone()), &RepoSlug::new("o", "r"), None).await.unwrap();
+        assert_eq!(found.len(), dirs.len());
+        assert_eq!(busy.fake.call_count(), dirs.len() + 1);
+        assert_eq!(busy.most.load(Relaxed), READ_CONCURRENCY);
     }
 
     /// Bug this prevents: `workflow run .github/workflows/ci.yml` starting `ci.yml` in
