@@ -2,7 +2,12 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-State, mergeability and checks, at a glance
+Show a pull request's state, checks, and merge status.
+
+Without an argument, uses the pull request for the current branch.
+
+  fjo pr status
+  fjo pr status 42
 
 Usage: fjo pr status [OPTIONS] [PR]
 

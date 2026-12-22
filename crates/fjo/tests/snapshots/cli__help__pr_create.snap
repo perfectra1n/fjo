@@ -2,7 +2,23 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Create a pull request, with a branch or over AGit
+Create a pull request.
+
+--base defaults to the repository's default branch; --head defaults to the current
+branch. The server links references such as Fixes #123 in the body.
+
+--agit pushes to refs/for/<base>/<topic> without creating a fork or branch.
+The topic defaults to the current branch name. Reuse it to update the same pull
+request; use --force-push after amending or rebasing commits.
+
+Use --title for the title; -t is reserved for output templates.
+
+  fjo pr create --fill
+  fjo pr create --title 'Fix the thing' -b 'Fixes #12' -l bug -r alice
+  fjo pr create -e --draft
+  fjo pr create --agit --topic fix-parser --fill
+  fjo pr create --agit --force-push        # after amending
+  fjo pr create --dry-run --fill
 
 Usage: fjo pr create [OPTIONS]
 

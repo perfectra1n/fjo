@@ -2,7 +2,16 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Resolve inline review threads
+Resolve inline review threads.
+
+Name each thread with --comment: the id of any comment in it, from `fjo pr threads`, or
+a comment URL. A comment URL may also be given in place of the pull request. Forgejo has no API
+route for this, so it needs a web
+session: see `fjo auth login --with-password`.
+
+  fjo pr resolve --comment 123
+  fjo pr resolve 42 --comment 123 --comment 130
+  fjo pr resolve https://git.example.org/o/r/pulls/42#issuecomment-123
 
 Usage: fjo pr resolve [OPTIONS] [PR]
 

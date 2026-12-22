@@ -2,7 +2,15 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Show one pull request
+Show a pull request.
+
+Without an argument, uses the pull request for the current branch.
+
+  fjo pr view
+  fjo pr view 42 --comments
+  fjo pr view my-branch
+  fjo pr view -w
+  fjo pr view --json state,mergeable,head
 
 Usage: fjo pr view [OPTIONS] [PR]
 

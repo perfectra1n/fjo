@@ -2,7 +2,32 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Merge a pull request
+Merge a pull request.
+
+Select a merge style with -s, including fast-forward-only. --merge, --rebase,
+and --squash are also accepted. If merging is refused, the server's reason is shown.
+
+What is merged is the head as this command read it: if somebody pushes in
+between, nothing is merged. --match-head-commit SHA merges only the commit you
+looked at.
+
+-d also deletes the branch in your clone, when all of it was merged. A branch
+that another pull request needs, or that is protected, is kept.
+
+--auto has Forgejo merge once every check the base branch requires has passed,
+whatever the head is by then; --disable-auto takes that back. To merge what you
+see now, wait here instead: fjo pr checks --watch && fjo pr merge
+
+-s manually-merged records a pull request whose change already reached the base
+branch outside Forgejo; --commit names the commit that landed it. The repository
+must allow it first: fjo repo edit --allow-merge-style manually-merged
+
+  fjo pr merge
+  fjo pr merge 42 --squash -d
+  fjo pr merge 42 --squash --subject 'Fix the parser (#42)' -F notes.md
+  fjo pr merge -s fast-forward-only
+  fjo pr merge --auto --squash
+  fjo pr merge 42 -s manually-merged --commit "$(git rev-parse origin/main)"
 
 Usage: fjo pr merge [OPTIONS] [PR]
 

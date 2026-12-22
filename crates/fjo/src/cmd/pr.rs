@@ -62,20 +62,20 @@ pub struct Args {
 }
 
 #[derive(Debug, Subcommand)]
+// `about` and not a doc comment on a verb, which would hide the long help its arguments bring.
 pub enum Cmd {
-    /// Create a pull request, with a branch or over AGit
+    #[command(about = "Create a pull request, with a branch or over AGit")]
     Create(create::Args),
-    /// List pull requests
+    #[command(about = "List pull requests")]
     List(list::Args),
-    /// Show one pull request
+    #[command(about = "Show one pull request")]
     View(view::Args),
-    /// Check out a pull request locally, fork or AGit included
+    #[command(about = "Check out a pull request locally, fork or AGit included")]
     Checkout(checkout::Args),
-    /// Show a pull request's diff
+    #[command(about = "Show a pull request's diff")]
     Diff(diff::Args),
-    /// Merge a pull request
+    #[command(about = "Merge a pull request")]
     Merge(merge::Args),
-    // `about` and not a doc comment, which would hide the long help that the arguments bring.
     #[command(about = "Close one or more pull requests without merging")]
     Close(state::CloseArgs),
     #[command(about = "Reopen one or more closed pull requests")]
@@ -88,7 +88,7 @@ pub enum Cmd {
     Lock(state::LockArgs),
     #[command(about = "Unlock the conversation on one or more pull requests")]
     Unlock(state::UnlockArgs),
-    /// Take a pull request out of draft
+    #[command(about = "Take a pull request out of draft")]
     Ready(state::ReadyArgs),
     /// Review a pull request, or list, submit, dismiss or delete its reviews
     #[command(long_about = review::LONG_ABOUT)]
@@ -97,28 +97,30 @@ pub enum Cmd {
     Comment(state::CommentArgs),
     #[command(about = "Change a pull request's title, body, base or metadata")]
     Edit(state::EditArgs),
-    /// State, mergeability and checks, at a glance
+    #[command(about = "State, mergeability and checks, at a glance")]
     Status(checks::StatusArgs),
-    /// CI checks (exit code 8 while pending)
+    #[command(about = "CI checks (exit code 8 while pending)")]
     Checks(checks::Args),
-    /// Files a pull request changes
+    #[command(about = "Files a pull request changes")]
     Files(files::Args),
-    /// Inline review threads, and whether each is resolved
+    #[command(about = "Inline review threads, and whether each is resolved")]
     Threads(threads::ThreadsArgs),
-    /// Reply to an inline review comment
+    #[command(about = "Reply to an inline review comment")]
     Reply(threads::ReplyArgs),
-    /// Resolve inline review threads
+    #[command(about = "Resolve inline review threads")]
     Resolve(threads::ResolveArgs),
-    /// Reopen resolved inline review threads
+    #[command(about = "Reopen resolved inline review threads")]
     Unresolve(threads::UnresolveArgs),
-    /// Bring the head branch up to date with the base, on the server
-    #[command(name = "update-branch")]
+    #[command(
+        name = "update-branch",
+        about = "Bring the head branch up to date with the base, on the server"
+    )]
     UpdateBranch(update::Args),
-    /// Pin a pull request to the top of the list
+    #[command(about = "Pin a pull request to the top of the list")]
     Pin(pin::PinArgs),
-    /// Unpin a pull request
+    #[command(about = "Unpin a pull request")]
     Unpin(pin::UnpinArgs),
-    /// Delete pull requests permanently
+    #[command(about = "Delete pull requests permanently")]
     Delete(delete::DeleteArgs),
     /// Files attached to a pull request, or to a comment on it
     #[command(

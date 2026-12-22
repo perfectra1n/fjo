@@ -2,7 +2,23 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Show a pull request's diff
+Show a pull request diff.
+
+On a terminal, and in colour, escape sequences are displayed as caret notation.
+--allow-escape-sequences disables this protection; use it only for trusted content.
+A pipe or an --output file gets the exact bytes of the diff.
+Color is controlled by the global --color option.
+
+--path and --exclude keep or leave out files: a file, a directory/, or a glob
+('*.rs' is every Rust file, 'src/*.rs' only those directly in src). What is left
+still applies with git apply. --name-only, --name-status and --stat list the files
+instead. None of them goes with --patch.
+
+  fjo pr diff
+  fjo pr diff 42 --name-only
+  fjo pr diff --path src/ --exclude '*.lock' --stat
+  fjo pr diff --patch > change.patch
+  fjo pr diff --color always | less -R
 
 Usage: fjo pr diff [OPTIONS] [PR]
 

@@ -2,7 +2,15 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Inline review threads, and whether each is resolved
+List the inline review threads on a pull request.
+
+Each thread is headed by its location and the id of its first comment. Pass that id,
+or the id of any comment in the thread, to `fjo pr reply` and `fjo pr resolve`.
+
+  fjo pr threads
+  fjo pr threads 42 --unresolved
+  fjo pr threads 42 --review 9
+  fjo pr threads --json id,path,position,body,resolver
 
 Usage: fjo pr threads [OPTIONS] [PR]
 

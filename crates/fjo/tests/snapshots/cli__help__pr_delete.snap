@@ -2,7 +2,14 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Delete pull requests permanently
+Delete pull requests permanently, with their comments and reviews.
+
+The head and base branches are not touched. Every pull request named is found
+before any is deleted; with none named, the branch you are on picks it.
+`fjo pr close` is the reversible alternative.
+
+  fjo pr delete 42
+  fjo pr delete 42 43 --yes
 
 Usage: fjo pr delete [OPTIONS] [PR]...
 

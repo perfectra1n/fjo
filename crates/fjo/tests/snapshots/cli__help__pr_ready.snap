@@ -2,7 +2,12 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Take a pull request out of draft
+Mark a pull request as ready for review.
+
+Removes the work-in-progress title prefix. --undo restores it.
+
+  fjo pr ready
+  fjo pr ready 42 --undo
 
 Usage: fjo pr ready [OPTIONS] [PR]
 

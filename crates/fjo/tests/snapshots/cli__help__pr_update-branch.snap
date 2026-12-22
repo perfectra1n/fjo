@@ -2,7 +2,14 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Bring the head branch up to date with the base, on the server
+Bring a pull request's head branch up to date with its base, on the server.
+
+By default the base is merged into the head. --rebase rebases the head onto the base
+instead, which rewrites the head branch. Your checkout is not touched; when the head
+branch is checked out, fjo says how to bring it level.
+
+  fjo pr update-branch
+  fjo pr update-branch 42 --rebase
 
 Usage: fjo pr update-branch [OPTIONS] [PR]
 
