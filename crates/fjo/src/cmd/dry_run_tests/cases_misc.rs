@@ -8,6 +8,10 @@ const SSH_KEY: &str =
 const GPG_KEY: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/src/cmd/dry_run_tests/fixtures/key.asc");
 
+/// A detached signature for `user gpg-key verify`, which reads it from disk.
+const GPG_SIGNATURE: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/src/cmd/dry_run_tests/fixtures/token.sig");
+
 const ME: &str = r#"{"id":1,"login":"tester","username":"tester"}"#;
 const TEAM: &str = r#"[{"id":7,"name":"devs","permission":"write"}]"#;
 const ISSUE: &str =
@@ -179,6 +183,14 @@ pub const CASES: &[Case] = &[
     Case { argv: &["user", "unwatch", "o/r"], reads: &[], git: no_checkout },
     Case { argv: &["user", "gpg-key", "add", GPG_KEY], reads: &[], git: no_checkout },
     Case { argv: &["user", "gpg-key", "delete", "3", "--yes"], reads: &[], git: no_checkout },
+    Case {
+        argv: &["user", "gpg-key", "verify", "ABCDEF0123456789", GPG_SIGNATURE],
+        reads: &[(
+            "/api/v1/user/gpg_keys",
+            r#"[{"id":3,"key_id":"ABCDEF0123456789","verified":false}]"#,
+        )],
+        git: no_checkout,
+    },
     Case { argv: &["user", "ssh-key", "add", SSH_KEY], reads: &[], git: no_checkout },
     Case { argv: &["user", "ssh-key", "delete", "3", "--yes"], reads: &[], git: no_checkout },
     // Authenticates with the account's password, which a dry run does not ask for: the POST it
