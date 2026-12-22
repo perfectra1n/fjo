@@ -140,6 +140,33 @@ fn the_retry_a_failed_create_prints_works_as_printed() {
     }
 }
 
+/// Bug this prevents: a retry that leaves out the branch the checkout supplied, so it is refused
+/// anywhere else, and from another branch opens another pull request.
+#[test]
+fn the_retry_from_a_checkout_names_its_branch() {
+    let server = Server::start();
+    let (_dir, home) = home(&server);
+    let checkout = home.join("checkout");
+    // An SSH alias, whose repository is taken from its path.
+    for args in [
+        &["init", "-q", "-b", "fix-it", "checkout"][..],
+        &["-C", "checkout", "remote", "add", "origin", "git@work-forge:o/r.git"],
+    ] {
+        let mut git = std::process::Command::new("git");
+        assert!(git.current_dir(&home).args(args).status().expect("git runs").success());
+    }
+    let failed = hermetic(fjo(), &home)
+        .current_dir(&checkout)
+        .args(["pr", "create", "--base", "main", "--title", "t", "--body", "b", "--no-retry"])
+        .args(["--host", &server.url, "-R", "o/r"])
+        .env("FORGEJO_HOST", &server.url)
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&failed.get_output().stderr).into_owned();
+    assert!(stderr.contains("pr create --recover --base=main --head=fix-it"), "{stderr}");
+    assert_eq!(server.created.lock().expect("the log").len(), 1);
+}
+
 /// Bug this prevents: a draft an older fjo saved said not to be there, or posted to a repository
 /// it was not written for.
 #[test]

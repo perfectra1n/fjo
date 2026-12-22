@@ -224,7 +224,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
         let created = match head {
             None => agit(&rt, &api, args, &slug, &base, &draft, remote.as_deref()).await,
-            Some(head) => classic(&api, args, &slug, &base, head, &draft).await,
+            Some(ref head) => classic(&api, args, &slug, &base, head.clone(), &draft).await,
         };
 
         let pr = match created {
@@ -234,7 +234,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                     support::warn(&format!(
                         "your title and body were saved ({}); retry with `{}`",
                         path.display(),
-                        repo.command(&replay(args))
+                        repo.command(&replay(args, head.as_deref()))
                     ));
                 }
                 return Err(e);
@@ -370,8 +370,10 @@ fn load(rt: &Runtime, slug: &RepoSlug) -> Result<Draft> {
 }
 
 /// The command that opens the pull request `args` asked for from the saved title and body: with
-/// every flag that says something else about it, which the file does not hold.
-fn replay(args: &Args) -> String {
+/// every flag that says something else about it, which the file does not hold. `head` is the branch
+/// it was to be from, named because the command may be run elsewhere or on another branch, and
+/// `None` for one over AGit.
+fn replay(args: &Args, head: Option<&str>) -> String {
     let mut words = "pr create --recover".to_owned();
     for (flag, set) in [("--agit", args.agit), ("--force-push", args.force_push)] {
         if set {
@@ -382,7 +384,7 @@ fn replay(args: &Args) -> String {
     let one = |value: &Option<String>| value.iter().cloned().collect::<Vec<_>>();
     for (flag, values) in [
         ("--base", one(&args.base)),
-        ("--head", one(&args.head)),
+        ("--head", head.map(str::to_owned).into_iter().collect()),
         ("--topic", one(&args.topic)),
         ("--remote", one(&args.remote)),
         ("--milestone", one(&args.milestone)),
@@ -392,7 +394,8 @@ fn replay(args: &Args) -> String {
     ] {
         for value in values {
             let value = forgejo_core::http::redact::name(&value).into_owned();
-            words.push_str(&format!(" {flag} {}", shell_word(&value)));
+            // With an `=`, so that a value starting with a dash is not read as a flag.
+            words.push_str(&format!(" {flag}={}", shell_word(&value)));
         }
     }
     words
@@ -737,6 +740,49 @@ fn open_compare(rt: &Runtime, slug: &RepoSlug, base: &str, head: &str) -> Result
 mod tests {
     use super::*;
     use forgejo_core::context::git::{FakeGit, GitOutput, agit};
+
+    /// Bug this prevents: a retry that opens another pull request than the one that failed,
+    /// because a flag was left out of it or its value was read as something else.
+    #[test]
+    fn the_retry_says_everything_the_saved_draft_does_not() {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: Args,
+        }
+        let retry = |argv: &[&str], head: Option<&str>| {
+            let argv = ["fjo", "--title", "t"].iter().chain(argv);
+            replay(&<Harness as clap::Parser>::parse_from(argv).args, head)
+        };
+        assert_eq!(
+            retry(
+                &[
+                    "-B",
+                    "main",
+                    "-m",
+                    "v1 beta",
+                    "-l",
+                    "bug",
+                    "--label=-x",
+                    "-a",
+                    "@me",
+                    "-r",
+                    "alice",
+                    "-r",
+                    "bob",
+                    "--remote",
+                    "up",
+                ],
+                Some("fix&it")
+            ),
+            "pr create --recover --base=main --head='fix&it' --remote=up --milestone='v1 beta' \
+             --label=bug --label=-x --assignee=@me --reviewer=alice --reviewer=bob"
+        );
+        assert_eq!(
+            retry(&["--agit", "--force-push", "--topic", "parser", "--remote", "up"], None),
+            "pr create --recover --agit --force-push --topic=parser --remote=up"
+        );
+    }
 
     /// `locate` asks for the number the *push* reported, and this is the behaviour it depends on:
     /// the pull request URL wins over the compare URL Forgejo prints before it. Reading the first
