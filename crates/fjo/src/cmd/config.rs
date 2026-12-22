@@ -55,9 +55,9 @@ pub struct Args {
 const LONG_HELP: &str = "\
 Read and write fjo configuration.
 
-Preferences live in config.toml: browser, color, credential_store, editor,
-git_protocol, http_timeout, oauth_client_id, pager, prompt. Each may be set
-globally or, with --host, for one instance only.
+Preferences live in config.toml: api_completion, browser, color,
+credential_store, editor, git_protocol, http_timeout, oauth_client_id, pager,
+prompt. Each may be set globally or, with --host, for one instance only.
 
 Instance settings live on the host's entry in hosts.toml and always need --host:
   ca_file      PEM CA certificate(s) to trust for the instance, beside the system's
@@ -76,6 +76,9 @@ Files are checked when set and stored as absolute paths. Header values are
 never printed: `config get headers` shows <set>, or the $NAME they come from.
 fjo 0.3.5 and older drop these settings when they save hosts.toml: upgrade every
 copy that shares the configuration.
+
+api_completion (enabled or disabled, default enabled) is whether shell completion
+may ask the instance for values such as issue numbers and labels.
 
 git_protocol (https or ssh, default https) is the URL repo clone, repo fork
 and repo create give the remotes they add; --ssh or --https overrides it.
@@ -593,7 +596,8 @@ fn in_effect(
                 (color.as_str().to_owned(), Source::Env(var))
             })
         }
-        PrefKey::Browser
+        PrefKey::ApiCompletion
+        | PrefKey::Browser
         | PrefKey::Color
         | PrefKey::GitProtocol
         | PrefKey::HttpTimeout

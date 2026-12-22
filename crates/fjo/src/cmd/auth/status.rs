@@ -14,7 +14,7 @@ use std::io::Write;
 use clap::Args as ClapArgs;
 use forgejo_core::config::secrets::CredentialStore;
 use forgejo_core::config::{EnvSecrets, HostEntry, HostKey};
-use forgejo_core::error::{Error, ErrorKind, Result, TokenSource, render};
+use forgejo_core::error::{Error, ErrorKind, KeyringCause, Result, TokenSource, render};
 use forgejo_core::http::Client;
 use serde_json::{Value, json};
 
@@ -33,6 +33,11 @@ pub(crate) const FIELDS: &[FieldSpec] = &[
     FieldSpec { name: "url", kind: FieldKind::Str, doc: "instance base URL" },
     FieldSpec { name: "login", kind: FieldKind::Str, doc: "account name on that host" },
     FieldSpec { name: "active", kind: FieldKind::Bool, doc: "the login fjo uses by default" },
+    FieldSpec {
+        name: "chosen_by",
+        kind: FieldKind::Str,
+        doc: "the variable that makes commands there act as this login, or null",
+    },
     FieldSpec { name: "active_host", kind: FieldKind::Bool, doc: "the host fjo uses by default" },
     FieldSpec {
         name: "credential_store",
@@ -68,7 +73,8 @@ pub(crate) const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         name: "web_session",
         kind: FieldKind::Str,
-        doc: "the web session for fjo web and fjo project: where it is kept and when it lapses",
+        doc: "the web session for fjo web and fjo project: where it is kept, when it lapses, and why it \
+              cannot be read",
     },
     FieldSpec { name: "is_admin", kind: FieldKind::Bool, doc: "site administrator" },
     FieldSpec { name: "error", kind: FieldKind::Str, doc: "why authentication failed, or null" },
@@ -131,6 +137,8 @@ struct Row {
     url: String,
     login: String,
     active: bool,
+    /// `$FJO_USER` or `$FORGEJO_USER`, when it names this login and so outranks the active one.
+    chosen_by: Option<&'static str>,
     active_host: bool,
     store: CredentialStore,
     source: Option<TokenSource>,
@@ -139,8 +147,7 @@ struct Row {
     expires_at: Option<String>,
     /// `SHA256:… (path or ssh-agent)`, for a login that signs its requests.
     ssh_key: Option<String>,
-    /// The web session filed beside the API token, if any: where it lives, and the date its
-    /// remember token lapses.
+    /// The web session filed beside the API token, if any.
     ///
     /// A login may hold a token, a session, both, or neither — they authenticate different
     /// transports and neither substitutes for the other (see `forgejo_core::web`). Reporting
@@ -149,9 +156,57 @@ struct Row {
     ///
     /// Read from the store and never checked over the network: a session is verified by being
     /// used, and asking a status question should not mint one as a side effect.
-    web: Option<(TokenSource, String)>,
+    web: Option<WebSession>,
     /// `Ok(is_admin)` on success; the classified failure otherwise.
     outcome: std::result::Result<bool, Error>,
+}
+
+/// What is known of a login's web session.
+struct WebSession {
+    /// Where it lives; `None` when the keyring that may hold one did not say.
+    source: Option<TokenSource>,
+    /// The date its remember token lapses, or why the session cannot be read.
+    until: std::result::Result<String, String>,
+}
+
+/// The web session of `login`, read as stored. `unheard` when the keyring did not answer for the
+/// token, after which it is not asked again.
+fn web_session(
+    setup: &mut Setup,
+    key: &HostKey,
+    login: Option<&str>,
+    which: &Which<'_>,
+    unheard: bool,
+) -> Option<WebSession> {
+    let mut creds = setup.credentials(key, which.env_secrets_for.clone());
+    let slot = forgejo_core::config::Slot::Web;
+    let found = creds.secret(&mut setup.hosts, key, login.unwrap_or_default(), slot);
+    common::warn_of(&mut creds, key);
+    let (source, read) = match found {
+        Ok(None) if !unheard => return None,
+        Ok(None) => {
+            let why = "not known, since the OS keyring did not answer";
+            return Some(WebSession { source: None, until: Err(why.to_owned()) });
+        }
+        Ok(Some(t)) => {
+            let read = crate::runtime::web_credential(&t, key);
+            // What makes a saved one anew is in the error; one in the environment is cleared.
+            let read = read.map_err(|e| match t.is_from_env() {
+                true => crate::cmd::support::usage(format!(
+                    "{}; clear it in your shell",
+                    render::error_headline(&e)
+                )),
+                false => e,
+            });
+            (Some(t.source().clone()), read)
+        }
+        Err(e) => (None, Err(e)),
+    };
+    let until = match read {
+        Ok(cred) => Ok(cred.remember_expires_at.strftime("%Y-%m-%d").to_string()),
+        Err(e) => Err(render::error_headline(&e)),
+    };
+    Some(WebSession { source, until })
 }
 
 impl Row {
@@ -161,6 +216,7 @@ impl Row {
             "url": self.url,
             "login": self.login,
             "active": self.active,
+            "chosen_by": self.chosen_by,
             "active_host": self.active_host,
             "credential_store": self.store.as_str(),
             "token_source": self.source.as_ref().map(common::source_label),
@@ -169,9 +225,10 @@ impl Row {
             "credential_kind": self.kind,
             "ssh_key": self.ssh_key,
             "expires_at": self.expires_at,
-            "web_session": self.web.as_ref().map(|(src, until)| json!({
-                "source": common::source_label(src),
-                "expires_at": until,
+            "web_session": self.web.as_ref().map(|web| json!({
+                "source": web.source.as_ref().map(common::source_label),
+                "expires_at": web.until.as_ref().ok(),
+                "error": web.until.as_ref().err(),
             })),
             "is_admin": self.outcome.as_ref().ok().copied().unwrap_or(false),
             "error": self.outcome.as_ref().err().map(render::error_headline),
@@ -220,6 +277,13 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
             return emit.json(&Value::Array(Vec::new()));
         }
         return Err(Error::new(ErrorKind::NoHostConfigured));
+    }
+
+    // Every command there stops on it, and the rows alone would not say why.
+    if let Some(host) = which.default.as_ref().filter(|_| which.login.is_none())
+        && let Err(e) = setup.hosts.login_for(host, None, common::env())
+    {
+        common::warn(&e.on_instance(host.as_str()));
     }
 
     // Phase 1, serial and deliberately so. `Credentials::token` takes `&mut setup.hosts` because
@@ -286,6 +350,8 @@ struct Pending {
     url: String,
     login: String,
     active: bool,
+    /// `$FJO_USER` or `$FORGEJO_USER`, when it names this login and so outranks the active one.
+    chosen_by: Option<&'static str>,
     active_host: bool,
     store: CredentialStore,
     source: Option<TokenSource>,
@@ -297,8 +363,7 @@ struct Pending {
     expires_at: Option<String>,
     /// `SHA256:… (path or ssh-agent)`, for a login that signs its requests.
     ssh_key: Option<String>,
-    /// The web session filed beside the API token, if any: where it lives, and the date its
-    /// remember token lapses.
+    /// The web session filed beside the API token, if any.
     ///
     /// A login may hold a token, a session, both, or neither — they authenticate different
     /// transports and neither substitutes for the other (see `forgejo_core::web`). Reporting
@@ -307,7 +372,7 @@ struct Pending {
     ///
     /// Read from the store and never checked over the network: a session is verified by being
     /// used, and asking a status question should not mint one as a side effect.
-    web: Option<(TokenSource, String)>,
+    web: Option<WebSession>,
     /// The client to ask `GET /user` with, or the failure that already settled this row — no
     /// token, an unusable URL. An `Err` here becomes the row's `outcome` untouched, so phase 2
     /// never has to re-derive a diagnosis phase 1 already made.
@@ -332,6 +397,7 @@ async fn check_all(pending: Vec<Pending>) -> Vec<Row> {
                 url,
                 login,
                 active,
+                chosen_by,
                 active_host,
                 store,
                 source,
@@ -355,6 +421,7 @@ async fn check_all(pending: Vec<Pending>) -> Vec<Row> {
                 url,
                 login,
                 active,
+                chosen_by,
                 active_host,
                 store,
                 source,
@@ -419,6 +486,7 @@ fn plan_host(
     let url = entry.url.clone();
     let active_login = entry.active_login.clone();
     let active_host = which.default.as_ref() == Some(key);
+    let named = setup.hosts.login_variable(key, common::env()).filter(|_| only.is_none());
     let mut logins: Vec<(Option<String>, Vec<String>)> = entry
         .logins
         .iter()
@@ -435,26 +503,15 @@ fn plan_host(
         let mut creds = setup.credentials(key, which.env_secrets_for.clone());
         let store = creds.effective_store(&setup.hosts, key);
         let token = crate::runtime::read_token(&mut creds, &mut setup.hosts, key, login.as_deref());
+        // One that holds nothing for a machine without a keyring is no loss.
+        let unheard = creds.warnings().iter().any(|kind| {
+            matches!(kind, ErrorKind::KeyringUnavailable { cause } if *cause != KeyringCause::NoBackend)
+        });
         common::warn_of(&mut creds, key);
 
         // Deliberately read after the API token, and deliberately not network-checked; see the
         // field's comment on `Pending`.
-        let mut web_creds = setup.credentials(key, which.env_secrets_for.clone());
-        let web = web_creds
-            .secret(
-                &mut setup.hosts,
-                key,
-                login.as_deref().unwrap_or_default(),
-                forgejo_core::config::Slot::Web,
-            )
-            .ok()
-            .flatten()
-            .and_then(|t| {
-                let source = t.source().clone();
-                forgejo_core::web::WebCredential::parse(t.expose())
-                    .map(|c| (source, c.remember_expires_at.strftime("%Y-%m-%d").to_string()))
-            });
-        common::warn_of(&mut web_creds, key);
+        let web = web_session(setup, key, login.as_deref(), which, unheard);
 
         let (source, kind, expires_at, ssh_key, check) = match token {
             Err(e) => (None, None, None, None, Err(e)),
@@ -501,6 +558,7 @@ fn plan_host(
             url: url.clone(),
             // With no login recorded, the one account the token is for is the active one.
             active: active_login == login,
+            chosen_by: named.as_ref().filter(|(_, n)| login.as_ref() == Some(n)).map(|(v, _)| *v),
             login: login.unwrap_or_default(),
             active_host,
             store,
@@ -520,6 +578,7 @@ fn plan_host(
             url,
             login: only.unwrap_or_default().to_owned(),
             active: false,
+            chosen_by: None,
             active_host,
             store: setup.hosts.cached_store(key).unwrap_or_default(),
             source: None,
@@ -573,6 +632,9 @@ fn write_human(rows: &[Row], term: &Term, out: &mut dyn Write) -> std::io::Resul
             }
         }
         writeln!(out, "  - Active account: {}", row.active && row.active_host)?;
+        if let Some(var) = row.chosen_by {
+            writeln!(out, "  - Chosen by: ${var}, so commands for {} act as it", row.host)?;
+        }
         writeln!(out, "  - Credential store: {}", common::store_label(row.store))?;
         let credential = if row.ssh_key.is_some() { "SSH key recorded" } else { "Token kept" };
         match &row.source {
@@ -580,11 +642,12 @@ fn write_human(rows: &[Row], term: &Term, out: &mut dyn Write) -> std::io::Resul
             None => writeln!(out, "  - Token kept in: nowhere fjo can find one")?,
         }
         match &row.web {
-            Some((src, until)) => writeln!(
+            Some(WebSession { source, until: Ok(until) }) => writeln!(
                 out,
                 "  - Web session: {} (for fjo web and fjo project; lapses {until})",
-                common::source_label(src)
+                source.as_ref().map(common::source_label).unwrap_or_default()
             )?,
+            Some(WebSession { until: Err(why), .. }) => writeln!(out, "  - Web session: {why}")?,
             // Said explicitly rather than omitted: "no line about it" and "no session" render
             // identically, and only one of them is a fact the reader can act on.
             None => writeln!(
@@ -652,6 +715,7 @@ mod tests {
             url: "https://git.example.org".to_owned(),
             login: "perf3ct".to_owned(),
             active: true,
+            chosen_by: None,
             active_host: true,
             store: CredentialStore::Keyring,
             source: Some(TokenSource::Keyring { entry: "fjo:perf3ct@git.example.org".to_owned() }),
@@ -774,6 +838,18 @@ mod tests {
                 "a login with no web session must say so rather than omit the line: {out}"
             );
         }
+    }
+
+    /// Bug this prevents: a web session in a keyring that did not answer reported as none, with a
+    /// login to make as the way out.
+    #[test]
+    fn a_web_session_a_locked_keyring_may_hold_is_not_none() {
+        let why = "not known, since the OS keyring did not answer";
+        let mut r = row(true);
+        r.web = Some(WebSession { source: None, until: Err(why.to_owned()) });
+        assert_eq!(r.to_json()["web_session"]["error"], why);
+        let out = rendered(&[r]);
+        assert!(out.contains(&format!("Web session: {why}\n")), "{out}");
     }
 
     /// Bug this prevents: reporting a failure as though nothing were wrong. The reason line has

@@ -11,6 +11,7 @@ use std::io::{self, Seek as _, Write};
 use std::path::{Path, PathBuf};
 
 use super::{Dest, end_of_links, open_dest, parent_of};
+use crate::cmd::support::fs::fresh_dir;
 
 /// Where a body goes, piece by piece. Every use ends in [`Whole::finish`].
 pub struct Whole<'a>(Kind<'a>);
@@ -103,7 +104,7 @@ impl Staged {
             }
             (Err(e), None) => return Err(e),
             // A file that can be written in a directory that cannot.
-            (Err(_), Some(_)) => match unique(&std::env::temp_dir(), "fjo", "part", true) {
+            (Err(_), Some(_)) => match unique(&fresh_dir(), "fjo", "part", true) {
                 Ok(new) => (new, false),
                 Err(e) => {
                     return Err(io::Error::new(
@@ -111,7 +112,7 @@ impl Staged {
                         format!(
                             "no temporary file can be created in {} or in {}: {e}",
                             dir.display(),
-                            std::env::temp_dir().display()
+                            fresh_dir().display()
                         ),
                     ));
                 }

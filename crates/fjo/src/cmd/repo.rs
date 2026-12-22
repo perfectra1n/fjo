@@ -50,6 +50,7 @@ use forgejo_core::context::{Remote, RemoteOn, Way};
 use forgejo_core::types::RepoSlug;
 
 use crate::args::{DefaultOwner, RepoArg};
+use crate::cmd::avatar;
 use crate::cmd::support::{Emit, FieldTable, Prepared, in_runtime};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -119,6 +120,9 @@ administrator's login, and an instance with [repository] ENABLE_FLAGS set.
         #[command(subcommand)]
         command: flag::Cmd,
     },
+    /// Set or remove a repository's avatar
+    #[command(subcommand)]
+    Avatar(avatar::Cmd),
     /// List and view the licence templates `repo create --license` takes
     License {
         #[command(subcommand)]
@@ -152,7 +156,8 @@ impl Cmd {
             | Self::Delete(_)
             | Self::Archive(_)
             | Self::Unarchive(_)
-            | Self::Sync(_) => FieldTable::REPORTS,
+            | Self::Sync(_)
+            | Self::Avatar(_) => FieldTable::REPORTS,
             // The new address, and the name recorded.
             Self::Rename(_) | Self::SetDefault(_) => FieldTable::MESSAGE,
             Self::Activity(_) => FieldTable::Model(forgejo_client::fields::FIELDS_ACTIVITY),
@@ -228,6 +233,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Activity(a) => {
             in_runtime(globals, emit, async |rt, out| activity::run(rt, globals, a, out).await)
         }
+        Cmd::Avatar(cmd) => in_runtime(globals, emit, async |rt, out| {
+            let image = cmd.image()?;
+            let slug = rt.repo(globals)?.slug.clone();
+            avatar::run(&crate::cmd::support::api(rt), out, &avatar::Of::Repo(&slug), cmd, image)
+                .await
+        }),
         Cmd::License { command } => in_runtime(globals, emit, async |rt, out| {
             templates::run_license(rt, globals, command, out).await
         }),

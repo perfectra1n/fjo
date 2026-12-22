@@ -62,6 +62,7 @@ fn every_verb_addresses_the_scope_it_was_given() {
         for (verb, request) in [
             (&["runner", "view", "id:1"][..], "GET /runners/1"),
             (&["runner", "create", "new"], "POST /runners"),
+            (&["runner", "register", "new"], "POST /runners"),
             (&["runner", "delete", "id:1", "--yes"], "DELETE /runners/1"),
             (&["runner", "token"], "GET /runners/registration-token"),
             (&["runner", "list"], "GET /runners"),

@@ -1,0 +1,24 @@
+---
+source: crates/fjo/src/cmd/quota/mod.rs
+expression: full
+---
+Quota for ada on h
+
+used
+  repositories (public)   60 B
+  repositories (private)  0 B
+  Git LFS                 0 B
+  packages                40 B
+  release attachments     0 B
+  issue attachments       0 B
+  Actions artifacts       0 B
+  total                   100 B
+
+  Quotas include Git data, LFS objects, packages, and release assets.
+  Each rule is one limit on the sum of what is listed under SUBJECT.
+
+rules
+  RULE  SUBJECT                        LIMIT  USED   USAGE
+  -     size:git:all, size:assets:all  100 B  100 B  [##########] 100% FULL
+
+Forgejo refuses this account what a rule has no room left for: everything that takes storage, pushes and uploads included. Pushes and uploads fail with "Quota exceeded" or HTTP 413. Unless the limit is 0, less usage under SUBJECT makes room; an administrator can raise the limit.

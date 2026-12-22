@@ -280,7 +280,8 @@ pub fn is_actions_secret_route(url: &str) -> bool {
 /// The one rule for a value in a request body, whatever the encoding:
 ///
 /// 1. masked whole when its key looks like a secret (see [`is_sensitive_body_key`]);
-/// 2. when its key names a URL (`url`, `target_url`, a webhook's `config.url`, `notify_urls`,
+/// 2. counted rather than shown when it is a picture as base64 (see `is_image_data`);
+/// 3. when its key names a URL (`url`, `target_url`, a webhook's `config.url`, `notify_urls`,
 ///    anything with `webhook` in it; see `names_a_url`) and a URL in it points anywhere but the
 ///    instance the request goes to, that URL's path and query are masked and only `scheme://host`
 ///    is kept. Each URL of a comma-, semicolon- or space-separated list is judged on its own. A webhook receiver's URL *is* its credential — Slack's
@@ -288,7 +289,7 @@ pub fn is_actions_secret_route(url: &str) -> bool {
 ///    Matrix's `?access_token=` — and no list of receivers stays complete, so the rule is about
 ///    where the URL points rather than whose service it is. The instance's own URLs are exempt
 ///    because their paths are repositories and users, which the reader needs to check;
-/// 3. otherwise any credential shaped like a URL is redacted (`clone_addr=https://bob:tok@…`).
+/// 4. otherwise any credential shaped like a URL is redacted (`clone_addr=https://bob:tok@…`).
 ///
 /// Free text is *not* searched for anything else: a password written out in an issue body or a
 /// commit message is shown as typed, because nothing distinguishes it from prose.
@@ -303,6 +304,9 @@ pub fn body_value(cx: BodyContext<'_>, key: &str, value: &str) -> String {
     if is_sensitive_body_key(key, Some(value)) && !value.is_empty() {
         return MASK.to_owned();
     }
+    if is_image_data(key, value) {
+        return format!("<{} characters of base64>", value.len());
+    }
     if names_a_url(key) {
         return foreign_urls_masked(cx.instance, value);
     }
@@ -315,6 +319,15 @@ pub fn body_value(cx: BodyContext<'_>, key: &str, value: &str) -> String {
         return argument(value).into_owned();
     }
     url_or_urls_in(value).into_owned()
+}
+
+/// Whether the field is a picture as base64 (an avatar's `image`): no secret, but up to megabytes
+/// of text that nobody reads. A short value is shown, since that is how one that is no picture
+/// (a path typed for it) is found out.
+fn is_image_data(key: &str, value: &str) -> bool {
+    const SHOWN: usize = 64;
+    let base64 = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=');
+    key.eq_ignore_ascii_case("image") && value.len() > SHOWN && value.bytes().all(base64)
 }
 
 /// Whether a body key says its value is the address of a repository and nothing else: a
@@ -1184,6 +1197,18 @@ mod tests {
         ] {
             assert!(matches!(secrets_in_json(kept), Cow::Borrowed(same) if same == kept), "{kept}");
         }
+    }
+
+    /// Bug this prevents: a megabyte of base64 on the terminal for `--debug` or `--dry-run`.
+    #[test]
+    fn a_picture_is_counted_not_printed() {
+        let cx = BodyContext::default();
+        let long = "iVBORw0KGgo+/".repeat(20);
+        assert_eq!(body_value(cx, "image", &long), "<260 characters of base64>");
+        assert_eq!(body_value(cx, "image", "me.png"), "me.png");
+        let prose = "not base64 ".repeat(20);
+        assert_eq!(body_value(cx, "image", &prose), prose);
+        assert_eq!(body_value(cx, "body", &long), long);
     }
 
     /// Bug this prevents: the token of a runner just created printed in the error about its answer,

@@ -997,7 +997,7 @@ fn on_disk(path: &Path) -> Result<(String, bool)> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok((text, true)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((String::new(), false)),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(crate::error::local_failure(&format!("cannot read {}", path.display()), e)),
     }
 }
 
@@ -1135,6 +1135,23 @@ impl Hosts {
     /// command that does something first which only the save completes.
     pub fn may_save(&self) -> Result<()> {
         save::may_save(&self.path)
+    }
+
+    /// Why a save would fail, as far as looking can tell; [`Hosts::may_save`] tries it.
+    pub fn unsaveable(&self) -> Option<save::Unsaveable> {
+        save::refusal(&self.path)
+    }
+
+    /// The saved names that are for an instance saved before them under another, each with that
+    /// other. The one to keep is the active host's.
+    pub fn saved_twice(&self) -> Vec<SavedTwice<'_>> {
+        let hosts = &self.data.hosts;
+        let is_active = |h: &HostEntry| self.data.active.as_ref() == Some(&h.name);
+        let pairs = hosts.iter().enumerate().filter_map(|(i, second)| {
+            let first = hosts[..i].iter().find(|h| h.address().is(&second.address()))?;
+            Some(if is_active(second) { (second, first) } else { (first, second) })
+        });
+        pairs.map(|(keep, drop)| SavedTwice { keep, drop }).collect()
     }
 
     /// Whether another fjo logged `login` out of `host`, saved in `hosts.toml` when this run read
@@ -1728,17 +1745,51 @@ impl Hosts {
         Ok(())
     }
 
-    /// Which login to use: `--login`/`FORGEJO_USER` → the host's `active_login` → the only
-    /// login if there is exactly one → [`ErrorKind::NotAuthenticated`].
+    /// The login a command acts as on `key`, `None` when there is none to act as: `--login`
+    /// (`flag`), else the one `$FJO_USER` or `$FORGEJO_USER` names, else [`Hosts::resolve_login`]'s.
+    ///
+    /// The one decision for the credential and for the repository. A name that is none of the
+    /// host's logins is an error, never the active login instead. On a host with no saved login
+    /// the variable selects nothing: a job has only a token, which says itself whose it is.
+    pub fn login_for(
+        &self,
+        key: &HostKey,
+        flag: Option<&str>,
+        env: &dyn Env,
+    ) -> Result<Option<String>> {
+        if flag.is_some() {
+            return self.resolve_login(key, flag).map(Some);
+        }
+        let Some((var, name)) = self.login_variable(key, env) else {
+            return Ok(self.resolve_login(key, None).ok());
+        };
+        self.resolve_login(key, Some(&name)).map(Some).map_err(|mut e| {
+            if let ErrorKind::UnknownLogin { var: from, .. } = &mut *e.kind {
+                *from = Some(var);
+            }
+            e
+        })
+    }
+
+    /// The variable that names the login on `key` where `--login` does not, and what it says.
+    pub fn login_variable(&self, key: &HostKey, env: &dyn Env) -> Option<(&'static str, String)> {
+        let _saved = self.get(key).filter(|h| !h.logins.is_empty())?;
+        ["FJO_USER", "FORGEJO_USER"].into_iter().find_map(|var| Some((var, env.get(var)?)))
+    }
+
+    /// The login `requested`, or the host's `active_login`, or the only login if there is exactly
+    /// one, or [`ErrorKind::NotAuthenticated`].
     pub fn resolve_login(&self, key: &HostKey, requested: Option<&str>) -> Result<String> {
         let host = self.get(key).ok_or_else(|| self.unknown_host(key.as_str()))?;
         if let Some(u) = requested {
             return match host.login(u) {
                 Some(l) => Ok(l.user.clone()),
-                None => Err(usage(format!(
-                    "no login {u:?} on {key}; run `{}`",
-                    Command::new("auth login").with_host(key.as_str()).with_login(u)
-                ))),
+                None => Err(Error::new(ErrorKind::UnknownLogin {
+                    host: key.to_string(),
+                    login: u.to_owned(),
+                    var: None,
+                    known: host.logins.iter().map(|l| l.user.clone()).collect(),
+                })),
             };
         }
         if let Some(active) = &host.active_login
@@ -1981,8 +2032,8 @@ impl Hosts {
         Err(usage(format!(
             "hosts.toml has both '{a}' and '{b}' for the same instance; keep either and \
              log out every login of the other. To keep '{a}': {}. To keep '{b}': {}",
-            logout_every_login(second),
-            logout_every_login(host),
+            logouts_to_keep(host, second),
+            logouts_to_keep(second, host),
         )))
     }
 
@@ -2080,9 +2131,63 @@ fn selecting_logouts(hosts: &[HostEntry], entry: &HostEntry) -> Vec<String> {
     logout_commands(entry)
 }
 
-/// [`logout_commands`] in a sentence: each in backticks, `` and ``-joined.
-fn logout_every_login(entry: &HostEntry) -> String {
-    logout_commands(entry).iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(" and ")
+/// The [`logout_commands`] of `drop` in a sentence, each in backticks, `` and ``-joined, and the
+/// logins that `keep`, the entry of the same instance that stays, does not have.
+fn logouts_to_keep(keep: &HostEntry, drop: &HostEntry) -> String {
+    let logouts: Vec<String> = logout_commands(drop).iter().map(|c| format!("`{c}`")).collect();
+    let only = drop.logins.iter().map(|l| l.user.as_str()).filter(|u| keep.login(u).is_none());
+    let only: Vec<&str> = only.collect();
+    let lost = match only.as_slice() {
+        [] => String::new(),
+        _ => format!(" ({} has no login {})", keep.name, only.join(", ")),
+    };
+    logouts.join(" and ") + &lost
+}
+
+/// One instance saved under two names.
+#[derive(Debug)]
+pub struct SavedTwice<'a> {
+    /// The active host's entry, or the first.
+    keep: &'a HostEntry,
+    drop: &'a HostEntry,
+}
+
+impl SavedTwice<'_> {
+    /// The two names, the one to keep first.
+    pub fn names(&self) -> (&HostKey, &HostKey) {
+        (&self.keep.name, &self.drop.name)
+    }
+
+    /// Either way out, in a sentence.
+    pub fn choice(&self) -> String {
+        let (a, b) = (self.keep, self.drop);
+        format!(
+            "to keep {}: {}; to keep {}: {}",
+            a.name,
+            logouts_to_keep(a, b),
+            b.name,
+            logouts_to_keep(b, a)
+        )
+    }
+
+    /// The commands that remove the second entry without asking, when all it has is on the first
+    /// as well: the same settings, and of each login the same credentials. `None` when there is
+    /// more, or a credential that is not in the file and so is not seen here.
+    pub fn removal(&self) -> Option<Vec<String>> {
+        let (keep, drop) = (self.keep, self.drop);
+        let same = |a: &Option<SecretString>, b: &Option<SecretString>| matches!((a, b), (Some(a), Some(b)) if a.expose_secret() == b.expose_secret());
+        let there = |l: &Login| {
+            keep.login(&l.user).is_some_and(|k| {
+                same(&l.token, &k.token)
+                    && (l.web_session.is_none() || same(&l.web_session, &k.web_session))
+            })
+        };
+        let settled =
+            drop.settings == InstanceSettings::default() || drop.settings == keep.settings;
+        let bare = drop.logins.is_empty() && drop.active_login.is_some();
+        (settled && !bare && drop.logins.iter().all(there))
+            .then(|| logout_commands(drop).into_iter().map(|c| format!("{c} --yes")).collect())
+    }
 }
 
 /// The commands that remove `entry`: one `fjo auth logout` per login, each naming its host and
@@ -2866,7 +2971,8 @@ mod tests {
         assert!(
             said.contains(
                 "To keep '0x7f.1:3000': `fjo auth logout --host 127.0.0.1:3000 --login 'ci bot'` \
-                 and `fjo auth logout --host 127.0.0.1:3000 --login me`."
+                 and `fjo auth logout --host 127.0.0.1:3000 --login me` \
+                 (0x7f.1:3000 has no login ci bot, me)."
             ),
             "{said}"
         );

@@ -1121,7 +1121,7 @@ _ZERO_FIXTURES = [
     (False, "string", 'args.message.clone().unwrap_or_else(|| format!("edit {}", t))', "wiki commit message"),
     (False, "scalar", "i32::try_from(limit).unwrap_or(i32::MAX)", "query clamp"),
     (False, "collection", "Vec::new()", "an explicit empty list is ordinary on a create"),
-    (False, "scalar", "0", "admin/quota.rs: an explicit zero limit is documented and deliberate"),
+    (False, "scalar", "0", "quota/mod.rs: an explicit zero limit is documented and deliberate"),
     (False, "scalar", "false", "an explicit false is ordinary"),
     (False, "string", "current.description.clone()", "a real value"),
     (False, "collection", "xs.iter().map(|x| x.clone().unwrap_or_default()).collect()", "the zero is per element, not the field"),

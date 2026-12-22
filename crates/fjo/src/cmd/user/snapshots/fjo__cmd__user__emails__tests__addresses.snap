@@ -1,0 +1,7 @@
+---
+source: crates/fjo/src/cmd/user/emails.rs
+expression: out
+---
+ada@x.test	yes	yes
+Ada@Work.test		
+old@x.test		yes

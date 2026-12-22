@@ -26,10 +26,8 @@
 //!
 //! # Where `admin` stops and `fjo quota` starts
 //!
-//! `fjo quota` (another group) is the **read** side: what a user's quota is, what they are using.
-//! `fjo admin quota` is the **write** side: creating rules and groups, and putting users in them.
-//! Both helps say so, because "why is there no `fjo quota rule create`?" is otherwise a fair
-//! question.
+//! `fjo admin quota` is the rules and groups of `fjo quota` under a second name, for whoever looks
+//! for them here. The code is `fjo quota`'s; only its lists differ, and show the whole instance.
 //!
 //! # Not implemented, for lack of an endpoint
 //!
@@ -40,7 +38,6 @@ pub mod adopt;
 pub mod cron;
 pub mod email;
 pub mod org;
-pub mod quota;
 pub mod repo;
 pub mod runner;
 pub mod scope;
@@ -49,6 +46,7 @@ pub mod user;
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_core::error::Result;
 
+use crate::cmd::quota::AdminCmd;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 
@@ -88,9 +86,9 @@ pub enum Cmd {
     #[command(subcommand)]
     Email(email::Cmd),
 
-    /// Storage quota rules and groups (the write side; `fjo quota` reads)
+    /// Storage quota rules and groups, as in `fjo quota`
     #[command(subcommand)]
-    Quota(quota::Cmd),
+    Quota(AdminCmd),
 }
 
 impl Cmd {
@@ -104,7 +102,7 @@ impl Cmd {
             Self::Adopt(c) => adopt::fields(c),
             Self::Runner(c) => runner::fields(c),
             Self::Email(c) => email::fields(c),
-            Self::Quota(c) => quota::fields(c),
+            Self::Quota(c) => c.fields(),
         }
     }
 
@@ -120,7 +118,7 @@ impl Cmd {
             Self::Adopt(c) => adopt::writes(c),
             Self::Runner(c) => runner::writes(c),
             Self::Email(_) => false,
-            Self::Quota(c) => quota::writes(c),
+            Self::Quota(c) => c.writes(),
         };
         if writes { "write:admin" } else { "read:admin" }
     }
@@ -149,7 +147,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Adopt(c) => adopt::run(rt, &api, globals, emit, c).await,
             Cmd::Runner(c) => runner::run(&api, globals, emit, c).await,
             Cmd::Email(c) => email::run(&api, globals, emit, c).await,
-            Cmd::Quota(c) => quota::run(&api, globals, emit, c).await,
+            Cmd::Quota(c) => c.run(&api, globals, emit).await,
         };
         outcome.map_err(|e| scope::admin_scope(args.command.scope(), &host, &settings, e))
     })
@@ -171,8 +169,6 @@ mod tests {
             cron::OP_CRON,
             runner::OP_RUNNER,
             email::OP_EMAIL,
-            quota::OP_GROUP,
-            quota::OP_RULE,
         ] {
             assert!(
                 !crate::cmd::support::fields::for_op(op).is_empty(),

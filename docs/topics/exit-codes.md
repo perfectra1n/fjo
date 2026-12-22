@@ -3,10 +3,10 @@
     0    success, including an empty list, a --dry-run that stopped at a write, and a
          stream (notification watch) that reached its --timeout after a check that
          answered (one whose latest checks were failing exits with that failure's code)
-    1    the command failed, including a failed check (pr checks, commit status), failed
-         CI (ci), a run of another commit than run watch --expect-head names, or a change
-         that Forgejo answered with success and did not make; or the answer is no
-         (user star --check, user watch --check)
+    1    the command failed, including a failed check (pr checks, commit status,
+         doctor), failed CI (ci), a run of another commit than run watch --expect-head
+         names, or a change that Forgejo answered with success and did not make; or the
+         answer is no (user star --check, user watch --check)
     2    usage error: an unknown command or flag, a missing or invalid argument, or a
          combination that cannot work (--csv with --jq, --page on a command without pages)
     3    a newer release is available (upgrade --check); nothing failed

@@ -30,7 +30,9 @@
 //! storing it is `fjo auth login`'s job, and doing it in two places would mean two places to leak
 //! from.
 
+pub(crate) mod emails;
 mod keys;
+mod profile;
 mod stars;
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -46,6 +48,7 @@ use forgejo_model::{
 use futures::TryStreamExt as _;
 
 use crate::args::{UserArg, YesArg};
+use crate::cmd::avatar;
 use crate::cmd::support;
 use crate::cmd::support::render::{Blank, YesNo};
 use crate::cmd::support::{Emit, FieldTable, Prepared, Reach, Shown};
@@ -64,6 +67,14 @@ pub enum Cmd {
     View(ViewArgs),
     /// Search the instance's users
     List(ListArgs),
+    #[command(about = "Change your profile and preferences, touching only what you name")]
+    Edit(Box<profile::Args>),
+    /// Your email addresses
+    #[command(subcommand)]
+    Email(emails::Cmd),
+    /// Set or remove your avatar
+    #[command(subcommand)]
+    Avatar(avatar::Cmd),
     /// SSH keys
     #[command(name = "ssh-key", subcommand)]
     SshKey(KeyCmd),
@@ -230,6 +241,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         match &args.command {
             Cmd::View(a) => view(emit, &api, a).await,
             Cmd::List(a) => list(emit, globals, &api, a).await,
+            Cmd::Edit(a) => profile::edit(&api, emit, a, Reach::of(globals)).await,
+            Cmd::Email(cmd) => emails::run(&api, globals, emit, cmd).await,
+            Cmd::Avatar(cmd) => {
+                let image = cmd.image()?;
+                avatar::run(&api, emit, &avatar::Of::User(globals.sudo.as_deref()), cmd, image)
+                    .await
+            }
 
             Cmd::SshKey(KeyCmd::List(a)) => ssh_list(emit, globals, &api, a).await,
             Cmd::SshKey(KeyCmd::Add(a)) => ssh_add(rt, emit, globals, &api, a).await,
@@ -282,7 +300,11 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
         Cmd::Token(TokenCmd::List(_)) => FieldTable::Op("userGetTokens"),
         Cmd::Token(TokenCmd::Create(_)) => FieldTable::Op("userCreateToken"),
         Cmd::Stars(_) | Cmd::Watches(_) => FieldTable::Op("userCurrentListStarred"),
-        Cmd::SshKey(KeyCmd::Delete(_))
+        Cmd::Edit(_) => profile::FIELDS,
+        Cmd::Email(emails::Cmd::List | emails::Cmd::Add(_)) => emails::FIELDS,
+        Cmd::Email(emails::Cmd::Delete(_))
+        | Cmd::Avatar(_)
+        | Cmd::SshKey(KeyCmd::Delete(_))
         | Cmd::GpgKey(GpgCmd::Delete(_))
         | Cmd::Token(TokenCmd::Delete(_))
         | Cmd::Follow(_)
@@ -614,20 +636,23 @@ async fn token_list(
     };
 
     let shown = Shown::truncated("tokens").window(window);
-    emit.list_value(support::to_value(&tokens)?, tokens.len(), shown, |t| {
-        t.headers(["ID", "NAME", "SCOPES", "LAST EIGHT", "CREATED"]);
-        for tok in &tokens {
-            t.row([
-                tok.id.to_string(),
-                tok.name.clone(),
-                tok.scopes.join(", "),
-                // The last eight characters are all Forgejo keeps of the value, and they are what
-                // lets you tell two tokens apart. Not a secret: they cannot be used to authenticate.
-                tok.token_last_eight.clone(),
-                support::render::ago(tok.created_at.as_ref(), Blank::Empty),
-            ]);
-        }
-    })
+    emit.list_value(support::to_value(&tokens)?, tokens.len(), shown, |t| token_table(t, &tokens))
+}
+
+/// The access token listing, shared with `admin user token list`.
+pub(crate) fn token_table(t: &mut crate::output::Table, tokens: &[AccessToken]) {
+    t.headers(["ID", "NAME", "SCOPES", "LAST EIGHT", "CREATED"]);
+    for tok in tokens {
+        t.row([
+            tok.id.to_string(),
+            tok.name.clone(),
+            tok.scopes.join(", "),
+            // The last eight characters are all Forgejo keeps of the value, and they are what
+            // lets you tell two tokens apart. Not a secret: they cannot be used to authenticate.
+            tok.token_last_eight.clone(),
+            support::render::ago(tok.created_at.as_ref(), Blank::Empty),
+        ]);
+    }
 }
 
 async fn token_create(
@@ -667,18 +692,45 @@ async fn token_create(
         // repository`, which is how this command failed on every server until now.
         repositories: None,
     };
-    let created = support::token::create(basic.client(), &username, &body).await?;
+    let created =
+        support::token::create(basic.client(), support::token::By::Password, &username, &body)
+            .await?;
 
-    // The value, once. On stderr so that `--jq .sha1` (stdout) stays clean.
-    support::note(rt.term(), "save this token now; Forgejo will not show it again");
+    let delete = Reach::of(globals)
+        .command("user token delete")
+        .operand(&created.id.to_string())
+        .flag_value("--username", &username);
+    new_token(rt.term(), emit, &created, &delete)
+}
+
+/// Show a token just created, shared with `admin user token create`: its value is on stdout and
+/// nowhere else, and what is said about it on stderr, so that `--jq .sha1` stays clean. `delete`
+/// is the command that deletes it, for a caller whose `--json` leaves the value out.
+pub(crate) fn new_token(
+    term: &crate::output::Term,
+    emit: &mut Emit,
+    created: &AccessToken,
+    delete: &Command,
+) -> Result<()> {
+    let doc = support::to_value(created)?;
+    if emit.prints(&doc, &created.sha1) {
+        support::note(term, "save this token now; Forgejo will not show it again");
+    } else {
+        support::warn(&format!(
+            "the new token {} is of no use: its value, `sha1`, is not in the output asked for, and \
+             Forgejo will not show it again; `{delete}` deletes it, and `--jq .sha1` prints the \
+             value of another one",
+            created.name
+        ));
+    }
     if created.scopes.is_empty() {
         support::note(
-            rt.term(),
+            term,
             "note: no --scope was specified. Token access is limited, and scopes cannot be changed later.",
         );
     }
     emit.detail(
-        support::to_value(&created)?,
+        doc,
         vec![
             ("name".to_owned(), created.name.clone()),
             ("id".to_owned(), created.id.to_string()),

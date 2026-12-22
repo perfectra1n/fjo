@@ -1153,6 +1153,140 @@ impl Drop for QuotaGroup<'_> {
 /// admin — the account every other test binary acts as — into a group.
 const GENEROUS_LIMIT: i64 = 1_073_741_824;
 
+/// What the warnings and the help say, seen on the server: a group refuses its members whatever
+/// none of its rules covers, so an empty group and one with a rule on LFS alone refuse a push, and
+/// a rule on `size:all` beside the narrow one lets it through.
+#[test]
+fn a_group_refuses_its_members_what_none_of_its_rules_covers() {
+    let inst = instance_or_skip!();
+    let user = inst.scoped_user("q-refused", &["all"]).expect("an account of its own");
+    let me = user.name.as_str();
+    let (code, body) =
+        inst.api_as(&user.token, "POST", "user/repos", Some(r#"{"name":"r","auto_init":true}"#));
+    assert_eq!(code, 201, "{body}");
+    let [narrow, whole] = ["q-narrow", "q-whole"].map(|name| QuotaRule::reserve(inst, name));
+    let group = QuotaGroup::reserve(inst, "q-gap");
+
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let at = inst.base_url.replacen("://", &format!("://{me}:{}@", user.token), 1);
+    fjo_itest::git(dir.path(), &["clone", "-q", &format!("{at}/{me}/r.git"), "r"]);
+    let checkout = dir.path().join("r");
+    let who = ["-c", "user.name=q", "-c", "user.email=q@example.invalid"];
+    let push = || {
+        let commit = ["commit", "-q", "--allow-empty", "-m", "more"];
+        fjo_itest::git(&checkout, &[&who[..], &commit].concat());
+        let mut git = fjo_testenv::git();
+        let out = git.current_dir(&checkout).args(["push", "-q", "origin", "HEAD"]).output();
+        let out = out.expect("git runs");
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let upload = |name: &str| {
+        let path = format!("repos/{me}/r/contents/{name}");
+        inst.api_as(&user.token, "POST", &path, Some(r#"{"content":"eA==","message":"m"}"#)).0
+    };
+    assert!(push().0, "an account in no group may push");
+
+    let everything = "everything that takes storage";
+    inst.fjo(["quota", "groups", "create", &group.name])
+        .assert_ok("create")
+        .assert_says(everything);
+    inst.fjo(["quota", "groups", "add-user", &group.name, me])
+        .assert_ok("add-user")
+        .assert_says(everything);
+    let (pushed, said) = push();
+    assert!(!pushed && said.contains("Quota exceeded"), "a group without rules: {said}");
+    assert_eq!(upload("empty"), 413);
+    inst.fjo_as(&user.token, ["quota", "status"]).assert_ok("status").assert_says(everything);
+
+    let lfs = ["--bytes", "1GiB", "--subject", "size:git:lfs"];
+    inst.fjo([&["quota", "rules", "create", &narrow.name][..], &lfs].concat())
+        .assert_ok("create")
+        .assert_says("pushes and new repositories, merges");
+    inst.fjo(["quota", "groups", "add-rule", &group.name, &narrow.name])
+        .assert_ok("add-rule")
+        .assert_says("pushes and new repositories, merges");
+    let (pushed, said) = push();
+    assert!(!pushed && said.contains("Quota exceeded"), "a rule on LFS alone: {said}");
+    assert_eq!(upload("narrow"), 413);
+
+    let all = ["--bytes", "unlimited", "--subject", "size:all"];
+    inst.fjo([&["quota", "rules", "create", &whole.name][..], &all].concat()).assert_ok("create");
+    let added = inst.fjo(["quota", "groups", "add-rule", &group.name, &whole.name]);
+    added.assert_ok("add-rule");
+    assert!(!added.stderr.contains("refuses"), "{}", added.stderr);
+    let (pushed, said) = push();
+    assert!(pushed, "a rule on size:all as well: {said}");
+    assert_eq!(upload("whole"), 201);
+    let removed = inst.fjo(["quota", "rules", "delete", &whole.name, "--yes"]);
+    removed.assert_ok("delete").assert_says(&format!("group {}", group.name));
+
+    // A rule on two subjects is one limit on their sum, which has to stay below it. Without LFS
+    // objects these two are the same bytes, counted twice.
+    let subjects = ["size:repos:all", "size:git:all"];
+    let sum = QuotaRule::reserve(inst, "q-sum");
+    let create = ["quota", "rules", "create", &sum.name, "--bytes", "unlimited"];
+    let on = ["--subject", subjects[0], "--subject", subjects[1]];
+    inst.fjo([&create[..], &on].concat()).assert_ok("create");
+    inst.fjo(["quota", "groups", "add-rule", &group.name, &sum.name]).assert_ok("add-rule");
+    let stored = || {
+        let status = inst.fjo_as(&user.token, ["quota", "status", "--json", "used"]);
+        let repos = &status.json()["used"]["size"]["repos"];
+        let size = |of: &str| repos[of].as_i64().unwrap_or_default();
+        size("public") + size("private")
+    };
+    // The size is updated from a queue, some time after a push, and only then is the push in the
+    // activity feed: the size is final once the newest commit is there.
+    let settled = || {
+        let ask = |path: &str| {
+            let (code, body) =
+                inst.api_as(&user.token, "GET", &format!("repos/{me}/r/{path}"), None);
+            assert_eq!(code, 200, "{path}: {body}");
+            body
+        };
+        let commits: serde_json::Value =
+            serde_json::from_str(&ask("commits?limit=1")).expect("the newest commit as JSON");
+        let newest = commits[0]["sha"].as_str().expect("its SHA").to_owned();
+        let handled = || ask("activities/feeds?limit=10").contains(&newest).then_some(());
+        fjo_itest::eventually(std::time::Duration::from_secs(60), handled)
+            .unwrap_or_else(|| panic!("the push of {newest} is not in the feed"));
+        stored()
+    };
+    let once = settled();
+    let limit = |bytes: i64, once: i64| {
+        let bytes = bytes.to_string();
+        inst.fjo(["quota", "rules", "edit", &sum.name, "--bytes", &bytes]).assert_ok("edit");
+        let status = inst.fjo_as(&user.token, ["quota", "status"]);
+        status.assert_ok("status");
+        let row = format!("{}\t{bytes}\t{}\t", subjects.join(","), once * 2);
+        assert!(status.stdout.contains(&row), "{row}: {}", status.stdout);
+        status.stderr
+    };
+    let full = "no room left for: pushes and new repositories, merges";
+    for refusing in [once * 3 / 2, once * 2] {
+        let said = limit(refusing, once);
+        assert!(said.contains(full), "{refusing} of {}: {said}", once * 2);
+        assert_eq!(upload("sum"), 413, "{refusing} of {}", once * 2);
+    }
+
+    // Another group that allows it is enough.
+    let free = QuotaRule::reserve(inst, "q-free");
+    let other = QuotaGroup::reserve(inst, "q-other");
+    let create = ["quota", "rules", "create", &free.name, "--bytes", "unlimited"];
+    inst.fjo([&create[..], &["--subject", "size:git:all"]].concat()).assert_ok("create");
+    inst.fjo(["quota", "groups", "create", &other.name, "--rule", &free.name]).assert_ok("create");
+    inst.fjo(["quota", "groups", "add-user", &other.name, me]).assert_ok("add-user");
+    let said = limit(once * 2, once);
+    assert!(!said.contains(full) && said.contains("allows it all the same"), "{said}");
+    assert_eq!(upload("spared"), 201);
+
+    // And without it, one byte below the limit is room.
+    inst.fjo(["quota", "groups", "remove-user", &other.name, me]).assert_ok("remove-user");
+    let once = settled();
+    let said = limit(once * 2 + 1, once);
+    assert!(!said.contains(full), "{said}");
+    assert_eq!(upload("below"), 201);
+}
+
 /// `admin quota rule edit` promises to change "a rule's limit or subjects, leaving the other
 /// alone", and that promise is the whole risk in this command: it is a `PATCH` assembled from
 /// whichever flags were given, so a body that serialised its whole struct would reset the field
@@ -1173,6 +1307,7 @@ fn a_quota_rule_round_trips_and_an_edit_touches_only_what_it_names() {
         porcelain: [
             "admin quota rule create",
             "admin quota rule list",
+            "admin quota rule view",
             "admin quota rule edit",
             "admin quota rule delete",
         ],
@@ -1228,6 +1363,13 @@ fn a_quota_rule_round_trips_and_an_edit_touches_only_what_it_names() {
         .find(|r| r["name"].as_str() == Some(rule.name.as_str()))
         .unwrap_or_else(|| panic!("{} is missing from the rule listing: {listed}", rule.name));
     assert_eq!(mine["limit"].as_i64(), Some(GENEROUS_LIMIT), "the listing reports a wrong limit");
+    // `rules view` is the same command under the other spelling of both words.
+    for group in [&["admin", "quota", "rules"][..], &["quota", "rule"]] {
+        let argv = [group, &["view", &rule.name, "--json", "name,limit,subjects"]].concat();
+        let viewed = inst.fjo(argv);
+        viewed.assert_ok("fjo admin quota rule view");
+        assert_eq!(viewed.json(), serde_json::json!([stored]), "the view and the server differ");
+    }
     let past = inst.fjo([
         "admin", "quota", "rule", "list", "--limit", "1000", "--page", "2", "--json", "name",
     ]);
@@ -1290,7 +1432,7 @@ fn a_quota_rule_round_trips_and_an_edit_touches_only_what_it_names() {
 /// definitions**, not names. `fjo` has to put something in `limit` for a rule the user named by
 /// `--rule`, and it sends `0` — so if Forgejo took that at face value, creating a group that
 /// mentions an existing rule would reset that rule to "nothing may be stored", instantly and
-/// for every other group already using it. The comment at `cmd/admin/quota.rs` asserts Forgejo
+/// for every other group already using it. The comment at `cmd/quota/mod.rs` asserts Forgejo
 /// does not; this is the test that makes the assertion checkable.
 ///
 /// It is the single highest-consequence thing in this group and it is invisible to a mock,
@@ -1306,6 +1448,7 @@ fn naming_an_existing_rule_when_creating_a_group_attaches_it_without_redefining_
         porcelain: [
             "admin quota group create",
             "admin quota group list",
+            "admin quota group view",
             "admin quota group delete",
         ],
         hits: [
@@ -1364,6 +1507,10 @@ fn naming_an_existing_rule_when_creating_a_group_attaches_it_without_redefining_
     let (_, direct) = group.read();
     assert_eq!(fetched.json(), direct, "get-quota-group disagrees with the server's own answer");
 
+    let viewed = inst.fjo(["admin", "quota", "group", "view", &group.name, "--json", "name,rules"]);
+    viewed.assert_ok("fjo admin quota group view");
+    assert_eq!(viewed.json(), serde_json::json!([direct]), "the view and the server differ");
+
     // Instance-wide, so scoped by name.
     let listed = inst.fjo(["admin", "quota", "group", "list", "--json", "name,rules"]);
     listed.assert_ok("fjo admin quota group list");
@@ -1381,8 +1528,17 @@ fn naming_an_existing_rule_when_creating_a_group_attaches_it_without_redefining_
     );
 
     // The other half of --rule: a name that does not exist yet becomes a real, zero-limit rule.
-    inst.fjo(["admin", "quota", "group", "create", &ghost_group.name, "--rule", &conjured.name])
-        .assert_ok("fjo admin quota group create with an unknown rule name");
+    let ghost = inst.fjo([
+        "admin",
+        "quota",
+        "group",
+        "create",
+        &ghost_group.name,
+        "--rule",
+        &conjured.name,
+    ]);
+    ghost.assert_ok("fjo admin quota group create with an unknown rule name");
+    ghost.assert_says("covers no subject, so it allows nothing");
     let (code, born) = conjured.read();
     assert_eq!(code, 200, "naming an unknown rule should have created it: HTTP {code}: {born}");
     assert_eq!(

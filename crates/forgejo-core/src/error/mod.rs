@@ -12,6 +12,7 @@
 pub mod classify;
 pub mod compat;
 mod read_back;
+pub mod remedy;
 pub mod render;
 
 use std::borrow::Cow;
@@ -291,6 +292,7 @@ impl std::error::Error for Error {
             | UnknownHost { .. }
             | NotAuthenticated { .. }
             | JobTokenElsewhere { .. }
+            | UnknownLogin { .. }
             | WebSessionMissing { .. }
             | WebSessionExpired { .. }
             | WebRefused { .. }
@@ -339,6 +341,7 @@ impl std::error::Error for Error {
             | RunFailed { .. }
             | RunHeadMismatch { .. }
             | CiFailed { .. }
+            | DoctorFailed { .. }
             | CiPending { .. }
             | CiNoRuns { .. }
             | StillPending { .. }
@@ -859,6 +862,9 @@ pub enum WarningFix {
     /// with `--clobber` replaces it. `file` is as given, `-` for stdin, which is read once and so
     /// is saved to a file before importing again.
     ReplaceAlias { file: String },
+    /// An alias has the name of a command fjo now has, so the command runs and the alias never
+    /// does: save its expansion under `to` (a name nothing has) and remove this one.
+    RenameAlias { name: String, to: String, expansion: String },
     /// An imported alias was refused: correct `name` in `file`, then import it again.
     CorrectAlias { name: String, file: String },
     /// `fjo auth login --login asked` was given a credential (`with`) that authenticates as
@@ -1269,6 +1275,14 @@ pub enum ErrorKind {
         host: String,
         instance: Option<String>,
     },
+    /// `--login`, or the variable `var`, names a login the host has none of: a usage error, which
+    /// says which logins the host does have and how to add the one named.
+    UnknownLogin {
+        host: String,
+        login: String,
+        var: Option<&'static str>,
+        known: Vec<String>,
+    },
     /// No web session is filed for this host, and one is required: the route being asked for is
     /// not in the API, so an API token cannot substitute.
     WebSessionMissing {
@@ -1668,6 +1682,18 @@ pub enum ErrorKind {
         /// commit, not only the one the user was looking at.
         workflow: Option<String>,
     },
+    /// `fjo doctor` found at least one check that failed. The report, with each check's fix, is
+    /// already on stdout; this carries the exit code (1, as for failed status checks) and says
+    /// how many.
+    DoctorFailed {
+        /// The checks that failed.
+        failed: usize,
+        /// The checks that ran, skipped ones included.
+        total: usize,
+        /// `fjo doctor` again, with the flags that chose the host and repository, to run once
+        /// the failed checks are fixed.
+        rerun: render::Command,
+    },
     /// Forgejo Actions, for one commit, has not finished, and nothing has failed yet.
     ///
     /// The `fjo ci` counterpart to [`ErrorKind::ChecksPending`], and it exits 8 for the same
@@ -1971,7 +1997,8 @@ impl ErrorKind {
             | UnknownJsonField { .. }
             | JqCompile { .. }
             | Template { .. }
-            | ConnectionSetting { .. } => 2,
+            | ConnectionSetting { .. }
+            | UnknownLogin { .. } => 2,
 
             NotAuthenticated { .. }
             | JobTokenElsewhere { .. }
@@ -2049,6 +2076,7 @@ impl ErrorKind {
             | RunFailed { .. }
             | RunHeadMismatch { .. }
             | CiFailed { .. }
+            | DoctorFailed { .. }
             | GitFailed { .. }
             | AnsweredNo
             | AgitRefused { .. } => 1,
@@ -2170,6 +2198,7 @@ impl ErrorKind {
         match self {
             // The credential, or the way to get one: the same for every request.
             NotAuthenticated { .. }
+            | UnknownLogin { .. }
             | TokenRejected { .. }
             | InsufficientScope { .. }
             | TwoFactorRequired { .. }
@@ -2238,6 +2267,7 @@ impl ErrorKind {
             | RunFailed { .. }
             | RunHeadMismatch { .. }
             | CiFailed { .. }
+            | DoctorFailed { .. }
             | CiPending { .. }
             | CiNoRuns { .. }
             | StillPending { .. }

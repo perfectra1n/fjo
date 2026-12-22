@@ -224,6 +224,18 @@ pub fn note(term: &Term, message: &str) {
     }
 }
 
+/// Whether `e` is a `500` whose answer has no reason in it. Forgejo gives one to an administrator
+/// only, and then there is nothing to guess.
+pub fn gave_no_reason(e: &forgejo_core::Error) -> bool {
+    let forgejo_core::ErrorKind::ServerError { status: 500, server_message: said } = e.kind()
+    else {
+        return false;
+    };
+    // An answer whose message is empty is quoted whole.
+    let answer = serde_json::from_str::<serde_json::Value>(said).ok();
+    said.trim().is_empty() || answer.is_some_and(|a| a["message"].as_str() == Some(""))
+}
+
 /// Something the caller needs even when nobody is watching. **stderr, always.**
 ///
 /// The difference from [`note`] is who the message is for. A note is advisory — a hint a human
@@ -270,10 +282,15 @@ fn removal_words(before: forgejo_core::Result<()>, absent: &str) -> Option<Strin
 /// the words, given that the write may have arrived all the same and how to find out
 /// ([`render::arrival`](forgejo_core::error::render::arrival)), which it has to repeat. The error
 /// that comes back does not say that a second time, unless it is written as JSON: a program reads
-/// the error and not the line before it.
+/// the error and not the line before it. Where the command has explained it in the error already
+/// ([`Error::with_arrival`]), `say` points there instead.
 pub fn say_kept(e: Error, say: impl FnOnce(Option<&str>) -> String) -> Error {
     let instance = crate::session::instance().map(String::from);
     let arrival = forgejo_core::error::render::arrival(&e, instance.as_deref());
+    if arrival.is_some() && e.ctx.says_arrival {
+        warn(&say(Some("may have arrived: see below")));
+        return e;
+    }
     warn(&say(arrival.as_deref()));
     let read_alone = matches!(ErrorFormat::from_env(), Ok(ErrorFormat::Json));
     if arrival.is_some() && !read_alone { e.having_said_arrival() } else { e }
@@ -541,9 +558,14 @@ mod tests {
         ("error/render.rs", "auth setup-git"),
         // An example host, when none is known.
         ("error/render.rs", "auth login --host git.example.org"),
+        // What printed the session, not something to run here.
+        ("runtime.rs", "auth export --web"),
         // The subject of a sentence, not something to run.
         ("raw.rs", "raw {} {}"),
         ("web.rs", "web takes"),
+        ("cmd/support/interact.rs", "doctor"),
+        // What made a value, said of one that is broken; which login it is for is not known.
+        ("cmd/doctor/offline.rs", "auth export --web"),
         ("cmd/run/list.rs", "ci finds"),
         ("cmd/nodeinfo.rs", "quota and AGit"),
         ("cmd/auth/status.rs", "web and"),

@@ -186,16 +186,18 @@ async fn mint_with(client: &Client, name: &TokenName, scopes: &[Scope]) -> Resul
         scopes: Some(scopes.iter().map(ToString::to_string).collect()),
         repositories: None,
     };
-    let made = support::token::create(client, &login, &body).await.map_err(|e| {
-        if name_in_use(&e) {
-            support::usage(format!(
-                "{login} already has a token named {}; choose another name with --token-name",
-                name.0
-            ))
-        } else {
-            e
-        }
-    })?;
+    let made = support::token::create(client, support::token::By::Password, &login, &body)
+        .await
+        .map_err(|e| {
+            if name_in_use(&e) {
+                support::usage(format!(
+                    "{login} already has a token named {}; choose another name with --token-name",
+                    name.0
+                ))
+            } else {
+                e
+            }
+        })?;
     Ok(Minted { token: made.sha1.into(), login })
 }
 

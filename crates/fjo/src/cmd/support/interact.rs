@@ -59,6 +59,8 @@ pub enum Why {
     Config,
     /// stdin or stdout is not a terminal.
     NotATerminal,
+    /// `fjo doctor` or shell completion, which only look (see `crate::session::begin_inspect`).
+    Inspect,
 }
 
 impl Prompting {
@@ -76,6 +78,7 @@ impl std::fmt::Display for Why {
             Self::Env => "FJO_PROMPT_DISABLED is set",
             Self::Config => "prompt = \"disabled\" is configured",
             Self::NotATerminal => "stdin or stdout is not a terminal",
+            Self::Inspect => "fjo doctor and shell completion never ask",
         })
     }
 }
@@ -109,7 +112,9 @@ pub enum Asking {
 /// streams to be terminals. `config_disabled` is that host setting, read by a caller that has
 /// the configuration; once a runtime has adopted its host's setting the session carries it too.
 pub fn refusal(asking: Asking, config_disabled: bool) -> Option<Why> {
-    if crate::session::previews_writes() {
+    if crate::session::inspecting() {
+        Some(Why::Inspect)
+    } else if crate::session::previews_writes() {
         Some(Why::DryRun)
     } else if let Some(why) = switched_off(config_disabled) {
         Some(why)
@@ -122,10 +127,10 @@ pub fn refusal(asking: Asking, config_disabled: bool) -> Option<Why> {
 
 /// Whether git may ask for a password or a passphrase, which it does on `/dev/tty` rather than
 /// through fjo: not once prompting has been switched off (`--no-input`, `FJO_PROMPT_DISABLED`,
-/// `prompt = "disabled"`), and not in a dry run. A redirected stdin or stdout does not stop it, as
+/// `prompt = "disabled"`), and not in a dry run or while only looking. A redirected stdin or stdout does not stop it, as
 /// it does not stop git itself.
 pub fn git_may_prompt(config_disabled: bool) -> bool {
-    crate::session::dry_run().is_none() && switched_off(config_disabled).is_none()
+    crate::session::withholding_log().is_none() && switched_off(config_disabled).is_none()
 }
 
 /// Why prompting has been switched off, if it has: `--no-input`, `FJO_PROMPT_DISABLED`, or the
@@ -1242,6 +1247,24 @@ fn piped_input() -> Option<impl std::io::BufRead> {
     tests::PIPED.with(|piped| piped.take()).map(std::io::Cursor::new)
 }
 
+/// Pipe `bytes` into what this test reads as stdin next.
+#[cfg(test)]
+pub(crate) fn pipe_in(bytes: &[u8]) {
+    tests::PIPED.with(|piped| piped.replace(Some(bytes.to_vec())));
+}
+
+/// What `read` makes of what is piped into stdin; a usage error saying `missing` when that is a
+/// terminal, as [`piped_bytes`].
+pub fn piped<T>(
+    missing: &str,
+    read: impl FnOnce(&mut dyn std::io::Read) -> Result<T>,
+) -> Result<T> {
+    match piped_input() {
+        Some(mut input) => read(&mut input),
+        None => Err(usage(missing)),
+    }
+}
+
 /// What is piped into stdin, as bytes: only the first line (with its line ending) for
 /// [`Shape::FirstLine`], leaving the rest for whatever reads stdin next, otherwise everything.
 /// A usage error saying `missing` when stdin is a terminal, so nobody is left waiting on a read
@@ -1291,7 +1314,7 @@ mod tests {
 
     thread_local! {
         /// What [`piped_input`] reads in this test; `None` is a terminal.
-        pub(super) static PIPED: std::cell::RefCell<Option<String>> =
+        pub(super) static PIPED: std::cell::RefCell<Option<Vec<u8>>> =
             const { std::cell::RefCell::new(None) };
     }
 
@@ -1770,7 +1793,7 @@ mod tests {
     fn a_missing_secret_with_no_prompt_is_read_from_a_pipe_or_refused() {
         crate::session::begin(&crate::global::GlobalOpts { no_input: true, ..Default::default() });
         let read = |stdin: Option<&str>, piped: Shape| {
-            PIPED.with(|p| p.replace(stdin.map(str::to_owned)));
+            PIPED.with(|p| p.replace(stdin.map(|s| s.as_bytes().to_vec())));
             read_secret(None, &SecretAsk { piped, ..ask_for_password() })
         };
         for stdin in [None, Some("")] {

@@ -12,7 +12,7 @@ Use `fjo pr`, `fjo issue`, and `fjo repo` for common tasks. For other API operat
 curl -fsSL https://raw.githubusercontent.com/perfectra1n/fjo/main/install.sh | sh
 ```
 
-Installs to `~/.local/bin` (never needs `sudo`), verifies the published SHA-256, and installs shell completions. It probes your system to choose between the glibc and the statically linked musl build, so older distributions get a binary that actually runs. Set `FJO_INSTALL_DIR` to install elsewhere, or `FJO_VERSION` to pin a release.
+Installs to `~/.local/bin` (never needs `sudo`), verifies the published SHA-256, and installs shell completions (`fjo completion --help`: they call `fjo` back on each TAB, so issue numbers, labels, branches and other values complete from your instance; `fjo config set api_completion disabled` turns that off). It probes your system to choose between the glibc and the statically linked musl build, so older distributions get a binary that actually runs. Set `FJO_INSTALL_DIR` to install elsewhere, or `FJO_VERSION` to pin a release.
 
 ### Windows
 
@@ -250,6 +250,8 @@ Repository Git hooks are available through `fjo git-hook list`, `view`, `edit`, 
 ## Errors
 
 Errors include a description, relevant details, and suggested commands. Server error messages are preserved, with secrets redacted.
+
+When something does not work and the error does not say why, run `fjo doctor`. It checks the host a command in this directory would use (its connection settings, whether it answers, whether your credential works, the repository), git and its credential helper, SSH remotes and the installed completion scripts, and prints the command that fixes a problem where there is one. It contacts only that host and changes nothing; `fjo auth status` checks every saved login.
 
 For repository-related 404 responses, `fjo` checks whether the repository is accessible before reporting a missing resource. If the repository itself is inaccessible, the error lists possible causes rather than assuming it was deleted.
 

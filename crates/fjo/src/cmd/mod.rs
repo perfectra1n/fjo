@@ -23,6 +23,7 @@ pub mod activity;
 pub mod admin;
 pub mod alias;
 pub mod auth;
+pub(crate) mod avatar;
 pub mod block;
 pub mod branch;
 pub mod browse;
@@ -33,6 +34,7 @@ pub mod config;
 pub mod conversation;
 pub mod deploy_key;
 pub mod diff_view;
+pub mod doctor;
 #[cfg(test)]
 mod dry_run_tests;
 #[cfg(test)]
@@ -61,6 +63,7 @@ pub mod protection;
 pub mod quota;
 pub mod reaction;
 pub mod release;
+pub(crate) mod renamed;
 pub mod repo;
 pub mod run;
 pub mod runner;
@@ -107,6 +110,9 @@ pub enum Porcelain {
     /// Generate a shell completion script
     #[command(name = "completion")]
     Completion(completion::Args),
+    /// Check that fjo is set up to work here
+    #[command(name = "doctor")]
+    Doctor(doctor::Args),
     /// Replace this fjo with the newest release
     #[command(name = "upgrade", long_about = upgrade::LONG_HELP)]
     Upgrade(upgrade::Args),
@@ -238,6 +244,7 @@ impl Porcelain {
             Self::Config(a) => config::run(globals, a),
             Self::Alias(a) => alias::run(globals, a),
             Self::Completion(a) => completion::run(globals, a),
+            Self::Doctor(a) => doctor::run(globals, a),
             Self::Upgrade(a) => upgrade::run(globals, a),
             Self::Status(a) => status::run(globals, a),
             Self::Repo(a) => repo::run(globals, a),

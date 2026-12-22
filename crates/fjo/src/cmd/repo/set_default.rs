@@ -130,7 +130,7 @@ fn view(rt: &Runtime, globals: &GlobalOpts, emit: &mut Emit) -> Result<()> {
 }
 
 /// Every choice saved in this checkout: the key and its value.
-fn saved(git: &dyn GitCtx) -> Result<Vec<(String, String)>> {
+pub(crate) fn saved(git: &dyn GitCtx) -> Result<Vec<(String, String)>> {
     git.config_get_regexp(&saved_pattern())
 }
 
