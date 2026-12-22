@@ -512,3 +512,9 @@ fn every_read_is_a_list_or_says_why_not() {
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
+
+/// Every list's command line, with the reads it makes first.
+pub(super) fn lines()
+-> impl Iterator<Item = (&'static [&'static str], &'static [(&'static str, &'static str)])> {
+    LISTS.iter().map(|l| (l.argv, l.reads))
+}

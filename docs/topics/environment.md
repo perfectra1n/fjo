@@ -172,7 +172,9 @@ config.toml (`https` or `ssh`, for every host or one) chooses which kind those a
 Two instances on one hostname, on two ports or under two path prefixes, look the same in an SSH
 remote. In such a checkout a command about a repository stops and names both hosts, rather than
 taking the active one. `--host`, `FJO_HOST` or `-R HOST/OWNER/NAME` say which for one command, and
-`ssh_host` for good. A command about no repository, such as `fjo api user`, uses the active host.
+`ssh_host` for good. Any `-R`, a repository given as an argument, and a repository's path in
+`fjo api`, `fjo raw` or `fjo web` count as one. A command about no repository, such as
+`fjo api user` or `fjo api repos/search`, uses the active host.
 
 A header value written `$NAME` (or `${NAME}`) is read from the environment variable NAME
 each time fjo runs, and is never written to disk; put it in single quotes, or the shell

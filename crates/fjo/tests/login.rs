@@ -1419,7 +1419,8 @@ fn git(dir: &Path, args: &[&str]) {
 
 /// Bug this prevents: in a checkout whose SSH remote is on a hostname that two saved instances
 /// have, a repository named without its host looked up on the active one: `repo delete o/r` deleted
-/// another project's.
+/// another project's, and `admin adopt delete o/r` its files. A search that names none is asked of
+/// the active one, as anything else that is about no repository.
 #[test]
 fn a_checkout_on_one_of_two_hosts_never_falls_back_to_the_active_one() {
     let repo = |asked: &Asked| match asked.path.as_str() {
@@ -1448,7 +1449,24 @@ fn a_checkout_on_one_of_two_hosts_never_falls_back_to_the_active_one() {
     git(&work, &["remote", "add", "origin", "git@127.0.0.1:o/r.git"]);
     let run = |args: &[&str]| cmd(dir.path()).current_dir(&work).args(args).assert();
     let settle = format!("fjo config set ssh_host 127.0.0.1 --host {}", host(&other));
-    let about_a_repository: [&[&str]; 14] = [
+    let about_a_repository: [&[&str]; 31] = [
+        &["notification", "read", "-R", "o/r"],
+        &["notification", "list", "-R", "o/r"],
+        &["admin", "adopt", "adopt", "o/r", "--yes"],
+        &["admin", "adopt", "delete", "o/r", "--yes"],
+        &["search", "issues", "bug", "-R", "o/r"],
+        &["search", "prs", "bug", "-R", "o/r"],
+        &["package", "link", "tool", "r", "--owner", "o"],
+        &["repo", "create", "new", "--from-template", "o/r", "--private"],
+        &["web", "POST", "o/r/issues/1/watch"],
+        &["api", "-X", "PUT", "user/starred/o/r"],
+        &["api", "-X", "DELETE", "admin/unadopted/o/r"],
+        &["api", "-X", "PUT", "teams/3/repos/o/r"],
+        &["raw", "user", "current-put-star", "o", "r"],
+        &["raw", "user", "current-put-star", "o", "r", "--dry-run"],
+        &["raw", "admin", "delete-unadopted-repository", "o", "r"],
+        &["raw", "org", "add-team-repository", "3", "o", "r"],
+        &["raw", "package", "link-package", "o", "generic", "tool", "r"],
         &["repo", "delete", "o/r", "--yes"],
         &["repo", "view", "o/r"],
         &["repo", "view"],
@@ -1471,8 +1489,18 @@ fn a_checkout_on_one_of_two_hosts_never_falls_back_to_the_active_one() {
     };
     about_a_repository.iter().for_each(|args| refused(args));
     // What is about no repository goes where it always did.
-    run(&["api", "user"]).success();
-    assert_eq!((active.take().len(), other.take().len()), (1, 0));
+    for args in [
+        &["api", "user"][..],
+        &["api", "repos/search"],
+        &["api", "repos/issues/search?q=bug"],
+        &["raw", "repo", "search"],
+        &["notification", "list"],
+        &["admin", "adopt", "list"],
+    ] {
+        run(args);
+        let asked = (active.take().len(), other.take().len());
+        assert!(asked.0 > 0 && asked.1 == 0, "{args:?}: {asked:?}");
+    }
     // The host named, on its own or with the repository.
     run(&["repo", "view", "o/r", "--host", &host(&other)]).success();
     run(&["issue", "view", "7", "-R", &format!("{}/o/r", host(&other))]);

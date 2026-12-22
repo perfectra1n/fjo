@@ -5,11 +5,12 @@ use std::str::FromStr;
 
 use forgejo_client::Api;
 use forgejo_core::Result;
-use forgejo_core::config::{Instance, NamedHost};
+use forgejo_core::config::NamedHost;
 use forgejo_core::http::redact;
 use forgejo_core::types::{RepoRef, RepoSlug};
 
 use super::Refusal;
+use crate::runtime::RepoHost;
 
 /// A repository argument: `name`, `owner/name`, `host/owner/name`, or a URL, as typed.
 ///
@@ -64,19 +65,20 @@ impl RepoArg {
         }
     }
 
-    /// The repository this names, on `host`, the host the command talks to.
+    /// The repository this names, on `host`, which [`Runtime::host_of`](crate::runtime::Runtime)
+    /// gives: the host the command talks to.
     ///
     /// A bare `name` belongs to `default`, and only [`DefaultOwner::Me`] costs a request. A host
     /// that is not the one the client is pointed at is a usage error rather than a silent request
     /// to the wrong instance: one client speaks to one host.
     pub async fn complete(
         &self,
-        host: &Instance,
+        host: RepoHost<'_>,
         api: &Api,
         default: DefaultOwner<'_>,
     ) -> Result<RepoSlug> {
         let name = match &self.named {
-            Named::Full(repo) => return host.slug_of(&self.typed, repo),
+            Named::Full(repo) => return host.instance().slug_of(&self.typed, repo),
             Named::Bare(name) => name,
         };
         let owner = match default {
@@ -105,6 +107,12 @@ impl FromStr for RepoArg {
     }
 }
 
+/// A repository with its owner, for where a bare name would not do. A value parser.
+pub fn with_owner(s: &str) -> std::result::Result<RepoArg, Refusal> {
+    s.parse::<RepoRef>().map_err(|e| Refusal::new(e.to_string()))?;
+    s.parse()
+}
+
 /// The name of a repository about to be made, where its owner is said elsewhere: a name alone. A
 /// value parser, so an `owner/name` or a URL is refused before it is sent as the name.
 pub fn new_name(s: &str) -> std::result::Result<String, Refusal> {
@@ -131,6 +139,8 @@ impl fmt::Display for RepoArg {
 
 #[cfg(test)]
 mod tests {
+    use forgejo_core::config::Instance;
+
     use super::*;
 
     fn parts(s: &str) -> (Option<String>, Option<String>, String) {
@@ -178,7 +188,7 @@ mod tests {
         let api = crate::cmd::support::testing::api(std::sync::Arc::new(
             forgejo_core::http::FakeTransport::new(),
         ));
-        arg.complete(&host, &api, default).await
+        arg.complete(RepoHost::certain(&host), &api, default).await
     }
 
     #[tokio::test]
@@ -214,7 +224,7 @@ mod tests {
             "example.org/forgejo/o/r",
         ] {
             let arg: RepoArg = typed.parse().expect("a repository");
-            let slug = arg.complete(&host, &api, DefaultOwner::Me).await;
+            let slug = arg.complete(RepoHost::certain(&host), &api, DefaultOwner::Me).await;
             assert_eq!(slug.expect(typed), RepoSlug::new("o", "r"), "{typed}");
         }
         for (typed, named) in [
@@ -223,7 +233,8 @@ mod tests {
             ("https://example.org:3000/forgejo/o/r", "example.org:3000/forgejo"),
         ] {
             let arg: RepoArg = typed.parse().expect("a repository");
-            let e = arg.complete(&host, &api, DefaultOwner::Me).await.unwrap_err();
+            let e =
+                arg.complete(RepoHost::certain(&host), &api, DefaultOwner::Me).await.unwrap_err();
             assert_eq!(e.exit_code(), 2, "{typed}");
             assert!(e.to_string().contains(&format!("add --host {named}")), "{typed}: {e}");
         }

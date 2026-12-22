@@ -593,7 +593,7 @@ async fn delete(cx: &mut Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
 /// filled, the repository's or `--org`'s, as `OWNER/NAME` in the help says.
 async fn source_of(
     cx: &Cx,
-    host: &forgejo_core::config::Instance,
+    host: crate::runtime::RepoHost<'_>,
     scope: &LabelScope,
     a: &CloneArgs,
 ) -> Result<RepoSlug> {
@@ -1111,12 +1111,25 @@ mod tests {
             update_existing: false,
         };
         let acme_web = LabelScope::Repo(RepoSlug::new("acme", "web"));
-        let got = source_of(&cx, &host, &acme_web, &args("templates")).await.unwrap();
+        let got =
+            source_of(&cx, crate::runtime::RepoHost::certain(&host), &acme_web, &args("templates"))
+                .await
+                .unwrap();
         assert_eq!(got, RepoSlug::new("acme", "templates"));
         let org = LabelScope::Org("guild".into());
-        let got = source_of(&cx, &host, &org, &args("templates")).await.unwrap();
+        let got =
+            source_of(&cx, crate::runtime::RepoHost::certain(&host), &org, &args("templates"))
+                .await
+                .unwrap();
         assert_eq!(got, RepoSlug::new("guild", "templates"));
-        let got = source_of(&cx, &host, &acme_web, &args("forgejo/forgejo")).await.unwrap();
+        let got = source_of(
+            &cx,
+            crate::runtime::RepoHost::certain(&host),
+            &acme_web,
+            &args("forgejo/forgejo"),
+        )
+        .await
+        .unwrap();
         assert_eq!(got, RepoSlug::new("forgejo", "forgejo"));
         assert!(fake.calls().is_empty(), "{:?}", fake.calls());
     }

@@ -114,12 +114,30 @@ pub struct Runtime {
     tied: Option<SharedName>,
 }
 
+/// The host a repository on the command line is on, once that is certain. Only
+/// [`Runtime::host_of`] and [`Runtime::repository_host`] make one, and [`RepoArg::complete`] takes
+/// nothing else, so no command gets from what was typed to a repository on the active host when
+/// the checkout may be on another.
+#[derive(Debug, Clone, Copy)]
+pub struct RepoHost<'a>(&'a Instance);
+
+impl<'a> RepoHost<'a> {
+    pub fn instance(self) -> &'a Instance {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub fn certain(host: &'a Instance) -> Self {
+        Self(host)
+    }
+}
+
 impl Runtime {
     /// Build the runtime, printing any non-fatal warnings to stderr as it goes.
     pub fn new(globals: &GlobalOpts) -> Result<Self> {
         #[cfg(test)]
         if let Some(seam) = testing::installed() {
-            return testing::runtime(seam);
+            return testing::runtime(seam, globals);
         }
         let env: &'static dyn Env = SYS_ENV;
         let color = exit::color();
@@ -341,15 +359,15 @@ impl Runtime {
     /// [`Runtime::host`] for a repository named on the command line without its host, which is on
     /// the checkout's. An error when the checkout is on one of several hosts and nothing says which:
     /// the active one would be a guess, and a deletion there somebody else's repository.
-    pub fn repository_host(&self) -> Result<&Instance> {
+    pub fn repository_host(&self) -> Result<RepoHost<'_>> {
         settled(self.tied.as_ref())?;
-        Ok(&self.host)
+        Ok(RepoHost(&self.host))
     }
 
     /// The host `arg`, a repository on the command line, is looked up on: see
     /// [`Runtime::repository_host`]. One it names itself needs no checkout.
-    pub fn host_of(&self, arg: &RepoArg) -> Result<&Instance> {
-        if arg.host().is_some() { Ok(&self.host) } else { self.repository_host() }
+    pub fn host_of(&self, arg: &RepoArg) -> Result<RepoHost<'_>> {
+        if arg.host().is_some() { Ok(RepoHost(&self.host)) } else { self.repository_host() }
     }
 
     /// The repository on this instance that `remote` alone, without `--host`, makes a command here
@@ -755,6 +773,13 @@ pub fn locate(
         // The command named a host fjo does not know. Going on to another one is what nobody
         // asked for.
         Err(e) if repo_names_host(globals, env) => Err(e),
+        // `-R` was typed, so this is about a repository, whichever command it is and however it
+        // reads the flag.
+        Err(e)
+            if globals.repo.is_some() && matches!(*e.kind, ErrorKind::RemoteOnSeveralHosts(_)) =>
+        {
+            Err(e)
+        }
         // No repository here: not a work tree, a remote on a host `hosts.toml` does not know, or
         // two equally plausible remotes. None of those is fatal — `fjo api user` and `fjo repo
         // list` need no repository at all — so `hosts.toml` still answers the host question.
@@ -1456,6 +1481,7 @@ pub mod testing {
         static PROBE_404: Cell<bool> = const { Cell::new(false) };
         static TERM: RefCell<Option<Term>> = const { RefCell::new(None) };
         static SETTINGS: RefCell<Vec<(&'static str, String)>> = const { RefCell::new(Vec::new()) };
+        static TIED: Cell<bool> = const { Cell::new(false) };
         static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
     }
 
@@ -1475,6 +1501,12 @@ pub mod testing {
         PROBE_404.set(true);
     }
 
+    /// Save a second host at [`BASE`]'s name, on another port, until [`clear`]: a checkout whose
+    /// remote is `git@forge.test:o/r.git` is then on either, and [`BASE`] is only the active one.
+    pub fn tie() {
+        TIED.set(true);
+    }
+
     /// Make every [`Runtime::new`] on this thread use `seam` until [`clear`].
     pub fn install(seam: Seam) {
         SEAM.with(|s| *s.borrow_mut() = Some(seam));
@@ -1483,6 +1515,7 @@ pub mod testing {
     pub fn clear() {
         SEAM.with(|s| *s.borrow_mut() = None);
         PROBE_404.set(false);
+        TIED.set(false);
         TERM.with(|t| *t.borrow_mut() = None);
         SETTINGS.with(|c| c.borrow_mut().clear());
     }
@@ -1513,6 +1546,9 @@ pub mod testing {
         let mut hosts = Hosts::empty_at(&nowhere.join("hosts.toml"));
         let host = hosts.add_host(BASE)?.name.clone();
         hosts.set_active(&host)?;
+        if TIED.get() {
+            hosts.add_host(&format!("{BASE}:3000"))?;
+        }
         let mut config = Config::empty_at(nowhere);
         for (key, value) in SETTINGS.with(|c| c.borrow().clone()) {
             config.set(None, key, &value)?;
@@ -1594,10 +1630,16 @@ pub mod testing {
         }
     }
 
-    pub(super) fn runtime(seam: Seam) -> Result<Runtime> {
-        let (config, hosts) = config()?;
+    pub(super) fn runtime(seam: Seam, globals: &GlobalOpts) -> Result<Runtime> {
+        let (config, mut hosts) = config()?;
         let host =
             hosts.active()?.cloned().ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
+        let tied = if TIED.get() {
+            let env = forgejo_core::config::MapEnv::new();
+            locate(globals, &mut hosts, &plain(checkout_git(None)), &env)?.0.tied
+        } else {
+            None
+        };
         let client = client_builder(
             &hosts,
             BASE,
@@ -1627,7 +1669,7 @@ pub mod testing {
             env_session: None,
             repo: OnceCell::new(),
             named_by_url: Cell::new(false),
-            tied: None,
+            tied,
         })
     }
 }

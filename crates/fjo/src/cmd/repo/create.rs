@@ -18,7 +18,7 @@ use forgejo_client::Api;
 use forgejo_core::context::RemoteOn;
 use forgejo_core::context::git::{CloneSpec, GitCtx, PushSpec};
 use forgejo_core::http::redact;
-use forgejo_core::types::{RepoRef, RepoSlug};
+use forgejo_core::types::RepoSlug;
 use forgejo_core::{ErrorKind, Result};
 use forgejo_model::{
     CreateRepoOption, CreateRepoOptionTrustModel, EditRepoOption, GenerateRepoOption,
@@ -103,8 +103,13 @@ pub struct Args {
 
     /// Create from a template repository. Spelled `--from-template` because `--template` is the
     /// global Go-template flag
-    #[arg(long = "from-template", value_name = "OWNER/NAME", conflicts_with = "mirror_from")]
-    pub from_template: Option<RepoRef>,
+    #[arg(
+        long = "from-template",
+        value_name = "OWNER/NAME",
+        value_parser = crate::args::with_owner,
+        conflicts_with = "mirror_from"
+    )]
+    pub from_template: Option<RepoArg>,
 
     /// Create as a pull mirror of this URL. Only possible at creation time — Forgejo cannot
     /// convert an existing repository into a pull mirror
@@ -363,7 +368,7 @@ async fn create(rt: &Runtime, api: &Api, args: &Args) -> Result<Made> {
     }
     let template = match &args.from_template {
         Some(template) => {
-            Some(rt.host().slug_of(&format!("--from-template {template}"), template)?)
+            Some(template.complete(rt.host_of(template)?, api, DefaultOwner::Me).await?)
         }
         None => None,
     };
@@ -460,7 +465,7 @@ async fn can_be_pushed(
     let (there, advice) = match (&args.from_template, &args.object_format) {
         // A generated repository takes its template's format, which only the server knows.
         (Some(template), _) => {
-            let slug = rt.host().slug_of(&format!("--from-template {template}"), template)?;
+            let slug = template.complete(rt.host_of(template)?, api, DefaultOwner::Me).await?;
             let format = api.repo().get(&slug.owner, &slug.name).await?.object_format_name;
             (format, format!("use a {local} template"))
         }

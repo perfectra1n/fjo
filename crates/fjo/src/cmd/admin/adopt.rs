@@ -23,14 +23,14 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
-use forgejo_core::config::Instance;
 use forgejo_core::error::Result;
 use forgejo_core::http::redact;
-use forgejo_core::types::{RepoRef, RepoSlug};
+use forgejo_core::types::RepoSlug;
 
-use crate::args::{Refusal, YesArg};
+use crate::args::{DefaultOwner, Refusal, RepoArg, YesArg};
 use crate::cmd::support::{self, Emit, FieldTable};
 use crate::global::GlobalOpts;
+use crate::runtime::Runtime;
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -60,7 +60,7 @@ pub struct ListArgs {
 pub struct OneArgs {
     /// The directory, as `fjo admin adopt list` prints it: owner/name
     #[arg(value_name = "OWNER/NAME", value_parser = owner_name)]
-    pub path: RepoRef,
+    pub path: RepoArg,
 
     #[command(flatten)]
     pub yes: YesArg,
@@ -82,7 +82,7 @@ pub fn writes(cmd: &Cmd) -> bool {
 }
 
 pub async fn run(
-    host: &Instance,
+    rt: &Runtime,
     api: &Api,
     globals: &GlobalOpts,
     emit: &mut Emit,
@@ -112,7 +112,8 @@ pub async fn run(
         }
 
         Cmd::Adopt(a) => {
-            let RepoSlug { owner, name } = &host.slug_of(&a.path.to_string(), &a.path)?;
+            let slug = a.path.complete(rt.host_of(&a.path)?, api, DefaultOwner::Me).await?;
+            let RepoSlug { owner, name } = &slug;
             support::confirm(
                 a.yes,
                 support::Action::Fragment(&format!(
@@ -126,7 +127,8 @@ pub async fn run(
         }
 
         Cmd::Delete(a) => {
-            let RepoSlug { owner, name } = &host.slug_of(&a.path.to_string(), &a.path)?;
+            let slug = a.path.complete(rt.host_of(&a.path)?, api, DefaultOwner::Me).await?;
+            let RepoSlug { owner, name } = &slug;
             support::confirm(
                 a.yes,
                 support::Action::Fragment(&format!(
@@ -145,8 +147,8 @@ pub async fn run(
 /// The API takes the two halves as separate path segments, so a value with no `/` would be
 /// silently mis-routed. Refusing it by name is the difference between "that is not a
 /// repository path" and a 404 nobody can explain.
-fn owner_name(path: &str) -> std::result::Result<RepoRef, Refusal> {
-    path.trim().trim_matches('/').parse().map_err(|_| {
+fn owner_name(path: &str) -> std::result::Result<RepoArg, Refusal> {
+    crate::args::with_owner(path.trim().trim_matches('/')).map_err(|_| {
         Refusal::new(format!(
             "{:?} is not an owner/name pair; `fjo admin adopt list` prints them in exactly the \
              form this command wants",
@@ -159,133 +161,64 @@ fn owner_name(path: &str) -> std::result::Result<RepoRef, Refusal> {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
+    use forgejo_core::context::git::FakeGit;
     use forgejo_core::http::FakeTransport;
     use std::sync::Arc;
 
+    /// What `admin adopt <argv>` asked for, how it ended and what it printed.
+    fn adopt(argv: &[&str]) -> (Vec<String>, Result<()>, String) {
+        let listed = testing::one_page(r#"["ada/restored","acme/leftover"]"#);
+        let fake = testing::on(FakeTransport::new(), "GET", "/api/v1/admin/unadopted", listed);
+        let fake = Arc::new(fake.fallback(testing::empty()));
+        let argv = [&["admin", "adopt"], argv].concat();
+        let (result, out) = testing::run_captured(&argv, fake.clone(), FakeGit::not_a_repo);
+        (testing::requests(&fake), result, out)
+    }
+
     #[test]
     fn an_owner_name_pair_is_validated_before_anything_is_sent() {
-        let host = Instance::alone(testing::BASE).unwrap();
-        let on_it = |given: &str| {
-            let repo = owner_name(given)?;
-            host.slug_of(given, &repo)
-        };
         for given in ["ada/widget", " /ada/widget/ ", "https://me:s3cret@forge.test/ada/widget"] {
-            assert_eq!(on_it(given).unwrap(), RepoSlug::new("ada", "widget"), "{given}");
+            let (asked, result, _) = adopt(&["adopt", given, "--yes"]);
+            result.unwrap();
+            assert_eq!(asked, ["POST /api/v1/admin/unadopted/ada/widget"], "{given}");
         }
         for bad in ["widget", "ada/", "/widget", "a/b/c", "", "https://me:s3cret@forge.test/ada"] {
-            let e = on_it(bad).unwrap_err();
+            let e = match owner_name(bad) {
+                Err(e) => e.into(),
+                Ok(_) => adopt(&["adopt", bad, "--yes"]).1.unwrap_err(),
+            };
             assert_eq!(e.exit_code(), 2, "{bad:?} should be a usage error");
             assert!(!e.to_string().contains("s3cret"), "{e}");
         }
+        let (asked, result, _) = adopt(&["delete", "https://other.test/ada/widget", "--yes"]);
+        assert_eq!((result.unwrap_err().exit_code(), asked), (2, vec![]));
     }
 
-    #[tokio::test]
-    async fn list_prints_one_path_per_line() {
-        let fake = Arc::new(testing::on(
-            FakeTransport::new(),
-            "GET",
-            "/api/v1/admin/unadopted",
-            testing::one_page(r#"["ada/restored","acme/leftover"]"#),
-        ));
-        let api = testing::api(fake.clone());
-        let globals = GlobalOpts::default();
-        let buf = crate::output::capture::Buffer::default();
-        {
-            let mut emit = testing::emit_into(
-                &globals,
-                crate::cmd::support::FieldTable::REPORTS,
-                &crate::output::Term::piped(),
-                &buf,
-            );
-            run(
-                &Instance::alone(testing::BASE).unwrap(),
-                &api,
-                &globals,
-                &mut emit,
-                &Cmd::List(ListArgs { pattern: None }),
-            )
-            .await
-            .unwrap();
-        }
-        assert_eq!(buf.text(), "ada/restored\nacme/leftover\n");
+    #[test]
+    fn list_prints_one_path_per_line() {
+        let (_, result, out) = adopt(&["list"]);
+        result.unwrap();
+        assert_eq!(out, "ada/restored\nacme/leftover\n");
     }
 
     /// Bug this prevents: `adopt` and `delete` sharing a path or a method. They differ only by
     /// verb on the same URL, so a copy-paste slip turns "register this repository" into "erase it".
-    #[tokio::test]
-    async fn adopt_and_delete_differ_only_by_method_and_both_are_asserted() {
-        let fake = testing::on(
-            FakeTransport::new(),
-            "POST",
-            "/api/v1/admin/unadopted/ada/restored",
-            testing::empty(),
-        );
-        let fake = Arc::new(testing::on(
-            fake,
-            "DELETE",
-            "/api/v1/admin/unadopted/ada/restored",
-            testing::empty(),
-        ));
-        let api = testing::api(fake.clone());
-        let globals = GlobalOpts::default();
-        let buf = crate::output::capture::Buffer::default();
-        let mut emit = testing::emit_into(
-            &globals,
-            crate::cmd::support::FieldTable::REPORTS,
-            &crate::output::Term::piped(),
-            &buf,
-        );
-
-        let one = |yes| OneArgs { path: "ada/restored".parse().unwrap(), yes: YesArg { yes } };
-        run(
-            &Instance::alone(testing::BASE).unwrap(),
-            &api,
-            &globals,
-            &mut emit,
-            &Cmd::Adopt(one(true)),
-        )
-        .await
-        .unwrap();
-        run(
-            &Instance::alone(testing::BASE).unwrap(),
-            &api,
-            &globals,
-            &mut emit,
-            &Cmd::Delete(one(true)),
-        )
-        .await
-        .unwrap();
-
-        let seen: Vec<String> =
-            fake.calls().into_iter().map(|c| format!("{} {}", c.method.as_str(), c.path)).collect();
-        assert_eq!(
-            seen,
-            vec![
-                "POST /api/v1/admin/unadopted/ada/restored".to_owned(),
-                "DELETE /api/v1/admin/unadopted/ada/restored".to_owned(),
-            ]
-        );
+    #[test]
+    fn adopt_and_delete_differ_only_by_method_and_both_are_asserted() {
+        for (verb, method) in [("adopt", "POST"), ("delete", "DELETE")] {
+            let (asked, result, _) = adopt(&[verb, "ada/restored", "--yes"]);
+            result.unwrap();
+            assert_eq!(asked, [format!("{method} /api/v1/admin/unadopted/ada/restored")]);
+        }
     }
 
     /// The most destructive command in this wave must not run unconfirmed off a terminal, and the
     /// refusal has to say what would have been erased.
-    #[tokio::test]
-    async fn delete_refuses_without_yes_when_there_is_no_terminal() {
-        let api = testing::api(Arc::new(FakeTransport::new()));
-        let globals = GlobalOpts::default();
-        let buf = crate::output::capture::Buffer::default();
-        let mut emit = testing::emit_into(
-            &globals,
-            crate::cmd::support::FieldTable::REPORTS,
-            &crate::output::Term::piped(),
-            &buf,
-        );
-        let cmd =
-            Cmd::Delete(OneArgs { path: "ada/restored".parse().unwrap(), yes: YesArg::default() });
-        let e = run(&Instance::alone(testing::BASE).unwrap(), &api, &globals, &mut emit, &cmd)
-            .await
-            .unwrap_err();
-        assert_eq!(e.exit_code(), 2);
+    #[test]
+    fn delete_refuses_without_yes_when_there_is_no_terminal() {
+        let (asked, result, _) = adopt(&["delete", "ada/restored"]);
+        let e = result.unwrap_err();
+        assert_eq!((e.exit_code(), asked), (2, vec![]));
         assert!(e.to_string().contains("ada/restored"), "{e}");
         assert!(e.to_string().contains("--yes"), "{e}");
     }
