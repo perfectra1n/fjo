@@ -226,21 +226,71 @@ pub async fn run(
 ) -> Result<()> {
     let api = support::api(rt);
     let slug = super::target(rt, globals, &api, args.repo.as_ref()).await?;
-    // Only when a pull-request setting is given: the one read it costs is what the check needs.
-    if !pull_request_flags(args).is_empty() {
-        let current = api.repo().get(&slug.owner, &slug.name).await?;
-        check_against(&slug, &current, args, body)?;
+    // Only for the settings whose check needs it: the one read it costs.
+    let before = if body.private.is_some() || !pull_request_flags(args).is_empty() {
+        Some(api.repo().get(&slug.owner, &slug.name).await?)
+    } else {
+        None
+    };
+    let mut sending = body.clone();
+    if let Some(before) = &before {
+        check_against(&slug, before, args, body)?;
+        settle_visibility(&slug, before, &mut sending)?;
     }
-    let repo = patch_repo(rt, &api, &slug, body).await?;
+    let repo = match &before {
+        // All that was asked for is a visibility the fork has already.
+        Some(before) if sending == EditRepoOption::default() => before.clone(),
+        _ => patch_repo(rt, &api, &slug, &sending).await?,
+    };
     if emit.machine() {
         emit.json(&repo)?;
     }
-    applied::check(&slug, body, &repo)?;
+    applied::check(&slug, body, before.as_ref(), &repo)?;
     if let Some(unseen) = applied::unconfirmed(body) {
         support::note(rt.term(), &format!("note: {unseen}"));
     }
     if !emit.machine() {
         support::note(rt.term(), &format!("Updated {}", repo.full_name));
+    }
+    Ok(())
+}
+
+/// The visibility in `sending`, against what Forgejo does with one for the repository `now`.
+///
+/// It reads any visibility sent for a fork as that of the fork's base, and the base may be public
+/// while the fork is private: a fork is made private too when the organization that owns the base
+/// is. So none is sent for a fork: one it has already is dropped, and another is refused. An edit
+/// that sends none leaves a fork as it is.
+///
+/// A change to a repository that has forks changes them with it, which is said first.
+pub(super) fn settle_visibility(
+    slug: &RepoSlug,
+    now: &Repository,
+    sending: &mut EditRepoOption,
+) -> Result<()> {
+    let Some(private) = sending.private else { return Ok(()) };
+    let word = if private { "private" } else { "public" };
+    if now.fork {
+        if private != now.private {
+            let base = now.parent.as_ref().map(|p| format!(", {}", p.full_name));
+            return Err(usage(format!(
+                "{slug} is a fork, which Forgejo gives the visibility of its base{}, whatever is \
+                 asked for; drop --visibility",
+                base.unwrap_or_default()
+            )));
+        }
+        sending.private = None;
+        return Ok(());
+    }
+    let of_private_org = now.owner.as_ref().is_some_and(|o| o.visibility == "private");
+    let forks_follow = private || !of_private_org;
+    if private != now.private && now.forks_count > 0 && forks_follow {
+        let (n, one) = (now.forks_count, now.forks_count == 1);
+        support::warn(&format!(
+            "warning: Forgejo gives the forks of {slug} its visibility: its {n} fork{} {word} with \
+             it.",
+            if one { " becomes" } else { "s become" }
+        ));
     }
     Ok(())
 }

@@ -272,8 +272,8 @@ fn generating_from_a_template_copies_the_template_content_into_the_new_repositor
     let _ = inst.api("DELETE", &format!("repos/{slug}"), None);
 }
 
-/// Forgejo answers 200 to a default branch that is not there and to another visibility for a fork,
-/// and changes neither: `repo edit` says so and exits 1. Every switch it does take, one at a time
+/// Forgejo answers 200 to a default branch that is not there and does not
+/// change it: `repo edit` says so and exits 1. A fork's visibility it refuses to change. Every switch it does take, one at a time
 /// and both ways, is not taken for one it passed over.
 #[test]
 fn editing_what_forgejo_passes_over_is_an_error() {
@@ -297,8 +297,8 @@ fn editing_what_forgejo_passes_over_is_an_error() {
     org.owns(&source.name);
     let fork = format!("{}/{}", org.name, source.name);
     let run = inst.fjo(["repo", "edit", &fork, "--visibility", "private"]);
-    run.assert_code(1, "a fork with a visibility of its own");
-    run.assert_says("still public: a fork has the visibility");
+    run.assert_code(2, "a fork with a visibility of its own");
+    run.assert_says("the visibility of its base");
     assert_eq!(repo_json(inst, &fork)["private"], serde_json::json!(false));
 
     for unit in ["issues", "wiki", "actions", "releases", "projects", "pull-requests"] {
@@ -319,6 +319,59 @@ fn editing_what_forgejo_passes_over_is_an_error() {
     ] {
         inst.fjo([&["repo", "edit", &slug], &argv[..]].concat()).assert_ok(&argv.join(" "));
     }
+}
+
+/// A private fork of a public repository: Forgejo makes one when the organization that owns the
+/// base is private, and publishes it when an edit asks for any visibility, private included.
+/// `repo edit` never sends one for a fork. A repository's own change takes its forks along.
+#[test]
+fn editing_a_private_fork_never_publishes_it() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["repo edit"], hits: ["repoEdit", "repoGet"]);
+    let mut org = TestOrg::create(inst, "rchiddenorg");
+    let (code, body) =
+        inst.api("PATCH", &format!("orgs/{}", org.name), Some(r#"{"visibility":"private"}"#));
+    assert_eq!(code, 200, "{body}");
+    let name = inst.unique_repo_name("rc-hidden");
+    let new = format!(r#"{{"name":"{name}","private":false,"auto_init":true}}"#);
+    let (code, body) = inst.api("POST", &format!("orgs/{}/repos", org.name), Some(&new));
+    assert_eq!(code, 201, "{body}");
+    org.owns(&name);
+    let base = format!("{}/{name}", org.name);
+    let (code, body) = inst.api("POST", &format!("repos/{base}/forks"), Some("{}"));
+    assert_eq!(code, 202, "{body}");
+    let fork = format!("{}/{name}", inst.user);
+    let is_private = |slug: &str| repo_json(inst, slug)["private"].as_bool().unwrap();
+    assert_eq!((is_private(&base), is_private(&fork)), (false, true));
+
+    inst.fjo(["repo", "edit", &fork, "--visibility", "private"]).assert_ok("private already");
+    assert!(is_private(&fork), "`--visibility private` published the fork");
+    inst.fjo(["repo", "edit", &fork, "--visibility", "private", "--description", "d"])
+        .assert_ok("with another setting");
+    assert!(is_private(&fork), "the edit published the fork");
+    assert_eq!(repo_json(inst, &fork)["description"], serde_json::json!("d"));
+    inst.fjo(["repo", "edit", &fork, "--visibility", "public"])
+        .assert_code(2, "another visibility for a fork");
+    assert!(is_private(&fork));
+    // What fjo keeps from being sent, on this Forgejo.
+    let (code, body) = inst.api("PATCH", &format!("repos/{fork}"), Some(r#"{"private":true}"#));
+    assert_eq!(code, 200, "{body}");
+    assert!(!is_private(&fork), "this Forgejo leaves the fork private now");
+    let _ = inst.api("DELETE", &format!("repos/{fork}"), None);
+
+    let own = TestRepo::create_initialized(inst, "rc-withfork");
+    let (code, body) =
+        inst.api("PATCH", &format!("repos/{}", own.slug()), Some(r#"{"private":true}"#));
+    assert_eq!(code, 200, "{body}");
+    let mut other = TestOrg::create(inst, "rcforksorg");
+    inst.fjo(["repo", "fork", &own.slug(), "--org", &other.name]).assert_ok("fjo repo fork");
+    other.owns(&own.name);
+    let fork = format!("{}/{}", other.name, own.name);
+    assert!(is_private(&fork));
+    let run = inst.fjo(["repo", "edit", &own.slug(), "--visibility", "public"]);
+    run.assert_ok("a repository with a fork");
+    run.assert_says("its 1 fork becomes public with it");
+    assert!(!is_private(&fork), "this Forgejo leaves the forks as they are now");
 }
 
 /// `EditRepoOption` has two dozen fields and `repo edit` sends only the ones that were named.

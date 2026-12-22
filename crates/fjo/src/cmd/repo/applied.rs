@@ -1,8 +1,10 @@
 //! What Forgejo did of an edit it answered 200.
 //!
 //! `PATCH /repos/{owner}/{repo}` passes over a setting it will not change and answers with the
-//! repository as it is, as if nothing had been asked: the visibility of a fork, a default branch
-//! that is not there, a unit the instance has switched off. So each setting asked for is looked
+//! repository as it is, as if nothing had been asked: a default branch that is not there, a unit the
+//! instance has switched off. The visibility of a fork it does worse with: any that is sent gives
+//! the fork its base's, so asking for private can publish it ([`super::edit::settle_visibility`]
+//! sends none). So each setting asked for is looked
 //! up in the answer. Archiving and marking a template are never passed over (Forgejo does them or
 //! fails), and a rename that is not taken is an error of its own.
 
@@ -36,13 +38,25 @@ struct Ignored {
 }
 
 /// The error for the settings in `asked` that `now`, Forgejo's answer to the edit, has otherwise.
-pub(super) fn check(slug: &RepoSlug, asked: &EditRepoOption, now: &Repository) -> Result<()> {
-    let (ignored, kept) = compare(asked, now);
+/// With `before`, the repository ahead of it where that was read, a visibility nobody asked to
+/// change is one of them.
+pub(super) fn check(
+    slug: &RepoSlug,
+    asked: &EditRepoOption,
+    before: Option<&Repository>,
+    now: &Repository,
+) -> Result<()> {
+    let (ignored, kept) = compare(asked, before, now);
     if ignored.is_empty() {
         return Ok(());
     }
     let mut steps = Steps::default();
-    steps.done(format!("Forgejo accepted the edit of {slug}"));
+    // What is public can be read by now, so it comes before everything else.
+    let published = asked.private.or(before.map(|b| b.private)) == Some(true) && !now.private;
+    steps.done(match published {
+        true => format!("{slug} is public now, and Forgejo accepted the edit"),
+        false => format!("Forgejo accepted the edit of {slug}"),
+    });
     if kept > 0 {
         steps.done("the other settings are as asked");
     }
@@ -55,13 +69,32 @@ pub(super) fn check(slug: &RepoSlug, asked: &EditRepoOption, now: &Repository) -
 }
 
 /// The settings in `asked` that `now` has otherwise, and how many it has as asked.
-fn compare(asked: &EditRepoOption, now: &Repository) -> (Vec<Ignored>, usize) {
+fn compare(
+    asked: &EditRepoOption,
+    before: Option<&Repository>,
+    now: &Repository,
+) -> (Vec<Ignored>, usize) {
     let mut out = Vec::new();
     let mut kept = 0;
     let mut look = |same: bool, ignored: &dyn Fn() -> Ignored| {
         if same { kept += 1 } else { out.push(ignored()) }
     };
 
+    let word = |private| if private { "private" } else { "public" };
+    match (asked.private, before.map(|before| before.private)) {
+        (Some(private), before) => look(private == now.private, &|| Ignored {
+            doing: format!("make it {}", word(private)),
+            why: match before {
+                Some(before) if before != now.private => format!("it is {} now", word(now.private)),
+                _ => format!("it is still {}", word(now.private)),
+            },
+        }),
+        (None, Some(before)) if before != now.private => look(false, &|| Ignored {
+            doing: format!("keep it {}", word(before)),
+            why: format!("it is {} now, which was not asked for", word(now.private)),
+        }),
+        (None, _) => {}
+    }
     for (asked, now, what) in [
         (&asked.description, &now.description, "description"),
         (&asked.website, &now.website, "website"),
@@ -78,21 +111,6 @@ fn compare(asked: &EditRepoOption, now: &Repository) -> (Vec<Ignored>, usize) {
         look(*branch == now.default_branch, &|| Ignored {
             doing: format!("make {branch} the default branch"),
             why: format!("it is still {}: there is no branch {branch}", now.default_branch),
-        });
-    }
-    if let Some(private) = asked.private {
-        let word = |private| if private { "private" } else { "public" };
-        look(private == now.private, &|| Ignored {
-            doing: format!("make it {}", word(private)),
-            why: if now.fork {
-                format!(
-                    "it is still {}: a fork has the visibility of the repository it was forked \
-                     from",
-                    word(now.private)
-                )
-            } else {
-                format!("it is still {}", word(now.private))
-            },
         });
     }
     for (asked, now, unit) in [
@@ -180,19 +198,112 @@ mod tests {
         failed.iter().map(|(doing, why)| (doing.clone(), why.reason.clone())).collect()
     }
 
-    /// Bug this prevents: exit 0 for a setting Forgejo passed over, so that a repository meant to
-    /// be private stays public and the script that asked goes on.
+    /// `fjo repo edit o/r <argv>` on the repository `before`, which Forgejo answers with `after`,
+    /// and the body it was sent, if any.
+    fn edit_from(
+        argv: &[&str],
+        before: &serde_json::Value,
+        after: &serde_json::Value,
+    ) -> (t::Said, Option<serde_json::Value>) {
+        let reply = |repo: &serde_json::Value| Canned::json(200, repo.to_string());
+        let path = "/api/v1/repos/o/r";
+        let fake = t::on(t::transport(), "GET", path, reply(before));
+        let fake = Arc::new(t::on(fake, "PATCH", path, reply(after)));
+        let said = t::run_said(&[&["repo", "edit", "o/r"], argv].concat(), &fake, t::checkout);
+        let sent =
+            (!t::calls(&fake, "PATCH", path).is_empty()).then(|| t::body(&fake, "PATCH", path));
+        (said, sent)
+    }
+
+    fn a_repo(more: serde_json::Value) -> serde_json::Value {
+        let mut repo = serde_json::json!({"id": 1, "name": "r", "full_name": "o/r"});
+        repo.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        repo
+    }
+
+    /// Bug this prevents: `--visibility private` publishing a private fork. Forgejo reads any
+    /// visibility sent for a fork as its base's, which is public when only the organization that
+    /// owns the base is private.
+    #[test]
+    fn no_visibility_is_ever_sent_for_a_fork() {
+        let parent = serde_json::json!({"full_name": "hidden/r"});
+        let fork = |private| {
+            a_repo(serde_json::json!({
+                "fork": true, "private": private, "parent": parent, "description": "d",
+            }))
+        };
+        for (is, asked) in [(true, "private"), (false, "public")] {
+            let argv = ["--visibility", asked, "--description", "d"];
+            let (said, sent) = edit_from(&argv, &fork(is), &fork(is));
+            said.result.unwrap_or_else(|e| panic!("{asked}: {e}"));
+            assert_eq!(sent, Some(serde_json::json!({"description": "d"})), "{asked}");
+            // Nothing else to change: nothing is sent.
+            let (said, sent) =
+                edit_from(&["--visibility", asked, "--json", "private"], &fork(is), &fork(is));
+            said.result.unwrap_or_else(|e| panic!("{asked}: {e}"));
+            assert_eq!((said.out, sent), (format!("{{\"private\":{is}}}\n"), None), "{asked}");
+        }
+        for (is, asked) in [(false, "private"), (true, "public")] {
+            let argv = ["--visibility", asked, "--description", "d"];
+            let (said, sent) = edit_from(&argv, &fork(is), &fork(is));
+            let e = said.result.expect_err("a fork has its base's");
+            assert_eq!((e.exit_code(), sent), (2, None), "{asked}: {e}");
+            assert!(e.to_string().contains("the visibility of its base, hidden/r"), "{e}");
+        }
+    }
+
+    /// Bug this prevents: every private fork of a repository published with it, unannounced:
+    /// Forgejo gives them its new visibility.
+    #[test]
+    fn a_change_of_visibility_says_what_becomes_of_the_forks() {
+        let run = |private: bool, forks: i64, owner: &str, asked: &str| {
+            let repo = |private: bool| {
+                a_repo(serde_json::json!({
+                    "private": private, "forks_count": forks,
+                    "owner": {"login": "o", "visibility": owner},
+                }))
+            };
+            let (said, sent) =
+                edit_from(&["--visibility", asked], &repo(private), &repo(asked == "private"));
+            said.result.unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(sent, Some(serde_json::json!({"private": asked == "private"})));
+            said.err
+        };
+        assert!(run(true, 2, "public", "public").contains("its 2 forks become public with it"));
+        assert!(run(false, 1, "public", "private").contains("its 1 fork becomes private with it"));
+        assert_eq!(run(true, 0, "public", "public"), "");
+        assert_eq!(run(true, 2, "public", "private"), "", "nothing changes");
+        // The forks of a private organization's repository stay private.
+        assert_eq!(run(true, 2, "private", "public"), "");
+    }
+
+    /// Bug this prevents: a repository that became public named after the other settings, or not at
+    /// all when no visibility was asked for.
+    #[test]
+    fn a_repository_that_became_public_is_the_first_thing_said() {
+        let private = a_repo(serde_json::json!({
+            "private": true, "has_pull_requests": true, "allow_rebase": true,
+        }));
+        let public = a_repo(serde_json::json!({"has_pull_requests": true, "allow_rebase": true}));
+        for (argv, doing) in [
+            (&["--visibility", "private", "--enable-wiki"][..], "make it private"),
+            (&["--allow-merge-style", "rebase", "--enable-wiki"], "keep it private"),
+        ] {
+            let (said, _) = edit_from(argv, &private, &public);
+            assert_eq!(ignored(&said)[0].0, doing);
+            assert!(ignored(&said)[0].1.contains("it is public now"), "{:?}", ignored(&said));
+            let e = said.result.unwrap_err().to_string();
+            assert!(e.starts_with("o/r is public now"), "{e}");
+        }
+    }
+
+    /// Bug this prevents: exit 0 for a setting Forgejo passed over, so that the script that asked
+    /// goes on as if it were so.
     #[test]
     fn a_setting_forgejo_passed_over_is_an_error() {
         for (argv, now, doing, why) in [
             (
-                &["--visibility", "private"][..],
-                serde_json::json!({"fork": true}),
-                "make it private",
-                "still public: a fork has the visibility of the repository it was forked from",
-            ),
-            (
-                &["--default-branch", "nope"],
+                &["--default-branch", "nope"][..],
                 serde_json::json!({"default_branch": "main"}),
                 "make nope the default branch",
                 "still main: there is no branch nope",
@@ -263,7 +374,7 @@ mod tests {
                     "allow_fast_forward_only_merge": true,
                 }))
                 .unwrap();
-                let seen = compare(&body, &off).0.len() + compare(&body, &on).0.len();
+                let seen = compare(&body, None, &off).0.len() + compare(&body, None, &on).0.len();
                 // Forgejo sets it or fails: see the module's doc.
                 let certain = body.template.is_some();
                 let named = unconfirmed(&body).is_some();
