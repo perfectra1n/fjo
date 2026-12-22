@@ -352,10 +352,13 @@ impl<'a> Recovery<'a> {
     /// Say where the text is and that `retry` sends it, for the run that ends with `e`.
     fn offer(&self, e: &Error, retry: &str) {
         if let Some(path) = self.path.as_ref().filter(|_| !forgejo_core::dry_run::withheld(e)) {
-            support::warn(&format!(
-                "your title and body were saved ({}); retry with `{retry}`",
-                path.display()
-            ));
+            let saved = format!("your title and body were saved ({})", path.display());
+            support::warn(&match support::arrival(e) {
+                None => format!("{saved}; retry with `{retry}`"),
+                Some(arrival) => {
+                    format!("the pull request {arrival}; {saved}, and `{retry}` sends them")
+                }
+            });
         }
     }
 

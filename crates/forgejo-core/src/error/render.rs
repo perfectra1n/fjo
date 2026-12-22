@@ -394,9 +394,43 @@ pub fn remedy(err: &Error) -> Remedy {
         // The message is all there is to say.
         | ErrorKind::Usage(_) => return Remedy::default(),
         ErrorKind::GitFailed { unverified, .. } => git_remedy(Advice::new(), None, *unverified),
-        kind => advise(kind, &err.ctx),
+        _ => advised(err),
     };
     Remedy(advice.lines().cloned().filter_map(Line::before_again).collect())
+}
+
+/// [`advise`] for a whole error, which knows whether its request may have been carried out.
+fn advised(err: &Error) -> Advice {
+    let advice = advise(&err.kind, &err.ctx);
+    // Only a POST does more the second time, and these two say it in words of their own.
+    let quiet = matches!(*err.kind, ErrorKind::Timeout { .. } | ErrorKind::Decode { .. });
+    match arrival(err, None) {
+        Some(arrival) if !quiet && err.ctx.method.as_deref() == Some("POST") => {
+            advice.todo(Line::note(format!("the request {arrival}.")))
+        }
+        _ => advice,
+    }
+}
+
+/// For a write that may have been carried out though the command failed
+/// ([`Error::may_have_arrived`]), itself or as a step of a command partly done: that it may, and
+/// how to find out, after a noun: `may have arrived: check with … before sending it again`.
+/// `instance` is the host it was sent to, for an error that does not name it yet.
+pub fn arrival(err: &Error, instance: Option<&str>) -> Option<String> {
+    if let ErrorKind::PartlyDone { failed, .. } = &*err.kind {
+        return failed.iter().find_map(|(_, why)| why.arrival.clone());
+    }
+    if !err.may_have_arrived() {
+        return None;
+    }
+    let mut ctx = (*err.ctx).clone();
+    ctx.instance = ctx.instance.or_else(|| instance.map(str::to_owned));
+    let check = match api_command(&ctx) {
+        Step::Prose(check) => check,
+        Step::Cmd(cmd) => format!("check with `{cmd}`"),
+        Step::Fjo(cmd) | Step::Api(cmd) => format!("check with `{cmd}`"),
+    };
+    Some(format!("may have arrived: {check} before sending it again"))
 }
 
 /// [`headline`] for `err`, which knows what its kind alone does not: whether a server answered.
@@ -685,7 +719,7 @@ fn first_words(command: &str) -> String {
 
 /// The full three-part diagnostic.
 pub fn render(err: &Error, color: Color) -> String {
-    let mut advice = advise(&err.kind, &err.ctx);
+    let mut advice = advised(err);
     if let Some(hint) = &err.ctx.hint {
         advice.todo.push(Line::note(hint.clone()));
     }

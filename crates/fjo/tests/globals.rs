@@ -784,6 +784,9 @@ fn no_input_refuses_an_explicit_editor() {
 /// What an unknown path is answered with; the message is as untrusted as any other text.
 const NOT_FOUND: &str = r#"{"message":"not\u001b[2J\u009b found"}"#;
 
+/// The body of a route that takes the request and closes the connection without an answer.
+const LOST: &str = "(lost)";
+
 /// A loopback instance answering a path with fixed JSON, and 404 for anything else. A route is
 /// `/path`, or `METHOD /path` for one that answers a method differently.
 fn stub<B: AsRef<[u8]> + Copy + Send + 'static>(routes: &[(&'static str, B)]) -> String {
@@ -812,6 +815,9 @@ fn stub<B: AsRef<[u8]> + Copy + Send + 'static>(routes: &[(&'static str, B)]) ->
                 .find(|(p, _)| *p == exact)
                 .or_else(|| routes.iter().find(|(p, _)| *p == path))
                 .map_or((404, NOT_FOUND.as_bytes()), |(_, b)| (200, b.as_ref()));
+            if body == LOST.as_bytes() {
+                continue;
+            }
             let kind = if path.contains("/raw/") { "text/plain" } else { "application/json" };
             let _ = write!(
                 stream,
@@ -2242,12 +2248,23 @@ const READABLE: &[(&str, &str)] = &[
 /// standard error, and whether the editor ran.
 #[cfg(unix)]
 fn write_in_an_editor(dir: &std::path::Path, argv: &[&str], typed: &str) -> (String, bool) {
+    write_in_an_editor_to(READABLE, dir, argv, typed)
+}
+
+/// [`write_in_an_editor`], against an instance that answers `routes`.
+#[cfg(unix)]
+fn write_in_an_editor_to(
+    routes: &[(&'static str, &'static str)],
+    dir: &std::path::Path,
+    argv: &[&str],
+    typed: &str,
+) -> (String, bool) {
     let (text, ran) = (dir.join("typed"), dir.join("ran"));
     std::fs::write(&text, typed).expect("the text");
     let _ = std::fs::remove_file(&ran);
     let editor = format!("touch {}; cp {}", ran.display(), text.display());
     let out = cmd(dir)
-        .env("FJO_HOST", stub(READABLE))
+        .env("FJO_HOST", stub(routes))
         .env("FJO_TOKEN", "t")
         .env("TMPDIR", dir)
         .env("FJO_EDITOR", editor)
@@ -2304,6 +2321,45 @@ fn a_failure_after_the_editor_closed_keeps_what_was_typed() {
         assert!(kept.contains("Second paragraph"), "{argv:?}: {kept}");
         let titled = said.contains("--title 'First line'") || said.contains("`'First line'");
         assert!(typed == &UNTITLED || titled || kept.contains("First line"), "{argv:?}: {kept}");
+    }
+}
+
+/// Bug this prevents: "was not sent" and "retry with" said of a text the server may have taken
+/// before the connection was lost, so that sending it as told posts it twice.
+#[cfg(unix)]
+#[test]
+fn a_text_that_may_have_arrived_is_not_said_to_be_unsent() {
+    let cases: &[(&[&str], &'static str, &str)] = &[
+        (&["issue", "create", "-e"], "POST /api/v1/repos/o/r/issues", "repos/o/r/issues"),
+        (
+            &["issue", "comment", "5", "-e"],
+            "POST /api/v1/repos/o/r/issues/5/comments",
+            "repos/o/r/issues/5/comments",
+        ),
+        (
+            &["pr", "create", "-H", "a", "-B", "main", "-e"],
+            "POST /api/v1/repos/o/r/pulls",
+            "repos/o/r/pulls",
+        ),
+        (&["wiki", "create", "New", "-e"], "POST /api/v1/repos/o/r/wiki/new", "repos/o/r/wiki/"),
+        (
+            &["pr", "review", "5", "--comment", "-e"],
+            "POST /api/v1/repos/o/r/pulls/5/reviews",
+            "repos/o/r/pulls/5/reviews",
+        ),
+    ];
+    for (argv, route, check) in cases {
+        let dir = tmp();
+        let routes = [&[(*route, LOST)][..], READABLE].concat();
+        let (said, ran) = write_in_an_editor_to(&routes, dir.path(), argv, "First line\n\nText\n");
+        assert!(ran, "{argv:?}: {said}");
+        let arrival = format!("may have arrived: check with `fjo api {check}");
+        assert!(said.contains(&arrival), "{argv:?}: {said}");
+        assert!(said.contains("before sending it again"), "{argv:?}: {said}");
+        for wrong in ["was not sent", "was not created", "retry with"] {
+            assert!(!said.contains(wrong), "{argv:?}: {said}");
+        }
+        assert!(said.contains("--body-file") || said.contains("--recover"), "{argv:?}: {said}");
     }
 }
 

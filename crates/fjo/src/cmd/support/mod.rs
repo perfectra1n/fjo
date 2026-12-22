@@ -233,6 +233,13 @@ pub fn warn(message: &str) {
     let _ = writeln!(crate::output::stderr(), "{message}");
 }
 
+/// [`render::arrival`](forgejo_core::error::render::arrival) of `e`, on the instance this command
+/// runs against.
+pub fn arrival(e: &Error) -> Option<String> {
+    let instance = crate::session::instance().map(String::from);
+    forgejo_core::error::render::arrival(e, instance.as_deref())
+}
+
 /// `fjo <words>` on the instance this command runs against, acting as it does: a command for a
 /// message made where the global flags are not at hand. Where they are, [`Reach`] also knows the
 /// host and the repository typed before the instance was settled.

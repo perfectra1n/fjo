@@ -780,10 +780,16 @@ pub fn rescue(result: Result<()>) -> Result<()> {
         && let Some(written) = written
         && let Some(flags) = written.save()
     {
-        super::warn(&format!(
-            "what you wrote in the editor was not sent, and is saved; run the command again with \
-             `{flags}` in place of -e"
-        ));
+        super::warn(&match super::arrival(e) {
+            None => format!(
+                "what you wrote in the editor was not sent, and is saved; run the command again \
+                 with `{flags}` in place of -e"
+            ),
+            Some(arrival) => format!(
+                "what you wrote in the editor {arrival}. It is saved, and `{flags}` in place of \
+                 -e sends it"
+            ),
+        });
     }
     result
 }

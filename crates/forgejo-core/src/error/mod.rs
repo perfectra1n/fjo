@@ -328,6 +328,9 @@ pub struct StepFailure {
     pub hint: Option<String>,
     /// What to do about it, from [`StepFailure::with_remedy`].
     pub remedy: render::Remedy,
+    /// Where the step may have been done all the same, that and how to find out
+    /// ([`render::arrival`]).
+    pub arrival: Option<String>,
     /// The error's exit code.
     pub exit: i32,
 }
@@ -346,6 +349,7 @@ impl StepFailure {
             status: err.ctx.status,
             hint: err.ctx.hint.clone(),
             remedy: render::Remedy::default(),
+            arrival: render::arrival(err, None),
             exit: err.exit_code(),
         }
     }
@@ -386,6 +390,7 @@ impl From<&str> for StepFailure {
             status: None,
             hint: None,
             remedy: render::Remedy::default(),
+            arrival: None,
             exit: 1,
         }
     }
