@@ -94,7 +94,7 @@ A leaf that edits text opens the editor between 4 and 6 (`BodyOpts::resolve`, or
 | A title and body | flatten `support::BodyOpts` (`-b`, `-F`, `-e`) and `resolve(rt, seed)`; other flag names: `editor::BodySource` |
 | Open the editor | `Interact::of(rt).edit(seed, Ext::Markdown)` (the editor is `interact::EditorCmd`'s choice) |
 | `-w/--web` | `Interact::of(rt).open(&WebUrl::root(rt).repo(&slug).segment("issues").segment(&n.to_string()))`; prints the URL in a pipe |
-| Ask a question | `support::interact::{ask, ask_with_help, select, ask_yes_no, secret, secret_confirmed}`, each with a `Needed::Flag("--x")` |
+| Ask a question | `support::interact::{ask, ask_with_help, select, secret, read_secret}`, each with a `Needed::Flag("--x")` |
 | A value from a file, `-` meaning stdin | a `support::FileArg` flag; `value_file::read_value(flag, &file, Shape::…)`; `value_file::one_stdin` when two flags may both be `-`; a value nothing gave, from a pipe: `value_file::read_piped(missing, shape)` |
 | A secret, a password | `interact::read_secret(given, &SecretAsk { .., piped, ask: Ask::Once \| Confirmed, in_dry_run: InDryRun::Mask })`: the flag's value, its file, a hidden prompt, a pipe, in that order |
 | Table cells | `support::render::{ago, date, local_time, rfc3339, yes_no, state_cell, label_chip, markdown, dash}` |

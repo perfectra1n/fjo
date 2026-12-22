@@ -113,27 +113,12 @@ pub fn decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Decode to text, handing back the input **unchanged** when it is not base64 or not UTF-8.
-///
-/// # Why a lenient decoder exists at all
-///
-/// The spec marks `WikiPage.content_base64` as encoded but says nothing about `sidebar` and
-/// `footer`, which Forgejo also encodes — the field names carry no hint, and a future or patched
-/// instance could send either as plain text. A viewer must not fail on that: showing the text is
-/// strictly better than showing an error, and a body that genuinely is base64 decodes either
-/// way. Use [`decode`] wherever a wrong guess would be worse than a failure.
-pub fn decode_lenient(input: &str) -> String {
-    match decode(input) {
-        Some(bytes) => String::from_utf8(bytes).unwrap_or_else(|_| input.to_owned()),
-        None => input.to_owned(),
-    }
-}
-
 /// Decode to text for **display**, forgiving everything a viewer can survive, and hand back the
 /// input unchanged when it is not base64 at all.
 ///
-/// Where [`decode_lenient`] refuses anything short of strict standard base64 in valid UTF-8, this
-/// accepts what a page body may plausibly arrive as:
+/// The spec says a page's body is encoded and nothing about its `sidebar` and `footer`, which
+/// Forgejo encodes too, so a viewer shows text that came as text. Use [`decode`] wherever a wrong
+/// guess would be worse than a failure. What a page body may plausibly arrive as:
 ///
 /// * either alphabet, standard (`+/`) or URL-safe (`-_`), since a value that round-tripped
 ///   through some other tool may have been produced by either;
@@ -278,18 +263,5 @@ mod tests {
         ] {
             assert_eq!(decode(s), None, "{s:?} should not decode");
         }
-    }
-
-    /// The lenient path is what `wiki view` wants: never fail, just show something.
-    #[test]
-    fn lenient_decoding_passes_through_what_it_cannot_decode() {
-        assert_eq!(decode_lenient("Zm9vYmFy"), "foobar");
-        for s in ["# Heading\n\nnot base64 at all", "hello, world!", "==="] {
-            assert_eq!(decode_lenient(s), s, "{s:?} should have been passed through");
-        }
-        // Valid base64 of bytes that are not UTF-8: the input comes back rather than a panic or
-        // a string full of replacement characters.
-        let latin1 = encode([0xff, 0xfe]);
-        assert_eq!(decode_lenient(&latin1), latin1);
     }
 }

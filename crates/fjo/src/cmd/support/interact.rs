@@ -803,22 +803,10 @@ pub fn choose(
     }
 }
 
-/// A yes/no question defaulting to no. Unlike [`confirm`], "no" is an answer, not a
-/// cancellation: the caller decides what it means.
-pub fn ask_yes_no(needed: Needed<'_>, question: &str) -> Result<bool> {
-    ensure_allowed(needed)?;
-    prompted(needed, inquire::Confirm::new(question).with_default(false).prompt())
-}
-
-/// Read a secret that will be stored and can never be read back, entered twice and compared, so
-/// a typo is caught here rather than discovered when the receiver rejects it. Empty is returned
-/// as-is after one entry: what emptiness means is the caller's question to ask (a webhook's
-/// header left empty is "it has none"). Callers check the gate first.
-pub fn secret_confirmed(needed: Needed<'_>, prompt: &str) -> Result<String> {
-    confirmed_by(prompt, &mut |p| hidden(needed, p, None))
-}
-
-/// [`secret_confirmed`], with the hidden prompt a parameter: the seam a test answers through.
+/// A secret that will be stored and can never be read back, entered twice and compared, so a typo
+/// is caught here rather than discovered when the receiver rejects it. Empty is returned as-is
+/// after one entry: what emptiness means is the caller's question to ask. `secret` is the hidden
+/// prompt.
 fn confirmed_by(prompt: &str, secret: &mut dyn FnMut(&str) -> Result<String>) -> Result<String> {
     loop {
         let first = secret(prompt)?;
@@ -874,7 +862,7 @@ pub enum Ask {
     /// Once: a value that is being sent to be checked (a password to sign in with), so a typo
     /// is reported by the server at once.
     Once,
-    /// Twice and compared ([`secret_confirmed`]), and never empty: a value that will be stored
+    /// Twice and compared, and never empty: a value that will be stored
     /// and can never be read back (a new account's password), so a typo would only be found
     /// when it is next needed.
     Confirmed,

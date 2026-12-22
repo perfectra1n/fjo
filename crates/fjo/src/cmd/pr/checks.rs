@@ -55,12 +55,6 @@ use crate::output::escape;
 use crate::output::table::Table;
 use crate::runtime::Runtime;
 
-/// `gh`'s exit code for "the checks have not finished yet".
-pub const EXIT_PENDING: i32 = 8;
-
-/// `gh`'s exit code for "a check failed".
-pub const EXIT_FAILED: i32 = 1;
-
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
 Show CI checks for a pull request.
@@ -559,7 +553,6 @@ mod tests {
         let err = finish(Verdict::Pending, &repo(), "42", &pending)
             .expect_err("pending checks are not a success");
         assert_eq!(err.exit_code(), 8, "gh's code for `still running`");
-        assert_eq!(EXIT_PENDING, 8, "and the constant this module documents agrees");
 
         let ErrorKind::ChecksPending { repo: named, pr, pending } = err.kind() else {
             panic!("pending checks must not be reported as a rate limit: {:?}", err.kind())
@@ -587,7 +580,7 @@ mod tests {
         assert_eq!(verdict(&red), Verdict::Failed);
 
         let err = finish(Verdict::Failed, &repo(), "42", &red).unwrap_err();
-        assert_eq!(err.exit_code(), EXIT_FAILED, "gh exits 1 for a failed check");
+        assert_eq!(err.exit_code(), 1, "gh exits 1 for a failed check");
         let ErrorKind::ChecksFailed { repo: named, pr, failed } = &*err.kind else {
             panic!("a failed check must be ChecksFailed, not {:?}", err.kind())
         };
