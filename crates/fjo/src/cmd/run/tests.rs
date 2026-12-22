@@ -477,6 +477,42 @@ fn failed_prints_the_failed_steps_and_the_whole_log_when_it_cannot() {
     }
 }
 
+/// Bug this prevents: the whole log printed once for each failed step by a server that does not know
+/// `step`, and answers each time with all of it.
+#[test]
+fn a_server_that_ignores_the_step_has_its_log_printed_once() {
+    let build = r#"{"id":11,"status":"failure","steps":[
+        {"number":1,"status":"failure"},{"number":2,"status":"failure"}]}"#;
+    let jobs = r#"[{"id":11,"name":"build","status":"failure"}]"#;
+    let fake = [
+        (format!("{RUNS}/7"), Canned::json(200, r#"{"id":7,"status":"failure"}"#)),
+        (format!("{RUNS}/7/jobs"), Canned::json(200, jobs)),
+        (format!("{JOBS}/11"), Canned::json(200, build)),
+        (format!("{JOBS}/11/logs"), Canned::text(200, "compiled\none failed\n")),
+    ]
+    .into_iter()
+    .fold(crate::cmd::support::testing::transport(), |fake, (path, answer)| {
+        crate::cmd::support::testing::on(fake, "GET", &path, answer)
+    });
+    let (result, out) = printed(fake, &["run", "logs", "7", "--failed"]);
+    result.unwrap();
+    assert_eq!(out, "compiled\none failed\n");
+}
+
+/// Bug this prevents: `run view --log --exit-status` exiting 0 for a run that failed, because its
+/// logs were printed.
+#[test]
+fn a_run_viewed_with_its_logs_still_answers_with_how_it_ended() {
+    for log in ["--log", "--log-failed"] {
+        let (result, out) = printed(a_run_with_logs(), &["run", "view", "7", log, "--exit-status"]);
+        let e = result.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::RunFailed { .. }), "{log}: {e:?}");
+        assert_eq!(e.exit_code(), 1, "{log}");
+        assert!(out.contains("one failed\n"), "{log}: {out}");
+        printed(a_run_with_logs(), &["run", "view", "7", log]).0.unwrap();
+    }
+}
+
 /// `--no-jobs` is one request, and no diagnosis of why a job waits.
 #[test]
 fn no_jobs_reads_the_run_alone() {
@@ -1017,26 +1053,35 @@ async fn rerun_failed_asks_for_each_failed_job_and_skips_one_already_reset() {
         attempt(12, "lint", "success", 1),
         attempt(13, "deploy", "cancelled", 1),
     ];
-    let fake = Arc::new(
-        FakeTransport::new()
-            .on(Method::GET, &format!("{BASE}/runs/6442/jobs"), Canned::json(200, json_of(&listed)))
-            .on(Method::GET, &format!("{BASE}/jobs/11"), Canned::json(200, json_of(&listed[0])))
-            .on(Method::POST, &format!("{BASE}/jobs/11/rerun"), Canned::new(204))
-            .on(
-                Method::GET,
-                &format!("{BASE}/jobs/13"),
-                Canned::json(200, json_of(&attempt(13, "deploy", "waiting", 2))),
-            ),
-    );
-    let done = rerun_failed_jobs(&api_for(fake.clone()), &here().slug, &finished_run("failure"))
-        .await
-        .unwrap();
-    assert!(done.error.is_none());
-    assert_eq!(done.reran, ["build"]);
-    let posts: Vec<String> =
-        fake.calls().into_iter().filter(|c| c.method == Method::POST).map(|c| c.path).collect();
-    assert_eq!(posts, [format!("{BASE}/jobs/11/rerun")]);
-    assert!(fake.calls_to(&Method::GET, &format!("{BASE}/jobs/12")).is_empty());
+    // Reset and waiting, or reset, run and failed again: only its attempt tells the last from the
+    // job that was listed. One that is no longer finished is left alone whatever its attempt.
+    for (status, attempts) in [("waiting", 2), ("failure", 2), ("running", 1)] {
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    Method::GET,
+                    &format!("{BASE}/runs/6442/jobs"),
+                    Canned::json(200, json_of(&listed)),
+                )
+                .on(Method::GET, &format!("{BASE}/jobs/11"), Canned::json(200, json_of(&listed[0])))
+                .on(Method::POST, &format!("{BASE}/jobs/11/rerun"), Canned::new(204))
+                .on(
+                    Method::GET,
+                    &format!("{BASE}/jobs/13"),
+                    Canned::json(200, json_of(&attempt(13, "deploy", status, attempts))),
+                ),
+        );
+        let done =
+            rerun_failed_jobs(&api_for(fake.clone()), &here().slug, &finished_run("failure"))
+                .await
+                .unwrap();
+        assert!(done.error.is_none());
+        assert_eq!(done.reran, ["build"]);
+        let posts: Vec<String> =
+            fake.calls().into_iter().filter(|c| c.method == Method::POST).map(|c| c.path).collect();
+        assert_eq!(posts, [format!("{BASE}/jobs/11/rerun")]);
+        assert!(fake.calls_to(&Method::GET, &format!("{BASE}/jobs/12")).is_empty());
+    }
 }
 
 /// A cancelled run cancels its blocked jobs too, so a dependent and its dependency can both
