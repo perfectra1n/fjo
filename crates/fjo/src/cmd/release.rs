@@ -492,16 +492,22 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     let mut steps = Steps::default();
     steps.done(format!("release {} was created ({})", release.tag_name, release.html_url));
     let to = Upload { release: &release, rename: None, clobber: false };
-    let uploaded = assets::upload_all(cx, &to, &a.assets, &mut steps).await?;
+    let mut uploaded = Vec::new();
+    let ended = assets::upload_all(cx, &to, &a.assets, &mut uploaded, &mut steps).await;
 
+    // The release is there whatever failed after it, so it is printed first.
     if cx.emit.machine() {
-        // The release as it is *after* the uploads, so `--json assets` is not empty.
+        // As it is *after* the uploads, so `--json assets` is not empty.
         let full = cx.api.repo().get_release(cx.owner()?, cx.name()?, release.id.get()).await;
-        let full = full.map_err(|e| {
-            let retry = cx.command("release view").operand(&release.tag_name);
-            steps.failed("read the release back", e, [retry.into()])
-        })?;
-        return cx.emit.json(&full);
+        return match full {
+            Ok(full) => cx.emit.json(&full).and(ended),
+            Err(e) => {
+                cx.emit.json(&release)?;
+                ended?;
+                let retry = cx.command("release view").operand(&release.tag_name);
+                Err(steps.failed("read the release back", e, [retry.into()]))
+            }
+        };
     }
     let mut text =
         format!("Created {} {}\n{}\n", kind(&release), release.tag_name, release.html_url);
@@ -511,7 +517,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             uploaded.iter().map(|a| a.name.clone()).collect::<Vec<_>>().join(", ")
         ));
     }
-    cx.emit.text(&text)
+    cx.emit.text(&text).and(ended)
 }
 
 /// `-n/--notes` and `-F/--notes-file`, as a refusal names them.

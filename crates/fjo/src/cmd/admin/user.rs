@@ -533,16 +533,21 @@ async fn create(
     emit.done(&format!("created account {}", user.login));
 
     let after = AfterCreate { admin: args.admin, prohibit_login: args.prohibit_login };
+    let mut ended = Ok(());
     if let Some(patch) = after.patch() {
-        user = send_patch(api, &args.username, patch)
-            .await
-            .map_err(|e| after.unfinished(e, &user.login, reach))?;
-        for done in after.done(&user.login) {
-            emit.done(&done);
+        match send_patch(api, &args.username, patch).await {
+            Ok(changed) => {
+                user = changed;
+                for done in after.done(&user.login) {
+                    emit.done(&done);
+                }
+            }
+            Err(e) => ended = Err(after.unfinished(e, &user.login, reach)),
         }
     }
 
-    emit.one(&user, |t| detail(t, &user))
+    // The account is there whatever failed after it.
+    emit.one(&user, |t| detail(t, &user)).and(ended)
 }
 
 /// The follow-up PATCH a create needs, for what `CreateUserOption` cannot carry.
@@ -1175,7 +1180,12 @@ mod tests {
             "pw",
             "--prohibit-login",
         ];
-        let (result, _) = testing::run_captured(&argv, fake, testing::checkout);
+        let json = [&argv[..], &["--jq", ".login"]].concat();
+        let (result, printed) = testing::run_captured(&json, Arc::clone(&fake), testing::checkout);
+        result.unwrap_err();
+        assert_eq!(printed, "ada\n", "the account is there");
+        let (result, printed) = testing::run_captured(&argv, fake, testing::checkout);
+        assert!(printed.contains("ada"), "{printed:?}");
         let e = result.unwrap_err();
         // The exit class of what stopped it: a server error's.
         assert_eq!(e.exit_code(), 7, "{e}");
