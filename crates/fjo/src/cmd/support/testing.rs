@@ -304,6 +304,11 @@ fn run_raw(words: &[std::ffi::OsString]) -> forgejo_core::Result<()> {
     crate::raw::run(&globals, op, leaf)
 }
 
+/// The branch `name`, which git takes for one.
+pub fn branch(name: &str) -> forgejo_core::context::git::BranchName {
+    forgejo_core::context::git::BranchName::new(name).unwrap()
+}
+
 /// `git <args>` in `dir`, a scratch repository, as a committer of its own; it must succeed.
 /// Returns what it printed, trimmed.
 #[track_caller]

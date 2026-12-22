@@ -11,6 +11,7 @@
 use std::fmt;
 
 use forgejo_client::Api;
+use forgejo_core::context::git::Rev;
 use forgejo_core::context::{GitCtx, RepoContext};
 use forgejo_core::dry_run::shell_word;
 use forgejo_core::error::{Error, ErrorKind, Resource, Result};
@@ -721,7 +722,8 @@ pub async fn current_or_default_branch(
 /// well-formed 40-hex string whether or not the object exists, and for a short one it would
 /// happily resolve a tree or a blob. A `rev` git would read as an option is not asked about.
 pub fn local_commit(git: &dyn GitCtx, rev: &str) -> Result<Option<CommitSha>> {
-    if rev.starts_with('-') || git.git_dir()?.is_none() {
+    let Ok(rev) = Rev::new(rev) else { return Ok(None) };
+    if git.git_dir()?.is_none() {
         return Ok(None);
     }
     let out = git.try_run(&["rev-parse", "--verify", &format!("{rev}^{{commit}}")])?;

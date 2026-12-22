@@ -2,7 +2,7 @@
 //! that checks out or fast-forwards (`pr checkout`, `pr clean`, `pr backport`, `repo sync`).
 
 use forgejo_core::Result;
-use forgejo_core::context::git::{FetchSpec, GitCtx};
+use forgejo_core::context::git::{FetchSpec, GitCtx, Refspec, Rev};
 
 /// How many times [`fetch_ref_commit`] asks for a ref and fetches it before giving up on one
 /// that keeps moving.
@@ -54,7 +54,7 @@ pub fn fetch_ref_commit(
 ) -> Result<RemoteCommit> {
     for _ in 0..FETCH_ATTEMPTS {
         let Some(tip) = git.ls_remote_ref(remote, refname)? else { return Ok(RemoteCommit::NoRef) };
-        let spec = FetchSpec::new(remote).with_refspec(refname);
+        let spec = FetchSpec::new(remote).with_refspec(Refspec::new(refname)?);
         git.fetch(&if quiet { spec.quiet() } else { spec })?;
         if git.rev_exists(&format!("{tip}^{{commit}}"))? {
             return Ok(RemoteCommit::At(tip));
@@ -96,7 +96,8 @@ pub enum Forwarded {
 /// A branch that only lags, with a clean tree, that git still would not move (an `index.lock`
 /// left behind, a failing hook) is neither: git's own failure is returned as it came.
 pub fn fast_forward_to(git: &dyn GitCtx, branch: &str, target: &str) -> Result<Forwarded> {
-    let argv = ["merge", "--ff-only", "--no-overwrite-ignore", target];
+    let to = Rev::new(target)?;
+    let argv = ["merge", "--ff-only", "--no-overwrite-ignore", to.as_str()];
     let out = git.try_run(&argv)?;
     if out.ok {
         return Ok(Forwarded::Done);

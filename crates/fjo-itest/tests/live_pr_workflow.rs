@@ -192,6 +192,35 @@ fn pr_checkout_again_fast_forwards_the_current_branch() {
         .assert_code(2, "a diverged checked-out branch");
 }
 
+/// Forgejo takes a push to `refs/heads/-f` and a pull request from it. A checkout of that must not
+/// become `git checkout -f`, which throws uncommitted work away.
+#[test]
+fn a_head_branch_called_like_an_option_costs_no_work() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr checkout"], hits: ["repoGetPullRequest"]);
+    let repo = TestRepo::create_initialized(inst, "pr-option-name");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let clone = dir.path().join("clone");
+    repo.clone_to(&clone);
+    commit_and_push(&clone, "main", "kept", "1\n", "a file");
+    git(&clone, &["checkout", "--quiet", "--detach"]);
+    std::fs::write(clone.join("new"), "1\n").expect("write a file");
+    git(&clone, &["add", "new"]);
+    git(&clone, &["commit", "--quiet", "-m", "a change"]);
+    git(&clone, &["push", "--quiet", "origin", "HEAD:refs/heads/-f"]);
+    git(&clone, &["checkout", "--quiet", "main"]);
+    let index = open_from(&repo, "-f", "an odd branch");
+    assert_eq!(pull(&repo, index)["head"]["ref"], "-f", "Forgejo takes the name");
+
+    std::fs::write(clone.join("kept"), "mine\n").expect("an edit");
+    let n = index.to_string();
+    let slug = repo.slug();
+    inst.fjo_in(&clone, ["pr", "checkout", &n, "-R", &slug]).assert_ok("fjo pr checkout");
+    assert_eq!(git(&clone, &["branch", "--show-current"]).trim(), format!("pr/{n}"));
+    let kept = std::fs::read_to_string(clone.join("kept")).expect("the edited file");
+    assert_eq!(kept, "mine\n", "the edit is still there");
+}
+
 /// Bug this prevents: `fjo pr checkout` (a fast-forward, and `-f`'s reset) silently replacing an
 /// ignored local file that the pull request starts tracking. Real git decides what is ignored,
 /// so this runs against a real clone.

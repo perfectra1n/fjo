@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use forgejo_core::Result;
-use forgejo_core::context::git::GitCtx;
+use forgejo_core::context::git::{BranchName, GitCtx};
 use forgejo_core::types::RepoSlug;
 
 use crate::args::RefName;
@@ -18,7 +18,7 @@ const KEY_MILESTONE: &str = "fjo-backport-milestone";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
-    pub branch: String,
+    pub branch: BranchName,
     /// The pull request that is backported.
     pub host: String,
     pub slug: RepoSlug,
@@ -64,7 +64,7 @@ impl Record {
             pull.rsplit_once('#').and_then(|(s, n)| Some((s.parse().ok()?, n.parse().ok()?)));
         let Some((slug, number)) = parsed else { return Ok(None) };
         Ok(Some(Self {
-            branch: branch.to_owned(),
+            branch: BranchName::new(branch)?,
             host: host.to_owned(),
             slug,
             number,
@@ -148,13 +148,13 @@ impl Record {
     }
 
     pub fn has_commits(&self, git: &dyn GitCtx) -> Result<bool> {
-        let range = format!("{}..refs/heads/{}", self.onto, self.branch);
+        let range = format!("{}..{}", self.onto, self.branch.full());
         Ok(!git.stdout_of(&["rev-list", "--max-count=1", &range, "--"])?.is_empty())
     }
 
     /// What drops it by hand.
     pub fn drop_command(&self) -> String {
-        let branch = steps::git(None, &["branch", "-D", &self.branch]);
+        let branch = steps::git(None, &["branch", "-D", self.branch.as_str()]);
         match &self.worktree {
             Some(dir) => {
                 let dir = dir.to_string_lossy();

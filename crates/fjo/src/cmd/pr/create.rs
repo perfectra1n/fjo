@@ -56,7 +56,7 @@ use std::path::PathBuf;
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
 use forgejo_core::context::RepoContext;
-use forgejo_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx};
+use forgejo_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx, Refspec};
 use forgejo_core::dry_run::shell_word;
 use forgejo_core::error::render::Command;
 use forgejo_core::error::{ErrorKind, StepFailure};
@@ -772,7 +772,9 @@ fn fill_range(
                 "--fill: {base} is at {short} on the server and this checkout does not have it; \
                  fetching {base} from {remote}"
             ));
-            let fetch = FetchSpec::new(remote).with_refspec(base).quiet();
+            let fetch = FetchSpec::new(remote)
+                .with_refspec(Refspec::new(format!("refs/heads/{base}"))?)
+                .quiet();
             if git.fetch(&fetch).is_ok() && git.rev_exists(&commit)? {
                 return Ok(found);
             }
@@ -1294,7 +1296,7 @@ mod tests {
             "{err}"
         );
         let fetch = git.action_starting_with(&["fetch"]).expect("the base was fetched");
-        assert!(fetch.line().ends_with("origin main"), "{}", fetch.line());
+        assert!(fetch.line().ends_with("origin refs/heads/main"), "{}", fetch.line());
     }
 
     /// Without a server commit to anchor to, the old order stands: remote-tracking, then local.

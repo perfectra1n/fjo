@@ -20,7 +20,7 @@ use std::path::Path;
 
 use clap::Args as ClapArgs;
 use forgejo_core::Result;
-use forgejo_core::context::git::{Checkout, FetchSpec, GitCtx};
+use forgejo_core::context::git::{BranchName, Checkout, FetchSpec, GitCtx, Refspec, Rev};
 use forgejo_core::error::render::Command;
 use forgejo_core::types::RepoSlug;
 use forgejo_model::PullRequest;
@@ -105,23 +105,23 @@ fn checkout(
         // id rather than through `FETCH_HEAD`, which a dry run's fetch does not write. `--detach`
         // is for reading and testing, and leaving a branch behind after it would be litter.
         let head = fetch_head_commit(git, remote, &pull_ref, pr, &again)?;
-        tree_moves::in_the_way(git.checkout(&Checkout::Detach(head)), "checkout")?;
+        tree_moves::in_the_way(git.checkout(&Checkout::Detach(Rev::new(head)?)), "checkout")?;
         support::note(rt.term(), &format!("checked out #{index} at a detached HEAD"));
         return post(rt, git, args);
     }
 
-    let branch = local_branch(args, slug, pr);
+    let branch = local_branch(args, slug, pr)?;
     if let Some(path) = &args.worktree {
         let placed = into_worktree(git, remote, pr, &branch, args.force, &again, path)?;
         if placed == Placed::Branch {
-            track(rt.term(), git, remote, slug, pr, &branch)?;
+            track(rt.term(), git, remote, slug, pr, branch.as_str())?;
         }
-        let said = placed_note(index, path, &branch, &placed);
+        let said = placed_note(index, path, branch.as_str(), &placed);
         support::note(rt.term(), &said);
         return post(rt, rt.git_in(path).as_ref(), args);
     }
-    refuse_checked_out_elsewhere(git, &branch, index)?;
-    let before = git.ref_id(&format!("refs/heads/{branch}"))?;
+    refuse_checked_out_elsewhere(git, branch.as_str(), index)?;
+    let before = git.ref_id(&branch.full())?;
     update_branch(git, remote, pr, &branch, args.force, &again)?;
     place(rt.term(), git, remote, slug, pr, &branch, before.as_deref())?;
     support::note(rt.term(), &format!("checked out #{index} as {branch}"));
@@ -137,19 +137,19 @@ fn place(
     remote: &str,
     slug: &RepoSlug,
     pr: &PullRequest,
-    branch: &str,
+    branch: &BranchName,
     before: Option<&str>,
 ) -> Result<()> {
     switch_to(git, branch, before)?;
-    track(term, git, remote, slug, pr, branch)
+    track(term, git, remote, slug, pr, branch.as_str())
 }
 
 /// Check out `branch`, which [`update_branch`] has just moved from `before` (`None`: made new).
 /// git can still refuse the switch (an untracked or ignored file in the way); the branch has
 /// moved by then, so the refusal says so, and how to put it back.
-fn switch_to(git: &dyn GitCtx, branch: &str, before: Option<&str>) -> Result<()> {
-    tree_moves::in_the_way(git.checkout(&Checkout::Rev(branch.to_owned())), "checkout")
-        .map_err(|e| moved_before(e, branch, before, "the switch was refused"))
+fn switch_to(git: &dyn GitCtx, branch: &BranchName, before: Option<&str>) -> Result<()> {
+    tree_moves::in_the_way(git.checkout(&Checkout::Branch(branch.clone())), "checkout")
+        .map_err(|e| moved_before(e, branch.as_str(), before, "the switch was refused"))
 }
 
 /// `e`, a failure after [`update_branch`] moved `branch` from `before` (`None`: made new), with
@@ -244,7 +244,7 @@ fn into_worktree(
     git: &dyn GitCtx,
     remote: &str,
     pr: &PullRequest,
-    branch: &str,
+    branch: &BranchName,
     force: bool,
     again: &str,
     path: &str,
@@ -259,18 +259,19 @@ fn into_worktree(
             "{path} is already there and not an empty directory; choose another --worktree path"
         )));
     }
-    if let Some(at) = git.branch_in_use(branch)? {
+    if let Some(at) = git.branch_in_use(branch.as_str())? {
         let pull_ref = format!("refs/pull/{}/head", pr.number.get());
         let head = fetch_head_commit(git, remote, &pull_ref, pr, again)?;
-        git.worktree_add(Path::new(path), &head, true)?;
+        git.worktree_add_detached(Path::new(path), &Rev::new(head)?)?;
         return Ok(Placed::Detached(at));
     }
-    let before = git.ref_id(&format!("refs/heads/{branch}"))?;
+    let before = git.ref_id(&branch.full())?;
     update_branch(git, remote, pr, branch, force, again)?;
     // On the branch itself, which no worktree has: what `track` then configures is the branch
     // the new worktree is on. Refused anyway, the branch has moved: said, with how to undo it.
-    git.worktree_add(Path::new(path), branch, false)
-        .map_err(|e| moved_before(e, branch, before.as_deref(), "the worktree was made"))?;
+    git.worktree_add(Path::new(path), branch).map_err(|e| {
+        moved_before(e, branch.as_str(), before.as_deref(), "the worktree was made")
+    })?;
     Ok(Placed::Branch)
 }
 
@@ -306,7 +307,7 @@ fn update_branch(
     git: &dyn GitCtx,
     remote: &str,
     pr: &PullRequest,
-    branch: &str,
+    branch: &BranchName,
     force: bool,
     again: &str,
 ) -> Result<()> {
@@ -314,8 +315,8 @@ fn update_branch(
     let pull_ref = format!("refs/pull/{index}/head");
     // Named fully wherever git reads it as a revision: a tag of the same name would otherwise
     // answer for it.
-    let full = format!("refs/heads/{branch}");
-    if git.current_branch()?.as_deref() == Some(branch) {
+    let full = branch.full();
+    if git.current_branch()?.as_deref() == Some(branch.as_str()) {
         let head = fetch_head_commit(git, remote, &pull_ref, pr, again)?;
         if git.is_ancestor(&head, &full)? && git.is_ancestor(&full, &head)? {
             // Already the pull request's head: nothing to do, whatever the working tree holds.
@@ -334,20 +335,21 @@ fn update_branch(
             }
             // `reset --hard` would replace an ignored file the head tracks without a word;
             // `checkout -B` onto the head is the same move on a clean tree, and refuses it.
-            let reset = Checkout::new_branch(branch).from_point(head).forced(true);
+            let reset =
+                Checkout::new_branch(branch.clone()).from_point(Rev::new(head)?).forced(true);
             return tree_moves::in_the_way(git.checkout(&reset), "checkout");
         }
         // Asked before merging, so each refusal says which of the two it is.
         if !lags {
-            return Err(diverged(branch, index));
+            return Err(diverged(branch.as_str(), index));
         }
-        return match tree_moves::fast_forward_to(git, branch, &head)? {
+        return match tree_moves::fast_forward_to(git, branch.as_str(), &head)? {
             tree_moves::Forwarded::Done => Ok(()),
             tree_moves::Forwarded::Uncommitted => Err(usage(format!(
                 "{branch} is checked out and git will not fast-forward over its uncommitted \
                  changes; commit or stash them, then run `{again}` again to fast-forward it"
             ))),
-            tree_moves::Forwarded::Diverged => Err(diverged(branch, index)),
+            tree_moves::Forwarded::Diverged => Err(diverged(branch.as_str(), index)),
         };
     }
     // The head checked against the branch is the one written, by `update-ref` and only from
@@ -356,7 +358,7 @@ fn update_branch(
     let head = fetch_head_commit(git, remote, &pull_ref, pr, again)?;
     let old = git.ref_id(&full)?;
     if old.is_some() && !force {
-        guard_existing_branch(git, branch, &head, index)?;
+        guard_existing_branch(git, branch.as_str(), &head, index)?;
     }
     git.update_ref(&full, &head, old.as_deref())
 }
@@ -406,7 +408,7 @@ fn fetch_head_commit(
         };
         let in_base = name(head).is_some() && name(head) == name(pr.base.as_ref());
         if let Some(branch) = head.map(|h| h.r#ref.as_str()).filter(|b| in_base && !b.is_empty()) {
-            let refname = format!("refs/heads/{branch}");
+            let refname = Refspec::new(format!("refs/heads/{branch}"))?;
             // A fallback: a failure falls through to the explanation below, except a dry run's
             // withheld fetch, which is what the preview stops at.
             match git.fetch(&FetchSpec::new(remote).with_refspec(refname)) {
@@ -489,27 +491,29 @@ fn post(rt: &Runtime, git: &dyn GitCtx, args: &Args) -> Result<()> {
 /// `patch-1` very much is not: a fork's `main` taken for the local `main` would move it onto the
 /// fork's unmerged commits. A head in this repository named like the base or the default branch
 /// ([`super::record::protected_name`]) is `pr/<number>` too; only `-b` names one of those.
-pub(crate) fn local_branch(args: &Args, slug: &RepoSlug, pr: &PullRequest) -> String {
+pub(crate) fn local_branch(args: &Args, slug: &RepoSlug, pr: &PullRequest) -> Result<BranchName> {
     if let Some(name) = &args.branch {
-        return name.clone();
+        return BranchName::new(name);
     }
-    let index = pr.number.get();
-    match pr.head.as_ref() {
+    let own = match pr.head.as_ref() {
         Some(head)
             if common::head_in_repo(slug, pr)
                 && !head.r#ref.is_empty()
                 && !head.r#ref.contains('/')
                 && !super::record::protected_name(&head.r#ref, pr) =>
         {
-            head.r#ref.clone()
+            // The server may have a name that git here takes for something else, such as `-f`.
+            BranchName::new(&head.r#ref).ok()
         }
-        _ => format!("pr/{index}"),
-    }
+        _ => None,
+    };
+    own.map_or_else(|| BranchName::new(format!("pr/{}", pr.number)), Ok)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::support::testing::{branch, git_in};
     use forgejo_core::types::ids::IssueIndex;
     use forgejo_model::{PrBranchInfo, Repository};
 
@@ -556,7 +560,9 @@ mod tests {
 
     #[test]
     fn the_local_branch_is_the_head_branch_when_there_is_one() {
-        let at = |words: &[&str], p: &PullRequest| local_branch(&args(words), &base(), p);
+        let at = |words: &[&str], p: &PullRequest| {
+            local_branch(&args(words), &base(), p).unwrap().to_string()
+        };
         assert_eq!(at(&["fjo"], &pr("tabs", Some("them/proj"), 0)), "tabs");
         assert_eq!(at(&["fjo", "-b", "mine"], &pr("tabs", None, 0)), "mine");
     }
@@ -567,7 +573,9 @@ mod tests {
     /// or the default branch, even in this repository; only `-b` names one of those.
     #[test]
     fn a_forks_head_or_a_protected_name_is_never_the_local_branch() {
-        let at = |words: &[&str], p: &PullRequest| local_branch(&args(words), &base(), p);
+        let at = |words: &[&str], p: &PullRequest| {
+            local_branch(&args(words), &base(), p).unwrap().to_string()
+        };
         assert_eq!(at(&["fjo"], &pr("main", Some("alice/proj"), 0)), "pr/42");
         assert_eq!(at(&["fjo"], &pr("patch-1", Some("alice/proj"), 0)), "pr/42");
         assert_eq!(at(&["fjo"], &pr("tabs", None, 0)), "pr/42", "a deleted fork");
@@ -588,10 +596,16 @@ mod tests {
     /// not a branch name and would make `git checkout` fail with a confusing message.
     #[test]
     fn an_agit_pull_request_gets_a_pr_number_branch() {
-        assert_eq!(local_branch(&args(&["fjo"]), &base(), &pr("", None, 1)), "pr/42");
+        assert_eq!(
+            local_branch(&args(&["fjo"]), &base(), &pr("", None, 1)).unwrap().as_str(),
+            "pr/42"
+        );
         // A head "ref" with a slash in it is not a branch we should reuse either.
         let named_like_a_ref = pr("refs/pull/42/head", Some("them/proj"), 0);
-        assert_eq!(local_branch(&args(&["fjo"]), &base(), &named_like_a_ref), "pr/42");
+        assert_eq!(
+            local_branch(&args(&["fjo"]), &base(), &named_like_a_ref).unwrap().as_str(),
+            "pr/42"
+        );
     }
 
     /// Bug this prevents: configuring `git push` for a branch fetched from `refs/pull/<n>/head`,
@@ -833,7 +847,8 @@ mod tests {
             .with_advertised("refs/pull/42/head", "fresh")
             .with_rev("fresh^{commit}")
             .with_ancestor("refs/heads/feature", "fresh^{commit}");
-        update_branch(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN).unwrap();
+        update_branch(&git, "origin", &pr("feature", None, 0), &branch("feature"), false, AGAIN)
+            .unwrap();
         let lines = git.command_lines().join("\n");
         assert!(
             lines.contains("merge-base --is-ancestor refs/heads/feature fresh^{commit}"),
@@ -855,7 +870,8 @@ mod tests {
                 .with_rev("fresh^{commit}")
         };
         let new = fresh();
-        update_branch(&new, "origin", &pr("feature", None, 0), "feature", false, AGAIN).unwrap();
+        update_branch(&new, "origin", &pr("feature", None, 0), &branch("feature"), false, AGAIN)
+            .unwrap();
         let lines = new.command_lines().join("\n");
         assert!(
             lines.contains("update-ref refs/heads/feature fresh^{commit} \n")
@@ -866,7 +882,8 @@ mod tests {
         // -f over a diverged branch: still from where it was.
         let forced =
             fresh().with_local_branch("feature", "mine", None).with_rev("refs/heads/feature");
-        update_branch(&forced, "origin", &pr("feature", None, 0), "feature", true, AGAIN).unwrap();
+        update_branch(&forced, "origin", &pr("feature", None, 0), &branch("feature"), true, AGAIN)
+            .unwrap();
         let lines = forced.command_lines().join("\n");
         assert!(lines.contains("update-ref refs/heads/feature fresh^{commit} mine"), "{lines}");
     }
@@ -880,15 +897,15 @@ mod tests {
             forgejo_core::error::render::render(e, forgejo_core::error::render::Color::Never)
         };
         let git = forgejo_core::context::git::FakeGit::repo().with_in_the_way(&["local.toml"]);
-        let e = switch_to(&git, "feature", Some("0ld")).unwrap_err();
+        let e = switch_to(&git, &branch("feature"), Some("0ld")).unwrap_err();
         let said = render(&e);
         assert!(said.contains("local.toml"), "{said}");
         assert!(said.contains("git update-ref refs/heads/feature 0ld"), "{said}");
-        let e = switch_to(&git, "feature", None).unwrap_err();
+        let e = switch_to(&git, &branch("feature"), None).unwrap_err();
         assert!(render(&e).contains("git branch -D feature"), "{}", render(&e));
         assert!(render(&e).contains("switch was refused"), "{}", render(&e));
         let fine = forgejo_core::context::git::FakeGit::repo();
-        switch_to(&fine, "feature", Some("0ld")).unwrap();
+        switch_to(&fine, &branch("feature"), Some("0ld")).unwrap();
     }
 
     /// Bug this prevents: the branch's upstream rewritten for the pull request before a switch
@@ -899,12 +916,12 @@ mod tests {
         let git = forgejo_core::context::git::FakeGit::repo().with_in_the_way(&["local.toml"]);
         let slug = RepoSlug::new("them", "proj");
         let pr = pr("tabs", Some("them/proj"), 0);
-        let e = place(&testing_term(), &git, "origin", &slug, &pr, "tabs", Some("0ld"))
+        let e = place(&testing_term(), &git, "origin", &slug, &pr, &branch("tabs"), Some("0ld"))
             .expect_err("refused");
         assert!(e.to_string().contains("local.toml"), "{e}");
         assert!(git.config_snapshot().is_empty(), "{:?}", git.config_snapshot());
         let fine = forgejo_core::context::git::FakeGit::repo();
-        place(&testing_term(), &fine, "origin", &slug, &pr, "tabs", Some("0ld")).unwrap();
+        place(&testing_term(), &fine, "origin", &slug, &pr, &branch("tabs"), Some("0ld")).unwrap();
         assert_eq!(
             fine.config_snapshot().get("branch.tabs.merge").map(String::as_str),
             Some("refs/heads/tabs")
@@ -975,7 +992,8 @@ mod tests {
     #[test]
     fn rechecking_out_the_current_branch_fast_forwards_it() {
         let git = current_feature();
-        update_branch(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN).unwrap();
+        update_branch(&git, "origin", &pr("feature", None, 0), &branch("feature"), false, AGAIN)
+            .unwrap();
         let lines = git.command_lines().join("\n");
         assert!(lines.contains("merge --ff-only --no-overwrite-ignore fresh^{commit}"), "{lines}");
         assert!(!lines.contains(":feature"), "no refspec into the checked-out branch: {lines}");
@@ -984,8 +1002,15 @@ mod tests {
     #[test]
     fn a_diverged_current_branch_is_refused() {
         let git = diverged_feature();
-        let e = update_branch(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN)
-            .unwrap_err();
+        let e = update_branch(
+            &git,
+            "origin",
+            &pr("feature", None, 0),
+            &branch("feature"),
+            false,
+            AGAIN,
+        )
+        .unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("pass -f"), "{e}");
         assert!(
@@ -994,7 +1019,8 @@ mod tests {
         );
         // With -f, a clean checkout is moved onto the pull request's tip.
         let git = diverged_feature();
-        update_branch(&git, "origin", &pr("feature", None, 0), "feature", true, AGAIN).unwrap();
+        update_branch(&git, "origin", &pr("feature", None, 0), &branch("feature"), true, AGAIN)
+            .unwrap();
         let lines = git.command_lines().join("\n");
         assert!(
             lines.contains("checkout --no-overwrite-ignore -B feature fresh^{commit}"),
@@ -1008,13 +1034,21 @@ mod tests {
     #[test]
     fn a_dirty_current_branch_fast_forwards_unless_git_refuses_over_the_edits() {
         let git = current_feature().with_status(" M f.txt\n");
-        update_branch(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN).unwrap();
+        update_branch(&git, "origin", &pr("feature", None, 0), &branch("feature"), false, AGAIN)
+            .unwrap();
         let lines = git.command_lines().join("\n");
         assert!(lines.contains("merge --ff-only --no-overwrite-ignore fresh^{commit}"), "{lines}");
 
         let refused = current_feature().with_status(" M f.txt\n").with_diverged_branch();
-        let e = update_branch(&refused, "origin", &pr("feature", None, 0), "feature", false, AGAIN)
-            .unwrap_err();
+        let e = update_branch(
+            &refused,
+            "origin",
+            &pr("feature", None, 0),
+            &branch("feature"),
+            false,
+            AGAIN,
+        )
+        .unwrap_err();
         assert!(e.to_string().contains("uncommitted changes"), "{e}");
         assert!(!e.to_string().contains("has commits"), "{e}");
         assert!(e.to_string().contains(AGAIN), "the retry reaches the pull request: {e}");
@@ -1027,7 +1061,8 @@ mod tests {
         let git = current_feature()
             .with_ancestor("fresh^{commit}", "refs/heads/feature")
             .with_status(" M f.txt\n");
-        update_branch(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN).unwrap();
+        update_branch(&git, "origin", &pr("feature", None, 0), &branch("feature"), false, AGAIN)
+            .unwrap();
         assert!(!git.command_lines().join("\n").contains("merge --ff-only"));
     }
 
@@ -1039,8 +1074,15 @@ mod tests {
     fn an_ignored_file_the_head_tracks_blocks_a_reset_and_a_fast_forward() {
         for (git, force) in [(diverged_feature(), true), (current_feature(), false)] {
             let git = git.with_in_the_way(&["config/local.toml"]);
-            let e = update_branch(&git, "origin", &pr("feature", None, 0), "feature", force, AGAIN)
-                .unwrap_err();
+            let e = update_branch(
+                &git,
+                "origin",
+                &pr("feature", None, 0),
+                &branch("feature"),
+                force,
+                AGAIN,
+            )
+            .unwrap_err();
             assert_eq!(e.exit_code(), 2, "{e}");
             assert!(e.to_string().contains("config/local.toml"), "{e}");
             let lines = git.command_lines().join("\n");
@@ -1048,7 +1090,8 @@ mod tests {
         }
         // With nothing in the way, `-f` moves the branch onto the head.
         let git = diverged_feature();
-        update_branch(&git, "origin", &pr("feature", None, 0), "feature", true, AGAIN).unwrap();
+        update_branch(&git, "origin", &pr("feature", None, 0), &branch("feature"), true, AGAIN)
+            .unwrap();
         let lines = git.command_lines().join("\n");
         assert!(
             lines.contains("checkout --no-overwrite-ignore -B feature fresh^{commit}"),
@@ -1062,15 +1105,17 @@ mod tests {
     #[test]
     fn untracked_files_block_a_reset_but_not_a_fast_forward() {
         let git = current_feature().with_status("?? scratch.txt\n");
-        update_branch(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN).unwrap();
+        update_branch(&git, "origin", &pr("feature", None, 0), &branch("feature"), false, AGAIN)
+            .unwrap();
         assert!(
             git.command_lines()
                 .join("\n")
                 .contains("merge --ff-only --no-overwrite-ignore fresh^{commit}")
         );
         let git = diverged_feature().with_status("?? scratch.txt\n");
-        let e = update_branch(&git, "origin", &pr("feature", None, 0), "feature", true, AGAIN)
-            .unwrap_err();
+        let e =
+            update_branch(&git, "origin", &pr("feature", None, 0), &branch("feature"), true, AGAIN)
+                .unwrap_err();
         assert!(e.to_string().contains("untracked files"), "{e}");
         assert!(!git.command_lines().join("\n").contains("-B feature"), "nothing reset");
     }
@@ -1081,7 +1126,8 @@ mod tests {
     #[test]
     fn force_fast_forwards_a_branch_that_only_lags() {
         let git = current_feature().with_status("?? scratch.txt\n");
-        update_branch(&git, "origin", &pr("feature", None, 0), "feature", true, AGAIN).unwrap();
+        update_branch(&git, "origin", &pr("feature", None, 0), &branch("feature"), true, AGAIN)
+            .unwrap();
         let lines = git.command_lines().join("\n");
         assert!(lines.contains("merge --ff-only --no-overwrite-ignore fresh^{commit}"), "{lines}");
         assert!(!lines.contains("-B feature"), "{lines}");
@@ -1123,7 +1169,7 @@ mod tests {
             &git,
             "origin",
             &pr("feature", None, 0),
-            "feature",
+            &branch("feature"),
             false,
             AGAIN,
             "../review",
@@ -1150,9 +1196,16 @@ mod tests {
             .with_branch("main")
             .with_advertised("refs/pull/42/head", "fresh")
             .with_rev("fresh^{commit}");
-        let e =
-            into_worktree(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN, path)
-                .expect_err("taken");
+        let e = into_worktree(
+            &git,
+            "origin",
+            &pr("feature", None, 0),
+            &branch("feature"),
+            false,
+            AGAIN,
+            path,
+        )
+        .expect_err("taken");
         assert!(e.to_string().contains("already"), "{e}");
         assert!(
             !git.command_lines()
@@ -1178,7 +1231,7 @@ mod tests {
             &refused,
             "origin",
             &pr("feature", None, 0),
-            "feature",
+            &branch("feature"),
             false,
             AGAIN,
             "../new",
@@ -1202,7 +1255,7 @@ mod tests {
             &git,
             "origin",
             &pr("feature", None, 0),
-            "feature",
+            &branch("feature"),
             false,
             AGAIN,
             "../review",
@@ -1247,7 +1300,7 @@ mod tests {
                 &git,
                 "origin",
                 &pr("feature", None, 0),
-                "feature",
+                &branch("feature"),
                 force,
                 AGAIN,
                 "../review",
@@ -1263,6 +1316,41 @@ mod tests {
                 !lines.iter().any(|l| l.starts_with("checkout") || l.starts_with("merge")),
                 "this checkout is not moved: {lines:?}"
             );
+        }
+    }
+
+    /// Bug this prevents: a head branch that the server calls `-f` checked out as `git checkout -f`,
+    /// which threw the uncommitted work away and exited 0. With git itself, here and in a
+    /// worktree.
+    #[test]
+    fn a_head_branch_called_like_an_option_costs_no_work() {
+        use forgejo_core::context::git::GitCli;
+        let dir = tempfile::tempdir().unwrap();
+        let (up, here) = (dir.path().join("up"), dir.path().join("here"));
+        std::fs::create_dir(&up).unwrap();
+        git_in(&up, &["init", "-q", "-b", "main"]);
+        std::fs::write(up.join("a"), "1\n").unwrap();
+        git_in(&up, &["add", "."]);
+        git_in(&up, &["commit", "-qm", "one"]);
+        for name in ["refs/heads/-f", "refs/pull/42/head"] {
+            git_in(&up, &["update-ref", name, "HEAD"]);
+        }
+        git_in(dir.path(), &["clone", "-q", up.to_str().unwrap(), "here"]);
+        std::fs::write(here.join("a"), "mine\n").unwrap();
+        let git = GitCli::in_dir(&here);
+        for (words, name) in [(&["fjo"][..], "pr/42"), (&["fjo", "-b", "x"][..], "x")] {
+            let p = pr("-f", Some("them/proj"), 0);
+            let branch = local_branch(&args(words), &base(), &p).unwrap();
+            assert_eq!(branch.as_str(), name);
+            update_branch(&git, "origin", &p, &branch, false, AGAIN).unwrap();
+            place(&testing_term(), &git, "origin", &base(), &p, &branch, None).unwrap();
+            assert_eq!(git.current_branch().unwrap().as_deref(), Some(name));
+            assert_eq!(std::fs::read_to_string(here.join("a")).unwrap(), "mine\n");
+        }
+        for typed in ["-f", "@{-1}", "HEAD"] {
+            let e =
+                local_branch(&args(&["fjo", &format!("-b{typed}")]), &base(), &pr("x", None, 0));
+            assert_eq!(e.unwrap_err().exit_code(), 2, "{typed}");
         }
     }
 }

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
-use forgejo_core::context::git::{GitCtx, PushSpec};
+use forgejo_core::context::git::{BranchName, GitCtx, PushSpec, Refspec, Rev};
 use forgejo_core::error::render::Command;
 use forgejo_core::{Error, ErrorKind, Result};
 use forgejo_model::{CreatePullRequestOption, PullRequest};
@@ -167,7 +167,7 @@ struct Backport<'a> {
 struct Target {
     to: String,
     /// The branch the backport is made on.
-    branch: String,
+    branch: BranchName,
     /// The commit it starts from; `None` when `to` has the change.
     onto: Option<String>,
 }
@@ -200,8 +200,8 @@ impl Backport<'_> {
         let Opening { git, remote, found, .. } = self.to;
         let n = found.pr.number;
         let branch = match branch {
-            Some(branch) => branch.as_str().to_owned(),
-            None => format!("backport-{n}-{}", to.replace('/', "-")),
+            Some(branch) => branch.branch().clone(),
+            None => BranchName::new(format!("backport-{n}-{}", to.replace('/', "-")))?,
         };
         let onto = tip(git, remote, &format!("refs/heads/{to}"))?;
         if let Some(last) = self.picks.last()
@@ -209,21 +209,21 @@ impl Backport<'_> {
         {
             return Ok(Target { to: to.to_owned(), branch, onto: None });
         }
-        if let Some(unfinished) = Record::of(git, &branch)? {
+        if let Some(unfinished) = Record::of(git, branch.as_str())? {
             return Err(usage(format!(
                 "{branch} is an unfinished backport of {}#{}; `{}` finishes it, and `{}` drops it",
                 unfinished.slug,
                 unfinished.number,
-                finish_command(&branch),
+                finish_command(branch.as_str()),
                 unfinished.drop_command()
             )));
         }
-        if git.rev_exists(&format!("refs/heads/{branch}"))? {
+        if git.rev_exists(&branch.full())? {
             return Err(usage(format!(
                 "there is a branch {branch} already; name another with --branch"
             )));
         }
-        if git.ls_remote_ref(remote, &format!("refs/heads/{branch}"))?.is_some() {
+        if git.ls_remote_ref(remote, &branch.full())?.is_some() {
             return Err(usage(format!(
                 "{remote} has a branch {branch} already; name another with --branch"
             )));
@@ -236,7 +236,7 @@ impl Backport<'_> {
     async fn make(&self, target: &Target) -> Result<Option<PullRequest>> {
         let Some(onto) = &target.onto else { return Ok(None) };
         let git = self.to.git;
-        let name = target.branch.replace('/', "-");
+        let name = target.branch.as_str().replace('/', "-");
         let mut record = Record {
             branch: target.branch.clone(),
             host: self.host.clone(),
@@ -247,7 +247,7 @@ impl Backport<'_> {
             worktree: Some(common_dir(git)?.join("fjo").join("backport").join(name)),
             milestone: self.named_milestone.map(str::to_owned),
         };
-        git.create_branch(&record.branch, Some(onto), false)?;
+        git.create_branch(&record.branch, Some(&Rev::new(onto)?), false)?;
         match self.pick(&record) {
             Ok(Picked::All) => {}
             Ok(Picked::Nothing) => {
@@ -280,7 +280,7 @@ impl Backport<'_> {
         let git = self.to.git;
         record.write(git)?;
         let Some(worktree) = &record.worktree else { return Ok(Picked::Nothing) };
-        git.worktree_add(worktree, &record.branch, false)?;
+        git.worktree_add(worktree, &record.branch)?;
         cherry_pick((self.open)(worktree).as_ref(), self.picks)?;
         Ok(if record.has_commits(git)? { Picked::All } else { Picked::Nothing })
     }
@@ -331,10 +331,10 @@ impl Opening<'_> {
         let Record { branch, to, .. } = record;
         let (slug, pr) = (&self.found.slug, &self.found.pr);
         let n = pr.number;
-        let again = || [finish_command(branch).into()];
+        let again = || [finish_command(branch.as_str()).into()];
         let mut steps = Steps::default();
         steps.done(format!("branch {branch} has the backport to {to}"));
-        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        let refspec = Refspec::same_name(branch);
         self.git
             .push_or_fail(&PushSpec::new(self.remote).with_refspec(refspec).setting_upstream(true))
             .map_err(|e| steps.failed(format!("push it to {}", self.remote), e, again()))?;
@@ -342,7 +342,7 @@ impl Opening<'_> {
             title: Some(format!("{} (backport of #{n} to {to})", pr.title)),
             body: Some(format!("Backport of #{n} to {to}.\n\n{}", pr.body).trim_end().to_owned()),
             base: Some(to.clone()),
-            head: Some(branch.clone()),
+            head: Some(branch.as_str().to_owned()),
             labels: Some(pr.labels.iter().map(|l| l.id.get()).collect()),
             milestone: self.milestone,
             ..CreatePullRequestOption::default()
@@ -366,7 +366,8 @@ impl Opening<'_> {
         if !e.may_have_arrived() && !matches!(e.kind(), ErrorKind::Conflict { .. }) {
             return None;
         }
-        let from = head_branch::open_from(self.api, slug, slug, &record.branch).await.ok()?;
+        let from =
+            head_branch::open_from(self.api, slug, slug, record.branch.as_str()).await.ok()?;
         for name in from {
             let number = name.rsplit('#').next()?.parse().ok()?;
             let pr =
@@ -391,7 +392,7 @@ async fn resume(
     let record = Record::unfinished(git, args.branch.as_ref())?;
     let Record { branch, slug, number, .. } = &record;
     if record.host != rt.host().to_string() {
-        let there = finish_command(branch).with_host(&record.host);
+        let there = finish_command(branch.as_str()).with_host(&record.host);
         return Err(usage(format!("{branch} is a backport on {}; run `{there}`", record.host)));
     }
     if globals.repo.as_ref().is_some_and(|r| !r.slug.same_repo(slug)) {
@@ -465,7 +466,7 @@ fn left_open(record: &Record, e: Error) -> Error {
     let e = e.with_hint(format!("resolve them in {} and `git add` them first", dir.display()));
     let then = [
         steps::git(Some(dir), &["cherry-pick", "--continue"]),
-        finish_command(&record.branch).into(),
+        finish_command(record.branch.as_str()).into(),
     ];
     steps.failed("cherry-pick it", e, then)
 }

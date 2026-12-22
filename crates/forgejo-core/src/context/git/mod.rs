@@ -45,6 +45,7 @@
 pub mod agit;
 mod cli;
 mod fake;
+mod name;
 mod scrub;
 mod spec;
 mod trust;
@@ -73,7 +74,10 @@ impl GitVersion {
 }
 pub use cli::GitCli;
 pub use fake::{FakeGit, GitAction};
-pub use spec::{Checkout, CloneSpec, CommitMessage, FetchSpec, GitIo, GitOutput, PushSpec};
+pub use name::{BranchName, Rev, not_a_branch};
+pub use spec::{
+    Checkout, CloneSpec, CommitMessage, FetchSpec, GitIo, GitOutput, PushSpec, Refspec,
+};
 pub use trust::{InstanceRoot, OtherHost, TrustedRoots};
 
 /// One git remote. `fetch` and `push` URLs differ whenever `pushInsteadOf` or an explicit
@@ -225,7 +229,7 @@ pub trait GitCtx {
     /// `--quiet` as well as `--verify`, so a missing revision is an exit code and not a line
     /// of noise on the user's terminal.
     fn rev_exists(&self, rev: &str) -> Result<bool> {
-        self.succeeds(&["rev-parse", "--verify", "--quiet", rev])
+        self.succeeds(&["rev-parse", "--verify", "--quiet", Rev::new(rev)?.as_str()])
     }
 
     /// `git rev-parse --show-prefix`: where the working directory is in the work tree, as a
@@ -238,7 +242,8 @@ pub trait GitCtx {
 
     /// Whether `ancestor` is reachable from `descendant` — "can this fast-forward".
     fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
-        self.succeeds(&["merge-base", "--is-ancestor", ancestor, descendant])
+        let (ancestor, descendant) = (Rev::new(ancestor)?, Rev::new(descendant)?);
+        self.succeeds(&["merge-base", "--is-ancestor", ancestor.as_str(), descendant.as_str()])
     }
 
     /// `git status --porcelain`, trimmed. Empty means a clean work tree.
@@ -309,7 +314,9 @@ pub trait GitCtx {
     /// `git log` of every message in `<range>`, oldest first, each followed by a NUL.
     #[doc(hidden)]
     fn log_messages(&self, range: &str) -> Result<String> {
-        self.stdout_of(&["log", "--reverse", "--no-merges", "--pretty=format:%B%x00", range, "--"])
+        let range = Rev::new(range)?;
+        let format = "--pretty=format:%B%x00";
+        self.stdout_of(&["log", "--reverse", "--no-merges", format, range.as_str(), "--"])
     }
 
     // ----------------------------------------------------------------------------- remotes
@@ -425,14 +432,19 @@ pub trait GitCtx {
     }
 
     /// `git branch [-f] <name> [<start-point>]` — create a branch without switching to it.
-    fn create_branch(&self, name: &str, start_point: Option<&str>, force: bool) -> Result<()> {
+    fn create_branch(
+        &self,
+        name: &BranchName,
+        start_point: Option<&Rev>,
+        force: bool,
+    ) -> Result<()> {
         let mut args: Vec<&str> = vec!["branch"];
         if force {
             args.push("--force");
         }
-        args.push(name);
+        args.push(name.as_str());
         if let Some(start) = start_point {
-            args.push(start);
+            args.push(start.as_str());
         }
         self.run(&args).map(|_| ())
     }
@@ -441,13 +453,13 @@ pub trait GitCtx {
     ///
     /// git refuses `-d` for an unmerged branch, and that refusal is information rather than a
     /// failure — the caller decides whether losing the commits is acceptable.
-    fn delete_branch(&self, name: &str, force: bool) -> Result<bool> {
-        self.succeeds(&["branch", if force { "-D" } else { "-d" }, name])
+    fn delete_branch(&self, name: &BranchName, force: bool) -> Result<bool> {
+        self.succeeds(&["branch", if force { "-D" } else { "-d" }, name.as_str()])
     }
 
     /// `git merge --ff-only <target>`, reporting "it would not fast-forward" as `false`.
-    fn merge_ff_only(&self, target: &str) -> Result<bool> {
-        let args = ["merge", "--ff-only", "--no-overwrite-ignore", target];
+    fn merge_ff_only(&self, target: &Rev) -> Result<bool> {
+        let args = ["merge", "--ff-only", "--no-overwrite-ignore", target.as_str()];
         let out = self.try_run(&args)?;
         // Untracked or ignored files in the way, or that the move would remove, are not a
         // divergence: the caller says which.
@@ -510,14 +522,16 @@ pub trait GitCtx {
         Ok(dir.ok && Path::new(dir.stdout.trim_end()).join("sequencer").is_dir())
     }
 
-    /// `git worktree add [--detach] <path> <rev>`.
-    fn worktree_add(&self, path: &Path, rev: &str, detach: bool) -> Result<()> {
-        let mut argv: Vec<OsString> = vec!["worktree".into(), "add".into()];
-        if detach {
-            argv.push("--detach".into());
-        }
-        argv.push(path.as_os_str().to_owned());
-        argv.push(OsString::from(rev));
+    /// `git worktree add <path> <branch>`: on the branch itself.
+    fn worktree_add(&self, path: &Path, branch: &BranchName) -> Result<()> {
+        let argv = ["worktree".into(), "add".into(), path_argument(path), branch.as_str().into()];
+        self.checked(&argv, GitIo::Capture).map(|_| ())
+    }
+
+    /// `git worktree add --detach <path> <rev>`: at the commit, on no branch.
+    fn worktree_add_detached(&self, path: &Path, at: &Rev) -> Result<()> {
+        let detach = ["worktree".into(), "add".into(), "--detach".into()];
+        let argv = [&detach[..], &[path_argument(path), at.as_str().into()]].concat();
         self.checked(&argv, GitIo::Capture).map(|_| ())
     }
 

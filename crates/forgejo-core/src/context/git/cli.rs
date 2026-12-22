@@ -286,6 +286,7 @@ pub(super) fn parse_remote_v(out: &str) -> Vec<Remote> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::git::name::testing::{branch, rev};
     use crate::context::git::{Checkout, in_the_way};
 
     fn args_of(git: &GitCli) -> Vec<String> {
@@ -361,11 +362,11 @@ mod tests {
         git_ok(root, &["config", "diff.relative", "true"]);
         for dir in [root.to_path_buf(), root.join("sub")] {
             let git = GitCli::in_dir(&dir);
-            let e = git.checkout(&Checkout::Rev("other".into())).expect_err("in the way");
+            let e = git.checkout(&Checkout::Branch(branch("other"))).expect_err("in the way");
             assert_eq!(in_the_way(&e).unwrap(), ["dir", "local.toml"], "from {dir:?}");
-            let e = git.merge_ff_only("other").expect_err("in the way, not diverged");
+            let e = git.merge_ff_only(&rev("other")).expect_err("in the way, not diverged");
             assert_eq!(in_the_way(&e).unwrap(), ["dir", "local.toml"], "from {dir:?}");
-            let reset = Checkout::new_branch("main").from_point("other").forced(true);
+            let reset = Checkout::new_branch(branch("main")).from_point(rev("other")).forced(true);
             let e = git.checkout(&reset).expect_err("in the way");
             assert_eq!(in_the_way(&e).unwrap(), ["dir", "local.toml"], "from {dir:?}");
         }
@@ -376,7 +377,7 @@ mod tests {
         // Moved aside, the same commands go through.
         std::fs::remove_file(root.join("local.toml")).expect("move it aside");
         std::fs::remove_file(root.join("dir")).expect("move it aside");
-        assert!(git.merge_ff_only("other").unwrap(), "a fast-forward");
+        assert!(git.merge_ff_only(&rev("other")).unwrap(), "a fast-forward");
     }
 
     /// Bug this prevents: a fast-forward git refused because it would remove untracked files
@@ -396,7 +397,7 @@ mod tests {
         git_ok(root, &["checkout", "-q", "main"]);
         git_ok(root, &["rm", "-q", "--cached", "f"]);
         let git = GitCli::in_dir(root);
-        let e = git.merge_ff_only("other").expect_err("f would be removed");
+        let e = git.merge_ff_only(&rev("other")).expect_err("f would be removed");
         assert_eq!(super::super::removed_in_the_way(&e).unwrap(), ["f"]);
         assert_eq!(std::fs::read_to_string(root.join("f")).unwrap(), "mine\n");
     }
@@ -472,7 +473,8 @@ mod tests {
         git_ok(root, &["config", "branch.main.remote", "origin"]);
         git_ok(root, &["config", "branch.main.merge", "refs/heads/main"]);
         let git = GitCli::in_dir(root);
-        let reset = Checkout::new_branch("main").from_point("upstream/main").forced(true);
+        let reset =
+            Checkout::new_branch(branch("main")).from_point(rev("upstream/main")).forced(true);
         git.checkout(&reset.clone().no_track()).expect("the reset");
         assert_eq!(git.config_get("branch.main.remote").unwrap().as_deref(), Some("origin"));
         assert_eq!(
@@ -545,8 +547,8 @@ mod tests {
         git_ok(root, &["commit", "-q", "-m", "a"]);
         std::fs::write(root.join("docs/x"), "my edit\n").unwrap();
         let git = GitCli::in_dir(root);
-        assert!(git.checkout(&Checkout::Rev("docs".into())).is_err(), "no branch docs");
-        assert!(git.checkout(&Checkout::Detach("docs".into())).is_err());
+        assert!(git.checkout(&Checkout::Branch(branch("docs"))).is_err(), "no branch docs");
+        assert!(git.checkout(&Checkout::Detach(rev("docs"))).is_err());
         assert_eq!(std::fs::read_to_string(root.join("docs/x")).unwrap(), "my edit\n");
     }
 

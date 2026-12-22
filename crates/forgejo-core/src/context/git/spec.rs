@@ -9,6 +9,9 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use super::name::{BranchName, Rev, refused};
+use crate::error::Result;
+
 /// Where a git invocation's output goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitIo {
@@ -145,11 +148,54 @@ fn dir_from_url(url: &str) -> String {
 
 // ------------------------------------------------------------------------------------- fetch
 
+/// What a fetch or a push is asked for: `refs/heads/main`, or `SOURCE:DESTINATION`.
+///
+/// Made from the name of a branch, from a text the program holds, or by [`Refspec::new`], which
+/// refuses what git would take for an option.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refspec(String);
+
+impl Refspec {
+    pub fn new(refspec: impl Into<String>) -> Result<Self> {
+        let refspec = refspec.into();
+        match refspec.starts_with('-') || refspec.is_empty() {
+            true => Err(refused("refspec", &refspec, "it is empty or starts with '-'")),
+            false => Ok(Self(refspec)),
+        }
+    }
+
+    /// From what starts with something else than a `-` as it is built.
+    pub(super) fn of(refspec: String) -> Self {
+        debug_assert!(!refspec.starts_with('-'), "{refspec}");
+        Self(refspec)
+    }
+
+    /// `branch` here to the branch of the same name on the other side.
+    pub fn same_name(branch: &BranchName) -> Self {
+        Self::of(format!("{0}:{0}", branch.full()))
+    }
+
+    /// `refs/pull/N/head`, the head commit of a pull request.
+    pub fn pull_head(number: i64) -> Self {
+        Self::of(format!("refs/pull/{number}/head"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&'static str> for Refspec {
+    fn from(refspec: &'static str) -> Self {
+        Self::of(refspec.to_owned())
+    }
+}
+
 /// `git fetch`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FetchSpec {
     pub remote: String,
-    pub refspecs: Vec<String>,
+    pub refspecs: Vec<Refspec>,
     /// `--force`. Needed whenever a refspec writes a local ref that would not fast-forward.
     pub force: bool,
     pub prune: bool,
@@ -163,14 +209,8 @@ impl FetchSpec {
     }
 
     #[must_use]
-    pub fn with_refspec(mut self, refspec: impl Into<String>) -> Self {
+    pub fn with_refspec(mut self, refspec: impl Into<Refspec>) -> Self {
         self.refspecs.push(refspec.into());
-        self
-    }
-
-    #[must_use]
-    pub fn with_refspecs(mut self, refspecs: impl IntoIterator<Item = String>) -> Self {
-        self.refspecs.extend(refspecs);
         self
     }
 
@@ -203,7 +243,7 @@ impl FetchSpec {
             argv.push("--prune".into());
         }
         argv.push(OsString::from(&self.remote));
-        argv.extend(self.refspecs.iter().map(OsString::from));
+        argv.extend(self.refspecs.iter().map(|r| OsString::from(r.as_str())));
         argv
     }
 }
@@ -219,7 +259,7 @@ impl FetchSpec {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PushSpec {
     pub remote: String,
-    pub refspecs: Vec<String>,
+    pub refspecs: Vec<Refspec>,
     pub force: bool,
     /// `-u`: record the upstream, so the next bare `git push` in this clone knows where to go.
     pub set_upstream: bool,
@@ -235,7 +275,7 @@ impl PushSpec {
     }
 
     #[must_use]
-    pub fn with_refspec(mut self, refspec: impl Into<String>) -> Self {
+    pub fn with_refspec(mut self, refspec: impl Into<Refspec>) -> Self {
         self.refspecs.push(refspec.into());
         self
     }
@@ -278,7 +318,7 @@ impl PushSpec {
             argv.push("-u".into());
         }
         argv.push(OsString::from(&self.remote));
-        argv.extend(self.refspecs.iter().map(OsString::from));
+        argv.extend(self.refspecs.iter().map(|r| OsString::from(r.as_str())));
         for option in &self.options {
             argv.push("-o".into());
             argv.push(OsString::from(option));
@@ -292,27 +332,27 @@ impl PushSpec {
 /// `git checkout`, in the three shapes the porcelain needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Checkout {
-    /// Switch to an existing branch, or to any revision.
-    Rev(String),
+    /// Switch to an existing branch. By its short name: `refs/heads/NAME` would detach HEAD.
+    Branch(BranchName),
     /// Detach HEAD onto a revision. For reading and testing: it leaves no branch behind.
-    Detach(String),
+    Detach(Rev),
     /// Create a branch and switch to it. `force` is `-B` rather than `-b`, which resets a
     /// branch that already exists; `track: false` is `--no-track`, which leaves the branch's
     /// upstream as it is configured, where a remote-tracking start point would rewrite it.
-    NewBranch { branch: String, start_point: Option<String>, force: bool, track: bool },
+    NewBranch { branch: BranchName, start_point: Option<Rev>, force: bool, track: bool },
 }
 
 impl Checkout {
     /// `git checkout -b <branch> [<start>]`.
-    pub fn new_branch(branch: impl Into<String>) -> Self {
-        Self::NewBranch { branch: branch.into(), start_point: None, force: false, track: true }
+    pub fn new_branch(branch: BranchName) -> Self {
+        Self::NewBranch { branch, start_point: None, force: false, track: true }
     }
 
     #[must_use]
-    pub fn from_point(self, start_point: impl Into<String>) -> Self {
+    pub fn from_point(self, start_point: Rev) -> Self {
         match self {
             Self::NewBranch { branch, force, track, .. } => {
-                Self::NewBranch { branch, start_point: Some(start_point.into()), force, track }
+                Self::NewBranch { branch, start_point: Some(start_point), force, track }
             }
             other => other,
         }
@@ -348,19 +388,19 @@ impl Checkout {
     pub fn argv(&self) -> Vec<OsString> {
         let mut argv: Vec<OsString> = vec!["checkout".into(), "--no-overwrite-ignore".into()];
         match self {
-            Self::Rev(rev) => argv.push(OsString::from(rev)),
+            Self::Branch(branch) => argv.push(OsString::from(branch.as_str())),
             Self::Detach(rev) => {
                 argv.push("--detach".into());
-                argv.push(OsString::from(rev));
+                argv.push(OsString::from(rev.as_str()));
             }
             Self::NewBranch { branch, start_point, force, track } => {
                 if !track {
                     argv.push("--no-track".into());
                 }
                 argv.push(if *force { "-B".into() } else { OsString::from("-b") });
-                argv.push(OsString::from(branch));
+                argv.push(OsString::from(branch.as_str()));
                 if let Some(start) = start_point {
-                    argv.push(OsString::from(start));
+                    argv.push(OsString::from(start.as_str()));
                 }
             }
         }
@@ -372,6 +412,7 @@ impl Checkout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::git::name::testing::{branch, rev};
 
     #[test]
     fn a_clone_directory_is_guessed_the_way_git_guesses() {
@@ -443,20 +484,23 @@ mod tests {
             c.argv().iter().map(|a| a.to_string_lossy().into_owned()).collect()
         };
         assert_eq!(
-            render(Checkout::Rev("main".into())),
+            render(Checkout::Branch(branch("main"))),
             ["checkout", "--no-overwrite-ignore", "main", "--"]
         );
         assert_eq!(
-            render(Checkout::Detach("FETCH_HEAD".into())),
+            render(Checkout::Detach(rev("FETCH_HEAD"))),
             ["checkout", "--no-overwrite-ignore", "--detach", "FETCH_HEAD", "--"]
         );
         assert_eq!(
-            render(Checkout::new_branch("pr/7").from_point("FETCH_HEAD")),
+            render(Checkout::new_branch(branch("pr/7")).from_point(rev("FETCH_HEAD"))),
             ["checkout", "--no-overwrite-ignore", "-b", "pr/7", "FETCH_HEAD", "--"]
         );
         assert_eq!(
             render(
-                Checkout::new_branch("main").from_point("upstream/main").forced(true).no_track()
+                Checkout::new_branch(branch("main"))
+                    .from_point(rev("upstream/main"))
+                    .forced(true)
+                    .no_track()
             ),
             [
                 "checkout",
@@ -470,7 +514,7 @@ mod tests {
         );
         // `-B` and not `-b --force`: the latter is not a thing, and would fail at runtime.
         assert_eq!(
-            render(Checkout::new_branch("pr/7").forced(true)),
+            render(Checkout::new_branch(branch("pr/7")).forced(true)),
             ["checkout", "--no-overwrite-ignore", "-B", "pr/7", "--"]
         );
     }

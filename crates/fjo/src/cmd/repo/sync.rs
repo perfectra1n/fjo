@@ -17,7 +17,7 @@
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
-use forgejo_core::context::git::{Checkout, FetchSpec, GitCtx};
+use forgejo_core::context::git::{BranchName, Checkout, FetchSpec, GitCtx, Refspec, Rev};
 use forgejo_core::types::RepoSlug;
 use forgejo_core::{Error, Result};
 use forgejo_model::SyncForkInfo;
@@ -165,10 +165,10 @@ async fn local_sync(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) 
     };
     let remote = super::remote_for(rt, &base)?.ok_or_else(|| no_remote(&base))?;
 
-    let branch = match &args.branch {
+    let branch = BranchName::new(match &args.branch {
         Some(b) => b.clone(),
         None => support::resolve::current_branch(rt.git(), "-b BRANCH")?,
-    };
+    })?;
 
     let current = rt.git().current_branch()?;
     if current.as_deref() == Some(branch.as_str()) {
@@ -181,9 +181,7 @@ async fn local_sync(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) 
     // refused by git unless forced, which is the behaviour we want and is why `--force` is threaded
     // through rather than always passed.
     git.fetch(
-        &FetchSpec::new(&remote)
-            .with_refspec(format!("refs/heads/{branch}:refs/heads/{branch}"))
-            .forced(args.force),
+        &FetchSpec::new(&remote).with_refspec(Refspec::same_name(&branch)).forced(args.force),
     )?;
     support::note(rt.term(), &format!("Updated local {branch} from {remote}/{branch}"));
     Ok(())
@@ -194,7 +192,7 @@ fn fast_forward(
     rt: &Runtime,
     git: &dyn GitCtx,
     remote: &str,
-    branch: &str,
+    branch: &BranchName,
     force: bool,
 ) -> Result<()> {
     let done = move_branch(git, remote, branch, force)?;
@@ -207,15 +205,15 @@ fn fast_forward(
 /// moves leave ignored files to git (`--no-overwrite-ignore`), which refuses, naming them, rather
 /// than replacing one the target tracks; `reset --hard` would replace it without a word, so `-f`
 /// moves the branch with `checkout -B`, the same move on the clean tree it requires.
-fn move_branch(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Result<String> {
+fn move_branch(git: &dyn GitCtx, remote: &str, branch: &BranchName, force: bool) -> Result<String> {
     let target = format!("{remote}/{branch}");
-    let tip = tree_moves::fetch_remote_tip(git, remote, branch, false)?
+    let tip = tree_moves::fetch_remote_tip(git, remote, branch.as_str(), false)?
         .ok_or_else(|| usage(format!("{remote} has no branch {branch} to sync from")))?;
     // git calls a merge of what is already there a success too.
-    if git.is_ancestor(&tip, &format!("refs/heads/{branch}"))? {
+    if git.is_ancestor(&tip, &branch.full())? {
         return Ok(format!("{branch} already has everything in {target}"));
     }
-    match tree_moves::fast_forward_to(git, branch, &tip)? {
+    match tree_moves::fast_forward_to(git, branch.as_str(), &tip)? {
         Forwarded::Done => return Ok(format!("Fast-forwarded {branch} to {target}")),
         Forwarded::Uncommitted => {
             return Err(usage(format!(
@@ -245,7 +243,8 @@ fn move_branch(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Res
     }
     // `--no-track`: a fork clone's branch tracks the fork; `-B` from `upstream/main` would make
     // it track the parent, and the next `git push` go there.
-    let reset = Checkout::new_branch(branch).from_point(&tip).forced(true).no_track();
+    let reset =
+        Checkout::new_branch(branch.clone()).from_point(Rev::new(&*tip)?).forced(true).no_track();
     tree_moves::in_the_way(git.checkout(&reset), "checkout")?;
     Ok(format!("Reset {branch} to {target}"))
 }
@@ -262,6 +261,7 @@ fn no_remote(base: &RepoSlug) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::support::testing::branch;
 
     /// Bug this prevents: `git remote add upstream <url>`, which a shell reads as a redirect.
     #[test]
@@ -335,7 +335,7 @@ mod tests {
             .with_advertised("refs/heads/main", "tip")
             .with_rev("tip^{commit}")
             .with_ancestor("tip", "refs/heads/main");
-        let said = move_branch(&git, "upstream", "main", true).unwrap();
+        let said = move_branch(&git, "upstream", &branch("main"), true).unwrap();
         assert_eq!(said, "main already has everything in upstream/main");
         assert!(!git.command_lines().iter().any(|l| l.starts_with("merge ")));
     }
@@ -353,7 +353,7 @@ mod tests {
                 .with_advertised("refs/heads/main", "tip")
                 .with_rev("tip^{commit}")
                 .with_in_the_way(&["local.toml"]);
-            let e = move_branch(&git, "upstream", "main", force).expect_err("in the way");
+            let e = move_branch(&git, "upstream", &branch("main"), force).expect_err("in the way");
             assert_eq!(e.exit_code(), 2);
             assert!(e.to_string().contains("local.toml"), "{e}");
             assert!(!e.to_string().contains("cannot be fast-forwarded"), "{e}");
@@ -364,7 +364,7 @@ mod tests {
             .with_rev("tip^{commit}")
             .with_diverged_branch();
         assert_eq!(
-            move_branch(&git, "upstream", "main", true).unwrap(),
+            move_branch(&git, "upstream", &branch("main"), true).unwrap(),
             "Reset main to upstream/main"
         );
         let lines = git.command_lines().join("\n");
@@ -385,7 +385,7 @@ mod tests {
             .with_advertised("refs/heads/main", &tip)
             .with_rev(&format!("{tip}^{{commit}}"));
         assert_eq!(
-            move_branch(&git, "upstream", "main", false).unwrap(),
+            move_branch(&git, "upstream", &branch("main"), false).unwrap(),
             "Fast-forwarded main to upstream/main"
         );
         let lines = git.command_lines().join("\n");
@@ -398,13 +398,14 @@ mod tests {
             .with_advertised("refs/heads/main", &tip)
             .with_rev(&format!("{tip}^{{commit}}"))
             .with_diverged_branch();
-        move_branch(&git, "upstream", "main", true).unwrap();
+        move_branch(&git, "upstream", &branch("main"), true).unwrap();
         let lines = git.command_lines().join("\n");
         assert!(lines.contains(&format!("--no-track -B main {tip}")), "{lines}");
 
         // A remote without the branch is said so, not taken for a divergence.
-        let e = move_branch(&FakeGit::repo().with_branch("main"), "upstream", "main", true)
-            .unwrap_err();
+        let e =
+            move_branch(&FakeGit::repo().with_branch("main"), "upstream", &branch("main"), true)
+                .unwrap_err();
         assert!(e.to_string().contains("no branch main"), "{e}");
     }
 
@@ -427,7 +428,7 @@ mod tests {
         // Edits git can carry over: fast-forwarded, the edit kept (no reset, no stash).
         let git = behind();
         assert_eq!(
-            move_branch(&git, "upstream", "main", false).unwrap(),
+            move_branch(&git, "upstream", &branch("main"), false).unwrap(),
             "Fast-forwarded main to upstream/main"
         );
         let lines = git.command_lines().join("\n");
@@ -436,7 +437,7 @@ mod tests {
 
         // Edits git refuses to overwrite: named as such, not as a divergence.
         let git = behind().with_diverged_branch();
-        let e = move_branch(&git, "upstream", "main", false).unwrap_err();
+        let e = move_branch(&git, "upstream", &branch("main"), false).unwrap_err();
         assert_eq!(e.exit_code(), 2);
         let said = e.to_string();
         assert!(said.contains("uncommitted") && !said.contains("has commits"), "{said}");
@@ -448,7 +449,7 @@ mod tests {
             .with_rev("tip^{commit}")
             .with_status(" M src/lib.rs\n")
             .with_diverged_branch();
-        let e = move_branch(&diverged, "upstream", "main", false).unwrap_err();
+        let e = move_branch(&diverged, "upstream", &branch("main"), false).unwrap_err();
         assert!(e.to_string().contains("has commits"), "{e}");
     }
 
@@ -470,7 +471,8 @@ mod tests {
         std::fs::write(up.join("a"), "2\n").unwrap();
         git_in(&up, &["commit", "-qam", "two"]);
         let git = GitCli::in_dir(&here);
-        let sync = |force| move_branch(&git, "origin", "main", force).map_err(|e| e.to_string());
+        let sync =
+            |force| move_branch(&git, "origin", &branch("main"), force).map_err(|e| e.to_string());
         let read = |file: &str| std::fs::read_to_string(here.join(file)).unwrap();
 
         // An edit in the way stops it, and is still there.

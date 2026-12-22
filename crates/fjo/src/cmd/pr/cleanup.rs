@@ -6,7 +6,7 @@
 //! it. A squash or a rebase leaves the branch "unmerged" as far as git can tell, which is why the
 //! head commit is what counts, and why the deletion is forced once it does.
 
-use forgejo_core::context::git::{Checkout, FetchSpec, GitCtx};
+use forgejo_core::context::git::{BranchName, Checkout, FetchSpec, GitCtx, Refspec};
 use forgejo_core::{Error, ErrorKind, Result};
 use forgejo_model::PullRequest;
 
@@ -39,8 +39,9 @@ pub enum Pruned {
 /// The local branch of `found`, if there is one. Never the base or the default branch, whatever
 /// name or commit they share with the head.
 pub fn find_local(git: &dyn GitCtx, found: &Found, by: Match) -> Option<String> {
-    let (pr, here) =
-        (&found.pr, |name: &str| git.rev_exists(&format!("refs/heads/{name}")).unwrap_or(false));
+    let (pr, here) = (&found.pr, |name: &str| {
+        BranchName::new(name).is_ok_and(|b| git.rev_exists(&b.full()).unwrap_or(false))
+    });
     let recorded = record::recorded_checkouts(git).into_iter().find(|(name, repo, n)| {
         record::record_names((name, repo, *n), &found.slug, pr) && here(name)
     });
@@ -110,7 +111,13 @@ pub fn prune(git: &dyn GitCtx, found: &Found, remote: Option<&str>, by: Match) -
         if base.is_empty() {
             return kept(format!("you are on it; switch away, and `{delete}` deletes it"));
         }
-        if let Err(e) = git.checkout(&Checkout::Rev(base.clone())) {
+        let Ok(onto) = BranchName::new(&base) else {
+            return kept(format!(
+                "you are on it, and git cannot switch to a branch called {base:?}; once you are \
+                 elsewhere, `{delete}` deletes it"
+            ));
+        };
+        if let Err(e) = git.checkout(&Checkout::Branch(onto)) {
             if forgejo_core::dry_run::withheld(&e) {
                 return Err(e);
             }
@@ -131,14 +138,17 @@ pub fn prune(git: &dyn GitCtx, found: &Found, remote: Option<&str>, by: Match) -
     } else {
         None
     };
-    let argv = ["branch", "-D", branch.as_str()];
+    let Ok(name) = BranchName::new(&branch) else {
+        return kept("git here cannot be given its name".to_owned());
+    };
+    let argv = ["branch", "-D", name.as_str()];
     match git.run(&argv) {
         Ok(_) => Ok(Pruned::Deleted { branch, switched_to }),
         Err(e) if forgejo_core::dry_run::withheld(&e) => Err(e),
         Err(e) => {
             // Back to where it was, so that nothing has changed.
             if switched_to.is_some() {
-                let _ = git.checkout(&Checkout::Rev(branch.clone()));
+                let _ = git.checkout(&Checkout::Branch(name));
             }
             kept(format!("git did not delete it ({})", git_said(&e)))
         }
@@ -171,7 +181,7 @@ fn head_commit_available(git: &dyn GitCtx, pr: &PullRequest, remote: Option<&str
         return Ok(true);
     }
     let Some(remote) = remote else { return Ok(false) };
-    let own_ref = format!("refs/pull/{}/head", pr.number);
+    let own_ref = Refspec::pull_head(pr.number.get());
     match git.fetch(&FetchSpec::new(remote).with_refspec(own_ref).quiet()) {
         Ok(()) => Ok(present()),
         Err(e) if forgejo_core::dry_run::withheld(&e) => Err(e),
@@ -387,5 +397,17 @@ mod tests {
         assert!(matches!(pruned, Pruned::Kept { .. }), "{pruned:?}");
         assert_eq!(std::fs::read_to_string(root.join("docs/x")).unwrap(), "mine\n");
         assert_eq!(run(&["branch", "--show-current"]), "topic");
+    }
+
+    /// Bug this prevents: `git checkout -f`, for a base branch that is called so, when the branch
+    /// to delete is the one checked out.
+    #[test]
+    fn a_base_branch_called_like_an_option_is_not_switched_to() {
+        let mut found = found("them/proj");
+        found.pr.base.as_mut().unwrap().r#ref = "-f".to_owned();
+        let git = merged().with_branch("topic");
+        let done = prune(&git, &found, Some("origin"), Match::Name).unwrap();
+        assert!(matches!(&done, Pruned::Kept { why, .. } if why.contains("-f")), "{done:?}");
+        untouched(&git);
     }
 }

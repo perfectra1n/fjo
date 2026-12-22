@@ -1,6 +1,7 @@
 //! Unit tests for the git write surface. Everything here runs against [`FakeGit`]: no
 //! repositories, no process spawns, no network.
 
+use super::name::testing::{branch, rev};
 use super::*;
 
 fn lines(git: &FakeGit) -> Vec<String> {
@@ -211,9 +212,10 @@ fn an_agit_push_without_a_topic_cannot_be_constructed() {
 #[test]
 fn checkout_covers_switching_detaching_and_creating() {
     let git = FakeGit::repo();
-    git.checkout(&Checkout::Rev("main".into())).expect("switch");
-    git.checkout(&Checkout::Detach("FETCH_HEAD".into())).expect("detach");
-    git.checkout(&Checkout::new_branch("pr/7").from_point("FETCH_HEAD")).expect("create");
+    git.checkout(&Checkout::Branch(branch("main"))).expect("switch");
+    git.checkout(&Checkout::Detach(rev("FETCH_HEAD"))).expect("detach");
+    git.checkout(&Checkout::new_branch(branch("pr/7")).from_point(rev("FETCH_HEAD")))
+        .expect("create");
     assert_eq!(
         lines(&git),
         [
@@ -231,15 +233,15 @@ fn checkout_covers_switching_detaching_and_creating() {
 fn try_checkout_reports_a_refusal_as_false() {
     let git = FakeGit::repo()
         .with_response(GitOutput::failure(1, "error: Your local changes would be overwritten"));
-    assert!(!git.try_checkout(&Checkout::Rev("main".into())).expect("git ran"));
+    assert!(!git.try_checkout(&Checkout::Branch(branch("main"))).expect("git ran"));
 }
 
 #[test]
 fn branches_are_created_and_deleted() {
     let git = FakeGit::repo();
-    git.create_branch("topic", Some("origin/main"), false).expect("create");
-    git.create_branch("topic", None, true).expect("recreate");
-    assert!(git.delete_branch("topic", true).expect("git ran"));
+    git.create_branch(&branch("topic"), Some(&rev("origin/main")), false).expect("create");
+    git.create_branch(&branch("topic"), None, true).expect("recreate");
+    assert!(git.delete_branch(&branch("topic"), true).expect("git ran"));
     assert_eq!(
         lines(&git),
         ["branch topic origin/main", "branch --force topic", "branch -D topic",]
@@ -252,7 +254,7 @@ fn branches_are_created_and_deleted() {
 fn deleting_an_unmerged_branch_is_a_false_not_an_error() {
     let git = FakeGit::repo()
         .with_response(GitOutput::failure(1, "error: the branch 'topic' is not fully merged"));
-    assert!(!git.delete_branch("topic", false).expect("git ran"));
+    assert!(!git.delete_branch(&branch("topic"), false).expect("git ran"));
 }
 
 // ------------------------------------------------------------------------------------ config
@@ -343,8 +345,8 @@ fn a_dirty_work_tree_is_visible_before_a_hard_reset() {
 
 #[test]
 fn merge_ff_only_reports_a_divergence_as_false() {
-    assert!(FakeGit::repo().merge_ff_only("origin/main").unwrap());
-    assert!(!FakeGit::repo().with_diverged_branch().merge_ff_only("origin/main").unwrap());
+    assert!(FakeGit::repo().merge_ff_only(&rev("origin/main")).unwrap());
+    assert!(!FakeGit::repo().with_diverged_branch().merge_ff_only(&rev("origin/main")).unwrap());
 }
 
 /// Bug this prevents: `--fill` reading commits newest-first, so a two-commit branch's
@@ -397,7 +399,7 @@ fn an_empty_range_has_no_commits() {
 #[test]
 fn a_worktree_is_added_detached_so_the_branch_stays_put() {
     let git = FakeGit::repo();
-    git.worktree_add(Path::new("../review-42"), "pr/42", true).expect("worktree");
+    git.worktree_add_detached(Path::new("../review-42"), &rev("pr/42")).expect("worktree");
     assert_eq!(lines(&git), ["worktree add --detach ../review-42 pr/42"]);
 }
 
@@ -416,7 +418,7 @@ fn submodules_are_initialised_as_well_as_updated() {
 #[test]
 fn a_silent_failure_still_names_the_command_and_the_exit_code() {
     let git = FakeGit::repo().with_response(GitOutput::failure(129, String::new()));
-    let err = git.checkout(&Checkout::Rev("main".into())).unwrap_err();
+    let err = git.checkout(&Checkout::Branch(branch("main"))).unwrap_err();
     let (command, stderr, status) = git_failed(&err);
     assert_eq!(command, "git checkout --no-overwrite-ignore main --");
     assert!(stderr.is_empty(), "{stderr}");
@@ -429,7 +431,7 @@ fn a_silent_failure_still_names_the_command_and_the_exit_code() {
 fn the_trait_is_object_safe() {
     let git = FakeGit::repo();
     let dynamic: &dyn GitCtx = &git;
-    dynamic.checkout(&Checkout::Rev("main".into())).expect("checkout through a trait object");
+    dynamic.checkout(&Checkout::Branch(branch("main"))).expect("checkout through a trait object");
     assert_eq!(lines(&git), ["checkout --no-overwrite-ignore main --"]);
 }
 
@@ -539,8 +541,61 @@ fn files_in_the_way_reads_gits_refusal() {
     assert!(files_git_would_remove(said).is_none());
 
     let git = FakeGit::repo().with_in_the_way(&["local.toml"]);
-    let e = git.merge_ff_only("origin/main").expect_err("not a divergence");
+    let e = git.merge_ff_only(&rev("origin/main")).expect_err("not a divergence");
     assert_eq!(in_the_way(&e).unwrap(), ["local.toml"]);
-    let e = git.checkout(&Checkout::Rev("main".into())).expect_err("refused");
+    let e = git.checkout(&Checkout::Branch(branch("main"))).expect_err("refused");
     assert_eq!(in_the_way(&e).unwrap(), ["local.toml"]);
+}
+
+/// Bug this prevents: a branch that a server calls `-f` checked out as `git checkout -f`, which
+/// throws the uncommitted work away and exits 0, or `-` and `@{-1}` as the branch before.
+#[test]
+fn a_name_that_git_reads_as_something_else_is_no_branch_revision_or_refspec() {
+    for name in ["", "-", "-f", "--force", "@", "@{-1}", "HEAD", "a..b", "a b", "x.lock", "/x"] {
+        assert_eq!(BranchName::new(name).expect_err(name).exit_code(), 2, "{name:?}");
+    }
+    for name in ["", "-", "-f", "--output=x", "^main", "@{-1}", "a\nb"] {
+        assert_eq!(Rev::new(name).expect_err(name).exit_code(), 2, "{name:?}");
+    }
+    for name in ["", "-f", "--upload-pack=x"] {
+        assert_eq!(Refspec::new(name).expect_err(name).exit_code(), 2, "{name:?}");
+    }
+    let git = FakeGit::repo();
+    for bad in ["-f", "--output=x"] {
+        assert!(git.rev_exists(bad).is_err());
+        assert!(git.is_ancestor(bad, "main").is_err() && git.is_ancestor("main", bad).is_err());
+        assert!(git.commit_messages(bad).is_err());
+    }
+    assert!(git.actions().is_empty(), "{:?}", git.command_lines());
+}
+
+/// Every command line built from a name a server may choose has it after its own options and in one
+/// word, under a name that is no option.
+#[test]
+fn every_command_line_holds_only_the_options_of_its_own() {
+    let git = FakeGit::repo();
+    let (name, at) = (branch("fix/-f"), rev("main"));
+    let own = ["--no-overwrite-ignore", "--detach", "--no-track", "--ff-only", "--force", "--"];
+    let own = [&own[..], &["-b", "-B", "-D", "-d", "-u", "-o"]].concat();
+    git.checkout(&Checkout::Branch(name.clone())).unwrap();
+    git.checkout(&Checkout::Detach(name.rev())).unwrap();
+    let new = Checkout::new_branch(name.clone()).from_point(at.clone());
+    git.checkout(&new.clone().forced(true).no_track()).unwrap();
+    git.try_checkout(&new).unwrap();
+    git.create_branch(&name, Some(&at), true).unwrap();
+    git.delete_branch(&name, true).unwrap();
+    git.merge_ff_only(&name.rev()).unwrap();
+    git.worktree_add(Path::new("-x"), &name).unwrap();
+    git.worktree_add_detached(Path::new("--force"), &name.rev()).unwrap();
+    git.fetch(&FetchSpec::new("origin").with_refspec(&name).forced(true)).unwrap();
+    git.push(&PushSpec::new("origin").with_refspec(Refspec::same_name(&name))).unwrap();
+    git.update_ref(&name.full(), "1", None).unwrap();
+    for action in git.actions() {
+        for word in action.argv.iter().filter(|w| w.starts_with('-')) {
+            assert!(own.contains(&word.as_str()), "{word} in {}", action.line());
+        }
+    }
+    let lines = git.command_lines();
+    assert!(lines.contains(&"worktree add ./-x fix/-f".to_owned()), "{lines:?}");
+    assert!(lines.contains(&"fetch --force origin refs/heads/fix/-f".to_owned()), "{lines:?}");
 }

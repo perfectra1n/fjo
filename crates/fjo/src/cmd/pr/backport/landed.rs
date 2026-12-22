@@ -1,7 +1,7 @@
 //! What a merged pull request left on its base branch, as the commits to cherry-pick.
 
 use forgejo_core::Result;
-use forgejo_core::context::git::GitCtx;
+use forgejo_core::context::git::{GitCtx, Rev};
 
 use crate::cmd::support::usage;
 
@@ -29,6 +29,10 @@ pub fn landed(git: &dyn GitCtx, merge: &str, merge_base: &str, head: &str) -> Re
             "this clone is shallow, so it may not have all commits of the pull request; fetch the \
              rest with `git fetch --unshallow`",
         ));
+    }
+    // The server's word for all three.
+    for commit in [merge, head, merge_base].into_iter().filter(|c| !c.is_empty()) {
+        Rev::new(commit)?;
     }
     let ids = |commits: Vec<Commit>| commits.into_iter().map(|c| c.id).collect::<Vec<_>>();
     let parents = git.stdout_of(&["rev-list", "--parents", "--max-count=1", merge, "--"])?;
