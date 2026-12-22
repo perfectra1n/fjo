@@ -19,19 +19,23 @@
 
 use std::collections::BTreeSet;
 
+use forgejo_client::Api;
+use forgejo_core::context::RepoContext;
 use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, Result};
 use forgejo_core::types::ids::{JobId, RunId};
-use forgejo_model::ActionRunJob;
+use forgejo_model::{ActionRun, ActionRunJob};
 
 use super::log_shape::without_stamp;
 use super::logs::job_log;
+use super::view::exit_status;
 use super::wait::Wait;
+use super::watch;
 use crate::args::ActionsOutcome;
 use crate::cmd::support::{self, Emit, Tick};
 
 /// The `--interval` of a follow that was given none.
-pub(super) const INTERVAL: &str = "3s";
+pub(crate) const INTERVAL: &str = "3s";
 
 /// How many polls in a row the log of a job that ran may read as missing: it moves from the
 /// database to the log storage as its job ends.
@@ -44,6 +48,42 @@ pub(super) struct Follow {
     /// Only this job.
     pub(super) only: Option<JobId>,
     pub(super) timestamps: bool,
+}
+
+/// `workflow run --follow`: print the logs of the run just started and, once it ended, fail unless
+/// it passed. At the deadline the answer is the command that waits on and reports how it ends.
+pub(crate) async fn follow_to_its_end(
+    emit: &mut Emit,
+    api: &Api,
+    here: &RepoContext,
+    run: RunId,
+    interval: support::Interval,
+    timeout: Option<support::Timeout>,
+) -> Result<()> {
+    let (owner, name) = (&here.slug.owner, &here.slug.name);
+    let mut wait = Wait::start(api, here, interval, timeout)?;
+    let follow = Follow { run, only: None, timestamps: false };
+    let ended = follow.print(emit, &mut wait, Vec::new()).await?;
+    // Read even when time is up: the run may have ended with its last line.
+    let last = api.run().view(owner, name, run.get()).await;
+    let pending = |run: &ActionRun, failed| watch::still_pending(&wait, run, failed, true, None);
+    match (ended, last) {
+        (Followed::TimedOut(failed), Ok(run)) if !run.run_status().is_finished() => {
+            Err(pending(&run, failed))
+        }
+        (Followed::TimedOut(failed), Err(e)) => {
+            let unread =
+                ActionRun { id: run, status: "not known".to_owned(), ..Default::default() };
+            Err(pending(&unread, failed.or(Some(e))))
+        }
+        (Followed::Done, Err(e)) => Err(e),
+        (_, Ok(run)) => match watch::poll(emit.term(), &mut wait, run).await? {
+            watch::Watched::Finished(run) => exit_status(true, here, &run, &[]),
+            watch::Watched::TimedOut { run, failed } => {
+                Err(watch::still_pending(&wait, &run, failed, true, None))
+            }
+        },
+    }
 }
 
 /// How a follow ended.

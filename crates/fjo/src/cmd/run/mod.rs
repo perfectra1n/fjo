@@ -74,6 +74,7 @@ mod view;
 mod wait;
 mod watch;
 
+pub(crate) use follow::{INTERVAL as FOLLOW_INTERVAL, follow_to_its_end};
 pub(crate) use list::or_actions_are_off;
 pub(crate) use log_shape::LogShape;
 pub(crate) use logs::{Part, concat_logs, fetch_logs};

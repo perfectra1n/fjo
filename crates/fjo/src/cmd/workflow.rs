@@ -44,6 +44,7 @@ use forgejo_client::{Api, query};
 use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, ErrorKind, NotFound, Resource, Result};
 use forgejo_core::http::{Method, redact};
+use forgejo_core::types::ids::RunId;
 use forgejo_core::types::{CommitSha, RepoSlug};
 use forgejo_core::web::WebBody;
 use forgejo_model::ContentsResponse;
@@ -51,10 +52,10 @@ use futures::{StreamExt, TryStreamExt};
 use serde_json::Value;
 
 use crate::api::fields::{self, Typing};
-use crate::cmd::support;
-use crate::cmd::support::render::YesNo;
+use crate::cmd::support::render::{Blank, YesNo};
 use crate::cmd::support::resolve::{self, Matching, Miss};
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
+use crate::cmd::{run, support};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::project::{FieldKind, FieldSpec};
@@ -124,8 +125,8 @@ pub struct ListArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct ViewArgs {
-    /// The workflow file: `ci.yml`, or its full path
-    #[arg(value_name = "FILE")]
+    /// The workflow: its file (`ci.yml`, or the full path), or its name
+    #[arg(value_name = "WORKFLOW")]
     pub file: String,
     /// Print the file itself instead of a summary
     #[arg(long)]
@@ -133,12 +134,15 @@ pub struct ViewArgs {
     /// Read the workflow at this ref instead of the default branch
     #[arg(long = "ref", value_name = "REF", value_parser = crate::args::ref_name)]
     pub git_ref: Option<String>,
+    /// Open the workflow's runs in a browser instead
+    #[arg(short = 'w', long, conflicts_with_all = ["yaml", "git_ref"])]
+    pub web: bool,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct RunArgs {
-    /// The workflow file: `ci.yml`, or its full path
-    #[arg(value_name = "FILE")]
+    /// The workflow: its file (`ci.yml`, or the full path), or its name
+    #[arg(value_name = "WORKFLOW")]
     pub file: String,
     /// The ref to run on; defaults to the checked-out branch, else the default branch
     #[arg(short = 'r', long = "ref", value_name = "REF", value_parser = crate::args::ref_name)]
@@ -152,12 +156,22 @@ pub struct RunArgs {
     /// Read all inputs as one JSON object from a file; `-` means stdin
     #[arg(long, value_name = "FILE")]
     pub input: Option<String>,
+    /// Print each job's log as it is written, then exit non-zero unless the run passed
+    #[arg(long)]
+    pub follow: bool,
+    /// How long to wait between polls while following (`5`, `5s`, `1m`)
+    #[arg(short = 'i', long, value_name = "SECONDS", default_value = run::FOLLOW_INTERVAL,
+          requires = "follow")]
+    pub interval: support::Interval,
+    /// Stop following after this long, exiting 8; the run goes on (`10m`, `1h`; `0` waits for ever)
+    #[arg(long, value_name = "DURATION", requires = "follow")]
+    pub timeout: Option<support::Timeout>,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct ToggleArgs {
-    /// The workflow file: `ci.yml`, or its full path
-    #[arg(value_name = "FILE")]
+    /// The workflow: its file (`ci.yml`, or the full path), or its name
+    #[arg(value_name = "WORKFLOW")]
     pub file: String,
 }
 
@@ -184,6 +198,9 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
             FieldTable::Prose("`--yaml` prints the workflow file, not a JSON document")
         }
         Cmd::View(_) => FieldTable::Local(WORKFLOW_FIELDS),
+        Cmd::Run(a) if a.follow => {
+            FieldTable::Prose("`--follow` prints the run's logs, not a JSON document")
+        }
         Cmd::Run(_) => FieldTable::Op("DispatchWorkflow"),
         Cmd::Enable(_) | Cmd::Disable(_) => FieldTable::REPORTS,
     }
@@ -267,8 +284,13 @@ async fn view(
     api: &Api,
     args: &ViewArgs,
 ) -> Result<()> {
-    let slug = rt.repo(globals)?.slug.clone();
-    let entry = resolve_file(api, &slug, &args.file, args.git_ref.as_deref()).await?;
+    let here = rt.repo(globals)?;
+    let slug = here.slug.clone();
+    let entry = named_or_file(api, &slug, &args.file, args.git_ref.as_deref()).await?;
+    if args.web {
+        let runs = support::WebUrl::root(rt).repo(&slug)?.path("actions");
+        return support::Interact::of(rt).open(&runs.query(&[("workflow", &entry.name)]));
+    }
     let source = read_source(api, &slug, &entry.path, args.git_ref.as_deref()).await?;
 
     if args.yaml {
@@ -285,7 +307,12 @@ async fn view(
         (
             "dispatch".to_owned(),
             if parsed.dispatchable() {
-                format!("yes: `{}`", rt.repo(globals)?.command_with("workflow run", &[&entry.name]))
+                let start = here.command_with("workflow run", &[&entry.name]);
+                let start = match &args.git_ref {
+                    Some(r) => start.flag_value("--ref", r),
+                    None => start,
+                };
+                format!("yes: `{start}`")
             } else {
                 "no (the file declares no workflow_dispatch trigger)".to_owned()
             },
@@ -307,8 +334,38 @@ async fn view(
         rows.push((format!("input {}", input.name), described));
     }
     rows.push(("url".to_owned(), entry.html_url.clone()));
+    if !globals.wants_machine_output() {
+        rows.extend(recent_runs(api, &slug, &entry.name).await);
+    }
 
     emit.detail(as_json(&entry, &parsed), rows)
+}
+
+/// How many of a workflow's newest runs `view` shows.
+const RECENT_RUNS: i32 = 5;
+
+/// The newest runs of `workflow`, as rows. They are context: when they cannot be read, the row
+/// says so and the workflow is shown all the same.
+async fn recent_runs(api: &Api, slug: &RepoSlug, workflow: &str) -> Vec<(String, String)> {
+    let q = query::ListActionRunsQuery {
+        workflow_id: Some(workflow.to_owned()),
+        limit: Some(RECENT_RUNS),
+        ..Default::default()
+    };
+    match api.run().list(&slug.owner, &slug.name, &q).await {
+        Ok(listed) if listed.workflow_runs.is_empty() => {
+            vec![("runs".to_owned(), "none".to_owned())]
+        }
+        Ok(listed) => {
+            let row = |r: &forgejo_model::ActionRun| {
+                let when = support::render::ago(r.created.as_ref(), Blank::Dash);
+                let what = [r.status.as_str(), &r.title, &r.prettyref, &when].join(" · ");
+                (format!("run {}", r.id), what)
+            };
+            listed.workflow_runs.iter().take(RECENT_RUNS as usize).map(row).collect()
+        }
+        Err(e) => vec![("runs".to_owned(), format!("could not be read ({e})"))],
+    }
 }
 
 // --------------------------------------------------------------------------------- dispatch
@@ -321,7 +378,7 @@ async fn dispatch(
     args: &RunArgs,
 ) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
-    let inputs = collect_inputs(args)?;
+    let mut inputs = collect_inputs(args)?;
 
     let git_ref = match &args.git_ref {
         Some(r) => r.clone(),
@@ -330,8 +387,10 @@ async fn dispatch(
 
     // The name, not a path and not an id: that is what the endpoint takes. Looked up at the ref
     // it is started on, as the server does.
-    let entry = match resolve_file(api, &slug, &args.file, Some(&git_ref)).await {
+    let entry = match named_or_file(api, &slug, &args.file, Some(&git_ref)).await {
         Ok(entry) => Some(entry),
+        // A name is no id: only its file has one.
+        Err(e) if !is_workflow_file(&args.file) => return Err(e),
         // A path that is not the file Forgejo runs under that name would start the other one.
         Err(e) if !same_without_looking(&args.file, &e) => return Err(e),
         // Unreadable, or missing: the server decides.
@@ -348,6 +407,11 @@ async fn dispatch(
         && let Ok(source) = read_source(api, &slug, &e.path, Some(&git_ref)).await
     {
         let parsed = yaml::parse(&source);
+        if let Some(declared) = &parsed.dispatch
+            && support::can_prompt(rt)
+        {
+            prompt_inputs(declared, &mut inputs, ask_input)?;
+        }
         let list =
             support::Reach::of(globals).in_repo("workflow list", &slug).flag("--dispatchable");
         check_inputs(rt.term(), &parsed, &inputs, &filename, &list)?;
@@ -363,6 +427,25 @@ async fn dispatch(
     };
     let started = api.workflow().dispatch(&slug.owner, &slug.name, &filename, &body).await?;
 
+    if args.follow {
+        // Said on stderr, always: whoever keeps the logs still needs to know which run they are.
+        let number = started.run_number;
+        support::warn(&format!(
+            "started run {} (#{number}) of {filename} on {git_ref}",
+            started.id
+        ));
+        let here = rt.repo(globals)?;
+        return run::follow_to_its_end(
+            emit,
+            api,
+            here,
+            RunId::new(started.id),
+            args.interval,
+            args.timeout,
+        )
+        .await;
+    }
+
     emit.detail(
         support::to_value(&started)?,
         vec![
@@ -374,6 +457,45 @@ async fn dispatch(
             ("next".to_owned(), rt.repo(globals)?.command(&format!("run watch {}", started.id))),
         ],
     )
+}
+
+/// Ask with `ask` for the inputs the command line did not give: each required one, and every one
+/// when none was given at all. One with a default is left out, and Forgejo applies the file's own:
+/// what [`yaml`] read of it is for showing. An empty answer leaves the input out as well, which is
+/// what Forgejo takes an empty value for (`resolveDispatchInput` in `services/actions`).
+fn prompt_inputs(
+    declared: &[yaml::Input],
+    given: &mut BTreeMap<String, String>,
+    mut ask: impl FnMut(&yaml::Input) -> Result<String>,
+) -> Result<()> {
+    let all = given.is_empty();
+    for input in declared {
+        if given.contains_key(&input.name) || input.default_declared || !(input.required || all) {
+            continue;
+        }
+        let answer = ask(input)?;
+        if !answer.is_empty() {
+            given.insert(input.name.clone(), answer);
+        }
+    }
+    Ok(())
+}
+
+/// One input, asked for as what it is: a choice is picked from its options, a boolean from two.
+fn ask_input(input: &yaml::Input) -> Result<String> {
+    let needed = support::interact::Needed::Flag("-f NAME=VALUE");
+    let two = ["false".to_owned(), "true".to_owned()];
+    let options: &[String] = match input.kind_or_default() {
+        "choice" => &input.options,
+        "boolean" => &two,
+        _ => &[],
+    };
+    if options.is_empty() {
+        let help = Some(input.description.as_str()).filter(|d| !d.is_empty());
+        return support::interact::ask_with_help(needed, &input.name, None, help);
+    }
+    let chosen = support::interact::select(needed, &input.name, options)?;
+    Ok(options.get(chosen).cloned().unwrap_or_default())
 }
 
 /// `-f`, `-F` and `--input` into the one `inputs` map the endpoint accepts.
@@ -471,8 +593,10 @@ fn check_inputs(
     // required inputs and none given took three dispatches to find out what it wanted, each one
     // a round trip that ended in the same refusal. Reporting before the request is the whole
     // point of this function, and it is only worth anything if it reports all of it at once.
-    let missing: Vec<&yaml::Input> =
-        declared.iter().filter(|i| i.required && !given.contains_key(&i.name)).collect();
+    let missing: Vec<&yaml::Input> = declared
+        .iter()
+        .filter(|i| i.required && !i.default_declared && !given.contains_key(&i.name))
+        .collect();
     match missing.as_slice() {
         [] => {}
         [only] => {
@@ -546,7 +670,7 @@ async fn toggle(
     enable: bool,
 ) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
-    let filename = resolve_file(api, &slug, &args.file, None).await?.name;
+    let filename = named_or_file(api, &slug, &args.file, None).await?.name;
     let verb = if enable { "enable" } else { "disable" };
 
     let path = format!("{}/{}/actions/{verb}", slug.owner, slug.name);
@@ -946,6 +1070,9 @@ mod tests {
             raw_field: raw.iter().map(|s| (*s).to_owned()).collect(),
             field: typed.iter().map(|s| (*s).to_owned()).collect(),
             input: input.map(str::to_owned),
+            follow: false,
+            interval: "3".parse().unwrap(),
+            timeout: None,
         }
     }
 
@@ -1559,8 +1686,8 @@ mod output_contract {
 
     use crate::cmd::support::testing as t;
 
-    const DIR: &str = r#"[{"name":"ci.yml","path":".forgejo/workflows/ci.yml","type":"file","html_url":"https://forge.test/o/r/src/branch/main/.forgejo/workflows/ci.yml"}]"#;
-    const CI: &str = "name: CI\non:\n  push:\n  workflow_dispatch:\n    inputs:\n      env:\n        type: choice\n        options: [staging, prod]\njobs:\n  build:\n    runs-on: ubuntu-latest\n";
+    pub(super) const DIR: &str = r#"[{"name":"ci.yml","path":".forgejo/workflows/ci.yml","type":"file","html_url":"https://forge.test/o/r/src/branch/main/.forgejo/workflows/ci.yml"}]"#;
+    pub(super) const CI: &str = "name: CI\non:\n  push:\n  workflow_dispatch:\n    inputs:\n      env:\n        type: choice\n        options: [staging, prod]\njobs:\n  build:\n    runs-on: ubuntu-latest\n";
 
     /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, the text view,
     /// and the leaves that print no document.
@@ -1585,6 +1712,12 @@ mod output_contract {
             Canned::text(200, CI),
         );
         let fake = t::on(fake, "POST", "/o/r/actions/disable", t::empty());
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/actions/runs",
+            Canned::json(200, r#"{"total_count":0,"workflow_runs":[]}"#),
+        );
         let fake = t::on(
             fake,
             "POST",
@@ -1614,5 +1747,139 @@ mod output_contract {
             &["workflow", "disable", "ci.yml", "--jq", "."],
         ];
         insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    //! `workflow run`: what is asked for, what a name reaches, and how a followed run ends.
+
+    use std::sync::Arc;
+
+    use forgejo_core::http::FakeTransport;
+    use forgejo_core::http::transport::Canned;
+
+    use super::output_contract::{CI, DIR};
+    use super::*;
+    use crate::cmd::support::testing as t;
+
+    /// What each input is asked with: its name, so a test sees who was asked for.
+    fn asked_for(declared: &[yaml::Input], given: &[(&str, &str)]) -> BTreeMap<String, String> {
+        let mut inputs: BTreeMap<String, String> =
+            given.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        let answer =
+            |i: &yaml::Input| Ok(if i.name == "skipped" { "" } else { "typed" }.to_owned());
+        prompt_inputs(declared, &mut inputs, answer).unwrap();
+        inputs
+    }
+
+    /// Bug this prevents: an input whose default the file declares asked for, or sent as this
+    /// scanner read it, in place of what Forgejo reads; and one the command line gave asked again.
+    #[test]
+    fn only_inputs_without_a_value_or_a_default_are_asked_for() {
+        let parsed = yaml::parse(
+            "on:\n  workflow_dispatch:\n    inputs:\n      env:\n        required: true\n      \
+             note:\n        type: string\n      level:\n        required: true\n        \
+             default: |\n          warn\n      skipped:\n        type: string\n",
+        );
+        let declared = parsed.dispatch.clone().unwrap();
+        let names = |m: BTreeMap<String, String>| m.into_keys().collect::<Vec<_>>();
+        assert_eq!(names(asked_for(&declared, &[])), ["env", "note"]);
+        let some = asked_for(&declared, &[("env", "prod")]);
+        assert_eq!(some, BTreeMap::from([("env".to_owned(), "prod".to_owned())]));
+        // And one with a default is not missing where nothing can be asked.
+        let given = BTreeMap::from([("env".to_owned(), "prod".to_owned())]);
+        check_inputs(&Term::piped(), &parsed, &given, "ci.yml", &Command::new("workflow list"))
+            .unwrap();
+    }
+
+    /// `o/r` with `ci.yml` named CI, whose dispatch starts run 77, which goes through `statuses`.
+    fn started(statuses: &[&str]) -> Arc<FakeTransport> {
+        let get = |path: &str| format!("/api/v1/repos/o/r/{path}");
+        let run = |s: &&str| {
+            let run = format!(
+                r#"{{"id":77,"index_in_repo":12,"workflow_id":"ci.yml","status":"{s}","title":"T","prettyref":"main"}}"#
+            );
+            Canned::json(200, run)
+        };
+        let job = r#"{"id":901,"run_id":77,"name":"build","status":"success","task_id":5}"#;
+        let log = "2026-09-10T12:00:00.0000000Z hello\n";
+        let listed = r#"{"total_count":1,"workflow_runs":[{"id":77,"status":"failure","title":"T","prettyref":"main"}]}"#;
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            &get("contents/.forgejo/workflows"),
+            Canned::json(200, DIR),
+        );
+        let fake = t::on(fake, "GET", &get("raw/.forgejo/workflows/ci.yml"), Canned::text(200, CI));
+        let fake = t::on(
+            fake,
+            "POST",
+            &get("actions/workflows/ci.yml/dispatches"),
+            Canned::json(201, r#"{"id":77,"run_number":12,"jobs":["build"]}"#),
+        );
+        let fake = fake.on_sequence(
+            t::method("GET"),
+            &get("actions/runs/77"),
+            statuses.iter().map(run).collect(),
+        );
+        let fake = t::on(fake, "GET", &get("actions/runs"), Canned::json(200, listed));
+        let fake =
+            t::on(fake, "GET", &get("actions/runs/77/jobs"), Canned::json(200, format!("[{job}]")));
+        let fake = t::on(fake, "GET", &get("actions/jobs/901"), Canned::json(200, job));
+        Arc::new(t::on(fake, "GET", &get("actions/jobs/901/logs"), Canned::text(200, log)))
+    }
+
+    /// Bug this prevents: a run started by its name that failed, or that has not ended, read as a
+    /// success because its logs were printed. The logs alone are on stdout.
+    #[test]
+    fn a_followed_run_answers_with_how_it_ended() {
+        for (statuses, more, code) in [
+            (&["success"][..], &[][..], 0),
+            (&["failure"], &[], 1),
+            (&["cancelled"], &[], 1),
+            (&["running"], &["--timeout", "1", "-i", "1"], 8),
+        ] {
+            let argv = [&["workflow", "run", "ci", "--ref", "main", "--follow"][..], more].concat();
+            let (result, out) = t::run_captured(&argv, started(statuses), t::checkout);
+            assert_eq!(out, "hello\n", "{statuses:?}");
+            let e = result.err();
+            assert_eq!(e.as_ref().map_or(0, Error::exit_code), code, "{statuses:?}: {e:?}");
+            if code == 8 {
+                let said = e.unwrap().to_string();
+                assert!(said.contains("run 77"), "{said}");
+            }
+        }
+        let argv = ["workflow", "run", "ci.yml", "--follow", "--json", "id"];
+        let fake = started(&["success"]);
+        t::run_captured(&argv, Arc::clone(&fake), t::checkout).0.unwrap_err();
+        assert!(t::requests(&fake).is_empty(), "refused before anything is started");
+        // A dry run starts nothing, and waits for nothing.
+        let argv = ["workflow", "run", "ci.yml", "--ref", "main", "--follow", "--dry-run"];
+        let fake = started(&["running"]);
+        let _withheld = t::run_captured(&argv, Arc::clone(&fake), t::checkout);
+        let sent = t::requests(&fake);
+        assert!(!sent.iter().any(|r| r.contains("/actions/")), "{sent:?}");
+    }
+
+    /// `view`, `disable` and `run` take the name the web UI shows; a name nothing has starts
+    /// nothing, where a file that cannot be found is left to the server.
+    #[test]
+    fn a_name_reaches_every_verb() {
+        let run = |argv: &[&str]| {
+            let fake = started(&["success"]);
+            let (result, out) = t::run_captured(argv, Arc::clone(&fake), t::checkout);
+            (result, out, t::requests(&fake))
+        };
+        let (result, out, _) = run(&["workflow", "view", "CI", "--ref", "v1.0"]);
+        result.unwrap();
+        assert!(out.contains("workflow run ci.yml --host forge.test -R o/r --ref v1.0"), "{out}");
+        assert!(out.contains("run 77") && out.contains("failure · T · main"), "{out}");
+        let (result, _, sent) = run(&["workflow", "run", "Deploy", "--ref", "main"]);
+        assert_eq!(result.unwrap_err().exit_code(), 5);
+        assert!(!sent.iter().any(|r| r.starts_with("POST")), "{sent:?}");
+        // A script reads the workflow alone, without the request its runs cost.
+        let (_, _, sent) = run(&["workflow", "view", "CI", "--json", "name"]);
+        assert!(!sent.iter().any(|r| r.ends_with("/actions/runs")), "{sent:?}");
     }
 }
