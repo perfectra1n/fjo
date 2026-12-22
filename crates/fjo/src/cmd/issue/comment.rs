@@ -181,6 +181,7 @@ pub async fn run(
 ) -> Result<()> {
     let issues = on.at.api.issue();
     let files = Files::named(&opts.attach.files, None)?;
+    files.refuse_unwanted(on.at.api).await?;
     let (owner, repo) = (&on.at.slug.owner, &on.at.slug.name);
     let mut steps = Steps::default();
     // What a dry run withheld. Of a new comment nothing more can be shown: its id is not known.

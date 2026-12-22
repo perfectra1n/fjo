@@ -156,6 +156,7 @@ async fn create(cx: &mut Cx, rt: &mut Runtime, a: &CreateArgs) -> Result<()> {
     };
     let attachments = draft.attachments.clone();
     let files = Files::named(&attachments, None)?;
+    files.refuse_unwanted(&cx.api).await?;
     let asked = Asked {
         labels: option.labels.clone().map(|ids| ids.into_iter().map(LabelId::new).collect()),
         milestone: option.milestone,

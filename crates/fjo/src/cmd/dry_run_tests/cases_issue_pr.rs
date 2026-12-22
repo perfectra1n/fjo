@@ -16,6 +16,8 @@ const REVIEW_COMMENTS: &str = r#"[{"id":123,"pull_request_review_id":9,"path":"a
 const RESOLVED_COMMENTS: &str = r#"[{"id":123,"pull_request_review_id":9,"path":"a.rs","position":1,"original_position":0,"body":"x","resolver":{"login":"o"},"html_url":"https://forge.test/o/r/pulls/5#issuecomment-123"}]"#;
 
 const ATTACHED: &str = r#"[{"id":3,"name":"a.txt"},{"id":6,"name":"Cargo.toml"}]"#;
+/// What the instance says it takes.
+pub const TAKES: (&str, &str) = ("/api/v1/settings/attachment", r#"{"enabled":true}"#);
 const FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
 
 pub const CASES: &[Case] = &[
@@ -32,7 +34,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         argv: &["issue", "attachment", "upload", "4", FILE, "--clobber", "-R", "o/r"],
-        reads: &[("/api/v1/repos/o/r/issues/4/assets", ATTACHED)],
+        reads: &[TAKES, ("/api/v1/repos/o/r/issues/4/assets", ATTACHED)],
         git: checkout,
     },
     Case {
@@ -136,6 +138,7 @@ pub const CASES: &[Case] = &[
     Case {
         argv: &["pr", "attachment", "upload", "5", FILE, "--clobber", "-R", "o/r"],
         reads: &[
+            TAKES,
             ("/api/v1/repos/o/r/pulls/5", PR),
             ("/api/v1/repos/o/r/issues/5/assets", ATTACHED),
         ],
