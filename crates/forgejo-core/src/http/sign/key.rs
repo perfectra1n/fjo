@@ -9,6 +9,7 @@ use std::path::Path;
 use secrecy::{ExposeSecret, SecretString};
 use ssh_key::private::Ed25519Keypair;
 use ssh_key::{Algorithm, PrivateKey, PublicKey};
+use zeroize::Zeroizing;
 
 use super::{KeyId, SshSigner};
 use crate::error::{Result, SignFailure, local_failure};
@@ -33,7 +34,9 @@ impl FileSigner {
         path: &Path,
         passphrase: impl FnOnce() -> Result<Option<SecretString>>,
     ) -> std::result::Result<Self, LoadError> {
+        // Wiped when read: an unencrypted key is the private key itself.
         let text = std::fs::read(path)
+            .map(Zeroizing::new)
             .map_err(|e| SignFailure::Unreadable(format!("cannot read it: {e}")))?;
         let key = PrivateKey::from_openssh(&text).map_err(|e| {
             SignFailure::Unreadable(format!("it is not an OpenSSH private key: {e}"))
