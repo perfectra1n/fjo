@@ -1472,7 +1472,7 @@ fn naming_an_existing_rule_when_creating_a_group_attaches_it_without_redefining_
         &conjured.name,
     ]);
     ghost.assert_ok("fjo admin quota group create with an unknown rule name");
-    ghost.assert_says("covers no subject, so it limits nothing");
+    ghost.assert_says("covers no subject, so it allows nothing");
     let (code, born) = conjured.read();
     assert_eq!(code, 200, "naming an unknown rule should have created it: HTTP {code}: {born}");
     assert_eq!(
