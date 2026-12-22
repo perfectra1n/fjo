@@ -53,7 +53,16 @@ impl Error {
         let withheld_body = ctx.withheld_body.or_else(|| self.ctx.withheld_body.take());
         let batch = ctx.batch.or_else(|| self.ctx.batch.take());
         let unsent = ctx.unsent || self.ctx.unsent;
-        self.ctx = Box::new(RequestCtx { hint, instance, withheld_body, batch, unsent, ..ctx });
+        let retry_after = ctx.retry_after.or(self.ctx.retry_after);
+        self.ctx = Box::new(RequestCtx {
+            hint,
+            instance,
+            withheld_body,
+            batch,
+            unsent,
+            retry_after,
+            ..ctx
+        });
         self
     }
 
@@ -175,6 +184,15 @@ impl Error {
     /// the same as answering "none").
     pub fn answered_not_found(&self) -> bool {
         matches!(self.not_found(), Some(NotFound::Object | NotFound::Unprobed))
+    }
+
+    /// How long the server asked to wait before it is asked again: the `Retry-After` of a 429 or
+    /// a 503, for a loop that asks later rather than retrying at once.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match *self.kind {
+            ErrorKind::RateLimited { retry_after: Some(after), .. } => Some(after),
+            _ => self.ctx.retry_after,
+        }
     }
 
     pub fn kind(&self) -> &ErrorKind {
@@ -433,6 +451,9 @@ pub struct RequestCtx {
     pub batch: Option<Box<Batch>>,
     /// Whether the connection never opened, from [`Error::unsent`]. See [`Error::never_sent`].
     pub unsent: bool,
+    /// How long the server asked to be left alone (`Retry-After`), on any status. Read by
+    /// [`Error::retry_after`].
+    pub retry_after: Option<Duration>,
     /// Which root the request was sent under: what decides whether a remedy can name a
     /// `fjo api` command for it.
     pub route: Route,
@@ -1309,8 +1330,8 @@ pub enum ErrorKind {
         /// The `--workflow` filter, when only its runs were waited for.
         workflow: Option<String>,
     },
-    /// A wait gave up at its deadline before it learned what it waited for, and nothing has
-    /// failed: `fjo notification watch --timeout` before any check answered. A loop with a
+    /// A wait gave up at its deadline before it learned what it waited for:
+    /// `fjo notification watch --timeout` before any check answered. A loop with a
     /// verdict of its own ([`ErrorKind::ChecksPending`], [`ErrorKind::CiPending`]) keeps that.
     ///
     /// Exit 8, as those are: see [`ErrorKind::exit_code`].
@@ -1319,6 +1340,8 @@ pub enum ErrorKind {
         what: String,
         /// How long the command waited before giving up.
         waited: Duration,
+        /// Why the last look at it failed, in one line, when that is why nothing was learned.
+        failed: Option<String>,
         /// The command that resumes the wait. The rendering adds `--host` for the instance the
         /// command ran against when it names none.
         resume: render::Command,
