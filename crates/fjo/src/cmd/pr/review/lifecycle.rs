@@ -23,7 +23,7 @@ use forgejo_model::{
 use super::super::common::{self, Found};
 use super::read::{get, missing_review};
 use super::{Verdict, conflict};
-use crate::args::{PrSelector, PrState, YesArg};
+use crate::args::{MatchHead, PrSelector, PrState, YesArg};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, BodyOpts, Emit, Ext, interact, usage};
 use crate::global::GlobalOpts;
@@ -36,6 +36,10 @@ Submit your pending review with a verdict.
 Without --review, submits your own pending review on the pull request; start one with
 `fjo pr review --pending`. It goes out with the text it has, unless you give another; a
 comment or a change request has to have one.
+
+Forgejo records the verdict for the head as it is then. If that is not the commit you
+started the review on, an approval or a change request is refused: look at what is new,
+and give the head with --match-head-commit.
 
   fjo pr review submit --approve
   fjo pr review submit 42 --comment -b 'a few nits inline'
@@ -53,6 +57,10 @@ pub struct SubmitArgs {
 
     #[command(flatten)]
     pub verdict: Verdict,
+
+    /// Submit only if this commit is the head
+    #[arg(long, value_name = "SHA", value_parser = crate::args::refusing::<MatchHead>)]
+    pub match_head_commit: Option<MatchHead>,
 
     #[command(flatten)]
     pub body: BodyOpts,
@@ -132,6 +140,14 @@ pub async fn run_submit(
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
     let review = to_submit(&api, &found, args.review).await?;
     let (id, n) = (review.id, found.pr.number);
+    let head = common::head_sha(&found.pr);
+    common::check_head(n, args.match_head_commit.as_ref(), head.as_deref())?;
+    let verdict = event != ReviewStateType::Comment;
+    let of = Some(review.commit_id.as_str()).filter(|sha| !sha.is_empty()).or(head.as_deref());
+    // Before the editor opens: no text is written for a review that is not sent.
+    if verdict && args.match_head_commit.is_none() {
+        same_head(&found, args, &event, (of, head.as_deref()), None)?;
+    }
 
     let body = match args.body.given() {
         false if !review.body.trim().is_empty() => review.body.clone(),
@@ -143,8 +159,16 @@ pub async fn run_submit(
             super::words(rt, &args.body, "Review body", &why)?
         }
     };
-    let options = SubmitPullReviewOptions { body: Some(body), event: Some(event.clone()) };
     let (owner, name) = (&found.slug.owner, &found.slug.name);
+    // Forgejo takes the head as it is when the request arrives, and no commit with it.
+    if verdict {
+        let now = api.repo().get_pull_request(owner, name, found.index()).await?;
+        let now = common::head_sha(&now);
+        // The text the review has is sent by itself.
+        let own = Some(body.as_str()).filter(|body| *body != review.body);
+        same_head(&found, args, &event, (head.as_deref(), now.as_deref()), own)?;
+    }
+    let options = SubmitPullReviewOptions { body: Some(body), event: Some(event.clone()) };
     let sent = api
         .repo()
         .submit_pull_review(owner, name, found.index(), id.get(), &options)
@@ -160,16 +184,44 @@ pub async fn run_submit(
             event.as_str()
         ));
     }
-    let head = found.pr.head.as_ref().map_or("", |h| h.sha.as_str());
-    if !review.commit_id.is_empty() && !head.is_empty() && review.commit_id != head {
+    if !verdict && of != head.as_deref() {
         support::warn(&format!(
-            "the head of #{n} has moved since you started the review; the verdict is on the head \
-             as it is now"
+            "the head of #{n} has moved since you started the review; Forgejo shows it as a \
+             review of the head as it is now"
         ));
     }
     emit.one_text(&sent, |_| {
         format!("Submitted review {} on #{n} as {}\n", sent.id, event.as_str())
     })
+}
+
+/// Refuses a verdict on `seen` when the head is `now`: Forgejo would record it for that. `body` is
+/// what has been written by then, for the command that sends it.
+fn same_head(
+    found: &Found,
+    args: &SubmitArgs,
+    event: &ReviewStateType,
+    (seen, now): (Option<&str>, Option<&str>),
+    body: Option<&str>,
+) -> Result<()> {
+    let (Some(seen), Some(now)) = (seen, now) else { return Ok(()) };
+    if seen == now {
+        return Ok(());
+    }
+    let n = found.pr.number;
+    let look = found.command("pr diff").operand(&n.to_string());
+    let flag = if *event == ReviewStateType::Approved { "--approve" } else { "--request-changes" };
+    let mut again = found
+        .command("pr review submit")
+        .operand(&n.to_string())
+        .flag(flag)
+        .flag_value("--match-head-commit", now);
+    if let Some(body) = body.filter(|body| !body.is_empty()) {
+        let (file, typed) = (args.body.body_file.as_deref(), args.body.body.is_some());
+        again = interact::body_again(again, body, file, typed);
+    }
+    Err(super::moved(n, seen, now)
+        .with_hint(format!("`{look}` shows what it is now; `{again}` submits it for that")))
 }
 
 /// The pending review to submit: the one named, or the only one there is. Of the caller's.
@@ -538,13 +590,65 @@ mod tests {
         assert_eq!(sent(&f, ""), None);
     }
 
-    /// Bug this prevents: a verdict on commits the reviewer has not seen, without a word.
+    /// Bug this prevents: a verdict on commits the reviewer has not seen. Forgejo records it for the
+    /// head as it is when it is submitted, whatever the review was started on. A comment counts for
+    /// nothing, and is only said to move.
     #[test]
-    fn a_draft_started_on_another_head_says_so() {
-        let f = with_review(&NOTED.replace(r#""abc""#, r#""0ld""#));
-        let said = say(&["pr", "review", "submit", "42", "-a"], &f);
+    fn a_verdict_on_a_head_the_draft_was_not_started_on_is_refused() {
+        let f = with_review(&NOTED.replace(r#""abc""#, r#""0ld1234""#));
+        for verdict in ["-a", "-r"] {
+            let e = run(&["pr", "review", "submit", "42", verdict], &f).unwrap_err();
+            assert_eq!(e.exit_code(), 1, "{e}");
+            let said = shown(&e);
+            assert!(
+                said.contains("the head of #42 is abc now, and your review is of 0ld1234"),
+                "{said}"
+            );
+            assert!(said.contains("fjo pr diff 42"), "{said}");
+            assert!(said.contains("--match-head-commit abc"), "{said}");
+            assert_eq!(sent(&f, ""), None);
+        }
+        let said = say(&["pr", "review", "submit", "42", "-c"], &f);
         said.result.unwrap();
         assert!(said.err.contains("the head of #42 has moved"), "{}", said.err);
+    }
+
+    /// Bug this prevents: a push while the text is written, or between the look at the pull request
+    /// and the submission, approved with the rest.
+    #[test]
+    fn a_push_before_the_submission_is_refused_and_the_head_can_be_named() {
+        const OLD: &str = "abc1234000000000000000000000000000000000";
+        const NEW: &str = "def5678000000000000000000000000000000000";
+        let on = |heads: [&'static str; 2]| {
+            let reads = std::sync::atomic::AtomicUsize::new(0);
+            let review = format!("[{}]", NOTED.replace("\"abc\"", &format!("\"{OLD}\"")));
+            let f = testing::on_fn(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/o/r/pulls/42",
+                move |_| {
+                    let read = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Canned::json(200, PR.replace("\"abc\"", &format!("\"{}\"", heads[read.min(1)])))
+                },
+            );
+            let f = testing::on(f, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
+            let f = testing::on(f, "GET", BASE, testing::one_page(&review));
+            let done = Canned::json(200, r#"{"id":9,"state":"APPROVED"}"#);
+            Arc::new(testing::on(f, "POST", &format!("{BASE}/9"), done))
+        };
+        let submit = ["pr", "review", "submit", "42", "-a", "-b", "fine"];
+        let f = on([OLD, NEW]);
+        let said = shown(&run(&submit, &f).unwrap_err());
+        assert!(said.contains("is def5678000 now, and your review is of abc1234000"), "{said}");
+        assert!(said.contains("--body fine") && said.contains(NEW), "{said}");
+        assert_eq!(sent(&f, ""), None);
+        // Having looked at it.
+        let f = on([NEW, NEW]);
+        run(&[&submit[..], &["--match-head-commit", "def5678"]].concat(), &f).unwrap();
+        assert_eq!(sent(&f, "").unwrap()["body"], "fine");
+        // And not another.
+        let e = run(&[&submit[..], &["--match-head-commit", "abc1234"]].concat(), &f).unwrap_err();
+        assert!(shown(&e).contains("not abc1234"), "{}", shown(&e));
     }
 
     /// Bug this prevents: `--review` naming somebody else's draft and submitting one's own, which is

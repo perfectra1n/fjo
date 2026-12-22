@@ -54,7 +54,7 @@ use self::strategy::{Merge, Strategy, When, full_commit, manual_body};
 use super::cleanup::{self, Match, Pruned};
 use super::head_branch::{Closed, HeadBranch, commit_of_own_ref};
 use super::{common, record};
-use crate::args::{PrSelector, PrState, known_enum};
+use crate::args::{MatchHead, PrSelector, PrState, known_enum};
 use crate::cmd::support;
 use crate::cmd::support::steps::{self, Steps};
 use crate::cmd::support::{Tick, Ticker, Timeout, interact};
@@ -133,8 +133,8 @@ pub struct Args {
     pub admin: bool,
 
     /// Merge only if this commit is the head
-    #[arg(value_parser = crate::args::refusing::<AbbrevSha>, long, value_name = "SHA")]
-    pub match_head_commit: Option<AbbrevSha>,
+    #[arg(value_parser = crate::args::refusing::<MatchHead>, long, value_name = "SHA")]
+    pub match_head_commit: Option<MatchHead>,
 
     /// Delete the head branch afterwards, here too
     #[arg(short = 'd', long)]

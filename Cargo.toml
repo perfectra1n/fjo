@@ -118,6 +118,10 @@ assert_cmd = "2"
 predicates = "3"
 tempfile = "3"
 
+# --- diffs ---
+# Which lines of an older commit an inline review comment can be on. Built for insta already.
+similar = "2.7"
+
 # --- archives ---
 # `fjo run download` unpacks artifacts, which Forgejo serves as ZIP archives. Deflate only, through
 # the zlib-rs backend flate2 already links, so what it costs is the zip crate itself.

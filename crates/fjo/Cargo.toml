@@ -43,6 +43,7 @@ sha2.workspace = true
 # so this names an existing dependency rather than adding one.
 tempfile.workspace = true
 zip.workspace = true
+similar.workspace = true
 
 jaq-core.workspace = true
 jaq-json.workspace = true

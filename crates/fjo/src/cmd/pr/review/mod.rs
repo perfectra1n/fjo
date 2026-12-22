@@ -6,7 +6,8 @@
 //! verb is reviewed with `fjo pr review -a -- list`.
 //!
 //! * [`create`]: write a review: a verdict, with inline comments from flags, a JSON file or the
-//!   diff in your editor ([`diff_review`]), or a pending review to finish later.
+//!   diff in your editor ([`diff_review`]), each held against the diff ([`place`]).
+//! * [`pending`]: start a pending review to finish later, or add to it.
 //! * [`read`]: `list` and `view`.
 //! * [`lifecycle`]: `submit` a pending review, `delete`, `dismiss` and `undismiss`.
 //!
@@ -22,7 +23,11 @@ pub mod comments_file;
 pub mod create;
 pub mod diff_review;
 pub mod lifecycle;
+pub mod pending;
+pub mod place;
 pub mod read;
+#[cfg(test)]
+mod testing;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
@@ -40,14 +45,22 @@ use crate::runtime::Runtime;
 pub const LONG_ABOUT: &str = "\
 Review a pull request, or work with its reviews.
 
-With no verb, reviews it: choose one of --approve, --comment, or --request-changes, or
---pending to start a review you submit later. Change requests and pending reviews
-require a body; comments require a body or at least one inline comment. Supply a body
-with -b, -F, or the interactive prompt.
+With no verb, reviews it: choose one of --approve, --comment, or --request-changes. A
+change request requires a body; a comment requires a body or at least one inline
+comment. Supply a body with -b, -F, or the interactive prompt.
 
 Add inline comments with --line PATH:LINE=TEXT, or --old-line for a removed line, from a
 JSON file with --comments-file, or by writing them on the diff with --in-editor. With
 inline comments and no verdict, the review is a comment.
+
+An approval or a change request is refused if somebody pushes before it is sent.
+--match-head-commit SHA reviews only the commit you looked at.
+
+--pending keeps inline comments to yourself until fjo pr review submit, which also
+takes the text. The first one needs a web session (fjo auth login --with-password):
+Forgejo's API cannot start a pending review without sending it to everybody who
+watches the pull request. It does that with a pending review that has a body, so fjo
+asks first; --yes answers for a script.
 
 To review a branch named like a verb, put -- before it: fjo pr review -a -- list
 
@@ -57,7 +70,7 @@ To review a branch named like a verb, put -- before it: fjo pr review -a -- list
   fjo pr review --line src/lex.rs:42='CRLF is dropped here' --line src/lex.rs:57='and here'
   fjo pr review -r -b 'see inline' --old-line README.md:3='why remove this?'
   fjo pr review --in-editor
-  fjo pr review --pending -b 'first pass' --line src/lex.rs:42='check this'
+  fjo pr review --pending --line src/lex.rs:42='check this'
   fjo pr review list 42
   fjo pr review submit 42 --approve";
 
@@ -218,6 +231,24 @@ fn conflict(resource: String, state: &str, why: String) -> Error {
         state: Some(state.to_owned()),
         server_message: why,
     })
+}
+
+/// Why a verdict on `old` is not sent now that #`n` has another head: it would count for `new`.
+fn moved(n: impl std::fmt::Display, old: &str, new: &str) -> Error {
+    conflict(
+        format!("pull request #{n}"),
+        "changed",
+        format!(
+            "the head of #{n} is {} now, and your review is of {}; nothing was sent",
+            short(new),
+            short(old)
+        ),
+    )
+}
+
+/// The first characters of a commit id, as Forgejo shows it.
+fn short(sha: &str) -> &str {
+    forgejo_core::types::sha::abbreviate(sha, 10)
 }
 
 #[cfg(test)]

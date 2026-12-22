@@ -33,12 +33,12 @@ use forgejo_client::Api;
 use forgejo_core::context::git::{GitCtx, LocalBranch};
 use forgejo_core::error::Resource;
 use forgejo_core::error::render::Command;
-use forgejo_core::types::RepoSlug;
+use forgejo_core::types::{CommitSha, RepoSlug};
 use forgejo_core::{Error, ErrorKind, Result};
 use forgejo_model::PullRequest;
 
 use super::record::{self, Clone};
-use crate::args::{PrRef, PrSelector, PrState, StateFilter};
+use crate::args::{MatchHead, PrRef, PrSelector, PrState, StateFilter};
 use crate::cmd::support;
 use crate::cmd::support::render::Blank;
 use crate::cmd::support::resolve::{self, PrForBranch};
@@ -92,6 +92,30 @@ impl Found {
 /// The branch `pr` is to be merged into; empty when the server names none.
 pub fn base_ref(pr: &PullRequest) -> &str {
     pr.base.as_ref().map(|b| b.r#ref.as_str()).unwrap_or_default()
+}
+
+/// The commit the head of `pr` is at, when the server says.
+pub fn head_sha(pr: &PullRequest) -> Option<String> {
+    pr.head.as_ref().map(|h| h.sha.clone()).filter(|sha| !sha.is_empty())
+}
+
+/// `--match-head-commit`, if given, against `head`, the commit #`n` is or was at.
+pub fn check_head(
+    n: impl std::fmt::Display,
+    wanted: Option<&MatchHead>,
+    head: Option<&str>,
+) -> Result<()> {
+    let Some(wanted) = wanted else { return Ok(()) };
+    let why = match head.and_then(|h| h.parse::<CommitSha>().ok()) {
+        Some(head) if wanted.is(&head) => return Ok(()),
+        Some(head) => format!("the head of #{n} is {}, not {wanted}", head.short()),
+        None => format!("the head of #{n} could not be read, to compare it with {wanted}"),
+    };
+    Err(Error::new(ErrorKind::StateConflict {
+        resource: Some(format!("pull request #{n}")),
+        state: None,
+        server_message: why,
+    }))
 }
 
 /// Resolve the selector. See the module docs for the four shapes.

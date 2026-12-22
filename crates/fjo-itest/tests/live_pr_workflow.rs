@@ -479,10 +479,12 @@ fn a_pending_review_is_added_to_submitted_and_never_published_by_another() {
     let (n, slug) = (index.to_string(), repo.slug());
     let review = |words: &[&str]| inst.fjo([&["pr", "review"], words, &["-R", &slug]].concat());
 
-    // Refused here: Forgejo answers `review event PENDING requires a body`, comments or not.
-    let bare = review(&[&n, "--pending", "--line", "f.txt:1=one", "--no-input"]);
-    bare.assert_code(2, "a pending review without a text");
-    review(&[&n, "--pending", "-b", "my notes", "--line", "f.txt:1=one"]).assert_ok("a draft");
+    // Forgejo sends it out all the same, so it has to be said.
+    let bare = review(&[&n, "--pending", "-b", "my notes", "--no-input"]);
+    bare.assert_code(2, "a pending review with a text, and nobody asked");
+    assert!(bare.stderr.contains("everybody who watches"), "{}", bare.stderr);
+    review(&[&n, "--pending", "-b", "my notes", "--line", "f.txt:1=one", "--yes"])
+        .assert_ok("a draft");
     review(&[&n, "--pending", "--line", "f.txt:1=two"]).assert_ok("one more comment in it");
     let made = reviews(&repo, index);
     assert_eq!(made.len(), 1, "one draft: {made:?}");
@@ -503,6 +505,140 @@ fn a_pending_review_is_added_to_submitted_and_never_published_by_another() {
     review(&["submit", &n, "--comment"]).assert_code(5, "nothing left to submit");
     review(&["delete", &n, "--review", &id, "--yes"]).assert_ok("delete");
     assert!(reviews(&repo, index).is_empty());
+}
+
+/// What `call` answers as somebody else, as JSON.
+fn seen_by(inst: &Instance, token: &str, path: &str) -> serde_json::Value {
+    let (code, body) = inst.api_as(token, "GET", path, None);
+    assert_eq!(code, 200, "{path}: {body}");
+    serde_json::from_str(&body).expect("JSON")
+}
+
+/// Forgejo's API hands a pending review to everybody who watches the pull request when it is
+/// started. `--pending` with inline comments alone does not: somebody who watches the repository sees
+/// nothing of it in their notifications, their feed or the timeline until it is submitted.
+#[test]
+fn nobody_hears_of_a_pending_review_before_it_is_submitted() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["pr review", "pr review submit"],
+        hits: ["repoCreatePullReviewComment", "repoSubmitPullReview", "repoListPullReviews"]
+    );
+    let config = tempfile::tempdir().expect("a scratch directory");
+    if !inst.sign_in_to_the_web(config.path()) {
+        return;
+    }
+    let repo = TestRepo::create_initialized(inst, "pr-review-quiet");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let index = open_pull_request(&repo, &dir.path().join("clone"), "feature", "f.txt");
+    let (n, slug) = (index.to_string(), repo.slug());
+    let (code, body) = repo.api("POST", "issues", Some(r#"{"title":"another"}"#));
+    assert_eq!(code, 201, "{body}");
+    let other = serde_json::from_str::<serde_json::Value>(&body).expect("an issue")["number"]
+        .as_i64()
+        .expect("a number");
+
+    let scopes = ["write:repository", "write:issue", "write:notification", "read:user"];
+    let watcher = inst.scoped_user("watcher", &scopes).expect("a second account");
+    let token = watcher.token.as_str();
+    let role = Some(r#"{"permission":"read"}"#);
+    let (code, body) = repo.api("PUT", &format!("collaborators/{}", watcher.name), role);
+    assert_eq!(code, 204, "{body}");
+    let watch = format!("repos/{slug}/subscription");
+    let (code, body) = inst.api_as(token, "PUT", &watch, None);
+    assert_eq!(code, 200, "{body}");
+
+    // The number of times the text turns up in each place, for somebody else.
+    let timeline = format!("repos/{slug}/issues/{n}/timeline");
+    let feed = format!("users/{}/activities/feeds?limit=50", watcher.name);
+    let seen = |text: &str| {
+        let count = |path: &str| seen_by(inst, token, path).to_string().matches(text).count();
+        (count(&timeline), count(&feed))
+    };
+    let unread = || {
+        let all = seen_by(inst, token, "notifications?status-types=unread");
+        let of = |v: &serde_json::Value| v["subject"]["url"].as_str().map(str::to_owned);
+        all.as_array().expect("a list").iter().filter_map(of).collect::<Vec<_>>()
+    };
+    let hears_of = |number: i64| {
+        let end = format!("/{number}");
+        (0..60).any(|_| {
+            let heard = unread().iter().any(|url| url.ends_with(&end));
+            if !heard {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            heard
+        })
+    };
+
+    let config_dir = config.path().to_string_lossy().into_owned();
+    let env = [("FJO_CONFIG_DIR", config_dir.as_str()), ("FJO_CREDENTIAL_STORE", "file")];
+    let review = |words: &[&str]| {
+        let argv = [&["pr", "review"], words, &["-R", &slug]].concat();
+        inst.fjo_env(dir.path(), &env, argv)
+    };
+    let two = ["--line", "f.txt:1=quiet as a mouse", "--line", "f.txt:1=quiet as two"];
+    review(&[&[n.as_str(), "--pending"][..], &two].concat()).assert_ok("start it");
+    let made = reviews(&repo, index);
+    assert_eq!((made.len(), &made[0].1, made[0].2), (1, &"PENDING".to_owned(), 2), "{made:?}");
+
+    // What comes after it has arrived, so it would have too.
+    let comment = Some(r#"{"body":"loud and clear"}"#);
+    let (code, body) = repo.api("POST", &format!("issues/{other}/comments"), comment);
+    assert_eq!(code, 201, "{body}");
+    assert!(hears_of(other), "the watcher hears of a comment");
+    assert!(seen("loud and clear").1 > 0, "in the feed too");
+    let pull = format!("/{index}");
+    assert!(!unread().iter().any(|url| url.ends_with(&pull)), "{:?}", unread());
+    assert_eq!(seen("quiet as"), (0, 0));
+
+    review(&["submit", &n, "-c", "-b", "said aloud"]).assert_ok("submit it");
+    assert!(hears_of(index), "and now they do");
+    assert!(seen("said aloud").0 > 0, "{:?}", seen_by(inst, token, &timeline));
+}
+
+/// A verdict counts for the head Forgejo has when it arrives, so one on a head that was not looked at
+/// is not sent.
+#[test]
+fn a_verdict_is_not_given_to_commits_pushed_meanwhile() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["pr review", "pr review submit"],
+        hits: ["repoCreatePullReview", "repoSubmitPullReview"]
+    );
+    let repo = TestRepo::create_initialized(inst, "pr-review-moved");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let clone = dir.path().join("clone");
+    let index = open_pull_request(&repo, &clone, "feature", "f.txt");
+    let (n, slug) = (index.to_string(), repo.slug());
+    let scopes = ["write:repository", "write:issue", "read:user"];
+    let reviewer = inst.scoped_user("moved", &scopes).expect("a second account");
+    let role = Some(r#"{"permission":"write"}"#);
+    let (code, body) = repo.api("PUT", &format!("collaborators/{}", reviewer.name), role);
+    assert_eq!(code, 204, "{body}");
+    let review = |words: &[&str]| {
+        inst.fjo_as(&reviewer.token, [&["pr", "review"], words, &["-R", &slug]].concat())
+    };
+    let old = head_sha(&repo, index);
+    review(&[&n, "--pending", "-b", "so far", "--yes"]).assert_ok("a pending review");
+    push_to_the_head(&clone, &n, "g.txt", "unseen\n");
+    let new = head_sha(&repo, index);
+    assert_ne!(old, new);
+
+    let refused = review(&["submit", &n, "--approve"]);
+    refused.assert_code(1, "the head moved since the review was started");
+    assert!(refused.stderr.contains(&old[..10]) && refused.stderr.contains(&new), "{refused:?}");
+    review(&["submit", &n, "--approve", "--match-head-commit", &old])
+        .assert_code(1, "not the head");
+    review(&["submit", &n, "--approve", "--match-head-commit", &new]).assert_ok("having looked");
+
+    review(&[&n, "--approve", "--match-head-commit", &old]).assert_code(1, "not the head");
+    review(&[&n, "--approve", "--match-head-commit", &new[..12]]).assert_ok("the head");
+    review(&[&n, "--approve", "--commit", &old]).assert_ok("an older one, named");
+    let (_, body) = repo.api("GET", &format!("pulls/{n}/reviews"), None);
+    let all: serde_json::Value = serde_json::from_str(&body).expect("reviews");
+    let of: Vec<_> = all.as_array().expect("a list").iter().map(|r| &r["commit_id"]).collect();
+    assert_eq!(of, [&new, &new, &old], "{body}");
 }
 
 /// Where Forgejo files an inline comment, or fails to: a renamed file has another name in each
@@ -554,7 +690,7 @@ fn inline_comments_land_on_the_line_and_the_version_they_name() {
         inst.fjo(["pr", "review", &n, "-R", &slug, flag, spec]).assert_code(2, spec);
     }
 
-    // A commit's own line numbers are not checked, and this one the old version does not have.
+    // A line the old version does not have: Forgejo fails on it, having filed the one before.
     let failed = inst.fjo([
         "pr",
         "review",
@@ -568,10 +704,29 @@ fn inline_comments_land_on_the_line_and_the_version_they_name() {
         "--old-line",
         "old.txt:999=not there",
     ]);
-    failed.assert_code(7, "Forgejo fails on the second comment");
-    assert!(failed.stderr.contains("one inline comment"), "{}", failed.stderr);
-    let left = reviews(&repo, index).into_iter().find(|r| r.1 == "PENDING").expect("a draft");
-    assert!(failed.stderr.contains(&format!("--review {}`", left.0)), "{}", failed.stderr);
+    failed.assert_code(2, "a line that commit does not have");
+    assert!(reviews(&repo, index).iter().all(|r| r.1 != "PENDING"), "and nothing is left behind");
+
+    // A push, after which the lines of the first commit are its own still.
+    let longer = format!("line 0\n{}", lines.replace("line 2\n", "2\n"));
+    commit_and_push(&clone, "renamed", "new.txt", &longer, "one line more");
+    let on = |spec: &str| {
+        inst.fjo(["pr", "review", &n, "-R", &slug, "--commit", &first, "--line", spec])
+    };
+    on("new.txt:2=as it was").assert_ok("a comment on the older commit");
+    on("other.txt:2=x").assert_code(2, "a file it has no change of");
+    let of = |text: &str| {
+        let (_, body) = repo.api("GET", &format!("pulls/{n}/reviews"), None);
+        let all: serde_json::Value = serde_json::from_str(&body).expect("reviews");
+        let last = all.as_array().and_then(|a| a.last()).cloned().expect("a review");
+        let id = last["id"].to_string();
+        let (_, body) = repo.api("GET", &format!("pulls/{n}/reviews/{id}/comments"), None);
+        assert!(body.contains(text), "{body}");
+        (last["commit_id"].clone(), body)
+    };
+    let (commit, body) = of("as it was");
+    assert_eq!(commit, first.as_str());
+    assert!(body.contains("+2"), "the hunk is the older commit's: {body}");
 }
 
 /// A dismissal needs somebody else's verdict: nobody approves their own pull request.

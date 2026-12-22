@@ -3,7 +3,9 @@ source: crates/fjo/tests/cli.rs
 expression: help
 ---
 List the reviews of a pull request: who reviewed, the verdict, how many inline comments,
-and when. A pending review is listed for its author alone.
+and when. A pending review is listed for its author alone. What it says is not always
+theirs alone: Forgejo sent it to everybody who watches the pull request when it was
+started with a body (fjo pr review --pending -b).
 
   fjo pr review list
   fjo pr review list 42 --json id,state,user

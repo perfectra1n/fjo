@@ -8,6 +8,8 @@ use forgejo_model::{MergePullRequestOption, MergeStyle, PullRequest, Repository}
 
 use super::message::Message;
 use super::{Args, not_now};
+use crate::args::MatchHead;
+use crate::cmd::pr::common;
 use crate::cmd::support;
 
 /// What the merge request asks the server to do.
@@ -33,7 +35,7 @@ pub struct Merge {
     /// `-d`.
     pub delete_head: bool,
     /// `--match-head-commit`.
-    pub head: Option<AbbrevSha>,
+    pub head: Option<MatchHead>,
 }
 
 /// When the server merges.
@@ -161,14 +163,7 @@ impl Merge {
 
     /// `--match-head-commit`, if given, against `head`, the commit #N is or was at.
     pub fn check_head(&self, n: impl std::fmt::Display, head: Option<&str>) -> Result<()> {
-        let Some(typed) = &self.head else { return Ok(()) };
-        let head = head.and_then(|h| h.parse::<CommitSha>().ok());
-        let why = match &head {
-            Some(head) if typed.is_prefix_of(head) => return Ok(()),
-            Some(head) => format!("the head of #{n} is {}, not {typed}", head.short()),
-            None => format!("the head of #{n} could not be read, to compare it with {typed}"),
-        };
-        Err(not_now(n, None, why))
+        common::check_head(n, self.head.as_ref(), head)
     }
 
     /// Refuses a style the repository does not allow. Forgejo does so itself only for an immediate

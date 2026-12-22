@@ -482,7 +482,8 @@ impl Runtime {
     pub fn load_web_credential(&mut self) -> Result<Option<WebCredential>> {
         #[cfg(test)]
         if testing::active() {
-            return Ok(self.login.as_deref().map(testing::web_credential));
+            let whose = testing::web_session().unwrap_or_else(|| self.login.clone());
+            return Ok(whose.as_deref().map(testing::web_credential));
         }
         if let Some(cred) = &self.env_session {
             return Ok(Some(cred.clone()));
@@ -1310,6 +1311,7 @@ pub mod testing {
         static TERM: RefCell<Option<Term>> = const { RefCell::new(None) };
         static SETTINGS: RefCell<Vec<(&'static str, String)>> = const { RefCell::new(Vec::new()) };
         static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
+        static WEB: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
     }
 
     /// Told of each git command as it is about to run, with the directory it runs in. What it
@@ -1338,6 +1340,17 @@ pub mod testing {
         PROBE_404.set(false);
         TERM.with(|t| *t.borrow_mut() = None);
         SETTINGS.with(|c| c.borrow_mut().clear());
+        WEB.with(|w| *w.borrow_mut() = None);
+    }
+
+    /// Have the web session be `login`'s, or have none, until [`clear`]. It is the account's own
+    /// by default.
+    pub fn web_session_of(login: Option<&str>) {
+        WEB.with(|w| *w.borrow_mut() = Some(login.map(str::to_owned)));
+    }
+
+    pub(super) fn web_session() -> Option<Option<String>> {
+        WEB.with(|w| w.borrow().clone())
     }
 
     /// Draw for `term` rather than a pipe in every runtime this thread builds, until [`clear`]:

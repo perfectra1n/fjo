@@ -21,25 +21,30 @@
 //!
 //! They travel in the review's own `comments` array, so the review and its comments arrive
 //! together. With no verdict flag they make a `COMMENT` review, the one verdict that cannot be a
-//! mistake.
+//! mistake. Each is held against the diff before anything is sent ([`super::place`]).
 //!
-//! Each is held against the diff before anything is sent. Forgejo answers 200 to a comment on a
-//! path or a line that does not exist, and files it where no view will ever show it; and a 500 to
-//! one on a line the old version does not have, having filed the comments before it.
+//! # Which commit
+//!
+//! A review always names the commit it is of. An approval or a change request is refused when the
+//! head has moved on from it by the time it goes out: it would count for commits nobody looked at.
+//!
+//! # A pending review
+//!
+//! `--pending` goes another way, [`super::pending`]: the route used here sends to everybody at
+//! once whatever it is given, a pending review included.
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
+use forgejo_core::error::render::Command;
 use forgejo_core::types::{AbbrevSha, CommitSha};
 use forgejo_core::{Error, Result};
-use forgejo_model::{
-    CreatePullReviewComment, CreatePullReviewOptions, PullReview, ReviewStateType,
-};
+use forgejo_model::{CreatePullReviewOptions, PullReview, ReviewStateType};
 use futures::TryStreamExt;
 
 use super::super::{common, threads};
-use super::{Verdict, comments_file, diff_review};
-use crate::args::{PrSelector, Refusal};
-use crate::cmd::diff_view::{self, Change, FileDiff};
+use super::place::{self, Shown};
+use super::{Verdict, comments_file, diff_review, pending};
+use crate::args::{MatchHead, PrSelector, Refusal, YesArg};
 use crate::cmd::support::interact::{self, Holds, Needed};
 use crate::cmd::support::value_file::{self, FileArg, Shape};
 use crate::cmd::support::{self, BodyOpts, Emit, Ext, Interact, usage};
@@ -86,8 +91,16 @@ pub struct Args {
     #[arg(long, value_name = "SHA", value_parser = crate::args::refusing::<AbbrevSha>)]
     pub commit: Option<AbbrevSha>,
 
+    /// Review only if this commit is the head
+    #[arg(long, value_name = "SHA", value_parser = crate::args::refusing::<MatchHead>,
+        conflicts_with = "commit")]
+    pub match_head_commit: Option<MatchHead>,
+
     #[command(flatten)]
     pub body: BodyOpts,
+
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 /// Which version of the file a comment is on.
@@ -174,11 +187,11 @@ impl Checked {
 struct Written {
     event: ReviewStateType,
     comments: Vec<LineComment>,
-    commit: Option<String>,
+    shown: Shown,
 }
 
 pub async fn run(
-    rt: &Runtime,
+    rt: &mut Runtime,
     globals: &GlobalOpts,
     args: &Args,
     checked: Checked,
@@ -186,68 +199,78 @@ pub async fn run(
 ) -> Result<()> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-    let mine = super::mine(&api, &found).await?;
-    let draft = to_join(&found, mine, args, !checked.comments.is_empty())?;
-    let commit = match &args.commit {
-        Some(short) => Some(commit_of(&api, &found, short).await?.to_string()),
-        // The head whose lines the comments are checked against: one pushed meanwhile has others.
-        None if !checked.comments.is_empty() => head_sha(&found.pr),
-        None => None,
-    };
+    let draft = super::mine(&api, &found).await?.into_iter().next();
+    common::check_head(
+        found.pr.number,
+        args.match_head_commit.as_ref(),
+        common::head_sha(&found.pr).as_deref(),
+    )?;
+    if args.pending {
+        return pending::run(rt, &api, &found, args, draft, checked.comments, emit).await;
+    }
+    if let Some(draft) = &draft {
+        return Err(has_draft(&found, draft));
+    }
     let written = if args.in_editor {
-        let (comments, commit) = comments_on_diff(&api, &found, &Interact::of(rt)).await?;
+        let (comments, shown) = comments_on_diff(&api, &found, &Interact::of(rt)).await?;
         if comments.is_empty() && checked.event.is_none() && !args.body.given() {
             return Err(interact::cancelled());
         }
         let event = checked.event.map_or_else(ask_verdict, Ok)?;
         // A second attempt has to be the review this one was.
-        keep(&event, &comments, commit.as_deref());
-        Written { event, comments, commit }
+        keep(&event, &comments, shown.commit.as_deref());
+        if event == ReviewStateType::Pending {
+            return pending::start(rt, &api, &found, args, &shown, &comments, emit).await;
+        }
+        Written { event, comments, shown }
     } else {
         let event = checked.event.map_or_else(|| Verdict::default().required(), Ok)?;
-        Written { event, comments: checked.comments, commit }
+        let shown = shown(&api, &found, args, &checked.comments).await?;
+        Written { event, comments: checked.comments, shown }
     };
-    send(rt, args, &api, &found, draft.as_ref(), written, emit).await
+    send(rt, args, &api, &found, written, emit).await
 }
 
-/// The pending review this one becomes part of: one of `mine`, under `--pending` alone.
-///
-/// Forgejo makes any review part of its author's pending one. A verdict would publish what was
-/// left for later, and a second text replaces the first, so both are refused.
-fn to_join(
+/// What the diff of the commit the review is of shows: `--commit`'s, or the head's.
+pub(super) async fn shown(
+    api: &Api,
     found: &common::Found,
-    mine: Vec<PullReview>,
     args: &Args,
-    comments: bool,
-) -> Result<Option<PullReview>> {
-    let Some(draft) = mine.into_iter().next() else { return Ok(None) };
+    comments: &[LineComment],
+) -> Result<Shown> {
+    let commit = match &args.commit {
+        Some(short) => commit_of(api, found, short).await?.to_string(),
+        None => match common::head_sha(&found.pr) {
+            Some(head) => head,
+            None if comments.is_empty() => return Ok(Shown::of_diff(None, "")),
+            None => {
+                let (head, diff) = place::head_diff(api, found).await?;
+                return Ok(Shown::of_diff(head, &diff));
+            }
+        },
+    };
+    Shown::of_commit(api, found, &commit, comments).await
+}
+
+/// Why no other review is sent while its author has `draft`, a pending one: Forgejo makes any review
+/// part of that one, so it would publish what was left for later.
+fn has_draft(found: &common::Found, draft: &PullReview) -> Error {
     let (id, n) = (draft.id, found.pr.number.to_string());
     let submit = found.command("pr review submit").operand(&n);
-    if !args.pending {
-        let delete = found.command("pr review delete").operand(&n);
-        return Err(super::conflict(
-            format!("review {id} on #{n}"),
-            "pending",
-            format!(
-                "you have a pending review on #{n} already ({}), and Forgejo would publish it as \
-                 part of this one",
-                super::inline(draft.comments_count),
-            ),
-        )
-        .with_hint(format!(
-            "finish it with `{submit}`, drop it with `{}`, or add to it with --pending",
-            delete.flag_value("--review", &id.to_string()),
-        )));
-    }
-    let texts = args.body.given() && !draft.body.trim().is_empty();
-    if texts || !comments && !args.in_editor && !args.body.given() {
-        let why = if texts { "has a text, which this one would replace" } else { "exists" };
-        return Err(usage(format!(
-            "your pending review {id} on #{n} {why}. Add inline comments to it with --line or \
-             --in-editor, or give the final text to `{submit}`",
-        )));
-    }
-    Ok(Some(draft))
+    let delete = found.command("pr review delete").operand(&n);
+    super::conflict(
+        format!("review {id} on #{n}"),
+        "pending",
+        format!(
+            "you have a pending review on #{n} already ({}), and Forgejo would publish it as part \
+             of this one",
+            super::inline(draft.comments_count),
+        ),
+    )
+    .with_hint(format!(
+        "finish it with `{submit}`, drop it with `{}`, or add to it with --pending",
+        delete.flag_value("--review", &id.to_string()),
+    ))
 }
 
 /// The commit of the pull request `short` abbreviates. Forgejo takes any commit here, and files
@@ -268,7 +291,8 @@ async fn commit_of(api: &Api, found: &common::Found, short: &AbbrevSha) -> Resul
     match of_it.len() {
         1 => Ok(of_it.remove(0)),
         0 => Err(usage(format!(
-            "{short} is not a commit of #{}; `{}` lists them",
+            "{short} is not a commit of #{}; `{}` lists them. If a force push replaced it, the \
+             lines may be others now: look at them again, and leave --commit out",
             found.pr.number,
             found.command("pr view").operand(&found.pr.number.to_string()).flag("--web"),
         ))),
@@ -284,30 +308,147 @@ async fn send(
     args: &Args,
     api: &Api,
     found: &common::Found,
-    draft: Option<&PullReview>,
-    Written { event, comments, commit }: Written,
+    Written { event, comments, shown }: Written,
     emit: &mut Emit,
 ) -> Result<()> {
-    let comments = place(api, found, comments, args.commit.is_none()).await?;
-    let body = body(rt, args, &event, !comments.is_empty(), draft)?;
-    let sent = comments.len();
+    let placed = shown.place(found, &comments)?;
+    let body = body(rt, args, &event, !comments.is_empty())?;
+    let written = Unsent { args, event: &event, comments: &comments, body: &body };
+    still_so(api, found, &written, shown.commit.as_deref()).await?;
     let options = CreatePullReviewOptions {
         body: Some(body),
         event: Some(event.clone()),
-        comments: (!comments.is_empty()).then_some(comments),
-        commit_id: commit,
+        comments: (!placed.is_empty()).then_some(placed),
+        commit_id: shown.commit,
     };
+    let review = post(api, found, &options).await?;
+    if emit.machine() {
+        return emit.json(&review);
+    }
+    support::note(
+        rt.term(),
+        &format!("{} review submitted on #{}", event.as_str(), found.pr.number),
+    );
+    Ok(())
+}
+
+/// A review that has not gone out, for the command that sends it again.
+struct Unsent<'a> {
+    args: &'a Args,
+    event: &'a ReviewStateType,
+    comments: &'a [LineComment],
+    body: &'a str,
+}
+
+impl Unsent<'_> {
+    /// That command, with `about`, the commit it is for. What was not typed on the command line is
+    /// saved first.
+    fn again(&self, found: &common::Found, about: (&str, &str)) -> Command {
+        let mut cmd = found.command("pr review").operand(&found.pr.number.to_string());
+        if !flag_of(self.event).is_empty() {
+            cmd = cmd.flag(flag_of(self.event));
+        } else if self.comments.is_empty() {
+            cmd = cmd.flag("--comment");
+        }
+        cmd = cmd.flag_value(about.0, about.1);
+        if !self.comments.is_empty() {
+            cmd = comments_again(cmd, self.comments);
+        }
+        if !self.body.is_empty() {
+            let given = &self.args.body;
+            cmd = interact::body_again(
+                cmd,
+                self.body,
+                given.body_file.as_deref(),
+                given.body.is_some(),
+            );
+        }
+        cmd
+    }
+
+    /// Whether somebody was asked for something, and may have taken a while.
+    fn took_a_while(&self) -> bool {
+        self.args.in_editor || self.args.body.editor || !self.args.body.given()
+    }
+}
+
+/// `cmd` with `comments`, saved in a new file.
+pub(super) fn comments_again(cmd: Command, comments: &[LineComment]) -> Command {
+    let text = comments_file::write(comments);
+    match interact::save_body(&text, Ext::Json) {
+        Some(saved) => {
+            interact::delivered();
+            cmd.flag_value("--comments-file", &saved)
+        }
+        None => comments.iter().fold(cmd, |cmd, c| {
+            let flag = if c.side == Side::New { "--line" } else { "--old-line" };
+            cmd.flag_value(flag, &format!("{}:{}={}", c.path, c.line, c.body))
+        }),
+    }
+}
+
+/// Look once more, right before the review goes out, at what it depends on: that its author has no
+/// pending review Forgejo would make it part of, and, for an approval or a change request, that the
+/// head is still `seen`, the commit it was written about. `--commit` says which commit is meant
+/// whatever the head is.
+async fn still_so(
+    api: &Api,
+    found: &common::Found,
+    written: &Unsent<'_>,
+    seen: Option<&str>,
+) -> Result<()> {
+    let (event, n) = (written.event, found.pr.number);
+    let about = seen.unwrap_or_default();
+    let for_the_lines = ("--commit", about);
+    if written.took_a_while()
+        && let Some(draft) = super::mine(api, found).await?.into_iter().next()
+    {
+        let flag =
+            if written.comments.is_empty() { "--match-head-commit" } else { for_the_lines.0 };
+        let again = written.again(found, (flag, about));
+        let e = has_draft(found, &draft);
+        let hint = e.ctx.hint.clone().unwrap_or_default();
+        return Err(e.with_hint(format!("{hint}. Then `{again}` sends this review")));
+    }
+    let verdict = matches!(event, ReviewStateType::Approved | ReviewStateType::RequestChanges);
+    if !verdict || written.args.commit.is_some() {
+        return Ok(());
+    }
     let (owner, name) = (&found.slug.owner, &found.slug.name);
-    let made = api.repo().create_pull_review(owner, name, found.index(), &options).await;
-    let review = match made {
+    let now = common::head_sha(&api.repo().get_pull_request(owner, name, found.index()).await?);
+    let (Some(old), Some(new)) = (seen, now.as_deref()) else { return Ok(()) };
+    if old == new {
+        return Ok(());
+    }
+    let look = found.command("pr diff").operand(&n.to_string());
+    let then = if written.comments.is_empty() {
+        format!("`{}` sends it for that", written.again(found, ("--match-head-commit", new)))
+    } else {
+        format!(
+            "`{}` sends it for the commit it was written about",
+            written.again(found, for_the_lines)
+        )
+    };
+    Err(super::moved(n, old, new).with_hint(format!("`{look}` shows what it is now; {then}")))
+}
+
+/// Send a review that is not part of another, and say where the answer is not what was asked for.
+pub(super) async fn post(
+    api: &Api,
+    found: &common::Found,
+    options: &CreatePullReviewOptions,
+) -> Result<PullReview> {
+    let sent = options.comments.as_ref().map_or(0, Vec::len);
+    let (owner, name, n) = (&found.slug.owner, &found.slug.name, found.pr.number);
+    let review = match api.repo().create_pull_review(owner, name, found.index(), options).await {
         Ok(review) => review,
-        Err(e) if sent > 0 => return Err(with_what_is_left(api, found, draft, e).await),
+        Err(e) if sent > 0 => return Err(with_what_is_left(api, found, e).await),
         Err(e) => return Err(e),
     };
     interact::delivered();
-
-    let n = found.pr.number;
-    if review.state != event {
+    if let Some(event) = &options.event
+        && review.state != *event
+    {
         support::warn(&format!(
             "Forgejo recorded review {} on #{n} as {}, not {}",
             review.id,
@@ -315,61 +456,39 @@ async fn send(
             event.as_str()
         ));
     }
-    let before = draft.map_or(0, |d| count(d.comments_count));
-    let filed = count(review.comments_count).saturating_sub(before);
+    let filed = count(review.comments_count);
     if filed < sent {
         support::warn(&format!("Forgejo filed {filed} of the {} sent", super::inline(sent)));
     }
-    if emit.machine() {
-        return emit.json(&review);
-    }
-    support::note(
-        rt.term(),
-        &if event == ReviewStateType::Pending {
-            format!(
-                "{} pending review {} on #{n}; finish it with `{}`",
-                if draft.is_some() { "added to" } else { "started" },
-                review.id,
-                found.command("pr review submit").operand(&n.to_string())
-            )
-        } else {
-            format!("{} review submitted on #{n}", event.as_str())
-        },
-    );
-    Ok(())
+    Ok(review)
 }
 
 fn count(n: impl TryInto<usize>) -> usize {
     n.try_into().unwrap_or_default()
 }
 
-/// `e`, the failure of a review with inline comments, saying what it left behind. Forgejo files
-/// the comments one by one in a pending review before it sends that, so one it fails on leaves the
-/// ones before it there, and sending all of them again would file those twice.
-async fn with_what_is_left(
-    api: &Api,
-    found: &common::Found,
-    draft: Option<&PullReview>,
-    e: Error,
-) -> Error {
+/// `e`, the failure of a review with inline comments sent when there was no pending one, saying
+/// what it left behind. Forgejo starts a pending review for the first comment and files them there
+/// one by one before it sends that, so one it fails on leaves the review, with the comments before
+/// it, and sending all of them again would file those twice.
+pub(super) async fn with_what_is_left(api: &Api, found: &common::Found, e: Error) -> Error {
     if forgejo_core::dry_run::withheld(&e) || e.ctx.unsent {
         return e;
     }
-    let before = draft.map_or(0, |d| count(d.comments_count));
     let Ok(now) = super::mine(api, found).await else { return e };
-    let Some(left) = now.into_iter().next().filter(|r| count(r.comments_count) > before) else {
-        return e;
-    };
-    let n = found.pr.number.to_string();
-    let kept = super::inline(count(left.comments_count) - before);
+    let Some(left) = now.into_iter().next() else { return e };
     let id = left.id.to_string();
-    let next = if draft.is_some() {
-        "leave those out when you try again".to_owned()
-    } else {
-        let delete = found.command("pr review delete").operand(&n).flag_value("--review", &id);
-        format!("delete it with `{delete}` before you try again")
+    let delete = found
+        .command("pr review delete")
+        .operand(&found.pr.number.to_string())
+        .flag_value("--review", &id);
+    let kept = match count(left.comments_count) {
+        0 => format!("Forgejo left an empty pending review of yours, {id}"),
+        n => {
+            format!("Forgejo kept {} of this review in your pending review {id}", super::inline(n))
+        }
     };
-    let said = format!("Forgejo kept {kept} of this review in your pending review {id}; {next}");
+    let said = format!("{kept}; delete it with `{delete}` before you try again");
     let hint = match e.ctx.hint.as_deref() {
         Some(hint) => format!("{said}. {hint}"),
         None => said,
@@ -377,19 +496,8 @@ async fn with_what_is_left(
     e.with_hint(hint)
 }
 
-/// The review's body: given, asked for, the draft's own, or empty where Forgejo allows that.
-fn body(
-    rt: &Runtime,
-    args: &Args,
-    event: &ReviewStateType,
-    inline: bool,
-    draft: Option<&PullReview>,
-) -> Result<String> {
-    if let Some(draft) = draft
-        && !draft.body.trim().is_empty()
-    {
-        return Ok(draft.body.clone());
-    }
+/// The review's body: given, asked for, or empty where Forgejo allows that.
+fn body(rt: &Runtime, args: &Args, event: &ReviewStateType, inline: bool) -> Result<String> {
     if needs_body(event, inline) {
         let why = format!("Forgejo requires a body for a {} review", event.as_str());
         return super::words(rt, &args.body, "Review body", &why);
@@ -423,27 +531,16 @@ fn ask_verdict() -> Result<ReviewStateType> {
 }
 
 /// `--in-editor`: open the annotated diff, and read back the comments written on it, with the
-/// commit they are on.
+/// diff they were written on.
 ///
 /// The review is sent for the head the diff was of, so a push while the editor is open does not
-/// move the comments. A head that moved while the diff was read is refused before the editor
-/// opens, as the two could be of different commits.
-async fn comments_on_diff(
+/// move the comments.
+pub(super) async fn comments_on_diff(
     api: &Api,
     found: &common::Found,
     editor: &Interact,
-) -> Result<(Vec<LineComment>, Option<String>)> {
-    let (owner, name, n) = (&found.slug.owner, &found.slug.name, found.pr.number);
-    let commit = head_sha(&found.pr);
-    let diff = diff_of(api, found).await?;
-    let now = head_sha(&api.repo().get_pull_request(owner, name, found.index()).await?);
-    if now != commit {
-        return Err(super::conflict(
-            format!("pull request #{n}"),
-            "changed",
-            format!("a push moved the head of #{n} while its diff was read; run the review again"),
-        ));
-    }
+) -> Result<(Vec<LineComment>, Shown)> {
+    let (commit, diff) = place::head_diff(api, found).await?;
     let threads = threads::load(api, &found.slug, found.index()).await?;
     let existing: Vec<_> = threads.into_iter().flat_map(|t| t.comments).collect();
     let seed = diff_review::annotate(found.index(), &found.slug, &diff, &existing);
@@ -451,121 +548,25 @@ async fn comments_on_diff(
     let comments = diff_review::parse(&diff, &seed, &edited)
         .map_err(|refused| usage(format!("{refused}. Nothing was sent")))?;
     keep(&ReviewStateType::Comment, &comments, commit.as_deref());
-    Ok((comments, commit))
+    Ok((comments, Shown::of_diff(commit, &diff)))
 }
 
-fn head_sha(pr: &forgejo_model::PullRequest) -> Option<String> {
-    pr.head.as_ref().map(|h| h.sha.clone()).filter(|sha| !sha.is_empty())
+/// The flag of a review's verdict; a comment has none, where it has inline comments.
+fn flag_of(event: &ReviewStateType) -> &'static str {
+    match event {
+        ReviewStateType::Approved => "--approve",
+        ReviewStateType::RequestChanges => "--request-changes",
+        ReviewStateType::Pending => "--pending",
+        _ => "",
+    }
 }
 
 /// Keep `comments`, just written in an editor, in the form that sends them again.
-fn keep(event: &ReviewStateType, comments: &[LineComment], commit: Option<&str>) {
-    let verdict = match event {
-        ReviewStateType::Approved => " --approve",
-        ReviewStateType::RequestChanges => " --request-changes",
-        ReviewStateType::Pending => " --pending",
-        _ => "",
-    };
+pub(super) fn keep(event: &ReviewStateType, comments: &[LineComment], commit: Option<&str>) {
     let commit = commit.map_or_else(String::new, |sha| format!(" --commit {sha}"));
-    let flags = format!("{commit}{verdict}");
+    let flags = format!("{commit} {}", flag_of(event));
+    let flags = flags.trim_end().to_owned();
     interact::instead(comments_file::write(comments), Ext::Json, Holds::Comments { flags });
-}
-
-async fn diff_of(api: &Api, found: &common::Found) -> Result<String> {
-    let query = forgejo_client::query::RepoDownloadPullDiffOrPatchQuery::default();
-    let (owner, name) = (&found.slug.owner, &found.slug.name);
-    api.repo().download_pull_diff_or_patch(owner, name, found.index(), "diff", &query).await
-}
-
-/// The inline comments in the API's shape, once each is known to be on a line of the diff.
-///
-/// `lines` is whether the diff's own line numbers are the ones meant: with `--commit` they are
-/// another commit's, and only the path is checked. Reads the diff only when there is a comment.
-async fn place(
-    api: &Api,
-    found: &common::Found,
-    comments: Vec<LineComment>,
-    lines: bool,
-) -> Result<Vec<CreatePullReviewComment>> {
-    if comments.is_empty() {
-        return Ok(Vec::new());
-    }
-    let diff = diff_of(api, found).await?;
-    let files = diff_view::files(diff.as_bytes());
-    comments.into_iter().map(|c| place_one(found, &files, c, lines)).collect()
-}
-
-/// One comment of [`place`].
-///
-/// A renamed file has two names, and Forgejo looks a line up in the version it is of: a comment on
-/// a removed line has to carry the old name (the new one is a 500, "no such path"), one on an
-/// added line the new.
-fn place_one(
-    found: &common::Found,
-    files: &[FileDiff<'_>],
-    LineComment { path, line, body, side }: LineComment,
-    lines: bool,
-) -> Result<CreatePullReviewComment> {
-    let n = found.pr.number;
-    let new = files.iter().find(|f| f.new_path == path);
-    let old = files.iter().find(|f| f.old_path == path);
-    let file = match side {
-        Side::New => new.or(old),
-        Side::Old => old.or(new),
-    };
-    let Some(file) = file else {
-        let list = found.command("pr files").operand(&n.to_string());
-        return Err(usage(format!(
-            "{path} is not among the files #{n} changes, and Forgejo would file a comment on it \
-             where nobody can see it; `{list}` lists the ones it does"
-        )));
-    };
-    match side {
-        Side::New if file.change == Change::Deleted => {
-            return Err(usage(format!(
-                "#{n} deletes {path}, so its lines are all old ones: use --old-line (old_position)"
-            )));
-        }
-        Side::New if file.new_path != path => {
-            return Err(usage(format!(
-                "#{n} renames {path} to {0}; comment on a line of the new version as {0}",
-                file.new_path
-            )));
-        }
-        Side::Old if file.change == Change::Added => {
-            return Err(usage(format!(
-                "#{n} adds {path}, so it has no old lines: use --line (new_position)"
-            )));
-        }
-        Side::New | Side::Old => {}
-    }
-    if lines {
-        let shown = diff_review::shown(&String::from_utf8_lossy(file.text), side);
-        if !shown.iter().any(|lines| lines.contains(&line)) {
-            let ranges: Vec<String> =
-                shown.iter().map(|r| format!("{}-{}", r.start(), r.end())).collect();
-            let which = if side == Side::New { "new" } else { "old" };
-            return Err(usage(format!(
-                "line {line} of {path} is not in the diff of #{n}, where the comment would be \
-                 looked for; {}",
-                if ranges.is_empty() {
-                    format!("the diff shows no line of its {which} version")
-                } else {
-                    format!("of the {which} version it shows lines {}", ranges.join(", "))
-                }
-            )));
-        }
-    }
-    // The other side is left out rather than sent as 0, which is what the API reads an absent
-    // position as.
-    let path = if side == Side::New { file.new_path.clone() } else { file.old_path.clone() };
-    Ok(CreatePullReviewComment {
-        path: Some(path),
-        body: Some(body),
-        new_position: (side == Side::New).then_some(line),
-        old_position: (side == Side::Old).then_some(line),
-        extra_lines_count: None,
-    })
 }
 
 #[cfg(test)]
@@ -575,6 +576,7 @@ mod tests {
     use forgejo_core::http::FakeTransport;
     use forgejo_core::http::transport::Canned;
 
+    use super::super::testing::{DIFF, DRAFT, HEAD, PR, PULL, REVIEWS, review};
     use super::*;
     use crate::cmd::support::testing;
 
@@ -655,42 +657,7 @@ mod tests {
         assert!(e.to_string().contains("--comments-file"), "{e}");
     }
 
-    const PR: &str = r#"{"number":42,"title":"t","state":"open","head":{"ref":"feature","label":"feature","sha":"abc1234000000000000000000000000000000000"},"base":{"ref":"main","label":"main","sha":"def"}}"#;
     const REVIEW: &str = r#"{"id":10,"state":"COMMENT","comments_count":2,"user":{"login":"me"}}"#;
-    const REVIEWS: &str = "/api/v1/repos/o/r/pulls/42/reviews";
-    /// `README.md` changed, `src/old.rs` renamed and changed, one file added and one deleted.
-    const DIFF: &str = "\
-diff --git a/README.md b/README.md
---- a/README.md
-+++ b/README.md
-@@ -1,3 +1,3 @@
- keep
--old
-+new
- end
-diff --git a/src/old.rs b/src/new.rs
-similarity index 90%
-rename from src/old.rs
-rename to src/new.rs
---- a/src/old.rs
-+++ b/src/new.rs
-@@ -9,2 +9,3 @@
- a
-+b
- c
-diff --git a/added.rs b/added.rs
-new file mode 100644
---- /dev/null
-+++ b/added.rs
-@@ -0,0 +1 @@
-+x
-diff --git a/gone.rs b/gone.rs
-deleted file mode 100644
---- a/gone.rs
-+++ /dev/null
-@@ -1 +0,0 @@
--x
-";
 
     fn fake() -> Arc<FakeTransport> {
         fake_with("[]", Canned::json(200, REVIEW))
@@ -708,36 +675,12 @@ deleted file mode 100644
         Arc::new(f)
     }
 
-    const PULL: &str = "/api/v1/repos/o/r/pulls/42";
-
-    fn review(words: &[&str], fake: &Arc<FakeTransport>) -> testing::Said {
-        let mut argv = vec!["pr", "review", "42", "-R", "o/r"];
-        argv.extend_from_slice(words);
-        testing::run_both(&argv, fake, testing::checkout)
-    }
-
     fn posts(fake: &Arc<FakeTransport>) -> usize {
         testing::calls(fake, "POST", REVIEWS).len()
     }
 
     fn sent(fake: &Arc<FakeTransport>) -> serde_json::Value {
         testing::body(fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews")
-    }
-
-    /// Bug this prevents — measured on Forgejo 28.4: a pending review with neither a body nor an
-    /// inline comment is a 422 (`review requires a body or a comment`). Asked for here instead.
-    #[test]
-    fn a_pending_review_with_nothing_in_it_asks_for_a_body() {
-        let fake = fake();
-        let e = testing::run_argv(
-            &["pr", "review", "42", "-R", "o/r", "--pending", "--no-input"],
-            fake.clone(),
-            testing::checkout,
-        )
-        .unwrap_err();
-        assert_eq!(e.exit_code(), 2);
-        assert!(e.to_string().contains("--body"), "{e}");
-        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
     }
 
     /// Bug this prevents: `-b ''` (or an empty `-F` file) on a review that needs words read as
@@ -809,23 +752,6 @@ deleted file mode 100644
         assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
     }
 
-    #[test]
-    fn a_pending_review_is_sent_as_one_and_needs_a_body() {
-        let pending = Canned::json(200, r#"{"id":10,"state":"PENDING","comments_count":1}"#);
-        let fake = fake_with("[]", pending);
-        let line = ["--pending", "--line", "README.md:2=later"];
-        let e = review(&[&line[..], &["--no-input"]].concat(), &fake).result.unwrap_err();
-        assert_eq!(e.exit_code(), 2, "{e}");
-        assert!(e.to_string().contains("--body"), "{e}");
-        assert_eq!(posts(&fake), 0);
-
-        let said = review(&[&line[..], &["-b", "first pass"]].concat(), &fake);
-        said.result.unwrap();
-        assert_eq!(said.err, "", "as asked");
-        assert_eq!(sent(&fake)["event"], "PENDING");
-        assert_eq!(sent(&fake)["body"], "first pass");
-    }
-
     /// Inline comments are enough words for a comment and for nothing else.
     #[test]
     fn only_a_comment_is_excused_from_a_body_by_its_inline_comments() {
@@ -835,8 +761,6 @@ deleted file mode 100644
         assert!(needs_body(&ReviewStateType::RequestChanges, true));
         assert!(needs_body(&ReviewStateType::Pending, true));
     }
-
-    const DRAFT: &str = r#"[{"id":9,"state":"PENDING","body":"my notes","comments_count":2,"user":{"login":"me"}}]"#;
 
     /// Bug this prevents: a draft published by an unrelated approval. Forgejo makes every review
     /// part of its author's pending one, comments and all.
@@ -861,26 +785,6 @@ deleted file mode 100644
         let fake = fake_with(&theirs, Canned::json(200, REVIEW));
         review(&["-a"], &fake).result.unwrap();
         assert_eq!(posts(&fake), 1);
-    }
-
-    /// Bug this prevents: the text of a draft lost by adding a comment to it. Forgejo replaces the
-    /// text with the one sent, an empty one included.
-    #[test]
-    fn a_comment_added_to_a_draft_keeps_its_text() {
-        let joined = r#"{"id":9,"state":"PENDING","body":"my notes","comments_count":3}"#;
-        let fake = fake_with(DRAFT, Canned::json(200, joined));
-        let said = review(&["--pending", "--line", "README.md:2=x"], &fake);
-        said.result.unwrap();
-        assert_eq!(said.err, "");
-        assert_eq!(sent(&fake)["body"], "my notes");
-        // Another text would replace it, and nothing at all to add is a mistake.
-        let fake = fake_with(DRAFT, Canned::json(200, joined));
-        for words in [&["--pending", "-b", "new"][..], &["--pending"]] {
-            let e = review(words, &fake).result.unwrap_err();
-            assert_eq!(e.exit_code(), 2, "{e}");
-            assert!(e.to_string().contains("pr review submit"), "{e}");
-        }
-        assert_eq!(posts(&fake), 0);
     }
 
     /// Bug this prevents: comments filed twice by a second attempt. Forgejo files them one by one
@@ -915,6 +819,20 @@ deleted file mode 100644
         assert_eq!(posts(&fake), 1);
     }
 
+    /// Bug this prevents: an empty pending review nobody was told about, which then stands in the way
+    /// of every other review. Forgejo starts it before it looks at the first comment.
+    #[test]
+    fn a_failure_on_the_first_comment_names_the_review_it_left() {
+        const EMPTY: &str =
+            r#"[{"id":9,"state":"PENDING","comments_count":0,"user":{"login":"me"}}]"#;
+        let blame = Canned::json(500, r#"{"message":"blame"}"#);
+        let fake = answering(&[HEAD], &["[]", EMPTY], blame);
+        let e = review(&["-c", "--line", "README.md:2=x", "-b", "y"], &fake).result.unwrap_err();
+        let hint = e.ctx.hint.clone().unwrap_or_default();
+        assert!(hint.contains("left an empty pending review of yours, 9"), "{hint}");
+        assert!(hint.contains("fjo pr review delete 42"), "{hint}");
+    }
+
     /// Bug this prevents: an answer that is not what was asked for, taken for success.
     #[test]
     fn an_answer_that_is_not_what_was_asked_is_said() {
@@ -938,6 +856,107 @@ deleted file mode 100644
         assert_eq!(posts(&fake), 1);
     }
 
+    /// Pull request 42, whose head is `heads[n]` the n-th time it is read, and then the last of them.
+    /// `drafts` are the caller's pending reviews, likewise.
+    fn moving(
+        heads: &'static [&'static str],
+        drafts: &'static [&'static str],
+    ) -> Arc<FakeTransport> {
+        answering(heads, drafts, Canned::json(200, REVIEW))
+    }
+
+    /// [`moving`], where a review sent gets `answer`.
+    fn answering(
+        heads: &'static [&'static str],
+        drafts: &'static [&'static str],
+        answer: Canned,
+    ) -> Arc<FakeTransport> {
+        let nth = |all: &'static [&'static str]| {
+            let reads = std::sync::atomic::AtomicUsize::new(0);
+            move || {
+                let read = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                all[read.min(all.len() - 1)]
+            }
+        };
+        let (head, draft) = (nth(heads), nth(drafts));
+        let f = testing::on_fn(testing::transport(), "GET", PULL, move |_| {
+            Canned::json(200, PR.replace(HEAD, head()))
+        });
+        let f = testing::on(f, "GET", &format!("{PULL}.diff"), Canned::text(200, DIFF));
+        let f = testing::on(f, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
+        let f = testing::on_fn(f, "GET", REVIEWS, move |_| testing::one_page(draft()));
+        Arc::new(testing::on(f, "POST", REVIEWS, answer))
+    }
+
+    fn rendered(e: &Error) -> String {
+        forgejo_core::error::render::render(e, forgejo_core::error::render::Color::Never)
+    }
+
+    const NEXT: &str = "def5678000000000000000000000000000000000";
+
+    /// Bug this prevents: an approval of commits pushed after the pull request was read. A review
+    /// names the commit it is of, and a verdict is refused when that is the head no more; what was
+    /// written, and how to send it, is said.
+    #[test]
+    fn a_verdict_is_refused_when_the_head_moved() {
+        for verdict in ["-a", "-r"] {
+            let fake = moving(&[HEAD, NEXT], &["[]"]);
+            let e = review(&[verdict, "-b", "fine"], &fake).result.unwrap_err();
+            assert_eq!(e.exit_code(), 1, "{e}");
+            let said = rendered(&e);
+            assert!(said.contains("is def5678000 now, and your review is of abc1234000"), "{said}");
+            assert!(said.contains(&format!("--match-head-commit {NEXT}")), "{said}");
+            assert!(said.contains("--body fine"), "{said}");
+            assert_eq!(posts(&fake), 0);
+        }
+        // Inline comments stay with the commit whose lines they are on.
+        let fake = moving(&[HEAD, HEAD, NEXT], &["[]"]);
+        let e = review(&["-a", "--line", "README.md:2=x"], &fake).result.unwrap_err();
+        let said = rendered(&e);
+        assert!(said.contains(&format!("--approve --commit {HEAD} --comments-file")), "{said}");
+        assert_eq!(posts(&fake), 0);
+        // A comment is no verdict, and one on a commit named is of that commit.
+        let fake = moving(&[HEAD, NEXT], &["[]"]);
+        review(&["-c", "-b", "x"], &fake).result.unwrap();
+        assert_eq!(sent(&fake)["commit_id"], HEAD);
+    }
+
+    /// The head that was looked at can be named, and `current` is the one there is.
+    #[test]
+    fn match_head_commit_reviews_that_head_and_no_other() {
+        for head in ["abc1234", "current"] {
+            let fake = moving(&[HEAD], &["[]"]);
+            review(&["-a", "--match-head-commit", head], &fake).result.unwrap();
+            assert_eq!(sent(&fake)["commit_id"], HEAD);
+        }
+        let fake = moving(&[HEAD], &["[]"]);
+        let e = review(&["-a", "--match-head-commit", "def5678"], &fake).result.unwrap_err();
+        assert!(rendered(&e).contains("the head of #42 is abc1234"), "{}", rendered(&e));
+        assert_eq!(posts(&fake), 0);
+    }
+
+    /// Bug this prevents: a pending review started elsewhere while the text was asked for, published
+    /// by an approval that found none when it began.
+    #[test]
+    fn a_draft_started_while_the_review_was_written_is_met() {
+        let fake = moving(&[HEAD], &["[]", DRAFT]);
+        let e = review(&["-a"], &fake).result.unwrap_err();
+        let said = rendered(&e);
+        assert!(said.contains("you have a pending review on #42 already"), "{said}");
+        assert!(said.contains(&format!("--approve --match-head-commit {HEAD}")), "{said}");
+        assert_eq!(posts(&fake), 0);
+    }
+
+    /// Bug this prevents: a push while the diff was read, so that the lines are one commit's and the
+    /// review another's.
+    #[test]
+    fn a_head_that_moved_while_the_diff_was_read_is_refused() {
+        let fake = moving(&[HEAD, NEXT], &["[]"]);
+        let e = review(&["--line", "README.md:2=x"], &fake).result.unwrap_err();
+        assert!(rendered(&e).contains("a push moved the head of #42"), "{}", rendered(&e));
+        assert_eq!(posts(&fake), 0);
+    }
+
     /// Bug this prevents: comments checked against one head and filed on the lines of the next,
     /// pushed in between.
     #[test]
@@ -945,48 +964,6 @@ deleted file mode 100644
         let fake = fake();
         review(&["--line", "README.md:2=x"], &fake).result.unwrap();
         assert_eq!(sent(&fake)["commit_id"], "abc1234000000000000000000000000000000000");
-    }
-
-    /// Where each comment is sent, or why it is not.
-    async fn placed(flag: &str, spec: &str) -> std::result::Result<serde_json::Value, String> {
-        let a = args(&["fjo", flag, spec]);
-        let comments: Vec<LineComment> = a.lines.iter().chain(&a.old_lines).cloned().collect();
-        let pr = serde_json::from_str(PR).unwrap();
-        let found = common::Found { slug: forgejo_core::types::RepoSlug::new("o", "r"), pr };
-        let sent = place(&testing::api(fake()), &found, comments, true).await;
-        sent.map(|c| serde_json::to_value(&c[0]).unwrap()).map_err(|e| {
-            assert_eq!(e.exit_code(), 2);
-            e.to_string()
-        })
-    }
-
-    /// Bug this prevents: a comment where nobody sees it. Forgejo files one on a path or a line that
-    /// is not in the diff, and answers a 500 to a removed line of a renamed file under its new name.
-    #[tokio::test]
-    async fn a_comment_is_on_a_line_of_the_diff_under_the_name_of_that_version() {
-        let new = |path: &str, line: i64| {
-            Ok(serde_json::json!({"path": path, "body": "x", "new_position": line}))
-        };
-        let old = |path: &str, line: i64| {
-            Ok(serde_json::json!({"path": path, "body": "x", "old_position": line}))
-        };
-        assert_eq!(placed("--line", "README.md:2=x").await, new("README.md", 2));
-        assert_eq!(placed("--old-line", "README.md:2=x").await, old("README.md", 2));
-        assert_eq!(placed("--line", "src/new.rs:10=x").await, new("src/new.rs", 10));
-        assert_eq!(placed("--old-line", "src/new.rs:9=x").await, old("src/old.rs", 9));
-        assert_eq!(placed("--old-line", "src/old.rs:9=x").await, old("src/old.rs", 9));
-        assert_eq!(placed("--old-line", "gone.rs:1=x").await, old("gone.rs", 1));
-        for (flag, spec, why) in [
-            ("--line", "src/nwe.rs:3=x", "not among the files #42 changes"),
-            ("--line", "src/old.rs:9=x", "renames src/old.rs to src/new.rs"),
-            ("--line", "gone.rs:1=x", "use --old-line"),
-            ("--old-line", "added.rs:1=x", "use --line"),
-            ("--line", "README.md:99=x", "it shows lines 1-3"),
-            ("--old-line", "src/old.rs:11=x", "it shows lines 9-10"),
-        ] {
-            let said = placed(flag, spec).await.unwrap_err();
-            assert!(said.contains(why), "{flag} {spec}: {said}");
-        }
     }
 
     #[test]
@@ -1001,7 +978,7 @@ deleted file mode 100644
         script: &str,
         fake: &Arc<FakeTransport>,
         head: &str,
-    ) -> Result<(Vec<LineComment>, Option<String>)> {
+    ) -> Result<(Vec<LineComment>, Shown)> {
         let mut pr: forgejo_model::PullRequest = serde_json::from_str(PR).unwrap();
         pr.head.as_mut().unwrap().sha = head.to_owned();
         let found = common::Found { slug: forgejo_core::types::RepoSlug::new("o", "r"), pr };
@@ -1009,17 +986,15 @@ deleted file mode 100644
         comments_on_diff(&testing::api(Arc::clone(fake)), &found, &editor).await
     }
 
-    const HEAD: &str = "abc1234000000000000000000000000000000000";
-
     /// Bug this prevents: a push while the editor is open moving the comments to other lines. They
     /// are sent for the commit whose diff was shown.
     #[tokio::test]
     async fn a_comment_written_in_the_editor_is_on_the_line_above_it_and_that_commit() {
-        let (comments, commit) = edited("s/^+new$/&\\n# nit/", &fake(), HEAD).await.unwrap();
+        let (comments, shown) = edited("s/^+new$/&\\n# nit/", &fake(), HEAD).await.unwrap();
         let nit =
             LineComment { path: "README.md".into(), line: 2, body: "nit".into(), side: Side::New };
         assert_eq!(comments, [nit]);
-        assert_eq!(commit.as_deref(), Some(HEAD));
+        assert_eq!(shown.commit.as_deref(), Some(HEAD));
         interact::delivered();
     }
 
@@ -1052,8 +1027,8 @@ deleted file mode 100644
         assert!(said.contains("copy your comments from"), "{said}");
         assert!(text.contains("+newer\n# nit\n"), "{text}");
 
-        let (comments, commit) = edited("s/^+new$/&\\n# nit/", &fake(), HEAD).await.unwrap();
-        keep(&ReviewStateType::Approved, &comments, commit.as_deref());
+        let (comments, shown) = edited("s/^+new$/&\\n# nit/", &fake(), HEAD).await.unwrap();
+        keep(&ReviewStateType::Approved, &comments, shown.commit.as_deref());
         let (said, text) = rescued(usage("no"));
         assert!(
             said.contains(&format!("--commit {HEAD} --approve` in place of --in-editor")),

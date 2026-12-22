@@ -8,6 +8,10 @@ Without --review, submits your own pending review on the pull request; start one
 `fjo pr review --pending`. It goes out with the text it has, unless you give another; a
 comment or a change request has to have one.
 
+Forgejo records the verdict for the head as it is then. If that is not the commit you
+started the review on, an approval or a change request is refused: look at what is new,
+and give the head with --match-head-commit.
+
   fjo pr review submit --approve
   fjo pr review submit 42 --comment -b 'a few nits inline'
   fjo pr review submit 42 --review 9 -r -F notes.md
@@ -30,6 +34,9 @@ Options:
 
   -r, --request-changes
           Request changes
+
+      --match-head-commit <SHA>
+          Submit only if this commit is the head
 
   -b, --body <TEXT>
           Body text
