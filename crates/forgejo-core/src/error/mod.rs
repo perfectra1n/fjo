@@ -264,6 +264,7 @@ impl std::error::Error for Error {
             | CiFailed { .. }
             | CiPending { .. }
             | CiNoRuns { .. }
+            | StillPending { .. }
             | PaginationDidNotTerminate { .. }
             | RateLimited { .. }
             | Forbidden { .. }
@@ -1299,6 +1300,20 @@ pub enum ErrorKind {
         /// The `--workflow` filter, when only its runs were waited for.
         workflow: Option<String>,
     },
+    /// A wait gave up at its deadline before it learned what it waited for, and nothing has
+    /// failed: `fjo notification watch --timeout` before any check answered. A loop with a
+    /// verdict of its own ([`ErrorKind::ChecksPending`], [`ErrorKind::CiPending`]) keeps that.
+    ///
+    /// Exit 8, as those are: see [`ErrorKind::exit_code`].
+    StillPending {
+        /// What is pending, as a sentence's subject: `the first check`.
+        what: String,
+        /// How long the command waited before giving up.
+        waited: Duration,
+        /// The command that resumes the wait. The rendering adds `--host` for the instance the
+        /// command ran against when it names none.
+        resume: render::Command,
+    },
     /// Pagination hit its own ceiling: every page came back full and the instance never once
     /// said the collection had ended.
     ///
@@ -1527,6 +1542,8 @@ impl ErrorKind {
     /// `fjo pr checks` reads `fjo ci` the same way: 1 means look at a log, 8 means wait.
     /// [`ErrorKind::CiNoRuns`] is 8 too: there is no result yet, and the one cause that is no
     /// misconfiguration, a push Forgejo has not processed, is cured by waiting.
+    /// [`ErrorKind::StillPending`] is 8 for the same reason: a wait reached its deadline with
+    /// nothing failed, and the remedy is to wait longer.
     pub fn exit_code(&self) -> i32 {
         use ErrorKind::*;
         match self {
@@ -1564,7 +1581,11 @@ impl ErrorKind {
                 FetchFailure::Other => 1,
             },
 
-            RateLimited { .. } | ChecksPending { .. } | CiPending { .. } | CiNoRuns { .. } => 8,
+            RateLimited { .. }
+            | ChecksPending { .. }
+            | CiPending { .. }
+            | CiNoRuns { .. }
+            | StillPending { .. } => 8,
 
             Cancelled { .. } => 130,
 
@@ -1767,6 +1788,7 @@ impl ErrorKind {
             | CiFailed { .. }
             | CiPending { .. }
             | CiNoRuns { .. }
+            | StillPending { .. }
             | NotAGitRepo
             | RepoNotResolved { .. }
             | AmbiguousRemote { .. }
