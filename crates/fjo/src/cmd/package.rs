@@ -1216,9 +1216,13 @@ async fn upload(
                     )),
                     held => {
                         // Another file now under that name: rerunning cannot store this one.
-                        let next = if held == Held::Different || e.ctx.status == Some(409) {
+                        let redirected = e.ctx.status.is_some_and(|s| (300..400).contains(&s));
+                        let next = if held == Held::Different
+                            || e.ctx.status == Some(409)
+                            || over_file_limit(&e)
+                        {
                             Rerun::Futile
-                        } else if quota(&e, &owner).is_some() {
+                        } else if redirected || quota(&e, &owner).is_some() {
                             Rerun::Never
                         } else {
                             Rerun::Converges
@@ -1321,7 +1325,7 @@ fn quota(e: &Error, owner: &str) -> Option<String> {
             "Forgejo answers 413 when {owner} is over its storage quota; so does a reverse proxy in \
              front of it for a file over the proxy's own limit"
         )),
-        Some(403) if said.contains("maximum allowed package type size") => Some(
+        _ if over_file_limit(e) => Some(
             "the file is larger than this instance takes in a generic package; split it, or ask \
              the site administrator to raise LIMIT_SIZE_GENERIC"
                 .to_owned(),
@@ -1338,6 +1342,15 @@ fn quota(e: &Error, owner: &str) -> Option<String> {
         )),
         _ => None,
     }
+}
+
+/// Whether the registry refused a file for its own size (`ErrQuotaTypeSize`): the limit is one
+/// file's, so the others may still go in.
+fn over_file_limit(e: &Error) -> bool {
+    e.ctx.status == Some(403)
+        && e.kind()
+            .server_message()
+            .is_some_and(|said| said.contains("maximum allowed package type size"))
 }
 
 /// Whether the token signs in at all: `GET /user` answers. A 403 there is a working token
@@ -1364,7 +1377,16 @@ fn partly_uploaded(
     reach: &support::Reach<'_>,
     next: Rerun,
 ) -> Error {
-    let ([failed, ..], false) = (rest, done.is_empty()) else { return e };
+    let ([failed, ..], false) = (rest, done.is_empty()) else {
+        return match rest {
+            [_, after @ ..] if !after.is_empty() && over_file_limit(&e) => {
+                let hint = e.ctx.hint.clone().unwrap_or_default();
+                let cmd = upload_command(target, after, reach);
+                e.with_hint(format!("{hint}. The files after it were not tried: `{cmd}`"))
+            }
+            _ => e,
+        };
+    };
     let retry = match next {
         // The failed file cannot go in (its step's hint says what can); the files after it,
         // never attempted, still can.
@@ -1407,9 +1429,10 @@ fn upload_command(target: &Target<'_>, files: &[&Upload], reach: &support::Reach
 enum Rerun {
     /// A transient failure: the rerun skips what is stored and sends the rest.
     Converges,
-    /// Another file is now under the failed one's name, so a rerun is refused the same way.
+    /// The failed file cannot go in, since another is under its name or it is too large; the ones
+    /// after it still can.
     Futile,
-    /// Over a quota or a size limit: nothing more is taken until that changes.
+    /// Over a quota, or redirected: nothing more is taken until that changes.
     Never,
 }
 
@@ -3046,10 +3069,26 @@ mod whole_package {
         );
     }
 
+    /// Bug this prevents: a command to run again after a redirect, which is redirected again.
+    #[test]
+    fn a_redirect_partway_prints_no_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files_in(&dir, &["a.bin", "b.bin", "c.bin"]);
+        let path = "/api/v1/packages/acme/generic/tool/1.0/files";
+        let fake = t::on(t::transport(), "GET", path, Canned::json(200, holding("a.bin")));
+        let answer = Canned::new(307).with_header("location", "https://sso.example.org/in");
+        let fake = t::on(fake, "PUT", "/api/packages/acme/generic/tool/1.0/b.bin", answer);
+        let (result, _) = run(&upload_argv(&files), fake);
+        let err = result.unwrap_err();
+        let ErrorKind::PartlyDone { retry, failed, .. } = err.kind() else { panic!("{err:?}") };
+        assert!(retry.is_empty(), "{retry:?}");
+        assert!(failed[0].1.hint.as_deref().is_some_and(|h| h.contains("sso.example.org")));
+    }
+
     /// Bug this prevents: a file over the registry's quota, a 403, reported as a missing
     /// permission with a command that is refused the same way every time.
     #[test]
-    fn an_upload_over_the_quota_says_so_and_prints_no_retry() {
+    fn an_upload_over_a_limit_says_which_and_offers_only_what_can_go_in() {
         let dir = tempfile::tempdir().unwrap();
         let files = files_in(&dir, &["a.bin", "b.bin", "c.bin"]);
         for (status, said, says) in [
@@ -3078,12 +3117,24 @@ mod whole_package {
                 let err = result.unwrap_err();
                 let hint = match err.kind() {
                     ErrorKind::PartlyDone { failed, retry, .. } => {
-                        assert!(stored && retry.is_empty(), "{retry:?}");
+                        let retry: Vec<String> = retry.iter().map(ToString::to_string).collect();
+                        match says {
+                            // One file's limit: the file after it is offered, without it.
+                            "LIMIT_SIZE_GENERIC" => {
+                                let [cmd] = &retry[..] else { panic!("{retry:?}") };
+                                assert!(cmd.contains("c.bin") && !cmd.contains("b.bin"), "{cmd}");
+                            }
+                            _ => assert!(retry.is_empty(), "{retry:?}"),
+                        }
+                        assert!(stored);
                         failed[0].1.hint.clone()
                     }
                     _ => {
                         assert!(!stored, "{err:?}");
-                        err.ctx.hint.clone()
+                        let hint = err.ctx.hint.clone().unwrap_or_default();
+                        let offered = hint.contains("fjo package upload") && hint.contains("b.bin");
+                        assert_eq!(offered, says == "LIMIT_SIZE_GENERIC", "{hint}");
+                        Some(hint)
                     }
                 };
                 assert!(hint.as_deref().is_some_and(|h| h.contains(says)), "{said}: {hint:?}");
