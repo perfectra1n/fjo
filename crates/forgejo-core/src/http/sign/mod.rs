@@ -65,6 +65,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use http::header::HOST;
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use jiff::Timestamp;
 use reqwest::Url;
@@ -208,6 +209,14 @@ pub(crate) async fn signed_headers(
     let Some((host, path_and_query)) = request_target(&req.url, &root) else {
         return Ok((headers, None));
     };
+    // Forgejo verifies the `Host` that arrives, and takes a signature over another one as none.
+    if headers.get(HOST).is_some_and(|sent| sent.as_bytes() != host.as_bytes()) {
+        return Err(usage(format!(
+            "this login signs its requests with an SSH key, for the host they are sent to, \
+             {host}: leave out the Host header"
+        ))
+        .unsent());
+    }
     let (signer, method) = (Arc::clone(signer), req.method.clone());
     let body = match &req.body {
         OutBody::Bytes { data, .. } => BodyForDigest::Buffered(data.clone()),

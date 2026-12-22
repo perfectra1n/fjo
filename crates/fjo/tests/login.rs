@@ -813,6 +813,24 @@ fn a_login_with_a_key_another_host_has_names_that_host() {
     assert!(third.contains(&both) && third.contains("could not be read"), "{third}");
 }
 
+/// Bug this prevents: `fjo api -H 'Host: …'` signed for the address and sent with another `Host`,
+/// which Forgejo answers as if there were no login at all.
+#[test]
+fn a_signed_request_is_for_no_other_host_than_it_is_sent_to() {
+    let server = Server::of("me");
+    let dir = tmp();
+    let login = ["auth", "login", "--host", &server.base, "--ssh-key", &ssh_fixture("ed25519")];
+    cmd(dir.path()).args(login).assert().success();
+    server.take();
+    let own = server.base.trim_start_matches("http://");
+    let ask =
+        |host: &str| cmd(dir.path()).args(["api", "user", "-H", &format!("Host: {host}")]).assert();
+    ask("git.internal").code(2).stderr(contains("leave out the Host header"));
+    assert!(server.take().is_empty(), "nothing is sent");
+    ask(own).success();
+    assert!(server.take()[0].header("signature").is_some());
+}
+
 /// Bug this prevents: a login saved for a key Forgejo does not know. It answers a signature it
 /// does not accept as if there were none, so only the 401 says so.
 #[test]
