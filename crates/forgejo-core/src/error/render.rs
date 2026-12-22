@@ -1578,6 +1578,12 @@ fn list_command(
         }
         Resource::User => return here(ctx, None, "api users/search --jq '.data[].login'", None),
         Resource::Org => return here(ctx, None, "org list", None),
+        // Without a repository these are an organization's or an account's, whose flag is not
+        // known here.
+        Resource::Runner if slug.is_some() => "runner list",
+        Resource::Secret if slug.is_some() => "secret list",
+        Resource::Variable if slug.is_some() => "variable list",
+        Resource::Workflow if slug.is_some() => "workflow list",
         // No porcelain lists these on its own, so point at what does exist.
         Resource::Asset
         | Resource::Attachment
