@@ -185,7 +185,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Clone(a) => &a.scope,
         };
         let cx = &mut match &scope_args.org {
-            Some(_) => Cx::global(rt, globals, emit),
+            Some(_) => Cx::global(rt, emit),
             None => Cx::in_repo(rt, globals, emit)?,
         };
         let scope = scope_of(cx, scope_args)?;

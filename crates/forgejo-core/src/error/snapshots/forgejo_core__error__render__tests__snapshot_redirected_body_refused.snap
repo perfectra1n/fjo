@@ -11,4 +11,4 @@ what to do:
   the server answered with a redirect that asks for the request's contents to be
   sent to another address. If that address is the instance itself, log in to it
   by that name:
-  1. fjo auth login --host <the address in `to`>
+  1. fjo auth login --host https://elsewhere.example

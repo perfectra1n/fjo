@@ -298,7 +298,7 @@ fn read_value(term: &Term, may_prompt: bool, args: &SetArgs) -> Result<String> {
             needed: Needed::Flag("-b/--body"),
             prompt: &format!("Value for {}", args.name),
             missing: &format!(
-                "no value for {}: pass -b <value>, --body-file <path> (or -), or pipe it in",
+                "no value for {}: pass -b VALUE, --body-file FILE (or -), or pipe it in",
                 args.name
             ),
             piped: support::Shape::TrimNewline,

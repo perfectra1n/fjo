@@ -433,9 +433,7 @@ fn warn_if_expiring(cred: &WebCredential, host: &str) {
             "warning: the web session for {} lapses on {}; renew it with `{}`",
             cred.user,
             cred.remember_expires_at.strftime("%Y-%m-%d"),
-            Command::new("auth login --with-password")
-                .with_host(host)
-                .flag_value("--login", &cred.user)
+            Command::new("auth login --with-password").with_host(host).with_login(&cred.user)
         ));
     }
 }

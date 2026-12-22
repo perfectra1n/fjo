@@ -1095,13 +1095,17 @@ pub fn settle_on(hosts: &Hosts, host: &HostKey) {
 
 /// Have every hint this run prints name a host whose saved name would read back with another
 /// scheme (a plain-http instance from `FJO_HOST`, or saved as `http://`) by its address, so a
-/// pasted `--host` reconnects as this run did. See
-/// [`render::spell_host_as`].
+/// pasted `--host` reconnects as this run did, and start each web address at the instance's root.
+/// See [`render::spell_host_as`] and [`render::root_is`].
 pub fn spell_hosts(hosts: &Hosts) {
-    for entry in hosts.hosts() {
-        if let Some(address) = entry.host_flag() {
-            forgejo_core::error::render::spell_host_as(entry.name.as_str(), &address);
-        }
+    hosts.hosts().iter().for_each(spell_host);
+}
+
+/// [`spell_hosts`] for one host, for a command that may run against one that is not saved.
+pub fn spell_host(entry: &HostEntry) {
+    forgejo_core::error::render::root_is(entry.name.as_str(), &entry.url);
+    if let Some(address) = entry.host_flag() {
+        forgejo_core::error::render::spell_host_as(entry.name.as_str(), &address);
     }
 }
 

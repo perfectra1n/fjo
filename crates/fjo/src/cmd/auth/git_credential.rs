@@ -28,6 +28,7 @@ use forgejo_core::Result;
 use forgejo_core::config::hosts::split_segments;
 use forgejo_core::config::{EnvSecrets, HostEntry, HostKey, HostPart, Hosts};
 use forgejo_core::error::TlsProblem;
+use forgejo_core::error::render::Command;
 use forgejo_core::http::TlsPolicy;
 
 use super::common::{self, Setup};
@@ -135,13 +136,18 @@ fn same_origin(url: &str, protocol: &str, asked: &HostKey) -> bool {
 /// when it knows more. With the path, what follows the instance has to be a repository, or this
 /// is about an instance fjo does not know. Anything looser hands one instance's token to another.
 fn instance<'a>(hosts: &'a Hosts, asked: &HostKey, path: &str) -> Option<&'a HostEntry> {
-    let sharing = hosts.hosts().iter();
-    let sharing = sharing.filter(|h| h.name.same_host(asked.authority(), HostPart::Authority));
-    if split_segments(path).is_empty() && sharing.count() > 1 {
+    let sharing: Vec<String> = hosts
+        .hosts()
+        .iter()
+        .filter(|h| h.name.same_host(asked.authority(), HostPart::Authority))
+        .map(|h| format!("`{}`", Command::new("auth setup-git").with_host(&h.name.to_string())))
+        .collect();
+    if split_segments(path).is_empty() && sharing.len() > 1 {
         let host = asked.authority();
         crate::cmd::support::warn(&format!(
             "warning: more than one instance fjo knows is on {host}, and git did not say which it \
-             is asking about; run `fjo auth setup-git --host HOST` for each one you use"
+             is asking about; for each one you use, run {}",
+            sharing.join(" or ")
         ));
         return None;
     }

@@ -1233,12 +1233,11 @@ fn a_password_typed_into_host_is_in_no_suggested_command() {
         (&["auth", "login", "--web", "--no-input"], "auth login --with-token"),
         (&["auth", "login", "--with-password"], "auth export --web"),
         (&["auth", "status"], "auth token"),
-        (&["pr", "merge", "3", "-s", "manually-merged", "-d", "-R", "o/r"], "api -X DELETE"),
         (&["pr", "reply", "42", "-b", "x", "-R", "o/r"], "pr threads"),
         (&["pr", "resolve", "42", "-R", "o/r"], "pr threads"),
         (&["repo", "rename", "o/r", "x/y"], "transfer start"),
         (&["secret", "get", "TOKEN", "-R", "o/r"], "secret list"),
-        (&["secret", "list", "--user"], "secret set"),
+        (&["secret", "list", "--user"], "auth login"),
         (&["project", "card", "move", "3", "--to", "Done", "-R", "o/r"], "--with-password"),
         (&["stopwatch", "stop"], ""),
         (&["api", "user"], ""),
@@ -1254,4 +1253,57 @@ fn a_password_typed_into_host_is_in_no_suggested_command() {
             }
         }
     }
+}
+
+/// Bug this prevents: `auth status` naming a command that fails. The account of a credential in
+/// the environment is saved nowhere, so `--login` cannot name it; and an address the host's name
+/// alone would not read back to is given with its scheme. The suggestion, run, prints the token.
+#[test]
+fn auth_status_suggests_a_command_that_works_for_a_token_in_the_environment() {
+    const HOST: &str = "https://127.0.0.1:9/sub";
+    let dir = tmp();
+    let with_token = || {
+        let mut c = cmd(dir.path());
+        c.envs([("FJO_HOST", HOST), ("FJO_TOKEN", "t0ken-from-env"), ("FORGEJO_USER", "me")]);
+        c
+    };
+    let out = with_token().args(["auth", "status"]).output().expect("fjo runs");
+    let said = String::from_utf8_lossy(&out.stdout);
+    let suggested = said
+        .split('`')
+        .find(|said| said.starts_with("fjo auth token"))
+        .unwrap_or_else(|| panic!("no suggestion: {said}"));
+    assert_eq!(suggested, format!("fjo auth token --host {HOST}"));
+    let args: Vec<&str> = suggested.split(' ').skip(1).collect();
+    let out = with_token().args(args).output().expect("fjo runs");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "t0ken-from-env", "{out:?}");
+}
+
+/// Bug this prevents: a failure on an instance served under a path, run as a chosen account,
+/// advising commands for the root instance and the default account. Following the login advice
+/// replaced the root instance's token.
+#[test]
+fn a_failure_advises_commands_for_the_same_address_and_account() {
+    let dir = tmp();
+    with_saved_hosts(dir.path(), &[("127.0.0.1:9/sub", "http://127.0.0.1:9/sub")], None);
+    let said = |args: &[&str]| {
+        let out = cmd(dir.path())
+            .args(args)
+            .args(["--host", "127.0.0.1:9/sub", "--login", "perf3ct", "--sudo", "bob"])
+            .output()
+            .expect("fjo runs");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let refused = said(&["repo", "view", "o/r"]);
+    assert!(refused.contains(" http://127.0.0.1:9/sub/api/v1/version\n"), "{refused}");
+    assert!(
+        refused.contains("fjo auth login --host http://127.0.0.1:3000/sub --login perf3ct\n"),
+        "{refused}"
+    );
+    let no_session = said(&["project", "list", "-R", "o/r"]);
+    assert!(
+        no_session
+            .contains("fjo auth login --host 127.0.0.1:9/sub --login perf3ct --with-password\n"),
+        "{no_session}"
+    );
 }

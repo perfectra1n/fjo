@@ -104,6 +104,7 @@ pub fn begin(globals: &GlobalOpts) {
         effect: globals.effect,
         dest: crate::output::dest_for(globals.output.as_deref()),
     });
+    forgejo_core::error::render::act_as(globals.identity());
     let work_dir = globals.cwd.as_ref().map(|d| d.path().to_path_buf());
     CURRENT.with(|s| {
         *s.borrow_mut() = Session {

@@ -81,8 +81,6 @@ pub struct Cx {
     /// The instance, as `hosts.toml` names it.
     pub host: HostKey,
     repo: Option<RepoSlug>,
-    /// Who a printed command acts as: whoever this one does.
-    identity: support::Identity,
     /// The editor, resolved — `git config core.editor` and all — only when one is opened, and
     /// the browser for `-w/--web`.
     pub interact: support::Interact,
@@ -93,11 +91,11 @@ impl Cx {
     /// For a command that needs a repository. Resolution happens here, once.
     pub fn in_repo(rt: &Runtime, globals: &GlobalOpts, emit: Emit) -> Result<Self> {
         let slug = rt.repo(globals)?.slug.clone();
-        Ok(Self { repo: Some(slug), ..Self::global(rt, globals, emit) })
+        Ok(Self { repo: Some(slug), ..Self::global(rt, emit) })
     }
 
     /// For a command that works without one — `fjo label list --org acme`.
-    pub fn global(rt: &Runtime, globals: &GlobalOpts, emit: Emit) -> Self {
+    pub fn global(rt: &Runtime, emit: Emit) -> Self {
         Self {
             api: support::api(rt),
             term: *rt.term(),
@@ -105,7 +103,6 @@ impl Cx {
             web: support::WebUrl::root(rt),
             host: rt.host().key().clone(),
             repo: None,
-            identity: support::Identity::of(globals),
             interact: support::Interact::of(rt),
             debug: rt.is_debug(),
         }
@@ -127,6 +124,7 @@ impl Cx {
         else {
             panic!("a test's output flags resolve, and are not a bare --json")
         };
+        forgejo_core::error::render::act_as(globals.identity());
         Self {
             web: support::WebUrl::from_server("https://git.example.org"),
             host: HostKey::parse("git.example.org").expect("a host"),
@@ -134,7 +132,6 @@ impl Cx {
             term,
             emit: emit.bind(&term).to(Sink::Buffer(buf.clone())),
             repo: slug,
-            identity: support::Identity::of(globals),
             interact: support::Interact::for_test("true"),
             debug: false,
         }
@@ -159,13 +156,11 @@ impl Cx {
     /// `fjo <words>` on this instance and repository, as this caller: a retry or a next step to
     /// print. The caller adds data in parts, so a value is quoted.
     pub fn command(&self, words: &str) -> forgejo_core::error::render::Command {
-        let cmd = forgejo_core::error::render::command_with(
-            words,
-            &[],
-            crate::session::instance().as_ref().map(|h| h.as_str()),
-            self.repo.as_ref(),
-        );
-        self.identity.on(cmd)
+        let cmd = support::command(words);
+        match &self.repo {
+            Some(repo) => cmd.with_repo(repo),
+            None => cmd,
+        }
     }
 
     pub fn trace(&self, message: &str) {

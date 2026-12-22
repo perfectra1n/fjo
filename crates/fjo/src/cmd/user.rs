@@ -615,7 +615,7 @@ async fn token_create(
             if needs_basic_auth(&e) || matches!(e.kind(), ErrorKind::NotAuthenticated { .. }) {
                 support::usage(
                     "creating a token needs the account's name, and there is no working token to \
-                     ask the server who @me is; pass --username <user>"
+                     ask the server who @me is; pass --username USER"
                         .to_owned(),
                 )
             } else {

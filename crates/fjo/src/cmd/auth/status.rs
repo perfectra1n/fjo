@@ -89,10 +89,12 @@ Shows token locations, never token values. Use `fjo auth token` to print a token
 const HOSTS_AT_ONCE: usize = 8;
 
 /// `fjo auth <words>` for the account a stanza describes: `status` lists every saved instance, so
-/// a command without `--host` and `--login` would act on whichever one is active.
+/// a command without `--host` and `--login` would act on whichever one is active. An account
+/// known only from a credential in the environment is saved nowhere for `--login` to name.
 fn command(row: &Row, words: &str) -> render::Command {
     let cmd = render::Command::new(&format!("auth {words}")).with_host(&row.host.to_string());
-    if row.login.is_empty() { cmd } else { cmd.flag_value("--login", &row.login) }
+    let from_env = matches!(row.source, Some(TokenSource::Env { .. }));
+    if row.login.is_empty() || from_env { cmd.for_another() } else { cmd.with_login(&row.login) }
 }
 
 /// How an OAuth session's remaining life reads in the human output.
@@ -187,6 +189,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     if let Some(chosen) = &chosen {
         common::same_host(globals, &setup.hosts, &chosen.host)?;
     }
+    crate::runtime::spell_hosts(&setup.hosts);
     let default = match &globals.host {
         Some(_) => crate::runtime::resolve_host(None, &mut setup.hosts, common::env()).ok(),
         None => chosen.clone(),
@@ -249,7 +252,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     // the "what to do" block the renderer attaches to a `TokenRejected` survives. Note this is
     // exit 4 (authentication required), not `gh`'s 1 — see `docs/output.md`'s table, which fjo
     // scripts are written against.
-    match rows.into_iter().find_map(|r| r.outcome.err()) {
+    match rows.into_iter().find_map(|r| Some(r.outcome.err()?.on_instance(r.host.to_string()))) {
         Some(e) => Err(e),
         None => Ok(()),
     }

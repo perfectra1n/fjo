@@ -404,7 +404,7 @@ async fn create(
         (Some(t), _) => {
             let content = args.body.read(rt, "", support::Ext::Page)?.ok_or_else(|| {
                 support::usage(
-                    "a new page needs content; pass -b <text>, -F <file> (or -F - for stdin), \
+                    "a new page needs content; pass -b TEXT, -F FILE (or -F - for stdin), \
                      or -e to write it in your editor",
                 )
             })?;
@@ -669,10 +669,7 @@ fn explain(e: Error, slug: &RepoSlug, page: Option<&str>) -> Error {
     if !e.is_not_found() {
         return e;
     }
-    let command = |words| {
-        let host = crate::session::instance();
-        forgejo_core::error::render::command(words, host.as_ref().map(|h| h.as_str()), Some(slug))
-    };
+    let command = |words| support::command(words).with_repo(slug);
     let (kind, id, hint) = match page {
         Some(p) => (
             Resource::WikiPage,

@@ -242,7 +242,7 @@ fn read_value(args: &SetArgs) -> Result<String> {
         // what to pass instead of waiting.
         None => support::value_file::read_piped(
             &format!(
-                "no value for {}: pass it as an argument, with --body-file <path>, or on stdin",
+                "no value for {}: pass it as an argument, with --body-file FILE, or on stdin",
                 args.name
             ),
             shape,

@@ -174,13 +174,7 @@ impl<T> Miss<'_, T> {
 /// Not `label edit` or `milestone delete`, which look the item up by the same name and are
 /// refused the same way. The commands go to the instance this command runs against.
 fn by_id(noun: Noun, collection: &str, id: &str) -> String {
-    let api = |words: String| {
-        forgejo_core::error::render::command(
-            &words,
-            crate::session::instance().as_ref().map(|h| h.as_str()),
-            None,
-        )
-    };
+    let api = |words: String| super::command(&words);
     let item = shell_word(&format!("{collection}/{id}"));
     let field = noun.field;
     let new = shell_word(&format!("NEW {}", field.to_uppercase()));

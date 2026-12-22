@@ -28,7 +28,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::secrets::CredentialStore;
 use super::{Env, HOSTS_FILE, invalid_toml, write_atomic};
-use crate::dry_run::shell_word;
+use crate::error::render::Command;
 use crate::error::{Error, ErrorKind, Result, WarningFix, local_failure, usage};
 use crate::http::encode::is_dot_segment;
 use crate::types::{RepoRef, Scope, TypedUrl};
@@ -326,6 +326,11 @@ impl NamedHost {
     /// exactly a saved name still selects its own entry, else with the scheme it needs.
     pub fn as_flag(&self) -> String {
         if self.scheme.is_none() { self.typed.clone() } else { self.to_string() }
+    }
+
+    /// The root URL this names, with the scheme fjo would use for it.
+    pub fn root(&self) -> String {
+        format!("{}://{}", self.effective_scheme(), self.key)
     }
 
     /// The key this host has if fjo does not know it yet.
@@ -1215,7 +1220,7 @@ impl Hosts {
                 Some(l) => Ok(l.user.clone()),
                 None => Err(usage(format!(
                     "no login {u:?} on {key}; run `{}`",
-                    crate::error::render::login_command(key.as_str(), "")
+                    Command::new("auth login").with_host(key.as_str()).with_login(u)
                 ))),
             };
         }
@@ -1518,7 +1523,7 @@ fn other_scheme(given: &str, host: &HostEntry) -> Error {
     usage(format!(
         "{given} is not how fjo reaches {key}, which it knows as {url}; name it {url} to use that \
          address, or run `{}` to change it",
-        crate::error::render::login_command(given, "")
+        Command::new("auth login").with_host(given)
     ))
 }
 
@@ -1551,15 +1556,11 @@ fn logout_every_login(entry: &HostEntry) -> String {
 /// login quoted for a shell, the last login taking the entry with it; for an entry with no login,
 /// the one `fjo auth logout --host` that removes it. Never empty.
 fn logout_commands(entry: &HostEntry) -> Vec<String> {
-    let host = shell_word(&entry.name.to_string());
+    let logout = || Command::new("auth logout").for_another().with_host(&entry.name.to_string());
     if entry.logins.is_empty() {
-        return vec![format!("fjo auth logout --host {host}")];
+        return vec![logout().to_string()];
     }
-    entry
-        .logins
-        .iter()
-        .map(|l| format!("fjo auth logout --host {host} --login {}", shell_word(&l.user)))
-        .collect()
+    entry.logins.iter().map(|l| logout().with_login(&l.user).to_string()).collect()
 }
 
 /// Splits a URL path into non-empty segments.

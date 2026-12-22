@@ -519,10 +519,10 @@ fn check_inputs(
     Ok(())
 }
 
-/// `-f name=<value>`, with the choices spelled out when the input declares any.
+/// `-f name=VALUE`, with the choices spelled out when the input declares any.
 fn flag_for(input: &yaml::Input) -> String {
     format!(
-        "-f {}=<value>{}",
+        "-f {}=VALUE{}",
         input.name,
         if input.options.is_empty() {
             String::new()

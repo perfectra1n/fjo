@@ -223,7 +223,7 @@ fn insert(
         // last.
         Some((Seg::Push, _)) => Err(usage(format!(
             "{key:?} indexes into an array element, which --field cannot express; \
-             use --input <file> with the body you want"
+             use --input FILE with the body you want"
         ))),
     }
 }

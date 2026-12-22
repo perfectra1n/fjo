@@ -783,13 +783,37 @@ fn reads(ctx: &RequestCtx) -> bool {
     ctx.method.as_deref() == Some("GET")
 }
 
-/// A best-effort web URL for this instance, for "do it in the UI" advice.
-fn web_base(ctx: &RequestCtx) -> String {
-    ctx.web_root.clone().unwrap_or_else(|| "https://your-instance".to_owned())
+/// The web address of the instance the command ran against, path prefix included, for "do it in
+/// the web interface" advice: where the failed request went, or, of an error that sent none, of
+/// the instance the command picked, of `fallback`, the host the error itself names, or of the
+/// host the request named.
+fn web_base(ctx: &RequestCtx, fallback: Option<&str>) -> String {
+    if let Some(root) = &ctx.web_root {
+        return root.clone();
+    }
+    match ctx.instance.as_deref().or(fallback).or(ctx.host.as_deref()) {
+        Some(h) => root_url(h),
+        None => "https://your-instance".to_owned(),
+    }
 }
 
 fn settings_hint(ctx: &RequestCtx) -> String {
-    format!("{}/user/settings/applications", web_base(ctx))
+    format!("{}/user/settings/applications", web_base(ctx, None))
+}
+
+/// `scheme://at` with the path prefix the instance is served under when `at`, a host the request
+/// went to with or without a port, is the instance: what a remedy that changes the scheme or
+/// the port of an address must keep.
+fn moved_root(ctx: &RequestCtx, scheme: &str, host: &str, at: &str) -> String {
+    let bare = crate::config::hosts::split_port(host).map_or(host, |(name, _)| name);
+    let prefix = ctx
+        .instance
+        .as_deref()
+        .and_then(|i| url::Url::parse(&root_url(i)).ok())
+        .filter(|u| u.host_str() == Some(bare))
+        .map(|u| u.path().trim_end_matches('/').to_owned())
+        .unwrap_or_default();
+    format!("{scheme}://{at}{prefix}")
 }
 
 /// A `fjo` command for a hint or a remedy to name: `fjo <words>`, then `--host <host>` when the
@@ -809,14 +833,51 @@ pub fn command(words: &str, host: Option<&str>, repo: Option<&RepoSlug>) -> Stri
     command_with(words, &[], host, repo).to_string()
 }
 
+/// Who a printed command acts as: the `--login` and `--sudo` this run was given. Whatever is per
+/// user (a stopwatch, tracked time, notifications, keys, the author of an issue, "who am I")
+/// means someone else's without them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Identity {
+    pub login: Option<String>,
+    pub sudo: Option<String>,
+}
+
+/// Have every `fjo` command this thread builds from now on act as `identity`: `--login` and
+/// `--sudo` as this run was given them, so a pasted hint acts as this run did.
+///
+/// Set once, where the command line is read, for the reason [`spell_host_as`] is: every hint, in
+/// this module or a command's own, carries it without each being handed it.
+pub fn act_as(identity: Identity) {
+    IDENTITY.with(|i| *i.borrow_mut() = identity);
+}
+
+/// The first words of the commands that act on this machine alone, so on no account.
+const LOCAL: &[&str] = &["alias", "completion", "config", "raw search", "schema", "upgrade"];
+
+impl Identity {
+    /// Who `fjo <words>` acts as when this run suggests it. `fjo auth` handles the credentials
+    /// themselves, which `--sudo` does not change, so it keeps `--login` alone.
+    fn suggested(words: &str) -> Self {
+        let of = |group: &str| {
+            words.strip_prefix(group).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        };
+        if LOCAL.iter().any(|group| of(group)) {
+            return Self::default();
+        }
+        let acting = IDENTITY.with(|i| i.borrow().clone());
+        if of("auth") { Self { sudo: None, ..acting } } else { acting }
+    }
+}
+
 /// A `fjo` command a hint or a remedy prints, kept in parts until it is printed so that adding
 /// to it cannot change what its parts mean.
 ///
 /// It holds the words a caller writes (the verb and any flags, pasted as given), the instance as
-/// `--host`, the repository as `-R`, flags added afterwards, and the operands: data the user
-/// named, which are shell-quoted when printed. Printed, it reads
-/// `fjo <words> [operands] [--host h] [-R o/r] [flags]`, or, when an operand starts with `-`
-/// and would be read as a flag, `fjo <words> [--host h] [-R o/r] [flags] -- <operands>`. So a
+/// `--host`, the repository as `-R`, who it acts as (this run's `--login` and `--sudo`, see
+/// [`act_as`]), flags added afterwards, and the operands: data the user named, which are
+/// shell-quoted when printed. Printed, it reads
+/// `fjo <words> [operands] [--host h] [-R o/r] [--login l] [--sudo u] [flags]`, or, when an
+/// operand starts with `-` and would be read as a flag, the same with `-- <operands>` last. So a
 /// flag added with [`Command::flag`] or a host with [`Command::with_host`] always lands before
 /// the `--`, never among the operands, and an operand containing ` -- ` stays one quoted word.
 ///
@@ -829,6 +890,8 @@ pub struct Command {
     host: Option<String>,
     /// `-R` and its value, as [`flag_and_value`] writes them.
     repo: Option<String>,
+    /// `--login` and `--sudo`, unquoted; quoted when printed.
+    identity: Identity,
     /// Flags added after the command was built, pasted as given.
     flags: Vec<String>,
     /// Operands, unquoted; quoted when printed.
@@ -836,13 +899,15 @@ pub struct Command {
 }
 
 impl Command {
-    /// `fjo <words>`: the verb and any flags, pasted as given, so the caller quotes any word it
-    /// builds from data. Data the user named goes in [`Command::operand`] instead.
+    /// `fjo <words>`, acting as whoever this run does ([`act_as`]): the verb and any flags,
+    /// pasted as given, so the caller quotes any word it builds from data. Data the user named
+    /// goes in [`Command::operand`] instead.
     pub fn new(words: &str) -> Self {
         Self {
             words: words.to_owned(),
             host: None,
             repo: None,
+            identity: Identity::suggested(words),
             flags: Vec::new(),
             operands: Vec::new(),
         }
@@ -862,6 +927,35 @@ impl Command {
     #[must_use]
     pub fn flag(mut self, words: &str) -> Self {
         self.flags.push(words.to_owned());
+        self
+    }
+
+    /// This command acting as `identity` rather than as this run does.
+    #[must_use]
+    pub fn acting_as(mut self, identity: Identity) -> Self {
+        self.identity = identity;
+        self
+    }
+
+    /// This command as the saved account `login`, for one about an account the run was not
+    /// started as.
+    #[must_use]
+    pub fn with_login(self, login: &str) -> Self {
+        self.acting_as(Identity { login: Some(login.to_owned()), sudo: None })
+    }
+
+    /// This command for someone else to run: without this run's `--login`, which names one of
+    /// the caller's saved accounts, or `--sudo`, which acts as whoever the caller named.
+    #[must_use]
+    pub fn for_another(self) -> Self {
+        self.acting_as(Identity::default())
+    }
+
+    /// This command without `--sudo`, for one that refuses it (a package registry write acts as
+    /// the token's own user).
+    #[must_use]
+    pub fn without_sudo(mut self) -> Self {
+        self.identity.sudo = None;
         self
     }
 
@@ -928,6 +1022,11 @@ impl std::fmt::Display for Command {
         if let Some(r) = &self.repo {
             write!(f, " {r}")?;
         }
+        for (name, value) in [("--login", &self.identity.login), ("--sudo", &self.identity.sudo)] {
+            if let Some(value) = value {
+                write!(f, " {}", flag_and_value(name, value))?;
+            }
+        }
         self.flags.iter().try_for_each(|w| write!(f, " {w}"))?;
         if flag_like {
             f.write_str(" --")?;
@@ -970,6 +1069,12 @@ impl std::fmt::Display for Carried {
 }
 
 thread_local! {
+    /// Who a printed command acts as; see [`act_as`].
+    static IDENTITY: std::cell::RefCell<Identity> =
+        const { std::cell::RefCell::new(Identity { login: None, sudo: None }) };
+    /// The root URL of each saved host, by its name; see [`root_is`].
+    static ROOTS: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// Saved host names a printed `--host` spells as an address instead; see [`spell_host_as`].
     static ADDRESSES: std::cell::RefCell<Vec<(String, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -991,13 +1096,35 @@ pub fn spell_host_as(name: &str, address: &str) {
     });
 }
 
+/// Record that the host saved as `name` is served at `url`, path prefix included: what a web
+/// address or a `curl` this thread prints from now on starts with. Called with
+/// [`spell_host_as`], for the same reason.
+pub fn root_is(name: &str, url: &str) {
+    ROOTS.with(|r| {
+        let mut r = r.borrow_mut();
+        r.retain(|(n, _)| n != name);
+        r.push((name.to_owned(), url.trim_end_matches('/').to_owned()));
+    });
+}
+
+/// The root URL of the host `name`, as [`root_is`] recorded it, or as the name reads.
+fn root_url(name: &str) -> String {
+    let known = ROOTS.with(|r| r.borrow().iter().find(|(n, _)| n == name).map(|(_, u)| u.clone()));
+    let url = known.unwrap_or_else(|| {
+        crate::config::NamedHost::parse(name)
+            .map_or_else(|_| format!("https://{name}"), |n| n.root())
+    });
+    crate::http::redact::without_credentials(&url)
+}
+
 /// How a printed `--host` names the host saved as `name`: its address when [`spell_host_as`] gave
 /// one, otherwise the name.
 fn host_word(name: &str) -> String {
     let spelled =
         ADDRESSES.with(|a| a.borrow().iter().find(|(n, _)| n == name).map(|(_, a)| a.clone()));
     let word = spelled.as_deref().unwrap_or(name);
-    if word.contains('@') {
+    // A saved name that holds credentials is shown masked, and typed so it selects its entry.
+    if word.contains('@') && !word.contains(crate::http::redact::MASK) {
         return crate::dry_run::shell_word(HostFlag::typed(word).as_str());
     }
     crate::dry_run::shell_word(word)
@@ -1025,14 +1152,6 @@ pub fn command_with(
         Some(r) => cmd.with_repo(r),
         None => cmd,
     }
-}
-
-/// `fjo auth login` for `host`, quoted where a shell would split or expand it (an IPv6 literal is
-/// a glob), then `flags` as given.
-pub fn login_command(host: &str, flags: &str) -> String {
-    let host = crate::dry_run::shell_word(host);
-    let gap = if flags.is_empty() { "" } else { " " };
-    format!("fjo auth login --host {host}{gap}{flags}")
 }
 
 /// `fjo ci <verb> [target]` through [`command`]: the target when there was one (none means "the
@@ -1083,6 +1202,27 @@ fn here_command(
     repo: Option<&RepoSlug>,
 ) -> Command {
     command_with(words, &[], ctx.instance.as_deref().or(fallback), repo)
+}
+
+/// `fjo auth login` for the instance the command ran against, or for `host` until that is known.
+fn sign_in(ctx: &RequestCtx, host: &str) -> Command {
+    here_command(ctx, Some(host), "auth login", None)
+}
+
+/// `fjo auth login --host address`, for an address other than the one the command ran against.
+fn login_at(address: &str) -> Command {
+    Command::new("auth login").with_host(address)
+}
+
+/// `n. run it again with <flag>`, for a remedy that is the user's own command and one more flag.
+fn again_with(n: usize, flag: &str) -> Line {
+    Line::text(format!("{n}. run it again with ")).and_cmd(flag)
+}
+
+/// The root an API request to `url` was sent under: what comes before `/api/v1/` in it.
+fn served_root(url: &str) -> Option<&str> {
+    let path = &url[..url.find(['?', '#']).unwrap_or(url.len())];
+    path.find("/api/v1/").map(|at| &url[..at])
 }
 
 /// A `fjo` command a variant carries ([`ErrorKind::StillPending`]'s resume,
@@ -1313,7 +1453,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text("1. test the same address with curl:").hang(3))
             .todo(Line::text("   ").and_cmd(format!(
                 "curl -sS -o /dev/null -w '%{{http_code}}\\n' {}",
-                crate::dry_run::shell_word(&format!("{scheme}://{with_port}/api/v1/version"))
+                crate::dry_run::shell_word(&format!("{}/api/v1/version", moved_root(ctx, scheme, host, &with_port)))
             )))
             .todo(
                 Line::text("2. if the port is wrong, log in with the correct port (example: 3000):")
@@ -1321,7 +1461,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             )
             .todo(
                 Line::text("   ")
-                    .and_cmd(login_command(&format!("{scheme}://{host}:3000"), "")),
+                    .and_cmd(login_at(&moved_root(ctx, scheme, host, &format!("{host}:3000")))),
             )
             .todo(Line::note("check whether a firewall or VPN is blocking the connection."))
         }
@@ -1376,11 +1516,11 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 TlsProblem::Plaintext => a
                     .todo(Line::text("the server replied with HTTP, but fjo used HTTPS."))
                     .todo(Line::text("1. use an explicit HTTP address:").hang(3))
-                    .todo(Line::text("   ").and_cmd(login_command(&format!("http://{host}"), "")))
+                    .todo(Line::text("   ").and_cmd(login_at(&moved_root(ctx, "http", host, host))))
                     .todo(Line::text("2. check the server response:").hang(3))
                     .todo(Line::text("   ").and_cmd(format!(
                         "curl -sS -o /dev/null -w '%{{http_code}}\\n' {}",
-                        crate::dry_run::shell_word(&format!("http://{host}/api/v1/version"))
+                        crate::dry_run::shell_word(&format!("{}/api/v1/version", moved_root(ctx, "http", host, host)))
                     )))
                     .todo(Line::note(
                         "non-loopback hosts default to HTTPS. Use http:// only if the server requires it.",
@@ -1452,11 +1592,14 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         UnknownHost { given, known } => a
             .fact("asked for", given)
             .fact("configured", if known.is_empty() { "(none)".to_owned() } else { known.join(", ") })
-            .todo(Line::step(1, login_command(given, "")).and_text("  (add it)"))
+            .todo(Line::step(1, login_at(given)).and_text("  (add it)"))
             .todo(Line::step(2, "fjo auth status").and_text("  (list configured hosts)"))
-            .todo(Line::step(3, command("...", Some(given), None)).and_text(
-                "  (use the token in FJO_TOKEN or FORGEJO_TOKEN there, just this once)",
-            ))
+            .todo(
+                Line::text("3. or run the command again with ")
+                    .and_cmd(format!("--host {}", host_word(given)))
+                    .and_text(" and a token in FJO_TOKEN or FORGEJO_TOKEN"),
+            )
+            .todo(Line::text("   (used there just this once, and not saved)"))
             .todo(Line::note(
                 "git.example.org and www.git.example.org are separate hosts. A host named only by \
                  -R or a pasted URL is never sent the token in the environment.",
@@ -1470,7 +1613,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .and_url(settings_hint(ctx))
                     .hang(3),
             )
-            .todo(Line::step(2, login_command(host, "")))
+            .todo(Line::step(2, sign_in(ctx, host)))
             .todo(Line::note(
                 "in CI, set FJO_TOKEN or FORGEJO_TOKEN instead of logging in.",
             )),
@@ -1497,7 +1640,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "this is a web-only route, which needs a signed-in session rather than a token.",
             ))
-            .todo(Line::step(1, login_command(host, "--with-password")))
+            .todo(Line::step(1, sign_in(ctx, host).flag("--with-password")))
             .todo(Line::note(
                 "in CI, set FJO_WEB_SESSION to a session document instead of logging in.",
             )),
@@ -1508,7 +1651,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "the sign-in that renews it has lapsed, been revoked, or followed a password \
                  change.",
             ))
-            .todo(Line::step(1, login_command(host, "--with-password")))
+            .todo(Line::step(1, sign_in(ctx, host).flag("--with-password")))
             .todo(Line::note(
                 "web sessions are renewed automatically; this means the remember token itself \
                  is gone.",
@@ -1548,7 +1691,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     )))
                     .todo(
                         Line::text("1. see what the page says in a browser: ")
-                            .and_url(format!("{}/{path}", web_base(ctx)))
+                            .and_url(format!("{}/{path}", web_base(ctx, None)))
                             .hang(3),
                     )
                     .todo(
@@ -1599,7 +1742,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 None => a,
             };
             a.todo(Line::text("check the username and password, then try again."))
-                .todo(Line::step(1, login_command(host, "--with-password")))
+                .todo(Line::step(1, sign_in(ctx, host).flag("--with-password")))
                 .todo(Line::note(
                     "a token is not a password here; this route wants the one you type into the \
                      web UI.",
@@ -1612,11 +1755,14 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "WebAuthn cannot be completed without a browser, so this account cannot sign in \
                  from the command line. Enrol TOTP alongside it, then:",
             ))
-            .todo(Line::step(1, login_command(host, "--with-password --otp 123456")))
+            .todo(Line::step(1, sign_in(ctx, host).flag("--with-password").flag("--otp 123456")))
             .todo(Line::note(
                 "or use a dedicated account for automation, with TOTP or no second factor.",
             ))
-            .todo(Line::note(format!("both are configured at {host}/user/settings/security"))),
+            .todo(Line::note(format!(
+                "both are configured at {}/user/settings/security",
+                web_base(ctx, Some(host))
+            ))),
 
         // The same 401, from the same place, with two different remedies. Which one depends on
         // what was actually presented, which is why `RequestCtx` carries the credential kind.
@@ -1629,8 +1775,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .todo(Line::text(
                         "your OAuth session has expired or been revoked.",
                     ))
-                    .todo(Line::step(1, login_command(host, "--web")))
-                    .todo(Line::step(2, login_command(host, "")))
+                    .todo(Line::step(1, sign_in(ctx, host).flag("--web")))
+                    .todo(Line::step(2, sign_in(ctx, host)))
                     .todo(Line::note(
                         "OAuth sessions lapse after about 30 days; a token made in the web UI does not.",
                     )),
@@ -1643,7 +1789,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                             .and_url(settings_url.clone())
                             .hang(3),
                     )
-                    .todo(Line::step(2, login_command(host, "")))
+                    .todo(Line::step(2, sign_in(ctx, host)))
                     .todo(Line::note(
                         "replacing a token requires creating a new one.",
                     )),
@@ -1656,7 +1802,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "this instance answered nothing at its OAuth2 endpoints.",
             ))
-            .todo(Line::step(1, login_command(host, "")))
+            .todo(Line::step(1, sign_in(ctx, host)))
             .todo(Line::step(2, here(ctx, Some(host), "api version", None)))
             .todo(Line::note(
                 "an administrator can switch the built-in OAuth applications off with [oauth2] DEFAULT_APPLICATIONS.",
@@ -1666,8 +1812,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("reason", oauth_reason(error, description))
             .fact("code", error)
             .todo(Line::text("the browser came back without authorizing fjo."))
-            .todo(Line::step(1, login_command(host, "--web")))
-            .todo(Line::step(2, login_command(host, "")))
+            .todo(Line::step(1, sign_in(ctx, host).flag("--web")))
+            .todo(Line::step(2, sign_in(ctx, host)))
             .todo(Line::note(
                 "access_denied usually means the Authorize button was not clicked.",
             )),
@@ -1677,7 +1823,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "the reply did not carry the value fjo sent, so no code was exchanged.",
             ))
-            .todo(Line::step(1, login_command(host, "--web")))
+            .todo(Line::step(1, sign_in(ctx, host).flag("--web")))
             .todo(Line::note(
                 "this can mean two logins were running at once; run one at a time.",
             )),
@@ -1701,9 +1847,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             };
             a.todo(Line::step(
                 1,
-                login_command(host, "--web --no-browser"),
+                sign_in(ctx, host).flag("--web").flag("--no-browser"),
             ))
-            .todo(Line::step(2, login_command(host, "--with-token")))
+            .todo(Line::step(2, sign_in(ctx, host).flag("--with-token")))
             .todo(Line::note(
                 "over SSH, forward the port with ssh -L, or use --no-browser and paste the reply back.",
             ))
@@ -1713,8 +1859,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("reason", oauth_reason(error, description))
             .fact("code", error)
             .todo(Line::text("the authorization code was refused."))
-            .todo(Line::step(1, login_command(host, "--web")))
-            .todo(Line::step(2, login_command(host, "")))
+            .todo(Line::step(1, sign_in(ctx, host).flag("--web")))
+            .todo(Line::step(2, sign_in(ctx, host)))
             .todo(Line::note(
                 "if this instance registers its own application, pass its --client-id.",
             )),
@@ -1728,8 +1874,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "OAuth sessions last about 30 days and cannot be renewed once they lapse.",
             ))
-            .todo(Line::step(1, login_command(host, "--web")))
-            .todo(Line::step(2, login_command(host, "")))
+            .todo(Line::step(1, sign_in(ctx, host).flag("--web")))
+            .todo(Line::step(2, sign_in(ctx, host)))
             .todo(Line::note(
                 "a token created in the web UI never expires, which is what CI should use.",
             )),
@@ -1739,7 +1885,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "a browser login needs unguessable values, and the OS random source refused.",
             ))
-            .todo(Line::step(1, "fjo auth login --with-token"))
+            .todo(Line::step(1, here_command(ctx, None, "auth login", None).flag("--with-token")))
             .todo(Line::note(
                 "this usually means a restricted sandbox or a seccomp filter blocking getrandom.",
             )),
@@ -1766,7 +1912,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 .hang(3),
             )
             .todo(Line::text("   ").and_url(settings_url.clone()))
-            .todo(Line::step(2, login_command(host, "")))
+            .todo(Line::step(2, sign_in(ctx, host)))
             .todo(Line::note(
                 "Forgejo scopes use read:<area> and write:<area>.",
             )),
@@ -1776,8 +1922,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "password authentication requires a two-factor code for this account.",
             ))
-            .todo(Line::step(1, here(ctx, Some(host), "--otp 123456 <command>", None)).and_text("  (the current code)"))
-            .todo(Line::step(2, login_command(host, "")).and_text("  (store a token instead)"))
+            .todo(
+                Line::text("1. run the command again with ")
+                    .and_cmd("--otp 123456")
+                    .and_text("  (the current code)"),
+            )
+            .todo(Line::step(2, sign_in(ctx, host)).and_text("  (store a token instead)"))
             .todo(Line::note("API tokens do not require a two-factor code.")),
 
         KeyringUnavailable { cause } => a
@@ -1797,11 +1947,11 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "unlock or enable the keyring, or use one of these alternatives:",
             ))
             .todo(
-                Line::step(1, "fjo auth login --host git.example.org --insecure-storage")
+                Line::step(1, here_command(ctx, None, "auth login", None).flag("--insecure-storage"))
                     .and_text("  (a 0600 file)")
                     .hang(3),
             )
-            .todo(Line::step(2, "FJO_TOKEN=<token> fjo auth status").and_text("  (environment only)"))
+            .todo(Line::text("2. set FJO_TOKEN to the token in the environment, and save nothing"))
             .todo(Line::note(
                 "set FJO_CREDENTIAL_STORE to env, file, or keyring to select a storage backend.",
             )),
@@ -1825,7 +1975,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             )
             .todo(
                 Line::text("a token belongs in ")
-                    .and_cmd(login_command(host, "")),
+                    .and_cmd(login_at(host)),
             ),
         Warning {
             fix: WarningFix::RemoveCredentialsOrEntry { masked, path, logout }, ..
@@ -1912,7 +2062,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                  sent to another address. If that address is the instance itself, log in to it by \
                  that name:",
             ))
-            .todo(Line::step(1, "fjo auth login --host <the address in `to`>")),
+            .todo(match served_root(to) {
+                Some(root) => Line::step(1, login_at(root)),
+                None => Line::text("1. ").and_cmd("fjo auth login").and_text(", with --host naming it"),
+            }),
 
         RedirectRefused { reason: RedirectRefusal::TooMany { limit }, location } => a
             .fact("last to", location)
@@ -1971,13 +2124,13 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "specify a repository or run the command from a Git checkout.",
             ))
-            .todo(Line::step(1, here_command(ctx, None, "<command>", None).flag("-R owner/name")).and_text("  (name it explicitly)"))
+            .todo(again_with(1, "-R OWNER/NAME").and_text("  (name it explicitly)"))
             .todo(Line::text("2. or cd into a clone and try again"))
             .todo(Line::note("FJO_REPO=owner/name works too, for a shell session or a CI job.")),
 
         RepoNotResolved { tried } => attempts(a, tried)
             .todo(Line::text("specify a repository or save a default for this checkout."))
-            .todo(Line::step(1, here_command(ctx, None, "<command>", None).flag("-R owner/name")))
+            .todo(again_with(1, "-R OWNER/NAME"))
             .todo(Line::step(2, "fjo repo set-default").and_text("  (remember it for this checkout)"))
             .todo(Line::note("-R also accepts host/owner/name and a full URL.")),
 
@@ -1991,14 +2144,14 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "choose which remote repository to use.",
             ))
             .todo(Line::step(1, "fjo repo set-default").and_text("  (save the choice in Git config)"))
-            .todo(Line::step(2, here_command(ctx, None, "<command>", None).flag("-R owner/name")).and_text("  (choose for one command)"))
+            .todo(again_with(2, "-R OWNER/NAME").and_text("  (choose for one command)"))
         }
 
         RemoteHostUnknown { remote, host } => a
             .fact("remote", remote)
             .fact("host", host)
             .todo(Line::text("log in to the remote host, or select another repository."))
-            .todo(Line::step(1, login_command(host, "")))
+            .todo(Line::step(1, login_at(host)))
             .todo(Line::step(2, "fjo repo set-default").and_text("  (select a repository explicitly)"))
             .todo(Line::note(
                 "SSH Host aliases are not supported. Use fjo repo set-default instead.",
@@ -2118,7 +2271,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "the server does not support this endpoint or HTTP method.",
             ))
             .todo(Line::step(1, here(ctx, None, "api settings/api", None)).and_text("  (server API settings)"))
-            .todo(Line::text("2. try the web interface at ").and_url(web_base(ctx)).hang(3))
+            .todo(Line::text("2. try the web interface at ").and_url(web_base(ctx, None)).hang(3))
             .todo(Line::note(
                 "check whether the server version supports this operation.",
             )),
@@ -2170,7 +2323,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 .todo(Line::text("archived repositories are read-only."))
                 .todo(
                     Line::text("1. unarchive it at ")
-                        .and_url(format!("{}/{slug}/settings", web_base(ctx)))
+                        .and_url(format!("{}/{slug}/settings", web_base(ctx, Some(host))))
                         .hang(3),
                 )
                 .todo(Line::text("2. then run the command again"));
@@ -2416,7 +2569,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 Line::text("2. ask for the access you need, or, as an instance admin, act as")
                     .hang(3),
             )
-            .todo(Line::text("   someone who has it with ").and_cmd("--sudo <user>")),
+            .todo(Line::text("   someone who has it with --sudo")),
 
         ServerError { status, server_message } => a
             .fact("status", status.to_string())
@@ -2468,7 +2621,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // explanation the user gets, so write it as advice rather than as a complaint.
         Usage(_) => a
             .todo(Line::step(1, "fjo --help"))
-            .todo(Line::step(2, "fjo raw search <words>").and_text("  (find the operation you want)")),
+            .todo(Line::step(2, "fjo raw search issue").and_text("  (find an API operation by its words)")),
 
         UnknownJsonField { given, available, suggest } => {
             let a = a.fact("asked for", given).fact("did you mean", suggest.as_deref().unwrap_or_default());
@@ -2542,7 +2695,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                         "certificate checks are off, so git follows no redirects: if the repository \
                          moved, use its current address.",
                     ))
-                    .todo(Line::note("git remote set-url <remote> <url> changes a remote's address."))
+                    .todo(Line::note("git remote set-url changes a remote's address."))
                     .todo(Line::note(
                         "a host other than the instance's is still verified; add its CA \
                          certificate to the system trust store.",
@@ -2580,15 +2733,16 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                             .hang(3),
                     )
                     .todo(
-                        Line::step(2, here(ctx, None, "pr create --head <branch>", None))
-                            .and_text("  (create from a branch instead)"),
+                        Line::text("2. or push a branch and create the pull request from it: ")
+                            .and_cmd(here(ctx, None, "pr create", None))
+                            .hang(3),
                     ),
 
                 AgitRemedy::TopicRequired => a
                     .todo(Line::text(
                         "AGit requires a topic. Reuse it when updating the same pull request.",
                     ))
-                    .todo(Line::step(1, here(ctx, None, "pr create --agit --topic <name>", None)))
+                    .todo(again_with(1, "--topic").and_text(" and a name for it"))
                     .todo(Line::note(
                         "--topic defaults to the current branch name.",
                     )),
@@ -2598,8 +2752,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                         "check the server response above for the reason.",
                     ))
                     .todo(
-                        Line::step(1, here(ctx, None, "pr create --head <branch>", None))
-                            .and_text("  (if you can push a branch)"),
+                        Line::text("1. if you can push a branch, create it from that: ")
+                            .and_cmd(here(ctx, None, "pr create", None))
+                            .hang(3),
                     )
                     .todo(Line::note(
                         "if AGit is unavailable, create a pull request from a branch you can push.",
@@ -2811,7 +2966,11 @@ fn advise_upgrade(a: Advice, problem: &UpgradeProblem) -> Advice {
                      naming a version:",
                 )),
             };
-            a.todo(Line::step(1, "fjo upgrade v<version>").and_text("  (asks github.com, not the API)"))
+            a.todo(
+                Line::text("1. pass its tag, vX.Y.Z, to ")
+                    .and_cmd("fjo upgrade")
+                    .and_text("  (asks github.com, not the API)"),
+            )
                 .todo(Line::text("2. find the newest version at ").and_url(RELEASES_URL).hang(3))
                 .todo(Line::note("this is a failed check, not an answer: fjo may or may not be current."))
         }
@@ -2823,7 +2982,7 @@ fn advise_upgrade(a: Advice, problem: &UpgradeProblem) -> Advice {
                 "no entry is tagged vX.Y.Z and published, so there is nothing to compare \
                  against. Name a version instead:",
             ))
-            .todo(Line::step(1, "fjo upgrade v<version>"))
+            .todo(Line::text("1. pass its tag, vX.Y.Z, to ").and_cmd("fjo upgrade"))
             .todo(Line::text("2. find one at ").and_url(RELEASES_URL).hang(3)),
 
         Download { url, cause, failure } => {
@@ -3760,7 +3919,7 @@ mod tests {
                 continue;
             }
             let text = snap(ErrorKind::Upgrade(problem), RequestCtx::default());
-            assert!(text.contains("fjo upgrade v<version>"), "{text}");
+            assert!(text.contains("1. pass its tag, vX.Y.Z, to fjo upgrade"), "{text}");
             assert!(!text.contains("up to date"), "{text}");
         }
     }
@@ -5601,6 +5760,100 @@ mod tests {
                 assert!(cmd.contains(" --host "), "{name}: {cmd}");
             }
         }
+    }
+
+    /// Bug this prevents: a 403 on `--login ops --sudo bob` advising `fjo api user` to "confirm
+    /// who you are", which answers for the default account; and login advice for an instance
+    /// served under a path naming the bare host, which replaced the root instance's token. Every
+    /// command acts as this run did, on the whole address, and shows nothing to fill in as
+    /// `<...>`; every web address starts at the instance's root.
+    #[test]
+    fn every_command_a_remedy_names_keeps_the_account_and_the_whole_address() {
+        const ROOT: &str = "http://git.example.org/sub";
+        act_as(Identity { login: Some("ci bot".into()), sudo: Some("bob".into()) });
+        spell_host_as("git.example.org/sub", ROOT);
+        root_is("git.example.org/sub", ROOT);
+        let ctx = RequestCtx {
+            instance: Some("git.example.org/sub".into()),
+            web_root: Some(ROOT.into()),
+            ..ctx()
+        };
+        let mut checked = 0;
+        for kind in all_variants() {
+            let name = variant_name(&kind);
+            let advice = advise(&kind, &ctx);
+            for frag in advice.lines().flat_map(|l| &l.frags) {
+                let said = match frag {
+                    Frag::Cmd(said) | Frag::Url(said) => said,
+                    Frag::Plain(_) | Frag::Literal(_) => continue,
+                };
+                let placeholder = said.split('<').skip(1).any(|rest| {
+                    rest.starts_with(char::is_alphabetic) && !rest.starts_with("redacted>")
+                });
+                assert!(!placeholder, "{name}: {said}");
+                for rest in said.split("://git.example.org").skip(1) {
+                    let rest = rest.trim_start_matches([':', '0', '3', '4']);
+                    // The fixtures' settings URLs and redirect are given to the error whole.
+                    let given = rest == "/user/settings/applications"
+                        || rest.starts_with("/user/login?redirect_to=");
+                    assert!(rest.starts_with("/sub") || given, "{name}: {said}");
+                }
+            }
+            for cmd in commands(&advice) {
+                // One that acts on another host or account says so itself.
+                if HOST_FREE.iter().any(|free| cmd.starts_with(free)) || cmd.contains(" logout ") {
+                    continue;
+                }
+                assert!(cmd.contains(" --login 'ci bot'"), "{name}: {cmd}");
+                assert_eq!(
+                    cmd.contains(" --sudo bob"),
+                    !cmd.starts_with("fjo auth"),
+                    "{name}: {cmd}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 40, "{checked}");
+    }
+
+    /// Whom a command acts as is said once, wherever it was built, and changed only on purpose.
+    #[test]
+    fn a_command_acts_as_this_run_did_unless_told_otherwise() {
+        act_as(Identity { login: Some("ops".into()), sudo: Some("-b ob".into()) });
+        let cmd = Command::new("issue list");
+        assert_eq!(cmd.to_string(), "fjo issue list --login ops --sudo='-b ob'");
+        assert_eq!(cmd.clone().without_sudo().to_string(), "fjo issue list --login ops");
+        assert_eq!(cmd.clone().for_another().to_string(), "fjo issue list");
+        assert_eq!(cmd.with_login("me").to_string(), "fjo issue list --login me");
+        assert_eq!(Command::new("auth login").to_string(), "fjo auth login --login ops");
+        assert_eq!(Command::new("alias import").to_string(), "fjo alias import");
+        let slug = RepoSlug::new("o", "r");
+        assert_eq!(
+            ci_command("watch", Some("-x"), None, Some("h"), Some(&slug)).flag("--all").to_string(),
+            "fjo ci watch --host h -R o/r --login ops --sudo='-b ob' --all -- -x"
+        );
+    }
+
+    /// An address a remedy changes in part keeps the path the instance is served under, and one
+    /// that is another host's gets none.
+    #[test]
+    fn a_connection_remedy_keeps_the_path_prefix() {
+        let refused = |host: &str| {
+            let kind = ErrorKind::Connect {
+                host: host.into(),
+                port: 8080,
+                cause: "refused".into(),
+                scheme: "http".into(),
+            };
+            let ctx = RequestCtx { instance: Some("h.example:8080/sub".into()), ..ctx() };
+            snap(kind, ctx)
+        };
+        root_is("h.example:8080/sub", "http://h.example:8080/sub");
+        let text = refused("h.example");
+        assert!(text.contains(" http://h.example:8080/sub/api/v1/version"), "{text}");
+        assert!(text.contains("fjo auth login --host http://h.example:3000/sub"), "{text}");
+        let text = refused("objects.example");
+        assert!(text.contains(" http://objects.example:8080/api/v1/version"), "{text}");
     }
 
     /// Bug this prevents: a wait that timed out on `--host other.example` advising the resume

@@ -15,6 +15,7 @@
 //! in this file should ever read `let password = ...`.
 
 use forgejo_core::config::{EnvSecrets, Grant, HostKey, Slot};
+use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::http::TlsPolicy;
 use forgejo_core::web::{LoginStep, WebClient, WebCredential, login, session};
@@ -56,10 +57,10 @@ pub fn run(globals: &GlobalOpts, mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
         "✓ web session for {} on {} stored; it lapses on {when}",
         cred.user, ctx.key
     ))?;
-    emit.line(&format!(
-        "  renew it with `{}`",
-        forgejo_core::error::render::login_command(&ctx.key.to_string(), "--with-password")
-    ))
+    let renew = Command::new("auth login --with-password")
+        .with_host(&ctx.key.to_string())
+        .with_login(&cred.user);
+    emit.line(&format!("  renew it with `{renew}`"))
 }
 
 /// The two legs of a sign-in, with the second only when Forgejo asks for it.
@@ -108,8 +109,8 @@ fn ask_user(ctx: &Ctx<'_>) -> Result<String> {
         return Err(usage(format!(
             "no username to sign in as: pass --login USER, or run this on a terminal. In CI, \
              prefer setting FJO_WEB_SESSION from a session exported with \
-             `fjo auth export --web --host {}`.",
-            ctx.key
+             `{}`.",
+            Command::new("auth export --web").with_host(&ctx.key.to_string())
         )));
     }
     crate::cmd::support::interact::ask(

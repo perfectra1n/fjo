@@ -526,11 +526,7 @@ pub(crate) fn explain_not_found(e: Error, slug: &forgejo_core::types::RepoSlug) 
         "{slug} answered \"not found\" for a tracked-time request. Either the issue does not \
          exist, or time tracking is switched off for this repository — check Settings ▸ Units ▸ \
          Enable Time Tracking, or `{}`. Instance-wide it is [service] ENABLE_TIMETRACKING.",
-        forgejo_core::error::render::command(
-            "repo view --json has_issues",
-            crate::session::instance().as_ref().map(|h| h.as_str()),
-            Some(slug)
-        )
+        support::command("repo view --json has_issues").with_repo(slug)
     ))
 }
 

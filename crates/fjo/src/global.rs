@@ -181,6 +181,11 @@ impl FromStr for WorkDir {
 }
 
 impl GlobalOpts {
+    /// Who the command acts as, for a command it suggests.
+    pub fn identity(&self) -> forgejo_core::error::render::Identity {
+        forgejo_core::error::render::Identity { login: self.login.clone(), sudo: self.sudo.clone() }
+    }
+
     /// Read the globals back out of matches.
     ///
     /// `try_get_*` throughout, never `get_*`: [`args`] may legitimately have dropped an

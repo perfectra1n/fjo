@@ -165,7 +165,7 @@ async fn local_sync(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) 
 
     let branch = match &args.branch {
         Some(b) => b.clone(),
-        None => support::resolve::current_branch(rt.git(), "-b <branch>")?,
+        None => support::resolve::current_branch(rt.git(), "-b BRANCH")?,
     };
 
     let current = rt.git().current_branch()?;

@@ -129,6 +129,8 @@ fn connect(globals: &GlobalOpts) -> Result<(Client, Term, String)> {
             // `HostEntry::from_input` owns the "did they mean http or https" decision, and it has
             // a test table behind it. Re-deriving the scheme here would be a second, worse copy.
             let entry = HostEntry::from_input(given)?;
+            crate::runtime::spell_host(&entry);
+            crate::session::ran_against(&entry.name);
             // With no credential to keep from anyone, the hosts fjo knows do not matter.
             let client = crate::runtime::client_builder(
                 &Hosts::empty_at(std::path::Path::new("")),
@@ -387,11 +389,7 @@ fn explain(e: Error) -> Error {
             e.with_hint(format!(
                 "this instance requires a credential even for its public metadata, which means \
              REQUIRE_SIGNIN_VIEW is on. Run `{}` first, or pass a token in $FORGEJO_TOKEN.",
-                forgejo_core::error::render::command(
-                    "auth login",
-                    crate::session::instance().as_ref().map(|h| h.as_str()),
-                    None
-                )
+                crate::cmd::support::command("auth login")
             ))
         }
         _ => e,

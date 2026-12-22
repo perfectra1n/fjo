@@ -46,7 +46,7 @@
 use std::io::Write;
 
 use forgejo_core::config::HostFlag;
-use forgejo_core::error::render::Command;
+use forgejo_core::error::render::{Command, Identity};
 use forgejo_core::error::{Error, ErrorKind, Resource};
 use forgejo_core::http::redact;
 use forgejo_core::types::RepoSlug;
@@ -231,10 +231,20 @@ pub fn warn(message: &str) {
     let _ = writeln!(crate::output::stderr(), "{message}");
 }
 
+/// `fjo <words>` on the instance this command runs against, acting as it does: a command for a
+/// message made where the global flags are not at hand. Where they are, [`Reach`] also knows the
+/// host and the repository typed before the instance was settled.
+pub fn command(words: &str) -> Command {
+    let cmd = Command::new(words);
+    match crate::session::instance() {
+        Some(h) => cmd.with_host(h.as_str()),
+        None => cmd,
+    }
+}
+
 /// How a `fjo` command printed in a hint or a retry reaches the instance and the identity this
 /// one ran as: a [`Command`] from the shared builder with `--host`, then `--login` and `--sudo`
-/// as typed, each added with [`Command::flag_value`] so a value is quoted (and joined with `=`
-/// when it starts with `-`).
+/// as typed.
 ///
 /// The caller adds the rest in parts: data the user or the server named as
 /// [`Command::operand`] or [`Command::flag_value`], constant flags with [`Command::flag`]. So a
@@ -267,14 +277,14 @@ impl<'a> Reach<'a> {
         Self {
             host,
             repo: globals.repo.as_ref().map(|repo| &repo.slug),
-            identity: Identity::of(globals),
+            identity: globals.identity(),
         }
     }
 
     /// `fjo <words>` reaching the same instance as the same user. `words` are the verb, pasted
     /// as given; data goes in through the returned [`Command`].
     pub fn command(&self, words: &str) -> Command {
-        self.build(words, Who::Caller)
+        self.build(words)
     }
 
     /// [`Reach::command`] in the repository typed with `-R` too: what a refusal made before the
@@ -298,65 +308,22 @@ impl<'a> Reach<'a> {
     /// identity flags, since `--login` names one of the caller's saved accounts and `--sudo`
     /// would act as whoever the caller named, not as the one asked to run it.
     pub fn for_another(&self, words: &str) -> Command {
-        self.build(words, Who::Another)
+        self.build(words).for_another()
     }
 
     /// `fjo <words>` as the caller, for a command that refuses `--sudo` (a package registry
     /// write acts as the token's own user): `--host` and `--login`, no `--sudo`.
     pub fn without_sudo(&self, words: &str) -> Command {
-        self.build(words, Who::TokenOwner)
+        self.build(words).without_sudo()
     }
 
-    fn build(&self, words: &str, who: Who) -> Command {
-        let cmd = Command::new(words);
-        let cmd = match &self.host {
+    fn build(&self, words: &str) -> Command {
+        let cmd = Command::new(words).acting_as(self.identity.clone());
+        match &self.host {
             Some(h) => cmd.with_host(h.as_str()),
             None => cmd,
-        };
-        let identity = self.identity.clone();
-        let identity = match who {
-            Who::Caller => identity,
-            Who::TokenOwner => Identity { sudo: None, ..identity },
-            Who::Another => Identity::default(),
-        };
-        identity.on(cmd)
+        }
     }
-}
-
-/// Who a printed command acts as: the `--login` and `--sudo` this one was run with. Whatever is
-/// per user (a stopwatch, tracked time, notifications, keys, the author of an issue) means
-/// someone else's without them. [`Reach`] adds it; so does a retry that names its own repository.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Identity {
-    login: Option<String>,
-    sudo: Option<String>,
-}
-
-impl Identity {
-    /// The identity flags of a command run with `globals`.
-    pub fn of(globals: &crate::global::GlobalOpts) -> Self {
-        Self { login: globals.login.clone(), sudo: globals.sudo.clone() }
-    }
-
-    /// `cmd` with `--login` and `--sudo` as typed, each value quoted as a value.
-    pub fn on(&self, cmd: Command) -> Command {
-        [("--login", &self.login), ("--sudo", &self.sudo)].into_iter().fold(
-            cmd,
-            |cmd, (flag, value)| match value {
-                Some(v) => cmd.flag_value(flag, v),
-                None => cmd,
-            },
-        )
-    }
-}
-
-/// Who a printed command is for: the one who ran this command, or someone the hint asks.
-#[derive(Debug, Clone, Copy)]
-enum Who {
-    Caller,
-    /// The caller, as the token's own user rather than whoever `--sudo` named.
-    TokenOwner,
-    Another,
 }
 
 #[cfg(test)]
@@ -475,12 +442,18 @@ mod tests {
     /// Commands that mean the same whatever `--host`, `-R`, `--login` or `--sudo` this one was
     /// given: they send nothing, or are only a shape to fill in.
     const SAME_EVERYWHERE: &[&str] = &[
+        "--help",
+        "--version",
         "alias ",
+        // Lists every saved host.
+        "auth status",
         "completion ",
         "config ",
         "help",
         "man",
         "raw search",
+        // Chooses among this checkout's remotes, whichever host each is on.
+        "repo set-default",
         "schema",
         "upgrade",
         // The command itself, or its help: `fjo {}`, `fjo {name} --help`.
@@ -494,7 +467,6 @@ mod tests {
         ("args/duration.rs", "times reset"),
         ("cmd/admin/adopt.rs", "admin adopt list"),
         ("cli.rs", "-R myorg/myrepo pr list"),
-        ("cli.rs", "repo set-default"),
         ("raw.rs", "raw {group} {leaf}"),
         // The shape of the command that was typed, to be typed again.
         ("web.rs", "web {one} owner/repo/projects/3"),
@@ -507,31 +479,51 @@ mod tests {
         ("cmd/project/parse.rs", "project"),
         ("cmd/repo/set_default.rs", "pr view"),
         ("cmd/repo/set_default.rs", "ci"),
+        ("types/ids.rs", "issue view '#42'"),
+        ("error/render.rs", "auth setup-git"),
+        // An example host, when none is known.
+        ("error/render.rs", "auth login --host git.example.org"),
+        // To be given the address the message names.
+        ("error/render.rs", "auth login"),
     ];
 
     /// Bug this prevents: a message that says `run \`fjo secret list\`` after
-    /// `fjo --host staging secret …`, which pasted acts on the default instance. A command a
-    /// message tells the reader to run is built by [`Reach`] (or by the resolved repository,
-    /// `RepoContext::command`), which adds what this one was given; written out in a string it
-    /// cannot be.
+    /// `fjo --host staging secret …`, which pasted acts on the default instance, or as the
+    /// default account. A command a message tells the reader to run is a
+    /// [`Command`](forgejo_core::error::render::Command), which adds what this one was given,
+    /// whichever crate says it; written out in a string it cannot be, whether that string is a
+    /// sentence with the command in backticks or the command alone.
     #[test]
     fn a_suggested_command_is_built_not_written_out() {
         let mut named: Vec<bool> = NAMED.iter().map(|_| false).collect();
         let mut offenders = Vec::new();
-        for line in testing::shipping_source().iter().filter(|line| !line.fixed) {
-            for said in line.text.split("`fjo ").skip(1) {
-                let said = said.split('`').next().unwrap_or_default().trim_end_matches('\\').trim();
+        let core = testing::shipping_source_of("forgejo-core");
+        for line in testing::shipping_source().iter().chain(&core).filter(|line| !line.fixed) {
+            // In this crate a command in a message is in backticks, and a sentence may start with
+            // `fjo`; the error renderer styles a command that is a string of its own.
+            let bare = line.file == "error/render.rs";
+            let opens = ["`fjo ", "\"fjo "].into_iter().take(if bare { 2 } else { 1 });
+            let written = opens.flat_map(|open| {
+                let close = open.chars().next().unwrap_or_default();
+                line.text.split(open).skip(1).map(move |said| {
+                    said.split(close).next().unwrap_or_default().trim_end_matches('\\').trim()
+                })
+            });
+            for said in written {
                 let known = NAMED.iter().position(|(file, words)| {
                     *file == line.file
                         && said
                             .strip_prefix(words)
                             .is_some_and(|r| r.is_empty() || r.starts_with(' '))
                 });
+                let verbs = ["and ", "could ", "cannot ", "will ", "reads "];
+                if verbs.iter().any(|verb| said.starts_with(verb)) {
+                    continue;
+                }
                 if let Some(at) = known {
                     named[at] = true;
                 } else if !SAME_EVERYWHERE.iter().any(|words| said.starts_with(words))
                     && !said.ends_with("--help")
-                    && !said.contains("--host ")
                 {
                     offenders.push(format!("{}:{}: `fjo {said}`", line.file, line.number));
                 }

@@ -499,7 +499,12 @@ pub struct SourceLine {
 /// Every line of the crate's source that ships: no test module (it comes last in its file) and no
 /// file that is one.
 pub fn shipping_source() -> Vec<SourceLine> {
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    shipping_source_of("fjo")
+}
+
+/// [`shipping_source`] of the crate `name` in this workspace.
+pub fn shipping_source_of(name: &str) -> Vec<SourceLine> {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(name).join("src");
     let mut out = Vec::new();
     let mut stack = vec![src.clone()];
     while let Some(dir) = stack.pop() {

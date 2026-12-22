@@ -11,6 +11,6 @@ error: could not determine the repository
 
 what to do:
   specify a repository or save a default for this checkout.
-  1. fjo <command> -R owner/name
+  1. run it again with -R OWNER/NAME
   2. fjo repo set-default  (remember it for this checkout)
   note: -R also accepts host/owner/name and a full URL.
