@@ -30,6 +30,7 @@ use forgejo_core::error::{Error, Resource, Result};
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::sha::abbreviate;
 use forgejo_model::{CreateWikiPageOptions, WikiPage, WikiPageMetaData};
+use futures::StreamExt;
 
 use crate::args::YesArg;
 use crate::cmd::support::{self, BodyOpts, Emit, FieldTable, Prepared, Shown, Window};
@@ -444,6 +445,9 @@ async fn edit(
     // Read before writing, always. `PATCH …/wiki/page/{name}` replaces the whole page, so a
     // rename with no body would commit an empty one — and `-e` needs the current text to edit.
     let current = fetch(api, slug, &args.page).await?;
+    if current.content_base64.is_empty() && (args.body.editor || !args.body.given()) {
+        check_empty(api, slug, &args.page).await?;
+    }
     let seed = if args.body.editor { editable(&current)? } else { String::new() };
     let content = match args.body.read(rt, &seed, support::Ext::Page)? {
         Some(content) => b64::encode(content),
@@ -541,6 +545,42 @@ async fn fetch(api: &Api, slug: &RepoSlug, page: &str) -> Result<WikiPage> {
         .get_wiki_page(&slug.owner, &slug.name, &wire_name(page))
         .await
         .map_err(|e| explain(e, slug, Some(page)))
+}
+
+/// Refuse to take a page the API sent no content for as an empty one, unless it is.
+///
+/// The API answers a page over its size limit (`[api] DEFAULT_MAX_BLOB_SIZE`) as an empty one, and
+/// sending that back would empty it. Only the web page has the content. It takes no token, so a
+/// wiki that cannot be read without a login is refused too.
+async fn check_empty(api: &Api, slug: &RepoSlug, page: &str) -> Result<()> {
+    let client = api.client();
+    let url = support::WebUrl::from_server(client.web_base())
+        .repo(slug)?
+        .path("wiki/raw")
+        .segment(&wire_name(page))?;
+    let first = async {
+        let (_, mut body) = client.web_bytes(url.as_str()).await?;
+        while let Some(chunk) = body.next().await {
+            if !chunk?.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok::<_, Error>(true)
+    };
+    let why = match first.await {
+        Ok(true) => return Ok(()),
+        Ok(false) => "it is not empty".to_owned(),
+        Err(e) => format!(
+            "fjo could not check that it is empty ({})",
+            forgejo_core::error::render::error_line(&e)
+        ),
+    };
+    Err(support::usage(format!(
+        "the server sent no content for the wiki page {:?}, and {why}. The API leaves out the \
+         content of a page over its size limit. Pass the whole new content with -F <file>, or \
+         change the page in a clone of the wiki",
+        forgejo_core::http::redact::name(page)
+    )))
 }
 
 /// The path segment Forgejo wants for a page title.
@@ -853,6 +893,16 @@ mod tests {
     /// The page content `fjo wiki <argv>` sent, with an editor that saves `saved`, on a wiki
     /// whose page `Home` holds `held`.
     fn sent_page(argv: &[&str], saved: &[u8], held: &[u8]) -> forgejo_core::Result<Vec<u8>> {
+        sent_page_with(argv, saved, held, Canned::json(599, "{}"))
+    }
+
+    /// [`sent_page`], with what the page's address on the web answers.
+    fn sent_page_with(
+        argv: &[&str],
+        saved: &[u8],
+        held: &[u8],
+        raw: Canned,
+    ) -> forgejo_core::Result<Vec<u8>> {
         use crate::cmd::support::testing as t;
         let dir = tempfile::tempdir().expect("a temporary directory");
         let buffer = dir.path().join("saved");
@@ -863,6 +913,7 @@ mod tests {
         let wiki = "/api/v1/repos/o/r/wiki";
         let fake = t::on(t::transport(), "GET", &format!("{wiki}/page/Home"), answer.clone());
         let fake = t::on(fake, "PATCH", &format!("{wiki}/page/Home"), answer.clone());
+        let fake = t::on(fake, "GET", "/o/r/wiki/raw/Home", raw);
         let fake = Arc::new(t::on(fake, "POST", &format!("{wiki}/new"), answer));
         crate::runtime::testing::configure("editor", &format!("cp '{}'", buffer.display()));
         t::run_argv(argv, Arc::clone(&fake), t::checkout)?;
@@ -897,6 +948,30 @@ mod tests {
         let e = sent_page(&["wiki", "edit", "Home", "-e"], b"new", held).unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("not UTF-8"), "{e}");
+    }
+
+    /// Bug this prevents: a rename, or an edit that starts from the page, emptying a page the API
+    /// answers without its content because it is over the size limit.
+    #[cfg(unix)]
+    #[test]
+    fn a_page_sent_without_its_content_is_not_taken_for_an_empty_one() {
+        let rename = ["wiki", "edit", "Home", "--title", "Start"];
+        let editor = ["wiki", "edit", "Home", "-e"];
+        let text = |body: &str| Canned::text(200, body);
+        for argv in [&rename[..], &editor] {
+            for (raw, why) in [
+                (text("# Large"), "it is not empty"),
+                (Canned::json(404, "{}"), "could not check that it is empty"),
+            ] {
+                let e = sent_page_with(argv, b"new", b"", raw).unwrap_err();
+                assert_eq!(e.exit_code(), 2, "{argv:?}");
+                assert!(e.to_string().contains(why), "{argv:?}: {e}");
+            }
+        }
+        // One that is empty, and one replaced whole, for which nothing more is read.
+        assert_eq!(sent_page_with(&rename, b"", b"", text("")).unwrap(), b"");
+        assert_eq!(sent_page_with(&editor, b"new", b"", text("")).unwrap(), b"new");
+        assert_eq!(sent_page(&["wiki", "edit", "Home", "-b", "new"], b"", b"").unwrap(), b"new");
     }
 
     #[test]
