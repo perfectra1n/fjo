@@ -28,7 +28,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::secrets::CredentialStore;
 use super::settings::{
-    HeaderSpec, Insecure, InstanceKey, InstanceSettings, PemPath, holds_private_key,
+    HeaderSpec, Insecure, InstanceKey, InstanceSettings, PemPath, SshHost, holds_private_key,
 };
 use super::{Env, HOSTS_FILE, invalid_toml, write_atomic};
 use crate::context::remote_url::RemoteTarget;
@@ -1266,12 +1266,42 @@ impl Hosts {
                 }
             }
             InstanceKey::Insecure => settings.insecure = value.parse::<Insecure>()?,
-            InstanceKey::SshHost => settings.ssh_host = Some(value.parse()?),
+            InstanceKey::SshHost => {
+                let name: SshHost = value.parse()?;
+                self.free_ssh_host(key, &name)?;
+                settings.ssh_host = Some(name);
+            }
         }
         if let Some(entry) = self.get_mut(key) {
             entry.settings = settings;
         }
         Ok(cleared)
+    }
+
+    /// Refuse `name` as `key`'s `ssh_host` when another host goes by it: a remote on it could then
+    /// be on either. Two names that differ in the port are two servers, and one without a port
+    /// gives way to one with. Installs that share a hostname are told apart by one of them having
+    /// it, so there it is refused only when another has it already.
+    fn free_ssh_host(&self, key: &HostKey, name: &SshHost) -> Result<()> {
+        let own = |k: &HostKey| k.same_host(name.host(), HostPart::Hostname);
+        let shares = own(key);
+        let taken = self.hosts().iter().filter(|h| &h.name != key).find_map(|h| {
+            if h.settings.ssh_host.as_ref() == Some(name) {
+                Some((h, "has that ssh_host"))
+            } else if !shares && own(&h.name) {
+                Some((h, "is on that host itself"))
+            } else {
+                None
+            }
+        });
+        match taken {
+            None => Ok(()),
+            Some((other, why)) => Err(usage(format!(
+                "{name} cannot be the ssh_host of {key}: {} {why}, and a remote on it could be on \
+                 either. Give each a `Host` alias of its own in ~/.ssh/config",
+                other.name
+            ))),
+        }
     }
 
     /// Set `client_cert` and `client_key` on `key` together, from paths as typed (resolved as
@@ -2887,6 +2917,34 @@ kind = "pat"
         let saved = save_text(&mut h);
         assert!(saved.contains("future_host = 7"), "{saved}");
         assert!(saved.contains("future_login = \"x\""), "{saved}");
+    }
+
+    /// Bug this prevents: two hosts given one SSH name, after which no remote on it says which.
+    #[test]
+    fn an_ssh_host_another_host_goes_by_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = Hosts::empty_at(&dir.path().join(HOSTS_FILE));
+        for host in ["a.test", "b.test", "https://h.test/f1", "https://h.test/f2"] {
+            h.add_host(host).unwrap();
+        }
+        let mut set = |host: &str, name: &str| {
+            let key = HostKey::parse(host).unwrap();
+            h.instance_set(&key, InstanceKey::SshHost, name, dir.path()).map_err(|e| e.to_string())
+        };
+        set("a.test", "forge").unwrap();
+        set("a.test", "forge").expect("its own, again");
+        let e = set("b.test", "Forge").unwrap_err();
+        assert!(e.contains("a.test has that ssh_host"), "{e}");
+        set("b.test", "forge:2222").expect("another server");
+        for taken in ["b.test", "b.test:2222"] {
+            let e = set("a.test", taken).unwrap_err();
+            assert!(e.contains("b.test is on that host itself"), "{e}");
+        }
+        set("a.test", "a.test:2222").expect("its own name");
+        set("https://h.test/f1", "h.test").expect("one of two on a hostname has it");
+        let e = set("https://h.test/f2", "h.test").unwrap_err();
+        assert!(e.contains("h.test/f1 has that ssh_host"), "{e}");
+        set("https://h.test/f2", "h.test:2222").expect("another server there");
     }
 
     /// Bug this prevents: `auth login` against a known host wiping the CA it was told to trust.

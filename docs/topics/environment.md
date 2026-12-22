@@ -152,7 +152,9 @@ every CA the instance's certificate chains to. `fjo config set ca_file` says so.
 
 `ssh_host`, set the same way, is the name the instance goes by in SSH remotes, such as a
 `Host` alias in `~/.ssh/config`, which fjo does not read. A remote on that name then
-belongs to the instance, and the SSH remotes fjo adds use it. `git_protocol` in
+belongs to the instance, and the SSH remotes fjo adds use it. Two hosts cannot have the
+same one, port included; a remote on a name that two go by in an edited hosts.toml is
+refused, naming both, until `--host` says which. `git_protocol` in
 config.toml (`https` or `ssh`, for every host or one) chooses which kind those are.
 
 A header value written `$NAME` (or `${NAME}`) is read from the environment variable NAME

@@ -44,6 +44,7 @@ mod remote_on;
 pub mod remote_url;
 
 use crate::config::{Env, HostKey, Hosts, Instance, NamedHost};
+use crate::error::render::Command;
 use crate::error::{Attempt, Error, ErrorKind, RemoteCandidate, Result, usage};
 use crate::http::redact;
 use crate::types::{RepoRef, RepoSlug};
@@ -126,10 +127,8 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
             // would be re-asking the question they already answered.
             RESOLVED_NONE => return Ok(None),
             RESOLVED_BASE => {
-                for url in remote.urls() {
-                    if let Resolution::Matched { host, .. } = remote_url::resolve(url, &keys) {
-                        return hosts.lookup_seen(host.as_str()).map(Some);
-                    }
+                if let Some(host) = host_of_remote(hosts, remote, &keys)? {
+                    return Ok(Some(host));
                 }
             }
             // `host/owner/name` names the host outright. A bare `owner/name` names only the
@@ -150,10 +149,29 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
     }
 
     for remote in &remotes {
-        for url in remote.urls() {
-            if let Resolution::Matched { host, .. } = remote_url::resolve(url, &keys) {
+        if let Some(host) = host_of_remote(hosts, remote, &keys)? {
+            return Ok(Some(host));
+        }
+    }
+    Ok(None)
+}
+
+/// The known instance the first of `remote`'s URLs that is on one is on. An error when its name
+/// is that of several: the next remote, or the active host, would be a guess.
+fn host_of_remote(
+    hosts: &Hosts,
+    remote: &Remote,
+    keys: &[RemoteTarget<'_>],
+) -> Result<Option<HostKey>> {
+    for url in remote.urls() {
+        match remote_url::resolve(url, keys) {
+            Resolution::Matched { host, .. } => {
                 return hosts.lookup_seen(host.as_str()).map(Some);
             }
+            Resolution::Ambiguous { url, hosts: named } => {
+                return Err(remote_ambiguous(hosts, &remote.name, &url, &named));
+            }
+            _ => {}
         }
     }
     Ok(None)
@@ -405,6 +423,10 @@ fn find_repo(
                 Seen::UnknownHost(url) => {
                     return Err(remote_host_unknown(hosts, asked.as_ref(), &remote.name, &url));
                 }
+                Seen::Ambiguous(url, named) => {
+                    let named: Vec<&HostKey> = named.iter().collect();
+                    return Err(remote_ambiguous(hosts, &remote.name, &url, &named));
+                }
                 Seen::Elsewhere(_) | Seen::Nothing => {}
             }
             tried.push(Attempt::new(
@@ -452,6 +474,13 @@ fn find_repo(
             // most likely meant.
             Seen::UnknownHost(url) => {
                 unknown.get_or_insert((&remote.name, url));
+            }
+            // One that outranks it is the answer without it.
+            Seen::Ambiguous(url, named) => {
+                if matched.iter().all(|(score, ..)| *score <= remote_score(&remote.name)) {
+                    let named: Vec<&HostKey> = named.iter().collect();
+                    return Err(remote_ambiguous(hosts, &remote.name, &url, &named));
+                }
             }
             Seen::Elsewhere(there) => {
                 elsewhere.get_or_insert((remote.name.clone(), there));
@@ -563,7 +592,7 @@ fn disagree(named_by: &str, named: &NamedHost, label: &str, from_host: &str) -> 
 pub fn base_of(hosts: &Hosts, remote: &Remote) -> Option<(HostKey, RepoSlug)> {
     match seen_on(remote, None, &hosts.remote_targets()) {
         Seen::Repo(host, slug) => Some((hosts.lookup_seen(host.as_str()).ok()?, slug)),
-        Seen::UnknownHost(_) | Seen::Elsewhere(_) | Seen::Nothing => None,
+        Seen::UnknownHost(_) | Seen::Ambiguous(..) | Seen::Elsewhere(_) | Seen::Nothing => None,
     }
 }
 
@@ -572,6 +601,8 @@ enum Seen {
     Repo(HostKey, RepoSlug),
     /// On a host fjo does not know.
     UnknownHost(RemoteUrl),
+    /// On a name several known instances go by, these.
+    Ambiguous(RemoteUrl, Vec<HostKey>),
     /// On another instance than the one named, this one.
     Elsewhere(String),
     Nothing,
@@ -589,6 +620,9 @@ fn seen_on(remote: &Remote, asked: Option<&Instance>, keys: &[RemoteTarget<'_>])
         match remote_url::resolve(url, keys) {
             Resolution::Matched { host, slug } if on.is_none() => {
                 return Seen::Repo(host.clone(), slug);
+            }
+            Resolution::Ambiguous { url, hosts } if on.is_none() => {
+                return Seen::Ambiguous(url, hosts.into_iter().cloned().collect());
             }
             Resolution::UnknownHost { url } => {
                 unknown.get_or_insert(url);
@@ -624,6 +658,22 @@ fn remote_host_unknown(
         host: url.authority(),
         ssh_alias_for: ssh_alias_for.map(ToString::to_string),
     })
+}
+
+/// The refusal of `remote`, whose SSH `url` is on a name that all of `named` go by.
+fn remote_ambiguous(hosts: &Hosts, remote: &str, url: &RemoteUrl, named: &[&HostKey]) -> Error {
+    let has_alias = |key: &&&HostKey| hosts.get(key).is_some_and(|h| h.settings.ssh_host.is_some());
+    let names: Vec<&str> = named.iter().map(|key| key.as_str()).collect();
+    let undo = named.iter().find(has_alias).map_or_else(String::new, |key| {
+        let unset = Command::new("config unset ssh_host").with_host(key.as_str());
+        format!(", or take the name from one of them: `{unset}`")
+    });
+    usage(format!(
+        "the SSH remote {remote} is on {}, a name of both {}; pass --host to say which one is \
+         meant{undo}",
+        url.host,
+        names.join(" and ")
+    ))
 }
 
 /// The refusal of a checkout none of whose remotes is on the instance named: `remote` is on
@@ -1306,6 +1356,40 @@ mod tests {
         assert_eq!(host_from_remotes(&hosts, &git).unwrap(), Some(other.clone()));
         let ctx = resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap();
         assert_eq!((ctx.host.key().clone(), ctx.slug.to_string()), (other, "them/proj".to_owned()));
+    }
+
+    /// Bug this prevents: a tie between two hosts passed over, so the command went to the next
+    /// remote's instance or the active one. A remote that outranks it, or `--host`, is an answer.
+    #[test]
+    fn a_remote_two_hosts_go_by_stops_the_command() {
+        let mut hosts = hosts_with(&["code.example", "other.example", "third.example"]);
+        for name in ["code.example", "other.example"] {
+            // As a file from before the setting was refused has it.
+            hosts.get_mut(&HostKey::parse(name).unwrap()).unwrap().settings.ssh_host =
+                Some("work-forge".parse().unwrap());
+        }
+        let tied = "git@work-forge:them/proj.git";
+        let git = FakeGit::repo()
+            .with_remote("origin", tied)
+            .with_remote("zz", "https://third.example/x/y.git");
+        let ask = |git: &FakeGit, opts: ResolveOptions<'_>| {
+            resolve(git, &hosts, &MapEnv::new(), opts).map(|c| c.host.key().to_string())
+        };
+        for err in [
+            ask(&git, ResolveOptions::default()).unwrap_err(),
+            host_from_remotes(&hosts, &git).unwrap_err(),
+        ] {
+            let said = err.to_string();
+            assert!(said.contains("code.example and other.example"), "{said}");
+            assert!(said.contains("--host") && said.contains("config unset ssh_host"), "{said}");
+        }
+        let named = ResolveOptions { host: Some("other.example"), ..Default::default() };
+        assert_eq!(ask(&git, named).unwrap(), "other.example");
+        let above = FakeGit::repo()
+            .with_remote("origin", tied)
+            .with_remote("upstream", "https://third.example/x/y.git");
+        assert_eq!(ask(&above, ResolveOptions::default()).unwrap(), "third.example");
+        assert_eq!(host_from_remotes(&hosts, &above).unwrap().unwrap().as_str(), "third.example");
     }
 
     /// With one host configured, an SSH remote nobody named is most likely an alias for it, and

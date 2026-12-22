@@ -95,7 +95,8 @@ impl Instance {
             Resolution::Matched { host, slug } => on(host, Some(slug)),
             Resolution::NotARepoPath { host, .. } => on(host, None),
             Resolution::UnknownHost { url } => RemoteOn::Another(url.authority()),
-            Resolution::Unparseable => RemoteOn::Unsaid(None),
+            // Of an SSH URL alone.
+            Resolution::Ambiguous { .. } | Resolution::Unparseable => RemoteOn::Unsaid(None),
         }
     }
 
@@ -105,24 +106,30 @@ impl Instance {
         let known = self.known_targets();
         let unsaid = || RemoteOn::Unsaid(parsed.path.parse().ok());
         let on_hostname = |t: &&RemoteTarget<'_>| t.key.same_host(&parsed.host, HostPart::Hostname);
-        let called = |t: &RemoteTarget<'_>| t.ssh_host.is_some_and(|a| parsed.matches_alias(a));
+        // Of two that go by the name, the one asked about was named by the user.
+        let named = remote_url::called(parsed, &known);
         let this = RemoteTarget { key: self.key(), ssh_host: self.ssh_host() };
-        if called(&this) || on_hostname(&&this) {
+        let this_called = named.iter().any(|t| self.is_same(t.key));
+        if this_called || on_hostname(&&this) {
             // Forgejo leaves an instance's path prefix out of its SSH URLs, so a path without it
             // may be about another instance on the hostname, if there is one.
             let whole = hosts::split_segments(&self.key().read_subpath()).len() + 2;
-            let says = called(&this)
+            let says = this_called
                 || hosts::split_segments(&parsed.path).len() == whole
                 || known.iter().filter(on_hostname).count() <= 1;
-            return match (remote_url::resolve(url, &[this]), known.iter().find(|t| called(t))) {
+            return match (remote_url::resolve(url, &[this]), named.first()) {
                 (Resolution::Matched { slug, .. }, _) if says => RemoteOn::This(Some(slug)),
-                (_, Some(other)) if !called(&this) => RemoteOn::Another(other.key.to_string()),
+                (_, Some(other)) if !this_called => RemoteOn::Another(other.key.to_string()),
                 _ => unsaid(),
             };
         }
         match remote_url::resolve(url, &known) {
             Resolution::Matched { host, .. } | Resolution::NotARepoPath { host, .. } => {
                 RemoteOn::Another(host.to_string())
+            }
+            Resolution::Ambiguous { hosts, .. } => {
+                let hosts: Vec<&str> = hosts.iter().map(|h| h.as_str()).collect();
+                RemoteOn::Another(hosts.join(" or "))
             }
             Resolution::UnknownHost { .. } => unsaid(),
             Resolution::Unparseable => RemoteOn::Unsaid(None),
@@ -225,6 +232,33 @@ mod tests {
         ] {
             assert_eq!(at(asked).url_on(url), expected, "{url} against {asked}");
         }
+    }
+
+    /// Bug this prevents: an instance that has the bare name claiming a remote on the port another
+    /// one names, so `--host` on the first acted on the second's repository.
+    #[test]
+    fn a_name_with_its_port_is_the_nearer_one() {
+        let mut hosts = Hosts::empty_at(std::path::Path::new("/nonexistent/hosts.toml"));
+        for (host, alias) in [("a.test", "forge"), ("b.test", "forge:2222"), ("c.test", "")] {
+            let key = hosts.add_host(host).unwrap().name.clone();
+            hosts.get_mut(&key).unwrap().settings.ssh_host = alias.parse().ok();
+        }
+        let at = |asked: &str| Instance::new(hosts.lookup(asked).unwrap(), &hosts);
+        let (bare, ported) = ("git@forge:o/r.git", "ssh://git@forge:2222/o/r.git");
+        let this = || RemoteOn::This(Some(slug("o/r")));
+        assert_eq!(at("a.test").url_on(bare), this());
+        assert_eq!(at("a.test").url_on(ported), RemoteOn::Another("b.test".into()));
+        assert_eq!(at("b.test").url_on(ported), this());
+
+        let tied = |hosts: &mut Hosts| {
+            let b = HostKey::parse("b.test").unwrap();
+            hosts.get_mut(&b).unwrap().settings.ssh_host = "forge".parse().ok();
+        };
+        tied(&mut hosts);
+        let at = |asked: &str| Instance::new(hosts.lookup(asked).unwrap(), &hosts);
+        // Named by the user, it is the one meant.
+        assert_eq!(at("b.test").url_on(bare), this());
+        assert_eq!(at("c.test").url_on(bare), RemoteOn::Another("a.test or b.test".into()));
     }
 
     /// Bug this prevents: a remote that fetches from one instance and pushes to another refused
