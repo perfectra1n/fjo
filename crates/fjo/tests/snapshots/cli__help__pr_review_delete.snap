@@ -2,7 +2,11 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Delete reviews
+Delete reviews of your own, pending or not, with their inline comments. Every id is
+checked before any is deleted.
+
+  fjo pr review delete --review 9
+  fjo pr review delete 42 --review 9 --review 10 --yes
 
 Usage: fjo pr review delete [OPTIONS] --review <ID> [PR]
 

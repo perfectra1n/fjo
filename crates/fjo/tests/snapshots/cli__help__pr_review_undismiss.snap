@@ -2,7 +2,9 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Restore a dismissed review
+Restore a dismissed review, so that it counts again.
+
+  fjo pr review undismiss --review 9
 
 Usage: fjo pr review undismiss [OPTIONS] --review <ID> [PR]
 

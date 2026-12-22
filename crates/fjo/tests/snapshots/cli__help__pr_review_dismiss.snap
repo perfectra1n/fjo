@@ -2,7 +2,11 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Dismiss a review, with a reason
+Dismiss an approval or a change request, so that it no longer counts. The reason is
+required; the pull request shows it. Needs admin access to the repository.
+
+  fjo pr review dismiss --review 9 -b 'superseded by the rewrite'
+  fjo pr review dismiss 42 --review 9 -F reason.md
 
 Usage: fjo pr review dismiss [OPTIONS] --review <ID> [PR]
 

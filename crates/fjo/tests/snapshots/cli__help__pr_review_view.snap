@@ -2,7 +2,10 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Show one review and its inline comments
+Show one review and its inline comments.
+
+  fjo pr review view --review 9
+  fjo pr review view 42 --review 9 --json state,body
 
 Usage: fjo pr review view [OPTIONS] --review <ID> [PR]
 

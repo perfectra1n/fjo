@@ -2,7 +2,11 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-List the reviews of a pull request
+List the reviews of a pull request: who reviewed, the verdict, how many inline comments,
+and when. A pending review is listed for its author alone.
+
+  fjo pr review list
+  fjo pr review list 42 --json id,state,user
 
 Usage: fjo pr review list [OPTIONS] [PR]
 

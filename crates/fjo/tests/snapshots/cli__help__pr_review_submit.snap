@@ -2,7 +2,15 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Submit your pending review
+Submit your pending review with a verdict.
+
+Without --review, submits your own pending review on the pull request; start one with
+`fjo pr review --pending`. It goes out with the text it has, unless you give another; a
+comment or a change request has to have one.
+
+  fjo pr review submit --approve
+  fjo pr review submit 42 --comment -b 'a few nits inline'
+  fjo pr review submit 42 --review 9 -r -F notes.md
 
 Usage: fjo pr review submit [OPTIONS] [PR]
 

@@ -74,17 +74,18 @@ pub struct Args {
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// List the reviews of a pull request
+    // Not doc comments: those hide the long help of the arguments.
+    #[command(about = "List the reviews of a pull request")]
     List(read::ListArgs),
-    /// Show one review and its inline comments
+    #[command(about = "Show one review and its inline comments")]
     View(read::ViewArgs),
-    /// Submit your pending review
+    #[command(about = "Submit your pending review")]
     Submit(lifecycle::SubmitArgs),
-    /// Delete reviews
+    #[command(about = "Delete reviews")]
     Delete(lifecycle::DeleteArgs),
-    /// Dismiss a review, with a reason
+    #[command(about = "Dismiss a review, with a reason")]
     Dismiss(lifecycle::DismissArgs),
-    /// Restore a dismissed review
+    #[command(about = "Restore a dismissed review")]
     Undismiss(lifecycle::UndismissArgs),
 }
 
