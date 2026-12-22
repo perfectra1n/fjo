@@ -25,7 +25,7 @@ const PLANTED_TOKEN: &str = "f1cc0nly-planted-token-9d2b7a4e";
 /// `FJO_CREDENTIAL_STORE=file` is not laziness: without it these tests would probe the developer's
 /// login keyring, which is both slow and rude.
 fn cmd(dir: &Path) -> Command {
-    let mut c = Command::cargo_bin("fjo").expect("the fjo binary is built for its own tests");
+    let mut c = Command::from_std(fjo_testenv::command(env!("CARGO_BIN_EXE_fjo")));
     // Never the checkout the tests are run from: a command could act on it and its remotes.
     c.current_dir(dir);
     c.env("FJO_CONFIG_DIR", dir)

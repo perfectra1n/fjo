@@ -10,6 +10,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+fjo-testenv.workspace = true
 # Used by the harness itself (src/lib.rs), not only by the tests: `Run::json` parses
 # command output, so it cannot live in dev-dependencies.
 serde_json.workspace = true

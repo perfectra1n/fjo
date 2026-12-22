@@ -208,7 +208,7 @@ impl Sandbox {
     /// Run `program` — the copy, or a symlink to it — with nothing inherited from the developer's
     /// environment and a credential planted in every variable that could carry one.
     fn run_as(&self, program: &Path, stub: &Stub, args: &[&str], env: &[(&str, &str)]) -> Output {
-        let mut cmd = Command::new(program);
+        let mut cmd = fjo_testenv::command(program);
         cmd.args(args)
             .current_dir(&self.root)
             .env_clear()

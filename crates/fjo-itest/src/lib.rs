@@ -559,7 +559,7 @@ impl Instance {
         };
         std::fs::create_dir_all(dir).expect("a scratch configuration directory");
         for (how, secret) in [("--with-token", self.token.as_str()), ("--with-password", pass)] {
-            let mut child = Command::new(fjo_bin())
+            let mut child = fjo_testenv::command(fjo_bin())
                 .args(["auth", "login", "--host", &self.base_url, "--login", &self.user, how])
                 .env("FJO_CONFIG_DIR", dir)
                 .env("FJO_CREDENTIAL_STORE", "file")
@@ -1106,7 +1106,7 @@ impl Instance {
         // The harness knows the scheme for a fact. Throwing that away to re-derive it from a
         // heuristic is how a test suite ends up depending on where it happens to be running.
         let host = self.base_url.as_str();
-        let mut cmd = Command::new(fjo_bin());
+        let mut cmd = fjo_testenv::command(fjo_bin());
         cmd.current_dir(cwd)
             .args(args)
             .env("XDG_CONFIG_HOME", scratch_config())
@@ -1271,7 +1271,7 @@ impl Drop for TestRepo<'_> {
 
 /// Run `git`, panicking with both streams on failure.
 pub fn git(cwd: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = fjo_testenv::git()
         .current_dir(cwd)
         .args(args)
         // Never let a developer's global hooks, signing key or template dir change the result.
@@ -1356,7 +1356,7 @@ impl Instance {
     {
         // Scheme included, for the reason spelled out in `fjo_env`.
         let host = self.base_url.as_str();
-        let out = Command::new(fjo_bin())
+        let out = fjo_testenv::command(fjo_bin())
             .args(args)
             .env("XDG_CONFIG_HOME", scratch_config())
             .env("FJO_HOST", host)

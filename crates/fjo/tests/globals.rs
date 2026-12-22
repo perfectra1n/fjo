@@ -15,7 +15,7 @@ use predicates::str::contains;
 /// including the last-resort names, which would otherwise leak a developer's (or a Forgejo
 /// Actions runner's) setup into the test.
 fn cmd(dir: &std::path::Path) -> Command {
-    let mut c = Command::cargo_bin("fjo").expect("the fjo binary is built for its own tests");
+    let mut c = Command::from_std(fjo_testenv::command(env!("CARGO_BIN_EXE_fjo")));
     // Never the checkout the tests are run from: a command could act on it and its remotes.
     c.current_dir(dir);
     c.env("FJO_CONFIG_DIR", dir).env("FJO_CREDENTIAL_STORE", "env");
@@ -333,8 +333,7 @@ fn a_jobs_token_stays_on_the_jobs_instance() {
     sends(named, "https://other.test/api/v1/");
 
     let git = |args: &[&str]| {
-        let done =
-            std::process::Command::new("git").current_dir(checkout.path()).args(args).output();
+        let done = fjo_testenv::git().current_dir(checkout.path()).args(args).output();
         assert!(done.expect("git runs").status.success());
     };
     git(&["init", "-q"]);
@@ -553,7 +552,7 @@ fn instances_that_share_an_address_are_told_apart_by_the_path_or_not_at_all() {
                 .success();
         }
         for (path, token) in [("o/r.git", "root-t"), ("f1/o/r.git", "f1-t")] {
-            let mut git = Command::new("git");
+            let mut git = Command::from_std(fjo_testenv::git());
             git.env("GIT_CONFIG_GLOBAL", &config).env("GIT_CONFIG_NOSYSTEM", "1");
             git.env("GIT_TERMINAL_PROMPT", "0").env("FJO_CONFIG_DIR", dir.path());
             git.env("FJO_CREDENTIAL_STORE", "file").current_dir(home.path());
@@ -2365,7 +2364,7 @@ fn a_saved_default_is_removed_wherever_git_reads_it_or_said_to_be_left() {
     ] {
         let (home, checkout) = (tmp(), tmp());
         let git = |args: &[&str]| {
-            let mut git = std::process::Command::new("git");
+            let mut git = fjo_testenv::git();
             git.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
             let out = git.current_dir(checkout.path()).args(args).output().expect("git runs");
             String::from_utf8_lossy(&out.stdout).split_whitespace().collect::<Vec<_>>().join(" ")
@@ -2519,4 +2518,15 @@ fn files_are_relative_to_the_shell_and_not_to_cwd() {
     let report = std::fs::read_to_string(shell.join("report.txt")).unwrap();
     assert!(report.contains("from the shell"), "{report}");
     assert!(!other.join("report.txt").exists());
+}
+
+/// The tests here that run git, run with git's repository variables set, as `git rebase --exec`
+/// and a hook set them. Bug this prevents: they changed the repository the variables name.
+#[test]
+fn the_callers_repository_is_left_alone() {
+    fjo_testenv::assert_tests_leave_the_callers_repository_alone(&[
+        "a_jobs_token_stays_on_the_jobs_instance",
+        "instances_that_share_an_address_are_told_apart_by_the_path_or_not_at_all",
+        "a_saved_default_is_removed_wherever_git_reads_it_or_said_to_be_left",
+    ]);
 }
