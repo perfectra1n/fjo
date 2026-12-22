@@ -340,6 +340,18 @@ mod tests {
         assert_eq!(sent, [COMMENT, CLOSE, DELETE]);
     }
 
+    /// Bug this prevents: the branch of the same name in this repository deleted for a pull request
+    /// that comes from a fork, or from no branch at all.
+    #[test]
+    fn a_pull_request_without_a_branch_here_deletes_none() {
+        let main = || side(&repo("o/r"), "main");
+        let mut agit = pull(5, "open", side(&repo("o/r"), "fix"), main());
+        agit["flow"] = json!(1);
+        for pr in [pull(5, "open", side(&repo("z/r"), "fix"), main()), agit] {
+            assert_eq!(Server { pr, ..Server::default() }.close().0, [COMMENT, CLOSE]);
+        }
+    }
+
     /// Bug this prevents: `pr close -d` on a pull request closed weeks ago deleting a branch that
     /// has new work on it. `head.sha` follows the branch, so it cannot tell; the pull request's
     /// own ref can. The comment, which would explain a close, is not posted.
@@ -370,6 +382,13 @@ mod tests {
         });
         let fake = Arc::new(t::on(fake, "GET", "/api/v1/repos/o/r/pulls", Canned::new(500)));
         let argv = ["pr", "close", "5", "-d", "-c", "bye", "-R", "o/r"];
+        t::run_argv(&argv, fake.clone(), t::checkout).unwrap_err();
+        assert!(t::requests(&fake).iter().all(|r| r.starts_with("GET")));
+
+        // The parent of a fork is refused to some, but a refused token is no answer.
+        let fork = json!({"full_name": "o/r", "fork": true, "parent": {"full_name": "up/r"}});
+        let pr = pull(5, "open", side(&fork, "fix"), side(&fork, "main"));
+        let fake = Server { pr, parent: Canned::json(401, "{}"), ..Server::default() }.start();
         t::run_argv(&argv, fake.clone(), t::checkout).unwrap_err();
         assert!(t::requests(&fake).iter().all(|r| r.starts_with("GET")));
     }

@@ -802,6 +802,31 @@ mod tests {
         upload(beside(fake)).0.expect("replaced");
     }
 
+    /// Bug this prevents: "replaced" said of a file whose old one is still there beside it.
+    #[test]
+    fn an_old_file_that_could_not_be_deleted_is_named() {
+        let (_dir, [a]) = files(["a.txt"]);
+        let no = Canned::json(403, r#"{"message":"no"}"#);
+        let fake = beside(t::on(t::transport(), "DELETE", &format!("{ISSUE}/3"), no));
+        let (ran, ..) = run(&["issue", "attachment", "upload", "4", &a, "--clobber"], fake);
+        let e = ran.expect_err("the old one is left");
+        let ErrorKind::PartlyDone { retry, .. } = e.kind() else { panic!("{e:?}") };
+        let retry: Vec<String> = retry.iter().map(ToString::to_string).collect();
+        let want = "fjo issue attachment delete 4 --host forge.test -R o/r --id 3 --yes";
+        assert_eq!(retry, [want]);
+    }
+
+    #[test]
+    fn one_file_does_not_take_two_attachments() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let to = dir.path().join("x").display().to_string();
+        let there = Canned::json(200, format!("[{},{}]", asset(1, "a"), asset(2, "b")));
+        let fake = beside(t::on(t::transport(), "GET", ISSUE, there));
+        let e = run(&["issue", "attachment", "download", "4", "-O", &to], fake).0.unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e:?}");
+        assert!(e.to_string().contains("2 attachments matched"), "{e}");
+    }
+
     /// Bug this prevents: a refused file ending the command, with those after it neither sent nor
     /// named, and a retry that sends again what is there.
     #[test]
