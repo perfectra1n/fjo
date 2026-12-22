@@ -43,6 +43,8 @@ use forgejo_model::{
     Repository, User,
 };
 
+use futures::TryStreamExt as _;
+
 use crate::args::{DefaultOwner, RepoArg, UserArg, YesArg};
 use crate::cmd::support;
 use crate::cmd::support::render::{Blank, YesNo};
@@ -704,6 +706,26 @@ async fn token_delete(
     args: &TokenDeleteArgs,
 ) -> Result<()> {
     let username = UserArg::resolve_or_me(args.username.as_ref(), api).await?;
+    // Every request goes to a route that may take a password only, depending on the instance.
+    // `--yes`: stdin holds the password, so nothing can be asked there.
+    let again = Reach::of(globals)
+        .command("user token delete")
+        .operand(&args.token)
+        .flag_value("--username", &username)
+        .flag("--yes");
+    let mut with_password = None;
+    // Forgejo takes what reads as a number (`7`, `0x10`) for an id, though a token may have that
+    // name. Any other name is looked up by the server, exactly.
+    let mut id = None;
+    if args.token.trim_start_matches(['+', '-']).starts_with(|c: char| c.is_ascii_digit()) {
+        id = Some(match token_id(api, &username, &args.token).await {
+            Err(e) if needs_basic_auth(&e) => {
+                let basic = basic_api(rt, globals, &username, Then::Read, &again)?;
+                token_id(with_password.insert(basic), &username, &args.token).await?
+            }
+            found => found?,
+        });
+    }
     support::confirm(
         args.yes,
         support::Action::Fragment(&format!(
@@ -711,25 +733,38 @@ async fn token_delete(
             args.token, username
         )),
     )?;
-    // Same fallback as `list`: the route may or may not accept a token depending on the instance.
-    match api.user().delete_access_token(&username, &args.token).await {
+    let token = id.as_ref().unwrap_or(&args.token);
+    match with_password.as_ref().unwrap_or(api).user().delete_access_token(&username, token).await {
         Ok(()) => {}
-        Err(e) if needs_basic_auth(&e) => {
-            // `--yes`: stdin holds the password, so nothing can be asked there.
-            let again = Reach::of(globals)
-                .command("user token delete")
-                .operand(&args.token)
-                .flag_value("--username", &username)
-                .flag("--yes");
+        Err(e) if with_password.is_none() && needs_basic_auth(&e) => {
             basic_api(rt, globals, &username, Then::Write, &again)?
                 .user()
-                .delete_access_token(&username, &args.token)
+                .delete_access_token(&username, token)
                 .await?;
         }
         Err(e) => return Err(e),
     }
     support::note(rt.term(), &format!("deleted the token {}", args.token));
     Ok(())
+}
+
+/// The id of the one token of `username` that is called `typed` or has it as its id.
+async fn token_id(api: &Api, username: &str, typed: &str) -> Result<String> {
+    let q = query::UserGetTokensQuery::default();
+    let tokens: Vec<AccessToken> = api.user().get_tokens(username, &q).try_collect().await?;
+    let is = |t: &&AccessToken| t.name == typed || t.id.to_string() == typed;
+    let found: Vec<&AccessToken> = tokens.iter().filter(is).collect();
+    match found[..] {
+        [token] => Ok(token.id.to_string()),
+        [] => Err(support::usage(format!(
+            "{username} has no token called {typed}, and none with that id"
+        ))),
+        [one, other, ..] => Err(support::usage(format!(
+            "{typed} is more than one token of {username}: {} (id {}) and {} (id {}); name one by \
+             an id or a name that only it has",
+            one.name, one.id, other.name, other.id
+        ))),
+    }
 }
 
 /// Whether the server refused the token itself, rather than what the token may do.
@@ -933,6 +968,45 @@ fn key_type(key: &str) -> String {
 mod tests {
     use super::*;
     use crate::output::Term;
+
+    /// Bug this prevents: `user token delete 2024` deleting the token whose id is 2024 rather than
+    /// the one of that name. Forgejo reads the value as a number first, `0x10` too.
+    #[test]
+    fn a_token_named_like_a_number_is_deleted_by_its_own_id() {
+        use crate::cmd::support::testing as t;
+        let tokens = r#"[{"id":7,"name":"2024"},{"id":16,"name":"ci"},{"id":2,"name":"16"},
+            {"id":9,"name":"0x10"},{"id":2024,"name":"other"},{"id":30,"name":"2fa"}]"#;
+        let route = "/api/v1/users/ada/tokens";
+        for (typed, deleted) in [
+            ("ci", Some("ci")),
+            ("0x10", Some("9")),
+            ("2fa", Some("30")),
+            ("9", Some("9")),
+            // Either could be meant.
+            ("2024", None),
+            ("16", None),
+            // Forgejo would delete 9.
+            ("0b1001", None),
+        ] {
+            let fake = t::on(t::transport(), "GET", route, t::one_page(tokens));
+            let fake = Arc::new(fake.fallback(Canned::new(204)));
+            let argv = ["user", "token", "delete", typed, "--username", "ada", "--yes"];
+            let done =
+                t::run_argv(&argv, fake.clone(), forgejo_core::context::git::FakeGit::not_a_repo);
+            let sent: Vec<String> =
+                t::requests(&fake).into_iter().filter(|r| r.starts_with("DELETE")).collect();
+            match deleted {
+                Some(id) => {
+                    done.expect(typed);
+                    assert_eq!(sent, [format!("DELETE {route}/{id}")]);
+                }
+                None => {
+                    assert_eq!(done.expect_err(typed).exit_code(), 2);
+                    assert!(sent.is_empty(), "{sent:?}");
+                }
+            }
+        }
+    }
 
     /// Bug this prevents: `user token list --dry-run` on an instance that wants a password for
     /// the token routes sending a real `GET` with an empty one. Only a write, which the dry run
