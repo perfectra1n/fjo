@@ -46,9 +46,22 @@ impl Server {
                     .map_or(String::new(), |(_, v)| v.trim().to_owned());
                 // Before the answer, so it is here by the time the command that asked has exited.
                 let _ = log.send((path.clone(), auth));
-                let body = r#"{"id":1,"login":"me"}"#;
+                let body = if path.ends_with("/access_token") {
+                    r#"{"access_token":"minted","refresh_token":"minted","expires_in":3600}"#
+                } else {
+                    r#"{"id":1,"login":"me"}"#
+                };
                 // `…/to/f1/x` sends whoever asks on to `/f1/x`.
                 let (status, location) = match path.split_once("/to/") {
+                    // A sign-in with the long-lived cookie mints a session.
+                    _ if path.ends_with("/user/login")
+                        && head.contains("persistent=env-session") =>
+                    {
+                        (
+                            "303 See Other",
+                            "location: /\r\nset-cookie: session=minted\r\n".to_owned(),
+                        )
+                    }
                     Some((_, to)) => ("302 Found", format!("location: /{to}\r\n")),
                     None => ("200 OK", String::new()),
                 };
@@ -484,12 +497,90 @@ fn a_job_with_only_its_own_token_is_told_to_pass_another_for_another_instance() 
     own.args(["auth", "token", "--host", &world.job.url()]).assert().success().stdout(TOKEN);
 }
 
+/// Bug this prevents: `FJO_WEB_SESSION` ignored where it is meant for, in a job whose `hosts.toml`
+/// is empty, and written to that file, with the session it was renewed to, where it is not.
+#[test]
+fn a_web_session_works_without_a_login_and_is_written_nowhere() {
+    let world = World::new(Layout::OwnAddress);
+    let with_login = tmp();
+    let name = world.job.name();
+    let text = format!(
+        "[[hosts]]\nname = \"{name}\"\nurl = \"http://{name}\"\nactive_login = \"me\"\n\
+         [[hosts.logins]]\nuser = \"me\"\n"
+    );
+    std::fs::write(with_login.path().join("hosts.toml"), text).expect("write hosts.toml");
+    for config in [&world.empty, &with_login] {
+        // Never the developer's keyring; and where a session would be written, if one were.
+        std::fs::write(config.path().join("config.toml"), "credential_store = \"file\"\n")
+            .expect("write config.toml");
+        for (way, whose) in [
+            (Way::ActiveHost, Some(Whose::TheJobs)),
+            (Way::ActiveHost, None),
+            (Way::HostFlag, Some(Whose::TheJobs)),
+            (Way::HostFlag, None),
+        ] {
+            let mut c = world.command(config, way, true, None, whose.unwrap_or(Whose::Users));
+            if whose.is_none() {
+                c.env_remove("FORGEJO_TOKEN").env_remove("GITHUB_TOKEN");
+            }
+            let out =
+                c.env("FJO_WEB_SESSION", SESSION).args(["web", "/o/r"]).output().expect("runs");
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{way:?} {whose:?}: {said}");
+            assert_eq!(world.receivers(), [], "a web route is sent no token");
+            for file in std::fs::read_dir(config.path()).expect("a directory") {
+                let file = file.expect("an entry").path();
+                let text = std::fs::read_to_string(&file).expect("text");
+                for secret in ["env-session", "minted"] {
+                    assert!(!text.contains(secret), "{way:?} {}: {text}", file.display());
+                }
+            }
+        }
+    }
+}
+
+/// Bug this prevents: an OAuth session in `FJO_TOKEN` renewed, and what it was renewed to written
+/// to `hosts.toml`, by a command and by git's helper alike.
+#[test]
+fn an_oauth_session_from_the_environment_is_not_renewed_into_a_store() {
+    let world = World::new(Layout::OwnAddress);
+    let url = world.active.url();
+    let session = serde_json::json!({
+        "v": 1, "kind": "oauth2", "access_token": "a", "refresh_token": "r",
+        "expires_at": "2020-01-01T00:00:00Z", "client_id": "c",
+        "token_endpoint": format!("{url}/login/oauth/access_token"),
+    });
+    let config = world.unreadable.path();
+    std::fs::write(config.join("config.toml"), "credential_store = \"file\"\n").expect("written");
+    for (args, input) in [
+        (&["api", "user"][..], String::new()),
+        (
+            &["auth", "git-credential", "get"],
+            format!("protocol=http\nhost={}\npath=o/r\n\n", world.active.name()),
+        ),
+    ] {
+        world
+            .command(&world.unreadable, Way::ActiveHost, false, Some("env"), Whose::Users)
+            .env("FJO_TOKEN", session.to_string())
+            .env("FJO_HOST", &url)
+            .args(args)
+            .write_stdin(input)
+            .assert()
+            .success();
+        let seen: Vec<_> = world.active.server.seen.lock().expect("the log").try_iter().collect();
+        assert!(seen.iter().all(|(path, _)| !path.contains("access_token")), "{args:?}: {seen:?}");
+        let text = std::fs::read_to_string(config.join("hosts.toml")).expect("hosts.toml");
+        assert!(!text.contains("minted"), "{args:?}: {text}");
+    }
+}
+
+const SESSION: &str = r#"{"v":1,"kind":"web-session","user":"me","remember":"env-session","remember_expires_at":"2099-01-01T00:00:00Z"}"#;
+
 /// Bug this prevents: a job's `FJO_WEB_SESSION` used on the active host of a self-hosted runner,
 /// or on the host of a checkout, when nobody named it.
 #[test]
 fn a_web_session_in_a_job_is_for_the_jobs_instance_unless_another_is_named() {
     let world = World::new(Layout::OwnAddress);
-    let session = r#"{"v":1,"kind":"web-session","user":"me","remember":"env-session","remember_expires_at":"2099-01-01T00:00:00Z"}"#;
     let given = |way: Way, job: bool, whose: Option<Whose>| {
         let mut c =
             world.command(&world.unreadable, way, job, Some("env"), whose.unwrap_or(Whose::Users));
@@ -497,7 +588,7 @@ fn a_web_session_in_a_job_is_for_the_jobs_instance_unless_another_is_named() {
             c.env_remove("FORGEJO_TOKEN").env_remove("GITHUB_TOKEN");
         }
         let out = c
-            .env("FJO_WEB_SESSION", session)
+            .env("FJO_WEB_SESSION", SESSION)
             .args(["auth", "export", "--web"])
             .output()
             .expect("runs");

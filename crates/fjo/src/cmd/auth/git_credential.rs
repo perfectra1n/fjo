@@ -195,6 +195,7 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     let login = login
         .or_else(|| request.get("username").map(str::to_owned))
         .unwrap_or_else(|| "fjo".to_owned());
+    let from_env = token.is_from_env();
     let credential = common::Credential::new(token);
 
     // Renew before answering, if it is an OAuth session that is about to lapse. A failure is a
@@ -202,7 +203,9 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     // minutes left, and if it does not, git's own 401 handling beats a failed push.
     let credential = match credential.session() {
         Some(s)
-            if s.can_refresh()
+            // Renewing writes the new session to a store; see `Token::is_from_env`.
+            if !from_env
+                && s.can_refresh()
                 && s.is_expiring(crate::oauth_refresh::SKEW, jiff::Timestamp::now()) =>
         {
             // Always verified: see `CERTIFICATE_LIMIT`.

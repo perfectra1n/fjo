@@ -38,7 +38,7 @@ use std::cell::OnceCell;
 use std::path::Path;
 use std::time::Duration;
 
-use forgejo_core::config::secrets::{Slot, Token, env_holds_token};
+use forgejo_core::config::secrets::{Slot, Token, env_holds_token, env_holds_web_session};
 use forgejo_core::config::{
     ColorPref, Config, Env, EnvSecrets, HostEntry, HostKey, Hosts, NamedHost,
 };
@@ -91,6 +91,9 @@ pub struct Runtime {
     job: Option<HostKey>,
     /// The one host the environment's token and web session may be sent to; see [`Chosen`].
     env_secrets_for: EnvSecrets,
+    /// The web session from the environment, once read, and whatever it was renewed to: it is
+    /// never written anywhere, so one command signs in with it once.
+    env_session: Option<WebCredential>,
     /// Pre-filled by [`Runtime::new`] when resolution succeeded — it had to resolve the
     /// repository to know which host to build the client for — and resolved on first use
     /// otherwise. Still a cell rather than a plain field because resolution legitimately fails
@@ -136,7 +139,10 @@ impl Runtime {
         let token = read_token(&mut creds, &mut hosts, &host, login.as_deref())?;
         warnings.extend(creds.take_warnings());
         remember_store(&mut hosts);
+        let has_session =
+            env_holds_web_session(env) && env_secrets_for.web_session.as_ref() == Some(&host);
         if token.is_none()
+            && !has_session
             && let Some(e) = job_token_elsewhere(&host, &hosts, env)
         {
             return Err(e);
@@ -151,8 +157,10 @@ impl Runtime {
                     Some(stored) => {
                         let entry_url = hosts.get(&host).map(|e| e.url.clone());
                         let fresh = match (&login, &entry_url) {
+                            // Renewing writes the new session to a store; see `is_from_env`.
                             (Some(l), Some(url))
-                                if stored.can_refresh()
+                                if !t.is_from_env()
+                                    && stored.can_refresh()
                                     && stored.is_expiring(
                                         oauth_refresh::SKEW,
                                         jiff::Timestamp::now(),
@@ -240,6 +248,7 @@ impl Runtime {
             git_prompts,
             job,
             env_secrets_for,
+            env_session: None,
             repo: seeded(resolved),
         };
 
@@ -407,38 +416,45 @@ impl Runtime {
     }
 
     /// The login `fjo web` stores and looks up its session under. Web credentials are
-    /// login-scoped the same as API tokens, so a stray `$FORGEJO_TOKEN`-only environment (which
-    /// leaves `login` unset) has nothing to key a web session on and must be told so, not guessed
-    /// at.
+    /// login-scoped the same as API tokens. Unset where the environment holds the only
+    /// credential, which says itself whose it is.
     pub fn login(&self) -> Option<&str> {
         self.login.as_deref()
     }
 
-    /// The stored web credential for the active host and login, if any.
+    /// The web credential for the active host and login, if any: the stored one, or, as in a job
+    /// that starts with an empty `hosts.toml`, the environment's.
     ///
-    /// `Ok(None)` — as opposed to an error — covers both "never logged in with `--with-password`"
-    /// and "no login resolved at all"; the caller turns that into
+    /// `Ok(None)` — as opposed to an error — is "never logged in with `--with-password`"; the caller turns that into
     /// [`ErrorKind::WebSessionMissing`], which is one place to get that message right rather than
     /// two.
     pub fn load_web_credential(&mut self) -> Result<Option<WebCredential>> {
-        let Some(login) = self.login.clone() else {
-            return Ok(None);
-        };
         #[cfg(test)]
         if testing::active() {
-            return Ok(Some(testing::web_credential(&login)));
+            return Ok(self.login.as_deref().map(testing::web_credential));
+        }
+        if let Some(cred) = &self.env_session {
+            return Ok(Some(cred.clone()));
         }
         let mut creds = forgejo_core::config::Credentials::new(SYS_ENV)
             .with_preference(self.config.credential_store(Some(self.host.as_str())))
             .with_env_secrets_for(self.env_secrets_for.clone());
-        let token = creds.secret(&mut self.hosts, &self.host, &login, Slot::Web)?;
+        let token = match &self.login {
+            Some(login) => creds.secret(&mut self.hosts, &self.host, login, Slot::Web)?,
+            None => creds.env_secret(&self.hosts, &self.host, Slot::Web)?,
+        };
         for kind in creds.take_warnings() {
             exit::warn(&kind, exit::color());
         }
         // `secret` looks but does not write; `hosts.toml` only changes here, once, regardless of
         // whether a credential was found.
         remember_store(&mut self.hosts);
-        Ok(token.and_then(|t| WebCredential::parse(t.expose())))
+        let Some(token) = token else { return Ok(None) };
+        let cred = WebCredential::parse(token.expose());
+        if token.is_from_env() {
+            self.env_session.clone_from(&cred);
+        }
+        Ok(cred)
     }
 
     /// Persist a web credential — freshly minted or just renewed — for the active host and
@@ -448,7 +464,14 @@ impl Runtime {
     /// rule for the same reason: a session sent but never written down is a session a crash
     /// between the two would throw away, forcing a second `/user/login` round trip the first one
     /// already paid for.
+    ///
+    /// One that came from the environment is kept for this command alone. It was given to a job,
+    /// and the disk or keyring of the machine that ran it is not where it belongs afterwards.
     pub fn store_web_credential(&mut self, cred: &WebCredential) -> Result<()> {
+        if let Some(kept) = &mut self.env_session {
+            *kept = cred.clone();
+            return Ok(());
+        }
         let login = self.login.clone().ok_or_else(|| {
             Error::new(ErrorKind::WebSessionMissing { host: self.host.to_string() })
         })?;
@@ -805,6 +828,10 @@ fn resolve_named(flag: Option<&str>, hosts: &mut Hosts, env: &dyn Env) -> Result
     // Known first, so that a name for it is told from a name for another. If `hosts.toml` reaches
     // it over another scheme it has no token, which is for the command to say if it needs one.
     let _ = job_host(hosts, env);
+    // The session is the user's, for the host they name.
+    if env_holds_web_session(env) {
+        hosts.adopt_env_host(flag, env)?;
+    }
     hosts.resolve_host(flag, env).map_err(|e| match *e.kind {
         ErrorKind::UnknownHost { given, .. } => {
             Error::new(ErrorKind::JobTokenElsewhere { host: given, instance })
@@ -860,12 +887,12 @@ pub fn job_host(hosts: &mut Hosts, env: &dyn Env) -> Result<Option<HostKey>> {
 /// that for the job's instance alone. An error when `hosts.toml` reaches it over the other of http
 /// and https.
 fn usable(url: &str, hosts: &mut Hosts, env: &dyn Env) -> Result<Option<HostKey>> {
-    let has_token = match env_token(env) {
+    let has_secret = match env_token(env) {
         EnvToken::JobsOwn { instance } => instance.as_deref() == Some(url),
         EnvToken::Job { .. } | EnvToken::Unbound => true,
-        EnvToken::Absent => false,
+        EnvToken::Absent => env_holds_web_session(env),
     };
-    if has_token && let Some(adopted) = hosts.adopt_env_host(Some(url), env)? {
+    if has_secret && let Some(adopted) = hosts.adopt_env_host(Some(url), env)? {
         return Ok(Some(adopted));
     }
     match hosts.resolve(&NamedHost::parse(url)?) {
@@ -921,7 +948,7 @@ pub fn read_token(
 ) -> Result<Option<Token>> {
     match login {
         Some(login) => creds.token(hosts, host, login),
-        None => creds.env_token(hosts, host),
+        None => creds.env_secret(hosts, host, Slot::Api),
     }
 }
 
@@ -1205,6 +1232,7 @@ pub mod testing {
             git_prompts: false,
             job: None,
             env_secrets_for: EnvSecrets::default(),
+            env_session: None,
             repo: OnceCell::new(),
         })
     }

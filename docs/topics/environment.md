@@ -56,9 +56,10 @@ The first of these that says:
 5. hosts.toml: the active host, or the only one.
 6. `FJ_FALLBACK_HOST`, then a job's `FORGEJO_SERVER_URL`.
 
-A host that is not in hosts.toml is used only with a token in the environment, only when
-step 1, 3 or 6 names it, and is never saved. With no token the last-resort variables are
-passed over, and a value that is not a host is passed over with a warning.
+A host that is not in hosts.toml is used only with a token, or `FJO_WEB_SESSION`, in the
+environment, only when step 1, 3 or 6 names it, and is never saved. With neither the
+last-resort variables are passed over, and a value that is not a host is passed over
+with a warning.
 
 A host that only step 2 names has to be in hosts.toml, token or no token: `-R` takes a
 pasted URL, and a link somebody sent you must not be able to collect your token. Name
@@ -80,7 +81,8 @@ about.
 It does not say which instance it is for. fjo sends it to one: the host the command
 talks to, by the steps above. In a Forgejo Actions job that is the job's own instance
 unless you name another in step 1 or 2. `FJO_CREDENTIAL_STORE` makes no difference to
-this. `FJO_WEB_SESSION` follows the same rule.
+this. `FJO_WEB_SESSION` follows the same rule. What fjo read from the environment, and a
+session renewed with it, is never written to hosts.toml or the keyring.
 
 The token the runner makes for each job is for the job's instance only, and naming
 another does not send it there: fjo uses a login stored for that host, or stops and asks

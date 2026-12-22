@@ -943,7 +943,7 @@ impl Hosts {
     ///
     /// Two deliberate limits:
     ///
-    /// - **A token must already be in the environment.** Adopting a host we have no credential
+    /// - **A token or a web session must already be in the environment.** Adopting a host we have no credential
     ///   for would only convert a clear "not one of your configured hosts" into a confusing
     ///   401 later.
     /// - **The entry is never persisted.** It is marked adopted, and a save made for any other
@@ -963,7 +963,7 @@ impl Hosts {
             Found::Known(_) => return Ok(None),
             Found::OtherScheme(key) => return Err(self.other_scheme(&given, &key)),
         }
-        if !super::secrets::env_holds_token(env) {
+        if !super::secrets::env_holds_token(env) && !super::secrets::env_holds_web_session(env) {
             return Ok(None);
         }
 

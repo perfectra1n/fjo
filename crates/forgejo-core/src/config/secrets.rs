@@ -158,6 +158,12 @@ impl Token {
         &self.secret
     }
 
+    /// Whether the environment holds it. Such a secret is the caller's to keep: fjo uses it, and
+    /// writes neither it nor anything made from it to a store.
+    pub fn is_from_env(&self) -> bool {
+        matches!(self.source, TokenSource::Env { .. })
+    }
+
     pub fn source(&self) -> &TokenSource {
         &self.source
     }
@@ -593,6 +599,11 @@ pub fn env_holds_token(env: &dyn Env) -> bool {
     TOKEN_VARS.iter().any(|var| env.get(var).is_some())
 }
 
+/// As [`env_holds_token`], for a web session.
+pub fn env_holds_web_session(env: &dyn Env) -> bool {
+    WEB_SESSION_VARS.iter().any(|var| env.get(var).is_some())
+}
+
 impl CredStore for EnvStore<'_> {
     fn kind(&self) -> CredentialStore {
         CredentialStore::Env
@@ -843,12 +854,12 @@ impl<'a> Credentials<'a> {
         self.secret(hosts, host, login, Slot::Api)
     }
 
-    /// The environment's token for `host`, whichever store [`STORE_VAR`] asks for: that chooses
+    /// The environment's secret for `host`, whichever store [`STORE_VAR`] asks for: that chooses
     /// where stored tokens are kept, and this is for a host with no account recorded, where none
     /// can be. The other stores are not asked: a keyring with nothing to find would only add its
     /// "no keyring" warning to a command that needs no credential.
-    pub fn env_token(&self, hosts: &Hosts, host: &HostKey) -> Result<Option<Token>> {
-        self.env_store(Slot::Api).get(host, "", Slot::Api, hosts)
+    pub fn env_secret(&self, hosts: &Hosts, host: &HostKey, slot: Slot) -> Result<Option<Token>> {
+        self.env_store(slot).get(host, "", slot, hosts)
     }
 
     /// [`Credentials::token`], for any slot.
@@ -1269,7 +1280,11 @@ mod tests {
             let mut creds = Credentials::new(&env)
                 .with_env_secrets_for(only_for.map(EnvSecrets::all_for).unwrap_or_default());
             let what = format!("for {only_for:?}, asked about {asked}");
-            assert_eq!(creds.env_token(&hosts, asked).unwrap().is_some(), given, "{what}");
+            assert_eq!(
+                creds.env_secret(&hosts, asked, Slot::Api).unwrap().is_some(),
+                given,
+                "{what}"
+            );
             for slot in Slot::ALL {
                 let got = creds.secret(&mut hosts, asked, "perf3ct", slot).unwrap();
                 assert_eq!(got.is_some(), given, "{what}, {slot:?}");

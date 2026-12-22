@@ -1216,11 +1216,10 @@ fn the_release_porcelain_drives_a_whole_lifecycle_including_the_web_download() {
     };
     let elsewhere = scratch.join("other-name");
     let to = elsewhere.to_string_lossy();
-    let slug = format!("{}/{}", repo.owner, repo.name);
     inst.fjo_env(
         Path::new("."),
         &[("FJO_HOST", &other_name)],
-        ["release", "download", "v1.0.0", "-R", &slug, "-D", &*to],
+        ["release", "download", "v1.0.0", "-R", &repo.slug(), "-D", &*to],
     )
     .assert_ok("fjo release download by another name than ROOT_URL");
     assert_eq!(std::fs::read(elsewhere.join("beta.bin")).expect("downloaded"), beta);
