@@ -111,6 +111,7 @@ pub const SCHEMA: &[(&str, FieldTable)] = &[
     ("notification unpin", FieldTable::Model(f::FIELDS_NOTIFICATION_THREAD)),
     ("notification unread", FieldTable::Model(f::FIELDS_NOTIFICATION_THREAD)),
     ("notification view", FieldTable::Model(f::FIELDS_NOTIFICATION_THREAD)),
+    ("notification watch", FieldTable::Model(f::FIELDS_NOTIFICATION_THREAD)),
     ("org create", FieldTable::Model(f::FIELDS_ORGANIZATION)),
     ("org edit", FieldTable::Model(f::FIELDS_ORGANIZATION)),
     ("org list", FieldTable::Model(f::FIELDS_ORGANIZATION)),

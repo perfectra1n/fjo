@@ -23,7 +23,7 @@ pub struct ListArgs {
     pub mark_read: bool,
 }
 
-/// The columns of a thread.
+/// The columns of a thread, shared by `list` and `watch`.
 pub(super) const HEADERS: [&str; 6] = ["ID", "STATE", "REPOSITORY", "TYPE", "SUBJECT", "UPDATED"];
 
 /// One thread as [`HEADERS`] lays it out.

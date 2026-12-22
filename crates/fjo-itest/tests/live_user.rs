@@ -1095,9 +1095,10 @@ fn a_notification_thread_walks_unread_read_pinned_and_back() {
     inst.fjo(["raw", "notify", "get-thread", &id_s]).assert_ok("fjo raw notify get-thread");
 }
 
-/// `view` reads a thread and the latest comment on it without marking it read, unless asked.
+/// `view` reads a thread and the latest comment on it without marking it read, unless asked;
+/// `watch` streams the inbox, one JSON object a line, and stops at its timeout with success.
 #[test]
-fn viewing_a_notification() {
+fn viewing_and_watching_a_notification() {
     let inst = instance_or_skip!();
     let reporter = inst
         .scoped_user("notifviewer", &["all"])
@@ -1105,8 +1106,8 @@ fn viewing_a_notification() {
     let repo = TestRepo::create_initialized(inst, "notif-view");
     repo.api("PATCH", "", Some(r#"{"private":false}"#));
     cover!(
-        porcelain: ["notification view"],
-        hits: ["notifyGetThread", "issueGetComment"]
+        porcelain: ["notification view", "notification watch"],
+        hits: ["notifyGetThread", "notifyGetList", "issueGetComment"]
     );
 
     let slug = repo.slug();
@@ -1157,6 +1158,44 @@ fn viewing_a_notification() {
     inst.fjo(["notification", "view", &id_s, "--mark-read"])
         .assert_ok("fjo notification view --mark-read");
     assert_eq!(unread(), serde_json::json!(false), "--mark-read did not mark the thread read");
+
+    let started = std::time::Instant::now();
+    let watched = inst.fjo([
+        "notification",
+        "watch",
+        "--timeout",
+        "3s",
+        "--interval",
+        "1s",
+        "--json",
+        "id,unread",
+        "--type",
+        "issue",
+        "-a",
+        "-R",
+        &slug,
+    ]);
+    watched.assert_ok("fjo notification watch --timeout 3s");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "the watch overran its timeout"
+    );
+    let records: Vec<serde_json::Value> = watched
+        .stdout
+        .lines()
+        .map(|l| {
+            serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: not one JSON object: {l}"))
+        })
+        .collect();
+    assert!(records.iter().all(serde_json::Value::is_object), "{}", watched.stdout);
+    assert!(
+        records.iter().any(|r| r["id"].as_i64() == Some(id)),
+        "the watch never printed thread {id}:\n{}",
+        watched.stdout
+    );
+
+    let spin = inst.fjo(["notification", "watch", "--interval", "0s"]);
+    spin.assert_code(2, "fjo notification watch --interval 0s");
 }
 
 // --------------------------------------------------------------------------- search

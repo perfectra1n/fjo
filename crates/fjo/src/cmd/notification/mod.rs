@@ -13,8 +13,8 @@
 //!
 //! # Scope
 //!
-//! `list` is instance-wide (`GET /notifications`) *unless* `-R owner/name` was given
-//! explicitly, in which case it uses the repository route. Note "explicitly": being inside a
+//! `list` and `watch` are instance-wide (`GET /notifications`) *unless* `-R owner/name` was given
+//! explicitly, in which case they use the repository route. Note "explicitly": being inside a
 //! checkout does **not** silently narrow your inbox, because an inbox that shows fewer
 //! notifications than you have — depending on which directory you are standing in — is a way to
 //! miss things.
@@ -45,9 +45,11 @@ use crate::global::GlobalOpts;
 
 mod list;
 mod view;
+mod watch;
 
 pub use list::ListArgs;
 pub use view::ViewArgs;
+pub use watch::WatchArgs;
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {
@@ -61,6 +63,8 @@ pub enum Cmd {
     List(ListArgs),
     /// Show one thread: its subject and latest comment
     View(ViewArgs),
+    /// Print threads as they arrive or change, until interrupted or --timeout
+    Watch(WatchArgs),
     /// Mark threads read
     Read(MarkArgs),
     /// Mark threads unread
@@ -71,7 +75,7 @@ pub enum Cmd {
     Unpin(ThreadArgs),
 }
 
-/// The filters of `list`.
+/// The filters `list` and `watch` share.
 #[derive(Debug, Clone, Default, ClapArgs)]
 pub struct Filters {
     /// Include read and pinned threads, not just unread ones
@@ -115,7 +119,7 @@ impl Filters {
     }
 
     /// The threads these filters select: the instance route, or the repository route for a
-    /// typed `-R`. `after` narrows `--since` further; the later wins.
+    /// typed `-R`. `after` narrows `--since` further (a watch's next poll); the later wins.
     ///
     /// `globals.repo` is read directly rather than through `rt.repo()`: `Some` here means the
     /// user *typed* `-R`, and asking the resolver would also silently narrow the inbox for anyone
@@ -187,6 +191,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::List(ListArgs { filters, .. }) => {
             crate::args::check_window(filters.since.as_ref(), filters.until.as_ref())?;
         }
+        Cmd::Watch(WatchArgs { filters, .. }) => watch::refuse_until(filters, globals)?,
         Cmd::View(_) | Cmd::Read(_) | Cmd::Unread(_) | Cmd::Pin(_) | Cmd::Unpin(_) => {}
     }
     support::in_runtime(globals, emit, async |rt, emit| {
@@ -194,6 +199,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         match &args.command {
             Cmd::List(a) => list::list(rt, emit, globals, &api, a).await,
             Cmd::View(a) => view::view(rt, emit, &api, a).await,
+            Cmd::Watch(a) => watch::watch(emit, globals, &api, a).await,
             Cmd::Read(a) => mark(emit, globals, &api, a, Mark::Read).await,
             Cmd::Unread(a) => mark(emit, globals, &api, a, Mark::Unread).await,
             Cmd::Pin(a) => mark_named(emit, globals, &api, &a.ids, Mark::Pin).await,
@@ -205,9 +211,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
         Cmd::List(_) => FieldTable::Op("notifyGetList"),
-        Cmd::View(_) | Cmd::Read(_) | Cmd::Unread(_) | Cmd::Pin(_) | Cmd::Unpin(_) => {
-            FieldTable::Model(forgejo_client::fields::FIELDS_NOTIFICATION_THREAD)
-        }
+        Cmd::View(_)
+        | Cmd::Watch(_)
+        | Cmd::Read(_)
+        | Cmd::Unread(_)
+        | Cmd::Pin(_)
+        | Cmd::Unpin(_) => FieldTable::Model(forgejo_client::fields::FIELDS_NOTIFICATION_THREAD),
     }
 }
 
