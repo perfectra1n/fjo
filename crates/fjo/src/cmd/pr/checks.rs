@@ -221,7 +221,7 @@ mod tests {
             Err(forgejo_core::ErrorKind::ChecksPending { pending, .. }) => pending.clone(),
             _ => Vec::new(),
         };
-        (result.map_or_else(|e| i32::from(e.exit_code()), |()| 0), said, pending)
+        (result.map_or_else(|e| e.exit_code(), |()| 0), said, pending)
     }
 
     /// Bug this prevents: `pr checks && pr merge` going on before the required check, which had
