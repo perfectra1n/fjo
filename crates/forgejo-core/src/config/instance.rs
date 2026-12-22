@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use super::hosts::{Address, split_segments};
 use super::{HostEntry, HostKey, Hosts, longest_subpath_prefix};
+use crate::context::JobCheckout;
 use crate::dry_run::shell_word;
 use crate::error::{Result, usage};
 use crate::types::{RepoRef, RepoSlug};
@@ -22,24 +23,44 @@ use crate::types::{RepoRef, RepoSlug};
 pub struct Instance {
     key: HostKey,
     known: Arc<[(HostKey, Address)]>,
+    job: Option<Arc<JobCheckout>>,
 }
 
 impl Instance {
     /// `key` among `hosts`.
     pub fn new(key: HostKey, hosts: &Hosts) -> Self {
         let known = hosts.hosts().iter().map(|h| (h.name.clone(), h.address())).collect();
-        Self { key, known }
+        Self { key, known, job: None }
+    }
+
+    /// This instance, for a command in a Forgejo Actions job that checked out `job`.
+    pub fn in_job(self, job: Option<JobCheckout>) -> Self {
+        Self { job: job.map(Arc::new), ..self }
     }
 
     /// The one host at `url`, with no other known.
     pub fn alone(url: &str) -> Result<Self> {
         let host = HostEntry::from_input(url)?;
         let at = host.address();
-        Ok(Self { key: host.name.clone(), known: Arc::new([(host.name, at)]) })
+        Ok(Self { key: host.name.clone(), known: Arc::new([(host.name, at)]), job: None })
     }
 
     pub fn key(&self) -> &HostKey {
         &self.key
+    }
+
+    pub(crate) fn job(&self) -> Option<&JobCheckout> {
+        self.job.as_deref()
+    }
+
+    /// Every host fjo knows.
+    pub(crate) fn known_keys(&self) -> Vec<HostKey> {
+        self.known.iter().map(|(name, _)| name.clone()).collect()
+    }
+
+    /// Whether `on`, a host fjo knows, is this instance: itself, or saved under a second name.
+    pub(crate) fn is_same(&self, on: &HostKey) -> bool {
+        on == &self.key || self.at(on).is_some_and(|on| self.is_at(on))
     }
 
     /// The `owner/name` of `repo`, which has to be on this instance if it names a host: the same
@@ -62,10 +83,8 @@ impl Instance {
         segments.extend([repo.slug.owner.as_str(), repo.slug.name.as_str()]);
         let there = self.known.iter().filter(|(_, at)| named.reaches(at));
         let there = there.map(|(name, _)| (name, name.read_subpath()));
-        longest_subpath_prefix(there, &segments).is_some_and(|(on, skip)| {
-            segments.len() == skip + 2
-                && (on == &self.key || self.at(on).is_some_and(|on| self.is_at(on)))
-        })
+        longest_subpath_prefix(there, &segments)
+            .is_some_and(|(on, skip)| segments.len() == skip + 2 && self.is_same(on))
     }
 
     fn at(&self, key: &HostKey) -> Option<&Address> {

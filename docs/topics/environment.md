@@ -46,9 +46,11 @@ so `--no-input` refuses it.
 
 The first of these that says:
 
-1. `--host`, then `FJO_HOST`, then `FORGEJO_HOST`. In a checkout whose remote is on
-   another instance, a command that needs a repository then stops and asks for
-   `-R owner/name`: the checkout's repository is not one on the instance you named.
+1. `--host`, then `FJO_HOST`, then `FORGEJO_HOST`. Of a checkout's remotes, only the
+   ones on that instance then count. With none there, a command that needs a repository
+   stops and asks for `-R owner/name`: the checkout's repository is not one on the
+   instance you named. A job's own checkout is taken to be on it, since the runner may
+   reach the instance under another address than you do.
 2. The host in `-R host/owner/name`, or in `FJO_REPO` or `FORGEJO_REPO`.
 3. In a Forgejo Actions job (`FORGEJO_ACTIONS=true`) with a token in the environment:
    `FORGEJO_SERVER_URL`, the instance the job runs on. In a checkout whose remote is
@@ -128,6 +130,9 @@ Two kinds of variable are the exception, because for them empty is an answer:
                              a token (the `fj` client reads it too)
     FORGEJO_SERVER_URL       inside Forgejo Actions (FORGEJO_ACTIONS=true) only: the instance
                              the job runs on, and where the job's token goes
+    FORGEJO_REPOSITORY, GITHUB_REPOSITORY
+                             inside Forgejo Actions only: the repository whose checkout is
+                             taken to be on the instance --host or FORGEJO_HOST names
     FJO_TOKEN, FORGEJO_TOKEN an access token, used when none is stored for the account; see
                              "Where a token in the environment is sent" above
     GITHUB_TOKEN             never used as a token; equal to FORGEJO_TOKEN in a Forgejo

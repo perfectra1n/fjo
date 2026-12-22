@@ -44,7 +44,7 @@ use forgejo_core::config::{
 };
 use forgejo_core::context::git::TrustedRoots;
 use forgejo_core::context::{
-    GitCli, GitCtx, RemoteOn, RepoContext, RepoSource, ResolveOptions, resolve_repo,
+    GitCli, GitCtx, RepoContext, RepoSource, ResolveOptions, resolve_repo,
 };
 use forgejo_core::dry_run::DryRunGit;
 use forgejo_core::error::{Error, ErrorKind, Result, TokenSource, render};
@@ -241,7 +241,7 @@ impl Runtime {
         crate::session::ran_against(&host);
         let rt = Self {
             config,
-            host: Instance::new(host, &hosts),
+            host: Instance::new(host, &hosts).in_job(crate::env::job_checkout(env)),
             hosts,
             login,
             client,
@@ -299,9 +299,18 @@ impl Runtime {
         &self.host
     }
 
-    /// Whether `remote` is on the instance this command talks to.
-    pub fn remote_on(&self, remote: &forgejo_core::context::Remote) -> RemoteOn {
-        forgejo_core::context::remote_on(&self.hosts, self.host.key(), remote)
+    /// The repository on this instance that `remote` alone, without `--host`, makes a command here
+    /// about.
+    pub fn base_of(&self, remote: &forgejo_core::context::Remote) -> Option<RepoSlug> {
+        let (host, slug) = forgejo_core::context::base_of(&self.hosts, remote)?;
+        (host == *self.host.key()).then_some(slug)
+    }
+
+    /// Whether a command here is about this instance without `--host`: what a repository saved
+    /// for the checkout by its `owner/name` alone is looked up on.
+    pub fn is_the_checkouts_host(&self) -> bool {
+        let host = forgejo_core::context::host_from_remotes(&self.hosts, self.git());
+        host.is_ok_and(|host| host.as_ref() == Some(self.host.key()))
     }
 
     pub fn term(&self) -> &Term {
@@ -713,11 +722,13 @@ fn find_repo(
     git: &dyn GitCtx,
     env: &dyn Env,
 ) -> Result<RepoContext> {
+    let checked_out = crate::env::job_checkout(env);
     let opts = ResolveOptions {
         repo: globals.repo.as_ref(),
         host: globals.host.as_deref(),
         login: globals.login.as_deref(),
         default_host: job,
+        job: checked_out.as_ref(),
     };
     resolve_repo(&opts, hosts, git, env)
 }

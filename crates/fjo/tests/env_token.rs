@@ -797,4 +797,51 @@ fn a_default_is_saved_only_for_the_instance_it_is_on() {
             }
         }
     }
+
+    // With a better remote on the active instance, the name alone would be read there.
+    git(&["config", "remote.origin.url", &format!("{}/o/r.git", world.active.url())]);
+    git(&["remote", "add", "backup", &format!("{other}/o/r.git")]);
+    let run = |words: &[&str]| {
+        let mut c = world.command(&world.hosts, Way::Remote, false, Some("env"), Whose::Users);
+        let out = c.args(words).output().expect("runs");
+        assert!(out.status.success(), "{words:?}: {out:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let warned = "no remote of this checkout is";
+    assert!(run(&["repo", "set-default", "p/q", "--host", &other]).contains(warned));
+    assert_eq!(git(&["config", "remote.backup.fjo-resolved"]), qualified(&world.other));
+    run(&["raw", "repo", "get"]);
+    assert_eq!(world.receivers(), [On::Other]);
+    assert!(!run(&["repo", "set-default", "o/r", "--host", &other]).contains(warned));
+    assert_eq!(git(&["config", "remote.backup.fjo-resolved"]), "base");
+}
+
+/// Bug this prevents: a workflow that sets `FORGEJO_HOST` to the instance's public address
+/// refused in the job's own checkout, which the runner made over another. The token made for the
+/// job goes to the address the job runs on all the same.
+#[test]
+fn a_jobs_checkout_is_its_repository_under_the_instances_other_address() {
+    let world = World::new(Layout::OwnAddress);
+    let job = format!("{}/o/r", world.job.url());
+    let out = std::process::Command::new("git")
+        .current_dir(world.checkout.path())
+        .args(["config", "remote.origin.url", &job])
+        .status()
+        .expect("git runs");
+    assert!(out.success());
+    for (repository, whose, asked) in [
+        (Some("o/r"), Whose::Users, vec![On::Other]),
+        (Some("o/other"), Whose::Users, vec![]),
+        (None, Whose::Users, vec![]),
+        (Some("o/r"), Whose::TheJobs, vec![]),
+    ] {
+        let mut c = world.command(&world.hosts, Way::Remote, true, Some("env"), whose);
+        c.env("FORGEJO_HOST", world.other.url());
+        if let Some(repository) = repository {
+            c.env("GITHUB_REPOSITORY", repository);
+        }
+        let out = c.args(["raw", "repo", "get"]).output().expect("runs");
+        assert_eq!(out.status.success(), !asked.is_empty(), "{repository:?} {whose:?}: {out:?}");
+        assert_eq!(world.receivers(), asked, "{repository:?} {whose:?}");
+    }
 }

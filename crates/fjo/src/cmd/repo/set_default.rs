@@ -61,16 +61,25 @@ pub struct Args {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Candidate {
     pub remote: String,
-    pub slug: Option<RepoSlug>,
     pub url: String,
     pub score: u8,
     /// Whether it is on the instance the choice is about.
     pub on: RemoteOn,
+    /// What its URLs alone, with no `--host`, say it is on that instance: what `base` stands for.
+    pub base: Option<RepoSlug>,
 }
 
 impl Candidate {
+    /// The repository it is on the instance.
+    fn slug(&self) -> Option<&RepoSlug> {
+        match &self.on {
+            RemoteOn::This(slug) => slug.as_ref(),
+            RemoteOn::Unsaid(_) | RemoteOn::Another(_) => None,
+        }
+    }
+
     fn label(&self) -> String {
-        match &self.slug {
+        match self.slug() {
             Some(slug) => format!("{slug}  ({})", self.remote),
             None => format!(
                 "{}  ({} — not a repository URL on this host)",
@@ -134,20 +143,14 @@ fn unset(rt: &Runtime) -> Result<()> {
 
 /// Every remote, with the repository its URL names, best-scoring first.
 fn candidates(rt: &Runtime) -> Result<Vec<Candidate>> {
-    use forgejo_core::context::remote_url;
-    let keys = [rt.host().key().clone()];
     let mut out: Vec<Candidate> = Vec::new();
     for remote in rt.git().remotes()? {
         let url = remote.fetch.clone().or_else(|| remote.push.clone()).unwrap_or_default();
-        let slug = remote.urls().find_map(|u| match remote_url::resolve(u, &keys) {
-            remote_url::Resolution::Matched { slug, .. } => Some(slug),
-            _ => None,
-        });
         out.push(Candidate {
             score: remote_score(&remote.name),
-            on: rt.remote_on(&remote),
+            on: rt.host().remote_on(&remote),
+            base: rt.base_of(&remote),
             remote: remote.name,
-            slug,
             url,
         });
     }
@@ -161,14 +164,14 @@ fn candidates(rt: &Runtime) -> Result<Vec<Candidate>> {
 /// Write the choice for `slug`, using the narrowest form that works.
 ///
 /// `base` when a remote's URL already names the repository — self-maintaining, because it keeps
-/// working after `git remote set-url`. Else the name goes on a remote: `owner/name` on one that is
-/// on this instance, which is where such a name is looked up, and `host/owner/name` on one whose
-/// URL does not say where it is, which is the SSH-alias case. Of several, the best-scoring one,
-/// because the resolver walks remotes in score order. Never on a remote of another instance, where
-/// the name would be another repository's.
+/// working after `git remote set-url`. Else the name goes on a remote that is on this instance, or
+/// on one whose URL does not say where it is, which is the SSH-alias case. Of several, the
+/// best-scoring one, because the resolver walks remotes in score order. `owner/name` alone is
+/// looked up on the instance a command here is about without `--host`, so when that is another
+/// one it is `host/owner/name`. A checkout with remotes on other instances only is refused.
 pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) -> Result<()> {
     let git = rt.git();
-    if let Some(c) = candidates.iter().find(|c| c.slug.as_ref() == Some(slug)) {
+    if let Some(c) = candidates.iter().find(|c| c.base.as_ref() == Some(slug)) {
         git.config_set_local(&resolved_key(&c.remote), RESOLVED_BASE)?;
         support::note(
             rt.term(),
@@ -182,14 +185,13 @@ pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) ->
             "this checkout has no Git remotes. Add one or pass -R {slug} with each command."
         )));
     }
-    let on = |on: RemoteOn| candidates.iter().find(|c| c.on == on);
-    let (fallback, value) = if let Some(c) = on(RemoteOn::This) {
-        (c, slug.to_string())
-    } else if let Some(c) = on(RemoteOn::Unsaid) {
-        (c, format!("{}/{slug}", rt.host().key()))
-    } else {
-        return Err(no_remote_there(rt.host().key(), candidates, slug));
+    let this = candidates.iter().find(|c| matches!(c.on, RemoteOn::This(_)));
+    let unsaid = || candidates.iter().find(|c| matches!(c.on, RemoteOn::Unsaid(_)));
+    let Some(fallback) = this.or_else(unsaid) else {
+        return Err(no_remote_there(rt.host(), candidates, slug));
     };
+    let value =
+        if rt.is_the_checkouts_host() { slug.to_string() } else { format!("{}/{slug}", rt.host()) };
     git.config_set_local(&resolved_key(&fallback.remote), &value)?;
     support::note(
         rt.term(),
@@ -199,6 +201,12 @@ pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) ->
             fallback.remote
         ),
     );
+    if !candidates.iter().any(|c| c.on.is(slug)) {
+        support::warn(&format!(
+            "warning: no remote of this checkout is {slug}, so commands that go by the branch \
+             checked out here (`fjo pr view`, `fjo ci`) will ask for the branch or number instead"
+        ));
+    }
     Ok(())
 }
 
@@ -241,7 +249,7 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
         );
         return Ok(());
     }
-    match &candidates[chosen].slug {
+    match candidates[chosen].slug() {
         Some(slug) => record(rt, candidates, slug),
         None => Err(no_repository(&candidates[chosen], rt.host())),
     }
@@ -256,7 +264,7 @@ fn no_remote_there(
         .iter()
         .filter_map(|c| match &c.on {
             RemoteOn::Another(there) => Some(format!("{} is on {there}", c.remote)),
-            RemoteOn::This | RemoteOn::Unsaid => None,
+            RemoteOn::This(_) | RemoteOn::Unsaid(_) => None,
         })
         .collect();
     let each = forgejo_core::error::render::command("<command>", Some(host.as_str()), Some(slug));
@@ -283,10 +291,10 @@ mod tests {
     fn candidate(remote: &str, slug: Option<&str>) -> Candidate {
         Candidate {
             remote: remote.to_owned(),
-            slug: slug.map(|s| s.parse().expect("a slug")),
             url: format!("https://git.example.org/{}", slug.unwrap_or("weird/thing")),
             score: remote_score(remote),
-            on: RemoteOn::This,
+            on: RemoteOn::This(slug.map(|s| s.parse().expect("a slug"))),
+            base: slug.map(|s| s.parse().expect("a slug")),
         }
     }
 

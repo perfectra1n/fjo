@@ -8,7 +8,8 @@
 //! the way `FORGEJO_HOST` does: that one outranks the checkout and `hosts.toml`. What each may do
 //! is decided in [`crate::runtime`]; this module only says what the environment holds.
 
-use forgejo_core::config::{Env, Presence, SystemEnv};
+use forgejo_core::config::{Env, HostKey, Presence, SystemEnv};
+use forgejo_core::context::JobCheckout;
 
 /// The real environment. What every part of fjo reads.
 pub static PROCESS: SystemEnv = SystemEnv;
@@ -37,6 +38,14 @@ pub fn actions_server(env: &dyn Env) -> Option<String> {
         .then(|| env.get("FORGEJO_SERVER_URL"))
         .flatten()
         .and_then(|url| usable_host("FORGEJO_SERVER_URL", url))
+}
+
+/// What the Forgejo Actions job this process is part of runs for: `FORGEJO_REPOSITORY` (or
+/// `GITHUB_REPOSITORY`, the runner sets both) on [`actions_server`].
+pub fn job_checkout(env: &dyn Env) -> Option<JobCheckout> {
+    let server = HostKey::parse(&actions_server(env)?).ok()?;
+    let repo = env.get("FORGEJO_REPOSITORY").or_else(|| env.get("GITHUB_REPOSITORY"))?;
+    Some(JobCheckout { server, repo: repo.parse().ok()? })
 }
 
 /// The instances to try, in order, when the flags, `FJO_HOST`/`FORGEJO_HOST`, the checkout's

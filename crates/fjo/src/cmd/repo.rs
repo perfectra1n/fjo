@@ -36,7 +36,9 @@ pub mod view;
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_core::Result;
+use forgejo_core::config::Instance;
 use forgejo_core::context::git::GitCtx;
+use forgejo_core::context::{Remote, RemoteOn};
 use forgejo_core::types::RepoSlug;
 
 use crate::args::{DefaultOwner, RepoArg};
@@ -131,25 +133,12 @@ pub fn remote_for(rt: &Runtime, slug: &RepoSlug) -> Result<Option<String>> {
 /// remote-tracking refs are what `pr create --fill` once measured "my commits" against.
 pub(crate) fn remote_in(
     git: &dyn GitCtx,
-    host: &forgejo_core::config::HostKey,
+    host: &Instance,
     slug: &RepoSlug,
 ) -> Result<Option<String>> {
-    use forgejo_core::context::remote_url;
-    // A one-host key set: we only care whether the *path* names this repository, and which host
-    // the command is about was already settled by resolution.
-    let keys = [host.clone()];
-    let names_it = |url: &str| {
-        matches!(
-            remote_url::resolve(url, &keys),
-            remote_url::Resolution::Matched { slug: found, .. } if found.same_repo(slug)
-        )
-    };
-    let matching: Vec<String> = git
-        .remotes()?
-        .into_iter()
-        .filter(|remote| remote.urls().any(names_it))
-        .map(|remote| remote.name)
-        .collect();
+    let names_it = |remote: &Remote| matches!(host.remote_on(remote), RemoteOn::This(Some(there)) if there.same_repo(slug));
+    let matching: Vec<String> =
+        git.remotes()?.into_iter().filter(names_it).map(|remote| remote.name).collect();
     if matching.len() > 1
         && let Some(branch) = git.current_branch()?
         && let Some(upstream) = git.config_get(&format!("branch.{branch}.remote"))?
@@ -161,35 +150,22 @@ pub(crate) fn remote_in(
 }
 
 /// Whether the checkout `git` is in is one of `repo`, so that its branches and commits are that
-/// repository's: it was resolved from the remotes, or some remote points at it, as `upstream`
-/// does in the checkout of a fork.
-///
-/// A repository saved with `fjo repo set-default owner/name` for a remote whose URL names a host
-/// fjo does not know (an SSH alias) is the remote's when their `owner/name` agree. That is what
-/// `set-default` writes when it cannot read the URL.
+/// repository's: it was resolved from the remotes, or some remote is it ([`RemoteOn::is`]), as
+/// `upstream` is in the checkout of a fork.
 pub(crate) fn is_checkout_of(
     git: &dyn GitCtx,
     repo: &forgejo_core::context::RepoContext,
 ) -> Result<bool> {
-    use forgejo_core::context::{RepoSource, remote_url};
-    if repo.source.is_checkout() || remote_in(git, repo.host.key(), &repo.slug)?.is_some() {
-        return Ok(true);
-    }
-    let RepoSource::GitConfig { remote: pinned, .. } = &repo.source else { return Ok(false) };
-    let remotes = git.remotes()?;
-    let urls = remotes.iter().filter(|r| r.name == *pinned).flat_map(|r| r.urls());
-    Ok(urls.filter_map(remote_url::parse).any(|url| {
-        !url.is_http()
-            && url.path.parse::<RepoSlug>().is_ok_and(|there| there.same_repo(&repo.slug))
-    }))
+    Ok(repo.source.is_checkout()
+        || git.remotes()?.iter().any(|remote| repo.host.remote_on(remote).is(&repo.slug)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn host() -> forgejo_core::config::HostKey {
-        forgejo_core::config::HostKey::parse("git.example.com").unwrap()
+    fn host() -> Instance {
+        Instance::alone("git.example.com").unwrap()
     }
 
     /// Bug this prevents: `fjo repo set-default p/q` in a checkout of o/r making the branch and
@@ -213,7 +189,12 @@ mod tests {
             ("git@work-forge:o/r.git", pinned("o/r"), true),
             ("git@work-forge:me/r.git", pinned("o/r"), false),
             ("https://github.com/o/r.git", pinned("o/r"), false),
-            ("git@github.com:o/r.git", RepoSource::Flag, false),
+            // Whatever named the repository, `-R` or `$FJO_REPO` as well.
+            ("git@work-forge:o/r.git", RepoSource::Flag, true),
+            ("git@work-forge:o/r.git", RepoSource::Env { var: "FJO_REPO" }, true),
+            ("git@work-forge:me/r.git", RepoSource::Flag, false),
+            ("git@github.com:o/r.git", RepoSource::Flag, true),
+            ("https://github.com/o/r.git", RepoSource::Flag, false),
         ] {
             let git = FakeGit::repo().with_branch("feat").with_remote("origin", url);
             let repo = RepoContext {
