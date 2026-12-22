@@ -35,7 +35,7 @@ use crate::cmd::issue::board::{BoardEdit, Move};
 use crate::cmd::issue::comment::{self, CommentOpts, On};
 use crate::cmd::issue::label_edit::LabelEdit;
 use crate::cmd::issue::meta::{
-    Asked, At, DueEdit, Got, Link, Links, LinksEdit, Rest, Written, not_made, offset_of,
+    Asked, At, Due, DueEdit, Got, Link, Links, LinksEdit, Rest, Written, not_made, offset_of,
 };
 use crate::cmd::issue::{lock, timeline};
 use crate::cmd::support::resolve::IdFallback;
@@ -515,6 +515,22 @@ pub async fn run_edit(
     emit.line(&updated.html_url)
 }
 
+/// The body of the `PATCH` that sets what is given: the title, the text and the base, then the
+/// rest.
+fn edit_body(
+    (title, text, base): (Option<String>, Option<String>, Option<String>),
+    milestone: Option<i64>,
+    due: Option<&Due>,
+    assignees: Option<&[String]>,
+) -> Map<String, Value> {
+    let texts = [("title", title), ("body", text), ("base", base)];
+    let texts = texts.into_iter().filter_map(|(name, value)| Some((name, Value::String(value?))));
+    let milestone = milestone.map(|id| ("milestone", Value::from(id)));
+    let assignees = assignees.map(|names| ("assignees", Value::from(names.to_vec())));
+    let rest = milestone.into_iter().chain(due.map(|due| due.property())).chain(assignees);
+    texts.chain(rest).map(|(name, value)| (name.to_owned(), value)).collect()
+}
+
 /// `pr edit`'s work: resolve every flag, send the writes, and answer the pull request as it now is
 /// with the notes about the edit (a `--remove-label` naming a label that is not attached).
 /// The notes come back only once every lookup has succeeded and the `PATCH` has too, so a
@@ -598,36 +614,17 @@ async fn edit(
     } else {
         (args.title.clone(), supplied.body)
     };
-    let mut body = Map::new();
-    if let Some(title) = title {
-        body.insert("title".to_owned(), Value::String(title));
-    }
-    if let Some(text) = text {
-        body.insert("body".to_owned(), Value::String(text));
-    }
-    if let Some(base) = &args.base {
-        body.insert("base".to_owned(), Value::String(base.clone()));
-    }
-    // Inserted in the order the serial version inserted them, so the patch body is
-    // byte-identical.
     // Without a milestone there is none to clear, and Forgejo's pull request route takes 0 for
     // "leave it", so clearing one goes through the issue route.
     let had = found.pr.milestone.is_some();
     let clears = milestone == Some(0) && had;
-    if let Some(id) = milestone.filter(|id| *id != 0) {
-        body.insert("milestone".to_owned(), Value::from(id));
-    }
     let due = match args.due.change() {
         None => None,
         Some(due) => Some(due.on_server(offset_of(&api, &found.slug, found.pr.created_at).await)),
     };
-    if let Some(due) = due {
-        let (name, value) = due.property();
-        body.insert(name.to_owned(), value);
-    }
-    if let Some(names) = &assignees {
-        body.insert("assignees".to_owned(), Value::from(names.clone()));
-    }
+    let set = milestone.filter(|id| *id != 0);
+    let texts = (title, text, args.base.clone());
+    let body = edit_body(texts, set, due.as_ref(), assignees.as_deref());
 
     let nothing = !relabels && body.is_empty() && milestone.is_none();
     if nothing && links.is_empty() && board.is_none() {
@@ -636,13 +633,7 @@ async fn edit(
         ));
     }
 
-    let asked = Asked {
-        labels: None,
-        milestone: milestone.filter(|id| *id != 0),
-        assignees,
-        due,
-        base: args.base.clone(),
-    };
+    let asked = Asked { labels: None, milestone: set, assignees, due, base: args.base.clone() };
     let (slug, number) = (&found.slug, found.pr.number);
     let at = At { api: &api, slug, term: rt.term() };
     let edit = support::Reach::of(globals).in_repo("pr edit", slug).operand(&number.to_string());

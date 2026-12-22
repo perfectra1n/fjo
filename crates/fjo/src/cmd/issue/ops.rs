@@ -616,33 +616,7 @@ async fn apply_edit(cx: &mut Cx, rt: &mut Runtime, a: &EditArgs) -> Result<(Issu
 
     // Everything the flags name is looked up before the text is read, so that no mistake in them
     // costs what is typed in the editor.
-    let mut patch = IssuePatch::default();
-    if let Some(title) = &a.milestone {
-        patch.milestone = Some(
-            support::resolve::milestone_id(&cx.api, cx.repo()?, title, IdFallback::Refuse)
-                .await?
-                .get(),
-        );
-    }
-    if a.remove_milestone {
-        // 0 is Forgejo's "no milestone". It is only ever sent when asked for, which is the
-        // whole reason this body is a sparse patch.
-        patch.milestone = Some(0);
-    }
-
-    if !assignees.is_empty() {
-        patch.assignees = Some(edited_assignees(cx, &assignees, &mut current).await?);
-    }
-
-    if let Some(due) = a.due.change() {
-        let known = current.get(cx).await?.created_at;
-        patch.due = Some(due.on_server(meta::offset_of(&cx.api, cx.repo()?, known).await));
-    }
-    if let Some(name) = &a.refers_to.set {
-        name.check(&cx.api, cx.repo()?).await?;
-    }
-    patch.r#ref = a.refers_to.change();
-
+    let mut patch = looked_up(cx, a, &assignees, &mut current).await?;
     let names = SetEdit::new(&a.add_label, &a.remove_label);
     let labels = if names.is_empty() {
         LabelEdit::default()
@@ -699,6 +673,42 @@ async fn apply_edit(cx: &mut Cx, rt: &mut Runtime, a: &EditArgs) -> Result<(Issu
         None => shared::get_issue(cx, number).await?,
     };
     Ok((issue, labels.notes))
+}
+
+/// The patch of an edit but for its text: every flag that names something, looked up.
+async fn looked_up(
+    cx: &Cx,
+    a: &EditArgs,
+    assignees: &SetEdit<'_, UserArg>,
+    current: &mut Current,
+) -> Result<IssuePatch> {
+    let mut patch = IssuePatch::default();
+    if let Some(title) = &a.milestone {
+        patch.milestone = Some(
+            support::resolve::milestone_id(&cx.api, cx.repo()?, title, IdFallback::Refuse)
+                .await?
+                .get(),
+        );
+    }
+    if a.remove_milestone {
+        // 0 is Forgejo's "no milestone". It is only ever sent when asked for, which is the
+        // whole reason this body is a sparse patch.
+        patch.milestone = Some(0);
+    }
+
+    if !assignees.is_empty() {
+        patch.assignees = Some(edited_assignees(cx, assignees, current).await?);
+    }
+
+    if let Some(due) = a.due.change() {
+        let known = current.get(cx).await?.created_at;
+        patch.due = Some(due.on_server(meta::offset_of(&cx.api, cx.repo()?, known).await));
+    }
+    if let Some(name) = &a.refers_to.set {
+        name.check(&cx.api, cx.repo()?).await?;
+    }
+    patch.r#ref = a.refers_to.change();
+    Ok(patch)
 }
 
 /// The part of an edit that one request makes.
