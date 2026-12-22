@@ -525,7 +525,7 @@ fn a_branch_is_created_listed_viewed_renamed_and_deleted() {
     g(&["branch", "view", "b1"]).assert_code(5, "b1 is gone");
     g(&["branch", "delete", "main", "--yes"]).assert_code(2, "the default branch is refused");
 
-    // A deletion closes the pull requests from the branch and into it, which is said first.
+    // A deletion closes the pull requests from the branch and into it, so it has to be asked for.
     let clone = dir.path().join("clone");
     repo.clone_to(&clone);
     commit_and_push(&clone, "topic", "t.txt", "t\n", "A change");
@@ -541,7 +541,13 @@ fn a_branch_is_created_listed_viewed_renamed_and_deleted() {
         .assert_code(2, "asked first")
         .assert_says(&format!("#{from} (from it)"))
         .assert_says(&format!("#{into} (into it)"));
-    g(&["branch", "delete", "topic", "--yes"]).assert_ok("delete").assert_says("closes");
+    g(&["branch", "delete", "topic", "--yes"])
+        .assert_code(2, "--yes is not asking to close them")
+        .assert_says("--close-prs");
+    g(&["branch", "view", "topic"]).assert_ok("topic was not deleted");
+    g(&["branch", "delete", "topic", "--close-prs", "--yes"])
+        .assert_ok("delete")
+        .assert_says("closes");
     for number in [from, into] {
         eventually(Duration::from_secs(60), || {
             let (_, said) = repo.api("GET", &format!("pulls/{number}"), None);
