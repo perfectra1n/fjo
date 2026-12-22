@@ -77,13 +77,6 @@ pub fn forget() {
     let _ = drain();
 }
 
-/// Whether `FJO_NO_COMPAT_NOTES` asks for the notes to be left out: set to anything but `0`,
-/// the empty string included — the rule fjo applies to every switch it reads. For a library
-/// caller; fjo reads the switch through its own environment, by the same rule.
-pub fn is_suppressed() -> bool {
-    std::env::var_os("FJO_NO_COMPAT_NOTES").is_some_and(|v| v != "0")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -130,24 +130,24 @@ Every cross-cutting job in the porcelain has exactly one owner:
 
 | job | owner | bypass the scan counts |
 | --- | --- | --- |
-| prompts | `cmd/support/interact.rs` | `inquire::` |
-| opening a browser | `cmd/support/` | `open::that*` / `open::with*` |
+| prompts | `cmd/support/interact.rs` | `inquire::`, or an import of it under any name |
+| opening a browser | `cmd/support/` | `open::that*` / `open::with*`, or an import of the crate |
 | rendering `--json`/`--jq`/`--template` | `cmd/support/` + `output/` | `Pipeline::new(` |
-| usage errors | `forgejo_core::error::usage` (re-exported as `support::usage`) | `fn usage(`, and `ErrorKind::Usage(` outside `forgejo-core/src/error/` |
+| usage errors | `forgejo_core::error::usage` (re-exported as `support::usage`) | `fn usage(`, and `ErrorKind::Usage` built outside `forgejo-core/src/error/`, `map_err(ErrorKind::Usage)` and an imported `Usage(` included |
 | enum-valued flags | `args/` (typed `ValueEnum` / `open_enum`) | `value_parser = [` |
-| state values | the typed state enums | `.as_str() == "…"` / `match ….as_str()` where the receiver names `state`, `status` or `conclusion` |
-| `FJO_*` environment variables | `env.rs` (and `runtime.rs`) | `std::env::var("FJO_` |
-| stderr | `cmd/support/` + `output/`, with `main.rs`/`exit.rs` owning the last words | `eprintln!` / `eprint!` |
+| state values | the typed state enums | `.as_str() == "…"` (or `Some("…")`, either way round) / `match ….as_str()` / `matches!(….as_str(), ..)` where the receiver names `state`, `status` or `conclusion` |
+| `FJO_*` environment variables | `env.rs` (and `runtime.rs`) | `std::env::var("FJO_` and `var_os`, however `std::env` is imported |
+| stderr | `cmd/support/` + `output/`, with `main.rs`/`exit.rs` owning the last words | `eprintln!` / `eprint!`, and the unguarded `std::io::stderr()` |
 
-plus one rule with no owner at all: every `#[allow(` carries a `reason = "…"`. That one counts everywhere outside tests and `generated/`, owners included, because it is not plumbing — it is the rule that a suppression says why.
+plus one rule with no owner at all: every `#[allow(`, and every `allow(` in a `#[cfg_attr(`, carries a `reason = "…"`. That one counts everywhere outside tests and `generated/`, owners included, because it is not plumbing — it is the rule that a suppression says why.
 
 A bypass still compiles and usually still works, which is exactly why it needs a gate rather than a review comment. The second copy drifts from the first: a prompt that ignores `--no-input`, a browser launch that blocks when stdout is a pipe, a usage error worded differently from every other one, a state compared as a string after clap already typed it. Nothing fails until a user hits the difference, and by then there are three copies.
 
 Scope: `.rs` under `crates/`, minus `generated/`, `tests/`, `#[cfg(test)]` items and file-modules, and the `fjo-itest` harness crate (the same carve-outs as `panic-check`). The owners are exempt from what they own and from nothing else. `xtask` is exempt from the stderr rule only: it is a developer tool whose stderr *is* its interface. `crate::env::var("FJO_…")` is the sanctioned route and does not count; only the `std::` spelling does.
 
-Two patterns need a bit that scrubbing removes, and read it from the original source at the same offset: the `FJO_` prefix inside the env-var literal, and the receiver of `.as_str()` (which may be spelled `item["state"]`). Everything else is a regex over scrubbed text, so a doc comment or an error message that names a construct never counts.
+Two patterns need a bit that scrubbing removes, and read it from the original source at the same offset: the `FJO_` prefix inside the env-var literal, and the receiver of `.as_str()` (which may be spelled `item["state"]`). Everything else is a regex over scrubbed text, so a doc comment or an error message that names a construct never counts. The file's own `use` declarations are read, so a construct counts under the name it was imported as. What a text scan still cannot see — a name re-exported by another module, a variable's name held in a constant, a state compared after leaving its field, a handle passed in as a `Write` — is listed at the top of the check in `.mise/scan.py` and is for review.
 
-`plumbing-check` runs `python3 .mise/scan.py selftest plumbing` first. It pins three things: a file whose only mentions of every pattern are doc comments, string literals, a block comment and a `#[cfg(test)]` module counts **zero**; the same file with one real use of each pattern appended counts exactly one per pattern (so the zero is proof of scrubbing, not of a dead scan); and each owner, given that code, is exempt from exactly what it owns. The negatives in the fixture — `crate::env::var("FJO_HOST")`, `std::env::var("HOME")`, `kind.as_str() == "dir"`, `pr.state.as_str().len()`, `ErrorKind::Usage(m)` as a match arm, an or-pattern, a guarded arm and a `let … else` (reading a usage error back is not building a second one), a single- and a multi-line `#[allow(.., reason = ..)]` — must not count.
+`plumbing-check` runs `python3 .mise/scan.py selftest plumbing` first. It pins three things: a file whose only mentions of every pattern are doc comments, string literals, a block comment and a `#[cfg(test)]` module counts **zero**; the same file with one real use of each pattern appended counts exactly one per pattern (so the zero is proof of scrubbing, not of a dead scan), and each other spelling the scan reads counts one under its label; and each owner, given that code, is exempt from exactly what it owns. The negatives in the fixture — `crate::env::var("FJO_HOST")`, `std::env::var("HOME")`, `kind.as_str() == "dir"`, `pr.state.as_str().len()`, `ErrorKind::Usage(m)` as a match arm, an or-pattern, a guarded arm and a `let … else` (reading a usage error back is not building a second one), a single- and a multi-line `#[allow(.., reason = ..)]` — must not count.
 
 The task always prints the per-pattern counts; it prints every offender as `file:line: pattern` when the count is over budget, or when run as `VERBOSE=1 mise run plumbing-check`. To drain: `python3 .mise/scan.py plumbing --list` (or `--summary` for the counts), then use the owner — `support::interact` for prompts and the browser, `support::emit` for output, `fjo::args` for typed flags, `support::usage` for usage errors, `crate::env` for `FJO_` variables — and lower `BUDGET=` in the same commit.
 

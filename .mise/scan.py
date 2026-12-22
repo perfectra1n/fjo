@@ -709,6 +709,22 @@ def check_zero_body():
 # offset (scrubbing preserves offsets): the `"FJO_` prefix of an env-var name,
 # and the receiver of a `.as_str()` comparison, which may be spelled
 # `item["state"]`.
+#
+# A file's `use` declarations are read too, so an owner's construct is counted
+# under the name it was imported as: `use inquire as ask`, `use std::env` then
+# `env::var(..)`, `use ErrorKind::*` then `Usage(..)`.
+#
+# What it still cannot see, because it reads text and not types:
+#   - a name that reaches the file any other way: through a `pub use` in
+#     another module, a glob over a module that re-exports it, a type alias, a
+#     macro, or a `let` binding holding the function;
+#   - a variable's name that is not a literal at the call: `var(KEY)`,
+#     `var(format!(..))`, or a scan of `std::env::vars()`;
+#   - a state compared after leaving its receiver: `let s = pr.state.as_str();`
+#     then `s == "open"`, or a method that names no state (`pr.phase()`), and a
+#     `String` field compared directly (`pr.state == "open"`);
+#   - a stderr handle passed in as a `Write`.
+# Those are for review; clippy's `disallowed_methods` covers the streams by type.
 
 # Each owner (a path prefix: a directory or one file) is exempt from the labels
 # it owns and from nothing else, so an owner that reaches past *another*
@@ -718,7 +734,7 @@ _PLUMBING_OWNERS = {
     "crates/fjo/src/cmd/support/interact.rs": {"inquire", "open::that/with"},
     # The output pipeline is defined in `output`, and built for a command by
     # `support::machine`.
-    "crates/fjo/src/output/": {"Pipeline::new"},
+    "crates/fjo/src/output/": {"Pipeline::new", "io::stderr"},
     "crates/fjo/src/cmd/support/machine.rs": {"Pipeline::new"},
     # Typed arguments, with their possible values, live in `args`.
     "crates/fjo/src/args/": {"value_parser = ["},
@@ -733,22 +749,82 @@ def _owned_labels(path: str) -> set:
             owned |= labels
     return owned
 
-# (label, regex over scrubbed text, path prefixes that own the construct)
+# (label, regex over scrubbed text without its `use` declarations, path
+# prefixes that own the construct)
 _PLUMBING_SIMPLE = [
-    ("inquire", re.compile(r"\binquire::"), ()),
-    ("open::that/with", re.compile(r"\bopen::(?:that|with)\w*"), ()),
+    ("inquire", re.compile(r"(?<!:)\binquire::"), ()),
+    ("open::that/with", re.compile(r"(?<!:)\bopen::(?:that|with)\w*"), ()),
     ("Pipeline::new", re.compile(r"\bPipeline::new\s*\("), ()),
     # `forgejo_core::error::usage` is the one constructor, and `support` re-exports it.
     ("fn usage", re.compile(r"\bfn\s+usage\s*\("), ("crates/forgejo-core/src/error/",)),
-    ("ErrorKind::Usage", re.compile(r"\bErrorKind::Usage\s*\("), ("crates/forgejo-core/src/error/",)),
     ("value_parser = [", re.compile(r"\bvalue_parser\s*=\s*\["), ()),
 ]
 
 _STATE_WORD = re.compile(r"(?i)state|status|conclusion")
 _AS_STR = re.compile(r"\.\s*as_str\s*\(\s*\)")
-_ENV_VAR = re.compile(r"(?<![\w:])(?:::)?std::env::var\s*\(\s*\"")
 _PRINT = re.compile(r"\beprint(?:ln)?!")
 _ALLOW = re.compile(r"#!?\[\s*allow\s*\(")
+_CFG_ATTR = re.compile(r"#!?\[\s*cfg_attr\s*\(")
+_USE = re.compile(r"\buse\s+([^;]+);")
+# A string literal, or `Some(..)` of one, either side of a comparison.
+_THEN_LITERAL = re.compile(r'(?:==|!=)\s*(?:Some\s*\(\s*)?"')
+_LITERAL_THEN = re.compile(r'"\s*\)?\s*(?:==|!=)$')
+
+
+def _imports(scrubbed: str):
+    """`[(offset, path, name)]`: each name a `use` declaration brings in, with
+    the path it stands for. A glob's name is `*`."""
+    out = []
+
+    def expand(tree: str, prefix: str, at: int):
+        tree = tree.strip()
+        brace = tree.find("{")
+        if brace >= 0:
+            for part in _split_top(tree[brace + 1 : tree.rfind("}")]):
+                expand(part, prefix + tree[:brace].strip(), at)
+            return
+        path, _, alias = tree.partition(" as ")
+        path = re.sub(r"\s+", "", prefix + path)
+        if path.endswith("::self"):
+            path = path[: -len("::self")]
+        if path:
+            path = path.lstrip(":")
+            out.append((at, path, alias.strip() or path.rsplit("::", 1)[-1]))
+
+    for m in _USE.finditer(scrubbed):
+        expand(m.group(1), "", m.start())
+    return out
+
+
+def _spelled(full: str, imports) -> str:
+    """A regex for `full` (a path such as `std::env::var`), written out or
+    under any name `imports` gives it or a module it is in."""
+    head, _, last = full.rpartition("::")
+    names = {full}
+    for _, path, name in imports:
+        if path == full:
+            names.add(name)
+        elif name == "*" and path == head + "::*":
+            names.add(last)
+        elif full.startswith(path + "::"):
+            names.add(name + full[len(path) :])
+    # `crate::env::var` is another path that ends the same way.
+    return r"(?<![\w:])(?:::)?(?:%s)\b" % "|".join(sorted(map(re.escape, names)))
+
+
+def _usage_variant(imports):
+    """[`_spelled`] for `ErrorKind::Usage`, however much of its path is
+    written, or imported."""
+    names = {r"\bErrorKind::Usage"}
+    for _, path, name in imports:
+        path = "::" + path
+        if path.endswith("::ErrorKind"):
+            names.add(r"(?<![\w:])%s::Usage" % re.escape(name))
+        elif path.endswith("::ErrorKind::Usage"):
+            names.add(r"(?<![\w:])%s" % re.escape(name))
+        elif path.endswith("::ErrorKind::*"):
+            names.add(r"(?<![\w:])Usage")
+    return re.compile(r"(?:%s)\b(?!\s*::)" % "|".join(sorted(names)))
 
 
 def _receiver_start(s: str, end: int) -> int:
@@ -793,13 +869,13 @@ def _enclosing_open(s: str, i: int) -> int:
     return -1
 
 
-def _is_pattern(s: str, m) -> bool:
-    """Is the `Variant(` at `m` a pattern -- a match arm, an or-pattern, or a
+def _is_pattern(s: str, m, opening: int) -> bool:
+    """Is the `Variant(` at `m`, whose `(` is at `opening`, a pattern -- a match arm, an or-pattern, or a
     `let .. else`, alone or inside a tuple pattern (`(Variant(m), None) =>`) or
     another variant's (`Some(Variant(m)) =>`, `let Err(Variant(_)) = ..`) --
     rather than a construction? Reading a usage error's message back is not
     building a second one."""
-    start, close = m.start(), _matching(s, m.end() - 1)
+    start, close = m.start(), _matching(s, opening)
     while close >= 0:
         if re.search(r"\blet\s+$", s[:start]):
             return True
@@ -859,13 +935,28 @@ def scan_plumbing_text(scrubbed: str, original: str, path: str):
     def line_of(off: int) -> int:
         return scrubbed.count("\n", 0, off) + 1
 
+    imports = _imports(scrubbed)
+    # The same offsets, with each `use` declaration blank: what it imports is
+    # judged by path below, once, however the braces are written.
+    code = _USE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), scrubbed)
+
     for label, pat, extra_owners in _PLUMBING_SIMPLE:
         if label in owned or (extra_owners and path.startswith(extra_owners)):
             continue
-        for m in pat.finditer(scrubbed):
-            if label == "ErrorKind::Usage" and _is_pattern(scrubbed, m):
-                continue
+        for m in pat.finditer(code):
             hits.append((line_of(m.start()), label))
+    for at, what, _ in imports:
+        for crate, label in (("inquire", "inquire"), ("open", "open::that/with")):
+            if what.split("::")[0] == crate and label not in owned:
+                hits.append((line_of(at), label))
+
+    # `ErrorKind::Usage(..)` built, or named as the function that builds one
+    # (`map_err(ErrorKind::Usage)`).
+    if not path.startswith("crates/forgejo-core/src/error/"):
+        for m in _usage_variant(imports).finditer(code):
+            call = re.match(r"\s*\(", code[m.end() :])
+            if not (call and _is_pattern(code, m, m.end() + call.end() - 1)):
+                hits.append((line_of(m.start()), "ErrorKind::Usage"))
 
     # `x.state.as_str() == "open"` and `match x.status.as_str() { .. }`: a
     # state compared as a string after it should already have been typed.
@@ -876,17 +967,18 @@ def scan_plumbing_text(scrubbed: str, original: str, path: str):
             continue
         after = scrubbed[m.end() :].lstrip()
         before = scrubbed[:start].rstrip()
-        if re.match(r'(?:==|!=)\s*"', after):
+        if _THEN_LITERAL.match(after) or _LITERAL_THEN.search(before):
             hits.append((line_of(m.start()), "state.as_str() == \"..\""))
-        elif re.search(r"\bmatch$", before):
+        elif re.search(r"\bmatch$|\bmatches!\s*\($", before):
             hits.append((line_of(m.start()), "match state.as_str()"))
 
     # `std::env::var("FJO_..")` outside the module that owns the variables.
-    # `crate::env::var(..)` is that module, so the `std::` prefix is required.
+    # `crate::env::var(..)` is that module, so the path must start at `std`.
     if path not in ("crates/fjo/src/env.rs", "crates/fjo/src/runtime.rs"):
-        for m in _ENV_VAR.finditer(scrubbed):
-            if original.startswith("FJO_", m.end()):
-                hits.append((line_of(m.start()), 'std::env::var("FJO_'))
+        for name in ("std::env::var", "std::env::var_os"):
+            for m in re.finditer(_spelled(name, imports) + r'\s*\(\s*"', code):
+                if original.startswith("FJO_", m.end()):
+                    hits.append((line_of(m.start()), 'std::env::var("FJO_'))
 
     # Direct stderr writes. main.rs and exit.rs own the process's last words;
     # xtask is a developer tool whose stderr IS its interface.
@@ -895,6 +987,11 @@ def scan_plumbing_text(scrubbed: str, original: str, path: str):
     ):
         for m in _PRINT.finditer(scrubbed):
             hits.append((line_of(m.start()), "eprintln!/eprint!"))
+        # The unguarded handle; `output::stderr()` is the one that escapes what a
+        # terminal would act on, and `output` is where that is made from this.
+        if "io::stderr" not in owned:
+            for m in re.finditer(_spelled("std::io::stderr", imports) + r"\s*\(", code):
+                hits.append((line_of(m.start()), "io::stderr"))
 
     # `#[allow(..)]` must say why. Owners are not exempt: this is not plumbing,
     # it is the rule that every suppression carries its reason.
@@ -902,6 +999,11 @@ def scan_plumbing_text(scrubbed: str, original: str, path: str):
         close = _matching(scrubbed, m.end() - 1)
         args = scrubbed[m.end() : close if close >= 0 else len(scrubbed)]
         if not re.search(r"\breason\s*=", args):
+            hits.append((line_of(m.start()), "#[allow] without reason"))
+    for m in _CFG_ATTR.finditer(scrubbed):
+        close = _matching(scrubbed, m.end() - 1)
+        args = scrubbed[m.end() : close if close >= 0 else len(scrubbed)]
+        if re.search(r"\ballow\s*\(", args) and not re.search(r"\breason\s*=", args):
             hits.append((line_of(m.start()), "#[allow] without reason"))
     return hits
 
@@ -1172,6 +1274,7 @@ fn run(args: &Args, pr: &Pr, item: &Value, url: &str) -> Result<()> {
         .as_str() {
         _ => {}
     }
+    std::io::stderr().write_all(b"pick one")?;
     Err(Error::new(ErrorKind::Usage("pick one".into())))
 }
 fn usage(msg: &str) -> Error { todo() }
@@ -1216,6 +1319,7 @@ _PLUMBING_WANT = sorted([
     "eprintln!/eprint!",
     "fn usage",
     "inquire",
+    "io::stderr",
     "match state.as_str()",
     "open::that/with",
     'state.as_str() == ".."',
@@ -1237,6 +1341,46 @@ _PLUMBING_BUILT = [
     "    match x { _ if refuse(ErrorKind::Usage(m)) => {} }",
     "    match x { _ => Some(ErrorKind::Usage(m)), }",
     "    let r = Some(refuse(ErrorKind::Usage(m))) else { return };",
+]
+
+
+# Other spellings of what the code fixture uses, each a whole file with one hit
+# and the label it is counted under.
+_PLUMBING_SPELLINGS = [
+    ('use std::env;\nfn f() { env::var("FJO_HOST"); }', 'std::env::var("FJO_'),
+    ('use std::{env, fs};\nfn f() { env::var_os("FJO_HOST"); }', 'std::env::var("FJO_'),
+    ('use std::env::{self, var};\nfn f() { var("FJO_HOST"); }', 'std::env::var("FJO_'),
+    ('use std::env as e;\nfn f() { e::var("FJO_HOST"); }', 'std::env::var("FJO_'),
+    ('use std::env::*;\nfn f() { var_os("FJO_HOST"); }', 'std::env::var("FJO_'),
+    ('fn f() { std::env::var_os("FJO_HOST"); }', 'std::env::var("FJO_'),
+    ("use inquire as ask;\nfn f() { ask::Text::new(m); }", "inquire"),
+    ("use inquire::{Confirm};\nfn f() { Confirm::new(m); }", "inquire"),
+    ("use open as launch;\nfn f() { launch::that(u); }", "open::that/with"),
+    ("use open::{that};\nfn f() { that(u); }", "open::that/with"),
+    ("fn f() { use ErrorKind::*; g(Usage(m)) }", "ErrorKind::Usage"),
+    ("use forgejo_core::error::ErrorKind::{self, Usage};\nfn f() { g(Usage(m)) }", "ErrorKind::Usage"),
+    ("use forgejo_core::ErrorKind as K;\nfn f() { g(K::Usage(m)) }", "ErrorKind::Usage"),
+    ("fn f() { r.map_err(ErrorKind::Usage).map_err(Error::new) }", "ErrorKind::Usage"),
+    ('fn f() { if "open" == pr.state.as_str() {} }', 'state.as_str() == ".."'),
+    ('fn f() { if v["state"].as_str() == Some("open") {} }', 'state.as_str() == ".."'),
+    ('fn f() { if Some("open") != v["state"].as_str() {} }', 'state.as_str() == ".."'),
+    ('fn f() { matches!(pr.state.as_str(), "open") }', "match state.as_str()"),
+    ("use std::io::{self, Write};\nfn f() { writeln!(io::stderr(), m); }", "io::stderr"),
+    ("use std::io::stderr;\nfn f() { writeln!(stderr(), m); }", "io::stderr"),
+    ("#[cfg_attr(not(windows), allow(dead_code))]\nfn f() {}", "#[allow] without reason"),
+]
+
+# The sanctioned routes and unrelated names near them: none counts.
+_PLUMBING_FINE = [
+    'use crate::env;\nfn f() { env::var("FJO_HOST"); }',
+    'use std::env;\nfn f() { env::var_os("PATH"); crate::env::var("FJO_HOST"); }',
+    "use crate::cmd::open;\nuse reopen::that;\nfn f() { open::run(a); that(b); }",
+    "use forgejo_core::error::ErrorKind;\nfn f() { use ErrorKind::*; match k { Auth(_) | Usage(_) => {} } }",
+    "fn f() { Usage(m); Usage::new(m); }",
+    'fn f() { if "dir" == entry.kind.as_str() {} matches!(name.as_str(), "x"); }',
+    "use crate::output;\nfn f() { writeln!(output::stderr(), m); e.use_stderr(); }",
+    '#[cfg_attr(not(windows), allow(dead_code, reason = "Windows only"))]\nfn f() {}',
+    '#[cfg_attr(windows, path = "w.rs")]\nmod f;',
 ]
 
 
@@ -1269,6 +1413,15 @@ def _selftest_plumbing():
         if got != ["ErrorKind::Usage"]:
             bad.append("built %r: got %r, want one ErrorKind::Usage" % (snippet, got))
 
+    for src, label in _PLUMBING_SPELLINGS:
+        got = scan(src, "crates/fjo/src/cmd/demo.rs")
+        if got != [label]:
+            bad.append("spelling %r: got %r, want one %r" % (src, got, label))
+    for src in _PLUMBING_FINE:
+        got = scan(src, "crates/fjo/src/cmd/demo.rs")
+        if got:
+            bad.append("sanctioned %r: got %r, want nothing" % (src, got))
+
     # Each owner is exempt from what it owns, and from nothing else.
     def but(*owned):
         return [l for l in _PLUMBING_WANT if l not in owned]
@@ -1278,19 +1431,23 @@ def _selftest_plumbing():
         ("crates/fjo/src/cmd/support/machine.rs", but("Pipeline::new")),
         # Another file in `support` owns neither the prompt nor the pipeline.
         ("crates/fjo/src/cmd/support/targets.rs", _PLUMBING_WANT),
-        ("crates/fjo/src/output/mod.rs", but("Pipeline::new")),
+        ("crates/fjo/src/output/mod.rs", but("Pipeline::new", "io::stderr")),
         ("crates/fjo/src/args/mod.rs", but("value_parser = [")),
         ("crates/forgejo-core/src/error/mod.rs", [l for l in _PLUMBING_WANT if l not in ("ErrorKind::Usage", "fn usage")]),
         ("crates/fjo/src/env.rs", [l for l in _PLUMBING_WANT if l != 'std::env::var("FJO_']),
-        ("crates/fjo/src/main.rs", [l for l in _PLUMBING_WANT if l != "eprintln!/eprint!"]),
-        ("crates/xtask/src/main.rs", [l for l in _PLUMBING_WANT if l != "eprintln!/eprint!"]),
+        ("crates/fjo/src/main.rs", but("eprintln!/eprint!", "io::stderr")),
+        ("crates/xtask/src/main.rs", but("eprintln!/eprint!", "io::stderr")),
     ]
     for path, want in owners:
         got = scan(_PLUMBING_CODE, path)
         if got != sorted(want):
             bad.append("owner %s: got %r, want %r" % (path, got, sorted(want)))
 
-    return bad, "plumbing: prose/code fixtures, %d patterns, %d owner cases" % (len(_PLUMBING_WANT), len(owners))
+    return bad, "plumbing: prose/code fixtures, %d patterns, %d spellings, %d owner cases" % (
+        len(_PLUMBING_WANT),
+        len(_PLUMBING_SPELLINGS) + len(_PLUMBING_FINE),
+        len(owners),
+    )
 
 
 _SELFTESTS = {"zero": _selftest_zero, "plumbing": _selftest_plumbing}

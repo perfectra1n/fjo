@@ -445,7 +445,7 @@ fn editor_command(editor: &str, file: &std::path::Path) -> Result<std::process::
 /// Split a Windows command line into words: whitespace separates them, and a double-quoted run
 /// keeps its spaces. Nothing else is special, a backslash least of all, so
 /// `"C:\Program Files\Microsoft VS Code\Code.exe" --wait` is the program and `--wait`.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code, reason = "called on Windows, tested everywhere"))]
 fn split_windows_command(s: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();

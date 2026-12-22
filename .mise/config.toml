@@ -352,14 +352,15 @@ set -eu
 # as a string after clap already typed it), and nothing fails until a user hits
 # the difference.
 #
-# Counted outside those owners, tests and generated/: `inquire::`,
-# `open::that*`/`open::with*`, `Pipeline::new(`, `fn usage(`,
-# `ErrorKind::Usage(` (outside forgejo-core/src/error/), `value_parser = [`,
-# `.as_str() == "` / `match ...as_str()` on a state/status/conclusion receiver,
-# `std::env::var("FJO_` (outside env.rs/runtime.rs), `eprintln!`/`eprint!`
-# (outside main.rs/exit.rs and xtask), and, everywhere, `#[allow(` without a
-# `reason =`. The selftest runs first: prose and #[cfg(test)] must count zero,
-# the same file with real code must count one per pattern, and each owner is
+# Counted outside those owners, tests and generated/, under whatever name the
+# file imports them: `inquire`, `open::that*`/`open::with*`, `Pipeline::new(`,
+# `fn usage(`, `ErrorKind::Usage` built (outside forgejo-core/src/error/),
+# `value_parser = [`, a state/status/conclusion's `.as_str()` compared or
+# matched with literals, `std::env::var("FJO_` and `var_os` (outside
+# env.rs/runtime.rs), `eprintln!`/`eprint!`/`std::io::stderr()` (outside
+# main.rs/exit.rs and xtask), and, everywhere, `allow(` without a `reason =`.
+# The selftest runs first: prose and #[cfg(test)] must count zero,
+# the same file with real code must count one per pattern and spelling, and each owner is
 # exempt from exactly what it owns. See docs/ratchets.md.
 #
 # Set `VERBOSE=1` to list every offender even when the count is within budget.
