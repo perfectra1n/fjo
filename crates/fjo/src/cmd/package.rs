@@ -567,10 +567,8 @@ fn explain_missing(
     r#type: Option<&str>,
 ) -> Error {
     match e.not_found() {
-        // The route itself is missing (an older Forgejo, or the registry switched off): not a
-        // missing package.
-        Some(NotFound::Route) => return explain(e, owner),
-        Some(NotFound::Object) => {}
+        // An answer without a word in it reads as a missing route, and is a missing package.
+        Some(NotFound::Route | NotFound::Object) => {}
         Some(NotFound::Unprobed | NotFound::Repository) | None => return e,
     }
     let what = match (version, r#type) {
@@ -864,6 +862,20 @@ mod tests {
         let msg = rendered(&e);
         assert!(msg.contains("fjo package list acme"), "{msg}");
         assert!(msg.contains("organization name"), "{msg}");
+    }
+
+    /// Bug this prevents: a 404 with no words in it, which reads as an endpoint this instance does
+    /// not have, blamed on the owner of a package that is the thing missing.
+    #[test]
+    fn a_package_the_server_has_no_words_for_is_named() {
+        use crate::cmd::support::testing;
+        let path = "/api/v1/packages/acme/cargo/mycrate/1.0.0";
+        let fake = testing::on(testing::transport(), "GET", path, Canned::html(404, "<p>no</p>"));
+        let argv = ["package", "view", "mycrate", "1.0.0", "--type", "cargo", "--owner", "acme"];
+        let e = testing::run_argv(&argv, Arc::new(fake), testing::checkout).expect_err("missing");
+        let msg = rendered(&e);
+        assert!(msg.contains("acme has no package mycrate 1.0.0 (cargo)"), "{msg}");
+        assert!(!msg.contains("never to a repository"), "{msg}");
     }
 
     /// The same bug, for the owner-wide listing, through the request that answers it.
