@@ -51,7 +51,15 @@ impl Error {
         let hint = ctx.hint.or_else(|| self.ctx.hint.take());
         let instance = ctx.instance.or_else(|| self.ctx.instance.take());
         let withheld_body = ctx.withheld_body.or_else(|| self.ctx.withheld_body.take());
-        self.ctx = Box::new(RequestCtx { hint, instance, withheld_body, ..ctx });
+        let batch = ctx.batch.or_else(|| self.ctx.batch.take());
+        self.ctx = Box::new(RequestCtx { hint, instance, withheld_body, batch, ..ctx });
+        self
+    }
+
+    /// Record that this failure ended a command acting on several targets before it reached them
+    /// all, and what became of each.
+    pub fn ending(mut self, batch: Batch) -> Self {
+        self.ctx.batch = Some(Box::new(batch));
         self
     }
 
@@ -357,9 +365,22 @@ pub struct RequestCtx {
     /// The body of a write a dry run withheld, masked as the dry run shows it: what lets the
     /// remedy show the whole request as the report does. `None` for every other error.
     pub withheld_body: Option<crate::dry_run::WithheldBody>,
+    /// The targets of a command this failure ended, from [`Error::ending`]. Said on stderr by
+    /// the command, and in the JSON error report.
+    pub batch: Option<Box<Batch>>,
     /// Which root the request was sent under: what decides whether a remedy can name a
     /// `fjo api` command for it.
     pub route: Route,
+}
+
+/// What became of several targets when a failure every later one would meet
+/// ([`Error::stops_a_batch`]) ended the command: that failure alone names none of them.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Batch {
+    /// Each target that failed, as the user named it, the one it ended at last.
+    pub failed: Vec<(String, StepFailure)>,
+    /// The targets after it, never tried.
+    pub not_tried: Vec<String>,
 }
 
 /// The root a request is sent under.

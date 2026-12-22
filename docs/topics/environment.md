@@ -187,3 +187,7 @@ server, pending and cancelled, one per exit code. `status` and `request` are pre
 when the failure was an answer from Forgejo. `detail` is the full text report, including
 what to do. Any other value is ignored: fjo warns about it once, on stderr, and reports
 the failure as text with its usual exit code.
+
+When a command had several targets, or a step failed after its main write, `failed`
+lists each failure (`target`, `code`, `reason`, and `request` and `server_message` when
+there are any) and `not_tried` the targets the command ended before.

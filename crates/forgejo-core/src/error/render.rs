@@ -3183,6 +3183,7 @@ mod tests {
             instance: None,
             hint: None,
             withheld_body: None,
+            batch: None,
             route: crate::error::Route::Api,
         }
     }

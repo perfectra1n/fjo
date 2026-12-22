@@ -633,7 +633,7 @@ pub(crate) async fn rerun_failed(
                 let before: Vec<(String, StepFailure)> =
                     reruns.refused.iter().map(|(l, e)| (l.clone(), StepFailure::from(e))).collect();
                 let rest: Vec<String> = failing[i + 1..].iter().map(|r| label(r)).collect();
-                support::targets::say_stopped(&mut say, &before, &rest, &label(run));
+                let e = support::targets::stopped(&mut say, before, &rest, label(run), e);
                 reruns.stopped = Some(e);
                 break;
             }

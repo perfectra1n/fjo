@@ -14,7 +14,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use anstyle::{AnsiColor, Style};
-use forgejo_core::error::{compat, render};
+use forgejo_core::error::{StepFailure, compat, render};
 use forgejo_core::{Error, ErrorKind};
 
 use crate::output::{self, escape, tty};
@@ -250,7 +250,9 @@ impl ErrorClass {
     }
 }
 
-/// `{"error":{"code":…,"kind":…,"message":…,"status"?,"request"?,"detail":…}}`.
+/// `{"error":{"code":…,"kind":…,"message":…,"status"?,"request"?,"detail":…}}`, and for a command
+/// with several targets or steps `failed` and `not_tried` ([`step_json`]), with `done` when the
+/// failure knows what was.
 pub fn error_json(e: &Error) -> serde_json::Value {
     let code = e.exit_code();
     let mut body = serde_json::json!({
@@ -265,7 +267,33 @@ pub fn error_json(e: &Error) -> serde_json::Value {
     if let (Some(method), Some(path)) = (&e.ctx.method, &e.ctx.path) {
         body["request"] = format!("{method} {path}").into();
     }
+    let steps = match (e.kind(), &e.ctx.batch) {
+        (ErrorKind::TargetsFailed { failed, .. }, _) => Some((failed, None)),
+        (ErrorKind::PartlyDone { done, failed, .. }, _) => {
+            body["done"] = serde_json::json!(done);
+            Some((failed, None))
+        }
+        (_, Some(batch)) => Some((&batch.failed, Some(&batch.not_tried))),
+        (_, None) => None,
+    };
+    if let Some((failed, not_tried)) = steps {
+        body["failed"] = failed.iter().map(step_json).collect();
+        body["not_tried"] = serde_json::json!(not_tried.map_or(&[][..], Vec::as_slice));
+    }
     serde_json::json!({ "error": body })
+}
+
+/// `{"target":…,"code":…,"reason":…,"request"?,"server_message"?}`: one target that failed, or
+/// one step of a command that was partly done.
+fn step_json((target, why): &(String, StepFailure)) -> serde_json::Value {
+    let mut step = serde_json::json!({ "target": target, "code": why.exit, "reason": why.reason });
+    if let Some(request) = &why.request {
+        step["request"] = request.as_str().into();
+    }
+    if let Some(said) = &why.server_message {
+        step["server_message"] = said.as_str().into();
+    }
+    step
 }
 
 /// The same shape for clap's own refusals, which are always usage errors.
@@ -652,6 +680,51 @@ mod tests {
         let usage = error_json(&forgejo_core::error::usage("nope"));
         assert_eq!(usage["error"]["kind"], "usage");
         assert!(usage["error"].get("status").is_none());
+    }
+
+    /// Bug this prevents: a program reading "2 of 3 targets failed" and having to scrape the text
+    /// for which, and why.
+    #[test]
+    fn a_json_error_lists_each_target_that_failed() {
+        use forgejo_core::error::TargetsPhase;
+        let gone = StepFailure {
+            reason: "not there".into(),
+            server_message: Some("no such issue".into()),
+            request: Some("DELETE /x".into()),
+            hint: None,
+            exit: 5,
+        };
+        let failed = vec![("4".to_owned(), gone), ("5".to_owned(), "it is locked".into())];
+        let phase = TargetsPhase::Act;
+        let e = Error::new(ErrorKind::TargetsFailed {
+            phase,
+            failed: failed.clone(),
+            total: 3,
+            retry: None,
+        });
+        let listed = serde_json::json!([
+            {
+                "target": "4",
+                "code": 5,
+                "reason": "not there",
+                "request": "DELETE /x",
+                "server_message": "no such issue",
+            },
+            { "target": "5", "code": 1, "reason": "it is locked" },
+        ]);
+        let v = &error_json(&e)["error"];
+        assert_eq!(v["failed"], listed);
+        assert_eq!(v["not_tried"], serde_json::json!([]));
+
+        let done = vec!["clone it".to_owned()];
+        let what = "it was created".to_owned();
+        let e = Error::new(ErrorKind::PartlyDone { what, done, failed, retry: Vec::new() });
+        let v = &error_json(&e)["error"];
+        assert_eq!(v["failed"], listed);
+        assert_eq!(v["done"], serde_json::json!(["clone it"]));
+
+        let v = error_json(&forgejo_core::error::usage("nope"));
+        assert!(v["error"].get("failed").is_none() && v["error"].get("not_tried").is_none());
     }
 
     #[test]

@@ -43,7 +43,7 @@
 
 use std::fmt::Display;
 
-use forgejo_core::error::{Error, ErrorKind, Result, StepFailure, TargetsPhase};
+use forgejo_core::error::{Batch, Error, ErrorKind, Result, StepFailure, TargetsPhase};
 
 use super::emit::{held, unprinted};
 use super::interact::{self, Action};
@@ -133,8 +133,7 @@ impl<T> Plan<T> {
                         .map(ToString::to_string)
                         .filter(|r| !targets.iter().any(|t| t.label == *r))
                         .collect();
-                    say_stopped(report, &failed, &rest, &label);
-                    return Err(e);
+                    return Err(stopped(report, failed, &rest, label, e));
                 }
                 Err(e) => failed.push((label, StepFailure::from(&e))),
             }
@@ -214,8 +213,7 @@ impl<T> Plan<T> {
                 Err(e) if e.stops_a_batch() => {
                     settle(holding, withheld.is_some(), report);
                     let rest: Vec<String> = targets.map(|t| t.label).collect();
-                    say_stopped(report, &failed, &rest, &label);
-                    return Err(e);
+                    return Err(stopped(report, failed, &rest, label, e));
                 }
                 // Listed once, with its reason, in the error at the end.
                 Err(e) => failed.push((label, StepFailure::from(&e))),
@@ -235,19 +233,21 @@ impl<T> Plan<T> {
     }
 }
 
-/// What a batch stopped at `at` says beside that error: each failure before it (listed nowhere
+/// `e`, which stopped a batch at `at`, carrying what became of each target for the JSON report,
+/// once what it does not say has been said: each failure before it (listed nowhere
 /// else now, since the stopping error is the answer), then the targets not tried. The one wording
 /// for the checks, the writes and `fjo ci rerun`'s runs.
 ///
 /// A target is not tried once, however often it was typed, and one that failed already or is
 /// `at` itself is not among them.
-pub(crate) fn say_stopped(
+pub(crate) fn stopped(
     report: &mut dyn FnMut(&str),
-    failed: &[(String, StepFailure)],
+    mut failed: Vec<(String, StepFailure)>,
     rest: &[String],
-    at: &str,
-) {
-    for (before, why) in failed {
+    at: String,
+    e: Error,
+) -> Error {
+    for (before, why) in &failed {
         report(&match &why.server_message {
             Some(said) => format!("failed: {before}: {}: {said}", why.reason),
             None => format!("failed: {before}: {}", why.reason),
@@ -256,7 +256,7 @@ pub(crate) fn say_stopped(
     let mut untried: Vec<&str> = Vec::with_capacity(rest.len());
     for r in rest {
         let seen = untried.contains(&r.as_str()) || failed.iter().any(|(f, _)| f == r);
-        if !seen && r != at {
+        if !seen && *r != at {
             untried.push(r);
         }
     }
@@ -266,6 +266,9 @@ pub(crate) fn say_stopped(
             untried.join(", ")
         ));
     }
+    let not_tried = untried.into_iter().map(str::to_owned).collect();
+    failed.push((at, StepFailure::from(&e)));
+    e.ending(Batch { failed, not_tried })
 }
 
 /// Print what the targets printed, as one array; or, when a dry run withheld any target's
@@ -661,6 +664,17 @@ mod tests {
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].starts_with("failed: 1: "), "{lines:?}");
         assert_eq!(lines[1], "not tried: 4, which would fail the same way as 3");
+        // Bug this prevents: FJO_ERROR_FORMAT=json giving a program the 401 alone, and none of
+        // the targets it ended the command at or before.
+        let report = &crate::exit::error_json(&e)["error"];
+        assert_eq!(report["code"], 4);
+        let failed = report["failed"].as_array().expect("a list");
+        let of = |key: &str| failed.iter().map(|f| f[key].clone()).collect::<Vec<_>>();
+        assert_eq!(of("target"), ["1", "3"]);
+        assert_eq!(of("code"), [1, 4]);
+        assert_eq!(failed[0]["server_message"], "this issue is locked");
+        assert_eq!(failed[1]["request"], "DELETE /api/v1/repos/o/r/issues/3");
+        assert_eq!(report["not_tried"], serde_json::json!(["4"]));
     }
 
     /// Deleting issue 1 answering `status` with `body`, and issues 2 and 3 deleted: what a

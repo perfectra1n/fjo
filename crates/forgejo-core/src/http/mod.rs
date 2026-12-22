@@ -1059,6 +1059,7 @@ impl Client {
             hint: None,
             // A dry run's withheld body is the dry-run transport's to attach, and survives this.
             withheld_body: None,
+            batch: None,
             // `req.path` is under the API root; `web_send` marks a web-root request as it leaves.
             route: crate::error::Route::Api,
         }
