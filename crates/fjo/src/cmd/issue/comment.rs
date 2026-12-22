@@ -185,6 +185,7 @@ pub async fn run(
     let mut steps = Steps::default();
     // What a dry run withheld. Of a new comment nothing more can be shown: its id is not known.
     let mut shown = None;
+    let mut written = false;
     let mut comment = match opts.act() {
         Act::Delete(which) => {
             return delete(on, find(on, which).await?, opts.yes, emit).await;
@@ -195,6 +196,7 @@ pub async fn run(
             let new = issues.create_comment(owner, repo, on.index.get(), &option);
             let new = new.await?;
             steps.done(format!("comment {} was added to #{} ({})", new.id, on.index, new.html_url));
+            written = true;
             new
         }
         Act::Edit(which) => {
@@ -207,6 +209,7 @@ pub async fn run(
                 match edit.await {
                     Ok(new) => {
                         steps.done(format!("comment {} on #{} was edited", new.id, on.index));
+                        written = true;
                         new
                     }
                     Err(e) if withheld(&e) => {
@@ -220,16 +223,21 @@ pub async fn run(
             }
         }
     };
-    if shown.is_none() {
+    if written {
         interact::delivered();
     }
 
     let host = Host { on, comment: Some(comment.id) };
     let mut rest = Rest::after(steps, on.command("comment"));
-    comment.assets.extend(files.attach(host, None, &mut rest).await?);
-    rest.finish()?;
-    shown.map_or(Ok(()), Err)?;
-    emit.one_text(&comment, |_| format!("{}\n", comment.html_url))
+    let attached = files.attach(host, None, &mut rest).await?;
+    written |= !attached.is_empty();
+    comment.assets.extend(attached);
+    let ended = rest.finish().and(shown.map_or(Ok(()), Err));
+    // A comment that was changed is printed whatever failed after it.
+    if written || ended.is_ok() {
+        emit.one_text(&comment, |_| format!("{}\n", comment.html_url))?;
+    }
+    ended
 }
 
 async fn delete(on: On<'_>, comment: Comment, yes: YesArg, emit: &mut Emit) -> Result<()> {

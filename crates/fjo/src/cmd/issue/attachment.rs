@@ -500,13 +500,15 @@ async fn upload(
     }
     let mut rest = Rest::after(Steps::default(), host.command("upload"));
     let attached = files.attach(host, clobber.then_some(there), &mut rest).await?;
-    rest.finish()?;
-    emit.one_text(&attached, |_| {
-        attached
-            .iter()
-            .map(|a| format!("Attached {} ({})\n", a.name, bytes::human(a.size)))
-            .collect()
-    })
+    let ended = rest.finish();
+    // Those that are there are printed whatever failed beside them.
+    if !attached.is_empty() {
+        emit.one_text(&attached, |_| {
+            let line = |a: &Attachment| format!("Attached {} ({})\n", a.name, bytes::human(a.size));
+            attached.iter().map(line).collect()
+        })?;
+    }
+    ended
 }
 
 // ------------------------------------------------------------------------------ the others
@@ -950,5 +952,45 @@ mod tests {
         let retry: Vec<String> = retry.iter().map(ToString::to_string).collect();
         assert_eq!(retry.len(), 2, "{retry:?}");
         assert!(retry[0].starts_with(&format!("fjo issue attachment upload 4 {one} ")));
+    }
+
+    /// Bug this prevents: nothing on standard output for an issue, a comment or a file that is
+    /// there, so that a script loses it when a file after it is refused.
+    #[test]
+    fn what_was_made_is_printed_when_a_file_after_it_is_refused() {
+        let (_dir, [one, two]) = files(["one", "two"]);
+        let reply = |c: &forgejo_core::http::transport::RecordedCall| match c.query_param("name") {
+            Some("two") => Canned::json(422, NO),
+            name => Canned::json(201, asset(11, name.unwrap_or_default())),
+        };
+        let page = "https://forge.test/o/r/issues/4";
+        let issue = format!(r#"{{"number":4,"title":"T","html_url":"{page}"}}"#);
+        let comment = format!(r#"{{"id":55,"html_url":"{page}#issuecomment-55"}}"#);
+        let with = ["--attachment", &one, "--attachment", &two];
+        for (argv, printed) in [
+            ([&["issue", "create", "--title", "T", "-b", "x"], &with[..]].concat(), page),
+            ([&["issue", "comment", "4", "-b", "x"], &with[..]].concat(), "#issuecomment-55"),
+            ([&["issue", "comment", "4", "--edit", "55"], &with[..]].concat(), "one"),
+            (["issue", "attachment", "upload", "4", &one, &two].to_vec(), "Attached one"),
+        ] {
+            let at = "/api/v1/repos/o/r/issues";
+            let fake = t::on_fn(t::transport(), "POST", ISSUE, reply);
+            let fake = t::on_fn(fake, "POST", &format!("{COMMENTS}/55/assets"), reply);
+            let fake = t::on(fake, "POST", at, Canned::json(201, issue.clone()));
+            let fake = t::on(
+                fake,
+                "POST",
+                &format!("{at}/4/comments"),
+                Canned::json(201, comment.clone()),
+            );
+            let argv = match printed {
+                "one" => [&argv[..], &["--jq", ".assets[].name"]].concat(),
+                _ => argv,
+            };
+            let (ran, out, _) = run(&argv, beside(fake));
+            let e = ran.expect_err("two is refused");
+            assert!(matches!(e.kind(), ErrorKind::PartlyDone { .. }), "{argv:?}: {e:?}");
+            assert!(out.contains(printed), "{argv:?}: {out:?}");
+        }
     }
 }
