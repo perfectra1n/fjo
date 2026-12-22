@@ -12,6 +12,10 @@ const GPG_KEY: &str =
 const GPG_SIGNATURE: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/src/cmd/dry_run_tests/fixtures/token.sig");
 
+/// A picture for `org avatar set` and `user avatar set`.
+pub(super) const AVATAR: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/src/cmd/dry_run_tests/fixtures/avatar.png");
+
 const ME: &str = r#"{"id":1,"login":"tester","username":"tester"}"#;
 const USER: &str = r#"{"id":5,"login":"u"}"#;
 const TEAM: &str = r#"[{"id":7,"name":"devs","permission":"write"}]"#;
@@ -145,6 +149,8 @@ pub const CASES: &[Case] = &[
         git: no_checkout,
     },
     // org
+    Case { argv: &["org", "avatar", "remove", "acme", "--yes"], reads: &[], git: no_checkout },
+    Case { argv: &["org", "avatar", "set", "acme", AVATAR], reads: &[], git: no_checkout },
     Case { argv: &["org", "create", "acme"], reads: &[], git: no_checkout },
     Case { argv: &["org", "delete", "acme", "--yes"], reads: &[], git: no_checkout },
     Case { argv: &["org", "edit", "acme", "-d", "d"], reads: &[], git: no_checkout },
@@ -201,6 +207,8 @@ pub const CASES: &[Case] = &[
         git: no_checkout,
     },
     // user
+    Case { argv: &["user", "avatar", "remove", "--yes"], reads: &[], git: no_checkout },
+    Case { argv: &["user", "avatar", "set", AVATAR], reads: &[], git: no_checkout },
     Case { argv: &["user", "follow", "u"], reads: &[], git: no_checkout },
     Case { argv: &["user", "unfollow", "u"], reads: &[], git: no_checkout },
     Case { argv: &["user", "star", "o/r"], reads: &[], git: no_checkout },

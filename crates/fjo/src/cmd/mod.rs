@@ -23,6 +23,7 @@ pub mod activity;
 pub mod admin;
 pub mod alias;
 pub mod auth;
+pub(crate) mod avatar;
 pub mod block;
 pub mod branch;
 pub mod browse;

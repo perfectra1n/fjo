@@ -6,7 +6,8 @@
 //! - **`-` is stdin, and only a pipe.** Stdin is read through [`super::interact`], which refuses
 //!   a terminal: reading one to end of file looks exactly like a hang.
 //! - **The value is UTF-8 text.** Every API field these feed is a JSON string, so a binary file
-//!   cannot be sent; the error names the flag and says to base64-encode it.
+//!   cannot be sent; the error names the flag and says to base64-encode it. A command that
+//!   encodes the file itself (`avatar set`) reads it with [`read_bytes`].
 //! - **How much of the bytes is the value is the caller's [`Shape`]**, chosen once per flag and
 //!   documented on it: a key is byte-exact, a token written by `echo` loses its newline, a
 //!   password is one line.
@@ -101,14 +102,8 @@ fn read_with(
     shape: Shape,
     stdin: &mut dyn FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<String> {
-    let bytes = match file {
-        FileArg::Stdin => stdin(&format!("{flag} -: nothing is piped into stdin"))?,
-        FileArg::Path(path) => {
-            std::fs::read(path).map_err(|e| usage(format!("{flag} {}: {e}", path.display())))?
-        }
-    };
     shaped(
-        bytes,
+        bytes_of(flag, file, stdin)?,
         shape,
         || {
             format!(
@@ -118,6 +113,27 @@ fn read_with(
         },
         || format!("{flag} {file} is empty"),
     )
+}
+
+/// The bytes `flag` names in `file`, for a binary value the caller encodes itself (an image). As
+/// [`read_value`] reads a text, and refused as that is when there are none.
+pub fn read_bytes(flag: &str, file: &FileArg) -> Result<Vec<u8>> {
+    let bytes =
+        bytes_of(flag, file, &mut |missing| interact::piped_bytes(missing, Shape::Verbatim))?;
+    if bytes.is_empty() { Err(usage(format!("{flag} {file} is empty"))) } else { Ok(bytes) }
+}
+
+fn bytes_of(
+    flag: &str,
+    file: &FileArg,
+    stdin: &mut dyn FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    match file {
+        FileArg::Stdin => stdin(&format!("{flag} -: nothing is piped into stdin")),
+        FileArg::Path(path) => {
+            std::fs::read(path).map_err(|e| usage(format!("{flag} {}: {e}", path.display())))
+        }
+    }
 }
 
 /// A value nothing on the command line gave: what is piped into stdin, shaped by `shape`. A

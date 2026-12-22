@@ -29,6 +29,7 @@ use forgejo_core::error::{ErrorKind, Result};
 use forgejo_model::{CreateOrgOption, EditOrgOption, Organization, User, VisibilityMode};
 
 use crate::args::{Switch, UserArg, YesArg, known_enum};
+use crate::cmd::avatar;
 use crate::cmd::support;
 use crate::cmd::support::render::YesNo;
 use crate::cmd::support::usage;
@@ -54,6 +55,9 @@ pub enum Cmd {
     Edit(EditArgs),
     /// Delete an organization and everything in it
     Delete(DeleteArgs),
+    /// Set or remove an organization's avatar
+    #[command(subcommand)]
+    Avatar(avatar::Cmd<OrgArg>),
     /// Members of an organization
     #[command(subcommand)]
     Member(MemberCmd),
@@ -85,6 +89,14 @@ pub struct ListArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct ViewArgs {
+    /// The organization's name
+    #[arg(value_name = "ORG", value_parser = crate::args::account_name)]
+    pub org: String,
+}
+
+/// The organization, for the commands shared with other kinds of owner.
+#[derive(Debug, Clone, ClapArgs)]
+pub struct OrgArg {
     /// The organization's name
     #[arg(value_name = "ORG", value_parser = crate::args::account_name)]
     pub org: String,
@@ -216,6 +228,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Create(a) => create(rt, emit, &api, a).await,
             Cmd::Edit(a) => edit(emit, &api, a).await,
             Cmd::Delete(a) => delete(rt, &api, a).await,
+            Cmd::Avatar(cmd) => {
+                let image = cmd.image()?;
+                avatar::run(&api, emit, &avatar::Of::Org(&cmd.whose().org), cmd, image).await
+            }
             Cmd::Member(MemberCmd::List(a)) => member_list(emit, globals, &api, a).await,
             Cmd::Member(MemberCmd::Add(a)) => member_add(rt, &api, a).await,
             Cmd::Member(MemberCmd::Remove(a)) => member_remove(rt, &api, a).await,
@@ -235,6 +251,7 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
         Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => FieldTable::Op("orgGet"),
         Cmd::Member(MemberCmd::List(_)) => FieldTable::Op("orgListMembers"),
         Cmd::Delete(_)
+        | Cmd::Avatar(_)
         | Cmd::Member(
             MemberCmd::Add(_)
             | MemberCmd::Remove(_)

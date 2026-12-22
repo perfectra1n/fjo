@@ -44,6 +44,7 @@ use forgejo_model::{
 };
 
 use crate::args::{DefaultOwner, RepoArg, UserArg, YesArg};
+use crate::cmd::avatar;
 use crate::cmd::support;
 use crate::cmd::support::render::{Blank, YesNo};
 use crate::cmd::support::{Emit, FieldTable, Prepared, Reach, Shown};
@@ -62,6 +63,9 @@ pub enum Cmd {
     View(ViewArgs),
     /// Search the instance's users
     List(ListArgs),
+    /// Set or remove your avatar
+    #[command(subcommand)]
+    Avatar(avatar::Cmd),
     /// SSH keys
     #[command(name = "ssh-key", subcommand)]
     SshKey(KeyCmd),
@@ -240,6 +244,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         match &args.command {
             Cmd::View(a) => view(emit, &api, a).await,
             Cmd::List(a) => list(emit, globals, &api, a).await,
+            Cmd::Avatar(cmd) => {
+                let image = cmd.image()?;
+                avatar::run(&api, emit, &avatar::Of::User(globals.sudo.as_deref()), cmd, image)
+                    .await
+            }
 
             Cmd::SshKey(KeyCmd::List(a)) => ssh_list(emit, globals, &api, a).await,
             Cmd::SshKey(KeyCmd::Add(a)) => ssh_add(rt, emit, globals, &api, a).await,
@@ -291,7 +300,8 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
         Cmd::Token(TokenCmd::List(_)) => FieldTable::Op("userGetTokens"),
         Cmd::Token(TokenCmd::Create(_)) => FieldTable::Op("userCreateToken"),
         Cmd::Stars(_) => FieldTable::Op("userCurrentListStarred"),
-        Cmd::SshKey(KeyCmd::Delete(_))
+        Cmd::Avatar(_)
+        | Cmd::SshKey(KeyCmd::Delete(_))
         | Cmd::GpgKey(GpgCmd::Delete(_))
         | Cmd::Token(TokenCmd::Delete(_))
         | Cmd::Follow(_)
