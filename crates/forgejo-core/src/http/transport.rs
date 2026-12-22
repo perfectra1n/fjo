@@ -646,7 +646,7 @@ fn classify_reqwest_body(e: &reqwest::Error, host: &str) -> Error {
             phase: Phase::Body,
         });
     }
-    Error::new(ErrorKind::Io(std::io::Error::other(masked_chain(e))))
+    Error::new(ErrorKind::BodyCut { host: host.to_owned(), cause: masked_chain(e) })
 }
 
 fn is_dns(lower: &str) -> bool {

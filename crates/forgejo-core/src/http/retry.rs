@@ -217,6 +217,8 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         // No response bytes yet, so the request was not answered. A body timeout was: the
         // server accepted and replied, and repeating it would repeat the side effect.
         Timeout { phase, .. } => matches!(phase, Phase::Connect | Phase::Headers),
+        // Answered as well: the request was carried out, and only the rest of the answer was lost.
+        BodyCut { .. } => false,
         // The certificate or the proxy configuration: neither changes between attempts, so a
         // retry only delays the same answer. Every other handshake failure is not one of these:
         // the transport classifies it as `Connect`.
