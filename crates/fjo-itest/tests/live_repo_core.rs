@@ -538,6 +538,15 @@ fn repo_list_finds_what_you_starred_and_watch_and_filters_by_language() {
     inst.fjo(["repo", "list", "--watched", "-L", "1000"])
         .assert_ok("fjo repo list --watched")
         .assert_says(&slug);
+    // An organization stars and watches nothing, and Forgejo answers as if it could.
+    let org = TestOrg::create(inst, "rcstarorg");
+    let (code, body) = inst.api("GET", &format!("users/{}/starred", org.name), None);
+    assert_eq!((code, body.trim()), (200, "[]"), "this Forgejo refuses it itself now");
+    for flag in ["--starred", "--watched"] {
+        inst.fjo(["repo", "list", &org.name, flag])
+            .assert_code(2, "what an organization starred")
+            .assert_says("is an organization");
+    }
     let mirrors = inst.fjo(["repo", "list", "--mirror", "-L", "1000"]);
     mirrors.assert_ok("fjo repo list --mirror");
     assert!(!mirrors.stdout.contains(&slug), "{slug} is not a mirror:\n{}", mirrors.stdout);

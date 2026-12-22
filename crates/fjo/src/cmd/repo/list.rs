@@ -98,6 +98,15 @@ enum Source {
 }
 
 impl Source {
+    /// The flag that asks for a list only a user has.
+    fn flag(self) -> Option<&'static str> {
+        match self {
+            Self::Owned => None,
+            Self::Starred => Some("--starred"),
+            Self::Watched => Some("--watched"),
+        }
+    }
+
     /// The tab of a user's page that lists it.
     fn tab(self) -> &'static str {
         match self {
@@ -155,6 +164,11 @@ pub async fn run(
 
     let window = support::Window::new(globals);
     let repos = fetch(&api, owner.as_deref(), args, window).await?;
+    if repos.is_empty()
+        && let Some(named) = args.owner.as_ref().and_then(UserArg::login)
+    {
+        could_have_any(&api, args, named).await?;
+    }
 
     if args.select.select {
         if repos.is_empty() {
@@ -190,21 +204,41 @@ pub async fn run(
 /// the organization's own repositories, which look like the stars and are not, so `--starred` and
 /// `--watched` are refused for one. An owner that cannot be read is taken for a user otherwise.
 async fn is_org(api: &Api, args: &Args, who: &str) -> Result<bool> {
-    let flag = match args.source() {
-        Source::Owned => return Ok(api.org().get(who).await.is_ok()),
-        Source::Starred => "--starred",
-        Source::Watched => "--watched",
-    };
+    let Some(flag) = args.source().flag() else { return Ok(api.org().get(who).await.is_ok()) };
     match support::resolve::owner_kind(api, who).await? {
         OwnerKind::User => Ok(false),
-        OwnerKind::Org(org) => Err(support::usage(format!(
-            "{org} is an organization, whose page has no list for {flag}; drop --web, or {flag}"
-        ))),
+        OwnerKind::Org(org) => Err(stars_nothing(&org, flag)),
         OwnerKind::Unknown(e) => Err(e.with_hint(format!(
             "could not tell whether {who} is a user or an organization, whose page has no list \
              for {flag}: use a token that may read organizations (read:organization), or drop \
              --web to list them here"
         ))),
+    }
+}
+
+/// The refusal of `--starred` or `--watched` for an organization, on its page and in the terminal.
+fn stars_nothing(org: &str, flag: &str) -> forgejo_core::Error {
+    support::usage(format!(
+        "{org} is an organization, which stars and watches nothing; drop {flag} to list its own \
+         repositories"
+    ))
+}
+
+/// Refuse an empty list of what `owner` starred or watches when it is an organization: Forgejo
+/// takes one for a user there and answers that there is none. Asked only once the list is empty.
+async fn could_have_any(api: &Api, args: &Args, owner: &str) -> Result<()> {
+    let Some(flag) = args.source().flag() else { return Ok(()) };
+    match support::resolve::owner_kind(api, owner).await? {
+        OwnerKind::User => Ok(()),
+        OwnerKind::Org(org) => Err(stars_nothing(&org, flag)),
+        // The list is a user's own answer unless this is one: said, not refused.
+        OwnerKind::Unknown(_) => {
+            support::warn(&format!(
+                "warning: could not tell whether {owner} is an organization, for which this list \
+                 is always empty: the token may not read organizations (read:organization)."
+            ));
+            Ok(())
+        }
     }
 }
 
@@ -527,6 +561,59 @@ mod tests {
             r.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
             assert!(out.contains("x/starred"), "{argv:?}: {out}");
             assert_eq!(t::calls(&fake, "GET", path).len(), before + 1, "{argv:?}");
+        }
+    }
+
+    /// Bug this prevents: an empty list and exit 0 for what an organization starred, which Forgejo
+    /// answers as if it were a user who starred nothing.
+    #[test]
+    fn an_empty_list_of_stars_is_not_an_organizations_answer() {
+        use crate::cmd::support::testing as t;
+        use forgejo_core::http::transport::Canned;
+        let lists = ["acme", "ann", "hidden"]
+            .into_iter()
+            .flat_map(|who| ["starred", "subscriptions"].map(|what| format!("{who}/{what}")))
+            .fold(t::transport(), |fake, path| {
+                t::on(fake, "GET", &format!("/api/v1/users/{path}"), t::one_page("[]"))
+            });
+        let fake = t::on(lists, "GET", "/api/v1/user/starred", t::one_page("[]"));
+        let fake = [
+            ("ann", 404, "{}"),
+            ("acme", 200, r#"{"id":3,"name":"acme"}"#),
+            ("hidden", 403, r#"{"message":"forbidden"}"#),
+        ]
+        .into_iter()
+        .fold(fake, |fake, (who, status, body)| {
+            t::on(fake, "GET", &format!("/api/v1/orgs/{who}"), Canned::json(status, body))
+        });
+        let fake = Arc::new(fake);
+        let run =
+            |argv: &[&str]| t::run_said(&[&["repo", "list"], argv].concat(), &fake, t::checkout);
+        for argv in [
+            &["acme", "--starred"][..],
+            &["acme", "--watched", "--json", "name"],
+            &["acme", "--starred", "--language", "Go"],
+        ] {
+            let said = run(argv);
+            let e = said.result.expect_err("an organization");
+            assert_eq!(e.exit_code(), 2, "{argv:?}: {e}");
+            assert!(e.to_string().contains("acme is an organization"), "{argv:?}: {e}");
+            assert_eq!(said.out, "", "{argv:?}");
+        }
+        for (argv, asked, warned) in [
+            (&["ann", "--starred", "--json", "name"][..], 1, false),
+            // Not known: the answer stands, with a word about it.
+            (&["hidden", "--watched", "--json", "name"], 1, true),
+            // Yours is nobody else's.
+            (&["--starred", "--json", "name"], 0, false),
+        ] {
+            let before = t::requests(&fake).iter().filter(|r| r.contains("/orgs/")).count();
+            let said = run(argv);
+            said.result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert_eq!(said.out.trim(), "[]", "{argv:?}");
+            assert_eq!(said.err.contains("could not tell whether hidden"), warned, "{}", said.err);
+            let after = t::requests(&fake).iter().filter(|r| r.contains("/orgs/")).count();
+            assert_eq!(after - before, asked, "{argv:?}");
         }
     }
 
