@@ -239,6 +239,18 @@ fn addresses_are_added_listed_and_deleted_by_their_owner_and_by_an_administrator
     // What that hint says: the new one becomes primary and the old one can go.
     inst.fjo(["admin", "user", "edit", name, "--email", &three]).assert_ok("admin user edit");
     admin(&["delete", name, &primary, "--yes"]).assert_ok("admin user email delete");
+    assert_eq!(listed(), std::slice::from_ref(&three));
+
+    // An administrator adds a second address through the owner's command.
+    let sudo = |words: &[&str]| inst.fjo([&["user", "email"], words, &["--sudo", name]].concat());
+    sudo(&["add", &one]).assert_ok("user email add --sudo");
+    let mut both = vec![one.clone(), three.clone()];
+    both.sort();
+    assert_eq!(listed(), both);
+    sudo(&["delete", &three, "--yes"])
+        .assert_code(2, "the primary address of another account")
+        .assert_says(&format!("fjo admin user edit {name}"));
+    sudo(&["delete", &one, "--yes"]).assert_ok("user email delete --sudo");
     assert_eq!(listed(), [three]);
 }
 
@@ -271,6 +283,13 @@ fn an_administrator_makes_and_deletes_the_tokens_of_an_account() {
         let all = all.as_array().expect("a list").clone();
         all.iter().filter(|t| t["name"] == named).map(|t| t["id"].to_string()).collect::<Vec<_>>()
     };
+    // A former login leads to the account.
+    let renamed = format!("{name}-now");
+    inst.fjo(["admin", "user", "rename", name, &renamed, "--yes"]).assert_ok("admin user rename");
+    token(&["create", name, "late", "--scope", "read:user"]).assert_ok("create for a former login");
+    assert_eq!(ids("late").len(), 1);
+    inst.fjo(["admin", "user", "rename", &renamed, name, "--yes"]).assert_ok("and back");
+
     let deploy = ids("deploy")[0].clone();
     token(&["create", name, &deploy, "--scope", "read:user"]).assert_ok("a name of digits");
     token(&["delete", name, "DEPLOY", "--yes"])

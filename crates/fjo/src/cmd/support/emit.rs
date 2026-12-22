@@ -319,6 +319,14 @@ impl Emit {
         self.triad.selects(field)
     }
 
+    /// Whether `text` will be in what is printed for `doc`: for what can be had only once.
+    pub fn prints(&self, doc: &Value, text: &str) -> bool {
+        let mut out = Vec::new();
+        !self.machine()
+            || self.triad.render(doc.clone(), &self.term, &mut out).is_ok()
+                && String::from_utf8_lossy(&out).contains(text)
+    }
+
     /// A new [`Table`] carrying this command's terminal description.
     pub fn table(&self) -> Table {
         Table::new(&self.term)

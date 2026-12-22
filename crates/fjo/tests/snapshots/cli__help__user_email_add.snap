@@ -8,6 +8,10 @@ On an instance that wants addresses confirmed, one added here starts unverified,
 no mail about it: ask for that under the account's settings on the web. Which address is the
 primary one is chosen there as well.
 
+A site administrator adds addresses to another account with --sudo:
+
+  fjo user email add ada@example.org --sudo ada
+
 Usage: fjo user email add [OPTIONS] <EMAIL>...
 
 Arguments:

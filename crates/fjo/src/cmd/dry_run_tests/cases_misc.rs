@@ -73,7 +73,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         argv: &["admin", "user", "token", "create", "u", "ci", "--scope", "read:user"],
-        reads: &[],
+        reads: &[("/api/v1/users/u", USER)],
         git: no_checkout,
     },
     Case {

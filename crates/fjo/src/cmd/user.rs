@@ -707,17 +707,33 @@ async fn token_create(
         support::token::create(basic.client(), support::token::By::Password, &username, &body)
             .await?;
 
-    new_token(rt.term(), emit, &created)
+    let delete = Reach::of(globals)
+        .command("user token delete")
+        .operand(&created.id.to_string())
+        .flag_value("--username", &username);
+    new_token(rt.term(), emit, &created, &delete)
 }
 
 /// Show a token just created, shared with `admin user token create`: its value is on stdout and
-/// nowhere else, and what is said about it on stderr, so that `--jq .sha1` stays clean.
+/// nowhere else, and what is said about it on stderr, so that `--jq .sha1` stays clean. `delete`
+/// is the command that deletes it, for a caller whose `--json` leaves the value out.
 pub(crate) fn new_token(
     term: &crate::output::Term,
     emit: &mut Emit,
     created: &AccessToken,
+    delete: &Command,
 ) -> Result<()> {
-    support::note(term, "save this token now; Forgejo will not show it again");
+    let doc = support::to_value(created)?;
+    if emit.prints(&doc, &created.sha1) {
+        support::note(term, "save this token now; Forgejo will not show it again");
+    } else {
+        support::warn(&format!(
+            "the new token {} is of no use: its value, `sha1`, is not in the output asked for, and \
+             Forgejo will not show it again; `{delete}` deletes it, and `--jq .sha1` prints the \
+             value of another one",
+            created.name
+        ));
+    }
     if created.scopes.is_empty() {
         support::note(
             term,
@@ -725,7 +741,7 @@ pub(crate) fn new_token(
         );
     }
     emit.detail(
-        support::to_value(created)?,
+        doc,
         vec![
             ("name".to_owned(), created.name.clone()),
             ("id".to_owned(), created.id.to_string()),

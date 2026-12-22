@@ -12,13 +12,15 @@ use crate::global::GlobalOpts;
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// List an account's email addresses
+    #[command(about = "List an account's email addresses")]
     List(ListArgs),
     #[command(about = "Delete email addresses of an account; the primary one stays")]
     Delete(DeleteArgs),
 }
 
 #[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+List an account's email addresses. `fjo user email add EMAIL --sudo USERNAME` adds one.")]
 pub struct ListArgs {
     /// The account's login, or `@me`
     #[arg(value_name = "USERNAME")]
@@ -29,7 +31,9 @@ pub struct ListArgs {
 #[command(long_about = "\
 Delete email addresses of an account. The primary one stays: `fjo admin user edit USERNAME --email
 NEW-EMAIL` makes another one primary, adding it when the account does not have it, and keeps the
-old one as a second address that can be deleted.")]
+old one as a second address that can be deleted.
+
+To add a second address, run `fjo user email add EMAIL --sudo USERNAME`.")]
 pub struct DeleteArgs {
     /// The account's login, or `@me`
     #[arg(value_name = "USERNAME")]

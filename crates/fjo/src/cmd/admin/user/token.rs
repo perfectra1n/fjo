@@ -10,7 +10,7 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
-use forgejo_core::error::Result;
+use forgejo_core::error::{ErrorKind, Result};
 use forgejo_model::{AccessToken, CreateAccessTokenOption};
 use futures::TryStreamExt;
 
@@ -130,7 +130,7 @@ async fn create(
     args: &CreateArgs,
     reach: &Reach<'_>,
 ) -> Result<()> {
-    let login = args.username.resolve(api).await?;
+    let login = current_login(api, &args.username).await?;
     let body = CreateAccessTokenOption {
         name: args.name.clone(),
         scopes: Some(args.scopes.clone()),
@@ -140,7 +140,28 @@ async fn create(
     let delete = reach.command("admin user token delete").operand(&login).operand(&args.name);
     let by = By::Administrator { delete: &delete };
     let created = support::token::create(api.client(), by, &login, &body).await?;
-    new_token(rt.term(), emit, &created)
+    let delete = reach.command("admin user token delete").operand(&login);
+    let delete = delete.flag_value("--id", &created.id.to_string());
+    new_token(rt.term(), emit, &created, &delete)
+}
+
+/// The login the account has now. Forgejo answers a former one with a redirect, which leads a
+/// read on and is no answer to what creates a token.
+async fn current_login(api: &Api, username: &UserArg) -> Result<String> {
+    let Some(login) = username.login() else { return username.resolve(api).await };
+    match api.user().get(login).await {
+        Ok(user) => Ok(user.login),
+        // A token may be allowed to administer and not to read accounts.
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::Forbidden { .. } | ErrorKind::InsufficientScope { .. }
+            ) =>
+        {
+            Ok(login.to_owned())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// A token to delete, as it was named.

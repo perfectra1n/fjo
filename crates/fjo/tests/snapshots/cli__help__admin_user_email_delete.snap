@@ -6,6 +6,8 @@ Delete email addresses of an account. The primary one stays: `fjo admin user edi
 NEW-EMAIL` makes another one primary, adding it when the account does not have it, and keeps the
 old one as a second address that can be deleted.
 
+To add a second address, run `fjo user email add EMAIL --sudo USERNAME`.
+
 Usage: fjo admin user email delete [OPTIONS] <USERNAME> <EMAIL>...
 
 Arguments:

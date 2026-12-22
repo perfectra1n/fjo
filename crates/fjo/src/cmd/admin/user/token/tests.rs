@@ -13,8 +13,16 @@ const TOKENS: &str = r#"[
     {"id":42,"name":"deploy","scopes":["all"],"token_last_eight":"bbbbbbbb"},
     {"id":43,"name":"Deploy","scopes":["all"],"token_last_eight":"cccccccc"}]"#;
 
+/// The account, under its login and under the one it had.
+fn accounts() -> FakeTransport {
+    ["bot", "robot"].iter().fold(t::transport(), |fake, name| {
+        let bot = Canned::json(200, r#"{"id":5,"login":"bot"}"#);
+        t::on(fake, "GET", &format!("/api/v1/users/{name}"), bot)
+    })
+}
+
 fn server() -> Arc<FakeTransport> {
-    let fake = t::on(t::transport(), "GET", AT, t::one_page(TOKENS));
+    let fake = t::on(accounts(), "GET", AT, t::one_page(TOKENS));
     let made = format!(r#"{{"id":9,"name":"ci","scopes":["write:issue"],"sha1":"{VALUE}"}}"#);
     let fake = t::on(fake, "POST", AT, Canned::json(201, &made));
     let ids = ["7", "42", "43"];
@@ -81,6 +89,50 @@ fn a_created_token_is_printed_once_and_only_on_stdout() {
     assert_eq!(said.out, format!("{VALUE}\n"));
 }
 
+/// Bug this prevents: a former login, which every other command follows to the account, refused
+/// here because what creates a token follows no redirect. A token that may not read accounts
+/// still creates one, for the login as typed.
+#[test]
+fn a_former_login_is_the_account_it_leads_to() {
+    let words = ["ci", "--scope", "all", "--jq", ".sha1"];
+    let fake = server();
+    let said = token(&[&["create", "robot"], &words[..]].concat(), &fake);
+    said.result.unwrap();
+    assert_eq!(t::calls(&fake, "POST", AT).len(), 1);
+
+    let refused = Canned::json(
+        403,
+        r#"{"message":"token does not have at least one of required scope(s): [read:user]"}"#,
+    );
+    let made = Canned::json(201, format!(r#"{{"id":9,"name":"ci","sha1":"{VALUE}"}}"#));
+    let fake = t::on(t::transport(), "GET", "/api/v1/users/bot", refused);
+    let fake = Arc::new(t::on(fake, "POST", AT, made));
+    let said = token(&[&["create", "bot"], &words[..]].concat(), &fake);
+    said.result.unwrap();
+    assert_eq!(said.out, format!("{VALUE}\n"));
+}
+
+/// Bug this prevents: "save this token now" about a value that was printed nowhere.
+#[test]
+fn a_value_that_is_not_in_the_output_is_said_to_be_lost() {
+    let create = ["create", "bot", "ci", "--scope", "all"];
+    for (output, lost) in [
+        (&["--json", "id,name"][..], true),
+        (&["--jq", ".id"], true),
+        (&["--json", "id,name", "--template", "{{.id}}"], true),
+        (&["--json", "id,sha1"], false),
+        (&["--jq", "."], false),
+        (&[], false),
+    ] {
+        let said = token(&[&create[..], output].concat(), &server());
+        said.result.unwrap();
+        assert_eq!(said.out.contains(VALUE), !lost, "{output:?}");
+        assert!(!said.err.contains(VALUE), "{}", said.err);
+        let named = said.err.contains("`fjo admin user token delete bot --host forge.test --id 9`");
+        assert_eq!(named, lost, "{output:?}: {}", said.err);
+    }
+}
+
 /// Bug this prevents: an answer that broke off read as a failure, and the token it made left on
 /// the account with nobody told.
 #[test]
@@ -90,7 +142,7 @@ fn a_token_that_may_have_been_made_is_named_with_the_command_that_deletes_it() {
         Canned::json(201, r#"{"id":9,"name":"ci","sha1":""}"#),
         Canned::json(201, format!(r#"{{"id":9,"name":"ci","sha1":"{VALUE}""#)),
     ] {
-        let fake = Arc::new(t::on(t::transport(), "POST", AT, answer));
+        let fake = Arc::new(t::on(accounts(), "POST", AT, answer));
         let said = token(&["create", "bot", "ci", "--scope", "all"], &fake);
         let e = said.result.unwrap_err();
         let text =

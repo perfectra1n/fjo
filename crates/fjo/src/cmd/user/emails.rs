@@ -1,11 +1,12 @@
 //! `fjo user email` and `fjo admin user email`: the addresses of an account.
 //!
 //! Forgejo's delete routes answer `204` for an address that is not on the account, and refuse the
-//! primary one with a bare `500` on the route of your own. So `delete` looks each address up
+//! primary one, on the route of your own with a `500` that has no reason but for administrators. So `delete` looks each address up
 //! first. An address is one whatever its case, to Forgejo as here.
 //!
-//! There is no route that adds an address to somebody else's account as a second one: `admin user
-//! edit --email` makes it the primary one, and keeps the one before.
+//! Forgejo has no administrator's route that adds an address, but the route of your own acts on the
+//! account `--sudo` names: `fjo user email add EMAIL --sudo USERNAME`. `admin user edit --email`
+//! adds one too, and makes it the primary one.
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
@@ -16,7 +17,7 @@ use crate::args::{Refusal, YesArg};
 use crate::cmd::support::render::YesNo;
 use crate::cmd::support::resolve::{Matching, Miss, Noun, pick};
 use crate::cmd::support::targets::Plan;
-use crate::cmd::support::{self, Emit, FieldTable, Reach, command, not_made, usage};
+use crate::cmd::support::{self, Emit, FieldTable, Reach, not_made, usage};
 use crate::global::GlobalOpts;
 
 pub const FIELDS: FieldTable = FieldTable::Model(forgejo_client::fields::FIELDS_EMAIL);
@@ -45,7 +46,11 @@ Add email addresses to your account.
 
 On an instance that wants addresses confirmed, one added here starts unverified, and Forgejo sends
 no mail about it: ask for that under the account's settings on the web. Which address is the
-primary one is chosen there as well.")]
+primary one is chosen there as well.
+
+A site administrator adds addresses to another account with --sudo:
+
+  fjo user email add ada@example.org --sudo ada")]
 pub struct AddArgs {
     /// The addresses
     #[arg(value_name = "EMAIL", required = true, value_parser = address)]
@@ -78,7 +83,8 @@ pub fn address(s: &str) -> std::result::Result<String, Refusal> {
 /// Whose addresses.
 #[derive(Debug, Clone, Copy)]
 pub enum Whose<'a> {
-    Yours,
+    /// The account the request acts as: your own, or the one `--sudo` names.
+    Yours(Option<&'a str>),
     /// Another account's, as a site administrator.
     Account(&'a str),
 }
@@ -86,7 +92,7 @@ pub enum Whose<'a> {
 impl Whose<'_> {
     async fn list(self, api: &Api) -> Result<Vec<Email>> {
         match self {
-            Self::Yours => api.user().list_emails().await,
+            Self::Yours(_) => api.user().list_emails().await,
             Self::Account(login) => api.admin().list_user_emails(login).await,
         }
     }
@@ -94,7 +100,7 @@ impl Whose<'_> {
     async fn delete_one(self, api: &Api, email: &str) -> Result<()> {
         let body = DeleteEmailOption { emails: Some(vec![email.to_owned()]) };
         match self {
-            Self::Yours => api.user().delete_email(&body).await,
+            Self::Yours(_) => api.user().delete_email(&body).await,
             Self::Account(login) => api.admin().delete_user_emails(login, &body).await,
         }
     }
@@ -102,31 +108,37 @@ impl Whose<'_> {
     /// "your account", "ada's account".
     fn account(self) -> String {
         match self {
-            Self::Yours => "your account".to_owned(),
-            Self::Account(login) => format!("{login}'s account"),
+            Self::Yours(None) => "your account".to_owned(),
+            Self::Yours(Some(login)) | Self::Account(login) => format!("{login}'s account"),
         }
     }
 
     /// The refusal to delete the primary address, with what makes another one primary.
     fn primary_stays(self, email: &str, reach: Reach<'_>) -> Error {
-        let how = match self {
-            Self::Yours => "make another one primary under your account's settings on the web \
-                            first; no API route does it"
-                .to_owned(),
-            Self::Account(login) => format!(
-                "`{}` makes NEW-EMAIL the primary one, and this one can be deleted then",
-                reach.command("admin user edit").operand(login).flag_value("--email", "NEW-EMAIL")
-            ),
+        let (edit, login) = match self {
+            Self::Yours(None) => {
+                return usage(format!(
+                    "{email} is the primary address of your account, which stays; make another \
+                     one primary under your account's settings on the web first"
+                ));
+            }
+            // The account `--sudo` names need not be an administrator; who named it is.
+            Self::Yours(Some(login)) => (reach.without_sudo("admin user edit"), login),
+            Self::Account(login) => (reach.command("admin user edit"), login),
         };
+        let edit = edit.operand(login).flag_value("--email", "NEW-EMAIL");
+        let how =
+            format!("`{edit}` makes NEW-EMAIL the primary one, and this one can be deleted then");
         usage(format!("{email} is the primary address of {}, which stays; {how}", self.account()))
     }
 }
 
 pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) -> Result<()> {
+    let yours = Whose::Yours(globals.sudo.as_deref());
     match cmd {
-        Cmd::List => list(api, globals, emit, Whose::Yours).await,
-        Cmd::Add(a) => add(api, emit, a).await,
-        Cmd::Delete(a) => delete(api, emit, Whose::Yours, a, Reach::of(globals)).await,
+        Cmd::List => list(api, globals, emit, yours).await,
+        Cmd::Add(a) => add(api, emit, yours, a, Reach::of(globals)).await,
+        Cmd::Delete(a) => delete(api, emit, yours, a, Reach::of(globals)).await,
     }
 }
 
@@ -149,7 +161,13 @@ pub async fn list(
 
 /// One request for each address: Forgejo adds those of a list one by one, and answers the first
 /// it refuses as if nothing had been added.
-async fn add(api: &Api, emit: &mut Emit, args: &AddArgs) -> Result<()> {
+async fn add(
+    api: &Api,
+    emit: &mut Emit,
+    whose: Whose<'_>,
+    args: &AddArgs,
+    reach: Reach<'_>,
+) -> Result<()> {
     let plan =
         Plan::resolve(&args.emails, async |e: &String| Ok(e.clone()), |e| e.to_lowercase()).await?;
     plan.run(async |email| {
@@ -158,15 +176,16 @@ async fn add(api: &Api, emit: &mut Emit, args: &AddArgs) -> Result<()> {
         let all = api.user().add_email(&body).await?;
         let Ok(added) = pick(&all, &email, |e| &e.email, Matching::IgnoreCase) else {
             return Err(not_made(format!(
-                "{email} was not added: Forgejo answered without it among your addresses"
+                "{email} was not added: Forgejo answered without it among the addresses of {}",
+                whose.account()
             ))
-            .look_with(command("user email list")));
+            .look_with(reach.command("user email list")));
         };
-        emit.done(&format!("added {}", added.email));
+        emit.done(&format!("added {} to {}", added.email, whose.account()));
         if !added.verified {
             support::warn(&format!(
                 "{} is not verified yet, and Forgejo sends no mail for an address added like \
-                 this; ask for one under your account's settings on the web",
+                 this; ask for one under the account's settings on the web",
                 added.email
             ));
         }
@@ -281,6 +300,29 @@ mod tests {
         let e = t::run_captured(&argv, server(), t::checkout).0.unwrap_err().to_string();
         assert!(e.contains("fjo admin user edit ada --host forge.test --email NEW-EMAIL"), "{e}");
         t::assert_pasteable(&e);
+    }
+
+    /// Bug this prevents: an administrator who adds or deletes an address of ada's told that it
+    /// was their own, and pointed at a page on the web where ada is not signed in.
+    #[test]
+    fn with_sudo_the_account_named_is_the_one_that_is_spoken_of() {
+        let sudo = ["--sudo", "ada"];
+        let run = |words: &[&str]| {
+            let argv = [&["user", "email"], words, &sudo].concat();
+            t::run_both(&argv, &server(), t::checkout)
+        };
+        let e = run(&["delete", "ada@x.test", "--yes"]).result.unwrap_err().to_string();
+        assert!(e.contains("the primary address of ada's account"), "{e}");
+        assert!(e.contains("`fjo admin user edit ada --host forge.test --email NEW-EMAIL`"), "{e}");
+        let e = run(&["delete", "nope@x.test", "--yes"]).result.unwrap_err().to_string();
+        assert!(e.contains("ada's account has no email address"), "{e}");
+        let e = run(&["delete", "old@x.test"]).result.unwrap_err().to_string();
+        assert!(e.contains("from ada's account"), "{e}");
+        let e = run(&["add", "new@x.test"]).result.unwrap_err();
+        let said =
+            forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
+        assert!(said.contains("among the addresses of ada's account"), "{said}");
+        assert!(said.contains("fjo user email list --host forge.test --sudo ada"), "{said}");
     }
 
     /// Each address is a request of its own, and one that is not verified is said, since no mail
