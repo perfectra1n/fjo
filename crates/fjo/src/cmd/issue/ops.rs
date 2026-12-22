@@ -19,6 +19,7 @@ use forgejo_client::query::{
     IssueGetCommentsQuery, IssueListBlocksQuery, IssueListIssueDependenciesQuery,
     IssueListIssuesQuery,
 };
+use forgejo_core::dry_run::shell_word;
 use forgejo_core::error::{Error, Result};
 use forgejo_core::http::encode;
 use forgejo_core::types::ids::{CommentId, IssueIndex, LabelId};
@@ -218,10 +219,13 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
             // Never swallow the server's reason; add the draft path and re-raise.
             let target = support::fs::Target::Fresh { prefix: "fjo-issue-draft", ext: "json" };
             if let Some(path) = support::drafts::save(target, &cx.host, cx.repo()?, &draft) {
+                let retry = forgejo_core::error::render::command(
+                    &format!("issue create --recover {}", shell_word(&path.to_string_lossy())),
+                    Some(cx.host.as_str()),
+                    Some(cx.repo()?),
+                );
                 support::warn(&format!(
-                    "the issue was not created; your draft is at {} — retry with `fjo issue \
-                     create --recover {}`",
-                    path.display(),
+                    "the issue was not created; your draft is at {} — retry with `{retry}`",
                     path.display()
                 ));
             }

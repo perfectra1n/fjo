@@ -57,6 +57,7 @@ use clap::Args as ClapArgs;
 use forgejo_client::Api;
 use forgejo_core::context::RepoContext;
 use forgejo_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx};
+use forgejo_core::dry_run::shell_word;
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::LabelId;
 use forgejo_core::{Error, ErrorKind, Result};
@@ -231,9 +232,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Err(e) => {
                 if let Some(path) = &recovery {
                     support::warn(&format!(
-                        "your title and body were saved; re-run with --recover to reuse them \
-                         ({})",
-                        path.display()
+                        "your title and body were saved ({}); retry with `{}`",
+                        path.display(),
+                        repo.command(&replay(args))
                     ));
                 }
                 return Err(e);
@@ -351,6 +352,35 @@ fn load(rt: &Runtime, slug: &RepoSlug) -> Result<Draft> {
         )));
     }
     support::drafts::load(&path, rt.host(), slug)
+}
+
+/// The command that opens the pull request `args` asked for from the saved title and body: with
+/// every flag that says something else about it, which the file does not hold.
+fn replay(args: &Args) -> String {
+    let mut words = "pr create --recover".to_owned();
+    for (flag, set) in [("--agit", args.agit), ("--force-push", args.force_push)] {
+        if set {
+            words.push_str(&format!(" {flag}"));
+        }
+    }
+    let users = |users: &[UserArg]| users.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let one = |value: &Option<String>| value.iter().cloned().collect::<Vec<_>>();
+    for (flag, values) in [
+        ("--base", one(&args.base)),
+        ("--head", one(&args.head)),
+        ("--topic", one(&args.topic)),
+        ("--remote", one(&args.remote)),
+        ("--milestone", one(&args.milestone)),
+        ("--label", args.label.clone()),
+        ("--assignee", users(&args.assignee)),
+        ("--reviewer", users(&args.reviewer)),
+    ] {
+        for value in values {
+            let value = forgejo_core::http::redact::name(&value).into_owned();
+            words.push_str(&format!(" {flag} {}", shell_word(&value)));
+        }
+    }
+    words
 }
 
 /// `--fill` / `--fill-first`: a title and body from the commits on this branch.
