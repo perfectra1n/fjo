@@ -603,6 +603,12 @@ const READ_FORMS: &[ReadForm] = &[
         flags: &["--is-ancestor", "--all", "--fork-point", "--octopus", "--independent"],
         positionals: Positionals::Any,
     },
+    // Adds the objects of the merge, as a fetch does, and touches no ref, index or file.
+    ReadForm {
+        sub: "merge-tree",
+        flags: &["--write-tree", "--merge-base="],
+        positionals: Positionals::Any,
+    },
     ReadForm {
         sub: "status",
         flags: &[
@@ -1276,6 +1282,7 @@ mod tests {
             &["-C", "/r", "rev-parse", "--git-common-dir"],
             &["log", "--reverse", "--no-merges", "--pretty=format:%s", "main..HEAD"],
             &["merge-base", "--is-ancestor", "a", "b"],
+            &["merge-tree", "--write-tree", "--merge-base=a^", "refs/heads/b", "a"],
             // The commits a merge brought in.
             &["rev-list", "--parents", "--max-count=1", "m"],
             &["rev-list", "--reverse", "--format=%an <%ae> %at %s", "--no-merges", "b..h"],

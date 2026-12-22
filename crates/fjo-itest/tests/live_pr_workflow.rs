@@ -380,6 +380,26 @@ fn a_forks_main_is_not_taken_for_the_main_here() {
         inst.api_as(&author.token, "DELETE", &format!("repos/{}/{}", author.name, repo.name), None);
 }
 
+/// The branch of a fork that a merge left is deleted by `-d` afterwards, where Forgejo would only
+/// have done it as a part of the merge.
+#[test]
+fn a_forks_branch_is_deleted_after_the_merge_as_well() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr merge"], hits: ["repoDeleteBranch"]);
+    let repo = TestRepo::create_initialized(inst, "pr-fork-later");
+    let (author, number) = pull_request_from_a_fork(inst, &repo, "forklater", "topic");
+    let n = number.to_string();
+    let slug = repo.slug();
+    let fork = format!("repos/{}/{}", author.name, repo.name);
+    let there = || inst.api("GET", &format!("{fork}/branches/topic"), None).0;
+    let merge = |flag: &str| inst.fjo(["pr", "merge", &n, flag, "-R", &slug]);
+    merge("--merge").assert_ok("the merge alone");
+    assert_eq!(there(), 200, "not asked to delete it");
+    merge("-d").assert_ok("the branch as well").assert_says("is merged already");
+    assert_eq!(there(), 404);
+    let _ = inst.api_as(&author.token, "DELETE", &fork, None);
+}
+
 /// Open a pull request from `branch`, which is pushed already.
 fn open_from(repo: &TestRepo<'_>, branch: &str, title: &str) -> i64 {
     let (code, body) = repo.api(
@@ -640,6 +660,20 @@ fn nobody_hears_of_a_pending_review_before_it_is_submitted() {
     assert!(!unread().iter().any(|url| url.ends_with(&pull)), "{:?}", unread());
     assert_eq!(seen("quiet as"), (0, 0));
 
+    // Except for one that mentions an issue, which is on that issue at once.
+    let elsewhere = format!("repos/{slug}/issues/{other}/timeline");
+    let seen_there = || seen_by(inst, token, &elsewhere).to_string().contains("quiet no more");
+    let mention = format!("f.txt:1=quiet no more, see #{other}");
+    let third = [n.as_str(), "--pending", "--line", &mention];
+    let refused = review(&third);
+    refused.assert_code(2, "nobody to ask");
+    assert!(refused.stderr.contains(&format!("f.txt:1 mentions #{other}")), "{refused:?}");
+    assert_eq!((reviews(&repo, index)[0].2, seen_there()), (2, false));
+    review(&[&third[..], &["--yes"]].concat()).assert_ok("told to");
+    assert_eq!(reviews(&repo, index)[0].1, "PENDING");
+    assert!(seen_there(), "somebody else reads it there");
+    assert_eq!(seen("quiet no more"), (0, 0), "and not on the pull request");
+
     review(&["submit", &n, "-c", "-b", "said aloud"]).assert_ok("submit it");
     assert!(hears_of(index), "and now they do");
     assert!(seen("said aloud").0 > 0, "{:?}", seen_by(inst, token, &timeline));
@@ -682,11 +716,50 @@ fn a_verdict_is_not_given_to_commits_pushed_meanwhile() {
 
     review(&[&n, "--approve", "--match-head-commit", &old]).assert_code(1, "not the head");
     review(&[&n, "--approve", "--match-head-commit", &new[..12]]).assert_ok("the head");
-    review(&[&n, "--approve", "--commit", &old]).assert_ok("an older one, named");
+    let older = [&n, "--approve", "--commit", &old];
+    review(&older).assert_code(2, "it counts for the head too, and nobody can be asked");
+    review(&[&older[..], &["--yes"]].concat()).assert_ok("an older one, named");
     let (_, body) = repo.api("GET", &format!("pulls/{n}/reviews"), None);
     let all: serde_json::Value = serde_json::from_str(&body).expect("reviews");
     let of: Vec<_> = all.as_array().expect("a list").iter().map(|r| &r["commit_id"]).collect();
     assert_eq!(of, [&new, &new, &old], "{body}");
+}
+
+/// Forgejo serves the diff of the pull request's own ref, which no push moves once it is closed, and
+/// names the branch's tip as its head: a verdict is for the commit whose diff was read.
+#[test]
+fn a_verdict_on_a_closed_pull_request_is_for_the_diff_it_shows() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["pr review", "pr review submit"],
+        hits: ["repoListGitRefs", "repoCreatePullReview", "repoSubmitPullReview"]
+    );
+    let repo = TestRepo::create_initialized(inst, "pr-review-closed");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let clone = dir.path().join("clone");
+    let index = open_pull_request(&repo, &clone, "feature", "f.txt");
+    let (n, slug) = (index.to_string(), repo.slug());
+    let scopes = ["write:repository", "write:issue", "read:user"];
+    let reviewer = inst.scoped_user("closed", &scopes).expect("a second account");
+    let role = Some(r#"{"permission":"write"}"#);
+    let (code, body) = repo.api("PUT", &format!("collaborators/{}", reviewer.name), role);
+    assert_eq!(code, 204, "{body}");
+    let review = |words: &[&str]| {
+        inst.fjo_as(&reviewer.token, [&["pr", "review"], words, &["-R", &slug]].concat())
+    };
+    let old = head_sha(&repo, index);
+    let (code, body) = repo.api("PATCH", &format!("pulls/{n}"), Some(r#"{"state":"closed"}"#));
+    assert_eq!(code, 201, "{body}");
+    commit_on(&clone, "feature", "f.txt", "another first line\n", "after it was closed");
+    assert_ne!(old, head_sha(&repo, index), "the head is the branch's tip");
+
+    review(&[&n, "--approve", "--line", "f.txt:1=as shown"]).assert_ok("of what the diff shows");
+    review(&[&n, "--pending", "-b", "so far", "--yes"]).assert_ok("a pending review");
+    review(&["submit", &n, "--approve", "--match-head-commit", &old]).assert_ok("submit it");
+    let (_, body) = repo.api("GET", &format!("pulls/{n}/reviews"), None);
+    let all: serde_json::Value = serde_json::from_str(&body).expect("reviews");
+    let of: Vec<_> = all.as_array().expect("a list").iter().map(|r| &r["commit_id"]).collect();
+    assert_eq!(of, [&old, &old], "{body}");
 }
 
 /// Where Forgejo files an inline comment, or fails to: a renamed file has another name in each

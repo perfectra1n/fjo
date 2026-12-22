@@ -255,10 +255,40 @@ pub(crate) fn remotes_in(
 
 fn remotes_of(git: &dyn GitCtx, host: &Instance, slug: &RepoSlug, way: Way) -> Result<Vec<String>> {
     let names_it = |remote: &Remote| {
-        matches!(host.remote_on_for(remote, way),
-            RemoteOn::This(Some(there)) if there.same_repo(slug))
+        host.remote_on_for(remote, way).iter().any(|(_, on)| is_for_certain(on, slug))
     };
     Ok(git.remotes()?.into_iter().filter(names_it).map(|remote| remote.name).collect())
+}
+
+/// Whether that is `slug`, on this instance.
+fn is_for_certain(on: &RemoteOn, slug: &RepoSlug) -> bool {
+    matches!(on, RemoteOn::This(Some(there)) if there.same_repo(slug))
+}
+
+/// Say where else a push to `remote` goes, when `slug` is only one of the repositories git pushes
+/// to through it (several `pushurl`).
+pub(crate) fn say_where_else_it_pushes(
+    git: &dyn GitCtx,
+    host: &Instance,
+    remote: &str,
+    slug: &RepoSlug,
+) -> Result<()> {
+    let remotes = git.remotes()?;
+    let Some(remote) = remotes.iter().find(|r| r.name == remote) else { return Ok(()) };
+    let others: Vec<_> = host
+        .remote_on_for(remote, Way::Push)
+        .into_iter()
+        .filter(|(_, on)| !is_for_certain(on, slug))
+        .map(|(url, _)| forgejo_core::http::redact::url(url))
+        .collect();
+    if !others.is_empty() {
+        crate::cmd::support::warn(&format!(
+            "{} pushes to {} as well as to {slug}, and git pushes to them all",
+            remote.name,
+            others.join(" and ")
+        ));
+    }
+    Ok(())
 }
 
 /// [`remote_for`] against an explicit git and host, so it can be tested without a runtime.
@@ -428,6 +458,31 @@ mod tests {
         assert_eq!(of(&two), (origin(), origin()));
         let two = two.with_config("remote.pushDefault", "aaa");
         assert_eq!(of(&two), (origin(), Some("aaa".to_owned())));
+
+        // Whichever of the URLs it pushes to is the repository.
+        for urls in [[base, fork], [fork, base]] {
+            let both = fakes().with_push_urls("origin", fork, &urls);
+            assert_eq!(of(&both), (None, origin()), "{urls:?}");
+        }
+    }
+
+    /// Bug this prevents: a branch pushed to a mirror as well, without a word.
+    #[test]
+    fn a_remote_that_pushes_elsewhere_too_is_said_to() {
+        const BASE: &str = "https://git.example.com/me/proj.git";
+        let slug: RepoSlug = "me/proj".parse().unwrap();
+        let said = |urls: &[&str]| {
+            let git = forgejo_core::context::git::FakeGit::repo();
+            let git = git.with_push_urls("origin", BASE, urls);
+            let (_, said) = crate::output::capture::said_by(|| {
+                say_where_else_it_pushes(&git, &host(), "origin", &slug).unwrap();
+            });
+            said
+        };
+        assert_eq!(said(&[BASE]), "");
+        let two = said(&[BASE, "https://me:secret@mirror.example.org/p.git"]);
+        assert!(two.contains("mirror.example.org/p.git as well as to me/proj"), "{two}");
+        assert!(!two.contains("secret"), "{two}");
     }
 
     /// An upstream that is some *other* repository — the fork a topic branch is pushed to —

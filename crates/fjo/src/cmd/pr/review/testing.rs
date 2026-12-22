@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use forgejo_core::http::FakeTransport;
+use forgejo_core::http::transport::Canned;
 
 use crate::cmd::support::testing;
 
@@ -14,6 +15,13 @@ pub const REVIEWS: &str = "/api/v1/repos/o/r/pulls/42/reviews";
 /// A pending review of the caller's.
 pub const DRAFT: &str =
     r#"[{"id":9,"state":"PENDING","body":"my notes","comments_count":2,"user":{"login":"me"}}]"#;
+
+/// The answer for the pull request's own ref, at `sha`.
+pub fn own_ref(sha: &str) -> Canned {
+    Canned::json(200, format!(r#"[{{"ref":"refs/pull/42/head","object":{{"sha":"{sha}"}}}}]"#))
+}
+
+pub const OWN_REF: &str = "/api/v1/repos/o/r/git/refs/pull/42/head";
 
 /// `README.md` changed, `src/old.rs` renamed and changed, one file added and one deleted.
 pub const DIFF: &str = "\

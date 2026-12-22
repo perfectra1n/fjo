@@ -79,6 +79,7 @@ pub const CASES: &[Case] = &[
         reads: &[
             ("/api/v1/repos/o/r/pulls/5", PR),
             ("/api/v1/repos/o/r/pulls/5/reviews", DRAFTS),
+            ("/api/v1/repos/o/r/pulls/5/reviews/9", r#"{"id":9,"state":"PENDING"}"#),
             ("/api/v1/user", r#"{"login":"me"}"#),
         ],
         git: checkout,

@@ -17,12 +17,14 @@
 //! that person sends afterwards becomes part of it (`GetCurrentReview` in `services/pull/review.go`):
 //! an approval publishes the draft's comments and replaces its text. A comment that Forgejo fails
 //! to file leaves the ones before it in a pending review as well. So [`mine`] looks for one before
-//! anything is sent.
+//! anything is asked for, and [`last_look::look`] again right before anything is sent.
 
 pub mod comments_file;
 pub mod create;
 pub mod diff_review;
+pub mod last_look;
 pub mod lifecycle;
+pub mod mentions;
 pub mod pending;
 pub mod place;
 pub mod read;
@@ -36,7 +38,7 @@ use forgejo_model::{PullReview, ReviewStateType};
 use futures::TryStreamExt;
 
 use super::common::Found;
-use crate::cmd::support::interact::{self, Needed};
+use crate::cmd::support::interact::{self, Needed, Whence};
 use crate::cmd::support::{self, BodyOpts, Emit, Ext, FieldTable, in_runtime, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -56,11 +58,15 @@ inline comments and no verdict, the review is a comment.
 An approval or a change request is refused if somebody pushes before it is sent.
 --match-head-commit SHA reviews only the commit you looked at.
 
+--commit SHA reviews an older commit. An approval of one counts for the head too,
+unless the base branch ignores stale approvals, so fjo asks before it sends a verdict.
+
 --pending keeps inline comments to yourself until fjo pr review submit, which also
 takes the text. The first one needs a web session (fjo auth login --with-password):
 Forgejo's API cannot start a pending review without sending it to everybody who
-watches the pull request. It does that with a pending review that has a body, so fjo
-asks first; --yes answers for a script.
+watches the pull request. It does that with a pending review that has a body, and it
+shows a comment that mentions an issue (#12, owner/repo#12, or its URL) on that issue
+at once, so fjo asks before either. --yes answers for a script.
 
 To review a branch named like a verb, put -- before it: fjo pr review -a -- list
 
@@ -184,16 +190,31 @@ impl Verdict {
 /// editor, or asked for. Empty from `-b` or `-F` is a usage error; emptied in the editor or at the
 /// prompt it is "never mind". `why` is the sentence when nobody can be asked.
 fn words(rt: &Runtime, body: &BodyOpts, prompt: &str, why: &str) -> Result<String> {
+    let ask = || -> Result<String> {
+        let typed = interact::ask(Needed::Flag("--body"), prompt, None)?;
+        interact::hold(&typed, Whence::Prompt);
+        Ok(typed)
+    };
     let ways = "-b/--body, -F/--body-file, or -e/--editor";
-    let text = match body.read(rt, "", Ext::Markdown)? {
+    let text = match given(rt, body, "")? {
         Some(text) if text.trim().is_empty() && !body.editor => {
             return Err(usage(format!("{why}, and it is empty; give it with {ways}")));
         }
         Some(text) => text,
-        None if support::can_prompt(rt) => interact::ask(Needed::Flag("--body"), prompt, None)?,
+        None if support::can_prompt(rt) => ask()?,
         None => return Err(usage(format!("{why}; pass {ways}"))),
     };
     if text.trim().is_empty() { Err(interact::cancelled()) } else { Ok(text) }
+}
+
+/// The text that `body` names, or `None`, with `seed` to start an editor session. Forgejo is asked
+/// again before it is sent, so what no file has is kept for a command that fails by then.
+fn given(rt: &Runtime, body: &BodyOpts, seed: &str) -> Result<Option<String>> {
+    let text = body.read(rt, seed, Ext::Markdown)?;
+    if let (Some(text), Some("-")) = (&text, body.body_file.as_deref()) {
+        interact::hold(text, Whence::Stdin);
+    }
+    Ok(text)
 }
 
 /// The pending reviews of the account fjo acts as, on this pull request.
@@ -244,6 +265,27 @@ fn moved(n: impl std::fmt::Display, old: &str, new: &str) -> Error {
             short(old)
         ),
     )
+}
+
+/// Say when `review`, a verdict just given, is not for `asked`, the commit it was meant for, or is
+/// stale without being `older` than the head on purpose.
+fn recorded(found: &Found, review: &PullReview, asked: Option<&str>, older: bool) {
+    let of = Some(review.commit_id.as_str()).filter(|sha| !sha.is_empty());
+    let as_it_is = match (of, asked) {
+        (Some(of), Some(asked)) if of != asked => {
+            format!("for {}, not {}", short(of), short(asked))
+        }
+        _ if review.stale && !older => "as stale: the head has other changes by now".to_owned(),
+        _ => return,
+    };
+    let (id, n) = (review.id, found.pr.number);
+    let back = found
+        .command("pr review delete")
+        .operand(&n.to_string())
+        .flag_value("--review", &id.to_string());
+    support::warn(&format!(
+        "Forgejo recorded review {id} on #{n} {as_it_is}; `{back}` takes it back"
+    ));
 }
 
 /// The first characters of a commit id, as Forgejo shows it.

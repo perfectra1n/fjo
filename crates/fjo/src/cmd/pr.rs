@@ -407,6 +407,7 @@ mod output_contract {
         let ok = |json: &str| Canned::json(200, json.to_owned());
         let fake = t::on(fake, "GET", "/api/v1/user", ok(r#"{"login":"alice"}"#));
         let fake = t::on(fake, "GET", "/api/v1/repos/o/r/pulls/7", ok(&PR.replace(":5,", ":7,")));
+        let fake = t::on(fake, "GET", &format!("{OF_7}/12"), ok(draft));
         let fake = t::on(fake, "GET", OF_7, t::one_page(&format!("[{draft}]")));
         let fake = t::on(fake, "POST", &format!("{OF_7}/12"), ok(&sent));
         let fake = t::on(fake, "GET", &format!("{OF_5}/9"), ok(r#"{"id":9,"state":"COMMENT"}"#));

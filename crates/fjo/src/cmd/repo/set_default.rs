@@ -227,7 +227,7 @@ fn unset(rt: &Runtime) -> Result<()> {
 fn candidates(rt: &Runtime) -> Result<Vec<Candidate>> {
     let mut out: Vec<Candidate> = Vec::new();
     for remote in rt.git().remotes()? {
-        let url = remote.fetch.clone().or_else(|| remote.push.clone()).unwrap_or_default();
+        let url = remote.urls().next().map(str::to_owned).unwrap_or_default();
         out.push(Candidate {
             score: remote_score(&remote.name),
             on: rt.host().remote_on(&remote),

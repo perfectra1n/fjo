@@ -114,7 +114,7 @@ impl FakeGit {
         self.remotes.borrow_mut().push(Remote {
             name: name.to_owned(),
             fetch: Some(url.to_owned()),
-            push: Some(url.to_owned()),
+            push: vec![url.to_owned()],
         });
         self
     }
@@ -123,10 +123,16 @@ impl FakeGit {
     /// `pushurl` produces.
     #[must_use]
     pub fn with_split_remote(self, name: &str, fetch: &str, push: &str) -> Self {
+        self.with_push_urls(name, fetch, &[push])
+    }
+
+    /// Adds a remote with any number of `pushurl`s: git pushes to each.
+    #[must_use]
+    pub fn with_push_urls(self, name: &str, fetch: &str, push: &[&str]) -> Self {
         self.remotes.borrow_mut().push(Remote {
             name: name.to_owned(),
             fetch: Some(fetch.to_owned()),
-            push: Some(push.to_owned()),
+            push: push.iter().map(ToString::to_string).collect(),
         });
         self
     }
@@ -457,7 +463,7 @@ impl GitCtx for FakeGit {
                 self.remotes.borrow_mut().push(Remote {
                     name: (*name).to_owned(),
                     fetch: Some((*url).to_owned()),
-                    push: Some((*url).to_owned()),
+                    push: vec![(*url).to_owned()],
                 });
                 return Ok(GitOutput::success());
             }
