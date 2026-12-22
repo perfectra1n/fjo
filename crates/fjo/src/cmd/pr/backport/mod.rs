@@ -109,7 +109,9 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     if base.is_empty() {
         return Err(usage(format!("Forgejo does not say which branch #{n} was merged into")));
     }
-    let remote = remote_of(rt, &found)?;
+    let remote = crate::cmd::repo::remote_for(rt, &found.slug)?
+        .ok_or_else(|| no_remote(&found, "fetches from"))?;
+    let pushing = Pushing::to(rt, &found)?;
     let milestone = milestone_of(&api, &found, args.milestone.as_deref()).await?;
     // The one brings the merged commits here, the other says which of them are the pull request's.
     tip(git, &remote, &format!("refs/heads/{base}"))?;
@@ -122,7 +124,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         keep: args.keep,
         named_milestone: args.milestone.as_deref(),
         host: rt.host().to_string(),
-        to: Opening { git, api: &api, found: &found, remote: &remote, milestone },
+        remote: &remote,
+        to: Opening { git, api: &api, found: &found, pushing: &pushing, milestone },
     };
     let plan = Plan::resolve(
         &args.to,
@@ -145,8 +148,26 @@ struct Opening<'a> {
     git: &'a dyn GitCtx,
     api: &'a Api,
     found: &'a Found,
-    remote: &'a str,
+    pushing: &'a Pushing,
     milestone: Option<i64>,
+}
+
+/// The remote the backports are pushed to.
+struct Pushing {
+    remote: String,
+    /// Whether it fetches from there as well, so that a branch can track what was pushed.
+    tracks: bool,
+}
+
+impl Pushing {
+    /// Asked before anything is made: `origin` may fetch from the repository and push to a fork.
+    fn to(rt: &Runtime, found: &Found) -> Result<Self> {
+        let (git, host) = (rt.git(), rt.host());
+        let remote = crate::cmd::repo::push_remote_in(git, host, &found.slug)?
+            .ok_or_else(|| no_remote(found, "pushes to"))?;
+        let tracks = crate::cmd::repo::remotes_in(git, host, &found.slug)?.contains(&remote);
+        Ok(Self { remote, tracks })
+    }
 }
 
 /// One run of the command, with what it picks.
@@ -159,6 +180,8 @@ struct Backport<'a> {
     /// `-m` as typed, for whoever finishes the backport.
     named_milestone: Option<&'a str>,
     host: String,
+    /// What the commits are fetched from.
+    remote: &'a str,
     to: Opening<'a>,
 }
 
@@ -197,8 +220,8 @@ impl Backport<'_> {
     /// Everything that can be known to be in the way of the backport to `to`, found before any is
     /// made.
     fn target(&self, to: &str, branch: Option<&RefName>) -> Result<Target> {
-        let Opening { git, remote, found, .. } = self.to;
-        let n = found.pr.number;
+        let (git, remote) = (self.to.git, self.remote);
+        let n = self.to.found.pr.number;
         let branch = match branch {
             Some(branch) => branch.branch().clone(),
             None => BranchName::new(format!("backport-{n}-{}", to.replace('/', "-")))?,
@@ -342,14 +365,15 @@ impl Opening<'_> {
     async fn finish(&self, record: &Record) -> Result<PullRequest> {
         let Record { branch, to, .. } = record;
         let (slug, pr) = (&self.found.slug, &self.found.pr);
+        let Pushing { remote, tracks } = self.pushing;
         let n = pr.number;
         let again = || [finish_command(branch.as_str()).into()];
         let mut steps = Steps::default();
         steps.done(format!("branch {branch} has the backport to {to}"));
         let refspec = Refspec::same_name(branch);
         self.git
-            .push_or_fail(&PushSpec::new(self.remote).with_refspec(refspec).setting_upstream(true))
-            .map_err(|e| steps.failed(format!("push it to {}", self.remote), e, again()))?;
+            .push_or_fail(&PushSpec::new(remote).with_refspec(refspec).setting_upstream(*tracks))
+            .map_err(|e| steps.failed(format!("push it to {remote}"), e, again()))?;
         let body = CreatePullRequestOption {
             title: Some(format!("{} (backport of #{n} to {to})", pr.title)),
             body: Some(format!("Backport of #{n} to {to}.\n\n{}", pr.body).trim_end().to_owned()),
@@ -416,10 +440,10 @@ async fn resume(
         rt.learn_instance_root(base);
     }
     let found = Found { slug: slug.clone(), pr };
-    let remote = remote_of(rt, &found)?;
+    let pushing = Pushing::to(rt, &found)?;
     let title = args.milestone.as_deref().or(record.milestone.as_deref());
     let milestone = milestone_of(api, &found, title).await?;
-    let opening = Opening { git, api, found: &found, remote: &remote, milestone };
+    let opening = Opening { git, api, found: &found, pushing: &pushing, milestone };
     let opened = opening.finish(&record).await?;
     // Last, since this may be running in it.
     if let Some(worktree) = &record.worktree {
@@ -428,15 +452,12 @@ async fn resume(
     emit.one_text(&opened, |_| format!("{}\n", opened.html_url))
 }
 
-/// The remote the backports are fetched from and pushed to.
-fn remote_of(rt: &Runtime, found: &Found) -> Result<String> {
-    crate::cmd::repo::remote_for(rt, &found.slug)?.ok_or_else(|| {
-        usage(format!(
-            "no git remote in this checkout is {}; add one with `{}`",
-            found.slug,
-            common::add_remote(&found.pr)
-        ))
-    })
+fn no_remote(found: &Found, does: &str) -> Error {
+    usage(format!(
+        "no git remote in this checkout {does} {}; add one with `{}`",
+        found.slug,
+        common::add_remote(&found.pr)
+    ))
 }
 
 /// The milestone titled `title`, or the merged pull request's.

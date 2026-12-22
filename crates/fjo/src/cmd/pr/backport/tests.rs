@@ -215,6 +215,10 @@ fn merged() -> (Clone, Found, Vec<String>) {
     (clone, Found { slug: RepoSlug::new("o", "r"), pr }, picks)
 }
 
+fn origin() -> Pushing {
+    Pushing { remote: "origin".into(), tracks: true }
+}
+
 fn opened() -> Value {
     json!({"number": 43, "html_url": "https://forge.test/o/r/pulls/43", "base": {"ref": "release/1"}})
 }
@@ -242,7 +246,8 @@ async fn backport(
         keep,
         named_milestone: None,
         host: "forge.test".into(),
-        to: Opening { git: &git, api: &api, found, remote: "origin", milestone: Some(5) },
+        remote: "origin",
+        to: Opening { git: &git, api: &api, found, pushing: &origin(), milestone: Some(5) },
     };
     let target = cx.target(to, None)?;
     cx.make(&target).await
@@ -289,9 +294,17 @@ async fn nothing_is_picked_where_another_branch_is_checked_out() {
     let (git, api) = (clone.git(), testing::api(accepting()));
     let before = clone.sh(&["rev-parse", "main"]);
     let open = |_: &Path| Box::new(clone.git()) as Box<dyn GitCtx>;
-    let to = Opening { git: &git, api: &api, found, remote: "origin", milestone: None };
+    let to = Opening { git: &git, api: &api, found, pushing: &origin(), milestone: None };
     let host = "forge.test".into();
-    let cx = Backport { open: &open, picks, keep: true, named_milestone: None, host, to };
+    let cx = Backport {
+        open: &open,
+        picks,
+        keep: true,
+        named_milestone: None,
+        host,
+        remote: "origin",
+        to,
+    };
     let e = cx.make(&cx.target("release/1", None).unwrap()).await.unwrap_err();
     assert!(e.to_string().contains("git has main checked out"), "{e}");
     assert_eq!(clone.sh(&["rev-parse", "main"]), before);
@@ -363,7 +376,7 @@ async fn a_kept_conflict_is_finished_once_it_is_resolved() {
 
     let api = testing::api(Arc::clone(&fake));
     let opening =
-        Opening { git: &git, api: &api, found: &scene.1, remote: "origin", milestone: None };
+        Opening { git: &git, api: &api, found: &scene.1, pushing: &origin(), milestone: None };
     opening.finish(&record).await.unwrap();
     remove_worktree(&git, &dir, false);
     assert!(dir.join("notes").exists(), "a file nobody committed is not deleted");
@@ -405,7 +418,7 @@ async fn a_failed_push_or_request_is_finished_from_where_it_was() {
     let finish = async |fake: &Arc<FakeTransport>| {
         let api = testing::api(Arc::clone(fake));
         let opening =
-            Opening { git: &git, api: &api, found: &scene.1, remote: "origin", milestone: None };
+            Opening { git: &git, api: &api, found: &scene.1, pushing: &origin(), milestone: None };
         opening.finish(&record).await
     };
     let refused = forge(Canned::json(403, r#"{"message":"no"}"#));
@@ -490,6 +503,27 @@ fn only_a_merged_pull_request_is_backported() {
     assert!(run(json!({"number": 42, "state": "closed"})).contains("#42 is not merged"));
     let no_base = json!({"number": 42, "merged": true, "merge_commit_sha": "abc"});
     assert!(run(no_base).contains("does not say which branch"));
+}
+
+/// Bug this prevents: a backport made and then pushed to the fork that `origin` pushes to, or not
+/// at all.
+#[test]
+fn a_backport_needs_a_remote_that_pushes_to_the_repository() {
+    const BASE: &str = "https://forge.test/o/r.git";
+    let git = || {
+        let git = forgejo_core::context::git::FakeGit::repo().with_branch("main");
+        git.with_split_remote("origin", BASE, "https://forge.test/me/r.git")
+    };
+    let pr = json!({
+        "number": 42, "merged": true, "merge_commit_sha": "abc",
+        "base": {"ref": "main", "repo": {"full_name": "o/r", "clone_url": BASE}},
+    });
+    let one = Canned::json(200, pr.to_string());
+    let fake = testing::on(testing::transport(), "GET", "/api/v1/repos/o/r/pulls/42", one);
+    let argv = ["pr", "backport", "42", "--to", "release/1", "-R", "o/r"];
+    let e = testing::run_argv(&argv, Arc::new(fake), git).unwrap_err();
+    assert!(e.to_string().contains("no git remote in this checkout pushes to o/r"), "{e}");
+    assert_eq!(e.exit_code(), 2);
 }
 
 #[test]
