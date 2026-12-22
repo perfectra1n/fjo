@@ -1051,6 +1051,7 @@ const INSTANCE: &[&str] = &["admin", "api", "auth", "nodeinfo", "notification"];
 /// write there, or read a branch or a commit from it.
 const CHECKOUT: &[&str] = &[
     "browse",
+    "auth setup-git --local",
     "ci",
     "pr checkout",
     "pr close",
@@ -3419,24 +3420,25 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 let dashed = failed.iter().any(|(target, _)| target.starts_with('-'));
                 format!("{}{}", if dashed { "-- " } else { "" }, quoted.join(" "))
             };
-            match (phase, retry) {
-                (TargetsPhase::Check, Some(cmd)) => a
-                    .todo(Line::text(
-                        "nothing was changed. Fix what each failure names, then run the whole \
-                         command again:",
-                    ))
-                    .todo(Line::step(1, reaching(ctx, cmd))),
-                (TargetsPhase::Check, None) => a.todo(Line::text(
+            let steps = |a: Advice| {
+                a.todos(retry.iter().enumerate().map(|(i, c)| Line::step(i + 1, reaching(ctx, c))))
+            };
+            match phase {
+                TargetsPhase::Check if !retry.is_empty() => steps(a.todo(Line::text(
+                    "nothing was changed. Fix what each failure names, then run the whole \
+                     command again:",
+                ))),
+                TargetsPhase::Check => a.todo(Line::text(
                     "nothing was changed. Fix what each failure names, then run the whole \
                      command again, every target included.",
                 )),
                 // The caller's retry: only the failed targets, or a command that redoes only
                 // what is still undone (`fjo ci rerun` for the same commit), so the wording
                 // promises neither.
-                (TargetsPhase::Act, Some(cmd)) => a
-                    .todo(Line::text(format!("{fix}:")))
-                    .todo(Line::step(1, reaching(ctx, cmd))),
-                (TargetsPhase::Act, None) => a
+                TargetsPhase::Act if !retry.is_empty() => {
+                    steps(a.todo(Line::text(format!("{fix}:"))))
+                }
+                TargetsPhase::Act => a
                     .todo(Line::text(format!(
                         "{fix} the command again naming only these targets:"
                     )))
@@ -3853,13 +3855,13 @@ mod tests {
     /// failed.
     #[test]
     fn the_other_targets_are_done_only_when_there_are_others() {
-        let text = |total, retry: Option<Command>| {
+        let text = |total, retry: Vec<Command>| {
             let failed = vec![("4".to_owned(), "gone".into()), ("5".to_owned(), "gone".into())];
             let phase = TargetsPhase::Act;
             let kind = ErrorKind::TargetsFailed { phase, failed, total, retry };
             render(&Error::new(kind), Color::Never)
         };
-        for retry in [None, Some(Command::new("ci rerun"))] {
+        for retry in [vec![], vec![Command::new("ci rerun")]] {
             let some = text(3, retry.clone());
             assert!(some.contains("the other targets are done"), "{some}");
             let all = text(2, retry);
@@ -4575,13 +4577,13 @@ mod tests {
                     ("7".into(), crate::error::StepFailure::from("the server answered 403: permission denied")),
                 ],
                 total: 3,
-                retry: None,
+                retry: vec![],
             },
             TargetsFailed {
                 phase: TargetsPhase::Check,
                 failed: vec![("4".into(), crate::error::StepFailure::from("issue #4 was not found in perf3ct/fjo"))],
                 total: 3,
-                retry: Some(Command::new("issue delete 1 4 7")),
+                retry: vec![Command::new("issue delete 1 4 7")],
             },
             PartlyDone {
                 what: "acme/x was created".into(),
@@ -4897,11 +4899,11 @@ mod tests {
             let own_command = matches!(
                 kind,
                 ErrorKind::DryRunWithheld { .. }
-                    | ErrorKind::TargetsFailed { retry: None, .. }
                     | ErrorKind::Cancelled { after_write: false }
                     | ErrorKind::Warning { fix: WarningFix::NotConfigurable { .. }, .. }
-            ) || (ctx.path.is_none()
-                && matches!(kind, ErrorKind::PaginationDidNotTerminate { .. }));
+            ) || matches!(&kind, ErrorKind::TargetsFailed { retry, .. } if retry.is_empty())
+                || (ctx.path.is_none()
+                    && matches!(kind, ErrorKind::PaginationDidNotTerminate { .. }));
             if !own_command {
                 assert!(
                     advice.todo.iter().any(Line::has_command),
@@ -5728,7 +5730,7 @@ mod tests {
                 phase: TargetsPhase::Act,
                 failed: vec![("-x".into(), why()), ("b c".into(), why())],
                 total: 3,
-                retry: None,
+                retry: vec![],
             },
             RequestCtx::default(),
         );
@@ -5761,7 +5763,7 @@ mod tests {
                     ),
                 ],
                 total: 3,
-                retry: None,
+                retry: vec![],
             },
             RequestCtx::default()
         ));
@@ -5777,7 +5779,7 @@ mod tests {
                         )
                     )],
                     total: 3,
-                    retry: Some(Command::new("issue delete 4")),
+                    retry: vec![Command::new("issue delete 4")],
                 },
                 RequestCtx { instance: Some("git.example.org".into()), ..RequestCtx::default() }
             )
@@ -5797,7 +5799,7 @@ mod tests {
                     crate::error::StepFailure::from("issue #2 was not found in perf3ct/fjo")
                 )],
                 total: 3,
-                retry: Some(Command::new("issue delete 1 2 3")),
+                retry: vec![Command::new("issue delete 1 2 3")],
             },
             RequestCtx { instance: Some("git.example.org".into()), ..RequestCtx::default() }
         ));
@@ -5811,7 +5813,7 @@ mod tests {
                         crate::error::StepFailure::from("issue #2 was not found in perf3ct/fjo")
                     )],
                     total: 3,
-                    retry: None,
+                    retry: vec![],
                 },
                 RequestCtx::default()
             )
@@ -6930,6 +6932,8 @@ mod tests {
                 (Command::new("api").operand("user"), true),
                 (on("notification read").operand("1"), false),
                 (on("auth login"), false),
+                (on("auth setup-git"), false),
+                (on("auth setup-git --local"), true),
                 (Command::new("alias list"), false),
                 (on("pr checkout").operand("5").for_another(), false),
             ]

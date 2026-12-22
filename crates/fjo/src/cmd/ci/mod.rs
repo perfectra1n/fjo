@@ -603,7 +603,7 @@ impl Reruns {
             phase: TargetsPhase::Act,
             failed: refused.into_iter().map(|(run, e)| (run, StepFailure::from(&e))).collect(),
             total: self.tried,
-            retry: Some(whole),
+            retry: vec![whole],
         }))
     }
 }

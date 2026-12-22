@@ -722,7 +722,7 @@ mod tests {
             phase,
             failed: failed.clone(),
             total: 3,
-            retry: None,
+            retry: vec![],
         });
         let listed = serde_json::json!([
             {

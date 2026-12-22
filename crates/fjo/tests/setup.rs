@@ -844,24 +844,67 @@ fn setup_git_gives_git_the_hosts_ca_and_never_turns_checks_off() {
     };
     set("ca_file", ca.to_str().unwrap());
     set("insecure", "true");
-    setup_git(dir.path(), &[])
-        .assert()
-        .success()
-        .stderr(contains("certificate checks are off").and(contains("ca_file alone")));
+    setup_git(dir.path(), &[]).assert().success().stderr(
+        contains("certificate checks are off")
+            .and(contains("ca_file alone"))
+            .and(contains("git remote set-url")),
+    );
     assert_eq!(get("sslCAInfo"), [ca.to_str().unwrap()]);
     assert_eq!(get("followRedirects"), ["false"]);
     assert!(get("sslVerify").is_empty());
 
     let unset = ["config", "unset", "ca_file", "--host", "localhost:1"];
     cmd(dir.path()).args(unset).assert().success();
-    setup_git(dir.path(), &[]).assert().success().stderr(contains("--unset-all"));
+    let unset_of = |name: &str| format!("--unset-all http.http://localhost:1/.{name}");
+    let both = contains(unset_of("sslCAInfo")).and(contains(unset_of("followRedirects")));
+    setup_git(dir.path(), &[]).assert().success().stderr(both);
     assert_eq!(get("sslCAInfo").len(), 1, "the file is there, so it may be the user's own");
+    assert_eq!(get("followRedirects"), ["false"], "and git would follow one with that CA");
     std::fs::remove_file(&ca).unwrap();
     let verify = "http.http://localhost:1/.sslVerify";
     assert!(git_config(dir.path(), &["--global", verify, "false"]).0);
     setup_git(dir.path(), &[]).assert().success();
     assert!(get("sslCAInfo").is_empty() && get("followRedirects").is_empty());
     assert_eq!(get("sslVerify"), ["false"], "the user's own");
+    setup_git(dir.path(), &[]).assert().success().stderr(contains("git still has").not());
+
+    // Left behind by whoever removed the rest with git, or the user's own: named, not removed.
+    let follow = "http.http://localhost:1/.followRedirects";
+    assert!(git_config(dir.path(), &["--global", follow, "false"]).0);
+    setup_git(dir.path(), &[]).assert().success().stderr(contains(unset_of("followRedirects")));
+    assert_eq!(get("followRedirects"), ["false"]);
+}
+
+/// Bug this prevents: a host that could not be set up answered with "the command again naming only
+/// these", which `--all` cannot do; or `useHttpPath` written twice by hand failing the host.
+#[test]
+fn setup_git_all_gives_the_command_for_each_host_that_failed() {
+    let dir = tmp();
+    let host = |name: &str| {
+        format!(
+            "[[hosts]]\nname = \"{name}\"\nurl = \"https://{name}\"\nactive_login = \"ada\"\n\
+             [[hosts.logins]]\nuser = \"ada\"\nkind = \"pat\"\n"
+        )
+    };
+    let hosts = [host("a.test"), host("b.test/forge")].concat();
+    std::fs::write(dir.path().join("hosts.toml"), hosts).unwrap();
+    let path = "credential.https://b.test/forge.useHttpPath";
+    for _ in 0..2 {
+        assert!(git_config(dir.path(), &["--global", "--add", path, "false"]).0);
+    }
+    setup_git(dir.path(), &["--all"]).assert().success();
+    assert_eq!(git_config(dir.path(), &["--global", "--get-all", path]).1, ["true"]);
+
+    // What git leaves when it is stopped while writing, and what another one writing looks like.
+    std::fs::write(dir.path().join("gitconfig.lock"), "").unwrap();
+    let out = setup_git(dir.path(), &["--all", "--keep-helpers"]).output().unwrap();
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    for again in
+        ["1. fjo auth setup-git --host a.test", "2. fjo auth setup-git --host b.test/forge"]
+    {
+        assert!(said.contains(&format!("{again} --keep-helpers")), "{said}");
+    }
 }
 
 // ----------------------------------------------------------------------------------- config

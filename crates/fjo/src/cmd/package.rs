@@ -864,7 +864,7 @@ async fn delete_all(
                     .map(|(step, e)| (step, StepFailure::from(&e)))
                     .collect(),
                 total: versions.len(),
-                retry: Some(retry),
+                retry: vec![retry],
             }),
         }
     }))
@@ -2540,7 +2540,7 @@ mod whole_package {
         };
         let names: Vec<&str> = failed.iter().map(|(step, _)| step.as_str()).collect();
         assert_eq!(names, ["delete tool 1.2", "delete tool 1.1", "delete tool 1.0"]);
-        assert_eq!((*total, retry.as_ref().map(ToString::to_string).as_deref()), (3, Some(AGAIN)));
+        assert_eq!((*total, retry.first().map(ToString::to_string).as_deref()), (3, Some(AGAIN)));
     }
 
     /// Bug this prevents: a listed version someone else deleted meanwhile failing the command

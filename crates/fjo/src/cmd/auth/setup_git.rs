@@ -12,7 +12,7 @@ use forgejo_core::context::GitCtx;
 use forgejo_core::context::git::{GitIo, GitTls, InstanceRoot};
 use forgejo_core::dry_run::{Withheld, WithheldCommand, shell_word};
 use forgejo_core::error::render::Command;
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::{Error, ErrorKind, Result, TargetsPhase};
 
 use super::common::{self, Setup};
 use crate::cmd::support;
@@ -49,7 +49,8 @@ after them: git asks them first, and also hands them what fjo answered, so one
 that saves credentials keeps a copy of your token.
 
 A ca_file or client certificate set for the host is written for Git as well, and
-Git then follows no redirect from the host. The insecure setting is not written:
+Git then follows no redirect from the host: give a remote with a renamed
+repository's old address the new one with git remote set-url. The insecure setting is not written:
 that would turn certificate checks off for every program that uses Git.
 
   fjo auth setup-git --host git.example.org
@@ -128,12 +129,32 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             }
             out.line(&format!("git will now authenticate to {} with your fjo token", host.key))
         })
-        .await?;
+        .await
+        .map_err(|e| again_per_host(e, args))?;
         if crate::session::dry_run().is_some() {
             return Ok(());
         }
         out.line(&format!("Helper: {}", writer.helper))
     })
+}
+
+/// `e`, with the commands that set up the hosts that failed, as `args` asked: this command names
+/// one host at a time, so running it again "for these alone" takes one each.
+fn again_per_host(e: Error, args: &Args) -> Error {
+    let words = if args.local { "auth setup-git --local" } else { "auth setup-git" };
+    let again = |host: &str| {
+        let again = Command::new(words).with_host(host);
+        if args.keep_helpers { again.flag("--keep-helpers") } else { again }
+    };
+    match *e.kind {
+        ErrorKind::TargetsFailed { phase: TargetsPhase::Act, failed, total, .. } => {
+            let retry = failed.iter().map(|(host, _)| again(host)).collect();
+            let phase = TargetsPhase::Act;
+            let kind = ErrorKind::TargetsFailed { phase, failed, total, retry };
+            Error { kind: Box::new(kind), ..e }
+        }
+        _ => e,
+    }
 }
 
 /// The host this run is about, unless git could not use its login.
@@ -191,6 +212,7 @@ impl Writer<'_> {
         let mut steps = self.helper_steps(entry)?;
         for url in needing_the_path(hosts, entry) {
             steps.push(vec![
+                "--replace-all".to_owned(),
                 format!("credential.{}.useHttpPath", url.trim_end_matches('/')),
                 "true".to_owned(),
             ]);
@@ -245,7 +267,9 @@ impl Writer<'_> {
     /// unchecked: every program that reads this configuration would stop checking it.
     ///
     /// Those an earlier run wrote for a setting the host no longer has are cleared once their
-    /// file is gone. While it is there they may be the user's own, and are left with a note.
+    /// file is gone. While it is there they may be the user's own, and are left with a note. The
+    /// `followRedirects=false` written beside them goes with the last of them; where none are
+    /// left to tell whose it is, it is named in a note too.
     fn tls_steps(
         &self,
         entry: &HostEntry,
@@ -265,12 +289,35 @@ impl Writer<'_> {
             notes.push(GitTls::ca_file_note(entry.name.as_str()));
         }
         let set = GitTls::for_settings(&entry.settings, Insecure::Verify).settings_for(&root);
-        let mut cleared = false;
+        if !set.is_empty() {
+            notes.push(format!(
+                "note: git will follow no redirect from {}, as its certificates are for it alone. \
+                 A remote with a renamed repository's old address fails until you give it the new \
+                 one with git remote set-url",
+                entry.name
+            ));
+        }
+        let still = |key: &str, found: &[String]| {
+            format!(
+                "note: git still has {key} = {}, which is not set for {} in fjo; if it is not \
+                 yours, remove it with git config {} --unset-all {}",
+                found.join(", "),
+                entry.name,
+                self.scope.flag(),
+                shell_word(key)
+            )
+        };
+        let (mut cleared, mut kept) = (false, false);
         for key in GitTls::keys_for(&root).filter(|key| !set.iter().any(|(k, _)| k == key)) {
             let found = self.values(&key)?;
-            // Written with them, and last among the keys: it goes when they do.
-            if cleared && found == ["false"] && key.ends_with(".followRedirects") {
-                steps.push(vec!["--unset-all".to_owned(), key]);
+            // Written with them, and last among the keys: it goes when they all do, and not
+            // before, as git would show a certificate that is still set to wherever it is sent.
+            if found == ["false"] && key.ends_with(".followRedirects") {
+                if cleared && !kept {
+                    steps.push(vec!["--unset-all".to_owned(), key]);
+                } else {
+                    notes.push(still(&key, &found));
+                }
                 continue;
             }
             // Only a file is ever cleared: `sslVerify`, say, is the user's own.
@@ -278,14 +325,8 @@ impl Writer<'_> {
                 continue;
             }
             if found.iter().any(|v| Path::new(v).exists()) {
-                notes.push(format!(
-                    "note: git still has {key} = {}, which is not set for {} in fjo; if it is not \
-                     yours, remove it with git config {} --unset-all {}",
-                    found.join(", "),
-                    entry.name,
-                    self.scope.flag(),
-                    shell_word(&key)
-                ));
+                notes.push(still(&key, &found));
+                kept = true;
             } else {
                 steps.push(vec!["--unset-all".to_owned(), key]);
                 cleared = true;

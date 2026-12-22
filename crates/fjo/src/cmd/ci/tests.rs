@@ -1453,7 +1453,7 @@ async fn several_refused_reruns_retry_the_rerun_for_the_same_target() {
     let err = reruns.into_result(&resolved(Some("main")), None, Some("ci.yml")).unwrap_err();
     assert_eq!(err.exit_code(), 1, "{err}");
     let ErrorKind::TargetsFailed { retry, .. } = err.kind() else { panic!("{err:?}") };
-    let retry = retry.as_ref().map(ToString::to_string).unwrap_or_default();
+    let retry = retry.first().map(ToString::to_string).unwrap_or_default();
     assert!(retry.starts_with("fjo ci rerun main "), "{retry}");
     for flag in ["--host git.example.org", "ci.yml"] {
         assert!(retry.contains(flag), "{retry}");

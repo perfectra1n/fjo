@@ -1590,10 +1590,10 @@ pub enum ErrorKind {
     /// [`TargetsPhase::Check`] nothing was changed and the whole command is run again, while a
     /// failure while acting ([`TargetsPhase::Act`]) leaves the other targets done and only the
     /// failed ones are run again. `failed` holds each target that failed, as the user named it,
-    /// with why ([`StepFailure`]); `total` is how many distinct targets there were. `retry` is the
-    /// command that runs it again (the whole command after a failed check; after a failed act,
+    /// with why ([`StepFailure`]); `total` is how many distinct targets there were. `retry` is what
+    /// runs it again, in order (the whole command after a failed check; after a failed act,
     /// the failed targets, or a command that redoes only what is still undone, as `fjo ci rerun`
-    /// for the same commit does), when the caller can build one; without it the advice says
+    /// for the same commit does), when the caller can build it; without any the advice says
     /// which in words. With a single target the command returns that target's own error instead, so
     /// its exit code (5 for a not-found, 2 for a refusal) is what a script already branches on;
     /// with several, the exit code is the one their failures share (every target missing is still
@@ -1602,7 +1602,7 @@ pub enum ErrorKind {
         phase: TargetsPhase,
         failed: Vec<(String, StepFailure)>,
         total: usize,
-        retry: Option<render::Command>,
+        retry: Vec<render::Command>,
     },
     /// The command's main write happened (`what`, e.g. `acme/x was created`), and some of the
     /// steps after it did not. `done` names the steps that ran, `failed` each one that failed
@@ -2352,7 +2352,7 @@ mod tests {
                     ("t".to_owned(), why)
                 })
                 .collect();
-            Error::new(ErrorKind::TargetsFailed { phase, failed, total: 3, retry: None })
+            Error::new(ErrorKind::TargetsFailed { phase, failed, total: 3, retry: vec![] })
                 .exit_code()
         };
         for phase in [TargetsPhase::Check, TargetsPhase::Act] {
