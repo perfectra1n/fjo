@@ -224,6 +224,18 @@ pub fn note(term: &Term, message: &str) {
     }
 }
 
+/// Whether `e` is a `500` whose answer has no reason in it. Forgejo gives one to an administrator
+/// only, and then there is nothing to guess.
+pub fn gave_no_reason(e: &forgejo_core::Error) -> bool {
+    let forgejo_core::ErrorKind::ServerError { status: 500, server_message: said } = e.kind()
+    else {
+        return false;
+    };
+    // An answer whose message is empty is quoted whole.
+    let answer = serde_json::from_str::<serde_json::Value>(said).ok();
+    said.trim().is_empty() || answer.is_some_and(|a| a["message"].as_str() == Some(""))
+}
+
 /// Something the caller needs even when nobody is watching. **stderr, always.**
 ///
 /// The difference from [`note`] is who the message is for. A note is advisory — a hint a human

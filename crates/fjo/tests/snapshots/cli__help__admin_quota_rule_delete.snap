@@ -2,13 +2,13 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Delete a rule, removing it from every group that used it
+Delete a rule, removing it from every group that used it (admin)
 
 Usage: fjo admin quota rule delete [OPTIONS] <NAME>
 
 Arguments:
   <NAME>
-          The rule or group name
+          Rule or group name
 
 Options:
       --yes

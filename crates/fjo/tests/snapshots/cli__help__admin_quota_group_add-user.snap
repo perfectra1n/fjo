@@ -2,16 +2,16 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Put an account into a group
+Put a user in a group (admin)
 
-Usage: fjo admin quota group add-user [OPTIONS] <GROUP> <USERNAME>
+Usage: fjo admin quota group add-user [OPTIONS] <GROUP> <USER>
 
 Arguments:
   <GROUP>
-          The group
+          Group name
 
-  <USERNAME>
-          The account; `@me` is you
+  <USER>
+          User login; `@me` is you
 
 Options:
   -h, --help

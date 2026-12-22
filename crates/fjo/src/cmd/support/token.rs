@@ -1,12 +1,22 @@
-//! Making an API token with an account's password: the one write here whose answer cannot be
-//! asked for again.
+//! Making an API token, with an account's password or as a site administrator: the one write here
+//! whose answer cannot be asked for again.
 
 use forgejo_core::error::classify::WITHHELD;
+use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::http::{Client, Redirects, Request, encode};
 use forgejo_model::{AccessToken, CreateAccessTokenOption};
 
-/// `POST /users/{login}/tokens` on a password-authenticated `client`.
+/// Whose right makes the token.
+#[derive(Debug, Clone, Copy)]
+pub enum By<'a> {
+    /// The account's own password, which `client` is authenticated with.
+    Password,
+    /// A site administrator's token. `delete` is the command that deletes the new token.
+    Administrator { delete: &'a Command },
+}
+
+/// `POST /users/{login}/tokens`, or an administrator's `POST /admin/users/{login}/tokens`.
 ///
 /// A redirect is no answer: followed, it becomes a `GET` that makes nothing. Neither is a success
 /// without the token's value, which would be saved or printed as an empty token. Forgejo shows
@@ -14,11 +24,16 @@ use forgejo_model::{AccessToken, CreateAccessTokenOption};
 /// delete it.
 pub async fn create(
     client: &Client,
+    by: By<'_>,
     login: &str,
     body: &CreateAccessTokenOption,
 ) -> Result<AccessToken> {
-    let mut req = Request::post(format!("/users/{}/tokens", encode::seg(login)?))
-        .scope("write:user")
+    let (under, scope) = match by {
+        By::Password => ("", "write:user"),
+        By::Administrator { .. } => ("/admin", "write:admin"),
+    };
+    let mut req = Request::post(format!("{under}/users/{}/tokens", encode::seg(login)?))
+        .scope(scope)
         .answers_secret()
         .json_body(body)?;
     req.redirects = Redirects::Never;
@@ -38,10 +53,17 @@ pub async fn create(
         if !e.may_have_arrived() {
             return e;
         }
-        e.with_arrival(format!(
-            "a token named {} may have been made all the same; if {login} has it at {}, delete it",
-            body.name,
-            client.settings_url()
-        ))
+        let name = &body.name;
+        e.with_arrival(match by {
+            By::Password => format!(
+                "a token named {name} may have been made all the same; if {login} has it at {}, \
+                 delete it",
+                client.settings_url()
+            ),
+            By::Administrator { delete } => format!(
+                "a token named {name} may have been made for {login} all the same; `{delete}` \
+                 deletes it"
+            ),
+        })
     })
 }

@@ -528,18 +528,21 @@ impl GitCtx for FakeGit {
         let literal = body.replace("\\.", ".").replace(".*", "\u{0}");
         let (head, tail) = literal.split_once('\u{0}').unwrap_or((literal.as_str(), ""));
 
-        Ok(self
-            .config
-            .borrow()
-            .iter()
-            .filter(|(k, _)| {
-                let head_ok =
-                    if anchored_start.is_some() { k.starts_with(head) } else { k.contains(head) };
-                let tail_ok = if anchored_end { k.ends_with(tail) } else { k.contains(tail) };
-                head_ok && tail_ok
-            })
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect())
+        let mut all: Vec<(String, String)> =
+            self.config.borrow().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        // A remote's addresses are configuration too.
+        for Remote { name, fetch, push } in self.remotes.borrow().iter() {
+            all.extend(fetch.iter().map(|url| (format!("remote.{name}.url"), url.clone())));
+            let own = push.iter().filter(|_| push.first() != fetch.as_ref() || push.len() > 1);
+            all.extend(own.map(|url| (format!("remote.{name}.pushurl"), url.clone())));
+        }
+        all.retain(|(k, _)| {
+            let head_ok =
+                if anchored_start.is_some() { k.starts_with(head) } else { k.contains(head) };
+            let tail_ok = if anchored_end { k.ends_with(tail) } else { k.contains(tail) };
+            head_ok && tail_ok
+        });
+        Ok(all)
     }
 
     fn config_set_local(&self, key: &str, value: &str) -> Result<()> {

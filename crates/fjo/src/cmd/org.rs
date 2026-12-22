@@ -26,9 +26,13 @@
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
 use forgejo_core::error::{ErrorKind, Result};
-use forgejo_model::{CreateOrgOption, EditOrgOption, Organization, User, VisibilityMode};
+use forgejo_model::{
+    CreateOrgOption, EditOrgOption, Organization, RenameOrgOption, User, VisibilityMode,
+};
 
 use crate::args::{Switch, UserArg, YesArg, known_enum};
+use crate::cmd::avatar;
+use crate::cmd::renamed;
 use crate::cmd::support;
 use crate::cmd::support::render::YesNo;
 use crate::cmd::support::usage;
@@ -52,8 +56,13 @@ pub enum Cmd {
     Create(CreateArgs),
     /// Change an organization's details
     Edit(EditArgs),
+    #[command(about = "Rename an organization; its repositories move with it")]
+    Rename(RenameArgs),
     /// Delete an organization and everything in it
     Delete(DeleteArgs),
+    /// Set or remove an organization's avatar
+    #[command(subcommand)]
+    Avatar(avatar::Cmd<OrgArg>),
     /// Members of an organization
     #[command(subcommand)]
     Member(MemberCmd),
@@ -85,6 +94,14 @@ pub struct ListArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct ViewArgs {
+    /// The organization's name
+    #[arg(value_name = "ORG", value_parser = crate::args::account_name)]
+    pub org: String,
+}
+
+/// The organization, for the commands shared with other kinds of owner.
+#[derive(Debug, Clone, ClapArgs)]
+pub struct OrgArg {
     /// The organization's name
     #[arg(value_name = "ORG", value_parser = crate::args::account_name)]
     pub org: String,
@@ -147,6 +164,26 @@ pub struct EditArgs {
     /// Only organization owners change teams' access to repositories
     #[arg(long, overrides_with = "repo_admins_change_team_access")]
     pub no_repo_admins_change_team_access: bool,
+}
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Rename an organization; its repositories move with it.
+
+On the web and in the API the old name leads to the new one, for whoever may see the organization,
+until somebody else takes it. Git may not follow it: never over SSH, and not over HTTPS where a
+visitor who is not signed in may not see the organization. So change every remote that has it.
+In a checkout, the remotes and the saved default repository that still name the organization as
+it was are listed, with the command that changes each.")]
+pub struct RenameArgs {
+    /// The organization's name
+    #[arg(value_name = "ORG", value_parser = crate::args::account_name)]
+    pub org: String,
+    /// The name it should have
+    #[arg(value_name = "NEW-NAME", value_parser = crate::args::account_name)]
+    pub new_name: String,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -215,7 +252,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::View(a) => view(emit, &api, a).await,
             Cmd::Create(a) => create(rt, emit, &api, a).await,
             Cmd::Edit(a) => edit(emit, &api, a).await,
+            Cmd::Rename(a) => rename(rt, emit, &api, a, support::Reach::of(globals)).await,
             Cmd::Delete(a) => delete(rt, &api, a).await,
+            Cmd::Avatar(cmd) => {
+                let image = cmd.image()?;
+                avatar::run(&api, emit, &avatar::Of::Org(&cmd.whose().org), cmd, image).await
+            }
             Cmd::Member(MemberCmd::List(a)) => member_list(emit, globals, &api, a).await,
             Cmd::Member(MemberCmd::Add(a)) => member_add(rt, &api, a).await,
             Cmd::Member(MemberCmd::Remove(a)) => member_remove(rt, &api, a).await,
@@ -234,7 +276,9 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
         Cmd::List(_) => FieldTable::Op("orgGetAll"),
         Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => FieldTable::Op("orgGet"),
         Cmd::Member(MemberCmd::List(_)) => FieldTable::Op("orgListMembers"),
-        Cmd::Delete(_)
+        Cmd::Rename(_)
+        | Cmd::Delete(_)
+        | Cmd::Avatar(_)
         | Cmd::Member(
             MemberCmd::Add(_)
             | MemberCmd::Remove(_)
@@ -350,6 +394,38 @@ fn merge_edit(args: &EditArgs, current: Organization) -> EditOrgOption {
             .unwrap_or(current.repo_admin_change_team_access),
         ),
     }
+}
+
+async fn rename(
+    rt: &Runtime,
+    emit: &Emit,
+    api: &Api,
+    args: &RenameArgs,
+    reach: support::Reach<'_>,
+) -> Result<()> {
+    // The organization as the server spells it: a former name leads to it, and Forgejo answers a
+    // rename to the name it has with a success that changes nothing.
+    let old = api.org().get(&args.org).await?.username;
+    let new = &args.new_name;
+    if old == *new {
+        return Err(usage(format!(
+            "{old} is already called that; give the name it should have instead"
+        )));
+    }
+    if !args.yes.given() {
+        let repos = renamed::repository_count(api, &old).await?;
+        support::confirm(
+            args.yes,
+            support::Action::Fragment(&format!(
+                "rename the organization {old} to {new}; {repos} move to {new}/…"
+            )),
+        )?;
+    }
+    let body = RenameOrgOption { new_name: new.clone() };
+    api.org().rename_org(&old, &body).await.map_err(|e| renamed::refused(e, new))?;
+    emit.done(&renamed::done(&old, new));
+    renamed::warn_of_old_name(rt, &old, new, reach);
+    Ok(())
 }
 
 async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {

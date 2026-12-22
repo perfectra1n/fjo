@@ -6,7 +6,8 @@
 //! - **`-` is stdin, and only a pipe.** Stdin is read through [`super::interact`], which refuses
 //!   a terminal: reading one to end of file looks exactly like a hang.
 //! - **The value is UTF-8 text.** Every API field these feed is a JSON string, so a binary file
-//!   cannot be sent; the error names the flag and says to base64-encode it.
+//!   cannot be sent; the error names the flag and says to base64-encode it. A command that
+//!   encodes the file itself (`avatar set`) reads it with [`read_bytes`].
 //! - **How much of the bytes is the value is the caller's [`Shape`]**, chosen once per flag and
 //!   documented on it: a key is byte-exact, a token written by `echo` loses its newline, a
 //!   password is one line.
@@ -18,6 +19,7 @@
 //! step. A value that is not secret calls [`read_value`] directly.
 
 use std::fmt;
+use std::io::Read;
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -101,14 +103,8 @@ fn read_with(
     shape: Shape,
     stdin: &mut dyn FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<String> {
-    let bytes = match file {
-        FileArg::Stdin => stdin(&format!("{flag} -: nothing is piped into stdin"))?,
-        FileArg::Path(path) => {
-            std::fs::read(path).map_err(|e| usage(format!("{flag} {}: {e}", path.display())))?
-        }
-    };
     shaped(
-        bytes,
+        bytes_of(flag, file, stdin)?,
         shape,
         || {
             format!(
@@ -118,6 +114,56 @@ fn read_with(
         },
         || format!("{flag} {file} is empty"),
     )
+}
+
+/// How much of a file [`read_bytes`] looks at before it reads on.
+const HEAD: u64 = 16;
+
+/// The bytes `flag` names in `file`, for a binary value the caller encodes itself (an image).
+///
+/// `check` is given the first [`HEAD`] bytes, or all of fewer, before anything after them is read,
+/// and no more than `most` are taken: `/dev/zero`, or a pipe that does not end, is refused rather
+/// than read into memory.
+pub fn read_bytes(
+    flag: &str,
+    file: &FileArg,
+    most: u64,
+    check: impl Fn(&[u8]) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let failed = |e: std::io::Error| usage(format!("{flag} {file}: {e}"));
+    let read = |mut input: &mut dyn Read| -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        (&mut input).take(HEAD).read_to_end(&mut bytes).map_err(failed)?;
+        if bytes.is_empty() {
+            return Err(usage(format!("{flag} {file} is empty")));
+        }
+        check(&bytes)?;
+        input.take((most + 1).saturating_sub(HEAD)).read_to_end(&mut bytes).map_err(failed)?;
+        if u64::try_from(bytes.len()).is_ok_and(|len| len <= most) {
+            return Ok(bytes);
+        }
+        let most = i64::try_from(most).map_or_else(|_| most.to_string(), crate::args::bytes::human);
+        Err(usage(format!("{flag} {file} is larger than {most}; nothing was sent")))
+    };
+    match file {
+        FileArg::Stdin => {
+            interact::piped(&format!("{flag} -: nothing is piped into stdin"), |input| read(input))
+        }
+        FileArg::Path(path) => read(&mut std::fs::File::open(path).map_err(failed)?),
+    }
+}
+
+fn bytes_of(
+    flag: &str,
+    file: &FileArg,
+    stdin: &mut dyn FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    match file {
+        FileArg::Stdin => stdin(&format!("{flag} -: nothing is piped into stdin")),
+        FileArg::Path(path) => {
+            std::fs::read(path).map_err(|e| usage(format!("{flag} {}: {e}", path.display())))
+        }
+    }
 }
 
 /// A value nothing on the command line gave: what is piped into stdin, shaped by `shape`. A

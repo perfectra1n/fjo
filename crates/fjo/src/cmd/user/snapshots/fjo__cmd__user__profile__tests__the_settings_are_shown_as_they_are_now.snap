@@ -1,0 +1,16 @@
+---
+source: crates/fjo/src/cmd/user/profile.rs
+expression: "edit(&[\"--location\", \"London\"], &fake).1"
+---
+name	Ada
+description	
+website	
+location	London
+pronouns	
+language	en-US
+theme	forgejo-auto
+diff view	unified
+hide email	false
+hide pronouns	false
+hide activity	false
+repo unit hints	true

@@ -1,8 +1,8 @@
 ---
 source: crates/fjo/src/cmd/quota/mod.rs
-expression: "render_groups(&testing::term(), &info.groups)"
+expression: "shown(&|e| write_groups(e, whole.of_whole(info.groups.clone()), \"\"))"
 ---
 Showing 1 groups
 
 NAME     RULES  LIMITS
-default  3      1.0 GiB on size:all; 0 B on size:git:lfs; unlimited on size:assets:artifacts
+default  3      small: 1.0 GiB on size:all; no-lfs: 0 B on size:git:lfs; exempt: unlimited on size:…
