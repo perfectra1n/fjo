@@ -11,9 +11,9 @@
 //!
 //! # Refused before any request
 //!
-//! A mirror copies git data only, and a plain `git` source has no issues or releases, so asking
-//! for metadata with either is a usage error: Forgejo switches them off without a word. An
-//! address with credentials in it is refused by [`CloneUrl`] itself.
+//! A mirror copies git data only, a plain `git` source has no issues or releases, and not every
+//! forge's importer brings everything ([`Items::copied_from`]), so asking for what would not come
+//! is a usage error: Forgejo leaves it out without a word. An address with credentials in it is refused by [`CloneUrl`] itself.
 //!
 //! # The answer comes when the import has ended
 //!
@@ -38,7 +38,8 @@ Import a repository into Forgejo. The server clones the address itself, so it
 must be reachable from the server, not only from here.
 
 With --service naming the source forge, its issues, labels, milestones, pull
-requests, releases and wiki can come along. Credentials for the source are read
+requests, releases and wiki can come along; asking for one that Forgejo cannot
+import from that forge is refused. Credentials for the source are read
 from a file, stdin, or a hidden prompt, never from the command line.
 
 The command waits until the import has ended, which can take a while. An
@@ -133,7 +134,44 @@ pub struct Items {
 impl Items {
     /// Forge metadata, everything but the wiki: what a plain git source or a mirror cannot carry.
     fn metadata(self) -> bool {
-        self.issues || self.labels || self.milestones || self.pull_requests || self.releases
+        self.flags().iter().any(|(_, given)| *given)
+    }
+
+    /// The same, each by its flag.
+    fn flags(self) -> [(&'static str, bool); 5] {
+        [
+            ("--issues", self.issues),
+            ("--labels", self.labels),
+            ("--milestones", self.milestones),
+            ("--pull-requests", self.pull_requests),
+            ("--releases", self.releases),
+        ]
+    }
+
+    /// What Forgejo's importer for `service` copies, from its downloader in Forgejo's
+    /// `services/migrations`. One that has no way to list an item answers "not supported", which
+    /// Forgejo logs and passes over: the import succeeds without it. The wiki is git data beside
+    /// the repository's own, and no importer's business.
+    fn copied_from(service: &MigrateRepoOptionsService) -> Self {
+        use MigrateRepoOptionsService as S;
+        let all = Self {
+            wiki: true,
+            issues: true,
+            labels: true,
+            milestones: true,
+            pull_requests: true,
+            releases: true,
+        };
+        match service {
+            S::Github | S::Gitea | S::Forgejo | S::Gitlab | S::Gitbucket => all,
+            S::Onedev | S::Pagure => Self { releases: false, ..all },
+            S::Gogs => Self { pull_requests: false, releases: false, ..all },
+            S::Bitbucketdc => Self { wiki: true, pull_requests: true, ..Self::default() },
+            S::Git | S::Codebase => Self { wiki: true, ..Self::default() },
+            // Not judged: the flag's parser takes known services only, and a test asks for each
+            // of those to be named above.
+            _ => all,
+        }
     }
 }
 
@@ -237,6 +275,25 @@ pub(crate) fn check(args: &Args) -> Result<()> {
         return Err(usage(
             "plain git has no issues or releases to copy; pass --service github|forgejo|gitlab|…",
         ));
+    }
+    let copied = Items::copied_from(&args.service).flags();
+    let dropped: Vec<&str> = args
+        .items
+        .flags()
+        .into_iter()
+        .zip(copied)
+        .filter_map(|((flag, asked), (_, copied))| (asked && !copied).then_some(flag))
+        .collect();
+    if !dropped.is_empty() {
+        let copies: Vec<&str> =
+            copied.into_iter().filter_map(|(flag, copied)| copied.then_some(flag)).collect();
+        return Err(usage(format!(
+            "Forgejo's importer for {} has no {}, and would succeed without a word of it; it \
+             takes {}",
+            args.service.as_str(),
+            dropped.join(" or "),
+            copies.join(", "),
+        )));
     }
     if args.name.is_none() {
         name_in(&args.url)?;
@@ -717,6 +774,47 @@ mod tests {
         // switch only to turn releases off.
         let (body, _) = sent(&["https://example.com/a/b.git", "--wiki", "--private"]);
         assert!(body.get("wiki").is_none(), "{body}");
+    }
+
+    /// Bug this prevents: an item the forge's importer cannot bring accepted, and the import
+    /// reported as done without it. What each brings is written out here from its downloader.
+    #[test]
+    fn an_item_the_services_importer_cannot_bring_is_refused() {
+        const ALL: [&str; 5] =
+            ["--issues", "--labels", "--milestones", "--pull-requests", "--releases"];
+        let table = [
+            ("github", &ALL[..]),
+            ("gitea", &ALL),
+            ("forgejo", &ALL),
+            ("gitlab", &ALL),
+            ("gitbucket", &ALL),
+            ("onedev", &ALL[..4]),
+            ("pagure", &ALL[..4]),
+            ("gogs", &ALL[..3]),
+            ("bitbucketdc", &ALL[3..4]),
+        ];
+        // `git` and `codebase` are refused on their own grounds.
+        assert_eq!(table.len() + 2, MigrateRepoOptionsService::KNOWN.len(), "a new service");
+        for (service, brings) in table {
+            for item in ALL {
+                let argv = ["https://h/a/b", "--private", "--service", service, item];
+                if brings.contains(&item) {
+                    let field = item.trim_start_matches("--").replace('-', "_");
+                    assert_eq!(sent(&argv).0[field], true, "{argv:?}");
+                } else {
+                    let (e, calls) = refused(&argv);
+                    assert_eq!((e.exit_code(), calls), (2, 0), "{argv:?}: {e}");
+                    let said = e.to_string();
+                    assert!(said.contains(&format!("{service} has no {item},")), "{said}");
+                    assert!(said.ends_with(&brings.join(", ")), "{said}");
+                }
+            }
+        }
+        // All that is missing at once, and the wiki, which is not the importer's to bring.
+        let gogs = ["https://h/a/b", "--private", "--service", "gogs"];
+        let (e, _) = refused(&[&gogs[..], &["--releases", "--pull-requests"]].concat());
+        assert!(e.to_string().contains("--pull-requests or --releases"), "{e}");
+        assert_eq!(sent(&[&gogs[..], &["--wiki"]].concat()).0["wiki"], true);
     }
 
     /// Forgejo's list of services has one it cannot import from, and takes it for plain git.

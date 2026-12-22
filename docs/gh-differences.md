@@ -209,6 +209,6 @@ In `gh`, `--paginate` belongs to `gh api`, and a list is read in full by giving 
 
 An address with credentials in it (`https://user:pass@host/…`) is refused, because Forgejo refuses a user in the address and stores and shows the rest of it. So is any address with an unencoded `@` anywhere in it, for `repo migrate`, `repo create --mirror-from` and `--lfs-endpoint` alike: programs disagree about which `@` ends a username. A literal `@` in a path is written `%40`, which Forgejo decodes. `mirror add` warns instead, except about an ssh address whose `@` ends a bare login (`git@host:o/r`).
 
-What to copy besides the git data is asked for (`--issues`, `--wiki`, `--releases`, …). Forgejo switches the wiki off in a repository imported with its releases only, and the releases off in one imported with its wiki only; `fjo` says so, with the command that switches them on.
+What to copy besides the git data is asked for (`--issues`, `--wiki`, `--releases`, …). Forgejo cannot import everything from every forge, and says nothing of what it leaves out, so `fjo` refuses to ask for it: from OneDev and Pagure there are no releases, from Gogs no pull requests or releases, and from Bitbucket Data Center only pull requests. Forgejo switches the wiki off in a repository imported with its releases only, and the releases off in one imported with its wiki only; `fjo` says so, with the command that switches them on.
 
 Visibility follows `fjo repo create`: `--public` or `--private`, or the prompt, never a default.
