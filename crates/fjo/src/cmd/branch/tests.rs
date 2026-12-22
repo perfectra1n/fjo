@@ -820,6 +820,7 @@ fn a_rule_the_server_does_not_apply_is_partly_done() {
         assert!(text.contains("the rule feature was created") && text.contains(why), "{text}");
         let undo = "fjo branch unprotect feature --host forge.test -R o/r";
         assert!(text.contains(undo), "{text}");
+        assert!(text.contains("see how it is now: fjo branch view feature --host"), "{text}");
         assert_eq!(writes(&fake).len(), 1);
     }
 }

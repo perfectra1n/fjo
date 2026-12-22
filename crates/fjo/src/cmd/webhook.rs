@@ -447,6 +447,17 @@ async fn list(api: &Api, target: &OwnerScope, globals: &GlobalOpts, emit: &mut E
     })
 }
 
+/// `fjo webhook view ID` on the collection `target`.
+fn view_command(target: &OwnerScope, id: impl std::fmt::Display) -> Command {
+    let view = support::command("webhook view").operand(&id.to_string());
+    match target {
+        OwnerScope::Repo(slug) => view.with_repo(slug),
+        OwnerScope::Org(org) => view.flag_value("--org", org),
+        OwnerScope::Me => view.flag("--user"),
+        OwnerScope::Global => view.flag("--global"),
+    }
+}
+
 async fn get(api: &Api, target: &OwnerScope, id: HookId) -> Result<Hook> {
     match target {
         OwnerScope::Repo(RepoSlug { owner, name }) => {
@@ -504,7 +515,8 @@ async fn create(
     let created = format!("created webhook {} on {target}", hook.id);
     emit.done(&created);
     let wanted: BTreeSet<String> = events.iter().flat_map(|e| reads_back(e)).collect();
-    let ended = check_applied(created, &wanted, &hook, false);
+    let look = view_command(target, hook.id);
+    let ended = check_applied(created, &wanted, &hook, false, &look);
     let shown = |t: &mut Table| detail(t, &hook, Url::Redacted, instance_of(api));
     support::print_and_end(ended, || emit.one(&hook, shown))
 }
@@ -602,6 +614,7 @@ async fn edit(
         }
         wanted.retain(|e| !lost.contains(e));
     }
+    let look = view_command(target, hook.id);
     let ended = if header.is_some_and(|h| h.is_empty()) && !hook.authorization_header.is_empty() {
         let mut steps = Steps::default();
         steps.done(updated);
@@ -609,11 +622,12 @@ async fn edit(
             "clear the Authorization header",
             support::not_made(
                 "Forgejo kept the stored header; delete and recreate the webhook without one",
-            ),
+            )
+            .look_with(look),
             [],
         ))
     } else {
-        check_applied(updated, &wanted, &hook, true)
+        check_applied(updated, &wanted, &hook, true, &look)
     };
     let shown = |t: &mut Table| detail(t, &hook, Url::Redacted, instance_of(api));
     support::print_and_end(ended, || emit.one(&hook, shown))
@@ -694,13 +708,22 @@ fn names_to_send(wanted: &BTreeSet<String>) -> Vec<String> {
 
 /// An error when `hook`, as the write `done` left it, does not have exactly the events `wanted`:
 /// Forgejo answers success for a name it does not know, and for one it cannot change.
-fn check_applied(done: String, wanted: &BTreeSet<String>, hook: &Hook, edited: bool) -> Result<()> {
+fn check_applied(
+    done: String,
+    wanted: &BTreeSet<String>,
+    hook: &Hook,
+    edited: bool,
+    look: &Command,
+) -> Result<()> {
     let has: BTreeSet<String> = lowercase(&hook.events).into_iter().collect();
     let missing = wanted.difference(&has).map(|e| (format!("switch on {e}"), e));
     let extra = has.difference(wanted).map(|e| (format!("switch off {e}"), e));
     let failed: Vec<_> = missing
         .chain(extra)
-        .map(|(step, event)| (step, support::not_made(why_not_applied(event, edited))))
+        .map(|(step, event)| {
+            let e = support::not_made(why_not_applied(event, edited)).look_with(look.clone());
+            (step, e)
+        })
         .collect();
     if failed.is_empty() {
         return Ok(());

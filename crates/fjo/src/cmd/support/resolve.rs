@@ -14,6 +14,7 @@ use forgejo_client::Api;
 use forgejo_core::context::git::Rev;
 use forgejo_core::context::{GitCtx, RepoContext};
 use forgejo_core::dry_run::shell_word;
+use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, ErrorKind, Resource, Result};
 use forgejo_core::http::redact;
 use forgejo_core::types::ids::{LabelId, MilestoneId};
@@ -1011,14 +1012,14 @@ pub fn here(git: &dyn GitCtx, instead: &str) -> Result<Here> {
 }
 
 /// Refuse to call the `kind` `name`, just created at `asked`, done when the server's answer has it
-/// at another commit, `got`.
-pub fn made_at(kind: &str, name: &str, asked: &CommitSha, got: &str) -> Result<()> {
+/// at another commit, `got`. `look` shows it.
+pub fn made_at(kind: &str, name: &str, asked: &CommitSha, got: &str, look: Command) -> Result<()> {
     if got.is_empty() || got == asked.as_str() {
         return Ok(());
     }
     let mut steps = Steps::default();
     steps.done(format!("the {kind} {name} was created"));
-    let e = not_made(format!("Forgejo answered that it is at {got}"));
+    let e = not_made(format!("Forgejo answered that it is at {got}")).look_with(look);
     Err(steps.failed(format!("have it at {asked}"), e, None))
 }
 

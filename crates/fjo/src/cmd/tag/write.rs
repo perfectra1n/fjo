@@ -106,7 +106,8 @@ pub async fn create(
         other => other.map_err(|e| protected_hint(ctx, e))?,
     };
     if let (Some(asked), Some(got)) = (&target, &tag.commit) {
-        resolve::made_at("tag", &tag.name, asked, &got.sha)?;
+        let look = ctx.command_with("tag view", &[tag.name.as_str()]);
+        resolve::made_at("tag", &tag.name, asked, &got.sha, look)?;
     }
     let kind = if a.message.is_some() { "annotated tag" } else { "tag" };
     let at = tag.commit.as_ref().map(|c| format!(" at {}", abbreviate(&c.sha, CommitSha::SHORT)));

@@ -272,7 +272,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | QuotaExceeded { .. }
         | Archived { .. }
         | StateConflict { .. }
-        | NotMade(_)
+        | NotMade { .. }
         | RateLimited { .. }
         | Forbidden { .. }
         | ServerError { .. }

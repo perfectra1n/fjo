@@ -42,6 +42,8 @@ pub mod help;
 pub mod issue;
 pub mod label;
 #[cfg(test)]
+mod left_undone_tests;
+#[cfg(test)]
 mod long_help_tests;
 pub mod man;
 pub mod milestone;

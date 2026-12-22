@@ -134,6 +134,15 @@ impl Error {
         self
     }
 
+    /// For a change that was not made ([`not_made`]): the command that shows what it was to change,
+    /// which is where to look before trying again.
+    pub fn look_with(mut self, command: render::Command) -> Self {
+        if let ErrorKind::NotMade { look, .. } = &mut *self.kind {
+            *look = Some(command);
+        }
+        self
+    }
+
     /// [`Error::with_hint`] for a write that may have been carried out though it failed
     /// ([`Error::may_have_arrived`]): `hint` says so, and what to look for and where, and stands in
     /// for the general advice to check.
@@ -315,7 +324,7 @@ impl std::error::Error for Error {
             | QuotaExceeded { .. }
             | Archived { .. }
             | StateConflict { .. }
-            | NotMade(_)
+            | NotMade { .. }
             | ChecksPending { .. }
             | ChecksFailed { .. }
             | RunFailed { .. }
@@ -1557,7 +1566,11 @@ pub enum ErrorKind {
     ///
     /// Not [`ErrorKind::Usage`]: the command line was right, and a script that reads exit 2 as
     /// "fix the invocation" would be misled. Built by [`not_made`].
-    NotMade(String),
+    NotMade {
+        message: String,
+        /// What shows how it is now: see [`Error::look_with`].
+        look: Option<render::Command>,
+    },
     /// A pull request's or a commit's status checks have not finished.
     ///
     /// Deliberately not a flavour of "checks failed": nothing has failed, and the remedy is to
@@ -2013,7 +2026,7 @@ impl ErrorKind {
             | QuotaExceeded { .. }
             | Archived { .. }
             | StateConflict { .. }
-            | NotMade(_)
+            | NotMade { .. }
             | Forbidden { .. }
             | UnexpectedStatus { .. }
             | ChecksFailed { .. }
@@ -2199,7 +2212,7 @@ impl ErrorKind {
             | QuotaExceeded { .. }
             | Archived { .. }
             | StateConflict { .. }
-            | NotMade(_)
+            | NotMade { .. }
             | PaginationDidNotTerminate { .. }
             | Decode { .. }
             | Io(_)
@@ -2265,7 +2278,7 @@ pub fn usage(msg: impl Into<String>) -> Error {
 /// The error of a write that Forgejo answered with success and left a change out of
 /// ([`ErrorKind::NotMade`]): exit 1. Credentials in the message are masked as in [`usage`].
 pub fn not_made(msg: impl Into<String>) -> Error {
-    Error::new(ErrorKind::NotMade(without_credentials(msg.into())))
+    Error::new(ErrorKind::NotMade { message: without_credentials(msg.into()), look: None })
 }
 
 fn without_credentials(msg: String) -> String {

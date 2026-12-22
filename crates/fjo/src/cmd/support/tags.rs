@@ -148,6 +148,7 @@ pub async fn delete(api: &Api, rt: &Runtime, slug: &RepoSlug, tag: &str) -> Resu
         Ok(_) => Err(super::not_made(format!(
             "Forgejo answered that it deleted the tag {tag}, which is still there"
         ))
+        .look_with(super::command("tag view").with_repo(slug).operand(tag))
         .with_hint(format!("{} deletes it", by_git(rt, slug, tag)))),
         Err(e) if e.answered_not_found() => Ok(()),
         Err(e) => {

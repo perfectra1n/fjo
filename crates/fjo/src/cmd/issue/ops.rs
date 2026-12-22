@@ -808,16 +808,18 @@ impl Edit<'_> {
         }
         if let Some(e) = moved {
             let again = |cmd| self.part_flags(cmd, &[Part::Milestone]);
-            rest.failed("change the milestone".to_owned(), e, again)?;
+            let look = cx.command("issue view").operand(&number.to_string());
+            rest.failed("change the milestone".to_owned(), e.look_with(look), again)?;
         }
         let Some(left) = left else { return Ok(()) };
         let step = format!("change the {left}");
+        let look = cx.command("issue view").operand(&number.to_string());
         if now.is_locked {
             let unlock = cx.command("issue unlock").operand(&number.to_string());
-            let e = meta::not_made_while_locked(&left, number, &unlock);
+            let e = meta::not_made_while_locked(&left, number, &unlock).look_with(look);
             rest.failed(step, e, |cmd| self.part_flags(cmd, &left.0))
         } else {
-            rest.failed_apart(&step, meta::not_made(&left, cx.repo()?), None)
+            rest.failed_apart(&step, meta::not_made(&left, cx.repo()?).look_with(look), None)
         }
     }
 }

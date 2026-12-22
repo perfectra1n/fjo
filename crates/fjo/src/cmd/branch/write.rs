@@ -127,7 +127,8 @@ pub async fn create(
         Err(e) => return Err(e),
     };
     if let (Some(asked), Some(got)) = (&source, &branch.commit) {
-        resolve::made_at("branch", &branch.name, asked, &got.id)?;
+        let look = ctx.command_with("branch view", &[branch.name.as_str()]);
+        resolve::made_at("branch", &branch.name, asked, &got.id, look)?;
     }
     let from = a.source.as_ref().map_or("the default branch", RevArg::as_str);
     let at = branch.commit.as_ref().map(|c| format!(" ({})", abbreviate(&c.id, CommitSha::SHORT)));
