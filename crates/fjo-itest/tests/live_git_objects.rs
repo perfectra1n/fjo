@@ -483,6 +483,23 @@ fn a_rule_is_not_made_where_it_would_weaken_another_or_never_apply() {
     );
     assert_eq!(applied("main"), "main");
 
+    // An older glob, or a name, comes before a new glob: what says so is what Forgejo does.
+    g(&["branch", "protect", "--pattern", "rel/*"])
+        .assert_ok("a rule that never applies")
+        .assert_says("come before rel/*")
+        .assert_says("**");
+    assert_eq!(applied("rel/1"), "**");
+    g(&["branch", "unprotect", "**", "main", "rel/*", "--yes"]).assert_ok("remove all");
+
+    // Names ignoring case.
+    g(&["branch", "protect", "dev"]).assert_ok("before there is one: it is Dev's");
+    assert_eq!(applied("Dev"), "dev");
+    g(&["branch", "protect", "Dev", "--required-approvals", "2"]).assert_ok("the rule there is");
+    let list =
+        g(&["branch", "protection", "list", "--jq", ".[] | [.rule_name, .required_approvals]"]);
+    assert_eq!(list.assert_ok("one rule").json(), serde_json::json!(["dev", 2]));
+    g(&["branch", "unprotect", "DEV", "--yes"]).assert_ok("found in any case");
+
     // Which rule `fjo` works out for a branch that is not there is the one Forgejo names for one
     // that is.
     let bare = TestRepo::create_initialized(inst, "branch-rules-bare");

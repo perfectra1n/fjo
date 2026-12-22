@@ -597,6 +597,61 @@ fn a_rule_an_older_glob_comes_before_is_refused_even_on_request() {
     }
 }
 
+/// Bug this prevents: "Protected feature" for a rule Forgejo does not apply to `feature`, because
+/// another was made meanwhile or reads differently than `fjo` thought.
+#[test]
+fn a_rule_the_server_does_not_apply_is_partly_done() {
+    for (rule, why) in [("feat*", "applies the rule feat* to feature"), ("", "is not protected")] {
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        let path = "/api/v1/repos/o/r/branches/feature";
+        let fake = t::on_fn(t::transport(), "GET", path, move |_| {
+            let again = asked.swap(true, std::sync::atomic::Ordering::Relaxed);
+            Canned::json(200, ruled_by("feature", if again { rule } else { "" }))
+        });
+        let fake = Arc::new(server_from(fake));
+        let argv = ["branch", "protect", "feature"];
+        let err = t::run_captured(&argv, fake.clone(), t::checkout).0.expect_err("not applied");
+        assert_eq!(err.exit_code(), 1);
+        let text = rendered(&err);
+        assert!(text.contains("the rule feature was created") && text.contains(why), "{text}");
+        assert_eq!(writes(&fake).len(), 1);
+    }
+}
+
+/// Bug this prevents: a second rule `main` beside `Main`, which Forgejo applies to `main` already,
+/// and `unprotect main` finding none.
+#[test]
+fn a_plain_rule_is_found_whatever_its_case() {
+    let upper = MAIN_RULE.replace(r#""main""#, r#""Main""#);
+    let fake = t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/branches/main",
+        Canned::json(200, ruled_by("main", "Main")),
+    );
+    let missing = Canned::json(404, r#"{"message":"branch does not exist"}"#);
+    let fake = t::on(fake, "GET", "/api/v1/repos/o/r/branches/MAIN", missing);
+    let path = "/api/v1/repos/o/r/branch_protections/Main";
+    let fake = t::on(fake, "PATCH", path, Canned::json(200, upper.clone()));
+    let fake = t::on(fake, "DELETE", path, t::empty());
+    let rules = Canned::json(200, format!("[{RELEASE_RULE},{upper}]"));
+    let fake = t::on(fake, "GET", "/api/v1/repos/o/r/branch_protections", rules);
+    let fake = Arc::new(server_from(fake));
+    for argv in [
+        &["branch", "protect", "main", "--required-approvals", "2"][..],
+        &["branch", "protect", "--pattern", "MAIN", "--required-approvals", "2"],
+        &["branch", "protection", "view", "main"],
+        &["branch", "unprotect", "main", "--yes"],
+    ] {
+        let (result, _) = t::run_captured(argv, fake.clone(), t::checkout);
+        result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+    }
+    assert_eq!(
+        writes(&fake),
+        [format!("PATCH {path}"), format!("PATCH {path}"), format!("DELETE {path}")]
+    );
+}
+
 /// Two names for one target act once.
 #[test]
 fn duplicate_targets_act_once() {

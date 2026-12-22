@@ -20,7 +20,9 @@
 //! Forgejo applies one rule to a branch and never adds two up: a plain name before every glob, then
 //! the older glob ([`protection::applied`]). So a new rule for `main` where `**` protects it already
 //! would *replace* what `**` asks for, and is made only for `--separate-rule`, starting from the
-//! settings of `**`.
+//! settings of `**`; and a new glob, or an escaped name, does nothing where an older one matches. The
+//! first is refused here, the second refused or warned about, and after a write the branch is read
+//! again to see which rule it got.
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
@@ -35,6 +37,7 @@ use crate::cmd::protection::{
     self, AllowListEdit, Rule, RuleLookup, RulePattern, glob, readable_glob,
 };
 use crate::cmd::support::set_edit::{Compare, SetEdit};
+use crate::cmd::support::steps::Steps;
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, resolve, usage};
 use crate::global::GlobalOpts;
@@ -326,6 +329,8 @@ enum Action {
 #[derive(Debug)]
 struct Target {
     pattern: RulePattern,
+    /// The branch the rule is for, when there is one: read again once the rule is written.
+    branch: Option<String>,
     action: Action,
 }
 
@@ -376,9 +381,17 @@ impl Work<'_> {
         }
         let slug = &self.ctx.slug;
         let target = match protection::find(&self.rules, RuleLookup::Pattern(pattern), slug)? {
-            Some(current) => self.edit(current)?,
-            None => self.create(pattern.clone())?,
+            Some(current) => self.edit(current, None)?,
+            None => self.create(pattern.clone(), None)?,
         };
+        let first = protection::before(&self.rules, pattern.as_str());
+        if !first.is_empty() && !matches!(target.action, Action::Unchanged(_)) {
+            support::warn(&format!(
+                "warning: Forgejo applies one rule to a branch, and these come before {pattern}, so \
+                 it changes nothing for the branches they match as well: {}",
+                first.join(", ")
+            ));
+        }
         Ok(target)
     }
 
@@ -398,6 +411,7 @@ impl Work<'_> {
             }
             Err(e) => return Err(e),
         };
+        let branch = found.is_some().then(|| name.to_string());
         // The server names the rule it applies; for a branch it has not, that is worked out.
         let said = found.map(|b| b.effective_branch_protection_name).filter(|r| !r.is_empty());
         let applied = match said {
@@ -406,16 +420,18 @@ impl Work<'_> {
         };
         let its_own = protection::find(&self.rules, RuleLookup::Pattern(&own), slug)?;
         match (applied, its_own) {
-            (Some(applied), Some(own)) if applied.rule_name == own.rule_name => self.edit(own),
-            (None, Some(own)) => self.edit(own),
-            (None, None) => self.create(own),
+            (Some(applied), Some(own)) if applied.rule_name == own.rule_name => {
+                self.edit(own, branch)
+            }
+            (None, Some(own)) => self.edit(own, branch),
+            (None, None) => self.create(own, branch),
             // The name of a branch with a glob character in it makes a rule that is a glob too.
             (Some(applied), _) if glob::is_glob(own.as_str()) => Err(self.covered(
                 name,
                 applied,
                 format!("a rule of its own is a glob too, so the older {} wins", applied.rule_name),
             )),
-            (Some(applied), None) if self.separate => self.separate(own, applied),
+            (Some(applied), None) if self.separate => self.separate(own, branch, applied),
             (Some(applied), _) => Err(self.covered(
                 name,
                 applied,
@@ -437,7 +453,7 @@ impl Work<'_> {
         )
     }
 
-    fn create(&self, pattern: RulePattern) -> Result<Target> {
+    fn create(&self, pattern: RulePattern, branch: Option<String>) -> Result<Target> {
         if self.change.removes() {
             return Err(usage(format!(
                 "{pattern} has no protection rule yet, so there is nothing to remove; drop \
@@ -445,10 +461,10 @@ impl Work<'_> {
             )));
         }
         let body = Box::new(self.change.create_body(&self.pushers, &pattern));
-        Ok(Target { pattern, action: Action::Create(body) })
+        Ok(Target { pattern, branch, action: Action::Create(body) })
     }
 
-    fn edit(&self, current: &BranchProtection) -> Result<Target> {
+    fn edit(&self, current: &BranchProtection, branch: Option<String>) -> Result<Target> {
         // As stored, which for a name may be in another case than the branch.
         let pattern = RulePattern::as_stored(&current.rule_name)?;
         let action = if self.change.is_empty() {
@@ -457,28 +473,38 @@ impl Work<'_> {
             let body = self.change.edit_body(&self.pushers, current, &pattern)?;
             Action::Edit(current.key(), Box::new(body))
         };
-        Ok(Target { pattern, action })
+        Ok(Target { pattern, branch, action })
     }
 
     /// A rule for `own` with the settings of `from` and the change on top.
-    fn separate(&self, own: RulePattern, from: &BranchProtection) -> Result<Target> {
+    fn separate(
+        &self,
+        own: RulePattern,
+        branch: Option<String>,
+        from: &BranchProtection,
+    ) -> Result<Target> {
         let edit = self.change.edit_body(&self.pushers, from, &own)?;
         let body = Box::new(copied(from, edit, &own));
-        Ok(Target { pattern: own, action: Action::Separate(body, from.key()) })
+        Ok(Target { pattern: own, branch, action: Action::Separate(body, from.key()) })
     }
 
     /// Carry out what was decided for one target.
     async fn apply(&self, t: Target, emit: &mut Emit) -> Result<()> {
         let slug = &self.ctx.slug;
         let ops = self.api.repo();
+        let mut steps = Steps::default();
         let rule = match t.action {
             Action::Create(body) => {
                 let rule = ops.create_branch_protection(&slug.owner, &slug.name, &body).await?;
+                steps.done(format!("the rule {} was created", rule.rule_name));
+                self.applies(&t.branch, &rule, &steps).await?;
                 emit.done(&format!("Protected {} of {slug} ({})", t.pattern, summary(&rule)));
                 rule
             }
             Action::Separate(body, from) => {
                 let rule = ops.create_branch_protection(&slug.owner, &slug.name, &body).await?;
+                steps.done(format!("the rule {} was created", rule.rule_name));
+                self.applies(&t.branch, &rule, &steps).await?;
                 emit.done(&format!(
                     "Protected {} of {slug} with a rule of its own, from the settings of {from} \
                      ({})",
@@ -498,6 +524,8 @@ impl Work<'_> {
             Action::Edit(name, body) => {
                 let rule =
                     ops.edit_branch_protection(&slug.owner, &slug.name, &name, &body).await?;
+                steps.done(format!("the rule {} was changed", rule.rule_name));
+                self.applies(&t.branch, &rule, &steps).await?;
                 emit.done(&format!(
                     "Updated the protection of {} of {slug} ({})",
                     t.pattern,
@@ -513,6 +541,35 @@ impl Work<'_> {
             WHO_MAY_BE_LISTED,
         );
         emit.detail(support::to_value(&rule)?, rule_rows(&rule))
+    }
+
+    /// Check that `rule`, just written, is the one Forgejo applies to `branch`: a rule made
+    /// meanwhile, or one this matched otherwise than Forgejo does, may come before it.
+    async fn applies(
+        &self,
+        branch: &Option<String>,
+        rule: &BranchProtection,
+        steps: &Steps,
+    ) -> Result<()> {
+        let Some(branch) = branch else { return Ok(()) };
+        let slug = &self.ctx.slug;
+        let step = format!("protect {branch} with it");
+        let view = || [self.ctx.command_with("branch view", &[branch.as_str()]).into()];
+        let now = match self.api.repo().get_branch(&slug.owner, &slug.name, branch).await {
+            Ok(now) => now,
+            // Deleted meanwhile, so there is nothing to protect.
+            Err(e) if e.answered_not_found() => return Ok(()),
+            Err(e) => return Err(steps.failed(step, e, view())),
+        };
+        let applied = &now.effective_branch_protection_name;
+        let e = match (now.protected, applied.as_str()) {
+            (true, name) if name == rule.rule_name => return Ok(()),
+            // It names the rule to administrators alone.
+            (true, "") => return Ok(()),
+            (true, other) => usage(format!("Forgejo applies the rule {other} to {branch}")),
+            (false, _) => usage(format!("Forgejo says that {branch} is not protected")),
+        };
+        Err(steps.failed(step, e, view()))
     }
 }
 

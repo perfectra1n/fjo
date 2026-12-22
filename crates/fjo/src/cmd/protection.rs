@@ -155,6 +155,8 @@ pub trait Rule {
     /// The route segment under `repos/{owner}/{repo}` its rules live at, for the command an
     /// ambiguity names.
     const ROUTE: &'static str;
+    /// Whether a pattern that is a plain name is compared ignoring case.
+    const NAMES_IGNORE_CASE: bool;
     /// The pattern the rule protects.
     fn pattern(&self) -> &str;
     /// What the edit and delete routes take.
@@ -171,6 +173,7 @@ impl Rule for BranchProtection {
         field: "rule_name",
     };
     const ROUTE: &'static str = "branch_protections";
+    const NAMES_IGNORE_CASE: bool = true;
 
     /// `rule_name`. The deprecated `branch_name` is not read: Forgejo leaves it empty for a glob.
     fn pattern(&self) -> &str {
@@ -192,6 +195,7 @@ impl Rule for TagProtection {
         field: "name_pattern",
     };
     const ROUTE: &'static str = "tag_protections";
+    const NAMES_IGNORE_CASE: bool = false;
 
     fn pattern(&self) -> &str {
         &self.name_pattern
@@ -242,6 +246,9 @@ impl fmt::Display for RuleLookup<'_> {
 
 /// The rule `lookup` means among `slug`'s `rules`, or `None`. Two rules with the same pattern are
 /// refused, listing their keys, rather than guessed between.
+///
+/// `main` also finds the branch rule `Main` when nothing is spelled `main`, since that is the rule
+/// Forgejo applies to the branch.
 pub fn find<'a, R: Rule>(
     rules: &'a [R],
     lookup: RuleLookup<'_>,
@@ -257,7 +264,12 @@ pub fn find<'a, R: Rule>(
             }
         }
     }
-    Ok(None)
+    let typed = lookup.to_string();
+    Ok(rules.iter().find(|r| {
+        R::NAMES_IGNORE_CASE
+            && !glob::is_glob(r.pattern())
+            && resolve::same_name_ci(r.pattern(), &typed)
+    }))
 }
 
 /// The rule Forgejo applies to the branch `name` among `rules`, in the order it lists them: names
@@ -265,6 +277,18 @@ pub fn find<'a, R: Rule>(
 pub fn applied<'a>(rules: &'a [BranchProtection], name: &str) -> Option<&'a BranchProtection> {
     let name = Matcher::name(name);
     rules.iter().find(|r| Matcher::of_branch_rule(&r.rule_name).overlaps(&name))
+}
+
+/// The patterns of `rules` that come first wherever they and `pattern` match one branch: those
+/// listed before it, or all of them when it is not among them yet.
+pub fn before<'a>(rules: &'a [BranchProtection], pattern: &str) -> Vec<&'a str> {
+    let own = Matcher::of_branch_rule(pattern);
+    rules
+        .iter()
+        .map(|r| r.rule_name.as_str())
+        .take_while(|rule| *rule != pattern)
+        .filter(|rule| Matcher::of_branch_rule(rule).overlaps(&own))
+        .collect()
 }
 
 /// [`find`], with no rule a usage error that names `slug` and lists every pattern it has.
@@ -504,6 +528,21 @@ mod tests {
         assert_eq!(applied("main"), Some("Main"));
         assert_eq!(applied("release/1"), Some("release/**"));
         assert_eq!(applied("V1"), None);
+        assert_eq!(before(&rules, "**"), ["Main", "release/**", "release/*", "v*"]);
+        assert_eq!(before(&rules, "release/*"), ["release/**"], "those listed after it do not");
+        assert_eq!(before(&rules, "m*"), ["Main"]);
+        assert!(before(&rules, "x/*").is_empty());
+    }
+
+    /// A tag rule's pattern is a glob whatever is in it, and so told by case.
+    #[test]
+    fn only_a_branch_rule_is_found_ignoring_case() {
+        let main = RulePattern::glob("main").expect("a name");
+        let find_main = RuleLookup::Pattern(&main);
+        assert!(find(&[branch_rule("Main")], find_main, &slug()).unwrap().is_some());
+        assert!(find(&[tag_rule(1, "Main")], find_main, &slug()).unwrap().is_none());
+        let glob = RulePattern::glob("M*").expect("a glob");
+        assert!(find(&[branch_rule("m*")], RuleLookup::Pattern(&glob), &slug()).unwrap().is_none());
     }
 
     /// `--pattern 'feat{a,b}'` (a glob for `feata` and `featb`) must not

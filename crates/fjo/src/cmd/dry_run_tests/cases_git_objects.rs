@@ -5,6 +5,8 @@ use super::{Case, checkout};
 /// The commit a `--source` or a `--target` is looked up as before the write.
 const A_COMMIT: &str = r#"{"sha":"f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed"}"#;
 
+const MAIN: &str = "/api/v1/repos/o/r/branches/main";
+const PROTECTED: &str = r#"{"name":"main","protected":true}"#;
 const MAIN_RULE: &str = r#"[{"rule_name":"main","required_approvals":1}]"#;
 
 const V_RULE: &str = r#"[{"id":7,"name_pattern":"v*","whitelist_usernames":["tester"]}]"#;
@@ -21,12 +23,12 @@ pub const CASES: &[Case] = &[
     Case { argv: &["branch", "delete", "topic", "--yes"], reads: &[], git: checkout },
     Case {
         argv: &["branch", "protect", "main"],
-        reads: &[("/api/v1/repos/o/r/branch_protections", "[]")],
+        reads: &[("/api/v1/repos/o/r/branch_protections", "[]"), (MAIN, PROTECTED)],
         git: checkout,
     },
     Case {
         argv: &["branch", "protect", "main", "--required-approvals", "2"],
-        reads: &[("/api/v1/repos/o/r/branch_protections", MAIN_RULE)],
+        reads: &[("/api/v1/repos/o/r/branch_protections", MAIN_RULE), (MAIN, PROTECTED)],
         git: checkout,
     },
     Case {
