@@ -269,6 +269,9 @@ const OUTAGE_INTERVALS: u32 = 3;
 /// proxy that sends the header with every refusal would otherwise keep a loop going forever.
 const MAX_EXCUSED: Duration = Duration::from_secs(3_600);
 
+/// The text of a 404 from Go's own router, which Traefik answers with too.
+const NO_ROUTE: &str = "404 page not found";
+
 /// Consecutive failures of a watch loop's polls.
 ///
 /// A watch left running for an hour will see a server restart or a dropped connection; ending
@@ -278,7 +281,8 @@ const MAX_EXCUSED: Duration = Duration::from_secs(3_600);
 ///
 /// A 404, or an answer that is not JSON, is both: what a wrong name or address gets from the first
 /// poll on, and what a proxy says while the server behind it restarts. So it counts once a poll
-/// has answered, and ends a loop whose first poll it is.
+/// has answered, and ends a loop whose first poll it is. A 404 of Forgejo itself for the thing
+/// watched, in a repository that is there, is neither: the thing is gone, and ends the loop.
 #[derive(Debug)]
 pub struct Outage {
     /// How often the loop polls.
@@ -321,8 +325,14 @@ impl Outage {
 
     /// Whether waiting may cure `e` (see the type's docs).
     fn may_pass(&self, e: &Error) -> bool {
-        let unanswerable =
-            || e.not_found().is_some() || matches!(e.kind(), ErrorKind::Decode { .. });
+        let unanswerable = || match e.kind() {
+            ErrorKind::Decode { .. } => true,
+            // What a router says, Forgejo's or a proxy's, and no handler of Forgejo does.
+            ErrorKind::ResourceNotFound { server_message, .. } => {
+                server_message.as_deref().is_some_and(|said| said.trim() == NO_ROUTE)
+            }
+            _ => e.not_found().is_some(),
+        };
         e.kind().is_transient() || (self.answered && unanswerable())
     }
 
@@ -698,10 +708,25 @@ mod tests {
                 body_excerpt: String::new(),
             })
         };
+        let object = |said: &str| {
+            Error::new(ErrorKind::ResourceNotFound {
+                kind: forgejo_core::error::Resource::WorkflowRun,
+                id: "7".into(),
+                slug: None,
+                org: None,
+                server_message: Some(said.into()),
+            })
+        };
+        let gone = || object("run does not exist");
+        let unrouted = || object("404 page not found\n");
         let refused = || Error::new(ErrorKind::Forbidden { server_message: String::new() });
-        for (failure, passes) in
-            [(&missing as &dyn Fn() -> Error, true), (&page, true), (&refused, false)]
-        {
+        for (failure, passes) in [
+            (&missing as &dyn Fn() -> Error, true),
+            (&page, true),
+            (&unrouted, true),
+            (&gone, false),
+            (&refused, false),
+        ] {
             let mut outage = Outage::every(interval("5"));
             outage.record_with(Err::<(), _>(failure()), |_| ()).expect_err("the first poll");
             outage.record_with(Ok(()), |_| ()).unwrap();

@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use forgejo_client::Api;
 use forgejo_core::context::RepoContext;
 use forgejo_core::error::render::Command;
-use forgejo_core::error::{Error, Result};
+use forgejo_core::error::{Error, Resource, Result};
 use forgejo_core::http::{Accept, RawResponse, Request, encode};
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::{JobId, RunId};
@@ -203,6 +203,20 @@ impl Follow {
         }
     }
 
+    /// `job` as it is now, or `None` when the run no longer has it.
+    ///
+    /// The run's list tells when the job's own route does not: Forgejo 16 has none. A list that
+    /// cannot be read either is a failure like any other.
+    async fn now(self, api: &Api, slug: &RepoSlug, job: JobId) -> Result<Option<ActionRunJob>> {
+        match api.repo().get_action_job(&slug.owner, &slug.name, job.get()).await {
+            Err(e) if e.not_found().is_some() => {
+                let jobs = api.run().jobs(&slug.owner, &slug.name, self.run.get()).await?;
+                Ok(jobs.into_iter().find(|j| j.id == job))
+            }
+            now => now.map(Some),
+        }
+    }
+
     /// One job, to its end or the deadline.
     async fn print_job(
         self,
@@ -219,8 +233,21 @@ impl Follow {
         let mut ended: Option<ActionRunJob> = None;
         loop {
             if ended.is_none() {
-                let now = api.repo().get_action_job(&slug.owner, &slug.name, job.id.get()).await;
-                ended = outages.status.record(now)?.filter(|j| j.run_status().is_finished());
+                match outages.status.record(self.now(api, slug, job.id).await)? {
+                    Some(Some(now)) => ended = Some(now).filter(|j| j.run_status().is_finished()),
+                    Some(None) => {
+                        let gone = support::not_found(Resource::Job, job.id, slug);
+                        if started {
+                            return Err(gone);
+                        }
+                        // Forgejo puts the jobs of a matrix in the place of the one that stood for
+                        // them, which are followed next.
+                        let replaced = format!("{}: no longer a job of run {}", job.name, self.run);
+                        support::note(emit.term(), &replaced);
+                        return Ok(Followed::Done(Some(gone)));
+                    }
+                    None => {}
+                }
             }
             // A job no runner has taken has no log, which Forgejo answers with a 404.
             let read = match log_from(api, slug, job.id, lines.resume_at()).await {
@@ -452,6 +479,103 @@ mod tests {
             follow(vec![page(), job("success", 1)], vec![page(), Canned::text(200, "a\n")], &[]);
         result.unwrap();
         assert_eq!(out, "a\n");
+    }
+
+    /// Bug this prevents: a follow on Forgejo 16, which has no route for one job, failing after five
+    /// minutes of waiting for that route to come back.
+    #[test]
+    fn a_server_without_the_route_of_a_job_tells_its_status_in_the_list() {
+        for absent in [Canned::text(404, "404 page not found\n"), Canned::html(404, "<html>")] {
+            let lists = ["running", "running", "running", "success"].map(|status| {
+                let job =
+                    format!(r#"[{{"id":11,"name":"build","status":"{status}","task_id":1}}]"#);
+                Canned::json(200, job)
+            });
+            let logs = ["a\n", "a\nb", "a\nb\nlast"].map(|log| Canned::text(200, log));
+            let fake = t::transport()
+                .on_sequence(method("GET"), &format!("{RUN}/jobs"), lists.to_vec())
+                .on_sequence(method("GET"), &format!("{JOBS}/11/logs"), logs.to_vec());
+            let fake = on(fake, "GET", &format!("{JOBS}/11"), absent);
+            let (result, out) = followed(fake, &["--timeout", "1m"]);
+            result.unwrap();
+            assert_eq!(out, "a\nb\nlast\n");
+        }
+    }
+
+    /// Bug this prevents: five minutes of polling for a job that is not there any more, which its
+    /// run's list says at once.
+    #[test]
+    fn a_job_its_run_no_longer_has_ends_the_follow_at_once() {
+        let gone = || Canned::json(404, r#"{"message":"The target couldn't be found."}"#);
+        let listed = r#"[{"id":11,"name":"build","status":"running","task_id":1}]"#;
+        let vanishing = |job: Vec<Canned>, logs: Vec<Canned>| {
+            let lists = vec![Canned::json(200, listed), Canned::json(200, "[]")];
+            t::transport()
+                .on_sequence(method("GET"), &format!("{RUN}/jobs"), lists)
+                .on_sequence(method("GET"), &format!("{JOBS}/11"), job)
+                .on_sequence(method("GET"), &format!("{JOBS}/11/logs"), logs)
+        };
+        // Before it wrote anything, and in the middle of its log.
+        for (job, log, printed) in [
+            (vec![gone()], missing(), ""),
+            (vec![job("running", 1), gone()], Canned::text(200, "a\n"), "a\n"),
+        ] {
+            let fake = vanishing(job, vec![log]);
+            let (result, out) = followed(fake, &["--job", "11", "--timeout", "1m"]);
+            let e = result.unwrap_err();
+            assert_eq!(e.exit_code(), 5, "{e}");
+            assert_eq!(out, printed);
+        }
+        // The log of another job does not make up for the half that was printed of this one.
+        let other = r#"{"id":12,"name":"test","status":"success","task_id":2}"#;
+        let fake = t::transport()
+            .on_sequence(
+                method("GET"),
+                &format!("{RUN}/jobs"),
+                vec![Canned::json(200, listed), Canned::json(200, format!("[{other}]"))],
+            )
+            .on_sequence(method("GET"), &format!("{JOBS}/11"), vec![job("running", 1), gone()]);
+        let fake = on(fake, "GET", &format!("{JOBS}/11/logs"), Canned::text(200, "a\n"));
+        let fake = on(fake, "GET", &format!("{JOBS}/12"), Canned::json(200, other));
+        let fake = on(fake, "GET", &format!("{JOBS}/12/logs"), Canned::text(200, "b\n"));
+        let (result, out) = followed(fake, &["--timeout", "1m"]);
+        assert_eq!(result.unwrap_err().exit_code(), 5);
+        assert_eq!(out, "a\n");
+    }
+
+    /// Bug this prevents: five minutes of polling for a run that was deleted meanwhile.
+    #[test]
+    fn a_run_that_is_gone_ends_the_follow_at_once() {
+        crate::runtime::testing::probe_404();
+        let gone = || Canned::json(404, r#"{"message":"The target couldn't be found."}"#);
+        let listed = r#"[{"id":11,"name":"build","status":"running","task_id":1}]"#;
+        let lists = vec![Canned::json(200, listed), gone()];
+        let fake = t::transport()
+            .on_sequence(method("GET"), &format!("{RUN}/jobs"), lists)
+            .on_sequence(method("GET"), &format!("{JOBS}/11"), vec![job("running", 1), gone()])
+            .on_sequence(method("GET"), &format!("{JOBS}/11/logs"), vec![missing()]);
+        // The repository is still there, so it is the run that is not.
+        let fake = on(fake, "GET", "/api/v1/repos/o/r", Canned::json(200, r#"{"id":1}"#));
+        let (result, _) = followed(fake, &["--timeout", "1m"]);
+        assert_eq!(result.unwrap_err().exit_code(), 5);
+    }
+
+    /// Forgejo deletes the job that stood for a matrix over another job's output as it adds the
+    /// matrix's own. Bug this prevents: the follow of the run ending there.
+    #[test]
+    fn the_jobs_in_place_of_one_that_is_gone_are_followed() {
+        let shard = r#"{"id":12,"name":"shard (1)","status":"success","task_id":2}"#;
+        let lists = vec![
+            Canned::json(200, r#"[{"id":11,"name":"shard","status":"blocked"}]"#),
+            Canned::json(200, format!("[{shard}]")),
+        ];
+        let mut fake = t::transport().on_sequence(method("GET"), &format!("{RUN}/jobs"), lists);
+        fake = on(fake, "GET", &format!("{JOBS}/11"), Canned::json(404, "{}"));
+        fake = on(fake, "GET", &format!("{JOBS}/12"), Canned::json(200, shard));
+        fake = on(fake, "GET", &format!("{JOBS}/12/logs"), Canned::text(200, "one\n"));
+        let (result, out) = followed(fake, &["--timeout", "1m"]);
+        result.unwrap();
+        assert_eq!(out, "shard (1)\tone\n");
     }
 
     /// Bug this prevents: a rerun's log printed from its middle as the end of the log before it.
