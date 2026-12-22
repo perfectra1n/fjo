@@ -86,6 +86,11 @@ where
                 return Ok(runs);
             }
             if !announced {
+                // Waiting for a run of a file that is not there would be for nothing.
+                if let Some(workflow) = poll.workflow {
+                    crate::cmd::workflow::must_exist(api, &resolved.slug, workflow, &resolved.sha)
+                        .await?;
+                }
                 say(&format!(
                     "no runs for {} ({}) yet; waiting up to {}s for them to appear …",
                     resolved.sha.short(),

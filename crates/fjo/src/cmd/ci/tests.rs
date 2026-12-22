@@ -242,6 +242,43 @@ fn the_empty_note_says_why_and_names_the_workflows_a_filter_missed() {
     assert!(note.contains("no run of nope.yml") && note.ends_with("ci.yml, lint.yml"), "{note}");
 }
 
+/// Bug this prevents: `fjo ci <sha> --workflow ./.forgejo/workflows/ci.yml`, or a mistyped file,
+/// saying "no run" of it and exiting 0 for a commit whose CI failed.
+#[test]
+fn a_workflow_that_is_not_there_is_never_a_pass() {
+    let contents = "/api/v1/repos/o/r/contents/.forgejo/workflows";
+    let files = r#"[{"name":"ci.yml","path":".forgejo/workflows/ci.yml","type":"file"},
+        {"name":"docs.yml","path":".forgejo/workflows/docs.yml","type":"file"}]"#;
+    for (verb, given, code) in [
+        ("status", "ci.yml", 1),
+        ("status", "./.forgejo/workflows/ci.yml", 1),
+        ("status", "./ci.yml", 1),
+        ("status", "nope.yml", 5),
+        ("status", ".forgejo/workflows/nope.yml", 5),
+        ("status", ".github/workflows/nope.yml", 5),
+        ("watch", "nope.yml", 5),
+        ("logs", "nope.yml", 5),
+        ("rerun", "nope.yml", 5),
+        // It is there, and did not run on this commit.
+        ("status", "docs.yml", 0),
+        ("rerun", "docs.yml", 0),
+    ] {
+        let fake = FakeTransport::new().fallback(Canned::json(404, "{}"));
+        let fake =
+            on(fake, "GET", RUNS, Canned::json(200, runs_body(&[run(1, "ci.yml", "failure")])));
+        let fake = on(fake, "GET", &jobs_path(1), Canned::json(200, "[]"));
+        let fake = on(fake, "GET", contents, Canned::json(200, files));
+        let argv = ["ci", verb, SHA, "--workflow", given, "-R", "o/r"];
+        let result = testing::run_argv(&argv, Arc::new(fake), testing::checkout);
+        let got = result.as_ref().map_or_else(forgejo_core::Error::exit_code, |()| 0);
+        assert_eq!(got, code, "{verb} {given}: {result:?}");
+        if code == 5 {
+            let hint = result.unwrap_err().ctx.hint;
+            assert!(verb == "watch" || hint.is_some_and(|h| h.contains("ci.yml")), "{given}");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------- gather
 
 /// Jobs are fetched for the failed and the pending run only — a run that passed or was skipped

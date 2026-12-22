@@ -46,6 +46,7 @@ use std::io::Write;
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::http::redact;
 use forgejo_core::types::{RepoRef, RepoSlug};
 use forgejo_model::ActionRun;
 
@@ -327,17 +328,28 @@ pub(crate) fn repo_flag(
 }
 
 /// The stderr note for a commit with nothing selected, and a check for the usual reason.
+///
+/// Refused, with the same note as the hint, when `workflow` names no file there is: no run of a
+/// mistyped name is not a commit that passed.
 pub(crate) async fn no_runs(
     rt: &Runtime,
     api: &Api,
     resolved: &Resolved,
     runs: &[ActionRun],
     workflow: Option<&str>,
-) {
-    support::warn(&no_runs_message(resolved, runs, workflow));
+) -> Result<()> {
+    let note = no_runs_message(resolved, runs, workflow);
+    if let Some(w) = workflow
+        && let Err(e) =
+            crate::cmd::workflow::must_exist(api, &resolved.slug, w, &resolved.sha).await
+    {
+        return Err(e.with_hint(note));
+    }
+    support::warn(&note);
     if runs.is_empty() {
         warn_if_actions_disabled(rt, api, &resolved.slug).await;
     }
+    Ok(())
 }
 
 fn no_runs_message(resolved: &Resolved, runs: &[ActionRun], workflow: Option<&str>) -> String {
@@ -347,6 +359,7 @@ fn no_runs_message(resolved: &Resolved, runs: &[ActionRun], workflow: Option<&st
             let mut have: Vec<&str> = runs.iter().map(|r| r.workflow_id.as_str()).collect();
             have.sort_unstable();
             have.dedup();
+            let w = redact::name(w);
             format!("no run of {w} for {at}; its runs are of: {}", have.join(", "))
         }
         _ => format!(
@@ -389,7 +402,7 @@ pub(crate) async fn report(
         out.flush()?;
     }
     if selected.is_empty() {
-        no_runs(rt, api, resolved, runs, workflow).await;
+        no_runs(rt, api, resolved, runs, workflow).await?;
     }
     view::verdict(resolved, &views, repo_flag(resolved, globals, FollowUp::Ci), workflow)
 }
@@ -414,8 +427,7 @@ async fn rerun(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RerunArgs) 
     let runs = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await?;
     let selected = select(&runs, false, args.workflow.as_deref());
     if selected.is_empty() {
-        no_runs(rt, api, &resolved, &runs, args.workflow.as_deref()).await;
-        return Ok(());
+        return no_runs(rt, api, &resolved, &runs, args.workflow.as_deref()).await;
     }
     let workflow = args.workflow.as_deref();
     let reruns = rerun_failed(api, &resolved.slug, &selected, support::warn).await;

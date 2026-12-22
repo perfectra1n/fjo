@@ -43,7 +43,7 @@ use forgejo_client::{Api, query};
 use forgejo_core::dry_run::shell_word;
 use forgejo_core::error::{Error, ErrorKind, NotFound, Resource, Result};
 use forgejo_core::http::{Method, redact};
-use forgejo_core::types::RepoSlug;
+use forgejo_core::types::{CommitSha, RepoSlug};
 use forgejo_core::web::WebBody;
 use forgejo_model::ContentsResponse;
 use futures::{StreamExt, TryStreamExt};
@@ -617,6 +617,7 @@ async fn resolve_file(
     given: &str,
     git_ref: Option<&str>,
 ) -> Result<ContentsResponse> {
+    let given = as_named(given);
     let files = discover(api, slug, git_ref).await?;
     if let Some(hit) = files.into_iter().find(|e| e.path == given || e.name == given) {
         return Ok(hit);
@@ -703,10 +704,31 @@ fn is_workflow_file(name: &str) -> bool {
     name.ends_with(".yml") || name.ends_with(".yaml")
 }
 
+/// A workflow somebody typed, less the `./` a shell's completion or `find` puts in front.
+fn as_named(given: &str) -> &str {
+    given.trim_start_matches("./")
+}
+
+/// Refuse a `--workflow` that names no file: not at `sha`, the commit the runs were looked up
+/// for, and not on the default branch, whose files run for `pull_request_target`. A commit with
+/// no run of a workflow that is not there says nothing about the commit.
+pub(crate) async fn must_exist(
+    api: &Api,
+    slug: &RepoSlug,
+    given: &str,
+    sha: &CommitSha,
+) -> Result<()> {
+    match resolve_file(api, slug, given, Some(sha.as_str())).await {
+        Err(e) if e.is_not_found() => resolve_file(api, slug, given, None).await.map(drop),
+        found => found.map(drop),
+    }
+}
+
 /// The id Forgejo gives a workflow file: its path below the workflow directory, which is what
 /// `workflow_id` of a run holds. A name is its own id. The one reading of a workflow somebody
 /// typed, here and in every `--workflow`.
 pub(crate) fn workflow_id(given: &str) -> &str {
+    let given = as_named(given);
     WORKFLOW_DIRS.iter().find_map(|dir| given.strip_prefix(dir)?.strip_prefix('/')).unwrap_or(given)
 }
 
@@ -875,6 +897,7 @@ mod tests {
         for (given, sent) in [
             ("ci.yml", Some("ci.yml")),
             (".forgejo/workflows/ci.yml", Some("ci.yml")),
+            ("./.forgejo/workflows/ci.yml", Some("ci.yml")),
             ("nightly/ci.yml", Some("nightly%2Fci.yml")),
             (".github/workflows/ci.yml", None),
         ] {
@@ -910,6 +933,8 @@ mod tests {
             ("ci.yml", "ci.yml"),
             (".github/workflows/ci.yml", "ci.yml"),
             (".gitea/workflows/a/b.yml", "a/b.yml"),
+            ("./.forgejo/workflows/ci.yml", "ci.yml"),
+            ("./ci.yml", "ci.yml"),
             ("a/b.yml", "a/b.yml"),
             ("docs/.github/workflows/ci.yml", "docs/.github/workflows/ci.yml"),
             (".github/workflowsx/ci.yml", ".github/workflowsx/ci.yml"),
