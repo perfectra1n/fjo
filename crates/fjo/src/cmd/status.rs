@@ -37,6 +37,7 @@ use std::ops::ControlFlow;
 use clap::Args as ClapArgs;
 use forgejo_client::{Api, query};
 use forgejo_core::Result;
+use forgejo_core::context::none_here;
 use forgejo_core::error::render::error_line;
 use forgejo_core::error::{Error, ErrorKind};
 use forgejo_core::types::{RepoSlug, same_name_ci};
@@ -301,19 +302,27 @@ fn show(emit: &mut Emit, board: &Dashboard, whole: bool) -> Result<()> {
 
 /// The repository whose runs to show: a typed `-R`, else the checkout's, else none.
 ///
-/// Never an error: `fjo status` works anywhere, and failing to find a repository only means there
-/// is no runs section.
+/// Never an error: `fjo status` works anywhere, and where no repository of the instance is, there is
+/// no runs section. One that was named and cannot be used, or that several remotes could be, is
+/// said rather than dropped.
 fn runs_repository(rt: &Runtime, globals: &GlobalOpts) -> Option<RepoSlug> {
-    match rt.repo(globals) {
-        Ok(ctx) => Some(ctx.slug.clone()),
-        // A typed `-R` the runtime cannot use was asked for: say so rather than drop it silently.
-        Err(e) if globals.repo.is_some() => {
-            support::warn(&format!("failing runs left out: {}", error_line(&e)));
-            None
-        }
-        // Not in a checkout: no runs section, which is the documented case.
-        Err(_) => None,
+    let e = match rt.repo(globals) {
+        Ok(ctx) => return Some(ctx.slug.clone()),
+        Err(e) => e,
+    };
+    if let ErrorKind::AmbiguousRemote { candidates } = e.kind() {
+        let remotes: Vec<String> =
+            candidates.iter().map(|c| format!("{} is {}", c.remote, c.slug)).collect();
+        support::warn(&format!(
+            "failing runs left out: several remotes could be the repository you are in ({}); \
+             choose one with `{}`, or name one with -R",
+            remotes.join(", "),
+            support::Reach::of(globals).command("repo set-default"),
+        ));
+    } else if globals.repo.is_some() || !none_here(&e) {
+        support::warn(&format!("failing runs left out: {}", error_line(&e)));
     }
+    None
 }
 
 /// Whether the repository you are in belongs to `--org`, when one was given. One that does not
@@ -912,6 +921,44 @@ mod tests {
         let ids: Vec<&Value> =
             board["failing_runs"]["runs"].as_array().unwrap().iter().map(|r| &r["id"]).collect();
         assert_eq!(ids, [&json!(12)], "{board}");
+    }
+
+    /// Bug this prevents: the section gone without a word in a checkout with two equal remotes, or
+    /// for a `-R` that cannot be used. Silence is for where there is no repository.
+    #[test]
+    fn runs_left_out_for_want_of_a_choice_are_named() {
+        fn two_forks() -> FakeGit {
+            FakeGit::repo()
+                .with_branch("main")
+                .with_remote("fork", "https://forge.test/me/r.git")
+                .with_remote("mirror", "https://forge.test/them/r.git")
+        }
+        fn elsewhere() -> FakeGit {
+            FakeGit::repo().with_branch("main").with_remote("origin", "https://other.test/o/r.git")
+        }
+        let said = |argv: &[&str], git: fn() -> FakeGit| {
+            let fake = Arc::new(server(runs_answer()));
+            let (result, _, said) = t::run_heard(argv, fake, git);
+            result.unwrap();
+            said
+        };
+        let ambiguous = said(&["status"], two_forks);
+        assert!(ambiguous.contains("fork is me/r, mirror is them/r"), "{ambiguous}");
+        assert!(ambiguous.contains("`fjo repo set-default"), "{ambiguous}");
+        assert!(ambiguous.contains("-R"), "{ambiguous}");
+        t::assert_pasteable(&ambiguous);
+        for (argv, git) in [
+            (&["status"][..], FakeGit::not_a_repo as fn() -> FakeGit),
+            (&["status"], FakeGit::repo),
+            (&["status"], elsewhere),
+            (&["status", "--host", "forge.test"], elsewhere),
+            (&["status", "--no-runs"], two_forks),
+            (&["status", "-R", "o/r"], two_forks),
+        ] {
+            assert_eq!(said(argv, git), "", "{argv:?}");
+        }
+        let elsewhere = said(&["status", "-R", "other.test/o/r"], FakeGit::not_a_repo);
+        assert!(elsewhere.contains("failing runs left out: "), "{elsewhere}");
     }
 
     /// `--org` narrows the dashboard to one owner, and a checkout of another owner's repository
