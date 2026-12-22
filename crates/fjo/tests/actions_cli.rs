@@ -4,6 +4,9 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::{Arc, Mutex};
 
+mod common;
+use common::kept_in;
+
 type Answer = (u16, String);
 
 const REPO: &str = r#"{"id":1,"name":"r","full_name":"o/r","default_branch":"main",
@@ -65,7 +68,7 @@ impl Server {
             }
         }
         c.env("FJO_CONFIG_DIR", home.path().join("config")).env("FORGEJO_TOKEN", "t");
-        c.env("FORGEJO_HOST", &self.url).current_dir(home.path());
+        c.env("FORGEJO_HOST", &self.url).envs(kept_in(home.path())).current_dir(home.path());
         let out = c.args(args).args(["-R", "o/r", "--no-retry"]).output().expect("fjo runs");
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         (out.status.code().unwrap_or(-1), text(&out.stdout), text(&out.stderr))

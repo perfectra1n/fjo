@@ -25,7 +25,7 @@ Options:
           Directory to write into. Created if missing
 
   -O <FILE>
-          Write to this file; '-' is stdout. Only with a single asset
+          Write to this file; '-' is stdout. Only with a single download
 
       --clobber
           Overwrite files that already exist
