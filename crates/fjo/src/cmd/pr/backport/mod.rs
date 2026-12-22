@@ -281,7 +281,18 @@ impl Backport<'_> {
         record.write(git)?;
         let Some(worktree) = &record.worktree else { return Ok(Picked::Nothing) };
         git.worktree_add(worktree, &record.branch)?;
-        cherry_pick((self.open)(worktree).as_ref(), self.picks)?;
+        let tree = (self.open)(worktree);
+        // A pick commits on whatever is checked out, so be sure of what that is.
+        let on = tree.current_branch()?;
+        if on.as_deref() != Some(record.branch.as_str()) {
+            return Err(Stopped::Failed(usage(format!(
+                "nothing was picked: git has {} checked out in {}, not {}",
+                on.as_deref().unwrap_or("no branch"),
+                worktree.display(),
+                record.branch
+            ))));
+        }
+        cherry_pick(tree.as_ref(), self.picks)?;
         Ok(if record.has_commits(git)? { Picked::All } else { Picked::Nothing })
     }
 }

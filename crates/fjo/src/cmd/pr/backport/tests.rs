@@ -281,6 +281,23 @@ async fn a_backport_is_pushed_and_opened_without_touching_the_checkout() {
     clone.assert_nothing_left();
 }
 
+/// Bug this prevents: the commits picked onto the branch of the user, when git in the worktree
+/// works on another repository than that.
+#[tokio::test]
+async fn nothing_is_picked_where_another_branch_is_checked_out() {
+    let (clone, found, picks) = &merged();
+    let (git, api) = (clone.git(), testing::api(accepting()));
+    let before = clone.sh(&["rev-parse", "main"]);
+    let open = |_: &Path| Box::new(clone.git()) as Box<dyn GitCtx>;
+    let to = Opening { git: &git, api: &api, found, remote: "origin", milestone: None };
+    let host = "forge.test".into();
+    let cx = Backport { open: &open, picks, keep: true, named_milestone: None, host, to };
+    let e = cx.make(&cx.target("release/1", None).unwrap()).await.unwrap_err();
+    assert!(e.to_string().contains("git has main checked out"), "{e}");
+    assert_eq!(clone.sh(&["rev-parse", "main"]), before);
+    clone.assert_nothing_left();
+}
+
 /// Make `to` conflict with what 42 did to `b`.
 fn conflicting(clone: &Clone, to: &str) {
     clone.sh(&["checkout", "-q", "-b", "other", &format!("origin/{to}")]);

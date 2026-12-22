@@ -19,6 +19,9 @@ pub struct GitCli {
     /// The instance roots git skips certificate checks for under `--insecure-skip-tls-verify`;
     /// empty verifies everything. See [`TrustedRoots`].
     trusted: TrustedRoots,
+    /// Whether this runs in another repository than the one fjo was started for, whose variables
+    /// are then not its own.
+    elsewhere: bool,
     /// Whether git, and the ssh and askpass programs it runs, may ask for a password.
     silent: bool,
     /// Whether the user has configured an ssh command of their own, asked of git at most once.
@@ -29,6 +32,28 @@ pub struct GitCli {
 const NETWORK_COMMANDS: &[&str] =
     &["clone", "fetch", "ls-remote", "pull", "push", "remote", "submodule"];
 
+/// The variables that point git at one repository, by which it goes before the directory it runs in.
+///
+/// A git hook and a `!` alias hand them to what they start. They are what `git rev-parse
+/// --local-env-vars` lists, but for `GIT_CONFIG_PARAMETERS` and `GIT_CONFIG_COUNT`: those are
+/// settings of whoever runs git (`git -c user.name=…`), which git itself hands on to the
+/// repositories of submodules.
+const REPOSITORY_VARS: [&str; 13] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+];
+
 impl GitCli {
     pub fn new() -> Self {
         Self::default()
@@ -37,6 +62,15 @@ impl GitCli {
     /// Runs in `dir` instead of the current directory.
     pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
         Self { cwd: Some(dir.into()), ..Self::default() }
+    }
+
+    /// For a directory that is not the checkout fjo was started in: git is not told of the
+    /// repository that a hook or an alias named in the environment ([`REPOSITORY_VARS`]). It
+    /// would act on that one instead.
+    #[must_use]
+    pub fn elsewhere(mut self, elsewhere: bool) -> Self {
+        self.elsewhere = elsewhere;
+        self
     }
 
     /// Run every command under `trusted`: each git process carries
@@ -73,6 +107,7 @@ impl GitCli {
         if let Some(dir) = &self.cwd {
             cmd.current_dir(dir);
         }
+        self.leave_the_callers_repository(&mut cmd, argv);
         cmd.args(self.trusted.git_args());
         cmd.args(argv)
             // Do not take index.lock for a read: it races with an editor's background
@@ -85,6 +120,18 @@ impl GitCli {
             self.silence(&mut cmd, argv);
         }
         cmd
+    }
+
+    fn leave_the_callers_repository(&self, cmd: &mut Command, argv: &[OsString]) {
+        if self.elsewhere {
+            for var in REPOSITORY_VARS {
+                cmd.env_remove(var);
+            }
+        } else if argv.first().is_some_and(|sub| sub == "worktree") {
+            // `worktree add` fills the new worktree with a git that is told of its directory, but
+            // that still writes this index: the one of the checkout.
+            cmd.env_remove("GIT_INDEX_FILE");
+        }
     }
 
     fn silence(&self, cmd: &mut Command, argv: &[OsString]) {
@@ -314,6 +361,29 @@ mod tests {
                 "origin"
             ]
         );
+    }
+
+    /// Bug this prevents: `pr backport` run from a git alias picking in the user's own checkout,
+    /// since `GIT_DIR` outranks the directory of the backport's worktree. In the checkout itself
+    /// git keeps being told of it.
+    #[test]
+    fn another_directory_is_not_the_repository_the_environment_names() {
+        let listed = GitCli::new().stdout_of(&["rev-parse", "--local-env-vars"]).unwrap();
+        let settings = ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"];
+        for var in listed.lines().filter(|var| !settings.contains(var)) {
+            assert!(REPOSITORY_VARS.contains(&var), "git lists {var}");
+        }
+        // The tests' own `git` removes them already, so the program's is looked at.
+        let removed = |git: GitCli, sub: &str| {
+            let mut cmd = Command::new("git");
+            git.leave_the_callers_repository(&mut cmd, &[sub.into()]);
+            let gone = cmd.get_envs().filter(|(_, value)| value.is_none());
+            gone.map(|(name, _)| name.to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        let there = GitCli::in_dir("/tmp").elsewhere(true);
+        assert_eq!(removed(there, "status"), REPOSITORY_VARS);
+        assert!(removed(GitCli::in_dir("/tmp"), "status").is_empty());
+        assert_eq!(removed(GitCli::in_dir("/tmp"), "worktree"), ["GIT_INDEX_FILE"]);
     }
 
     /// `git` in `dir`, which must succeed.

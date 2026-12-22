@@ -491,12 +491,17 @@ pub trait GitCtx {
         }
         let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
         for worktree in worktrees {
-            let Some(at) = worktree.to_str() else { continue };
-            let dir = self.try_run(&["-C", at, "rev-parse", "--absolute-git-dir"])?;
-            if !dir.ok {
-                continue;
-            }
-            let git_dir = PathBuf::from(dir.stdout.trim_end());
+            let git_dir = match git_dir_of(&worktree) {
+                Some(dir) => dir,
+                None => {
+                    let Some(at) = worktree.to_str() else { continue };
+                    let dir = self.try_run(&["-C", at, "rev-parse", "--absolute-git-dir"])?;
+                    if !dir.ok {
+                        continue;
+                    }
+                    PathBuf::from(dir.stdout.trim_end())
+                }
+            };
             let rebasing = ["rebase-merge/head-name", "rebase-apply/head-name"]
                 .iter()
                 .any(|f| read(git_dir.join(f)).trim() == full);
@@ -633,6 +638,25 @@ pub fn removed_in_the_way(err: &Error) -> Option<Vec<String>> {
         ErrorKind::GitFailed { stderr, .. } => files_git_would_remove(stderr),
         _ => None,
     }
+}
+
+/// The git directory of `worktree`, by its `.git`: git itself, with `GIT_DIR` set, names that one
+/// for every worktree.
+fn git_dir_of(worktree: &Path) -> Option<PathBuf> {
+    let dot_git = worktree.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    let link = std::fs::read_to_string(dot_git).ok()?;
+    Some(worktree.join(link.trim_end().strip_prefix("gitdir: ")?))
+}
+
+/// `path` where git takes options too: `-x`, a directory, is `./-x`.
+fn path_argument(path: &Path) -> OsString {
+    if path.as_os_str().to_string_lossy().starts_with('-') {
+        return Path::new(".").join(path).into_os_string();
+    }
+    path.as_os_str().to_owned()
 }
 
 fn to_argv(args: &[&str]) -> Vec<OsString> {

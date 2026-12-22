@@ -867,7 +867,18 @@ fn backport_picks_what_landed_onto_other_branches() {
     assert!(merged.is_some(), "#{n} was not merged");
 
     git(&clone, &["checkout", "--quiet", "main"]);
-    let both = backport(&clone, &[&n_text, "--to", "release/2", "--to", "release/1"]);
+    // As a `!` alias of git's starts it, which names the repository in the environment.
+    let main = git(&clone, &["rev-parse", "main"]);
+    let (git_dir, index) = (clone.join(".git"), clone.join(".git/index"));
+    let env = [
+        ("GIT_DIR", git_dir.to_str().expect("a path")),
+        ("GIT_INDEX_FILE", index.to_str().expect("a path")),
+    ];
+    let slug = repo.slug();
+    let argv = ["pr", "backport", &n_text, "--to", "release/2", "--to", "release/1", "-R", &slug];
+    let both = inst.fjo_env(&clone, &env, argv);
+    assert_eq!(git(&clone, &["rev-parse", "main"]), main, "nothing was picked onto it");
+    assert_eq!(git(&clone, &["status", "--porcelain"]), "", "its index is as it was");
     both.assert_code(1, "one of two").assert_says("conflicts in b.txt");
     let first = made(&both);
     assert_eq!(first["title"], format!("fix (backport of #{n} to release/1)"));

@@ -331,7 +331,8 @@ impl Runtime {
     /// [`crate::session::checkout_path`].
     pub fn git_in(&self, dir: impl AsRef<Path>) -> Box<dyn GitCtx> {
         let dir = crate::session::checkout_path(Some(dir.as_ref()));
-        guarded(self.git_cli(dir.as_ref()), dir)
+        let elsewhere = !is_the_work_directory(dir.as_ref());
+        guarded(self.git_cli(dir.as_ref()).elsewhere(elsewhere), dir)
     }
 
     /// A git context of its own for the work directory (`--cwd`, or the current directory),
@@ -594,6 +595,16 @@ impl Located {
 
 /// `git` in `dir` — or in `--cwd`, or the current directory, when `dir` is `None`. Plain, for
 /// reading: [`guarded`] is what makes one fit to hand to a command.
+/// Whether `dir` is where fjo was started, or `--cwd` sent it: only there are the repository
+/// variables of the environment (`GIT_DIR` of a hook or an alias) about the repository in it.
+fn is_the_work_directory(dir: Option<&crate::session::ResolvedPath>) -> bool {
+    let real = |dir: Option<&crate::session::ResolvedPath>| {
+        std::fs::canonicalize(dir.map_or(Path::new("."), |dir| dir.as_path())).ok()
+    };
+    let here = crate::session::checkout_path(None);
+    real(dir).is_some_and(|dir| real(here.as_ref()) == Some(dir))
+}
+
 fn checkout_git(dir: Option<&crate::session::ResolvedPath>) -> GitCli {
     match dir {
         Some(dir) => GitCli::in_dir(dir.as_path()),
@@ -1713,6 +1724,17 @@ mod tests {
         let env = MapEnv::new().with("FJ_FALLBACK_HOST", "https://ci.example");
         let e = resolve_host(None, &mut hosts, &env).expect_err("refused");
         assert!(e.to_string().contains("for the same instance"), "{e}");
+    }
+
+    /// Bug this prevents: a backport picked onto the branch of whoever ran it from a git alias,
+    /// because the `GIT_DIR` of the alias went to the worktree's git as well.
+    #[test]
+    fn only_the_work_directory_goes_by_the_repository_in_the_environment() {
+        let is = |dir: &str| {
+            is_the_work_directory(crate::session::checkout_path(Some(Path::new(dir))).as_ref())
+        };
+        assert!(is(".") && is("./") && is_the_work_directory(None));
+        assert!(!is("src") && !is("/nonexistent"));
     }
 
     /// Bug this prevents: a command handing `git_in` the relative directory git just cloned into
