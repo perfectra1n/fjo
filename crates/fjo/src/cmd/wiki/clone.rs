@@ -84,22 +84,29 @@ async fn has_a_wiki(api: &Api, slug: &RepoSlug, repo: &Repository) -> Result<()>
         let enable = support::command("repo edit").operand(&slug.to_string()).flag("--enable-wiki");
         return Err(no_wiki(slug, format!("The wiki is switched off. `{enable}` switches it on.")));
     }
-    if repo.has_wiki_contents && !repo.wiki_clone_url.is_empty() {
+    if has_pages(api, slug, repo).await? {
         return Ok(());
-    }
-    // A Forgejo from before `has_wiki_contents` says nothing about it.
-    let query = forgejo_client::query::RepoGetWikiPagesQuery::default();
-    let one = Paging::limit(1);
-    match api.repo().get_wiki_pages_page(&slug.owner, &slug.name, &query, one).await {
-        Ok((pages, _)) if !pages.is_empty() => return Ok(()),
-        Err(e) if !e.answered_not_found() => return Err(e),
-        _ => {}
     }
     let create = support::command("wiki create TITLE -b TEXT").with_repo(slug);
     Err(no_wiki(
         slug,
         format!("The wiki has no pages, so there is no repository yet. `{create}` makes both."),
     ))
+}
+
+/// Whether the built-in wiki of `repo` has a page, and with it a git repository.
+pub(crate) async fn has_pages(api: &Api, slug: &RepoSlug, repo: &Repository) -> Result<bool> {
+    if repo.has_wiki_contents {
+        return Ok(true);
+    }
+    // A Forgejo from before `has_wiki_contents` says nothing about it.
+    let query = forgejo_client::query::RepoGetWikiPagesQuery::default();
+    let one = Paging::limit(1);
+    match api.repo().get_wiki_pages_page(&slug.owner, &slug.name, &query, one).await {
+        Ok((pages, _)) => Ok(!pages.is_empty()),
+        Err(e) if e.answered_not_found() => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 fn no_wiki(slug: &RepoSlug, why: String) -> Error {

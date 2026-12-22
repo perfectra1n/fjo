@@ -36,6 +36,7 @@ pub mod list;
 pub mod migrate;
 pub mod protocol;
 pub mod set_default;
+mod settings;
 pub mod sync;
 pub mod templates;
 pub mod view;

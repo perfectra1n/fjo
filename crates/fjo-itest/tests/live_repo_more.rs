@@ -179,6 +179,114 @@ fn a_mirror_is_converted_into_an_ordinary_repository() {
     assert_eq!(after["empty"], json!(false));
 }
 
+/// Each setting `repo edit` takes for a unit or a mirror, read back from the server: none is taken
+/// for one that was passed over, and those not named stay as they were.
+#[test]
+fn the_settings_of_the_units_are_changed_one_at_a_time() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["repo edit"], hits: ["repoEdit", "repoGet"]);
+    let repo = TestRepo::create_initialized(inst, "settings");
+    patch(inst, &repo.slug(), &json!({"private": false}));
+    let slug = repo.slug();
+    let edit = |slug: &str, args: &[&str]| inst.fjo([&["repo", "edit", slug], args].concat());
+
+    for (argv, pointer, want) in [
+        (&["--disable-packages"][..], "/has_packages", json!(false)),
+        (&["--enable-packages"], "/has_packages", json!(true)),
+        (&["--default-update-style", "rebase"], "/default_update_style", json!("rebase")),
+        (&["--default-update-style", "merge"], "/default_update_style", json!("merge")),
+        (&["--disallow-rebase-update"], "/allow_rebase_update", json!(false)),
+        (&["--default-allow-maintainer-edit"], "/default_allow_maintainer_edit", json!(true)),
+        (&["--ignore-whitespace-conflicts"], "/ignore_whitespace_conflicts", json!(true)),
+        (&["--globally-editable-wiki"], "/globally_editable_wiki", json!(true)),
+        (&["--no-globally-editable-wiki"], "/globally_editable_wiki", json!(false)),
+        (
+            &["--no-restrict-time-tracking"],
+            "/internal_tracker",
+            json!({
+                "enable_time_tracker": true, "allow_only_contributors_to_track_time": false,
+                "enable_issue_dependencies": true,
+            }),
+        ),
+        (
+            &["--disable-dependencies", "--disable-time-tracking"],
+            "/internal_tracker",
+            json!({
+                "enable_time_tracker": false, "allow_only_contributors_to_track_time": false,
+                "enable_issue_dependencies": false,
+            }),
+        ),
+        (
+            &[
+                "--external-tracker",
+                "https://bugs.example.org",
+                "--external-tracker-style",
+                "numeric",
+            ],
+            "/external_tracker/external_tracker_url",
+            json!("https://bugs.example.org"),
+        ),
+        (
+            &["--external-tracker-format", "https://bugs.example.org/{index}"],
+            "/external_tracker",
+            json!({
+                "external_tracker_url": "https://bugs.example.org",
+                "external_tracker_format": "https://bugs.example.org/{index}",
+                "external_tracker_style": "numeric", "external_tracker_regexp_pattern": "",
+            }),
+        ),
+        (&["--enable-issues"], "/external_tracker", Value::Null),
+        (
+            &["--external-wiki", "https://wiki.example.org"],
+            "/external_wiki/external_wiki_url",
+            json!("https://wiki.example.org"),
+        ),
+        (&["--enable-wiki"], "/external_wiki", Value::Null),
+    ] {
+        edit(&slug, argv).assert_ok(&argv.join(" "));
+        let after = read(inst, &slug, "");
+        assert_eq!(after.pointer(pointer).unwrap_or(&Value::Null), &want, "{argv:?}: {after}");
+    }
+    let run = edit(&slug, &["--external-tracker", "nonsense", "--description", "kept"]);
+    run.assert_code(1, "an address that is none").assert_says("changed already");
+    assert_eq!(read(inst, &slug, "")["description"], json!("kept"));
+
+    edit(&slug, &["--mirror-interval", "8h"]).assert_code(2, "not a mirror");
+    let mirror = mirror_of(inst, &repo, "settings-mirror");
+    edit(&mirror.slug, &["--mirror-interval", "90m", "--mirror-prune"]).assert_ok("a mirror");
+    assert_eq!(read(inst, &mirror.slug, "")["mirror_interval"], json!("1h30m0s"));
+}
+
+/// Forgejo points the HEAD of the repository itself at the new name of the wiki's branch. The
+/// command asks before it does, and what it says to do afterwards puts the HEAD back.
+#[test]
+fn a_renamed_wiki_branch_and_the_way_back_for_the_head() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["repo edit"], hits: ["repoEdit", "repoGet"]);
+    let repo = TestRepo::create_initialized(inst, "wiki-branch");
+    let slug = repo.slug();
+    let edit = |args: &[&str]| inst.fjo([&["repo", "edit", &slug], args].concat());
+    let scratch = Scratch::new("wiki-branch");
+    let head = || {
+        let url = repo.push_url();
+        git(scratch.path(), &["ls-remote", "--symref", &url, "HEAD"])
+    };
+
+    inst.fjo(["wiki", "create", "Home", "-b", "x", "-R", &slug]).assert_ok("a page");
+    assert!(head().contains("refs/heads/main"), "{}", head());
+    edit(&["--wiki-branch", "pages"]).assert_code(2, "no --yes").assert_says("HEAD");
+    let run = edit(&["--wiki-branch", "pages", "--yes"]);
+    run.assert_ok("--wiki-branch").assert_says("--default-branch main");
+    assert_eq!(read(inst, &slug, "")["wiki_branch"], json!("pages"));
+    assert_eq!(inst.fjo(["wiki", "view", "Home", "-R", &slug]).assert_ok("the page").stdout, "x");
+    assert!(!head().contains("refs/heads/main"), "the server no longer moves it: {}", head());
+
+    inst.fjo(["branch", "create", "other", "-R", &slug]).assert_ok("another branch");
+    edit(&["--default-branch", "other"]).assert_ok("another default branch");
+    edit(&["--default-branch", "main"]).assert_ok("the default branch again");
+    assert!(head().contains("refs/heads/main"), "{}", head());
+}
+
 /// A pull mirror, deleted with the test that made it.
 struct Mirror<'a> {
     inst: &'a Instance,

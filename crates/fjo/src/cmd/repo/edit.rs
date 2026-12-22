@@ -29,6 +29,7 @@ use forgejo_core::types::RepoSlug;
 use forgejo_model::{EditRepoOption, Repository};
 
 use super::applied;
+use super::settings::{self, Settings, toggle};
 use crate::args::{MergeStyleUnit, RepoArg};
 use crate::cmd::support::usage;
 use crate::cmd::support::{self, Compare, Emit, SetEdit};
@@ -47,7 +48,9 @@ and --disable-issues to turn features on or off.
   fjo repo edit --default-branch main --delete-branch-on-merge
   fjo repo edit them/proj --visibility private --disable-wiki
   fjo repo edit --disallow-merge-style merge --allow-merge-style squash
-  fjo repo edit --enable-projects --autodetect-manual-merge")]
+  fjo repo edit --enable-projects --autodetect-manual-merge
+  fjo repo edit --external-tracker https://bugs.example.org --external-tracker-style numeric
+  fjo repo edit me/mirror --mirror-interval 8h --mirror-prune")]
 pub struct Args {
     /// `owner/name`, a bare name in your own account, or a URL
     #[arg(value_name = "REPOSITORY")]
@@ -145,6 +148,9 @@ pub struct Args {
     /// Stop detecting manually merged pull requests
     #[arg(long)]
     pub no_autodetect_manual_merge: bool,
+
+    #[command(flatten)]
+    pub settings: Settings,
 }
 
 /// `--visibility`: whether the repository is private.
@@ -227,21 +233,33 @@ pub async fn run(
     let api = support::api(rt);
     let slug = super::target(rt, globals, &api, args.repo.as_ref()).await?;
     // Only for the settings whose check needs it: the one read it costs.
-    let before = if body.private.is_some() || !pull_request_flags(args).is_empty() {
-        Some(api.repo().get(&slug.owner, &slug.name).await?)
-    } else {
-        None
+    let read = body.private.is_some()
+        || !pull_request_flags(args).is_empty()
+        || settings::needs_the_repository(body);
+    let before = match read {
+        true => Some(api.repo().get(&slug.owner, &slug.name).await?),
+        false => None,
     };
     let mut sending = body.clone();
+    let mut head_moves = false;
     if let Some(before) = &before {
         check_against(&slug, before, args, body)?;
         settle_visibility(&slug, before, &mut sending)?;
+        settings::settle(&slug, before, &args.settings, &mut sending)?;
+        if let Some(to) = &body.wiki_branch {
+            head_moves = settings::rename_wiki_branch(&api, &slug, before, to, args).await?;
+        }
     }
     let repo = match &before {
         // All that was asked for is a visibility the fork has already.
         Some(before) if sending == EditRepoOption::default() => before.clone(),
-        _ => patch_repo(rt, &api, &slug, &sending).await?,
+        _ => patch_repo(rt, &api, &slug, &sending)
+            .await
+            .map_err(|e| settings::halfway(e, &sending))?,
     };
+    if head_moves {
+        support::warn(&settings::how_to_restore_head(&slug, &repo.default_branch));
+    }
     if emit.machine() {
         emit.json(&repo)?;
     }
@@ -339,7 +357,7 @@ pub async fn run_rename(
 
 /// The flags given that Forgejo stores in the repository's pull-request unit.
 fn pull_request_flags(args: &Args) -> Vec<&'static str> {
-    [
+    let merging = [
         (!args.allow_merge_style.is_empty(), "--allow-merge-style"),
         (!args.disallow_merge_style.is_empty(), "--disallow-merge-style"),
         (args.default_merge_style.is_some(), "--default-merge-style"),
@@ -347,10 +365,12 @@ fn pull_request_flags(args: &Args) -> Vec<&'static str> {
         (args.no_autodetect_manual_merge, "--no-autodetect-manual-merge"),
         (args.delete_branch_on_merge, "--delete-branch-on-merge"),
         (args.keep_branch_on_merge, "--keep-branch-on-merge"),
-    ]
-    .into_iter()
-    .filter_map(|(given, flag)| given.then_some(flag))
-    .collect()
+    ];
+    merging
+        .into_iter()
+        .chain(args.settings.of_pull_requests())
+        .filter_map(|(given, flag)| given.then_some(flag))
+        .collect()
 }
 
 /// The pull-request settings in `body`, checked against `current`, the repository as it is:
@@ -438,9 +458,6 @@ pub(crate) fn check_against(
 /// Returns a usage error when nothing was asked, because a `PATCH` with an empty body is a request
 /// that succeeds and does nothing — the worst possible answer to a mistyped flag.
 pub(crate) fn build(args: &Args) -> Result<EditRepoOption> {
-    // A toggle is `Some` only when one of its two flags was given; `(false, false)` stays `None`
-    // and so never reaches the wire.
-    let toggle = |on: bool, off: bool| (on || off).then_some(on);
     let styles = SetEdit::new(&args.allow_merge_style, &args.disallow_merge_style);
     styles.validate_flags("--allow-merge-style", "--disallow-merge-style", Compare::Exact)?;
     if let Some(default) = args.default_merge_style
@@ -476,6 +493,7 @@ pub(crate) fn build(args: &Args) -> Result<EditRepoOption> {
         ),
         ..EditRepoOption::default()
     };
+    args.settings.put(&mut body);
     // A style named by neither flag stays `None`, so it is left as it is.
     for style in styles.add {
         style.set(&mut body, true);

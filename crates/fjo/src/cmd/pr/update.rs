@@ -45,7 +45,7 @@ pub struct Args {
 }
 
 /// How the server brings the head up to date.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum UpdateStyle {
     /// Merge the base branch into the head.
     Merge,
@@ -54,7 +54,7 @@ pub enum UpdateStyle {
 }
 
 impl UpdateStyle {
-    /// The `style` query value.
+    /// The `style` query value, and the one a repository keeps as its default.
     pub fn as_query(self) -> &'static str {
         match self {
             Self::Merge => "merge",
