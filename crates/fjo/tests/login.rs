@@ -255,6 +255,12 @@ fn an_answer_from_outside_the_instance_is_not_the_instances() {
         &["label", "create", "bug", "-c", "ff0000", "-R", "me/r"],
         &["api", "-X", "DELETE", "repos/me/r"],
         &["api", "-f", "a=b", "repos/me/r"],
+        &["issue", "attachment", "list", "4", "-R", "me/r"],
+        &["issue", "attachment", "upload", "4", "hosts.toml", "-R", "me/r"],
+        &["issue", "timeline", "4", "-R", "me/r"],
+        &["issue", "edit", "4", "--deadline", "2030-01-02", "-R", "me/r"],
+        &["issue", "lock", "4", "-r", "spam", "-R", "me/r"],
+        &["milestone", "view", "m", "-R", "me/r"],
     ] {
         let out = cmd(dir.path()).args(args).assert().code(1).stdout("");
         let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
@@ -753,6 +759,13 @@ fn no_other_server_named_in_an_answer_sees_a_signature() {
                 let files = [file(1, "external"), file(2, "attachment")].join(",");
                 Answer::ok(format!(r#"{{"id":1,"tag_name":"v1","assets":[{files}]}}"#))
             }
+            "/api/v1/repos/o/r/issues/4/assets" => {
+                let own = r#"{"id":3,"name":"stored","size":2,"uuid":"u3","type":"attachment",
+                    "browser_download_url":"https://git.test/attachments/u3"}"#;
+                Answer::ok(format!("[{},{},{own}]", file(1, "external"), file(2, "attachment")))
+            }
+            // An instance may keep its files in object storage.
+            "/attachments/u3" => Answer::to(format!("{named}/bucket/u3")),
             _ => Answer::user("me"),
         }
     });
@@ -769,19 +782,25 @@ fn no_other_server_named_in_an_answer_sees_a_signature() {
     assert!(pages.iter().all(|a| a.header("signature").is_some()), "{pages:?}");
     assert!(other.take().is_empty(), "the next page was asked of the other server");
 
-    let get = |pattern: &str| {
-        let args = ["release", "download", "v1", "-R", "o/r", "-p", pattern, "--dir", "."];
-        cmd(dir.path()).args(args).output().unwrap()
+    let get = |what: &[&str], pattern: &str| {
+        let into = ["-R", "o/r", "-p", pattern, "--dir", ".", "--clobber"];
+        cmd(dir.path()).args(what).args(into).output().unwrap()
     };
-    let out = get("external");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let asked = other.take();
-    assert_eq!(asked.len(), 1, "{asked:?}");
-    for name in ["signature", "authorization", "cookie"] {
-        assert_eq!(asked[0].header(name), None, "{asked:?}");
+    let (release, issue) =
+        (&["release", "download", "v1"][..], &["issue", "attachment", "download", "4"][..]);
+    for (what, pattern) in [(release, "external"), (issue, "external"), (issue, "stored")] {
+        let out = get(what, pattern);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let asked = other.take();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        for name in ["signature", "authorization", "cookie"] {
+            assert_eq!(asked[0].header(name), None, "{asked:?}");
+        }
     }
-    assert!(!get("attachment").status.success(), "the instance's own files are on the instance");
-    assert!(other.take().is_empty());
+    for what in [release, issue] {
+        assert!(!get(what, "attachment").status.success(), "the instance's own files are on it");
+        assert!(other.take().is_empty(), "{what:?}");
+    }
 }
 
 /// Bug this prevents: nobody told that a server can use a signature on another instance with the
@@ -1453,7 +1472,7 @@ fn a_checkout_on_one_of_two_hosts_never_falls_back_to_the_active_one() {
     git(&work, &["remote", "add", "origin", "git@127.0.0.1:o/r.git"]);
     let run = |args: &[&str]| cmd(dir.path()).current_dir(&work).args(args).assert();
     let settle = format!("fjo config set ssh_host 127.0.0.1 --host {}", host(&other));
-    let about_a_repository: [&[&str]; 31] = [
+    let about_a_repository: [&[&str]; 34] = [
         &["notification", "read", "-R", "o/r"],
         &["notification", "list", "-R", "o/r"],
         &["admin", "adopt", "adopt", "o/r", "--yes"],
@@ -1480,6 +1499,9 @@ fn a_checkout_on_one_of_two_hosts_never_falls_back_to_the_active_one() {
         &["repo", "set-default", "o/r"],
         &["issue", "list"],
         &["issue", "list", "-R", "o/r"],
+        &["issue", "attachment", "download", "4"],
+        &["issue", "edit", "4", "-p", "Roadmap"],
+        &["milestone", "view", "m", "-R", "o/r"],
         &["api", "-X", "DELETE", "repos/o/r"],
         &["api", "repos/{owner}/{repo}"],
         &["raw", "repo", "delete", "o", "r"],
