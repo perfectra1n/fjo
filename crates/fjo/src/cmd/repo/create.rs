@@ -15,11 +15,11 @@ use std::path::{Path, PathBuf};
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
-use forgejo_core::Result;
 use forgejo_core::context::RemoteOn;
 use forgejo_core::context::git::{CloneSpec, GitCtx, PushSpec};
 use forgejo_core::http::redact;
 use forgejo_core::types::{RepoRef, RepoSlug};
+use forgejo_core::{ErrorKind, Result};
 use forgejo_model::{
     CreateRepoOption, CreateRepoOptionTrustModel, EditRepoOption, GenerateRepoOption,
     MigrateRepoOptionsService, ObjectFormatName, Repository, Team,
@@ -580,7 +580,7 @@ async fn after(
     // A team with access to all of its organization's repositories has it already, and Forgejo
     // answers 422 when it is given twice.
     if let Some(team) = team.filter(|team| !team.includes_all_repositories) {
-        match api.repo().add_team(&slug.owner, &slug.name, &team.name).await {
+        match give_access(api, &slug, &team).await {
             Ok(()) => {
                 support::note(rt.term(), &format!("gave team {} access", team.name));
                 steps.done(format!("team {} was given access", team.name));
@@ -616,6 +616,24 @@ async fn after(
     undone.extend(steps.attempt(local_steps(rt, args, &repo)));
     steps.finish(undone)?;
     Ok(repo)
+}
+
+/// Give `team` access to the new repository.
+///
+/// Forgejo answers 422 for a team that has it already, and a PUT whose answer was lost is sent
+/// again: that refusal is then the first one's success. So a refused team is looked up among the
+/// repository's, and one that is there has what was asked for.
+async fn give_access(api: &Api, slug: &RepoSlug, team: &Team) -> Result<()> {
+    let Err(refused) = api.repo().add_team(&slug.owner, &slug.name, &team.name).await else {
+        return Ok(());
+    };
+    if matches!(refused.kind(), ErrorKind::Validation { .. })
+        && let Ok(teams) = api.repo().list_teams(&slug.owner, &slug.name).await
+        && teams.iter().any(|there| there.id == team.id)
+    {
+        return Ok(());
+    }
+    Err(refused)
 }
 
 /// `--source`, `--push` and `--clone`, each of which needs the one before.
@@ -683,7 +701,6 @@ mod tests {
     use std::sync::Arc;
 
     use clap::Parser;
-    use forgejo_core::ErrorKind;
     use forgejo_core::context::git::FakeGit;
     use forgejo_core::http::FakeTransport;
     use forgejo_core::http::transport::Canned;
@@ -912,6 +929,32 @@ mod tests {
         let (result, fake) = created(&["acme/x", "--team", "owners"]);
         result.unwrap();
         assert_eq!(writes(&fake), ["POST /api/v1/orgs/acme/repos"]);
+    }
+
+    /// Bug this prevents: a team reported as not given access because the answer to the first PUT
+    /// was lost and the second is told that the team is there. One that is not there stays refused.
+    #[test]
+    fn a_team_that_has_access_after_a_lost_answer_was_given_it() {
+        for (teams, given) in
+            [(r#"[{"id":7,"name":"Dev Team"}]"#, true), (r#"[{"id":8,"name":"ops"}]"#, false)]
+        {
+            // The answer to the PUT sent again: a test's client repeats nothing itself.
+            let path = "/api/v1/repos/acme/x/teams/Dev%20Team";
+            let again = Canned::json(422, r#"{"message":"team is already added to repo"}"#);
+            let fake = t::on(server(), "PUT", path, again);
+            let fake = t::on(fake, "GET", "/api/v1/repos/acme/x/teams", Canned::json(200, teams));
+            let argv = ["acme/x", "--team", "dev team"];
+            let (result, ..) = created_on(fake, t::checkout, &argv);
+            match result {
+                Ok(()) => assert!(given, "{teams}"),
+                Err(e) => {
+                    assert!(!given, "{teams}: {e}");
+                    let ErrorKind::PartlyDone { failed, .. } = e.kind() else { panic!("{e:?}") };
+                    let said = failed[0].1.server_message.as_deref().unwrap_or_default();
+                    assert!(said.contains("already added"), "{failed:?}");
+                }
+            }
+        }
     }
 
     /// Bug this prevents: a mistyped team, or an owner that has none, discovered only after the
