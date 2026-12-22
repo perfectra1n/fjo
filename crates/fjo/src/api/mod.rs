@@ -26,6 +26,7 @@ use std::borrow::Cow;
 use std::io::Write;
 
 use clap::{ArgMatches, Args};
+use forgejo_core::error::classify::excerpt;
 use forgejo_core::error::{Error, ErrorKind, Result, usage};
 use forgejo_core::http::{Accept, Body, Client, Mime, RawResponse, Request, encode, redact};
 use serde_json::Value;
@@ -275,7 +276,7 @@ fn write_response(
             Error::new(ErrorKind::Decode {
                 pointer: "/".to_owned(),
                 expected: e.to_string(),
-                body_excerpt: String::from_utf8_lossy(body).chars().take(400).collect(),
+                body_excerpt: excerpt(&String::from_utf8_lossy(body)),
             })
         })?;
         pipeline.render(value, &dest.drawn_for(rt.term()), &mut text)?;

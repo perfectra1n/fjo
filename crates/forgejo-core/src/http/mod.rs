@@ -46,7 +46,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::capabilities::{self, Capabilities};
-use crate::error::classify::{self, ClassifyCtx, RepoProbe};
+use crate::error::classify::{self, ClassifyCtx, RepoProbe, excerpt};
 use crate::error::{CredentialKind, Error, ErrorKind, RequestCtx, Result, TokenSource, usage};
 
 /// The HTTP method type, re-exported.
@@ -1228,7 +1228,7 @@ impl Client {
         Err(Error::new(ErrorKind::Decode {
             pointer: "/".to_owned(),
             expected: "a JSON array of items".to_owned(),
-            body_excerpt: excerpt(bytes),
+            body_excerpt: excerpt(&String::from_utf8_lossy(bytes)),
         })
         .with_ctx(self.ctx(req, None)))
     }
@@ -1243,7 +1243,7 @@ impl Client {
         Error::new(ErrorKind::Decode {
             pointer: pointer.to_owned(),
             expected: e.inner().to_string(),
-            body_excerpt: excerpt(bytes),
+            body_excerpt: excerpt(&String::from_utf8_lossy(bytes)),
         })
         .with_ctx(self.ctx(req, None))
     }
@@ -1487,17 +1487,6 @@ fn json_pointer(path: &serde_path_to_error::Path) -> String {
         }
     }
     if out.is_empty() { "/".to_owned() } else { out }
-}
-
-fn excerpt(bytes: &[u8]) -> String {
-    const MAX: usize = 400;
-    let s = String::from_utf8_lossy(bytes);
-    let s = s.trim();
-    if s.chars().count() <= MAX {
-        return s.to_owned();
-    }
-    let head: String = s.chars().take(MAX).collect();
-    format!("{head}…")
 }
 
 async fn collect(mut body: ByteStream) -> Result<Bytes> {
@@ -1871,7 +1860,7 @@ mod tests {
     #[test]
     fn json_pointer_escapes_rfc_6901_specials() {
         // Exercised via the public behaviour above; this pins the escaping rule itself.
-        assert_eq!(excerpt(b"  hi  "), "hi");
+        assert_eq!(excerpt("  hi  "), "hi");
     }
 
     #[tokio::test]

@@ -1807,7 +1807,11 @@ mod tests {
     /// Bug this prevents: a host that does not parse quoted back with the password typed in it.
     #[test]
     fn a_refused_host_is_quoted_without_its_credentials() {
-        for typed in ["https://user:hunter2-in-the-host@", "user:hunter2-in-the-host@:99999"] {
+        for typed in [
+            "https://user:hunter2-in-the-host@",
+            "user:hunter2-in-the-host@:99999",
+            "user:hunter2 and-more@h.test",
+        ] {
             let e = HostKey::parse(typed).expect_err(typed).to_string();
             assert!(!e.contains("hunter2"), "{e}");
             assert!(e.contains("<redacted>@"), "{e}");

@@ -220,6 +220,11 @@ pub fn body_value(cx: BodyContext<'_>, key: &str, value: &str) -> String {
     if names_an_address(key) {
         return argument(value).into_owned();
     }
+    // One URL whose password has a space in it, and not a text that starts with a URL.
+    let ends_in_url = value.rsplit_once('@').is_some_and(|(_, h)| !h.contains(char::is_whitespace));
+    if scheme_len(value) > 0 && ends_in_url {
+        return argument(value).into_owned();
+    }
     url_or_urls_in(value).into_owned()
 }
 
@@ -789,7 +794,21 @@ pub fn typed(value: &str) -> String {
     let core = value.trim();
     let start = value.len() - value.trim_start().len();
     let (lead, trail) = (&value[..start], &value[start + core.len()..]);
-    format!("{lead}{}{trail}", url(core))
+    let spaced = spaced_userinfo(core).or_else(|| typed_login(core)).into_iter().collect();
+    format!("{lead}{}{trail}", then(masked(core, spaced), url))
+}
+
+/// The userinfo of a typed value with whitespace in it, scheme or not: all up to the last `@`,
+/// when there is a `:` in it with a password after it. `h:3000/a b@c` has a port there, and
+/// `a/b: c@d` starts with a path.
+fn typed_login(value: &str) -> Option<Range<usize>> {
+    let start = authority_start(value);
+    let len = value[start..].rfind('@')?;
+    let userinfo = &value[start..start + len];
+    let (login, password) = userinfo.split_once(':')?;
+    let port = password.split_once('/').is_some_and(|(p, _)| p.bytes().all(|b| b.is_ascii_digit()));
+    let spaced = userinfo.contains(char::is_whitespace);
+    (spaced && !port && !login.contains(['/', '?', '#'])).then_some(start..start + len)
 }
 
 /// A URL with its credentials left out rather than masked, for a command meant to be pasted:
@@ -1353,6 +1372,44 @@ mod tests {
             (" o/r ", " o/r "),
         ] {
             assert_eq!(typed(value), kept, "{value:?}");
+        }
+    }
+
+    /// Bug this prevents: a login with a space in its password refused with the password quoted,
+    /// because only a scheme in front said that what comes before the `@` is one.
+    #[test]
+    fn a_space_in_a_typed_password_does_not_defeat_the_masking() {
+        for (value, kept) in [
+            ("u:pass x@h", "<redacted>@h"),
+            ("u:pass x@h/o/r", "<redacted>@h/o/r"),
+            ("u:12 34@h", "<redacted>@h"),
+            ("//u:pass x@h", "//<redacted>@h"),
+            ("x u:pass@h", "<redacted>@h"),
+            ("u:pass x/y@h", "<redacted>@h"),
+            ("u:p/ss x@h", "<redacted>@h"),
+            ("https://u:pass x/y@h", "https://<redacted>@h"),
+            (" u:pass x@h ", " <redacted>@h "),
+            // No password: a host with a port and a path, a path with an `@`, plain words.
+            ("h:3000/a b@c", "h:3000/a b@c"),
+            ("https://h:3000/a b@c", "https://h:3000/a b@c"),
+            ("a/b: c@d", "a/b: c@d"),
+            ("Bob Smith <bob@h>", "Bob Smith <bob@h>"),
+        ] {
+            assert_eq!(typed(value), kept, "{value:?}");
+        }
+    }
+
+    /// Bug this prevents: a request body shown by a dry run with the password of a URL in it,
+    /// because a space in the password ended the URL.
+    #[test]
+    fn a_body_value_that_is_a_url_with_a_space_in_its_password_is_masked() {
+        let cx = BodyContext::default();
+        for (value, kept) in [
+            ("https://u:pass x@h/o/r", "https://<redacted>@h/o/r"),
+            ("https://u:pass x@h", "https://<redacted>@h"),
+            ("https://h.test: ask bob@h.test about it", "https://h.test: ask bob@h.test about it"),
+        ] {
+            assert_eq!(body_value(cx, "description", value), kept);
         }
     }
 

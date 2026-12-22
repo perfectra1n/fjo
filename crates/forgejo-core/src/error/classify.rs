@@ -74,6 +74,8 @@
 //! `server says: Not Found` never takes up a line and `could not find 'no-such-branch'…` always
 //! does.
 
+use std::borrow::Cow;
+
 use http::HeaderMap;
 
 use super::{ErrorKind, FieldError, Resource};
@@ -210,7 +212,21 @@ impl ServerBody {
 }
 
 /// Parse an error body, trying every shape Forgejo uses.
+///
+/// Every text in it comes back with the credentials of its URLs masked: a server quotes the
+/// address of a mirror or a webhook it could not reach, password and all.
 pub fn parse_body(headers: &HeaderMap, body: &[u8]) -> ServerBody {
+    let mut said = read_body(headers, body);
+    let fields = said.fields.iter_mut().map(|f| &mut f.message);
+    for text in said.message.iter_mut().chain(&mut said.errors).chain(fields) {
+        if let Cow::Owned(masked) = redact::urls_in_text(text) {
+            *text = masked;
+        }
+    }
+    said
+}
+
+fn read_body(headers: &HeaderMap, body: &[u8]) -> ServerBody {
     let text = String::from_utf8_lossy(body);
     let trimmed = text.trim();
     let content_type = headers
@@ -223,7 +239,7 @@ pub fn parse_body(headers: &HeaderMap, body: &[u8]) -> ServerBody {
         || trimmed.starts_with("<!doctype")
         || trimmed.starts_with("<html");
 
-    let mut out = ServerBody { raw: clip(trimmed), is_html, ..ServerBody::default() };
+    let mut out = ServerBody { raw: excerpt(trimmed), is_html, ..ServerBody::default() };
 
     let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
         return out;
@@ -334,7 +350,10 @@ fn as_message(v: &serde_json::Value) -> Option<String> {
     }
 }
 
-fn clip(s: &str) -> String {
+/// The start of a body, for an error that quotes it. Its URLs lose their credentials before it is
+/// cut: in half a userinfo nothing says that it is one.
+pub fn excerpt(body: &str) -> String {
+    let s = &*redact::urls_in_text(body.trim());
     if s.chars().count() <= EXCERPT {
         return s.to_owned();
     }
@@ -540,7 +559,7 @@ fn not_found_message(sb: &ServerBody) -> Option<String> {
     if RESTATES_THE_STATUS.contains(&flat.as_str()) {
         return None;
     }
-    Some(redact::urls_in_text(msg).into_owned())
+    Some(msg.to_owned())
 }
 
 fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
@@ -1080,6 +1099,35 @@ mod tests {
                 if let Some((_, named)) = text.split_once("(HTTP ") {
                     assert_eq!(named.trim_end_matches(')'), status.to_string(), "{text}");
                 }
+            }
+        }
+    }
+
+    /// Bug this prevents: a server that quotes the address it could not reach (a mirror's, a
+    /// webhook's) having its password printed, for every status but the two whose text was masked.
+    #[test]
+    fn a_password_in_the_servers_text_is_masked_for_every_status() {
+        let said = "cannot reach https://bob:hunter2@h.test/o/r";
+        // Cut in the middle of the password: nothing left in the excerpt says that it is one.
+        let cut = format!(
+            "{} https://bob:hunter2{}@h.test/o/r",
+            "x".repeat(EXCERPT - 25),
+            "y".repeat(30)
+        );
+        for status in 400..=599_u16 {
+            for body in [
+                said.to_owned(),
+                format!(r#"{{"message":"{said}"}}"#),
+                format!(r#"{{"error":"{said}"}}"#),
+                format!(r#"{{"errors":["{said}"]}}"#),
+                format!(r#"{{"errors":[{{"field":"url","message":"{said}"}}]}}"#),
+                format!(r#"{{"clone_addr":["{said}"]}}"#),
+                format!(r#"["{said}"]"#),
+                format!(r#"{{"nested":{{"why":"{said}"}}}}"#),
+                cut.clone(),
+            ] {
+                let kind = classify(status, &HeaderMap::new(), body.as_bytes(), &ctx());
+                assert!(!format!("{kind:?}").contains("hunter2"), "{status} {body}: {kind:?}");
             }
         }
     }
