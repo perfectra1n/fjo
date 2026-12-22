@@ -161,12 +161,12 @@ pub async fn write(
     };
     let missed = ask.that_are(false, &now, slug);
     let step = format!("ask {} to review", missed.join(", "));
-    let why = "Forgejo accepted the request, and shows no request to them";
-    correct(rest, &asked, (ask.names(slug), missed), &step, why)?;
+    let why = format!("Forgejo accepted it, and shows no request to {}", missed.join(", "));
+    correct(rest, &asked, (ask.names(slug), missed), &step, &why)?;
     let missed = withdraw.that_are(true, &now, slug);
     let step = format!("withdraw the review request of {}", missed.join(", "));
-    let why = "Forgejo accepted it, and the request is still there";
-    correct(rest, &withdrawn, (withdraw.names(slug), missed), &step, why)?;
+    let why = format!("Forgejo accepted it, and still shows the request to {}", missed.join(", "));
+    correct(rest, &withdrawn, (withdraw.names(slug), missed), &step, &why)?;
     Ok(now)
 }
 
@@ -360,8 +360,7 @@ mod tests {
         let ran = run(&argv, forge("", &after));
         assert_eq!((ran.code, ran.out.as_str()), (1, "https://forge.test/acme/r/pulls/5\n"));
         assert!(
-            ran.said
-                .contains("ask acme/core to review: Forgejo accepted the request, and shows no"),
+            ran.said.contains("ask acme/core to review: Forgejo accepted it, and shows no"),
             "{}",
             ran.said
         );
@@ -384,7 +383,7 @@ mod tests {
         let argv = ["pr", "edit", "5", "--remove-reviewer", "ann"];
         let ran = run(&argv, forge(&pr(json!({})), &pr(json!({}))));
         assert_eq!(ran.code, 2, "{}", ran.out);
-        assert!(ran.said.contains("the request is still there"), "{}", ran.said);
+        assert!(ran.said.contains("still shows the request to ann"), "{}", ran.said);
     }
 
     /// A team that cannot be asked, or that there is not, costs no pull request, no title and no
