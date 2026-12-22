@@ -53,6 +53,8 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("mirror status", "a summary of one repository"),
     ("nodeinfo", "one document"),
     ("nodeinfo limits", "one document"),
+    ("notification view", "one thread"),
+    ("notification watch", "a stream, until it is stopped"),
     ("org view", "one organization"),
     ("package view", "one package"),
     ("pr checks", "every check of one commit; a cut list would hide a failure"),

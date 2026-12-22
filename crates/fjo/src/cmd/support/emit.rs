@@ -229,6 +229,8 @@ pub struct Emit {
     /// Shared with the documents [`held`] for a plan's one array, which are printed here after
     /// the last target.
     dest: Rc<RefCell<Dest>>,
+    /// Whether [`Emit::record`] has written a record yet, so `--csv` writes its header once.
+    streaming: bool,
 }
 
 impl Emit {
@@ -253,6 +255,7 @@ impl Emit {
             triad: Rc::new(triad),
             machine_flag: globals.machine_flag(),
             dest: Dest::shared(Sink::Output(globals.output.clone())),
+            streaming: false,
         }))
     }
 
@@ -266,6 +269,7 @@ impl Emit {
             triad: Rc::default(),
             machine_flag: globals.machine_flag(),
             dest: Dest::shared(Sink::Output(globals.output.clone())),
+            streaming: false,
         }
     }
 
@@ -434,6 +438,46 @@ impl Emit {
             usage(format!("could not serialise the response for output: {e}"))
         })?;
         self.render_machine(value)
+    }
+
+    /// One item of an open-ended stream (a watch), written and flushed at once.
+    ///
+    /// Under machine output it is one compact JSON object per line (`--json` fields and `--jq` /
+    /// `--template` applied per item), or one CSV row under `--csv` with the header before the
+    /// first; otherwise the human line `human` returns, with a newline added. Nothing is
+    /// buffered beyond the item, so a reader sees each one as it happens, and `--output`'s file
+    /// receives every record of the run.
+    pub fn record<T: Serialize + ?Sized>(
+        &mut self,
+        item: &T,
+        human: impl FnOnce(&Term) -> String,
+    ) -> Result<()> {
+        if !self.machine() {
+            let line = human(&self.term);
+            return self.write_bytes(format!("{line}\n").as_bytes());
+        }
+        let value = super::to_value(item)?;
+        let header = match self.streaming {
+            true => output::csv::Header::Skip,
+            false => output::csv::Header::Write,
+        };
+        // Rendered before the destination is opened, as [`print_document`] does.
+        let (triad, term) = (&self.triad, &self.term);
+        let record = output::rendered(|out| triad.render_record(value, term, header, out))?;
+        self.streaming = true;
+        self.write_bytes(&record)
+    }
+
+    /// The end of a stream that [`Emit::record`] printed: nothing more, except the header of a
+    /// `--csv` that had no record, which is how an empty list is written there.
+    pub fn end_of_stream(&mut self) -> Result<()> {
+        if self.streaming || !self.triad.is_csv() {
+            return self.nothing();
+        }
+        let (triad, term) = (&self.triad, &self.term);
+        let header = output::rendered(|out| triad.render(Value::Array(Vec::new()), term, out))?;
+        self.streaming = true;
+        self.write_bytes(&header)
     }
 
     /// One line of prose on stdout (a URL, `✓ created board …`), with a newline added.
@@ -869,6 +913,97 @@ mod tests {
         })
         .unwrap();
         buf.text()
+    }
+
+    /// Bug this prevents: a command asking for (and failing on) a field nobody selected, or
+    /// leaving out one that a filter without `--json` reads.
+    #[test]
+    fn a_field_is_selected_unless_json_names_only_others() {
+        let selects = |g: GlobalOpts| {
+            let (e, _) = ready(&g, FieldTable::Local(LOCAL), &Term::piped());
+            (e.selects("host"), e.selects("user"))
+        };
+        assert_eq!(selects(globals(Some("user"))), (false, true));
+        assert_eq!(selects(globals(Some("user, host"))), (true, true));
+        let jq = GlobalOpts { jq: Some(".host".into()), ..GlobalOpts::default() };
+        assert_eq!(selects(jq), (true, true));
+        assert_eq!(selects(globals(None)), (false, false), "no machine output at all");
+    }
+
+    fn records(g: &GlobalOpts, term: &Term) -> String {
+        let (mut e, buf) = ready(g, FieldTable::Local(LOCAL), term);
+        for (host, user) in [("a.example", "ada"), ("b.example", "bob")] {
+            e.record(&json!({"host": host, "user": user}), |_| format!("{user}@{host}")).unwrap();
+        }
+        buf.text()
+    }
+
+    /// A watch's consumer reads line by line, so even on a terminal a record is one line, never
+    /// the pretty-printed document `--json` gives a whole result.
+    #[test]
+    fn record_writes_one_compact_line_per_item_under_json() {
+        let out = records(&globals(Some("user")), &Term::tty(80));
+        assert_eq!(out, "{\"user\":\"ada\"}\n{\"user\":\"bob\"}\n");
+    }
+
+    #[test]
+    fn record_writes_the_csv_header_once() {
+        let g = GlobalOpts {
+            json: Some("user,host".into()),
+            encoding: output::Encoding::Csv,
+            ..GlobalOpts::default()
+        };
+        assert_eq!(records(&g, &Term::piped()), "user,host\nada,a.example\nbob,b.example\n");
+    }
+
+    /// Bug this prevents: a watch under `--csv` that saw nothing writing a file without a header,
+    /// which a reader of CSV refuses where the empty list has one.
+    #[test]
+    fn a_stream_without_a_record_is_an_empty_list() {
+        let ended = |g: &GlobalOpts, records: usize| {
+            let (mut e, buf) = ready(g, FieldTable::Local(LOCAL), &Term::piped());
+            for _ in 0..records {
+                e.record(&json!({"host": "h", "user": "u"}), |_| String::new()).unwrap();
+            }
+            e.end_of_stream().unwrap();
+            buf.text()
+        };
+        let encoding = output::Encoding::Csv;
+        let csv = GlobalOpts { json: Some("user,host".into()), encoding, ..Default::default() };
+        assert_eq!(ended(&csv, 0), "user,host\n");
+        assert_eq!(ended(&csv, 1), "user,host\nu,h\n");
+        assert_eq!(ended(&GlobalOpts { jq: Some(".user".into()), ..csv }, 0), "");
+        assert_eq!(ended(&globals(Some("user")), 0), "");
+        assert_eq!(ended(&globals(None), 0), "");
+    }
+
+    #[test]
+    fn record_applies_jq_per_item() {
+        let g = GlobalOpts { jq: Some(".user".into()), ..GlobalOpts::default() };
+        assert_eq!(records(&g, &Term::piped()), "ada\nbob\n");
+    }
+
+    #[test]
+    fn record_ends_each_template_result_with_a_newline() {
+        let g = GlobalOpts { template: Some("{{.user}}".into()), ..GlobalOpts::default() };
+        assert_eq!(records(&g, &Term::piped()), "ada\nbob\n");
+        let g = GlobalOpts { template: Some("{{.user}}\n".into()), ..GlobalOpts::default() };
+        assert_eq!(records(&g, &Term::piped()), "ada\nbob\n", "no second newline");
+        // A template that prints nothing for a record prints no blank line for it.
+        let g = GlobalOpts {
+            template: Some("{{if .host}}{{.user}}{{end}}".into()),
+            ..GlobalOpts::default()
+        };
+        let (mut e, buf) = ready(&g, FieldTable::Local(LOCAL), &Term::piped());
+        e.record(&json!({"host": "a.example", "user": "ada"}), |_| String::new()).unwrap();
+        e.record(&json!({"host": "", "user": "nobody"}), |_| String::new()).unwrap();
+        e.record(&json!({"host": "b.example", "user": "bob"}), |_| String::new()).unwrap();
+        assert_eq!(buf.text(), "ada\nbob\n");
+    }
+
+    #[test]
+    fn record_human_lines_are_flushed_in_order() {
+        assert_eq!(records(&globals(None), &Term::piped()), "ada@a.example\nbob@b.example\n");
     }
 
     /// Bug this prevents: `--json nosuchfield` reaching the network and failing at the server,
