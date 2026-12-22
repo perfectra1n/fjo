@@ -98,7 +98,7 @@ impl OnServer {
         }
         match HeadBranch::of(api, slug, pr, Closed::Before).await? {
             HeadBranch::Delete { branch, .. } => Ok(Self::Goes(branch)),
-            HeadBranch::None(why) => Ok(Self::Stays(why.to_owned())),
+            HeadBranch::None(why) => Ok(Self::Stays(why)),
             HeadBranch::Kept(why) => Err(usage(format!("nothing was deleted: {why}"))),
         }
     }

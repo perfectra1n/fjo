@@ -20,7 +20,11 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     Case { argv: &["branch", "rename", "topic", "topic-2"], reads: &[], git: checkout },
-    Case { argv: &["branch", "delete", "topic", "--yes"], reads: &[], git: checkout },
+    Case {
+        argv: &["branch", "delete", "topic", "--yes"],
+        reads: &[("/api/v1/repos/o/r/pulls", "[]")],
+        git: checkout,
+    },
     Case {
         argv: &["branch", "protect", "main"],
         reads: &[("/api/v1/repos/o/r/branch_protections", "[]"), (MAIN, PROTECTED)],

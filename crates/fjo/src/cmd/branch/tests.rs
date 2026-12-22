@@ -275,14 +275,49 @@ fn delete_leaves_a_branch_that_pull_requests_need_unless_told_to_close_them() {
     done.result.unwrap();
     assert!(done.err.contains("closes the open pull requests #5"), "{}", done.err);
     assert_eq!(writes(&fake).len(), 1);
+}
 
-    // Not being able to name them is no reason to keep the branch.
-    let broken = Canned::json(500, r#"{"message":"no"}"#);
-    let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r/pulls", broken);
-    let fake = Arc::new(server_from(fake));
-    let argv = ["branch", "delete", "feature", "--yes"];
-    t::run_captured(&argv, fake.clone(), t::checkout).0.unwrap();
-    assert_eq!(writes(&fake).len(), 1);
+/// Bug this prevents: pull requests closed that nobody was told of, because the list of them could
+/// not be read. One that the caller may not see at all is no reason to keep the branch for good.
+#[test]
+fn delete_leaves_a_branch_when_it_cannot_tell_what_that_closes() {
+    let run = |broken: &str, status: u16, more: &[&str]| {
+        let fork = r#"{"full_name":"o/r","default_branch":"main","fork":true,"forks_count":1,
+            "parent":{"full_name":"up/r"}}"#;
+        let answer = Canned::json(status, r#"{"message":"no"}"#);
+        let fake = t::on(t::transport(), "GET", broken, answer);
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r", Canned::json(200, fork));
+        let forks = t::one_page(r#"[{"full_name":"al/r"}]"#);
+        let mut fake = t::on(fake, "GET", "/api/v1/repos/o/r/forks", forks);
+        for repo in ["o/r", "up/r", "al/r"] {
+            fake = t::on(fake, "GET", &format!("/api/v1/repos/{repo}/pulls"), t::one_page("[]"));
+        }
+        let fake = Arc::new(server_from(fake));
+        let argv = [&["branch", "delete", "feature", "--yes"], more].concat();
+        let ran = t::run_both(&argv, &fake, t::checkout);
+        (ran.result, ran.err, writes(&fake).len())
+    };
+    let [here, up, fork] = ["o/r", "up/r", "al/r"].map(|r| format!("/api/v1/repos/{r}/pulls"));
+    for broken in [here.as_str(), &up, &fork, "/api/v1/repos/o/r/forks"] {
+        for status in [500, 502] {
+            let (result, _, deleted) = run(broken, status, &[]);
+            let e = result.unwrap_err();
+            let hint = e.ctx.hint.clone().unwrap_or_default();
+            assert!(deleted == 0 && hint.contains("--close-prs deletes it all the same"), "{e:?}");
+            let (result, said, deleted) = run(broken, status, &["--close-prs"]);
+            result.unwrap();
+            assert!(deleted == 1 && said.contains("could not look for"), "{said}");
+        }
+    }
+    let (result, _, deleted) = run(&here, 403, &[]);
+    assert!(result.is_err() && deleted == 0, "its own list is always asked for");
+    for (closed, what) in [(&up, "the repository this one was forked from"), (&fork, "1 fork")] {
+        for status in [403, 404] {
+            let (result, said, deleted) = run(closed, status, &[]);
+            result.unwrap();
+            assert!(deleted == 1 && said.contains(&format!("in {what};")), "{said}");
+        }
+    }
 }
 
 /// Bug this prevents: the pull request a fork's branch was made for, in the repository it was forked

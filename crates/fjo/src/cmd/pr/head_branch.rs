@@ -35,7 +35,7 @@ pub enum HeadBranch {
     /// it that the caller cannot be told of.
     Delete { branch: String, at: String, unseen: Option<String> },
     /// There is none this command could delete, which is why.
-    None(&'static str),
+    None(String),
     /// It stays, though `--delete-branch` was given, and why.
     Kept(String),
 }
@@ -54,21 +54,20 @@ pub enum Closed {
 
 impl HeadBranch {
     pub async fn of(api: &Api, slug: &RepoSlug, pr: &PullRequest, closed: Closed) -> Result<Self> {
+        let none = |why: &str| Ok(Self::None(why.to_owned()));
         if common::is_agit(pr) {
-            return Ok(Self::None("no head branch to delete: this pull request arrived over AGit"));
+            return none("no head branch to delete: this pull request arrived over AGit");
         }
         let Some(head) = pr.head.as_ref() else {
-            return Ok(Self::None("no head branch to delete"));
+            return none("no head branch to delete");
         };
         if !common::head_in_repo(slug, pr) {
-            return Ok(Self::None(
-                "the head branch is in another repository, so it was left alone",
-            ));
+            return none("the head branch is in another repository, so it was left alone");
         }
         let branch = &head.r#ref;
         // Forgejo names the pull request's own ref once the branch is gone.
         if *branch == own_ref(pr) {
-            return Ok(Self::None("the head branch was already gone"));
+            return none("the head branch was already gone");
         }
         let of = head.repo.as_ref();
         if of.is_some_and(|repo| repo.default_branch == *branch) {
@@ -120,7 +119,7 @@ impl HeadBranch {
         let (branch, at, unseen) = match self {
             Self::Delete { branch, at, unseen } => (branch, at, unseen),
             Self::None(why) => {
-                support::note(term, why);
+                support::note(term, &why);
                 return Ok(());
             }
             Self::Kept(why) => {
@@ -163,19 +162,24 @@ impl HeadBranch {
         };
         support::note(term, &said);
         if let Some(unseen) = unseen {
-            support::warn(&format!(
-                "open pull requests that come from branch {branch} could not be looked for in \
-                 {unseen}; Forgejo closes them with the branch"
-            ));
+            say_unseen(&branch, &unseen);
         }
         Ok(())
     }
 }
 
+/// Say that `branch` may close pull requests nobody could be told of, `unseen`.
+pub fn say_unseen(branch: &str, unseen: &str) {
+    support::warn(&format!(
+        "open pull requests that come from branch {branch} could not be looked for in {unseen}; \
+         Forgejo closes them with the branch"
+    ));
+}
+
 /// The open pull requests that come from `branch` of `slug`, which is `of`, in the repository it was
 /// forked from and in its forks, and [where](unseen) none could be looked for. The inner error is
 /// why a server that failed leaves that open.
-async fn elsewhere(
+pub async fn elsewhere(
     api: &Api,
     slug: &RepoSlug,
     of: Option<&Repository>,
