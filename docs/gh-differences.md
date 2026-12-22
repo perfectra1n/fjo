@@ -207,3 +207,13 @@ In `gh`, `--paginate` belongs to `gh api`, and a list is read in full by giving 
 - **`fjo release delete v1 v2` and `fjo release delete-asset v1 a.tgz b.tgz`** take several, and look all of them up before the first is deleted. An asset is found by its name whatever the case, and an exact match wins.
 - **`fjo release edit TAG -e` and `fjo release create TAG -e`** open the notes in the editor. `gh` does so only from its prompts. `fjo release edit` refuses empty notes or an empty title, because Forgejo ignores them and reports success.
 - **`fjo release list --order asc`** reads every release and reverses the list, because Forgejo has no order parameter.
+
+## 14. Boards: no API behind them
+
+`gh project` drives GitHub's Projects API. Forgejo has none, so `fjo project` uses the routes of the web interface, with the session that `fjo auth login --with-password` saves (see [layers.md](layers.md)).
+
+- **`fjo project edit TITLE --title/--description/--card-type`** changes a board. The form behind it replaces all three together, so `fjo` reads it first and sends back what you did not name. An empty description is refused, because Forgejo ignores it and reports success. Forgejo also opens a closed board of an organisation or a user when it is edited, so `fjo` closes it again.
+- **`fjo project create`** refuses a title that a board already has, ignoring case. `--update-existing` changes that board's description and card type instead.
+- **`fjo project card remove ISSUE`** takes an issue off its board. An issue is on at most one, so naming it is optional; `--project` makes sure it is the one you mean. `gh project item-delete` takes an item id.
+- **`fjo project close|reopen|delete A B`** take several boards, and find all of them before the first is changed.
+- **The card type is shown by the board's edit form only**, so `fjo project view --json` does not have it.

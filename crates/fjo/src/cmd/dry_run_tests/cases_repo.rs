@@ -41,6 +41,17 @@ pub const BOARD: &[(&str, &str)] = &[
     ("/o/r/issues/4", ISSUE_PAGE),
 ];
 
+/// An issue's page that names the board it is on.
+const CARD_PAGE: &str = r#"<div class="issue-title-header" data-issue-id="4"></div>
+    <div class="ui select-project list"><div class="selected">
+    <a class="item muted sidebar-item-link" href="/o/r/projects/1"><svg></svg>Fixture Kanban Board</a>
+    </div></div>"#;
+
+/// A board's edit form, in the shape `templates/projects/new.tmpl` renders.
+const BOARD_FORM: &str = r#"<input name="title" placeholder="Title" value="Fixture Kanban Board" autofocus required>
+    <textarea name="content" placeholder="Description">what it is for</textarea>
+    <input type="hidden" name="card_type" value="images_and_text">"#;
+
 /// A hook whose stored `Authorization` header Forgejo returns, and which an edit sends back.
 pub const HOOK: &str = r#"{"id":3,"type":"forgejo","active":true,"events":["push"],
     "config":{"url":"https://hook.test/old","content_type":"json"},
@@ -147,7 +158,15 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     // ------------------------------------------------------------------------- project
-    Case { argv: &["project", "create", "B", "-R", "o/r"], reads: &[], git: checkout },
+    Case { argv: &["project", "create", "B", "-R", "o/r"], reads: BOARD, git: checkout },
+    Case {
+        argv: &["project", "edit", BOARD_TITLE, "--title", "X", "-R", "o/r"],
+        reads: &[
+            ("/o/r/projects?state=open&page=1", PROJECTS_PAGE),
+            ("/o/r/projects/1/edit", BOARD_FORM),
+        ],
+        git: checkout,
+    },
     Case { argv: &["project", "close", BOARD_TITLE, "-R", "o/r"], reads: BOARD, git: checkout },
     Case { argv: &["project", "reopen", BOARD_TITLE, "-R", "o/r"], reads: BOARD, git: checkout },
     Case {
@@ -174,6 +193,11 @@ pub const CASES: &[Case] = &[
             "o/r",
         ],
         reads: BOARD,
+        git: checkout,
+    },
+    Case {
+        argv: &["project", "card", "remove", "4", "-R", "o/r"],
+        reads: &[("/o/r/issues/4", CARD_PAGE)],
         git: checkout,
     },
     Case {

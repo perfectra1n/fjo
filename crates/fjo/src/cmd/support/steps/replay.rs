@@ -21,7 +21,7 @@ use crate::cmd::support::testing;
 const NO: &str = r#"{"message":"not allowed"}"#;
 
 /// The instance: `o/r` with an issue 5, a pull request 6, a release `v1`, a run 7 with two failed
-/// jobs, and a board, all in one JSON document.
+/// jobs, and a board, and a closed board of `o` itself, all in one JSON document.
 struct Forge {
     state: Value,
     /// Every write that went through, git's among them.
@@ -54,6 +54,7 @@ impl Forge {
             "jobs": {"11": job(11, 7), "12": job(12, 7), "13": job(13, 8)},
             "threads": {"1": "unread", "2": "unread", "3": "unread"},
             "board": {"on": [], "todo": []},
+            "owned": {"title": "Q1", "closed": true},
         });
         Self { state, writes: Vec::new(), asked: 0, refused }
     }
@@ -87,6 +88,7 @@ impl Forge {
         }
         let link = "<https://forge.test/x?page=1>; rel=\"first\"";
         match reply {
+            Value::String(to) if status == 303 => Canned::new(status).with_header("location", to),
             Value::String(page) => Canned::html(status, page),
             Value::Null => Canned::json(status, ""),
             other => Canned::json(status, other.to_string()).with_header("link", link),
@@ -342,6 +344,35 @@ impl Forge {
             }
             ("POST", ["o", "r", "projects", "1", "3", "move"]) => {
                 push(&mut s["board"]["todo"], sent.clone());
+                (200, json!("<p>ok</p>"))
+            }
+            ("GET", ["o", "-", "projects"]) => {
+                let (title, closed) = (s["owned"]["title"].as_str()?, s["owned"]["closed"] == true);
+                let asked = call.query_param("state")? == "closed";
+                let offers = if closed { "open" } else { "close" };
+                let row = format!(
+                    r#"<li class="milestone-card">
+                    <a class="muted tw-break-anywhere" href="/o/-/projects/2">{title}</a>
+                    <a href data-url="/o/-/projects/2/{offers}"></a></li>"#
+                );
+                (200, json!(if asked == closed { row } else { String::new() }))
+            }
+            ("GET", ["o", "-", "projects", "2", "edit"]) => {
+                let title = s["owned"]["title"].as_str()?;
+                let page = format!(
+                    r#"<input name="title" value="{title}"><textarea name="content">d</textarea>
+                    <input type="hidden" name="card_type" value="text_only">"#
+                );
+                (200, json!(page))
+            }
+            ("POST", ["o", "-", "projects", "2", "edit"]) => {
+                let body = call.body_str();
+                let title = body.split('&').find_map(|field| field.strip_prefix("title="))?;
+                s["owned"] = json!({"title": title, "closed": false});
+                (303, json!("/o/-/projects"))
+            }
+            ("POST", ["o", "-", "projects", "2", "close"]) => {
+                s["owned"]["closed"] = json!(true);
                 (200, json!("<p>ok</p>"))
             }
             // Most of it is not here: what the server says of itself, a label of a team.
@@ -644,6 +675,7 @@ fn the_commands_a_partly_done_report_prints_finish_what_the_command_began() {
         (&["repo", "set-default", "p/q"], older_default),
         (&["repo", "fork", "o/r", "--remote", "--upstream-name", "zz"], older_default),
         (&["project", "card", "add", "5", "--project", "Board", "--column", "To do"], clone),
+        (&["project", "edit", "Q1", "--title", "Q2", "--owner", "o"], clone),
     ];
     let wrong = RefCell::new(Vec::new());
     let reports = Cell::new(0);

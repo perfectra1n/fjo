@@ -30,7 +30,7 @@ use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown, Window};
 use crate::global::GlobalOpts;
 use crate::output::project::{FieldKind, FieldSpec};
 use crate::runtime::Runtime;
-use ops::Scope;
+use ops::{By, Scope};
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -42,9 +42,9 @@ pub struct Args {
 const LONG_ABOUT: &str = "\
 Manage project boards (kanban).
 
-Boards are named by title, not by id, and an ambiguous title is refused
-rather than guessed. Closed boards are searched too, so closing one does
-not make it unreachable.
+Boards are named by title, not by id. Titles match ignoring case, an exact
+match wins, and an ambiguous title is refused rather than guessed. Closed
+boards are searched too, so closing one does not make it unreachable.
 
 These are web-only routes: Forgejo has no REST API for projects, so they
 need a session rather than a token. Sign in with
@@ -52,7 +52,10 @@ need a session rather than a token. Sign in with
 
   fjo project list
   fjo project view Roadmap
-  fjo project card move 42 --to Done";
+  fjo project edit Roadmap --title 'Roadmap 2027' --card-type text-only
+  fjo project card move 42 --to Done
+  fjo project card remove 42
+  fjo project close Q1 Q2";
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -62,11 +65,13 @@ pub enum Cmd {
     View(ViewArgs),
     /// Create a board
     Create(CreateArgs),
-    /// Close a board
-    Close(NameArgs),
-    /// Reopen a closed board
-    Reopen(NameArgs),
-    /// Delete a board
+    /// Change a board's title, description or card type
+    Edit(EditArgs),
+    /// Close boards
+    Close(TargetsArgs),
+    /// Reopen closed boards
+    Reopen(TargetsArgs),
+    /// Delete boards
     Delete(DeleteArgs),
     /// Columns on a board
     #[command(subcommand)]
@@ -96,6 +101,25 @@ impl Template {
             Self::None => "none",
             Self::BasicKanban => "basic_kanban",
             Self::BugTriage => "bug_triage",
+        }
+    }
+}
+
+/// How a board shows its cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CardType {
+    /// Titles only
+    TextOnly,
+    /// Titles, with the images attached to each issue
+    ImagesAndText,
+}
+
+impl CardType {
+    /// The `card_type` form value, of which [`Template::wire`] says the same.
+    fn wire(self) -> &'static str {
+        match self {
+            Self::TextOnly => "text_only",
+            Self::ImagesAndText => "images_and_text",
         }
     }
 }
@@ -130,6 +154,35 @@ pub struct NameArgs {
     pub scope: ScopeArgs,
 }
 
+/// Boards, by title — or one by id when two share a title.
+#[derive(Debug, ClapArgs)]
+pub struct TargetsArgs {
+    /// Board titles. All are checked before any is changed
+    #[arg(value_name = "TITLE", required = true)]
+    pub titles: Vec<String>,
+    /// Pick by id, when a title is ambiguous. Only with one title
+    #[arg(value_parser = crate::args::refusing::<ProjectId>, long, value_name = "ID")]
+    pub id: Option<ProjectId>,
+    #[command(flatten)]
+    pub scope: ScopeArgs,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct EditArgs {
+    #[command(flatten)]
+    pub name: NameArgs,
+    /// New title
+    // Not `title`, which is the id of the positional flattened in above.
+    #[arg(long = "title", value_name = "TITLE")]
+    pub new_title: Option<String>,
+    /// New description
+    #[arg(long, value_name = "TEXT")]
+    pub description: Option<String>,
+    /// How the board shows its cards
+    #[arg(long, value_enum, value_name = "TYPE")]
+    pub card_type: Option<CardType>,
+}
+
 #[derive(Debug, ClapArgs)]
 pub struct ViewArgs {
     #[command(flatten)]
@@ -145,8 +198,8 @@ pub struct CreateArgs {
     #[arg(value_name = "TITLE")]
     pub title: String,
     /// Description
-    #[arg(long, default_value = "")]
-    pub description: String,
+    #[arg(long, value_name = "TEXT")]
+    pub description: Option<String>,
     /// Starter columns
     ///
     /// Named `--from-template` and not `--template` because the global `-t/--template` already
@@ -156,6 +209,13 @@ pub struct CreateArgs {
     /// docs/porcelain-conventions.md.
     #[arg(long = "from-template", value_enum, default_value_t = Template::None)]
     pub template: Template,
+    /// How the board shows its cards; images-and-text when omitted, as in the web UI
+    #[arg(long, value_enum, value_name = "TYPE")]
+    pub card_type: Option<CardType>,
+    /// If there is a board of this title, change its description and card type to the ones given
+    /// here instead of failing
+    #[arg(long)]
+    pub update_existing: bool,
     #[command(flatten)]
     pub scope: ScopeArgs,
 }
@@ -163,7 +223,7 @@ pub struct CreateArgs {
 #[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
     #[command(flatten)]
-    pub name: NameArgs,
+    pub targets: TargetsArgs,
     #[command(flatten)]
     pub yes: YesArg,
 }
@@ -265,6 +325,8 @@ pub enum CardCmd {
     Add(CardAddArgs),
     /// Move an issue into a column
     Move(CardMoveArgs),
+    /// Take an issue off the board it is on
+    Remove(CardRemoveArgs),
 }
 
 #[derive(Debug, ClapArgs)]
@@ -297,6 +359,19 @@ pub struct CardMoveArgs {
     pub scope: ScopeArgs,
 }
 
+#[derive(Debug, ClapArgs)]
+pub struct CardRemoveArgs {
+    /// Issue number
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, value_name = "ISSUE")]
+    pub issue: IssueIndex,
+    /// Only if it is on this board
+    #[arg(long, value_name = "TITLE")]
+    pub project: Option<String>,
+    /// Look for that board among an organisation or user's, not the repository's
+    #[arg(long, value_name = "ORG", requires = "project", value_parser = crate::args::account_name)]
+    pub owner: Option<String>,
+}
+
 /// The `--json` fields of `project list`: [`ProjectRef`]'s keys.
 ///
 /// Declared here because the boards are read out of web pages, so there is no API operation to
@@ -324,6 +399,7 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
         Cmd::List(_) => FieldTable::Local(LIST_FIELDS),
         Cmd::View(_) => FieldTable::Local(BOARD_FIELDS),
         Cmd::Create(_)
+        | Cmd::Edit(_)
         | Cmd::Close(_)
         | Cmd::Reopen(_)
         | Cmd::Delete(_)
@@ -350,11 +426,8 @@ async fn dispatch(
     match &args.command {
         Cmd::List(a) => cmd_list(rt, globals, a, emit).await,
         Cmd::View(a) => cmd_view(rt, globals, a, emit).await,
-        Cmd::Create(a) => {
-            let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
-            ops::create(rt, &scope, &a.title, &a.description, a.template.wire()).await?;
-            emit.line(&format!("✓ created board {:?}", a.title))
-        }
+        Cmd::Create(a) => cmd_create(rt, globals, a, emit).await,
+        Cmd::Edit(a) => cmd_edit(rt, globals, a, emit).await,
         Cmd::Close(a) => set_state(rt, globals, a, "close", "closed", emit).await,
         Cmd::Reopen(a) => set_state(rt, globals, a, "open", "reopened", emit).await,
         Cmd::Delete(a) => cmd_delete(rt, globals, a, emit).await,
@@ -392,7 +465,7 @@ async fn cmd_view(
     emit: &mut Emit,
 ) -> Result<()> {
     let scope = Scope::resolve(rt, globals, a.name.scope.owner.as_deref())?;
-    let found = ops::find(rt, &scope, &a.name.title, a.name.id).await?;
+    let found = ops::find(rt, &scope, &a.name.title, By::TitleOrId(a.name.id)).await?;
 
     if a.web {
         // The WebClient already knows the instance's web root and has validated it; asking it
@@ -417,10 +490,84 @@ async fn cmd_view(
     })
 }
 
+async fn cmd_create(
+    rt: &mut Runtime,
+    globals: &GlobalOpts,
+    a: &CreateArgs,
+    emit: &mut Emit,
+) -> Result<()> {
+    let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
+    // Forgejo would make a second board of the same title, which only `--id` tells apart.
+    let all = ops::list(rt, &scope, StateFilter::All).await?;
+    let Some(board) = ops::taken(&all, &scope, &a.title)? else {
+        let description = a.description.as_deref().unwrap_or_default();
+        let card_type = a.card_type.unwrap_or(CardType::ImagesAndText);
+        ops::create(rt, &scope, &a.title, description, a.template, card_type).await?;
+        return emit.line(&format!("✓ created board {:?}", a.title));
+    };
+    if !a.update_existing {
+        return Err(usage(format!(
+            "there is already a board called {:?} (id {}); pass --update-existing to change its \
+             description or card type",
+            board.title, board.id
+        )));
+    }
+    if a.template != Template::None {
+        return Err(usage(format!(
+            "there is already a board called {:?}, and --from-template is only for the columns of \
+             a new one",
+            board.title
+        )));
+    }
+    let patch =
+        ops::Patch { title: None, description: a.description.clone(), card_type: a.card_type };
+    if patch.is_empty() {
+        return Err(usage(format!(
+            "nothing to change on board {:?}: with --update-existing, pass --description or \
+             --card-type",
+            board.title
+        )));
+    }
+    patch.check()?;
+    ops::edit(rt, &scope, &board, &patch).await?;
+    emit.line(&format!("✓ updated board {:?}", board.title))
+}
+
+async fn cmd_edit(
+    rt: &mut Runtime,
+    globals: &GlobalOpts,
+    a: &EditArgs,
+    emit: &mut Emit,
+) -> Result<()> {
+    let patch = ops::Patch {
+        title: a.new_title.clone(),
+        description: a.description.clone(),
+        card_type: a.card_type,
+    };
+    if patch.is_empty() {
+        return Err(usage("nothing to change: pass --title, --description or --card-type"));
+    }
+    patch.check()?;
+    let scope = Scope::resolve(rt, globals, a.name.scope.owner.as_deref())?;
+    let all = ops::list(rt, &scope, StateFilter::All).await?;
+    let board = ops::find_in(&all, &scope, &a.name.title, By::TitleOrId(a.name.id))?;
+    if let Some(title) = &a.new_title {
+        let others = all.iter().filter(|other| other.id != board.id);
+        if let Some(other) = ops::taken(others, &scope, title)? {
+            return Err(usage(format!(
+                "there is already a board called {:?} (id {}); pick another title",
+                other.title, other.id
+            )));
+        }
+    }
+    ops::edit(rt, &scope, board, &patch).await?;
+    emit.line(&format!("✓ updated board {:?}", a.new_title.as_ref().unwrap_or(&board.title)))
+}
+
 async fn set_state(
     rt: &mut Runtime,
     globals: &GlobalOpts,
-    a: &NameArgs,
+    a: &TargetsArgs,
     action: &str,
     said: &str,
     emit: &mut Emit,
@@ -440,8 +587,8 @@ async fn cmd_delete(
     a: &DeleteArgs,
     emit: &mut Emit,
 ) -> Result<()> {
-    let scope = Scope::resolve(rt, globals, a.name.scope.owner.as_deref())?;
-    let plan = boards(rt, &scope, &a.name).await?;
+    let scope = Scope::resolve(rt, globals, a.targets.scope.owner.as_deref())?;
+    let plan = boards(rt, &scope, &a.targets).await?;
     // Deleting a board destroys its columns and its cards' placement. Confirming is the house
     // rule for a destructive verb, and `--yes` is how a script says it meant it.
     plan.confirm(a.yes, |found| format!("delete board {:?} and its columns", found.title))?;
@@ -453,10 +600,14 @@ async fn cmd_delete(
 }
 
 /// Every board named, found before any is changed.
-async fn boards(rt: &mut Runtime, scope: &Scope, a: &NameArgs) -> Result<Plan<ProjectRef>> {
+async fn boards(rt: &mut Runtime, scope: &Scope<'_>, a: &TargetsArgs) -> Result<Plan<ProjectRef>> {
+    if a.id.is_some() && a.titles.len() > 1 {
+        return Err(usage("--id picks one board, so it takes one title"));
+    }
+    let all = ops::list(rt, scope, StateFilter::All).await?;
     Plan::resolve(
-        &[a.title.as_str()],
-        async |title: &&str| ops::find(rt, scope, title, a.id).await,
+        &a.titles,
+        async |title: &String| ops::find_in(&all, scope, title, By::TitleOrId(a.id)).cloned(),
         |board| board.id,
     )
     .await
@@ -471,7 +622,7 @@ async fn cmd_column(
     match c {
         ColumnCmd::Add(a) => {
             let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
-            let found = ops::find(rt, &scope, &a.project, None).await?;
+            let found = ops::find(rt, &scope, &a.project, By::Title).await?;
             let color = a.color.as_ref().map_or("", ColorEdit::as_api);
             ops::add_column(rt, &scope, found.id, &a.title, color).await?;
             emit.line(&format!("✓ added column {:?} to {:?}", a.title, found.title))
@@ -483,7 +634,7 @@ async fn cmd_column(
                 return Err(usage("nothing to change: pass --title, --hex, or both"));
             }
             let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
-            let found = ops::find(rt, &scope, &a.project, None).await?;
+            let found = ops::find(rt, &scope, &a.project, By::Title).await?;
             let board = ops::view(rt, &scope, found.id).await?;
             let column = ops::column_of(&board, &a.column)?;
             // Unchanged fields are sent back as they are: the form takes all three, so omitting
@@ -498,7 +649,7 @@ async fn cmd_column(
         }
         ColumnCmd::Move(a) => {
             let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
-            let found = ops::find(rt, &scope, &a.project, None).await?;
+            let found = ops::find(rt, &scope, &a.project, By::Title).await?;
             let board = ops::view(rt, &scope, found.id).await?;
             let moving = ops::column_of(&board, &a.column)?.id;
             let to = match (&a.before, &a.after, a.first, a.last) {
@@ -516,7 +667,7 @@ async fn cmd_column(
         }
         ColumnCmd::Delete(a) => {
             let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
-            let found = ops::find(rt, &scope, &a.project, None).await?;
+            let found = ops::find(rt, &scope, &a.project, By::Title).await?;
             let board = ops::view(rt, &scope, found.id).await?;
             let column = ops::column_of(&board, &a.column)?;
             support::confirm(
@@ -541,7 +692,9 @@ async fn cmd_card(
     match c {
         CardCmd::Add(a) => {
             let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
-            let found = ops::find(rt, &scope, &a.project, None).await?;
+            let slug = rt.repo(globals)?.slug.clone();
+            scope.takes_issues_of(&slug)?;
+            let found = ops::find(rt, &scope, &a.project, By::Title).await?;
             let internal = internal_id(rt, globals, a.issue).await?;
             // Found before the issue is put on the board, so a mistyped column changes nothing.
             let column = match &a.column {
@@ -551,7 +704,7 @@ async fn cmd_card(
                 }
                 None => None,
             };
-            ops::add_cards(rt, &scope, found.id, &[internal]).await?;
+            ops::assign_cards(rt, &slug, Some(found.id), &[internal]).await?;
             if let Some((col, id)) = column {
                 ops::move_cards(rt, &scope, found.id, id, &[internal]).await.map_err(|e| {
                     let mut steps = Steps::default();
@@ -589,19 +742,43 @@ async fn cmd_card(
             ops::move_cards(rt, &scope, found.id, column, &[internal]).await?;
             emit.line(&format!("✓ moved #{} to {:?} on {:?}", a.issue, a.to, board.title))
         }
+        CardCmd::Remove(a) => {
+            let named = match &a.project {
+                Some(title) => {
+                    let scope = Scope::resolve(rt, globals, a.owner.as_deref())?;
+                    Some(ops::find(rt, &scope, title, By::Title).await?)
+                }
+                None => None,
+            };
+            let slug = rt.repo(globals)?.slug.clone();
+            let page = crate::web::issue_page(rt, &slug, a.issue).await?;
+            let page = page.text();
+            let internal = parse::parse_issue_id(&page)?;
+            let Some((id, title)) = parse::parse_issue_board(&page)? else {
+                return Err(usage(format!("#{} is not on a board", a.issue)));
+            };
+            if let Some(named) = named.filter(|named| named.id != id) {
+                return Err(usage(format!(
+                    "#{} is on board {title:?}, not on {:?}",
+                    a.issue, named.title
+                )));
+            }
+            ops::assign_cards(rt, &slug, None, &[internal]).await?;
+            emit.line(&format!("✓ took #{} off {title:?}", a.issue))
+        }
     }
 }
 
 /// The board an issue is already on, or the one the user named. `add` is how to put it on one.
 async fn locate(
     rt: &mut Runtime,
-    scope: &Scope,
+    scope: &Scope<'_>,
     named: Option<&str>,
     internal: IssueId,
     add: &Command,
 ) -> Result<(ProjectRef, Board)> {
     if let Some(title) = named {
-        let found = ops::find(rt, scope, title, None).await?;
+        let found = ops::find(rt, scope, title, By::Title).await?;
         let board = ops::view(rt, scope, found.id).await?;
         return Ok((found, board));
     }
@@ -630,6 +807,9 @@ async fn internal_id(
     let resp = crate::web::issue_page(rt, &slug, number).await?;
     parse::parse_issue_id(&resp.text())
 }
+
+#[cfg(test)]
+mod command_tests;
 
 #[cfg(test)]
 mod tests {

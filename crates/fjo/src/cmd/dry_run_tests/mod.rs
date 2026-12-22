@@ -247,7 +247,7 @@ fn every_web_session_write_is_withheld_and_is_really_sent_without_the_flag() {
         .collect();
     let leaves: std::collections::BTreeSet<String> =
         web.iter().map(|c| parse(c.argv).leaf_path()).collect();
-    assert_eq!(leaves.len(), 13, "ten project writes and three others: {leaves:?}");
+    assert_eq!(leaves.len(), 15, "twelve project writes and three others: {leaves:?}");
     for case in web {
         let line = case.argv.join(" ");
         let dry = run(case);
@@ -294,15 +294,18 @@ fn a_web_write_is_done_only_when_the_route_says_so() {
     let mut wrong = Vec::new();
     for case in web {
         let line = case.argv.join(" ");
-        let creates = case.argv.starts_with(&["project", "create"]);
+        // The two that post a form, which sends the browser on to the boards when it is taken.
+        let form = [["project", "create"], ["project", "edit"]]
+            .iter()
+            .any(|words| case.argv.starts_with(words));
         let sent = run_with(case, &[]).sent;
         let to_web = sent.iter().find(|s| !s.contains("/api/v1/")).expect("a web write");
         let (method, path) = to_web.split_once(' ').expect("METHOD PATH");
         let away = |status: u16, to: &str| Canned::new(status).with_header("location", to);
         let answers = [
             // (the answer, the exit code or 0, what the error says)
-            (Canned::json(200, r#"{"ok":true}"#), if creates { 1 } else { 0 }, "HTTP 200"),
-            (away(303, "/o/r/projects"), if creates { 0 } else { 1 }, "/o/r/projects"),
+            (Canned::json(200, r#"{"ok":true}"#), if form { 1 } else { 0 }, "HTTP 200"),
+            (away(303, "/o/r/projects"), if form { 0 } else { 1 }, "/o/r/projects"),
             (away(301, &path.replace("/o/r/", "/new/name/")), 1, "o/r has moved to new/name"),
             (away(303, "/user/settings/change_password"), 1, "/user/settings/change_password"),
             (away(303, "/user/login?redirect_to=x"), 1, "has expired"),
@@ -597,6 +600,38 @@ fn a_release_preview_shows_every_write_it_can() {
             "POST releases/5/assets?name=lib.rs",
         ]
     );
+}
+
+/// Bug this prevents: a preview of an edit that leaves out the write after it. Forgejo opens an
+/// owner's board that is edited, so a closed one is closed again.
+#[test]
+fn a_preview_of_an_owners_closed_board_shows_both_writes() {
+    const CLOSED: &str = r#"<li class="milestone-card">
+        <a class="muted tw-break-anywhere" href="/o/-/projects/3">Q1</a>
+        <a class="link-action" href data-url="/o/-/projects/3/open">Open</a></li>"#;
+    const FORM: &str = r#"<input name="title" value="Q1"><textarea name="content"></textarea>
+        <input type="hidden" name="card_type" value="text_only">"#;
+    let o = run(&Case {
+        argv: &["project", "edit", "Q1", "--title", "Q9", "--owner", "o"],
+        reads: &[
+            ("/o/-/projects?state=closed&page=1", CLOSED),
+            ("/o/-/projects?state=open&page=1", ""),
+            ("/o/-/projects?state=closed&page=2", ""),
+            ("/o/-/projects/3/edit", FORM),
+        ],
+        git: checkout,
+    });
+    assert!(o.sent.is_empty(), "{:?}", o.sent);
+    assert!(o.result.as_ref().is_err_and(forgejo_core::dry_run::withheld), "{:?}", o.result);
+    let report = crate::dry_run::to_json(&o.withheld);
+    let urls: Vec<&str> = report["requests"]
+        .as_array()
+        .expect("requests")
+        .iter()
+        .filter_map(|r| r["url"].as_str())
+        .collect();
+    let root = "https://forge.test/o/-/projects/3";
+    assert_eq!(urls, [format!("{root}/edit"), format!("{root}/close")]);
 }
 
 /// The JSON report's contract, through whole commands: under `--json` a write that has nothing

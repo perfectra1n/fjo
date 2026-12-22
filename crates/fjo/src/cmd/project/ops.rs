@@ -11,14 +11,20 @@
 //! willing to hold two boards called `Roadmap`, exactly as it holds two milestones called `1.0`
 //! — which real testing found, and which is why `fjo milestone` established this rule first.
 
-use forgejo_core::error::{ErrorKind, Result, WebAnswer, usage};
+use forgejo_core::dry_run::withheld;
+use forgejo_core::error::render::Command;
+use forgejo_core::error::{Error, ErrorKind, Result, WebAnswer, usage};
 use forgejo_core::http::Method;
+use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::{ColumnId, IssueId, ProjectId};
 use forgejo_core::web::WebBody;
 
-use super::parse::{Board, Column, ProjectRef, parse_board, parse_index};
+use super::parse::{Board, Column, ProjectRef, parse_board, parse_form, parse_index};
+use super::{CardType, Template};
 use crate::args::{OpenClosed, StateFilter};
-use crate::cmd::support::resolve::{Matching, Miss, pick};
+use crate::cmd::support::Reach;
+use crate::cmd::support::resolve::{Matching, Miss, pick, same_name_ci};
+use crate::cmd::support::steps::Steps;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -26,19 +32,50 @@ use crate::runtime::Runtime;
 ///
 /// Forgejo exposes the same verbs under both `/{owner}/{repo}/projects` and
 /// `/{owner}/-/projects`, so this is the only thing that differs between them.
-pub struct Scope {
+pub struct Scope<'a> {
     base: String,
+    whose: Whose<'a>,
+    reach: Reach<'a>,
 }
 
-impl Scope {
-    pub fn resolve(rt: &Runtime, globals: &GlobalOpts, owner: Option<&str>) -> Result<Self> {
-        match owner {
+/// Whose boards a [`Scope`] is.
+enum Whose<'a> {
+    Repo(RepoSlug),
+    Owner(&'a str),
+}
+
+impl<'a> Scope<'a> {
+    pub fn resolve(rt: &Runtime, globals: &'a GlobalOpts, owner: Option<&'a str>) -> Result<Self> {
+        let (base, whose) = match owner {
             // The `-` is Forgejo's own placeholder for "this owner, not a repository".
-            Some(o) => Ok(Self { base: format!("{o}/-/projects") }),
+            Some(o) => (format!("{o}/-/projects"), Whose::Owner(o)),
             None => {
-                let repo = rt.repo(globals)?;
-                Ok(Self { base: format!("{}/{}/projects", repo.slug.owner, repo.slug.name) })
+                let slug = rt.repo(globals)?.slug.clone();
+                (format!("{slug}/projects"), Whose::Repo(slug))
             }
+        };
+        Ok(Self { base, whose, reach: Reach::of(globals) })
+    }
+
+    /// `fjo <words> <title>` on this scope's boards, wherever it is pasted.
+    pub fn command(&self, words: &str, title: &str) -> Command {
+        match &self.whose {
+            Whose::Repo(slug) => self.reach.in_repo(words, slug).operand(title),
+            Whose::Owner(owner) => {
+                self.reach.command(words).operand(title).flag_value("--owner", owner)
+            }
+        }
+    }
+
+    /// Refuse a board that no issue of `slug` can be on: Forgejo puts one only on its own
+    /// repository's boards and those of that repository's owner.
+    pub fn takes_issues_of(&self, slug: &RepoSlug) -> Result<()> {
+        match self.whose {
+            Whose::Owner(owner) if !same_name_ci(owner, &slug.owner) => Err(usage(format!(
+                "an issue of {slug} can be on a board of {slug} or of {}, not on one of {owner}",
+                slug.owner
+            ))),
+            _ => Ok(()),
         }
     }
 
@@ -56,7 +93,11 @@ impl Scope {
 }
 
 /// Every board on the index, for one state.
-pub async fn list(rt: &mut Runtime, scope: &Scope, state: StateFilter) -> Result<Vec<ProjectRef>> {
+pub async fn list(
+    rt: &mut Runtime,
+    scope: &Scope<'_>,
+    state: StateFilter,
+) -> Result<Vec<ProjectRef>> {
     // `all` is two requests rather than a `state=all` guess: the template offers only open and
     // closed, and a query value Forgejo does not understand would silently return one of them.
     let states: &[OpenClosed] = match state {
@@ -92,34 +133,98 @@ pub async fn list(rt: &mut Runtime, scope: &Scope, state: StateFilter) -> Result
     Ok(out)
 }
 
-/// The board a user named, by title or by `--id`.
-pub async fn find(
-    rt: &mut Runtime,
-    scope: &Scope,
-    name: &str,
-    id: Option<ProjectId>,
-) -> Result<ProjectRef> {
+/// How a command lets the user name a board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    /// By title: the command has no `--id`.
+    Title,
+    /// By title, and by `--id` too when one was given.
+    TitleOrId(Option<ProjectId>),
+}
+
+/// The board a user named.
+pub async fn find(rt: &mut Runtime, scope: &Scope<'_>, name: &str, by: By) -> Result<ProjectRef> {
     // Closed boards are searched too: closing one must not make it unreachable, which is the
     // rule `fjo milestone list -s all` already follows.
     let all = list(rt, scope, StateFilter::All).await?;
-    if let Some(id) = id {
-        return all
-            .into_iter()
+    find_in(&all, scope, name, by).cloned()
+}
+
+/// [`find`] in a list already read. Titles match ignoring case, and an exact match wins.
+pub fn find_in<'b>(
+    all: &'b [ProjectRef],
+    scope: &Scope<'_>,
+    name: &str,
+    by: By,
+) -> Result<&'b ProjectRef> {
+    if let By::TitleOrId(Some(id)) = by {
+        let board = all
+            .iter()
             .find(|p| p.id == id)
-            .ok_or_else(|| usage(format!("no board with id {id}")));
+            .ok_or_else(|| usage(format!("no board with id {id}")))?;
+        // `--id` tells apart boards of one title. With the title of another board it is a
+        // mistake, and following the id alone could delete the wrong one.
+        if !same_name_ci(&board.title, name) {
+            return Err(usage(format!(
+                "board {id} is called {:?}, not {name:?}; give its own title with --id",
+                board.title
+            )));
+        }
+        return Ok(board);
     }
-    pick(&all, name, |p| p.title.as_str(), Matching::Exact).cloned().map_err(|miss| match miss {
+    pick(all, name, |p| p.title.as_str(), Matching::IgnoreCase).map_err(|miss| match miss {
         Miss::None { .. } => usage(format!("no board called {name:?}")),
-        Miss::Ambiguous { hits } => usage(format!(
-            "{} boards are called {name:?} (ids {}). Name one with --id <ID>.",
-            hits.len(),
-            hits.iter().map(|p| p.id.to_string()).collect::<Vec<_>>().join(", ")
-        )),
+        Miss::Ambiguous { hits } => {
+            let several = several(name, &hits);
+            usage(match by {
+                By::TitleOrId(_) => format!("{several}. Name one with --id <ID>."),
+                By::Title => format!("{several}. {}", rename_one(scope, &hits)),
+            })
+        }
     })
 }
 
+/// The board that answers to `title`, before one is given it: a second would leave both
+/// reachable only by id. When several do already, that is refused here.
+pub fn taken<'b>(
+    all: impl IntoIterator<Item = &'b ProjectRef>,
+    scope: &Scope<'_>,
+    title: &str,
+) -> Result<Option<ProjectRef>> {
+    let all: Vec<ProjectRef> = all.into_iter().cloned().collect();
+    match pick(&all, title, |p| p.title.as_str(), Matching::IgnoreCase) {
+        Ok(board) => Ok(Some(board.clone())),
+        Err(Miss::None { .. }) => Ok(None),
+        Err(Miss::Ambiguous { hits }) => Err(usage(format!(
+            "{}. Pick another title. {}",
+            several(title, &hits),
+            rename_one(scope, &hits)
+        ))),
+    }
+}
+
+/// `2 boards are called "x", ignoring case (ids 1, 2)`: true of two titles that differ in case and
+/// of two that do not.
+fn several(name: &str, hits: &[&ProjectRef]) -> String {
+    format!(
+        "{} boards are called {name:?}, ignoring case (ids {})",
+        hits.len(),
+        hits.iter().map(|p| p.id.to_string()).collect::<Vec<_>>().join(", ")
+    )
+}
+
+/// How to rename the first of `hits`, so the rest can be named again.
+fn rename_one(scope: &Scope<'_>, hits: &[&ProjectRef]) -> String {
+    let Some(first) = hits.first() else { return String::new() };
+    let rename = scope
+        .command("project edit", &first.title)
+        .flag_value("--id", &first.id.to_string())
+        .flag_value("--title", "NEW TITLE");
+    format!("Rename one, as in: `{rename}`")
+}
+
 /// A board's full contents.
-pub async fn view(rt: &mut Runtime, scope: &Scope, id: ProjectId) -> Result<Board> {
+pub async fn view(rt: &mut Runtime, scope: &Scope<'_>, id: ProjectId) -> Result<Board> {
     let resp = crate::web::page(rt, &scope.board(id)).await?;
     parse_board(id, &resp.text())
 }
@@ -143,34 +248,105 @@ fn column_named<'b>(columns: &'b [Column], name: &str, board: &str) -> Result<&'
 
 pub async fn create(
     rt: &mut Runtime,
-    scope: &Scope,
+    scope: &Scope<'_>,
     title: &str,
     description: &str,
-    template: &str,
+    template: Template,
+    card_type: CardType,
 ) -> Result<()> {
-    // Lowercase field names, and `card_type` "images_and_text" to match what the web UI creates
-    // -- the names established by driving a real instance, not by reading the Go structs, whose
+    // Lowercase field names: the names established by driving a real instance, not by reading the Go structs, whose
     // field names are NOT what the form binding reads. Since Forgejo 17 both types are strings
     // the project service validates (`text_only`/`images_and_text`, and the template names in
     // `Template::wire`); an absent or numeric card type fails that validation as a 500.
     let form = vec![
         ("title".to_owned(), title.to_owned()),
         ("content".to_owned(), description.to_owned()),
-        ("template_type".to_owned(), template.to_owned()),
-        ("card_type".to_owned(), "images_and_text".to_owned()),
+        ("template_type".to_owned(), template.wire().to_owned()),
+        ("card_type".to_owned(), card_type.wire().to_owned()),
     ];
     let path = format!("{}/new", scope.index());
     crate::web::submit_form(rt, &path, form, scope.index()).await
 }
 
-pub async fn set_state(rt: &mut Runtime, scope: &Scope, id: ProjectId, action: &str) -> Result<()> {
+/// The fields of a board to change; the rest stay as they are.
+#[derive(Debug, Clone, Default)]
+pub struct Patch {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub card_type: Option<CardType>,
+}
+
+impl Patch {
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none() && self.description.is_none() && self.card_type.is_none()
+    }
+
+    /// Refuse what Forgejo does not take. An empty title is turned away by the form, and an empty
+    /// description is ignored: the board keeps the one it has, and the answer is a success
+    /// (`services/project/project.go`, `UpdateProject`).
+    pub fn check(&self) -> Result<()> {
+        if self.title.as_deref().is_some_and(|t| t.trim().is_empty()) {
+            return Err(usage("--title cannot be empty"));
+        }
+        if self.description.as_deref().is_some_and(str::is_empty) {
+            return Err(usage(
+                "--description cannot be empty: Forgejo keeps the description a board has when \
+                 an edit gives none",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Change `board`. Its form replaces every field, so the ones `patch` leaves are read from it
+/// first and sent back.
+pub async fn edit(
+    rt: &mut Runtime,
+    scope: &Scope<'_>,
+    board: &ProjectRef,
+    patch: &Patch,
+) -> Result<()> {
+    let path = format!("{}/edit", scope.board(board.id));
+    let now = parse_form(&crate::web::page(rt, &path).await?.text())?;
+    let title = patch.title.clone().unwrap_or(now.title);
+    let form = vec![
+        ("title".to_owned(), title.clone()),
+        ("content".to_owned(), patch.description.clone().unwrap_or(now.description)),
+        ("card_type".to_owned(), patch.card_type.map_or(now.card_type, |t| t.wire().to_owned())),
+    ];
+    let sent = crate::web::submit_form(rt, &path, form, scope.index()).await;
+    // An edit of an owner's board opens it: `EditProjectPost` in `routers/web/org/projects.go`
+    // always sends the status "open" along. The repository's does not.
+    if !board.closed || matches!(scope.whose, Whose::Repo(_)) {
+        return sent;
+    }
+    let preview: Option<Error> = match sent {
+        Err(e) if withheld(&e) => Some(e),
+        other => other.map(|()| None)?,
+    };
+    let closed = set_state(rt, scope, board.id, "close").await.map_err(|e| {
+        let mut steps = Steps::default();
+        steps.done(format!("board {title:?} was updated, which opened it"));
+        let retry = scope.command("project close", &title);
+        let retry = retry.flag_value("--id", &board.id.to_string());
+        steps.failed(format!("close board {title:?} again"), e, [retry.into()])
+    });
+    preview.map_or(closed, Err)
+}
+
+pub async fn set_state(
+    rt: &mut Runtime,
+    scope: &Scope<'_>,
+    id: ProjectId,
+    action: &str,
+) -> Result<()> {
     let path = format!("{}/{action}", scope.board(id));
     crate::web::submit(rt, Method::POST, &path, WebBody::None).await
 }
 
 pub async fn add_column(
     rt: &mut Runtime,
-    scope: &Scope,
+    scope: &Scope<'_>,
     id: ProjectId,
     title: &str,
     color: &str,
@@ -185,7 +361,7 @@ pub async fn add_column(
 
 pub async fn edit_column(
     rt: &mut Runtime,
-    scope: &Scope,
+    scope: &Scope<'_>,
     id: ProjectId,
     column: &Column,
     title: &str,
@@ -205,7 +381,7 @@ pub async fn edit_column(
 /// Write a new column order for a whole board.
 pub async fn reorder_columns(
     rt: &mut Runtime,
-    scope: &Scope,
+    scope: &Scope<'_>,
     id: ProjectId,
     ordered: &[ColumnId],
 ) -> Result<()> {
@@ -266,7 +442,7 @@ pub fn reordered(columns: &[Column], moving: ColumnId, to: Move<'_>) -> Result<V
 
 pub async fn delete_column(
     rt: &mut Runtime,
-    scope: &Scope,
+    scope: &Scope<'_>,
     id: ProjectId,
     column: &Column,
 ) -> Result<()> {
@@ -297,17 +473,20 @@ pub async fn delete_column(
     })
 }
 
-/// Put issues on a board. They land in its default column.
-pub async fn add_cards(
+/// Put issues of `slug` on a board, where they land in its default column, or take them off the
+/// one they are on (`None`). An issue is on one board at most, so putting it on one takes it off
+/// another.
+pub async fn assign_cards(
     rt: &mut Runtime,
-    scope: &Scope,
-    project: ProjectId,
+    slug: &RepoSlug,
+    project: Option<ProjectId>,
     issues: &[IssueId],
 ) -> Result<()> {
     // A single comma-joined field, not repeated parameters -- verified against a real instance.
     let joined = issues.iter().map(IssueId::to_string).collect::<Vec<_>>().join(",");
-    let base = scope.index().trim_end_matches("/projects");
-    let path = format!("{base}/issues/projects?id={project}");
+    // The route is the repository's, whosever the board is, and 0 is its "no board".
+    let project = project.map_or(0, ProjectId::get);
+    let path = format!("{slug}/issues/projects?id={project}");
     crate::web::submit(
         rt,
         Method::POST,
@@ -324,7 +503,7 @@ pub async fn add_cards(
 /// a move posted with the wrong one silently targets a different issue.
 pub async fn move_cards(
     rt: &mut Runtime,
-    scope: &Scope,
+    scope: &Scope<'_>,
     project: ProjectId,
     column: ColumnId,
     ids: &[IssueId],

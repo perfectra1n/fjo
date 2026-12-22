@@ -2,17 +2,17 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Close a board
+Close boards
 
-Usage: fjo project close [OPTIONS] <TITLE>
+Usage: fjo project close [OPTIONS] <TITLE>...
 
 Arguments:
-  <TITLE>
-          Board title
+  <TITLE>...
+          Board titles. All are checked before any is changed
 
 Options:
       --id <ID>
-          Pick by id, when a title is ambiguous
+          Pick by id, when a title is ambiguous. Only with one title
 
       --owner <ORG>
           An organisation or user's boards instead of the repository's

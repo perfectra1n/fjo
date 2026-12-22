@@ -102,6 +102,11 @@ const COLUMN_TITLE: &str = r#"project-column-title-label">"#;
 const CARD_ID: &str = r#"data-issue=""#;
 const CARD_TITLE: &str = r#"class="issue-card-title"#;
 const ISSUE_ID: &str = r#"data-issue-id=""#;
+const ISSUE_BOARD: &str = r#"<div class="ui select-project list">"#;
+const ISSUE_BOARD_LINK: &str = r#"<a class="item muted sidebar-item-link" href=""#;
+const FORM_TITLE: &str = r#"<input name="title""#;
+const FORM_DESCRIPTION: &str = r#"<textarea name="content""#;
+const FORM_CARD_TYPE: &str = r#"name="card_type" value=""#;
 const INDEX_CARD: &str = r#"<li class="milestone-card">"#;
 const INDEX_LINK: &str = r#"<a class="muted tw-break-anywhere" href=""#;
 
@@ -132,6 +137,53 @@ pub fn parse_board(id: ProjectId, html: &str) -> Result<Board> {
 /// poor bargain. Found by running `card add` with only a session and watching it 404.
 pub fn parse_issue_id(html: &str) -> Result<IssueId> {
     attr_value(html, ISSUE_ID).and_then(|v| v.parse().ok()).ok_or_else(|| rotted("the issue's id"))
+}
+
+/// The board an issue is on, by id and title, from the sidebar of its own page
+/// (`templates/repo/issue/view_content/sidebar/projects.tmpl`). `None` when it is on none, which
+/// is also what a repository without boards shows. An issue is on at most one.
+pub fn parse_issue_board(html: &str) -> Result<Option<(ProjectId, String)>> {
+    let selected = html
+        .split_once(ISSUE_BOARD)
+        .and_then(|(_, after)| after.split_once("</div>"))
+        .and_then(|(list, _)| list.split_once(ISSUE_BOARD_LINK));
+    let Some((_, link)) = selected else { return Ok(None) };
+    let id = link
+        .split_once('"')
+        .and_then(|(href, _)| href.rsplit('/').next()?.parse().ok())
+        .ok_or_else(|| rotted("the board the issue is on"))?;
+    // The icon comes first, and a title has no `>` of its own: the template escapes it.
+    let title = between(link, ">", "</a>")
+        .and_then(|inner| inner.rsplit('>').next())
+        .map(|t| decode_entities(t.trim()))
+        .ok_or_else(|| rotted("the title of the board the issue is on"))?;
+    Ok(Some((id, title)))
+}
+
+/// What a board's edit form holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Form {
+    pub title: String,
+    pub description: String,
+    /// The card type as the form spells it, which is how it is sent back.
+    pub card_type: String,
+}
+
+/// Read a board's edit form (`templates/projects/new.tmpl`, at `/projects/{id}/edit`).
+pub fn parse_form(html: &str) -> Result<Form> {
+    let title = between(html, FORM_TITLE, ">")
+        .and_then(|tag| attr_value(tag, r#" value=""#))
+        .map(decode_entities)
+        .ok_or_else(|| rotted("the title in the edit form"))?;
+    // Not trimmed: it is sent back as it is.
+    let description = between(html, FORM_DESCRIPTION, "</textarea>")
+        .and_then(|field| field.split_once('>'))
+        .map(|(_, text)| decode_entities(text))
+        .ok_or_else(|| rotted("the description in the edit form"))?;
+    let card_type = attr_value(html, FORM_CARD_TYPE)
+        .map(decode_entities)
+        .ok_or_else(|| rotted("the card type in the edit form"))?;
+    Ok(Form { title, description, card_type })
 }
 
 /// Read the boards out of `/{owner}/{repo}/projects`.
@@ -376,6 +428,49 @@ mod tests {
     fn a_card_that_is_not_a_board_is_skipped_rather_than_invented() {
         let html = r##"<li class="milestone-card"><a href="/fjotest/r/milestones/1">1.0</a></li>"##;
         assert_eq!(parse_index(html).expect("parses").len(), 0);
+    }
+
+    /// `templates/repo/issue/view_content/sidebar/projects.tmpl` for an issue on a board. The menu
+    /// before it lists every board there is, which must not be read as the one it is on.
+    fn sidebar(selected: &str) -> String {
+        format!(
+            r#"<div class="menu"><a class="item muted sidebar-item-link" data-id="9"
+                data-href="/o/r/projects/9"><svg></svg>Other</a></div>
+            <div class="ui select-project list"><span class="no-select item">None yet</span>
+            <div class="selected">{selected}</div></div>
+            <a class="item muted sidebar-item-link" href="/o/r/milestone/5">1.0</a>"#
+        )
+    }
+
+    #[test]
+    fn the_board_an_issue_is_on_is_the_selected_one() {
+        let on = r#"<a class="item muted sidebar-item-link" href="/o/-/projects/7">
+            <svg class="svg"><path d="M1"/></svg>Ship &amp; tell
+            </a>"#;
+        let got = parse_issue_board(&sidebar(on)).expect("parses");
+        assert_eq!(got, Some((ProjectId::new(7), "Ship & tell".to_owned())));
+        assert_eq!(parse_issue_board(&sidebar("")).expect("parses"), None);
+        assert_eq!(parse_issue_board("<html></html>").expect("parses"), None);
+    }
+
+    /// Bug this prevents: an edit of the title sending the description back changed, since the
+    /// form replaces every field.
+    #[test]
+    fn the_edit_form_is_read_as_it_will_be_sent_back() {
+        let html = r#"<input type="hidden" name="redirect" value="">
+            <input name="title" placeholder="Title" value="Q1 &amp; &#34;Q2&#34;" autofocus required>
+            <textarea name="content" placeholder="Description">  one &lt;b&gt;
+two
+</textarea>
+            <input type="hidden" name="card_type" value="text_only">"#;
+        let want = Form {
+            title: "Q1 & \"Q2\"".to_owned(),
+            description: "  one <b>\ntwo\n".to_owned(),
+            card_type: "text_only".to_owned(),
+        };
+        assert_eq!(parse_form(html).expect("parses"), want);
+        let err = parse_form("<html></html>").expect_err("not a form");
+        assert!(err.to_string().contains("the title in the edit form"), "{err}");
     }
 
     /// The default column is the one WITHOUT a "set as default" action, which is the only way
