@@ -83,9 +83,6 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let look = Look::new(emit.term(), args.allow_escape_sequences);
 
     if args.name_only {
-        // Opened before the first name: a pull request that changes no file still replaces
-        // `--output`'s file with its empty list.
-        emit.nothing()?;
         let query = forgejo_client::query::RepoGetPullRequestFilesQuery::default();
         let mut stream = api.repo().get_pull_request_files(
             &found.slug.owner,
@@ -93,13 +90,17 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             found.index(),
             &query,
         );
+        let mut named = false;
         while let Some(item) = stream.next().await {
             let file = item?;
+            named = true;
             // Sanitised as well: a *filename* can carry an escape sequence just as a hunk can,
             // and this is the path that would otherwise print it raw.
             emit.line(&look.text(&file.filename))?;
         }
-        return Ok(());
+        // Only now: a pull request that changes no file replaces `--output`'s file with its empty
+        // list, and one that could not be read leaves the file as it was.
+        return if named { Ok(()) } else { emit.nothing() };
     }
 
     let mut query = forgejo_client::query::RepoDownloadPullDiffOrPatchQuery::default();

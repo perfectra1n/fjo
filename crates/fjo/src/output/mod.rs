@@ -400,6 +400,26 @@ pub fn open_dest(dest: &Dest) -> io::Result<Box<dyn Write>> {
     }
 }
 
+/// What `render` writes, whole: rendering can fail on the data (a `--jq` that indexes a string),
+/// and a destination opened before that has already lost what it held.
+pub fn rendered(render: impl FnOnce(&mut Vec<u8>) -> Result<(), Error>) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    render(&mut out)?;
+    Ok(out)
+}
+
+/// Write what `render` produces to `dest`, which is opened only once rendering has succeeded (see
+/// [`rendered`]). For output outside the facade: layer 1, layer 2 and the field listing.
+pub fn write_rendered(
+    dest: &Dest,
+    render: impl FnOnce(&mut Vec<u8>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let document = rendered(render)?;
+    let mut out = open_dest(dest)?;
+    out.write_all(&document)?;
+    Ok(out.flush()?)
+}
+
 /// A shared byte buffer standing in for standard output, so tests can read what a command wrote.
 #[cfg(test)]
 pub mod capture {

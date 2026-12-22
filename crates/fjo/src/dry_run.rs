@@ -11,7 +11,9 @@ use forgejo_core::dry_run::{Withheld, WithheldBody};
 use forgejo_core::error::Result;
 use serde_json::{Value, json};
 
-use crate::output::{Dest, Filter, Term, jq, open_report_file, process_stdout, write_json};
+use crate::output::{
+    Dest, Filter, Term, jq, open_report_file, process_stdout, rendered, write_json,
+};
 use crate::session::{DryRun, Report};
 
 /// How the command ended, as far as its report is concerned.
@@ -52,7 +54,9 @@ pub fn write_report_to_dest(dry_run: &DryRun, outcome: Outcome) -> Result<()> {
             write_report(dry_run, outcome, &Term::detect_stdout(), &mut process_stdout())
         }
         Dest::File(path) => {
-            write_report(dry_run, outcome, &Term::piped(), &mut open_report_file(path)?)
+            // Rendered first: a `--jq` that fails on the report leaves the file as it was.
+            let report = rendered(|out| write_report(dry_run, outcome, &Term::piped(), out))?;
+            Ok(open_report_file(path)?.write_all(&report)?)
         }
     }
 }
@@ -266,6 +270,23 @@ mod tests {
             &mut Vec::new(),
         );
         assert!(e.is_err(), "a broken --jq fails even with nothing withheld");
+        crate::session::begin(&GlobalOpts::default());
+    }
+
+    /// Bug this prevents: a dry run whose `--jq` fails on the report emptying `--output`'s file.
+    #[test]
+    fn a_jq_that_fails_on_the_report_leaves_the_output_file_alone() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("out");
+        std::fs::write(&path, "before").expect("written");
+        let dr = sample(&GlobalOpts {
+            dry_run: true,
+            report: Report::Json { jq: Some(".dry_run.nope".into()) },
+            output: Some(path.clone()),
+            ..GlobalOpts::default()
+        });
+        assert!(write_report_to_dest(&dr, Outcome::Completed).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
         crate::session::begin(&GlobalOpts::default());
     }
 

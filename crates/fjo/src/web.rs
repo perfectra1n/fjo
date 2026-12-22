@@ -505,21 +505,21 @@ fn write_response(
         )));
     }
 
-    let mut emit = crate::cmd::support::Emit::plain(globals).bind(rt.term());
-    let term = *emit.term();
-    let mut out = emit.writer()?;
-    if args.include {
-        write_head(resp, &mut out)?;
-    }
-    if looks_json {
-        let value: serde_json::Value = serde_json::from_slice(&resp.body)
-            .map_err(|e| usage(format!("the response is not valid JSON: {e}")))?;
-        triad.render(value, &term, &mut out)?;
-    } else {
+    let dest = crate::output::dest_for(globals.output.as_deref());
+    let term = dest.drawn_for(rt.term());
+    crate::output::write_rendered(&dest, |out| {
+        if args.include {
+            write_head(resp, out)?;
+        }
+        if looks_json {
+            let value: serde_json::Value = serde_json::from_slice(&resp.body)
+                .map_err(|e| usage(format!("the response is not valid JSON: {e}")))?;
+            return triad.render(value, &term, out);
+        }
         // As it came: a page need not be UTF-8.
-        crate::output::server_text(Box::new(&mut out), &term).write_all(&resp.body)?;
-    }
-    Ok(out.flush()?)
+        crate::output::server_text(Box::new(out), &term).write_all(&resp.body)?;
+        Ok(())
+    })
 }
 
 /// The status line and headers for `-i`, with a session the server just issued masked as

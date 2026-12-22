@@ -44,9 +44,8 @@ pub fn for_table(table: &'static [GenSpec]) -> Vec<project::FieldSpec> {
 /// Answer a bare `--json` or `--csv`: the names it can select, as the command's output.
 pub fn print_list(globals: &GlobalOpts, fields: &[project::FieldSpec]) -> Result<()> {
     let dest = output::dest_for(globals.output.as_deref());
-    let mut out = output::open_dest(&dest)?;
-    project::write_field_list(fields, &dest.drawn_for(&Term::detect()), &mut out)?;
-    Ok(out.flush()?)
+    let term = dest.drawn_for(&Term::detect());
+    output::write_rendered(&dest, |out| Ok(project::write_field_list(fields, &term, out)?))
 }
 
 fn kind_of(kind: &'static meta_types::FieldKind) -> project::FieldKind {

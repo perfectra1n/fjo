@@ -152,7 +152,7 @@ impl Write for ClosedPipe {
 }
 
 /// The destination.
-enum Dest {
+pub(crate) enum Dest {
     /// `sink`, opened on the first write and held for the rest of the run: `--output`'s file is
     /// created (truncated) whenever it is opened, so reopening it per write would keep only the
     /// last write. Lazily, so a command that fails before printing leaves an existing file alone.
@@ -436,10 +436,9 @@ impl Emit {
                 self.machine_flag
             )));
         }
-        let out = open(&mut self.dest)?;
-        render(out)?;
-        out.flush()?;
-        Ok(())
+        let mut text = Vec::new();
+        render(&mut text)?;
+        self.write_bytes(&text)
     }
 
     /// The destination itself, for bytes that arrive in pieces or are not text (a diff on its way
@@ -472,26 +471,41 @@ impl Emit {
         note(&self.console, message);
     }
 
-    /// The pipeline half, with the borrows split by field: the compiled triad is read while the
-    /// destination is written.
+    /// The pipeline half.
     fn render_machine(&mut self, value: Value) -> Result<()> {
-        let Self { term, triad, dest, .. } = self;
-        triad.render(value, term, &mut open(dest)?)
+        print_document(&self.triad, value, &self.term, &mut self.dest)
     }
 
     fn write_table(&mut self, table: &Table) -> Result<()> {
-        let mut out = open(&mut self.dest)?;
-        table.render(&mut out)?;
-        out.flush()?;
-        Ok(())
+        let mut text = Vec::new();
+        table.render(&mut text)?;
+        self.write_bytes(&text)
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        let out = open(&mut self.dest)?;
-        out.write_all(bytes)?;
-        out.flush()?;
-        Ok(())
+        write_all(&mut self.dest, bytes)
     }
+}
+
+/// Print `value` on `dest` as `triad` asks, drawn for `term`: the one way a document of the
+/// facade's is printed.
+///
+/// Rendered whole before `dest` is opened, because a `--jq` or a `--template` can fail on the
+/// document itself, and `--output`'s file is truncated the moment it is opened.
+pub(crate) fn print_document(
+    triad: &Triad,
+    value: Value,
+    term: &Term,
+    dest: &mut Dest,
+) -> Result<()> {
+    let document = output::rendered(|out| triad.render(value, term, out))?;
+    write_all(dest, &document)
+}
+
+fn write_all(dest: &mut Dest, bytes: &[u8]) -> Result<()> {
+    let out = open(dest)?;
+    out.write_all(bytes)?;
+    Ok(out.flush()?)
 }
 
 /// The writer for `dest`, opened on the first call and reused after: `--output`'s file is

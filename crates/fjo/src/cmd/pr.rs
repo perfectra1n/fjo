@@ -370,6 +370,34 @@ mod output_contract {
         assert_eq!(t::saved_over_stale(&argv, &fake(), t::checkout), "");
     }
 
+    /// Bug this prevents: `--output`'s file emptied by a run that failed: `pr diff --name-only` with
+    /// a request that was refused, or a `--jq` or `--template` that compiles and then fails on the
+    /// document. Nothing was printed, so what the file held stays.
+    #[test]
+    fn a_failure_before_printing_leaves_the_output_file_alone() {
+        let refused =
+            t::on(t::transport(), "GET", "/api/v1/repos/o/r/pulls/5", Canned::json(200, PR));
+        let refused = Arc::new(t::on(
+            refused,
+            "GET",
+            "/api/v1/repos/o/r/pulls/5/files",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        ));
+        let fake = fake();
+        let runs: &[(&[&str], &Arc<forgejo_core::http::FakeTransport>)] = &[
+            (&["pr", "diff", "5", "--name-only"], &refused),
+            (&["pr", "view", "5", "--jq", ".title.nope"], &fake),
+            (&["pr", "list", "--jq", ".[].title.nope"], &fake),
+            (&["pr", "list", "--template", "{{range .}}{{index .title 3 4}}{{end}}"], &fake),
+            (&["api", "repos/o/r/pulls/5", "--jq", ".title.nope"], &fake),
+            (&["api", "repos/o/r/pulls", "--paginate", "--jq", ".[].title.nope"], &fake),
+        ];
+        for (argv, fake) in runs {
+            let (e, left) = t::stale_after_failure(argv, fake, t::checkout);
+            assert_eq!(left, t::STALE, "{argv:?}: {e}");
+        }
+    }
+
     /// Bug this prevents: `pr comment -e` (and `review -e`, `reply -e`) sending the editor buffer
     /// without its first line, which was split off as a title none of them has.
     #[test]

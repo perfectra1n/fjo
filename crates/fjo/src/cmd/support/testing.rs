@@ -339,7 +339,7 @@ pub fn saved_over_stale(
 ) -> String {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let path = dir.path().join("out");
-    std::fs::write(&path, "an earlier run's output\n").expect("the stale file is written");
+    std::fs::write(&path, STALE).expect("the stale file is written");
     let path_arg = path.display().to_string();
     let mut with = argv.to_vec();
     with.extend(["--output", path_arg.as_str()]);
@@ -347,6 +347,30 @@ pub fn saved_over_stale(
     result.unwrap_or_else(|e| panic!("`fjo {}` failed: {e}", with.join(" ")));
     std::fs::read_to_string(&path).expect("the output file is still there")
 }
+
+/// `fjo <argv> --output <file>` over a file an earlier run left behind, for a command that fails:
+/// its error, and what the file holds afterwards.
+///
+/// For a test that a failure before anything could be printed leaves `--output`'s file alone.
+pub fn stale_after_failure(
+    argv: &[&str],
+    fake: &Arc<FakeTransport>,
+    git: fn() -> forgejo_core::context::git::FakeGit,
+) -> (forgejo_core::Error, String) {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = dir.path().join("out");
+    std::fs::write(&path, STALE).expect("the stale file is written");
+    let path_arg = path.display().to_string();
+    let mut with = argv.to_vec();
+    with.extend(["--output", path_arg.as_str()]);
+    let (result, printed) = run_captured(&with, Arc::clone(fake), git);
+    let e = result.expect_err(&format!("`fjo {}` succeeded", with.join(" ")));
+    assert_eq!(printed, "", "`fjo {}` printed on stdout", with.join(" "));
+    (e, std::fs::read_to_string(&path).expect("the output file is still there"))
+}
+
+/// What [`stale_after_failure`] finds in a file the command left alone.
+pub const STALE: &str = "an earlier run's output\n";
 
 /// Every line of `runs` through [`run_captured`], as one reviewable report: the command line,
 /// what it printed, and how it ended.
