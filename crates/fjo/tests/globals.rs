@@ -2498,3 +2498,25 @@ fn a_password_nobody_can_type_is_piped_into_the_command_that_ran() {
              https://127.0.0.1:9 --scope read:user --username bob`",
         ));
 }
+
+/// The rule docs/output.md and `fjo help environment` state: `--cwd` moves git, and no file.
+#[test]
+fn files_are_relative_to_the_shell_and_not_to_cwd() {
+    let dir = tmp();
+    let [shell, other] = ["shell", "other"].map(|name| dir.path().join(name));
+    for (at, text) in [(&shell, "from the shell"), (&other, "from --cwd")] {
+        std::fs::create_dir(at).unwrap();
+        std::fs::write(at.join("body.md"), text).unwrap();
+    }
+    cmd(dir.path())
+        .current_dir(&shell)
+        .env("FJO_HOST", NOWHERE)
+        .env("FJO_TOKEN", "t")
+        .args(["--cwd", "../other", "issue", "create", "-R", "o/r", "--title", "t"])
+        .args(["-F", "body.md", "--dry-run", "--output", "report.txt"])
+        .assert()
+        .success();
+    let report = std::fs::read_to_string(shell.join("report.txt")).unwrap();
+    assert!(report.contains("from the shell"), "{report}");
+    assert!(!other.join("report.txt").exists());
+}
