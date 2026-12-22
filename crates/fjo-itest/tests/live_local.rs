@@ -1501,9 +1501,10 @@ fn every_supported_shell_gets_its_own_non_empty_completion_script() {
         run.assert_ok(&format!("fjo completion {shell}"));
         assert!(!run.stdout.trim().is_empty(), "the {shell} script is empty");
         assert!(run.stdout.contains("FJO_COMPLETE"), "the {shell} script does not call back");
+        let marker = run.stdout.trim_end().lines().last().unwrap_or_default();
         assert!(
-            run.stdout.trim_end().ends_with("dynamic completion"),
-            "the {shell} script has no marker"
+            marker.starts_with("# fjo ") && marker.contains(" dynamic completion "),
+            "the {shell} script has no marker: {marker}"
         );
         assert!(
             scripts.insert(run.stdout.clone()),
@@ -1631,11 +1632,14 @@ fn doctor_reports_a_healthy_checkout_and_a_broken_token() {
     // saved): the account fails, naming the variable, and the token itself appears nowhere.
     let bogus = "bogus-doctor-token-5f0e";
     let rejected =
-        inst.fjo_env(&dir, &[("FJO_TOKEN", bogus)], ["doctor", "--json", "name,status,fix"]);
+        inst.fjo_env(&dir, &[("FJO_TOKEN", bogus)], ["doctor", "--json", "name,status,detail,fix"]);
     rejected.assert_code(1, "fjo doctor with a rejected token");
     let account = doctor_row(&rejected, "account");
     assert_eq!(account["status"], "failed", "{}", rejected.stdout);
-    assert!(account["fix"].as_str().is_some_and(|f| f.contains("FJO_TOKEN")), "{account}");
+    // No command finds a valid token, so the line says it and there is no fix to paste.
+    let detail = account["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("export a valid token in $FJO_TOKEN"), "{account}");
+    assert!(account["fix"].is_null(), "{account}");
     no_token_anywhere(&rejected, bogus, "fjo doctor with a rejected token");
 
     // Another saved host nothing listens on: never contacted, never named.
