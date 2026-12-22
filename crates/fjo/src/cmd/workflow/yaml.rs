@@ -17,8 +17,10 @@
 //! * inline flow sequences (`[a, b]`) are understood, flow *mappings* (`{a: 1}`) are not;
 //! * a `#` outside quotes starts a comment.
 //!
-//! Every one of those limits is safe in the "description only" role. If this ever gains a job
-//! that changes what is *sent*, it needs a real parser instead.
+//! Every one of those limits is safe in the "description only" role. Refusing a dispatch is more
+//! than that, so [`Parsed::on_understood`] says whether `on:` was read without meeting one of them;
+//! what it was not is left to the server. If this ever gains a job that changes what is *sent*, it
+//! needs a real parser instead.
 
 /// One `workflow_dispatch` input, as declared in the file.
 ///
@@ -59,11 +61,18 @@ pub(crate) struct Parsed {
     pub runs_on: Vec<String>,
     /// Job ids, in file order.
     pub jobs: Vec<String>,
+    /// Whether `on:`, its dispatch inputs included, holds nothing this scanner cannot read, so
+    /// that what is missing from [`Parsed::dispatch`] is missing from the file.
+    pub on_understood: bool,
 }
 
 impl Parsed {
-    pub(crate) fn dispatchable(&self) -> bool {
-        self.dispatch.is_some()
+    /// Whether the file declares `workflow_dispatch`; `None` when that cannot be told.
+    pub(crate) fn dispatchable(&self) -> Option<bool> {
+        match self.dispatch {
+            Some(_) => Some(true),
+            None => self.on_understood.then_some(false),
+        }
     }
 
     /// The name to show: the declared one, or the file's stem, which is what Forgejo shows too.
@@ -84,7 +93,7 @@ struct Line<'a> {
 }
 
 pub(crate) fn parse(source: &str) -> Parsed {
-    let mut out = Parsed::default();
+    let mut out = Parsed { on_understood: on_is_plain(source), ..Parsed::default() };
     let lines: Vec<Line<'_>> = source.lines().filter_map(split_line).collect();
 
     // Indentation of the block we are inside, or `None` when we are not inside it. A block ends
@@ -104,22 +113,22 @@ pub(crate) fn parse(source: &str) -> Parsed {
             continue;
         }
         // Close every block this line has dedented out of. A single line can close several.
-        for block in [
-            &mut options_at,
-            &mut runs_on_at,
-            &mut on_child_at,
-            &mut input_at,
-            &mut inputs_at,
-            &mut dispatch_at,
-            &mut on_at,
-            &mut jobs_at,
-        ] {
+        for block in
+            [&mut on_child_at, &mut input_at, &mut inputs_at, &mut dispatch_at, &mut jobs_at]
+        {
             if block.is_some_and(|at| line.indent <= at) {
                 *block = None;
             }
         }
+        // A list may stand at the indentation of the key it is under.
+        for block in [&mut options_at, &mut runs_on_at, &mut on_at] {
+            if block.is_some_and(|at| line.indent < at || line.indent == at && line.item.is_none())
+            {
+                *block = None;
+            }
+        }
 
-        if let Some(key) = line.key {
+        if let (Some(key), None) = (line.key, line.item) {
             match (line.indent, key) {
                 (0, "name") => out.name = Some(scalar(line.value).to_owned()),
                 (0, "on") => {
@@ -145,7 +154,7 @@ pub(crate) fn parse(source: &str) -> Parsed {
             // `runs-on:` with nothing after it opens a block sequence whose items follow.
             runs_on_at = line.value.is_empty().then_some(line.indent);
         } else if let (Some(at), Some(item)) = (runs_on_at, line.item)
-            && line.indent > at
+            && line.indent >= at
         {
             push_labels(&mut out.runs_on, vec![scalar(item).to_owned()]);
             continue;
@@ -155,7 +164,7 @@ pub(crate) fn parse(source: &str) -> Parsed {
         //
         // Only the *first* level below `on:` names events: `push:` is an event, the `branches:`
         // under it is not, and neither is anything under `workflow_dispatch:`.
-        if on_at.is_some() && line.indent > 0 {
+        if on_at.is_some() && (line.indent > 0 || line.item.is_some()) {
             let level = *on_child_at.get_or_insert(line.indent);
             if line.indent == level
                 && let Some(name) =
@@ -204,6 +213,110 @@ pub(crate) fn parse(source: &str) -> Parsed {
         }
     }
     out
+}
+
+/// Whether the one `on:` of the file is written with nothing [`parse`] cannot read: no flow map, no
+/// anchor, alias, tag or merge, no list over several lines. Only the names of the events and what is
+/// under `workflow_dispatch` count, and of an input not its description nor its default's text.
+/// When in doubt, no.
+fn on_is_plain(source: &str) -> bool {
+    let mut seen = false;
+    let mut inside = false;
+    // The indentation of the events, and of `workflow_dispatch` while inside it.
+    let mut events: Option<usize> = None;
+    let mut dispatch: Option<usize> = None;
+    // The key whose value the lines below, indented deeper than this, go on with.
+    let mut going_on: Option<(usize, &str)> = None;
+    for (n, raw) in source.lines().enumerate() {
+        let Some(line) = split_line(raw) else { continue };
+        let marker = raw.trim_end();
+        if n > 0 && (marker == "..." || marker == "---" && seen) {
+            return false;
+        }
+        if let Some((column, key)) = going_on {
+            if line.indent > column {
+                if dispatch.is_some() && !free_text(key) {
+                    return false;
+                }
+                continue;
+            }
+            going_on = None;
+        }
+        if line.indent == 0 && line.item.is_none() {
+            inside = line.key == Some("on");
+            (events, dispatch) = (None, None);
+            if inside && (seen || !plain(line.value)) {
+                return false;
+            }
+            seen |= inside;
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        if raw.trim_start_matches(' ').starts_with('\t') {
+            return false;
+        }
+        if dispatch.is_some_and(|at| line.indent <= at) {
+            dispatch = None;
+        }
+        let event = *events.get_or_insert(line.indent) == line.indent;
+        if !(event || dispatch.is_some()) {
+            continue;
+        }
+        if !plain_line(&line, raw) {
+            return false;
+        }
+        if let (Some(key), None) = (line.key, line.item) {
+            if event && key == "workflow_dispatch" {
+                dispatch = Some(line.indent);
+            }
+            if !line.value.is_empty() {
+                going_on = Some((line.indent, key));
+            }
+        }
+    }
+    seen
+}
+
+/// Fields of an input whose text decides nothing.
+fn free_text(key: &str) -> bool {
+    matches!(key, "description" | "default" | "deprecationMessage")
+}
+
+/// Whether [`parse`] reads this line, of an event or of what is under `workflow_dispatch`, as YAML
+/// does.
+fn plain_line(line: &Line<'_>, raw: &str) -> bool {
+    let content = strip_comment(raw.trim_start());
+    if let Some(item) = line.item {
+        // `- a: b` is a map, where a name or an option was expected; `- a:b` is one word.
+        return !item.contains(": ") && !item.ends_with(':') && plain(item);
+    }
+    let Some(key) = line.key else { return false };
+    let Some((written, after)) = content.split_once(':') else { return false };
+    let named = plain(written) && !written.starts_with('[') && !matches!(key, "<<" | "?");
+    let apart = after.is_empty() || after.starts_with(' ');
+    let value = match key {
+        _ if free_text(key) => true,
+        "required" => matches!(line.value, "true" | "false"),
+        _ => plain(line.value),
+    };
+    named && apart && value
+}
+
+/// Whether `value` is nothing, `{}`, a scalar on one line, or a list of those on one line.
+fn plain(value: &str) -> bool {
+    let word = |v: &str| {
+        !v.starts_with(['{', '[', ']', '}', '&', '*', '!', '|', '>', '%', '@', '`', '?', ','])
+            && readable(v).is_some()
+    };
+    let v = value.trim();
+    match v.strip_prefix('[') {
+        Some(rest) => {
+            rest.strip_suffix(']').is_some_and(|all| all.split(',').all(|p| word(p.trim())))
+        }
+        None => v.is_empty() || v == "{}" || word(v),
+    }
 }
 
 fn push_labels(into: &mut Vec<String>, labels: Vec<String>) {
@@ -493,7 +606,7 @@ jobs:
         let p = parse(CI);
         assert_eq!(p.name.as_deref(), Some("CI"));
         assert!(p.events.contains(&"push".to_owned()), "{:?}", p.events);
-        assert!(p.dispatchable());
+        assert!(p.dispatchable() == Some(true));
         assert_eq!(p.jobs, vec!["build", "package"]);
         // The reason this module exists: `runs-on` is a label, and these are the labels a runner
         // must carry for this file to run at all.
@@ -514,10 +627,73 @@ jobs:
 
     /// Bug this prevents: reporting `on: [push, workflow_dispatch]` as not dispatchable, so
     /// `fjo workflow list` says a workflow cannot be started when it can.
+    /// Bug this prevents: a workflow refused for a trigger or an input it does declare, written in
+    /// YAML this scanner does not read.
+    #[test]
+    fn what_on_is_not_understood_in_is_said_not_to_be() {
+        let inputs = |under: &str| format!("on:\n  workflow_dispatch:\n    inputs:\n{under}");
+        for odd in [
+            "on: {workflow_dispatch: {}}\n".to_owned(),
+            "on: *events\n".to_owned(),
+            "on: [push,\n  workflow_dispatch]\n".to_owned(),
+            "{on: workflow_dispatch}\n".to_owned(),
+            "on:\n  <<: *triggers\n  push:\n".to_owned(),
+            "on:\n  workflow_dispatch: {inputs: {env: {}}}\n".to_owned(),
+            "on:\n  workflow_dispatch: &d\n    inputs:\n      env:\n".to_owned(),
+            "on:\n  - {workflow_dispatch: {}}\n".to_owned(),
+            "on:\n  - workflow_dispatch:\n      inputs:\n".to_owned(),
+            "on: push\n---\non: workflow_dispatch\n".to_owned(),
+            "jobs: {}\n".to_owned(),
+            inputs("      <<: *common\n      env:\n"),
+            inputs("      env: {type: choice}\n"),
+            inputs("      env:\n        <<: *env\n"),
+            inputs("      env:\n        options: *envs\n"),
+            inputs("      env:\n        options:\n          - *prod\n"),
+            inputs("      env:\n        options: [\"a,b\", c]\n"),
+            inputs("      env:\n        options: [a,\n          b]\n"),
+            inputs("      env:\n        required: yes\n"),
+            inputs("      my env:\n        required: true\n"),
+            inputs("\tenv:\n"),
+        ] {
+            assert!(!parse(&odd).on_understood, "{odd}");
+        }
+        for plain in [
+            "---\non: push\n".to_owned(),
+            "on: [push, 'workflow_dispatch']\n".to_owned(),
+            "\"on\":\n  push:\n    branches: &b [main]\n  workflow_dispatch: {}\n".to_owned(),
+            "on:\n  schedule:\n    - cron: '0 0 * * *'\n  workflow_dispatch:\n".to_owned(),
+            "x: &a {b: c}\non: push\njobs: {a: *a}\n".to_owned(),
+            inputs(
+                "      env: # where\n        description: |\n          a: {b}\n          &c\n        \
+                 default: *x\n        type: choice\n        options:\n        - a b\n        - c:d\n",
+            ),
+        ] {
+            assert!(parse(&plain).on_understood, "{plain}");
+        }
+    }
+
+    /// Bug this prevents: `on:` with its list at its own indentation read as no triggers at all.
+    #[test]
+    fn a_list_at_the_indentation_of_its_key_is_read() {
+        let parsed = parse(
+            "on:\n- push\n- workflow_dispatch\njobs:\n  a:\n    runs-on:\n    - docker\n    steps:\n    \
+             - run: x\n",
+        );
+        assert_eq!(parsed.events, ["push", "workflow_dispatch"]);
+        assert_eq!(parsed.dispatchable(), Some(true));
+        assert_eq!((parsed.runs_on, parsed.jobs), (vec!["docker".into()], vec!["a".into()]));
+        let parsed = parse(
+            "on:\n  workflow_dispatch:\n    inputs:\n      env:\n        options:\n        - a\n        \
+             - b\n        required: true\n",
+        );
+        let env = &parsed.dispatch.unwrap()[0];
+        assert_eq!((env.options.as_slice(), env.required), (&["a".into(), "b".into()][..], true));
+    }
+
     #[test]
     fn an_inline_event_list_is_recognised() {
         let p = parse("name: x\non: [push, workflow_dispatch]\njobs:\n  a:\n    runs-on: docker\n");
-        assert!(p.dispatchable());
+        assert!(p.dispatchable() == Some(true));
         assert_eq!(p.events, vec!["push", "workflow_dispatch"]);
         assert_eq!(p.dispatch.unwrap().len(), 0, "no inputs were declared");
     }
@@ -528,7 +704,7 @@ jobs:
     #[test]
     fn a_quoted_on_key_is_still_the_on_key() {
         let p = parse("\"on\":\n  workflow_dispatch:\n");
-        assert!(p.dispatchable());
+        assert!(p.dispatchable() == Some(true));
     }
 
     /// A `#` inside a quoted value is not a comment, and a comment is never a key.
@@ -546,7 +722,7 @@ jobs:
     fn a_nameless_workflow_falls_back_to_its_file_name() {
         let p = parse("on: push\njobs:\n  a:\n    runs-on: docker\n");
         assert_eq!(p.display_name(".forgejo/workflows/release.yml"), "release.yml");
-        assert!(!p.dispatchable());
+        assert!(p.dispatchable() != Some(true));
     }
 
     /// Four-space indentation is as legal as two, and job ids must be found either way.
@@ -560,6 +736,6 @@ jobs:
     fn an_empty_or_garbage_file_does_not_panic() {
         assert_eq!(parse(""), Parsed::default());
         assert_eq!(parse("::::\n\t\n   \n").name, None);
-        assert!(!parse("not: yaml: really").dispatchable());
+        assert!(parse("not: yaml: really").dispatchable() != Some(true));
     }
 }

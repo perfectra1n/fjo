@@ -1011,10 +1011,15 @@ fn a_workflow_started_by_name_is_followed_to_its_failure() {
     let p = Pushed::new(inst, "wf-follow", "main", on, &[("deploy", &script)]);
     let slug = p.slug();
 
-    // Forgejo refuses a required input that is missing with a bare 500; fjo names it.
+    // Both before the request: Forgejo would drop the misspelled one and ask for the other.
     inst.fjo(["workflow", "run", "ci", "-r", "main", "-R", &slug])
         .assert_code(2, "fjo workflow run without a required input")
         .assert_says("target");
+    inst.fjo([
+        "workflow", "run", "ci", "-r", "main", "-f", "target=x", "-f", "tagret=y", "-R", &slug,
+    ])
+    .assert_code(2, "fjo workflow run with an input the file does not declare")
+    .assert_says("did you mean \"target\"");
     let run = [
         "workflow",
         "run",

@@ -119,3 +119,29 @@ fn unregistering_a_runner_at_work_warns() {
     assert!(said.contains("runner ci (id 5) is running a job"), "{said}");
     assert!(!said.contains("runner rest"), "{said}");
 }
+
+/// Bug this prevents: an input dropped by Forgejo mentioned on a terminal only, where fjo cannot
+/// tell whether the file declares it.
+#[test]
+fn an_input_that_could_not_be_checked_is_warned_about() {
+    let file = |on: &'static str| {
+        Server::start(move |asked| match asked {
+            "GET /api/v1/repos/o/r/contents/.forgejo/workflows" => {
+                ok(r#"[{"name":"ci.yml","path":".forgejo/workflows/ci.yml","type":"file"}]"#)
+            }
+            "GET /api/v1/repos/o/r/raw/.forgejo/workflows/ci.yml" if !on.is_empty() => ok(on),
+            a if a.starts_with("POST") => (201, r#"{"id":7,"run_number":1,"jobs":[]}"#.to_owned()),
+            _ => not_found(),
+        })
+    };
+    for (on, said) in [
+        ("on: {workflow_dispatch: {}}\n", "\"env\", which Forgejo would ignore"),
+        ("", "could not read ci.yml to check the inputs"),
+    ] {
+        let server = file(on);
+        let run = ["workflow", "run", "ci.yml", "--ref", "main", "-f", "env=prod"];
+        let (code, _, stderr) = server.fjo(&run);
+        assert_eq!((code, server.sent("POST").len()), (0, 1), "{on}: {stderr}");
+        assert!(stderr.contains(said), "{on}: {stderr}");
+    }
+}

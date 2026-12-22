@@ -57,8 +57,7 @@ use crate::cmd::support::resolve::{self, Matching, Miss};
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::cmd::{run, support};
 use crate::global::GlobalOpts;
-use crate::output::Term;
-use crate::output::project::{FieldKind, FieldSpec};
+use crate::output::project::{FieldKind, FieldSpec, levenshtein};
 use crate::runtime::Runtime;
 
 /// Where Forgejo looks for workflow files, in order. It uses the **first that exists** and no
@@ -237,7 +236,7 @@ async fn list(
     let mut rows: Vec<(ContentsResponse, yaml::Parsed)> = entries
         .into_iter()
         .zip(parsed)
-        .filter(|(_, p)| !args.dispatchable || p.dispatchable())
+        .filter(|(_, p)| !args.dispatchable || p.dispatchable() != Some(false))
         .collect();
     let noun = if args.dispatchable { "dispatchable workflows" } else { "workflows" };
     let no_files = total == 0;
@@ -254,7 +253,7 @@ async fn list(
             t.row([
                 parsed.display_name(&entry.path),
                 entry.name.clone(),
-                support::render::yes_no(parsed.dispatchable(), YesNo::YesBlank).to_owned(),
+                dispatch_cell(parsed),
                 join(&parsed.runs_on),
                 join(&parsed.events),
                 join(&parsed.jobs),
@@ -306,15 +305,18 @@ async fn view(
         ("jobs".to_owned(), join(&parsed.jobs)),
         (
             "dispatch".to_owned(),
-            if parsed.dispatchable() {
+            if parsed.dispatchable() == Some(false) {
+                "no (the file declares no workflow_dispatch trigger)".to_owned()
+            } else {
                 let start = here.command_with("workflow run", &[&entry.name]);
                 let start = match &args.git_ref {
                     Some(r) => start.flag_value("--ref", r),
                     None => start,
                 };
-                format!("yes: `{start}`")
-            } else {
-                "no (the file declares no workflow_dispatch trigger)".to_owned()
+                match parsed.dispatchable() {
+                    Some(_) => format!("yes: `{start}`"),
+                    None => format!("fjo cannot read the file's `on:`; try `{start}`"),
+                }
             },
         ),
     ];
@@ -339,6 +341,14 @@ async fn view(
     }
 
     emit.detail(as_json(&entry, &parsed), rows)
+}
+
+/// The DISPATCH cell: `?` where the file's `on:` is more than fjo reads.
+fn dispatch_cell(parsed: &yaml::Parsed) -> String {
+    match parsed.dispatchable() {
+        Some(yes) => support::render::yes_no(yes, YesNo::YesBlank).to_owned(),
+        None => "?".to_owned(),
+    }
 }
 
 /// How many of a workflow's newest runs `view` shows.
@@ -403,9 +413,11 @@ async fn dispatch(
 
     // Validate against the file when we can read it. Doing this before the request turns
     // "the run started and did nothing" into a message naming the input.
-    if let Some(e) = &entry
-        && let Ok(source) = read_source(api, &slug, &e.path, Some(&git_ref)).await
-    {
+    let source = match &entry {
+        Some(e) => read_source(api, &slug, &e.path, Some(&git_ref)).await.ok(),
+        None => None,
+    };
+    if let Some(source) = source {
         let parsed = yaml::parse(&source);
         if let Some(declared) = &parsed.dispatch
             && support::can_prompt(rt)
@@ -414,7 +426,14 @@ async fn dispatch(
         }
         let list =
             support::Reach::of(globals).in_repo("workflow list", &slug).flag("--dispatchable");
-        check_inputs(rt.term(), &parsed, &inputs, &filename, &list)?;
+        for warning in check_inputs(&parsed, &inputs, &filename, &list)? {
+            support::warn(&warning);
+        }
+    } else if !inputs.is_empty() {
+        support::warn(&format!(
+            "warning: fjo could not read {filename} to check the inputs; Forgejo ignores the ones \
+             it does not declare"
+        ));
     }
 
     let body = forgejo_model::DispatchWorkflowOption {
@@ -561,85 +580,112 @@ fn scalar(key: &str, value: &Value) -> Result<String> {
     }
 }
 
-/// Compare the given inputs with the ones the file declares.
+/// Compare the given inputs with the ones the file declares, and answer the warnings.
 ///
-/// A missing **required** input is an error before the request: Forgejo would either refuse it
-/// with a less specific message or start a run that immediately does the wrong thing. An
-/// *unknown* input is only a warning, because [`yaml`] is a shallow scanner and being wrong here
-/// must not block a dispatch that would have worked.
+/// Forgejo refuses only a missing required input. It drops one the file does not declare, and
+/// takes any value for a choice and anything but `true` for false (`Dispatch` in
+/// `services/actions/workflows.go`), so the run would start without what was asked for. Each is
+/// refused here before the request, but only when [`yaml::Parsed::on_understood`]: being wrong must
+/// not block a dispatch that would have worked, so otherwise it is a warning.
 ///
 /// `list` is the command that shows which workflows can be started.
 fn check_inputs(
-    term: &Term,
     parsed: &yaml::Parsed,
     given: &BTreeMap<String, String>,
     filename: &str,
     list: &Command,
-) -> Result<()> {
-    let Some(declared) = &parsed.dispatch else {
-        return Err(support::usage(format!(
-            "{filename} declares no workflow_dispatch trigger, so it cannot be started from the \
-             API; add `on: workflow_dispatch:` to the file, or run `{list}` to see which workflows can"
-        )));
+) -> Result<Vec<String>> {
+    let mut warnings = Vec::new();
+    let mut objection = |said: String| {
+        if parsed.on_understood {
+            return Err(support::usage(said));
+        }
+        warnings.push(format!("warning: {said} (as far as fjo can read the file's `on:`)"));
+        Ok(())
     };
-    if declared.is_empty() {
-        return Ok(());
-    }
+    let none = Vec::new();
+    let declared = match &parsed.dispatch {
+        Some(declared) => declared,
+        None if parsed.on_understood => {
+            return Err(support::usage(format!(
+                "{filename} declares no workflow_dispatch trigger, so it is not one to start by \
+                 hand; add `on: workflow_dispatch:` to the file, or run `{list}` to see which \
+                 workflows are"
+            )));
+        }
+        None => &none,
+    };
 
-    let names: Vec<&str> = declared.iter().map(|i| i.name.as_str()).collect();
-
-    // **Every** missing required input, not just the first. This was a `for` loop whose body
-    // returned unconditionally, so it reported one input and stopped: a workflow with three
-    // required inputs and none given took three dispatches to find out what it wanted, each one
-    // a round trip that ended in the same refusal. Reporting before the request is the whole
-    // point of this function, and it is only worth anything if it reports all of it at once.
-    let missing: Vec<&yaml::Input> = declared
-        .iter()
-        .filter(|i| i.required && !i.default_declared && !given.contains_key(&i.name))
-        .collect();
+    // Forgejo takes an empty value for none. Every missing one is named at once, as each would
+    // otherwise cost another try.
+    let has = |name: &String| given.get(name).is_some_and(|v| !v.is_empty());
+    let missing: Vec<&yaml::Input> =
+        declared.iter().filter(|i| i.required && !i.default_declared && !has(&i.name)).collect();
     match missing.as_slice() {
         [] => {}
-        [only] => {
-            return Err(support::usage(format!(
-                "{filename} requires the input {:?}; pass it with {}",
-                only.name,
-                flag_for(only)
-            )));
-        }
-        many => {
-            return Err(support::usage(format!(
-                "{filename} requires {} inputs that were not given; pass them with:\n{}",
-                many.len(),
-                many.iter().map(|i| format!("  {}", flag_for(i))).collect::<Vec<_>>().join("\n")
-            )));
+        [only] => objection(format!(
+            "{filename} requires the input {:?}; pass it with {}",
+            only.name,
+            flag_for(only)
+        ))?,
+        many => objection(format!(
+            "{filename} requires {} inputs that were not given; pass them with:\n{}",
+            many.len(),
+            many.iter().map(|i| format!("  {}", flag_for(i))).collect::<Vec<_>>().join("\n")
+        ))?,
+    }
+
+    let undeclared: Vec<String> = given
+        .keys()
+        .filter(|key| !declared.iter().any(|i| i.name == **key))
+        .map(|key| match close_to(key, declared) {
+            Some(near) => format!("{key:?} (did you mean {near:?}?)"),
+            None => format!("{key:?}"),
+        })
+        .collect();
+    if !undeclared.is_empty() {
+        let names: Vec<&str> = declared.iter().map(|i| i.name.as_str()).collect();
+        let known = if names.is_empty() {
+            "it declares none".to_owned()
+        } else {
+            format!("it declares {}", names.join(", "))
+        };
+        objection(format!(
+            "{filename} declares no input {}, which Forgejo would ignore; {known}",
+            undeclared.join(", ")
+        ))?;
+    }
+
+    for input in declared {
+        let Some(value) = given.get(&input.name).filter(|v| !v.is_empty()) else { continue };
+        let boolean = input.kind_or_default() == "boolean";
+        let options: Vec<&str> = if boolean {
+            vec!["true", "false"]
+        } else {
+            input.options.iter().map(String::as_str).collect()
+        };
+        // Forgejo reads `on`, which a form's checkbox sends, as true.
+        let legal = options.contains(&value.as_str()) || boolean && value == "on";
+        if !options.is_empty() && !legal {
+            objection(format!(
+                "{value:?} is not one of the values {filename} lists for the input {:?}: {}",
+                input.name,
+                options.join(", ")
+            ))?;
         }
     }
-    for key in given.keys() {
-        match declared.iter().find(|i| &i.name == key) {
-            None => support::note(
-                term,
-                &format!(
-                    "warning: {filename} declares no input {key:?} (it declares {}); sending it \
-                     anyway",
-                    names.join(", ")
-                ),
-            ),
-            Some(input) if !input.options.is_empty() => {
-                let value = &given[key];
-                if !input.options.contains(value) {
-                    support::note(
-                        term,
-                        &format!(
-                            "warning: {key} is a choice input and {value:?} is not one of {}",
-                            input.options.join(", ")
-                        ),
-                    );
-                }
-            }
-            Some(_) => {}
-        }
-    }
-    Ok(())
+    Ok(warnings)
+}
+
+/// The declared input `key` is most likely a slip of.
+fn close_to<'a>(key: &str, declared: &'a [yaml::Input]) -> Option<&'a str> {
+    let folded = key.to_lowercase();
+    declared
+        .iter()
+        .map(|i| (levenshtein(&folded, &i.name.to_lowercase()), i.name.as_str()))
+        .filter(|(d, name)| *d <= 2 && *d < name.chars().count())
+        .min()
+        .map(|(_, name)| name)
 }
 
 /// `-f name=VALUE`, with the choices spelled out when the input declares any.
@@ -1563,13 +1609,11 @@ mod tests {
         assert!(e.to_string().contains("flat name"), "{e}");
     }
 
-    /// A workflow with no `workflow_dispatch` cannot be started, and saying so beats the server's
-    /// 404 — which is indistinguishable from a misspelled file name.
+    /// A workflow with no `workflow_dispatch` is not one to start by hand. Forgejo would start it.
     #[test]
     fn a_workflow_without_dispatch_is_refused_before_the_request() {
         let parsed = yaml::parse("on: push\njobs:\n  a:\n    runs-on: docker\n");
-        let e = check_inputs(&Term::piped(), &parsed, &BTreeMap::new(), "ci.yml", &dispatchable())
-            .unwrap_err();
+        let e = check_inputs(&parsed, &BTreeMap::new(), "ci.yml", &dispatchable()).unwrap_err();
         assert!(e.to_string().contains("workflow_dispatch"), "{e}");
     }
 
@@ -1580,20 +1624,58 @@ mod tests {
         let parsed = yaml::parse(
             "on:\n  workflow_dispatch:\n    inputs:\n      environment:\n        required: true\n        type: choice\n        options:\n          - staging\n",
         );
-        let e = check_inputs(&Term::piped(), &parsed, &BTreeMap::new(), "ci.yml", &dispatchable())
-            .unwrap_err();
+        let e = check_inputs(&parsed, &BTreeMap::new(), "ci.yml", &dispatchable()).unwrap_err();
         assert!(e.to_string().contains("-f environment="), "{e}");
         assert!(e.to_string().contains("staging"), "{e}");
 
         let mut given = BTreeMap::new();
         given.insert("environment".to_owned(), "staging".to_owned());
-        assert!(check_inputs(&Term::piped(), &parsed, &given, "ci.yml", &dispatchable()).is_ok());
-        // An input the file does not declare is a warning, not a refusal: the scanner is
-        // shallow, and being wrong here must not block a dispatch that would have worked.
-        let mut odd = BTreeMap::new();
-        odd.insert("environment".to_owned(), "staging".to_owned());
-        odd.insert("typo".to_owned(), "1".to_owned());
-        assert!(check_inputs(&Term::piped(), &parsed, &odd, "ci.yml", &dispatchable()).is_ok());
+        assert!(check_inputs(&parsed, &given, "ci.yml", &dispatchable()).is_ok());
+        // Forgejo takes an empty value for none.
+        given.insert("environment".to_owned(), String::new());
+        assert!(check_inputs(&parsed, &given, "ci.yml", &dispatchable()).is_err());
+    }
+
+    /// Bug this prevents: a run started without an input that was misspelled, or with a value the
+    /// file does not list, with a warning on a terminal at most: Forgejo ignores the one and takes
+    /// the other. A file fjo cannot read whole is Forgejo's to judge, with a warning.
+    #[test]
+    fn an_input_forgejo_would_drop_or_misread_is_refused() {
+        let file = |push: &str| {
+            format!(
+                "on:\n  push:{push}\n  workflow_dispatch:\n    inputs:\n      environment:\n        type: choice\n        \
+                 options: [staging, prod]\n      force:\n        type: boolean\n"
+            )
+        };
+        let check = |source: &str, key: &str, value: &str| {
+            let given = BTreeMap::from([(key.to_owned(), value.to_owned())]);
+            check_inputs(&yaml::parse(source), &given, "ci.yml", &dispatchable())
+        };
+        for (key, value, said) in [
+            ("enviroment", "prod", "\"enviroment\" (did you mean \"environment\"?)"),
+            ("Environment", "prod", "did you mean \"environment\"?"),
+            (
+                "region",
+                "eu",
+                "\"region\", which Forgejo would ignore; it declares environment, force",
+            ),
+            ("environment", "Prod", "\"Prod\" is not one of the values"),
+            ("force", "yes", "input \"force\": true, false"),
+        ] {
+            let e = check(&file(""), key, value).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{e}");
+            assert!(e.to_string().contains(said), "{e}");
+            let warned = check(&file(" *filters"), key, value).unwrap();
+            assert!(warned.len() == 1 && warned[0].contains(said), "{warned:?}");
+        }
+        for (key, value) in [("environment", "prod"), ("force", "on"), ("environment", "")] {
+            assert!(check(&file(""), key, value).unwrap().is_empty(), "{key}={value}");
+        }
+        // A trigger with no inputs drops every one of them.
+        let e = check("on: workflow_dispatch\n", "a", "b").unwrap_err();
+        assert!(e.to_string().contains("it declares none"), "{e}");
+        // And a file whose `on:` is not read at all is not refused for having no trigger.
+        assert_eq!(check("on: {workflow_dispatch: {}}\n", "a", "b").unwrap().len(), 1);
     }
 
     /// Bug this prevents: `check_inputs` reporting only the *first* missing required input, so a
@@ -1604,8 +1686,7 @@ mod tests {
         let parsed = yaml::parse(
             "on:\n  workflow_dispatch:\n    inputs:\n      environment:\n        required: true\n        type: choice\n        options:\n          - staging\n      version:\n        required: true\n      notes:\n        required: false\n",
         );
-        let e = check_inputs(&Term::piped(), &parsed, &BTreeMap::new(), "ci.yml", &dispatchable())
-            .unwrap_err();
+        let e = check_inputs(&parsed, &BTreeMap::new(), "ci.yml", &dispatchable()).unwrap_err();
         assert_eq!(e.exit_code(), 2);
         let text = e.to_string();
         assert!(text.contains("-f environment="), "{text}");
@@ -1617,8 +1698,7 @@ mod tests {
         // Give one of the two and only the other is still asked for.
         let mut given = BTreeMap::new();
         given.insert("environment".to_owned(), "staging".to_owned());
-        let e =
-            check_inputs(&Term::piped(), &parsed, &given, "ci.yml", &dispatchable()).unwrap_err();
+        let e = check_inputs(&parsed, &given, "ci.yml", &dispatchable()).unwrap_err();
         assert!(e.to_string().contains("-f version="), "{e}");
         assert!(!e.to_string().contains("-f environment="), "{e}");
     }
@@ -1789,8 +1869,7 @@ mod start_tests {
         assert_eq!(some, BTreeMap::from([("env".to_owned(), "prod".to_owned())]));
         // And one with a default is not missing where nothing can be asked.
         let given = BTreeMap::from([("env".to_owned(), "prod".to_owned())]);
-        check_inputs(&Term::piped(), &parsed, &given, "ci.yml", &Command::new("workflow list"))
-            .unwrap();
+        check_inputs(&parsed, &given, "ci.yml", &Command::new("workflow list")).unwrap();
     }
 
     /// `o/r` with `ci.yml` named CI, whose dispatch starts run 77, which goes through `statuses`.
