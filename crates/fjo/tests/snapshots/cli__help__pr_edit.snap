@@ -2,7 +2,17 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Change a pull request's title, body, base or metadata
+Edit a pull request: its text, base branch, labels, assignees, milestone, due date,
+dependencies or project board.
+
+Use --add-label/--remove-label and --add-assignee/--remove-assignee to change sets.
+Use --title for titles; -t is reserved for output templates.
+
+  fjo pr edit --title 'Teach the parser about tabs'
+  fjo pr edit 42 --add-label bug --remove-label needs-triage
+  fjo pr edit 42 -B main
+  fjo pr edit 42 --deadline 2026-12-31 --add-blocked-by 41
+  fjo pr edit 42 -e
 
 Usage: fjo pr edit [OPTIONS] [PR]
 

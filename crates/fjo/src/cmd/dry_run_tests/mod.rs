@@ -600,6 +600,34 @@ fn a_preview_of_a_replaced_attachment_shows_every_write() {
     }
 }
 
+/// Bug this prevents: a preview of an edited comment that stops at its text, and leaves out the
+/// file that would be attached.
+#[test]
+fn a_preview_of_an_edited_comment_shows_its_attachment() {
+    const COMMENT: &str =
+        r#"{"id":1,"body":"x","issue_url":"https://forge.test/o/r/issues/4","assets":[]}"#;
+    let argv = &[
+        "issue",
+        "comment",
+        "4",
+        "--edit",
+        "1",
+        "-b",
+        "new",
+        "--attachment",
+        "Cargo.toml",
+        "-R",
+        "o/r",
+    ];
+    let reads = &[("/api/v1/repos/o/r/issues/comments/1", COMMENT)];
+    let o = run(&Case { argv, reads, git: checkout });
+    assert!(o.sent.is_empty() && o.result.as_ref().is_err_and(forgejo_core::dry_run::withheld));
+    let report = crate::dry_run::to_json(&o.withheld);
+    let requests = report["requests"].as_array().expect("requests");
+    assert_eq!(requests.len(), 2, "{report}");
+    assert!(requests[1].to_string().contains("comments/1/assets?name=Cargo.toml"), "{report}");
+}
+
 /// The JSON report's contract, through whole commands: under `--json` a write that has nothing
 /// to do withholds nothing and succeeds (its report is the empty one, which `exit::report`
 /// always prints in this mode), and a read made a write by its flag reports every write.

@@ -32,7 +32,7 @@ use super::head_branch::{Closed, HeadBranch};
 use crate::args::{PrSelector, UserArg, resolve_users};
 use crate::cmd::issue::attachment::{self, AttachmentCmd};
 use crate::cmd::issue::board::{BoardEdit, Move};
-use crate::cmd::issue::comment::On;
+use crate::cmd::issue::comment::{self, CommentOpts, On};
 use crate::cmd::issue::meta::{
     Asked, At, DueEdit, Got, Link, Links, LinksEdit, Rest, Written, not_made,
 };
@@ -379,22 +379,24 @@ pub async fn run_ready(rt: &Runtime, globals: &GlobalOpts, args: &ReadyArgs) -> 
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
-Add a comment to a pull request.
+Add a comment to a pull request, or edit or delete one that is there.
 
-Use -b for text, -F for a file (- for stdin), or -e to open an editor.
+Use -b for text, -F for a file (- for stdin), or -e to open an editor. A comment
+to edit or delete is named by its id, as `fjo pr view --comments` prints it, or
+is your last one. --attachment adds files to the comment that is written.
+Comments on lines of the diff are `fjo pr threads` and `fjo pr reply`.
 
   fjo pr comment -b 'rebased onto main'
   fjo pr comment 42 -F notes.md
-  fjo pr comment 42 -e")]
-// No title here: the editor buffer is the body whole, so `-e` says so.
-#[command(mut_arg("editor", |a| a.help(support::WHOLE_BUFFER_HELP)))]
+  fjo pr comment 42 --edit-last -e
+  fjo pr comment 42 --delete 1234")]
 pub struct CommentArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
     pub pr: Option<PrSelector>,
 
     #[command(flatten)]
-    pub body: BodyOpts,
+    pub opts: CommentOpts,
 }
 
 pub async fn run_comment(
@@ -405,30 +407,9 @@ pub async fn run_comment(
 ) -> Result<()> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-
-    // The whole buffer: a comment has no title for an editor's first line to become.
-    let body = match args.body.read(rt, "", support::Ext::Markdown)? {
-        Some(b) if !b.trim().is_empty() => b,
-        _ if support::can_prompt(rt) => {
-            support::interact::ask(support::interact::Needed::Flag("--body"), "Comment", None)?
-        }
-        _ => return Err(support::missing("-b/--body or -F/--body-file", "a comment body")),
-    };
-    if body.trim().is_empty() {
-        return Err(support::interact::cancelled());
-    }
-
-    let option = CreateIssueCommentOption { body, ..Default::default() };
-    let comment = api
-        .issue()
-        .create_comment(&found.slug.owner, &found.slug.name, found.index(), &option)
-        .await?;
-    support::interact::delivered();
-
-    if emit.machine() {
-        return emit.json(&comment);
-    }
-    emit.line(&comment.html_url)
+    let at = At { api: &api, slug: &found.slug, term: rt.term() };
+    let on = On { at, index: found.pr.number, group: "pr" };
+    comment::run(on, &args.opts, &support::Interact::of(rt), emit).await
 }
 
 // ------------------------------------------------------------------------------------------- edit

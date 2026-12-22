@@ -17,7 +17,7 @@ use forgejo_client::query::{
 };
 use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, Result};
-use forgejo_core::types::ids::{CommentId, IssueIndex, LabelId};
+use forgejo_core::types::ids::{IssueIndex, LabelId};
 use forgejo_model::{Comment, Issue, Label};
 use futures::TryStreamExt;
 
@@ -565,76 +565,15 @@ async fn all_comments(cx: &Cx, index: IssueIndex) -> Result<Vec<Comment>> {
 
 async fn comment(cx: &mut Cx, a: &CommentArgs) -> Result<()> {
     if a.web {
-        support::left_behind(
-            "issue page",
-            &[
-                ("--body", a.body.is_some()),
-                ("--body-file", a.body_file.is_some()),
-                ("--editor", a.editor),
-                ("--edit", a.edit.is_some()),
-            ],
-        );
+        support::left_behind("issue page", &a.opts.given());
         let issue = shared::get_issue(cx, a.target.number).await?;
         return cx.interact.open(&support::WebUrl::from_server(&issue.html_url));
     }
 
-    let flags = BodySource {
-        text: a.body.as_deref(),
-        file: a.body_file.as_deref(),
-        names: support::editor::BODY,
-    };
-    let mut body = flags.read(&mut std::io::stdin())?.unwrap_or_default();
-
-    // Editing prefills the editor with what is there now, so `--edit <id> -e` is an amend
-    // rather than a blind overwrite.
-    if a.editor {
-        let seed = match a.edit {
-            Some(id) => existing_comment(cx, id).await?.body,
-            None => body.clone(),
-        };
-        body = cx.interact.edit(&seed, support::Ext::Markdown, Holds::Body)?;
-    }
-    if body.trim().is_empty() {
-        if !support::may_prompt() {
-            return Err(support::usage(
-                "a comment needs a body; pass -b/--body, -F/--body-file, or -e/--editor",
-            ));
-        }
-        body = support::interact::ask(Needed::Flag("--body"), "Comment", None)?;
-        if body.trim().is_empty() {
-            return Err(support::usage("a comment needs a body"));
-        }
-    }
-
-    let comment = match a.edit {
-        // A comment id, **not** an issue index: this is `/issues/comments/{id}`, a different
-        // route from `/issues/{index}`. Passing one where the other belongs edits a real
-        // comment on some other issue.
-        Some(id) => {
-            let option = forgejo_model::EditIssueCommentOption {
-                body,
-                ..forgejo_model::EditIssueCommentOption::default()
-            };
-            cx.api.issue().edit_comment(cx.owner()?, cx.name()?, id.get(), &option).await?
-        }
-        None => {
-            let option = forgejo_model::CreateIssueCommentOption {
-                body,
-                ..forgejo_model::CreateIssueCommentOption::default()
-            };
-            cx.api
-                .issue()
-                .create_comment(cx.owner()?, cx.name()?, a.target.number.get(), &option)
-                .await?
-        }
-    };
-    support::interact::delivered();
-
-    cx.emit.one_text(&comment, |_| format!("{}\n", comment.html_url))
-}
-
-async fn existing_comment(cx: &Cx, id: CommentId) -> Result<Comment> {
-    cx.api.issue().get_comment(cx.owner()?, cx.name()?, id.get()).await
+    let slug = cx.repo()?.clone();
+    let at = At { api: &cx.api, slug: &slug, term: &cx.term };
+    let on = On { at, index: a.target.number, group: "issue" };
+    super::comment::run(on, &a.opts, &cx.interact, &mut cx.emit).await
 }
 
 // ----------------------------------------------------------------------------------- edit
@@ -2002,35 +1941,6 @@ mod tests {
         };
         assert_eq!(depends_write(&mut cx, &args, Change::Add).await.unwrap_err().exit_code(), 2);
         assert_eq!(fake.call_count(), 0, "a self-dependency is rejected before any request");
-    }
-
-    /// Bug this prevents: a comment edit addressed by issue index. `/issues/comments/{id}`
-    /// takes a **comment** id; sending 42 there edits comment 42, which belongs to some other
-    /// issue entirely.
-    #[tokio::test]
-    async fn editing_a_comment_uses_the_comment_id_route() {
-        let fake = Arc::new(FakeTransport::new().on(
-            method!("PATCH"),
-            "/api/v1/repos/perf3ct/fjo/issues/comments/555",
-            Canned::json(
-                200,
-                r#"{"id":555,"body":"fixed","html_url":"https://git.example.org/c/555"}"#,
-            ),
-        ));
-        let buf = Buffer::default();
-        let globals = GlobalOpts::default();
-        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
-        let args = CommentArgs {
-            target: TargetArgs { number: IssueIndex::new(42) },
-            body: Some("fixed".to_owned()),
-            body_file: None,
-            editor: false,
-            edit: Some(CommentId::new(555)),
-            web: false,
-        };
-        comment(&mut cx, &args).await.unwrap();
-        assert_eq!(fake.calls()[0].path, "/api/v1/repos/perf3ct/fjo/issues/comments/555");
-        assert_eq!(text(&buf), "https://git.example.org/c/555\n");
     }
 
     #[tokio::test]

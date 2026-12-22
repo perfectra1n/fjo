@@ -69,23 +69,26 @@ pub enum Cmd {
     Diff(diff::Args),
     /// Merge a pull request
     Merge(merge::Args),
-    /// Close one or more pull requests without merging
+    // `about` and not a doc comment, which would hide the long help that the arguments bring.
+    #[command(about = "Close one or more pull requests without merging")]
     Close(state::CloseArgs),
-    /// Reopen one or more closed pull requests
+    #[command(about = "Reopen one or more closed pull requests")]
     Reopen(state::ReopenArgs),
-    /// Show what happened on a pull request, oldest first
+    #[command(about = "Show what happened on a pull request, oldest first")]
     Timeline(state::TimelineArgs),
-    /// Lock the conversation on one or more pull requests, so only collaborators can comment
+    #[command(
+        about = "Lock the conversation on one or more pull requests, so only collaborators can comment"
+    )]
     Lock(state::LockArgs),
-    /// Unlock the conversation on one or more pull requests
+    #[command(about = "Unlock the conversation on one or more pull requests")]
     Unlock(state::UnlockArgs),
     /// Take a pull request out of draft
     Ready(state::ReadyArgs),
     /// Approve, comment on, or request changes to a pull request
     Review(review::Args),
-    /// Comment on a pull request
+    #[command(about = "Add a comment to a pull request, or edit or delete one")]
     Comment(state::CommentArgs),
-    /// Change a pull request's title, body, base or metadata
+    #[command(about = "Change a pull request's title, body, base or metadata")]
     Edit(state::EditArgs),
     /// State, mergeability and checks, at a glance
     Status(checks::StatusArgs),

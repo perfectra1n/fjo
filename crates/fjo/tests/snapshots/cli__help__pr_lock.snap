@@ -2,7 +2,13 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Lock the conversation on one or more pull requests, so only collaborators can comment
+Lock the conversation on pull requests, so only collaborators can comment.
+
+The reason is shown on the pull request: too-heated, off-topic, resolved, spam,
+or your own words.
+
+  fjo pr lock 42 -r resolved
+  fjo pr lock 42 43 -r 'moved to the mailing list'
 
 Usage: fjo pr lock [OPTIONS] [PR]...
 

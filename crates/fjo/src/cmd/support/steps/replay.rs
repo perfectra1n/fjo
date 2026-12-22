@@ -42,6 +42,8 @@ impl Forge {
             "labels": {"o/r": [label(1, "bug"), label(2, "to do"), label(3, "new")],
                        "x/y": [label(1, "bug"), label(2, "a b"), label(3, "c")]},
             "comments": [],
+            // `[on, file]`: the number of an issue, or `comments` for the one comment there is.
+            "files": [["5", {"id": 1, "name": "Cargo.toml"}], ["5", {"id": 2, "name": "b"}]],
             "pull": {"id": 60, "number": 6, "title": "T", "state": "open",
                 "html_url": "https://forge.test/o/r/pulls/6",
                 "milestone": {"id": 4, "title": "1.0"},
@@ -111,6 +113,38 @@ impl Forge {
         Some(match (method, parts) {
             ("GET", ["user"]) => (200, json!({"id": 1, "login": "ann"})),
             ("GET", ["repos", owner, name]) => (200, repo(owner, name)),
+
+            ("GET", ["repos", "o", "r", "issues", "comments", "1"]) => {
+                // On the issue that was commented on last.
+                let last = s["comments"].as_array()?.last();
+                let on = last.and_then(|c| c[0].as_str()).unwrap_or("5");
+                let url = format!("https://forge.test/o/r/issues/{on}");
+                (200, json!({"id": 1, "body": "B", "issue_url": url}))
+            }
+            ("PATCH", ["repos", "o", "r", "issues", "comments", "1"]) => {
+                push(&mut s["comments"], json!(["5", sent["body"], "edited"]));
+                (200, json!({"id": 1}))
+            }
+            (_, ["repos", "o", "r", "issues", on, rest @ ..]) if rest.contains(&"assets") => {
+                let files = &mut s["files"];
+                match (method, rest.last()?) {
+                    ("GET", _) => {
+                        let there = files.as_array()?.iter().filter(|f| f[0] == **on);
+                        (200, there.map(|f| f[1].clone()).collect())
+                    }
+                    ("POST", _) => {
+                        let id = 20 + call.query.len();
+                        let file = json!({"id": id, "name": call.query_param("name")?});
+                        push(files, json!([on, file]));
+                        files.as_array_mut()?.sort_by_key(Value::to_string);
+                        (201, file)
+                    }
+                    (_, id) => {
+                        let is = |f: &Value| f[0] == **on && is_id(&f[1]["id"], id);
+                        return if take(files, is) { done } else { gone };
+                    }
+                }
+            }
 
             ("GET", ["repos", "o", "r", "issues", n]) => return ok(&s["issues"][*n]),
             ("PATCH", ["repos", "o", "r", "issues", n]) => {
@@ -585,6 +619,10 @@ fn printed(e: &Error) -> Option<Vec<String>> {
     }
 }
 
+/// Two files there are where the tests run.
+const FILE: &str = "Cargo.toml";
+const OTHER: &str = "src/lib.rs";
+
 /// A command line, and the checkout it runs in.
 type Case<'a> = (&'a [&'a str], fn() -> FakeGit);
 
@@ -608,6 +646,14 @@ fn the_commands_a_partly_done_report_prints_finish_what_the_command_began() {
     let cases: &[Case] = &[
         (&["issue", "close", "5", "-c", "done"], clone),
         (&["issue", "lock", "5", "-r", "resolved", "--json", "number"], clone),
+        (
+            &["issue", "create", "--title", "T", "-b", "", "--blocks", "8", "--attachment", FILE],
+            clone,
+        ),
+        (&["issue", "comment", "5", "-b", "x", "--attachment", FILE, "--attachment", OTHER], clone),
+        (&["pr", "comment", "6", "-b", "x", "--attachment", FILE, "--attachment", OTHER], clone),
+        (&["issue", "comment", "5", "--edit", "1", "-b", "x", "--attachment", FILE], clone),
+        (&["issue", "attachment", "upload", "5", FILE, OTHER, "--clobber"], clone),
         (
             &[
                 "issue",

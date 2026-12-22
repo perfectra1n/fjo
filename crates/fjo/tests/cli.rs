@@ -687,6 +687,7 @@ const TYPED_LEAVES: &[&[&str]] = &[
     &["issue", "attachment", "edit"],
     &["issue", "attachment", "upload"],
     &["issue", "close"],
+    &["issue", "comment"],
     &["issue", "create"],
     &["issue", "delete"],
     &["issue", "edit"],

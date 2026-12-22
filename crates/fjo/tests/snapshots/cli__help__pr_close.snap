@@ -2,7 +2,14 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Close one or more pull requests without merging
+Close pull requests without merging.
+
+Use -c/--comment to add a comment before closing. Every pull request named is
+found before any is closed; with none named, the branch you are on picks it.
+
+  fjo pr close
+  fjo pr close 42 -c 'superseded by #45'
+  fjo pr close 42 43 -d
 
 Usage: fjo pr close [OPTIONS] [PR]...
 

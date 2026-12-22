@@ -2,7 +2,12 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Show what happened on a pull request, oldest first
+Show what happened on a pull request, oldest first: comments, reviews, pushes,
+labels, state changes, references and the rest. Comments on lines of the diff
+are left out by Forgejo; `fjo pr threads` lists those.
+
+  fjo pr timeline 42
+  fjo pr timeline 42 --since 7d
 
 Usage: fjo pr timeline [OPTIONS] [PR]
 

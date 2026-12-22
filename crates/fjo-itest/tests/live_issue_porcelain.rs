@@ -220,6 +220,65 @@ fn files_are_attached_downloaded_replaced_and_deleted() {
     assert_eq!(other.code, Some(2), "another issue's comment: {}", other.stderr);
 }
 
+/// Your last comment is found by who wrote it, and a comment by its id only on its own issue. A
+/// review has an id among the comments, and Forgejo answers its deletion with a success.
+#[test]
+fn a_comment_is_edited_and_deleted_by_id_or_as_your_last() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["issue comment", "pr comment"]);
+    let repo = TestRepo::create_initialized(inst, "comment");
+    let slug = repo.slug();
+    let scratch = Scratch::new("comment");
+    let dir = scratch.path();
+    repo.clone_to(dir);
+    commit_and_push(dir, "feature", "f.txt", "f\n", "add f");
+    let shot = dir.join("shot.png");
+    std::fs::write(&shot, "png").expect("a file");
+    let shot = shot.display().to_string();
+    let (n, other) = (seed_issue(&repo, "talk"), seed_issue(&repo, "quiet"));
+    let pr = seed_pull(&repo, "feature", "main");
+    let run = |args: &[&str]| {
+        let out = inst.fjo(args.iter().copied().chain(["-R", &slug]));
+        out.assert_ok(&args.join(" "));
+        out
+    };
+    let texts = |n: &str| {
+        let all = read(&repo, &format!("issues/{n}/comments"));
+        let all = all.as_array().expect("a list").iter();
+        all.map(|c| c["body"].as_str().expect("a body").to_owned()).collect::<Vec<_>>()
+    };
+
+    let first =
+        run(&["issue", "comment", &n, "-b", "one", "--json", "id"]).json()["id"].to_string();
+    let second = ["issue", "comment", &n, "-b", "two", "--attachment", &shot, "--json", "assets"];
+    assert_eq!(run(&second).json()["assets"][0]["name"], "shot.png");
+    run(&["issue", "comment", &n, "--edit-last", "-b", "two, again"]);
+    run(&["issue", "comment", &n, "--edit", &first, "-b", "one, again"]);
+    assert_eq!(texts(&n), ["one, again", "two, again"]);
+
+    let elsewhere =
+        inst.fjo(["issue", "comment", &other, "--delete", &first, "--yes", "-R", &slug]);
+    assert_eq!(elsewhere.code, Some(2), "{}", elsewhere.stderr);
+    run(&["issue", "comment", &n, "--delete-last", "--yes"]);
+    assert_eq!(texts(&n), ["one, again"]);
+    run(&["issue", "comment", &n, "--delete", &first, "--yes"]);
+    assert!(texts(&n).is_empty());
+    let none = inst.fjo(["issue", "comment", &n, "--delete-last", "--yes", "-R", &slug]);
+    assert!(!none.ok());
+
+    run(&["pr", "comment", "feature", "-b", "mine"]);
+    run(&["pr", "comment", &pr, "--edit-last", "-b", "mine, again"]);
+    assert_eq!(texts(&pr), ["mine, again"]);
+    let review = json!({"event": "COMMENT", "body": "a review"});
+    sent(&repo, "POST", &format!("pulls/{pr}/reviews"), &review);
+    let events = read(&repo, &format!("issues/{pr}/timeline"));
+    let review = events.as_array().expect("events").iter().find(|e| e["type"] == "review");
+    let review = review.expect("the review")["id"].to_string();
+    let refused = inst.fjo(["pr", "comment", &pr, "--delete", &review, "--yes", "-R", &slug]);
+    assert_eq!(refused.code, Some(2), "{}", refused.stderr);
+    refused.assert_says("is a review");
+}
+
 /// Forgejo closes the open pull requests that have a deleted branch as their head or base, and a
 /// closed one's `head.sha` follows its branch while `refs/pull/N/head` does not. Both are why
 /// `pr close -d` keeps a branch.

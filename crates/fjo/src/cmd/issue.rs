@@ -39,7 +39,7 @@ pub mod timeline;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_core::Result;
-use forgejo_core::types::ids::{CommentId, IssueIndex};
+use forgejo_core::types::ids::IssueIndex;
 
 use crate::global::GlobalOpts;
 
@@ -80,7 +80,18 @@ pub enum Cmd {
     Close(CloseArgs),
     /// Reopen one or more closed issues
     Reopen(TargetsArgs),
-    /// Add a comment to an issue
+    /// Add a comment to an issue, or edit or delete one
+    #[command(long_about = "\
+Add a comment to an issue, or edit or delete one that is there.
+
+Use -b for text, -F for a file (- for stdin), or -e to open an editor. A comment
+to edit or delete is named by its id, as `fjo issue view --comments` prints it,
+or is your last one. --attachment adds files to the comment that is written.
+
+  fjo issue comment 42 -b 'fixed on main'
+  fjo issue comment 42 -b 'it looks like this' --attachment shot.png
+  fjo issue comment 42 --edit-last -e
+  fjo issue comment 42 --delete 1234")]
     Comment(CommentArgs),
     /// Change an issue: its text, labels, assignees, milestone, due date, dependencies or board
     Edit(EditArgs),
@@ -276,22 +287,8 @@ pub struct CommentArgs {
     #[command(flatten)]
     pub target: TargetArgs,
 
-    /// Comment body
-    #[arg(short = 'b', long, value_name = "TEXT")]
-    pub body: Option<String>,
-
-    /// Read the comment from a file; '-' reads stdin
-    #[arg(short = 'F', long = "body-file", value_name = "FILE")]
-    pub body_file: Option<String>,
-
-    /// Compose the comment in the editor
-    #[arg(short = 'e', long)]
-    pub editor: bool,
-
-    /// Edit an existing comment instead of adding one. This is a comment id — a database id,
-    /// not an issue number — as printed by `fjo issue view --comments`
-    #[arg(long, value_name = "COMMENT-ID", value_parser = crate::args::refusing::<CommentId>)]
-    pub edit: Option<CommentId>,
+    #[command(flatten)]
+    pub opts: comment::CommentOpts,
 
     /// Open the issue in a browser to comment there
     #[arg(short = 'w', long)]

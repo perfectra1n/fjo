@@ -1575,6 +1575,7 @@ mod tests {
             "cmd/auth/login.rs",
             "cmd/deploy_key.rs",
             "cmd/git_hook.rs",
+            "cmd/issue/comment.rs",
             "cmd/issue/ops.rs",
             "cmd/release.rs",
             "cmd/support/editor.rs",
