@@ -19,7 +19,7 @@ use std::str::FromStr;
 use clap::Args as ClapArgs;
 use forgejo_client::{Api, query};
 use forgejo_core::dry_run::shell_word;
-use forgejo_core::error::Result;
+use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::http::redact;
 use forgejo_model::{GpgKey, PublicKey, VerifyGpgKeyOption};
 use futures::TryStreamExt;
@@ -303,7 +303,19 @@ pub async fn gpg_verify(
     }
     let body =
         VerifyGpgKeyOption { key_id: key.key_id.clone(), armored_signature: Some(signature) };
+    let sent = &body.key_id;
     let key = api.user().verify_gpg_key(&body).await?;
+    if !key.verified {
+        return Err(Error::new(ErrorKind::StateConflict {
+            resource: Some(format!("GPG key {sent}")),
+            state: Some("still not verified".to_owned()),
+            server_message: String::new(),
+        })
+        .with_hint(format!(
+            "Forgejo took the signature and did not mark the key verified; {}",
+            recipe(&args.key_id, reach)
+        )));
+    }
     emit.done(&format!("verified GPG key {} (id {})", key.key_id, key.id));
     emit.detail(
         support::to_value(&key)?,
@@ -488,6 +500,15 @@ mod tests {
                 serde_json::json!({"key_id": "ABCDEF0123456789", "armored_signature": sig})
             );
         }
+        let forge = t::on(t::transport(), "GET", "/api/v1/user/gpg_keys", t::one_page(keys));
+        let answer = r#"{"id":3,"key_id":"ABCDEF0123456789","verified":true}"#;
+        let answer = Canned::json(200, answer);
+        let forge = Arc::new(t::on(forge, "POST", "/api/v1/user/gpg_key_verify", answer));
+        let argv = ["user", "gpg-key", "verify", "ABCDEF0123456789", &file, "--jq", ".verified"];
+        let (result, out) = t::run_captured(&argv, forge, t::checkout);
+        result.unwrap();
+        assert_eq!(out.trim(), "true");
+
         // Forgejo answers a key you do not have, and one whose id starts with a zero, with a 500.
         for (key, says) in [
             ("FFFFFFFFFFFFFFFF", "it has: 0BCDEF0123456789, ABCDEF0123456789"),
@@ -498,6 +519,31 @@ mod tests {
             assert_eq!(e.exit_code(), 2, "{e}");
             assert!(e.to_string().contains(says), "{e}");
             assert!(fake.calls().iter().all(|c| c.method == "GET"), "{key}: {:?}", fake.calls());
+        }
+    }
+
+    /// Bug this prevents: "verified GPG key" and exit 0 for a key the server says is not.
+    #[test]
+    fn a_key_the_server_leaves_unverified_is_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sig.asc");
+        std::fs::write(&path, format!("{}\n\nabc\n", super::ARMOR)).unwrap();
+        let file = path.display().to_string();
+        for answer in [
+            r#"{"id":3,"key_id":"ABCDEF0123456789","verified":false}"#,
+            r#"{"id":3,"key_id":"ABCDEF0123456789"}"#,
+        ] {
+            let keys = r#"[{"id":3,"key_id":"ABCDEF0123456789"}]"#;
+            let fake = t::on(t::transport(), "GET", "/api/v1/user/gpg_keys", t::one_page(keys));
+            let answer = Canned::json(200, answer);
+            let fake = t::on(fake, "POST", "/api/v1/user/gpg_key_verify", answer);
+            let argv = ["user", "gpg-key", "verify", "ABCDEF0123456789", &file];
+            let (result, out) = t::run_captured(&argv, Arc::new(fake), t::checkout);
+            let e = result.unwrap_err();
+            assert_eq!(e.exit_code(), 1, "{e:?}");
+            assert!(e.to_string().contains("ABCDEF0123456789 is still not verified"), "{e}");
+            assert!(e.ctx.hint.as_deref().is_some_and(|h| h.contains("gpg-key token")), "{e:?}");
+            assert!(out.is_empty(), "{out}");
         }
     }
 
