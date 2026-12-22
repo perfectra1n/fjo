@@ -1,0 +1,11 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "snap(ErrorKind::TargetsFailed\n{\n    phase: TargetsPhase::Check, failed:\n    vec![(\"2\".into(),\n    crate::error::StepFailure::from(\"issue #2 was not found in perf3ct/fjo\"))],\n    total: 3, retry: None,\n}, RequestCtx::default())"
+---
+error: 1 of 3 targets failed their check; nothing was changed
+
+  failed: 2: issue #2 was not found in perf3ct/fjo
+
+what to do:
+  nothing was changed. Fix what each failure names, then run the whole command
+  again, every target included.

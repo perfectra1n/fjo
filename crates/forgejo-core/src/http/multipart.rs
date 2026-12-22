@@ -25,7 +25,7 @@ use futures::{Stream, TryStreamExt};
 use tokio_util::io::ReaderStream;
 
 use super::Source;
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Error, Result, usage};
 
 /// A stream of body chunks being sent. Concrete for the same reason
 /// [`super::ByteStream`] is: it appears in generated signatures.
@@ -202,9 +202,9 @@ pub async fn build_form(parts: &[Part], progress: &Progress) -> Result<reqwest::
             p = p.file_name(name.clone());
         }
         if let Some(mime) = &part.mime {
-            p = p.mime_str(mime).map_err(|e| {
-                Error::new(ErrorKind::Usage(format!("{mime:?} is not a valid MIME type: {e}")))
-            })?;
+            p = p
+                .mime_str(mime)
+                .map_err(|e| usage(format!("{mime:?} is not a valid MIME type: {e}")))?;
         }
         form = form.part(part.name.clone(), p);
     }
@@ -214,7 +214,7 @@ pub async fn build_form(parts: &[Part], progress: &Progress) -> Result<reqwest::
 /// A failure to open an upload source is a *usage* problem, not an I/O curiosity: the user named
 /// a file that is missing or unreadable, and the message should name it.
 fn open_error(path: &std::path::Path, e: std::io::Error) -> Error {
-    Error::new(ErrorKind::Usage(format!("cannot read {} for upload: {e}", path.display())))
+    usage(format!("cannot read {} for upload: {e}", path.display()))
 }
 
 #[cfg(test)]

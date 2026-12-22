@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::trust::TrustedRoots;
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Error, ErrorKind, Result, usage};
 
 use super::spec::{GitIo, GitOutput};
 use super::{GitCtx, Remote};
@@ -241,11 +241,10 @@ impl GitCtx for GitCli {
 /// remedy is completely different and a caller that conflates them prints the wrong one.
 fn spawn_error(e: std::io::Error) -> Error {
     if e.kind() == std::io::ErrorKind::NotFound {
-        return Error::new(ErrorKind::Usage(
+        return usage(
             "`git` was not found on PATH; install git, or pass -R owner/name to skip repository \
-             detection"
-                .to_owned(),
-        ));
+             detection",
+        );
     }
     Error::new(ErrorKind::Io(e))
 }

@@ -25,7 +25,10 @@
 // exist before their readers do. The alternative — per-field `allow(dead_code)` removed one
 // at a time as emitters land — produces churn without catching anything: what actually
 // guards against unused work here are the uniqueness assertions and `spec-stats --verify`.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "the IR models the whole spec; not every field or helper has an emitter reading it"
+)]
 
 /// `return Err(format!(...))`, for the many places where the useful thing to do with a
 /// broken spec is stop and explain.

@@ -22,7 +22,7 @@
 
 use std::time::Duration;
 
-use forgejo_core::config::{Credentials, HostKey, Hosts};
+use forgejo_core::config::{Credentials, Grant, HostKey, Hosts};
 use forgejo_core::error::Result;
 use forgejo_core::http::{Credentials as HttpCredentials, TlsPolicy};
 use forgejo_core::oauth::{self, StoredOauth};
@@ -90,7 +90,7 @@ pub fn refresh_blocking(
     );
     // Persist first. See the module comment: using an access token whose refresh token was not
     // recorded trades an hour of working session for a permanent lockout.
-    creds.store(hosts, host, login, &fresh.to_json()?, Vec::new(), Some("oauth2"))?;
+    creds.store(hosts, host, login, &fresh.to_json()?, Grant::OAUTH2)?;
     hosts.save_if_dirty()?;
     Ok(fresh)
 }

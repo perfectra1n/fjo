@@ -1,0 +1,15 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "snap(ErrorKind::TargetsFailed\n{\n    phase: TargetsPhase::Act, failed:\n    vec![(\"4\".into(),\n    crate::error::StepFailure::from(\"issue #4 was not found in perf3ct/fjo\")),\n    (\"#7\".into(), crate::error::StepFailure\n    {\n        reason: \"the server answered 422: issue is locked\".into(), request:\n        Some(\"DELETE /api/v1/repos/perf3ct/fjo/issues/7\".into()), hint:\n        Some(\"unlock it with `fjo issue unlock 7`\".into()), exit: 1,\n    }),], total: 3, retry: None,\n}, RequestCtx::default())"
+---
+error: 2 of 3 targets failed
+
+  failed: 4: issue #4 was not found in perf3ct/fjo
+          #7: the server answered 422: issue is locked
+            request: DELETE /api/v1/repos/perf3ct/fjo/issues/7
+            note: unlock it with `fjo issue unlock 7`
+
+what to do:
+  the other targets are done. Fix what each failure names, then run the command
+  again naming only these targets:
+    4 '#7'

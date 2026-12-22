@@ -334,8 +334,8 @@ fn clone_kindless(warning: &Error) -> ErrorKind {
         ErrorKind::CredFilePermissions { path, mode } => {
             ErrorKind::CredFilePermissions { path: path.clone(), mode: *mode }
         }
-        ErrorKind::SavedHostName { problem, fix } => {
-            ErrorKind::SavedHostName { problem: problem.clone(), fix: fix.clone() }
+        ErrorKind::Warning { problem, fix } => {
+            ErrorKind::Warning { problem: problem.clone(), fix: fix.clone() }
         }
         ErrorKind::UnknownHost { given, known } => {
             ErrorKind::UnknownHost { given: given.clone(), known: known.clone() }

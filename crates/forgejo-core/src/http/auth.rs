@@ -20,7 +20,7 @@ use http::HeaderMap;
 use http::header::{HeaderName, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Result, usage};
 use crate::http::base64;
 
 /// The `Authorization` scheme prefix Forgejo requires for API tokens.
@@ -252,10 +252,10 @@ fn name(n: &'static str) -> HeaderName {
 /// character that cannot be sent in a header", not a log line with the token in it.
 fn sensitive(value: &str, what: &str) -> Result<HeaderValue> {
     let mut v = HeaderValue::from_str(value).map_err(|_| {
-        Error::new(ErrorKind::Usage(format!(
+        usage(format!(
             "your {what} contains a character that cannot be sent in an HTTP header \
              (a newline or a non-ASCII byte); re-copy it without surrounding whitespace"
-        )))
+        ))
     })?;
     v.set_sensitive(true);
     Ok(v)

@@ -47,7 +47,7 @@ use serde::de::DeserializeOwned;
 
 use crate::capabilities::{self, Capabilities};
 use crate::error::classify::{self, ClassifyCtx, RepoProbe};
-use crate::error::{CredentialKind, Error, ErrorKind, RequestCtx, Result, TokenSource};
+use crate::error::{CredentialKind, Error, ErrorKind, RequestCtx, Result, TokenSource, usage};
 
 /// The HTTP method type, re-exported.
 ///
@@ -300,7 +300,7 @@ impl Request {
         let bytes = serde_json::to_vec(body).map_err(|e| {
             // A model that cannot serialise is our bug, not the user's, so say so plainly
             // instead of dressing it up as a server or usage problem.
-            Error::new(ErrorKind::Usage(format!("could not serialise the request body: {e}")))
+            usage(format!("could not serialise the request body: {e}"))
         })?;
         self.body = Body::Json(bytes);
         Ok(self)
@@ -594,9 +594,7 @@ impl Client {
         let mut at = reqwest::Url::parse(url)
             .ok()
             .filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
-            .ok_or_else(|| {
-                Error::new(ErrorKind::Usage(format!("{shown} is not an address to download from")))
-            })?;
+            .ok_or_else(|| usage(format!("{shown} is not an address to download from")))?;
         // These fail only for a URL without a host.
         let _ = at.set_username("");
         let _ = at.set_password(None);
@@ -609,12 +607,10 @@ impl Client {
         };
         builder.build()?.web_bytes(at.as_str()).await.map_err(|e| match e.kind() {
             // Not a host to log in to.
-            ErrorKind::NotAuthenticated { .. } | ErrorKind::Forbidden { .. } => {
-                Error::new(ErrorKind::Usage(format!(
-                    "{shown} is not on this instance and asks for a login there; fjo sends no \
+            ErrorKind::NotAuthenticated { .. } | ErrorKind::Forbidden { .. } => usage(format!(
+                "{shown} is not on this instance and asks for a login there; fjo sends no \
                      credential to it. Download it with a browser."
-                )))
-            }
+            )),
             _ => e,
         })
     }
@@ -948,9 +944,8 @@ impl Client {
         let extra_query = self.inner.creds.apply(&mut headers)?;
 
         for (name, value) in &req.extra_headers {
-            let name = http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
-                Error::new(ErrorKind::Usage(format!("{name:?} is not a valid header name")))
-            })?;
+            let name = http::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| usage(format!("{name:?} is not a valid header name")))?;
             headers.insert(name, http::HeaderValue::from_str(value)?);
         }
 
@@ -1362,7 +1357,7 @@ fn base_url(base: &str) -> Result<url::Url> {
 fn normalize_base(base: &str) -> Result<(String, String)> {
     let trimmed = base.trim();
     if trimmed.is_empty() {
-        return Err(Error::new(ErrorKind::Usage("the host URL is empty".to_owned())));
+        return Err(usage("the host URL is empty".to_owned()));
     }
     // No scheme: assume https. Plain http on a non-loopback host is a downgrade nobody asked
     // for, so it is never inferred — an http instance must be spelled out.
@@ -1378,7 +1373,7 @@ fn normalize_base(base: &str) -> Result<(String, String)> {
     // typed is refused, rather than sent to whatever host the standard makes of it.
     if let Err(why) = crate::types::TypedUrl::parse_site(&without_userinfo) {
         let shown = redact::typed(base);
-        return Err(Error::new(ErrorKind::Usage(format!("{shown:?} is not a usable host: {why}"))));
+        return Err(usage(format!("{shown:?} is not a usable host: {why}")));
     }
     let web = without_userinfo
         .trim_end_matches('/')
@@ -1442,7 +1437,7 @@ async fn collect(mut body: ByteStream) -> Result<Bytes> {
 /// must still not panic in a library.
 impl From<http::header::InvalidHeaderValue> for Error {
     fn from(e: http::header::InvalidHeaderValue) -> Self {
-        Error::new(ErrorKind::Usage(format!("invalid header value: {e}")))
+        usage(format!("invalid header value: {e}"))
     }
 }
 

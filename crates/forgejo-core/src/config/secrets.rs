@@ -44,7 +44,7 @@ use zeroize::Zeroize;
 
 use super::Env;
 use super::hosts::{HostKey, Hosts};
-use crate::error::{Error, ErrorKind, KeyringCause, Result, TokenSource};
+use crate::error::{Error, ErrorKind, KeyringCause, Result, TokenSource, WarningFix, usage};
 use crate::types::Scope;
 
 /// The keyring service name. Stable forever: changing it would orphan every stored token.
@@ -184,6 +184,29 @@ impl std::fmt::Debug for Token {
 }
 
 // ---------------------------------------------------------------------------- CredStore
+
+/// What a stored API token is allowed to do, recorded on its login in `hosts.toml`.
+///
+/// [`Grant::default`] records nothing, which leaves whatever an earlier store recorded in
+/// place: what a web session or an OAuth token (whose scopes Forgejo does not enforce) passes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Grant<'a> {
+    /// The token's scopes, as minted. Empty records nothing.
+    pub scopes: Vec<Scope>,
+    /// How the token was obtained (`pat`, `oauth2`), shown by `auth status`.
+    pub kind: Option<&'a str>,
+}
+
+impl Grant<'static> {
+    /// An OAuth token. No scopes are recorded: Forgejo does not enforce scopes on one, so a list
+    /// would make `InsufficientScope` print a restriction that was never applied.
+    pub const OAUTH2: Self = Self { scopes: Vec::new(), kind: Some("oauth2") };
+
+    /// A personal access token minted with `scopes`.
+    pub fn pat(scopes: Vec<Scope>) -> Self {
+        Self { scopes, kind: Some("pat") }
+    }
+}
 
 /// One credential backend.
 ///
@@ -648,10 +671,10 @@ impl CredStore for EnvStore<'_> {
         _token: &SecretString,
         _hosts: &mut Hosts,
     ) -> Result<TokenSource> {
-        Err(Error::new(ErrorKind::Usage(format!(
+        Err(usage(format!(
             "cannot save a token into an environment variable; unset {STORE_VAR}=env, or pass \
              --insecure-storage to write it to hosts.toml"
-        ))))
+        )))
     }
 
     fn delete(&self, _host: &HostKey, _login: &str, _slot: Slot, _hosts: &mut Hosts) -> Result<()> {
@@ -706,10 +729,19 @@ impl<'a> Credentials<'a> {
             Some(v) => match v.parse::<CredentialStore>() {
                 Ok(s) => Some(s),
                 Err(()) => {
-                    warnings.push(ErrorKind::Usage(format!(
-                        "ignoring {STORE_VAR}={v:?}; expected one of: {}",
-                        CredentialStore::VALUES.join(", ")
-                    )));
+                    warnings.push(ErrorKind::Warning {
+                        problem: format!(
+                            "ignoring {STORE_VAR}={v:?}; expected one of: {}",
+                            CredentialStore::VALUES.join(", ")
+                        ),
+                        fix: WarningFix::SetOneOf {
+                            var: STORE_VAR.to_owned(),
+                            values: CredentialStore::VALUES
+                                .iter()
+                                .map(|v| (*v).to_owned())
+                                .collect(),
+                        },
+                    });
                     None
                 }
             },
@@ -943,19 +975,17 @@ impl<'a> Credentials<'a> {
         host: &HostKey,
         login: &str,
         token: &SecretString,
-        scopes: Vec<Scope>,
-        kind: Option<&str>,
+        grant: Grant<'_>,
     ) -> Result<TokenSource> {
-        self.store_in(hosts, host, login, Slot::Api, token, scopes, kind)
+        self.store_in(hosts, host, login, Slot::Api, token, grant)
     }
 
     /// [`Credentials::store`], for any slot.
     ///
-    /// `scopes` and `kind` describe an API token and are recorded on the login regardless of
-    /// slot, because they are properties of the identity rather than of the secret; a web
-    /// session passes an empty `scopes` and `None`, which leaves whatever the API token
-    /// already recorded untouched (`add_login` only overwrites what it is given).
-    #[allow(clippy::too_many_arguments)]
+    /// The [`Grant`] describes an API token and is recorded on the login regardless of slot,
+    /// because it is a property of the identity rather than of the secret; a web session
+    /// passes [`Grant::default`], which leaves whatever the API token already recorded
+    /// untouched (`add_login` only overwrites what it is given).
     pub fn store_in(
         &mut self,
         hosts: &mut Hosts,
@@ -963,12 +993,11 @@ impl<'a> Credentials<'a> {
         login: &str,
         slot: Slot,
         token: &SecretString,
-        scopes: Vec<Scope>,
-        kind: Option<&str>,
+        grant: Grant<'_>,
     ) -> Result<TokenSource> {
         // Record the identity first so `hosts.toml` is consistent even if the secret write
         // fails; being listed without a token yields "not authenticated", which is true.
-        hosts.add_login(host, login, None, scopes, kind)?;
+        hosts.add_login(host, login, None, grant.scopes, grant.kind)?;
 
         let target = match (self.forced, self.insecure) {
             (Some(forced), _) => forced,
@@ -1185,8 +1214,7 @@ mod tests {
                 &key,
                 "perf3ct",
                 &"tok-123".into(),
-                vec!["read:repository".into()],
-                None,
+                Grant { scopes: vec!["read:repository".into()], kind: None },
             )
             .unwrap();
         assert!(matches!(source, TokenSource::Keyring { .. }));
@@ -1288,7 +1316,8 @@ mod tests {
         let env = MapEnv::new();
         let mut creds = Credentials::new(&env)
             .with_keyring(Box::new(FakeKeyring::unavailable(KeyringCause::NoBackend)));
-        let source = creds.store(&mut hosts, &key, "perf3ct", &"tok".into(), vec![], None).unwrap();
+        let source =
+            creds.store(&mut hosts, &key, "perf3ct", &"tok".into(), Grant::default()).unwrap();
         assert!(matches!(source, TokenSource::File { .. }));
         assert!(!creds.warnings().is_empty());
         let on_disk = std::fs::read_to_string(hosts.path()).unwrap();
@@ -1345,7 +1374,7 @@ mod tests {
         assert!(creds.token(&mut hosts, &key, "perf3ct").unwrap().is_none());
         assert_eq!(creds.effective_store(&hosts, &key), CredentialStore::Env);
         // And it refuses to pretend it saved anything.
-        assert!(creds.store(&mut hosts, &key, "perf3ct", &"x".into(), vec![], None).is_err());
+        assert!(creds.store(&mut hosts, &key, "perf3ct", &"x".into(), Grant::default()).is_err());
     }
 
     #[test]
@@ -1364,7 +1393,7 @@ mod tests {
         let mut writer = Credentials::new(&empty)
             .with_keyring(Box::new(FakeKeyring::new()))
             .insecure_storage(true);
-        writer.store(&mut hosts, &key, "perf3ct", &"filetok".into(), vec![], None).unwrap();
+        writer.store(&mut hosts, &key, "perf3ct", &"filetok".into(), Grant::default()).unwrap();
         let before = hosts.cached_store(&key);
 
         let env = MapEnv::new().with(STORE_VAR, "env").with("FORGEJO_TOKEN", "envtok");
@@ -1398,7 +1427,8 @@ mod tests {
         let mut creds = Credentials::new(&env)
             .with_keyring(Box::new(FakeKeyring::new()))
             .insecure_storage(true);
-        let source = creds.store(&mut hosts, &key, "perf3ct", &"tok".into(), vec![], None).unwrap();
+        let source =
+            creds.store(&mut hosts, &key, "perf3ct", &"tok".into(), Grant::default()).unwrap();
         assert!(matches!(source, TokenSource::File { .. }));
         assert!(std::fs::read_to_string(hosts.path()).unwrap().contains("tok"));
     }
@@ -1406,9 +1436,22 @@ mod tests {
     #[test]
     fn bad_store_var_warns_and_is_ignored() {
         let env = MapEnv::new().with(STORE_VAR, "vault");
-        let creds = Credentials::new(&env);
-        assert!(matches!(creds.warnings().first(), Some(ErrorKind::Usage(_))));
+        let mut creds = Credentials::new(&env);
         assert!(creds.forced.is_none());
+        // The fix names the values fjo reads, rather than only clearing a variable the user set
+        // on purpose.
+        let Some(warning) = creds.take_warnings().into_iter().next() else { panic!("no warning") };
+        let text = crate::error::render::render(
+            &crate::Error::new(warning),
+            crate::error::render::Color::Never,
+        );
+        assert!(
+            text.ends_with(
+                "set it to one of the values fjo reads (keyring, file, env): export \
+                 FJO_CREDENTIAL_STORE=VALUE"
+            ),
+            "{text}"
+        );
     }
 
     #[test]

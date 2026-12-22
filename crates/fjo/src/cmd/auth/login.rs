@@ -3,7 +3,7 @@
 use std::io::Write;
 
 use clap::Args as ClapArgs;
-use forgejo_core::config::{EnvSecrets, HostEntry};
+use forgejo_core::config::{EnvSecrets, Grant, HostEntry};
 use forgejo_core::error::{Result, TokenSource};
 use forgejo_core::types::Scope;
 
@@ -205,8 +205,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             &key,
             &me.login,
             &token.as_str().into(),
-            scopes,
-            Some("pat"),
+            Grant::pat(scopes),
         )?;
 
         setup.hosts.set_active(&key)?;

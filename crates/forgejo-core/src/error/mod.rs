@@ -140,6 +140,12 @@ impl Error {
     pub fn exit_code(&self) -> i32 {
         self.kind.exit_code()
     }
+
+    /// Whether a command acting on several things in turn should stop at this error rather
+    /// than go on to the next: see [`ErrorKind::stops_a_batch`].
+    pub fn stops_a_batch(&self) -> bool {
+        self.kind.stops_a_batch()
+    }
 }
 
 impl From<ErrorKind> for Error {
@@ -185,7 +191,7 @@ impl std::error::Error for Error {
             | TwoFactorRequired { .. }
             | KeyringUnavailable { .. }
             | CredFilePermissions { .. }
-            | SavedHostName { .. }
+            | Warning { .. }
             | TlsVerificationDisabled
             | InsecureRedirectRefused { .. }
             | RedirectedBodyRefused { .. }
@@ -214,6 +220,7 @@ impl std::error::Error for Error {
             | RunFailed { .. }
             | CiFailed { .. }
             | CiPending { .. }
+            | StillPending { .. }
             | PaginationDidNotTerminate { .. }
             | RateLimited { .. }
             | Forbidden { .. }
@@ -228,6 +235,8 @@ impl std::error::Error for Error {
             | AgitRefused { .. }
             | UpdateAvailable { .. }
             | Upgrade(_)
+            | TargetsFailed { .. }
+            | PartlyDone { .. }
             | Cancelled
             | DryRunWithheld { .. } => None,
         }
@@ -247,6 +256,54 @@ pub enum NotFound {
     Repository,
     /// The endpoint: this server has no such route ([`ErrorKind::RouteNotFound`]).
     Route,
+}
+
+/// When a [`ErrorKind::TargetsFailed`] failed: before anything was changed, or after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetsPhase {
+    /// Checking each target before any is changed: nothing was changed.
+    Check,
+    /// Acting on each checked target: the targets that did not fail are done.
+    Act,
+}
+
+/// Why one step of a [`ErrorKind::PartlyDone`] failed: the reason, and what the error that
+/// stopped it carried — the request it was answering, its hint, and its exit code — so a partial
+/// report loses none of what the error alone would have said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepFailure {
+    /// One line: the error's message, the server's words included where it had them.
+    pub reason: String,
+    /// `PUT /api/packages/…`, when the step was a request.
+    pub request: Option<String>,
+    /// The command's own explanation, as [`Error::with_hint`] attached it.
+    pub hint: Option<String>,
+    /// The error's exit code.
+    pub exit: i32,
+}
+
+impl StepFailure {
+    /// The failure `err` describes, with `reason` as its one line.
+    pub fn new(reason: impl Into<String>, err: &Error) -> Self {
+        let request = match (&err.ctx.method, &err.ctx.path) {
+            (Some(method), Some(path)) => Some(format!("{method} {path}")),
+            (None, _) | (_, None) => None,
+        };
+        Self { reason: reason.into(), request, hint: err.ctx.hint.clone(), exit: err.exit_code() }
+    }
+}
+
+impl From<&Error> for StepFailure {
+    fn from(err: &Error) -> Self {
+        Self::new(err.to_string(), err)
+    }
+}
+
+impl From<&str> for StepFailure {
+    /// A reason with no error behind it: exit 1, nothing more to show.
+    fn from(reason: &str) -> Self {
+        Self { reason: reason.to_owned(), request: None, hint: None, exit: 1 }
+    }
 }
 
 /// What we know about the request that failed. Every field is optional because errors can
@@ -395,26 +452,43 @@ pub enum KeyringCause {
     Other(String),
 }
 
-/// What clears an [`ErrorKind::SavedHostName`] warning.
+/// What clears an [`ErrorKind::Warning`].
 ///
-/// The warning carries its own remedy, rendered as its `what to do`, because the generic one
-/// (`fjo --help`) cannot clear a problem in a file: only editing that file, or the command that
-/// rewrites the entry, does.
+/// A warning carries its own remedy, rendered as its `what to do`, because the generic one
+/// (`fjo --help`) clears none of them: a problem in a file is cleared by editing that file or by
+/// the command that rewrites it, one in the environment by the shell that set it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SavedNameFix {
-    /// The name carries credentials: remove them from the name, shown `masked`, in the file at
-    /// `path`. A token for `host`, the name as fjo uses it, is saved by `fjo auth login`.
+pub enum WarningFix {
+    /// A saved host name carries credentials: remove them from the name, shown `masked`, in the
+    /// file at `path`. A token for `host`, the name as fjo uses it, is saved by `fjo auth login`.
     RemoveCredentials { masked: String, host: String, path: PathBuf },
-    /// The name does not read as a host: the `fjo auth logout` commands that remove the entry,
-    /// one per login and the last taking the entry with it, or the one that removes an entry
-    /// with no login.
+    /// A saved host name does not read as a host: the `fjo auth logout` commands that remove
+    /// the entry, one per login and the last taking the entry with it, or the one that removes
+    /// an entry with no login.
     LogOut(Vec<String>),
-    /// The name carries credentials and is kept as written (without them it names an instance
+    /// A saved host name carries credentials and is kept as written (without them it names an instance
     /// another entry is saved for, or it does not read as a host): remove them from the name,
     /// shown `masked`, in the file at `path`, or remove the entry with the `fjo auth logout`
-    /// commands in `logout` (as [`SavedNameFix::LogOut`]'s). `logout` is empty when another
+    /// commands in `logout` (as [`WarningFix::LogOut`]'s). `logout` is empty when another
     /// entry is printed alike, so no command can select this one.
     RemoveCredentialsOrEntry { masked: String, path: PathBuf, logout: Vec<String> },
+    /// An imported alias was skipped because one by that name exists: importing `file` again
+    /// with `--clobber` replaces it. `file` is as given, `-` for stdin, which is read once and so
+    /// is saved to a file before importing again.
+    ReplaceAlias { file: String },
+    /// An imported alias was refused: correct `name` in `file`, then import it again.
+    CorrectAlias { name: String, file: String },
+    /// `fjo auth login --login asked` was given a token that authenticates as someone else:
+    /// a token filed under `asked` is one `asked` created, logged in with on `host`.
+    LogInAs { asked: String, host: String },
+    /// Environment variables fjo reads that only the shell that set them can clear.
+    Unset(Vec<String>),
+    /// The environment variable `var` holds a value fjo does not read: set it to one of
+    /// `values`, the ones it does.
+    SetOneOf { var: String, values: Vec<String> },
+    /// `config.toml` at `path` holds keys this build does not know: a newer fjo applies them,
+    /// and deleting them from the file drops them.
+    UpgradeOrDelete { path: PathBuf },
 }
 
 /// A single field-level complaint from a 422 response.
@@ -828,12 +902,12 @@ pub enum ErrorKind {
         path: PathBuf,
         mode: u32,
     },
-    /// A warning, never a failure: a name `hosts.toml` saves a host under that fjo can use only
-    /// in part. Every other saved host still works, so the file loads and says so. `problem` is
-    /// the headline; `fix` is what clears it.
-    SavedHostName {
+    /// A warning, never a failure: something fjo worked around and carried on past, such as a
+    /// name `hosts.toml` saves a host under that fjo can use only in part, or an alias an import
+    /// skipped. `problem` is the headline; `fix` is what clears it.
+    Warning {
         problem: String,
-        fix: SavedNameFix,
+        fix: WarningFix,
     },
     /// A warning, never a failure: `--insecure-skip-tls-verify` turned certificate verification
     /// off for this invocation, so the token travels over a connection nothing authenticates.
@@ -1100,6 +1174,23 @@ pub enum ErrorKind {
         /// commit, not only the one the user was looking at.
         workflow: Option<String>,
     },
+    /// A wait gave up at its deadline: what it waited on has not finished, and nothing has
+    /// failed.
+    ///
+    /// The one "still pending" for every watch or follow loop that reaches its `--timeout`
+    /// (`fjo run watch`, `fjo run logs --follow`, `fjo pr checks --watch`), so a script reads
+    /// all of them the same way: exit 8, as pending checks and pending CI are, and the advice is
+    /// the command that resumes the wait. A loop with a richer verdict of its own
+    /// ([`ErrorKind::ChecksPending`], [`ErrorKind::CiPending`]) may keep it.
+    StillPending {
+        /// What is pending, as a sentence's subject: `run 6442`, `the checks on pull request 42`.
+        what: String,
+        /// How long the command waited before giving up.
+        waited: Duration,
+        /// The command that resumes the wait. The rendering adds `--host` for the instance the
+        /// command ran against when it names none.
+        resume: render::Command,
+    },
     /// Pagination hit its own ceiling: every page came back full and the instance never once
     /// said the collection had ended.
     ///
@@ -1208,6 +1299,42 @@ pub enum ErrorKind {
     /// `fjo upgrade` could not, or would not, replace the running binary.
     Upgrade(UpgradeProblem),
     Io(std::io::Error),
+    /// A command given several targets (`fjo issue close 3 4 5`) could not act on all of them.
+    ///
+    /// `phase` says when: every target is checked before any is changed, so after a failed
+    /// [`TargetsPhase::Check`] nothing was changed and the whole command is run again, while a
+    /// failure while acting ([`TargetsPhase::Act`]) leaves the other targets done and only the
+    /// failed ones are run again. `failed` holds each target that failed, as the user named it,
+    /// with why ([`StepFailure`]); `total` is how many distinct targets there were. `retry` is the
+    /// command that runs it again (the whole command after a failed check; after a failed act,
+    /// the failed targets, or a command that redoes only what is still undone, as `fjo ci rerun`
+    /// for the same commit does), when the caller can build one; without it the advice says
+    /// which in words. With a single target the command returns that target's own error instead, so its
+    /// exit code (5 for a not-found, 2 for a refusal) is what a script already branches on; with
+    /// several, the exit code is the one their failures share (every target missing is still 5),
+    /// or 1 when they differ.
+    TargetsFailed {
+        phase: TargetsPhase,
+        failed: Vec<(String, StepFailure)>,
+        total: usize,
+        retry: Option<render::Command>,
+    },
+    /// The command's main write happened (`what`, e.g. `acme/x was created`), and some of the
+    /// steps after it did not. `done` names the steps that ran, `failed` each one that failed
+    /// with why ([`StepFailure`]: its reason, the request and hint of the error that stopped it,
+    /// and that error's exit code), and `retry` the commands, in order, that finish the job (the
+    /// failed steps and those that needed them). The exit code is the first failed step's, so a
+    /// missing scope still exits 4; never a usage error's 2, because what the command line asked
+    /// for is partly in place, so that (and an unknown cause) is 1. The rendering adds `--host`
+    /// for the instance the command ran against to each `fjo` retry that names none
+    /// ([`render::Carried::Fjo`]); another program's ([`render::Carried::Other`]) prints as
+    /// written.
+    PartlyDone {
+        what: String,
+        done: Vec<String>,
+        failed: Vec<(String, StepFailure)>,
+        retry: Vec<render::Carried>,
+    },
     Cancelled,
     /// `--dry-run` withheld a write instead of performing it; `what` is the one-line form,
     /// `POST https://…` or `git push …`.
@@ -1285,6 +1412,8 @@ impl ErrorKind {
     /// [`ErrorKind::CiFailed`] and [`ErrorKind::CiPending`] are **1 and 8**, the same pair as
     /// [`ErrorKind::ChecksFailed`] and [`ErrorKind::ChecksPending`], so a script written against
     /// `fjo pr checks` reads `fjo ci` the same way: 1 means look at a log, 8 means wait.
+    /// [`ErrorKind::StillPending`] is 8 for the same reason: a wait reached its deadline with
+    /// nothing failed, and the remedy is to wait longer.
     ///
     pub fn exit_code(&self) -> i32 {
         use ErrorKind::*;
@@ -1323,7 +1452,7 @@ impl ErrorKind {
                 FetchFailure::Other => 1,
             },
 
-            RateLimited { .. } | ChecksPending { .. } | CiPending { .. } => 8,
+            RateLimited { .. } | ChecksPending { .. } | CiPending { .. } | StillPending { .. } => 8,
 
             Cancelled => 130,
 
@@ -1352,6 +1481,25 @@ impl ErrorKind {
             | CiFailed { .. }
             | GitFailed { .. }
             | AgitRefused { .. } => 1,
+            // Some of several targets failed: the exit class they share, so a script that
+            // branches on one target's code reads the same code for several, or 1 when they
+            // differ. A usage refusal is 2 only while nothing was changed: once the rest are
+            // done, what the command line asked for is partly in place.
+            TargetsFailed { phase, failed, .. } => {
+                let mut exits = failed.iter().map(|(_, f)| f.exit);
+                let first = exits.next();
+                match first.filter(|&c| exits.all(|other| other == c)) {
+                    Some(2) if *phase == TargetsPhase::Act => 1,
+                    Some(code) if code != 0 => code,
+                    Some(_) | None => 1,
+                }
+            }
+            // The main write is done; what is left is listed with its retry, under the exit
+            // class of what stopped it (a usage refusal cannot describe a half-done write).
+            PartlyDone { failed, .. } => match failed.first().map(|(_, f)| f.exit) {
+                Some(code) if code != 0 && code != 2 => code,
+                Some(_) | None => 1,
+            },
             // A credential store or web session that needs attention, which is not the
             // token-was-refused condition 4 reports.
             WebSessionMissing { .. }
@@ -1360,7 +1508,7 @@ impl ErrorKind {
             | WebAuthnRequired { .. }
             | KeyringUnavailable { .. }
             | CredFilePermissions { .. }
-            | SavedHostName { .. } => 1,
+            | Warning { .. } => 1,
             // Certificate verification turned off: a warning about it, or a redirect it would
             // not follow to another origin.
             TlsVerificationDisabled | InsecureRedirectRefused { .. } => 1,
@@ -1386,6 +1534,100 @@ impl ErrorKind {
                 | UpgradeProblem::ContainerImage { .. }
                 | UpgradeProblem::Replace { .. },
             ) => 1,
+        }
+    }
+
+    /// Whether every later request of a batch would meet this error too, so a command acting on
+    /// several things in turn stops here instead of sending the rest: the credential refused or
+    /// short of a scope, a credential store or session that needs attention, the instance not
+    /// reached (DNS, connect, TLS, timeout, proxy, a refused redirect), a gateway before it
+    /// failing (502, 503, 504), the rate limit, Ctrl-C.
+    ///
+    /// The rest can be about the one thing the request named, so the next thing may fare
+    /// better: it is not there, it is in a state that refuses this, the request about it was
+    /// invalid, and also a 403 (the caller may not touch *this* object: another repository's
+    /// issue, a protected one) and a plain 500 (the server could not handle *this* object). The
+    /// target executor stops by this; `fjo ci rerun`, whose permission is the repository's,
+    /// adds a 403 and every 5xx to it.
+    pub fn stops_a_batch(&self) -> bool {
+        use ErrorKind::*;
+        match self {
+            // The credential, or the way to get one: the same for every request.
+            NotAuthenticated { .. }
+            | TokenRejected { .. }
+            | InsufficientScope { .. }
+            | TwoFactorRequired { .. }
+            | NoHostConfigured
+            | UnknownHost { .. }
+            | JobTokenElsewhere { .. }
+            | OauthNotSupported { .. }
+            | OauthAuthorizationDenied { .. }
+            | OauthStateMismatch { .. }
+            | OauthCallbackUnavailable { .. }
+            | OauthTokenExchangeFailed { .. }
+            | OauthRefreshFailed { .. }
+            | OauthEntropyUnavailable { .. }
+            | WebSessionMissing { .. }
+            | WebSessionExpired { .. }
+            | WebLoginFailed { .. }
+            | WebAuthnRequired { .. }
+            | KeyringUnavailable { .. }
+            | CredFilePermissions { .. } => true,
+            // The instance not reached, or reached in a way fjo refuses.
+            Dns { .. }
+            | Connect { .. }
+            | Tls { .. }
+            | Timeout { .. }
+            | Proxy { .. }
+            | TlsVerificationDisabled
+            | InsecureRedirectRefused { .. }
+            | RedirectedBodyRefused { .. }
+            | RedirectRefused { .. }
+            | RateLimited { .. } => true,
+            // A gateway before the instance failing, or the instance down behind it: the next
+            // request meets it too.
+            ServerError { status, .. } => matches!(status, 502..=504),
+            // A 403 can be about the one object: the caller may not touch this one.
+            Forbidden { .. } => false,
+            // A status the classifier did not name, read the same way.
+            UnexpectedStatus { status, .. } | WebRefused { status, .. } => {
+                matches!(status, 401 | 407 | 429 | 502..=504)
+            }
+            Cancelled => true,
+            // About the one thing the request named, or not a request's answer at all.
+            RepoNotFound { .. }
+            | ResourceNotFound { .. }
+            | RouteNotFound { .. }
+            | Conflict { .. }
+            | Validation { .. }
+            | QuotaExceeded { .. }
+            | Archived { .. }
+            | StateConflict { .. }
+            | PaginationDidNotTerminate { .. }
+            | Decode { .. }
+            | Io(_)
+            | ChecksPending { .. }
+            | ChecksFailed { .. }
+            | RunFailed { .. }
+            | CiFailed { .. }
+            | CiPending { .. }
+            | StillPending { .. }
+            | NotAGitRepo
+            | RepoNotResolved { .. }
+            | AmbiguousRemote { .. }
+            | RemoteHostUnknown { .. }
+            | Usage(_)
+            | UnknownJsonField { .. }
+            | JqCompile { .. }
+            | Template { .. }
+            | GitFailed { .. }
+            | AgitRefused { .. }
+            | UpdateAvailable { .. }
+            | Upgrade(_)
+            | TargetsFailed { .. }
+            | PartlyDone { .. }
+            | Warning { .. }
+            | DryRunWithheld { .. } => false,
         }
     }
 
@@ -1704,6 +1946,114 @@ mod tests {
 
     /// None of the new variants may be retried by the transport: they describe a settled
     /// outcome, not a flaky one.
+    /// A partial success keeps the exit class of what stopped it (a missing scope is still 4),
+    /// except a usage refusal, which cannot describe a write that is half done: that is 1.
+    #[test]
+    fn partly_done_exits_with_its_first_failure_and_never_as_usage() {
+        let partly = |exit: i32| {
+            Error::new(ErrorKind::PartlyDone {
+                what: "x".into(),
+                done: vec![],
+                failed: vec![(
+                    "y".into(),
+                    StepFailure { reason: "z".into(), request: None, hint: None, exit },
+                )],
+                retry: vec![],
+            })
+        };
+        assert_eq!(partly(4).exit_code(), 4);
+        assert_eq!(partly(2).exit_code(), 1);
+        let scope = Error::new(ErrorKind::Usage("u".into())).with_hint("h");
+        let why = StepFailure::from(&scope);
+        assert_eq!((why.hint.as_deref(), why.exit), (Some("h"), 2));
+    }
+
+    /// Bug this prevents: `issue delete 4 5 6` with all three missing exiting 1, when one of them
+    /// alone exits 5 and a script branches on that. Failures all of one exit class keep it;
+    /// mixed classes are 1. A usage refusal is 2 only while nothing was changed.
+    #[test]
+    fn targets_failed_keeps_the_exit_class_its_failures_share() {
+        let failed = |phase: TargetsPhase, exits: &[i32]| {
+            let failed = exits
+                .iter()
+                .map(|&exit| {
+                    let why = StepFailure { reason: "r".into(), request: None, hint: None, exit };
+                    ("t".to_owned(), why)
+                })
+                .collect();
+            Error::new(ErrorKind::TargetsFailed { phase, failed, total: 3, retry: None })
+                .exit_code()
+        };
+        for phase in [TargetsPhase::Check, TargetsPhase::Act] {
+            assert_eq!(failed(phase, &[5, 5, 5]), 5, "{phase:?}");
+            assert_eq!(failed(phase, &[4, 4]), 4, "{phase:?}");
+            assert_eq!(failed(phase, &[5, 1]), 1, "{phase:?}");
+            assert_eq!(failed(phase, &[5, 6]), 1, "{phase:?}");
+        }
+        assert_eq!(failed(TargetsPhase::Check, &[2, 2]), 2, "nothing changed: a usage refusal");
+        assert_eq!(failed(TargetsPhase::Act, &[2, 2]), 1, "the rest are done: never usage");
+    }
+
+    /// What stops a batch is what every later target would meet too: the credential refused or
+    /// short of a scope, the instance not reached or a gateway before it failing, the rate limit,
+    /// Ctrl-C. A 403 or a plain 500 can be about the one object the request named (a target
+    /// the caller may not touch, one the server cannot handle), so the next may fare better,
+    /// as it may after a refusal of one target (not found, a conflict, an invalid request).
+    #[test]
+    fn a_batch_stops_on_what_every_target_would_meet() {
+        let host = || "git.example.org".to_owned();
+        let stops = [
+            ErrorKind::TokenRejected { host: host(), login: None, settings_url: String::new() },
+            ErrorKind::InsufficientScope {
+                host: host(),
+                needed: vec!["write:issue".into()],
+                have: None,
+                settings_url: String::new(),
+            },
+            ErrorKind::Dns { host: host() },
+            ErrorKind::Connect {
+                host: host(),
+                port: 443,
+                cause: "refused".into(),
+                scheme: "https".into(),
+            },
+            ErrorKind::RateLimited { host: host(), retry_after: None },
+            ErrorKind::UnexpectedStatus { status: 401, body_excerpt: String::new() },
+            ErrorKind::UnexpectedStatus { status: 407, body_excerpt: String::new() },
+            ErrorKind::UnexpectedStatus { status: 429, body_excerpt: String::new() },
+            ErrorKind::Cancelled,
+            // A gateway before the instance failing, or the instance down behind it.
+            ErrorKind::ServerError { status: 502, server_message: String::new() },
+            ErrorKind::ServerError { status: 503, server_message: String::new() },
+            ErrorKind::ServerError { status: 504, server_message: String::new() },
+            ErrorKind::UnexpectedStatus { status: 502, body_excerpt: String::new() },
+            ErrorKind::UnexpectedStatus { status: 503, body_excerpt: String::new() },
+            ErrorKind::UnexpectedStatus { status: 504, body_excerpt: String::new() },
+        ];
+        for kind in stops {
+            let name = format!("{kind:?}");
+            assert!(Error::new(kind).stops_a_batch(), "{name} should stop");
+        }
+        let goes_on = [
+            ErrorKind::Conflict { server_message: String::new() },
+            ErrorKind::Validation { fields: Vec::new(), server_message: None },
+            ErrorKind::UnexpectedStatus { status: 410, body_excerpt: String::new() },
+            ErrorKind::Usage("x".into()),
+            // About the one object: the caller may not touch this one, or the server could not
+            // handle this one.
+            ErrorKind::Forbidden { server_message: "you may not delete this issue".into() },
+            ErrorKind::UnexpectedStatus { status: 403, body_excerpt: String::new() },
+            ErrorKind::ServerError { status: 500, server_message: String::new() },
+            ErrorKind::ServerError { status: 501, server_message: String::new() },
+            ErrorKind::UnexpectedStatus { status: 500, body_excerpt: String::new() },
+            ErrorKind::UnexpectedStatus { status: 505, body_excerpt: String::new() },
+        ];
+        for kind in goes_on {
+            let name = format!("{kind:?}");
+            assert!(!Error::new(kind).stops_a_batch(), "{name} should not stop");
+        }
+    }
+
     #[test]
     fn the_new_variants_are_not_transient() {
         assert!(

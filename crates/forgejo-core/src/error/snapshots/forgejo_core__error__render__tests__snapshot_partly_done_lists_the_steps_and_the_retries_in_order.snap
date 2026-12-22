@@ -1,0 +1,17 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "snap(ErrorKind::PartlyDone\n{\n    what: \"acme/x was created\".into(), done: vec![\"clone it into x\".into()],\n    failed:\n    vec![(\"give team devs access\".into(), crate::error::StepFailure\n    {\n        reason: \"the server answered 403: forbidden\".into(), request:\n        Some(\"PUT /api/v1/teams/7/repos/acme/x\".into()), hint:\n        Some(\"the team needs an owner to grant it\".into()), exit: 4,\n    },),\n    (\"add remote origin in /src/x\".into(),\n    \"origin points elsewhere\".into()),], retry:\n    vec![Command::new(\"raw repo add-team acme x devs\").into(),\n    Carried::Other(\"git -C /src/x remote set-url origin https://h/acme/x.git\".into()),\n    Carried::Other(\"git -C /src/x push -u origin HEAD\".into()),],\n}, RequestCtx::default())"
+---
+error: acme/x was created, but 2 steps after it failed
+
+  done:   clone it into x
+  failed: give team devs access: the server answered 403: forbidden
+            request: PUT /api/v1/teams/7/repos/acme/x
+            note: the team needs an owner to grant it
+          add remote origin in /src/x: origin points elsewhere
+
+what to do:
+  finish the rest with:
+  1. fjo raw repo add-team acme x devs
+  2. git -C /src/x remote set-url origin https://h/acme/x.git
+  3. git -C /src/x push -u origin HEAD

@@ -12,8 +12,8 @@
 //! Base64 is not an implementation detail of this crate; it is part of the **API's data model**.
 //! `WikiPage.content_base64`, `CreateFileOptions.content`, `ChangeFileOperation.content` and
 //! both avatar endpoints all carry base64 in a JSON body, so every consumer of the generated
-//! client needs a codec to use them at all. Keeping it private forced `fjo` to hand-roll a
-//! second copy under `cmd/wiki/b64.rs`, with a module comment saying so.
+//! client needs a codec to use them at all. Keeping it private once forced `fjo` to hand-roll a
+//! second copy for its wiki pages.
 //!
 //! Both RFC 4648 alphabets are implemented, and the reason is worth recording because this
 //! comment used to say the opposite. The standard alphabet (§4) is what the *spec* carries, and
@@ -129,9 +129,88 @@ pub fn decode_lenient(input: &str) -> String {
     }
 }
 
+/// Decode to text for **display**, forgiving everything a viewer can survive, and hand back the
+/// input unchanged when it is not base64 at all.
+///
+/// Where [`decode_lenient`] refuses anything short of strict standard base64 in valid UTF-8, this
+/// accepts what a page body may plausibly arrive as:
+///
+/// * either alphabet, standard (`+/`) or URL-safe (`-_`), since a value that round-tripped
+///   through some other tool may have been produced by either;
+/// * missing or short padding, up to two trailing `=`;
+/// * invalid UTF-8, which costs a replacement character rather than the whole page: a wiki page
+///   can hold any byte sequence someone committed.
+///
+/// A `=` anywhere but the end, more than two of them, leftover non-zero bits, or a value made of
+/// nothing but padding still means "not base64", and the input is shown as it came.
+pub fn decode_lossy(input: &str) -> String {
+    match decode_forgiving(input) {
+        Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        None => input.to_owned(),
+    }
+}
+
+/// [`decode`] after folding the URL-safe alphabet onto the standard one and restoring the padding
+/// an unpadded encoder left off.
+fn decode_forgiving(input: &str) -> Option<Vec<u8>> {
+    let mut clean: String = input
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .map(|c| match c {
+            '-' => '+',
+            '_' => '/',
+            c => c,
+        })
+        .collect();
+    let payload = clean.trim_end_matches('=').len();
+    // Only padding is "some other string that ends in `=`", not an encoding of nothing.
+    if clean.len() - payload > 2 || (payload == 0 && !clean.is_empty()) {
+        return None;
+    }
+    clean.truncate(payload);
+    while !clean.len().is_multiple_of(4) {
+        clean.push('=');
+    }
+    decode(&clean)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page that is not base64 at all is shown as it came, so a server that ever sends a
+    /// sidebar or footer as plain text is displayed rather than refused.
+    #[test]
+    fn lossy_decoding_passes_non_base64_through() {
+        for text in ["# Heading\n\nnot base64 at all", "hello, world!", "a?b=c&d=e", "===", "="] {
+            assert_eq!(decode_lossy(text), text, "{text:?} should have been passed through");
+        }
+        assert_eq!(decode_lossy("Zm9v=YmFy"), "Zm9v=YmFy", "padding in the middle");
+        assert_eq!(decode_lossy("Z"), "Z", "six leftover bits cannot be a byte");
+        assert_eq!(decode_lossy("Zg==="), "Zg===", "three padding characters");
+        assert_eq!(decode_lossy(""), "");
+    }
+
+    /// What a display decoder forgives: wrapping, short or missing padding, the URL-safe alphabet,
+    /// and bytes that are not UTF-8.
+    #[test]
+    fn lossy_decoding_forgives_what_a_viewer_can_survive() {
+        let long = "x".repeat(200);
+        let wrapped: Vec<String> = encode(&long)
+            .as_bytes()
+            .chunks(76)
+            .map(|c| String::from_utf8_lossy(c).into())
+            .collect();
+        assert_eq!(decode_lossy(&wrapped.join("\n")), long);
+        assert_eq!(decode_lossy("Zg="), "f", "short padding");
+        assert_eq!(decode_lossy("Zg"), "f", "no padding");
+        assert_eq!(decode_lossy("Zm9v="), "foo", "padding past a whole quantum");
+        assert_eq!(decode_lossy("-_8="), decode_lossy("+/8="), "the URL-safe alphabet");
+        assert_eq!(decode_lossy(&encode([b'o', b'k', 0xff, b'!'])), "ok\u{fffd}!");
+        for text in ["", "#Heading\n\nA wiki page.\n", "unicode: 日本語 🚀", "a\r\nb\r\n"] {
+            assert_eq!(decode_lossy(&encode(text)), text, "{text:?} did not round-trip");
+        }
+    }
 
     /// RFC 4648 §10's own vectors. Padding is where hand-rolled encoders go wrong.
     #[test]

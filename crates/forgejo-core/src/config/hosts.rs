@@ -29,7 +29,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::secrets::CredentialStore;
 use super::{Env, HOSTS_FILE, invalid_toml, write_atomic};
 use crate::dry_run::shell_word;
-use crate::error::{Error, ErrorKind, Result, SavedNameFix, local_failure, usage};
+use crate::error::{Error, ErrorKind, Result, WarningFix, local_failure, usage};
 use crate::http::encode::is_dot_segment;
 use crate::types::{RepoRef, Scope, TypedUrl};
 
@@ -98,7 +98,7 @@ impl HostKey {
         // exactly the case that is quoted back.
         let bad = |why: &str| {
             let shown = crate::http::redact::typed(input);
-            Error::new(ErrorKind::Usage(format!("{shown:?} is not a usable host: {why}")))
+            usage(format!("{shown:?} is not a usable host: {why}"))
         };
 
         // Read by the WHATWG standard, as the request will be; a value it reads otherwise than
@@ -785,14 +785,14 @@ impl Hosts {
                 continue;
             };
             let masked = h.name.to_string();
-            warnings.push(ErrorKind::SavedHostName {
+            warnings.push(ErrorKind::Warning {
                 problem: format!(
                     "hosts.toml saves the host '{masked}' with credentials in its name, and \
                      without them it names the instance '{}' is saved for; fjo keeps it as \
                      written",
                     other.name.as_read()
                 ),
-                fix: SavedNameFix::RemoveCredentialsOrEntry {
+                fix: WarningFix::RemoveCredentialsOrEntry {
                     masked,
                     path: path.to_owned(),
                     logout: selecting_logouts(&data.hosts, h),
@@ -808,12 +808,12 @@ impl Hosts {
             let Some(clean) = name.without_credentials() else { continue };
             if !warned.contains(&clean) {
                 let masked = name.to_string();
-                warnings.push(ErrorKind::SavedHostName {
+                warnings.push(ErrorKind::Warning {
                     problem: format!(
                         "hosts.toml saves the host '{masked}' with credentials in its name; fjo \
                          uses it as '{clean}'"
                     ),
-                    fix: SavedNameFix::RemoveCredentials {
+                    fix: WarningFix::RemoveCredentials {
                         masked,
                         host: clean.to_string(),
                         path: path.to_owned(),
@@ -828,14 +828,14 @@ impl Hosts {
                 // Printed masked and alike with another, it cannot be selected: the file it is in
                 // is what to change.
                 let fix = match selecting_logouts(&data.hosts, h) {
-                    logout if logout.is_empty() => SavedNameFix::RemoveCredentialsOrEntry {
+                    logout if logout.is_empty() => WarningFix::RemoveCredentialsOrEntry {
                         masked: h.name.to_string(),
                         path: path.to_owned(),
                         logout,
                     },
-                    logout => SavedNameFix::LogOut(logout),
+                    logout => WarningFix::LogOut(logout),
                 };
-                warnings.push(ErrorKind::SavedHostName {
+                warnings.push(ErrorKind::Warning {
                     problem: format!(
                         "{e}; hosts.toml saves a host by that name, which only that exact name \
                          selects"
@@ -862,7 +862,7 @@ impl Hosts {
     }
 
     /// Non-fatal problems found while loading: [`ErrorKind::CredFilePermissions`], and an
-    /// [`ErrorKind::SavedHostName`] for each saved name fjo can use only in part. The caller renders these as warnings; failing
+    /// [`ErrorKind::Warning`] for each saved name fjo can use only in part. The caller renders these as warnings; failing
     /// would lock a user out of their own tool over a file mode they can fix in one command.
     pub fn warnings(&self) -> &[ErrorKind] {
         &self.warnings
@@ -954,37 +954,36 @@ impl Hosts {
     /// named over another scheme than it has takes that scheme from now on: this is how a host is
     /// moved to https.
     pub fn add_host(&mut self, input: &str) -> Result<&mut HostEntry> {
-        let found = match self.search_typed(input)? {
-            Found::Known(h) => Some((h.name.clone(), None)),
+        // Another scheme named: the host takes it, and is otherwise the one saved.
+        let (saved, moved) = match self.search_typed(input)? {
+            Found::Known(h) => (Some(h.name.clone()), None),
             Found::OtherScheme(h) => {
-                Some((h.name.clone(), Some(HostEntry::from_input(input)?.url)))
+                (Some(h.name.clone()), Some(HostEntry::from_input(input)?.url))
             }
-            Found::Unknown => None,
+            Found::Unknown => (None, None),
         };
+        let at = saved.and_then(|name| self.data.hosts.iter().position(|h| h.name == name));
         self.dirty = true;
-        let name = match found {
-            Some((name, moved)) => {
-                if let Some(url) = moved
-                    && let Some(host) = self.data.hosts.iter_mut().find(|h| h.name == name)
-                {
-                    host.url = url;
+        let pos = match at {
+            Some(pos) => {
+                if let Some(url) = moved {
+                    self.data.hosts[pos].url = url;
                 }
-                name
+                pos
             }
             None => {
                 let entry = HostEntry::from_input(input)?;
-                let name = entry.name.clone();
-                self.data.hosts.push(entry);
                 // Sorted so the file's diff is stable across `auth login` runs.
                 self.data.hosts.sort_by(|a, b| a.name.cmp(&b.name));
-                name
+                let pos = self.data.hosts.partition_point(|h| h.name < entry.name);
+                self.data.hosts.insert(pos, entry);
+                pos
             }
         };
         if self.data.active.is_none() {
-            self.data.active = Some(name.clone());
+            self.data.active = Some(self.data.hosts[pos].name.clone());
         }
         self.settle_active();
-        let pos = self.data.hosts.iter().position(|h| h.name == name).expect("just inserted");
         // One adopted for this run is saved from here on: something is being kept under it.
         self.data.hosts[pos].origin = Origin::File;
         Ok(&mut self.data.hosts[pos])
@@ -1163,10 +1162,10 @@ impl Hosts {
         };
         if host.login(user).is_none() {
             let have: Vec<&str> = host.logins.iter().map(|l| l.user.as_str()).collect();
-            return Err(Error::new(ErrorKind::Usage(format!(
+            return Err(usage(format!(
                 "no login {user:?} on {key}; configured logins: {}",
                 if have.is_empty() { "(none)".to_owned() } else { have.join(", ") }
-            ))));
+            )));
         }
         host.active_login = Some(user.to_owned());
         self.dirty = true;
@@ -1181,10 +1180,10 @@ impl Hosts {
         if let Some(u) = requested {
             return match host.login(u) {
                 Some(l) => Ok(l.user.clone()),
-                None => Err(Error::new(ErrorKind::Usage(format!(
+                None => Err(usage(format!(
                     "no login {u:?} on {key}; run `{}`",
                     crate::error::render::login_command(key.as_str(), "")
-                )))),
+                ))),
             };
         }
         if let Some(active) = &host.active_login
@@ -1323,6 +1322,12 @@ impl Hosts {
             Found::OtherScheme(h) => Err(other_scheme(&crate::http::redact::typed(input), h)),
             Found::Unknown => Ok(None),
         }
+    }
+
+    /// Whether `input`, read as someone typed it, names a saved host over a scheme fjo does not
+    /// reach it over: what [`Hosts::typed`] refuses.
+    pub(crate) fn reaches_otherwise(&self, input: &str) -> bool {
+        matches!(self.search_typed(input), Ok(Found::OtherScheme(_)))
     }
 
     fn search_typed(&self, input: &str) -> Result<Found<'_>> {
@@ -1788,6 +1793,24 @@ mod tests {
         }
     }
 
+    /// `add_host` hands back the host it was asked for, keeps the list sorted, and adds nothing
+    /// for a host it already has; the first host added becomes active.
+    #[test]
+    fn add_host_returns_its_host_in_a_sorted_list_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = Hosts::empty_at(&dir.path().join(HOSTS_FILE));
+        for input in ["m.example", "z.example", "a.example", "m.example"] {
+            let name = h.add_host(input).unwrap().name.to_string();
+            assert!(name.contains(input), "{input} -> {name}");
+        }
+        let names: Vec<String> = h.hosts().iter().map(|e| e.name.to_string()).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+        assert_eq!(names.len(), 3);
+        assert!(h.active().unwrap().is_some_and(|a| a.as_str().contains("m.example")));
+    }
+
     #[test]
     fn two_logins_on_one_host() {
         // The case gh's host-keyed map cannot represent, and the reason for the named list.
@@ -2061,15 +2084,11 @@ mod tests {
         let mut h = Hosts::load_at(&path).unwrap();
         let warnings = h.take_warnings();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        let ErrorKind::SavedHostName { problem, fix } = &warnings[0] else {
-            panic!("{warnings:?}")
-        };
+        let ErrorKind::Warning { problem, fix } = &warnings[0] else { panic!("{warnings:?}") };
         assert!(problem.contains("not a host"), "{problem}");
         assert_eq!(
             fix,
-            &SavedNameFix::LogOut(vec![
-                "fjo auth logout --host 'not a host' --login me".to_owned()
-            ])
+            &WarningFix::LogOut(vec!["fjo auth logout --host 'not a host' --login me".to_owned()])
         );
         assert_eq!(h.keys().iter().map(HostKey::as_str).collect::<Vec<_>>(), names);
 
@@ -2177,23 +2196,23 @@ mod tests {
                     [[hosts.logins]]\nuser = \"ci bot\"\n[[hosts.logins]]\nuser = \"me\"\n\n\
                     [[hosts]]\nname = \"no:host\"\nurl = \"https://g\"\n";
         write_atomic(&path, text, Some(0o600)).unwrap();
-        let fixes: Vec<SavedNameFix> = Hosts::load_at(&path)
+        let fixes: Vec<WarningFix> = Hosts::load_at(&path)
             .unwrap()
             .take_warnings()
             .into_iter()
             .filter_map(|k| match k {
-                ErrorKind::SavedHostName { fix, .. } => Some(fix),
+                ErrorKind::Warning { fix, .. } => Some(fix),
                 _ => None,
             })
             .collect();
         assert_eq!(
             fixes,
             [
-                SavedNameFix::LogOut(vec![
+                WarningFix::LogOut(vec![
                     "fjo auth logout --host 'not a host' --login 'ci bot'".to_owned(),
                     "fjo auth logout --host 'not a host' --login me".to_owned(),
                 ]),
-                SavedNameFix::LogOut(vec!["fjo auth logout --host no:host".to_owned()]),
+                WarningFix::LogOut(vec!["fjo auth logout --host no:host".to_owned()]),
             ]
         );
     }
@@ -2221,11 +2240,11 @@ mod tests {
         let said: Vec<String> = warnings.iter().map(|k| format!("{k:?}")).collect();
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(!said[0].contains("s3cr3tT0k"), "{said:?}");
-        let ErrorKind::SavedHostName { problem, fix } = &warnings[0] else { panic!("{said:?}") };
+        let ErrorKind::Warning { problem, fix } = &warnings[0] else { panic!("{said:?}") };
         assert!(problem.contains("as 'git.example.org'"), "{problem}");
         assert_eq!(
             fix,
-            &SavedNameFix::RemoveCredentials {
+            &WarningFix::RemoveCredentials {
                 masked: "https://<redacted>@Git.Example.org/".to_owned(),
                 host: "git.example.org".to_owned(),
                 path: path.clone(),
@@ -2268,11 +2287,11 @@ mod tests {
         assert!(!said.contains("s3cr3tT0k"), "{said}");
         let shown = "https://<redacted>@Git.Example.org/";
         match warnings.as_slice() {
-            [ErrorKind::SavedHostName { problem, fix }] => {
+            [ErrorKind::Warning { problem, fix }] => {
                 assert!(problem.contains("'git.example.org'"), "{problem}");
                 assert_eq!(
                     fix,
-                    &SavedNameFix::RemoveCredentialsOrEntry {
+                    &WarningFix::RemoveCredentialsOrEntry {
                         masked: shown.to_owned(),
                         path: path.clone(),
                         logout: vec![format!("fjo auth logout --host '{shown}' --login me")],
@@ -2313,15 +2332,15 @@ mod tests {
         let warnings = h.take_warnings();
         let said = format!("{warnings:?}{:?}", h.hosts());
         assert!(!said.contains("t0ken"), "{said}");
-        let fix = SavedNameFix::RemoveCredentialsOrEntry {
+        let fix = WarningFix::RemoveCredentialsOrEntry {
             masked: "https://<redacted>@h.example".to_owned(),
             path: path.clone(),
             logout: Vec::new(),
         };
-        let fixes: Vec<&SavedNameFix> = warnings
+        let fixes: Vec<&WarningFix> = warnings
             .iter()
             .filter_map(|k| match k {
-                ErrorKind::SavedHostName { fix, .. } => Some(fix),
+                ErrorKind::Warning { fix, .. } => Some(fix),
                 _ => None,
             })
             .collect();
@@ -2367,9 +2386,9 @@ mod tests {
         assert!(!said.contains("Ab7k") && !said.contains("Cd9Xy"), "{said}");
         let shown = "https://<redacted>@h.example";
         match warnings.as_slice() {
-            [ErrorKind::SavedHostName { fix, .. }] => assert_eq!(
+            [ErrorKind::Warning { fix, .. }] => assert_eq!(
                 fix,
-                &SavedNameFix::LogOut(vec![format!("fjo auth logout --host '{shown}' --login me")])
+                &WarningFix::LogOut(vec![format!("fjo auth logout --host '{shown}' --login me")])
             ),
             other => panic!("{other:?}"),
         }

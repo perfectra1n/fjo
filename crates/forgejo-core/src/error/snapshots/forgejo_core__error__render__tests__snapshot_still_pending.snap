@@ -1,0 +1,10 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: out
+---
+error: run 6442 is still pending after 1h5m
+
+what to do:
+  nothing has failed yet; it needs more time.
+  1. fjo run watch 6442 -R perf3ct/fjo --timeout 1h5m  (keep waiting)
+  note: still pending returns exit code 8. Rate limits also use this code.

@@ -29,7 +29,11 @@
 // and `]` before emission, but a bare URL in a sentence is not something a generator can rewrite
 // without mangling the sentence, and neither is worth failing a published crate's docs build
 // over. The fix, if one is ever wanted, belongs in `ir/doc.rs` rather than here.
-#![allow(rustdoc::broken_intra_doc_links, rustdoc::bare_urls)]
+#![allow(
+    rustdoc::broken_intra_doc_links,
+    rustdoc::bare_urls,
+    reason = "generated docs carry spec prose written for Swagger UI, not rustdoc"
+)]
 
 use forgejo_core::http::{Client, ItemStream, Paging, Request};
 use futures::StreamExt;

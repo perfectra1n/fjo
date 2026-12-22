@@ -38,7 +38,7 @@ use std::cell::{Cell, OnceCell};
 use std::path::Path;
 use std::time::Duration;
 
-use forgejo_core::config::secrets::{Slot, Token, env_holds_token, env_holds_web_session};
+use forgejo_core::config::secrets::{Grant, Slot, Token, env_holds_token, env_holds_web_session};
 use forgejo_core::config::{
     ColorPref, Config, Env, EnvSecrets, HostEntry, HostKey, Hosts, Instance, NamedHost,
 };
@@ -47,7 +47,7 @@ use forgejo_core::context::{
     GitCli, GitCtx, RepoContext, RepoSource, ResolveOptions, resolve_repo,
 };
 use forgejo_core::dry_run::DryRunGit;
-use forgejo_core::error::{Error, ErrorKind, Result, TokenSource, render};
+use forgejo_core::error::{Error, ErrorKind, Result, TokenSource, render, usage};
 use forgejo_core::http::{
     Auth, Client, ClientBuilder, Credentials as HttpCredentials, RetryPolicy, TlsPolicy, WaitNotice,
 };
@@ -55,13 +55,15 @@ use forgejo_core::oauth::StoredOauth;
 use forgejo_core::types::{InstanceUrl, RepoRef, RepoSlug};
 use forgejo_core::web::{WebClient, WebCredential};
 
+use crate::cmd::support;
 use crate::exit;
 use crate::global::GlobalOpts;
 use crate::oauth_refresh;
 use crate::output::Term;
 
-/// The process environment, as a `'static` so [`Credentials`] and [`resolve_repo`] can both
-/// borrow it for the life of the program.
+/// The process environment, as a `'static` so
+/// [`Credentials`](forgejo_core::config::Credentials) and [`resolve_repo`] can both borrow it for
+/// the life of the program.
 ///
 /// [`forgejo_core::config::Env`] is a trait rather than direct `std::env::var` calls because
 /// `std::env::set_var` is `unsafe` in Rust 2024, which makes environment-dependent tests in
@@ -110,7 +112,7 @@ impl Runtime {
     pub fn new(globals: &GlobalOpts) -> Result<Self> {
         #[cfg(test)]
         if let Some(seam) = testing::installed() {
-            return testing::runtime(globals, seam);
+            return testing::runtime(seam);
         }
         let env: &'static dyn Env = SYS_ENV;
         let color = exit::color();
@@ -118,7 +120,7 @@ impl Runtime {
 
         let tls = tls_policy(globals);
 
-        let config = Config::load(env)?;
+        let mut config = Config::load(env)?;
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
         warnings.extend(hosts.take_warnings().into_iter().map(Error::new));
 
@@ -128,6 +130,7 @@ impl Runtime {
         let resolver = checkout_git(crate::session::checkout_path(None).as_ref());
         let (Chosen { host, env_secrets_for }, resolved) =
             locate(globals, &mut hosts, &resolver, env)?;
+        config.for_hosts(&hosts);
 
         // An explicitly named login that does not exist is a usage error. An *absent* default
         // is not: `fjo api version` needs no credential, and a 401 from the server carries a
@@ -212,7 +215,7 @@ impl Runtime {
             .retry(retry_policy(globals))
             // A wait nobody announced reads as a hang, and the user reaches for Ctrl-C in the
             // middle of a retry that was about to succeed.
-            .on_wait(|n: &WaitNotice| crate::cmd::support::warn(&wait_line(n)));
+            .on_wait(|n: &WaitNotice| support::warn(&wait_line(n)));
         if let Some(source) = token_source.clone() {
             // So a 401 can say *which* token was rejected — the keyring entry, `hosts.toml`,
             // or `$FORGEJO_TOKEN` — which is the whole difference between an actionable auth
@@ -435,7 +438,7 @@ impl Runtime {
     /// masked too.
     pub fn trace(&self, message: &str) {
         if self.debug {
-            crate::cmd::support::warn(&format!("debug: {message}"));
+            support::warn(&format!("debug: {message}"));
         }
     }
 
@@ -533,7 +536,7 @@ impl Runtime {
         // `store_in` persists on its own; a second `save_if_dirty` here would be a needless
         // write, not a wrong one, but the convention (see `Credentials::secret` above) is that
         // the method that changes `hosts.toml`'s bookkeeping is the one that flushes it.
-        creds.store_in(&mut self.hosts, &self.host, &login, Slot::Web, &doc, Vec::new(), None)?;
+        creds.store_in(&mut self.hosts, &self.host, &login, Slot::Web, &doc, Grant::default())?;
         for kind in creds.take_warnings() {
             exit::warn(&Error::new(kind), exit::color());
         }
@@ -755,13 +758,13 @@ fn stay_on_the_job(
             } else {
                 format!("To send the token in the environment to {remote},")
             };
-            Err(Error::new(ErrorKind::Usage(format!(
+            Err(usage(format!(
                 "this checkout's remote is on {remote}, but this Forgejo Actions job runs on \
                  {job} and its token is for that instance only. {to_remote} pass --host {}; \
                  to work on this instance, pass --host {} -R owner/name",
                 forgejo_core::dry_run::shell_word(&remote.to_string()),
                 forgejo_core::dry_run::shell_word(&job.to_string()),
-            ))))
+            )))
         }
         _ => Ok(ctx),
     }
@@ -1087,7 +1090,7 @@ fn describe_source(source: Option<&TokenSource>) -> String {
 /// Have every hint this run prints name a host whose saved name would read back with another
 /// scheme (a plain-http instance from `FJO_HOST`, or saved as `http://`) by its address, so a
 /// pasted `--host` reconnects as this run did. See
-/// [`render::spell_host_as`](forgejo_core::error::render::spell_host_as).
+/// [`render::spell_host_as`].
 fn spell_hosts(hosts: &Hosts) {
     for entry in hosts.hosts() {
         if let Some(address) = entry.host_flag() {
@@ -1327,7 +1330,7 @@ pub mod testing {
         installed().is_some()
     }
 
-    pub(super) fn runtime(_globals: &GlobalOpts, seam: Seam) -> Result<Runtime> {
+    pub(super) fn runtime(seam: Seam) -> Result<Runtime> {
         let (config, hosts) = config()?;
         let host =
             hosts.active()?.cloned().ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;

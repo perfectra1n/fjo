@@ -48,8 +48,9 @@ impl Setup {
             let (config, hosts) = crate::runtime::testing::config()?;
             return Ok(Self { config, hosts });
         }
-        let config = Self::load_config()?;
+        let mut config = Self::load_config()?;
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
+        config.for_hosts(&hosts);
         for kind in hosts.take_warnings() {
             warn(&forgejo_core::Error::new(kind));
         }

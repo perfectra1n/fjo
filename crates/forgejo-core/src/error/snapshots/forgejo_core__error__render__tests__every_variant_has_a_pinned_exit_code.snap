@@ -45,9 +45,6 @@ TwoFactorRequired            4
 KeyringUnavailable           1
 KeyringUnavailable           1
 CredFilePermissions          1
-SavedHostName                1
-SavedHostName                1
-SavedHostName                1
 TlsVerificationDisabled      1
 InsecureRedirectRefused      1
 RedirectedBodyRefused        1
@@ -83,6 +80,7 @@ CiFailed                     1
 CiFailed                     1
 CiPending                    8
 CiPending                    8
+StillPending                 8
 PaginationDidNotTerminate    7
 RateLimited                  8
 Forbidden                    1
@@ -101,6 +99,9 @@ AgitRefused                  1
 AgitRefused                  1
 UpdateAvailable              3
 Io                           1
+TargetsFailed                1
+TargetsFailed                1
+PartlyDone                   1
 Cancelled                    130
 DryRunWithheld               0
 Upgrade(ReleaseList)         6
@@ -119,3 +120,12 @@ Upgrade(NotWritable)         1
 Upgrade(CargoManaged)        1
 Upgrade(ContainerImage)      1
 Upgrade(Replace)             1
+Warning                      1
+Warning                      1
+Warning                      1
+Warning                      1
+Warning                      1
+Warning                      1
+Warning                      1
+Warning                      1
+Warning                      1
