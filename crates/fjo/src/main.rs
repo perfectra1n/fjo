@@ -34,9 +34,9 @@ fn main() -> ExitCode {
     reset_sigpipe();
     exit::ignore_sigpipe_with(ignore_sigpipe);
     let argv: Vec<OsString> = std::env::args_os().collect();
-    // A TAB in a shell running `fjo completion`'s script: one `var_os` when it is not, never a
-    // command that happens to run with the variable set, and
-    // before alias expansion, so nothing else is on that path. See `cmd::completion::engine`.
+    // A TAB in a shell running `fjo completion`'s script: one `var_os` when it is not, and never a
+    // command that happens to run with the variable set. Before alias expansion, so nothing else is
+    // on that path. See `cmd::completion::engine`.
     if let Some(shell) = fjo::cmd::completion::engine::requested(&argv) {
         forget_completion_request();
         // A panic is no candidates, like any other failure: its message would land on the prompt.

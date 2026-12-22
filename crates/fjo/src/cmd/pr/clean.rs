@@ -7,9 +7,9 @@
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
-use forgejo_core::Result;
 use forgejo_core::context::git::GitCtx;
 use forgejo_core::types::RepoSlug;
+use forgejo_core::{Error, ErrorKind, Result};
 use forgejo_model::PullRequest;
 
 use super::cleanup::{self, Match, Pruned};
@@ -158,13 +158,13 @@ impl Here<'_> {
     }
 
     /// The pull request as it is now, unless it was opened again: its branches are needed then.
+    /// The command line was right when it was typed, so that is no usage error.
     async fn still_over(&self, found: &Found) -> Result<PullRequest> {
         let (slug, n) = (&found.slug, found.pr.number);
         let now = self.api.repo().get_pull_request(&slug.owner, &slug.name, found.index()).await?;
         if PrState::from(&now).is_open() {
-            return Err(usage(format!(
-                "#{n} has just been opened again, so its head branch was left alone"
-            )));
+            let why = format!("#{n} has just been opened again, so its head branch was left alone");
+            return Err(changed(format!("pull request #{n}"), "open again", why));
         }
         Ok(now)
     }
@@ -280,7 +280,10 @@ impl Here<'_> {
             Err(e) => Err(e),
         };
         match now.map_err(|e| steps.failed(step(), e, []))? {
-            HeadBranch::Kept(why) => Err(steps.failed(step(), usage(why), [])),
+            HeadBranch::Kept(why) => {
+                let kept = changed(format!("branch {branch}"), "still needed", why);
+                Err(steps.failed(step(), kept, []))
+            }
             head => {
                 let again = support::command("pr clean").operand(&found.pr.number.to_string());
                 head.carry_out(self.term, self.api, (slug, again.with_repo(slug)), steps).await
@@ -289,13 +292,21 @@ impl Here<'_> {
     }
 }
 
+/// What somebody did on the server while the command ran, and what was left alone for it.
+fn changed(what: String, state: &str, why: String) -> Error {
+    Error::new(ErrorKind::StateConflict {
+        resource: Some(what),
+        state: Some(state.to_owned()),
+        server_message: why,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use forgejo_core::context::git::{FakeGit, GitOutput};
-    use forgejo_core::error::ErrorKind;
     use forgejo_core::http::FakeTransport;
     use forgejo_core::http::transport::Canned;
     use serde_json::{Value, json};
@@ -532,7 +543,36 @@ mod tests {
         let fake = forge_where(of("closed"), of("open"), r#"{"name":"topic"}"#, &[]);
         let git = clone();
         let result = clean_said(&git, &fake, Match::HeadCommit, YesArg { yes: true }).await;
-        untouched(result, "#7 has just been opened again", &git, &fake);
+        assert_eq!(result.as_ref().unwrap_err().exit_code(), 1);
+        untouched(result, "#7 is open again", &git, &fake);
+    }
+
+    /// Bug this prevents: exit 2, a wrong command line, for a pull request that was opened again or
+    /// a branch that came into use once the local branch was gone.
+    #[tokio::test]
+    async fn what_changed_once_it_had_begun_is_no_usage_error() {
+        let named = r#"{"name":"topic"}"#;
+        let reopened = forge_where(merged(), pull(7, "o/r", "topic", "open", false), named, &[]);
+        // Nobody else's at the first look, #8's at the second.
+        let looks = AtomicUsize::new(0);
+        let of_8 = json!([pull(8, "o/r", "topic", "open", false)]).to_string();
+        let pulls = "/api/v1/repos/o/r/pulls";
+        let fake = testing::on_fn(testing::transport(), "GET", pulls, move |_| {
+            let first = looks.fetch_add(1, Ordering::SeqCst) == 0;
+            testing::one_page(if first { "[]" } else { &of_8 })
+        });
+        let in_use = forge_after(fake, merged(), merged(), named, &[]);
+        for (fake, why) in [(reopened, "has just been opened again"), (in_use, "close o/r#8")] {
+            let git = clone();
+            let e = clean(&git, &fake, Match::HeadCommit).await.unwrap_err();
+            let ErrorKind::PartlyDone { failed, .. } = e.kind() else { panic!("{e:?}") };
+            assert!(
+                failed[0].1.server_message.as_ref().is_some_and(|m| m.contains(why)),
+                "{failed:?}"
+            );
+            assert_eq!(e.exit_code(), 1, "{e}");
+            assert!(deleted_here(&git).is_some() && !deleted_on_server(&fake));
+        }
     }
 
     /// A branch under another name goes too, unless it is somebody else's or `--ignore-sha` was
