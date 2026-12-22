@@ -25,7 +25,7 @@ List the repository's branches, marking the default and the protected ones.
   fjo branch list --json name,protected --jq '.[] | select(.protected) | .name'")]
 pub struct ListArgs {
     /// Only branches whose name contains this text, in any case
-    #[arg(short = 'S', long, value_name = "TEXT")]
+    #[arg(short = 'S', long, value_name = "TEXT", value_parser = crate::args::search_text)]
     pub search: Option<String>,
 
     /// Open the repository's branches page in a browser

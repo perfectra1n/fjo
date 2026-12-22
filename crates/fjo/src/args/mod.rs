@@ -35,7 +35,9 @@ pub use color::ColorEdit;
 pub use open_enum::{OpenEnumParser, known_enum, open_enum};
 pub use principal::{Principal, TeamRef};
 pub use refname::RefName;
-pub use refusal::{Refusal, account_name, ref_name, refusing, repo_path, topic_name};
+pub use refusal::{
+    Refusal, account_name, filter_path, ref_name, refusing, repo_path, search_text, topic_name,
+};
 pub use repo::{DefaultOwner, RepoArg};
 pub use rev::RevArg;
 pub use scope::OwnerScope;

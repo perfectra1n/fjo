@@ -30,7 +30,7 @@ pub struct Args {
     pub rev: Option<RevArg>,
 
     /// Only commits that changed this file or directory
-    #[arg(long, value_name = "PATH", value_parser = crate::args::repo_path)]
+    #[arg(long, value_name = "PATH", value_parser = crate::args::filter_path)]
     pub path: Option<String>,
 
     /// Leave out the commits this ref also has
@@ -44,7 +44,7 @@ pub struct Args {
 
 pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) -> Result<()> {
     // The path is one from the repository's root: git reads a leading `/` as outside it.
-    let path = a.path.as_deref().map(|p| p.trim_matches('/')).filter(|p| !p.is_empty());
+    let path = a.path.as_deref().map(|p| p.trim_matches('/'));
     // Refused here for `.` and `..`, which name nothing in a repository.
     let page_path = path.map(encode::path_like).transpose()?;
     let api = support::api(rt);
