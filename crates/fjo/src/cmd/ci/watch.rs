@@ -9,7 +9,7 @@
 //!
 //! One thing `run watch` never faces: right after a push, the commit may have **no runs yet**,
 //! because Forgejo has not processed the push. "No runs" is then not an answer, so the loop keeps
-//! polling for up to `--appear-timeout` before it reports the commit as having none.
+//! polling for up to `--appear-timeout` before it fails with `CiNoRuns` (exit 8).
 //!
 //! And one Forgejo-specific edge: a run's status turns `failure` the moment one of its jobs
 //! fails, while its other jobs may still be running (measured on 16.0.5). The loop stops on the
@@ -20,12 +20,12 @@ use std::future::Future;
 use std::time::Duration;
 
 use forgejo_client::Api;
-use forgejo_core::error::Result;
+use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_model::ActionRun;
 
 use super::target::{self, Resolved};
 use super::view::names;
-use super::{Shown, WatchArgs, report, select};
+use super::{FollowUp, Shown, WatchArgs, repo_flag, report, select};
 use crate::args::ActionsOutcome;
 use crate::cmd::support::poll::{Observation, changes};
 use crate::cmd::support::{self, Emit};
@@ -52,7 +52,18 @@ pub(super) async fn run(
     let selected = select(&runs, false, poll.workflow);
     let shown =
         Shown { resolved: &resolved, runs: &runs, selected: &selected, workflow: poll.workflow };
-    report(rt, emit, globals, api, &shown).await
+    report(rt, emit, globals, api, &shown).await?;
+    // An empty list is success for `status`. Here it is CI that never looked at the commit, which
+    // `fjo ci watch && fjo pr merge` must not take for one that passed.
+    if selected.is_empty() {
+        return Err(Error::new(ErrorKind::CiNoRuns {
+            repo: repo_flag(&resolved, globals, FollowUp::Ci),
+            target: resolved.selector.clone(),
+            sha: resolved.sha.clone(),
+            workflow: args.workflow.clone(),
+        }));
+    }
+    Ok(())
 }
 
 /// How [`follow`] polls.

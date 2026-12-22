@@ -263,6 +263,7 @@ impl std::error::Error for Error {
             | RunFailed { .. }
             | CiFailed { .. }
             | CiPending { .. }
+            | CiNoRuns { .. }
             | PaginationDidNotTerminate { .. }
             | RateLimited { .. }
             | Forbidden { .. }
@@ -1284,6 +1285,20 @@ pub enum ErrorKind {
         /// commit, not only the one the user was looking at.
         workflow: Option<String>,
     },
+    /// Forgejo Actions made no run for one commit in the time `fjo ci watch` waits for one.
+    ///
+    /// Not success, as the empty list is for `fjo ci status`: `fjo ci watch && fjo pr merge` must
+    /// not merge a commit CI never looked at.
+    CiNoRuns {
+        /// As for [`ErrorKind::CiPending`].
+        repo: Option<RepoRef>,
+        /// What the user asked about, as `fjo ci` would accept it back; `None` means "here".
+        target: Option<String>,
+        /// The full commit SHA the runs were listed for.
+        sha: CommitSha,
+        /// The `--workflow` filter, when only its runs were waited for.
+        workflow: Option<String>,
+    },
     /// Pagination hit its own ceiling: every page came back full and the instance never once
     /// said the collection had ended.
     ///
@@ -1510,7 +1525,8 @@ impl ErrorKind {
     /// [`ErrorKind::CiFailed`] and [`ErrorKind::CiPending`] are **1 and 8**, the same pair as
     /// [`ErrorKind::ChecksFailed`] and [`ErrorKind::ChecksPending`], so a script written against
     /// `fjo pr checks` reads `fjo ci` the same way: 1 means look at a log, 8 means wait.
-    ///
+    /// [`ErrorKind::CiNoRuns`] is 8 too: there is no result yet, and the one cause that is no
+    /// misconfiguration, a push Forgejo has not processed, is cured by waiting.
     pub fn exit_code(&self) -> i32 {
         use ErrorKind::*;
         match self {
@@ -1548,7 +1564,7 @@ impl ErrorKind {
                 FetchFailure::Other => 1,
             },
 
-            RateLimited { .. } | ChecksPending { .. } | CiPending { .. } => 8,
+            RateLimited { .. } | ChecksPending { .. } | CiPending { .. } | CiNoRuns { .. } => 8,
 
             Cancelled { .. } => 130,
 
@@ -1750,6 +1766,7 @@ impl ErrorKind {
             | RunFailed { .. }
             | CiFailed { .. }
             | CiPending { .. }
+            | CiNoRuns { .. }
             | NotAGitRepo
             | RepoNotResolved { .. }
             | AmbiguousRemote { .. }

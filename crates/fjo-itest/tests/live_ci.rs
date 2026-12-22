@@ -7,7 +7,8 @@
 //! is testing to know when to start looking.
 //!
 //! Exit codes are asserted exactly, because they are the interface a script reads: 0 passed,
-//! 1 failed (`CiFailed`), 2 usage, 8 still running (`CiPending`).
+//! 1 failed (`CiFailed`), 2 usage, 8 still running (`CiPending`) or never
+//! started (`CiNoRuns`).
 //!
 //! Job logs contain each step's command text as well as its output, so the markers asserted on
 //! are printed in two halves (`echo_unseen`): a marker in the log proves the step ran, not merely
@@ -608,6 +609,21 @@ fn bare_fjo_ci_in_a_checkout_shows_the_branch_and_warns_when_local_head_is_ahead
         "the mismatch is warned about even when piped:\n{}",
         ahead.stderr
     );
+}
+
+/// Bug this prevents: `fjo ci watch` on a commit no workflow ever ran on exiting 0, which
+/// `fjo ci watch && fjo pr merge` reads as green.
+#[test]
+fn ci_watch_on_a_branch_with_no_workflow_gives_up_with_exit_8() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["ci watch"], hits: ["ListActionRuns", "repoGetBranch"]);
+    let repo = TestRepo::create_initialized(inst, "ci-none");
+    let slug = repo.slug();
+    inst.fjo(["ci", "watch", "main", "--appear-timeout", "2", "-i", "1", "-R", &slug])
+        .assert_code(8, "fjo ci watch on a commit no workflow ran on")
+        .assert_says("no Actions run appeared for commit");
+    inst.fjo(["ci", "status", "main", "-R", &slug])
+        .assert_ok("fjo ci status on a commit with no runs");
 }
 
 /// Bug this prevents: `fjo ci watch` returning while a run is still going — the one thing

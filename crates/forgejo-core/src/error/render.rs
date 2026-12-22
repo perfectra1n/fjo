@@ -635,6 +635,10 @@ pub fn headline(kind: &ErrorKind) -> String {
             0 | 1 => format!("CI is still running for commit {}", sha.short()),
             n => format!("{n} workflow runs are still running for commit {}", sha.short()),
         },
+        CiNoRuns { sha, workflow, .. } => {
+            let of = workflow.as_ref().map(|w| format!(" of {}", crate::http::redact::name(w)));
+            format!("no Actions run{} appeared for commit {}", of.unwrap_or_default(), sha.short())
+        }
         PaginationDidNotTerminate { pages, .. } => {
             format!("pagination stopped after {pages} pages without reaching the end")
         }
@@ -2695,6 +2699,21 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 ))
         }
 
+        // Why there is none is in the note printed above this.
+        CiNoRuns { repo, target, sha, workflow } => {
+            let (host, slug) = addressed(repo.as_ref(), ctx);
+            let (target, workflow) = (target.as_deref(), workflow.as_deref());
+            let longer = ci_command("watch", target, workflow, host.as_deref(), slug);
+            a.fact("commit", sha.as_str())
+                .fact("target", target.unwrap_or_default())
+                .fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default())
+                .todo(
+                    Line::step(1, longer.flag("--appear-timeout 300"))
+                        .and_text("  (wait longer for a run to appear)"),
+                )
+                .todo(Line::note("no CI result returns exit code 8, as pending CI does."))
+        }
+
         // The content of this advice is load-bearing: `http::paginate`'s rule-(f) test asserts
         // that the rendering names the page count, a `?page`-ignoring instance, a
         // header-stripping proxy, and something actionable. That is the contract, not decoration.
@@ -3472,6 +3491,7 @@ mod tests {
             RunFailed { .. } => "RunFailed",
             CiFailed { .. } => "CiFailed",
             CiPending { .. } => "CiPending",
+            CiNoRuns { .. } => "CiNoRuns",
             RateLimited { .. } => "RateLimited",
             Forbidden { .. } => "Forbidden",
             ServerError { .. } => "ServerError",
@@ -3969,6 +3989,12 @@ mod tests {
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 workflow: None,
                 pending: vec![],
+            },
+            CiNoRuns {
+                repo: Some(RepoSlug::new("perf3ct", "fjo").into()),
+                target: Some("main".into()),
+                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
+                workflow: Some("ci.yml".into()),
             },
             PaginationDidNotTerminate { pages: 10_000, items: 500_000 },
             RateLimited {
@@ -5348,6 +5374,22 @@ mod tests {
         );
         assert!(out.contains("fjo ci watch main -R perf3ct/fjo"), "{out}");
         assert!(!out.contains("fjo ci logs"), "{out}");
+        insta::assert_snapshot!(out);
+    }
+
+    /// Giving up on a commit without a run says so, and offers the same watch with more time.
+    #[test]
+    fn snapshot_ci_no_runs() {
+        let out = snap(
+            ErrorKind::CiNoRuns {
+                repo: None,
+                target: Some("feature/x".into()),
+                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
+                workflow: None,
+            },
+            RequestCtx::default(),
+        );
+        assert!(out.contains("fjo ci watch feature/x --appear-timeout 300"), "{out}");
         insta::assert_snapshot!(out);
     }
 

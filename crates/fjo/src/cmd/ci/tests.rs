@@ -709,6 +709,26 @@ async fn watch_waits_for_runs_to_appear_then_gives_up() {
     assert!(said[0].contains("waiting up to 2s"), "{said:?}");
 }
 
+/// Bug this prevents: `fjo ci watch && fjo pr merge` merging a commit no workflow ever ran on,
+/// because giving up on a run was reported as `status` reports an empty list: exit 0.
+#[test]
+fn watch_that_saw_no_run_exits_8_and_status_does_not() {
+    for (args, exit) in [
+        (&["ci", "watch", SHA, "--appear-timeout", "0", "-R", "o/r"][..], 8),
+        (&["ci", "watch", SHA, "--appear-timeout", "0", "-R", "o/r", "--jq", ".[].id"], 8),
+        (&["ci", "status", SHA, "-R", "o/r"], 0),
+    ] {
+        let fake = FakeTransport::new().fallback(Canned::json(404, "{}"));
+        let fake = on(fake, "GET", RUNS, Canned::json(200, runs_body(&[])));
+        let result = testing::run_argv(args, Arc::new(fake), testing::checkout);
+        let got = result.as_ref().map_or_else(forgejo_core::Error::exit_code, |()| 0);
+        assert_eq!(got, exit, "{args:?}: {result:?}");
+        if let Err(e) = result {
+            assert!(matches!(e.kind(), ErrorKind::CiNoRuns { .. }), "{e:?}");
+        }
+    }
+}
+
 /// Bug this prevents: a mistyped `--workflow` waited for until `--appear-timeout`.
 #[tokio::test]
 async fn watch_does_not_wait_for_a_workflow_that_is_not_there() {

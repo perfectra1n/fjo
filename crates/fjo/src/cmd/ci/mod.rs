@@ -21,7 +21,8 @@
 //! * **No pickers.** An ambiguous `--job` is refused with every candidate listed, labelled with
 //!   its workflow, never guessed and never prompted for.
 //! * **The exit code is the verdict.** `fjo ci` exits 1 (`ErrorKind::CiFailed`) when a selected
-//!   run failed, 8 (`ErrorKind::CiPending`) while one is unfinished, 0 otherwise — under
+//!   run failed, 8 (`ErrorKind::CiPending`) while one is unfinished — or, for `fjo ci
+//!   watch`, when none appeared (`ErrorKind::CiNoRuns`) — 0 otherwise — under
 //!   `--json` too, as `fjo pr checks` does — so `case $?` is all a script needs.
 //! * **Every human view ends with the next command**, on stdout so an agent reading the output
 //!   sees it: `next: fjo ci logs 2626` when something failed, `next: fjo ci watch 2626` while
@@ -126,7 +127,8 @@ When nothing failed: exit 8 if something is still running, else 0.
     #[command(long_about = "\
 Poll a target's runs until every one has finished, printing each status change to
 stderr, then print `fjo ci status` and exit as it does (--exit-status is implied: 0
-passed, 1 failed). When no run exists yet, keep polling up to --appear-timeout.
+passed, 1 failed). When no run exists yet, keep polling up to --appear-timeout, then
+exit 8: a commit without CI has not passed it.
 
 A run that has failed is finished even while its other jobs still run: nothing they do
 can make it pass, so the verdict is reported at once.
