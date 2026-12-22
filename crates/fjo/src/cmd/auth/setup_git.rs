@@ -12,7 +12,7 @@ use forgejo_core::context::GitCtx;
 use forgejo_core::context::git::{GitIo, GitTls, InstanceRoot};
 use forgejo_core::dry_run::{Withheld, WithheldCommand, shell_word};
 use forgejo_core::error::render::Command;
-use forgejo_core::error::{Error, ErrorKind, Result, TargetsPhase};
+use forgejo_core::error::{Error, ErrorKind, Result, TargetsPhase, local_failure};
 
 use super::common::{self, Setup};
 use crate::cmd::support;
@@ -130,7 +130,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             out.line(&format!("git will now authenticate to {} with your fjo token", host.key))
         })
         .await
-        .map_err(|e| again_per_host(e, args))?;
+        .map_err(|e| again_per_host(e, &keys, args))?;
         if crate::session::dry_run().is_some() {
             return Ok(());
         }
@@ -140,7 +140,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 /// `e`, with the commands that set up the hosts that failed, as `args` asked: this command names
 /// one host at a time, so running it again "for these alone" takes one each.
-fn again_per_host(e: Error, args: &Args) -> Error {
+fn again_per_host(e: Error, hosts: &[HostKey], args: &Args) -> Error {
     let words = if args.local { "auth setup-git --local" } else { "auth setup-git" };
     let again = |host: &str| {
         let again = Command::new(words).with_host(host);
@@ -153,7 +153,10 @@ fn again_per_host(e: Error, args: &Args) -> Error {
             let kind = ErrorKind::TargetsFailed { phase, failed, total, retry };
             Error { kind: Box::new(kind), ..e }
         }
-        _ => e,
+        _ => match hosts {
+            [host] => e.with_hint(format!("then run `{}` again", again(host.as_str()))),
+            _ => e,
+        },
     }
 }
 
@@ -346,13 +349,20 @@ impl Writer<'_> {
         Ok(out.stdout.split_terminator('\0').map(str::to_owned).collect())
     }
 
+    /// Take `host`'s steps, all of them or none: git asks for a password where the old helper was
+    /// taken out and fjo's is not in.
     fn write(&self, host: &HostSteps) -> Result<()> {
-        for step in &host.steps {
-            let args: Vec<String> = ["config", self.scope.flag()]
-                .map(str::to_owned)
-                .into_iter()
-                .chain(step.clone())
-                .collect();
+        let key_of = |step: &Vec<String>| step.get(1).cloned().unwrap_or_default();
+        let mut keys: Vec<String> = host.steps.iter().map(key_of).collect();
+        keys.sort();
+        keys.dedup();
+        let mut before = Vec::with_capacity(keys.len());
+        for key in keys {
+            let values = self.values(&key)?;
+            before.push((key, values));
+        }
+        for (at, step) in host.steps.iter().enumerate() {
+            let args = self.config(step.clone());
             // Recorded here rather than by the dry run's git, which stops the command at the
             // first write it withholds.
             if let Some(dry_run) = crate::session::dry_run() {
@@ -364,17 +374,46 @@ impl Writer<'_> {
                 dry_run.log().withhold(Withheld::Command(WithheldCommand { program, dir, args }));
                 continue;
             }
-            let argv: Vec<_> = args.iter().map(Into::into).collect();
-            let out = self.git.exec(&argv, GitIo::Capture)?;
-            if !out.ok {
-                return Err(support::usage(format!(
-                    "`git {}` failed: {}",
-                    args.join(" "),
-                    out.stderr.trim()
-                )));
+            let Err(why) = self.git(&args) else { continue };
+            let changed: Vec<String> = host.steps[..at].iter().map(key_of).collect();
+            before.retain(|(key, _)| changed.contains(key));
+            let left = match self.put_back(&before) {
+                Ok(()) => "its configuration is as it was".to_owned(),
+                Err(e) => format!("putting back what was there failed too: {e}"),
+            };
+            let what = format!("could not set up git for {}", host.key);
+            return Err(local_failure(&what, format!("{why}; {left}")));
+        }
+        Ok(())
+    }
+
+    /// Have each key hold the values it had.
+    fn put_back(&self, before: &[(String, Vec<String>)]) -> std::result::Result<(), String> {
+        for (key, values) in before {
+            if !self.values(key).is_ok_and(|now| now.is_empty()) {
+                self.git(&self.config(vec!["--unset-all".to_owned(), key.clone()]))?;
+            }
+            for value in values {
+                self.git(&self.config(vec!["--add".to_owned(), key.clone(), value.clone()]))?;
             }
         }
         Ok(())
+    }
+
+    /// The arguments that take `step` in the configuration being written.
+    fn config(&self, step: Vec<String>) -> Vec<String> {
+        ["config", self.scope.flag()].map(str::to_owned).into_iter().chain(step).collect()
+    }
+
+    /// Run `git args`; what failed, and what git said of it.
+    fn git(&self, args: &[String]) -> std::result::Result<(), String> {
+        let argv: Vec<_> = args.iter().map(Into::into).collect();
+        let failed = |why: &str| format!("`git {}` failed: {why}", args.join(" "));
+        match self.git.exec(&argv, GitIo::Capture) {
+            Ok(out) if out.ok => Ok(()),
+            Ok(out) => Err(failed(out.stderr.trim())),
+            Err(e) => Err(failed(&e.to_string())),
+        }
     }
 }
 

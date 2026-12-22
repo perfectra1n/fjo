@@ -907,6 +907,47 @@ fn setup_git_all_gives_the_command_for_each_host_that_failed() {
     }
 }
 
+/// Bug this prevents: a write that fails halfway leaving the host with no helper at all, not even
+/// the one it had, and the failure read as a mistake on the command line.
+#[cfg(unix)]
+#[test]
+fn a_setup_git_that_fails_halfway_puts_the_old_helpers_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmp();
+    with_file_token(dir.path());
+    let old = ["", "store", "cache --timeout=60"];
+    for value in old {
+        assert!(git_config(dir.path(), &["--global", "--add", HELPER, value]).0);
+    }
+    // git, but for the step that adds fjo's helper.
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *--add*git-credential*) echo 'disk full' >&2; exit 4;; esac\n\
+         PATH='{path}' exec git \"$@\"\n"
+    );
+    std::fs::write(bin.join("git"), script).unwrap();
+    std::fs::set_permissions(bin.join("git"), PermissionsExt::from_mode(0o755)).unwrap();
+    let out = setup_git(dir.path(), &["--host", "localhost:1", "--keep-helpers"])
+        .env("PATH", format!("{}:{path}", bin.display()))
+        .output()
+        .unwrap();
+    let keep = String::from_utf8_lossy(&out.stderr).into_owned();
+    let out = setup_git(dir.path(), &["--host", "localhost:1"])
+        .env("PATH", format!("{}:{path}", bin.display()))
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert_eq!(git_config(dir.path(), &["--global", "--get-all", HELPER]).1, old, "{said}");
+    for words in ["disk full", "as it was", "fjo auth setup-git --host localhost:1` again"] {
+        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(said.contains(words), "{words}: {said}");
+    }
+    assert!(keep.contains("--keep-helpers"), "{keep}");
+}
+
 // ----------------------------------------------------------------------------------- config
 
 /// Bug this prevents: rejecting a mistyped key without saying what the real ones are.
