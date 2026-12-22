@@ -15,4 +15,4 @@ pub use scope::{Access, Scope};
 pub use sha::{AbbrevSha, CommitSha, ParseShaError};
 pub use slug::{RepoRef, RepoSlug, same_name_ci};
 pub use timestamp::{Timestamp, opt_timestamp};
-pub use typed_url::TypedUrl;
+pub use typed_url::{TypedUrl, is_scheme};

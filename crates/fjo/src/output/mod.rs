@@ -422,6 +422,8 @@ pub fn process_stdout() -> Box<dyn Write> {
 /// Standard error, likewise: the one place it is taken, and guarded on a terminal.
 ///
 /// `FJO_FORCE_TTY` counts as a terminal here too: someone reads what it is set for.
+///
+/// Under test, a thread inside `capture::said_by` writes to that instead.
 pub fn stderr() -> Box<dyn Write> {
     #[cfg(test)]
     if let Some(buf) = capture::said() {
@@ -475,7 +477,7 @@ pub fn write_rendered(
     Ok(out.flush()?)
 }
 
-/// A shared byte buffer standing in for standard output, so tests can read what a command wrote.
+/// A shared byte buffer standing in for a standard stream, so tests can read what a command wrote.
 #[cfg(test)]
 pub mod capture {
     use std::cell::RefCell;

@@ -145,12 +145,16 @@ pub fn calls(t: &FakeTransport, method: &str, path: &str) -> Vec<RecordedCall> {
 
 /// The command's own requests, as `METHOD path`, in order.
 ///
-/// The client's one-off capability probe (`/settings/api` and `/nodeinfo`) is left out: it is
-/// cached on the client and belongs to whichever walk asked first, not to the command under test.
+/// The client's one-off capability probe (`/settings/api` with `/nodeinfo`, then `/version`) is
+/// left out: it is cached on the client and belongs to whichever walk asked first, not to the
+/// command under test.
 pub fn requests(t: &FakeTransport) -> Vec<String> {
     t.calls()
         .into_iter()
-        .filter(|c| !matches!(c.path.as_str(), "/api/v1/settings/api" | "/api/v1/nodeinfo"))
+        .filter(|c| {
+            let probe = ["/api/v1/settings/api", "/api/v1/nodeinfo", "/api/v1/version"];
+            !probe.contains(&c.path.as_str())
+        })
         .map(|c| format!("{} {}", c.method.as_str(), c.path))
         .collect()
 }
@@ -319,25 +323,34 @@ pub fn run_captured(
     (result, buf.text())
 }
 
-/// [`run_captured`], with what the command said on stderr last.
-pub fn run_heard(
-    argv: &[&str],
-    fake: Arc<FakeTransport>,
-    git: fn() -> forgejo_core::context::git::FakeGit,
-) -> (forgejo_core::Result<()>, String, String) {
-    let ((result, printed), said) =
-        crate::output::capture::said_by(|| run_captured(argv, fake, git));
-    (result, printed, said)
+/// What `fjo <argv>` wrote to standard output and standard error, and how it ended.
+#[derive(Debug)]
+pub struct Said {
+    pub result: forgejo_core::Result<()>,
+    pub out: String,
+    pub err: String,
 }
 
-/// [`run_captured`], returning what the command said on standard error instead.
+/// [`run_captured`], also with the notes and warnings the command wrote to standard error, as a
+/// script sees them: this process's stdout is no terminal under test.
+pub fn run_both(
+    argv: &[&str],
+    fake: &Arc<FakeTransport>,
+    git: fn() -> forgejo_core::context::git::FakeGit,
+) -> Said {
+    let ((result, out), err) =
+        crate::output::capture::said_by(|| run_captured(argv, Arc::clone(fake), git));
+    Said { result, out, err }
+}
+
+/// [`run_both`], returning only what the command said on standard error.
 pub fn run_said(
     argv: &[&str],
     fake: Arc<FakeTransport>,
     git: fn() -> forgejo_core::context::git::FakeGit,
 ) -> (forgejo_core::Result<()>, String) {
-    let (result, _, said) = run_heard(argv, fake, git);
-    (result, said)
+    let said = run_both(argv, &fake, git);
+    (said.result, said.err)
 }
 
 /// `fjo <argv>` run twice: once as typed into a pipe, and once on a colour terminal with

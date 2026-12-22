@@ -2123,3 +2123,70 @@ fn the_activitypub_follow_route_reaches_a_handler_and_quotes_the_target_back() {
     // was transported under the right name and read.
     run.assert_says("192.0.2.10:3000");
 }
+
+// --------------------------------------------------------------------------- activity
+
+/// The feeds say what happened in words: a pushed commit and an opened issue show up as "pushed
+/// to" and "opened issue" in the repository's feed, and in your own.
+///
+/// Forgejo writes feeds from a queue, so the reads poll. `--only-performed-by` is a user's filter,
+/// refused on an organization before any feed is read; a day with nothing in it is an empty
+/// feed, not an error.
+#[test]
+fn activity_feeds_tell_what_happened_in_words() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["activity", "repo activity"],
+        hits: ["userListActivityFeeds", "repoListActivityFeeds", "orgListActivityFeeds"]
+    );
+    let repo = TestRepo::create_initialized(inst, "activity");
+    let slug = repo.slug();
+    let (code, body) = repo.api("POST", "issues", Some(r#"{"title":"Feeds say this in words"}"#));
+    assert_eq!(code, 201, "opening an issue: {body}");
+    let scratch = Scratch::new("activity");
+    let clone = scratch.0.join("clone");
+    repo.clone_to(&clone);
+    fjo_itest::commit_and_push(&clone, "main", "feed.txt", "hello\n", "Say hello to the feed");
+
+    let mut feed = None;
+    let said = wait_until(30, || {
+        let run = inst.fjo(["repo", "activity", "-R", &slug, "-L", "50"]);
+        let both =
+            run.ok() && run.stdout.contains("opened issue") && run.stdout.contains("pushed to");
+        feed = Some(run);
+        both
+    });
+    let feed = feed.expect("the feed was read at least once");
+    assert!(said, "the repository feed never said both events:\n{}\n{}", feed.stdout, feed.stderr);
+    assert!(feed.stdout.contains("Say hello to the feed"), "{}", feed.stdout);
+
+    let json = inst.fjo(["repo", "activity", &slug, "--json", "op_type"]);
+    json.assert_ok("fjo repo activity --json op_type");
+    let ops: Vec<String> = json
+        .json()
+        .as_array()
+        .expect("an array")
+        .iter()
+        .filter_map(|a| a["op_type"].as_str().map(str::to_owned))
+        .collect();
+    assert!(ops.iter().any(|o| o == "create_issue"), "{ops:?}");
+
+    // The whole feed: other tests acting as the same user meanwhile push this repository's
+    // events down any fixed window.
+    inst.fjo(["activity", "--only-performed-by", "--paginate"])
+        .assert_ok("fjo activity --only-performed-by")
+        .assert_says(&slug);
+
+    let org = inst.unique_repo_name("activity-org");
+    let (code, body) = inst.api("POST", "orgs", Some(&format!(r#"{{"username":"{org}"}}"#)));
+    assert_eq!(code, 201, "creating {org}: {body}");
+    inst.fjo(["activity", &org]).assert_ok("fjo activity <org>");
+    inst.fjo(["activity", &org, "--only-performed-by"])
+        .assert_code(2, "--only-performed-by on an organization")
+        .assert_says("is an organization");
+    let _ = inst.api("DELETE", &format!("orgs/{org}"), None);
+
+    let empty = inst.fjo(["repo", "activity", &slug, "--date", "2000-01-01"]);
+    empty.assert_ok("a day with nothing in it");
+    assert_eq!(empty.stdout, "", "an empty day prints no rows");
+}

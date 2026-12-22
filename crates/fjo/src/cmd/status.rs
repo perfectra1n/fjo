@@ -1045,7 +1045,7 @@ mod tests {
         }
         let said = |argv: &[&str], git: fn() -> FakeGit| {
             let fake = Arc::new(server(runs_answer()));
-            let (result, _, said) = t::run_heard(argv, fake, git);
+            let (result, said) = t::run_said(argv, fake, git);
             result.unwrap();
             said
         };
@@ -1152,7 +1152,7 @@ mod tests {
         assert_eq!(board["assigned_issues"][0]["number"], 1, "{board}");
         assert_eq!(board["failing_runs"]["runs"][0]["id"], 12, "{board}");
 
-        let (_, _, said) = t::run_heard(&["status"], without_inbox(), t::checkout);
+        let (_, said) = t::run_said(&["status"], without_inbox(), t::checkout);
         assert!(said.starts_with("could not read notifications: "), "{said}");
         assert!(said.contains("required scope"), "{said}");
 
@@ -1211,7 +1211,7 @@ mod tests {
             });
             let fake = Arc::new(t::on(fake, "GET", "/api/v1/notifications", t::one_page("[]")));
             let argv = ["status", "--jq", "."];
-            let (result, out, said) = t::run_heard(&argv, Arc::clone(&fake), FakeGit::not_a_repo);
+            let t::Said { result, out, err: said } = t::run_both(&argv, &fake, FakeGit::not_a_repo);
             assert_eq!(result.expect_err(failing).exit_code(), 7);
             let board: Value = serde_json::from_str(&out).unwrap();
             assert_eq!(board["mentions"], Value::Null, "{failing}: {board}");
@@ -1254,7 +1254,7 @@ mod tests {
         let run = |limit: &str| {
             crate::runtime::testing::draw_for(Term::tty(100));
             let argv = ["status", "--limit", limit];
-            let (result, out, said) = t::run_heard(&argv, Arc::clone(&fake), t::checkout);
+            let t::Said { result, out, err: said } = t::run_both(&argv, &fake, t::checkout);
             result.unwrap();
             (out, said)
         };

@@ -952,9 +952,91 @@ fn browse_composes_every_route_and_asks_the_server_only_when_it_must() {
         "a file path outside a checkout has to be anchored to the server's default branch"
     );
 
+    // The pages added later, and a bare commit id. Each address must answer an anonymous GET on
+    // a public repository, so a route Forgejo does not have fails here rather than in a browser.
+    let (code, body) = repo.api("PATCH", "", Some(r#"{"private":false}"#));
+    assert_eq!(code, 200, "making {slug} public: {body}");
+    let (code, branch) = repo.api("GET", "branches/main", None);
+    assert_eq!(code, 200, "reading main: {branch}");
+    let branch: serde_json::Value = serde_json::from_str(&branch).expect("a branch document");
+    let head = branch["commit"]["id"].as_str().expect("main has a head commit").to_owned();
+    // An all-digit prefix would be read as an issue number, so take one with a letter in it
+    // (the whole id has one, short of odds no test run will meet).
+    let short = (10..=head.len())
+        .map(|n| &head[..n])
+        .find(|prefix| prefix.bytes().any(|b| b.is_ascii_alphabetic()))
+        .unwrap_or(&head);
+    for (args, want) in [
+        (&[][..], root.clone()),
+        (&["--issues"], format!("{root}/issues")),
+        (&["--pulls"], format!("{root}/pulls")),
+        (&["--wiki"], format!("{root}/wiki")),
+        (&["--releases"], format!("{root}/releases")),
+        (&["--actions"], format!("{root}/actions")),
+        (&["--labels"], format!("{root}/labels")),
+        (&["--milestones"], format!("{root}/milestones")),
+        (&["--branches"], format!("{root}/branches")),
+        (&["--activity"], format!("{root}/activity")),
+        (&["--projects"], format!("{root}/projects")),
+        (&["--commits", "-b", "main"], format!("{root}/commits/branch/main")),
+        (&["--commits"], format!("{root}/commits/branch/main")),
+        // A short id is looked up, and the page is the whole one's.
+        (&[short], format!("{root}/commit/{head}")),
+    ] {
+        let got = url(args);
+        assert_eq!(got, want, "fjo browse {args:?}");
+        assert_eq!(anonymous_status(&got), 200, "{got} is not a page Forgejo serves");
+    }
+
     // Two destinations at once is a usage error rather than a silent preference for one.
     let clash = inst.fjo_in(outside.path(), ["browse", "-n", "-R", &repo.slug(), "42", "--issues"]);
     clash.assert_code(2, "fjo browse with a target and a target flag");
+    // A branch on a page that is not about one would be dropped unseen, so it is refused.
+    let ignored =
+        inst.fjo_in(outside.path(), ["browse", "-n", "-R", &repo.slug(), "--labels", "-b", "main"]);
+    ignored.assert_code(2, "fjo browse --labels -b main");
+}
+
+/// A private repository read without a token answers 404 for the branch and for the repository
+/// alike. Inside its checkout that is no "missing branch": `browse` keeps the checked-out branch
+/// and prints the address offline, as it does when the server cannot be asked at all.
+#[test]
+fn browse_in_a_private_checkout_without_a_token_keeps_the_checked_out_branch() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["browse"]);
+    let repo = TestRepo::create_initialized(inst, "browse-private");
+    let outside = Scratch::new("browse-private");
+    let checkout = outside.path().join("clone");
+    repo.clone_to(&checkout);
+    let root = format!("{}/{}", inst.base_url, repo.slug());
+
+    // The checkout names the repository without the token the harness clones with, and the one
+    // configured host has no login: every request goes out anonymous.
+    fjo_itest::git(&checkout, &["remote", "set-url", "origin", &format!("{root}.git")]);
+    let config = Config::new("browse-private");
+    let host = inst.base_url.split_once("://").map_or(inst.base_url.as_str(), |(_, h)| h);
+    std::fs::write(
+        config.dir.join("hosts.toml"),
+        format!(
+            "active = \"{host}\"\n\n[[hosts]]\nname = \"{host}\"\nurl = \"{}\"\n",
+            inst.base_url
+        ),
+    )
+    .expect("write hosts.toml");
+    let mut env = config.env();
+    env.extend([("FJO_TOKEN", ""), ("FORGEJO_TOKEN", ""), ("FJO_HOST", "")]);
+    let run = inst.fjo_env(&checkout, &env, ["browse", "-n", "--commits"]);
+    run.assert_ok("fjo browse -n --commits in a private checkout without a token");
+    assert_eq!(run.stdout.trim(), format!("{root}/commits/branch/main"));
+}
+
+/// The HTTP status an anonymous `GET` of `url` answers with, through curl rather than fjo.
+fn anonymous_status(url: &str) -> u16 {
+    let out = std::process::Command::new("curl")
+        .args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "30", url])
+        .output()
+        .expect("curl runs");
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
 }
 
 // -------------------------------------------------------------------------------- completion

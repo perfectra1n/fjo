@@ -89,6 +89,36 @@ impl FromStr for Deadline {
     }
 }
 
+/// A calendar day, as the activity routes take it: `YYYY-MM-DD`, in the server's time zone.
+///
+/// A day and not an instant: the routes filter by calendar day, so a time of day or a relative
+/// form (`7d`) would have to be thrown away, and a flag that silently dropped half of what was
+/// typed is worse than one that refuses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CalendarDay(jiff::civil::Date);
+
+impl CalendarDay {
+    /// The day as the query takes it, `2026-10-11`.
+    pub fn as_query(self) -> String {
+        self.0.to_string()
+    }
+}
+
+impl FromStr for CalendarDay {
+    type Err = Refusal;
+
+    fn from_str(text: &str) -> Result<Self, Refusal> {
+        let trimmed = text.trim();
+        // jiff also reads `2026-10-11T12:00`, which is an instant, not a day.
+        if trimmed.len() == "YYYY-MM-DD".len()
+            && let Ok(date) = trimmed.parse::<jiff::civil::Date>()
+        {
+            return Ok(Self(date));
+        }
+        Err(Refusal::new(format!("--date wants a day as YYYY-MM-DD, not {trimmed:?}")))
+    }
+}
+
 /// One end of a time window: an RFC 3339 instant, a bare date meaning local midnight, or a
 /// duration meaning that long ago (`7d`, `12h`).
 ///
@@ -210,6 +240,15 @@ pub fn check_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn day_refuses_anything_but_a_date() {
+        assert_eq!("2026-10-11".parse::<CalendarDay>().unwrap().as_query(), "2026-10-11");
+        for bad in ["2026-13-01", "2026-10-11T12:00", "7d", "yesterday", "", "2026-1-1"] {
+            let refusal = bad.parse::<CalendarDay>().expect_err(bad);
+            assert!(refusal.to_string().contains("YYYY-MM-DD"), "{bad}: {refusal}");
+        }
+    }
 
     #[test]
     fn a_bare_deadline_is_midnight_utc() {

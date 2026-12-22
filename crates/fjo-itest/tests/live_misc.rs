@@ -573,6 +573,67 @@ fn every_template_catalogue_lists_names_that_can_be_fetched_back_by_name() {
     );
 }
 
+/// The porcelain over the same catalogues: what `repo create --license/--gitignore/--label-set`
+/// accept, listed and shown without a checkout.
+///
+/// `repo license view` prints the licence text itself, so the assertion is on words every MIT
+/// licence carries; a missing licence is the not-found exit, not an empty page.
+#[test]
+fn the_instance_offers_licences_gitignores_and_label_sets() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: [
+            "repo license list",
+            "repo license view",
+            "repo gitignore list",
+            "repo gitignore view",
+            "repo label-set list",
+            "repo label-set view",
+        ],
+        hits: [
+            "listLicenseTemplates",
+            "getLicenseTemplateInfo",
+            "listGitignoresTemplates",
+            "getGitignoreTemplateInfo",
+            "listLabelTemplates",
+            "getLabelTemplateInfo",
+        ]
+    );
+
+    // Every page: Forgejo ships the whole SPDX list, more than any fixed window.
+    let keys = inst.fjo(["repo", "license", "list", "--paginate", "--json", "key"]);
+    keys.assert_ok("fjo repo license list --json key");
+    assert!(
+        keys.json().as_array().expect("an array").iter().any(|l| l["key"] == "MIT"),
+        "MIT is among the licences every Forgejo ships: {}",
+        keys.stdout
+    );
+    inst.fjo(["repo", "license", "view", "MIT"])
+        .assert_ok("fjo repo license view MIT")
+        .assert_says("Permission is hereby granted");
+    inst.fjo(["repo", "license", "view", "no-such-licence"])
+        .assert_code(5, "a licence the instance does not have")
+        .assert_says("fjo repo license list");
+
+    inst.fjo(["repo", "gitignore", "list", "--paginate"])
+        .assert_ok("fjo repo gitignore list")
+        .assert_says("Rust");
+    inst.fjo(["repo", "gitignore", "view", "Rust"])
+        .assert_ok("fjo repo gitignore view Rust")
+        .assert_says("target");
+
+    inst.fjo(["repo", "label-set", "list"])
+        .assert_ok("fjo repo label-set list")
+        .assert_says("Default");
+    let set = inst.fjo(["repo", "label-set", "view", "Default", "--json", "name"]);
+    set.assert_ok("fjo repo label-set view Default");
+    assert!(
+        set.json().as_array().is_some_and(|a| !a.is_empty()),
+        "the Default label set holds labels: {}",
+        set.stdout
+    );
+}
+
 /// `/version`, `/signing-key.gpg` and `/signing-key.ssh` — three operations that between them
 /// exercise every non-JSON exit in `crates/fjo/src/raw.rs`.
 ///
@@ -998,6 +1059,27 @@ fn a_push_mirror_keeps_its_interval_and_branch_filter_through_a_round_trip() {
         Some(0),
         "`mirror delete` reported success but the mirror is still configured: {after}"
     );
+}
+
+/// Without `--interval` a push mirror gets Forgejo's own default. The route takes no interval as
+/// `time.ParseDuration("")` and answers 400, so a command that leaves it out adds nothing.
+#[test]
+fn a_push_mirror_without_an_interval_gets_forgejos_default() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["mirror add"], hits: ["repoAddPushMirror"]);
+
+    let repo = TestRepo::create_initialized(inst, "mirrordefault");
+    inst.fjo(["mirror", "add", UNROUTABLE_MIRROR, "-R", &repo.slug()])
+        .assert_ok("fjo mirror add without --interval");
+    let (code, body) = repo.api("GET", "push_mirrors", None);
+    assert_eq!(code, 200, "{body}");
+    let mirrors: serde_json::Value = serde_json::from_str(&body).expect("a mirror list");
+    assert_eq!(mirrors[0]["interval"], "8h0m0s", "{body}");
+
+    // Shorter than the instance allows, which Forgejo refuses without saying why.
+    inst.fjo(["mirror", "add", UNROUTABLE_MIRROR, "--interval", "1m", "-R", &repo.slug()])
+        .assert_code(1, "an interval below the instance's shortest")
+        .assert_says("interval than 1m, the one sent");
 }
 
 /// `fjo mirror sync` decides which of two endpoints to call by reading the repository first,

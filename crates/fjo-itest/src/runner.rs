@@ -37,7 +37,7 @@
 //! # How it reaches Forgejo, and why `ROOT_URL` does not matter
 //!
 //! The connection URL is the Forgejo container's **own** address on the Docker network,
-//! `http://<container_ip>:3000`, not [`Instance::base_url`]. `base_url` is the host-published
+//! `http://<container_ip>:<port>`, not [`Instance::base_url`]. `base_url` is the host-published
 //! port, which a sibling container cannot reach. The runner fetches tasks, reports state and
 //! uploads logs through that one URL; what *would* break is a step that follows a
 //! server-supplied URL, such as `actions/checkout` cloning `${{ github.server_url }}`, which
@@ -103,9 +103,7 @@ use std::time::{Duration, Instant};
 use testcontainers::runners::SyncRunner;
 use testcontainers::{Container, GenericImage, ImageExt};
 
-use crate::{
-    FORGEJO_PORT, Instance, KEEP_LABEL, LABEL, PID_LABEL, TestRepo, daemon_unreachable, split_image,
-};
+use crate::{Instance, KEEP_LABEL, LABEL, PID_LABEL, TestRepo, daemon_unreachable, split_image};
 
 /// The runner release these tests target. Pinned for the same reason as
 /// [`FORGEJO_IMAGE`](crate::FORGEJO_IMAGE): a floating tag would let a runner release change what
@@ -271,7 +269,7 @@ impl Instance {
 
         let keep = std::env::var_os("FJO_ITEST_KEEP").is_some();
         let (image, tag) = split_image(&runner_image());
-        let config = config_yaml(&format!("http://{ip}:{FORGEJO_PORT}"), uuid, token, labels);
+        let config = config_yaml(&format!("http://{ip}:{}", self.port()), uuid, token, labels);
         let request = GenericImage::new(image, tag)
             .with_container_name(&name)
             .with_label(LABEL, "1")

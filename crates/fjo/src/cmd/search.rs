@@ -35,7 +35,9 @@ use forgejo_core::error::{Error, Result};
 use forgejo_core::types::{RepoSlug, same_name_ci};
 use forgejo_model::{Issue, Repository, TopicResponse, User};
 
-use crate::args::{EndBound, RepoSort, TimeBound, UserArg, open_enum};
+use crate::args::{
+    EndBound, RepoKindArgs, RepoSort, TimeBound, UserArg, VisibilityArgs, open_enum,
+};
 use crate::args::{SortOrder, StateFilter};
 use crate::cmd::support;
 use crate::cmd::support::filters::{self, InstanceFilters, RepoFilters, UsersInQuery};
@@ -100,9 +102,10 @@ pub struct ReposArgs {
     /// Include archived repositories, or only them
     #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
     pub archived: Option<bool>,
-    /// Only private repositories you can see
-    #[arg(long)]
-    pub private: bool,
+    #[command(flatten)]
+    pub visibility: VisibilityArgs,
+    #[command(flatten)]
+    pub kind: RepoKindArgs,
     /// Sort by `alpha`, `created`, `updated`, `size`, `id`, or `stars`
     #[arg(long, value_name = "FIELD", value_parser = open_enum::<RepoSort>(), hide_possible_values = true)]
     pub sort: Option<RepoSort>,
@@ -310,7 +313,8 @@ async fn repos(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ReposArg
         q: terms(&args.query),
         topic: args.topic.then_some(true),
         archived: args.archived,
-        is_private: args.private.then_some(true),
+        is_private: args.visibility.is_private(),
+        mode: args.kind.search_mode().map(str::to_owned),
         sort: args.sort.as_ref().map(|s| s.as_str().to_owned()),
         order: args.order.map(|o| o.as_query().to_owned()),
         ..Default::default()
@@ -320,12 +324,18 @@ async fn repos(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ReposArg
     if let Some(owner) = UserArg::resolve_opt(args.owner.as_ref(), api).await? {
         q.uid = Some(api.user().get(&owner).await?.id.get());
     }
-    let (repos, _): (Vec<Repository>, _) = window
-        .pages(api.client(), async |page, limit| {
-            let q = query::RepoSearchQuery { page: Some(page), limit, ..q.clone() };
-            Ok((api.repo().search(&q).await?.data, None))
-        })
-        .await?;
+    let fetch = async |page, limit| {
+        let q = query::RepoSearchQuery { page: Some(page), limit, ..q.clone() };
+        Ok((api.repo().search(&q).await?.data, None))
+    };
+    // The server's `mode` has no "not a fork, mirrors included" and no "not a mirror": those are
+    // left out here, reading on until the window is full.
+    let kind = args.kind;
+    let repos: Vec<Repository> = if kind.given() && kind.search_mode().is_none() {
+        window.pages_where(api.client(), fetch, &|repo| kind.matches(repo)).await?
+    } else {
+        window.pages(api.client(), fetch).await?.0
+    };
 
     let shown = Shown::truncated("repositories").window(window);
     emit.list_value(support::to_value(&repos)?, repos.len(), shown, |t| {
@@ -1041,10 +1051,10 @@ mod tests {
     /// What `argv` lists, by number, and what it says on stderr.
     fn numbers(argv: &[&str], fake: &Arc<FakeTransport>) -> Result<(Vec<i64>, String)> {
         let argv = [argv, &["--json", "number"]].concat();
-        let (result, out, said) = t::run_heard(&argv, Arc::clone(fake), t::checkout);
+        let t::Said { result, out, err } = t::run_both(&argv, fake, t::checkout);
         result?;
         let rows: Vec<serde_json::Value> = serde_json::from_str(&out).expect("a JSON list");
-        Ok((rows.iter().map(|r| r["number"].as_i64().expect("a number")).collect(), said))
+        Ok((rows.iter().map(|r| r["number"].as_i64().expect("a number")).collect(), err))
     }
 
     fn search(argv: &[&str]) -> (Result<()>, Arc<FakeTransport>) {
@@ -1579,7 +1589,7 @@ mod tests {
         ] {
             for tty in [true, false] {
                 crate::runtime::testing::draw_for(Term { tty, ..Term::piped() });
-                let (result, _, said) = t::run_heard(argv, issue_server(), t::checkout);
+                let (result, said) = t::run_said(argv, issue_server(), t::checkout);
                 result.unwrap();
                 assert_eq!(said.contains("any of these labels"), noted && tty, "{argv:?}: {said}");
             }
@@ -1950,5 +1960,69 @@ mod output_contract {
             &["search", "code", "fn", "--jq", "."],
         ];
         insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+
+    /// Bug this prevents: `--source` or `--no-mirrors`, which the server's `mode` cannot say,
+    /// leaving the page short of `-L`, or a mirror counted as "not a fork" being left out.
+    #[test]
+    fn a_kind_the_server_cannot_filter_is_filtered_here_until_the_window_is_full() {
+        fn server() -> forgejo_core::http::transport::FakeTransport {
+            let settings = Canned::json(200, r#"{"max_response_items":2}"#);
+            let fake = t::on(t::transport(), "GET", "/api/v1/settings/api", settings);
+            t::on_fn(fake, "GET", "/api/v1/repos/search", |c| {
+                let page =
+                    |rows: &str| Canned::json(200, format!(r#"{{"ok":true,"data":[{rows}]}}"#));
+                let row = |name: &str, fork: bool, mirror: bool| {
+                    format!(r#"{{"full_name":"o/{name}","fork":{fork},"mirror":{mirror}}}"#)
+                };
+                match c.query.split('&').find_map(|p| p.strip_prefix("page=")) {
+                    Some("1") => page(&[row("f1", true, false), row("m1", false, true)].join(",")),
+                    Some("2") => page(&[row("f2", true, false), row("s1", false, false)].join(",")),
+                    Some("3") => {
+                        page(&[row("s2", false, false), row("s3", false, false)].join(","))
+                    }
+                    _ => page(""),
+                }
+            })
+        }
+        for (flags, names, pages, mode) in [
+            (&["--source", "-L", "2"][..], "o/m1 o/s1", 2, None),
+            (&["--no-mirrors", "-L", "2"], "o/f1 o/f2", 2, None),
+            (&["--source", "-L", "9"], "o/m1 o/s1 o/s2 o/s3", 4, None),
+            (&["--source", "-L", "2", "--page", "2"], "o/s2 o/s3", 3, None),
+            (&["--fork", "-L", "2"], "o/f1 o/m1", 1, Some("mode=fork")),
+            (&["--source", "--no-mirrors", "-L", "2"], "o/f1 o/m1", 1, Some("mode=source")),
+        ] {
+            let fake = Arc::new(server());
+            let mut argv = vec!["search", "repos", "--jq", "map(.full_name) | join(\" \")"];
+            argv.extend(flags);
+            let (result, printed) = t::run_captured(&argv, Arc::clone(&fake), t::checkout);
+            result.expect("search");
+            assert_eq!(printed.trim(), names, "{flags:?}");
+            let calls = t::calls(&fake, "GET", "/api/v1/repos/search");
+            assert_eq!(calls.len(), pages, "{flags:?}: {:?}", t::requests(&fake));
+            let sent = calls[0].query.split('&').find(|p| p.starts_with("mode="));
+            assert_eq!(sent, mode, "{flags:?}");
+        }
+    }
+
+    /// `--public` and `--visibility public` ask for public repositories, as `--private` does for
+    /// private ones: the parameter is a filter whichever way it points.
+    #[test]
+    fn a_visibility_is_asked_of_the_server() {
+        for (flags, sent) in [
+            (&["--private"][..], Some("is_private=true")),
+            (&["--public"], Some("is_private=false")),
+            (&["--visibility", "public"], Some("is_private=false")),
+            (&[], None),
+        ] {
+            let empty = Canned::json(200, r#"{"ok":true,"data":[]}"#);
+            let fake = Arc::new(t::on(t::transport(), "GET", "/api/v1/repos/search", empty));
+            let argv = [&["search", "repos", "x"][..], flags].concat();
+            t::run_captured(&argv, Arc::clone(&fake), t::checkout).0.expect("search");
+            let calls = t::calls(&fake, "GET", "/api/v1/repos/search");
+            let asked = calls[0].query.split('&').find(|p| p.starts_with("is_private="));
+            assert_eq!(asked, sent, "{flags:?}");
+        }
     }
 }

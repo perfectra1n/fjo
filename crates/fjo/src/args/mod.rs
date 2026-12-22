@@ -14,17 +14,20 @@ pub mod bytes;
 pub mod color;
 mod decimal;
 pub mod duration;
+pub mod merge_style;
 pub mod open_enum;
 pub mod principal;
 pub mod refname;
 pub mod refusal;
 pub mod repo;
+pub mod repo_kind;
 pub mod rev;
 pub mod scope;
 pub mod select;
 pub mod state;
 pub mod switch;
 pub mod team_unit;
+pub mod url;
 pub mod user;
 pub mod vocab;
 pub mod when;
@@ -33,6 +36,8 @@ pub mod yes;
 pub use actions::{ActionsOutcome, RunStatus, RunStatusFilter, Verdict};
 pub use bytes::ByteLimit;
 pub use color::ColorEdit;
+pub use duration::MirrorInterval;
+pub use merge_style::MergeStyleUnit;
 pub use open_enum::{OpenEnumParser, known_enum, open_enum};
 pub use principal::{Principal, TeamRef};
 pub use refname::RefName;
@@ -40,6 +45,7 @@ pub use refusal::{
     Refusal, account_name, filter_path, ref_name, refusing, repo_path, search_text, topic_name,
 };
 pub use repo::{DefaultOwner, RepoArg};
+pub use repo_kind::{RepoKind, RepoKindArgs, Visibility, VisibilityArgs};
 pub use rev::RevArg;
 pub use scope::OwnerScope;
 pub use select::{PrRef, PrSelector};
@@ -48,9 +54,10 @@ pub use state::{
 };
 pub use switch::Switch;
 pub use team_unit::{TeamUnit, UnitGrant, UnitLevel};
+pub use url::{CloneUrl, CredentialRisk, credential_risks};
 pub use user::{UserArg, resolve_users};
 pub use vocab::{HookContentType, PackageType, RepoSort, UserSort};
-pub use when::{Deadline, EndBound, TimeBound, check_window};
+pub use when::{CalendarDay, Deadline, EndBound, TimeBound, check_window};
 pub use yes::YesArg;
 
 #[cfg(test)]
@@ -183,6 +190,7 @@ mod tests {
             ("fjo g:login", "picks a saved account before there is a token to ask who @me is"),
             ("fjo g:sudo", "names someone else to act as; acting as yourself is no --sudo"),
             ("fjo mirror add username", "a credential on the mirrored host, not on this one"),
+            ("fjo repo migrate auth_user", "a credential on the source forge, not on this one"),
             ("fjo admin user create username", "names an account that does not exist yet"),
         ];
         let user_arg = std::any::TypeId::of::<super::UserArg>();
@@ -226,6 +234,7 @@ mod tests {
                 "the name of a saved login; an unknown one is refused by its own error",
             ),
             ("fjo mirror add username", "a credential on the mirrored host"),
+            ("fjo repo migrate auth_user", "a credential on the host imported from"),
         ];
         let url = "https://bob:hunter2@h.test/x";
         let (mut probed, mut sent, mut told) = (0, Vec::new(), Vec::new());

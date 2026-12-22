@@ -253,7 +253,7 @@ mod tests {
             let fake = t::on(fake, "PATCH", "/api/v1/notifications/threads/1", marked);
             crate::runtime::testing::draw_for(crate::output::Term::tty(80));
             let argv = ["notification", "list", "-a", "--mark-read"];
-            let (result, _, said) = t::run_heard(&argv, Arc::new(fake), t::checkout);
+            let (result, said) = t::run_said(&argv, Arc::new(fake), t::checkout);
             result.unwrap();
             assert_eq!(said, note);
         }
