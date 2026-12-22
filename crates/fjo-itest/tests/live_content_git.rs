@@ -1503,6 +1503,32 @@ fn empty_notes_and_a_drafts_missing_tag_are_not_taken_for_done() {
     assert_eq!(code, 404, "the draft's tag survived --cleanup-tag");
 }
 
+/// Forgejo looks a release up by its tag ignoring case, so asking for `V1` answers with `v1`, whose
+/// tag deleting `V1` would then take. No command goes by such an answer.
+#[test]
+fn a_release_whose_tag_differs_in_case_is_not_the_one_asked_for() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["release view", "release create", "release delete"],
+        hits: ["repoGetReleaseByTag", "repoListReleases", "repoListAllGitRefs"]
+    );
+    let repo = TestRepo::create_initialized(inst, "release-case");
+    let slug = repo.slug();
+    inst.fjo(["release", "create", "v1-rc", "-R", &slug]).assert_ok("fjo release create");
+    let (code, body) = repo.api("GET", "releases/tags/V1-RC", None);
+    assert_eq!(code, 200, "Forgejo now tells the two apart: {body}");
+
+    for (verb, extra, exit) in
+        [("view", None, 5), ("delete", Some("--yes"), 5), ("create", None, 2)]
+    {
+        let args = ["release", verb, "V1-RC", "-R", &slug].into_iter().chain(extra);
+        let refused = inst.fjo(args);
+        assert_eq!(refused.code, Some(exit), "release {verb}: {}", refused.stderr);
+        assert!(refused.stderr.contains("v1-rc"), "release {verb}: {}", refused.stderr);
+    }
+    inst.fjo(["release", "view", "v1-rc", "-R", &slug]).assert_ok("fjo release view");
+}
+
 // ----------------------------------------------------------------------------------- wiki
 
 /// `fjo wiki` end to end.

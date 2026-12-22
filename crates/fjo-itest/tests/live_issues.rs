@@ -772,6 +772,44 @@ fn labels_export_import_filter_and_delete_in_bulk() {
     assert_eq!(label_named(&target, "two  spaces")["color"], "aabbcc");
 }
 
+/// Two labels whose names differ in case alone, and one described as `archived`, which is also the
+/// name of a flag: Forgejo has them, and a label file carries them over as they are.
+#[test]
+fn a_label_file_keeps_twins_and_a_description_that_reads_as_a_flag() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["label export", "label import"],
+        hits: ["issueListLabels", "issueCreateLabel"]
+    );
+    let source = TestRepo::create(inst, "labeltwins-src");
+    let target = TestRepo::create(inst, "labeltwins-dst");
+    let scratch = Scratch::new("labeltwins");
+    for (name, description) in [("bug", ""), ("Bug", ""), ("old", "archived")] {
+        let label = serde_json::json!({
+            "name": name, "color": "#e11d21", "description": description
+        });
+        let (code, body) = source.api("POST", "labels", Some(&label.to_string()));
+        assert_eq!(code, 201, "{body}");
+    }
+
+    let exported = inst.fjo(["label", "export", "-R", &source.slug()]);
+    exported.assert_ok("fjo label export");
+    assert!(exported.stderr.contains("differ only in case"), "{}", exported.stderr);
+    let file = scratch.file("labels.txt", exported.stdout.as_bytes());
+    let file = file.to_string_lossy().into_owned();
+    for expected in [3, 0] {
+        let import = ["label", "import", &file, "-R", &target.slug(), "--json", "name"];
+        let imported = inst.fjo(import);
+        imported.assert_ok("fjo label import");
+        assert_eq!(names(&imported.json(), "name").len(), expected, "{}", imported.stdout);
+    }
+    for name in ["bug", "Bug"] {
+        assert_eq!(label_named(&target, name)["name"], name);
+    }
+    let old = label_named(&target, "old");
+    assert_eq!((&old["description"], &old["is_archived"]), (&"archived".into(), &false.into()));
+}
+
 /// What the server has for the label of `repo` called `name`.
 fn label_named(repo: &TestRepo<'_>, name: &str) -> serde_json::Value {
     let (code, body) = repo.api("GET", "labels", None);
