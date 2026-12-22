@@ -638,35 +638,9 @@ async fn edit(
     let at = At { api: &api, slug, term: rt.term() };
     let edit = support::Reach::of(globals).in_repo("pr edit", slug).operand(&number.to_string());
     let mut rest = Rest::after(Steps::default(), edit);
-    let before = Got::from(&found.pr);
-    let (mut updated, mut answered) = (found.pr, false);
     labels.write(at, number, &mut rest).await?;
-    if !body.is_empty() {
-        let text = body.contains_key("title") || body.contains_key("body");
-        let flags = |cmd| edit_flags(cmd, args, &body);
-        match patch(rt, slug, number.get(), Value::Object(body.clone())).await {
-            Ok(pr) => {
-                (updated, answered) = (pr, true);
-                support::interact::delivered();
-                came_of(slug, args, (&asked, text), (&before, &updated), &mut rest)?;
-            }
-            Err(e) => rest.failed(format!("make the other changes to #{number}"), e, flags)?,
-        }
-    } else if !labels.is_empty() {
-        match api.repo().get_pull_request(&slug.owner, &slug.name, number.get()).await {
-            Ok(pr) => (updated, answered) = (pr, true),
-            Err(e) => {
-                let view = support::Reach::of(globals).in_repo("pr view", slug);
-                let view = view.operand(&number.to_string()).into();
-                rest.failed_apart(&labels.read_back(number, &rest), e, Some(view))?;
-            }
-        }
-    }
-    if answered {
-        updated.labels = labels.settle(at, number, updated.labels, &mut rest).await?;
-    } else if !body.is_empty() {
-        labels.settle_unanswered(at, number, &mut rest).await?;
-    }
+    let sent = Sent { args, body: &body, asked: &asked, labels: &labels };
+    let mut updated = sent.send(rt, globals, at, found.pr, &mut rest).await?;
     if clears {
         let path = format!(
             "/repos/{}/{}/issues/{number}",
@@ -690,6 +664,60 @@ async fn edit(
     }
     rest.finish()?;
     Ok((updated, labels.notes))
+}
+
+/// The part of an edit that one `PATCH` makes, and the labels that were changed before it.
+struct Sent<'a> {
+    args: &'a EditArgs,
+    body: &'a Map<String, Value>,
+    asked: &'a Asked,
+    labels: &'a LabelEdit,
+}
+
+impl Sent<'_> {
+    /// Send it, or with only labels changed read the pull request, and record in `rest` what became
+    /// of both. Answers the pull request as it then is, or `was` when nothing says so.
+    async fn send(
+        &self,
+        rt: &Runtime,
+        globals: &GlobalOpts,
+        at: At<'_>,
+        was: PullRequest,
+        rest: &mut Rest,
+    ) -> Result<PullRequest> {
+        let Self { args, body, asked, labels } = *self;
+        let (slug, number) = (at.slug, was.number);
+        let mut updated = if !body.is_empty() {
+            let text = body.contains_key("title") || body.contains_key("body");
+            match patch(rt, slug, number.get(), Value::Object(body.clone())).await {
+                Ok(pr) => {
+                    support::interact::delivered();
+                    came_of(slug, args, (asked, text), (&Got::from(&was), &pr), rest)?;
+                    pr
+                }
+                Err(e) => {
+                    let flags = |cmd| edit_flags(cmd, args, body);
+                    rest.failed(format!("make the other changes to #{number}"), e, flags)?;
+                    labels.settle_unanswered(at, number, rest).await?;
+                    return Ok(was);
+                }
+            }
+        } else if !labels.is_empty() {
+            match at.api.repo().get_pull_request(&slug.owner, &slug.name, number.get()).await {
+                Ok(pr) => pr,
+                Err(e) => {
+                    let view = support::Reach::of(globals).in_repo("pr view", slug);
+                    let view = view.operand(&number.to_string()).into();
+                    rest.failed_apart(&labels.read_back(number, rest), e, Some(view))?;
+                    return Ok(was);
+                }
+            }
+        } else {
+            return Ok(was);
+        };
+        updated.labels = labels.settle(at, number, updated.labels, rest).await?;
+        Ok(updated)
+    }
 }
 
 /// Forgejo leaves the base branch of a merged pull request as it is, and answers with success.
