@@ -22,15 +22,6 @@ pub(crate) const FIELDS: &[FieldSpec] =
     &[FieldSpec { name: "name", kind: FieldKind::Str, doc: "the flag's name" }];
 
 #[derive(Debug, Subcommand)]
-#[command(long_about = "\
-List and change the flags on a repository.
-
-A flag is a name a site administrator marks a repository with; Forgejo and the
-instance's own templates may read it. Every one of these commands needs a site
-administrator's login, and an instance with [repository] ENABLE_FLAGS set.
-
-  fjo repo flag list -R them/proj
-  fjo repo flag add featured -R them/proj")]
 pub enum Cmd {
     /// List the flags on a repository
     List,
@@ -262,11 +253,14 @@ mod tests {
         assert_eq!(writes(&fake), [format!("PUT {AT}/new")]);
 
         let fake = server(&["featured"]);
-        let argv = ["repo", "flag", "remove", "featured", "legcy"];
-        let err = t::run_argv(&argv, fake.clone(), t::checkout).unwrap_err();
-        assert_eq!(err.exit_code(), 5, "{err}");
-        assert!(err.to_string().contains("no flag legcy"), "{err}");
-        assert!(writes(&fake).is_empty(), "{:?}", writes(&fake));
+        // Forgejo keeps flags apart that differ only in case.
+        for unknown in ["legcy", "Legacy"] {
+            let argv = ["repo", "flag", "remove", "featured", unknown];
+            let err = t::run_argv(&argv, fake.clone(), t::checkout).unwrap_err();
+            assert_eq!(err.exit_code(), 5, "{err}");
+            assert!(err.to_string().contains(&format!("no flag {unknown}")), "{err}");
+            assert!(writes(&fake).is_empty(), "{:?}", writes(&fake));
+        }
     }
 
     /// Bug this prevents: flags that are switched off read as a repository that is not there.

@@ -354,7 +354,7 @@ fn runs_repository(rt: &Runtime, globals: &GlobalOpts) -> Option<RepoSlug> {
         Ok(ctx) => return Some(ctx.slug.clone()),
         Err(e) => e,
     };
-    if let ErrorKind::AmbiguousRemote { candidates } = e.kind() {
+    if let ErrorKind::AmbiguousRemote { candidates, .. } = e.kind() {
         let remotes: Vec<String> =
             candidates.iter().map(|c| format!("{} is {}", c.remote, c.slug)).collect();
         support::warn(&format!(

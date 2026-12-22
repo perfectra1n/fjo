@@ -32,6 +32,7 @@ use forgejo_client::meta_types::lookup;
 
 fn main() -> ExitCode {
     reset_sigpipe();
+    exit::ignore_sigpipe_with(ignore_sigpipe);
     let argv: Vec<OsString> = std::env::args_os().collect();
     exit::report(dispatch(&argv))
 }
@@ -48,9 +49,9 @@ fn main() -> ExitCode {
 #[cfg(unix)]
 fn reset_sigpipe() {
     // `signal(2)` on a constant signal number with `SIG_DFL` has no preconditions to violate;
-    // it is `unsafe` only because it is `extern "C"`. This is the binary's only `unsafe`:
-    // `lib.rs` carries `forbid(unsafe_code)` and is a separate crate root, so nothing else can
-    // follow this precedent by accident.
+    // it is `unsafe` only because it is `extern "C"`. This and `ignore_sigpipe` are the binary's
+    // only `unsafe`: `lib.rs` carries `forbid(unsafe_code)` and is a separate crate root, so
+    // nothing else can follow this precedent by accident.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
@@ -58,6 +59,19 @@ fn reset_sigpipe() {
 
 #[cfg(not(unix))]
 fn reset_sigpipe() {}
+
+/// Undo [`reset_sigpipe`], for a command that prints and still has a failure to report: see
+/// [`exit::outlive_closed_pipes`].
+#[cfg(unix)]
+fn ignore_sigpipe() {
+    // As in `reset_sigpipe`, with `SIG_IGN`.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
+
+#[cfg(not(unix))]
+fn ignore_sigpipe() {}
 
 fn dispatch(argv: &[OsString]) -> Result<(), Fail> {
     // User aliases are expanded **before** either parse phase, because `fjo prs` is not a

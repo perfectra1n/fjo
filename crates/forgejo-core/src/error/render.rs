@@ -398,7 +398,10 @@ pub fn remedy(err: &Error) -> Remedy {
         | ErrorKind::Cancelled { .. }
         | ErrorKind::DryRunWithheld { .. }
         // The message is all there is to say.
+        | ErrorKind::NotMade { look: None, .. }
         | ErrorKind::Usage(_) => return Remedy::default(),
+        ErrorKind::NotMade { look: Some(look), .. } => Advice::new()
+            .todo(Line::text("see how it is now: ").and_cmd(reaching(&err.ctx, look))),
         ErrorKind::GitFailed { redirects_off, .. } => {
             git_remedy(Advice::new(), None, *redirects_off)
         }
@@ -762,7 +765,7 @@ pub fn headline(kind: &ErrorKind) -> String {
 
         Decode { .. } => "unexpected API response format".to_owned(),
 
-        Usage(msg) => msg.clone(),
+        NotMade { message: msg, .. } | Usage(msg) => msg.clone(),
         UnknownJsonField { given, .. } => {
             // Not "--json": the same selection is made by --csv, and the message must fit both.
             format!("unknown output field: {given}")
@@ -1973,21 +1976,22 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             }))
             // What is known about the request decides whether a retry can repeat a write, so each
             // phase says exactly that and nothing more.
-            .todo(Line::note(match phase {
+            .todos((!ctx.says_arrival || *phase == Phase::Connect).then(|| Line::note(match phase {
                 Phase::Connect => "the connection never opened, so nothing was sent. Retrying is safe.",
                 Phase::Send => "part of the request was sent. Check the result before retrying a write.",
                 Phase::Headers => "the request was sent, so a write may have completed. Read-only requests are safe to retry.",
                 Phase::Body => "the response had started. Check the result before retrying a write.",
-            })),
+            }))),
 
         BodyCut { host, cause } => a
             .fact("host", host)
             .fact("cause", cause)
-            // What the request was is not known here: its answer is read after it was sent.
-            .todo(Line::text(
-                "the answer is incomplete. A request that only reads can be repeated. Check the \
-                 result before retrying a write.",
-            ))
+            // For a `POST`, a note of its own says what to check ([`advised`]).
+            .todo(Line::text(match ctx.says_arrival || ctx.method.as_deref() == Some("POST") {
+                true => "the answer is incomplete.",
+                false => "the answer is incomplete. A request that only reads can be repeated. \
+                          Check the result before retrying a write.",
+            }))
             .todo(
                 Line::step(1, is_up(ctx, Some(host)))
                     .and_text("  (check server availability)"),
@@ -2882,17 +2886,43 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(2, "fjo repo set-default").and_text("  (remember it for this checkout)"))
             .todo(Line::note("-R also accepts host/owner/name and a full URL.")),
 
-        AmbiguousRemote { candidates } => {
+        AmbiguousRemote { candidates, saved } => {
             let mut a = a;
             for (i, RemoteCandidate { remote, host, slug }) in candidates.iter().enumerate() {
                 let text = format!("{remote} → {host}/{slug}");
                 a = if i == 0 { a.fact("remotes", text) } else { a.cont(text) };
             }
-            a.todo(Line::text(
-                "choose which remote repository to use.",
-            ))
-            .todo(Line::step(1, "fjo repo set-default").and_text("  (save the choice in Git config)"))
-            .todo(again_with(2, "-R OWNER/NAME").and_text("  (choose for one command)"))
+            let a = match saved {
+                Some(slug) => a
+                    .fact("default", format!("{slug}, saved without its host"))
+                    .todo(Line::text("say which instance the default is on.")),
+                None => a.todo(Line::text("choose which remote repository to use.")),
+            };
+            match candidates.first() {
+                // A repository without its host is looked up on the checkout's, which is the
+                // question, and `repo set-default` offers what is on one host.
+                Some(first) if kind.tie().is_some() => {
+                    let once = format!("--host {}", crate::dry_run::shell_word(&first.host));
+                    let mut save: Vec<Command> = Vec::new();
+                    for c in candidates {
+                        let slug = saved.as_deref().unwrap_or(&c.slug);
+                        let one = Command::new("repo set-default").operand(slug).with_host(&c.host);
+                        if !save.contains(&one) {
+                            save.push(one);
+                        }
+                    }
+                    let save = save.into_iter().enumerate().map(|(i, c)| Line::step(i + 2, c));
+                    a.todo(again_with(1, &once).and_text("  (for one command)"))
+                        .todo(Line::text("or save the choice in Git config, with one of these:"))
+                        .todos(save)
+                }
+                _ => a
+                    .todo(
+                        Line::step(1, "fjo repo set-default")
+                            .and_text("  (save the choice in Git config)"),
+                    )
+                    .todo(again_with(2, "-R OWNER/NAME").and_text("  (choose for one command)")),
+            }
         }
 
         RemoteOnSeveralHosts(SharedName { remote, name, hosts, aliased, settle }) => {
@@ -3166,6 +3196,19 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::note(
                 "changing token scopes does not resolve a state conflict.",
             )),
+
+        // As with `Usage`, the message is the whole explanation. What is left is where to look.
+        NotMade { look, .. } => {
+            let a = a.todo(Line::text(
+                "Forgejo answered with success, so whatever else was asked for is done.",
+            ));
+            match look {
+                Some(look) => a
+                    .todo(Line::text("see how it is now before running the command again:"))
+                    .todo(Line::step(1, reaching(ctx, look))),
+                None => a,
+            }
+        }
 
         ChecksPending { repo, subject, pending } => {
             let (host, slug) = addressed(repo.as_ref(), ctx);
@@ -4184,6 +4227,7 @@ mod tests {
             Archived { .. } => "Archived",
             PaginationDidNotTerminate { .. } => "PaginationDidNotTerminate",
             StateConflict { .. } => "StateConflict",
+            NotMade { .. } => "NotMade",
             ChecksPending { .. } => "ChecksPending",
             ChecksFailed { .. } => "ChecksFailed",
             RunFailed { .. } => "RunFailed",
@@ -4585,6 +4629,7 @@ mod tests {
                         slug: "perf3ct/fjo".into(),
                     },
                 ],
+                saved: Some("o/r".into()),
             },
             RemoteOnSeveralHosts(SharedName {
                 remote: "origin".into(),
@@ -4819,6 +4864,10 @@ mod tests {
                 expected: "invalid type: null, expected a string".into(),
                 body_excerpt: r#"[{"head":{"repo":{"owner":null}}}]"#.into(),
             },
+            NotMade {
+                message: "the milestone did not change".into(),
+                look: Some(Command::new("issue view").operand("5")),
+            },
             Usage("--limit expects a positive integer".into()),
             UnknownJsonField {
                 given: "titel".into(),
@@ -4986,6 +5035,54 @@ mod tests {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
         assert_eq!(named.len(), 15, "a fix has no fixture in all_warning_fixes: {named:?}");
+    }
+
+    /// Bug this prevents: "check the result before retrying a write" beside "the request may have
+    /// arrived: check …", and either of them once more after the command has said so itself.
+    #[test]
+    fn that_a_write_may_have_arrived_is_said_once() {
+        let host = || "git.example.org".to_owned();
+        let timeout = |phase| ErrorKind::Timeout {
+            host: host(),
+            after: Duration::from_secs(1),
+            phase,
+            stalled: false,
+        };
+        let decode = || ErrorKind::Decode {
+            pointer: "/id".into(),
+            expected: "a number".into(),
+            body_excerpt: "{}".into(),
+        };
+        for kind in [
+            timeout(Phase::Send),
+            timeout(Phase::Headers),
+            timeout(Phase::Body),
+            decode(),
+            ErrorKind::BodyCut { host: host(), cause: "eof".into() },
+            ErrorKind::ServerError { status: 502, server_message: String::new() },
+        ] {
+            let ctx = RequestCtx {
+                method: Some("POST".into()),
+                path: Some("/api/v1/repos/o/r/issues".into()),
+                ..RequestCtx::default()
+            };
+            let e = Error::new(kind).with_ctx(ctx);
+            let times = |e: &Error| {
+                let said = render(e, Color::Never);
+                let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+                let words = [
+                    "may have arrived",
+                    "may have completed",
+                    "may have succeeded",
+                    "before retrying a write",
+                ];
+                (words.iter().map(|w| said.matches(w).count()).sum::<usize>(), said)
+            };
+            let (once, said) = times(&e);
+            assert_eq!(once, 1, "{said}");
+            let (never, said) = times(&e.having_said_arrival());
+            assert_eq!(never, 0, "{said}");
+        }
     }
 
     /// Bug this prevents: a problem whose remedy is the generic `fjo --help`, which names no fix.
@@ -7167,6 +7264,23 @@ mod tests {
         ));
     }
 
+    /// Where nothing shows the change that was left out, no step pretends to.
+    #[test]
+    fn snapshot_not_made() {
+        let e = || crate::error::not_made("the milestone did not change");
+        let look = Command::new("issue view").operand("5").with_host("git.example.org");
+        let partly = |e: &Error| {
+            Error::new(ErrorKind::PartlyDone {
+                what: "the title was changed".into(),
+                done: Vec::new(),
+                failed: vec![("change the milestone".into(), StepFailure::with_remedy(e))],
+                retry: Vec::new(),
+            })
+        };
+        let all = [e(), e().look_with(look.clone()), partly(&e()), partly(&e().look_with(look))];
+        insta::assert_snapshot!(all.map(|e| render(&e, Color::Never)).join("\n----\n"));
+    }
+
     #[test]
     fn snapshot_ambiguous_remote() {
         insta::assert_snapshot!(snap(
@@ -7183,9 +7297,40 @@ mod tests {
                         slug: "perf3ct/fjo".into(),
                     },
                 ],
+                saved: None,
             },
             RequestCtx::default()
         ));
+        // On one host, `-R OWNER/NAME` is enough.
+        let on_one = ["me/fjo", "them/fjo"].map(|slug| RemoteCandidate {
+            remote: slug.split('/').next().unwrap().into(),
+            host: "git.example.org".into(),
+            slug: slug.into(),
+        });
+        insta::assert_snapshot!(
+            "ambiguous_remote_on_one_host",
+            snap(
+                ErrorKind::AmbiguousRemote { candidates: on_one.into(), saved: None },
+                RequestCtx::default()
+            )
+        );
+        // Two of the three are on one host, which is offered once, with the default as saved.
+        let three = ["git.example.org", "codeberg.org", "git.example.org"];
+        let three = three.iter().enumerate().map(|(i, host)| RemoteCandidate {
+            remote: format!("r{i}"),
+            host: (*host).to_owned(),
+            slug: format!("me/r{i}"),
+        });
+        insta::assert_snapshot!(
+            "ambiguous_remote_for_a_default_without_its_host",
+            snap(
+                ErrorKind::AmbiguousRemote {
+                    candidates: three.collect(),
+                    saved: Some("o/r".into())
+                },
+                RequestCtx::default()
+            )
+        );
     }
 
     #[test]

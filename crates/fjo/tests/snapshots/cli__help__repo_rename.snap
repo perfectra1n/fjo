@@ -2,7 +2,12 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Rename a repository
+Rename a repository.
+
+Git remotes are not updated. Forgejo redirects the old repository path.
+
+  fjo repo rename better-name
+  fjo repo rename them/proj new-name
 
 Usage: fjo repo rename [OPTIONS] <NEW-NAME> [NEW-NAME]
 

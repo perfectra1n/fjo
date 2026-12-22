@@ -23,7 +23,7 @@ use super::parse::{Board, Column, Form, ProjectRef, parse_board, parse_form, par
 use super::{CardType, Template};
 use crate::args::{OpenClosed, StateFilter};
 use crate::cmd::support::Reach;
-use crate::cmd::support::resolve::{Matching, Miss, pick, same_name_ci};
+use crate::cmd::support::resolve::{Matching, Miss, did_you_mean, pick, same_name_ci};
 use crate::cmd::support::steps::Steps;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -162,15 +162,17 @@ pub async fn find(rt: &mut Runtime, scope: &Scope<'_>, name: &str, by: By) -> Re
     // Closed boards are searched too: closing one must not make it unreachable, which is the
     // rule `fjo milestone list -s all` already follows.
     let all = list(rt, scope, StateFilter::All).await?;
-    find_in(&all, scope, name, by).cloned()
+    find_in(&all, scope, name, by, Matching::IgnoreCase).cloned()
 }
 
-/// [`find`] in a list already read. Titles match ignoring case, and an exact match wins.
+/// [`find`] in a list already read, by `rule`: [`Matching::Exact`] for a command that renames or
+/// deletes the board, since a second run would otherwise take the one that differs only in case.
 pub fn find_in<'b>(
     all: &'b [ProjectRef],
     scope: &Scope<'_>,
     name: &str,
     by: By,
+    rule: Matching,
 ) -> Result<&'b ProjectRef> {
     if let By::TitleOrId(Some(id)) = by {
         let board = all
@@ -187,8 +189,10 @@ pub fn find_in<'b>(
         }
         return Ok(board);
     }
-    pick(all, name, |p| p.title.as_str(), Matching::IgnoreCase).map_err(|miss| match miss {
-        Miss::None { .. } => usage(format!("no board called {name:?}")),
+    pick(all, name, |p| p.title.as_str(), rule).map_err(|miss| match miss {
+        Miss::None { known } => {
+            usage(format!("no board called {name:?}{}", did_you_mean(name, &known)))
+        }
         Miss::Ambiguous { hits } => {
             let several = several(name, &hits);
             usage(match by {

@@ -118,7 +118,7 @@ A YAML template is a form. `view` prints it as text to fill in, which
   fjo issue create --title 'It broke' -T 'Bug report' -F bug.md"
     )]
     Template(template::TemplateCmd),
-    /// Show what happened on an issue, oldest first
+    #[command(about = "Show what happened on an issue, oldest first")]
     Timeline(TimelineArgs),
     /// Lock the conversation on one or more issues, so only collaborators can comment
     Lock(LockArgs),

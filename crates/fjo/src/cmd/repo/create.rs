@@ -309,8 +309,7 @@ pub async fn run(rt: &Runtime, args: &Args, emit: &mut Emit) -> Result<()> {
     let made = create(rt, &api, args).await?;
     // The repository is there whatever failed after it, so it is printed before the error.
     let (repo, done) = after(rt, &api, args, made).await;
-    report(emit, &repo)?;
-    done
+    support::print_and_end(done, || report(emit, &repo))
 }
 
 /// Refuse a `--remote` that `source` has already for another repository, which `--push` would push

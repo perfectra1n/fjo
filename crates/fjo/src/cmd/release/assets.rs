@@ -109,13 +109,20 @@ pub(super) async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
     for path in &a.assets {
         to.check(path)?;
     }
-    let uploaded = upload_all(cx, &to, &a.assets, &mut Steps::default()).await?;
+    let mut uploaded = Vec::new();
+    let ended = upload_all(cx, &to, &a.assets, &mut uploaded, &mut Steps::default()).await;
 
-    cx.emit.one_text(&uploaded, |_| {
-        uploaded
-            .iter()
-            .map(|asset| format!("Uploaded {} ({})\n", asset.name, bytes::human(asset.size)))
-            .collect()
+    // Those that are there are printed whatever failed after them.
+    if ended.is_err() && uploaded.is_empty() {
+        return ended;
+    }
+    support::print_and_end(ended, || {
+        cx.emit.one_text(&uploaded, |_| {
+            uploaded
+                .iter()
+                .map(|asset| format!("Uploaded {} ({})\n", asset.name, bytes::human(asset.size)))
+                .collect()
+        })
     })
 }
 
@@ -227,9 +234,9 @@ pub(super) async fn upload_all(
     cx: &Cx,
     to: &Upload<'_>,
     paths: &[PathBuf],
+    uploaded: &mut Vec<Attachment>,
     steps: &mut Steps,
-) -> Result<Vec<Attachment>> {
-    let mut uploaded = Vec::new();
+) -> Result<()> {
     let mut preview = None;
     for (i, path) in paths.iter().enumerate() {
         let name = to.name(path)?;
@@ -260,7 +267,7 @@ pub(super) async fn upload_all(
             }
         }
     }
-    preview.map_or(Ok(uploaded), Err)
+    preview.map_or(Ok(()), Err)
 }
 
 /// `path` in the place of `old`, in the order that never leaves the release without the asset: it

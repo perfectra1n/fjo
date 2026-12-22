@@ -22,7 +22,7 @@ use crate::args::{Principal, UserArg, resolve_users};
 use crate::cmd::issue::meta::{At, Rest};
 use crate::cmd::protection::{TeamUse, check_teams_for};
 use crate::cmd::support::resolve::{self, same_name_ci};
-use crate::cmd::support::{Compare, SetEdit, usage};
+use crate::cmd::support::{self, Compare, SetEdit, usage};
 
 /// Refuse a team that cannot review in `slug` (see the module docs). One whose organization does
 /// not show this token its teams is left to Forgejo.
@@ -291,7 +291,8 @@ async fn settle(
         let names = missed.names(slug);
         match sent {
             Ok(()) => {
-                rest.failed_apart(&way.step(&names), usage(way.passed_over(&names)), None)?;
+                let e = support::not_made(way.passed_over(&names)).look_with(view.clone());
+                rest.failed_apart(&way.step(&names), e, None)?;
             }
             Err(e) => rest.failed(way.step(&names), e, |cmd| {
                 names.iter().fold(cmd, |cmd, name| cmd.flag_value(way.flag(), name))
@@ -511,7 +512,7 @@ mod tests {
 
         let argv = ["pr", "edit", "5", "--remove-reviewer", "ann"];
         let ran = run(&argv, forge(&pr(json!({})), &pr(json!({}))));
-        assert_eq!(ran.code, 2, "{}", ran.out);
+        assert_eq!(ran.code, 1, "{}", ran.out);
         assert!(ran.said.contains("still shows the request to ann"), "{}", ran.said);
     }
 

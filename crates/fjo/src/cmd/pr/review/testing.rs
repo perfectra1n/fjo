@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use forgejo_core::http::FakeTransport;
-use forgejo_core::http::transport::Canned;
+use forgejo_core::http::transport::{Canned, RecordedCall};
 
 use crate::cmd::support::testing;
 
@@ -22,6 +22,16 @@ pub fn own_ref(sha: &str) -> Canned {
 }
 
 pub const OWN_REF: &str = "/api/v1/repos/o/r/git/refs/pull/42/head";
+
+/// Forgejo's answer to a review that is sent: review 10, as asked for and with every comment.
+pub fn taken(call: &RecordedCall) -> Canned {
+    let sent: serde_json::Value = serde_json::from_str(&call.body_str()).expect("a review");
+    let comments = sent["comments"].as_array().map_or(0, Vec::len);
+    let review = serde_json::json!({
+        "id": 10, "state": sent["event"], "comments_count": comments, "user": {"login": "me"},
+    });
+    Canned::json(200, review.to_string())
+}
 
 /// `README.md` changed, `src/old.rs` renamed and changed, one file added and one deleted.
 pub const DIFF: &str = "\

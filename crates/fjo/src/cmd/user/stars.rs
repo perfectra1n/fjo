@@ -80,8 +80,15 @@ pub async fn mark(
         }
         Mark::Watch => {
             let info = api.user().current_put_subscription(&slug.owner, &slug.name).await?;
-            let but = if info.subscribed { "" } else { " (the server reports otherwise)" };
-            format!("watching {slug}{but}")
+            if !info.subscribed {
+                let look =
+                    support::command("user watch").flag("--check").operand(&slug.to_string());
+                return Err(support::not_made(format!(
+                    "Forgejo answered that you are not watching {slug}"
+                ))
+                .look_with(look));
+            }
+            format!("watching {slug}")
         }
     };
     support::note(rt.term(), &done);
@@ -131,8 +138,8 @@ async fn check(emit: &mut Emit, api: &Api, mark: Mark, slug: &RepoSlug) -> Resul
         return Err(support::not_found(Resource::Other("star on"), slug, slug)
             .with_advice("Stars are switched off on this instance."));
     }
-    emit.line(&format!("{slug} is not {state}"))?;
-    Err(Error::new(ErrorKind::AnsweredNo))
+    let no = Err(Error::new(ErrorKind::AnsweredNo));
+    support::print_and_end(no, || emit.line(&format!("{slug} is not {state}")))
 }
 
 pub async fn list(

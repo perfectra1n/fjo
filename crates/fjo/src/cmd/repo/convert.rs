@@ -53,13 +53,17 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     );
     support::confirm(args.yes, support::Action::Question(&question))?;
     let repo = api.repo().convert(&slug.owner, &slug.name).await?;
-    if repo.mirror {
-        support::warn(&format!("the server still calls {slug} a mirror"));
+    let ended = match repo.mirror {
+        true => Err(support::not_made(format!("Forgejo answered that {slug} is still a mirror"))
+            .look_with(support::command("repo view").operand(&slug.to_string()))),
+        false => Ok(()),
+    };
+    if ended.is_ok() {
+        emit.done(&format!(
+            "{slug} is an ordinary repository now, and is no longer updated from {from}"
+        ));
     }
-    emit.done(&format!(
-        "{slug} is an ordinary repository now, and is no longer updated from {from}"
-    ));
-    if emit.machine() { emit.json(&repo) } else { Ok(()) }
+    support::print_and_end(ended, || if emit.machine() { emit.json(&repo) } else { Ok(()) })
 }
 
 #[cfg(test)]

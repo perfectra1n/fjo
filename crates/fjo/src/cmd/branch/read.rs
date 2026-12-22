@@ -67,7 +67,7 @@ List the repository's branch protection rules.
   fjo branch protection list
   fjo branch protection list --json rule_name,required_approvals")]
     List,
-    /// Show one branch protection rule
+    #[command(about = "Show one branch protection rule")]
     View(ProtectionViewArgs),
 }
 

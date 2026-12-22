@@ -136,7 +136,7 @@ fn an_edit_sends_back_what_it_does_not_change() {
         // Its own title in another case is not another board's.
         (&["--title", "q1"], "title=q1&content=a+%3Cb%3E+%26+c&card_type=text_only"),
     ] {
-        let (result, _, writes, _) = run(&[&["edit", "q1"], flags].concat(), boards());
+        let (result, _, writes, _) = run(&[&["edit", "Q1"], flags].concat(), boards());
         result.unwrap_or_else(|e| panic!("{flags:?}: {e}"));
         // A repository's closed board stays closed, so nothing closes it again.
         assert_eq!(writes, [format!("POST /o/r/projects/3/edit {body}")], "{flags:?}");

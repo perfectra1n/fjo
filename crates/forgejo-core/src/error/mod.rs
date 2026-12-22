@@ -136,12 +136,27 @@ impl Error {
         self
     }
 
+    /// For a change that was not made ([`not_made`]): the command that shows what it was to change,
+    /// which is where to look before trying again.
+    pub fn look_with(mut self, command: render::Command) -> Self {
+        if let ErrorKind::NotMade { look, .. } = &mut *self.kind {
+            *look = Some(command);
+        }
+        self
+    }
+
     /// [`Error::with_hint`] for a write that may have been carried out though it failed
     /// ([`Error::may_have_arrived`]): `hint` says so, and what to look for and where, and stands in
     /// for the general advice to check.
-    pub fn with_arrival(mut self, hint: impl Into<String>) -> Self {
+    pub fn with_arrival(self, hint: impl Into<String>) -> Self {
+        self.with_hint(hint).having_said_arrival()
+    }
+
+    /// For a caller that has told the user already that the write may have been carried out, and
+    /// where to look: the error does not say it again.
+    pub fn having_said_arrival(mut self) -> Self {
         self.ctx.says_arrival = true;
-        self.with_hint(hint)
+        self
     }
 
     /// [`Error::with_hint`] for a thing that is not there where the command knows why: `hint` says
@@ -318,6 +333,7 @@ impl std::error::Error for Error {
             | QuotaExceeded { .. }
             | Archived { .. }
             | StateConflict { .. }
+            | NotMade { .. }
             | ChecksPending { .. }
             | ChecksFailed { .. }
             | RunFailed { .. }
@@ -418,8 +434,7 @@ impl CheckSubject {
     }
 }
 
-/// What [`ErrorKind::RemoteOnSeveralHosts`] is about. Kept by a command that went on without a
-/// repository, for when it turns out to need the host after all.
+/// What [`ErrorKind::RemoteOnSeveralHosts`] is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedName {
     pub remote: String,
@@ -431,6 +446,32 @@ pub struct SharedName {
     pub aliased: bool,
     /// The commands any one of which tells them apart.
     pub settle: Vec<render::Command>,
+}
+
+/// Several saved hosts, each of which may be the one a checkout is on. Kept by a command that went
+/// on without a repository, for when it turns out to need the host after all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tie {
+    /// One remote, on a name they share.
+    Name(SharedName),
+    /// Remotes that rank the same, each on its own. `saved` is
+    /// [`ErrorKind::AmbiguousRemote`]'s.
+    Remotes { candidates: Vec<RemoteCandidate>, saved: Option<String> },
+    /// Remotes on one instance that cannot be used as it is saved, for the reason here.
+    Unusable(String),
+}
+
+impl Tie {
+    /// The error it was, for the command that has to know.
+    pub fn error(&self) -> Error {
+        Error::new(match self {
+            Self::Name(shared) => ErrorKind::RemoteOnSeveralHosts(shared.clone()),
+            Self::Remotes { candidates, saved } => {
+                ErrorKind::AmbiguousRemote { candidates: candidates.clone(), saved: saved.clone() }
+            }
+            Self::Unusable(why) => return usage(why.as_str()),
+        })
+    }
 }
 
 /// When a [`ErrorKind::TargetsFailed`] failed: before anything was changed, or after.
@@ -1422,6 +1463,9 @@ pub enum ErrorKind {
     },
     AmbiguousRemote {
         candidates: Vec<RemoteCandidate>,
+        /// The `owner/name` this checkout has as its default without the host it is on, which is
+        /// then what is open.
+        saved: Option<String>,
     },
     /// An SSH remote on a name that several saved hosts go by. Not a guess to make: a pick would
     /// send a write to the wrong instance.
@@ -1527,6 +1571,17 @@ pub enum ErrorKind {
         /// The state it is actually in — `closed`, `merged`, `draft`. Display only.
         state: Option<String>,
         server_message: String,
+    },
+    /// Forgejo answered a write with success, and its answer, or a look afterwards, shows that a
+    /// change asked for was not made. The message says which, and why when that is known; it is
+    /// the headline, so it has to say everything.
+    ///
+    /// Not [`ErrorKind::Usage`]: the command line was right, and a script that reads exit 2 as
+    /// "fix the invocation" would be misled. Built by [`not_made`].
+    NotMade {
+        message: String,
+        /// What shows how it is now: see [`Error::look_with`].
+        look: Option<render::Command>,
     },
     /// A pull request's or a commit's status checks have not finished.
     ///
@@ -1827,7 +1882,7 @@ pub enum ErrorKind {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteCandidate {
     pub remote: String,
     pub host: String,
@@ -1835,6 +1890,19 @@ pub struct RemoteCandidate {
 }
 
 impl ErrorKind {
+    /// The hosts this error leaves open: which one a repository is on is then not known.
+    pub fn tie(&self) -> Option<Tie> {
+        match self {
+            Self::RemoteOnSeveralHosts(shared) => Some(Tie::Name(shared.clone())),
+            Self::AmbiguousRemote { candidates, saved } => {
+                let several = candidates.windows(2).any(|two| two[0].host != two[1].host);
+                several
+                    .then(|| Tie::Remotes { candidates: candidates.clone(), saved: saved.clone() })
+            }
+            _ => None,
+        }
+    }
+
     /// Exit codes follow `gh` where `gh` has a convention, so wrapper scripts written
     /// against `gh` keep working: 0 success, 1 generic, 2 usage, 4 auth. Beyond that:
     /// 3 update available, 5 not found, 6 network, 7 server, 8 rate limited, 130 interrupted.
@@ -1974,6 +2042,7 @@ impl ErrorKind {
             | QuotaExceeded { .. }
             | Archived { .. }
             | StateConflict { .. }
+            | NotMade { .. }
             | Forbidden { .. }
             | UnexpectedStatus { .. }
             | ChecksFailed { .. }
@@ -2160,6 +2229,7 @@ impl ErrorKind {
             | QuotaExceeded { .. }
             | Archived { .. }
             | StateConflict { .. }
+            | NotMade { .. }
             | PaginationDidNotTerminate { .. }
             | Decode { .. }
             | Io(_)
@@ -2220,11 +2290,20 @@ impl From<std::io::Error> for Error {
 /// The credentials of a URL in the message are masked: it quotes what was typed, and a label, an
 /// asset or a package may be called anything, a URL included.
 pub fn usage(msg: impl Into<String>) -> Error {
-    let msg = msg.into();
-    Error::new(ErrorKind::Usage(match crate::http::redact::urls_in_text(&msg) {
+    Error::new(ErrorKind::Usage(without_credentials(msg.into())))
+}
+
+/// The error of a write that Forgejo answered with success and left a change out of
+/// ([`ErrorKind::NotMade`]): exit 1. Credentials in the message are masked as in [`usage`].
+pub fn not_made(msg: impl Into<String>) -> Error {
+    Error::new(ErrorKind::NotMade { message: without_credentials(msg.into()), look: None })
+}
+
+fn without_credentials(msg: String) -> String {
+    match crate::http::redact::urls_in_text(&msg) {
         Cow::Borrowed(_) => msg,
         Cow::Owned(masked) => masked,
-    }))
+    }
 }
 
 /// A local failure that nothing on the command line caused: the HTTP client would not build, a

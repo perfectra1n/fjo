@@ -419,6 +419,23 @@ fn with_own_advice(kind: &ErrorKind) -> Option<Error> {
     Some(Error::new(kind))
 }
 
+/// How [`outlive_closed_pipes`] does it, given by `main`: this crate forbids `unsafe`, and changing
+/// what a signal does needs it.
+static IGNORE_SIGPIPE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Have [`outlive_closed_pipes`] call `ignore`.
+pub fn ignore_sigpipe_with(ignore: fn()) {
+    let _ = IGNORE_SIGPIPE.set(ignore);
+}
+
+/// From here on, writing to a pipe nobody reads is an error and no longer ends the process: for a
+/// command that prints and still has a failure to report.
+pub fn outlive_closed_pipes() {
+    if let Some(ignore) = IGNORE_SIGPIPE.get() {
+        ignore();
+    }
+}
+
 /// True when the failure is the reader at the other end of a pipe going away.
 pub fn is_broken_pipe(e: &Error) -> bool {
     matches!(e.kind(), ErrorKind::Io(io) if io.kind() == io::ErrorKind::BrokenPipe)

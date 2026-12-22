@@ -32,9 +32,9 @@ const LONGEST: usize = 128 * 1024 - 2;
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// Show the note on a commit
+    #[command(about = "Show the note on a commit")]
     View(ViewArgs),
-    /// Set the note on a commit, in place of the one it has
+    #[command(about = "Set the note on a commit, in place of the one it has")]
     Set(SetArgs),
     /// Remove the note from a commit
     Remove(RemoveArgs),

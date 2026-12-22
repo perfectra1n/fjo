@@ -2,7 +2,14 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Record which remote `fjo` should treat as the repository
+Set the default repository for this checkout.
+
+Overrides automatic remote selection. Without an argument, prompts for a
+repository. The picker also lets you disable automatic selection for this checkout.
+
+  fjo repo set-default --view
+  fjo repo set-default forgejo/forgejo
+  fjo repo set-default --unset
 
 Usage: fjo repo set-default [OPTIONS] [REPOSITORY]
 

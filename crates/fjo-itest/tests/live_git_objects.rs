@@ -741,7 +741,11 @@ fn a_rule_is_not_made_where_it_would_weaken_another_or_never_apply() {
     let list =
         g(&["branch", "protection", "list", "--jq", ".[] | [.rule_name, .required_approvals]"]);
     assert_eq!(list.assert_ok("one rule").json(), serde_json::json!(["dev", 2]));
-    g(&["branch", "unprotect", "DEV", "--yes"]).assert_ok("found in any case");
+    g(&["branch", "unprotect", "DEV", "--yes"])
+        .assert_code(2, "a removal takes the exact name")
+        .assert_says("dev");
+    assert_eq!(applied("Dev"), "dev");
+    g(&["branch", "unprotect", "dev", "--yes"]).assert_ok("the exact name");
 
     // Forgejo renames a branch's rule with it, and then reads a glob in the new name.
     g(&["branch", "protect", "vb"]).assert_ok("its own rule");

@@ -117,6 +117,7 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
     // `fjo repo set-default` is the documented escape hatch, so it has to be able to move the
     // host as well as the repository.
     let configured = git.config_get_regexp(&format!(r"^remote\..*\.{RESOLVED_SUFFIX}$"))?;
+    let mut saved = None;
     for remote in &remotes {
         let key = resolved_key(&remote.name);
         let Some((_, value)) = configured.iter().find(|(k, _)| *k == key) else {
@@ -127,7 +128,7 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
             // would be re-asking the question they already answered.
             RESOLVED_NONE => return Ok(None),
             RESOLVED_BASE => {
-                if let Some(host) = host_of_remote(hosts, remote, &keys)? {
+                if let Some((host, _)) = place_of_remote(hosts, remote, &keys)? {
                     return Ok(Some(host));
                 }
             }
@@ -135,38 +136,57 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
             // repository, so it is no answer to *this* question and the walk continues — which
             // is also what keeps this function from recursing back into `host_from_pref`.
             other => {
-                if let Ok(r) = other.parse::<RepoRef>()
-                    && let Some(key) = match hosts.resolve_repo(&r) {
-                        // On an instance fjo does not know: it says nothing here.
-                        Err(e) if matches!(e.kind(), ErrorKind::UnknownHost { .. }) => None,
-                        on => on?,
+                let Ok(r) = other.parse::<RepoRef>() else { continue };
+                match hosts.resolve_repo(&r) {
+                    // On an instance fjo does not know: it says nothing here.
+                    Err(e) if matches!(e.kind(), ErrorKind::UnknownHost { .. }) => {}
+                    Err(e) => return Err(e),
+                    Ok(Some(key)) => return Ok(Some(key)),
+                    Ok(None) => {
+                        saved.get_or_insert(r.slug);
                     }
-                {
-                    return Ok(Some(key));
                 }
             }
         }
     }
 
+    // As many as rank the same: [`resolve_repo`] takes none of several, and the first by name would
+    // be a guess when they are on different instances.
+    let mut top: Vec<(HostKey, &Remote, RepoSlug)> = Vec::new();
     for remote in &remotes {
-        if let Some(host) = host_of_remote(hosts, remote, &keys)? {
-            return Ok(Some(host));
+        if top.first().is_some_and(|(_, r, _)| remote_score(&r.name) > remote_score(&remote.name)) {
+            break;
+        }
+        if let Some((host, slug)) = place_of_remote(hosts, remote, &keys)? {
+            top.push((host, remote, slug));
         }
     }
-    Ok(None)
+    if top.windows(2).any(|two| !hosts.same_instance(&two[0].0, &two[1].0)) {
+        let candidates = top.iter().map(|(host, remote, slug)| candidate(remote, host, slug));
+        return Err(Error::new(ErrorKind::AmbiguousRemote {
+            candidates: candidates.collect(),
+            saved: saved.map(|slug| slug.to_string()),
+        }));
+    }
+    Ok(top.into_iter().next().map(|(host, ..)| host))
 }
 
-/// The known instance the first of `remote`'s URLs that is on one is on. An error when its name
-/// is that of several: the next remote, or the active host, would be a guess.
-fn host_of_remote(
+fn candidate(remote: &Remote, host: &HostKey, slug: &RepoSlug) -> RemoteCandidate {
+    RemoteCandidate { remote: remote.name.clone(), host: host.to_string(), slug: slug.to_string() }
+}
+
+/// The known instance the first of `remote`'s URLs that is on one is on, and the repository there.
+/// An error when its name is that of several: the next remote, or the active host, would be a
+/// guess.
+fn place_of_remote(
     hosts: &Hosts,
     remote: &Remote,
     keys: &[RemoteTarget<'_>],
-) -> Result<Option<HostKey>> {
+) -> Result<Option<(HostKey, RepoSlug)>> {
     for url in remote.urls() {
         match remote_url::resolve(url, keys) {
-            Resolution::Matched { host, .. } => {
-                return hosts.lookup_seen(host.as_str()).map(Some);
+            Resolution::Matched { host, slug } => {
+                return hosts.lookup_seen(host.as_str()).map(|host| Some((host, slug)));
             }
             Resolution::Ambiguous { url, hosts: named } => {
                 return Err(remote_ambiguous(hosts, &remote.name, &url, &named));
@@ -520,12 +540,9 @@ fn find_repo(
         return Err(Error::new(ErrorKind::AmbiguousRemote {
             candidates: at_top
                 .iter()
-                .map(|(_, remote, host, slug)| RemoteCandidate {
-                    remote: remote.name.clone(),
-                    host: host.to_string(),
-                    slug: slug.to_string(),
-                })
+                .map(|(_, remote, host, slug)| candidate(remote, host, slug))
                 .collect(),
+            saved: None,
         }));
     }
 
@@ -786,6 +803,7 @@ fn finish(
 mod tests {
     use super::*;
     use crate::config::{InstanceKey, MapEnv};
+    use crate::error::Tie;
 
     fn hosts_with(inputs: &[&str]) -> Hosts {
         let mut h = Hosts::empty_at(std::path::Path::new("/nonexistent/hosts.toml"));
@@ -839,12 +857,35 @@ mod tests {
         let hosts = hosts_with(&["git.example.org"]);
         let err = resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap_err();
         match &*err.kind {
-            ErrorKind::AmbiguousRemote { candidates } => {
+            ErrorKind::AmbiguousRemote { candidates, .. } => {
                 assert_eq!(candidates.len(), 2);
                 assert_eq!(candidates[0].remote, "alpha");
                 assert_eq!(candidates[1].slug, "b/x");
             }
             other => panic!("wrong kind: {other:?}"),
+        }
+    }
+
+    /// Bug this prevents: a checkout with a default saved without its host, and remotes on two
+    /// instances, told to save one of the two remotes' repositories instead of the default.
+    #[test]
+    fn a_default_without_its_host_is_named_when_the_remotes_leave_the_host_open() {
+        let git = FakeGit::repo()
+            .with_remote("aa", "https://git.example.org/a/x.git")
+            .with_remote("bb", "https://codeberg.org/b/x.git");
+        let hosts = hosts_with(&["git.example.org", "codeberg.org"]);
+        for (value, want) in [(None, None), (Some("o/r"), Some("o/r"))] {
+            let git = match value {
+                Some(value) => git.clone().with_config(&resolved_key("bb"), value),
+                None => git.clone(),
+            };
+            let e = resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap_err();
+            let ErrorKind::AmbiguousRemote { candidates, saved } = e.kind() else {
+                panic!("wrong kind: {e:?}")
+            };
+            assert_eq!((candidates.len(), saved.as_deref()), (2, want));
+            let Some(Tie::Remotes { saved, .. }) = e.kind().tie() else { panic!("{e:?}") };
+            assert_eq!(saved.as_deref(), want, "a command that goes on keeps it");
         }
     }
 
@@ -1437,6 +1478,32 @@ mod tests {
             .with_remote("upstream", "https://third.example/x/y.git");
         assert_eq!(ask(&above, ResolveOptions::default()).unwrap(), "third.example");
         assert_eq!(host_from_remotes(&hosts, &above).unwrap().unwrap().as_str(), "third.example");
+    }
+
+    /// Bug this prevents: `-R them/other` in a checkout with two remotes of one rank, each on its
+    /// own instance, looked up on the instance of the one whose name comes first. Two on one
+    /// instance leave no doubt about it.
+    #[test]
+    fn remotes_of_one_rank_on_two_hosts_stop_a_repository_without_a_host() {
+        let hosts = hosts_with(&["code.example", "other.example"]);
+        let git = |second: &str, name: &str| {
+            FakeGit::repo()
+                .with_remote("aa", "https://other.example/me/proj.git")
+                .with_remote(name, &format!("https://{second}/them/proj.git"))
+        };
+        let ask = |git: &FakeGit, repo: &str| {
+            let repo: RepoRef = repo.parse().unwrap();
+            let opts = ResolveOptions { repo: Some(&repo), ..Default::default() };
+            resolve(git, &hosts, &MapEnv::new(), opts).map(|c| c.host.key().to_string())
+        };
+        let two = git("code.example", "bb");
+        let e = ask(&two, "them/other").unwrap_err();
+        let Some(Tie::Remotes { candidates: all, .. }) = e.kind().tie() else { panic!("{e:?}") };
+        let hosts_named: Vec<&str> = all.iter().map(|c| c.host.as_str()).collect();
+        assert_eq!(hosts_named, ["other.example", "code.example"]);
+        assert_eq!(ask(&two, "code.example/them/other").unwrap(), "code.example");
+        assert_eq!(ask(&git("code.example", "origin"), "them/other").unwrap(), "code.example");
+        assert_eq!(ask(&git("other.example", "bb"), "them/other").unwrap(), "other.example");
     }
 
     /// With one host configured, an SSH remote nobody named is most likely an alias for it, and

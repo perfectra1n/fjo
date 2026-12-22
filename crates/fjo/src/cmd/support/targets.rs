@@ -297,6 +297,7 @@ fn settle_or_fail(holding: held::Holding, withheld: bool) -> Result<()> {
 /// pipe) is said through `report` beside that error rather than in its place, so which targets
 /// failed is never hidden by it.
 fn settle(holding: held::Holding, withheld: bool, report: &mut dyn FnMut(&str)) {
+    crate::exit::outlive_closed_pipes();
     if let Err(e) = settle_or_fail(holding, withheld) {
         report(&format!("could not print what the other targets printed: {e}"));
     }

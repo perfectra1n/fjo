@@ -2,7 +2,16 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-List an owner's packages
+List packages belonging to a user or organization.
+
+The owner defaults to the current repository's owner, or your account outside a
+checkout. The selected owner is reported on stderr.
+
+  fjo package list
+  fjo package list acme
+  fjo package list --type container
+  fjo package list --name mycrate
+  fjo package list --linked
 
 Usage: fjo package list [OPTIONS] [OWNER]
 

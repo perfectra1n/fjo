@@ -41,8 +41,8 @@ use crate::runtime::Runtime;
 Change repository settings.
 
 Only specified settings are changed, and one that Forgejo passes over is an
-error. Use paired flags such as --enable-issues
-and --disable-issues to turn features on or off.
+error. Use paired flags such as --enable-issues and --disable-issues to turn
+features on or off.
 
   fjo repo edit --description 'A thing that does things'
   fjo repo edit --default-branch main --delete-branch-on-merge
@@ -260,10 +260,8 @@ pub async fn run(
     if head_moves {
         support::warn(&settings::how_to_restore_head(&slug, &repo.default_branch));
     }
-    if emit.machine() {
-        emit.json(&repo)?;
-    }
-    applied::check(&slug, body, before.as_ref(), &repo)?;
+    let ended = applied::check(&slug, body, before.as_ref(), &repo);
+    support::print_and_end(ended, || if emit.machine() { emit.json(&repo) } else { Ok(()) })?;
     if let Some(unseen) = applied::unconfirmed(body) {
         support::note(rt.term(), &format!("note: {unseen}"));
     }

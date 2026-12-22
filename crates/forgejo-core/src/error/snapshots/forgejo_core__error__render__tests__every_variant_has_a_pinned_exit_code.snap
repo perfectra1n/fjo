@@ -108,6 +108,7 @@ Forbidden                    1
 ServerError                  7
 UnexpectedStatus             1
 Decode                       1
+NotMade                      1
 Usage                        2
 UnknownJsonField             2
 JqCompile                    2
