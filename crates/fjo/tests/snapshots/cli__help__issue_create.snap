@@ -51,6 +51,9 @@ Options:
 
   -T <NAME>
           Start from a repository issue template, by name or file name
+          
+          The fields of a YAML form are asked one by one on a terminal. Elsewhere, write the form
+          out with `fjo issue template view`, fill it in and pass it with -F, or use -e.
 
       --recover <FILE>
           Restore a draft written by an earlier failed run

@@ -303,13 +303,27 @@ pub async fn label_ids(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<V
 /// [`label_ids`] for what a new issue or pull request is to carry: refuses two labels that
 /// exclude each other, of which Forgejo would keep the last and say nothing.
 pub async fn labels_to_set(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<Vec<LabelId>> {
+    Ok(labels_that_are_there(api, slug, names, &[]).await?.0)
+}
+
+/// [`labels_to_set`], where those of `names` that are in `offered` too may be missing: they were
+/// not typed, and come from a template. Returns the ids, and which of `offered` there are none of.
+pub async fn labels_that_are_there(
+    api: &Api,
+    slug: &RepoSlug,
+    names: &[String],
+    offered: &[String],
+) -> Result<(Vec<LabelId>, Vec<String>)> {
     if names.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let (repo, org, unread) = usable_labels(api, slug, names, Matching::IgnoreCase).await?;
-    let named = among(&repo, &org, slug, names).map_err(|e| or_unread(e, unread))?;
+    let there = |name: &String| repo.iter().chain(&org).any(|l| same_name_ci(&l.name, name));
+    let (missing, names): (Vec<String>, Vec<String>) =
+        names.iter().cloned().partition(|name| offered.contains(name) && !there(name));
+    let named = among(&repo, &org, slug, &names).map_err(|e| or_unread(e, unread))?;
     refuse_exclusive(&named)?;
-    Ok(named.into_iter().map(|l| l.id).collect())
+    Ok((named.into_iter().map(|l| l.id).collect(), missing))
 }
 
 /// Refuse `labels`, which one command adds, when two are of one exclusive scope: an issue carries

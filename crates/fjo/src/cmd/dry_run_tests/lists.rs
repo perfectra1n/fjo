@@ -50,6 +50,7 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("git-hook delete", "always fails"),
     ("git-hook view", "one hook"),
     ("help", "a page of text"),
+    ("issue template view", "one template"),
     ("issue view", "one issue"),
     ("label export", "a whole file; a cut one would import as all there is"),
     ("man", "a page of text"),
@@ -225,6 +226,13 @@ const LISTS: &[List] = &[
         .key(".number")
         .reads(&[("/api/v1/repos/o/r/issues/4/blocks", "[]")]),
     list(&["issue", "list"], "/api/v1/repos/o/r/issues", ISSUE),
+    list(&["issue", "template", "list"], "/api/v1/repos/o/r/issue_templates", r#"{"name":"t#"}"#)
+        .key(".name")
+        .serves(Serves::Whole)
+        .reads(&[
+            ("/api/v1/repos/o/r/issue_config", "{}"),
+            ("/api/v1/repos/o/r/issue_config/validate", "{}"),
+        ]),
     list(
         &["issue", "timeline", "4"],
         "/api/v1/repos/o/r/issues/4/timeline",

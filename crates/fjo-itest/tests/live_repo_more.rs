@@ -287,6 +287,174 @@ fn a_renamed_wiki_branch_and_the_way_back_for_the_head() {
     assert!(head().contains("refs/heads/main"), "{}", head());
 }
 
+/// A form with one of everything: fields shown on one side only, a hidden label, a fence, a list,
+/// a number and a pattern.
+const FORM: &str = r#"
+name: Crash
+about: It fell over
+title: "crash: "
+labels: [no-such-label]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for writing this.
+  - type: markdown
+    id: head
+    attributes:
+      value: Filed with the form.
+    visible: [content]
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: "Read this --> first"
+      placeholder: "error: no"
+      render: bash
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      hide_label: true
+    validations:
+      required: true
+      regex: "v[0-9.]+"
+  - type: dropdown
+    id: os
+    attributes:
+      label: Systems
+      multiple: true
+      options: [Linux, macOS, "a, b"]
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where
+      multiple: true
+      list: true
+      options: [Here, There]
+  - type: dropdown
+    id: size
+    attributes:
+      label: Size
+      default: 1
+      options: [Small, Large]
+  - type: checkboxes
+    id: agree
+    attributes:
+      label: Before you send it
+      options:
+        - label: I looked for it
+          required: true
+        - label: I will fix it
+        - label: Seen on the form only
+          visible: [form]
+        - label: Seen in the issue only
+          visible: [content]
+"#;
+
+/// The issue made of a form is the one the web page makes of the same answers, to the byte.
+#[test]
+fn a_form_filled_in_makes_the_issue_the_page_makes() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["issue template list", "issue template view", "issue create"],
+        hits: ["repoGetIssueTemplates", "repoGetIssueConfig", "repoValidateIssueConfig", "issueCreateIssue"]
+    );
+    let repo = TestRepo::create_initialized(inst, "forms");
+    let slug = repo.slug();
+    let scratch = Scratch::new("forms");
+    let dir = scratch.path().join("clone");
+    repo.clone_to(&dir);
+    let dot = dir.join(".forgejo/ISSUE_TEMPLATE");
+    std::fs::create_dir_all(&dot).expect("a directory");
+    let config = "blank_issues_enabled: false\ncontact_links:\n  - name: Chat\n    about: Ask here\n    \
+                  url: https://chat.example.org\n";
+    for (name, text) in [
+        ("config.yaml", config),
+        ("idea.md", "---\nname: Idea\nabout: One\n---\nWhat is it?\n"),
+        ("broken.yaml", "name: Broken\nbody: []\n"),
+        ("crash.yaml", FORM),
+    ] {
+        std::fs::write(dot.join(name), text).expect("write a template");
+    }
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x"]);
+    git(&dir, &["push", "-q", &repo.push_url(), "HEAD:main"]);
+
+    let fjo = |args: &[&str]| inst.fjo_in(scratch.path(), [args, &["-R", &slug]].concat());
+    let listed = fjo(&["issue", "template", "list", "--jq", ".[].name"]);
+    listed.assert_ok("issue template list").assert_says("Chat: Ask here");
+    listed.assert_says("no issue without a template");
+    assert_eq!(listed.stdout, "Crash\nIdea\n");
+    assert_eq!(fjo(&["issue", "template", "view", "idea"]).stdout, "What is it?\n");
+    let blank = fjo(&["issue", "template", "view", "crash.yaml"]);
+    blank.assert_ok("issue template view");
+
+    fjo(&["issue", "create", "--title", "x", "-T", "Crash"])
+        .assert_code(2, "a form with nobody to ask")
+        .assert_says("issue template view");
+    let file = scratch.path().join("form.md");
+    let create = |text: &str| {
+        std::fs::write(&file, text).expect("write the form");
+        fjo(&["issue", "create", "--title", "x", "-T", "Crash", "-F", "form.md", "--json", "body"])
+    };
+    create(&blank.stdout)
+        .assert_code(2, "an empty form")
+        .assert_says("\"Log\" has to be filled in");
+
+    let log = "$ run\n```\nit fell over\n```";
+    let mut filled = blank.stdout.clone();
+    for (from, to) in [
+        ("For example: error: no\n-->\n", format!("For example: error: no\n-->\n{log}\n")),
+        ("matching v[0-9.]+) -->\n", "matching v[0-9.]+) -->\nv1.2\n".to_owned()),
+        ("- [ ] Linux", "- [x] Linux".to_owned()),
+        ("- [ ] a, b", "- [x] a, b".to_owned()),
+        ("- [ ] There", "- [x] There".to_owned()),
+        ("- [ ] I looked", "- [x] I looked".to_owned()),
+        ("- [ ] Seen on", "- [x] Seen on".to_owned()),
+    ] {
+        assert!(filled.contains(from), "{from:?} is not in {filled}");
+        filled = filled.replacen(from, &to, 1);
+    }
+    let made = create(&filled);
+    made.assert_ok("issue create -T").assert_says("no-such-label");
+    let made = made.json()["body"].as_str().expect("a body").to_owned();
+
+    let config = Scratch::new("forms-config");
+    if !inst.sign_in_to_the_web(config.path()) {
+        return;
+    }
+    let mut page = vec!["web".to_owned(), "POST".to_owned(), format!("{slug}/issues/new")];
+    for (name, value) in [
+        ("title", "from the page"),
+        ("template-file", ".forgejo/ISSUE_TEMPLATE/crash.yaml"),
+        ("form-field-log", log),
+        ("form-field-more", ""),
+        ("form-field-version", "v1.2"),
+        ("form-field-os", "0,2"),
+        ("form-field-where", "1"),
+        ("form-field-size", "1"),
+        ("form-field-agree-0", "on"),
+        ("form-field-agree-2", "on"),
+    ] {
+        page.extend(["-f".to_owned(), format!("{name}={value}")]);
+    }
+    let at = config.path().to_string_lossy();
+    let env = [("FJO_CONFIG_DIR", &*at), ("FJO_CREDENTIAL_STORE", "file")];
+    let said = inst.fjo_env(scratch.path(), &env, &page).stdout;
+    let issues = read(inst, &slug, "/issues?state=all");
+    let by_page = issues
+        .as_array()
+        .and_then(|all| all.iter().find(|i| i["title"] == "from the page"))
+        .unwrap_or_else(|| panic!("the page made no issue: {said}"));
+    assert_eq!(by_page["body"], json!(made));
+}
+
 /// A pull mirror, deleted with the test that made it.
 struct Mirror<'a> {
     inst: &'a Instance,

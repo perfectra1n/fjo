@@ -29,6 +29,7 @@
 pub mod attachment;
 pub mod board;
 pub mod comment;
+mod form;
 pub mod label_edit;
 pub mod list;
 pub mod lock;
@@ -36,6 +37,7 @@ pub mod meta;
 pub mod ops;
 pub mod shared;
 pub mod state;
+pub mod template;
 pub mod timeline;
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -102,6 +104,20 @@ or is your last one. --attachment adds files to the comment that is written.
     Pin(PinArgs),
     /// Unpin an issue
     Unpin(TargetArgs),
+    /// The templates a repository has for new issues
+    #[command(
+        subcommand,
+        long_about = "\
+The templates a repository has for new issues, for `fjo issue create -T`.
+
+A YAML template is a form. `view` prints it as text to fill in, which
+`fjo issue create -F` takes.
+
+  fjo issue template list
+  fjo issue template view 'Bug report' > bug.md
+  fjo issue create --title 'It broke' -T 'Bug report' -F bug.md"
+    )]
+    Template(template::TemplateCmd),
     /// Show what happened on an issue, oldest first
     Timeline(TimelineArgs),
     /// Lock the conversation on one or more issues, so only collaborators can comment
@@ -200,6 +216,9 @@ pub struct CreateArgs {
     pub attach: attachment::AttachArg,
 
     /// Start from a repository issue template, by name or file name
+    ///
+    /// The fields of a YAML form are asked one by one on a terminal. Elsewhere, write the form out
+    /// with `fjo issue template view`, fill it in and pass it with -F, or use -e.
     #[arg(short = 'T', value_name = "NAME")]
     pub template: Option<String>,
 

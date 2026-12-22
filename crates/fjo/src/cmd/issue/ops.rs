@@ -30,6 +30,7 @@ use crate::runtime::Runtime;
 
 use super::attachment::{self, Files, Host};
 use super::comment::On;
+use super::form::Form;
 use super::label_edit::LabelEdit;
 use super::list::list;
 use super::meta::{
@@ -41,11 +42,11 @@ use super::{
     Args, Cmd, CommentArgs, CreateArgs, DependsArgs, DependsCmd, EditArgs, PinArgs, TargetArgs,
     ViewArgs,
 };
-use super::{board, state, timeline};
+use super::{board, state, template, timeline};
 use crate::cmd::support::editor::BodySource;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::interact::{Holds, Needed};
-use crate::cmd::support::resolve::{IdFallback, Matching, Miss, pick};
+use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::steps::Steps;
 use crate::cmd::support::{self, Compare, SetEdit};
 
@@ -56,6 +57,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let table = match &args.command {
         Cmd::Attachment(a) => a.fields(),
         Cmd::Comment(_) => FieldTable::Model(fields::FIELDS_COMMENT),
+        Cmd::Template(_) => FieldTable::Model(fields::FIELDS_ISSUE_TEMPLATE),
         Cmd::Timeline(_) => FieldTable::Model(fields::FIELDS_TIMELINE_COMMENT),
         Cmd::Create(_)
         | Cmd::List(_)
@@ -87,6 +89,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Delete(a) => state::delete(cx, a).await,
             Cmd::Pin(a) => pin(cx, a).await,
             Cmd::Unpin(a) => unpin(cx, a).await,
+            Cmd::Template(a) => template::run(cx, globals, a).await,
             Cmd::Timeline(a) => {
                 let slug = cx.repo()?.clone();
                 timeline::show(&cx.api, &slug, a.target.number, &a.opts, globals, &mut cx.emit)
@@ -138,18 +141,19 @@ struct Draft {
 }
 
 async fn create(cx: &mut Cx, rt: &mut Runtime, a: &CreateArgs) -> Result<()> {
-    let (mut draft, template) = compose(cx, a).await?;
+    let Composed { mut draft, template, offered } = compose(cx, a).await?;
     if a.web {
         if a.editor {
             edit_draft(cx, &mut draft)?;
         }
         return open_new_issue(cx, a, &draft, template.as_ref()).await;
     }
+    let form = to_fill_in(cx, a, &mut draft, template.as_ref())?;
     if !a.editor {
         ensure_title(&mut draft)?;
     }
     // Looked up before the editor opens: a label that is not there must not cost the text.
-    let option = create_option(cx, &mut draft).await?;
+    let option = create_option(cx, &mut draft, &offered).await?;
     let links = Links::find(&cx.api, cx.repo()?, None, draft.links.links()?).await?;
     let board = match &draft.project {
         Some(title) => Some(board::Move::onto(rt, cx.repo()?, title).await?),
@@ -167,6 +171,12 @@ async fn create(cx: &mut Cx, rt: &mut Runtime, a: &CreateArgs) -> Result<()> {
     };
     if a.editor {
         edit_draft(cx, &mut draft)?;
+    }
+    if let Some(form) = form {
+        draft.body = match a.editor {
+            true => form.read(&draft.body)?,
+            false => form.ask(&mut |field| template::prompt(&cx.interact, field))?,
+        };
     }
     let mut issue = match file_issue(cx, &mut draft, option).await {
         Ok(i) => i,
@@ -244,12 +254,50 @@ fn edit_draft(cx: &Cx, draft: &mut Draft) -> Result<()> {
     Ok(())
 }
 
+/// The form that `draft` still has to be filled in from, at a prompt or in the editor. A body that
+/// is one filled in is read here, before anything is asked of the server; another body is sent as
+/// it is, form or not.
+fn to_fill_in(
+    cx: &Cx,
+    a: &CreateArgs,
+    draft: &mut Draft,
+    template: Option<&forgejo_model::IssueTemplate>,
+) -> Result<Option<Form>> {
+    let filled_in = Form::is_filled_in(&draft.body);
+    let Some(form) = template.and_then(Form::of) else {
+        return match filled_in {
+            true => Err(support::usage(
+                "the body is an issue form filled in; name its template with -T, so that the issue \
+                 is made of the answers",
+            )),
+            false => Ok(None),
+        };
+    };
+    if filled_in && !a.editor {
+        draft.body = form.read(&draft.body)?;
+    }
+    if !draft.body.is_empty() {
+        return Ok(filled_in.then_some(form).filter(|_| a.editor));
+    }
+    if a.editor {
+        draft.body = form.blank();
+    } else if !support::may_prompt() {
+        return Err(template::not_filled_in(cx, a.template.as_deref().unwrap_or_default(), &form));
+    }
+    Ok(Some(form))
+}
+
+/// What [`compose`] makes of the flags.
+struct Composed {
+    draft: Draft,
+    template: Option<forgejo_model::IssueTemplate>,
+    /// The labels of the draft that only the template names.
+    offered: Vec<String>,
+}
+
 /// The draft the flags describe, layered in order: a recovered draft, then a template, then the
 /// body and title flags. The editor, and a prompt for a title still missing, come after it.
-async fn compose(
-    cx: &mut Cx,
-    a: &CreateArgs,
-) -> Result<(Draft, Option<forgejo_model::IssueTemplate>)> {
+async fn compose(cx: &mut Cx, a: &CreateArgs) -> Result<Composed> {
     // `--recover` first, so a template and explicit flags can still override the recovered
     // draft rather than being overridden by it.
     let mut draft = match &a.recover {
@@ -268,13 +316,14 @@ async fn compose(
     };
 
     let template = match &a.template {
-        Some(name) => Some(pick_template(cx, name).await?),
+        Some(name) => Some(template::named(cx, name).await?.map_err(support::usage)?),
         None => None,
     };
     // The page fills in a template by itself, its labels with it.
-    if let Some(chosen) = template.clone().filter(|_| !a.web) {
-        apply_template(&mut draft, chosen);
-    }
+    let offered = match template.clone().filter(|_| !a.web) {
+        Some(chosen) => apply_template(&mut draft, chosen),
+        None => Vec::new(),
+    };
 
     if let Some(body) = (BodySource {
         text: a.body.as_deref(),
@@ -289,7 +338,7 @@ async fn compose(
         draft.title = title.clone();
     }
 
-    Ok((draft, template))
+    Ok(Composed { draft, template, offered })
 }
 
 /// The draft saved at `path` by a failed create, with any flag given now taking precedence over
@@ -314,19 +363,23 @@ fn recovered(cx: &Cx, a: &CreateArgs, path: &std::path::Path) -> Result<Draft> {
     })
 }
 
-/// Fill what the draft lacks from `template`, and add its labels to the draft's.
-fn apply_template(draft: &mut Draft, template: forgejo_model::IssueTemplate) {
+/// Fill what the draft lacks from `template`, and add its labels to the draft's. Returns those
+/// that were not there yet.
+fn apply_template(draft: &mut Draft, template: forgejo_model::IssueTemplate) -> Vec<String> {
     if draft.title.is_empty() {
         draft.title = template.title;
     }
     if draft.body.is_empty() {
         draft.body = template.content;
     }
+    let mut offered = Vec::new();
     for label in template.labels {
         if !draft.labels.iter().any(|l| crate::cmd::support::resolve::same_name_ci(l, &label)) {
-            draft.labels.push(label);
+            draft.labels.push(label.clone());
+            offered.push(label);
         }
     }
+    offered
 }
 
 /// Refuse a draft with no title, asking for one first where a prompt is allowed.
@@ -350,15 +403,21 @@ fn ensure_title(draft: &mut Draft) -> Result<()> {
 /// The request body for `draft` but for its text, its names resolved to ids.
 ///
 /// Named labels and a named milestone are resolved before anything is written, so a typo is a
-/// validation error naming the labels that do exist rather than a half-created issue.
-async fn create_option(cx: &Cx, draft: &mut Draft) -> Result<forgejo_model::CreateIssueOption> {
+/// validation error naming the labels that do exist rather than a half-created issue. A label that
+/// only the template names (`offered`) is left out with a note when there is none, as the page does.
+async fn create_option(
+    cx: &Cx,
+    draft: &mut Draft,
+    offered: &[String],
+) -> Result<forgejo_model::CreateIssueOption> {
     // All three are read-only lookups that depend on nothing but the command line, so they run
     // at the same time. `join!` with a fixed unwrap order rather than `try_join!`, and that is a
     // correctness choice: today a bad label name always beats a bad milestone title because the
     // labels were looked up first, and `try_join!` returns the first error to *occur* — so
     // `-l nope -m nope` would report a different problem depending on which response the network
     // delivered first.
-    let resolve_labels = support::resolve::labels_to_set(&cx.api, cx.repo()?, &draft.labels);
+    let resolve_labels =
+        support::resolve::labels_that_are_there(&cx.api, cx.repo()?, &draft.labels, offered);
     let resolve_milestone = async {
         match &draft.milestone {
             Some(title) => {
@@ -371,9 +430,18 @@ async fn create_option(cx: &Cx, draft: &mut Draft) -> Result<forgejo_model::Crea
     };
     let resolve_assignees = resolve_users(&cx.api, &draft.assignees);
     let resolved = futures::join!(resolve_labels, resolve_milestone, resolve_assignees);
-    let label_ids = resolved.0?;
+    let (label_ids, missing) = resolved.0?;
     let milestone = resolved.1?;
     let assignees = resolved.2?;
+    if !missing.is_empty() {
+        support::warn(&format!(
+            "note: the template asks for labels that {} does not have, and the issue goes without: \
+             {}",
+            cx.repo()?,
+            missing.join(", ")
+        ));
+        draft.labels.retain(|label| !missing.contains(label));
+    }
     if let Some(due) = &mut draft.deadline {
         *due = due.on_server(meta::offset_of(&cx.api, cx.repo()?, None).await);
     }
@@ -405,8 +473,7 @@ async fn open_new_issue(
     template: Option<&forgejo_model::IssueTemplate>,
 ) -> Result<()> {
     // A YAML template is a form of its own fields, and the page has nowhere to put a body.
-    let form =
-        template.is_some_and(|t| t.file_name.ends_with(".yaml") || t.file_name.ends_with(".yml"));
+    let form = template.is_some_and(template::is_form);
     let lost = form && !draft.body.is_empty();
     let body_given = a.body.is_some() || a.body_file.is_some() || a.editor;
     support::left_behind(
@@ -443,36 +510,6 @@ async fn open_new_issue(
     .filter(|(_, value)| !value.is_empty())
     .collect();
     cx.interact.open(&cx.web.clone().repo(cx.repo()?)?.path("issues/new").query(&prefill))
-}
-
-async fn pick_template(cx: &Cx, name: &str) -> Result<forgejo_model::IssueTemplate> {
-    let templates = cx.api.repo().get_issue_templates(cx.owner()?, cx.name()?).await?;
-    // By the name the web UI shows, else by file name (`bug.md`).
-    let by = |key: fn(&forgejo_model::IssueTemplate) -> &str| {
-        pick(&templates, name, key, Matching::IgnoreCase)
-    };
-    let hit = by(|t| t.name.as_str()).or_else(|miss| match miss {
-        Miss::None { .. } => by(|t| t.file_name.as_str()),
-        ambiguous @ Miss::Ambiguous { .. } => Err(ambiguous),
-    });
-    match hit {
-        Ok(t) => Ok(t.clone()),
-        Err(Miss::None { .. }) => {
-            let mut names: Vec<&str> = templates.iter().map(|t| t.name.as_str()).collect();
-            names.sort_unstable();
-            Err(support::usage(format!(
-                "{} has no issue template called {name:?}; it has: {}",
-                cx.repo()?,
-                if names.is_empty() { "none".to_owned() } else { names.join(", ") }
-            )))
-        }
-        Err(Miss::Ambiguous { hits }) => Err(support::usage(format!(
-            "{} has {} issue templates called {name:?} ({}); pass the file name of one",
-            cx.repo()?,
-            hits.len(),
-            hits.iter().map(|t| t.file_name.as_str()).collect::<Vec<_>>().join(", ")
-        ))),
-    }
 }
 
 // ---------------------------------------------------------------------------------- view
@@ -2148,9 +2185,9 @@ mod tests {
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
         let cx = cx(fake, &buf, &globals, Term::piped());
-        assert_eq!(pick_template(&cx, "bug REPORT").await.unwrap().file_name, "bug.md");
-        assert_eq!(pick_template(&cx, "FEATURE.yaml").await.unwrap().name, "Feature");
-        let err = pick_template(&cx, "docs").await.unwrap_err();
+        assert_eq!(template::named(&cx, "bug REPORT").await.unwrap().unwrap().file_name, "bug.md");
+        assert_eq!(template::named(&cx, "FEATURE.yaml").await.unwrap().unwrap().name, "Feature");
+        let err = template::named(&cx, "docs").await.unwrap().unwrap_err();
         assert_eq!(
             err.to_string(),
             r#"perf3ct/fjo has no issue template called "docs"; it has: Bug report, Feature"#

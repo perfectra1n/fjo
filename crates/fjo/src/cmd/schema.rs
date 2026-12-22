@@ -110,6 +110,8 @@ pub const SCHEMA: &[(&str, FieldTable)] = &[
     ("issue lock", FieldTable::Model(f::FIELDS_ISSUE)),
     ("issue pin", FieldTable::Model(f::FIELDS_ISSUE)),
     ("issue reopen", FieldTable::Model(f::FIELDS_ISSUE)),
+    ("issue template list", FieldTable::Model(f::FIELDS_ISSUE_TEMPLATE)),
+    ("issue template view", FieldTable::Model(f::FIELDS_ISSUE_TEMPLATE)),
     ("issue timeline", FieldTable::Model(f::FIELDS_TIMELINE_COMMENT)),
     ("issue unlock", FieldTable::Model(f::FIELDS_ISSUE)),
     ("issue unpin", FieldTable::Model(f::FIELDS_ISSUE)),
