@@ -61,14 +61,18 @@ A limit of -1 means unlimited.
 
 Subjects:
   size:all                          all storage
-  size:repos:all / :public / :private   Git repositories
+  size:repos:all                    Git repositories
+  size:repos:public                 public ones
+  size:repos:private                private ones
   size:git:all                      repositories and LFS
   size:git:lfs                      LFS objects
   size:assets:all                   attachments, artifacts, and packages
+  size:assets:attachments:all       issue, comment, and release attachments
   size:assets:attachments:issues    issue and comment attachments
   size:assets:attachments:releases  release attachments
   size:assets:artifacts             Actions artifacts
   size:assets:packages:all          packages
+  size:assets:wiki                  wiki changes; every wiki counts as 0 bytes
 
 An account in a quota group may store only what a rule of its groups covers: a
 group without rules refuses its members every push and upload. So give each group

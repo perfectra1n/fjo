@@ -49,7 +49,7 @@ pub const KNOWN: &[(&str, &str)] = &[
     ("size:assets:attachments:releases", "release attachments"),
     ("size:assets:artifacts", "Actions artifacts"),
     ("size:assets:packages:all", "packages in the registry"),
-    ("size:wiki", "wiki storage (reserved; not measured)"),
+    ("size:assets:wiki", "wiki changes; Forgejo counts every wiki as 0 bytes"),
 ];
 
 /// The usage leaves, flattened out of [`QuotaUsed`]'s nest of optionals.
@@ -127,9 +127,8 @@ impl Used {
             "size:assets:attachments:releases" => Some(self.attachments_releases),
             "size:assets:artifacts" => Some(self.artifacts),
             "size:assets:packages:all" => Some(self.packages),
-            // Forgejo reserves the subject but reports no usage for it, so zero is the honest
-            // answer rather than "unknown".
-            "size:wiki" => Some(0),
+            // What Forgejo counts, whatever is in the wiki (`Used.CalculateFor`).
+            "size:assets:wiki" => Some(0),
             _ => None,
         }
     }
@@ -295,6 +294,39 @@ mod tests {
             refused(&["size:git:all", "size:assets:attachments:all"]).unwrap(),
             "Actions artifacts, packages, wiki changes"
         );
+    }
+
+    /// The names of `limitSubjectRepr` in Forgejo's `models/quota/limit_subject.go`.
+    ///
+    /// Bug this prevents: `size:wiki`, which Forgejo has never known, offered for the name it has.
+    #[test]
+    fn the_subjects_are_the_ones_forgejo_has() {
+        let names: Vec<&str> = KNOWN.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            names,
+            [
+                "none",
+                "size:all",
+                "size:repos:all",
+                "size:repos:public",
+                "size:repos:private",
+                "size:git:all",
+                "size:git:lfs",
+                "size:assets:all",
+                "size:assets:attachments:all",
+                "size:assets:attachments:issues",
+                "size:assets:attachments:releases",
+                "size:assets:artifacts",
+                "size:assets:packages:all",
+                "size:assets:wiki",
+            ]
+        );
+        for name in &names[1..] {
+            assert!(sample().for_subject(name).is_some(), "{name}");
+            assert!(super::super::LONG_ABOUT.contains(&format!("\n  {name} ")), "{name}");
+        }
+        assert_eq!(sample().for_subject("size:assets:wiki"), Some(0));
+        assert_eq!(sample().for_subject("size:wiki"), None);
     }
 
     /// Bug this prevents: an unknown subject silently reading as 0 bytes, so a rule from a newer
