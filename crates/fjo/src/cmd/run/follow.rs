@@ -1,0 +1,399 @@
+//! The one loop that prints job logs as they are written: `run logs --follow` and
+//! `workflow run --follow`.
+//!
+//! Forgejo has no route that streams a log, only `GET …/actions/jobs/{id}/logs`, which answers
+//! with the log so far. So each poll reads it again and prints what comes after the part already
+//! printed. Three rules keep that honest:
+//!
+//! * **Exact.** What was printed is kept, and a later answer must start with it. One that does not
+//!   is another log (the job was rerun): the follow stops and says so, rather than print the
+//!   middle of a second log as the end of the first.
+//! * **Whole lines.** An answer can end within a line, or within a character. That line is held
+//!   until the rest of it arrives, or the job ends.
+//! * **To the end.** A job's log is complete only when it is read after the job was seen to have
+//!   ended, so the follow of a job ends with the first log read after that.
+//!
+//! Jobs are followed one after another in the run's order. A later one that ran meanwhile has its
+//! log so far printed at once when its turn comes. With several jobs every line starts with
+//! `name\t`, so the output can be searched by job.
+
+use std::collections::BTreeSet;
+
+use forgejo_core::error::render::Command;
+use forgejo_core::error::{Error, Result};
+use forgejo_core::types::ids::{JobId, RunId};
+use forgejo_model::ActionRunJob;
+
+use super::log_shape::without_stamp;
+use super::logs::job_log;
+use super::wait::Wait;
+use crate::args::ActionsOutcome;
+use crate::cmd::support::{self, Emit, Tick};
+
+/// The `--interval` of a follow that was given none.
+pub(super) const INTERVAL: &str = "3s";
+
+/// How many polls in a row the log of a job that ran may read as missing: it moves from the
+/// database to the log storage as its job ends.
+const VANISHED_POLLS: u32 = 3;
+
+/// What to follow.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Follow {
+    pub(super) run: RunId,
+    /// Only this job.
+    pub(super) only: Option<JobId>,
+    pub(super) timestamps: bool,
+}
+
+/// How a follow ended.
+#[derive(Debug)]
+pub(super) enum Followed {
+    /// Every job ended and its whole log was printed.
+    Done,
+    /// The deadline came first, with the latest failure when it came inside an outage.
+    TimedOut(Option<Error>),
+}
+
+impl Follow {
+    /// `fjo run logs RUN --follow` as this one was given, for `job` or for every job.
+    fn again(self, wait: &Wait<'_>, job: Option<JobId>) -> Command {
+        let run = self.run.to_string();
+        let mut again = wait.here.command_with("run logs", &[&run]).flag("--follow");
+        if let Some(job) = job {
+            again = again.flag_value("--job", &job.to_string());
+        }
+        if self.timestamps {
+            again = again.flag("--timestamps");
+        }
+        wait.again(again, INTERVAL)
+    }
+
+    /// The error of a follow that reached its deadline.
+    pub(super) fn still_pending(self, wait: &Wait<'_>, failed: Option<Error>) -> Error {
+        wait.still_pending(format!("run {}", self.run), failed, self.again(wait, self.only))
+    }
+
+    /// Print the log of every job (or of the one asked for) as it is written, until each ends.
+    ///
+    /// `jobs` are the run's as they are now. They are listed again afterwards, since Forgejo adds
+    /// the jobs of a matrix that needs another job's output only once that job is done.
+    pub(super) async fn print(
+        self,
+        emit: &mut Emit,
+        wait: &mut Wait<'_>,
+        jobs: Vec<ActionRunJob>,
+    ) -> Result<Followed> {
+        let (api, slug) = (wait.api, &wait.here.slug);
+        let run = self.run.get();
+        let mut jobs = jobs;
+        let mut followed: BTreeSet<JobId> = BTreeSet::new();
+        let mut prefixed = false;
+        let mut announced = false;
+        let mut outage = wait.outage();
+        loop {
+            jobs.retain(|j| self.only.is_none_or(|only| only == j.id) && !followed.contains(&j.id));
+            prefixed |= jobs.len() + followed.len() > 1;
+            for job in &jobs {
+                let prefix = if prefixed { format!("{}\t", job.name) } else { String::new() };
+                let mut lines = Lines { prefix, timestamps: self.timestamps, printed: 0 };
+                if let Followed::TimedOut(failed) =
+                    self.print_job(emit, wait, job, &mut lines).await?
+                {
+                    return Ok(Followed::TimedOut(failed));
+                }
+                followed.insert(job.id);
+            }
+            if self.only.is_some_and(|only| followed.contains(&only)) {
+                return Ok(Followed::Done);
+            }
+            let listed = outage.record(api.run().jobs(&slug.owner, &slug.name, run).await)?;
+            let settled = listed.is_some_and(|now| {
+                jobs = now;
+                jobs.iter().all(|j| followed.contains(&j.id))
+            });
+            if settled && !followed.is_empty() {
+                return Ok(Followed::Done);
+            }
+            if settled {
+                // No job at all: Forgejo has not made them yet, or the run ended without any (its
+                // workflow could not be read).
+                let now = api.run().view(&slug.owner, &slug.name, run).await;
+                if outage.record(now)?.is_some_and(|r| r.run_status().is_finished()) {
+                    return Ok(Followed::Done);
+                }
+                if !announced {
+                    support::note(emit.term(), &format!("run {run} has no jobs yet…"));
+                    announced = true;
+                }
+            } else if !jobs.iter().all(|j| followed.contains(&j.id)) {
+                continue;
+            }
+            if wait.next(&[&outage]).await == Tick::TimedOut {
+                return Ok(Followed::TimedOut(outage.take_failure()));
+            }
+        }
+    }
+
+    /// One job, to its end or the deadline.
+    async fn print_job(
+        self,
+        emit: &mut Emit,
+        wait: &mut Wait<'_>,
+        job: &ActionRunJob,
+        lines: &mut Lines,
+    ) -> Result<Followed> {
+        let (api, slug) = (wait.api, &wait.here.slug);
+        let mut seen = String::new();
+        let mut announced = false;
+        let mut vanished = 0;
+        let (mut status_outage, mut log_outage) = (wait.outage(), wait.outage());
+        let mut ended: Option<ActionRunJob> = None;
+        loop {
+            if ended.is_none() {
+                let now = api.repo().get_action_job(&slug.owner, &slug.name, job.id.get()).await;
+                ended = status_outage.record(now)?.filter(|j| j.run_status().is_finished());
+            }
+            // A job no runner has taken has no log, which Forgejo answers with a 404.
+            let read = match job_log(api, slug, job.id, None).await {
+                Err(e) if e.answered_not_found() => Ok(None),
+                read => read.map(Some),
+            };
+            let read = log_outage.record(read)?;
+            let expected = !seen.is_empty() || ended.as_ref().is_some_and(ran);
+            let log = match read {
+                Some(None) if expected && vanished < VANISHED_POLLS => {
+                    vanished += 1;
+                    None
+                }
+                Some(log) => Some(log.unwrap_or_default()),
+                None => None,
+            };
+            if let Some(log) = log {
+                vanished = 0;
+                if !continues(&seen, &log) {
+                    let again = self.again(wait, Some(job.id));
+                    return Err(support::usage(format!(
+                        "the log of job {} is not the one that was followed (was the job rerun?); \
+                         `{again}` follows it from its start",
+                        job.id
+                    )));
+                }
+                let text = lines.next(&log, ended.is_some());
+                if !text.is_empty() {
+                    emit.text(&text)?;
+                }
+                if let Some(job) = ended {
+                    if log.is_empty() {
+                        support::note(emit.term(), &no_log(&job));
+                    }
+                    return Ok(Followed::Done);
+                }
+                seen = log;
+            }
+            if ended.is_none() && seen.is_empty() && !announced {
+                support::note(emit.term(), &format!("{}: waiting for it to start…", job.name));
+                announced = true;
+            }
+            if wait.next(&[&status_outage, &log_outage]).await == Tick::TimedOut {
+                let failed = status_outage.take_failure().or_else(|| log_outage.take_failure());
+                return Ok(Followed::TimedOut(failed));
+            }
+        }
+    }
+}
+
+/// Whether a runner took the job, which its log cannot tell: that of a job that ran can read as
+/// missing for a moment.
+fn ran(job: &ActionRunJob) -> bool {
+    job.task_id != 0 || job.steps.iter().any(|s| s.started.is_some())
+}
+
+fn no_log(job: &ActionRunJob) -> String {
+    let (name, status) = (&job.name, &job.status);
+    if ran(job) {
+        format!("{name}: ended ({status}), but has no log to read")
+    } else {
+        format!("{name}: never started ({status})")
+    }
+}
+
+/// Whether `now` is `before` and more. The last line of `before` counts only when it was whole: cut
+/// within a character, it does not read the same once the rest of it has come.
+fn continues(before: &str, now: &str) -> bool {
+    now.starts_with(before.rfind('\n').map_or("", |end| &before[..=end]))
+}
+
+/// Turns the log so far into the lines of it not given before.
+#[derive(Debug)]
+struct Lines {
+    /// What each line starts with.
+    prefix: String,
+    timestamps: bool,
+    /// How many bytes of the log have been given, always whole lines.
+    printed: usize,
+}
+
+impl Lines {
+    /// The whole lines of `log` that are new, or all the rest of it when the job has `ended`.
+    fn next(&mut self, log: &str, ended: bool) -> String {
+        let new = log.get(self.printed..).unwrap_or_default();
+        let whole = match new.rfind('\n') {
+            _ if ended => new,
+            Some(end) => &new[..=end],
+            None => "",
+        };
+        self.printed += whole.len();
+        let mut text = String::with_capacity(whole.len());
+        for line in whole.split_inclusive('\n') {
+            text.push_str(&self.prefix);
+            text.push_str(if self.timestamps { line } else { without_stamp(line) });
+        }
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use forgejo_core::http::FakeTransport;
+    use forgejo_core::http::transport::Canned;
+
+    use super::*;
+    use crate::cmd::support::testing::{self as t, method, on};
+
+    const RUN: &str = "/api/v1/repos/o/r/actions/runs/7";
+    const JOBS: &str = "/api/v1/repos/o/r/actions/jobs";
+
+    fn job(status: &str, task: i64) -> Canned {
+        Canned::json(200, format!(r#"{{"id":11,"status":"{status}","task_id":{task}}}"#))
+    }
+
+    fn missing() -> Canned {
+        Canned::json(404, r#"{"message":"job has not been executed yet"}"#)
+    }
+
+    /// `run logs 7 --follow` of a run whose one job reads as each of `jobs`, and its log as each of
+    /// `logs`, poll by poll.
+    fn follow(jobs: Vec<Canned>, logs: Vec<Canned>, more: &[&str]) -> (Result<()>, String) {
+        let listed = r#"[{"id":11,"run_id":7,"name":"build","status":"running"}]"#;
+        let fake = t::transport()
+            .on_sequence(method("GET"), &format!("{JOBS}/11"), jobs)
+            .on_sequence(method("GET"), &format!("{JOBS}/11/logs"), logs);
+        followed(on(fake, "GET", &format!("{RUN}/jobs"), Canned::json(200, listed)), more)
+    }
+
+    fn followed(fake: FakeTransport, more: &[&str]) -> (Result<()>, String) {
+        let fake = on(fake, "GET", RUN, Canned::json(200, r#"{"id":7,"status":"running"}"#));
+        let argv = [&["run", "logs", "7", "-f", "-i", "1"][..], more].concat();
+        t::run_captured(&argv, Arc::new(fake), t::checkout)
+    }
+
+    #[test]
+    fn each_poll_prints_what_is_new_and_the_last_line_when_the_job_ends() {
+        let log = |s: &str| Canned::text(200, s.to_owned());
+        let (result, out) = follow(
+            vec![job("running", 1), job("running", 1), job("success", 1)],
+            vec![log("a\n"), log("a\nb"), log("a\nb\nlast")],
+            &[],
+        );
+        result.unwrap();
+        assert_eq!(out, "a\nb\nlast\n");
+    }
+
+    /// Bug this prevents: the end of a log lost because the read after the job ended failed, or
+    /// answered 404 while the log moved to the log storage.
+    #[test]
+    fn the_end_of_the_log_is_read_until_it_is_there() {
+        for late in [Canned::json(502, r#"{"message":"bad gateway"}"#), missing()] {
+            let (result, out) = follow(
+                vec![job("running", 1), job("failure", 1)],
+                vec![Canned::text(200, "a\n"), late, Canned::text(200, "a\nlast\n")],
+                &[],
+            );
+            result.unwrap();
+            assert_eq!(out, "a\nlast\n");
+        }
+    }
+
+    /// Bug this prevents: a rerun's log printed from its middle as the end of the log before it.
+    #[test]
+    fn another_log_in_its_place_ends_the_follow() {
+        let (result, out) = follow(
+            vec![job("running", 1)],
+            vec![Canned::text(200, "first attempt\n"), Canned::text(200, "second\n")],
+            &["--timestamps", "--timeout", "10m"],
+        );
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        let again = "-R o/r --follow --job 11 --timestamps -i 1s --timeout 10m`";
+        assert!(e.to_string().contains(again), "{e}");
+        assert_eq!(out, "first attempt\n");
+    }
+
+    /// Bug this prevents: a follow that ran out of time ending as though the run had.
+    #[test]
+    fn the_deadline_is_still_pending() {
+        let (result, out) = follow(vec![job("waiting", 0)], vec![missing()], &["--timeout", "1"]);
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 8, "{e}");
+        assert_eq!(out, "");
+    }
+
+    /// A job cancelled before a runner took it has nothing to print, and does not hold up the
+    /// next. Each line names its job.
+    #[test]
+    fn several_jobs_are_followed_in_turn_under_their_names() {
+        let listed = r#"[{"id":10,"name":"plan","status":"cancelled"},
+            {"id":11,"name":"build","status":"success"},{"id":12,"name":"test","status":"failure"}]"#;
+        let mut fake = on(t::transport(), "GET", &format!("{RUN}/jobs"), Canned::json(200, listed));
+        for (id, status, log) in [
+            (10, r#""cancelled""#, missing()),
+            (11, r#""success","task_id":1"#, Canned::text(200, "one\n")),
+            (12, r#""failure","task_id":2"#, Canned::text(200, "two\nthree\n")),
+        ] {
+            let job = format!(r#"{{"id":{id},"status":{status}}}"#);
+            fake = on(fake, "GET", &format!("{JOBS}/{id}"), Canned::json(200, job));
+            fake = on(fake, "GET", &format!("{JOBS}/{id}/logs"), log);
+        }
+        let (result, out) = followed(fake, &[]);
+        result.unwrap();
+        assert_eq!(out, "build\tone\ntest\ttwo\ntest\tthree\n");
+    }
+
+    /// Bug this prevents: jobs Forgejo adds while the run goes on (a matrix over another job's
+    /// output) left out of a follow that ended before they existed.
+    #[test]
+    fn jobs_added_meanwhile_are_followed_too() {
+        let plan = r#"{"id":11,"name":"plan","status":"success","task_id":1}"#;
+        let shard = r#"{"id":12,"name":"shard","status":"success","task_id":2}"#;
+        let lists = vec![
+            Canned::json(200, format!("[{plan}]")),
+            Canned::json(200, format!("[{plan},{shard}]")),
+        ];
+        let mut fake = t::transport().on_sequence(method("GET"), &format!("{RUN}/jobs"), lists);
+        for (id, job) in [(11, plan), (12, shard)] {
+            fake = on(fake, "GET", &format!("{JOBS}/{id}"), Canned::json(200, job));
+            let log = Canned::text(200, format!("log of {id}\n"));
+            fake = on(fake, "GET", &format!("{JOBS}/{id}/logs"), log);
+        }
+        let (result, out) = followed(fake, &[]);
+        result.unwrap();
+        assert_eq!(out, "log of 11\nshard\tlog of 12\n");
+    }
+
+    #[test]
+    fn a_line_waits_for_its_end() {
+        let mut lines = Lines { prefix: "b\t".into(), timestamps: false, printed: 0 };
+        let at = "2026-09-10T12:00:00.0000000Z";
+        assert_eq!(lines.next(&format!("{at} one\n{at} tw"), false), "b\tone\n");
+        assert_eq!(lines.next(&format!("{at} one\n{at} two\n"), false), "b\ttwo\n");
+        assert_eq!(lines.next(&format!("{at} one\n{at} two\n{at} end"), true), "b\tend\n");
+        assert!(continues("a\nh\u{fffd}", "a\nhé\n"), "a line cut within a character");
+        assert!(!continues("a\n", "b\n"));
+    }
+}

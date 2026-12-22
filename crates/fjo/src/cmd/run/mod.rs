@@ -58,6 +58,7 @@ mod artifacts;
 mod cancel;
 mod commit;
 mod delete;
+mod follow;
 mod jobs;
 mod list;
 pub(crate) mod log_shape;
@@ -229,6 +230,16 @@ pub struct LogsArgs {
     pub failed: bool,
     #[command(flatten)]
     pub shape: LogShape,
+    /// Follow the logs: wait for each job to start, and print its lines as they are written
+    #[arg(short = 'f', long, conflicts_with_all = ["failed", "tail"])]
+    pub follow: bool,
+    /// How long to wait between polls while following (`5`, `5s`, `1m`)
+    #[arg(short = 'i', long, value_name = "SECONDS", default_value = follow::INTERVAL,
+          requires = "follow")]
+    pub interval: support::Interval,
+    /// Stop following after this long, exiting 8 (`10m`, `1h`; `0` waits for ever)
+    #[arg(long, value_name = "DURATION", requires = "follow")]
+    pub timeout: Option<support::Timeout>,
 }
 
 #[derive(Debug, ClapArgs)]

@@ -12,8 +12,8 @@ use forgejo_core::http::{Bounded, bound_requests};
 use crate::cmd::support::{Interval, Outage, Tick, Ticker, Timeout};
 
 /// The least time one request of a poll is given, however often it polls: a slow instance still
-/// answers a wait with a short interval.
-const MIN_REQUEST_TIME: Duration = Duration::from_secs(30);
+/// answers a wait with a short interval, and a long log arrives whole.
+const MIN_REQUEST_TIME: Duration = Duration::from_secs(60);
 
 /// How far past `--timeout` a poll that has started may run before its requests give up.
 const DEADLINE_GRACE: Duration = Duration::from_secs(10);

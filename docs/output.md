@@ -160,7 +160,7 @@ Two of those are subtle enough to be worth stating, because each was a real bug:
 | 5 | not found |
 | 6 | network or transport failure |
 | 7 | server error (5xx) |
-| 8 | rate limited, checks/CI still pending (`pr checks`, `ci`), a wait that reached its `--timeout` (`run watch`), or no CI run appeared in time (`ci watch`) — all mean "no result yet; wait and retry" |
+| 8 | rate limited, checks/CI still pending (`pr checks`, `ci`), a wait that reached its `--timeout` (`run watch`, `run logs --follow`), or no CI run appeared in time (`ci watch`) — all mean "no result yet; wait and retry" |
 | 130 | interrupted |
 
 A command given several targets ends with the code its failures share, or 1 when they differ; the failures that stop it before the rest are tried (see "Several targets, one document" above: credential, transport, a 502/503/504 gateway error, rate limit, a prompt left with Ctrl-C) end it with their own code instead. A 403 or another 5xx on one target does not stop the others.

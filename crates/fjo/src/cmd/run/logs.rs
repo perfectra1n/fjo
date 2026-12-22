@@ -8,9 +8,11 @@ use forgejo_core::types::ids::{JobId, RunId};
 use forgejo_model::ActionRunJob;
 use futures::{StreamExt, TryStreamExt};
 
+use super::follow::{Follow, Followed};
 use super::log_shape::{LogShape, shape};
 use super::pick::{Pickable, run_or_pick};
 use super::view::{chosen_job, fetch_view};
+use super::wait::Wait;
 use super::{LOG_CONCURRENCY, LogsArgs};
 use crate::args::{ActionsOutcome, RunStatus};
 use crate::cmd::support::{self, Emit};
@@ -27,6 +29,14 @@ pub(super) async fn logs(
     let (here, given) = &run_or_pick(rt, globals, api, args.run.as_ref(), Pickable::Any).await?;
     let (run, jobs) = fetch_view(api, here, given).await?;
     let only = chosen_job(here, &jobs, given, args.job.as_ref())?;
+    if args.follow {
+        let follow = Follow { run: run.id, only, timestamps: args.shape.timestamps };
+        let mut wait = Wait::start(api, here, args.interval, args.timeout)?;
+        return match follow.print(emit, &mut wait, jobs).await? {
+            Followed::Done => Ok(()),
+            Followed::TimedOut(failed) => Err(follow.still_pending(&wait, failed)),
+        };
+    }
     let pick = Pick { only, failed: args.failed, shape: args.shape };
     print_logs(emit, api, here, run.id, &jobs, pick).await
 }
