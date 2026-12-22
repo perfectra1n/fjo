@@ -57,13 +57,16 @@ fn by_url(text: &str, at: usize, len: usize, host: Option<&str>) -> Option<Strin
     if digits.is_empty() {
         return None;
     }
-    let start = text[..at].rfind(|c: char| c.is_whitespace() || "()[]<>\"'".contains(c));
+    let start = text[..at].rfind(|c: char| c.is_whitespace() || "()[]<>|\"'".contains(c));
     let start = start.map_or(0, |i| i + text[i..].chars().next().map_or(1, char::len_utf8));
     let url = &text[start..at];
-    let elsewhere = url.split_once("//").is_some_and(|(_, rest)| {
+    // Two addresses can be glued together by what is no space, so it is one of another instance only
+    // when no part of it names this one.
+    let theirs = |rest: &str| {
         let theirs = rest.split('/').next().unwrap_or_default();
         host.is_some_and(|ours| !theirs.contains('@') && !theirs.eq_ignore_ascii_case(ours))
-    });
+    };
+    let elsewhere = url.contains("//") && url.split("//").skip(1).all(theirs);
     (!elsewhere).then(|| text[start..at + len + digits.len()].to_owned())
 }
 
@@ -104,6 +107,16 @@ mod tests {
                 "<https://forge.test:3000/sub/o/r/issues/3>",
                 "https://forge.test:3000/sub/o/r/issues/3",
             ),
+            // In a table, and glued to the address before it.
+            (
+                "|https://github.com/x/y|http://forge.test:3000/a/b/issues/3|",
+                "http://forge.test:3000/a/b/issues/3",
+            ),
+            ("|https://github.com/x/y|/a/b/issues/3|", "/a/b/issues/3"),
+            (
+                "https://github.com/x/y,http://forge.test:3000/a//b/issues/3",
+                "https://github.com/x/y,http://forge.test:3000/a//b/issues/3",
+            ),
             // Not taken apart as Forgejo does, and so not trusted to be none.
             ("`#12`", "#12"),
             ("#42 and #12", "#12"),
@@ -127,6 +140,7 @@ mod tests {
             "as #42 says",
             "https://github.com/o/r/issues/3",
             "[x](https://codeberg.org/o/r/pulls/3)",
+            "|https://forge.test:3000/o/r|https://github.com/o//r/issues/3|",
             "o/r/issues/new",
         ] {
             assert_eq!(of(text), None, "{text:?}");
