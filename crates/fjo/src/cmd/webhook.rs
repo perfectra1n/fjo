@@ -279,8 +279,8 @@ pub struct EditArgs {
     #[arg(short = 'f', long = "field", value_name = "KEY=VALUE")]
     pub field: Vec<String>,
 
-    /// Edit a webhook that is set to all events. Any edit through the API ends that setting, and
-    /// with it the events the API cannot switch on again: package, workflow runs and jobs
+    /// Edit a webhook that reads back with every event. If it is set to all events, the edit ends
+    /// that, and with it the events the API cannot switch on again: package, workflow runs and jobs
     #[arg(long = "unset-all-events")]
     pub unset_all_events: bool,
 
@@ -536,8 +536,10 @@ async fn edit(
     if everything {
         let page = web_page(api, target, args.id)?;
         let ends = format!(
-            "webhook {} is sent all events, and any edit through Forgejo's API ends that: it stops \
-             being sent the events the API cannot switch on again ({ONLY_ON_THE_WEB})",
+            "webhook {} reads back with every event. If it is set to all events, any edit through \
+             Forgejo's API ends that, and with it the events the API cannot switch on again \
+             ({ONLY_ON_THE_WEB}); a webhook given every event by name reads the same, and keeps \
+             them",
             args.id
         );
         if crate::session::previews_writes() {
@@ -548,7 +550,7 @@ async fn edit(
         } else if !args.unset_all_events {
             return Err(support::usage(format!(
                 "{ends}. Change it on its page, {page}, which keeps the setting, or pass \
-                 --unset-all-events to edit it all the same"
+                 --unset-all-events to edit it here"
             )));
         }
     }
@@ -1685,6 +1687,7 @@ mod files_events_and_urls {
                 assert_eq!(e.exit_code(), 2, "{e}");
                 assert!(e.to_string().contains(page), "{e}");
                 assert!(e.to_string().contains("--unset-all-events"), "{e}");
+                assert!(e.to_string().contains("given every event by name reads the same"), "{e}");
             }
             assert!(sent(&fake, "PATCH").is_empty(), "an edit was sent: {scope:?}");
             assert!(forgejo_core::dry_run::withheld(&run(&["--dry-run"]).unwrap_err()));

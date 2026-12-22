@@ -37,8 +37,9 @@ Options:
           Set a configuration key; repeatable
 
       --unset-all-events
-          Edit a webhook that is set to all events. Any edit through the API ends that setting, and
-          with it the events the API cannot switch on again: package, workflow runs and jobs
+          Edit a webhook that reads back with every event. If it is set to all events, the edit ends
+          that, and with it the events the API cannot switch on again: package, workflow runs and
+          jobs
 
       --active
           Switch the hook on
