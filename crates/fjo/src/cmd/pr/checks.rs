@@ -113,19 +113,10 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     };
     let status = combined(&api, &found.slug, &sha).await?;
 
-    if emit.machine() {
-        emit.json(&status)?;
-    } else {
-        let (out, err) = report(&status, emit.term(), &found, Hint { host: rt.host() });
-        emit.text(&out)?;
-        if !err.is_empty() {
-            let mut stderr = crate::output::stderr();
-            stderr.write_all(err.as_bytes())?;
-            stderr.flush()?;
-        }
-        if status.statuses.is_empty() {
-            support::empty_note(rt.term(), "checks");
-        }
+    let hint = Hint { host: rt.host() };
+    print_checks(emit, &status, &found, hint, &mut crate::output::stderr())?;
+    if status.statuses.is_empty() && !emit.machine() {
+        support::empty_note(rt.term(), "checks");
     }
     let repo = RepoRef { host: Some(rt.host().key().into()), slug: found.slug.clone() };
     finish(verdict(&status), &repo, &found.pr.number.to_string(), &status)
@@ -172,6 +163,25 @@ pub async fn run_status(
     })
 }
 
+/// What `pr checks` prints: the selected document alone, or the table with its summary and hint,
+/// which go to `stderr` when stdout is not a terminal ([`report`]).
+fn print_checks(
+    emit: &mut Emit,
+    status: &CombinedStatus,
+    found: &common::Found,
+    hint: Hint<'_>,
+    stderr: &mut impl Write,
+) -> Result<()> {
+    if emit.machine() {
+        return emit.json(status);
+    }
+    let (out, err) = report(status, emit.term(), found, hint);
+    emit.text(&out)?;
+    stderr.write_all(err.as_bytes())?;
+    stderr.flush()?;
+    Ok(())
+}
+
 /// The combined status, but only when something is going to print it.
 ///
 /// Two rules, both load-bearing:
@@ -180,9 +190,9 @@ pub async fn run_status(
 ///   should still get the pull request's state and mergeability rather than an error — which is
 ///   why this answers `Option` and not `Result`.
 /// * Bug this prevents: `fjo pr status --json state` paying for a status request that only the
-///   human table reads. The machine path renders the pull request alone on the machine path, and
-///   `pr status --json` is precisely the shape a script polls in a loop, so that wasted call was
-///   being made once a second.
+///   human table reads. The machine path prints the pull request alone, and `pr status --json`
+///   is precisely the shape a script polls in a loop, so that wasted call was being made once a
+///   second.
 ///
 /// Takes a bare [`Api`] rather than the [`Runtime`] it comes from, so a `FakeTransport` test can
 /// assert the request this does *not* make without a network or a config file.
@@ -503,9 +513,9 @@ mod tests {
     }
 
     /// Bug this prevents — the reported one. `fjo pr status --json state` fetched the combined
-    /// commit status and then threw it away: the machine path prints the pull request alone on the
-    /// machine path, and the status only ever reaches the human table. `pr status --json` is
-    /// exactly the shape a script polls in a loop, so that was a wasted request once a second.
+    /// commit status and then threw it away: the machine path prints the pull request alone, and
+    /// the status only ever reaches the human table. `pr status --json` is exactly the shape a
+    /// script polls in a loop, so that was a wasted request once a second.
     #[tokio::test]
     async fn the_machine_path_does_not_fetch_checks_it_will_not_print() {
         let head = forgejo_model::PrBranchInfo {
@@ -836,15 +846,21 @@ mod tests {
     }
 
     /// `--json` is a contract with scripts: the summary line and the hint are human output, and
-    /// the machine bytes are exactly the selected document.
+    /// the machine output is the selected document and nothing else, on either stream.
     #[test]
     fn json_output_carries_no_summary_and_no_hint() {
         let s = status(vec![actions("ci / test", "failure", 6442), check("lint", "pending")]);
         let table = support::FieldTable::Model(forgejo_client::fields::FIELDS_COMBINED_STATUS);
-        let text = support::testing::as_json(table, "state,statuses", &s);
-        let document: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(document["state"], serde_json::json!(s.state));
-        assert!(!text.contains("passed,") && !text.contains("next:"), "{text}");
+        let globals = support::testing::json_globals("state,statuses");
+        for term in [Term::piped(), Term::tty(120)] {
+            let mut stderr = Vec::new();
+            let text = support::testing::emitted(&globals, table, &term, |emit| {
+                print_checks(emit, &s, &found(), Hint { host: &host() }, &mut stderr)
+            });
+            assert!(stderr.is_empty(), "--json writes no summary or hint to stderr either");
+            let document: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(document, serde_json::json!({"state": s.state, "statuses": s.statuses}));
+        }
     }
 
     /// No checks keeps printing nothing on stdout: the "no checks" note is stderr's job.
