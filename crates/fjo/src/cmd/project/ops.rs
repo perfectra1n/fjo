@@ -320,16 +320,30 @@ pub async fn edit(
     if !board.closed || matches!(scope.whose, Whose::Repo(_)) {
         return sent;
     }
+    let id = board.id.to_string();
+    let close = |title: &str| scope.command("project close", title).flag_value("--id", &id);
     let preview: Option<Error> = match sent {
         Err(e) if withheld(&e) => Some(e),
+        // No answer. Opening it is the last thing the edit does (`UpdateProject` in
+        // `services/project/project.go`), so an open board is an edited one.
+        Err(e) if e.may_have_arrived() => match list(rt, scope, StateFilter::Open).await {
+            Ok(open) if open.iter().any(|b| b.id == board.id) => None,
+            Ok(_) => return Err(e),
+            // By its new title: with the old one it was not edited, and is closed.
+            Err(_) => {
+                return Err(e.with_hint(format!(
+                    "the board was closed, and the edit opens it if it did arrive; `{}` closes it \
+                     again",
+                    close(&title)
+                )));
+            }
+        },
         other => other.map(|()| None)?,
     };
     let closed = set_state(rt, scope, board.id, "close").await.map_err(|e| {
         let mut steps = Steps::default();
         steps.done(format!("board {title:?} was updated, which opened it"));
-        let retry = scope.command("project close", &title);
-        let retry = retry.flag_value("--id", &board.id.to_string());
-        steps.failed(format!("close board {title:?} again"), e, [retry.into()])
+        steps.failed(format!("close board {title:?} again"), e, [close(&title).into()])
     });
     preview.map_or(closed, Err)
 }

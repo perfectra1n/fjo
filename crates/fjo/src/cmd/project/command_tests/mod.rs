@@ -174,6 +174,52 @@ fn an_owners_closed_board_is_closed_again_after_an_edit() {
     assert_eq!(printed, "");
 }
 
+/// Bug this prevents: an owner's closed board left open by an edit whose answer was lost, with
+/// nothing to say so.
+#[test]
+fn an_edit_with_no_answer_does_not_leave_the_board_open() {
+    let edit = ["edit", "Q1", "--title", "Q9", "--owner", "o"];
+    // How the board is once the edit has been sent: open, closed, or not to be found out.
+    let after = |now: Option<bool>| {
+        let edited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = std::sync::Arc::clone(&edited);
+        let fake = t::on_fn(t::transport(), "POST", "/o/-/projects/3/edit", move |_| {
+            sent.store(true, std::sync::atomic::Ordering::Relaxed);
+            Canned::new(502)
+        });
+        let fake = t::on_fn(fake, "GET", "/o/-/projects", move |call| {
+            let first = call.query_param("page") == Some("1");
+            let asked = call.query_param("state") == Some("closed");
+            let closed = match edited.load(std::sync::atomic::Ordering::Relaxed) {
+                false => true,
+                true => match now {
+                    Some(closed) => closed,
+                    None => return Canned::new(502),
+                },
+            };
+            let shown: &[(i64, &str, bool)] = if first { &[(3, "Q1", closed)] } else { &[] };
+            Canned::html(200, index("o/-", shown, asked))
+        });
+        run(&edit, forge_on(fake, "o/-", &[(3, "Q1", true)]))
+    };
+
+    let (result, printed, writes, _) = after(Some(false));
+    result.expect("it was edited, and is closed again");
+    assert_eq!(printed, "✓ updated board \"Q9\"\n");
+    assert_eq!(writes[1..], ["POST /o/-/projects/3/close "]);
+
+    let (result, _, writes, _) = after(Some(true));
+    let e = result.expect_err("it was not edited");
+    assert_eq!((e.ctx.status, writes.len()), (Some(502), 1), "{e}");
+
+    let (result, _, writes, _) = after(None);
+    let e = result.expect_err("nobody knows");
+    let hint = e.ctx.hint.as_deref().unwrap_or_default();
+    let close = "`fjo project close Q9 --host forge.test --owner o --id 3`";
+    assert!(hint.contains(close), "{hint}");
+    assert_eq!(writes.len(), 1);
+}
+
 /// Bug this prevents: a second board of a title, which leaves neither reachable by it.
 #[test]
 fn create_makes_no_second_board_of_a_title() {
