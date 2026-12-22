@@ -96,7 +96,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let mut emit = emit.bind(&term);
         match args.command {
             Some(Cmd::Limits) => limits(&api, &mut emit).await,
-            None => overview(&api, &mut emit, &host).await,
+            None => match overview(&api, &mut emit, &host).await {
+                Err(e) if e.is_not_found() => Err(no_nodeinfo(&api, e, &host).await),
+                done => done,
+            },
         }
     })
 }
@@ -300,7 +303,10 @@ pub(crate) fn render_overview(
 // ------------------------------------------------------------------------------------ limits
 
 async fn limits(api: &Api, emit: &mut Emit) -> Result<()> {
-    let settings = api.settings().get_general_api_settings().await.map_err(explain)?;
+    let settings = api.settings().get_general_api_settings().await;
+    let settings = settings.map_err(|e| {
+        if e.is_not_found() { not_an_instance(e, "no /api/v1/settings/api") } else { explain(e) }
+    })?;
     emit.one(&settings, |t| fill_limits(t, &settings))
 }
 
@@ -370,22 +376,73 @@ fn headline(e: &Error) -> String {
     forgejo_core::error::render::error_headline(e)
 }
 
-/// `/nodeinfo` missing means this is almost certainly not a Forgejo or Gitea instance.
-///
-/// The default 404 message talks about resources and tokens, neither of which is the issue when
-/// the whole discovery document is absent. Naming the likely cause — wrong URL, or a plain web
-/// server — is the difference between one more command and half an hour.
-///
-/// Each explanation is a hint: the error keeps its kind, so a missing route still exits 5 and a
-/// refused credential 4.
-fn explain(e: Error) -> Error {
-    if e.is_not_found() {
-        return e.with_hint(
-            "/api/v1/nodeinfo was not found. This may not be a Forgejo or Gitea server, or \
-             the URL may be wrong. Check the browser address, including any subpath such as \
-             https://example.org/forgejo.",
-        );
+/// What a server's version string says it is. Forgejo's names the Gitea API it is compatible with
+/// after its own version (`17.0.3+gitea-1.22.0`), which nothing else does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Software<'a> {
+    Forgejo { version: &'a str },
+    Other { version: &'a str },
+}
+
+impl<'a> Software<'a> {
+    pub(crate) fn of(version: &'a str) -> Self {
+        match version.trim().split_once("+gitea-") {
+            Some((version, _)) => Self::Forgejo { version },
+            None => Self::Other { version: version.trim() },
+        }
     }
+}
+
+impl std::fmt::Display for Software<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (name, version) = match self {
+            Self::Forgejo { version } => ("Forgejo", version),
+            Self::Other { version } => ("version", version),
+        };
+        let version = version.lines().next().unwrap_or_default();
+        write!(f, "{name} {}", crate::output::escape::visible(version))
+    }
+}
+
+/// `e`, from a server that has no `/nodeinfo`, with what `/version` says of it: Forgejo has the
+/// one only with federation on, which it is not by default, and the other always. The error stays
+/// what it was, since the document that was asked for is not there.
+async fn no_nodeinfo(api: &Api, e: Error, host: &str) -> Error {
+    let e = match api.misc().get_version().await {
+        Ok(found) => {
+            let limits = crate::cmd::support::command("nodeinfo limits").with_host(host);
+            return e.with_hint(format!(
+                "{host} answers as {}, but has no nodeinfo document: Forgejo offers one only with \
+                 federation turned on, and it is off by default. `{limits}` shows its API limits",
+                Software::of(&found.version)
+            ));
+        }
+        Err(refused) if refused.is_not_found() => e,
+        // Something is there, and does not say what.
+        Err(refused) => {
+            return e.with_hint(format!(
+                "Forgejo offers this document only with federation turned on, and {host} does not \
+                 say what it is: {}",
+                headline(&refused)
+            ));
+        }
+    };
+    not_an_instance(e, "neither /api/v1/nodeinfo nor /api/v1/version")
+}
+
+/// The default 404 message talks about resources and tokens, neither of which is the issue when
+/// a route every instance has is absent. Naming the likely cause — wrong URL, or a plain web
+/// server — is the difference between one more command and half an hour.
+fn not_an_instance(e: Error, missing: &str) -> Error {
+    e.with_hint(format!(
+        "there is {missing} here: this may not be a Forgejo server, or the URL may be \
+         wrong. Check the browser address, including any subpath such as \
+         https://example.org/forgejo"
+    ))
+}
+
+/// A refused credential, explained as a hint: the error keeps its kind, and its exit code.
+fn explain(e: Error) -> Error {
     match &*e.kind {
         ErrorKind::NotAuthenticated { .. } | ErrorKind::TokenRejected { .. } => {
             e.with_hint(format!(
@@ -633,21 +690,52 @@ mod tests {
         assert!(flavour_note("").is_some(), "a document with no software name is worth noting");
     }
 
-    /// Bug this prevents: a 404 on `/nodeinfo` being reported as "resource not found", which
-    /// sends the user looking for a missing repository rather than at the URL they typed.
+    /// What `fjo nodeinfo` says of a server with no `/nodeinfo` whose `/version` is `version`.
+    fn without_nodeinfo(version: Canned) -> Error {
+        let fake = FakeTransport::new()
+            .fallback(Canned::json(404, r#"{"message":"Not Found"}"#))
+            .on(forgejo_core::http::Method::GET, "/api/v1/version", version);
+        let api = crate::cmd::support::testing::api(Arc::new(fake));
+        crate::runtime::block_on_value(async {
+            let e = api.misc().get_node_info().await.expect_err("no document");
+            no_nodeinfo(&api, e, "git.example.org").await
+        })
+    }
+
+    /// Bug this prevents: an ordinary Forgejo, whose federation is off, said not to be one.
     #[test]
-    fn a_missing_nodeinfo_document_blames_the_url_not_the_token() {
-        let e = explain(Error::new(ErrorKind::RouteNotFound {
-            method: "GET".to_owned(),
-            path: "/nodeinfo".to_owned(),
-            instance: None,
-        }));
+    fn a_forgejo_without_federation_is_not_called_something_else() {
+        let e = without_nodeinfo(Canned::json(200, r#"{"version":"17.0.3+gitea-1.22.0"}"#));
         // Still a not-found, exit 5: the explanation is a note, not a different error.
         assert_eq!(e.exit_code(), 5);
         let msg =
             forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
-        assert!(msg.contains("not be a Forgejo or Gitea"), "{msg}");
+        assert!(msg.contains("answers as Forgejo 17.0.3"), "{msg}");
+        assert!(msg.contains("federation"), "{msg}");
+        assert!(msg.contains("fjo nodeinfo limits --host git.example.org"), "{msg}");
+        assert!(!msg.contains("may not be a Forgejo"), "{msg}");
+    }
+
+    /// Bug this prevents: a 404 on `/nodeinfo` being reported as "resource not found", which
+    /// sends the user looking for a missing repository rather than at the URL they typed.
+    #[test]
+    fn a_server_with_neither_route_blames_the_url_not_the_token() {
+        let e = without_nodeinfo(Canned::json(404, r#"{"message":"Not Found"}"#));
+        assert_eq!(e.exit_code(), 5);
+        let msg =
+            forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
+        assert!(msg.contains("may not be a Forgejo server"), "{msg}");
         assert!(msg.contains("subpath"), "{msg}");
+    }
+
+    #[test]
+    fn a_version_says_which_software_it_is() {
+        assert_eq!(Software::of("17.0.3+gitea-1.22.0"), Software::Forgejo { version: "17.0.3" });
+        assert_eq!(
+            Software::of("18.0.0-dev-12-abc+gitea-1.22.0"),
+            Software::Forgejo { version: "18.0.0-dev-12-abc" }
+        );
+        assert_eq!(Software::of("1.24.2"), Software::Other { version: "1.24.2" });
     }
 
     /// A 401 here means `REQUIRE_SIGNIN_VIEW`, which is a specific setting with a specific
