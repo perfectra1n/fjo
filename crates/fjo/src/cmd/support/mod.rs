@@ -534,6 +534,8 @@ mod tests {
         ("error/render.rs", "auth setup-git"),
         // An example host, when none is known.
         ("error/render.rs", "auth login --host git.example.org"),
+        // What printed the session, not something to run here.
+        ("runtime.rs", "auth export --web"),
         // The subject of a sentence, not something to run.
         ("raw.rs", "raw {} {}"),
         ("web.rs", "web takes"),

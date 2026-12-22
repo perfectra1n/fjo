@@ -442,20 +442,6 @@ pub fn arrival(err: &Error, instance: Option<&str>) -> Option<String> {
     Some(format!("may have arrived: {check} before sending it again"))
 }
 
-/// The first runnable command in the "what to do" section [`render`] gives `err`, as text, or
-/// `None` when no step of it is a command (or the error has no such section).
-///
-/// What a report that lists several problems at once (`fjo doctor`) offers as each one's fix, so
-/// that it and the failing command it stands in for always say the same thing.
-pub fn first_remedy(err: &Error) -> Option<String> {
-    advised(err).lines().find_map(|line| {
-        line.frags.iter().find_map(|f| match f {
-            Frag::Cmd(c) => Some(c.clone()),
-            Frag::Plain(_) | Frag::WholeCommand(_) | Frag::Url(_) | Frag::Literal(_) => None,
-        })
-    })
-}
-
 /// [`headline`] for `err`, which knows what its kind alone does not: whether a server answered.
 /// A resource `fjo` found missing itself, in a list it read, says no HTTP status, and a route
 /// that refused the method is a 405.
@@ -548,7 +534,10 @@ pub fn headline(kind: &ErrorKind) -> String {
         JobTokenElsewhere { host, .. } => {
             format!("the token of this Forgejo Actions job is not for {host}")
         }
-        UnknownLogin { host, login, .. } => format!("{host} has no login {login}"),
+        UnknownLogin { host, login, var: None, .. } => format!("{host} has no login {login}"),
+        UnknownLogin { host, login, var: Some(var), .. } => {
+            format!("{host} has no login {login}, which ${var} names")
+        }
         WebSessionMissing { host } => format!("no web session for {host}"),
         WebSessionExpired { host } => format!("your web session for {host} has expired"),
         WebRefused { path, status, answer } => match answer {
@@ -2055,9 +2044,13 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                  -R or a pasted URL is never sent the token in the environment.",
             )),
 
-        UnknownLogin { host, login, known } => a
+        UnknownLogin { host, login, var, known } => a
             .fact("logins", if known.is_empty() { "none".to_owned() } else { known.join(", ") })
-            .todo(Line::text(format!("log in as {login}:")))
+            .todos(var.map(|var| {
+                Line::text("use another login with --login, or the active one: ")
+                    .and_cmd(format!("unset {var}"))
+            }))
+            .todo(Line::text(format!("{} as {login}:", if var.is_some() { "or log in" } else { "log in" })))
             .todo(Line::step(1, sign_in(ctx, host).with_login(login)))
             .todo(Line::note("or pick one of the logins above with --login.")),
 
@@ -4404,6 +4397,13 @@ mod tests {
             UnknownLogin {
                 host: "git.example.org".into(),
                 login: "bob".into(),
+                var: None,
+                known: vec!["perf3ct".into()],
+            },
+            UnknownLogin {
+                host: "git.example.org".into(),
+                login: "bob".into(),
+                var: Some("FJO_USER"),
                 known: vec!["perf3ct".into()],
             },
             WebSessionMissing { host: "git.example.org".into() },
@@ -5025,6 +5025,27 @@ mod tests {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
         assert_eq!(named.len(), 16, "a fix has no fixture in all_warning_fixes: {named:?}");
+    }
+
+    /// Every command a report gives as a failure's `fix`, by kind; a kind that is not here has
+    /// none. `fjo`'s own tests parse each one from this snapshot, so it has to run as it stands.
+    #[test]
+    fn every_remedy_is_a_complete_command() {
+        let warnings = all_warning_fixes()
+            .into_iter()
+            .map(|fix| (fix_name(&fix), ErrorKind::Warning { problem: "p".into(), fix }));
+        let kinds = all_variants().into_iter().map(|kind| (variant_name(&kind), kind));
+        let mut said = Vec::new();
+        for (name, kind) in kinds.filter(|(name, _)| *name != "Warning").chain(warnings) {
+            let fix = crate::error::remedy::remedy(&Error::new(kind));
+            said.extend(fix.map(|fix| format!("{name}: {fix}")));
+        }
+        insta::assert_snapshot!(said.join("\n"));
+        let of = |kind| crate::error::remedy::remedy(&Error::new(kind));
+        let hostile = of(ErrorKind::NotAuthenticated { host: "$(id)".into() });
+        assert_eq!(hostile.unwrap(), "fjo auth login --host '$(id)'");
+        let no_host = ErrorKind::UnknownHost { given: "a b; $(id)".into(), known: vec![] };
+        assert_eq!(of(no_host), None);
     }
 
     /// Bug this prevents: a problem whose remedy is the generic `fjo --help`, which names no fix.

@@ -997,7 +997,7 @@ fn on_disk(path: &Path) -> Result<(String, bool)> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok((text, true)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((String::new(), false)),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(crate::error::local_failure(&format!("cannot read {}", path.display()), e)),
     }
 }
 
@@ -1735,8 +1735,40 @@ impl Hosts {
         Ok(())
     }
 
-    /// Which login to use: `--login`/`FORGEJO_USER` → the host's `active_login` → the only
-    /// login if there is exactly one → [`ErrorKind::NotAuthenticated`].
+    /// The login a command acts as on `key`, `None` when there is none to act as: `--login`
+    /// (`flag`), else the one `$FJO_USER` or `$FORGEJO_USER` names, else [`Hosts::resolve_login`]'s.
+    ///
+    /// The one decision for the credential and for the repository. A name that is none of the
+    /// host's logins is an error, never the active login instead. On a host with no saved login
+    /// the variable selects nothing: a job has only a token, which says itself whose it is.
+    pub fn login_for(
+        &self,
+        key: &HostKey,
+        flag: Option<&str>,
+        env: &dyn Env,
+    ) -> Result<Option<String>> {
+        if flag.is_some() {
+            return self.resolve_login(key, flag).map(Some);
+        }
+        let Some((var, name)) = self.login_variable(key, env) else {
+            return Ok(self.resolve_login(key, None).ok());
+        };
+        self.resolve_login(key, Some(&name)).map(Some).map_err(|mut e| {
+            if let ErrorKind::UnknownLogin { var: from, .. } = &mut *e.kind {
+                *from = Some(var);
+            }
+            e
+        })
+    }
+
+    /// The variable that names the login on `key` where `--login` does not, and what it says.
+    pub fn login_variable(&self, key: &HostKey, env: &dyn Env) -> Option<(&'static str, String)> {
+        let _saved = self.get(key).filter(|h| !h.logins.is_empty())?;
+        ["FJO_USER", "FORGEJO_USER"].into_iter().find_map(|var| Some((var, env.get(var)?)))
+    }
+
+    /// The login `requested`, or the host's `active_login`, or the only login if there is exactly
+    /// one, or [`ErrorKind::NotAuthenticated`].
     pub fn resolve_login(&self, key: &HostKey, requested: Option<&str>) -> Result<String> {
         let host = self.get(key).ok_or_else(|| self.unknown_host(key.as_str()))?;
         if let Some(u) = requested {
@@ -1745,6 +1777,7 @@ impl Hosts {
                 None => Err(Error::new(ErrorKind::UnknownLogin {
                     host: key.to_string(),
                     login: u.to_owned(),
+                    var: None,
                     known: host.logins.iter().map(|l| l.user.clone()).collect(),
                 })),
             };

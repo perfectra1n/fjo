@@ -275,7 +275,7 @@ fn may_ask(staged: &Staged, globals: &GlobalOpts) -> bool {
 /// PIN or a click.
 fn may_send(credential: &CredentialState) -> bool {
     match credential {
-        CredentialState::None => false,
+        CredentialState::None | CredentialState::Locked => false,
         CredentialState::Signed { signer, .. } => !matches!(signer.key, SignerKey::Agent),
         CredentialState::Token { .. } | CredentialState::Oauth { .. } => true,
     }

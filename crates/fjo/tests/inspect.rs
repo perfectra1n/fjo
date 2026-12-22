@@ -48,11 +48,16 @@ fn cmd(dir: &Path) -> Command {
     c
 }
 
+/// One line for each request a [`Stub`] was sent.
+type Log = Arc<Mutex<Vec<String>>>;
+
 /// A loopback instance answering `routes` by path (404 otherwise), and the requests it was
 /// sent, as `METHOD /path`.
 struct Stub {
     base: String,
-    seen: Arc<Mutex<Vec<String>>>,
+    seen: Log,
+    /// The token each request came with, empty for none.
+    tokens: Log,
 }
 
 impl Stub {
@@ -68,16 +73,17 @@ impl Stub {
         let routes: BTreeMap<String, (u16, String)> =
             routes.iter().map(|(p, s, b)| ((*p).to_owned(), (*s, (*b).to_owned()))).collect();
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&seen);
+        let tokens = Arc::new(Mutex::new(Vec::new()));
+        let log = (Arc::clone(&seen), Arc::clone(&tokens));
         // Detached: every test is its own process under nextest, and the thread dies with it.
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (routes, log, held) = (routes.clone(), Arc::clone(&log), held.clone());
+                let (routes, log, held) = (routes.clone(), log.clone(), held.clone());
                 // One thread per connection, so a held answer holds up no other.
                 std::thread::spawn(move || serve(stream, &routes, &log, &held));
             }
         });
-        Self { base, seen }
+        Self { base, seen, tokens }
     }
 
     /// A healthy instance where `login` is signed in and `o/r` exists.
@@ -108,13 +114,17 @@ impl Stub {
     fn seen(&self) -> Vec<String> {
         self.seen.lock().unwrap().clone()
     }
+
+    fn tokens(&self) -> Vec<String> {
+        self.tokens.lock().unwrap().clone()
+    }
 }
 
 /// Answer one connection of a [`Stub`].
 fn serve(
     mut stream: std::net::TcpStream,
     routes: &BTreeMap<String, (u16, String)>,
-    log: &Mutex<Vec<String>>,
+    (log, tokens): &(Log, Log),
     held: &[String],
 ) {
     use std::io::{BufRead, BufReader, Write};
@@ -132,11 +142,20 @@ fn serve(
     let method = words.next().unwrap_or("?").to_owned();
     let path = words.next().unwrap_or("/").split('?').next().unwrap_or("/").to_owned();
     log.lock().unwrap().push(format!("{method} {path}"));
+    let token = head.to_ascii_lowercase().find("authorization: token ").map(|at| {
+        head[at + "authorization: token ".len()..].lines().next().unwrap_or_default().to_owned()
+    });
+    let token = token.unwrap_or_default();
+    tokens.lock().unwrap().push(token.clone());
     while held.contains(&path) {
         std::thread::park();
     }
+    // `PATH -` is what a request with no token is told.
+    let nobody = routes.get(&format!("{path} -")).filter(|_| token.is_empty());
     let (status, body) =
-        routes.get(&path).cloned().unwrap_or((404, r#"{"message":"not found"}"#.into()));
+        nobody.or(routes.get(&path)).cloned().unwrap_or((404, r#"{"message":"not found"}"#.into()));
+    // `ada-token` is ada's.
+    let body = body.replace("WHOSE", token.trim_end_matches("-token"));
     let _ = write!(
         stream,
         "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Type: application/json\r\n\
@@ -367,6 +386,444 @@ fn doctor_with_no_host_says_how_to_log_in() {
     assert!(host["fix"].as_str().unwrap().contains("fjo auth login"), "{v}");
     let git = v.as_array().unwrap().iter().find(|c| c["name"] == "git").unwrap();
     assert_ne!(git["status"], "skipped", "{v}");
+}
+
+/// `fjo doctor <args>` in `cwd` with `vars` set: its rows, and its exit code.
+fn doctor(
+    dir: &Path,
+    cwd: &Path,
+    vars: &[(&str, &str)],
+    args: &[&str],
+) -> (serde_json::Value, Option<i32>) {
+    let mut c = cmd(dir);
+    c.current_dir(cwd).envs(vars.iter().copied());
+    let out = c
+        .arg("doctor")
+        .args(args)
+        .args(["--json", "name,status,detail,fix"])
+        .timeout(Duration::from_secs(120))
+        .output()
+        .unwrap();
+    let rows = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}{}", text(&out.stdout), text(&out.stderr)));
+    (rows, out.status.code())
+}
+
+/// One row of [`doctor`]'s: its status, detail and fix (empty for none).
+fn row(rows: &serde_json::Value, name: &str) -> (String, String, String) {
+    let row = rows.as_array().unwrap().iter().find(|c| c["name"] == name).cloned();
+    let row = row.unwrap_or_else(|| panic!("no {name}: {rows}"));
+    let cell = |key: &str| row[key].as_str().unwrap_or_default().to_owned();
+    (cell("status"), cell("detail"), cell("fix"))
+}
+
+const VERSION: (&str, u16, &str) =
+    ("/api/v1/version", 200, r#"{"version":"999.0.0+gitea-1.22.0"}"#);
+const REPO: (&str, u16, &str) = (
+    "/api/v1/repos/o/r",
+    200,
+    r#"{"id":3,"name":"r","full_name":"o/r","default_branch":"main","archived":false,
+        "mirror":false,"permissions":{"admin":true,"push":true,"pull":true}}"#,
+);
+
+/// Bug this prevents: no report from the one command that would say what is wrong, because the
+/// aliases in the broken file were read before it started.
+#[test]
+fn a_configuration_that_does_not_load_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let check = |why: &str, says: &str| {
+        let (rows, code) = doctor(dir.path(), dir.path(), &[], &[]);
+        assert_eq!(code, Some(1), "{why}: {rows}");
+        let (status, detail, _) = row(&rows, "config");
+        assert_eq!(status, "failed", "{why}: {rows}");
+        assert!(detail.contains(says), "{why}: {detail}");
+        cmd(dir.path()).args(["config", "path"]).assert().success();
+        // A word that is no command may be an alias, which only the file can say.
+        cmd(dir.path()).args(["no-such-word"]).assert().failure();
+    };
+    std::fs::write(&config, "pager = \n").unwrap();
+    check("not TOML", "line 1");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(&config, 0o000);
+        // Root reads it all the same.
+        if std::fs::read(&config).is_err() {
+            check("not readable", "config.toml");
+        }
+        mode(&config, 0o600);
+    }
+}
+
+/// Every fix names the host that was asked about, not the active one.
+#[test]
+fn a_fix_is_for_the_host_that_was_checked() {
+    let healthy = Stub::healthy();
+    let user = ("/api/v1/user", 200, r#"{"id":1,"login":"other","is_admin":false}"#);
+    let missing = r#"{"message":"not found"}"#;
+    for (what, routes, token) in [
+        ("no version", vec![("/api/v1/version", 404, missing)], PLANTED),
+        ("version fails", vec![("/api/v1/version", 500, missing)], PLANTED),
+        ("version is nonsense", vec![("/api/v1/version", 200, "[]")], PLANTED),
+        ("token refused", vec![VERSION, ("/api/v1/user", 401, missing)], PLANTED),
+        ("account fails", vec![VERSION, ("/api/v1/user", 500, missing)], PLANTED),
+        ("not logged in", vec![VERSION], ""),
+        ("another account", vec![VERSION, user, REPO], PLANTED),
+        ("no repository", vec![VERSION, user], PLANTED),
+        ("repository refused", vec![VERSION, user, ("/api/v1/repos/o/r", 403, missing)], PLANTED),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = Stub::start(&routes);
+        let mut entry = host_entry(&stub, token);
+        if token.is_empty() {
+            entry = entry.replace("token = ''\n", "");
+        }
+        write_hosts(dir.path(), &healthy, &[host_entry(&healthy, PLANTED), entry]);
+        let (rows, _) = doctor(dir.path(), dir.path(), &[], &["--host", stub.name(), "-R", "o/r"]);
+        let mut fine = true;
+        for name in ["instance", "account", "repository"] {
+            let (status, _, fix) = row(&rows, name);
+            fine &= status == "ok";
+            assert!(
+                fix.is_empty() || fix.contains(&format!("--host {}", stub.name())),
+                "{what}: {name}: {fix}"
+            );
+        }
+        assert!(!fine, "{what}: {rows}");
+        if matches!(what, "token refused" | "not logged in") {
+            let (_, _, fix) = row(&rows, "account");
+            assert_eq!(fix, format!("fjo auth login --host {}", stub.name()), "{what}");
+        }
+    }
+    assert!(healthy.seen().is_empty(), "{:?}", healthy.seen());
+}
+
+/// A key that cannot sign here is the account's problem: the instance is asked without it.
+#[test]
+fn a_key_that_cannot_sign_says_nothing_of_the_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::healthy();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../forgejo-core/tests/fixtures/ssh");
+    for (key, status, says) in [
+        ("encrypted_ed25519", "warning", "asks for its passphrase"),
+        ("no-such-key", "failed", "no-such-key"),
+    ] {
+        let signer = format!(
+            r#"{{"v":1,"kind":"ssh-signature","key":{{"file":{{"path":{:?}}}}},"key_id":"SHA256:x"}}"#,
+            fixtures.join(key)
+        );
+        write_hosts(dir.path(), &stub, &[host_entry(&stub, &signer)]);
+        let (rows, _) = doctor(dir.path(), dir.path(), &[], &[]);
+        assert_eq!(row(&rows, "instance").0, "ok", "{key}: {rows}");
+        let (found, detail, _) = row(&rows, "account");
+        assert_eq!(found, status, "{key}: {rows}");
+        assert!(detail.contains(says), "{key}: {detail}");
+    }
+}
+
+/// An instance that asks everybody to sign in is asked again as the login.
+#[test]
+fn an_instance_closed_to_nobody_is_asked_as_the_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let closed = ("/api/v1/version -", 403, r#"{"message":"Only signed in user is allowed"}"#);
+    let user = ("/api/v1/user", 200, r#"{"id":1,"login":"tester","is_admin":false}"#);
+    let stub = Stub::start(&[VERSION, closed, user]);
+    write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
+    let (rows, code) = doctor(dir.path(), dir.path(), &[], &[]);
+    assert_eq!(code, Some(0), "{rows}");
+    assert!(row(&rows, "instance").1.contains("Forgejo 999.0.0"), "{rows}");
+    assert_eq!(stub.tokens(), ["", PLANTED, PLANTED]);
+}
+
+/// A token in the environment that the instance refuses is replaced, not removed; and any other
+/// failure is not its fault.
+#[test]
+fn a_token_in_the_environment_is_blamed_only_when_it_is_refused() {
+    let vars = |stub: &Stub| vec![("FJO_TOKEN", PLANTED), ("FJO_HOST", leak(stub.name()))];
+    for (status, blamed) in [(401, true), (500, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = Stub::start(&[VERSION, ("/api/v1/user", status, r#"{"message":"no"}"#)]);
+        let (rows, code) = doctor(dir.path(), dir.path(), &vars(&stub), &[]);
+        assert_eq!(code, Some(1), "{rows}");
+        let (_, detail, fix) = row(&rows, "account");
+        assert_eq!(detail.contains("export a valid token in $FJO_TOKEN"), blamed, "{detail}");
+        assert_eq!(fix, "", "{rows}");
+    }
+}
+
+fn leak(s: &str) -> &'static str {
+    Box::leak(s.to_owned().into_boxed_str())
+}
+
+/// A token made for a job often may not read whose it is, and works all the same.
+#[test]
+fn a_token_that_may_not_read_its_account_is_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let denied =
+        r#"{"message":"token does not have at least one of required scope(s): [read:user]"}"#;
+    let stub = Stub::start(&[VERSION, ("/api/v1/user", 403, denied), REPO]);
+    write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
+    let (rows, code) = doctor(dir.path(), dir.path(), &[], &["-R", "o/r"]);
+    assert_eq!(code, Some(0), "{rows}");
+    let (status, detail, _) = row(&rows, "account");
+    assert_eq!(status, "warning", "{rows}");
+    assert!(detail.contains("read:user"), "{detail}");
+    assert_eq!(row(&rows, "repository").0, "ok", "{rows}");
+}
+
+/// Bug this prevents: a checkout git will not read reported as no checkout, with exit code 0.
+#[test]
+fn a_checkout_git_refuses_is_reported_with_gits_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::healthy();
+    write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
+    let repo = checkout(dir.path(), &stub);
+    let refused = |vars: &[(&str, &str)], says: &str| {
+        for args in [&[][..], &["--offline"][..]] {
+            let (rows, code) = doctor(dir.path(), &repo, vars, args);
+            assert_eq!(code, Some(1), "{rows}");
+            let (status, detail, _) = row(&rows, "git");
+            assert_eq!(status, "failed", "{rows}");
+            assert!(detail.contains(says), "{detail}");
+            assert_eq!(row(&rows, "repository").0, "skipped", "{rows}");
+        }
+        let (rows, _) = doctor(dir.path(), &repo, vars, &[]);
+        assert!(row(&rows, "repository").1.contains("git refuses"), "{rows}");
+    };
+    // git's own switch for its tests: the checkout belongs to somebody else.
+    refused(&[("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")], "dubious ownership");
+    let global = dir.path().join("gitconfig");
+    std::fs::write(&global, "[broken\n").unwrap();
+    refused(&[], "gitconfig");
+    std::fs::remove_file(&global).unwrap();
+    std::fs::write(repo.join(".git/config"), "[broken\n").unwrap();
+    refused(&[], "config");
+    // Outside any checkout nothing is refused.
+    let (rows, code) = doctor(dir.path(), dir.path(), &[], &[]);
+    assert_eq!(code, Some(0), "{rows}");
+}
+
+/// A git that never ends is given up on, once.
+#[cfg(unix)]
+#[test]
+fn a_git_that_hangs_is_given_up_on() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::healthy();
+    write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    // It waits on a pipe nothing writes to, which needs no program from PATH.
+    std::fs::write(bin.join("git"), "#!/bin/sh\nread -r line <\"$0.pipe\"\n").unwrap();
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(bin.join("git.pipe")).status().unwrap();
+    assert!(made.success());
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    // That it ends at all is the limit: nothing else ends that git.
+    let (rows, code) = doctor(dir.path(), dir.path(), &[("PATH", path.to_str().unwrap())], &[]);
+    assert_eq!(code, Some(1), "{rows}");
+    let (status, detail, _) = row(&rows, "git");
+    assert_eq!(status, "failed", "{rows}");
+    assert!(detail.contains("did not finish"), "{detail}");
+    assert_eq!(row(&rows, "account").0, "ok", "{rows}");
+}
+
+/// With only the environment read, a login in the file is not found, and another would not be.
+#[test]
+fn a_login_that_no_store_is_asked_for_is_said_to_be_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::healthy();
+    write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
+    let (rows, _) = doctor(dir.path(), dir.path(), &[("FJO_CREDENTIAL_STORE", "env")], &[]);
+    let (status, detail, fix) = row(&rows, "account");
+    assert_eq!(status, "failed", "{rows}");
+    assert!(detail.contains("$FJO_CREDENTIAL_STORE is env"), "{detail}");
+    assert_eq!(fix, "unset FJO_CREDENTIAL_STORE");
+
+    // One that names no store is the environment check's alone to report.
+    let (rows, _) = doctor(dir.path(), dir.path(), &[("FJO_CREDENTIAL_STORE", "vault")], &[]);
+    let naming = rows.to_string().matches("CREDENTIAL_STORE is none of").count()
+        + rows.to_string().matches("vault").count();
+    assert_eq!(naming, 1, "{rows}");
+    assert_eq!(row(&rows, "environment").2, "unset FJO_CREDENTIAL_STORE");
+    assert_eq!(row(&rows, "account").0, "ok", "{rows}");
+}
+
+/// A web session that cannot be read is said to be there, by the doctor and by a command that
+/// needs one.
+#[test]
+fn a_web_session_that_cannot_be_read_is_not_taken_for_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::healthy();
+    let entry = host_entry(&stub, PLANTED);
+    let boards = |vars: &[(&str, &str)]| {
+        let mut c = cmd(dir.path());
+        c.envs(vars.iter().copied());
+        let out = c.args(["project", "list", "-R", "o/r"]).output().unwrap();
+        assert!(!text(&out.stderr).contains("c00k1e"), "{}", text(&out.stderr));
+        text(&out.stderr)
+    };
+
+    write_hosts(dir.path(), &stub, &[entry.trim_end().to_owned() + "\nweb_session = 'c00k1e'\n"]);
+    let (rows, _) = doctor(dir.path(), dir.path(), &[], &[]);
+    let (status, detail, fix) = row(&rows, "account");
+    assert_eq!(status, "warning", "{rows}");
+    assert!(detail.contains("the saved web session cannot be read"), "{detail}");
+    assert_eq!(fix, format!("fjo auth login --with-password --host {}", stub.name()));
+    assert!(boards(&[]).contains("the saved web session cannot be read"));
+
+    write_hosts(dir.path(), &stub, &[entry]);
+    // A store forced for one run is the only one read, so none is.
+    let vars = [("FJO_WEB_SESSION", "c00k1e"), ("FJO_CREDENTIAL_STORE", "")];
+    let (rows, _) = doctor(dir.path(), dir.path(), &vars, &[]);
+    assert!(!rows.to_string().contains("c00k1e"), "{rows}");
+    assert_eq!(rows.to_string().matches("is not a session").count(), 1, "{rows}");
+    assert_eq!(row(&rows, "environment").2, "unset FJO_WEB_SESSION");
+    let said = boards(&vars);
+    assert!(said.contains("$FJO_WEB_SESSION is not a session"), "{said}");
+}
+
+// ------------------------------------------------------------------------------------- login
+
+/// A host with the logins `ada`, the active one, and `bob`, each with a token of its own name.
+fn two_logins(dir: &Path, stub: &Stub) {
+    let entry = host_entry(stub, "ada-token").replace("\"tester\"", "\"ada\"");
+    write_hosts(
+        dir,
+        stub,
+        &[format!("{entry}[[hosts.logins]]\nuser = \"bob\"\ntoken = 'bob-token'\n\n")],
+    );
+}
+
+/// `$FJO_USER` is the login a command acts as, for its credential and for what it is about, where
+/// `--login` names none.
+#[test]
+fn the_variable_chooses_the_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let package = r#"{"id":1,"type":"generic","name":"foo","version":"1.0"}"#;
+    let stub = Stub::start(&[
+        VERSION,
+        ("/api/v1/user", 200, r#"{"id":2,"login":"WHOSE","is_admin":false}"#),
+        ("/api/v1/packages/bob/generic/foo/1.0", 200, package),
+        ("/api/v1/packages/ada/generic/foo/1.0", 200, package),
+    ]);
+    two_logins(dir.path(), &stub);
+    let run = |vars: &[(&str, &str)], args: &[&str]| {
+        let mut c = cmd(dir.path());
+        c.envs(vars.iter().copied()).args(args).assert().success();
+        (stub.seen().pop().unwrap(), stub.tokens().pop().unwrap())
+    };
+    let read = ["api", "user"];
+    let write = ["package", "delete", "--type", "generic", "foo", "1.0", "--yes"];
+    for (vars, args, whose) in [
+        (vec![], vec![], "ada"),
+        (vec![("FJO_USER", "bob")], vec![], "bob"),
+        (vec![("FORGEJO_USER", "bob")], vec![], "bob"),
+        (vec![("FJO_USER", "bob"), ("FORGEJO_USER", "nobody")], vec![], "bob"),
+        (vec![("FJO_USER", "")], vec![], "ada"),
+        (vec![("FJO_USER", "nobody")], vec!["--login", "bob"], "bob"),
+        (vec![("FJO_USER", "bob")], vec!["--login", "ada"], "ada"),
+    ] {
+        let (_, token) = run(&vars, &[&args[..], &read[..]].concat());
+        assert_eq!(token, format!("{whose}-token"), "{vars:?} {args:?}");
+        let (request, token) = run(&vars, &[&args[..], &write[..]].concat());
+        assert_eq!(request, format!("DELETE /api/v1/packages/{whose}/generic/foo/1.0"), "{vars:?}");
+        assert_eq!(token, format!("{whose}-token"), "{vars:?} {args:?}");
+    }
+
+    // What says who a command acts as says so.
+    let (rows, _) = doctor(dir.path(), dir.path(), &[("FJO_USER", "bob")], &[]);
+    assert!(row(&rows, "account").1.contains("chosen by $FJO_USER"), "{rows}");
+    let mut c = cmd(dir.path());
+    let out = c.env("FJO_USER", "bob").args(["auth", "status", "--json", "login,chosen_by"]);
+    let rows: serde_json::Value = serde_json::from_slice(&out.output().unwrap().stdout).unwrap();
+    assert_eq!(
+        rows,
+        serde_json::json!([
+            {"login": "ada", "chosen_by": null},
+            {"login": "bob", "chosen_by": "FJO_USER"}
+        ])
+    );
+}
+
+/// Bug this prevents: `FJO_USER=bob`, who is no login there, and the active login's package
+/// deleted.
+#[test]
+fn a_variable_that_names_no_login_stops_the_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::healthy();
+    let other = Stub::healthy();
+    write_hosts(
+        dir.path(),
+        &other,
+        &[host_entry(&stub, PLANTED), host_entry(&other, PLANTED).replace("\"tester\"", "\"bob\"")],
+    );
+    let repo = checkout(dir.path(), &stub);
+    let delete = ["package", "delete", "--type", "generic", "foo", "1.0", "--yes"];
+    for (cwd, host) in [(&repo, None), (&dir.path().to_path_buf(), Some(stub.name()))] {
+        for args in [&["api", "user"][..], &delete[..], &["issue", "list", "-R", "o/r"][..]] {
+            let mut c = cmd(dir.path());
+            c.current_dir(cwd).env("FJO_USER", "bob").args(args);
+            if let Some(host) = host {
+                c.args(["--host", host]);
+            } else if args[0] == "issue" {
+                continue; // `-R` names no host there, and the active one has a bob.
+            }
+            let out = c.output().unwrap();
+            let said = text(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {said}");
+            for part in ["bob", "$FJO_USER", stub.name(), "tester", "unset FJO_USER", "--login"] {
+                assert!(said.contains(part), "{args:?}: no {part}: {said}");
+            }
+        }
+    }
+    assert!(stub.seen().is_empty() && other.seen().is_empty(), "{:?}", stub.seen());
+
+    let (rows, code) =
+        doctor(dir.path(), dir.path(), &[("FJO_USER", "bob")], &["--host", stub.name()]);
+    assert_eq!(code, Some(1), "{rows}");
+    let (status, detail, fix) = row(&rows, "account");
+    assert_eq!((status.as_str(), fix.as_str()), ("failed", "unset FJO_USER"), "{rows}");
+    assert!(detail.contains("$FJO_USER"), "{detail}");
+    assert_eq!(row(&rows, "instance").0, "ok", "{rows}");
+
+    // A TAB asks nothing as somebody else, and says nothing.
+    let before = stub.seen().len();
+    let mut c = cmd(dir.path());
+    c.current_dir(&repo).env("FJO_USER", "bob").env("FJO_COMPLETE", "fish");
+    let out = c.args(["--", "fjo", "issue", "view", ""]).output().unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{}", text(&out.stderr));
+    assert_eq!(stub.seen().len(), before, "{:?}", stub.seen());
+}
+
+/// A job has a token and no saved login, so the variable has nothing to choose from; and git,
+/// which runs the credential helper far from any shell, is not told by it.
+#[test]
+fn the_variable_changes_nothing_for_a_job_or_for_git() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::healthy();
+    let mut c = cmd(dir.path());
+    c.env("FJO_HOST", stub.name()).env("FJO_TOKEN", "job-token").env("FJO_USER", "anybody");
+    c.args(["api", "user"]).assert().success();
+    assert_eq!(stub.tokens(), ["job-token"]);
+
+    two_logins(dir.path(), &stub);
+    for var in ["bob", "nobody"] {
+        let out = cmd(dir.path())
+            .env("FJO_USER", var)
+            .args(["auth", "git-credential", "get"])
+            .write_stdin(format!("protocol=http\nhost={}\n\n", stub.name()))
+            .output()
+            .unwrap();
+        assert!(text(&out.stdout).contains("password=ada-token"), "{var}: {}", text(&out.stderr));
+    }
 }
 
 // -------------------------------------------------------------------------------- completion

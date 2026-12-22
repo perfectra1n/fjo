@@ -20,6 +20,7 @@ UnknownHost                  4
 NotAuthenticated             4
 JobTokenElsewhere            4
 UnknownLogin                 2
+UnknownLogin                 2
 WebSessionMissing            1
 WebSessionExpired            1
 WebRefused                   1

@@ -12,6 +12,7 @@
 pub mod classify;
 pub mod compat;
 mod read_back;
+pub mod remedy;
 pub mod render;
 
 use std::borrow::Cow;
@@ -1221,11 +1222,12 @@ pub enum ErrorKind {
         host: String,
         instance: Option<String>,
     },
-    /// `--login` (or `$FJO_USER`) names a login the host has none of: a usage error, which says
-    /// which logins the host does have and how to add the one named.
+    /// `--login`, or the variable `var`, names a login the host has none of: a usage error, which
+    /// says which logins the host does have and how to add the one named.
     UnknownLogin {
         host: String,
         login: String,
+        var: Option<&'static str>,
         known: Vec<String>,
     },
     /// No web session is filed for this host, and one is required: the route being asked for is

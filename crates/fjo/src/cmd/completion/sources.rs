@@ -553,7 +553,7 @@ fn candidates(source: Source, ctx: &Context, id: &str, current: &str) -> Vec<Com
         .into_iter()
         .filter(|i| i.value.starts_with(last) && !given.contains(&i.value.as_str()))
         .filter(|i| attached || !i.value.starts_with('-'))
-        .filter(|i| !i.value.is_empty() && !i.value.chars().any(char::is_control))
+        .filter(|i| !i.value.is_empty() && !i.value.chars().any(crate::output::escape::steers))
         .filter(|i| seen.insert(i.value.clone()))
         .take(super::api::LIMIT)
         .map(|i| {

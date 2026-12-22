@@ -82,6 +82,18 @@ The `fjo auth` commands are about an instance, not a repository. They read no ch
 and refuse a `-R` or `FJO_REPO` that names a different instance from the one they are
 about.
 
+## Which login a command acts as
+
+The first of these that says: `--login`, then `FJO_USER`, then `FORGEJO_USER`, then the
+host's active login, or its only one. A name that is no login on the host stops the
+command, whichever of them it came from: fjo never takes another account instead. The
+variables choose among saved logins, so on a host that has none, as in a job with only a
+token, they are ignored.
+
+`fjo auth login`, `logout`, `switch`, `token` and `export` go by `--login` alone, and so
+does `fjo auth git-credential`: git runs it, and a variable set for something else must not
+change who a push is from. `fjo auth status` and `fjo doctor` say when a variable chose.
+
 ## Where a token in the environment is sent
 
 It does not say which instance it is for. fjo sends it to one: the host the command
@@ -238,7 +250,8 @@ Two kinds of variable are the exception, because for them empty is an answer:
                              "Where a token in the environment is sent" above
     GITHUB_TOKEN             never used as a token; equal to FORGEJO_TOKEN in a Forgejo
                              Actions job, it says that one is the job's own
-    FJO_USER, FORGEJO_USER   the account, like --login
+    FJO_USER, FORGEJO_USER   the account, where --login names none; see "Which login a command
+                             acts as" above
     FJO_REPO, FORGEJO_REPO   the repository, like --repo
     FJO_CONFIG_DIR           where config.toml and hosts.toml live
     FJO_CREDENTIAL_STORE     where tokens are kept: keyring, file or env

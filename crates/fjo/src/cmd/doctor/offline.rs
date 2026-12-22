@@ -10,10 +10,10 @@ use forgejo_core::config::{
 use forgejo_core::context::remote_url::{self, Resolution};
 use forgejo_core::context::{GitCtx, RepoContext};
 use forgejo_core::error::render::{self, Command};
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::{Error, ErrorKind, Result, remedy};
 use forgejo_core::http::TlsPolicy;
 
-use super::check::{Check, CheckName, Fix};
+use super::check::{Check, CheckName, Fix, explained};
 use crate::global::GlobalOpts;
 use crate::runtime::Chosen;
 
@@ -180,16 +180,10 @@ pub fn config(local: &Local<'_>) -> Check {
         Ok(d) => d,
         Err(e) => return Check::from_error(CheckName::Config, None, e),
     };
-    let broken = |e: &Error| {
-        let mut c = Check::from_error(CheckName::Config, None, e);
-        c.fix = c.fix.or_else(|| Some(Fix::fjo(Command::new("config path"))));
-        c
-    };
-    if let Err(e) = &local.config {
-        return broken(e);
-    }
-    if let Some(Err(e)) = &local.hosts {
-        return broken(e);
+    if let Some(e) =
+        local.config.as_ref().err().or(local.hosts.as_ref().and_then(|h| h.as_ref().err()))
+    {
+        return Check::from_error(CheckName::Config, None, e);
     }
     let mut detail = format!("{} (from {})", dir.display(), source.describe());
     let mut problems = saving(local.hosts(), &mut detail);
@@ -252,9 +246,24 @@ fn saving(hosts: Option<&Hosts>, detail: &mut String) -> Vec<(String, Option<Fix
             Vec::new()
         }
         Some(Unsaveable::Directory { dir }) => vec![(
-            format!("{} is read-only, so no login can be saved", dir.display()),
-            Some(Fix::shell(&["chmod", "u+w", &dir.to_string_lossy()])),
+            format!("fjo may not write to {}, so no login can be saved", dir.display()),
+            closed_by_mode(&dir).then(|| Fix::shell(&["chmod", "u+wx", &dir.to_string_lossy()])),
         )],
+    }
+}
+
+/// Whether `dir` is this user's own and its mode is what keeps them out, which `chmod` changes.
+fn closed_by_mode(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let me = rustix::process::geteuid().as_raw();
+        std::fs::metadata(dir).is_ok_and(|m| m.uid() == me && m.mode() & 0o300 != 0o300)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        false
     }
 }
 
@@ -262,7 +271,7 @@ fn saving(hosts: Option<&Hosts>, detail: &mut String) -> Vec<(String, Option<Fix
 fn twice(hosts: &Hosts) -> Vec<(String, Option<Fix>)> {
     let said = |(keep, drop, logout): (&HostKey, &HostKey, Vec<String>)| {
         let problem = format!("{keep} and {drop} are saved for the same instance");
-        (problem, Fix::all(logout.into_iter().map(Fix::rendered)))
+        (problem, Fix::all(logout.iter().map(|c| Fix::rendered(remedy::confirmed(c)))))
     };
     hosts.saved_twice().into_iter().map(said).collect()
 }
@@ -324,7 +333,8 @@ pub fn environment(env: &dyn Env, hosts: Option<&Hosts>) -> Check {
         && a != b
     {
         problems.push((
-            "FJO_TOKEN and FORGEJO_TOKEN differ, and fjo sends FJO_TOKEN's".to_owned(),
+            "FJO_TOKEN and FORGEJO_TOKEN differ, and where no login is saved fjo sends FJO_TOKEN's"
+                .to_owned(),
             Some(Fix::unset("FORGEJO_TOKEN")),
         ));
     }
@@ -373,7 +383,7 @@ fn unread_values(env: &dyn Env) -> Vec<(String, Option<Fix>)> {
         bad.then(|| (format!("${var} {why}"), Some(Fix::unset(var))))
     };
     [
-        unread("FJO_WEB_SESSION", web, "is not a session `fjo auth export --web` printed"),
+        unread("FJO_WEB_SESSION", web, "is not a session that `fjo auth export --web` printed"),
         unread("FJO_CREDENTIAL_STORE", store, "is none of keyring, file and env"),
         unread("FJO_ERROR_FORMAT", format, "is neither text nor json"),
     ]
@@ -398,9 +408,9 @@ pub fn host(local: &Local<'_>) -> Check {
         None => chosen.host.to_string(),
     };
     let Some(tied) = &chosen.tied else { return Check::ok(CheckName::Host, detail) };
+    // Which of them it is only its reader knows, so the ways to settle it are in the detail.
     let e = Error::new(ErrorKind::RemoteOnSeveralHosts(tied.clone()));
-    let detail = format!("{detail}; {}", render::error_headline(&e));
-    Check::warning(CheckName::Host, detail, tied.settle.first().cloned().map(Fix::fjo))
+    Check::warning(CheckName::Host, format!("{detail}; {}", explained(&e)), None)
 }
 
 // ------------------------------------------------------------------------------- connection
@@ -459,8 +469,24 @@ pub fn connection(globals: &GlobalOpts, local: &Local<'_>) -> Check {
 
 // ---------------------------------------------------------------------------------------- git
 
-/// git itself, and whether it calls fjo for the selected host's credentials.
-pub fn git(git: &dyn GitCtx, local: &Local<'_>) -> Check {
+/// What git says when it will not read the checkout here, or any (somebody else's, a broken
+/// `.git/config`, a broken configuration of the user's own); `None` when it reads it or there is
+/// none.
+pub fn refusal(git: &dyn GitCtx) -> Option<String> {
+    let out = git.try_run(&["rev-parse", "--git-dir"]).ok().filter(|out| !out.ok)?;
+    let none = "not a git repository (or any";
+    let said = out.stderr.lines().find(|line| !line.trim().is_empty())?;
+    (!out.stderr.contains(none)).then(|| said.trim().to_owned())
+}
+
+/// git itself, and whether it calls fjo for the selected host's credentials. `refused` is
+/// [`refusal`]'s.
+pub fn git(git: &dyn GitCtx, local: &Local<'_>, refused: Option<&str>) -> Check {
+    // A broken file is to be corrected, and whether to trust somebody else's is a decision. A
+    // broken one of the user's own stops `git version` too.
+    if let Some(why) = refused {
+        return Check::failed(CheckName::Git, format!("git reads nothing here: {why}"), None);
+    }
     let version = match git.stdout_of(&["version"]) {
         Ok(v) => v.trim().to_owned(),
         Err(e) => {
@@ -582,18 +608,21 @@ pub fn ssh(git: &dyn GitCtx, local: &Local<'_>) -> Option<Check> {
         .find(|(name, _)| local.unresolved_remote.as_deref() == Some(name.as_str()))
         .or_else(|| unknown.first().filter(|_| matched.is_empty()));
     if let Some((name, endpoint)) = blocking {
-        let fix = local.selected().filter(|s| same_site(endpoint, s.host.host())).map(|s| {
-            Fix::fjo(
-                Command::new("config set ssh_host").operand(endpoint).with_host(s.host.as_str()),
-            )
-        });
         let mut detail = format!(
             "remote {name:?} connects over SSH to {endpoint}, which no saved host's ssh_host names"
         );
         if !matched.is_empty() {
             detail.push_str(&format!("; {}", matched.join("; ")));
         }
-        return Some(Check::warning(CheckName::Ssh, detail, fix));
+        // Whose name it is only the reader knows. One that is set works for something already.
+        let unset = local.entry().filter(|e| e.settings.ssh_host.is_none());
+        if let Some(entry) = unset.filter(|_| may_be_alias(endpoint)) {
+            let host = &entry.name;
+            let setting =
+                Command::new("config set ssh_host").operand(endpoint).with_host(host.as_str());
+            detail.push_str(&format!("; if ~/.ssh/config has that name for {host}, `{setting}`"));
+        }
+        return Some(Check::warning(CheckName::Ssh, detail, None));
     }
     if !matched.is_empty() {
         return Some(Check::ok(CheckName::Ssh, matched.join("; ")));
@@ -613,25 +642,13 @@ pub fn ssh(git: &dyn GitCtx, local: &Local<'_>) -> Option<Check> {
     ))
 }
 
-/// Whether the SSH endpoint `endpoint` (`host[:port]`) plausibly belongs to the instance at
-/// `host`: the same host, or a single-label name (an `~/.ssh/config` alias, `work-forge`), which
-/// is nobody else's. Names merely sharing a domain are not taken for it: without the public
-/// suffix list, `a.co.uk` and `b.co.uk` would look like one site, and pointing the instance's
-/// `ssh_host` at another site would break it.
-fn same_site(endpoint: &str, host: &str) -> bool {
-    let name = match endpoint.strip_prefix('[') {
-        // An IPv6 literal, `[::1]:22`: the address is what the brackets hold.
-        Some(rest) => rest.split_once(']').map_or(rest, |(addr, _)| addr),
-        None => endpoint.rsplit_once(':').map_or(endpoint, |(h, _)| h),
-    };
-    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
-    if name.eq_ignore_ascii_case(host) {
-        return true;
-    }
-    // An alias is one plain label: `localhost`, an address, anything with `:` or brackets is a
-    // machine of its own, not a name the instance goes by.
-    let plain = !name.is_empty() && !name.contains(['.', ':', '[', ']']);
-    plain && !name.eq_ignore_ascii_case("localhost") && name.parse::<std::net::IpAddr>().is_err()
+/// Whether the SSH endpoint `endpoint` (`host[:port]`) may be a name `~/.ssh/config` gives an
+/// instance: one plain label (`work-forge`), and not `localhost` or an address. Any other name is
+/// a machine of its own.
+fn may_be_alias(endpoint: &str) -> bool {
+    let name = endpoint.split_once(':').map_or(endpoint, |(name, _)| name);
+    let plain = !name.is_empty() && !name.contains(['.', '[']);
+    plain && !name.eq_ignore_ascii_case("localhost")
 }
 
 // --------------------------------------------------------------------------------- completion
@@ -740,7 +757,7 @@ mod tests {
         let c = config(&l);
         assert_eq!(c.status, Status::Failed);
         assert!(c.detail.contains("line 1"), "{}", c.detail);
-        assert!(c.fix.is_some(), "{c:?}");
+        assert!(c.fix.is_none(), "no command corrects it: {c:?}");
         // The checks after it still run: the host one says why it has nothing to say.
         assert_eq!(host(&l).status, Status::Skipped);
     }
@@ -783,7 +800,12 @@ mod tests {
         let c = on(&two, "git@forge.test:o/r.git", host);
         assert_eq!(c.status, Status::Warning, "{c:?}");
         assert!(c.detail.contains("forge.test:3000"), "{}", c.detail);
-        assert!(c.fix.is_some_and(|f| f.to_string().starts_with("fjo ")));
+        // Either would settle it, and only the reader knows which is right.
+        for host in ["forge.test", "forge.test:3000"] {
+            let command = format!("`fjo config set ssh_host forge.test --host {host}`");
+            assert!(c.detail.contains(&command), "{}", c.detail);
+        }
+        assert!(c.fix.is_none(), "{c:?}");
         assert_eq!(on(ONE, "git@forge.test:o/r.git", host).status, Status::Ok);
     }
 
@@ -800,7 +822,7 @@ mod tests {
         assert!(c.detail.contains("forge.test and forge.test:443 are saved"), "{}", c.detail);
         assert!(!c.detail.contains("planted"), "{}", c.detail);
         let fix = c.fix.expect("a fix").to_string();
-        assert!(fix.contains("auth logout") && fix.contains("forge.test:443"), "{fix}");
+        assert_eq!(fix, "fjo auth logout --host forge.test:443 --login ada --yes");
     }
 
     /// git over HTTPS wants a password, which a login that signs with an SSH key has none of.
@@ -811,7 +833,7 @@ mod tests {
              kind = \"{}\"\n",
             crate::cmd::auth::common::SIGNED_KIND
         );
-        let c = on(&text, "https://forge.test/o/r.git", |l| git(l.git.as_ref(), l));
+        let c = on(&text, "https://forge.test/o/r.git", git_check);
         assert_eq!(c.status, Status::Warning, "{c:?}");
         let fix = c.fix.expect("a fix").to_string();
         assert_eq!(fix, "fjo config set git_protocol ssh --host forge.test");
@@ -835,8 +857,8 @@ mod tests {
             return; // Root writes anywhere, so nothing is read-only to it.
         }
         assert_eq!(said.len(), 1, "{said:?}");
-        assert!(said[0].0.contains("read-only"), "{said:?}");
-        assert!(said[0].1.as_ref().is_some_and(|f| f.to_string().starts_with("chmod u+w")));
+        assert!(said[0].0.contains("fjo may not write to"), "{said:?}");
+        assert!(said[0].1.as_ref().is_some_and(|f| f.to_string().starts_with("chmod u+wx ")));
         assert!(saving(Some(&hosts), &mut detail).is_empty(), "writable again");
     }
 
@@ -925,7 +947,7 @@ mod tests {
         let c = connection(&GlobalOpts::default(), &l);
         assert_eq!(c.status, Status::Warning, "{c:?}");
         assert!(c.detail.to_lowercase().contains("x-proxy-auth"), "{}", c.detail);
-        assert!(c.fix.is_some());
+        assert!(c.fix.is_none(), "setting it to nothing would remove it: {c:?}");
     }
 
     #[test]
@@ -972,7 +994,7 @@ mod tests {
     }
 
     fn git_check(l: &Local<'_>) -> Check {
-        git(l.git.as_ref(), l)
+        git(l.git.as_ref(), l, refusal(l.git.as_ref()).as_deref())
     }
 
     #[test]
@@ -983,9 +1005,22 @@ mod tests {
         let l = local(&env, hosts_file(dir.path(), ONE), git, &GlobalOpts::default());
         let c = ssh(l.git.as_ref(), &l).expect("an SSH remote is reported");
         assert_eq!(c.status, Status::Warning, "{c:?}");
-        let fix = c.fix.unwrap().to_string();
-        assert!(fix.contains("config set ssh_host work-forge"), "{fix}");
-        assert!(fix.contains("--host forge.test"), "{fix}");
+        assert!(c.fix.is_none(), "it may be anybody's name: {c:?}");
+        let command = "`fjo config set ssh_host work-forge --host forge.test`";
+        assert!(
+            c.detail.contains("if ~/.ssh/config has") && c.detail.contains(command),
+            "{}",
+            c.detail
+        );
+    }
+
+    /// An `ssh_host` that is set works for something, so nothing says to replace it.
+    #[test]
+    fn an_ssh_host_that_is_set_is_not_to_be_replaced() {
+        let set = format!("{ONE}ssh_host = \"forge-ssh:2222\"\n");
+        let c = on(&set, "git@work-forge:o/r.git", |l| ssh(l.git.as_ref(), l).expect("reported"));
+        assert_eq!(c.status, Status::Warning, "{c:?}");
+        assert!(c.fix.is_none() && !c.detail.contains("config set"), "{c:?}");
     }
 
     /// Bug this prevents: a GitHub upstream beside the instance's origin reported as a problem,
@@ -1034,19 +1069,11 @@ mod tests {
     }
 
     #[test]
-    fn an_endpoint_is_the_instances_only_when_it_plausibly_is() {
-        assert!(same_site("forge.test:2222", "forge.test"));
-        assert!(same_site("work-forge", "git.example.org"));
-        assert!(same_site("[::1]:22", "[::1]"));
-        // Not aliases: a machine of their own.
-        assert!(!same_site("localhost", "git.example.org"));
-        assert!(!same_site("[::1]:22", "git.example.org"));
-        assert!(!same_site("[fe80::1]", "git.example.org"));
-        // A shared domain is not enough: a public suffix makes strangers look like neighbours.
-        assert!(!same_site("ssh.example.org", "git.example.org"));
-        assert!(!same_site("evil.co.uk", "forge.co.uk"));
-        assert!(!same_site("github.com", "git.example.org"));
-        assert!(!same_site("ssh.elsewhere.example", "forge.test"));
+    fn only_a_plain_label_may_be_an_alias() {
+        assert!(may_be_alias("work-forge") && may_be_alias("work-forge:2222"));
+        for other in ["localhost", "[::1]:22", "[fe80::1]", "10.0.0.1", "ssh.example.org"] {
+            assert!(!may_be_alias(other), "{other}");
+        }
     }
 
     #[test]

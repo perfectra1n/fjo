@@ -46,6 +46,7 @@ host
 url
 login
 active
+chosen_by
 active_host
 credential_store
 token_source

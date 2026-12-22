@@ -1,6 +1,6 @@
 //! One check's result, how a report of them is printed, and the exit code it ends in.
 
-use forgejo_core::error::{Error, ErrorKind, Result, render};
+use forgejo_core::error::{Error, ErrorKind, Result, SignFailure, TlsProblem, remedy, render};
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 
@@ -145,10 +145,7 @@ impl Fix {
     }
 
     fn unset_on(var: &str, windows: bool) -> Self {
-        match windows {
-            true => Self(format!("Remove-Item Env:{var}")),
-            false => Self::shell(&["unset", var]),
-        }
+        Self(remedy::unset(var, windows))
     }
 
     /// This command with its output written to `path`: `fjo completion bash > path`.
@@ -174,16 +171,14 @@ impl Fix {
         Self(format!("{} | Set-Content -Encoding utf8 {path}", self.0))
     }
 
-    /// A command fjo's error renderer already wrote out ([`render::first_remedy`]), kept from
-    /// an error that could not be.
+    /// A command that is written out already: one [`remedy`] gave, for an error that is gone.
     pub fn rendered(command: String) -> Self {
         Self(command)
     }
 
-    /// The first command of the remedy fjo prints for `err`, so a check and a command that fails
-    /// the same way say the same thing. `None` when that remedy has no command in it.
+    /// The command that clears `err`, or `None` when no command does.
     pub fn from_error(err: &Error) -> Option<Self> {
-        render::first_remedy(err).map(Self)
+        remedy::remedy(err).map(Self)
     }
 
     pub fn as_str(&self) -> &str {
@@ -225,25 +220,56 @@ impl Check {
         Self { name, status: Status::Skipped, detail: why.into(), fix: None }
     }
 
-    /// A check that failed because of `err`: its headline as the detail, prefixed with
-    /// `context` when given and followed by the one fact the headline leaves to the details
-    /// below it, which this report does not print, and the remedy fjo gives for it as the fix.
+    /// A check that failed because of `err`: [`explained`] as the detail, prefixed with `context`
+    /// when given, and the command that clears it as the fix, where there is one.
     pub fn from_error(name: CheckName, context: Option<&str>, err: &Error) -> Self {
-        let mut headline = render::error_headline(err);
-        let more = match err.kind() {
-            ErrorKind::RedirectNotFollowed { to, .. } => Some(to),
-            ErrorKind::ConnectionSetting { reason, .. } => Some(reason),
-            _ => None,
-        };
-        if let Some(more) = more {
-            headline = format!("{headline}: {more}");
-        }
+        let said = explained(err);
         let detail = match context {
-            Some(c) => format!("{c}: {headline}"),
-            None => headline,
+            Some(c) => format!("{c}: {said}"),
+            None => said,
         };
         Self::failed(name, detail, Fix::from_error(err))
     }
+}
+
+/// `err`'s headline, with what a command that fails prints below it and a report does not: the
+/// cause, and what to run where that depends on something only the reader knows.
+pub fn explained(err: &Error) -> String {
+    // What reqwest puts before a cause says only that there was no connection.
+    let last = |cause: &str| {
+        let (_, own) = cause.rsplit_once("client error (Connect): ").unwrap_or(("", cause));
+        own.to_owned()
+    };
+    let more = match err.kind() {
+        ErrorKind::RedirectNotFollowed { to, .. } => to.clone(),
+        ErrorKind::ConnectionSetting { path: Some(path), reason, .. } => {
+            format!("{}: {reason}", path.display())
+        }
+        ErrorKind::ConnectionSetting { path: None, reason, .. } => reason.clone(),
+        ErrorKind::Tls { problem: TlsProblem::UntrustedIssuer, .. } => {
+            "its certificate is from a CA this machine does not trust; the ca_file setting names \
+             one to trust for this host"
+                .to_owned()
+        }
+        ErrorKind::Tls { cause, .. }
+        | ErrorKind::TlsElsewhere { cause, .. }
+        | ErrorKind::Connect { cause, .. }
+        | ErrorKind::Proxy { cause, .. } => last(cause),
+        ErrorKind::SshSigning { key, failure: SignFailure::Unreadable(why), .. } => {
+            format!("{key}: {why}")
+        }
+        ErrorKind::SshSigning { key, .. } => key.clone(),
+        ErrorKind::RemoteOnSeveralHosts(tied) => {
+            let settle: Vec<String> = tied.settle.iter().map(|c| format!("`{c}`")).collect();
+            format!("say which with one of {}", settle.join(", "))
+        }
+        ErrorKind::RemoteHostUnknown { host, .. } => {
+            let login = render::Command::new("auth login").with_host(host);
+            format!("if that is a Forgejo instance, `{login}`")
+        }
+        _ => return render::error_headline(err),
+    };
+    format!("{}: {more}", render::error_headline(err))
 }
 
 impl Serialize for Check {
@@ -376,27 +402,43 @@ mod tests {
         assert!(verdict(&warnings, rerun).is_ok());
     }
 
+    /// Bug this prevents: "TLS connection failed", which does not say what to put right.
     #[test]
-    fn a_failure_says_the_fact_its_headline_leaves_out() {
-        let e = Error::new(ErrorKind::RedirectNotFollowed {
-            from: "http://git.example.org:3000/api/v1/version".to_owned(),
-            to: "https://git.example.org/api/v1/version".to_owned(),
-            write: false,
-        });
-        let check = Check::from_error(CheckName::Instance, None, &e);
-        assert!(
-            check.detail.ends_with(": https://git.example.org/api/v1/version"),
-            "{}",
-            check.detail
-        );
-    }
-
-    #[test]
-    fn fix_from_error_reuses_the_renderers_remedy() {
-        let e = Error::new(ErrorKind::NotAuthenticated { host: "forge.test".into() });
-        let fix = Fix::from_error(&e).expect("a command");
-        assert!(fix.as_str().starts_with("fjo auth login"), "{fix}");
-        assert!(fix.as_str().contains("forge.test"), "{fix}");
+    fn a_failure_says_the_cause_its_headline_leaves_out() {
+        let tls = |problem, cause: &str| ErrorKind::Tls {
+            host: "forge.test".into(),
+            cause: format!("error sending request: client error (Connect): {cause}"),
+            problem,
+        };
+        let setting = |path: Option<&str>| ErrorKind::ConnectionSetting {
+            host: "forge.test".into(),
+            key: forgejo_core::config::InstanceKey::CaFile,
+            header: None,
+            path: path.map(Into::into),
+            reason: "No such file".into(),
+        };
+        let expired = "invalid peer certificate: certificate expired";
+        let name = "invalid peer certificate: certificate not valid for name \"forge.test\"";
+        for (kind, ends) in [
+            (tls(TlsProblem::Certificate, expired), format!(": {expired}")),
+            (tls(TlsProblem::Certificate, name), format!(": {name}")),
+            (
+                tls(TlsProblem::UntrustedIssuer, "invalid peer certificate: UnknownIssuer"),
+                "; the ca_file setting names one to trust for this host".to_owned(),
+            ),
+            (setting(Some("/etc/ca.pem")), ": /etc/ca.pem: No such file".to_owned()),
+            (
+                ErrorKind::RedirectNotFollowed {
+                    from: "http://git.example.org:3000/api/v1/version".to_owned(),
+                    to: "https://git.example.org/api/v1/version".to_owned(),
+                    write: false,
+                },
+                ": https://git.example.org/api/v1/version".to_owned(),
+            ),
+        ] {
+            let said = explained(&Error::new(kind));
+            assert!(said.ends_with(&ends) && !said.contains("client error"), "{said}");
+        }
     }
 
     #[test]

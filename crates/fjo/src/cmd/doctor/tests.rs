@@ -196,7 +196,7 @@ fn the_human_report_has_a_mark_a_name_and_a_fix() {
 /// Bug this prevents: a checkout whose remote is on a host fjo does not know reported as "not
 /// in a checkout", hiding the remedy every command here would print.
 #[test]
-fn a_checkout_whose_repository_cannot_be_resolved_fails_with_the_remedy() {
+fn a_checkout_whose_repository_cannot_be_resolved_fails_with_the_way_out() {
     let fake = t::on(t::transport(), "GET", "/api/v1/version", Canned::json(200, VERSION));
     let fake = Arc::new(t::on(fake, "GET", "/api/v1/user", Canned::json(200, USER)));
     fn elsewhere() -> forgejo_core::context::git::FakeGit {
@@ -210,7 +210,9 @@ fn a_checkout_whose_repository_cannot_be_resolved_fails_with_the_remedy() {
     let repo = v.as_array().unwrap().iter().find(|c| c["name"] == "repository").unwrap();
     assert_eq!(repo["status"], "failed", "{out}");
     assert!(repo["detail"].as_str().unwrap().contains("other.example"), "{out}");
-    assert!(repo["fix"].as_str().is_some_and(|f| f.starts_with("fjo ")), "{out}");
+    let login = "`fjo auth login --host other.example`";
+    assert!(repo["detail"].as_str().unwrap().contains(login), "{out}");
+    assert!(repo["fix"].is_null(), "it may be no Forgejo at all: {out}");
 }
 
 /// A renewable OAuth session past its expiry still lets the repository be asked about; a
@@ -275,6 +277,65 @@ fn the_runtimes_warnings_are_reported() {
     assert_eq!(checks[0].status, super::check::Status::Warning);
 }
 
+/// Bug this prevents: a login in a locked keyring reported as none, with the advice to make one.
+#[test]
+fn a_locked_keyring_is_not_taken_for_no_login() {
+    use crate::runtime::{About, Warned};
+    let fake =
+        Arc::new(t::on(t::transport(), "GET", "/api/v1/version", Canned::json(200, VERSION)));
+    seam::credential(CredentialState::Locked);
+    let headline = "OS keyring is unavailable".to_owned();
+    seam::warn(Warned { about: About::Credential, headline, remedy: None });
+    let argv = ["doctor", "--json", "name,status,detail,fix"];
+    let (result, out) = run_captured(&argv, fake.clone(), t::checkout);
+    result.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let account = v.as_array().unwrap().iter().find(|c| c["name"] == "account").unwrap();
+    assert_eq!(account["status"], "warning", "{out}");
+    let detail = account["detail"].as_str().unwrap();
+    assert!(detail.contains("locked") && detail.contains("unlock it"), "{detail}");
+    assert_eq!(detail.matches("OS keyring").count(), 1, "{detail}");
+    assert!(account["fix"].is_null(), "{out}");
+    assert!(t::calls(&fake, "GET", "/api/v1/user").is_empty(), "asked as nobody");
+}
+
+/// Every `fix` a failure can have is a command that runs as it stands: complete, quoted, of fjo's
+/// own or a program everybody has, and with nothing left to fill in.
+#[test]
+fn every_remedy_runs_as_it_stands() {
+    let listed = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../forgejo-core/src/error/snapshots/\
+         forgejo_core__error__render__tests__every_remedy_is_a_complete_command.snap"
+    ));
+    let remedies: Vec<&str> = listed
+        .rsplit_once("---\n")
+        .expect("a snapshot has a header")
+        .1
+        .lines()
+        .filter_map(|line| Some(line.split_once(": ")?.1))
+        .collect();
+    assert!(remedies.len() > 10, "{listed}");
+    for command in remedies.iter().flat_map(|fix| fix.split("; ")) {
+        let words = crate::output::pager::split_command(command);
+        match words[0].as_str() {
+            "fjo" => {
+                let parsed = crate::cli::command().try_get_matches_from(&words);
+                parsed.unwrap_or_else(|e| panic!("{command}: {e}"));
+            }
+            "chmod" => assert_eq!(words.len(), 3, "{command}"),
+            "unset" => assert_eq!(words.len(), 2, "{command}"),
+            other => panic!("{other} is no program everybody has: {command}"),
+        }
+        let filled_in = |w: &String| w.to_uppercase() != *w || !w.contains(char::is_alphabetic);
+        let unset = words[0] == "unset";
+        assert!(unset || words.iter().all(filled_in), "a placeholder: {command}");
+        assert!(!command.contains(['<', '…', '`']), "a placeholder: {command}");
+        // It asks nothing a report's reader did not expect to be asked.
+        assert!(!command.contains("logout") || command.contains("--yes"), "{command}");
+    }
+}
+
 /// A token from the environment is not filed under the saved login, so its account being
 /// another name is no warning.
 #[test]
@@ -305,6 +366,7 @@ fn an_unknown_login_fails_the_account_and_still_probes_the_instance() {
     let e = forgejo_core::error::Error::new(forgejo_core::error::ErrorKind::UnknownLogin {
         host: "forge.test".into(),
         login: "bob".into(),
+        var: None,
         known: vec!["tester".into()],
     });
     seam::install(seam::Seam { transport: fake.clone(), git: t::checkout });

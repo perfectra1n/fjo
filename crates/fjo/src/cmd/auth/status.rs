@@ -33,6 +33,11 @@ pub(crate) const FIELDS: &[FieldSpec] = &[
     FieldSpec { name: "url", kind: FieldKind::Str, doc: "instance base URL" },
     FieldSpec { name: "login", kind: FieldKind::Str, doc: "account name on that host" },
     FieldSpec { name: "active", kind: FieldKind::Bool, doc: "the login fjo uses by default" },
+    FieldSpec {
+        name: "chosen_by",
+        kind: FieldKind::Str,
+        doc: "the variable that makes commands there act as this login, or null",
+    },
     FieldSpec { name: "active_host", kind: FieldKind::Bool, doc: "the host fjo uses by default" },
     FieldSpec {
         name: "credential_store",
@@ -131,6 +136,8 @@ struct Row {
     url: String,
     login: String,
     active: bool,
+    /// `$FJO_USER` or `$FORGEJO_USER`, when it names this login and so outranks the active one.
+    chosen_by: Option<&'static str>,
     active_host: bool,
     store: CredentialStore,
     source: Option<TokenSource>,
@@ -161,6 +168,7 @@ impl Row {
             "url": self.url,
             "login": self.login,
             "active": self.active,
+            "chosen_by": self.chosen_by,
             "active_host": self.active_host,
             "credential_store": self.store.as_str(),
             "token_source": self.source.as_ref().map(common::source_label),
@@ -220,6 +228,13 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
             return emit.json(&Value::Array(Vec::new()));
         }
         return Err(Error::new(ErrorKind::NoHostConfigured));
+    }
+
+    // Every command there stops on it, and the rows alone would not say why.
+    if let Some(host) = which.default.as_ref().filter(|_| which.login.is_none())
+        && let Err(e) = setup.hosts.login_for(host, None, common::env())
+    {
+        common::warn(&e.on_instance(host.as_str()));
     }
 
     // Phase 1, serial and deliberately so. `Credentials::token` takes `&mut setup.hosts` because
@@ -286,6 +301,8 @@ struct Pending {
     url: String,
     login: String,
     active: bool,
+    /// `$FJO_USER` or `$FORGEJO_USER`, when it names this login and so outranks the active one.
+    chosen_by: Option<&'static str>,
     active_host: bool,
     store: CredentialStore,
     source: Option<TokenSource>,
@@ -332,6 +349,7 @@ async fn check_all(pending: Vec<Pending>) -> Vec<Row> {
                 url,
                 login,
                 active,
+                chosen_by,
                 active_host,
                 store,
                 source,
@@ -355,6 +373,7 @@ async fn check_all(pending: Vec<Pending>) -> Vec<Row> {
                 url,
                 login,
                 active,
+                chosen_by,
                 active_host,
                 store,
                 source,
@@ -419,6 +438,7 @@ fn plan_host(
     let url = entry.url.clone();
     let active_login = entry.active_login.clone();
     let active_host = which.default.as_ref() == Some(key);
+    let named = setup.hosts.login_variable(key, common::env()).filter(|_| only.is_none());
     let mut logins: Vec<(Option<String>, Vec<String>)> = entry
         .logins
         .iter()
@@ -501,6 +521,7 @@ fn plan_host(
             url: url.clone(),
             // With no login recorded, the one account the token is for is the active one.
             active: active_login == login,
+            chosen_by: named.as_ref().filter(|(_, n)| login.as_ref() == Some(n)).map(|(v, _)| *v),
             login: login.unwrap_or_default(),
             active_host,
             store,
@@ -520,6 +541,7 @@ fn plan_host(
             url,
             login: only.unwrap_or_default().to_owned(),
             active: false,
+            chosen_by: None,
             active_host,
             store: setup.hosts.cached_store(key).unwrap_or_default(),
             source: None,
@@ -573,6 +595,9 @@ fn write_human(rows: &[Row], term: &Term, out: &mut dyn Write) -> std::io::Resul
             }
         }
         writeln!(out, "  - Active account: {}", row.active && row.active_host)?;
+        if let Some(var) = row.chosen_by {
+            writeln!(out, "  - Chosen by: ${var}, so commands for {} act as it", row.host)?;
+        }
         writeln!(out, "  - Credential store: {}", common::store_label(row.store))?;
         let credential = if row.ssh_key.is_some() { "SSH key recorded" } else { "Token kept" };
         match &row.source {
@@ -652,6 +677,7 @@ mod tests {
             url: "https://git.example.org".to_owned(),
             login: "perf3ct".to_owned(),
             active: true,
+            chosen_by: None,
             active_host: true,
             store: CredentialStore::Keyring,
             source: Some(TokenSource::Keyring { entry: "fjo:perf3ct@git.example.org".to_owned() }),

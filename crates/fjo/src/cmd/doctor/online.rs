@@ -8,7 +8,7 @@ use std::time::Duration;
 use forgejo_core::config::{HostEntry, Unsaveable};
 use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, ErrorKind, Phase, Result, SignFailure, TokenSource};
-use forgejo_core::http::RetryPolicy;
+use forgejo_core::http::{Client, RetryPolicy};
 
 use super::check::{Check, CheckName, Fix, Status, one_line};
 use crate::cmd::auth::{common, probe};
@@ -43,19 +43,22 @@ enum Usable {
 
 /// The three checks, against the host a command here would use, and what the runtime would have
 /// warned about (for [`absorb`]). Requests go out through a runtime that only looks
-/// ([`Runtime::inspect`]): one attempt each, nothing written.
-pub fn checks(globals: &GlobalOpts) -> ([Check; 3], Vec<Warned>) {
+/// ([`Runtime::inspect`]): one attempt each, nothing written. `refused` is whether git would not
+/// read the checkout.
+pub fn checks(globals: &GlobalOpts, refused: bool) -> ([Check; 3], Vec<Warned>) {
     let mut rt = match Runtime::inspect(globals, how()) {
         Ok(rt) => rt,
         Err(e) => return (unbuilt(globals, &e), Vec::new()),
     };
+    let host = rt.host().to_string();
     let mut checks = crate::runtime::block_on_value(async {
-        let instance = instance(&rt).await;
+        // Without the credential first: what is wrong with it says nothing of the instance.
+        let instance = instance(&rt.client().anonymous(), Some(rt.client()), &host).await;
         let (account, usable) = match instance.status {
             Status::Failed => {
                 (Check::skipped(CheckName::Account, "the instance did not answer"), Usable::No)
             }
-            Status::Ok | Status::Warning | Status::Skipped => account(&rt).await,
+            Status::Ok | Status::Warning | Status::Skipped => account(&rt, globals).await,
         };
         let repository = match (usable, instance.status) {
             (_, Status::Failed) => {
@@ -64,7 +67,9 @@ pub fn checks(globals: &GlobalOpts) -> ([Check; 3], Vec<Warned>) {
             (Usable::No, _) => {
                 Check::skipped(CheckName::Repository, "the account check did not pass")
             }
-            (Usable::Yes | Usable::UntilRenewed, _) => repository(&rt, globals, usable).await,
+            (Usable::Yes | Usable::UntilRenewed, _) => {
+                repository(&rt, globals, usable, refused).await
+            }
         };
         [instance, account, repository]
     });
@@ -130,12 +135,7 @@ fn anonymous_instance(globals: &GlobalOpts) -> Check {
         Ok(found) => found,
         Err(e) => return Check::from_error(CheckName::Instance, None, &e),
     };
-    crate::runtime::block_on_value(async {
-        match bounded(&host, probe::instance(&client)).await {
-            Ok(found) => answered(&host, &found),
-            Err(e) => Check::from_error(CheckName::Instance, None, &e),
-        }
-    })
+    crate::runtime::block_on_value(instance(&client, None, &host))
 }
 
 /// Add to the report what the runtime warned about and no check already says: a keyring that
@@ -170,26 +170,33 @@ async fn bounded<T>(host: &str, fut: impl Future<Output = Result<T>>) -> Result<
     })
 }
 
-/// `GET /version`. A 401 or 403 means the instance answered and refuses this credential, which
-/// is the account check's to report (an instance requiring sign-in for everything answers so).
-async fn instance(rt: &Runtime) -> Check {
-    let host = rt.host().to_string();
-    match bounded(&host, probe::instance(rt.client())).await {
-        Ok(found) => answered(&host, &found),
-        Err(e) if matches!(e.ctx.status, Some(401 | 403)) => Check::ok(
-            CheckName::Instance,
-            format!("{host} answers, and refuses this credential (see account)"),
-        ),
+/// `GET /version`, with no credential, and `signed_in` when that is refused: an instance may
+/// require signing in for everything. Refused again, it answered, and the rest is the account
+/// check's to report.
+async fn instance(anonymous: &Client, signed_in: Option<&Client>, host: &str) -> Check {
+    let closed = |found: &Result<probe::Instance>| {
+        found.as_ref().is_err_and(|e| matches!(e.ctx.status, Some(401 | 403)))
+    };
+    let mut found = bounded(host, probe::instance(anonymous)).await;
+    if let Some(client) = signed_in.filter(|_| closed(&found)) {
+        found = bounded(host, probe::instance(client)).await.or(found);
+    }
+    match found {
+        Ok(found) => answered(host, &found),
+        Err(e) if matches!(e.ctx.status, Some(401 | 403)) => {
+            Check::ok(CheckName::Instance, format!("{host} answers, and asks for a login first"))
+        }
+        // Which of the two it is only its reader knows, so there is no command to give.
         Err(e) if e.is_not_found() => Check::failed(
             CheckName::Instance,
             format!(
                 "{host} answers, but has no {}/api/v1/version: it may not be a Forgejo server, or \
                  the URL may be missing a path",
-                rt.client().web_base()
+                anonymous.web_base()
             ),
-            Some(Fix::fjo(Command::new("auth login"))),
+            None,
         ),
-        Err(e) => Check::from_error(CheckName::Instance, None, &e),
+        Err(e) => Check::from_error(CheckName::Instance, None, &e.on_instance(host)),
     }
 }
 
@@ -225,13 +232,11 @@ fn older_than_spec(version: &str) -> bool {
 
 /// The credential, read as stored (an OAuth session is reported, never renewed), then
 /// `GET /user`; and whether the credential can be used for the repository check.
-async fn account(rt: &Runtime) -> (Check, Usable) {
+async fn account(rt: &Runtime, globals: &GlobalOpts) -> (Check, Usable) {
     let host = rt.host().to_string();
     let source = match rt.credential() {
-        CredentialState::None => {
-            let e = Error::new(ErrorKind::NotAuthenticated { host: host.clone() });
-            return (Check::from_error(CheckName::Account, None, &e), Usable::No);
-        }
+        CredentialState::None => return (nobody(rt), Usable::No),
+        CredentialState::Locked => return (locked(), Usable::No),
         CredentialState::Oauth { expires_at, renewable, .. }
             if *expires_at <= jiff::Timestamp::now() =>
         {
@@ -245,18 +250,23 @@ async fn account(rt: &Runtime) -> (Check, Usable) {
         CredentialState::Signed { signer, .. } => {
             format!("SSH key {} ({})", signer.key_id, signer.describe())
         }
-        CredentialState::Token { .. } | CredentialState::None => "access token".to_owned(),
+        CredentialState::Token { .. } | CredentialState::None | CredentialState::Locked => {
+            "access token".to_owned()
+        }
     };
     let from = source.as_ref().map(common::source_label).unwrap_or_default();
     match bounded(&host, probe::account(rt.client())).await {
         Ok(found) => {
-            let mut detail = format!("{} ({from}) · {kind}", found.login);
-            if found.is_admin {
-                detail.push_str(" · site admin");
-            }
             // A token from the environment is not filed under the saved login, so a different
             // account behind it says nothing about the saved one.
             let from_env = matches!(source, Some(TokenSource::Env { .. }));
+            let mut detail = format!("{} ({from}) · {kind}", found.login);
+            if let Some(var) = named_by(rt, globals).filter(|_| !from_env) {
+                detail.push_str(&format!(" · chosen by ${var}"));
+            }
+            if found.is_admin {
+                detail.push_str(" · site admin");
+            }
             let saved = rt.login().and_then(|login| saved_host(rt)?.login(login));
             let scopes =
                 saved.filter(|_| !from_env).map(|l| l.scopes.as_slice()).unwrap_or_default();
@@ -272,7 +282,7 @@ async fn account(rt: &Runtime) -> (Check, Usable) {
                             "{detail}; saved as login {saved}, but the server says {}",
                             found.login
                         ),
-                        Some(Fix::fjo(Command::new("auth status").with_host(&host))),
+                        None,
                     )
                 }
                 Some(_) | None => match unrenewable(rt, source.as_ref()) {
@@ -295,19 +305,58 @@ async fn account(rt: &Runtime) -> (Check, Usable) {
                 "{from} · {kind}; not checked: the key is encrypted, so each command asks for its \
                  passphrase, and fails where nobody can be asked"
             );
-            (Check::warning(CheckName::Account, detail, Fix::from_error(&e)), Usable::No)
+            (Check::warning(CheckName::Account, detail, None), Usable::No)
+        }
+        // A token made for a job seldom may read who it is for, and works for what it is for.
+        Err(e) if matches!(e.kind(), ErrorKind::InsufficientScope { .. }) => {
+            let detail = format!(
+                "{from} · {kind}; the token has no read:user scope, so whose it is cannot be read, \
+                 and commands that ask for it fail"
+            );
+            (Check::warning(CheckName::Account, detail, None), Usable::Yes)
         }
         Err(e) => {
-            let mut check = Check::from_error(CheckName::Account, Some(&from), &e);
-            // A token from the environment outranks every saved one, so the way out is the
-            // environment's: a valid value, or none so the saved login is used.
-            if let Some(TokenSource::Env { var }) = &source {
-                check.fix = Some(Fix::unset(var));
-                check.detail.push_str(&format!("; export a valid token in ${var}, or unset it"));
+            let refused = matches!(e.kind(), ErrorKind::TokenRejected { .. });
+            let mut check =
+                Check::from_error(CheckName::Account, Some(&from), &e.on_instance(host));
+            // Where the environment's token is used, a login may not be: only its owner can say.
+            if let Some(TokenSource::Env { var }) = source.as_ref().filter(|_| refused) {
+                check.fix = None;
+                check.detail.push_str(&format!("; export a valid token in ${var}"));
             }
             (check, Usable::No)
         }
     }
+}
+
+/// The account check with no credential: not logged in, or logged in where nothing looks.
+fn nobody(rt: &Runtime) -> Check {
+    const STORE: &str = forgejo_core::config::secrets::STORE_VAR;
+    let e = Error::new(ErrorKind::NotAuthenticated { host: rt.host().to_string() });
+    let mut check = Check::from_error(CheckName::Account, None, &e);
+    if rt.reads_only_the_environment() {
+        let set = crate::env::var(STORE).is_some();
+        let setting = if set { format!("${STORE}") } else { "credential_store".to_owned() };
+        check.detail.push_str(&format!(
+            "; {setting} is env, so only $FJO_TOKEN and $FORGEJO_TOKEN are read, and no saved login"
+        ));
+        let saved = saved_host(rt).is_some_and(|h| !h.logins.is_empty());
+        check.fix = (set && saved).then(|| Fix::unset(STORE));
+    }
+    check
+}
+
+/// The account check with a locked keyring, which this does not ask to unlock.
+fn locked() -> Check {
+    let said = "OS keyring is unavailable: it is locked, so whether you are logged in is not known; \
+                unlock it and run this again";
+    Check::warning(CheckName::Account, said, None)
+}
+
+/// The variable that chose the login, if one did.
+fn named_by(rt: &Runtime, globals: &GlobalOpts) -> Option<&'static str> {
+    let chosen = rt.known_hosts().login_variable(rt.host(), &crate::env::PROCESS);
+    chosen.filter(|_| globals.login.is_none()).map(|(var, _)| var)
 }
 
 /// The saved host the requests go to.
@@ -339,9 +388,15 @@ fn web_session(rt: &mut Runtime, account: &mut Check) {
     let cred = match rt.load_web_credential() {
         Ok(Some(cred)) => cred,
         Ok(None) => return,
+        // Kept with the runtime's warnings: the environment check says it of its variable.
         Err(e) => {
-            let e = Check::from_error(CheckName::Account, Some("web session"), &e);
-            return add(account, &e.detail, e.fix);
+            let unread = matches!(e.kind(), ErrorKind::Usage(_));
+            let again = Command::new("auth login --with-password").with_host(rt.host().as_str());
+            return rt.keep(Warned {
+                about: About::Credential,
+                headline: forgejo_core::error::render::error_headline(&e),
+                remedy: unread.then(|| again.to_string()),
+            });
         }
     };
     if account.status == Status::Skipped {
@@ -388,11 +443,13 @@ fn expired(host: &str, renewable: bool) -> Check {
 
 /// The repository a command here would act on, `GET /repos/{owner}/{repo}`. Skipped only when
 /// nothing names one (no `-R`, no `$FJO_REPO`, no work tree); a checkout whose repository cannot
-/// be resolved (its remote on a host fjo does not know) fails with the remedy a command here
-/// would print.
-async fn repository(rt: &Runtime, globals: &GlobalOpts, usable: Usable) -> Check {
+/// be resolved (its remote on a host fjo does not know) fails.
+async fn repository(rt: &Runtime, globals: &GlobalOpts, usable: Usable, refused: bool) -> Check {
     let ctx = match rt.repo(globals) {
         Ok(ctx) => ctx,
+        Err(_) if refused && names_no_repository(rt, globals) => {
+            return Check::skipped(CheckName::Repository, "git refuses this checkout (see git)");
+        }
         Err(_) if names_no_repository(rt, globals) => {
             return Check::skipped(
                 CheckName::Repository,
@@ -430,7 +487,7 @@ async fn repository(rt: &Runtime, globals: &GlobalOpts, usable: Usable) -> Check
                 Some(state) => Check::warning(
                     CheckName::Repository,
                     format!("{detail}; it is {state}, so writes will be refused"),
-                    Some(Fix::fjo(ctx.command_with("repo view", &[]))),
+                    None,
                 ),
                 None => Check::ok(CheckName::Repository, detail),
             }
@@ -447,8 +504,9 @@ async fn repository(rt: &Runtime, globals: &GlobalOpts, usable: Usable) -> Check
                 None,
             )
         }
-        // A missing repository is the client's own `RepoNotFound`, with the remedy that names it.
-        Err(e) => Check::from_error(CheckName::Repository, None, &e),
+        Err(e) => {
+            Check::from_error(CheckName::Repository, None, &e.on_instance(rt.host().as_str()))
+        }
     }
 }
 
@@ -520,6 +578,7 @@ mod tests {
         let login = Error::new(ErrorKind::UnknownLogin {
             host: "forge.test".into(),
             login: "bob".into(),
+            var: None,
             known: vec![],
         });
         assert_eq!(Broke::of(&login), Broke::Account);

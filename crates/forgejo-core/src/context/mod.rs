@@ -316,16 +316,17 @@ fn find_repo(
         .or_else(|| env.get("FJO_HOST").map(|v| (v, "$FJO_HOST")))
         .or_else(|| env.get("FORGEJO_HOST").map(|v| (v, "$FORGEJO_HOST")));
 
-    let login_pref: Option<String> = opts
-        .login
-        .map(str::to_owned)
-        .or_else(|| env.get("FJO_USER"))
-        .or_else(|| env.get("FORGEJO_USER"));
+    let finish = |host: HostKey, slug: RepoSlug, source: RepoSource| {
+        // The saved host, under the name its credentials are filed under, however `host` spells it.
+        let host = hosts.lookup(host.as_str())?;
+        let login = hosts.login_for(&host, opts.login, env)?;
+        Ok(RepoContext { host: Instance::new(host, hosts), login, slug, source })
+    };
 
     // ---------------------------------------------------------------- 1. -R/--repo
     if let Some(r) = opts.repo {
         let host = repo_host(hosts, r, "-R", &host_pref, opts.default_host, git, env)?;
-        return finish(hosts, host, login_pref.as_deref(), r.slug.clone(), RepoSource::Flag);
+        return finish(host, r.slug.clone(), RepoSource::Flag);
     }
     tried.push(Attempt::new("-R/--repo", "not given"));
 
@@ -339,7 +340,7 @@ fn find_repo(
             value.parse().map_err(|e| usage(format!("${var} is not a repository: {e}")))?;
         let host = repo_host(hosts, &r, label, &host_pref, opts.default_host, git, env)?;
         let var: &'static str = if var == "FJO_REPO" { "FJO_REPO" } else { "FORGEJO_REPO" };
-        return finish(hosts, host, login_pref.as_deref(), r.slug, RepoSource::Env { var });
+        return finish(host, r.slug, RepoSource::Env { var });
     }
 
     // -------------------------------------------------------------- 3. a git work tree?
@@ -410,9 +411,7 @@ fn find_repo(
             match seen_on(remote, asked.as_ref(), &keys) {
                 Seen::Repo(host, slug) => {
                     return finish(
-                        hosts,
                         host_of(host)?,
-                        login_pref.as_deref(),
                         slug,
                         RepoSource::GitConfig {
                             remote: remote.name.clone(),
@@ -452,9 +451,7 @@ fn find_repo(
         let named_by = format!("git config {key}");
         let host = repo_host(hosts, &r, &named_by, &host_pref, opts.default_host, git, env)?;
         return finish(
-            hosts,
             host,
-            login_pref.as_deref(),
             r.slug,
             RepoSource::GitConfig { remote: remote.name.clone(), value: value.to_owned() },
         );
@@ -531,9 +528,7 @@ fn find_repo(
 
     let (score, remote, host, slug) = at_top[0];
     finish(
-        hosts,
         host_of(host.clone())?,
-        login_pref.as_deref(),
         slug.clone(),
         RepoSource::Remote { remote: remote.name.clone(), score: *score },
     )
@@ -761,25 +756,6 @@ fn host_from_pref(
             },
         },
     }
-}
-
-/// Validates the host and attaches a login.
-fn finish(
-    hosts: &Hosts,
-    host: HostKey,
-    login: Option<&str>,
-    slug: RepoSlug,
-    source: RepoSource,
-) -> Result<RepoContext> {
-    // The saved host, under the name its credentials are filed under, however `host` spells it.
-    let host = hosts.lookup(host.as_str())?;
-    // An explicitly requested login that does not exist is a usage error; an absent default
-    // is not, because the auth layer reports that far better than we can here.
-    let login = match login {
-        Some(u) => Some(hosts.resolve_login(&host, Some(u))?),
-        None => hosts.resolve_login(&host, None).ok(),
-    };
-    Ok(RepoContext { host: Instance::new(host, hosts), login, slug, source })
 }
 
 #[cfg(test)]

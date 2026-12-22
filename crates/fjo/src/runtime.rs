@@ -128,7 +128,7 @@ pub struct Kept(std::sync::Arc<std::sync::Mutex<Vec<Warned>>>);
 pub struct Warned {
     pub about: About,
     pub headline: String,
-    /// The first command fjo gives for it, if it names one.
+    /// The command that clears it, if one does.
     pub remedy: Option<String>,
 }
 
@@ -150,10 +150,16 @@ impl Kept {
     }
 
     fn keep(&self, about: About, warning: &Error) {
+        use forgejo_core::error::WarningFix::SetOneOf;
+        // A `$FJO_CREDENTIAL_STORE` that names no store is the environment's.
+        let about = match warning.kind() {
+            ErrorKind::Warning { fix: SetOneOf { .. }, .. } => About::Local,
+            _ => about,
+        };
         self.push(Warned {
             about,
             headline: render::error_headline(warning),
-            remedy: render::first_remedy(warning),
+            remedy: forgejo_core::error::remedy::remedy(warning),
         });
     }
 
@@ -168,6 +174,8 @@ impl Kept {
 pub enum CredentialState {
     /// Nothing was found for the host and login: requests go out anonymous.
     None,
+    /// As [`CredentialState::None`], but the keyring is locked, so there may well be one.
+    Locked,
     /// An access token.
     Token { source: TokenSource },
     /// An OAuth session. `renewable` is whether the next command would renew it.
@@ -177,9 +185,18 @@ pub enum CredentialState {
 }
 
 impl CredentialState {
+    /// The state when no store had a credential, and what looking warned about was `said`.
+    fn none(said: &[ErrorKind]) -> Self {
+        use forgejo_core::error::KeyringCause::{Denied, Locked};
+        let locked = said
+            .iter()
+            .any(|kind| matches!(kind, ErrorKind::KeyringUnavailable { cause: Locked | Denied }));
+        if locked { Self::Locked } else { Self::None }
+    }
+
     pub fn source(&self) -> Option<&TokenSource> {
         match self {
-            Self::None => None,
+            Self::None | Self::Locked => None,
             Self::Token { source } | Self::Oauth { source, .. } | Self::Signed { source, .. } => {
                 Some(source)
             }
@@ -334,15 +351,14 @@ impl Runtime {
         // An explicitly named login that does not exist is a usage error. An *absent* default
         // is not: `fjo api version` needs no credential, and a 401 from the server carries a
         // far better message than anything we could say here.
-        let login = match globals.login.as_deref() {
-            Some(u) => Some(hosts.resolve_login(&host, Some(u))?),
-            None => hosts.resolve_login(&host, None).ok(),
-        };
+        let login = hosts.login_for(&host, globals.login.as_deref(), env)?;
 
         let mut creds = credentials(&config, &host).with_env_secrets_for(env_secrets_for.clone());
         let token = read_token(&mut creds, &mut hosts, &host, login.as_deref())?;
         let warned = |kind| Error::new(kind).on_instance(host.as_str());
-        warnings.extend(creds.take_warnings().into_iter().map(warned));
+        let said = creds.take_warnings();
+        let none = CredentialState::none(&said);
+        warnings.extend(said.into_iter().map(warned));
         remember_store(&mut hosts);
         let has_session =
             env_holds_web_session(env) && env_secrets_for.web_session.as_ref() == Some(&host);
@@ -354,7 +370,7 @@ impl Runtime {
         }
 
         let (auth, credential) = match token {
-            None => (Auth::None, CredentialState::None),
+            None => (Auth::None, none),
             Some(token) => {
                 let may_prompt = support::interact::may_prompt_for(&config, Some(host.as_str()));
                 let whose = AuthCtx {
@@ -479,6 +495,17 @@ impl Runtime {
     /// The credential this runtime's client sends, described; never its value.
     pub fn credential(&self) -> &CredentialState {
         &self.credential
+    }
+
+    /// Keep `warning` with what a runtime that only looks would have warned about.
+    pub fn keep(&self, warning: Warned) {
+        self.warnings.push(warning);
+    }
+
+    /// Whether the credential is looked for in the environment alone, where no login is saved.
+    pub fn reads_only_the_environment(&self) -> bool {
+        let creds = credentials(&self.config, &self.host);
+        creds.effective_store(&self.hosts, &self.host) == forgejo_core::config::CredentialStore::Env
     }
 
     /// The warnings a runtime that only looks kept instead of printing, handed over once: call it
@@ -729,11 +756,19 @@ impl Runtime {
         // whether a credential was found.
         remember_store(&mut self.hosts);
         let Some(token) = token else { return Ok(None) };
-        let cred = WebCredential::parse(token.expose());
+        let Some(cred) = WebCredential::parse(token.expose()) else {
+            let again =
+                render::Command::new("auth login --with-password").with_host(self.host.as_str());
+            return Err(forgejo_core::error::usage(match token.is_from_env() {
+                true => "$FJO_WEB_SESSION is not a session that `fjo auth export --web` printed"
+                    .to_owned(),
+                false => format!("the saved web session cannot be read; make a new one: `{again}`"),
+            }));
+        };
         if token.is_from_env() {
-            self.env_session.clone_from(&cred);
+            self.env_session = Some(cred.clone());
         }
-        Ok(cred)
+        Ok(Some(cred))
     }
 
     /// Persist a web credential — freshly minted or just renewed — for the active host and
@@ -933,10 +968,11 @@ fn is_the_work_directory(dir: Option<&crate::session::ResolvedPath>) -> bool {
 }
 
 fn checkout_git(dir: Option<&crate::session::ResolvedPath>) -> GitCli {
-    match dir {
+    let git = match dir {
         Some(dir) => GitCli::in_dir(dir.as_path()),
         None => GitCli::default(),
-    }
+    };
+    git.limited(crate::session::inspecting().then_some(Duration::from_secs(5)))
 }
 
 /// `cli`, to run: every git this crate runs for a command comes through here. In this crate's
@@ -1035,8 +1071,13 @@ pub fn locate(
             Ok((Chosen::new(ctx.host.key().clone(), from, hosts, env), Some(ctx)))
         }
         // The command named a host fjo does not know. Going on to another one is what nobody
-        // asked for.
-        Err(e) if repo_names_host(globals, env) => Err(e),
+        // asked for. The same goes for a login the checkout's host has not.
+        Err(e)
+            if repo_names_host(globals, env)
+                || matches!(*e.kind, ErrorKind::UnknownLogin { .. }) =>
+        {
+            Err(e)
+        }
         // `-R` was typed, so this is about a repository, whichever command it is and however it
         // reads the flag.
         Err(e)
@@ -1110,7 +1151,9 @@ fn unless_unsaid<T>(found: Result<T>, globals: &GlobalOpts, env: &dyn Env) -> Re
     match found {
         Ok(repo) => Ok(Some(repo)),
         Err(e) => match e.kind() {
-            ErrorKind::Usage(_) | ErrorKind::RemoteOnSeveralHosts(_) => Err(e),
+            ErrorKind::Usage(_)
+            | ErrorKind::UnknownLogin { .. }
+            | ErrorKind::RemoteOnSeveralHosts(_) => Err(e),
             _ if matches!(named_repo(globals, env), Ok(None)) => Ok(None),
             _ => Err(e),
         },
@@ -2137,6 +2180,33 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `--login bob` where there is no bob taken for "no repository here", and
+    /// the packages of whoever is logged in deleted.
+    #[test]
+    fn an_unknown_login_is_not_taken_for_no_repository() {
+        let env = forgejo_core::config::MapEnv::new();
+        let after = |kind| unless_unsaid::<()>(Err(Error::new(kind)), &GlobalOpts::default(), &env);
+        let unknown = ErrorKind::UnknownLogin {
+            host: "forge.test".into(),
+            login: "bob".into(),
+            var: None,
+            known: vec!["ada".into()],
+        };
+        assert!(matches!(after(unknown).unwrap_err().kind(), ErrorKind::UnknownLogin { .. }));
+        assert!(after(ErrorKind::NotAGitRepo).unwrap().is_none());
+    }
+
+    /// Bug this prevents: a keyring nobody has unlocked read as one with no login in it.
+    #[test]
+    fn a_locked_keyring_is_told_from_an_empty_one() {
+        use forgejo_core::error::KeyringCause::{Denied, Locked, NoBackend};
+        let after = |cause| CredentialState::none(&[ErrorKind::KeyringUnavailable { cause }]);
+        assert_eq!(after(Locked), CredentialState::Locked);
+        assert_eq!(after(Denied), CredentialState::Locked);
+        assert_eq!(after(NoBackend), CredentialState::None);
+        assert_eq!(CredentialState::none(&[]), CredentialState::None);
+    }
 
     /// Bug this prevents: a test of `repo create --source . --push` pushing the checkout it is
     /// run from to its real remote, because only [`Runtime::git`] was the seam's.

@@ -10,8 +10,9 @@
 //! * **It writes nothing.** The requests go through [`Runtime::inspect`], which never renews an
 //!   OAuth session, never saves `hosts.toml`, never asks, and withholds anything that would
 //!   write; git runs only read-only subcommands. So `fjo --dry-run doctor` is the same run.
-//! * **Every check that is not ok names a command that fixes it**, the same one a failing command
-//!   would print ([`check::Fix::from_error`]).
+//! * **A `fix` can be handed to a shell**: a complete, quoted command that clears what the check
+//!   found, whatever else is true here, or null ([`forgejo_core::error::remedy`]). Where the way out
+//!   depends on something only the reader knows, the detail says what and names the command.
 //! * **No secret is printed**: names and places only, as `auth status` prints them.
 //!
 //! The report is a list (`name status detail fix`), so `--json`, `--csv`, `--jq` and `--template`
@@ -128,6 +129,7 @@ fn collect(
     local: &offline::Local<'_>,
     machine: &Machine,
 ) -> Vec<Check> {
+    let refused = offline::refusal(local.git.as_ref());
     let mut checks = vec![
         offline::fjo(machine.exe.as_deref(), machine.on_path.as_deref()),
         offline::config(local),
@@ -142,11 +144,11 @@ fn collect(
         checks.extend(online::skipped("no host selected"));
         Vec::new()
     } else {
-        let (online, warnings) = online::checks(globals);
+        let (online, warnings) = online::checks(globals, refused.is_some());
         checks.extend(online);
         warnings
     };
-    checks.push(offline::git(local.git.as_ref(), local));
+    checks.push(offline::git(local.git.as_ref(), local, refused.as_deref()));
     checks.extend(offline::ssh(local.git.as_ref(), local));
     let program = offline::program(machine.exe.as_deref(), machine.on_path.as_deref());
     checks.push(offline::completion(&machine.completions, &program));
