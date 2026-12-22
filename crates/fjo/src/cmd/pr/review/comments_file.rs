@@ -10,7 +10,7 @@
 //! version) and `old_position` (a removed line) is given, and it is at least 1: the API reads an
 //! absent or zero position as "no line", and files such a comment where no view shows it.
 //! Unknown fields are refused, so a typo (`new_postion`) is an error rather than a comment on
-//! no line. [`write`] keeps in this form what was written in an editor and could not be sent.
+//! no line. [`write()`] keeps in this form what was written in an editor and could not be sent.
 
 use forgejo_core::Result;
 

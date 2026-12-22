@@ -97,7 +97,7 @@ impl Verdict {
 /// The same reading [`Reading::verdict`] uses, so the line can never disagree with the exit code:
 /// `failure`/`error` failed, `pending` or empty (queued) is pending, `skipped` is skipped, and
 /// everything else — `success`, `warning`, and any state a newer server invents — passed, unless
-/// the base branch requires the check ([`Reading::tally`]).
+/// the base branch requires the check ([`Reading::checks`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tally {
     Passed,
