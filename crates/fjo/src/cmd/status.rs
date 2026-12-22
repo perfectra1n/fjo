@@ -128,9 +128,10 @@ Show assigned issues, assigned pull requests, review requests, mentions and unre
 from every repository you can see, and the failing Actions runs of the repository you are in.
 
 Failing runs are the workflows whose latest run on a branch or pull request failed, among the
-last 50 runs; one that has run again since, or is running, drops off. A closed pull request's
-failed run stays until it falls out of those 50. They are left out outside a repository, and with
---no-runs.
+last 50 runs; one that has run again since, or is running, drops off. A run that was skipped
+does not count, and one that was cancelled only for what the same event started. A closed pull
+request's failed run stays until it falls out of those 50. They are left out outside a repository,
+and with --no-runs.
 
 A section that cannot be read (a token without its scope, say) does not hide the others: it is
 named on stderr, null under --json, and the command exits with that failure's code.
@@ -587,15 +588,30 @@ fn unreadable(e: &Error) -> bool {
 /// The latest run of each workflow and ref, where that is a failure; newest first.
 ///
 /// Whatever started it: a push that failed is fixed by a run somebody dispatched since, on the same
-/// ref. `prettyref` is the branch, the tag or the pull request (`#3`). A cancelled run is not failing:
-/// somebody stopped it. One that waits or runs says nothing yet, and the failure before it is
-/// being looked at.
+/// ref. `prettyref` is the branch, the tag or the pull request (`#3`). One that waits or runs says
+/// nothing yet, and the failure before it is being looked at.
+///
+/// A skipped run (every job's `if:` said no) ran nothing, so it says nothing about the one before
+/// it. Nor does a cancelled one, except that somebody stopped what was tried again: it hides the
+/// failure of a run the same event started, and of no other.
 fn failing(mut runs: Vec<ActionRun>) -> Vec<ActionRun> {
     // Ids are allocated in creation order, so the highest is the latest.
     runs.sort_by_key(|r| std::cmp::Reverse(r.id.get()));
-    let mut seen = BTreeSet::new();
-    runs.retain(|r| seen.insert((r.workflow_id.clone(), r.prettyref.clone())));
-    runs.retain(|r| r.run_status() == RunStatus::Failure);
+    let (mut seen, mut stopped) = (BTreeSet::new(), BTreeSet::new());
+    runs.retain(|r| {
+        let key = (r.workflow_id.clone(), r.prettyref.clone());
+        let by_event = (key.clone(), r.event.clone());
+        match r.run_status() {
+            RunStatus::Skipped => false,
+            RunStatus::Cancelled => {
+                stopped.insert(by_event);
+                false
+            }
+            status => {
+                seen.insert(key) && status == RunStatus::Failure && !stopped.contains(&by_event)
+            }
+        }
+    });
     runs
 }
 
@@ -910,7 +926,7 @@ mod tests {
             run.event = event.to_owned();
             run
         };
-        let cases: [(&str, Vec<ActionRun>, Vec<i64>); 8] = [
+        let cases: [(&str, Vec<ActionRun>, Vec<i64>); 13] = [
             (
                 "a run by hand fixes a push",
                 vec![
@@ -951,6 +967,38 @@ mod tests {
             (
                 "a run somebody cancelled did not fail",
                 vec![run(5, "ci.yml", "main", "cancelled")],
+                vec![],
+            ),
+            (
+                "a run whose every job was skipped fixed nothing",
+                vec![run(2, "ci.yml", "main", "skipped"), run(1, "ci.yml", "main", "failure")],
+                vec![1],
+            ),
+            (
+                "nor does it break what passed",
+                vec![run(2, "ci.yml", "main", "skipped"), run(1, "ci.yml", "main", "success")],
+                vec![],
+            ),
+            (
+                "the run tried again was stopped",
+                vec![run(2, "ci.yml", "main", "cancelled"), run(1, "ci.yml", "main", "failure")],
+                vec![],
+            ),
+            (
+                "a run by hand that was stopped does not fix a push",
+                vec![
+                    started_by("workflow_dispatch", run(2, "ci.yml", "main", "cancelled")),
+                    run(1, "ci.yml", "main", "failure"),
+                ],
+                vec![1],
+            ),
+            (
+                "a stopped run brings back no failure that was fixed",
+                vec![
+                    started_by("workflow_dispatch", run(3, "ci.yml", "main", "cancelled")),
+                    run(2, "ci.yml", "main", "success"),
+                    run(1, "ci.yml", "main", "failure"),
+                ],
                 vec![],
             ),
             (

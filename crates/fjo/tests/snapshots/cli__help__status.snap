@@ -97,9 +97,10 @@ Show assigned issues, assigned pull requests, review requests, mentions and unre
 from every repository you can see, and the failing Actions runs of the repository you are in.
 
 Failing runs are the workflows whose latest run on a branch or pull request failed, among the
-last 50 runs; one that has run again since, or is running, drops off. A closed pull request's
-failed run stays until it falls out of those 50. They are left out outside a repository, and with
---no-runs.
+last 50 runs; one that has run again since, or is running, drops off. A run that was skipped
+does not count, and one that was cancelled only for what the same event started. A closed pull
+request's failed run stays until it falls out of those 50. They are left out outside a repository,
+and with --no-runs.
 
 A section that cannot be read (a token without its scope, say) does not hide the others: it is
 named on stderr, null under --json, and the command exits with that failure's code.
