@@ -2,12 +2,12 @@
 //! `workflow run --follow`.
 //!
 //! Forgejo has no route that streams a log, only `GET …/actions/jobs/{id}/logs`, which answers
-//! with the log so far. So each poll reads it again and prints what comes after the part already
-//! printed. Three rules keep that honest:
+//! with the log so far. It serves ranges of it (`http.ServeContent`), so each poll asks for what
+//! comes after the part already printed. Three rules keep that honest:
 //!
-//! * **Exact.** What was printed is kept, and a later answer must start with it. One that does not
-//!   is another log (the job was rerun): the follow stops and says so, rather than print the
-//!   middle of a second log as the end of the first.
+//! * **Exact.** The range starts with the last line printed, whose timestamp no other line has. An
+//!   answer that does not is of another log (the job was rerun): the follow stops and says so,
+//!   rather than print the middle of a second log as the end of the first.
 //! * **Whole lines.** An answer can end within a line, or within a character. That line is held
 //!   until the rest of it arrives, or the job ends.
 //! * **To the end.** A job's log is complete only when it is read after the job was seen to have
@@ -23,11 +23,12 @@ use forgejo_client::Api;
 use forgejo_core::context::RepoContext;
 use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, Result};
+use forgejo_core::http::{Accept, RawResponse, Request, encode};
+use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::{JobId, RunId};
 use forgejo_model::{ActionRun, ActionRunJob};
 
 use super::log_shape::without_stamp;
-use super::logs::job_log;
 use super::view::exit_status;
 use super::wait::Wait;
 use super::watch;
@@ -156,7 +157,7 @@ impl Follow {
             prefixed |= jobs.len() + followed.len() > 1;
             for job in &jobs {
                 let prefix = if prefixed { format!("{}\t", job.name) } else { String::new() };
-                let mut lines = Lines { prefix, timestamps: self.timestamps, printed: 0 };
+                let mut lines = Lines { prefix, timestamps: self.timestamps, ..Lines::default() };
                 match self.print_job(emit, wait, job, &mut lines, &mut job_outages).await? {
                     Followed::Done(None) => logged = true,
                     Followed::Done(Some(e)) => {
@@ -212,7 +213,7 @@ impl Follow {
         outages: &mut Outages,
     ) -> Result<Followed> {
         let (api, slug) = (wait.api, &wait.here.slug);
-        let mut seen = String::new();
+        let mut started = false;
         let mut announced = false;
         let mut vanished = 0;
         let mut ended: Option<ActionRunJob> = None;
@@ -222,12 +223,12 @@ impl Follow {
                 ended = outages.status.record(now)?.filter(|j| j.run_status().is_finished());
             }
             // A job no runner has taken has no log, which Forgejo answers with a 404.
-            let read = match job_log(api, slug, job.id, None).await {
+            let read = match log_from(api, slug, job.id, lines.resume_at()).await {
                 Err(e) if e.answered_not_found() => Ok(Err(e)),
                 read => read.map(Ok),
             };
             let read = outages.log.record(read)?;
-            let expected = !seen.is_empty() || ended.as_ref().is_some_and(ran);
+            let expected = started || ended.as_ref().is_some_and(ran);
             let log = match read {
                 Some(Err(_)) if expected && vanished < VANISHED_POLLS => {
                     vanished += 1;
@@ -238,18 +239,17 @@ impl Follow {
             if let Some(read) = log {
                 let (log, missing) = match read {
                     Ok(log) => (log, None),
-                    Err(e) => (String::new(), Some(e)),
+                    Err(e) => (LogPart::default(), Some(e)),
                 };
                 vanished = 0;
-                if !continues(&seen, &log) {
+                let Some(text) = lines.next(&log, ended.is_some()) else {
                     let again = self.again(wait, Some(job.id));
                     return Err(support::usage(format!(
                         "the log of job {} is not the one that was followed (was the job rerun?); \
                          `{again}` follows it from its start",
                         job.id
                     )));
-                }
-                let text = lines.next(&log, ended.is_some());
+                };
                 if !text.is_empty() {
                     emit.text(&text)?;
                 }
@@ -261,9 +261,9 @@ impl Follow {
                     }
                     return Ok(Followed::Done(missing));
                 }
-                seen = log;
+                started |= !log.bytes.is_empty();
             }
-            if ended.is_none() && seen.is_empty() && !announced {
+            if ended.is_none() && !started && !announced {
                 support::note(emit.term(), &format!("{}: waiting for it to start…", job.name));
                 announced = true;
             }
@@ -297,41 +297,85 @@ fn no_log(job: &ActionRunJob) -> String {
     }
 }
 
-/// Whether `now` is `before` and more. The last line of `before` counts only when it was whole: cut
-/// within a character, it does not read the same once the rest of it has come.
-fn continues(before: &str, now: &str) -> bool {
-    now.starts_with(before.rfind('\n').map_or("", |end| &before[..=end]))
+/// What the server sent of a log.
+#[derive(Debug, Default)]
+struct LogPart {
+    /// The byte of the log it starts at.
+    from: u64,
+    bytes: Vec<u8>,
+}
+
+/// The log of `job` from byte `from` on, or all of it when the server sends all: one that serves no
+/// ranges, or whose log is no longer that long.
+async fn log_from(api: &Api, slug: &RepoSlug, job: JobId, from: u64) -> Result<LogPart> {
+    let (owner, name) = (encode::seg(&slug.owner)?, encode::seg(&slug.name)?);
+    let path = format!("/repos/{owner}/{name}/actions/jobs/{job}/logs");
+    let whole = Request::get(path).scope("read:repository").accept(Accept::Text);
+    if from > 0 {
+        let rest = whole.clone().header("range", format!("bytes={from}-"));
+        let answer = api.client().raw(rest).await?;
+        let starts = format!("bytes {from}-");
+        let range = answer.header("content-range").unwrap_or_default();
+        match answer.status {
+            206 if range.starts_with(&starts) => {
+                return Ok(LogPart { from, bytes: answer.body.to_vec() });
+            }
+            // Another range, or none this long: the whole log tells.
+            206 | 416 => {}
+            _ => return all(api, &whole, answer).await,
+        }
+    }
+    let answer = api.client().raw(whole.clone()).await?;
+    all(api, &whole, answer).await
+}
+
+/// The whole log, which `answer` to `asked` is unless it is an error.
+async fn all(api: &Api, asked: &Request, answer: RawResponse) -> Result<LogPart> {
+    match api.client().classify_raw(asked, &answer).await {
+        Some(e) => Err(e),
+        None => Ok(LogPart { from: 0, bytes: answer.body.to_vec() }),
+    }
 }
 
 /// Turns the log so far into the lines of it not given before.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Lines {
     /// What each line starts with.
     prefix: String,
     timestamps: bool,
-    /// How many bytes of the log have been given, always whole lines.
-    printed: usize,
+    /// The last whole line given, as the server sent it, and the byte of the log it starts at.
+    last: Vec<u8>,
+    at: u64,
 }
 
 impl Lines {
+    /// Where the next part of the log has to start for [`Lines::next`].
+    fn resume_at(&self) -> u64 {
+        self.at
+    }
+
     /// The whole lines of `log` that are new, or all the rest of it when the job has `ended`.
-    fn next(&mut self, log: &str, ended: bool) -> String {
-        let new = log.get(self.printed..).unwrap_or_default();
-        let whole = match new.rfind('\n') {
+    /// `None` when `log` is another than the one before.
+    fn next(&mut self, log: &LogPart, ended: bool) -> Option<String> {
+        let skip = usize::try_from(self.at.checked_sub(log.from)?).ok()?;
+        let new = log.bytes.get(skip..)?.strip_prefix(self.last.as_slice())?;
+        let whole = match new.iter().rposition(|b| *b == b'\n') {
             _ if ended => new,
             Some(end) => &new[..=end],
-            None => "",
+            None => &[],
         };
-        self.printed += whole.len();
         let mut text = String::with_capacity(whole.len());
-        for line in whole.split_inclusive('\n') {
+        for line in whole.split_inclusive(|b| *b == b'\n') {
+            self.at += self.last.len() as u64;
+            self.last = line.to_vec();
+            let line = String::from_utf8_lossy(line);
             text.push_str(&self.prefix);
-            text.push_str(if self.timestamps { line } else { without_stamp(line) });
+            text.push_str(if self.timestamps { &line } else { without_stamp(&line) });
         }
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
-        text
+        Some(text)
     }
 }
 
@@ -496,12 +540,69 @@ mod tests {
 
     #[test]
     fn a_line_waits_for_its_end() {
-        let mut lines = Lines { prefix: "b\t".into(), timestamps: false, printed: 0 };
+        let mut lines = Lines { prefix: "b\t".into(), ..Lines::default() };
+        let whole = |s: &str| LogPart { from: 0, bytes: s.into() };
         let at = "2026-09-10T12:00:00.0000000Z";
-        assert_eq!(lines.next(&format!("{at} one\n{at} tw"), false), "b\tone\n");
-        assert_eq!(lines.next(&format!("{at} one\n{at} two\n"), false), "b\ttwo\n");
-        assert_eq!(lines.next(&format!("{at} one\n{at} two\n{at} end"), true), "b\tend\n");
-        assert!(continues("a\nh\u{fffd}", "a\nhé\n"), "a line cut within a character");
-        assert!(!continues("a\n", "b\n"));
+        let one = format!("{at} one\n");
+        assert_eq!(lines.next(&whole(&format!("{one}{at} tw")), false).unwrap(), "b\tone\n");
+        assert_eq!(lines.next(&whole(&format!("{one}{at} two\n")), false).unwrap(), "b\ttwo\n");
+        // Only what follows, from the last line given on.
+        assert_eq!(lines.resume_at(), one.len() as u64);
+        let mut cut = format!("{at} two\n{at} h").into_bytes();
+        cut.push(0xc3);
+        let part = LogPart { from: lines.resume_at(), bytes: cut };
+        assert_eq!(lines.next(&part, false).unwrap(), "", "a line cut within a character");
+        let part = LogPart { from: lines.resume_at(), bytes: format!("{at} two\n{at} hé").into() };
+        assert_eq!(lines.next(&part, true).unwrap(), "b\thé\n");
+
+        let mut lines = Lines::default();
+        lines.next(&whole("a\nb\n"), false).unwrap();
+        for other in ["a\nc\n", "a", ""] {
+            assert_eq!(lines.next(&whole(other), false), None, "{other:?}");
+        }
+    }
+
+    /// Bug this prevents: every poll of a long log downloading it from its start again. A server
+    /// that sends all of it anyway, and one whose log is shorter now, are read as they are.
+    #[test]
+    fn a_poll_asks_for_what_follows_the_last_line() {
+        let ran = |third: fn(Option<&str>) -> Canned| {
+            let polls = std::sync::atomic::AtomicUsize::new(0);
+            let logs = move |call: &forgejo_core::http::transport::RecordedCall| {
+                let range = call.header("range");
+                match polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+                    0 => Canned::text(200, "one\ntwo\n"),
+                    1 => {
+                        assert_eq!(range, Some("bytes=4-"));
+                        Canned::text(206, "two\nthree\n")
+                            .with_header("content-range", "bytes 4-13/14")
+                    }
+                    _ => third(range),
+                }
+            };
+            let listed = r#"[{"id":11,"name":"build","status":"running"}]"#;
+            let fake = t::transport()
+                .on_sequence(
+                    method("GET"),
+                    &format!("{JOBS}/11"),
+                    vec![job("running", 1), job("running", 1), job("success", 1)],
+                )
+                .on_fn(method("GET"), &format!("{JOBS}/11/logs"), logs);
+            followed(on(fake, "GET", &format!("{RUN}/jobs"), Canned::json(200, listed)), &[])
+        };
+        let (result, out) = ran(|range| {
+            assert_eq!(range, Some("bytes=8-"));
+            Canned::text(206, "three\nend").with_header("content-range", "bytes 8-16/17")
+        });
+        result.unwrap();
+        assert_eq!(out, "one\ntwo\nthree\nend\n");
+        let (result, out) = ran(|_| Canned::text(200, "one\ntwo\nthree\n"));
+        result.unwrap();
+        assert_eq!(out, "one\ntwo\nthree\n");
+        let (result, _) = ran(|range| match range {
+            Some(_) => Canned::text(416, "invalid range"),
+            None => Canned::text(200, "other\n"),
+        });
+        assert!(result.unwrap_err().to_string().contains("is not the one that was followed"));
     }
 }
