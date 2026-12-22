@@ -47,6 +47,15 @@ impl Server {
                     } else {
                         ("201 Created", r#"{"number":4,"html_url":"https://h.test/4"}"#)
                     }
+                } else if path.ends_with("/reviews/9") {
+                    ("404 Not Found", r#"{"message":"gone"}"#)
+                } else if path.contains("/reviews") {
+                    (
+                        "200 OK",
+                        r#"[{"id":9,"state":"PENDING","commit_id":"abc","user":{"login":"me"}}]"#,
+                    )
+                } else if path.contains("/pulls/42") {
+                    ("200 OK", r#"{"number":42,"state":"open","head":{"ref":"x","sha":"abc"}}"#)
                 } else if path.contains("/labels") {
                     ("200 OK", r#"[{"id":7,"name":"it's a bug"}]"#)
                 } else {
@@ -191,6 +200,29 @@ fn a_draft_an_older_fjo_saved_is_named_and_not_used() {
         assert_eq!(said.contains("pr-create-a-b-c.json"), named, "{repo}: {said}");
         assert!(!said.contains("private"), "{said}");
     }
+    assert!(server.created.lock().expect("the log").is_empty());
+}
+
+/// Bug this prevents: a text that was piped in lost, when the review it was for was deleted while it
+/// was written.
+#[test]
+fn a_piped_text_is_saved_when_the_review_it_is_for_is_gone() {
+    let server = Server::start();
+    let (_dir, home) = home(&server);
+    let failed = hermetic(fjo(), &home)
+        .args(["pr", "review", "submit", "42", "--comment", "-F", "-", "-R", "o/r"])
+        .args(["--host", &server.url])
+        .env("FORGEJO_HOST", &server.url)
+        .write_stdin("two long\nparagraphs\n")
+        .assert()
+        .code(1);
+    let said = String::from_utf8_lossy(&failed.get_output().stderr).into_owned();
+    assert!(said.contains("review 9 was deleted"), "{said}");
+    assert!(said.contains("the text from standard input was not sent, and is saved"), "{said}");
+    let saved = std::fs::read_dir(&home).expect("the home").flatten().map(|f| f.path());
+    let saved: Vec<_> = saved.filter(|p| p.to_string_lossy().contains("fjo-body")).collect();
+    let [saved] = &saved[..] else { panic!("{saved:?}: {said}") };
+    assert_eq!(std::fs::read_to_string(saved).expect("the text"), "two long\nparagraphs\n");
     assert!(server.created.lock().expect("the log").is_empty());
 }
 

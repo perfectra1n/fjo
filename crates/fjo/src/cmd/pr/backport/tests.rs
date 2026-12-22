@@ -13,12 +13,13 @@ use serde_json::{Value, json};
 
 use super::landed::Landed;
 use super::*;
+
 use crate::cmd::support::testing;
 
 const PULLS: &str = "/api/v1/repos/o/r/pulls";
 
 /// A clone of a repository with `main` and `release/1`, both at `base`.
-struct Clone {
+pub(super) struct Clone {
     dir: tempfile::TempDir,
     /// Every commit is a minute after the one before it, as `git rebase` can tell apart.
     clock: Cell<u32>,
@@ -41,15 +42,15 @@ impl Clone {
         clone
     }
 
-    fn here(&self) -> std::path::PathBuf {
+    pub(super) fn here(&self) -> std::path::PathBuf {
         self.dir.path().join("here")
     }
 
-    fn git(&self) -> GitCli {
+    pub(super) fn git(&self) -> GitCli {
         GitCli::in_dir(self.here())
     }
 
-    fn sh(&self, args: &[&str]) -> String {
+    pub(super) fn sh(&self, args: &[&str]) -> String {
         let date = format!("2020-01-01T00:{:02}:00Z", self.clock.get());
         let out = fjo_testenv::git()
             .current_dir(self.here())
@@ -61,7 +62,7 @@ impl Clone {
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     }
 
-    fn commit(&self, subject: &str, file: &str, contents: &str) -> String {
+    pub(super) fn commit(&self, subject: &str, file: &str, contents: &str) -> String {
         self.clock.set(self.clock.get() + 1);
         std::fs::write(self.here().join(file), contents).unwrap();
         self.sh(&["add", "-A"]);
@@ -101,12 +102,12 @@ impl Clone {
         self.sh(&["rev-list", "--reverse", range]).lines().map(str::to_owned).collect()
     }
 
-    fn at(&self, refname: &str) -> String {
+    pub(super) fn at(&self, refname: &str) -> String {
         self.sh(&["ls-remote", "origin", refname]).split('\t').next().unwrap().to_owned()
     }
 
     /// Whatever else happened, the clone is on `main`, with nothing changed and no backport about.
-    fn assert_nothing_left(&self) {
+    pub(super) fn assert_nothing_left(&self) {
         assert_eq!(self.sh(&["branch", "--list", "--format=%(refname:short)", "backport*"]), "");
         assert_eq!(self.sh(&["worktree", "list"]).lines().count(), 1);
         assert_eq!(self.sh(&["branch", "--show-current"]), "main");
@@ -238,7 +239,7 @@ fn a_shallow_clone_is_refused() {
 }
 
 /// Pull request 42 of `o/r`, whose two commits were merged into `main`.
-fn merged() -> (Clone, Found, Vec<String>) {
+pub(super) fn merged() -> (Clone, Found, Vec<String>) {
     let clone = Clone::new();
     let picks = clone.topic().to_vec();
     clone.sh(&["merge", "-q", "--no-ff", "-m", "merge", "topic"]);
@@ -256,7 +257,7 @@ fn merged() -> (Clone, Found, Vec<String>) {
     (clone, Found { slug: RepoSlug::new("o", "r"), pr }, picks)
 }
 
-fn origin() -> Pushing {
+pub(super) fn origin() -> Pushing {
     Pushing { remote: "origin".into(), tracks: true }
 }
 
@@ -268,7 +269,7 @@ fn forge(answer: Canned) -> Arc<FakeTransport> {
     Arc::new(testing::on(testing::transport(), "POST", PULLS, answer))
 }
 
-fn accepting() -> Arc<FakeTransport> {
+pub(super) fn accepting() -> Arc<FakeTransport> {
     forge(Canned::json(201, opened().to_string()))
 }
 
@@ -349,11 +350,13 @@ async fn nothing_is_picked_where_another_branch_is_checked_out() {
     let e = cx.make(&cx.target("release/1", None).unwrap()).await.unwrap_err();
     assert!(e.to_string().contains("git has main checked out"), "{e}");
     assert_eq!(clone.sh(&["rev-parse", "main"]), before);
-    clone.assert_nothing_left();
+    // What is in it cannot be told then, so the worktree is not removed either.
+    let record = Record::unfinished(&git, None).unwrap();
+    assert!(record.worktree.is_some_and(|dir| dir.exists()));
 }
 
 /// Make `to` conflict with what 42 did to `b`.
-fn conflicting(clone: &Clone, to: &str) {
+pub(super) fn conflicting(clone: &Clone, to: &str) {
     clone.sh(&["checkout", "-q", "-b", "other", &format!("origin/{to}")]);
     clone.commit("another b", "b", "other\n");
     clone.sh(&["push", "-q", "origin", &format!("HEAD:{to}")]);
@@ -394,7 +397,7 @@ async fn a_kept_conflict_is_finished_once_it_is_resolved() {
 
     let open = |dir: &Path| Box::new(GitCli::in_dir(dir)) as Box<dyn GitCtx>;
     let refused = |why: &str| {
-        let e = finish_picking(&git, &record, open).unwrap_err().to_string();
+        let e = finish_picking(&git, &record, open, YesArg::default()).unwrap_err().to_string();
         assert!(e.contains(why), "{e}");
     };
     refused("conflicts in");
@@ -403,27 +406,28 @@ async fn a_kept_conflict_is_finished_once_it_is_resolved() {
     refused("still, in b;");
     there(&["add", "b"]);
     std::fs::write(dir.join("b"), "one more thing\n").unwrap();
-    refused("`git add` or discard them");
+    refused("`git add` those that belong to it");
     there(&["checkout", "-q", "b"]);
     // Nothing asks for the message.
     clone.sh(&["config", "core.editor", "false"]);
-    finish_picking(&git, &record, open).unwrap();
+    finish_picking(&git, &record, open, YesArg::default()).unwrap();
     assert_eq!(there(&["show", "HEAD:b"]), "both");
     let message = there(&["log", "-1", "--format=%B"]);
     assert!(message.starts_with("add b\n\n(cherry picked from"), "{message}");
     assert!(!message.contains("Conflicts"), "{message}");
     std::fs::write(dir.join("b"), "one more thing\n").unwrap();
-    refused("commit or discard them");
+    refused("commit those that belong to it");
     there(&["checkout", "-q", "b"]);
     std::fs::write(dir.join("notes"), "mine\n").unwrap();
-    finish_picking(&git, &record, open).unwrap();
+    finish_picking(&git, &record, open, YesArg::default()).unwrap();
 
     let api = testing::api(Arc::clone(&fake));
     let opening =
         Opening { git: &git, api: &api, found: &scene.1, pushing: &origin(), milestone: None };
     opening.finish(&record).await.unwrap();
-    let tree = GitCli::in_dir(&dir);
-    let remove = || remove_worktree(&git, &dir, Some(&tree));
+    let (tree, pushed) = (GitCli::in_dir(&dir), clone.at("refs/heads/backport-42-release-1"));
+    let (branch, kept) = (&record.branch, Some(pushed.as_str()));
+    let remove = || Leaving { dir: &dir, tree: &tree, branch, kept, ours: None }.remove(&git);
     remove();
     assert!(dir.join("notes").exists(), "a file nobody committed is not deleted");
     std::fs::write(clone.here().join(".git/info/exclude"), "notes\n").unwrap();
@@ -455,12 +459,12 @@ async fn going_on_picks_the_commits_that_are_left() {
 
     std::fs::write(dir.join("a"), "both\n").unwrap();
     there(&["add", "a"]);
-    let e = finish_picking(&git, &record, open).unwrap_err();
+    let e = finish_picking(&git, &record, open, YesArg::default()).unwrap_err();
     assert!(format!("{e:?}").contains("conflicts in b"), "{e:?}");
     // As the target has it: nothing is left of that commit.
     there(&["checkout", "-q", "--ours", "b"]);
     there(&["add", "b"]);
-    finish_picking(&git, &record, open).unwrap();
+    finish_picking(&git, &record, open, YesArg::default()).unwrap();
     let range = format!("{}..HEAD", record.onto);
     assert_eq!(there(&["log", "--format=%s", &range]), "add a");
 }
@@ -515,7 +519,7 @@ async fn a_failed_push_or_request_is_finished_from_where_it_was() {
     let git = clone.git();
     let record = Record::unfinished(&git, None).unwrap();
     assert_eq!(record.worktree, None, "it is picked");
-    finish_picking(&git, &record, |_| panic!("no worktree")).unwrap();
+    finish_picking(&git, &record, |_| panic!("no worktree"), YesArg::default()).unwrap();
     let finish = async |fake: &Arc<FakeTransport>| {
         let api = testing::api(Arc::clone(fake));
         let opening =
@@ -645,5 +649,7 @@ fn what_the_flags_contradict_is_refused() {
     assert!(check(&parsed(&["x", "42"]).unwrap()).is_err());
     let two = parsed(&["x", "42", "--to", "a", "--to", "b", "--branch", "n"]).unwrap();
     assert!(check(&two).is_err());
+    assert!(check(&parsed(&["x", "42", "--to", "a", "--yes"]).unwrap()).is_err());
+    assert!(check(&parsed(&["x", "--continue", "--yes"]).unwrap()).is_ok());
     assert!(check(&parsed(&["x", "--continue", "--branch", "n"]).unwrap()).is_ok());
 }

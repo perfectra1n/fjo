@@ -58,7 +58,6 @@ use forgejo_client::Api;
 use forgejo_core::context::RepoContext;
 use forgejo_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx, Refspec};
 use forgejo_core::dry_run::shell_word;
-use forgejo_core::error::render::Command;
 use forgejo_core::error::{ErrorKind, StepFailure};
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::{IssueIndex, LabelId};
@@ -330,8 +329,12 @@ async fn open(
     let number = unread.as_ref().map_or(Some(pr.number.get()), |unread| unread.number);
     let number = number.map_or_else(|| "NUMBER".to_owned(), |n| n.to_string());
     let edit = edit.operand(&number);
-    if args.agit {
-        agit_leftovers(args, edit.clone());
+    if args.agit
+        && let Some((what, flags)) = agit_leftovers(args)
+    {
+        let edit = edit.clone();
+        let edit = flags.iter().fold(edit, |cmd, (flag, value)| cmd.flag_value(flag, value));
+        support::warn(&format!("`{edit}` sets {what}"));
     }
     if unread.is_some() {
         let why = "the pull request could not be read back, so this was not tried";
@@ -372,20 +375,27 @@ async fn open(
     Ok(Some((pr, slug, rest)))
 }
 
-/// Say how to give the pull request that a push opened what no push option carries.
-fn agit_leftovers(args: &Args, edit: Command) {
-    let users = args.assignee.iter().map(|u| ("--add-assignee", u.to_string()));
-    let labels = args.label.iter().map(|l| ("--add-label", l.clone()));
-    let milestone = args.milestone.iter().map(|m| ("--milestone", m.clone()));
-    let due = args.deadline.iter().map(|d| ("--deadline", d.to_string()));
-    let mut left = users.chain(labels).chain(milestone).chain(due).peekable();
-    if left.peek().is_some() {
-        let edit = left.fold(edit, |cmd, (flag, value)| cmd.flag_value(flag, &value));
-        support::warn(&format!(
-            "a push carries the title and the description alone: `{edit}` sets the assignees, the \
-             labels, the milestone and the due date"
-        ));
-    }
+/// What was asked for that no push option carries: `the labels and the milestone`, and the flags of
+/// `pr edit` that set it. `None` when there is nothing.
+fn agit_leftovers(args: &Args) -> Option<(String, Vec<(&'static str, String)>)> {
+    let each = |flag: &'static str, values: Vec<String>| {
+        values.into_iter().map(move |value| (flag, value)).collect::<Vec<_>>()
+    };
+    let users = args.assignee.iter().map(ToString::to_string).collect();
+    let left: Vec<_> = [
+        ("the assignees", each("--add-assignee", users)),
+        ("the labels", each("--add-label", args.label.clone())),
+        ("the milestone", each("--milestone", args.milestone.iter().cloned().collect())),
+        ("the due date", {
+            each("--deadline", args.deadline.iter().map(ToString::to_string).collect())
+        }),
+    ]
+    .into_iter()
+    .filter(|(_, flags)| !flags.is_empty())
+    .collect();
+    let named: Vec<&str> = left.iter().map(|(name, _)| *name).collect();
+    let flags = left.into_iter().flat_map(|(_, flags)| flags).collect();
+    (!named.is_empty()).then(|| (named.join(" and "), flags))
 }
 
 /// One run of the command, with what it knows once its base branch is known.
@@ -880,6 +890,19 @@ impl Opening<'_> {
                 self.slug
             ))
         })?;
+        crate::cmd::repo::say_where_else_it_pushes(
+            self.rt.git(),
+            self.rt.host(),
+            &remote,
+            self.slug,
+        )?;
+        // Now, and not once it is pushed: whoever tries it out, or whose push fails, is to know.
+        if let Some((what, _)) = agit_leftovers(self.args) {
+            support::warn(&format!(
+                "a push carries the title and the description alone, so the pull request is opened \
+                 without {what}"
+            ));
+        }
         Ok(Route::Agit { remote, to: AgitRef::new(self.base, &topic)?, topic })
     }
 
@@ -1213,6 +1236,35 @@ mod tests {
             let command = format!("fjo pr edit {number} --host forge.test -R o/r");
             assert!(said.contains(&format!("{command} --add-reviewer bob")), "{said}");
         }
+    }
+
+    /// Bug this prevents: what a push leaves out of the pull request said only once it was open, and
+    /// not at all by a dry run or when the push failed.
+    #[test]
+    fn what_an_agit_push_leaves_out_is_said_before_it() {
+        use crate::cmd::support::testing as t;
+        let run = |git: fn() -> FakeGit, more: &str| {
+            let argv = format!("pr create --agit -B main --topic t --title T -b B -R o/r{more}");
+            let argv: Vec<&str> = argv.split(' ').collect();
+            t::run_both(&argv, &std::sync::Arc::new(t::transport()), git)
+        };
+        let refused = || t::checkout().with_response(GitOutput::failure(1, "rejected"));
+        let without = "is opened without the labels and the milestone";
+        let failed = run(refused, " -l bug -m v1");
+        assert!(failed.result.is_err() && failed.err.contains(without), "{}", failed.err);
+        let dry = run(refused, " -l bug -m v1 --dry-run");
+        assert!(dry.err.contains(without), "{}", dry.err);
+        assert!(!run(refused, "").err.contains("without"));
+
+        // Once there is a number, how to set them.
+        let pushed = || {
+            let said = "remote:   https://forge.test/o/r/pulls/12\n".to_owned();
+            t::checkout().with_response(GitOutput { stderr: said, ..GitOutput::success() })
+        };
+        let made = run(pushed, " -l bug -m v1");
+        made.result.expect("open");
+        let edit = "pr edit 12 --host forge.test -R o/r --add-label bug --milestone v1`";
+        assert!(made.err.contains(edit), "{}", made.err);
     }
 
     /// Bug this prevents: nothing on stdout for a pull request that is open, because its reviewer or

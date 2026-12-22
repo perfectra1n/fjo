@@ -753,7 +753,7 @@ impl Interact {
             Ext::Page | Ext::Shell | Ext::Diff | Ext::Json => saved,
         };
         if changed && !text.trim().is_empty() {
-            let kept = Written { text: text.clone(), ext, holds };
+            let kept = Written { whence: Whence::Editor, text: text.clone(), ext, holds };
             WRITTEN.with(|w| *w.borrow_mut() = Some(kept));
         }
         Ok(text)
@@ -781,8 +781,37 @@ pub enum Holds {
     Comments { flags: String },
 }
 
-/// Text from an editor that has not gone out yet.
+/// Where text came from that only this command has: nothing else could give it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Whence {
+    Editor,
+    /// `-F -`.
+    Stdin,
+    Prompt,
+}
+
+impl Whence {
+    fn said(self) -> &'static str {
+        match self {
+            Self::Editor => "what you wrote in the editor",
+            Self::Stdin => "the text from standard input",
+            Self::Prompt => "what you typed",
+        }
+    }
+
+    /// The flag that the saved text takes the place of.
+    fn in_place_of(self) -> &'static str {
+        match self {
+            Self::Editor => " in place of -e",
+            Self::Stdin => " in place of `-F -`",
+            Self::Prompt => "",
+        }
+    }
+}
+
+/// Text that has not gone out yet.
 struct Written {
+    whence: Whence,
     text: String,
     ext: Ext,
     holds: Holds,
@@ -797,8 +826,20 @@ thread_local! {
 pub fn instead(text: String, ext: Ext, holds: Holds) {
     WRITTEN.with(|w| {
         if let Some(kept) = w.borrow_mut().as_mut() {
-            *kept = Written { text, ext, holds };
+            *kept = Written { whence: Whence::Editor, text, ext, holds };
         }
+    });
+}
+
+/// Keep `body`, which came from `whence`, as an editor session's text is kept, unless one is kept
+/// already.
+pub fn hold(body: &str, whence: Whence) {
+    if body.trim().is_empty() {
+        return;
+    }
+    let (text, ext) = (body.to_owned(), Ext::Markdown);
+    WRITTEN.with(|w| {
+        w.borrow_mut().get_or_insert(Written { whence, text, ext, holds: Holds::Body });
     });
 }
 
@@ -807,7 +848,7 @@ pub fn delivered() {
     WRITTEN.with(|w| w.borrow_mut().take());
 }
 
-/// `result`, having saved what was written in an editor when the command failed before the text
+/// `result`, having saved what was written in an editor, or [held](hold), when the command failed before the text
 /// went out: a refusal, a lost connection or a mistake in another flag must not cost it. Every
 /// command ends here.
 pub fn rescue(result: Result<()>) -> Result<()> {
@@ -816,15 +857,17 @@ pub fn rescue(result: Result<()>) -> Result<()> {
     if let Err(e) = &result
         && !forgejo_core::dry_run::withheld(e)
         && let Some(written) = written
+        && let whence = written.whence
         && let Some(how) = written.save()
     {
+        let what = whence.said();
         super::warn(&match super::arrival(e) {
             None => format!(
-                "what you wrote in the editor was not sent, and is saved; run the command again \
+                "{what} was not sent, and is saved; run the command again \
                  with {how}"
             ),
             Some(arrival) => format!(
-                "what you wrote in the editor {arrival}. It is saved: run the command again with \
+                "{what} {arrival}. It is saved: run the command again with \
                  {how}"
             ),
         });
@@ -876,7 +919,8 @@ impl Written {
             _ => "--body-file",
         };
         let path = shell_word(&save_body(&body, self.ext)?);
-        Some(format!("`{flags}{file} {path}` in place of -e{end}"))
+        let instead = self.whence.in_place_of();
+        Some(format!("`{flags}{file} {path}`{instead}{end}"))
     }
 }
 

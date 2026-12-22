@@ -21,11 +21,12 @@ use forgejo_model::{
 };
 
 use super::super::common::{self, Found};
+use super::last_look::{Goes, Heads, look};
 use super::read::{get, missing_review, reviewer};
 use super::{Verdict, conflict};
 use crate::args::{MatchHead, PrSelector, PrState, YesArg};
 use crate::cmd::support::targets::Plan;
-use crate::cmd::support::{self, BodyOpts, Emit, Ext, interact, usage};
+use crate::cmd::support::{self, BodyOpts, Emit, interact, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -142,9 +143,15 @@ pub async fn run_submit(
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
     let review = to_submit(&api, &found, args.review).await?;
     let (id, n) = (review.id, found.pr.number);
-    let head = common::head_sha(&found.pr);
-    common::check_head(n, args.match_head_commit.as_ref(), head.as_deref())?;
     let verdict = event != ReviewStateType::Comment;
+    // Forgejo records it for the pull request's own ref, whatever the branch is at.
+    let head = if verdict {
+        let heads = Heads::settled(&api, &found.slug, &found.pr).await?;
+        heads.for_a_verdict(n)?.map(str::to_owned)
+    } else {
+        common::head_sha(&found.pr)
+    };
+    common::check_head(n, args.match_head_commit.as_ref(), head.as_deref())?;
     let of = Some(review.commit_id.as_str()).filter(|sha| !sha.is_empty()).or(head.as_deref());
     // Before the editor opens: no text is written for a review that is not sent.
     if verdict && args.match_head_commit.is_none() {
@@ -155,14 +162,14 @@ pub async fn run_submit(
         false if !review.body.trim().is_empty() => review.body.clone(),
         // Forgejo puts the text sent in place of the review's own.
         true if args.body.editor && !review.body.trim().is_empty() => {
-            let text = args.body.read(rt, &review.body, Ext::Markdown)?.unwrap_or_default();
+            let text = super::given(rt, &args.body, &review.body)?.unwrap_or_default();
             if text.trim().is_empty() {
                 return Err(interact::cancelled());
             }
             text
         }
         _ if event == ReviewStateType::Approved => {
-            args.body.read(rt, "", Ext::Markdown)?.unwrap_or_default()
+            super::given(rt, &args.body, "")?.unwrap_or_default()
         }
         _ => {
             let why = format!("Forgejo requires a body for a {} review", event.as_str());
@@ -173,11 +180,12 @@ pub async fn run_submit(
     // Forgejo takes the head as it is when the request arrives, and no commit with it.
     if verdict {
         let now = api.repo().get_pull_request(owner, name, found.index()).await?;
-        let now = common::head_sha(&now);
+        let now = Heads::settled(&api, &found.slug, &now).await?;
         // The text the review has is sent by itself.
         let own = Some(body.as_str()).filter(|body| *body != review.body);
-        same_head(&found, args, &event, (head.as_deref(), now.as_deref()), own)?;
+        same_head(&found, args, &event, (head.as_deref(), now.for_a_verdict(n)?), own)?;
     }
+    look(&api, &found, Goes::Into(id)).await?;
     let options = SubmitPullReviewOptions { body: Some(body), event: Some(event.clone()) };
     let sent = api
         .repo()
@@ -194,7 +202,9 @@ pub async fn run_submit(
             event.as_str()
         ));
     }
-    if !verdict && of != head.as_deref() {
+    if verdict {
+        super::recorded(&found, &sent, head.as_deref(), false);
+    } else if of != head.as_deref() {
         support::warn(&format!(
             "the head of #{n} has moved since you started the review; Forgejo shows it as a \
              review of the head as it is now"
@@ -410,6 +420,7 @@ mod tests {
     use forgejo_core::http::FakeTransport;
     use forgejo_core::http::transport::Canned;
 
+    use super::super::testing::{OWN_REF, own_ref};
     use crate::cmd::support::testing;
 
     /// Bug this prevents: `--review` taking any number of values, so `delete --review 9 42`
@@ -575,9 +586,15 @@ mod tests {
 
     /// [`fake`] with one more review.
     fn with_review(json: &str) -> Arc<FakeTransport> {
-        let f = testing::on(testing::transport(), "GET", PULL, Canned::json(200, PR));
+        with_review_over(testing::transport(), json)
+    }
+
+    /// [`with_review`], after the routes of `first`.
+    fn with_review_over(first: FakeTransport, json: &str) -> Arc<FakeTransport> {
+        let f = testing::on(first, "GET", PULL, Canned::json(200, PR));
         let f = testing::on(f, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
         let f = testing::on(f, "GET", BASE, testing::one_page(&format!("[{json}]")));
+        let f = testing::on(f, "GET", OWN_REF, own_ref("abc"));
         let f = testing::on(f, "GET", &format!("{BASE}/9"), Canned::json(200, json.to_owned()));
         let answer = |dismissed: bool| {
             Canned::json(200, format!(r#"{{"id":9,"state":"APPROVED","dismissed":{dismissed}}}"#))
@@ -654,6 +671,7 @@ mod tests {
         const NEW: &str = "def5678000000000000000000000000000000000";
         let on = |heads: [&'static str; 2]| {
             let reads = std::sync::atomic::AtomicUsize::new(0);
+            let own = std::sync::atomic::AtomicUsize::new(0);
             let review = format!("[{}]", NOTED.replace("\"abc\"", &format!("\"{OLD}\"")));
             let f = testing::on_fn(
                 testing::transport(),
@@ -666,6 +684,12 @@ mod tests {
             );
             let f = testing::on(f, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
             let f = testing::on(f, "GET", BASE, testing::one_page(&review));
+            let one = review.trim_matches(['[', ']']).to_owned();
+            let f = testing::on(f, "GET", &format!("{BASE}/9"), Canned::json(200, one));
+            let f = testing::on_fn(f, "GET", OWN_REF, move |_| {
+                let read = own.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                own_ref(heads[read.min(1)])
+            });
             let done = Canned::json(200, r#"{"id":9,"state":"APPROVED"}"#);
             Arc::new(testing::on(f, "POST", &format!("{BASE}/9"), done))
         };
@@ -682,6 +706,48 @@ mod tests {
         // And not another.
         let e = run(&[&submit[..], &["--match-head-commit", "abc1234"]].concat(), &f).unwrap_err();
         assert!(shown(&e).contains("not abc1234"), "{}", shown(&e));
+    }
+
+    /// Bug this prevents: an approval recorded for a commit nobody approved. Forgejo records it for the
+    /// pull request's own ref, which it moves a while after a push: the reviewer has seen the head.
+    #[test]
+    fn a_verdict_waits_for_forgejo_to_catch_up_with_the_head() {
+        let submit = ["pr", "review", "submit", "42", "-a"];
+        let behind = |refs: Vec<Canned>| {
+            let first = testing::transport().on_sequence(testing::method("GET"), OWN_REF, refs);
+            with_review_over(first, NOTED)
+        };
+        let f = behind(vec![own_ref("0ld1234")]);
+        let said = say(&submit, &f);
+        assert!(said.err.contains("waiting a few seconds"), "{}", said.err);
+        let e = said.result.unwrap_err();
+        assert_eq!(e.exit_code(), 1, "{e}");
+        assert!(shown(&e).contains("is abc, and Forgejo still has 0ld1234"), "{}", shown(&e));
+        assert_eq!(sent(&f, ""), None);
+        let f = behind(vec![own_ref("0ld1234"), own_ref("abc")]);
+        say(&submit, &f).result.unwrap();
+        assert!(sent(&f, "").is_some());
+    }
+
+    /// Bug this prevents: an approval of a commit pushed at the last moment taken for the one asked
+    /// for. The answer says what it was recorded for.
+    #[test]
+    fn a_verdict_recorded_for_another_commit_is_said() {
+        for (more, why) in [
+            (r#""commit_id":"def5678""#, "for def5678, not abc"),
+            (r#""commit_id":"abc","stale":true"#, "as stale"),
+        ] {
+            let answer = format!(r#"{{"id":9,"state":"APPROVED",{more}}}"#);
+            let (first, answer) = (testing::transport(), Canned::json(200, answer));
+            let first = testing::on(first, "POST", &format!("{BASE}/9"), answer);
+            let f = with_review_over(first, NOTED);
+            let said = say(&["pr", "review", "submit", "42", "-a"], &f);
+            said.result.unwrap();
+            assert!(said.err.contains(why), "{}", said.err);
+            let back =
+                "`fjo pr review delete 42 --host forge.test -R o/r --review 9` takes it back";
+            assert!(said.err.contains(back), "{}", said.err);
+        }
     }
 
     /// Bug this prevents: `--review` naming somebody else's draft and submitting one's own, which is
