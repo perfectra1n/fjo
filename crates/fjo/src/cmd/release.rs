@@ -460,6 +460,10 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         )));
     }
 
+    if a.target.is_some() && tags.contains(&a.tag) {
+        support::warn(&target_does_not_move(&a.tag));
+    }
+
     let mut notes =
         BodySource { text: a.notes.as_deref(), file: a.notes_file.as_deref(), names: NOTES }
             .read(&mut std::io::stdin())?
@@ -664,11 +668,8 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
             return Err(support::usage("nothing to change: the notes were saved as they were"));
         }
     }
-    if a.commitish.is_some() && !existing.draft {
-        support::warn(&format!(
-            "note: {} is published, so its tag exists already, and --target does not move it",
-            existing.tag_name
-        ));
+    if let Some(note) = unused_target(cx, a, &existing).await? {
+        support::warn(&note);
     }
     // A sparse patch matters most here: `EditReleaseOption` sends `draft: false` whether or not
     // the user asked, so a `-n notes` edit of a draft release would publish it.
@@ -677,6 +678,29 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
     cx.emit.one_text(&release, |_| {
         format!("Updated {} {}\n{}\n", kind(&release), release.tag_name, release.html_url)
     })
+}
+
+/// That the `--target` of an edit does nothing, when the release ends with a git tag that exists:
+/// `--tag`'s, or the one it has. Whether it is published does not say so either way.
+async fn unused_target(cx: &Cx, a: &EditArgs, existing: &Release) -> Result<Option<String>> {
+    if a.commitish.is_none() {
+        return Ok(None);
+    }
+    let tag = a.new_tag.as_deref().unwrap_or(&existing.tag_name);
+    // Only a note: the edit does not depend on it.
+    match cx.api.repo().get_tag(cx.owner()?, cx.name()?, tag).await {
+        Ok(_) => Ok(Some(target_does_not_move(tag))),
+        Err(e) => {
+            cx.trace(&format!("no git tag {tag}: {e}"));
+            Ok(None)
+        }
+    }
+}
+
+/// `--target` is for a tag that has yet to be made: a release takes the git tag `tag` where it is
+/// (`createTag` in `services/release/release.go`).
+fn target_does_not_move(tag: &str) -> String {
+    format!("note: the git tag {tag} exists already, and --target does not move it")
 }
 
 /// Forgejo takes an empty title or empty notes in an edit for ones that were not sent, and answers
@@ -1019,6 +1043,50 @@ mod tests {
         let (result, _, sent) = edited(": > \"$1\"").await;
         assert!(result.unwrap_err().to_string().contains("Forgejo keeps the notes"));
         assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    /// Bug this prevents: `edit v1 --tag v2 --target REF` told that `--target` does nothing, when
+    /// it is where `v2` is made; and nothing said for a draft whose tag is there already.
+    #[tokio::test]
+    async fn an_edit_says_when_its_target_moves_no_tag() {
+        // One is there, and the others are not.
+        let tag = "/api/v1/repos/perf3ct/fjo/tags/there";
+        let fake = Arc::new(FakeTransport::new().on(
+            method!("GET"),
+            tag,
+            Canned::json(200, r#"{"name":"there"}"#),
+        ));
+        let (buf, globals) = (Buffer::default(), GlobalOpts::default());
+        let cx = cx(Arc::clone(&fake), &buf, &globals, Term::piped());
+        let said = async |has: &str, draft: bool, to: Option<&str>, target: Option<&str>| {
+            let release = serde_json::json!({"id": 3, "tag_name": has, "draft": draft});
+            let release: Release = serde_json::from_value(release).unwrap();
+            let args = EditArgs {
+                target: TagArgs { tag: has.to_owned() },
+                title: None,
+                notes: None,
+                notes_file: None,
+                editor: false,
+                commitish: target.map(str::to_owned),
+                draft: None,
+                prerelease: None,
+                new_tag: to.map(str::to_owned),
+            };
+            unused_target(&cx, &args, &release).await.unwrap()
+        };
+        let note = "note: the git tag there exists already, and --target does not move it";
+        for draft in [true, false] {
+            assert_eq!(said("there", draft, None, Some("main")).await.as_deref(), Some(note));
+            assert_eq!(
+                said("gone", draft, Some("there"), Some("main")).await.as_deref(),
+                Some(note)
+            );
+            assert_eq!(said("there", draft, Some("new"), Some("main")).await, None);
+            assert_eq!(said("gone", draft, None, Some("main")).await, None);
+        }
+        let asked = fake.call_count();
+        assert_eq!(said("there", false, None, None).await, None);
+        assert_eq!(fake.call_count(), asked, "nothing is asked without --target");
     }
 
     /// Bug this prevents: uploading a second asset with a name that is already taken, leaving a
