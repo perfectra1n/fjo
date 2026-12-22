@@ -127,7 +127,7 @@ fn verdict(status: &CombinedStatus) -> Verdict {
 
 /// The combined status of `sha`, treating "this repository has no CI" as an empty result.
 ///
-/// A 404 on the status endpoint means the *commit* is not known to the instance — which happens for
+/// Forgejo's own 404 on the status endpoint means the *commit* is not known to the instance — which happens for
 /// an AGit pull request whose commits have been garbage-collected, and for a fork whose objects were
 /// never mirrored. Neither is a check failure, so both come back as an empty status rather than as an
 /// error the user cannot act on. A caller that needs the commit to exist checks that first, and asks
@@ -212,11 +212,7 @@ async fn read(
             None => none(),
         }),
         // Only on the first page: a 404 on a later one must not throw away what was read.
-        Err(e)
-            if unknown == Unknown::HasNoChecks
-                && first.is_none()
-                && (e.is_not_found() || e.answered_not_found()) =>
-        {
+        Err(e) if unknown == Unknown::HasNoChecks && first.is_none() && e.answered_not_found() => {
             Ok(none())
         }
         Err(e) => Err(e),
@@ -640,6 +636,25 @@ mod tests {
         }));
         let api = t::api_at(t::EXAMPLE, fake);
         assert!(combined(&api, &RepoSlug::new("them", "proj"), &sha).await.is_err());
+    }
+
+    /// Bug this prevents: "no checks", exit 0, when something before Forgejo answered with a page of
+    /// its own. Forgejo's own 404 says that it does not have the commit.
+    #[tokio::test]
+    async fn only_forgejos_own_404_means_no_checks() {
+        use crate::cmd::support::testing as t;
+        use forgejo_core::http::transport::Canned;
+        let sha = sha();
+        let path = format!("/api/v1/repos/them/proj/commits/{sha}/status");
+        for (answer, none) in [
+            (Canned::json(404, r#"{"message":"not found"}"#), true),
+            (Canned::html(404, "<html>404</html>"), false),
+        ] {
+            let fake = std::sync::Arc::new(t::on(t::transport(), "GET", &path, answer));
+            let api = t::api_at(t::EXAMPLE, fake);
+            let got = combined(&api, &RepoSlug::new("them", "proj"), &sha).await;
+            assert_eq!(got.is_ok(), none, "{got:?}");
+        }
     }
 
     /// Several pages combine by Forgejo's precedence, with the empty "queued" state as pending, so
