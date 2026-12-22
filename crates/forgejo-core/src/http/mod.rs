@@ -386,6 +386,8 @@ impl Paging {
 // -------------------------------------------------------------------------------- the client
 
 type WaitSink = Arc<dyn Fn(&WaitNotice) + Send + Sync>;
+/// Told that something happened, for the binary to remember or say.
+pub(crate) type Signal = Arc<dyn Fn() + Send + Sync>;
 
 struct Inner {
     /// `https://host[/subpath]/api/v1`, no trailing slash.
@@ -442,6 +444,7 @@ pub struct ClientBuilder {
     login: Option<String>,
     probe_404: bool,
     on_wait: Option<WaitSink>,
+    on_write: Option<Signal>,
     tls: TlsPolicy,
     dry_run: Option<Arc<crate::dry_run::DryRunLog>>,
 }
@@ -468,6 +471,7 @@ impl Client {
             login: None,
             probe_404: true,
             on_wait: None,
+            on_write: None,
             tls: TlsPolicy::Verify,
             dry_run: None,
         }
@@ -1262,6 +1266,13 @@ impl ClientBuilder {
         self
     }
 
+    /// Called for each write as it is sent, whatever comes back: from then on the command may
+    /// have changed something. A write a dry run withholds is not sent.
+    pub fn on_write<F: Fn() + Send + Sync + 'static>(mut self, f: F) -> Self {
+        self.on_write = Some(Arc::new(f));
+        self
+    }
+
     /// Send reads, and withhold every write into `log` instead of sending it.
     ///
     /// Wraps whichever transport [`ClientBuilder::build`] ends up with — the default one or one
@@ -1284,6 +1295,7 @@ impl ClientBuilder {
             Some(t) => t,
             None => Arc::new(ReqwestTransport::with_tls(&self.user_agent, self.tls)?),
         };
+        let transport = transport::telling(transport, self.on_write);
         let transport: Arc<dyn Transport> = match self.dry_run {
             Some(log) => Arc::new(crate::dry_run::DryRunTransport::new(transport, log)),
             None => transport,

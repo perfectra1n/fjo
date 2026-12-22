@@ -60,7 +60,7 @@ use forgejo_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx};
 use forgejo_core::dry_run::shell_word;
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::LabelId;
-use forgejo_core::{Error, ErrorKind, Result};
+use forgejo_core::{Error, Result};
 use forgejo_model::{CreatePullRequestOption, PullRequest, PullReviewRequestOptions};
 use futures::StreamExt;
 
@@ -333,7 +333,7 @@ impl Draft {
                 support::interact::ask(support::interact::Needed::Flag("--title"), "Title", None)?;
         }
         if draft.title.trim().is_empty() {
-            return Err(Error::new(ErrorKind::Cancelled));
+            return Err(support::interact::cancelled());
         }
         if args.draft {
             draft.title = common::add_wip(&draft.title);
@@ -952,7 +952,10 @@ mod tests {
         let err = fill_range(&git, "main", Some("origin"), Some(SERVER)).unwrap_err();
         // The fake's fetch cannot make the commit appear, so this is the refusal — and the
         // fetch was attempted first.
-        assert!(matches!(err.kind(), ErrorKind::Usage(m) if m.contains("pass --title")), "{err}");
+        assert!(
+            matches!(err.kind(), forgejo_core::ErrorKind::Usage(m) if m.contains("pass --title")),
+            "{err}"
+        );
         let fetch = git.action_starting_with(&["fetch"]).expect("the base was fetched");
         assert!(fetch.line().ends_with("origin main"), "{}", fetch.line());
     }

@@ -292,7 +292,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | Io(_)
         | TargetsFailed { .. }
         | PartlyDone { .. }
-        | Cancelled
+        | Cancelled { .. }
         | DryRunWithheld { .. } => false,
     }
 }

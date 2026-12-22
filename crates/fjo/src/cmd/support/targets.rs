@@ -14,7 +14,9 @@
 //!    gateway before it failing, the rate limit) stops the batch instead. A 403 or a plain 500
 //!    does not: either can be about the one object a target named. When it stops, what was
 //!    done is printed, the failures before it and the targets not tried are said on stderr, and
-//!    that error is the command's answer, under its own exit code.
+//!    that error is the command's answer, under its own exit code. Ctrl-C while a target is
+//!    being acted on is not such a failure: it ends the process there and then, and nothing
+//!    after it is printed.
 //!    A write that a dry run withheld is no failure: the preview goes on to the next target. It
 //!    does end that target's own steps, so the first one is the command's answer when nothing
 //!    failed, and the report says that later steps are not shown.
@@ -22,6 +24,9 @@
 //!    printed is printed once the last is done, as **one array**, in order, through the same
 //!    pipeline (`--jq '.[].number'` sees the array). A script reads one JSON document, as it does
 //!    from a list, rather than one per target. The human view is printed as each target goes.
+//!    A document that waits is announced by one line on stderr when its target is done.
+//!    One that cannot be printed (a `--jq` that fails on the array) is a step that failed after
+//!    the targets were done, never the usage error it would have been before.
 //!    Under `--dry-run`, when any target's write was withheld no array is printed: the dry-run
 //!    report is the output.
 //! 5. **Fail if any failed**: [`ErrorKind::TargetsFailed`], listing each failure, after the
@@ -40,7 +45,7 @@ use std::fmt::Display;
 
 use forgejo_core::error::{Error, ErrorKind, Result, StepFailure, TargetsPhase};
 
-use super::emit::held;
+use super::emit::{held, unprinted};
 use super::interact::{self, Action};
 use crate::args::YesArg;
 
@@ -186,10 +191,19 @@ impl<T> Plan<T> {
         }
         let holding = held::hold();
         let mut failed: Vec<(String, StepFailure)> = Vec::new();
+        let mut done: Vec<String> = Vec::new();
         let mut withheld: Option<Error> = None;
         while let Some(Target { label, value }) = targets.next() {
+            let held = holding.len();
             match act(value).await {
-                Ok(()) => {}
+                Ok(()) => {
+                    // Its document is printed after the last target. A command stopped before
+                    // then (Ctrl-C, a job's time limit) has at least said what it did.
+                    if holding.len() > held {
+                        report(&format!("done: {label}"));
+                    }
+                    done.push(label);
+                }
                 // What the preview asked for; the dry-run report lists it.
                 Err(e) if forgejo_core::dry_run::withheld(&e) => {
                     withheld.get_or_insert(e);
@@ -208,7 +222,10 @@ impl<T> Plan<T> {
             }
         }
         if failed.is_empty() {
-            settle_or_fail(holding, withheld.is_some())?;
+            settle_or_fail(holding, withheld.is_some()).map_err(|e| {
+                let what = format!("all {total} targets are done");
+                unprinted(e, what, done)
+            })?;
             withheld.map_or(Ok(()), Err)
         } else {
             settle(holding, withheld.is_some(), report);
@@ -524,6 +541,39 @@ mod tests {
         assert_eq!(buf.text(), "3\n");
     }
 
+    /// Bug this prevents: `--jq '.[].number + "x"'`, which only the array shows to be wrong,
+    /// answering with a usage error's exit 2 once every target was deleted, as if nothing had
+    /// been. And a command stopped before the array is printed having said nothing of what it
+    /// did: each target whose document waits is named as it is done.
+    #[tokio::test]
+    async fn a_filter_that_fails_on_the_array_says_what_was_done() {
+        let fake = forge(None, None);
+        let api = testing::api(fake.clone());
+        let jq = Some(".[].number + \"x\"".into());
+        let globals = GlobalOpts { jq, ..testing::json_globals("number") };
+        let (mut emit, buf) = testing::buffered(&globals, ISSUES, &Term::piped());
+        let plan =
+            Plan::resolve(&numbers(&[1, 3]), async |n: &IssueIndex| Ok(*n), |n| *n).await.unwrap();
+        let mut lines = Vec::new();
+        let e = plan
+            .run_reporting(&mut |l| lines.push(l.to_owned()), async |n| {
+                api.issue().delete("o", "r", n.get()).await?;
+                emit.one_text(&serde_json::json!({ "number": n.get() }), |_| String::new())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(deletes(&fake).len(), 2);
+        assert_eq!(buf.text(), "");
+        assert_eq!(lines, ["done: 1", "done: 3"]);
+        assert_eq!(e.exit_code(), 1, "{e:?}");
+        let ErrorKind::PartlyDone { done, failed, .. } = e.kind() else { panic!("{e:?}") };
+        assert_eq!(done, &["1", "3"]);
+        assert!(failed[0].1.reason.contains("failed while running"), "{failed:?}");
+        let text =
+            forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
+        assert!(text.contains("would repeat it"), "{text}");
+    }
+
     /// A target that fails leaves the others' documents whole: the array of what succeeded is
     /// printed, then the command fails for the one that did not.
     #[tokio::test]
@@ -827,9 +877,10 @@ mod tests {
             .unwrap_err();
         assert!(matches!(e.kind(), ErrorKind::TargetsFailed { .. }), "{e:?}");
         assert_eq!(e.exit_code(), 1);
-        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[..2], ["done: 1", "done: 3"]);
         assert!(
-            lines[0].starts_with("could not print what the other targets printed: "),
+            lines[2].starts_with("could not print what the other targets printed: "),
             "{lines:?}"
         );
     }

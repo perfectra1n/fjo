@@ -243,6 +243,36 @@ impl<T: Transport + ?Sized> Transport for std::sync::Arc<T> {
     }
 }
 
+/// `inner`, calling `on_write` for each write as it goes out. Under a
+/// [`DryRunTransport`](crate::dry_run::DryRunTransport) it is called for none, as none does.
+pub(crate) fn telling(
+    inner: std::sync::Arc<dyn Transport>,
+    on_write: Option<super::Signal>,
+) -> std::sync::Arc<dyn Transport> {
+    match on_write {
+        Some(on_write) => std::sync::Arc::new(Telling { inner, on_write }),
+        None => inner,
+    }
+}
+
+struct Telling {
+    inner: std::sync::Arc<dyn Transport>,
+    on_write: super::Signal,
+}
+
+impl Transport for Telling {
+    fn execute(&self, req: HttpRequest) -> BoxFuture<'_, Result<Response>> {
+        if !crate::dry_run::is_read(&req.method, &req.url) {
+            (self.on_write)();
+        }
+        self.inner.execute(req)
+    }
+
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+}
+
 // ---------------------------------------------------------------------------------- reqwest
 
 /// Whether the production transport verifies TLS certificates.

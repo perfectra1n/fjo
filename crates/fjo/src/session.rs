@@ -39,6 +39,8 @@ struct Session {
     output: Option<PathBuf>,
     /// Whether the command itself has written to `--output`'s file. See [`note_opened`].
     output_written: bool,
+    /// Whether the command has sent a write. See [`note_write`].
+    wrote: bool,
     /// What a terminal may be sent. See [`Escapes`].
     color: Option<bool>,
     links: bool,
@@ -114,6 +116,7 @@ pub fn begin(globals: &GlobalOpts) {
             work_dir,
             output: globals.output.clone(),
             output_written: false,
+            wrote: false,
             color: match globals.color {
                 Some(ColorPref::Always) => Some(true),
                 Some(ColorPref::Never) => Some(false),
@@ -173,6 +176,17 @@ pub fn note_opened(path: &Path) {
             s.output_written = true;
         }
     });
+}
+
+/// Record that the command has sent a write, so that what ends it later can say that something
+/// may have changed. The clients call it ([`crate::runtime::client_builder`]).
+pub fn note_write() {
+    CURRENT.with(|s| s.borrow_mut().wrote = true);
+}
+
+/// Whether the command has sent a write.
+pub fn wrote() -> bool {
+    CURRENT.with(|s| s.borrow().wrote)
 }
 
 /// Record that the command runs against `host`, as saved, so the failure it ends in names it

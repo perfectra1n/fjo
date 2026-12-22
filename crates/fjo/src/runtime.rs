@@ -1199,7 +1199,8 @@ pub fn client_builder(
     creds: impl Into<HttpCredentials>,
     tls: TlsPolicy,
 ) -> ClientBuilder {
-    let builder = upkeep_client_builder(hosts, url, creds, tls);
+    let builder =
+        upkeep_client_builder(hosts, url, creds, tls).on_write(crate::session::note_write);
     match crate::session::dry_run() {
         Some(dry_run) => builder.dry_run(dry_run.log()),
         None => builder,
@@ -1231,8 +1232,9 @@ pub fn web_client(hosts: &Hosts, url: &str, tls: TlsPolicy) -> Result<WebClient>
     Ok(withholding(WebClient::with_tls(url, &user_agent(), tls)?.neighbours(hosts.urls())))
 }
 
-/// `client`, withholding its writes if this is a dry run.
+/// `client`, withholding its writes if this is a dry run, and saying when it sends one.
 fn withholding(client: WebClient) -> WebClient {
+    let client = client.on_write(crate::session::note_write);
     match crate::session::dry_run() {
         Some(dry_run) => client.dry_run(dry_run.log()),
         None => client,

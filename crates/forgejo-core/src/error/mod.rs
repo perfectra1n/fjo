@@ -236,7 +236,7 @@ impl std::error::Error for Error {
             | Upgrade(_)
             | TargetsFailed { .. }
             | PartlyDone { .. }
-            | Cancelled
+            | Cancelled { .. }
             | DryRunWithheld { .. } => None,
         }
     }
@@ -311,6 +311,10 @@ impl From<&Error> for StepFailure {
             }
             ErrorKind::InsufficientScope { needed, .. } if !needed.is_empty() => {
                 Some(format!("needs {}", needed.join(", ")))
+            }
+            ErrorKind::PartlyDone { failed, .. } => {
+                let steps = failed.iter().map(|(step, why)| format!("{step}: {}", why.reason));
+                Some(steps.collect::<Vec<_>>().join("; "))
             }
             _ => None,
         };
@@ -1342,7 +1346,12 @@ pub enum ErrorKind {
         failed: Vec<(String, StepFailure)>,
         retry: Vec<render::Carried>,
     },
-    Cancelled,
+    /// The user answered no, left a prompt, or gave nothing to go on with. `after_write` says
+    /// whether the command had sent a write by then: what it changed may be in place, which
+    /// running it again would repeat.
+    Cancelled {
+        after_write: bool,
+    },
     /// `--dry-run` withheld a write instead of performing it; `what` is the one-line form,
     /// `POST https://…` or `git push …`.
     ///
@@ -1459,7 +1468,7 @@ impl ErrorKind {
 
             RateLimited { .. } | ChecksPending { .. } | CiPending { .. } => 8,
 
-            Cancelled => 130,
+            Cancelled { .. } => 130,
 
             DryRunWithheld { .. } => 0,
 
@@ -1574,6 +1583,9 @@ impl ErrorKind {
             UnexpectedStatus { body_excerpt, .. } | Decode { body_excerpt, .. } => {
                 body_excerpt.clone()
             }
+            PartlyDone { failed, .. } => {
+                failed.iter().find_map(|(_, why)| why.server_message.clone())?
+            }
             // The server refused the push: its reply is in what git printed.
             AgitRefused { stderr, .. } => stderr.clone(),
             _ => return None,
@@ -1638,7 +1650,7 @@ impl ErrorKind {
             UnexpectedStatus { status, .. } | WebRefused { status, .. } => {
                 matches!(status, 401 | 407 | 429 | 502..=504)
             }
-            Cancelled => true,
+            Cancelled { .. } => true,
             // About the one thing the request named, or not a request's answer at all.
             RepoNotFound { .. }
             | ResourceNotFound { .. }
@@ -2115,7 +2127,7 @@ mod tests {
             ErrorKind::UnexpectedStatus { status: 401, body_excerpt: String::new() },
             ErrorKind::UnexpectedStatus { status: 407, body_excerpt: String::new() },
             ErrorKind::UnexpectedStatus { status: 429, body_excerpt: String::new() },
-            ErrorKind::Cancelled,
+            ErrorKind::Cancelled { after_write: false },
             // A gateway before the instance failing, or the instance down behind it.
             ErrorKind::ServerError { status: 502, server_message: String::new() },
             ErrorKind::ServerError { status: 503, server_message: String::new() },

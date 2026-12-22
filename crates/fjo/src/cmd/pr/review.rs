@@ -22,7 +22,7 @@
 //! silently never existed.
 
 use clap::Args as ClapArgs;
-use forgejo_core::{Error, ErrorKind, Result};
+use forgejo_core::Result;
 use forgejo_model::{CreatePullReviewComment, CreatePullReviewOptions, ReviewStateType};
 use futures::StreamExt;
 
@@ -133,7 +133,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         }
     };
     if needs_body && body.trim().is_empty() {
-        return Err(Error::new(ErrorKind::Cancelled));
+        return Err(support::interact::cancelled());
     }
 
     let options = CreatePullReviewOptions {

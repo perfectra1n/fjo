@@ -216,11 +216,16 @@ pub fn prompted<T>(needed: Needed<'_>, r: inquire::error::InquireResult<T>) -> R
     r.map_err(|e| prompt_error(needed, e))
 }
 
+/// The answer of a command its user stopped: a no, a prompt left, or nothing written.
+pub fn cancelled() -> Error {
+    Error::new(ErrorKind::Cancelled { after_write: crate::session::wrote() })
+}
+
 /// Classify an `inquire` failure.
 pub fn prompt_error(needed: Needed<'_>, e: inquire::InquireError) -> Error {
     use inquire::InquireError as E;
     match e {
-        E::OperationCanceled | E::OperationInterrupted => Error::new(ErrorKind::Cancelled),
+        E::OperationCanceled | E::OperationInterrupted => cancelled(),
         other => usage(format!("could not prompt for {needed}: {other}")),
     }
 }
@@ -299,7 +304,7 @@ pub fn confirm(yes: YesArg, action: Action<'_>) -> Result<()> {
         CONFIRMATION,
         inquire::Confirm::new(&visible(&action.question())).with_default(false).prompt(),
     )?;
-    if answered { Ok(()) } else { Err(Error::new(ErrorKind::Cancelled)) }
+    if answered { Ok(()) } else { Err(cancelled()) }
 }
 
 /// Refuse to ask when prompting is off, naming why — the backstop behind every asking helper
@@ -769,7 +774,7 @@ pub fn confirm_typed(yes: YesArg, expected: &str, refusal: String) -> Result<()>
         return Err(usage(refusal));
     }
     let typed = ask(CONFIRMATION, &format!("Type {expected} to confirm"), None)?;
-    if typed.trim() == expected { Ok(()) } else { Err(Error::new(ErrorKind::Cancelled)) }
+    if typed.trim() == expected { Ok(()) } else { Err(cancelled()) }
 }
 
 /// A single-choice picker. Returns the **index** into `options`.

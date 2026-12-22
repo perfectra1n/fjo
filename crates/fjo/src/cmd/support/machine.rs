@@ -86,3 +86,42 @@ impl Triad {
 pub fn split_fields(list: &str) -> Vec<String> {
     list.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use forgejo_core::error::ErrorKind;
+    use forgejo_core::http::transport::Canned;
+
+    use crate::cmd::support::interact::cancelled;
+    use crate::cmd::support::testing;
+
+    /// Bug this prevents: a filter that fails on the answer to a write exiting 2, a usage
+    /// error, as if nothing had been sent; and "a request already sent may still have completed"
+    /// said of a command that had sent none.
+    #[test]
+    fn what_ends_a_command_after_its_write_says_that_one_was_sent() {
+        let label = testing::one_page(r#"[{"id":1,"name":"bug","color":"ff0000"}]"#);
+        let fake = testing::on(testing::transport(), "GET", "/api/v1/repos/o/r/labels", label);
+        let made = Canned::json(201, r#"{"id":2,"name":"new","color":"00ff00"}"#);
+        let fake = Arc::new(testing::on(fake, "POST", "/api/v1/repos/o/r/labels", made));
+        let jq = ["-R", "o/r", "--json", "name", "--jq", ".name + 1"];
+        let run = |words: &[&str]| {
+            let argv: Vec<&str> = words.iter().chain(&jq).copied().collect();
+            testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err()
+        };
+
+        let read = run(&["label", "list"]);
+        assert_eq!(read.exit_code(), 2, "{read:?}");
+
+        let wrote = run(&["label", "create", "new"]);
+        assert_eq!(wrote.exit_code(), 1, "{wrote:?}");
+        assert!(wrote.to_string().starts_with("the change was sent, but"), "{wrote}");
+
+        // `run_argv` starts a new session when it is done.
+        assert!(matches!(cancelled().kind(), ErrorKind::Cancelled { after_write: false }));
+        crate::session::note_write();
+        assert!(matches!(cancelled().kind(), ErrorKind::Cancelled { after_write: true }));
+    }
+}

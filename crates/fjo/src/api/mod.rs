@@ -230,7 +230,7 @@ async fn single(
         let written = write_response(rt, globals, args, pipeline, &resp);
         let answered = || serde_json::from_slice(&resp.body).ok();
         match failure {
-            None => return crate::cmd::support::emit::printed(globals, written, answered),
+            None => return crate::cmd::support::emit::printed(written, answered),
             Some(_) => written?,
         }
     }

@@ -23,7 +23,7 @@ use clap::Args as ClapArgs;
 use forgejo_client::Api;
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::LabelId;
-use forgejo_core::{Error, ErrorKind, Result, http::Request, http::encode};
+use forgejo_core::{Error, Result, http::Request, http::encode};
 use forgejo_model::{CreateIssueCommentOption, PullRequest};
 use serde_json::{Map, Value};
 
@@ -259,7 +259,7 @@ pub async fn run_comment(
         _ => return Err(support::missing("-b/--body or -F/--body-file", "a comment body")),
     };
     if body.trim().is_empty() {
-        return Err(Error::new(ErrorKind::Cancelled));
+        return Err(support::interact::cancelled());
     }
 
     let option = CreateIssueCommentOption { body, ..Default::default() };

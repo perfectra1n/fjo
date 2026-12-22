@@ -53,7 +53,7 @@ use forgejo_core::http::{Method, redact};
 use forgejo_core::types::ids::{CommentId, IssueIndex};
 use forgejo_core::types::{OnInstance, RepoSlug, written_as_url};
 use forgejo_core::web::WebBody;
-use forgejo_core::{Error, ErrorKind, Result};
+use forgejo_core::{Error, Result};
 use forgejo_model::{CreatePullReviewComment, PullReviewComment, ReviewStateType, User};
 use futures::StreamExt;
 
@@ -199,7 +199,7 @@ pub(crate) async fn run_reply(
         _ => return Err(support::missing("-b/--body or -F/--body-file", "a reply body")),
     };
     if body.trim().is_empty() {
-        return Err(Error::new(ErrorKind::Cancelled));
+        return Err(support::interact::cancelled());
     }
 
     let root = thread.root();

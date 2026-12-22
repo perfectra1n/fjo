@@ -587,7 +587,7 @@ pub fn headline(kind: &ErrorKind) -> String {
             failed.len(),
             if failed.len() == 1 { "" } else { "s" }
         ),
-        Cancelled => "cancelled".to_owned(),
+        Cancelled { .. } => "cancelled".to_owned(),
         DryRunWithheld { what } => format!("dry run: withheld {what}"),
     }
 }
@@ -2844,6 +2844,11 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 a = if i == 0 { a.fact("done", step.clone()) } else { a.cont(step.clone()) };
             }
             a = failures(a, failed);
+            if retry.is_empty() {
+                return a.todo(Line::text(
+                    "what is done stays done: running the whole command again would repeat it.",
+                ));
+            }
             a = a.todo(Line::text("finish the rest with:"));
             for (i, cmd) in retry.iter().enumerate() {
                 a = a.todo(Line::step(i + 1, reaching_carried(ctx, cmd)));
@@ -2851,7 +2856,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             a
         }
 
-        Cancelled => a
+        Cancelled { after_write: false } => {
+            a.todo(Line::text("no write was sent. Run the command again to go on with it."))
+        }
+        Cancelled { after_write: true } => a
             .todo(Line::text("check the operation's result before retrying."))
             .todo(Line::step(1, api_command(ctx)).and_text("  (check whether the request went through)"))
             .todo(Line::note("a request already sent may still have completed on the server.")),
@@ -3179,6 +3187,20 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: "a request already sent may still have completed on the server" after
+    /// answering no to a confirmation, before which nothing was sent.
+    #[test]
+    fn a_cancelled_command_speaks_of_a_sent_request_only_after_one() {
+        let text =
+            |after_write| render(&Error::new(ErrorKind::Cancelled { after_write }), Color::Never);
+        assert_eq!(
+            text(false),
+            "error: cancelled\n\nwhat to do:\n  no write was sent. Run the command again to go on \
+             with it."
+        );
+        assert!(text(true).contains("already sent may still have completed"), "{}", text(true));
+    }
+
     /// Bug this prevents: "the other targets are done" said of a command whose every target
     /// failed.
     #[test]
@@ -3283,7 +3305,7 @@ mod tests {
             Io(_) => "Io",
             TargetsFailed { .. } => "TargetsFailed",
             PartlyDone { .. } => "PartlyDone",
-            Cancelled => "Cancelled",
+            Cancelled { .. } => "Cancelled",
             DryRunWithheld { .. } => "DryRunWithheld",
         }
     }
@@ -3847,7 +3869,7 @@ mod tests {
                 failed: vec![("give team devs access".into(), "the server answered 403".into())],
                 retry: vec![Command::new("raw repo add-team acme x devs").into()],
             },
-            Cancelled,
+            Cancelled { after_write: true },
             DryRunWithheld { what: "POST https://git.example.org/api/v1/repos/o/r/issues".into() },
         ]
         .into_iter()
@@ -4111,11 +4133,14 @@ mod tests {
             // shown as data because a command rebuilt from it would be a different request.
             // So too a listing that never ended with no request to name: its remedy is the
             // user's own command with --limit.
+            // So too a command cancelled before it sent anything.
             // And several targets' failure when the command could not be named: its remedy is
             // the user's own command, whole or with only the failed targets, said in words.
             let own_command = matches!(
                 kind,
-                ErrorKind::DryRunWithheld { .. } | ErrorKind::TargetsFailed { retry: None, .. }
+                ErrorKind::DryRunWithheld { .. }
+                    | ErrorKind::TargetsFailed { retry: None, .. }
+                    | ErrorKind::Cancelled { after_write: false }
             ) || (ctx.path.is_none()
                 && matches!(kind, ErrorKind::PaginationDidNotTerminate { .. }));
             if !own_command {
@@ -4376,7 +4401,7 @@ mod tests {
     /// `Display for Error` is the headline, not the essay — log lines and `--json` want one line.
     #[test]
     fn display_is_the_headline_only() {
-        let err = Error::new(ErrorKind::Cancelled);
+        let err = Error::new(ErrorKind::Cancelled { after_write: true });
         assert_eq!(err.to_string(), "cancelled");
     }
 
@@ -6034,7 +6059,7 @@ mod tests {
         let ctx = RequestCtx { path: None, method: None, ..ctx() };
         for kind in [
             ErrorKind::PaginationDidNotTerminate { pages: 10_000, items: 30_000 },
-            ErrorKind::Cancelled,
+            ErrorKind::Cancelled { after_write: true },
             ErrorKind::Conflict { server_message: "busy".into() },
             ErrorKind::UnexpectedStatus { status: 418, body_excerpt: "teapot".into() },
         ] {
@@ -6252,7 +6277,7 @@ mod tests {
                 ..ctx()
             };
             for kind in [
-                ErrorKind::Cancelled,
+                ErrorKind::Cancelled { after_write: true },
                 ErrorKind::StateConflict {
                     resource: None,
                     state: None,
@@ -6337,7 +6362,7 @@ mod tests {
     fn a_read_after_an_action_reads_what_it_acted_on() {
         let kinds = || {
             [
-                ErrorKind::Cancelled,
+                ErrorKind::Cancelled { after_write: true },
                 ErrorKind::Conflict { server_message: "busy".into() },
                 ErrorKind::StateConflict {
                     resource: None,

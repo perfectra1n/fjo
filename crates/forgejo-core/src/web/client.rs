@@ -236,6 +236,14 @@ impl WebClient {
         Ok(InstanceRoot::parse(&self.web_base)?.with_neighbours(neighbours))
     }
 
+    /// As [`crate::http::ClientBuilder::on_write`]. Before [`WebClient::dry_run`], which then
+    /// withholds what this would be told of.
+    #[must_use]
+    pub fn on_write<F: Fn() + Send + Sync + 'static>(mut self, f: F) -> Self {
+        self.transport = crate::http::transport::telling(self.transport, Some(Arc::new(f)));
+        self
+    }
+
     /// Send reads, and withhold every write into `log` instead of sending it: the web-route half
     /// of [`crate::http::ClientBuilder::dry_run`], over whichever transport this client has.
     #[must_use]

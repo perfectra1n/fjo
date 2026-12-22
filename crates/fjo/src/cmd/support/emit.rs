@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use forgejo_client::meta_types::FieldSpec as GenSpec;
-use forgejo_core::error::{Error, Result};
+use forgejo_core::error::{Error, ErrorKind, Result, StepFailure};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -226,8 +226,6 @@ pub struct Emit {
     triad: Rc<Triad>,
     /// The flag that asked for machine output, as typed, for a refusal to name.
     machine_flag: &'static str,
-    /// Whether what is printed answers a write: a failure to print it then says what was done.
-    after_write: bool,
     /// Shared with the documents [`held`] for a plan's one array, which are printed here after
     /// the last target.
     dest: Rc<RefCell<Dest>>,
@@ -254,7 +252,6 @@ impl Emit {
             console: Term::piped(),
             triad: Rc::new(triad),
             machine_flag: globals.machine_flag(),
-            after_write: changes_things(globals),
             dest: Dest::shared(Sink::Output(globals.output.clone())),
         }))
     }
@@ -268,7 +265,6 @@ impl Emit {
             console: Term::piped(),
             triad: Rc::default(),
             machine_flag: globals.machine_flag(),
-            after_write: changes_things(globals),
             dest: Dest::shared(Sink::Output(globals.output.clone())),
         }
     }
@@ -330,7 +326,7 @@ impl Emit {
         }
         let mut table = self.table();
         human(&mut table);
-        self.write_table(&table).map_err(|e| self.unprinted(e, || made_of(value)))
+        self.write_table(&table).map_err(|e| after_a_write(e, || made_of(value)))
     }
 
     /// [`Emit::one`] for a human view that is already formatted text (a detail view, a status
@@ -344,7 +340,7 @@ impl Emit {
             return self.json(value);
         }
         let text = human(&self.term);
-        self.write_bytes(text.as_bytes()).map_err(|e| self.unprinted(e, || made_of(value)))
+        self.write_bytes(text.as_bytes()).map_err(|e| after_a_write(e, || made_of(value)))
     }
 
     /// [`Emit::one`] for a view the command assembled itself as a [`Value`].
@@ -354,7 +350,7 @@ impl Emit {
         }
         let mut table = self.table();
         human(&mut table);
-        self.write_table(&table).map_err(|e| self.unprinted(e, || made(&value)))
+        self.write_table(&table).map_err(|e| after_a_write(e, || made(&value)))
     }
 
     /// Emit a collection: the array under machine output, otherwise the table `human` fills
@@ -443,7 +439,7 @@ impl Emit {
             return Err(nothing_to_filter(MESSAGE, self.machine_flag));
         }
         let written = self.write_bytes(format!("{text}\n").as_bytes());
-        written.map_err(|e| self.unprinted(e, || Some(text.to_owned())))
+        written.map_err(|e| after_a_write(e, || Some(text.to_owned())))
     }
 
     /// Text that is not a JSON document (job logs, a page's markdown), written **verbatim**.
@@ -470,7 +466,7 @@ impl Emit {
             // The address in it, if it has one: the rest is a view, not a name.
             let text = String::from_utf8_lossy(&text);
             let address = text.split_whitespace().find(|word| word.starts_with("http"));
-            self.unprinted(e, || address.map(str::to_owned))
+            after_a_write(e, || address.map(str::to_owned))
         })
     }
 
@@ -513,13 +509,9 @@ impl Emit {
     /// a plan acts on several targets, [`held`] to be printed with the others as one array.
     fn render_machine(&mut self, value: Value) -> Result<()> {
         let Some(value) = held::offer(value, self) else { return Ok(()) };
-        let answered = if self.after_write { made(&value) } else { None };
+        let answered = if crate::session::wrote() { made(&value) } else { None };
         print_document(&self.triad, value, &self.term, &mut self.dest.borrow_mut())
-            .map_err(|e| self.unprinted(e, || answered))
-    }
-
-    fn unprinted(&self, e: Error, answer: impl FnOnce() -> Option<String>) -> Error {
-        if self.after_write { unprinted(e, answer()) } else { e }
+            .map_err(|e| after_a_write(e, || answered))
     }
 
     fn write_table(&mut self, table: &Table) -> Result<()> {
@@ -535,31 +527,35 @@ impl Emit {
 
 /// `result` of printing the answer to a request, which `answer` gives as JSON when it is, for a
 /// command that prints without an [`Emit`] (`fjo api`, `fjo raw`, `fjo web`).
-pub(crate) fn printed(
-    globals: &GlobalOpts,
-    result: Result<()>,
-    answer: impl FnOnce() -> Option<Value>,
-) -> Result<()> {
-    result.map_err(|e| {
-        if changes_things(globals) { unprinted(e, answer().as_ref().and_then(made)) } else { e }
-    })
+pub(crate) fn printed(result: Result<()>, answer: impl FnOnce() -> Option<Value>) -> Result<()> {
+    result.map_err(|e| after_a_write(e, || answer().as_ref().and_then(made)))
 }
 
-/// Whether the command is one that changes something, and is really doing it.
-fn changes_things(globals: &GlobalOpts) -> bool {
-    !globals.dry_run && globals.effect == crate::cmd::policy::Effect::MayWrite
+/// `e`, a failure to print a command's answer: as it is, or, when the command has sent a write by
+/// then, saying that the write happened and what it `made`. Without that the failure reads as the
+/// command's own, and running it again does it twice.
+fn after_a_write(e: Error, made: impl FnOnce() -> Option<String>) -> Error {
+    if !crate::session::wrote() || crate::exit::is_broken_pipe(&e) {
+        return e;
+    }
+    let hint = match made() {
+        Some(made) => format!("the command itself succeeded; only its output is lost: {made}"),
+        None => "the command itself succeeded; only its output is lost".to_owned(),
+    };
+    unprinted(e, "the change was sent".to_owned(), Vec::new()).with_hint(hint)
 }
 
-/// `e`, a failure to print what a write answered with, saying that the write happened and what it
-/// made: without that the failure reads as the command's own, and running it again does it twice.
-fn unprinted(e: Error, made: Option<String>) -> Error {
+/// `e`, met while printing the answer of a command that had done what it was asked by then
+/// (`what`, and each of `done`). Left as a usage error (`--jq '. + 1'` on an object, which only
+/// the document shows to be wrong) it would exit 2, which says nothing was done.
+///
+/// A reader that has gone away is still that: it stopped reading, and wants no report.
+pub(super) fn unprinted(e: Error, what: String, done: Vec<String>) -> Error {
     if crate::exit::is_broken_pipe(&e) {
         return e;
     }
-    e.with_hint(match made {
-        Some(made) => format!("the command itself succeeded; only its output is lost: {made}"),
-        None => "the command itself succeeded; only its output is lost".to_owned(),
-    })
+    let failed = vec![("print the result".to_owned(), StepFailure::from(&e))];
+    Error::new(ErrorKind::PartlyDone { what, done, failed, retry: Vec::new() })
 }
 
 fn made_of<T: Serialize + ?Sized>(answer: &T) -> Option<String> {
@@ -703,6 +699,11 @@ pub(super) mod held {
     }
 
     impl Holding {
+        /// How many documents are held so far.
+        pub(in crate::cmd::support) fn len(&self) -> usize {
+            HELD.with(|h| h.borrow().iter().flatten().map(|b| b.docs.len()).sum())
+        }
+
         /// Print what was held, one array per destination, and stop holding. Nothing at all
         /// when no target printed a document (every one failed, or the command prints none).
         pub(in crate::cmd::support) fn print(self) -> Result<()> {
@@ -830,7 +831,6 @@ impl<'a> Shown<'a> {
 
 #[cfg(test)]
 mod tests {
-    use forgejo_core::error::ErrorKind;
     use serde_json::json;
 
     use super::*;
@@ -1007,17 +1007,17 @@ mod tests {
     /// not a failure.
     #[test]
     fn only_a_write_says_it_succeeded() {
-        let read = GlobalOpts {
-            effect: crate::cmd::policy::Effect::ReadOnly,
-            jq: Some(".id.nope".into()),
-            ..GlobalOpts::default()
-        };
-        let write = GlobalOpts { effect: crate::cmd::policy::Effect::MayWrite, ..read.clone() };
-        for (globals, expected) in [(&read, None), (&write, Some("id 3"))] {
-            let (mut emit, _) = ready(globals, FieldTable::Op("repoListHooks"), &Term::piped());
-            let hint = emit.json(&json!({"id": 3})).expect_err("no such field").ctx.hint;
-            assert_eq!(hint.is_some(), expected.is_some());
-            assert!(expected.is_none_or(|made| hint.expect("a hint").ends_with(made)));
+        let globals = GlobalOpts { jq: Some(".id.nope".into()), ..GlobalOpts::default() };
+        for expected in [None, Some("id 3")] {
+            if expected.is_some() {
+                crate::session::note_write();
+            }
+            let (mut emit, _) = ready(&globals, FieldTable::Op("repoListHooks"), &Term::piped());
+            let e = emit.json(&json!({"id": 3})).expect_err("no such field");
+            // Exit 2 would say that nothing was sent.
+            assert_eq!(e.exit_code(), if expected.is_some() { 1 } else { 2 }, "{e:?}");
+            assert_eq!(e.ctx.hint.is_some(), expected.is_some());
+            assert!(expected.is_none_or(|made| e.ctx.hint.expect("a hint").ends_with(made)));
         }
         let (emit, _) = ready(&GlobalOpts::default(), FieldTable::MESSAGE, &Term::piped());
         let gone = emit.to(Sink::ClosedPipe).line("done").expect_err("a closed pipe");

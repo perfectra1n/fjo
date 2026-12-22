@@ -191,7 +191,7 @@ async fn execute(
         let classified = classify(rt, &m, &path, &resp);
         let answered = || serde_json::from_slice(&resp.body).ok();
         return match classified {
-            Ok(()) => crate::cmd::support::emit::printed(globals, written, answered),
+            Ok(()) => crate::cmd::support::emit::printed(written, answered),
             Err(e) => written.and(Err(e)),
         };
     }

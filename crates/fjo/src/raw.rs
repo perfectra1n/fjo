@@ -186,7 +186,7 @@ async fn execute(
                 return render(rt, globals, &pipeline, value);
             }
             let shown = render(rt, globals, &pipeline, value.clone());
-            crate::cmd::support::emit::printed(globals, shown, || Some(value))
+            crate::cmd::support::emit::printed(shown, || Some(value))
         }
 
         Produces::Text | Produces::Html => {
