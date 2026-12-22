@@ -60,19 +60,25 @@ impl TitleBody {
     }
 }
 
+/// The text of an editor session, without what an editor adds that nobody typed: the byte order
+/// mark and the carriage returns of Windows editors, and the newline (or blank lines) at the end.
+///
+/// Nothing else goes: a line starting with `#` is a Markdown heading, not a comment.
+pub fn prose(saved: &str) -> String {
+    let text = saved.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    text.trim_end().to_owned()
+}
+
 /// Split what an editor session produced: **first line is the title, the rest is the body.**
 ///
 /// The blank line conventionally following a title is swallowed, so `Title\n\nBody` does not
 /// produce a body that starts with a newline. An abandoned session — saved empty, or all
 /// whitespace — yields [`TitleBody::default`] rather than an object titled `""`.
 pub fn split_editor_text(text: &str) -> TitleBody {
-    let text = text.trim_start_matches('\u{feff}');
-    let mut lines = text.lines();
-    let title = lines.next().unwrap_or_default().trim();
-    // `lines()` rather than `split_once('\n')`: it strips the `\r` of a CRLF file, so a body
-    // written on Windows does not reach the server with a carriage return on every line.
-    let rest = lines.collect::<Vec<_>>().join("\n");
-    let body = rest.trim_matches('\n').trim_end();
+    let text = prose(text);
+    let (title, rest) = text.split_once('\n').unwrap_or((&text, ""));
+    let title = title.trim();
+    let body = rest.trim_start_matches('\n');
     TitleBody {
         title: (!title.is_empty()).then(|| title.to_owned()),
         body: (!body.is_empty()).then(|| body.to_owned()),
@@ -235,6 +241,16 @@ mod tests {
     fn a_body_with_no_title_keeps_the_editors_first_line() {
         let buffer = "Good catch.\n\nFixed in 4f2e1c9.\n";
         assert_eq!(Text::Edited(buffer.to_owned()).whole(), buffer);
+    }
+
+    /// Bug this prevents: a comment sent with a byte order mark in front, a carriage return on
+    /// every line, or the newline every editor saves at the end; and a heading taken for one of
+    /// git's comment lines.
+    #[test]
+    fn an_edited_text_is_what_was_typed() {
+        assert_eq!(prose("\u{feff}# Why\r\n\r\n  indented\r\n\r\n"), "# Why\n\n  indented");
+        assert_eq!(prose("one\ntwo\n"), "one\ntwo");
+        assert_eq!(prose(" \n\n"), "");
     }
 
     /// Bug this prevents: treating the whole editor buffer as the title, or as the body. The

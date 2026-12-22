@@ -685,9 +685,14 @@ impl Interact {
         open_url(&self.term, self.browser.as_deref(), url.as_str())
     }
 
-    /// Open the editor on `seed`, as an `ext` file, and return what came back.
+    /// Open the editor on `seed`, as an `ext` file, and return what came back: prose without what
+    /// the editor added to it ([`super::editor::prose`]), a script exactly as saved.
     pub fn edit(&self, seed: &str, ext: Ext) -> Result<String> {
-        edit_text(&self.editor.resolve(self.git.as_ref())?, seed, ext)
+        let saved = edit_text(&self.editor.resolve(self.git.as_ref())?, seed, ext)?;
+        Ok(match ext {
+            Ext::Markdown => super::editor::prose(&saved),
+            Ext::Shell => saved,
+        })
     }
 }
 

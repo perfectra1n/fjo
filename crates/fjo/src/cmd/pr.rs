@@ -396,12 +396,19 @@ mod output_contract {
         }
     }
 
-    /// Bug this prevents: `pr comment -e` (and `review -e`, `reply -e`) sending the editor buffer
-    /// without its first line, which was split off as a title none of them has.
+    /// Bug this prevents: `pr comment -e` (and `review -e`, `reply -e`, `issue comment -e`) sending
+    /// the editor buffer without its first line, which was split off as a title none of them has,
+    /// or with the byte order mark, carriage returns and final newline the editor saved.
     #[test]
     fn a_body_only_editor_buffer_is_sent_whole() {
-        let written = "First line\nsecond line\n";
+        let written = "# First line\nsecond line";
         for (argv, method, path, field) in [
+            (
+                &["issue", "comment", "5", "-e"][..],
+                "POST",
+                "/api/v1/repos/o/r/issues/5/comments",
+                "body",
+            ),
             (
                 &["pr", "comment", "5", "-e"][..],
                 "POST",
@@ -422,7 +429,10 @@ mod output_contract {
             ),
         ] {
             let fake = fake();
-            crate::runtime::testing::configure("editor", "printf 'First line\\nsecond line\\n' >");
+            crate::runtime::testing::configure(
+                "editor",
+                r"printf '\357\273\277# First line\r\nsecond line\r\n' >",
+            );
             t::run_argv(argv, Arc::clone(&fake), t::checkout)
                 .unwrap_or_else(|e| panic!("{argv:?}: {e}"));
             assert_eq!(t::body(&fake, method, path)[field], written, "{argv:?}");
