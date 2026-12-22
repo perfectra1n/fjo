@@ -178,3 +178,25 @@ fn a_file_of_secrets_that_is_not_all_set_says_what_became_of_each() {
         }
     }
 }
+
+/// Bug this prevents: a follow in a script's log that skips the job whose log Forgejo has deleted
+/// and says nothing.
+#[test]
+fn a_followed_job_whose_log_is_gone_is_warned_about() {
+    let forge = Server::start(|asked| match asked {
+        "GET /runs/7" => ok(r#"{"id":7,"status":"success"}"#),
+        "GET /runs/7/jobs" => ok(format!("[{},{}]", ended(11, "build"), ended(12, "test"))),
+        "GET /jobs/11" => ok(ended(11, "build")),
+        "GET /jobs/12" => ok(ended(12, "test")),
+        "GET /jobs/12/logs" => ok("two\n"),
+        _ => not_found(),
+    });
+    let (exit, out, err) = forge.fjo(&["run", "logs", "7", "--follow", "-i", "1"]);
+    assert_eq!((exit, out.as_str()), (0, "test\ttwo\n"), "{err}");
+    assert!(err.contains("build: ended (success), but has no log to read"), "{err}");
+}
+
+/// A job that a runner took and that passed.
+fn ended(id: i64, name: &str) -> String {
+    format!(r#"{{"id":{id},"name":"{name}","status":"success","task_id":{id}}}"#)
+}

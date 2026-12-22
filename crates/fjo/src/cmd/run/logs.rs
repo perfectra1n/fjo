@@ -33,7 +33,8 @@ pub(super) async fn logs(
         let follow = Follow { run: run.id, only, timestamps: args.shape.timestamps };
         let mut wait = Wait::start(api, here, args.interval, args.timeout)?;
         return match follow.print(emit, &mut wait, Some(jobs)).await? {
-            Followed::Done => Ok(()),
+            Followed::Done(None) => Ok(()),
+            Followed::Done(Some(no_log)) => Err(no_log),
             Followed::TimedOut(failed) => Err(follow.still_pending(&wait, failed)),
         };
     }

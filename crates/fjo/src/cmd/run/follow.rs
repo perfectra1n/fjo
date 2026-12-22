@@ -88,7 +88,7 @@ pub(crate) async fn follow_to_its_end(
                 ActionRun { id: run, status: "not known".to_owned(), ..Default::default() };
             Err(pending(&unread, failed.or(Some(e))))
         }
-        (Followed::Done, Err(e)) => Err(e),
+        (Followed::Done(_), Err(e)) => Err(e),
         (_, Ok(run)) => match watch::poll(emit.term(), &mut wait, run).await? {
             watch::Watched::Finished(run) => exit_status(true, here, &run, &[]),
             watch::Watched::TimedOut { run, failed } => {
@@ -101,8 +101,8 @@ pub(crate) async fn follow_to_its_end(
 /// How a follow ended.
 #[derive(Debug)]
 pub(super) enum Followed {
-    /// Every job ended and its whole log was printed.
-    Done,
+    /// Every job ended and its whole log was printed; or, when not one had a log, why.
+    Done(Option<Error>),
     /// The deadline came first, with the latest failure when it came inside an outage.
     TimedOut(Option<Error>),
 }
@@ -141,6 +141,9 @@ impl Follow {
         let mut followed: BTreeSet<JobId> = BTreeSet::new();
         let mut prefixed = false;
         let mut announced = false;
+        // Whether any job had a log, and what was answered for the first that had none.
+        let mut logged = false;
+        let mut missing: Option<Error> = None;
         // The first listing can say that this instance has no such route. Whatever is read after it
         // was seen to be there.
         let mut outage = if jobs.is_some() { wait.outage().answered() } else { wait.outage() };
@@ -154,15 +157,17 @@ impl Follow {
             for job in &jobs {
                 let prefix = if prefixed { format!("{}\t", job.name) } else { String::new() };
                 let mut lines = Lines { prefix, timestamps: self.timestamps, printed: 0 };
-                if let Followed::TimedOut(failed) =
-                    self.print_job(emit, wait, job, &mut lines, &mut job_outages).await?
-                {
-                    return Ok(Followed::TimedOut(failed));
+                match self.print_job(emit, wait, job, &mut lines, &mut job_outages).await? {
+                    Followed::Done(None) => logged = true,
+                    Followed::Done(Some(e)) => {
+                        missing.get_or_insert(e);
+                    }
+                    timed_out @ Followed::TimedOut(_) => return Ok(timed_out),
                 }
                 followed.insert(job.id);
             }
             if self.only.is_some_and(|only| followed.contains(&only)) {
-                return Ok(Followed::Done);
+                return Ok(Followed::Done(missing));
             }
             let listed = outage.record(api.run().jobs(&slug.owner, &slug.name, run).await)?;
             let settled = listed.is_some_and(|now| {
@@ -170,14 +175,18 @@ impl Follow {
                 jobs.iter().all(|j| followed.contains(&j.id))
             });
             if settled && !followed.is_empty() {
-                return Ok(Followed::Done);
+                return Ok(Followed::Done(missing.filter(|_| !logged)));
             }
             if settled {
                 // No job at all: Forgejo has not made them yet, or the run ended without any (its
                 // workflow could not be read).
                 let now = api.run().view(&slug.owner, &slug.name, run).await;
-                if run_outage.record(now)?.is_some_and(|r| r.run_status().is_finished()) {
-                    return Ok(Followed::Done);
+                let ended = run_outage.record(now)?.filter(|r| r.run_status().is_finished());
+                if let Some(ended) = ended {
+                    return Ok(Followed::Done(Some(support::usage(format!(
+                        "run {run} ended ({}) without any job, so there is no log",
+                        ended.status
+                    )))));
                 }
                 if !announced {
                     support::note(emit.term(), &format!("run {run} has no jobs yet…"));
@@ -214,20 +223,23 @@ impl Follow {
             }
             // A job no runner has taken has no log, which Forgejo answers with a 404.
             let read = match job_log(api, slug, job.id, None).await {
-                Err(e) if e.answered_not_found() => Ok(None),
-                read => read.map(Some),
+                Err(e) if e.answered_not_found() => Ok(Err(e)),
+                read => read.map(Ok),
             };
             let read = outages.log.record(read)?;
             let expected = !seen.is_empty() || ended.as_ref().is_some_and(ran);
             let log = match read {
-                Some(None) if expected && vanished < VANISHED_POLLS => {
+                Some(Err(_)) if expected && vanished < VANISHED_POLLS => {
                     vanished += 1;
                     None
                 }
-                Some(log) => Some(log.unwrap_or_default()),
-                None => None,
+                read => read,
             };
-            if let Some(log) = log {
+            if let Some(read) = log {
+                let (log, missing) = match read {
+                    Ok(log) => (log, None),
+                    Err(e) => (String::new(), Some(e)),
+                };
                 vanished = 0;
                 if !continues(&seen, &log) {
                     let again = self.again(wait, Some(job.id));
@@ -242,10 +254,12 @@ impl Follow {
                     emit.text(&text)?;
                 }
                 if let Some(job) = ended {
-                    if log.is_empty() {
-                        support::note(emit.term(), &no_log(&job));
+                    match &missing {
+                        Some(_) if ran(&job) => support::warn(&no_log(&job)),
+                        Some(_) => support::note(emit.term(), &no_log(&job)),
+                        None => {}
                     }
-                    return Ok(Followed::Done);
+                    return Ok(Followed::Done(missing));
                 }
                 seen = log;
             }
@@ -460,6 +474,24 @@ mod tests {
         let (result, out) = followed(fake, &[]);
         result.unwrap();
         assert_eq!(out, "log of 11\nshard\tlog of 12\n");
+    }
+
+    /// Bug this prevents: `run logs --follow` of a run whose logs are gone, or that never had a
+    /// job, ending as though they had been printed.
+    #[test]
+    fn a_follow_without_one_log_fails_as_the_logs_do() {
+        let (result, out) = follow(vec![job("cancelled", 0)], vec![missing()], &[]);
+        assert_eq!(result.unwrap_err().exit_code(), 5);
+        assert_eq!(out, "");
+        // One that is empty is there.
+        follow(vec![job("success", 1)], vec![Canned::text(200, "")], &[]).0.unwrap();
+
+        let fake = on(t::transport(), "GET", &format!("{RUN}/jobs"), Canned::json(200, "[]"));
+        let run = Canned::json(200, r#"{"id":7,"status":"failure"}"#);
+        let argv = ["run", "logs", "7", "-f"];
+        let (result, _) = t::run_captured(&argv, Arc::new(on(fake, "GET", RUN, run)), t::checkout);
+        let e = result.unwrap_err();
+        assert!(e.to_string().contains("run 7 ended (failure) without any job"), "{e}");
     }
 
     #[test]
