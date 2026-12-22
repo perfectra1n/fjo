@@ -573,6 +573,17 @@ fn a_rule_is_not_made_where_it_would_weaken_another_or_never_apply() {
     assert_eq!(list.assert_ok("one rule").json(), serde_json::json!(["dev", 2]));
     g(&["branch", "unprotect", "DEV", "--yes"]).assert_ok("found in any case");
 
+    // Forgejo renames a branch's rule with it, and then reads a glob in the new name.
+    g(&["branch", "protect", "vb"]).assert_ok("its own rule");
+    g(&["branch", "rename", "vb", "v{b}"])
+        .assert_code(2, "it would open the branch")
+        .assert_says("branch protect 'v{b}'");
+    let (code, said) = repo.api("PATCH", "branches/vb", Some(r#"{"name":"v{b}"}"#));
+    assert_eq!(code, 204, "{said}");
+    assert_eq!(applied("v{b}"), "", "the rule v{{b}} is not one for v{{b}}");
+    g(&["branch", "unprotect", "v{b}", "--yes"]).assert_ok("remove it");
+    g(&["branch", "rename", "v{b}", "vb"]).assert_ok("and back");
+
     // Which rule `fjo` works out for a branch that is not there is the one Forgejo names for one
     // that is.
     let bare = TestRepo::create_initialized(inst, "branch-rules-bare");

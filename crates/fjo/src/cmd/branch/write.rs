@@ -5,7 +5,7 @@ use forgejo_client::Api;
 use forgejo_client::query::RepoListPullRequestsQuery;
 use forgejo_core::context::{GitCtx, RepoContext};
 use forgejo_core::dry_run::shell_word;
-use forgejo_core::error::{ErrorKind, Resource, Result};
+use forgejo_core::error::{Error, ErrorKind, Resource, Result};
 use forgejo_core::types::sha::abbreviate;
 use forgejo_core::types::{CommitSha, RepoSlug};
 use forgejo_model::{Branch, CreateBranchRepoOption, PullRequest, UpdateBranchRepoOption};
@@ -14,6 +14,7 @@ use futures::{StreamExt as _, TryStreamExt as _};
 use super::protection_hint;
 use super::read::branch_rows;
 use crate::args::{RefName, RevArg, YesArg};
+use crate::cmd::protection::glob::is_glob;
 use crate::cmd::support::branch::{Deleted, delete_branch};
 use crate::cmd::support::resolve::{self, SameName};
 use crate::cmd::support::targets::Plan;
@@ -43,10 +44,11 @@ pub struct CreateArgs {
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
-Rename a branch on the server. Renaming the default branch makes the new name the default.
+Rename a branch on the server. Renaming the default branch makes the new name the default, and
+a protection rule of the branch's own is renamed with it.
 
 A checkout keeps the old name, and tracks the old upstream, until it is renamed there too. In
-one that has the branch, the commands for that are printed.
+one where the branch tracks the renamed one, the commands for that are printed.
 
   fjo branch rename feature feature-2")]
 pub struct RenameArgs {
@@ -133,10 +135,26 @@ pub async fn rename(
     let slug = &ctx.slug;
     let api = support::api(rt);
     let default = resolve::default_branch(&api, slug).await?;
+    let missing = |e: Error| {
+        if e.answered_not_found() { not_found(Resource::Branch, &a.from, slug) } else { e }
+    };
+    let ops = api.repo();
+    let branch = ops.get_branch(&slug.owner, &slug.name, a.from.as_str()).await.map_err(missing)?;
+    // Forgejo gives the rule the new name as it is, and reads a glob in it.
+    if branch.effective_branch_protection_name == a.from.as_str() && is_glob(a.to.as_str()) {
+        let unprotect = ctx.command_with("branch unprotect", &[a.from.as_str()]);
+        let protect = ctx.command_with("branch protect", &[a.to.as_str()]);
+        return Err(usage(format!(
+            "{} has a protection rule that is renamed with it, and Forgejo reads {} as a glob, \
+             which does not match that branch",
+            a.from, a.to
+        ))
+        .with_hint(format!(
+            "`{unprotect}` first, and `{protect}` after renaming it, which escapes the name"
+        )));
+    }
     let option = UpdateBranchRepoOption { name: a.to.to_string() };
-    api.repo().update_branch(&slug.owner, &slug.name, a.from.as_str(), &option).await.map_err(
-        |e| if e.answered_not_found() { not_found(Resource::Branch, &a.from, slug) } else { e },
-    )?;
+    ops.update_branch(&slug.owner, &slug.name, a.from.as_str(), &option).await.map_err(missing)?;
     emit.done(&format!("Renamed branch {} of {slug} to {}", a.from, a.to));
     if a.from.as_str() == default {
         support::note(rt.term(), &format!("{} is now the default branch of {slug}", a.to));
@@ -148,7 +166,8 @@ pub async fn rename(
 }
 
 /// The commands that rename the branch in the checkout as well, when this is one of the
-/// repository and has it.
+/// repository and has it, tracking the one renamed: a branch of the name that tracks another is
+/// another one.
 ///
 /// A renamed local branch goes on tracking its old upstream, which `fetch --prune` then removes,
 /// so the upstream is set too. Not finding out any of it is no reason to fail: the branch is
@@ -156,6 +175,12 @@ pub async fn rename(
 pub(super) fn rename_here(git: &dyn GitCtx, ctx: &RepoContext, a: &RenameArgs) -> Option<String> {
     let remote = crate::cmd::repo::remote_in(git, &ctx.host, &ctx.slug).ok()??;
     if !git.rev_exists(&format!("refs/heads/{}", a.from)).ok()? {
+        return None;
+    }
+    let tracks = |key: &str| git.config_get(&format!("branch.{}.{key}", a.from)).ok().flatten();
+    if tracks("remote").as_ref() != Some(&remote)
+        || tracks("merge") != Some(format!("refs/heads/{}", a.from))
+    {
         return None;
     }
     let (from, to) = (shell_word(a.from.as_str()), shell_word(a.to.as_str()));

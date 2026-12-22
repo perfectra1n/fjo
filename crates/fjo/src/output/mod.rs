@@ -375,6 +375,10 @@ pub fn process_stdout() -> Box<dyn Write> {
 ///
 /// `FJO_FORCE_TTY` counts as a terminal here too: someone reads what it is set for.
 pub fn stderr() -> Box<dyn Write> {
+    #[cfg(test)]
+    if let Some(buf) = capture::said() {
+        return Box::new(buf);
+    }
     if tty::stderr_is_terminal() || Term::detect().tty {
         Box::new(escape::Guard::diagnostics(raw_stderr()))
     } else {
@@ -459,6 +463,7 @@ pub mod capture {
 
     thread_local! {
         static STDOUT: RefCell<Option<Buffer>> = const { RefCell::new(None) };
+        static STDERR: RefCell<Option<Buffer>> = const { RefCell::new(None) };
     }
 
     /// Send this thread's [`super::stdout`] into a fresh buffer until [`release`].
@@ -466,6 +471,19 @@ pub mod capture {
         let buf = Buffer::default();
         STDOUT.with(|s| *s.borrow_mut() = Some(buf.clone()));
         buf
+    }
+
+    /// What `run` writes to this thread's [`super::stderr`].
+    pub fn said_by<T>(run: impl FnOnce() -> T) -> (T, String) {
+        let buf = Buffer::default();
+        STDERR.with(|s| *s.borrow_mut() = Some(buf.clone()));
+        let out = run();
+        STDERR.with(|s| *s.borrow_mut() = None);
+        (out, buf.text())
+    }
+
+    pub(super) fn said() -> Option<Buffer> {
+        STDERR.with(|s| s.borrow().clone())
     }
 
     /// Give this thread its real standard output back.

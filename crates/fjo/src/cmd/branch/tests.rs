@@ -265,6 +265,22 @@ fn delete_names_the_pull_requests_it_closes() {
 }
 
 #[test]
+fn a_renamed_default_branch_is_said_to_be_the_default() {
+    let says = |from: &str| {
+        crate::runtime::testing::draw_for(crate::output::Term { tty: true, ..t::term() });
+        let patched = t::on(t::transport(), "PATCH", "/api/v1/repos/o/r/branches/main", t::empty());
+        let argv = ["branch", "rename", from, "trunk"];
+        let (result, said) = t::run_said(&argv, Arc::new(server_from(patched)), t::checkout);
+        result.unwrap();
+        said
+    };
+    let said = says("main");
+    assert!(said.contains("trunk is now the default branch of o/r"), "{said}");
+    let said = says("feature");
+    assert!(said.contains("Renamed branch feature") && !said.contains("default"), "{said}");
+}
+
+#[test]
 fn rename_patches_the_branch_with_its_new_name() {
     let (result, _, fake) = run(&["branch", "rename", "feature", "feature-2"]);
     result.unwrap();
@@ -992,6 +1008,22 @@ fn a_conflict_points_at_the_branch_only_when_there_is_one() {
     assert!(tag.contains("same tag") && !tag.contains("branch view"), "{tag}");
 }
 
+/// Bug this prevents: `main` renamed to `v{1,2}`, and its rule, renamed with it, a glob for `v1` and
+/// `v2` that leaves the branch open.
+#[test]
+fn a_rename_that_would_make_the_rule_a_glob_is_refused() {
+    let (result, _, fake) = run(&["branch", "rename", "main", "v{1,2}"]);
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    let text = rendered(&err);
+    assert!(text.contains("fjo branch protect 'v{1,2}'"), "{text}");
+    assert!(writes(&fake).is_empty(), "{:?}", writes(&fake));
+
+    let (result, _, fake) = run(&["branch", "rename", "feature", "v{1,2}"]);
+    result.unwrap();
+    assert_eq!(writes(&fake).len(), 1, "a branch without a rule");
+}
+
 /// The rename is offered here only in a checkout of the repository that has the branch, with the
 /// remote that is the repository's, whatever else `origin` is.
 #[test]
@@ -1004,14 +1036,24 @@ fn the_local_rename_names_the_remote_that_is_the_repository() {
             .with_remote("origin", "https://git.example.org/me/r.git")
             .with_remote("upstream", "https://git.example.org/o/r.git")
     };
+    let tracking = |git: FakeGit, remote: &str, merge: &str| {
+        git.with_rev("refs/heads/feature")
+            .with_config("branch.feature.remote", remote)
+            .with_config("branch.feature.merge", merge)
+    };
     let here = |git: FakeGit| super::write::rename_here(&git, &t::here("o", "r"), &args);
     assert_eq!(
-        here(fork().with_rev("refs/heads/feature")).as_deref(),
+        here(tracking(fork(), "upstream", "refs/heads/feature")).as_deref(),
         Some(
             r"git branch -m feature 'it'\''s' && git fetch --prune upstream && git branch -u 'upstream/it'\''s' 'it'\''s'"
         )
     );
     assert_eq!(here(fork()), None, "a checkout without the branch");
+    let own = here(tracking(fork(), "origin", "refs/heads/feature"));
+    assert_eq!(own, None, "the fork's branch of that name");
+    let other = here(tracking(fork(), "upstream", "refs/heads/main"));
+    assert_eq!(other, None, "a branch that tracks another one");
+    assert_eq!(here(fork().with_rev("refs/heads/feature")), None, "one that tracks none");
     let other = FakeGit::repo().with_remote("origin", "https://git.example.org/me/r.git");
-    assert_eq!(here(other.with_rev("refs/heads/feature")), None, "another repository's");
+    assert_eq!(here(tracking(other, "origin", "refs/heads/feature")), None, "another repository's");
 }
