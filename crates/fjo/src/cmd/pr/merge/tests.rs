@@ -637,6 +637,64 @@ fn a_scheduled_merge_can_be_taken_back() {
     assert!(said.contains("no merge of #7 is scheduled"), "{said}");
 }
 
+/// Bug this prevents: the command offered in place of a schedule that will not happen dropping what
+/// this one was given: the branch to delete, the message.
+#[test]
+fn the_merge_at_once_is_the_one_that_was_asked_for() {
+    let rule = r#"{"name":"main","enable_status_check":true,"status_check_contexts":["ci"]}"#;
+    let status =
+        format!(r#"{{"sha":"{HEAD}","statuses":[{{"id":1,"context":"ci","status":"success"}}]}}"#);
+    let more = [("branches/main", rule), (STATUS, status.as_str())];
+    let fake = forge(&[pull(json!({}))], &[(201, "")], &more);
+    let flags = ["--squash", "--auto", "-d", "--subject", "Fix it all", "-b", "in one"];
+    let (code, said, _) = ran(&flags, &fake);
+    assert_eq!(code, 0, "{said}");
+    let whole = "fjo pr merge 7 --host forge.test -R o/r -s squash -d --subject 'Fix it all' \
+                 --body 'in one'`";
+    assert!(said.contains(whole), "{said}");
+}
+
+/// Bugs this prevents: `--auto` failing without a word about a schedule Forgejo may have made, and
+/// without the reasons an immediate merge gives, though Forgejo merges at once when the checks have
+/// passed.
+#[test]
+fn a_schedule_that_failed_is_explained_like_a_merge() {
+    let fake = forge(&[pull(json!({}))], &[(502, "")], &[]);
+    let (code, said, _) = ran(&["--squash", "--auto"], &fake);
+    assert_eq!(code, 7, "{said}");
+    assert!(
+        said.contains("may be scheduled all the same") && said.contains("--disable-auto"),
+        "{said}"
+    );
+
+    let pushed = pull(json!({"head": {"sha": PUSHED}}));
+    let conflict = (409, r#"{"message":"head out of date"}"#);
+    let fake = forge(&[pull(json!({})), pushed], &[conflict], &[]);
+    let (code, said, _) = ran(&["--squash", "--auto"], &fake);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("somebody pushed to #7"), "{said}");
+
+    // Merged at once, and only the answer was lost.
+    let fake = forge(&[pull(json!({})), gone()], &[(502, "")], &[]);
+    let (code, said, _) = ran(&["--squash", "--auto", "-d"], &fake);
+    assert_eq!((code, said.contains("scheduled")), (0, false), "{said}");
+}
+
+/// Bug this prevents: a merge that was recorded told as one that failed.
+#[test]
+fn a_manual_merge_whose_answer_was_lost_is_read_back() {
+    let commit = format!(r#"{{"sha":"{SHA}"}}"#);
+    let more = [("git/commits/0123456", commit.as_str())];
+    let flags = ["-s", "manually-merged", "--commit", "0123456"];
+    let after = |pr: Value| ran(&flags, &forge(&[pull(json!({})), pr], &[(502, "")], &more));
+    let by = |sha: &str| pull(json!({"merged": true, "state": "closed", "merge_commit_sha": sha}));
+    assert_eq!(after(by(SHA)).0, 0);
+    let (code, said, _) = after(by(HEAD));
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains(&format!("merged already, by {HEAD}")), "{said}");
+    assert_eq!(after(pull(json!({}))).0, 7);
+}
+
 /// Bug this prevents: `-s manually-merged` reaching the server with no `MergeCommitID`, which
 /// Forgejo refuses, or with what its manual path ignores.
 #[test]

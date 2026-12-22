@@ -4,17 +4,27 @@
 //! approves (`services/automerge` in its source). Scheduling answers the same whether or not one
 //! of those is still to come, so what is left to wait for is read afterwards and said.
 
+use forgejo_core::error::render::Command;
 use forgejo_core::{Error, Result};
 
+use super::message::Message;
 use super::strategy::Merge;
-use super::{Merging, not_now};
+use super::{Args, Merging, not_now};
 use crate::cmd::pr::checks;
 use crate::cmd::status_checks::{self, Reading, Required, Scope, Verdict};
-use crate::cmd::support;
+use crate::cmd::support::{self, interact};
 use crate::runtime::Runtime;
 
 /// Say that the merge is scheduled, and what it waits for.
-pub async fn scheduled(rt: &Runtime, cx: &Merging<'_>, merge: &Merge) -> Result<()> {
+///
+/// `args` and `message` are what the command that merges at once instead has to repeat.
+pub async fn scheduled(
+    rt: &Runtime,
+    cx: &Merging<'_>,
+    merge: &Merge,
+    args: &Args,
+    message: &Message,
+) -> Result<()> {
     let n = cx.found.pr.number;
     let style = &merge.style;
     if cx.read().await.is_ok_and(|pr| pr.merged) {
@@ -44,7 +54,7 @@ pub async fn scheduled(rt: &Runtime, cx: &Merging<'_>, merge: &Merge) -> Result<
             checks.summary()
         )),
         Verdict::None | Verdict::Passed => {
-            let now = cx.command("pr merge").flag(&format!("-s {style}"));
+            let now = at_once(cx, merge, args, message);
             support::warn(&format!(
                 "every check that {base} requires has passed already, and Forgejo looks again \
                  only when another one succeeds or a review approves; if #{n} waits for neither, \
@@ -53,6 +63,24 @@ pub async fn scheduled(rt: &Runtime, cx: &Merging<'_>, merge: &Merge) -> Result<
         }
     }
     Ok(())
+}
+
+/// The same merge without `--auto`.
+fn at_once(cx: &Merging<'_>, merge: &Merge, args: &Args, message: &Message) -> Command {
+    let mut now = cx.command("pr merge").flag(&format!("-s {}", merge.style));
+    if merge.delete_head {
+        now = now.flag("-d");
+    }
+    if let Some(subject) = &message.subject {
+        now = now.flag_value("--subject", subject);
+    }
+    match &message.body {
+        Some(body) if !body.is_empty() => {
+            let (file, typed) = (args.body.body_file.as_deref(), args.body.body.is_some());
+            interact::body_again(now, body, file, typed)
+        }
+        _ => now,
+    }
 }
 
 /// The base branch, and the checks it requires as they are now: `None` when it requires none.
@@ -67,13 +95,29 @@ async fn waiting(cx: &Merging<'_>) -> Result<(String, Option<Reading>)> {
     Ok((base, Some(Reading::new(status, &required, Scope::Required))))
 }
 
-/// The error of a merge that could not be scheduled: one is, already.
+/// Whether `e` is Forgejo's answer where a merge is scheduled already.
+pub fn already(e: &Error) -> bool {
+    e.ctx.status == Some(409)
+        && e.kind().server_message().is_some_and(|said| said.contains("already scheduled"))
+}
+
+/// The error of a merge that was not scheduled: one is, already, or this one may be all the same.
 pub fn explain(cx: &Merging<'_>, e: Error) -> Error {
-    if e.ctx.status != Some(409) {
-        return e;
-    }
     let disable = cx.command("pr merge").flag("--disable-auto");
-    e.with_hint(format!("`{disable}` takes back the merge that is scheduled"))
+    let hint = if already(&e) {
+        format!("`{disable}` takes back the merge that is scheduled")
+    } else if e.may_have_arrived() {
+        format!(
+            "the merge may be scheduled all the same: `{disable}` takes it back, and says when there \
+             is none"
+        )
+    } else {
+        return e;
+    };
+    match e.ctx.hint.clone() {
+        Some(before) => e.with_hint(format!("{before}. {hint}")),
+        None => e.with_hint(hint),
+    }
 }
 
 /// `--disable-auto`.

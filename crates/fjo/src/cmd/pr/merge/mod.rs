@@ -292,24 +292,30 @@ impl Merging<'_> {
         let head = if merge.delete_head { Head::of(self.api, slug, pr).await? } else { Head::Left };
         let message = Message::read(rt, args, pr, &merge.style)?;
         let sent = self.send(&merge.body(&message, sha, head.deletes())).await;
-        if merge.when == When::ChecksPass {
-            sent.map_err(|e| auto::explain(self, e))?;
-            interact::delivered();
-            // The branch goes when the merge happens, which is not for this command to see.
-            match &head {
-                Head::Kept(why) => support::warn(why),
-                Head::None(why) => support::note(term, why),
-                Head::Left | Head::Delete { .. } => {}
-            }
-            return auto::scheduled(rt, self, merge).await;
-        }
-        if let Err(e) = sent {
-            match self.after_failure(merge, &head, sha, e).await? {
-                Outcome::MergedByAnother(pr) => {
-                    return self.merged_before(rt, merge, &pr, message != Message::default()).await;
+        let auto = merge.when == When::ChecksPass;
+        match sent {
+            Err(e) if auto && auto::already(&e) => return Err(auto::explain(self, e)),
+            Err(e) => {
+                let outcome = self.after_failure(merge, &head, sha, e).await;
+                match outcome.map_err(|e| if auto { auto::explain(self, e) } else { e })? {
+                    Outcome::MergedByAnother(pr) => {
+                        let message = message != Message::default();
+                        return self.merged_before(rt, merge, &pr, message).await;
+                    }
+                    Outcome::Merged => {}
                 }
-                Outcome::Merged => {}
             }
+            Ok(()) if auto => {
+                interact::delivered();
+                // The branch goes when the merge happens, which is not for this command to see.
+                match &head {
+                    Head::Kept(why) => support::warn(why),
+                    Head::None(why) => support::note(term, why),
+                    Head::Left | Head::Delete { .. } => {}
+                }
+                return auto::scheduled(rt, self, merge, args, &message).await;
+            }
+            Ok(()) => {}
         }
         interact::delivered();
         support::note(term, &format!("Merged #{n} with {}", merge.style));
@@ -524,11 +530,22 @@ impl Merging<'_> {
         if !PrState::from(pr).is_open() {
             self.check_state(pr)?;
         }
-        self.api
-            .repo()
-            .merge_pull_request(&slug.owner, &slug.name, self.found.index(), &manual_body(&commit))
-            .await
-            .map_err(|e| explain_refused_commit(e, &commit, pr))?;
+        let body = manual_body(&commit);
+        let repo = self.api.repo();
+        let sent = repo.merge_pull_request(&slug.owner, &slug.name, self.found.index(), &body);
+        if let Err(e) = sent.await {
+            // An error may come after the merge was recorded, and by somebody else's as well.
+            let now = if e.may_have_arrived() { self.read().await.ok() } else { None };
+            match now.filter(|now| now.merged) {
+                Some(now) if now.merge_commit_sha == commit.as_str() => {}
+                Some(now) => {
+                    let by = &now.merge_commit_sha;
+                    let why = format!("#{n} is merged already, by {by}");
+                    return Err(not_now(n, Some("merged"), why));
+                }
+                None => return Err(explain_refused_commit(e, &commit, pr)),
+            }
+        }
         support::note(rt.term(), &format!("Marked #{n} as merged by {commit}"));
         Ok(())
     }
