@@ -24,6 +24,33 @@ pub async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()>
     if a.web {
         return open_list(cx, a).await;
     }
+    let support::Fetched { items: issues, total, window } = matching(cx, globals, a).await?;
+    cx.trace(&format!("{} issue(s) after a cap of {}", issues.len(), window.cap()));
+
+    if cx.emit.machine() {
+        return cx.emit.json(&issues);
+    }
+    let repo = cx.repo()?.clone();
+    let (one, many) = a.kind.noun();
+    if issues.is_empty() {
+        let otherwise = format!("no {} {many} in {repo}", a.state.as_query());
+        support::note(&cx.term, &window.empty_note(total, otherwise));
+    }
+    let n = total.unwrap_or(issues.len() as u64);
+    let noun = format!("{} {} in {repo}", a.state.as_query(), if n == 1 { one } else { many });
+    let term = *cx.emit.term();
+    // Still exit 0, with an empty table: emptiness is not an error.
+    cx.emit.one(&issues, |table| {
+        if issues.is_empty() {
+            return;
+        }
+        rows(table, &issues, &term, a.kind);
+        table.banner(support::banner(issues.len(), total, &noun));
+    })
+}
+
+/// The issues that match every filter of `a`, whose names are looked up first.
+async fn matching(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<support::Fetched<Issue>> {
     let words = UsersInQuery::of(a.search.as_slice());
     words.look_up(&cx.api).await?;
     let named = RepoFilters::resolve(&cx.api, cx.repo()?, &a.label, &a.milestone).await?;
@@ -51,29 +78,8 @@ pub async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()>
         filters::by_author(&cx.api, login, &items).await?;
     }
     let items = words.kept(&cx.api, a.search.as_deref(), items).await?;
-    let issues = named.kept(&cx.api, a.search.as_deref(), items).await?;
-    cx.trace(&format!("{} issue(s) after a cap of {}", issues.len(), window.cap()));
-
-    if cx.emit.machine() {
-        return cx.emit.json(&issues);
-    }
-    let repo = cx.repo()?.clone();
-    let (one, many) = a.kind.noun();
-    if issues.is_empty() {
-        let otherwise = format!("no {} {many} in {repo}", a.state.as_query());
-        support::note(&cx.term, &window.empty_note(total, otherwise));
-    }
-    let n = total.unwrap_or(issues.len() as u64);
-    let noun = format!("{} {} in {repo}", a.state.as_query(), if n == 1 { one } else { many });
-    let term = *cx.emit.term();
-    // Still exit 0, with an empty table: emptiness is not an error.
-    cx.emit.one(&issues, |table| {
-        if issues.is_empty() {
-            return;
-        }
-        rows(table, &issues, &term, a.kind);
-        table.banner(support::banner(issues.len(), total, &noun));
-    })
+    let items = named.kept(&cx.api, a.search.as_deref(), items).await?;
+    Ok(support::Fetched { items, total, window })
 }
 
 /// Open the page that lists what `a` asks for, as far as it can.
