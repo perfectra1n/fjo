@@ -2,13 +2,14 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Unregister runners; their processes keep running but get no new jobs
+Unregister runners; their processes keep running but get no new jobs, and what a job running on one
+still reports is refused
 
 Usage: fjo runner delete [OPTIONS] <RUNNER>...
 
 Arguments:
   <RUNNER>...
-          The runners: each an id or a name (`id:12` or `name:12` when digits could be either)
+          The runners: each an id or a name (`name:12` for a name that is all digits)
 
 Options:
       --org <ORG>

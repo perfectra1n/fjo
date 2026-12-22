@@ -9,14 +9,15 @@ use super::*;
 use crate::cmd::support::testing::{self as t, on};
 
 /// What a repository sees: its own runners, its owner's and the instance's. Runner 7 is named
-/// `42`, runner 42 is not, and two share a name.
+/// `42`, runner 42 is not, two share a name, and one is named after an id nobody has.
 const RUNNERS: &str = r#"[
     {"id":1,"name":"own","status":"idle","repo_id":9,"owner_id":0,"labels":["docker"]},
     {"id":2,"name":"shared","status":"offline","repo_id":0,"owner_id":0},
     {"id":3,"name":"twin","status":"idle","repo_id":9},
     {"id":4,"name":"twin","status":"idle","repo_id":9},
     {"id":7,"name":"42","status":"idle","repo_id":9},
-    {"id":42,"name":"other","status":"active","repo_id":9}]"#;
+    {"id":42,"name":"other","status":"active","repo_id":9},
+    {"id":8,"name":"99","status":"idle","repo_id":9}]"#;
 
 fn scope_routes(fake: FakeTransport, base: &str) -> FakeTransport {
     let one = r#"{"id":1,"name":"own","status":"idle","repo_id":9,"owner_id":4}"#;
@@ -25,6 +26,9 @@ fn scope_routes(fake: FakeTransport, base: &str) -> FakeTransport {
     let fake = on(fake, "GET", &at(""), t::one_page(RUNNERS));
     let fake = on(fake, "POST", &at(""), Canned::json(201, made));
     let fake = on(fake, "GET", &at("/1"), Canned::json(200, one));
+    let other = r#"{"id":42,"name":"other","status":"active","repo_id":9,"owner_id":4}"#;
+    let fake = on(fake, "GET", &at("/42"), Canned::json(200, other));
+    let fake = on(fake, "GET", &at("/98"), Canned::json(404, r#"{"message":"not found"}"#));
     let fake = on(fake, "GET", &at("/99"), Canned::json(404, r#"{"message":"not found"}"#));
     let fake = on(fake, "DELETE", &at("/1"), t::empty());
     let fake = on(fake, "DELETE", &at("/42"), t::empty());
@@ -71,13 +75,19 @@ fn every_verb_addresses_the_scope_it_was_given() {
     }
 }
 
-/// Bug this prevents: digits that are one runner's id and another's name unregistering whichever
-/// was looked at first.
+/// A name is never guessed at, and digits are an id: only `view` takes them for a name after that.
 #[test]
 fn a_runner_is_found_by_id_or_name_and_never_guessed() {
-    for (typed, id) in
-        [("own", 1), ("OWN", 1), ("1", 1), ("id:1", 1), ("name:42", 7), ("7", 7), ("shared", 2)]
-    {
+    for (typed, id) in [
+        ("own", 1),
+        ("OWN", 1),
+        ("1", 1),
+        ("id:1", 1),
+        ("name:42", 7),
+        ("42", 42),
+        ("99", 8),
+        ("shared", 2),
+    ] {
         let (result, out, _) = fjo(&["runner", "view", typed, "--jq", ".id"]);
         result.unwrap_or_else(|e| panic!("{typed}: {e}"));
         assert_eq!(out.trim(), id.to_string(), "{typed}");
@@ -88,15 +98,78 @@ fn a_runner_is_found_by_id_or_name_and_never_guessed() {
         assert_eq!(e.exit_code(), code, "{typed}: {e}");
         assert!(e.to_string().contains(said), "{typed}: {e}");
     };
-    refused("42", 2, "pass `id:42` or `name:42`");
     refused("twin", 2, "(ids 3, 4)");
     refused("twin", 2, "runner view id:3");
     refused(
         "nobody",
         2,
-        "has no runner named \"nobody\"; it has: 42, other, own, shared, twin, twin",
+        "has no runner named \"nobody\"; it has: 42, 99, other, own, shared, twin, twin",
     );
-    refused("99", 5, "");
+    refused("98", 5, "");
+}
+
+/// Bug this prevents: `runner delete 99 --yes`, run again after runner 99 is gone, unregistering
+/// the runner *named* 99; and a runner named 42 standing in the way of deleting runner 42.
+#[test]
+fn digits_to_delete_are_an_id_and_nothing_else() {
+    for verb in [&["runner", "delete"][..], &["admin", "runner", "delete"]] {
+        let (result, _, sent) = fjo(&[verb, &["99", "--yes"]].concat());
+        assert_eq!(result.unwrap_err().exit_code(), 5, "{verb:?}");
+        assert!(!sent.iter().any(|r| r.starts_with("DELETE")), "{sent:?}");
+
+        let (result, _, sent) = fjo(&[verb, &["42", "--yes"]].concat());
+        result.unwrap_or_else(|e| panic!("{verb:?}: {e}"));
+        let deleted: Vec<_> = sent.iter().filter(|r| r.starts_with("DELETE")).collect();
+        assert!(deleted.len() == 1 && deleted[0].ends_with("/runners/42"), "{sent:?}");
+    }
+}
+
+/// A repository with runners `0..n` in pages of 50, each page answered from the list as `order`
+/// has it by then.
+fn moving(order: impl Fn(usize) -> Vec<i64> + Send + Sync + 'static) -> Arc<FakeTransport> {
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let list = format!("{REPO}/runners");
+    let fake = t::on_fn(t::transport(), "GET", &list, move |call| {
+        let ids = order(reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let page: usize = call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+        let on_page: Vec<_> = ids
+            .iter()
+            .skip((page - 1) * 50)
+            .take(50)
+            .map(|id| {
+                let name = if [1, 60].contains(id) { "twin".into() } else { format!("r{id}") };
+                serde_json::json!({"id": id, "name": name, "status": "idle", "repo_id": 9})
+            })
+            .collect();
+        Canned::json(200, serde_json::json!(on_page).to_string())
+            .with_header("x-total-count", ids.len().to_string())
+    });
+    Arc::new(on(fake, "DELETE", &format!("{list}/1"), t::empty()))
+}
+
+/// Bug this prevents: a runner of the same name that moved to the page already read, so that the
+/// other one looked like the only one and was unregistered.
+#[test]
+fn a_name_is_not_acted_on_from_a_list_that_moved() {
+    let delete = |fake: &Arc<FakeTransport>, name| {
+        let argv = ["runner", "delete", name, "--yes"];
+        t::run_captured(&argv, Arc::clone(fake), t::checkout).0
+    };
+    // Runner 60 is on page 2 when page 1 is read, and on page 1 when page 2 is.
+    let still = || (1..=80).collect::<Vec<i64>>();
+    let moved = || std::iter::once(60).chain((1..=80).filter(|id| *id != 60)).collect::<Vec<_>>();
+    let always = moving(move |read| if read % 2 == 0 { still() } else { moved() });
+    let e = delete(&always, "twin").unwrap_err().to_string();
+    assert!(e.contains("changed each time"), "{e}");
+    // One that went away hides the next: fewer came than the first page counted.
+    let shrunk = moving(move |read| if read % 2 == 0 { still() } else { (11..=80).collect() });
+    assert!(delete(&shrunk, "r2").unwrap_err().to_string().contains("changed each time"));
+    // It is read again before giving up, and then both are seen.
+    let once = moving(move |read| if read == 1 { moved() } else { still() });
+    assert!(delete(&once, "twin").unwrap_err().to_string().contains("(ids 1, 60)"));
+    for fake in [always, shrunk, once] {
+        assert!(!t::requests(&fake).iter().any(|r| r.starts_with("DELETE")));
+    }
 }
 
 /// Bug this prevents: `runner delete` of a runner the repository only borrows, which Forgejo

@@ -8,7 +8,7 @@ Usage: fjo runner view [OPTIONS] <RUNNER>
 
 Arguments:
   <RUNNER>
-          The runner: its id or its name (`id:12` or `name:12` when digits could be either)
+          The runner: its id or its name (`name:12` for a name that is all digits)
 
 Options:
       --org <ORG>

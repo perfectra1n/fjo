@@ -28,8 +28,8 @@ pub enum Cmd {
 
     /// Remove a runner's registration, so it can no longer pick up jobs
     ///
-    /// This does not stop the runner process; it revokes its registration. A running job is not
-    /// interrupted, but nothing new is handed to it.
+    /// This does not stop the runner process; it revokes its registration. Nothing new is handed to
+    /// it, and what a job it is running still reports is refused.
     Delete(DeleteArgs),
 }
 
@@ -46,7 +46,7 @@ pub struct ListArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
-    /// The runners: each an id or a name (`id:12` or `name:12` when digits could be either)
+    /// The runners: each an id or a name (`name:12` for a name that is all digits)
     #[arg(value_name = "RUNNER", required = true)]
     pub runners: Vec<RunnerRef>,
 

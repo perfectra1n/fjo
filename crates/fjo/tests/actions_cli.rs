@@ -1,0 +1,121 @@
+//! What the Actions commands say on stderr, which only the binary shows: warnings and notes that
+//! have to reach a script's log too, so with nothing here a terminal.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::sync::{Arc, Mutex};
+
+use assert_cmd::Command;
+
+type Answer = (u16, String);
+
+const REPO: &str = r#"{"id":1,"name":"r","full_name":"o/r","default_branch":"main",
+    "has_actions":true}"#;
+
+/// A Forgejo that answers each `METHOD /path?query` with what the test says, and keeps them.
+struct Server {
+    url: String,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+    /// `answer` gets `METHOD /path`, below `/api/v1/repos/o/r/actions` when it is there.
+    fn start(answer: impl Fn(&str) -> Answer + Send + 'static) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let url = format!("http://{}", listener.local_addr().expect("an address"));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream);
+                let mut head = String::new();
+                while reader.read_line(&mut head).is_ok_and(|n| n > 2) {}
+                let length = head
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, n)| n.trim().parse().ok())
+                    .unwrap_or(0);
+                let _ = reader.read_exact(&mut vec![0; length]);
+                let mut words = head.split_whitespace();
+                let (method, path) = (words.next(), words.next());
+                let path = path.unwrap_or_default().replace("/api/v1/repos/o/r/actions", "");
+                let asked = format!("{} {path}", method.unwrap_or_default());
+                let (status, body) = match asked.split('?').next().unwrap_or_default() {
+                    "GET /api/v1/repos/o/r" => ok(REPO),
+                    asked => answer(asked),
+                };
+                log.lock().expect("the log").push(asked);
+                let _ = write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Self { url, asked }
+    }
+
+    /// Run `fjo` on `o/r`: its exit code, stdout and stderr.
+    fn fjo(&self, args: &[&str]) -> (i32, String, String) {
+        let home = tempfile::tempdir().expect("a temporary directory");
+        let mut c = Command::cargo_bin("fjo").expect("the fjo binary is built for its own tests");
+        for (var, _) in std::env::vars_os() {
+            let name = var.to_string_lossy();
+            if ["FJO_", "FJ_", "FORGEJO_", "GITHUB_", "GIT_"].iter().any(|p| name.starts_with(p)) {
+                c.env_remove(&var);
+            }
+        }
+        c.env("FJO_CONFIG_DIR", home.path().join("config")).env("FORGEJO_TOKEN", "t");
+        c.env("FORGEJO_HOST", &self.url).current_dir(home.path());
+        let out = c.args(args).args(["-R", "o/r", "--no-retry"]).output().expect("fjo runs");
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (out.status.code().unwrap_or(-1), text(&out.stdout), text(&out.stderr))
+    }
+
+    fn sent(&self, method: &str) -> Vec<String> {
+        let asked = self.asked.lock().expect("the log");
+        asked.iter().filter(|a| a.starts_with(method)).cloned().collect()
+    }
+}
+
+fn ok(body: impl Into<String>) -> Answer {
+    (200, body.into())
+}
+
+fn not_found() -> Answer {
+    (404, r#"{"message":"The target couldn't be found."}"#.to_owned())
+}
+
+/// Bug this prevents: digits that fall back to a runner's name without a word, or to nothing with
+/// no mention of the runner so named.
+#[test]
+fn a_runner_named_like_an_id_is_pointed_out() {
+    let server = Server::start(|asked| match asked {
+        "GET /runners" => ok(r#"[{"id":8,"name":"99","status":"idle","repo_id":9}]"#),
+        _ => not_found(),
+    });
+    let (code, _, said) = server.fjo(&["runner", "delete", "99", "--yes"]);
+    assert_eq!(code, 5, "{said}");
+    assert!(said.contains("pass `name:99` to mean it"), "{said}");
+    assert!(server.sent("DELETE").is_empty());
+    let (code, _, said) = server.fjo(&["runner", "view", "99"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("the one named 99 (id 8)"), "{said}");
+}
+
+/// Bug this prevents: a script that unregisters a runner in the middle of a job told nothing of
+/// the job, whose result Forgejo then never learns.
+#[test]
+fn unregistering_a_runner_at_work_warns() {
+    let server = Server::start(|asked| match asked {
+        "GET /runners/5" => ok(r#"{"id":5,"name":"ci","status":"active","repo_id":9}"#),
+        "GET /runners/6" => ok(r#"{"id":6,"name":"rest","status":"idle","repo_id":9}"#),
+        a if a.starts_with("DELETE") => (204, String::new()),
+        _ => not_found(),
+    });
+    let (code, _, said) = server.fjo(&["runner", "delete", "5", "6", "--yes"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("runner ci (id 5) is running a job"), "{said}");
+    assert!(!said.contains("runner rest"), "{said}");
+}

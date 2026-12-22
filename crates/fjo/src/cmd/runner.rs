@@ -4,8 +4,9 @@
 //! # A runner is named by its id or its name
 //!
 //! Forgejo does not require runner names to be unique, so a name two runners share is refused with
-//! both ids, never guessed. A name may be all digits: bare digits are read as an id and as a name,
-//! and refused when they are one runner's id and another's name. `id:12` and `name:12` say which.
+//! both ids, never guessed. A name may be all digits, so bare digits are an id: `delete 12` run
+//! again after runner 12 is gone must not take the runner *named* 12. Only `view` falls back to the
+//! name, and says so. `name:12` is always the name.
 //!
 //! # Seen from a scope, registered at another
 //!
@@ -21,6 +22,7 @@
 //! which Forgejo 15 deprecated. Reading that token makes one when there is none, so `--dry-run`
 //! withholds it.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
@@ -28,6 +30,7 @@ use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, fields as f, query};
 use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, Result};
+use forgejo_core::http::{PageInfo, Paging};
 use forgejo_model::{ActionRunner, ActionRunnerStatus, RegisterRunnerOptions};
 use futures::TryStreamExt;
 
@@ -73,7 +76,8 @@ Put both in the runner's configuration file:
 
 or start it with `forgejo-runner daemon --url URL --uuid UUID --token-url file:///PATH`.")]
     Create(CreateArgs),
-    /// Unregister runners; their processes keep running but get no new jobs
+    /// Unregister runners; their processes keep running but get no new jobs, and what a job
+    /// running on one still reports is refused
     Delete(DeleteArgs),
     /// Print the registration token that `forgejo-runner register --token` takes
     #[command(long_about = "\
@@ -113,7 +117,7 @@ pub struct ListArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct OneArgs {
-    /// The runner: its id or its name (`id:12` or `name:12` when digits could be either)
+    /// The runner: its id or its name (`name:12` for a name that is all digits)
     #[arg(value_name = "RUNNER")]
     pub runner: RunnerRef,
     #[command(flatten)]
@@ -137,7 +141,7 @@ pub struct CreateArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
-    /// The runners: each an id or a name (`id:12` or `name:12` when digits could be either)
+    /// The runners: each an id or a name (`name:12` for a name that is all digits)
     #[arg(value_name = "RUNNER", required = true)]
     pub runners: Vec<RunnerRef>,
     #[command(flatten)]
@@ -153,7 +157,7 @@ pub enum RunnerRef {
     Id(i64),
     /// `name:12`, or anything that is not all digits: only the name.
     Name(String),
-    /// `12`: the runner with that id or the one named `typed`, refused when they differ.
+    /// `12`: the runner with that id; `view` alone falls back to the one named `typed`.
     Digits { id: i64, typed: String },
 }
 
@@ -287,10 +291,66 @@ impl<'a> Runners<'a> {
         }
     }
 
-    /// Every runner the scope can use.
-    async fn all(&self) -> Result<Vec<ActionRunner>> {
-        let everything = GlobalOpts { paginate: true, ..GlobalOpts::default() };
-        Ok(self.list(&everything, Window::new(&everything), true, None).await?.items)
+    /// Every runner the scope can use, to look a name up in.
+    ///
+    /// Forgejo lists them by when each was last heard from, so with several pages the list moves
+    /// while it is read: a runner can come twice and hide another of the same name. That shows, as
+    /// a repeat or as fewer than the first page counted, and the list is read again.
+    async fn all(&self) -> Result<All> {
+        let mut read = self.read_all().await?;
+        for _ in 1..LIST_READS {
+            if read.settled {
+                break;
+            }
+            read = self.read_all().await?;
+        }
+        Ok(read)
+    }
+
+    async fn read_all(&self) -> Result<All> {
+        let (mut runners, first) = self.page(1).await?;
+        let (mut seen, mut last, mut next) = (runners.len(), first.returned, 2);
+        let more = |seen: usize, info: &PageInfo| match first.total_count {
+            Some(total) => (seen as u64) < total,
+            None => info.links.next.is_some(),
+        };
+        let mut info = first.clone();
+        while last > 0 && more(seen, &info) {
+            let (items, now) = self.page(next).await?;
+            (last, next) = (items.len(), next + 1);
+            seen += last;
+            runners.extend(items);
+            info = now;
+        }
+        let mut ids = BTreeSet::new();
+        runners.retain(|r| ids.insert(r.id));
+        let settled = runners.len() == seen && first.total_count.is_none_or(|n| n == seen as u64);
+        Ok(All { runners, settled })
+    }
+
+    /// One page of every runner the scope can use.
+    async fn page(&self, page: i32) -> Result<(Vec<ActionRunner>, PageInfo)> {
+        macro_rules! q {
+            ($query:ident) => {
+                &query::$query { visible: Some(true), page: Some(page), limit: Some(LOOKUP_PAGE) }
+            };
+        }
+        let paging = Paging::default();
+        match &self.scope {
+            OwnerScope::Global => {
+                self.api.admin().get_admin_runners_page(q!(GetAdminRunnersQuery), paging).await
+            }
+            OwnerScope::Me => {
+                self.api.user().get_user_runners_page(q!(GetUserRunnersQuery), paging).await
+            }
+            OwnerScope::Org(name) => {
+                self.api.org().get_org_runners_page(name, q!(GetOrgRunnersQuery), paging).await
+            }
+            OwnerScope::Repo(s) => {
+                let q = q!(GetRepoRunnersQuery);
+                self.api.repo().get_repo_runners_page(&s.owner, &s.name, q, paging).await
+            }
+        }
     }
 
     async fn get(&self, id: i64) -> Result<ActionRunner> {
@@ -329,39 +389,76 @@ impl<'a> Runners<'a> {
         Ok(answer.token)
     }
 
+    /// The runner to show. Digits no runner has as its id may be the name of one, which is said.
     async fn view(&self, wanted: &RunnerRef) -> Result<ActionRunner> {
-        match wanted {
-            RunnerRef::Id(id) => self.get(*id).await,
-            RunnerRef::Name(_) | RunnerRef::Digits { .. } => {
-                self.find(&self.all().await?, wanted).await
-            }
-        }
-    }
-
-    /// The runner `wanted` names among `all` the scope can use.
-    async fn find(&self, all: &[ActionRunner], wanted: &RunnerRef) -> Result<ActionRunner> {
-        let named = |name| pick(all, name, |r| r.name.as_str(), Matching::IgnoreCase);
         let (id, typed) = match wanted {
             RunnerRef::Id(id) => return self.get(*id).await,
             RunnerRef::Name(name) => {
-                return named(name).cloned().map_err(|miss| self.missed(name, miss));
+                let all = self.all().await?;
+                return named(&all.runners, name).cloned().map_err(|miss| {
+                    match (miss, all.settled) {
+                        (Miss::None { .. }, false) => self.moved(name),
+                        (miss, _) => self.missed(name, miss),
+                    }
+                });
             }
             RunnerRef::Digits { id, typed } => (*id, typed),
         };
-        let by_id = all.iter().find(|r| r.id == id);
-        match (by_id, named(typed)) {
-            (Some(r), Err(Miss::None { .. })) => Ok(r.clone()),
-            (Some(r), Ok(named)) if named.id == r.id => Ok(r.clone()),
-            (None, Ok(named)) => Ok(named.clone()),
-            (Some(_), Ok(_) | Err(Miss::Ambiguous { .. })) => Err(usage(format!(
-                "{typed} is the id of one runner of {} and the name of another; pass `id:{typed}` \
-                 or `name:{typed}` to say which",
-                self.scope
-            ))),
-            (None, Err(miss @ Miss::Ambiguous { .. })) => Err(self.missed(typed, miss)),
-            // Neither: the server's own 404 for the id.
-            (None, Err(Miss::None { .. })) => self.get(id).await,
+        let miss = match self.get(id).await {
+            Err(e) if e.answered_not_found() => e,
+            found => return found,
+        };
+        // The 404 is the answer to what was asked: a list that cannot be read does not replace it.
+        let Ok(all) = self.all().await else { return Err(miss) };
+        match named(&all.runners, typed) {
+            Ok(r) => {
+                support::warn(&format!(
+                    "note: no runner of {} has id {id}; this is the one named {typed} (id {})",
+                    self.scope, r.id
+                ));
+                Ok(r.clone())
+            }
+            Err(Miss::Ambiguous { hits }) => Err(self.missed(typed, Miss::Ambiguous { hits })),
+            Err(Miss::None { .. }) => Err(miss),
         }
+    }
+
+    /// The runner to unregister. Digits are an id and nothing else, and a name is acted on only
+    /// when the list it was found in held still.
+    async fn to_change(&self, all: Option<&All>, wanted: &RunnerRef) -> Result<ActionRunner> {
+        let (id, typed) = match (wanted, all) {
+            (RunnerRef::Name(name), Some(all)) if all.settled => {
+                return named(&all.runners, name).cloned().map_err(|miss| self.missed(name, miss));
+            }
+            (RunnerRef::Name(name), _) => return Err(self.moved(name)),
+            (RunnerRef::Id(id), _) => return self.get(*id).await,
+            (RunnerRef::Digits { id, typed }, _) => (*id, typed),
+        };
+        let miss = match self.get(id).await {
+            Err(e) if e.answered_not_found() => e,
+            found => return found,
+        };
+        // Said when it can be; the 404 is the answer either way.
+        if let Ok(all) = self.all().await
+            && !matches!(named(&all.runners, typed), Err(Miss::None { .. }))
+        {
+            support::warn(&format!(
+                "note: {typed} is read as an id, and no runner of {} has it; one is named that: \
+                 pass `name:{typed}` to mean it",
+                self.scope
+            ));
+        }
+        Err(miss)
+    }
+
+    /// A list that would not hold still, so that a name in it proves nothing.
+    fn moved(&self, name: &str) -> Error {
+        usage(format!(
+            "the runners of {} changed each time fjo read the list, so it cannot tell which one is \
+             named {name:?}, or whether two are. Name it by its id, as `{}` prints it",
+            self.scope,
+            self.command("runner list")
+        ))
     }
 
     fn missed(&self, name: &str, miss: Miss<'_, ActionRunner>) -> Error {
@@ -410,11 +507,11 @@ impl<'a> Runners<'a> {
         targets: &[RunnerRef],
         yes: YesArg,
     ) -> Result<()> {
-        // One listing answers for every name; none is needed when each is an `id:`.
-        let by_id = targets.iter().all(|t| matches!(t, RunnerRef::Id(_)));
-        let all = if by_id { Vec::new() } else { self.all().await? };
+        // One listing answers for every name; none is needed when each is an id.
+        let by_name = targets.iter().any(|t| matches!(t, RunnerRef::Name(_)));
+        let all = if by_name { Some(self.all().await?) } else { None };
         let check = async |wanted: &RunnerRef| {
-            let runner = self.find(&all, wanted).await?;
+            let runner = self.to_change(all.as_ref(), wanted).await?;
             if !self.owns(&runner) {
                 let (at, flag) = match runner.owner_id {
                     0 => ("the instance", "--admin"),
@@ -429,8 +526,13 @@ impl<'a> Runners<'a> {
             Ok(runner)
         };
         let plan = Plan::resolve(targets, check, |r| r.id).await?;
+        // Said before the question, and with `--yes` too, which nobody is asked with.
+        for r in plan.values().filter(|r| r.status == ActionRunnerStatus::Active) {
+            support::warn(&at_work(r));
+        }
         plan.confirm(yes, |r| {
-            format!("unregister runner {} (id {}) from {}", r.name, r.id, self.scope)
+            let (name, id, status) = (&r.name, r.id, &r.status);
+            format!("unregister runner {name} (id {id}, {status}) from {}", self.scope)
         })?;
         plan.run(async |r| {
             self.unregister(r.id).await?;
@@ -443,6 +545,33 @@ impl<'a> Runners<'a> {
         })
         .await
     }
+}
+
+/// A list of runners, and whether it held still while it was read.
+struct All {
+    runners: Vec<ActionRunner>,
+    settled: bool,
+}
+
+/// How many runners a lookup asks for at a time, and how often it reads a list that moves.
+const LOOKUP_PAGE: i32 = 50;
+const LIST_READS: usize = 3;
+
+fn named<'a>(
+    all: &'a [ActionRunner],
+    name: &str,
+) -> std::result::Result<&'a ActionRunner, Miss<'a, ActionRunner>> {
+    pick(all, name, |r| r.name.as_str(), Matching::IgnoreCase)
+}
+
+/// What unregistering a runner does to the job it is running: Forgejo refuses every later report
+/// of a runner it does not know (`routers/api/actions/runner/interceptor.go`).
+fn at_work(r: &ActionRunner) -> String {
+    format!(
+        "warning: runner {} (id {}) is running a job; once it is unregistered, Forgejo takes no \
+         more of that job's log and never learns its result",
+        r.name, r.id
+    )
 }
 
 /// `runner list`, which `run runners` prints as well.
