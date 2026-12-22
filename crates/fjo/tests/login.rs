@@ -133,7 +133,7 @@ fn cmd(dir: &Path) -> Command {
 
 /// [`cmd`], for a test that runs several at once.
 fn cmd_std(dir: &Path) -> std::process::Command {
-    let mut c = std::process::Command::new(assert_cmd::cargo::cargo_bin!("fjo"));
+    let mut c = fjo_testenv::command(assert_cmd::cargo::cargo_bin!("fjo"));
     c.current_dir(dir)
         .env("FJO_CONFIG_DIR", dir)
         .env("HOME", dir)

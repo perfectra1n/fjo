@@ -186,6 +186,38 @@ pub fn start(globals: &mut GlobalOpts, leaf: &str, leaf_matches: &ArgMatches) ->
     Ok(())
 }
 
+/// Parse and run one command line of the derive tree (`api`, `web` and every porcelain group),
+/// program name first: what a `--select` follow-up does to run the command the user picked. A
+/// follow-up is never `fjo raw`, which is refused.
+pub fn dispatch_porcelain(argv: &[OsString]) -> std::result::Result<(), crate::exit::Fail> {
+    let parsed = Parsed::from_argv(argv)?;
+    run_parsed(&parsed, || {
+        Err(usage(
+            "a follow-up command cannot be a raw one; this is a bug in fjo — please report it",
+        )
+        .into())
+    })
+}
+
+/// Run a command line the derive tree parsed, after [`start`] (validation, the leaf's policy,
+/// the session) — for every variant, `raw` included, whose layer-2 run is `raw`'s to do (`main`
+/// forwards it when `fjo_raw::peek` missed the line).
+pub fn run_parsed(
+    parsed: &Parsed,
+    raw: impl FnOnce() -> std::result::Result<(), crate::exit::Fail>,
+) -> std::result::Result<(), crate::exit::Fail> {
+    let mut globals = parsed.globals();
+    start(&mut globals, &parsed.leaf_path(), parsed.leaf())?;
+    let leaf = parsed.leaf();
+    let ran = match &parsed.cli.command {
+        Cmd::Api(args) => crate::api::run(&globals, args, leaf),
+        Cmd::Web(args) => crate::web::run(&globals, args, leaf),
+        Cmd::Porcelain(p) => p.run(&globals),
+        Cmd::Raw { .. } => return raw(),
+    };
+    ran.map_err(crate::exit::Fail::from)
+}
+
 // --------------------------------------------------------------------------- the --remote nudge
 
 /// Id of the hidden root-level `--remote`. Prefixed like [`crate::global`]'s so it cannot collide
@@ -263,6 +295,42 @@ pub(crate) fn is_unknown(e: &clap::Error, flag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command line built in-process runs as if typed: parsed, started, and its output on the
+    /// same stdout. A parse failure comes back as clap's, not as a panic.
+    #[test]
+    fn dispatch_porcelain_runs_a_command_line() {
+        let words = |w: &[&str]| w.iter().map(OsString::from).collect::<Vec<_>>();
+        let buf = crate::output::capture::install();
+        let ran = dispatch_porcelain(&words(&["fjo", "completion", "bash"]));
+        crate::output::capture::release();
+        crate::session::begin(&GlobalOpts::default());
+        assert!(ran.is_ok(), "{:?}", ran.err().map(|f| format!("{f:?}")));
+        assert!(buf.text().contains("complete"), "{}", buf.text());
+
+        let refused = dispatch_porcelain(&words(&["fjo", "no-such-command"]));
+        assert!(matches!(refused, Err(crate::exit::Fail::Clap(_))));
+    }
+
+    /// A `raw` line the derive tree parsed (the fallback `main` forwards when `peek` missed it)
+    /// is still checked like every other: `--page` on a leaf that does not take it is refused
+    /// before layer 2 runs.
+    #[test]
+    fn a_raw_fallback_line_still_gets_the_policy_refusal() {
+        let words: Vec<OsString> =
+            ["fjo", "--page", "2", "raw", "repo", "get"].iter().map(OsString::from).collect();
+        let parsed = Parsed::from_argv(&words).unwrap_or_else(|_| panic!("parses"));
+        assert!(matches!(parsed.cli.command, Cmd::Raw { .. }));
+        let mut forwarded = false;
+        let ran = run_parsed(&parsed, || {
+            forwarded = true;
+            Ok(())
+        });
+        crate::session::begin(&GlobalOpts::default());
+        let Err(crate::exit::Fail::Run(e)) = ran else { panic!("refused") };
+        assert!(e.to_string().contains("--page"), "{e}");
+        assert!(!forwarded, "layer 2 ran despite the refusal");
+    }
 
     /// The hazard this test exists for. A `--remote` added the obvious way — as one more entry in
     /// `global::args`, which marks everything `.global(true)` — is propagated into every

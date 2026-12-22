@@ -83,6 +83,19 @@ mod tests {
         assert!(sent > 1, "{sent}");
     }
 
+    /// Bug this prevents: "already gone", exit 0, for a branch that is there, because something
+    /// before Forgejo answered with a page of its own.
+    #[tokio::test]
+    async fn a_404_that_is_not_forgejos_is_no_deletion() {
+        let page = || Canned::html(404, "<html>404</html>");
+        let (failed, _) = deleting(page(), page()).await;
+        failed.unwrap_err();
+        let (failed, _) = deleting(Canned::json(500, "{}"), page()).await;
+        failed.unwrap_err();
+        let (gone, _) = deleting(Canned::json(404, "{}"), page()).await;
+        assert_eq!(gone.unwrap(), Deleted::Before);
+    }
+
     /// A refusal is the answer: nothing is asked for and nothing is sent again.
     #[tokio::test]
     async fn a_refused_deletion_is_sent_once() {

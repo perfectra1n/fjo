@@ -2,13 +2,13 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Delete a label
+Delete labels
 
-Usage: fjo label delete [OPTIONS] <NAME>
+Usage: fjo label delete [OPTIONS] <NAME>...
 
 Arguments:
-  <NAME>
-          The label to delete, by name
+  <NAME>...
+          The labels to delete, by name. All are checked before any is deleted
 
 Options:
       --org <ORG>

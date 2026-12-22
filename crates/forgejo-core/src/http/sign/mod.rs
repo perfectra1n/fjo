@@ -37,7 +37,7 @@
 //!   `created` more than ten seconds in the future and an `expires` more than ten seconds in the
 //!   past, so a captured signature works for at most about twenty seconds, for the same method,
 //!   path and query, with any body. One made too slowly is made again, and an answer whose `Date`
-//!   shows a clock too far off is an error ([`check_clock`]): neither is an answer to a login.
+//!   shows a clock too far off is an error (`check_clock`): neither is an answer to a login.
 //! * `sudo` and `x-forgejo-otp` are covered whenever they are sent, since they change who the
 //!   request acts as.
 //!

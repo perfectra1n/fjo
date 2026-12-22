@@ -65,7 +65,11 @@ impl GitCli {
     }
 
     fn command(&self, argv: &[OsString]) -> Command {
+        #[cfg(not(test))]
         let mut cmd = Command::new("git");
+        // The unit tests are often run by git, which then names the repository it is in.
+        #[cfg(test)]
+        let mut cmd = fjo_testenv::git();
         if let Some(dir) = &self.cwd {
             cmd.current_dir(dir);
         }

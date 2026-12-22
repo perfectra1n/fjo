@@ -75,6 +75,28 @@ Options:
       --no-template
           Stop it being a template repository
 
+      --enable-projects
+          Turn the project boards on
+
+      --disable-projects
+          Turn the project boards off
+
+      --allow-merge-style <STYLE>
+          Allow a merge style; repeatable
+          
+          [possible values: merge, rebase, rebase-merge, squash, fast-forward-only, manually-merged]
+
+      --disallow-merge-style <STYLE>
+          Forbid a merge style; repeatable
+          
+          [possible values: merge, rebase, rebase-merge, squash, fast-forward-only, manually-merged]
+
+      --autodetect-manual-merge
+          Mark a pull request merged when its commits reach the base branch by a manual push
+
+      --no-autodetect-manual-merge
+          Stop detecting manually merged pull requests
+
   -h, --help
           Print help (see a summary with '-h')
 

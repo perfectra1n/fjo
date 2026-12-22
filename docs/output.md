@@ -17,7 +17,7 @@ Projection happens **before** jq, matching `gh`. So `--json state --jq '.[].numb
 | | terminal | piped |
 | --- | --- | --- |
 | Table | space-padded columns, dim underlined header, `Showing N of M` banner | **TAB-separated, no header, no padding, no truncation, empty cells preserved** |
-| JSON | pretty-printed | compact |
+| JSON | pretty-printed, except a stream's items (`notification watch`): one line each | compact |
 | Colour | on unless disabled | off unless forced |
 | Pager | used | never |
 
@@ -112,7 +112,7 @@ With **one** target typed the output is that target's document, not an array of 
 - Every target is checked before any is changed. When a check fails nothing is changed, and the error lists each failed check and says to run the whole command again.
 - A target that fails while acting has no entry in the array: the array holds what succeeded, and the error then lists each failure, once, and says to run the command again for only those targets. When every target failed, nothing is printed on stdout.
 - The exit code is the one the failures share (several targets not found exit 5, as one does), or 1 when they differ.
-- A failure every later target would meet too stops the rest: the token refused or short of a scope (or a credential store or session that needs attention), the instance not reached (DNS, connection, TLS, timeout, proxy, a refused redirect), a gateway before it failing (502, 503, 504), the rate limit, or a prompt left with Ctrl-C. What was done is printed, the targets not tried are named on stderr, and the command exits with that failure's own code (4, 6, 7, 8, 130). A 403 or another 5xx does not stop the rest, since either can be about the one object a target named (an issue you may not delete, one the server cannot handle): it is listed with the other failures. Ctrl-C while targets are being acted on ends the command at once, as it ends any other (130): the array is not printed. Each target whose document is waiting for it is named on stderr as it is done (`done: 4`), so what was done is known then too. `fjo ci rerun` stops at a 403 and at every 5xx too, because the permission to rerun is the repository's, not one run's.
+- A failure every later target would meet too stops the rest: the token refused or short of a scope (or a credential store or session that needs attention), the instance not reached (DNS, connection, TLS, timeout, an answer cut off partway, proxy, a refused redirect), a gateway before it failing (502, 503, 504), the rate limit, or a prompt left with Ctrl-C. What was done is printed, the targets that failed before it are named on stderr, each with the commands that finish it when it was partly done, as are the targets not tried, and the command exits with that failure's own code (4, 6, 7, 8, 130). A 403 or another 5xx does not stop the rest, since either can be about the one object a target named (an issue you may not delete, one the server cannot handle): it is listed with the other failures. Ctrl-C while targets are being acted on ends the command at once, as it ends any other (130): the array is not printed. Each target whose document is waiting for it is named on stderr as it is done (`done: 4`), so what was done is known then too. `fjo ci rerun` stops at a 403 and at every 5xx too, because the permission to rerun is the repository's, not one run's.
 - Under `--dry-run`, when any target's write was withheld no array is printed: the dry-run report is the output.
 
 - When the array cannot be made (a `--jq` that fails on it, as `.[].number + "x"` does), the targets are done all the same: the error names them and exits 1, not 2. The same holds for a single write: once it was sent, a failing filter is no usage error. A filter's or a template's syntax is checked before anything is sent.
@@ -153,14 +153,14 @@ Two of those are subtle enough to be worth stating, because each was a real bug:
 | code | meaning |
 | --- | --- |
 | 0 | success — **including an empty result set**, and a `--dry-run` that stopped at a withheld write |
-| 1 | generic failure, including a failed check (`pr checks`), failed CI (`ci`), or several targets that failed in different ways (failures that share a code exit with it, as a single target does) |
+| 1 | generic failure, including a failed check (`pr checks`, `commit status`), failed CI (`ci`), or several targets that failed in different ways (failures that share a code exit with it, as a single target does) |
 | 2 | usage error |
 | 3 | a newer release is available (`upgrade --check`) — nothing failed |
 | 4 | authentication or authorization required |
 | 5 | not found |
 | 6 | network or transport failure |
 | 7 | server error (5xx) |
-| 8 | rate limited, checks/CI still pending (`pr checks`, `ci`), or no CI run appeared in time (`ci watch`) — all mean "no result yet; wait and retry" |
+| 8 | rate limited, checks/CI still pending (`pr checks`, also for a required check that has not reported; `commit status`, `ci`), or no CI run appeared in time (`ci watch`) — all mean "no result yet; wait and retry" |
 | 130 | interrupted |
 
 A command given several targets ends with the code its failures share, or 1 when they differ; the failures that stop it before the rest are tried (see "Several targets, one document" above: credential, transport, a 502/503/504 gateway error, rate limit, a prompt left with Ctrl-C) end it with their own code instead. A 403 or another 5xx on one target does not stop the others.
@@ -191,5 +191,5 @@ The report of a dry run goes to stdout (or into the `--output` file, like any ot
 
 ## `FJO_ERROR_FORMAT=json`
 
-With `FJO_ERROR_FORMAT=json`, a failure is one line of JSON on stderr: `{"error":{"code":…,"kind":…,"message":…,"status":…,"request":…,"detail":…}}`. The exit code is unchanged; `kind` names its class (`usage`, `authentication`, `not_found`, …); `status` and `request` appear when the failure was the server's answer; `detail` is the full text report. A command given several targets, or one of whose steps failed after its main write, adds `failed` (each `{"target":…,"code":…,"reason":…}`, with `status`, `request` and `server_message` when there are any) and `not_tried` (the targets a failure every later one would meet kept it from); the latter kind adds `done`, the steps that ran, from the main write on, has the `status` and `request` of the step that failed when only one did, and gives each `failed` step a `remedy`, the lines that say what to do about it. Success output is never affected. See `fjo help environment`.
+With `FJO_ERROR_FORMAT=json`, a failure is one line of JSON on stderr: `{"error":{"code":…,"kind":…,"message":…,"status":…,"request":…,"detail":…}}`. The exit code is unchanged; `kind` names its class (`usage`, `authentication`, `not_found`, …); `status` and `request` appear when the failure was the server's answer; `detail` is the full text report. A command given several targets, or one of whose steps failed after its main write, adds `failed` (each `{"target":…,"code":…,"reason":…}`, with `status`, `request` and `server_message` when there are any, and for a target that was partly done `finish`, the commands that do the rest of it) and `not_tried` (the targets a failure every later one would meet kept it from); the latter kind adds `done`, the steps that ran, from the main write on, has the `status` and `request` of the step that failed when only one did, and gives each `failed` step a `remedy`, the lines that say what to do about it. Success output is never affected. See `fjo help environment`.
 

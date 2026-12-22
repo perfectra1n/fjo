@@ -2,13 +2,13 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Delete a release
+Delete releases
 
-Usage: fjo release delete [OPTIONS] <TAG>
+Usage: fjo release delete [OPTIONS] <TAG>...
 
 Arguments:
-  <TAG>
-          Tag name, e.g. v1.0.0
+  <TAG>...
+          The releases to delete, by tag. All are checked before any is deleted
 
 Options:
       --cleanup-tag

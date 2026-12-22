@@ -46,7 +46,7 @@ use forgejo_model::{ActionRun, PullRequest};
 use crate::args::{ActionsOutcome, PrRef, PrSelector, Refusal, StateFilter};
 use crate::cmd::pr::common;
 use crate::cmd::support;
-use crate::cmd::support::resolve::PrForBranch;
+use crate::cmd::support::resolve::{self, Here, PrForBranch};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -56,6 +56,9 @@ use crate::runtime::Runtime;
 /// with more than this many open pull requests falls back to the branch's tip, which is the same
 /// commit and only loses the "PR #N" in the label.
 const OPEN_PR_SCAN: usize = 200;
+
+/// What to pass when there is no "here": completes the refusals' `pass …`.
+const HERE_INSTEAD: &str = "a [TARGET]: a pull request (42), a branch, or a commit SHA";
 
 /// Runs per page when listing a commit's runs. A commit has a handful of runs; this only bounds
 /// how a pathological one is paged.
@@ -174,13 +177,9 @@ pub(crate) async fn resolve_target(
         None => {
             // Before the repository: outside a checkout, "you did not say what" is the problem,
             // and a repository-resolution error would bury it.
-            let here = locate_here(rt.git())?;
+            let here = resolve::here(rt.git(), HERE_INSTEAD)?;
             let repo = rt.repo(globals)?;
-            support::resolve::in_checkout_of(
-                rt.git(),
-                repo,
-                "a [TARGET]: a pull request (42), a branch, or a commit SHA",
-            )?;
+            resolve::in_checkout_of(rt.git(), repo, HERE_INSTEAD)?;
             resolve_here(rt.git(), api, &repo.slug, here).await
         }
         Some(Target::Branch(b)) => {
@@ -244,33 +243,28 @@ async fn resolve_branch(
     local: Option<&CommitSha>,
 ) -> Result<Found> {
     let how = PrForBranch { states: StateFilter::Open, scan: OPEN_PR_SCAN };
-    let open = support::resolve::prs_for_branch(api, slug, branch, how).await?.prs;
+    let open = resolve::prs_for_branch(api, slug, branch, how).await?.prs;
     // CI answers for a commit, so pull requests at one commit are one answer.
     let sha = |pr: &PullRequest| pr.head.as_ref().map(|h| h.sha.clone());
     let same = |a: &PullRequest, b: &PullRequest| sha(a) == sha(b);
-    let choose = || support::resolve::the_one_meant(slug, branch, &open, || local.cloned(), same);
+    let choose = || resolve::the_one_meant(slug, branch, &open, || local.cloned(), same);
     // A fork's pull request is never the pull request of a branch that is here: a fork opening
     // one from its own `main` has a head labelled `main` too, and matching on the name alone made
     // `fjo ci main` report the fork's commit as the base repository's `main`.
-    if open.iter().any(|pr| support::resolve::head_is_base_repo(pr, slug))
+    if open.iter().any(|pr| resolve::head_is_base_repo(pr, slug))
         && let Some(pr) = choose()?
     {
         return from_pr(slug.clone(), pr, selector);
     }
-    let found = match api.repo().get_branch(&slug.owner, &slug.name, branch).await {
-        Ok(b) => b,
+    let sha = match resolve::branch_tip(api, slug, branch).await {
+        Ok(sha) => sha,
         Err(e) if e.answered_not_found() => {
             return match choose()? {
                 Some(pr) => from_pr(slug.clone(), pr, selector),
-                None => {
-                    Err(support::not_found(forgejo_core::error::Resource::Branch, branch, slug))
-                }
+                None => Err(e),
             };
         }
         Err(e) => return Err(e),
-    };
-    let Some(sha) = found.commit.and_then(|c| c.id.parse::<CommitSha>().ok()) else {
-        return Err(support::not_found(forgejo_core::error::Resource::Branch, branch, slug));
     };
     Ok(Found { slug: slug.clone(), label: format!("branch {branch}"), sha, selector })
 }
@@ -289,7 +283,7 @@ async fn resolve_commit(
 ) -> Result<Found> {
     let full = match given.as_full() {
         Some(full) => full,
-        None => match expand_sha(git, api, slug, given).await {
+        None => match resolve::expand_sha(git, api, slug, given).await {
             Ok(full) => full,
             Err(e) if e.answered_not_found() => {
                 let branch = given.as_str();
@@ -314,74 +308,12 @@ async fn resolve_commit(
     })
 }
 
-/// A short SHA as a full one: local `git` first (when given), the server second.
-///
-/// A local miss is not final — the commit may simply not have been fetched — so it falls through
-/// to the server rather than failing.
-///
-/// Both answers must **start with what was typed**. `rev-parse` (and the server's commit lookup)
-/// resolve ref names too, so a hex-looking branch `deadbeef` would otherwise come back as that
-/// branch's tip — locally, possibly an unpushed one — labelled "commit deadbeef". A result that
-/// is not a prefix match is not this commit; the caller then tries the branch.
-async fn expand_sha(
-    git: Option<&dyn GitCtx>,
-    api: &Api,
-    slug: &RepoSlug,
-    short: &AbbrevSha,
-) -> Result<CommitSha> {
-    let expands =
-        |full: &str| full.parse::<CommitSha>().ok().filter(|full| short.is_prefix_of(full));
-    if let Some(git) = git
-        && let Some(found) = support::resolve::local_commit(git, short.as_str())?
-        && let Some(full) = expands(found.as_str())
-    {
-        return Ok(full);
-    }
-    expands(&support::resolve::server_commit(api, slug, short.as_str()).await?)
-        .ok_or_else(|| support::not_found(forgejo_core::error::Resource::Commit, short, slug))
-}
-
-/// Where "here" is, locally, before anything is asked of the server.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Here {
-    /// On a branch.
-    Branch(String),
-    /// Detached, at this commit.
-    Detached(CommitSha),
-}
-
-fn locate_here(git: &dyn GitCtx) -> Result<Here> {
-    if git.git_dir()?.is_none() {
-        return Err(support::usage(
-            "not inside a git checkout, so there is no branch to show CI for; pass a [TARGET]: \
-             a pull request (42), a branch, or a commit SHA",
-        ));
-    }
-    if let Some(branch) = git.current_branch()? {
-        return Ok(Here::Branch(branch));
-    }
-    let head = support::resolve::local_head(git).ok_or_else(|| {
-        support::usage(
-            "HEAD is detached and does not resolve to a commit; pass a [TARGET]: a pull request \
-             (42), a branch, or a commit SHA",
-        )
-    })?;
-    Ok(Here::Detached(head))
-}
-
 async fn resolve_here(git: &dyn GitCtx, api: &Api, slug: &RepoSlug, here: Here) -> Result<Found> {
     match here {
         Here::Branch(branch) => {
-            let head = support::resolve::local_head(git);
+            let head = resolve::local_head(git);
             let resolved = resolve_branch(api, slug, &branch, None, head.as_ref()).await?;
-            if let Some(local) = head.filter(|l| *l != resolved.sha) {
-                support::warn(&format!(
-                    "note: local HEAD {} is not what the server has for {branch} ({}); \
-                         showing the server's. Push to run CI on your commits.",
-                    local.short(),
-                    resolved.sha.short()
-                ));
-            }
+            resolve::note_if_local_differs(head.as_ref(), &branch, &resolved.sha);
             Ok(resolved)
         }
         Here::Detached(sha) => Ok(Found {
@@ -884,22 +816,6 @@ mod tests {
         assert_eq!(r.label, "branch defaced");
     }
 
-    #[test]
-    fn here_outside_a_checkout_is_a_usage_error_naming_the_positional() {
-        let err = locate_here(&FakeGit::not_a_repo()).unwrap_err();
-        assert_eq!(err.exit_code(), 2);
-        assert!(err.to_string().contains("[TARGET]"), "{err}");
-    }
-
-    #[test]
-    fn here_on_a_detached_head_is_the_local_commit() {
-        let git =
-            FakeGit::repo().with_response(GitOutput::success().with_stdout(format!("{SHA}\n")));
-        assert_eq!(locate_here(&git).unwrap(), Here::Detached(full(SHA)));
-        let git = FakeGit::repo().with_branch("main");
-        assert_eq!(locate_here(&git).unwrap(), Here::Branch("main".into()));
-    }
-
     /// Here resolves to the *server's* commit for the branch, not the working tree's.
     #[tokio::test]
     async fn here_uses_the_servers_commit_for_the_branch() {
@@ -914,7 +830,7 @@ mod tests {
             "/api/v1/repos/o/r/branches/main",
             Canned::json(200, format!(r#"{{"name":"main","commit":{{"id":"{SHA}"}}}}"#)),
         ));
-        let here = locate_here(&git).unwrap();
+        let here = resolve::here(&git, HERE_INSTEAD).unwrap();
         let r = resolve_here(&git, &testing::api(fake), &slug(), here).await.unwrap();
         assert_eq!(r.sha.as_str(), SHA);
         assert_eq!(r.selector, None, "hints for here must not name a target");

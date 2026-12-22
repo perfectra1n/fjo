@@ -1,0 +1,60 @@
+---
+source: crates/fjo/src/cmd/notification/mod.rs
+expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
+---
+$ fjo notification list
+11	unread	o/r	Issue	Fix the build	
+-> ok
+
+$ fjo notification list --json id,unread
+[{"id":11,"unread":true}]
+-> ok
+
+$ fjo notification list --jq .[].subject.title
+Fix the build
+-> ok
+
+$ fjo notification list --json
+id
+pinned
+repository
+subject
+unread
+updated_at
+url
+-> ok
+
+$ fjo notification list -R o/empty
+-> ok
+
+$ fjo notification list -R o/empty --json id
+[]
+-> ok
+
+$ fjo notification list --mark-read
+11	unread	o/r	Issue	Fix the build	
+-> ok
+
+$ fjo notification read 11
+-> ok
+
+$ fjo notification read 11 --json
+id
+pinned
+repository
+subject
+unread
+updated_at
+url
+-> ok
+
+$ fjo notification read 11 --jq .
+{"id":11,"pinned":false,"unread":false,"url":""}
+-> ok
+
+$ fjo notification read
+-> ok
+
+$ fjo notification pin 11 --json id
+{"id":11}
+-> ok

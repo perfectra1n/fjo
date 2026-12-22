@@ -51,6 +51,7 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
+fjo-testenv.workspace = true
 # Paused time, so a watch loop's tests run through hours of intervals without sleeping.
 tokio = { workspace = true, features = ["test-util"] }
 insta.workspace = true

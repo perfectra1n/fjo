@@ -2,17 +2,17 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Delete a board
+Delete boards
 
-Usage: fjo project delete [OPTIONS] <TITLE>
+Usage: fjo project delete [OPTIONS] <TITLE>...
 
 Arguments:
-  <TITLE>
-          Board title
+  <TITLE>...
+          Board titles. All are checked before any is changed
 
 Options:
       --id <ID>
-          Pick by id, when a title is ambiguous
+          Pick by id, when a title is ambiguous. Only with one title
 
       --owner <ORG>
           An organisation or user's boards instead of the repository's

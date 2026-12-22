@@ -14,6 +14,18 @@ $ fjo browse -n --releases
 https://forge.test/o/r/releases
 -> ok
 
+$ fjo browse -n --labels
+https://forge.test/o/r/labels
+-> ok
+
+$ fjo browse -n abc1234
+https://forge.test/o/r/commit/abc1234
+-> ok
+
+$ fjo browse -n --commits -b main
+https://forge.test/o/r/commits/branch/main
+-> ok
+
 $ fjo browse -n --json
 -> exit 2: `browse` opens a page or prints its address, so there are no --json fields to select; drop --json
 

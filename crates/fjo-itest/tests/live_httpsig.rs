@@ -288,7 +288,7 @@ fn a_signature_can_be_relayed_with_its_host_but_not_for_another_path() {
 fn an_ssh_agent_key_signs_requests() {
     let inst = instance_or_skip!();
     cover!(porcelain: ["auth login"], hits: ["userGetCurrent"]);
-    let have = |tool: &str| Command::new(tool).arg("-h").output().is_ok();
+    let have = |tool: &str| fjo_testenv::command(tool).arg("-h").output().is_ok();
     if !have("ssh-agent") || !have("ssh-add") {
         eprintln!("skipping: ssh-agent and ssh-add are needed");
         return;

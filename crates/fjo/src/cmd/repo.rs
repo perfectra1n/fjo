@@ -23,15 +23,19 @@
 //! flag's own help text, so the difference is discoverable at the point of use rather than only
 //! in a changelog. `repo create --from-template` and `repo sync -f` are the two here.
 
+pub mod activity;
+mod applied;
 pub mod archive;
 pub mod clone;
 pub mod create;
 pub mod edit;
 pub mod fork;
 pub mod list;
+pub mod migrate;
 pub mod protocol;
 pub mod set_default;
 pub mod sync;
+pub mod templates;
 pub mod view;
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -56,11 +60,14 @@ pub struct Args {
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
     /// Create a new repository
-    Create(create::Args),
+    // Boxed: the largest `Args` in the tree, and every command line is one of these enums.
+    Create(Box<create::Args>),
     /// Clone a repository locally, wiring up `upstream` for a fork
     Clone(clone::Args),
     /// Fork a repository, and optionally clone it
     Fork(fork::Args),
+    /// Import a repository from another forge or a git address
+    Migrate(migrate::Args),
     /// Show a repository, with its README on a terminal
     View(view::Args),
     /// List repositories for a user or organization
@@ -80,15 +87,36 @@ pub enum Cmd {
     /// Record which remote `fjo` should treat as the repository
     #[command(name = "set-default")]
     SetDefault(set_default::Args),
+    /// Show what happened in a repository: pushes, issues, reviews, releases
+    Activity(activity::Args),
+    /// List and view the licence templates `repo create --license` takes
+    License {
+        #[command(subcommand)]
+        command: templates::LicenseCmd,
+    },
+    /// List and view the .gitignore templates `repo create --gitignore` takes
+    Gitignore {
+        #[command(subcommand)]
+        command: templates::GitignoreCmd,
+    },
+    /// List and view the label sets `repo create --label-set` takes
+    #[command(name = "label-set")]
+    LabelSet {
+        #[command(subcommand)]
+        command: templates::LabelSetCmd,
+    },
 }
 
 impl Cmd {
     /// What the verb's `--json` selects from, answered before anything is built.
     fn fields(&self) -> FieldTable {
         match self {
-            Self::Create(_) | Self::Fork(_) | Self::View(_) | Self::List(_) | Self::Edit(_) => {
-                FieldTable::Model(forgejo_client::fields::FIELDS_REPOSITORY)
-            }
+            Self::Create(_)
+            | Self::Fork(_)
+            | Self::Migrate(_)
+            | Self::View(_)
+            | Self::List(_)
+            | Self::Edit(_) => FieldTable::Model(forgejo_client::fields::FIELDS_REPOSITORY),
             Self::Clone(_)
             | Self::Delete(_)
             | Self::Archive(_)
@@ -96,6 +124,10 @@ impl Cmd {
             | Self::Sync(_) => FieldTable::REPORTS,
             // The new address, and the name recorded.
             Self::Rename(_) | Self::SetDefault(_) => FieldTable::MESSAGE,
+            Self::Activity(_) => FieldTable::Model(forgejo_client::fields::FIELDS_ACTIVITY),
+            Self::License { command } => command.fields(),
+            Self::Gitignore { command } => command.fields(),
+            Self::LabelSet { command } => command.fields(),
         }
     }
 }
@@ -108,16 +140,29 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     };
     // The checks below read only the command line, and run before the runtime exists.
     match &args.command {
-        Cmd::Create(a) => in_runtime(globals, emit, async |rt, out| create::run(rt, a, out).await),
+        Cmd::Create(a) => {
+            create::check(a)?;
+            in_runtime(globals, emit, async |rt, out| create::run(rt, a, out).await)
+        }
         Cmd::Clone(a) => in_runtime(globals, emit, async |rt, _| clone::run(rt, a).await),
         Cmd::Fork(a) => {
             in_runtime(globals, emit, async |rt, out| fork::run(rt, globals, a, out).await)
+        }
+        Cmd::Migrate(a) => {
+            migrate::check(a)?;
+            in_runtime(globals, emit, async |rt, out| migrate::run(rt, a, out).await)
         }
         Cmd::View(a) => {
             in_runtime(globals, emit, async |rt, out| view::run(rt, globals, a, out).await)
         }
         Cmd::List(a) => {
-            in_runtime(globals, emit, async |rt, out| list::run(rt, globals, a, out).await)
+            let mut picked = None;
+            in_runtime(globals, emit, async |rt, out| {
+                picked = list::run(rt, globals, a, out).await?;
+                Ok(())
+            })?;
+            // After the list's runtime has ended: each follow-up builds its own.
+            picked.map_or(Ok(()), crate::cmd::support::select::Picked::run)
         }
         Cmd::Delete(a) => {
             in_runtime(globals, emit, async |rt, _| archive::run_delete(rt, globals, a).await)
@@ -142,6 +187,18 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::SetDefault(a) => {
             in_runtime(globals, emit, async |rt, out| set_default::run(rt, globals, a, out).await)
         }
+        Cmd::Activity(a) => {
+            in_runtime(globals, emit, async |rt, out| activity::run(rt, globals, a, out).await)
+        }
+        Cmd::License { command } => in_runtime(globals, emit, async |rt, out| {
+            templates::run_license(rt, globals, command, out).await
+        }),
+        Cmd::Gitignore { command } => in_runtime(globals, emit, async |rt, out| {
+            templates::run_gitignore(rt, globals, command, out).await
+        }),
+        Cmd::LabelSet { command } => in_runtime(globals, emit, async |rt, out| {
+            templates::run_label_set(rt, globals, command, out).await
+        }),
     }
 }
 
@@ -348,6 +405,40 @@ mod output_contract {
         let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r", t::empty());
         let fake =
             t::on(fake, "GET", "/api/v1/user", Canned::json(200, r#"{"id":7,"login":"me"}"#));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/licenses",
+            Canned::json(200, r#"[{"key":"MIT","name":"MIT License","url":"u"}]"#),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/licenses/MIT",
+            Canned::json(
+                200,
+                r#"{"key":"MIT","name":"MIT License","url":"u","implementation":"","body":"MIT License\n"}"#,
+            ),
+        );
+        let fake =
+            t::on(fake, "GET", "/api/v1/gitignore/templates", Canned::json(200, r#"["Rust"]"#));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/gitignore/templates/Rust",
+            Canned::json(200, r#"{"name":"Rust","source":"/target\n"}"#),
+        );
+        let fake =
+            t::on(fake, "GET", "/api/v1/label/templates", Canned::json(200, r#"["Default"]"#));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/label/templates/Default",
+            Canned::json(
+                200,
+                r#"[{"name":"Kind/Bug","color":"ee0701","exclusive":true,"description":"Broken"}]"#,
+            ),
+        );
         Arc::new(fake)
     }
 
@@ -385,6 +476,22 @@ mod output_contract {
             &["repo", "archive", "o/r", "--yes"],
             &["repo", "unarchive", "o/r", "--yes", "--json"],
             &["repo", "delete", "o/r", "--yes"],
+            &["repo", "license", "list"],
+            &["repo", "license", "list", "--json", "key"],
+            &["repo", "license", "list", "--jq", ".[].name"],
+            &["repo", "license", "list", "--json"],
+            &["repo", "license", "view", "MIT"],
+            &["repo", "license", "view", "MIT", "--json", "key,name"],
+            &["repo", "gitignore", "list"],
+            &["repo", "gitignore", "list", "--json", "name"],
+            &["repo", "gitignore", "list", "--json"],
+            &["repo", "gitignore", "view", "Rust"],
+            &["repo", "gitignore", "view", "Rust", "--jq", ".source"],
+            &["repo", "label-set", "list"],
+            &["repo", "label-set", "list", "--jq", ".[].name"],
+            &["repo", "label-set", "view", "Default"],
+            &["repo", "label-set", "view", "Default", "--json", "name,exclusive"],
+            &["repo", "label-set", "view", "Default", "--json"],
         ];
         insta::assert_snapshot!(t::output_report(runs, &fake(), t::checkout));
     }

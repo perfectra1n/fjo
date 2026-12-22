@@ -24,6 +24,7 @@
 
 pub mod auth;
 pub mod base64;
+mod bound;
 pub mod connection;
 pub mod encode;
 pub mod instance;
@@ -45,7 +46,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use http::HeaderMap;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -71,6 +72,7 @@ use crate::error::{CredentialKind, Error, ErrorKind, RequestCtx, Result, TokenSo
 pub use http::Method;
 
 pub use auth::{Auth, Credentials, SudoStyle};
+pub use bound::{Bounded, bound_requests};
 pub use connection::{Connection, ConnectionSpec, ConnectionWarning, InsecureSource, TlsPolicy};
 pub use instance::InstanceRoot;
 pub use multipart::{Part, Progress};
@@ -533,6 +535,11 @@ impl Client {
         &self.inner.host
     }
 
+    /// Whether requests carry a credential: `false` for a client built with [`Auth::None`].
+    pub fn is_authenticated(&self) -> bool {
+        !self.inner.creds.auth.is_none()
+    }
+
     /// The account this client is acting as, when one is known.
     pub fn login(&self) -> Option<&str> {
         self.inner.login.as_deref()
@@ -629,7 +636,8 @@ impl Client {
         let (req, url) = self.web_request(Method::GET, url)?;
         let resp = self.web_send(&req, &url).await?;
         let mime = Mime::new(resp.content_type().unwrap_or("application/octet-stream"));
-        Ok((mime, resp.body))
+        // Its path has no `/api/v1` in front, in a failure partway through either.
+        Ok((mime, resp.body.map_err(move |e| on_web(&req, e)).boxed()))
     }
 
     /// GET a URL that is not the instance's, with none of its credentials: a release asset that
@@ -957,6 +965,17 @@ impl Client {
         Ok((items, info))
     }
 
+    /// One document whose collection is paged inside it (a commit's combined status), plus what
+    /// the page's headers said about the collection (`x-total-count`, `Link`). `returned` is
+    /// left 0: what the page held is the caller's to count inside the document.
+    pub async fn json_paged<T: DeserializeOwned>(&self, req: Request) -> Result<(T, PageInfo)> {
+        let resp = self.send(&req, None).await?;
+        let (_, headers, body) = resp.into_parts();
+        let bytes = collect(body).await?;
+        let doc: T = self.decode(&req, &bytes)?;
+        Ok((doc, PageInfo::from_headers(&headers, 0)))
+    }
+
     /// What this instance can do, cached for [`capabilities::TTL`].
     ///
     /// Returns an `Arc` rather than a `&Capabilities` (as originally sketched): a TTL means the
@@ -1059,13 +1078,16 @@ impl Client {
         // Whether an earlier attempt may have been carried out, its answer lost. A rate limit
         // refuses before anything is done.
         let mut may_be_done = false;
+        // When the first attempt began: a bound held ([`bound_requests`]) counts the request's
+        // time, retries included, from here.
+        let started = tokio::time::Instant::now();
         loop {
-            let http = self.prepare(req, url)?;
+            let http = self.prepare(req, url, started)?;
             let replayable = http.body.is_replayable();
             let method = http.method.clone();
 
             match self.inner.transport.execute(http).await {
-                Ok(resp) => {
+                Ok(mut resp) => {
                     let status = resp.status.as_u16();
                     let after = resp.header("retry-after").and_then(retry::retry_after);
                     let decision = self.inner.retry.on_status(
@@ -1077,16 +1099,23 @@ impl Client {
                         retry::Jitter::sample(),
                     );
                     match decision {
-                        retry::Decision::Retry { after, reason } => {
+                        // A bound that this wait would cross ends the request with this answer.
+                        retry::Decision::Retry { after, reason }
+                            if bound::may_retry(started, after) =>
+                        {
                             may_be_done |= reason != retry::RetryReason::RateLimited;
                             self.wait(attempt, after, reason).await;
                             attempt += 1;
                         }
-                        retry::Decision::Fail => {
+                        retry::Decision::Retry { .. } | retry::Decision::Fail => {
                             let gone = may_be_done && method == Method::DELETE && status == 404;
                             if gone && let Some(tell) = &self.inner.on_gone {
                                 tell(&req.path);
                             }
+                            // So that a body cut off partway names its request as well.
+                            let ctx = self.ctx(req, None);
+                            let told = move |e: Error| e.with_ctx(ctx.clone());
+                            resp.body = resp.body.map_err(told).boxed();
                             return Ok(Answer { resp, gone });
                         }
                     }
@@ -1100,12 +1129,14 @@ impl Client {
                         retry::Jitter::sample(),
                     );
                     match decision {
-                        retry::Decision::Retry { after, reason } => {
+                        retry::Decision::Retry { after, reason }
+                            if bound::may_retry(started, after) =>
+                        {
                             may_be_done |= !e.never_sent();
                             self.wait(attempt, after, reason).await;
                             attempt += 1;
                         }
-                        retry::Decision::Fail => {
+                        retry::Decision::Retry { .. } | retry::Decision::Fail => {
                             return Err(e.with_ctx(self.ctx(req, None)));
                         }
                     }
@@ -1132,7 +1163,12 @@ impl Client {
     }
 
     /// Build the wire request. The **only** place headers and URLs are assembled.
-    fn prepare(&self, req: &Request, url_override: Option<&str>) -> Result<HttpRequest> {
+    fn prepare(
+        &self,
+        req: &Request,
+        url_override: Option<&str>,
+        started: tokio::time::Instant,
+    ) -> Result<HttpRequest> {
         let mut headers = HeaderMap::new();
         headers.insert(http::header::ACCEPT, http::HeaderValue::from_str(req.accept.header())?);
 
@@ -1200,7 +1236,7 @@ impl Client {
             url,
             headers,
             body,
-            timeout: req.timeout,
+            timeout: bound::timeout_for(started, req.timeout),
             instance: Some(self.inner.root.clone()),
             signer,
             no_redirects: req.no_redirects,
@@ -1270,6 +1306,7 @@ impl Client {
             batch: None,
             unsent: false,
             logging_in: false,
+            retry_after: None,
             // `req.path` is under the API root; `web_send` marks a web-root request as it leaves.
             route: crate::error::Route::Api,
         }
@@ -1323,7 +1360,9 @@ impl Client {
         }
 
         let kind = classify::classify(status, headers, body, &cctx);
-        Error::new(kind).with_ctx(self.ctx(req, Some(status)))
+        let retry_after =
+            headers.get("retry-after").and_then(|v| v.to_str().ok()).and_then(retry::retry_after);
+        Error::new(kind).with_ctx(RequestCtx { retry_after, ..self.ctx(req, Some(status)) })
     }
 
     // ------------------------------------------------------------------------------ decoding
@@ -2059,6 +2098,33 @@ mod tests {
         assert_eq!(&collect(body).await.unwrap()[..], b"PK\x03\x04");
     }
 
+    /// Bug this prevents: a write whose answer was cut off partway reported without its request, so
+    /// that nothing said that the write may have been carried out.
+    #[tokio::test]
+    async fn an_answer_cut_off_partway_names_its_request() {
+        let path = "/api/v1/repos/o/r/issues";
+        let half = || Canned::json(201, r#"{"id""#).cut_off();
+        let c = client(FakeTransport::new().on(Method::POST, path, half()).on(
+            Method::GET,
+            path,
+            half(),
+        ));
+        let write = Request::post("/repos/o/r/issues");
+        for cut in [c.value(write.clone()).await.err(), c.raw(write.clone()).await.err()] {
+            let cut = cut.expect("half an answer");
+            assert!(cut.may_have_arrived(), "{cut:?}");
+        }
+        assert!(c.empty(write).await.unwrap_err().may_have_arrived());
+        let read = c.value(Request::get("/repos/o/r/issues")).await.unwrap_err();
+        assert!(!read.may_have_arrived(), "{read:?}");
+        assert_eq!(read.ctx.path.as_deref(), Some(path));
+
+        let c = client(FakeTransport::new().on(Method::GET, "/attachments/x", half()));
+        let (_, body) = c.web_bytes("https://git.example.org/attachments/x").await.unwrap();
+        let file = collect(body).await.unwrap_err();
+        assert_eq!(file.ctx.path.as_deref(), Some("/attachments/x"));
+    }
+
     /// `-i` exists to show what the server said. Classifying here would throw away the body the
     /// user explicitly asked to see.
     #[tokio::test]
@@ -2669,6 +2735,27 @@ mod tests {
 
         drop(c.web_bytes("https://git.example.org/api/v1/user/emails").await.unwrap());
         assert!(!t.calls().pop().unwrap().signed);
+    }
+
+    /// Bug this prevents: a login that signs left out of the bound a watch holds, or a retry under
+    /// one sent without its signature.
+    #[tokio::test(start_paused = true)]
+    async fn a_signed_request_is_bounded_as_any_other() {
+        let replies = vec![Canned::json(503, "{}"), Canned::json(200, "{}")];
+        let t = Arc::new(FakeTransport::new().on_sequence(Method::GET, "/api/v1/user", replies));
+        let signer = Auth::Signed(Arc::new(sign::tests::test_signer()));
+        let c = Client::builder("https://git.example.org", signer)
+            .transport(t.clone())
+            .build()
+            .unwrap();
+        let each = Duration::from_secs(30);
+        let _bounded = bound_requests(each, None);
+        c.value(Request::get("/user")).await.unwrap();
+        let calls = t.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|call| call.signed), "{calls:?}");
+        assert_eq!(calls[0].timeout, Some(each));
+        assert!(calls[1].timeout < Some(each), "a retry has what is left: {calls:?}");
     }
 
     /// Bug this prevents: the refusal of a URL printing the password or token in it, or the one in

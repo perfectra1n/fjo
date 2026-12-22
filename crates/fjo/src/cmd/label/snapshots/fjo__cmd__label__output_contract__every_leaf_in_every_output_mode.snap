@@ -1,0 +1,182 @@
+---
+source: crates/fjo/src/cmd/label/mod.rs
+expression: "report.replace(&file, \"[labels.txt]\")"
+---
+$ fjo label list
+bug	#e11d21	Something is broken
+docs	#0075ca	
+-> ok
+
+$ fjo label list --json name,color
+[{"name":"bug","color":"e11d21"},{"name":"docs","color":"#0075ca"}]
+-> ok
+
+$ fjo label list --jq .[].name
+bug
+docs
+-> ok
+
+$ fjo label list --json
+color
+description
+exclusive
+id
+is_archived
+name
+url
+-> ok
+
+$ fjo label list -R o/empty
+-> ok
+
+$ fjo label list -R o/empty --json name
+[]
+-> ok
+
+$ fjo label list --include-org
+repo	bug	#e11d21	Something is broken
+repo	docs	#0075ca	
+org	triage	#fbca04	Needs a look
+-> ok
+
+$ fjo label list --include-org --json name
+[{"name":"bug"},{"name":"docs"},{"name":"triage"}]
+-> ok
+
+$ fjo label list --org acme
+triage	#fbca04	Needs a look
+-> ok
+
+$ fjo label list --org acme --jq .[].name
+triage
+-> ok
+
+$ fjo label create triage -c e11d21
+Created label "bug" (#e11d21) in o/r
+-> ok
+
+$ fjo label create triage --json id,name
+{"id":4,"name":"bug"}
+-> ok
+
+$ fjo label create triage --jq .color
+e11d21
+-> ok
+
+$ fjo label create bug --org acme
+Created label "bug" (#e11d21) in organization acme
+-> ok
+
+$ fjo label edit bug -d Something is broken
+Updated label "bug" (#e11d21) in o/r
+-> ok
+
+$ fjo label edit bug -d Something is broken --json description
+{"description":"Something is broken"}
+-> ok
+
+$ fjo label edit bug -d Something is broken --jq .id
+4
+-> ok
+
+$ fjo label delete bug --yes
+Deleted label "bug" from o/r
+-> ok
+
+$ fjo label delete bug --yes --json name
+{"name":"bug"}
+-> ok
+
+$ fjo label delete bug --yes --jq .id
+4
+-> ok
+
+$ fjo label delete bug --json
+color
+description
+exclusive
+id
+is_archived
+name
+url
+-> ok
+
+$ fjo label clone other/src
+Copied 1 label from other/src to o/r
+Left bug, docs alone because they already exist (pass --update-existing to update them)
+-> ok
+
+$ fjo label clone other/src --json name
+[{"name":"bug"}]
+-> ok
+
+$ fjo label clone other/src --jq .[].name
+bug
+-> ok
+
+$ fjo label clone other/src --json
+color
+description
+exclusive
+id
+is_archived
+name
+url
+-> ok
+
+$ fjo label clone other/none
+-> ok
+
+$ fjo label clone other/none --json name
+[]
+-> ok
+
+$ fjo label clone other/src --overwrite
+Copied 3 labels from other/src to o/r
+-> ok
+
+$ fjo label clone other/src --overwrite --json name
+[{"name":"bug"},{"name":"bug"},{"name":"bug"}]
+-> ok
+
+$ fjo label list -L 1
+bug	#e11d21	Something is broken
+-> ok
+
+$ fjo label list -S BROKEN
+bug	#e11d21	Something is broken
+-> ok
+
+$ fjo label list --sort name --order desc --json name
+[{"name":"docs"},{"name":"bug"}]
+-> ok
+
+$ fjo label list -S nothing-matches
+-> ok
+
+$ fjo label export
+#e11d21 bug ;Something is broken
+#0075ca docs
+-> ok
+
+$ fjo label export --json name,color
+[{"name":"bug","color":"e11d21"},{"name":"docs","color":"#0075ca"}]
+-> ok
+
+$ fjo label import [labels.txt]
+Imported 1 label into o/r
+Left bug alone because it already exists (pass --update-existing to update it)
+-> ok
+
+$ fjo label import [labels.txt] --update-existing --json name
+[{"name":"bug"},{"name":"bug"}]
+-> ok
+
+$ fjo label delete bug docs --yes
+Deleted label "bug" from o/r
+Deleted label "docs" from o/r
+-> ok
+
+$ fjo label delete bug docs --yes --json name
+[{"name":"bug"},{"name":"docs"}]
+-> ok

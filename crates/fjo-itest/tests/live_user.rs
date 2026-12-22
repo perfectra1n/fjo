@@ -154,7 +154,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut cmd = Command::new(fjo_itest::fjo_bin());
+    let mut cmd = fjo_testenv::command(fjo_itest::fjo_bin());
     cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     for (k, v) in inst.child_env() {
         cmd.env(k, v);
@@ -998,29 +998,45 @@ fn a_notification_thread_walks_unread_read_pinned_and_back() {
         hits: ["notifyGetList", "notifyGetRepoList", "notifyReadThread", "notifyGetThread"]
     );
 
-    let (code, body) = inst.api_as(
-        &reporter.token,
-        "POST",
-        &format!("repos/{}/issues", repo.slug()),
-        Some(r#"{"title":"a thread to walk"}"#),
-    );
-    assert!((200..300).contains(&code), "seeding the issue failed: HTTP {code}: {body}");
+    // Two issues, so two threads: `pin` and `unpin` take several ids.
+    for title in ["a thread to walk", "a second thread"] {
+        let (code, body) = inst.api_as(
+            &reporter.token,
+            "POST",
+            &format!("repos/{}/issues", repo.slug()),
+            Some(&format!(r#"{{"title":"{title}"}}"#)),
+        );
+        assert!((200..300).contains(&code), "seeding the issue failed: HTTP {code}: {body}");
+    }
 
-    let listed_ids = || -> Vec<i64> {
-        let run = inst.fjo(["notification", "list", "-R", &repo.slug(), "--json", "id"]);
+    let slug = repo.slug();
+    let listed_with = |extra: &[&str]| -> Vec<i64> {
+        let mut args = vec!["notification", "list", "-R", &slug, "--json", "id"];
+        args.extend(extra);
+        let run = inst.fjo(&args);
         run.json()
             .as_array()
             .map(|a| a.iter().filter_map(|n| n["id"].as_i64()).collect())
             .unwrap_or_default()
     };
+    let listed_ids = || listed_with(&[]);
     assert!(
-        wait_until(60, || !listed_ids().is_empty()),
+        wait_until(60, || listed_ids().len() >= 2),
         "the instance never delivered a notification, so this test would have proved nothing \
          about changing one's state.\n{}",
         inst.logs()
     );
-    let id = listed_ids()[0];
+    let ids = listed_ids();
+    let (id, second) = (ids[0], ids[1]);
     let id_s = id.to_string();
+    let second_s = second.to_string();
+
+    // `--type` is the subject's type, filtered by the server.
+    assert!(listed_with(&["--type", "issue"]).contains(&id), "--type issue lost an issue thread");
+    assert!(listed_with(&["--type", "pull"]).is_empty(), "--type pull kept issue threads");
+    // The server ignores a type it has no word for, and would list them all.
+    let refused = inst.fjo(["notification", "list", "--type", "commit"]);
+    refused.assert_code(2, "fjo notification list --type commit");
 
     // Out of band, every time: each of these commands answers with the thread it just patched,
     // so reading the command's own output would only prove the server echoed itself.
@@ -1054,6 +1070,29 @@ fn a_notification_thread_walks_unread_read_pinned_and_back() {
         "pin reported success and changed nothing"
     );
 
+    // Several ids at once: both pinned, then both unpinned (unread again).
+    let pinned_of = |thread_id: i64| -> serde_json::Value {
+        expect_json(
+            &format!("GET /notifications/threads/{thread_id}"),
+            inst.api("GET", &format!("notifications/threads/{thread_id}"), None),
+        )["pinned"]
+            .clone()
+    };
+    let both = inst.fjo(["notification", "pin", &id_s, &second_s, "--json", "id,pinned"]);
+    both.assert_ok("fjo notification pin <a> <b> --json id,pinned");
+    // Several ids print one array, in the order given.
+    assert_eq!(
+        both.json(),
+        serde_json::json!([{"id": id, "pinned": true}, {"id": second, "pinned": true}]),
+        "pin <a> <b> --json"
+    );
+    assert_eq!(pinned_of(second), serde_json::json!(true), "the second id was not pinned");
+    assert_eq!(pinned_of(id), serde_json::json!(true), "the first id was not pinned");
+    inst.fjo(["notification", "unpin", &second_s, &id_s])
+        .assert_ok("fjo notification unpin <b> <a>");
+    assert_eq!(pinned_of(second), serde_json::json!(false), "the second id is still pinned");
+    inst.fjo(["notification", "pin", &id_s]).assert_ok("fjo notification pin <id>, again");
+
     // `notification list` with no `-R` is a different endpoint (`/notifications`, not
     // `/repos/{o}/{r}/notifications`), so the pinned thread has to be findable through it too.
     let pinned =
@@ -1081,6 +1120,109 @@ fn a_notification_thread_walks_unread_read_pinned_and_back() {
     inst.fjo(["raw", "notify", "get-thread", &id_s]).assert_ok("fjo raw notify get-thread");
 }
 
+/// `view` reads a thread and the latest comment on it without marking it read, unless asked;
+/// `watch` streams the inbox, one JSON object a line, and stops at its timeout with success.
+#[test]
+fn viewing_and_watching_a_notification() {
+    let inst = instance_or_skip!();
+    let reporter = inst
+        .scoped_user("notifviewer", &["all"])
+        .unwrap_or_else(|e| panic!("a second account is needed to fill the inbox: {e}"));
+    let repo = TestRepo::create_initialized(inst, "notif-view");
+    repo.api("PATCH", "", Some(r#"{"private":false}"#));
+    cover!(
+        porcelain: ["notification view", "notification watch"],
+        hits: ["notifyGetThread", "notifyGetList", "issueGetComment"]
+    );
+
+    let slug = repo.slug();
+    let (code, body) = inst.api_as(
+        &reporter.token,
+        "POST",
+        &format!("repos/{slug}/issues"),
+        Some(r#"{"title":"a thread to view"}"#),
+    );
+    assert!((200..300).contains(&code), "seeding the issue failed: HTTP {code}: {body}");
+    let issue: serde_json::Value = serde_json::from_str(&body).expect("an issue");
+    let number = issue["number"].as_i64().expect("an issue number");
+    let marker = format!("latest-comment-{}", std::process::id());
+    let (code, body) = inst.api_as(
+        &reporter.token,
+        "POST",
+        &format!("repos/{slug}/issues/{number}/comments"),
+        Some(&format!(r#"{{"body":"{marker}"}}"#)),
+    );
+    assert!((200..300).contains(&code), "seeding the comment failed: HTTP {code}: {body}");
+
+    let thread_id = || -> Option<i64> {
+        let run = inst.fjo(["notification", "list", "-R", &slug, "--json", "id"]);
+        run.json().as_array().and_then(|a| a.first()).and_then(|n| n["id"].as_i64())
+    };
+    assert!(wait_until(60, || thread_id().is_some()), "no notification arrived\n{}", inst.logs());
+    let id = thread_id().expect("a thread");
+    let id_s = id.to_string();
+    let unread = || -> serde_json::Value {
+        expect_json(
+            &format!("GET /notifications/threads/{id}"),
+            inst.api("GET", &format!("notifications/threads/{id}"), None),
+        )["unread"]
+            .clone()
+    };
+
+    // The latest comment can lag the thread by a moment; poll for it.
+    assert!(
+        wait_until(30, || inst.fjo(["notification", "view", &id_s]).stdout.contains(&marker)),
+        "`notification view` never showed the latest comment"
+    );
+    assert_eq!(
+        unread(),
+        serde_json::json!(true),
+        "view marked the thread read without --mark-read"
+    );
+
+    inst.fjo(["notification", "view", &id_s, "--mark-read"])
+        .assert_ok("fjo notification view --mark-read");
+    assert_eq!(unread(), serde_json::json!(false), "--mark-read did not mark the thread read");
+
+    let started = std::time::Instant::now();
+    let watched = inst.fjo([
+        "notification",
+        "watch",
+        "--timeout",
+        "3s",
+        "--interval",
+        "1s",
+        "--json",
+        "id,unread",
+        "--type",
+        "issue",
+        "-a",
+        "-R",
+        &slug,
+    ]);
+    watched.assert_ok("fjo notification watch --timeout 3s");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "the watch overran its timeout"
+    );
+    let records: Vec<serde_json::Value> = watched
+        .stdout
+        .lines()
+        .map(|l| {
+            serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: not one JSON object: {l}"))
+        })
+        .collect();
+    assert!(records.iter().all(serde_json::Value::is_object), "{}", watched.stdout);
+    assert!(
+        records.iter().any(|r| r["id"].as_i64() == Some(id)),
+        "the watch never printed thread {id}:\n{}",
+        watched.stdout
+    );
+
+    let spin = inst.fjo(["notification", "watch", "--interval", "0s"]);
+    spin.assert_code(2, "fjo notification watch --interval 0s");
+}
+
 // --------------------------------------------------------------------------- search
 
 /// `search repos --owner` resolves the owner's *name* to a *uid*, because `/repos/search` takes
@@ -1093,8 +1235,8 @@ fn searching_finds_a_repository_by_owner_and_an_issue_by_title() {
     let inst = instance_or_skip!();
     let repo = TestRepo::create_initialized(inst, "searchable");
     cover!(
-        porcelain: ["search repos", "search issues"],
-        hits: ["repoSearch", "issueSearchIssues", "userGet"]
+        porcelain: ["search repos", "search issues", "search prs"],
+        hits: ["repoSearch", "issueSearchIssues", "userGet", "issueListIssues"]
     );
 
     let needle = format!("needle{}", std::process::id());
@@ -1122,6 +1264,208 @@ fn searching_finds_a_repository_by_owner_and_an_issue_by_title() {
         wait_until(60, found_issue),
         "the issue never became searchable, so `search issues` could not be tested"
     );
+
+    // A second account opens a second issue, so -A can tell them apart.
+    let other = inst.scoped_user("searchauthor", &["all"]).expect("a second account");
+    repo.api("PATCH", "", Some(r#"{"private":false}"#));
+    let theirs = format!("{needle}-theirs");
+    let (code, body) = inst.api_as(
+        &other.token,
+        "POST",
+        &format!("repos/{}/issues", repo.slug()),
+        Some(&format!(r#"{{"title":"{theirs}"}}"#)),
+    );
+    assert!((200..300).contains(&code), "seeding the second issue failed: HTTP {code}: {body}");
+    let slug = repo.slug();
+    let titles = |extra: &[&str]| -> Vec<String> {
+        let mut args = vec!["search", "issues", "-R", &slug, "--json", "title"];
+        args.extend(extra);
+        let run = inst.fjo(&args);
+        run.assert_ok(&format!("fjo {}", args.join(" ")));
+        let mut got: Vec<String> = run
+            .json()
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i["title"].as_str().map(str::to_owned))
+            .collect();
+        got.sort();
+        got
+    };
+    assert!(
+        wait_until(60, || titles(&["-A", &other.name]) == std::slice::from_ref(&theirs)),
+        "-R -A never listed that author's issue alone: {:?}",
+        titles(&["-A", &other.name])
+    );
+    assert_eq!(titles(&["--since", "1h"]), [needle.clone(), theirs.clone()], "--since 1h");
+    assert!(titles(&["--until", "2000-01-01"]).is_empty(), "--until 2000-01-01 matched");
+
+    // Instance-wide the server has no parameter for an author, only a word of its query language;
+    // `-A @me` is the switch it does have.
+    let anywhere = |author: &str| -> String {
+        let run = inst.fjo(["search", "issues", &needle, "-A", author, "--json", "title"]);
+        run.assert_ok(&format!("fjo search issues -A {author}"));
+        run.stdout
+    };
+    assert!(wait_until(60, || anywhere(&other.name).contains(&theirs)), "-A lost their issue");
+    let both = format!("\"{needle}\"");
+    assert!(!anywhere(&other.name).contains(&both), "-A {} kept another's issue", other.name);
+    assert!(
+        anywhere("@me").contains(&both) && !anywhere("@me").contains(&theirs),
+        "-A @me: {}",
+        anywhere("@me")
+    );
+
+    // Forgejo ignores an author, a label or a milestone nobody has, and answers with everything.
+    let ghost = format!("ghost-{}", std::process::id());
+    let one = ["-R", slug.as_str()];
+    for place in [&[][..], &one[..]] {
+        for (flag, code) in [("-A", 5), ("-l", 2), ("-m", 2)] {
+            let mut args = vec!["search", "issues", flag, &ghost];
+            args.extend(place);
+            let run = inst.fjo(&args);
+            run.assert_code(code, &format!("fjo {}", args.join(" ")));
+            run.assert_says(&ghost);
+        }
+        // Forgejo's own users, which are no accounts, and a user only the words name.
+        for (words, code) in [(["-A", "ghost"], 2), (["-A", "forgejo-actions"], 2)] {
+            let run = inst.fjo([&["search", "issues"][..], &words, place].concat());
+            run.assert_code(code, &format!("fjo search issues {words:?} {place:?}"));
+            run.assert_says("cannot search by");
+        }
+        let word = format!("assignee:{ghost}");
+        let run = inst.fjo([&["search", "issues", &word][..], place].concat());
+        run.assert_code(5, &format!("fjo search issues {word} {place:?}"));
+    }
+
+    // Label names are case-sensitive, and one in another case is ignored as well.
+    let label = format!("bug-{}", std::process::id());
+    inst.fjo(["label", "create", &label, "-R", &slug]).assert_ok("a label");
+    let (code, body) = inst.api(
+        "POST",
+        &format!("repos/{slug}/issues"),
+        Some(&format!(r#"{{"title":"{needle}-labelled"}}"#)),
+    );
+    assert_eq!(code, 201, "a labelled issue: HTTP {code}: {body}");
+    let number =
+        serde_json::from_str::<serde_json::Value>(&body).expect("an issue")["number"].to_string();
+    inst.fjo(["issue", "edit", &number, "--add-label", &label, "-R", &slug])
+        .assert_ok("labelling an issue");
+    for place in [&[][..], &one[..]] {
+        let with = |name: &str| {
+            inst.fjo(
+                [&["search", "issues", &needle, "-l", name, "--json", "number"][..], place]
+                    .concat(),
+            )
+        };
+        let labelled = || {
+            let run = with(&label);
+            run.ok() && run.json().as_array().is_some_and(|rows| rows.len() == 1)
+        };
+        assert!(wait_until(60, labelled), "-l {label} {place:?}: {}", with(&label).stdout);
+        let run = with(&label.to_uppercase());
+        run.assert_code(2, &format!("-l in another case {place:?}"));
+        run.assert_says(&label.to_uppercase());
+    }
+
+    // The review filters exist only instance-wide, and -R refuses them before any request.
+    let refused = inst.fjo(["search", "prs", "-R", &slug, "--reviewed"]);
+    refused.assert_code(2, "fjo search prs -R --reviewed");
+    refused.assert_says("instance-wide");
+}
+
+/// Names that Forgejo treats in ways its answers do not show: a user who was renamed (whose lookup
+/// it sends on to the new name, and whose old name a search ignores), one whose profile is private
+/// (a 404, though a search finds what is theirs), and a label that a repository shares with its
+/// organization (an issue has to carry both).
+#[test]
+fn searching_by_a_name_that_is_not_what_it_seems() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["search issues"], hits: ["issueSearchIssues", "userGet", "orgListLabels"]);
+    let pid = std::process::id();
+    let repo = TestRepo::create_initialized(inst, "oddnames");
+    repo.api("PATCH", "", Some(r#"{"private":false}"#));
+    let slug = repo.slug();
+    let needle = format!("odd{pid}");
+    let make = |path: &str, body: String| {
+        let (code, answer) = inst.api("POST", path, Some(&body));
+        assert!((200..300).contains(&code), "POST {path}: HTTP {code}: {answer}");
+    };
+    let account = |name: &str, visibility: &str| {
+        make(
+            "admin/users",
+            format!(
+                r#"{{"username":"{name}","email":"{name}@example.invalid","password":"fjo-itest-odd-1","must_change_password":false,"visibility":"{visibility}"}}"#
+            ),
+        );
+    };
+    let (hidden, old, new) =
+        (format!("oddhidden{pid}"), format!("oddold{pid}"), format!("oddnew{pid}"));
+    account(&hidden, "private");
+    account(&old, "public");
+    make(&format!("repos/{slug}/issues"), format!(r#"{{"title":"{needle} mine"}}"#));
+    make(
+        &format!("repos/{slug}/issues?sudo={hidden}"),
+        format!(r#"{{"title":"{needle} theirs"}}"#),
+    );
+    make(&format!("admin/users/{old}/rename"), format!(r#"{{"new_username":"{new}"}}"#));
+
+    let looker = inst.scoped_user("oddlooker", &["all"]).expect("a second account");
+    let one = ["-R", slug.as_str()];
+    for place in [&[][..], &one[..]] {
+        let search = |words: &[&str]| {
+            let argv =
+                [&["search", "issues", &needle, "--json", "title"][..], words, place].concat();
+            inst.fjo_as(&looker.token, argv)
+        };
+        let theirs = || {
+            let run = search(&["-A", &hidden]);
+            run.ok() && run.stdout.contains("theirs") && !run.stdout.contains("mine")
+        };
+        assert!(wait_until(60, theirs), "{place:?}: {}", search(&["-A", &hidden]).stderr);
+        let run = search(&[&format!("review:{hidden}")]);
+        run.assert_code(5, &format!("review: of a private user, {place:?}"));
+        run.assert_says("or you cannot see it");
+
+        assert!(wait_until(60, || search(&[]).stdout.contains("mine")), "{place:?}");
+        for words in
+            [&["-A", old.as_str()][..], &[&format!("author:{old}")], &[&format!("mentions:{old}")]]
+        {
+            let run = search(words);
+            run.assert_code(2, &format!("{words:?} of a renamed user, {place:?}"));
+            run.assert_says(&format!("{old} is now called {new}"));
+        }
+    }
+
+    // One label exists and the other does not.
+    let label = format!("oddlabel{pid}");
+    inst.fjo(["label", "create", &label, "-R", &slug]).assert_ok("a label");
+    let labelled = format!(r#"{{"labels":["{label}"]}}"#);
+    make(&format!("repos/{slug}/issues/1/labels"), labelled.clone());
+    let run = inst.fjo(["search", "issues", "-l", &label, "--json", "number"]);
+    run.assert_ok("a label that exists");
+    assert_eq!(run.json().as_array().map(Vec::len), Some(1), "{}", run.stdout);
+    let run = inst.fjo(["search", "issues", "-l", &format!("{label},{label}-typo")]);
+    run.assert_code(2, "one label of two that does not exist");
+    run.assert_says(&format!("{label}-typo"));
+
+    let org = format!("oddorg{pid}");
+    make("orgs", format!(r#"{{"username":"{org}"}}"#));
+    make(&format!("orgs/{org}/repos"), r#"{"name":"r"}"#.to_owned());
+    for path in [format!("orgs/{org}/labels"), format!("repos/{org}/r/labels")] {
+        make(&path, format!(r##"{{"name":"{label}","color":"#ff0000"}}"##));
+    }
+    make(&format!("repos/{org}/r/issues"), format!(r#"{{"title":"{needle} shared"}}"#));
+    make(&format!("repos/{org}/r/issues/1/labels"), labelled);
+    let run = inst.fjo(["search", "issues", "-R", &format!("{org}/r"), "-l", &label]);
+    run.assert_code(2, "a label the repository and the organization both have");
+    run.assert_says("its organization");
+
+    inst.api("DELETE", &format!("repos/{org}/r"), None);
+    inst.api("DELETE", &format!("orgs/{org}"), None);
+    for name in [&new, &hidden] {
+        inst.api("DELETE", &format!("admin/users/{name}?purge=true"), None);
+    }
 }
 
 // --------------------------------------------------------------------------- actions surface
@@ -1778,4 +2122,71 @@ fn the_activitypub_follow_route_reaches_a_handler_and_quotes_the_target_back() {
     // The host we sent, quoted back by the handler — the only available proof that `target`
     // was transported under the right name and read.
     run.assert_says("192.0.2.10:3000");
+}
+
+// --------------------------------------------------------------------------- activity
+
+/// The feeds say what happened in words: a pushed commit and an opened issue show up as "pushed
+/// to" and "opened issue" in the repository's feed, and in your own.
+///
+/// Forgejo writes feeds from a queue, so the reads poll. `--only-performed-by` is a user's filter,
+/// refused on an organization before any feed is read; a day with nothing in it is an empty
+/// feed, not an error.
+#[test]
+fn activity_feeds_tell_what_happened_in_words() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["activity", "repo activity"],
+        hits: ["userListActivityFeeds", "repoListActivityFeeds", "orgListActivityFeeds"]
+    );
+    let repo = TestRepo::create_initialized(inst, "activity");
+    let slug = repo.slug();
+    let (code, body) = repo.api("POST", "issues", Some(r#"{"title":"Feeds say this in words"}"#));
+    assert_eq!(code, 201, "opening an issue: {body}");
+    let scratch = Scratch::new("activity");
+    let clone = scratch.0.join("clone");
+    repo.clone_to(&clone);
+    fjo_itest::commit_and_push(&clone, "main", "feed.txt", "hello\n", "Say hello to the feed");
+
+    let mut feed = None;
+    let said = wait_until(30, || {
+        let run = inst.fjo(["repo", "activity", "-R", &slug, "-L", "50"]);
+        let both =
+            run.ok() && run.stdout.contains("opened issue") && run.stdout.contains("pushed to");
+        feed = Some(run);
+        both
+    });
+    let feed = feed.expect("the feed was read at least once");
+    assert!(said, "the repository feed never said both events:\n{}\n{}", feed.stdout, feed.stderr);
+    assert!(feed.stdout.contains("Say hello to the feed"), "{}", feed.stdout);
+
+    let json = inst.fjo(["repo", "activity", &slug, "--json", "op_type"]);
+    json.assert_ok("fjo repo activity --json op_type");
+    let ops: Vec<String> = json
+        .json()
+        .as_array()
+        .expect("an array")
+        .iter()
+        .filter_map(|a| a["op_type"].as_str().map(str::to_owned))
+        .collect();
+    assert!(ops.iter().any(|o| o == "create_issue"), "{ops:?}");
+
+    // The whole feed: other tests acting as the same user meanwhile push this repository's
+    // events down any fixed window.
+    inst.fjo(["activity", "--only-performed-by", "--paginate"])
+        .assert_ok("fjo activity --only-performed-by")
+        .assert_says(&slug);
+
+    let org = inst.unique_repo_name("activity-org");
+    let (code, body) = inst.api("POST", "orgs", Some(&format!(r#"{{"username":"{org}"}}"#)));
+    assert_eq!(code, 201, "creating {org}: {body}");
+    inst.fjo(["activity", &org]).assert_ok("fjo activity <org>");
+    inst.fjo(["activity", &org, "--only-performed-by"])
+        .assert_code(2, "--only-performed-by on an organization")
+        .assert_says("is an organization");
+    let _ = inst.api("DELETE", &format!("orgs/{org}"), None);
+
+    let empty = inst.fjo(["repo", "activity", &slug, "--date", "2000-01-01"]);
+    empty.assert_ok("a day with nothing in it");
+    assert_eq!(empty.stdout, "", "an empty day prints no rows");
 }

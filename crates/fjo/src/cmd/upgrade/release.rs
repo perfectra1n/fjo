@@ -324,7 +324,7 @@ impl Source<'_> {
             // The head arrived and the body did not finish: the connection, not the release.
             let chunk = chunk.map_err(|e| {
                 failed(
-                    format!("the connection was lost after {bytes} bytes ({})", io_detail(&e)),
+                    format!("the connection was lost after {bytes} bytes ({})", cut_detail(&e)),
                     FetchFailure::Network,
                 )
             })?;
@@ -403,11 +403,11 @@ fn failure_of(e: &Error) -> FetchFailure {
     if e.exit_code() == 6 { FetchFailure::Network } else { FetchFailure::Other }
 }
 
-/// What the transport reported for a body that stopped arriving, without the "a local file
-/// operation failed" framing its `Io` variant renders with — nothing local went wrong.
-fn io_detail(e: &Error) -> String {
+/// What the transport reported for a body that stopped arriving, without the headline that says
+/// so again.
+fn cut_detail(e: &Error) -> String {
     match e.kind() {
-        ErrorKind::Io(io) => io.to_string(),
+        ErrorKind::BodyCut { cause, .. } => cause.clone(),
         _ => e.to_string(),
     }
 }
@@ -420,6 +420,7 @@ fn describe(e: &Error) -> String {
     let detail = match e.kind() {
         ErrorKind::Connect { cause, .. }
         | ErrorKind::Tls { cause, .. }
+        | ErrorKind::BodyCut { cause, .. }
         | ErrorKind::Proxy { cause, .. } => Some(cause.as_str()),
         _ => None,
     };

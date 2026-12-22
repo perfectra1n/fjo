@@ -212,12 +212,11 @@ fn delete_head_command(
 ) -> Option<forgejo_core::error::render::Command> {
     let head = pr.head.as_ref()?;
     let slug: RepoSlug = head.repo.as_ref()?.full_name.parse().ok()?;
-    let branch = forgejo_core::http::encode::seg(&head.r#ref).ok()?;
-    if branch.is_empty() || head.r#ref.starts_with("refs/") {
+    let branch = &head.r#ref;
+    if branch.is_empty() || branch.starts_with("refs/") {
         return None;
     }
-    let path = format!("repos/{slug}/branches/{branch}");
-    Some(reach.command("api -X DELETE").operand(&path).with_host(host))
+    Some(reach.command("branch delete").operand(branch).with_repo(&slug).with_host(host))
 }
 
 /// The command that deletes the local branch `branch`, which git lets hold `;`, `&` and `$`.
@@ -901,7 +900,7 @@ mod tests {
         assert!(delete_head, "-d still reaches a real merge");
     }
 
-    /// Bug this prevents: `fjo api -X DELETE repos/{owner}/{repo}/branches/<head>` advised, which
+    /// Bug this prevents: `fjo branch delete <head>` advised without its repository, which
     /// deletes from whatever repository it is pasted in, and not from the fork the head is in.
     #[test]
     fn the_command_to_delete_a_head_names_its_repository_branch_and_host() {
@@ -919,9 +918,7 @@ mod tests {
         assert_eq!(err.exit_code(), 2, "{err}");
         let hint = err.ctx.hint.as_deref().unwrap_or_default();
         assert!(
-            hint.contains(
-                "fjo api -X DELETE repos/fork/proj/branches/feat%2Fa%20b --host forge.test"
-            ),
+            hint.contains("fjo branch delete 'feat/a b' --host forge.test -R fork/proj"),
             "{hint}"
         );
         assert!(fake.calls().iter().all(|c| c.method == *"GET"), "{:?}", fake.calls());

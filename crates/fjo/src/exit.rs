@@ -293,9 +293,9 @@ pub fn error_json(e: &Error) -> serde_json::Value {
     serde_json::json!({ "error": body })
 }
 
-/// `{"target":…,"code":…,"reason":…,"status"?,"request"?,"server_message"?,"remedy"?}`: one
-/// target that failed, or one step of a command that was partly done, which says what to do
-/// about it.
+/// `{"target":…,"code":…,"reason":…,"status"?,"request"?,"server_message"?,"remedy"?,"finish"?}`: one
+/// target that failed, with the commands that do the rest of one that was partly done, or one step
+/// of a command that was, which says what to do about it.
 fn step_json((target, why): &(String, StepFailure)) -> serde_json::Value {
     let mut step = serde_json::json!({ "target": target, "code": why.exit, "reason": why.reason });
     if let Some(status) = why.status {
@@ -310,6 +310,9 @@ fn step_json((target, why): &(String, StepFailure)) -> serde_json::Value {
     let remedy = why.remedy.lines();
     if !remedy.is_empty() {
         step["remedy"] = remedy.into();
+    }
+    if !why.finish.is_empty() {
+        step["finish"] = why.finish.iter().map(ToString::to_string).collect();
     }
     step
 }

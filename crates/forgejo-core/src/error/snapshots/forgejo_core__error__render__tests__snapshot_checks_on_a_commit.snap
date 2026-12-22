@@ -1,0 +1,27 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "format!(\"{pending}\\n----\\n{failed}\")"
+---
+error: checks are pending on commit main
+
+  commit:        main (f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed)
+  repository:    perf3ct/fjo
+  still running: lint
+
+what to do:
+  wait for the pending checks to finish.
+  1. fjo commit status main -R perf3ct/fjo  (run it again in a minute)
+  note: pending checks return exit code 8. Rate limits also use this code.
+----
+error: a check on commit main failed
+
+  commit: main (f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed)
+  failed: lint
+
+what to do:
+  inspect the failed checks listed above.
+  1. no URL was published; check the logs in the service that runs these
+     checks
+  note: checks may come from external services. For Forgejo Actions, this
+        prints the failed jobs' logs:
+        fjo ci logs f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed

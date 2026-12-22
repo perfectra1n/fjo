@@ -676,6 +676,22 @@ fn remote_ambiguous(hosts: &Hosts, remote: &str, url: &RemoteUrl, named: &[&Host
     ))
 }
 
+/// How [`remote_elsewhere`] starts.
+const ELSEWHERE: &str = "this checkout's remote ";
+
+/// Whether `e`, from [`resolve_repo`], says that there is no repository of this instance here:
+/// no checkout, no remote on a known host, or none on the instance that was named. Any other
+/// failure is about one there is, or several.
+pub fn none_here(e: &Error) -> bool {
+    match e.kind() {
+        ErrorKind::NotAGitRepo
+        | ErrorKind::RepoNotResolved { .. }
+        | ErrorKind::RemoteHostUnknown { .. } => true,
+        ErrorKind::Usage(said) => said.starts_with(ELSEWHERE),
+        _ => false,
+    }
+}
+
 /// The refusal of a checkout none of whose remotes is on the instance named: `remote` is on
 /// `there`.
 fn remote_elsewhere(
@@ -687,7 +703,7 @@ fn remote_elsewhere(
         None => (String::new(), ""),
     };
     usage(format!(
-        "this checkout's remote {remote} is on {there}, but {label} says {from_host}; pass \
+        "{ELSEWHERE}{remote} is on {there}, but {label} says {from_host}; pass \
          -R owner/name to name a repository there, or add a remote for it and choose it with \
          `fjo repo set-default`"
     ))
@@ -1281,6 +1297,8 @@ mod tests {
         for part in ["upstream is on code.example", "-R owner/name", "`fjo repo set-default`"] {
             assert!(err.to_string().contains(part), "{err}");
         }
+        assert!(none_here(&err), "{err}");
+        assert!(!none_here(&usage("git config remote.origin.fjo-resolved is \"x\"")));
     }
 
     /// Bug this prevents: `FORGEJO_HOST` naming the instance by its public address refused in the

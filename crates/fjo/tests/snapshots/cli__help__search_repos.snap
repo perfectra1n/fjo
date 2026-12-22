@@ -23,7 +23,29 @@ Options:
           [possible values: true, false]
 
       --private
-          Only private repositories you can see
+          Only private repositories
+
+      --public
+          Only public repositories
+
+      --visibility <VISIBILITY>
+          The same choice as a value, as `gh repo list` spells it
+
+          Possible values:
+          - public:  Visible to anyone, signed in or not
+          - private: Visible to its owner and collaborators
+
+      --fork
+          Only forks
+
+      --source
+          Only repositories that are not forks
+
+      --mirror
+          Only pull mirrors
+
+      --no-mirrors
+          Leave pull mirrors out (with --source: neither forks nor mirrors)
 
       --sort <FIELD>
           Sort by `alpha`, `created`, `updated`, `size`, `id`, or `stars`

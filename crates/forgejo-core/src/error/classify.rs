@@ -593,12 +593,23 @@ fn named_resource(path: &str) -> (Resource, String) {
 ///
 /// The test is an exact match on the whole flattened message, never a substring: "could not
 /// find …" contains "not found"'s words and must survive.
+///
+/// Forgejo's `APIContext.NotFound` puts what is missing in `errors` beside a message that is that
+/// sentence or the name of a function: `{"message": "GetUserByName", "errors": ["user does not
+/// exist [uid: 0, name: ghost]"]}`. Both are read.
 fn not_found_message(sb: &ServerBody) -> Option<String> {
     let msg = sb.best_message();
-    let msg = msg.trim();
-    if msg.is_empty() {
-        return None;
-    }
+    let besides = sb.message.as_ref().map_or(&[][..], |_| &sb.errors[..]);
+    let said: Vec<&str> = std::iter::once(msg.as_str())
+        .chain(besides.iter().map(String::as_str))
+        .map(str::trim)
+        .filter(|s| !restates_the_status(s))
+        .collect();
+    (!said.is_empty()).then(|| said.join("; "))
+}
+
+/// Whether `msg` says only that something was not found, or nothing at all.
+fn restates_the_status(msg: &str) -> bool {
     let flat: String = msg
         .to_ascii_lowercase()
         .chars()
@@ -608,7 +619,7 @@ fn not_found_message(sb: &ServerBody) -> Option<String> {
     // Nothing but punctuation survived, so the "message" was an empty envelope — `{}` or `[]`,
     // which `best_message` hands back verbatim as the last-resort raw excerpt.
     if flat.is_empty() {
-        return None;
+        return true;
     }
     const RESTATES_THE_STATUS: &[&str] = &[
         "null",
@@ -622,10 +633,7 @@ fn not_found_message(sb: &ServerBody) -> Option<String> {
         "object does not exist",
         "resource not found",
     ];
-    if RESTATES_THE_STATUS.contains(&flat.as_str()) {
-        return None;
-    }
-    Some(msg.to_owned())
+    RESTATES_THE_STATUS.contains(&flat.as_str())
 }
 
 fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
@@ -792,7 +800,7 @@ const REPO_ROUTES: &[Route] = &[
     ("releases/tags/*", Resource::Tag),
     ("statuses/*", Resource::Commit),
     ("sync_fork/*", Resource::Branch),
-    ("tag_protections/*", Resource::Other("tag protection rule")),
+    ("tag_protections/*", Resource::TagProtection),
     ("tags/*", Resource::Tag),
     ("teams/*", Resource::Team),
     ("times/*", Resource::User),
@@ -1387,6 +1395,8 @@ mod tests {
             br#"["could not find 'no-such-branch' to be a commit, branch or tag"]"#.as_slice(),
             br#"{"errors":["could not find 'no-such-branch' to be a commit, branch or tag"]}"#,
             br#"{"message":"could not find 'no-such-branch' to be a commit, branch or tag"}"#,
+            // What `APIContext.NotFound(err)` sends.
+            br#"{"message":"The target couldn't be found.","url":"https://h/api/swagger","errors":["could not find 'no-such-branch' to be a commit, branch or tag"]}"#,
         ] {
             let ErrorKind::ResourceNotFound { server_message, .. } =
                 classify(404, &json(), body, &create_pull_ctx())
@@ -1395,6 +1405,13 @@ mod tests {
             };
             assert_eq!(server_message.as_deref(), Some(want));
         }
+        let body = br#"{"message":"GetOrgByName","errors":["no such organization"]}"#;
+        let ErrorKind::ResourceNotFound { server_message, .. } =
+            classify(404, &json(), body, &create_pull_ctx())
+        else {
+            panic!("expected ResourceNotFound");
+        };
+        assert_eq!(server_message.as_deref(), Some("GetOrgByName; no such organization"));
     }
 
     /// A body that only restates the status is dropped, so `server says: Not Found` never takes
@@ -1405,6 +1422,8 @@ mod tests {
             br#"{"message":"Not Found"}"#.as_slice(),
             br#"{"message":"The target couldn't be found."}"#,
             br#"{"errors":["404 Not Found"]}"#,
+            br#"{"message":"The target couldn't be found.","errors":["object does not exist"]}"#,
+            br#"{"message":"The target couldn't be found.","errors":[]}"#,
             b"{}",
         ] {
             let ErrorKind::ResourceNotFound { server_message, .. } =

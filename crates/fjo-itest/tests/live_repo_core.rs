@@ -229,6 +229,11 @@ fn generating_from_a_template_copies_the_template_content_into_the_new_repositor
         "--as-template did not stick: {marked}"
     );
 
+    // A label on the template, so `--no-copy labels` has something to leave behind.
+    let (code, body) =
+        template.api("POST", "labels", Some(r#"{"name":"template-label","color":"00aa00"}"#));
+    assert!((200..300).contains(&code), "could not seed a template label: {code} {body}");
+
     let name = inst.unique_repo_name("rc-gen");
     let slug = format!("{}/{name}", inst.user);
     inst.fjo([
@@ -240,6 +245,9 @@ fn generating_from_a_template_copies_the_template_content_into_the_new_repositor
         &template.slug(),
         "--description",
         "from a template",
+        "--no-copy",
+        "labels",
+        "--as-template",
     ])
     .assert_ok("fjo repo create --from-template");
 
@@ -252,8 +260,118 @@ fn generating_from_a_template_copies_the_template_content_into_the_new_repositor
     );
     let (code, body) = inst.api("GET", &format!("repos/{slug}/contents/README.md"), None);
     assert_eq!(code, 200, "the template's README was not copied: {body}");
+    assert_eq!(
+        generated["template"],
+        serde_json::json!(true),
+        "--as-template did not mark the generated repository: {generated}"
+    );
+    let (code, labels) = inst.api("GET", &format!("repos/{slug}/labels"), None);
+    assert_eq!(code, 200, "{labels}");
+    assert_eq!(labels.trim(), "[]", "--no-copy labels still copied them: {labels}");
 
     let _ = inst.api("DELETE", &format!("repos/{slug}"), None);
+}
+
+/// Forgejo answers 200 to a default branch that is not there and does not
+/// change it: `repo edit` says so and exits 1. A fork's visibility it refuses to change. Every switch it does take, one at a time
+/// and both ways, is not taken for one it passed over.
+#[test]
+fn editing_what_forgejo_passes_over_is_an_error() {
+    let inst = instance_or_skip!();
+    let source = TestRepo::create_initialized(inst, "rc-passed");
+    source.api("PATCH", "", Some(r#"{"private":false}"#));
+    let slug = source.slug();
+    cover!(porcelain: ["repo edit", "repo fork"], hits: ["repoEdit", "createFork"]);
+
+    let argv = ["repo", "edit", &slug, "--default-branch", "nope", "--description", "taken"];
+    let run = inst.fjo(argv);
+    run.assert_code(1, "a default branch that is not there");
+    run.assert_says("there is no branch nope");
+    run.assert_says("the other settings are as asked");
+    let after = repo_json(inst, &slug);
+    assert_eq!(after["default_branch"], serde_json::json!("main"), "{after}");
+    assert_eq!(after["description"], serde_json::json!("taken"), "{after}");
+
+    let mut org = TestOrg::create(inst, "rcpassedorg");
+    inst.fjo(["repo", "fork", &slug, "--org", &org.name]).assert_ok("fjo repo fork --org");
+    org.owns(&source.name);
+    let fork = format!("{}/{}", org.name, source.name);
+    let run = inst.fjo(["repo", "edit", &fork, "--visibility", "private"]);
+    run.assert_code(2, "a fork with a visibility of its own");
+    run.assert_says("the visibility of its base");
+    assert_eq!(repo_json(inst, &fork)["private"], serde_json::json!(false));
+
+    for unit in ["issues", "wiki", "actions", "releases", "projects", "pull-requests"] {
+        for to in ["disable", "enable"] {
+            let flag = format!("--{to}-{unit}");
+            inst.fjo(["repo", "edit", &slug, &flag]).assert_ok(&flag);
+        }
+    }
+    for argv in [
+        ["--as-template", "--delete-branch-on-merge"],
+        ["--no-template", "--keep-branch-on-merge"],
+        ["--default-merge-style", "rebase-update-only"],
+        ["--disallow-merge-style", "squash"],
+        ["--allow-merge-style", "squash"],
+        ["--description", ""],
+        ["--visibility", "private"],
+        ["--default-branch", "main"],
+    ] {
+        inst.fjo([&["repo", "edit", &slug], &argv[..]].concat()).assert_ok(&argv.join(" "));
+    }
+}
+
+/// A private fork of a public repository: Forgejo makes one when the organization that owns the
+/// base is private, and publishes it when an edit asks for any visibility, private included.
+/// `repo edit` never sends one for a fork. A repository's own change takes its forks along.
+#[test]
+fn editing_a_private_fork_never_publishes_it() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["repo edit"], hits: ["repoEdit", "repoGet"]);
+    let mut org = TestOrg::create(inst, "rchiddenorg");
+    let (code, body) =
+        inst.api("PATCH", &format!("orgs/{}", org.name), Some(r#"{"visibility":"private"}"#));
+    assert_eq!(code, 200, "{body}");
+    let name = inst.unique_repo_name("rc-hidden");
+    let new = format!(r#"{{"name":"{name}","private":false,"auto_init":true}}"#);
+    let (code, body) = inst.api("POST", &format!("orgs/{}/repos", org.name), Some(&new));
+    assert_eq!(code, 201, "{body}");
+    org.owns(&name);
+    let base = format!("{}/{name}", org.name);
+    let (code, body) = inst.api("POST", &format!("repos/{base}/forks"), Some("{}"));
+    assert_eq!(code, 202, "{body}");
+    let fork = format!("{}/{name}", inst.user);
+    let is_private = |slug: &str| repo_json(inst, slug)["private"].as_bool().unwrap();
+    assert_eq!((is_private(&base), is_private(&fork)), (false, true));
+
+    inst.fjo(["repo", "edit", &fork, "--visibility", "private"]).assert_ok("private already");
+    assert!(is_private(&fork), "`--visibility private` published the fork");
+    inst.fjo(["repo", "edit", &fork, "--visibility", "private", "--description", "d"])
+        .assert_ok("with another setting");
+    assert!(is_private(&fork), "the edit published the fork");
+    assert_eq!(repo_json(inst, &fork)["description"], serde_json::json!("d"));
+    inst.fjo(["repo", "edit", &fork, "--visibility", "public"])
+        .assert_code(2, "another visibility for a fork");
+    assert!(is_private(&fork));
+    // What fjo keeps from being sent, on this Forgejo.
+    let (code, body) = inst.api("PATCH", &format!("repos/{fork}"), Some(r#"{"private":true}"#));
+    assert_eq!(code, 200, "{body}");
+    assert!(!is_private(&fork), "this Forgejo leaves the fork private now");
+    let _ = inst.api("DELETE", &format!("repos/{fork}"), None);
+
+    let own = TestRepo::create_initialized(inst, "rc-withfork");
+    let (code, body) =
+        inst.api("PATCH", &format!("repos/{}", own.slug()), Some(r#"{"private":true}"#));
+    assert_eq!(code, 200, "{body}");
+    let mut other = TestOrg::create(inst, "rcforksorg");
+    inst.fjo(["repo", "fork", &own.slug(), "--org", &other.name]).assert_ok("fjo repo fork");
+    other.owns(&own.name);
+    let fork = format!("{}/{}", other.name, own.name);
+    assert!(is_private(&fork));
+    let run = inst.fjo(["repo", "edit", &own.slug(), "--visibility", "public"]);
+    run.assert_ok("a repository with a fork");
+    run.assert_says("its 1 fork becomes public with it");
+    assert!(!is_private(&fork), "this Forgejo leaves the forks as they are now");
 }
 
 /// `EditRepoOption` has two dozen fields and `repo edit` sends only the ones that were named.
@@ -283,6 +401,12 @@ fn editing_a_repository_changes_only_the_settings_that_were_named() {
         "--enable-wiki",
         "--default-merge-style",
         "squash",
+        "--disallow-merge-style",
+        "rebase-merge",
+        "--allow-merge-style",
+        "fast-forward-only",
+        "--enable-projects",
+        "--autodetect-manual-merge",
     ])
     .assert_ok("fjo repo edit");
 
@@ -301,6 +425,10 @@ fn editing_a_repository_changes_only_the_settings_that_were_named() {
     );
     assert_eq!(after["has_wiki"], serde_json::json!(true), "--enable-wiki did not apply: {after}");
     assert_eq!(after["default_merge_style"], serde_json::json!("squash"), "{after}");
+    assert_eq!(after["allow_rebase_explicit"], serde_json::json!(false), "{after}");
+    assert_eq!(after["allow_fast_forward_only_merge"], serde_json::json!(true), "{after}");
+    assert_eq!(after["has_projects"], serde_json::json!(true), "{after}");
+    // `autodetect_manual_merge` is not in Forgejo's answer, so nothing here can read it back.
 
     // Untouched settings must be exactly what they were.
     for field in ["default_branch", "has_pull_requests", "has_releases", "allow_rebase"] {
@@ -309,6 +437,48 @@ fn editing_a_repository_changes_only_the_settings_that_were_named() {
             "`repo edit` rewrote {field}, which nobody named: {after}"
         );
     }
+
+    // Checked against the repository as it is: squash is now its default, so forbidding it
+    // alone is refused before anything is sent.
+    inst.fjo(["repo", "edit", &repo.slug(), "--disallow-merge-style", "squash"])
+        .assert_code(2, "disallowing the default merge style")
+        .assert_says("--default-merge-style");
+    assert_eq!(repo_json(inst, &repo.slug())["allow_squash_merge"], serde_json::json!(true));
+
+    // With pull requests off, this Forgejo turns them back on to store a merge setting, so fjo
+    // refuses unless that is asked for.
+    inst.fjo(["repo", "edit", &repo.slug(), "--disable-pull-requests"]).assert_ok("disable PRs");
+    inst.fjo(["repo", "edit", &repo.slug(), "--allow-merge-style", "rebase"])
+        .assert_code(2, "a merge setting with pull requests off")
+        .assert_says("--enable-pull-requests");
+    assert_eq!(repo_json(inst, &repo.slug())["has_pull_requests"], serde_json::json!(false));
+
+    // Turned back on, the unit starts from Forgejo's fresh defaults (every style allowed, `merge`
+    // the default): disallowing `merge` with it would leave the default disallowed, and any
+    // allowed style can be made the default.
+    inst.fjo([
+        "repo",
+        "edit",
+        &repo.slug(),
+        "--enable-pull-requests",
+        "--disallow-merge-style",
+        "merge",
+    ])
+    .assert_code(2, "disallowing the fresh default merge style")
+    .assert_says("--default-merge-style");
+    inst.fjo([
+        "repo",
+        "edit",
+        &repo.slug(),
+        "--enable-pull-requests",
+        "--default-merge-style",
+        "squash",
+    ])
+    .assert_ok("turning pull requests on with a default merge style");
+    let after = repo_json(inst, &repo.slug());
+    assert_eq!(after["has_pull_requests"], serde_json::json!(true), "{after}");
+    assert_eq!(after["default_merge_style"], serde_json::json!("squash"), "{after}");
+    assert_eq!(after["allow_squash_merge"], serde_json::json!(true), "{after}");
 }
 
 /// Archiving is the one repository setting with an externally visible consequence, so this asserts
@@ -398,6 +568,76 @@ fn a_repository_is_reachable_by_its_numeric_id_and_by_a_search_for_its_name() {
         .map(|a| a.iter().filter_map(|r| r["full_name"].as_str().map(str::to_owned)).collect())
         .unwrap_or_default();
     assert!(names.contains(&repo.slug()), "search for {:?} did not find it: {names:?}", repo.name);
+}
+
+/// `repo list --starred/--watched` walk the account's other collections, and the kind and
+/// language filters narrow them on the client; `search repos` takes the same kind flags.
+#[test]
+fn repo_list_finds_what_you_starred_and_watch_and_filters_by_language() {
+    let inst = instance_or_skip!();
+    let repo = TestRepo::create(inst, "rc-starred");
+    cover!(
+        porcelain: ["repo list", "search repos"],
+        hits: ["userCurrentListStarred", "userCurrentListSubscriptions", "repoSearch"]
+    );
+    let slug = repo.slug();
+    let (code, body) = inst.api("PUT", &format!("user/starred/{slug}"), None);
+    assert!((200..300).contains(&code), "starring {slug}: {code} {body}");
+
+    inst.fjo(["repo", "list", "--starred", "-L", "1000"])
+        .assert_ok("fjo repo list --starred")
+        .assert_says(&slug);
+    // Whoever creates a repository watches it.
+    inst.fjo(["repo", "list", "--watched", "-L", "1000"])
+        .assert_ok("fjo repo list --watched")
+        .assert_says(&slug);
+    // An organization stars and watches nothing, and Forgejo answers as if it could.
+    let org = TestOrg::create(inst, "rcstarorg");
+    let (code, body) = inst.api("GET", &format!("users/{}/starred", org.name), None);
+    assert_eq!((code, body.trim()), (200, "[]"), "this Forgejo refuses it itself now");
+    for flag in ["--starred", "--watched"] {
+        inst.fjo(["repo", "list", &org.name, flag])
+            .assert_code(2, "what an organization starred")
+            .assert_says("is an organization");
+    }
+    let mirrors = inst.fjo(["repo", "list", "--mirror", "-L", "1000"]);
+    mirrors.assert_ok("fjo repo list --mirror");
+    assert!(!mirrors.stdout.contains(&slug), "{slug} is not a mirror:\n{}", mirrors.stdout);
+    // `--select` needs a person at a terminal; piped, it is refused before anything is listed.
+    inst.fjo(["repo", "list", "--select"])
+        .assert_code(2, "fjo repo list --select in a pipe")
+        .assert_says("--select");
+    // A new, empty repository has no language, so no language filter keeps it.
+    let rusty = inst.fjo(["repo", "list", "--starred", "--language", "rust"]);
+    rusty.assert_ok("fjo repo list --starred --language rust");
+    assert!(!rusty.stdout.contains(&slug), "{slug} has no language:\n{}", rusty.stdout);
+
+    inst.fjo(["search", "repos", &repo.name, "--source", "--owner", &repo.owner])
+        .assert_ok("fjo search repos --source")
+        .assert_says(&slug);
+    // `--source` is gh's "not a fork"; with --no-mirrors it is the route's own mode=source.
+    inst.fjo(["search", "repos", &repo.name, "--source", "--no-mirrors", "--owner", &repo.owner])
+        .assert_ok("fjo search repos --source --no-mirrors")
+        .assert_says(&slug);
+    inst.fjo(["repo", "list", "--starred", "--source", "--no-mirrors", "-L", "1000"])
+        .assert_ok("fjo repo list --source --no-mirrors")
+        .assert_says(&slug);
+    // The new repository is private, which the route filters by.
+    for (flags, found) in [
+        (&["--private"][..], true),
+        (&["--visibility", "private"], true),
+        (&["--public"], false),
+        (&["--no-mirrors"], true),
+        (&["--mirror"], false),
+    ] {
+        let argv = [&["search", "repos", &repo.name, "--owner", &repo.owner], flags].concat();
+        let run = inst.fjo(&argv);
+        run.assert_ok(&format!("{argv:?}"));
+        assert_eq!(run.stdout.contains(&slug), found, "{argv:?}:\n{}", run.stdout);
+    }
+    let forks = inst.fjo(["search", "repos", &repo.name, "--fork", "--owner", &repo.owner]);
+    forks.assert_ok("fjo search repos --fork");
+    assert!(!forks.stdout.contains(&slug), "{slug} is not a fork:\n{}", forks.stdout);
 }
 
 // ------------------------------------------------------------------------ collaborators
@@ -820,6 +1060,12 @@ fn cloning_a_fork_adds_a_remote_for_the_repository_it_was_forked_from() {
         remotes.contains("upstream") && remotes.contains(&format!("{}.git", source.slug())),
         "a fork's clone must get a remote for the repository it was forked from: {remotes}"
     );
+
+    // `--no-upstream` leaves the parent out: the fork's own remote, and nothing else.
+    inst.fjo_in(scratch.path(), ["repo", "clone", &fork, "bare-fork", "--no-upstream"])
+        .assert_ok("fjo repo clone --no-upstream");
+    let names = git(&scratch.path().join("bare-fork"), &["remote"]);
+    assert_eq!(names.trim(), "origin", "--no-upstream added a remote");
 }
 
 /// `repo set-default` writes `remote.<name>.fjo-resolved` into git config, and the only thing that
@@ -1093,6 +1339,105 @@ fn granting_a_team_access_to_an_organization_repository_shows_up_in_its_team_lis
         gone.stdout,
         gone.stderr
     );
+}
+
+/// `repo create ORG/NAME --team T --label-set Default`: the team is granted access, and the
+/// issue labels are seeded from the set. Forgejo seeds a label set without `auto_init`, so the
+/// repository stays empty.
+#[test]
+fn a_repository_created_for_an_org_gives_the_team_access_and_seeds_labels() {
+    let inst = instance_or_skip!();
+    let mut org = TestOrg::create(inst, "rcteamcreate");
+    cover!(porcelain: ["repo create"], hits: ["createOrgRepo", "repoAddTeam"]);
+
+    let team = "builders";
+    let (code, body) = inst.api(
+        "POST",
+        &format!("orgs/{}/teams", org.name),
+        Some(&format!(r#"{{"name":"{team}","permission":"write","units":["repo.code"]}}"#)),
+    );
+    assert!((200..300).contains(&code), "could not create a team: {code} {body}");
+
+    let name = inst.unique_repo_name("rc-orgteam");
+    let slug = format!("{}/{name}", org.name);
+    let run =
+        inst.fjo(["repo", "create", &slug, "--private", "--team", team, "--label-set", "Default"]);
+    org.owns(&name);
+    run.assert_ok("fjo repo create --team --label-set");
+
+    let (code, teams) = inst.api("GET", &format!("repos/{slug}/teams"), None);
+    assert_eq!(code, 200, "{teams}");
+    assert!(teams.contains(&format!(r#""name":"{team}""#)), "the team has no access: {teams}");
+    let (code, labels) = inst.api("GET", &format!("repos/{slug}/labels"), None);
+    assert_eq!(code, 200, "{labels}");
+    assert_ne!(labels.trim(), "[]", "--label-set Default seeded no labels");
+
+    // The owners' team has every repository of its organization already, and Forgejo answers 422
+    // when it is given one again.
+    let owned = inst.unique_repo_name("rc-orgteam-own");
+    let own = format!("{}/{owned}", org.name);
+    inst.fjo(["repo", "create", &own, "--private", "--team", "Owners"])
+        .assert_ok("fjo repo create --team Owners");
+    org.owns(&owned);
+
+    // A team the organization does not have creates nothing.
+    let other = inst.unique_repo_name("rc-orgteam-no");
+    let run = inst.fjo([
+        "repo",
+        "create",
+        &format!("{}/{other}", org.name),
+        "--private",
+        "--team",
+        "no-such-team",
+    ]);
+    assert!(!run.ok(), "an unknown team was accepted:\n{}", run.stdout);
+    assert!(!exists(inst, &format!("{}/{other}", org.name)), "an unknown team still created it");
+}
+
+/// `repo create --source DIR --push` for a checkout in the sha256 object format: the repository is
+/// made in that format, which cannot be changed later, and holds the branch that was pushed.
+#[test]
+fn a_repository_made_for_a_sha256_checkout_takes_its_history() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["repo create"], hits: ["createCurrentUserRepo"]);
+    let scratch = Scratch::new("sha256");
+    let source = scratch.path().join("src");
+    std::fs::create_dir_all(&source).expect("a directory for the checkout");
+    git(&source, &["init", "-q", "--object-format=sha256", "-b", "trunk"]);
+    std::fs::write(source.join("a.txt"), "a\n").expect("write a file");
+    git(&source, &["add", "a.txt"]);
+    git(&source, &["-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-qm", "a"]);
+
+    let name = inst.unique_repo_name("rc-sha256");
+    let slug = format!("{}/{name}", inst.user);
+    let dir = source.display().to_string();
+    let run = inst.fjo(["repo", "create", &name, "--private", "--source", &dir]);
+    run.assert_ok("fjo repo create --source");
+    assert_eq!(repo_json(inst, &slug)["object_format_name"], serde_json::json!("sha256"));
+    // Pushed with the harness's own credentials, which is what `--push` leaves to git.
+    let to = inst.base_url.replacen("://", &format!("://{}:{}@", inst.user, inst.token), 1);
+    git(&source, &["push", "-q", &format!("{to}/{slug}.git"), "HEAD"]);
+    assert!(wait_for_branch(inst, &slug, "trunk"), "the pushed branch never appeared");
+    assert_eq!(branch_head(inst, &slug, "trunk"), git(&source, &["rev-parse", "HEAD"]).trim());
+
+    let other = inst.unique_repo_name("rc-sha256-no");
+    let argv = [
+        "repo",
+        "create",
+        &other,
+        "--private",
+        "--source",
+        &dir,
+        "--push",
+        "--object-format",
+        "sha1",
+        "-r",
+        "other",
+    ];
+    inst.fjo(argv).assert_code(2, "a push into the other object format");
+    assert!(!exists(inst, &format!("{}/{other}", inst.user)), "the refused create made {other}");
+
+    let _ = inst.api("DELETE", &format!("repos/{slug}"), None);
 }
 
 /// Stargazers and subscribers, seeded by a *second* account so neither list is trivially the
@@ -1526,8 +1871,7 @@ fn wait_for_branch(inst: &Instance, slug: &str, branch: &str) -> bool {
 ///
 /// Two things here are structurally beyond a mock. The clone is done **by Forgejo**, so the source
 /// address has to make sense inside the container: [`Instance::internal_url`] rather than
-/// `base_url`, which is the published port on the host and gives a 422 with `Clone: exit status
-/// 128`. And "the migration worked" is a claim about content, not about a 201 — a migration that
+/// `base_url`. And "the migration worked" is a claim about content, not about a 201 — a migration that
 /// produced an empty repository at the right name would satisfy any assertion made on the reply.
 /// So the source is a repository with a real commit, and the mirror is checked to be on exactly
 /// that commit.
@@ -1539,7 +1883,7 @@ fn migrating_produces_a_mirror_that_syncs_and_can_be_converted_into_an_ordinary_
     cover!(raw: ["repoMigrate", "repoMirrorSync", "repoConvert"]);
 
     // Forgejo does the cloning, so this is the address *it* can reach, not the one this process
-    // uses. With `base_url` the migration is a 422 naming a git exit status 128.
+    // uses.
     let clone_addr = format!("{}/{}.git", inst.internal_url(), source.slug());
     let name = inst.unique_repo_name("rc-mirror");
     let slug = format!("{}/{name}", inst.user);
@@ -1712,6 +2056,206 @@ fn flags_on(inst: &Instance, repo: &TestRepo<'_>) -> BTreeSet<String> {
         .as_array()
         .map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_owned)).collect())
         .unwrap_or_default()
+}
+
+/// `fjo repo migrate` from another Forgejo, with its issues and labels, the source token piped in
+/// through `--auth-token-file -`.
+///
+/// The `forgejo` service reads the source through its API, so the address is the repository's web
+/// address on the address the *server* can reach ([`Instance::internal_url`]), without `.git`:
+/// `http://localhost:PORT/owner/name`.
+#[test]
+fn migrating_from_forgejo_copies_issues_and_labels() {
+    let inst = instance_or_skip!();
+    let source = TestRepo::create_initialized(inst, "rc-migsrc");
+    source.api("PATCH", "", Some(r#"{"private":false}"#));
+    cover!(porcelain: ["repo migrate"], hits: ["repoMigrate"]);
+
+    let (code, body) =
+        source.api("POST", "labels", Some(r#"{"name":"carried-label","color":"ff0000"}"#));
+    assert!((200..300).contains(&code), "could not seed a label: {code} {body}");
+    let (code, body) = source.api("POST", "issues", Some(r#"{"title":"carried over issue"}"#));
+    assert!((200..300).contains(&code), "could not seed an issue: {code} {body}");
+
+    let name = inst.unique_repo_name("rc-migdst");
+    let dest = format!("{}/{name}", inst.user);
+    let url = format!("{}/{}", inst.internal_url(), source.slug());
+    let run = inst.fjo_stdin(
+        [
+            "repo",
+            "migrate",
+            &url,
+            &dest,
+            "--service",
+            "forgejo",
+            "--issues",
+            "--labels",
+            "--private",
+            "--auth-token-file",
+            "-",
+        ],
+        &format!("{}\n", inst.token),
+    );
+    run.assert_ok("fjo repo migrate --service forgejo");
+
+    let (code, issues) = inst.api("GET", &format!("repos/{dest}/issues?state=all"), None);
+    assert_eq!(code, 200, "{issues}");
+    assert!(issues.contains("carried over issue"), "the issue did not come along: {issues}");
+    let (code, labels) = inst.api("GET", &format!("repos/{dest}/labels"), None);
+    assert_eq!(code, 200, "{labels}");
+    assert!(labels.contains("carried-label"), "the label did not come along: {labels}");
+    assert_eq!(repo_json(inst, &dest)["private"], serde_json::json!(true));
+
+    let _ = inst.api("DELETE", &format!("repos/{dest}"), None);
+}
+
+/// What Forgejo switches off in the new repository, as `repo migrate` says: from a forge, asking
+/// for the wiki or the releases sets both. A plain git source keeps both, whatever is asked for.
+#[test]
+fn migrating_the_wiki_or_the_releases_switches_the_other_off() {
+    let inst = instance_or_skip!();
+    let source = TestRepo::create_initialized(inst, "rc-migunits");
+    source.api("PATCH", "", Some(r#"{"private":false}"#));
+    cover!(porcelain: ["repo migrate"], hits: ["repoMigrate"]);
+
+    let url = format!("{}/{}", inst.internal_url(), source.slug());
+    for (service, flag, off) in [
+        ("forgejo", Some("--wiki"), Some("releases")),
+        ("forgejo", Some("--releases"), Some("wiki")),
+        ("forgejo", None, None),
+        ("git", Some("--wiki"), None),
+    ] {
+        let dest = format!("{}/{}", inst.user, inst.unique_repo_name("rc-migunit"));
+        let mut argv = vec!["repo", "migrate", &url, &dest, "--private", "--service", service];
+        argv.extend(flag);
+        let run = inst.fjo(&argv);
+        run.assert_ok(&format!("{argv:?}"));
+        let made = repo_json(inst, &dest);
+        for unit in ["releases", "wiki"] {
+            let on = off != Some(unit);
+            assert_eq!(made[format!("has_{unit}")], serde_json::json!(on), "{argv:?}: {unit}");
+        }
+        match off {
+            Some(unit) => run.assert_says(&format!("fjo repo edit {dest}")).assert_says(unit),
+            None => {
+                assert!(!run.stderr.contains("repo edit"), "{argv:?}: {}", run.stderr);
+                &run
+            }
+        };
+        let _ = inst.api("DELETE", &format!("repos/{dest}"), None);
+    }
+}
+
+/// A failed import leaves the new repository there: Forgejo's handler means to delete it, and has
+/// lost it by then. `repo migrate` says so, with the command that deletes it while it holds
+/// nothing, and the import then goes through. Of one that did, the next refusal says only that it
+/// is there.
+#[test]
+fn a_failed_import_leaves_a_repository_that_is_named_and_can_be_deleted() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["repo migrate", "repo delete"], hits: ["repoMigrate", "repoDelete"]);
+    let source = TestRepo::create_initialized(inst, "rc-migfail");
+    let name = inst.unique_repo_name("rc-migleft");
+    let dest = format!("{}/{name}", inst.user);
+    // Private, so an import without credentials cannot clone it.
+    let url = format!("{}/{}.git", inst.internal_url(), source.slug());
+    let import = ["repo", "migrate", &url, &name, "--private"];
+    // The name was a repository's once, which Forgejo still answers it with.
+    for (method, path, body) in [
+        ("POST", "user/repos".to_owned(), format!(r#"{{"name":"{name}"}}"#)),
+        ("PATCH", format!("repos/{dest}"), format!(r#"{{"name":"{name}-was"}}"#)),
+    ] {
+        let (code, said) = inst.api(method, &path, Some(&body));
+        assert!((200..300).contains(&code), "{method} {path}: {code} {said}");
+    }
+    let run = inst.fjo(import);
+    assert!(!run.ok(), "an import of a private repository succeeded:\n{}", run.stdout);
+    let said = run.stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(said.contains(&format!("fjo repo delete {dest}")), "{said}");
+    assert!(said.contains("still running"), "{said}");
+    assert!(said.contains("reachable from the server"), "{said}");
+    assert!(exists(inst, &dest), "Forgejo deletes it itself now: `migrate::explain` can go");
+
+    // Importing again is a conflict, which says the same.
+    source.api("PATCH", "", Some(r#"{"private":false}"#));
+    let run = inst.fjo(import);
+    assert!(!run.ok(), "{}", run.stdout);
+    let said = run.stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(said.contains(&format!("fjo repo delete {dest}")), "{said}");
+    assert!(!said.contains("reachable from the server"), "{said}");
+
+    // An issue in it is worth keeping, commits or none.
+    let (code, said) = inst.api("POST", &format!("repos/{dest}/issues"), Some(r#"{"title":"t"}"#));
+    assert_eq!(code, 201, "{said}");
+    let run = inst.fjo(import);
+    assert!(!run.ok(), "{}", run.stdout);
+    let said = run.stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(said.contains("without commits") && !said.contains("repo delete"), "{said}");
+
+    inst.fjo(["repo", "delete", &dest, "--yes"]).assert_ok("fjo repo delete of what was left");
+    let _ = inst.api("DELETE", &format!("repos/{dest}-was"), None);
+    inst.fjo(import).assert_ok("the import, once what was left is deleted");
+
+    // A finished import from the same address is not one to delete.
+    for argv in [&import[..], &["repo", "create", &name, "--mirror-from", &url, "--private"]] {
+        let run = inst.fjo(argv);
+        assert!(!run.ok(), "{}", run.stdout);
+        let said = run.stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(said.contains(&format!("fjo repo view {dest}")), "{said}");
+        assert!(!said.contains("repo delete"), "{said}");
+    }
+    let _ = inst.api("DELETE", &format!("repos/{dest}"), None);
+}
+
+/// `--mirror --mirror-interval` produces a pull mirror on the source's commit, with the interval
+/// as Forgejo stores it.
+#[test]
+fn migrating_as_a_mirror_records_the_interval() {
+    let inst = instance_or_skip!();
+    let source = TestRepo::create_initialized(inst, "rc-migmir");
+    source.api("PATCH", "", Some(r#"{"private":false}"#));
+    cover!(porcelain: ["repo migrate"], hits: ["repoMigrate"]);
+
+    let name = inst.unique_repo_name("rc-migmird");
+    let dest = format!("{}/{name}", inst.user);
+    let url = format!("{}/{}.git", inst.internal_url(), source.slug());
+    inst.fjo(["repo", "migrate", &url, &dest, "--mirror", "--mirror-interval", "10m", "--public"])
+        .assert_ok("fjo repo migrate --mirror");
+
+    let made = repo_json(inst, &dest);
+    assert_eq!(made["mirror"], serde_json::json!(true), "{made}");
+    assert_eq!(made["mirror_interval"], serde_json::json!("10m0s"), "{made}");
+    assert_eq!(made["private"], serde_json::json!(false), "{made}");
+    assert_eq!(
+        branch_head(inst, &dest, "main"),
+        branch_head(inst, &source.slug(), "main"),
+        "the mirror is not on its source's commit"
+    );
+
+    let _ = inst.api("DELETE", &format!("repos/{dest}"), None);
+}
+
+/// A mirror cannot carry issues; that is refused before anything is created.
+#[test]
+fn a_mirror_with_issues_is_refused_locally() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["repo migrate"]);
+    let name = inst.unique_repo_name("rc-migref");
+    let dest = format!("{}/{name}", inst.user);
+    let run = inst.fjo([
+        "repo",
+        "migrate",
+        "https://example.com/a/b.git",
+        &dest,
+        "--mirror",
+        "--issues",
+        "--service",
+        "github",
+        "--private",
+    ]);
+    run.assert_code(2, "a mirror with issues");
+    assert!(run.stderr.contains("a mirror copies git data only"), "{}", run.stderr);
+    assert!(!exists(inst, &dest), "a refused import created {dest}");
 }
 
 // ---------------------------------------------------------------- repository Actions

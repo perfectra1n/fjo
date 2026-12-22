@@ -44,10 +44,10 @@ Options:
           Add a README, so the repository is not empty
 
       --gitignore <NAME>
-          Gitignore template(s) to seed, comma-separated (`fjo raw misc list-gitignores-templates`)
+          Gitignore template(s) to seed, comma-separated (`fjo repo gitignore list`)
 
       --license <NAME>
-          Licence template to seed (`fjo raw misc list-license-templates`)
+          Licence template to seed (`fjo repo license list`)
 
       --from-template <OWNER/NAME>
           Create from a template repository. Spelled `--from-template` because `--template` is the
@@ -58,7 +58,7 @@ Options:
           convert an existing repository into a pull mirror
 
       --object-format <FORMAT>
-          Git object format. Forgejo-only, and permanent
+          Git object format, `sha1` unless --source has the other. Forgejo-only, and permanent
           
           [possible values: sha1, sha256]
 
@@ -69,6 +69,29 @@ Options:
 
       --default-branch <BRANCH>
           Name of the initial branch
+
+      --label-set <NAME>
+          Seed the issue labels from this label set (`fjo repo label-set list`)
+
+      --team <TEAM>
+          Give this team of the owning organization access (the owner must be an organization)
+
+      --as-template
+          Make the new repository a template. Spelled `--as-template` because `--template` is the
+          global Go-template flag
+
+      --copy <ITEM>
+          Also copy this from the template (content, labels and topics are copied by default);
+          repeatable
+          
+          [possible values: content, labels, topics, git-hooks, avatar, webhooks,
+          protected-branches]
+
+      --no-copy <ITEM>
+          Do not copy this from the template; repeatable
+          
+          [possible values: content, labels, topics, git-hooks, avatar, webhooks,
+          protected-branches]
 
   -h, --help
           Print help (see a summary with '-h')

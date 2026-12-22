@@ -55,6 +55,7 @@ impl Error {
         let batch = ctx.batch.or_else(|| self.ctx.batch.take());
         let unsent = ctx.unsent || self.ctx.unsent;
         let logging_in = ctx.logging_in || self.ctx.logging_in;
+        let retry_after = ctx.retry_after.or(self.ctx.retry_after);
         self.ctx = Box::new(RequestCtx {
             hint,
             instance,
@@ -62,6 +63,7 @@ impl Error {
             batch,
             unsent,
             logging_in,
+            retry_after,
             ..ctx
         });
         self
@@ -101,6 +103,7 @@ impl Error {
                 ErrorKind::Connect { .. }
                 | ErrorKind::Timeout { .. }
                 | ErrorKind::SignatureClock { .. }
+                | ErrorKind::BodyCut { .. }
                 | ErrorKind::Decode { .. } => true,
                 ErrorKind::ServerError { status, .. }
                 | ErrorKind::UnexpectedStatus { status, .. }
@@ -194,6 +197,15 @@ impl Error {
         matches!(self.not_found(), Some(NotFound::Object | NotFound::Unprobed))
     }
 
+    /// How long the server asked to wait before it is asked again: the `Retry-After` of a 429 or
+    /// a 503, for a loop that asks later rather than retrying at once.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match *self.kind {
+            ErrorKind::RateLimited { retry_after: Some(after), .. } => Some(after),
+            _ => self.ctx.retry_after,
+        }
+    }
+
     pub fn kind(&self) -> &ErrorKind {
         &self.kind
     }
@@ -238,6 +250,7 @@ impl std::error::Error for Error {
             | Tls { .. }
             | TlsElsewhere { .. }
             | Timeout { .. }
+            | BodyCut { .. }
             | Proxy { .. }
             | NoHostConfigured
             | UnknownHost { .. }
@@ -289,6 +302,7 @@ impl std::error::Error for Error {
             | CiFailed { .. }
             | CiPending { .. }
             | CiNoRuns { .. }
+            | StillPending { .. }
             | PaginationDidNotTerminate { .. }
             | RateLimited { .. }
             | Forbidden { .. }
@@ -326,6 +340,60 @@ pub enum NotFound {
     Route,
 }
 
+/// What a set of status checks was asked about, as the user would type it back.
+///
+/// [`ErrorKind::ChecksPending`] and [`ErrorKind::ChecksFailed`] carry one, so their headline names
+/// the right thing and their advice re-runs the command that found them: `fjo pr checks 42` for a
+/// pull request, `fjo commit status main` for a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckSubject {
+    /// `fjo pr checks <index>`.
+    PullRequest {
+        /// The pull request index as the user typed it, without the `#`.
+        index: String,
+    },
+    /// `fjo commit status <rev>`.
+    Commit {
+        /// The revision as the user typed it, or the full SHA when they typed none.
+        rev: String,
+        /// The commit the revision resolved to: what `fjo ci` is pointed at, because for
+        /// `fjo ci` a branch name means that branch's open pull request.
+        sha: crate::types::CommitSha,
+    },
+}
+
+impl CheckSubject {
+    /// What to put after `fjo ci logs` or `fjo ci watch` so it looks at the same commit's runs:
+    /// the pull request's index, or the commit's full id. Not a short one: an id with no letter
+    /// reads as a pull request number, and a short id may match a second commit by the time the
+    /// hint is pasted.
+    pub fn ci_target(&self) -> &str {
+        match self {
+            Self::PullRequest { index } => index,
+            Self::Commit { sha, .. } => sha.as_str(),
+        }
+    }
+
+    /// The subject in prose: `pull request 42`, `commit main`.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::PullRequest { index } => format!("pull request {index}"),
+            Self::Commit { rev, .. } => format!("commit {}", render::prose_name(rev)),
+        }
+    }
+
+    /// The command that shows these checks again, after `fjo` and before the `--host`/`-R` that
+    /// [`command_with`](crate::error::render::command_with) adds: its words and its operand. The
+    /// operand is quoted there, where a shell would split or expand it: a ref name may hold
+    /// `$`, `(` or `;`.
+    pub fn recheck(&self) -> (&'static str, &str) {
+        match self {
+            Self::PullRequest { index } => ("pr checks", index),
+            Self::Commit { rev, .. } => ("commit status", rev),
+        }
+    }
+}
+
 /// When a [`ErrorKind::TargetsFailed`] failed: before anything was changed, or after.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetsPhase {
@@ -354,6 +422,9 @@ pub struct StepFailure {
     pub hint: Option<String>,
     /// What to do about it, from [`StepFailure::with_remedy`].
     pub remedy: render::Remedy,
+    /// The commands that do the rest of a target that was partly done, in order: what is run
+    /// instead of the command on that target again.
+    pub finish: Vec<render::Carried>,
     /// Where the step may have been done all the same, that and how to find out
     /// ([`render::arrival`]).
     pub arrival: Option<String>,
@@ -375,6 +446,7 @@ impl StepFailure {
             status: err.ctx.status,
             hint: err.ctx.hint.clone(),
             remedy: render::Remedy::default(),
+            finish: Vec::new(),
             arrival: render::arrival(err, None),
             exit: err.exit_code(),
         }
@@ -402,7 +474,12 @@ impl From<&Error> for StepFailure {
             }
             _ => None,
         };
-        Self::new(detail.map_or_else(|| err.to_string(), |d| format!("{err}: {d}")), err)
+        let finish = match err.kind() {
+            ErrorKind::PartlyDone { retry, .. } => retry.clone(),
+            _ => Vec::new(),
+        };
+        let why = Self::new(detail.map_or_else(|| err.to_string(), |d| format!("{err}: {d}")), err);
+        Self { finish, ..why }
     }
 }
 
@@ -416,6 +493,7 @@ impl From<&str> for StepFailure {
             status: None,
             hint: None,
             remedy: render::Remedy::default(),
+            finish: Vec::new(),
             arrival: None,
             exit: 1,
         }
@@ -457,6 +535,9 @@ pub struct RequestCtx {
     pub unsent: bool,
     /// Whether the command was `auth login`, from [`Error::while_logging_in`].
     pub logging_in: bool,
+    /// How long the server asked to be left alone (`Retry-After`), on any status. Read by
+    /// [`Error::retry_after`].
+    pub retry_after: Option<Duration>,
     /// Which root the request was sent under: what decides whether a remedy can name a
     /// `fjo api` command for it.
     pub route: Route,
@@ -945,6 +1026,7 @@ pub enum Resource {
     Runner,
     Secret,
     Tag,
+    TagProtection,
     Team,
     /// An access token.
     Token,
@@ -990,6 +1072,7 @@ impl Resource {
             Self::Runner => "runner",
             Self::Secret => "secret",
             Self::Tag => "tag",
+            Self::TagProtection => "tag protection rule",
             Self::Team => "team",
             Self::Token => "token",
             Self::Topic => "topic",
@@ -1061,6 +1144,13 @@ pub enum ErrorKind {
         /// The limit was the user's `http_timeout`, which is then `after`: nothing had moved for
         /// that long.
         stalled: bool,
+    },
+    /// The connection was lost while the body of an answer was arriving. The server had carried
+    /// the request out by then; what is missing is the rest of what it said.
+    BodyCut {
+        /// `host[:port]`, as the request named it.
+        host: String,
+        cause: String,
     },
     Proxy {
         proxy: String,
@@ -1371,7 +1461,7 @@ pub enum ErrorKind {
         state: Option<String>,
         server_message: String,
     },
-    /// A pull request's status checks have not finished.
+    /// A pull request's or a commit's status checks have not finished.
     ///
     /// Deliberately not a flavour of "checks failed": nothing has failed, and the remedy is to
     /// wait rather than to fix anything. See [`ErrorKind::exit_code`] for why this is the one
@@ -1380,12 +1470,12 @@ pub enum ErrorKind {
         /// The repository the advice names, as `--host <saved name> -R owner/name`
         /// ([`command`](crate::error::render::command)); `None` when it needs no `-R`.
         repo: Option<RepoRef>,
-        /// The pull request index as the user typed it, without the `#`.
-        pr: String,
+        /// What the checks were asked about.
+        subject: CheckSubject,
         /// The checks still running, when they are known. Names only.
         pending: Vec<String>,
     },
-    /// A pull request's status checks finished, and at least one of them failed.
+    /// A pull request's or a commit's status checks finished, and at least one of them failed.
     ///
     /// The counterpart to [`ErrorKind::ChecksPending`], and deliberately a separate variant from
     /// [`ErrorKind::RunFailed`]: a *status check* is not necessarily an Actions run. Anything
@@ -1401,8 +1491,8 @@ pub enum ErrorKind {
         /// The repository the advice names, as `--host <saved name> -R owner/name`
         /// ([`command`](crate::error::render::command)); `None` when it needs no `-R`.
         repo: Option<RepoRef>,
-        /// The pull request index as the user typed it, without the `#`.
-        pr: String,
+        /// What the checks were asked about.
+        subject: CheckSubject,
         /// The checks that failed. Names, and their own URLs where they published one.
         failed: Vec<FailedCheck>,
     },
@@ -1475,6 +1565,22 @@ pub enum ErrorKind {
         sha: CommitSha,
         /// The `--workflow` filter, when only its runs were waited for.
         workflow: Option<String>,
+    },
+    /// A wait gave up at its deadline before it learned what it waited for:
+    /// `fjo notification watch --timeout` before any check answered. A loop with a
+    /// verdict of its own ([`ErrorKind::ChecksPending`], [`ErrorKind::CiPending`]) keeps that.
+    ///
+    /// Exit 8, as those are: see [`ErrorKind::exit_code`].
+    StillPending {
+        /// What is pending, as a sentence's subject: `the first check`.
+        what: String,
+        /// How long the command waited before giving up.
+        waited: Duration,
+        /// Why the last look at it failed, in one line, when that is why nothing was learned.
+        failed: Option<String>,
+        /// The command that resumes the wait. The rendering adds `--host` for the instance the
+        /// command ran against when it names none.
+        resume: render::Command,
     },
     /// Pagination hit its own ceiling: every page came back full and the instance never once
     /// said the collection had ended.
@@ -1704,6 +1810,8 @@ impl ErrorKind {
     /// `fjo pr checks` reads `fjo ci` the same way: 1 means look at a log, 8 means wait.
     /// [`ErrorKind::CiNoRuns`] is 8 too: there is no result yet, and the one cause that is no
     /// misconfiguration, a push Forgejo has not processed, is cured by waiting.
+    /// [`ErrorKind::StillPending`] is 8 for the same reason: a wait reached its deadline with
+    /// nothing failed, and the remedy is to wait longer.
     pub fn exit_code(&self) -> i32 {
         use ErrorKind::*;
         match self {
@@ -1740,6 +1848,7 @@ impl ErrorKind {
             | Tls { .. }
             | TlsElsewhere { .. }
             | Timeout { .. }
+            | BodyCut { .. }
             | Proxy { .. } => 6,
 
             ServerError { .. } | PaginationDidNotTerminate { .. } => 7,
@@ -1755,7 +1864,11 @@ impl ErrorKind {
                 FetchFailure::Other => 1,
             },
 
-            RateLimited { .. } | ChecksPending { .. } | CiPending { .. } | CiNoRuns { .. } => 8,
+            RateLimited { .. }
+            | ChecksPending { .. }
+            | CiPending { .. }
+            | CiNoRuns { .. }
+            | StillPending { .. } => 8,
 
             Cancelled { .. } => 130,
 
@@ -1930,6 +2043,7 @@ impl ErrorKind {
             | Tls { .. }
             | TlsElsewhere { .. }
             | Timeout { .. }
+            | BodyCut { .. }
             | Proxy { .. }
             | TlsVerificationDisabled { .. }
             // A setting of the instance's that cannot be used fails every request to it.
@@ -1966,6 +2080,7 @@ impl ErrorKind {
             | CiFailed { .. }
             | CiPending { .. }
             | CiNoRuns { .. }
+            | StillPending { .. }
             | NotAGitRepo
             | RepoNotResolved { .. }
             | AmbiguousRemote { .. }
@@ -1992,7 +2107,12 @@ impl ErrorKind {
         use ErrorKind::*;
         matches!(
             self,
-            Dns { .. } | Connect { .. } | Timeout { .. } | RateLimited { .. } | ServerError { .. }
+            Dns { .. }
+                | Connect { .. }
+                | Timeout { .. }
+                | BodyCut { .. }
+                | RateLimited { .. }
+                | ServerError { .. }
         )
     }
 }
@@ -2044,6 +2164,9 @@ mod tests {
         };
         assert!(by(lost(), "POST").may_have_arrived());
         assert!(by(status(502), "PATCH").may_have_arrived());
+        let cut = || Error::new(ErrorKind::BodyCut { host: host(), cause: String::new() });
+        assert!(by(cut(), "POST").may_have_arrived());
+        assert!(cut().kind().is_transient());
         assert!(!by(lost(), "GET").may_have_arrived());
         assert!(!by(lost().unsent(), "POST").may_have_arrived());
         assert!(!by(Error::new(ErrorKind::Dns { host: host() }), "POST").may_have_arrived());
@@ -2153,6 +2276,22 @@ mod tests {
         assert_eq!(e.with_hint("time tracking may be off.").exit_code(), 5);
     }
 
+    /// Bug this prevents: the advice for a pending check on branch `fix$(touch x)` printing
+    /// `fjo commit status fix$(touch x)`, which runs the substitution when pasted.
+    #[test]
+    fn a_recheck_quotes_the_revision() {
+        let sha: crate::types::CommitSha =
+            "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a full id");
+        let subject = CheckSubject::Commit { rev: "fix$(touch x)".into(), sha: sha.clone() };
+        let (words, rev) = subject.recheck();
+        let cmd = crate::error::render::command_with(words, &[rev], None, None);
+        assert_eq!(cmd.to_string(), "fjo commit status 'fix$(touch x)'");
+        let plain = CheckSubject::Commit { rev: "main".into(), sha };
+        let (words, rev) = plain.recheck();
+        let cmd = crate::error::render::command_with(words, &[rev], None, None);
+        assert_eq!(cmd.to_string(), "fjo commit status main");
+    }
+
     /// Bug this prevents: an internal failure (a client that would not build, a config that
     /// would not serialise) exiting 2, which tells a script to fix an invocation that was fine.
     #[test]
@@ -2192,7 +2331,11 @@ mod tests {
     /// both mean "wait, then try again".
     #[test]
     fn pending_checks_exit_8_like_gh() {
-        let pending = ErrorKind::ChecksPending { repo: None, pr: "42".into(), pending: vec![] };
+        let pending = ErrorKind::ChecksPending {
+            repo: None,
+            subject: CheckSubject::PullRequest { index: "42".into() },
+            pending: vec![],
+        };
         assert_eq!(pending.exit_code(), 8);
         assert_eq!(ErrorKind::RateLimited { host: "h".into(), retry_after: None }.exit_code(), 8);
     }
@@ -2235,7 +2378,7 @@ mod tests {
         };
         let checks = ErrorKind::ChecksFailed {
             repo: Some(RepoSlug::new("perf3ct", "fjo").into()),
-            pr: "4212".into(),
+            subject: CheckSubject::PullRequest { index: "4212".into() },
             failed: vec![FailedCheck::new("build", None)],
         };
         assert_eq!(agit.exit_code(), 1, "a server refusal is not a bad command line");
@@ -2244,7 +2387,12 @@ mod tests {
         assert_ne!(agit.exit_code(), ErrorKind::Usage(String::new()).exit_code());
         assert_ne!(
             checks.exit_code(),
-            ErrorKind::ChecksPending { repo: None, pr: "4212".into(), pending: vec![] }.exit_code(),
+            ErrorKind::ChecksPending {
+                repo: None,
+                subject: CheckSubject::PullRequest { index: "4212".into() },
+                pending: vec![]
+            }
+            .exit_code(),
             "failed and pending must not be the same code: one waits, the other does not"
         );
         assert!(!agit.is_transient() && !checks.is_transient());
@@ -2468,8 +2616,12 @@ mod tests {
     #[test]
     fn the_new_variants_are_not_transient() {
         assert!(
-            !ErrorKind::ChecksPending { repo: None, pr: "1".into(), pending: vec![] }
-                .is_transient()
+            !ErrorKind::ChecksPending {
+                repo: None,
+                subject: CheckSubject::PullRequest { index: "1".into() },
+                pending: vec![]
+            }
+            .is_transient()
         );
         assert!(
             !ErrorKind::StateConflict {

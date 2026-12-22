@@ -2,16 +2,16 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Delete one asset from a release
+Delete assets from a release
 
-Usage: fjo release delete-asset [OPTIONS] <TAG> <NAME>
+Usage: fjo release delete-asset [OPTIONS] <TAG> <NAME>...
 
 Arguments:
   <TAG>
           Tag name, e.g. v1.0.0
 
-  <NAME>
-          The asset's name, as `fjo release view` prints it
+  <NAME>...
+          The assets to delete, by name. All are checked before any is deleted
 
 Options:
       --yes

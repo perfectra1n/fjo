@@ -25,7 +25,7 @@ const PLANTED_TOKEN: &str = "f1cc0nly-planted-token-9d2b7a4e";
 /// `FJO_CREDENTIAL_STORE=file` is not laziness: without it these tests would probe the developer's
 /// login keyring, which is both slow and rude.
 fn cmd(dir: &Path) -> Command {
-    let mut c = Command::cargo_bin("fjo").expect("the fjo binary is built for its own tests");
+    let mut c = Command::from_std(fjo_testenv::command(env!("CARGO_BIN_EXE_fjo")));
     // Never the checkout the tests are run from: a command could act on it and its remotes.
     c.current_dir(dir);
     c.env("FJO_CONFIG_DIR", dir)
@@ -709,7 +709,7 @@ fn setup_git(dir: &Path, extra: &[&str]) -> Command {
 
 /// Real git, on that same configuration: whether it succeeded, and the lines it printed.
 fn git_config(dir: &Path, args: &[&str]) -> (bool, Vec<String>) {
-    let out = std::process::Command::new("git")
+    let out = fjo_testenv::git()
         .arg("config")
         .args(args)
         .current_dir(dir)
@@ -768,7 +768,7 @@ fn setup_git_local_writes_the_checkouts_configuration_alone() {
         .code(2)
         .stderr(contains("--cwd"));
 
-    let init = std::process::Command::new("git")
+    let init = fjo_testenv::git()
         .args(["init", "--quiet"])
         .current_dir(work.path())
         .env_remove("GIT_DIR")

@@ -30,12 +30,14 @@ use crate::runtime::Runtime;
 Clone a repository.
 
 Accepts owner/name, a name in your account, or a URL. For forks, adds the parent
-as `upstream` and uses it as the default base for pull requests.
+as `upstream` and uses it as the default base for pull requests; --no-upstream
+leaves the parent out.
 Arguments after -- are passed to git clone.
 
   fjo repo clone forgejo/forgejo
   fjo repo clone my-thing ~/src/my-thing
-  fjo repo clone forgejo/forgejo -- --depth 1 --filter=blob:none")]
+  fjo repo clone forgejo/forgejo -- --depth 1 --filter=blob:none
+  fjo repo clone me/fork --no-upstream")]
 pub struct Args {
     /// `owner/name`, a bare name in your own account, or a URL
     #[arg(value_name = "REPOSITORY")]
@@ -48,6 +50,10 @@ pub struct Args {
     /// Name for the remote added for a fork's parent
     #[arg(long, value_name = "NAME", default_value = "upstream")]
     pub upstream_name: String,
+
+    /// Leave a fork's parent out: no remote for it, and the fork stays the base for fjo commands
+    #[arg(long, conflicts_with = "upstream_name")]
+    pub no_upstream: bool,
 
     #[command(flatten)]
     pub protocol: ProtocolArgs,
@@ -86,6 +92,14 @@ fn clone(rt: &Runtime, args: &Args, slug: &RepoSlug, repo: &Repository) -> Resul
         support::note(rt.term(), &format!("{slug} is a fork, but the API did not name its parent"));
         return Ok(());
     };
+
+    if args.no_upstream {
+        support::note(
+            rt.term(),
+            &format!("{slug} is a fork; leaving {} unconfigured", parent.full_name),
+        );
+        return Ok(());
+    }
 
     // The clone is there by now, so a step that fails says that, and how to do the rest.
     let mut done = Steps::default();
@@ -151,6 +165,41 @@ pub(super) fn can_land_in(dir: &str, instead: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--no-upstream` leaves a fork's clone as `git clone` left it; without it the parent is
+    /// added and made the base.
+    #[test]
+    fn no_upstream_adds_no_remote_for_a_fork() {
+        use crate::cmd::support::testing as t;
+        use forgejo_core::context::git::FakeGit;
+        use forgejo_core::http::transport::Canned;
+        thread_local!(static GIT: FakeGit = FakeGit::repo());
+        let fork = r#"{"name":"proj","full_name":"me/proj","clone_url":"https://forge.test/me/proj.git","fork":true,"parent":{"name":"proj","full_name":"them/proj","clone_url":"https://forge.test/them/proj.git"}}"#;
+        let clone = |argv: &[&str]| {
+            let before = GIT.with(|git| git.command_lines().len());
+            let get = Canned::json(200, fork);
+            let fake = t::on(t::transport(), "GET", "/api/v1/repos/me/proj", get);
+            let argv = [&["repo", "clone", "me/proj"], argv].concat();
+            t::run_argv(&argv, std::sync::Arc::new(fake), || GIT.with(Clone::clone)).unwrap();
+            GIT.with(|git| git.command_lines()[before..].join("\n"))
+        };
+        let left_out = clone(&["--no-upstream"]);
+        assert!(left_out.contains("clone") && !left_out.contains("remote add"), "{left_out}");
+        assert!(!left_out.contains(RESOLVED_BASE), "{left_out}");
+        let wired = clone(&[]);
+        assert!(wired.contains("remote add upstream https://forge.test/them/proj.git"), "{wired}");
+    }
+
+    #[test]
+    fn no_upstream_and_a_remote_name_contradict() {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            _args: Args,
+        }
+        let both = ["fjo", "o/r", "--no-upstream", "--upstream-name", "parent"];
+        assert!(<Harness as clap::Parser>::try_parse_from(both).is_err());
+    }
 
     /// Bug this prevents: `fjo repo clone o/r -- --depth 1` treating `--depth` as one of our own
     /// flags and failing with "unexpected argument".
