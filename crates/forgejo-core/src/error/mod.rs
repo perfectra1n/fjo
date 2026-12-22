@@ -56,6 +56,7 @@ impl Error {
         let unsent = ctx.unsent || self.ctx.unsent;
         let logging_in = ctx.logging_in || self.ctx.logging_in;
         let says_arrival = ctx.says_arrival || self.ctx.says_arrival;
+        let advises = ctx.advises || self.ctx.advises;
         let retry_after = ctx.retry_after.or(self.ctx.retry_after);
         self.ctx = Box::new(RequestCtx {
             hint,
@@ -65,6 +66,7 @@ impl Error {
             unsent,
             logging_in,
             says_arrival,
+            advises,
             retry_after,
             ..ctx
         });
@@ -139,6 +141,13 @@ impl Error {
     /// for the general advice to check.
     pub fn with_arrival(mut self, hint: impl Into<String>) -> Self {
         self.ctx.says_arrival = true;
+        self.with_hint(hint)
+    }
+
+    /// [`Error::with_hint`] for a thing that is not there where the command knows why: `hint` says
+    /// it, and stands in for the general advice to check the name against a list.
+    pub fn with_advice(mut self, hint: impl Into<String>) -> Self {
+        self.ctx.advises = true;
         self.with_hint(hint)
     }
 
@@ -567,6 +576,8 @@ pub struct RequestCtx {
     /// Whether the hint says that the write may have been carried out and how to find out, from
     /// [`Error::with_arrival`], so that it is not said again in general words.
     pub says_arrival: bool,
+    /// Whether the hint is all the advice there is to give, from [`Error::with_advice`].
+    pub advises: bool,
     /// How long the server asked to be left alone (`Retry-After`), on any status. Read by
     /// [`Error::retry_after`].
     pub retry_after: Option<Duration>,

@@ -76,13 +76,10 @@ fn clone(rt: &Runtime, args: &Args, slug: &RepoSlug, repo: &Repository) -> Resul
     // guessed: `-- --bare` and `-- --separate-git-dir` move where a clone lands, and wiring
     // remotes into the wrong directory would be worse than not wiring them at all.
     let url = args.protocol.url_of(rt, repo);
-    let spec = CloneSpec::new(&url)
-        .into_dir(args.directory.clone().unwrap_or_else(|| PathBuf::from(&repo.name)))
-        .with_extra(args.git_args.iter().cloned());
+    let into = args.directory.clone().unwrap_or_else(|| PathBuf::from(&repo.name));
     rt.learn_instance_root(repo);
-    let dir = rt.git().clone_repo(&spec)?;
+    let dir = clone_url(rt, &url, into, args.git_args.iter().cloned())?;
     let git = rt.git_in(&dir);
-    warn_unfindable(rt, &url);
 
     if !repo.fork {
         return Ok(());
@@ -131,6 +128,18 @@ fn clone(rt: &Runtime, args: &Args, slug: &RepoSlug, repo: &Repository) -> Resul
         ),
     );
     Ok(())
+}
+
+/// `git clone` of `url`, one of this instance's, into `dir`: where the clone is.
+pub(crate) fn clone_url(
+    rt: &Runtime,
+    url: &str,
+    dir: PathBuf,
+    git_args: impl IntoIterator<Item = OsString>,
+) -> Result<PathBuf> {
+    let dir = rt.git().clone_repo(&CloneSpec::new(url).into_dir(dir).with_extra(git_args))?;
+    warn_unfindable(rt, url);
+    Ok(dir)
 }
 
 fn add_upstream(rt: &Runtime, git: &dyn GitCtx, upstream: &str, url: &str) -> Result<()> {

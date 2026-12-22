@@ -947,8 +947,9 @@ fn credential_relevant(kind: &ErrorKind) -> bool {
 
 /// Whether the hint stands in for the general advice on a refusal: a file on the web root has no
 /// number to check and no list, and one asked for as nobody is not the account's to be let at.
+/// Nor does a command that knows why the thing is not there ([`Error::with_advice`]) need any.
 fn hint_is_the_advice(ctx: &RequestCtx) -> bool {
-    ctx.route == crate::error::Route::Web && ctx.hint.is_some()
+    (ctx.advises || ctx.route == crate::error::Route::Web) && ctx.hint.is_some()
 }
 
 /// The step that reads what the failed request was for: a `GET`, whatever its method was, of
@@ -4067,6 +4068,7 @@ mod tests {
             unsent: false,
             logging_in: false,
             says_arrival: false,
+            advises: false,
             retry_after: None,
             route: crate::error::Route::Api,
         }

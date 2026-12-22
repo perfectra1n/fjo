@@ -14,6 +14,7 @@ const LABEL_FILE: &str =
 const ASSET: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
 
 const REPO: &str = r#"{"id":1,"name":"r","full_name":"o/r","clone_url":"https://forge.test/o/r.git","owner":{"login":"o"}}"#;
+const WIKI_REPO: &str = r#"{"id":1,"name":"r","full_name":"o/r","has_wiki":true,"has_wiki_contents":true,"wiki_clone_url":"https://forge.test/o/r.wiki.git"}"#;
 const RELEASE: &str = r#"{"id":5,"tag_name":"v1","name":"v1","assets":[{"id":9,"name":"a.bin"}]}"#;
 const LABELS: &str =
     r#"[{"id":1,"name":"bug","color":"ff0000"},{"id":2,"name":"docs","color":"00ff00"}]"#;
@@ -252,6 +253,11 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     // ---------------------------------------------------------------------------- wiki
+    Case {
+        argv: &["wiki", "clone", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r", WIKI_REPO)],
+        git: no_checkout,
+    },
     Case { argv: &["wiki", "create", "P", "-b", "x", "-R", "o/r"], reads: &[], git: checkout },
     Case { argv: &["wiki", "delete", "P", "--yes", "-R", "o/r"], reads: &[], git: checkout },
     Case { argv: &["wiki", "edit", "P", "-b", "x", "-R", "o/r"], reads: &[], git: checkout },
