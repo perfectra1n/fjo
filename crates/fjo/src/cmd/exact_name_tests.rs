@@ -54,8 +54,25 @@ const TAKES_THE_EXACT_NAME: &[Case] = &[
     ("runner delete", &["old", "--yes"], "/api/v1/repos/o/r/actions/runners", NAMED),
     ("runner delete", &["old", "--yes", "--user"], "/api/v1/user/actions/runners", NAMED),
     ("admin runner delete", &["old", "--yes"], "/api/v1/admin/actions/runners", NAMED),
+    (
+        "branch unprotect",
+        &["old", "--yes"],
+        "/api/v1/repos/o/r/branch_protections",
+        r#"[{"rule_name":"Old"}]"#,
+    ),
+    (
+        "tag unprotect",
+        &["old", "--yes"],
+        "/api/v1/repos/o/r/tag_protections",
+        r#"[{"id":4,"name_pattern":"Old"}]"#,
+    ),
 ];
 const PR_FILES: &str = "/api/v1/repos/o/r/issues/7/assets";
+
+/// How the verb of a command starts that takes something away or changes its name, so that the same
+/// command finds something else the next time.
+const VERBS: &[&str] =
+    &["delete", "edit", "rename", "remove", "un", "logout", "reset", "clean", "cancel"];
 
 /// The others that delete, edit or rename, and what keeps each from taking a twin.
 const CANNOT_MISTAKE_A_TWIN: &[(&str, &[&str])] = &[
@@ -67,14 +84,26 @@ const CANNOT_MISTAKE_A_TWIN: &[(&str, &[&str])] = &[
             "issue delete",
             "issue depends remove",
             "issue edit",
+            "issue unlock",
+            "issue unpin",
             "milestone issue remove",
             "mirror delete",
+            "notification unpin",
+            "notification unread",
+            "pr clean",
             "pr delete",
             "pr edit",
             "pr review delete",
+            "pr review undismiss",
+            "pr unlock",
+            "pr unpin",
+            "pr unresolve",
             "project card remove",
+            "run cancel",
             "run delete",
+            "stopwatch cancel",
             "times delete",
+            "times reset",
             "user gpg-key delete",
             "user ssh-key delete",
             "webhook delete",
@@ -108,6 +137,7 @@ const CANNOT_MISTAKE_A_TWIN: &[(&str, &[&str])] = &[
             "admin user delete",
             "admin user edit",
             "admin user rename",
+            "auth logout",
             "block remove",
             "git-hook delete",
             "git-hook edit",
@@ -118,20 +148,26 @@ const CANNOT_MISTAKE_A_TWIN: &[(&str, &[&str])] = &[
             "repo delete",
             "repo edit",
             "repo rename",
+            "repo unarchive",
             "secret delete",
             "team delete",
             "team edit",
             "team member remove",
             "team repo remove",
             "topic remove",
+            "user unfollow",
+            "user unstar",
+            "user unwatch",
             "variable delete",
         ],
     ),
+    ("a setting of fjo's own", &["config unset"]),
     (
         "compared exactly by a lookup of its own, with tests of its own",
         &[
             "alias delete",
             "package delete",
+            "package unlink",
             "project column delete",
             "project column edit",
             "release delete",
@@ -178,7 +214,7 @@ fn every_command_that_deletes_or_renames_says_what_it_takes() {
         .into_iter()
         .filter(|leaf| {
             let verb = leaf.rsplit(' ').next().unwrap_or_default();
-            ["delete", "edit", "rename", "remove"].iter().any(|v| verb.starts_with(v))
+            VERBS.iter().any(|v| verb.starts_with(v))
         })
         .collect();
     let unsettled: Vec<&String> = leaves.iter().filter(|leaf| settled(leaf) != 1).collect();

@@ -825,7 +825,7 @@ fn a_rule_the_server_does_not_apply_is_partly_done() {
 }
 
 /// Bug this prevents: a second rule `main` beside `Main`, which Forgejo applies to `main` already,
-/// and `unprotect main` finding none.
+/// and `protection view main` finding none. `unprotect` alone takes the exact name.
 #[test]
 fn a_plain_rule_is_found_whatever_its_case() {
     let upper = MAIN_RULE.replace(r#""main""#, r#""Main""#);
@@ -847,7 +847,7 @@ fn a_plain_rule_is_found_whatever_its_case() {
         &["branch", "protect", "main", "--required-approvals", "2"][..],
         &["branch", "protect", "--pattern", "MAIN", "--required-approvals", "2"],
         &["branch", "protection", "view", "main"],
-        &["branch", "unprotect", "main", "--yes"],
+        &["branch", "unprotect", "Main", "--yes"],
     ] {
         let (result, _) = t::run_captured(argv, fake.clone(), t::checkout);
         result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));

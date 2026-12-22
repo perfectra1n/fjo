@@ -792,7 +792,7 @@ pub async fn unprotect(
     let all = rules(&api, &slug).await?;
     let plan = Plan::resolve(
         &a.rules,
-        async |typed: &String| match protection::require(
+        async |typed: &String| match protection::require_exact(
             &all,
             RuleLookup::LiteralBranch(typed),
             &slug,
