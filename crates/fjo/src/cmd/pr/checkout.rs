@@ -20,7 +20,9 @@ use std::path::Path;
 
 use clap::Args as ClapArgs;
 use forgejo_core::Result;
-use forgejo_core::context::git::{BranchName, Checkout, FetchSpec, GitCtx, Refspec, Rev};
+use forgejo_core::context::git::{
+    BranchName, Checkout, FetchSpec, GitCtx, LocalBranch, Refspec, Rev,
+};
 use forgejo_core::error::render::Command;
 use forgejo_core::types::RepoSlug;
 use forgejo_model::PullRequest;
@@ -514,8 +516,9 @@ fn local_branch(
     slug: &RepoSlug,
     pr: &PullRequest,
 ) -> Result<BranchName> {
+    let others = git.local_branches()?;
     if let Some(name) = &args.branch {
-        return BranchName::new(name);
+        return with_room(BranchName::new(name)?, &others);
     }
     let own = match pr.head.as_ref() {
         Some(head)
@@ -530,24 +533,36 @@ fn local_branch(
         _ => None,
     };
     let numbered = BranchName::new(format!("pr/{}", pr.number))?;
-    Ok(match own {
-        Some(own) if !own.as_str().contains('/') || is_free(git, &own, &numbered)? => own,
-        _ => numbered,
-    })
+    // One that is checked out as `numbered` already goes on there.
+    let taken = others.iter().any(|other| other.name == numbered.as_str());
+    match own {
+        Some(own)
+            if in_the_way_of(own.as_str(), &others).is_none()
+                && !(taken && own.as_str().contains('/')) =>
+        {
+            Ok(own)
+        }
+        _ => with_room(numbered, &others),
+    }
 }
 
-/// Whether the pull request can be checked out as `own`, a name with a slash in it.
-///
-/// git keeps branches as files, so there is no `fix/a` beside a branch `fix`, or beside a
-/// `fix/a/b`. And a pull request that is checked out as `numbered` already goes on there.
-fn is_free(git: &dyn GitCtx, own: &BranchName, numbered: &BranchName) -> Result<bool> {
+/// `name`, unless git can have no such branch, which it says in terms of its lock files.
+fn with_room(name: BranchName, others: &[LocalBranch]) -> Result<BranchName> {
+    match in_the_way_of(name.as_str(), others) {
+        None => Ok(name),
+        Some(other) => Err(usage(format!(
+            "git can have no branch {name} beside the branch {other}; name another with -b"
+        ))),
+    }
+}
+
+/// The branch beside which there can be none called `name`: git keeps them as files, so there is no
+/// `fix/a` beside a branch `fix`, or beside a `fix/a/b`.
+fn in_the_way_of<'a>(name: &str, others: &'a [LocalBranch]) -> Option<&'a str> {
     let under =
         |name: &str, dir: &str| name.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'));
-    let own = own.as_str();
-    Ok(git.local_branches()?.iter().all(|other| {
-        let other = other.name.as_str();
-        other != numbered.as_str() && !under(own, other) && !under(other, own)
-    }))
+    let mut others = others.iter().map(|other| other.name.as_str());
+    others.find(|other| under(name, other) || under(other, name))
 }
 
 #[cfg(test)]
@@ -627,6 +642,26 @@ mod tests {
             let own = local_branch(&with(there), &args(&["fjo"]), &base(), &p).unwrap();
             assert_eq!(own.as_str(), name, "beside {there}");
         }
+    }
+
+    /// Bug this prevents: `cannot lock ref 'refs/heads/pr/42'` where a branch `pr` is in the way,
+    /// without a word of `-b`.
+    #[test]
+    fn a_name_git_has_no_room_for_is_refused_with_the_flag_for_another() {
+        let git = FakeGit::repo().with_local_branch("pr", "1", None);
+        let fork = pr("main", Some("alice/proj"), 0);
+        for (words, name) in [(&["fjo"][..], "pr/42"), (&["fjo", "-b", "pr/x"], "pr/x")] {
+            let e = local_branch(&git, &args(words), &base(), &fork).unwrap_err();
+            let why = format!("no branch {name} beside the branch pr; name another with -b");
+            assert!(e.to_string().contains(&why), "{e}");
+            assert_eq!(e.exit_code(), 2);
+        }
+        let own = local_branch(&git, &args(&["fjo", "-b", "x"]), &base(), &fork).unwrap();
+        assert_eq!(own.as_str(), "x");
+        let git = FakeGit::repo().with_local_branch("tabs/more", "1", None);
+        let here = pr("tabs", Some("them/proj"), 0);
+        let own = local_branch(&git, &args(&["fjo"]), &base(), &here).unwrap();
+        assert_eq!(own.as_str(), "pr/42");
     }
 
     /// Bug this prevents: a fork's pull request from its own `main` checked out as the local
