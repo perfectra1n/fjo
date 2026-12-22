@@ -12,8 +12,8 @@
 //! * **The URL is built from the client's web base**, not from a `html_url` we fetched. Every
 //!   target below is a documented Forgejo web route, so building them locally means `fjo browse`
 //!   makes **zero API requests** in the common case — instant, and it works while the API is
-//!   down. The one exception is a file path with no branch given and no checkout to infer one
-//!   from, which needs the repository's default branch.
+//!   down. The exceptions are what only a checkout or the server knows: the default branch, for a
+//!   file path with no branch given, and the commit a name or a short id stands for.
 //! * **A number opens `/issues/{n}`.** Forgejo redirects that to `/pulls/{n}` when the index
 //!   belongs to a pull request, so one flag-free form covers both — and it matches the fact that
 //!   issues and pull requests share one numbering sequence.
@@ -22,6 +22,7 @@ use clap::Args as ClapArgs;
 use forgejo_core::context::{RepoContext, RepoSource};
 use forgejo_core::error::Result;
 use forgejo_core::http::encode;
+use forgejo_core::types::CommitSha;
 
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, WebUrl};
 use crate::global::GlobalOpts;
@@ -123,17 +124,22 @@ async fn resolve_ref(rt: &Runtime, args: &Args, repo: &RepoContext) -> Result<Re
 /// The id of the commit `--commit` names, which is all Forgejo's commit pages take: `HEAD`, a tag
 /// or `main~2` is a revision to git and a missing page there.
 ///
-/// An id is one already, whole or short as those pages take it (4 to 64 hex digits, in lower
-/// case), and costs nothing. Anything else is looked up in the checkout when it is `repo`'s, and
-/// otherwise, or when the checkout does not know it, on the server.
+/// A whole id is one already, and costs nothing. Anything else, a short id included, may be the
+/// name of a branch or a tag (`20240115`, `feed`), and git takes it for one first, so it is looked
+/// up: in the checkout when it is `repo`'s, and otherwise on the server. What the checkout does not
+/// know is taken as typed when it can be a short id as those pages take it (4 hex digits or more,
+/// in lower case), and asked of the server when it cannot.
 async fn commit_id(rt: &Runtime, rev: &str, repo: &RepoContext) -> Result<String> {
-    if (4..=64).contains(&rev.len()) && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Ok(rev.to_ascii_lowercase());
-    }
-    if repo.source.is_checkout()
-        && let Some(id) = support::resolve::local_commit(rt.git(), rev)?
-    {
+    if let Ok(id) = rev.parse::<CommitSha>() {
         return Ok(id.into());
+    }
+    if repo.source.is_checkout() {
+        if let Some(id) = support::resolve::local_commit(rt.git(), rev)? {
+            return Ok(id.into());
+        }
+        if (4..=64).contains(&rev.len()) && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(rev.to_ascii_lowercase());
+        }
     }
     support::resolve::server_commit(&support::api(rt), &repo.slug, rev).await.map_err(|e| {
         if e.answered_not_found() {
@@ -586,11 +592,50 @@ mod output_contract {
             format!("https://forge.test/o/r/src/commit/{HERE}/a.rs#L3\n")
         );
         let calls = fake.call_count();
-        assert_eq!(run(&["browse", "-c", "ABC123", "-n"], knows_it).unwrap(), at("abc123"));
-        assert_eq!(fake.call_count(), calls, "an id needs no looking up");
+        let whole = THERE.replace('2', "A");
+        assert_eq!(
+            run(&["browse", "-c", &whole, "-n"], knows_it).unwrap(),
+            at(&whole.to_lowercase())
+        );
+        assert_eq!(fake.call_count(), calls, "a whole id needs no looking up");
         let e = run(&["browse", "-c", "v9", "-n"], does_not).expect_err("no such commit");
         assert_eq!(e.exit_code(), 5, "{e}");
         assert!(e.to_string().contains("v9"), "{e}");
+    }
+
+    /// Bug this prevents: `browse -c 20240115`, a tag, opening the page of a commit whose id
+    /// starts with those digits. git reads such a name as a branch or a tag first.
+    #[test]
+    fn a_short_id_may_be_the_name_of_a_branch_or_a_tag() {
+        use forgejo_core::context::git::{FakeGit, GitOutput};
+        const TAGGED: &str = "1111111111111111111111111111111111111111";
+        fn knows_it() -> FakeGit {
+            t::checkout().with_response(GitOutput::success().with_stdout(format!("{TAGGED}\n")))
+        }
+        fn does_not() -> FakeGit {
+            t::checkout().with_response(GitOutput::failure(128, "fatal: no such ref"))
+        }
+        let run = |argv: &[&str], fake: &Arc<FakeTransport>, git| {
+            let (result, printed) = t::run_captured(argv, Arc::clone(fake), git);
+            result.map(|()| printed)
+        };
+        let at = |id: &str| format!("https://forge.test/o/r/commit/{id}\n");
+
+        let offline = Arc::new(t::transport());
+        let here = ["browse", "-n", "-c", "20240115"];
+        assert_eq!(run(&here, &offline, knows_it).unwrap(), at(TAGGED));
+        assert_eq!(run(&here, &offline, does_not).unwrap(), at("20240115"), "not fetched, maybe");
+        assert_eq!(offline.call_count(), 0, "the checkout is enough");
+
+        let route = "/api/v1/repos/o/r/git/commits/";
+        let found = Canned::json(200, format!(r#"{{"sha":"{TAGGED}"}}"#));
+        let fake = t::on(t::transport(), "GET", &format!("{route}20240115"), found);
+        let missing = Canned::json(404, r#"{"message":"not found"}"#);
+        let fake = Arc::new(t::on(fake, "GET", &format!("{route}feed"), missing));
+        let there = |rev| ["browse", "-n", "-R", "o/r", "-c", rev];
+        assert_eq!(run(&there("20240115"), &fake, FakeGit::not_a_repo).unwrap(), at(TAGGED));
+        let e = run(&there("feed"), &fake, FakeGit::not_a_repo).expect_err("no such commit");
+        assert_eq!(e.exit_code(), 5, "{e}");
     }
 
     const WEB_RUNS: &[&[&str]] = &[

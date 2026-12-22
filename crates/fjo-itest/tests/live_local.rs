@@ -867,7 +867,7 @@ fn status_reports_what_was_assigned_and_exclusion_removes_exactly_it() {
 #[test]
 fn browse_composes_every_route_and_asks_the_server_only_when_it_must() {
     let inst = instance_or_skip!();
-    cover!(porcelain: ["browse"], hits: ["repoGet"]);
+    cover!(porcelain: ["browse"], hits: ["repoGet", "repoGetSingleCommit"]);
 
     let repo = TestRepo::create_initialized(inst, "browse");
     let outside = Scratch::new("browse");
@@ -893,7 +893,14 @@ fn browse_composes_every_route_and_asks_the_server_only_when_it_must() {
     assert_eq!(url(&["--settings"]), format!("{root}/settings"));
     assert_eq!(url(&["--actions"]), format!("{root}/actions"));
     assert_eq!(url(&["-b", "dev"]), format!("{root}/src/branch/dev"));
-    assert_eq!(url(&["-c", "0123456789abcdef"]), format!("{root}/commit/0123456789abcdef"));
+    // A name or a short id is looked up, because `feed` may be either; a whole id is not.
+    let main = format!("repos/{slug}/git/commits/main");
+    let tip = inst.fjo_in(outside.path(), ["api", main.as_str(), "--jq", ".sha"]);
+    tip.assert_ok("fjo api …/git/commits/main");
+    let tip = tip.stdout.trim().trim_matches('"').to_owned();
+    for named in ["main", &tip[..8], &tip] {
+        assert_eq!(url(&["-c", named]), format!("{root}/commit/{tip}"), "{named}");
+    }
     assert_eq!(url(&["-b", "dev", "docs/a b.md"]), format!("{root}/src/branch/dev/docs/a%20b.md"));
     assert_eq!(
         url(&["-b", "dev", "src/main.rs:120"]),
