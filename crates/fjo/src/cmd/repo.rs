@@ -58,7 +58,8 @@ pub struct Args {
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
     /// Create a new repository
-    Create(create::Args),
+    // Boxed: the largest `Args` in the tree, and every command line is one of these enums.
+    Create(Box<create::Args>),
     /// Clone a repository locally, wiring up `upstream` for a fork
     Clone(clone::Args),
     /// Fork a repository, and optionally clone it
@@ -137,7 +138,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     };
     // The checks below read only the command line, and run before the runtime exists.
     match &args.command {
-        Cmd::Create(a) => in_runtime(globals, emit, async |rt, out| create::run(rt, a, out).await),
+        Cmd::Create(a) => {
+            create::check(a)?;
+            in_runtime(globals, emit, async |rt, out| create::run(rt, a, out).await)
+        }
         Cmd::Clone(a) => in_runtime(globals, emit, async |rt, _| clone::run(rt, a).await),
         Cmd::Fork(a) => {
             in_runtime(globals, emit, async |rt, out| fork::run(rt, globals, a, out).await)

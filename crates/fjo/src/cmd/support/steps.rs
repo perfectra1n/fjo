@@ -90,19 +90,52 @@ pub struct Local<'a> {
     pub act: Box<dyn FnOnce() -> Result<()> + 'a>,
 }
 
+/// A step that failed, for a command that went on with those that do not need it.
+pub struct Undone {
+    /// `make it a template`.
+    pub doing: String,
+    pub why: Error,
+    /// The command that takes the step, and those that need it, on its own. `None` where there
+    /// is none.
+    pub by: Option<Carried>,
+}
+
 impl Steps {
     /// Take the steps of `plan` in order. The first that fails ends the command, with its own
     /// command and those of the steps after it, which need it, as one line to finish with.
     pub fn take(mut self, plan: Vec<Local<'_>>) -> Result<()> {
+        let undone = self.attempt(plan);
+        self.finish(undone.into_iter().collect())
+    }
+
+    /// [`Steps::take`] for a command with other steps besides: the first that fails ends only the
+    /// plan, and is given back for [`Steps::finish`].
+    pub fn attempt(&mut self, plan: Vec<Local<'_>>) -> Option<Undone> {
         let mut left = plan.into_iter();
         while let Some(Local { doing, done, by, act }) = left.next() {
-            if let Err(e) = act() {
+            if let Err(why) = act() {
                 let retry = std::iter::once(by).chain(left.map(|step| step.by));
-                return Err(self.failed(doing, e, [Carried::in_turn(retry)]));
+                return Some(Undone { doing, why, by: Some(Carried::in_turn(retry)) });
             }
             self.done(done);
         }
-        Ok(())
+        None
+    }
+
+    /// The command's end: what it did, unless each of `undone` was not, each with its command on
+    /// a line of its own.
+    pub fn finish(&self, undone: Vec<Undone>) -> Result<()> {
+        let retry: Vec<Carried> = undone.iter().filter_map(|u| u.by.clone()).collect();
+        let mut failed: Vec<(String, Error)> =
+            undone.into_iter().map(|u| (u.doing, u.why)).collect();
+        if failed.len() > 1 {
+            match self.several(failed, retry) {
+                Ok(report) => return Err(report),
+                // Nothing was done either: the first failure is the command's own.
+                Err(back) => return back.into_iter().next().map_or(Ok(()), |(_, e)| Err(e)),
+            }
+        }
+        failed.pop().map_or(Ok(()), |(step, e)| Err(self.failed(step, e, retry)))
     }
 }
 
@@ -122,10 +155,24 @@ pub fn delete_by_api(
     part: &str,
     item: &str,
 ) -> Option<Carried> {
+    by_api("api -X DELETE", repo, part, item)
+}
+
+/// `fjo api -X PUT` of `item`, as [`delete_by_api`].
+pub fn put_by_api(repo: &forgejo_core::types::RepoSlug, part: &str, item: &str) -> Option<Carried> {
+    by_api("api -X PUT", repo, part, item)
+}
+
+fn by_api(
+    words: &str,
+    repo: &forgejo_core::types::RepoSlug,
+    part: &str,
+    item: &str,
+) -> Option<Carried> {
     use forgejo_core::http::encode::seg;
     let (owner, name) = (seg(&repo.owner).ok()?, seg(&repo.name).ok()?);
     let path = format!("repos/{owner}/{name}/{part}/{}", seg(item).ok()?);
-    Some(super::command("api -X DELETE").operand(&path).into())
+    Some(super::command(words).operand(&path).into())
 }
 
 #[cfg(test)]
@@ -475,7 +522,8 @@ mod tests {
             ),
         ];
         let git = || {
-            testing::checkout().with_response(GitOutput::failure(128, "fatal: the disk is full"))
+            let checkout = testing::checkout().with_rev("HEAD");
+            checkout.with_response(GitOutput::failure(128, "fatal: the disk is full"))
         };
         for (argv, routes, done, step, retry) in cases {
             let mut argv = argv.to_vec();

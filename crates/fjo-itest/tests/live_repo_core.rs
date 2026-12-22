@@ -229,6 +229,11 @@ fn generating_from_a_template_copies_the_template_content_into_the_new_repositor
         "--as-template did not stick: {marked}"
     );
 
+    // A label on the template, so `--no-copy labels` has something to leave behind.
+    let (code, body) =
+        template.api("POST", "labels", Some(r#"{"name":"template-label","color":"00aa00"}"#));
+    assert!((200..300).contains(&code), "could not seed a template label: {code} {body}");
+
     let name = inst.unique_repo_name("rc-gen");
     let slug = format!("{}/{name}", inst.user);
     inst.fjo([
@@ -240,6 +245,9 @@ fn generating_from_a_template_copies_the_template_content_into_the_new_repositor
         &template.slug(),
         "--description",
         "from a template",
+        "--no-copy",
+        "labels",
+        "--as-template",
     ])
     .assert_ok("fjo repo create --from-template");
 
@@ -252,6 +260,14 @@ fn generating_from_a_template_copies_the_template_content_into_the_new_repositor
     );
     let (code, body) = inst.api("GET", &format!("repos/{slug}/contents/README.md"), None);
     assert_eq!(code, 200, "the template's README was not copied: {body}");
+    assert_eq!(
+        generated["template"],
+        serde_json::json!(true),
+        "--as-template did not mark the generated repository: {generated}"
+    );
+    let (code, labels) = inst.api("GET", &format!("repos/{slug}/labels"), None);
+    assert_eq!(code, 200, "{labels}");
+    assert_eq!(labels.trim(), "[]", "--no-copy labels still copied them: {labels}");
 
     let _ = inst.api("DELETE", &format!("repos/{slug}"), None);
 }
@@ -1212,6 +1228,105 @@ fn granting_a_team_access_to_an_organization_repository_shows_up_in_its_team_lis
         gone.stdout,
         gone.stderr
     );
+}
+
+/// `repo create ORG/NAME --team T --label-set Default`: the team is granted access, and the
+/// issue labels are seeded from the set. Forgejo seeds a label set without `auto_init`, so the
+/// repository stays empty.
+#[test]
+fn a_repository_created_for_an_org_gives_the_team_access_and_seeds_labels() {
+    let inst = instance_or_skip!();
+    let mut org = TestOrg::create(inst, "rcteamcreate");
+    cover!(porcelain: ["repo create"], hits: ["createOrgRepo", "repoAddTeam"]);
+
+    let team = "builders";
+    let (code, body) = inst.api(
+        "POST",
+        &format!("orgs/{}/teams", org.name),
+        Some(&format!(r#"{{"name":"{team}","permission":"write","units":["repo.code"]}}"#)),
+    );
+    assert!((200..300).contains(&code), "could not create a team: {code} {body}");
+
+    let name = inst.unique_repo_name("rc-orgteam");
+    let slug = format!("{}/{name}", org.name);
+    let run =
+        inst.fjo(["repo", "create", &slug, "--private", "--team", team, "--label-set", "Default"]);
+    org.owns(&name);
+    run.assert_ok("fjo repo create --team --label-set");
+
+    let (code, teams) = inst.api("GET", &format!("repos/{slug}/teams"), None);
+    assert_eq!(code, 200, "{teams}");
+    assert!(teams.contains(&format!(r#""name":"{team}""#)), "the team has no access: {teams}");
+    let (code, labels) = inst.api("GET", &format!("repos/{slug}/labels"), None);
+    assert_eq!(code, 200, "{labels}");
+    assert_ne!(labels.trim(), "[]", "--label-set Default seeded no labels");
+
+    // The owners' team has every repository of its organization already, and Forgejo answers 422
+    // when it is given one again.
+    let owned = inst.unique_repo_name("rc-orgteam-own");
+    let own = format!("{}/{owned}", org.name);
+    inst.fjo(["repo", "create", &own, "--private", "--team", "Owners"])
+        .assert_ok("fjo repo create --team Owners");
+    org.owns(&owned);
+
+    // A team the organization does not have creates nothing.
+    let other = inst.unique_repo_name("rc-orgteam-no");
+    let run = inst.fjo([
+        "repo",
+        "create",
+        &format!("{}/{other}", org.name),
+        "--private",
+        "--team",
+        "no-such-team",
+    ]);
+    assert!(!run.ok(), "an unknown team was accepted:\n{}", run.stdout);
+    assert!(!exists(inst, &format!("{}/{other}", org.name)), "an unknown team still created it");
+}
+
+/// `repo create --source DIR --push` for a checkout in the sha256 object format: the repository is
+/// made in that format, which cannot be changed later, and holds the branch that was pushed.
+#[test]
+fn a_repository_made_for_a_sha256_checkout_takes_its_history() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["repo create"], hits: ["createCurrentUserRepo"]);
+    let scratch = Scratch::new("sha256");
+    let source = scratch.path().join("src");
+    std::fs::create_dir_all(&source).expect("a directory for the checkout");
+    git(&source, &["init", "-q", "--object-format=sha256", "-b", "trunk"]);
+    std::fs::write(source.join("a.txt"), "a\n").expect("write a file");
+    git(&source, &["add", "a.txt"]);
+    git(&source, &["-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-qm", "a"]);
+
+    let name = inst.unique_repo_name("rc-sha256");
+    let slug = format!("{}/{name}", inst.user);
+    let dir = source.display().to_string();
+    let run = inst.fjo(["repo", "create", &name, "--private", "--source", &dir]);
+    run.assert_ok("fjo repo create --source");
+    assert_eq!(repo_json(inst, &slug)["object_format_name"], serde_json::json!("sha256"));
+    // Pushed with the harness's own credentials, which is what `--push` leaves to git.
+    let to = inst.base_url.replacen("://", &format!("://{}:{}@", inst.user, inst.token), 1);
+    git(&source, &["push", "-q", &format!("{to}/{slug}.git"), "HEAD"]);
+    assert!(wait_for_branch(inst, &slug, "trunk"), "the pushed branch never appeared");
+    assert_eq!(branch_head(inst, &slug, "trunk"), git(&source, &["rev-parse", "HEAD"]).trim());
+
+    let other = inst.unique_repo_name("rc-sha256-no");
+    let argv = [
+        "repo",
+        "create",
+        &other,
+        "--private",
+        "--source",
+        &dir,
+        "--push",
+        "--object-format",
+        "sha1",
+        "-r",
+        "other",
+    ];
+    inst.fjo(argv).assert_code(2, "a push into the other object format");
+    assert!(!exists(inst, &format!("{}/{other}", inst.user)), "the refused create made {other}");
+
+    let _ = inst.api("DELETE", &format!("repos/{slug}"), None);
 }
 
 /// Stargazers and subscribers, seeded by a *second* account so neither list is trivially the

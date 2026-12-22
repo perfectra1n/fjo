@@ -968,6 +968,21 @@ mod tests {
         );
     }
 
+    /// `repo create --mirror-from` and `repo migrate --mirror` are the same import.
+    #[test]
+    fn create_mirror_from_and_migrate_build_the_same_body() {
+        let fake = fake();
+        let (result, _) = t::run_captured(
+            &["repo", "create", "o/b", "--private", "--mirror-from", "https://example.com/a/b.git"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.expect("create --mirror-from");
+        let created = t::body(&fake, "POST", "/api/v1/repos/migrate");
+        let (migrated, _) = sent(&["https://example.com/a/b.git", "o/b", "--private", "--mirror"]);
+        assert_eq!(created, migrated);
+    }
+
     #[test]
     fn the_human_report_and_the_json() {
         let runs: &[&[&str]] = &[
