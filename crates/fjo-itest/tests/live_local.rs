@@ -1327,7 +1327,7 @@ fn a_registered_runner_is_visible_to_the_repository_until_it_is_deleted() {
     );
     empty.assert_ok("fjo run runners with no runners");
     empty.assert_says("no runner is visible here");
-    empty.assert_says("forgejo-runner register");
+    empty.assert_says("fjo runner create NAME");
 
     let name = inst.unique_repo_name("repo-runner");
     let (code, body) =

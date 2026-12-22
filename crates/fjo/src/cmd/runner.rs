@@ -313,7 +313,7 @@ impl<'a> Runners<'a> {
         }
     }
 
-    #[expect(deprecated, reason = "runners and instances from before `create` have only this")]
+    #[allow(deprecated, reason = "runners and instances from before `create` have only this")]
     async fn registration_token(&self) -> Result<String> {
         let answer = match &self.scope {
             OwnerScope::Repo(s) => {
