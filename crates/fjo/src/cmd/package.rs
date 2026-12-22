@@ -749,7 +749,9 @@ async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs
 
 /// `delete --all`: Forgejo deletes one version at a time, so some can be gone when one fails. The
 /// error then names each version deleted, and the command that deletes the rest is this one again:
-/// it reads what is left. A version that is not there any more is what was asked for.
+/// it reads what is left. A version that is not there any more is what was asked for, but a 404
+/// says so only once a new listing leaves it out: a reverse proxy that refuses the address answers
+/// one too, with nothing deleted.
 ///
 /// Confirmed by typing `owner/name`, as `repo delete` is, because there is no undo, a `y` is typed
 /// by reflex, and the owner may not be the one the reader had in mind.
@@ -785,6 +787,7 @@ async fn delete_all(
     )?;
     let mut steps = support::steps::Steps::default();
     let mut failed: Vec<(String, Error)> = Vec::new();
+    let mut gone: Vec<(&String, Error)> = Vec::new();
     let mut withheld = None;
     let mut left = versions.iter();
     for version in left.by_ref() {
@@ -793,20 +796,35 @@ async fn delete_all(
                 support::note(rt.term(), &format!("Deleted {name} {version} from {owner}"));
                 steps.done(format!("{name} {version} was deleted"));
             }
-            Err(e) if e.is_not_found() => {
-                support::note(rt.term(), &format!("{name} {version} was already gone"));
-                steps.done(format!("{name} {version} was already gone"));
-            }
+            Err(e) if e.not_found() == Some(NotFound::Object) => gone.push((version, e)),
             // A dry run withholds each delete; carry on so the report lists every one.
             Err(e) if forgejo_core::dry_run::withheld(&e) => {
                 withheld.get_or_insert(e);
             }
             Err(e) => {
                 let stop = e.stops_a_batch();
-                failed.push((format!("delete {name} {version}"), e));
+                failed.push((format!("delete {name} {version}"), not_deleted(e, name)));
                 if stop {
                     break;
                 }
+            }
+        }
+    }
+    if !gone.is_empty() {
+        match fetch(api, Window::ALL, owner, Some(kind), Some(name)).await {
+            Ok(rows) => {
+                for (version, e) in gone {
+                    if rows.iter().any(|p| p.name == *name && p.version == *version) {
+                        failed.push((format!("delete {name} {version}"), not_deleted(e, name)));
+                    } else {
+                        support::note(rt.term(), &format!("{name} {version} was already gone"));
+                        steps.done(format!("{name} {version} was already gone"));
+                    }
+                }
+            }
+            Err(e) => {
+                let versions: Vec<&str> = gone.iter().map(|(v, _)| v.as_str()).collect();
+                failed.push((format!("check that {name} {} is gone", versions.join(", ")), e));
             }
         }
     }
@@ -834,6 +852,18 @@ async fn delete_all(
             }),
         }
     }))
+}
+
+/// A failure to delete a version Forgejo lists: a 404 is then not about the version.
+fn not_deleted(e: Error, name: &str) -> Error {
+    if !e.is_not_found() {
+        return e;
+    }
+    let slash = if name.contains('/') { ", here for the `/` in the name, sent as %2F" } else { "" };
+    e.with_hint(format!(
+        "Forgejo lists this version, so the 404 is not about it: a reverse proxy in front of \
+         Forgejo may refuse the address{slash}"
+    ))
 }
 
 // ------------------------------------------------------------------------------------ upload
@@ -2429,13 +2459,32 @@ mod whole_package {
     }
 
     /// Bug this prevents: a listed version someone else deleted meanwhile failing the command
-    /// that wanted it gone.
+    /// that wanted it gone, and a 404 taken for that while the version is still there: from a
+    /// proxy that refuses the `/` in a container's name, or of a version listed again.
     #[test]
-    fn a_version_gone_since_the_listing_is_what_delete_all_wanted() {
-        let gone = Canned::json(404, r#"{"message":"package does not exist"}"#);
-        let (result, count) = delete_three([t::empty(), gone, t::empty()]);
-        result.unwrap();
-        assert_eq!(count, 3);
+    fn a_404_is_a_version_gone_only_when_a_new_listing_leaves_it_out() {
+        const APP: &str = r#"[{"id":1,"name":"team/app","version":"1.0","type":"container"}]"#;
+        let absent = || Canned::json(404, r#"{"message":"package does not exist"}"#);
+        let page = || Canned::html(404, "<h1>404 Not Found</h1>");
+        let listed = || t::one_page(APP);
+        for (answer, again, lists, code) in [
+            (absent(), t::one_page("[]"), 2, 0),
+            (absent(), listed(), 2, 5),
+            (absent(), Canned::json(403, r#"{"message":"no"}"#), 2, 1),
+            (page(), t::one_page("[]"), 1, 5),
+        ] {
+            let list = "/api/v1/packages/acme";
+            let fake = t::transport().on_sequence(t::method("GET"), list, vec![listed(), again]);
+            let fake = t::on(fake, "DELETE", &format!("{list}/container/team%2Fapp/1.0"), answer);
+            let argv = ["package", "delete", "team/app", "--all", "--owner", "acme", "--yes"];
+            let (result, fake) = run(&argv, fake);
+            assert_eq!(t::calls(&fake, "GET", list).len(), lists);
+            assert_eq!(result.as_ref().map_or_else(|e| e.exit_code(), |()| 0), code, "{result:?}");
+            if code == 5 {
+                let hint = result.unwrap_err().ctx.hint.clone().unwrap_or_default();
+                assert!(hint.contains("proxy") && hint.contains("%2F"), "{hint}");
+            }
+        }
     }
 
     /// Bug this prevents: `delete TOOL --all` counting the versions of two Maven packages, `Tool`
