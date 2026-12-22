@@ -40,7 +40,13 @@ fn cmd(dir: &Path) -> Command {
         .env_remove("FORGEJO_USER")
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("FJO_FORCE_TTY")
-        .env_remove("CLICOLOR_FORCE");
+        .env_remove("CLICOLOR_FORCE")
+        // What `config list` reports as deciding a setting: nothing of whoever runs the tests.
+        .env("GIT_CONFIG_GLOBAL", dir.join("no-gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    for var in ["BROWSER", "EDITOR", "FJO_EDITOR", "FJO_PAGER", "GIT_EDITOR", "PAGER", "VISUAL"] {
+        c.env_remove(var);
+    }
     c.timeout(Duration::from_secs(30));
     c
 }

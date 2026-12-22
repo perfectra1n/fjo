@@ -50,10 +50,10 @@ impl Setup {
             let (config, hosts) = crate::runtime::testing::config()?;
             return Ok(Self { config, hosts });
         }
-        let mut config = Self::load_config()?;
+        let mut config = Config::load(env())?;
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
         config.for_hosts(&hosts);
-        for kind in hosts.take_warnings() {
+        for kind in hosts.take_warnings().into_iter().chain(config.unusable()) {
             warn(&forgejo_core::Error::new(kind));
         }
         Ok(Self { config, hosts })
@@ -88,7 +88,11 @@ impl Setup {
         if crate::runtime::testing::active() {
             return crate::runtime::testing::config().map(|(config, _)| config);
         }
-        Config::load(env())
+        let config = Config::load(env())?;
+        for kind in config.unusable() {
+            warn(&forgejo_core::Error::new(kind));
+        }
+        Ok(config)
     }
 
     /// A fresh [`Credentials`] for `host`, honouring its stored `credential_store` preference.

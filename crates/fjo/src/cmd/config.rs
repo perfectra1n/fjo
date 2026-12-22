@@ -13,15 +13,17 @@ use std::path::PathBuf;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_core::config::{
-    CONFIG_FILE, Config, Env, HOSTS_FILE, HeaderSpec, HeaderValueSpec, HostKey, Hosts, InstanceKey,
-    Key, PrefKey,
+    CONFIG_FILE, ColorPref, Config, CredentialStore, Env, HOSTS_FILE, HeaderSpec, HeaderValueSpec,
+    HostKey, Hosts, InstanceKey, Kept, Key, PrefKey, Prompt, STORE_VAR,
 };
+use forgejo_core::context::git::GitCtx;
 use forgejo_core::error::{ErrorKind, Result, WarningFix};
 use serde_json::{Value, json};
 
 use super::auth::common::{self, Setup};
 use crate::args::Refusal;
 use crate::cmd::support;
+use crate::cmd::support::interact::{EditorCmd, EditorSource, PROMPT_VAR};
 use crate::cmd::support::{Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::{Term, project::FieldKind, project::FieldSpec};
@@ -32,8 +34,8 @@ pub(crate) const FIELDS: &[FieldSpec] = &[
     FieldSpec { name: "value", kind: FieldKind::Str, doc: "effective value, default included" },
     FieldSpec {
         name: "source",
-        kind: FieldKind::Enum(&["host", "config", "instance", "default"]),
-        doc: "where the effective value came from",
+        kind: FieldKind::Str,
+        doc: "host, config, instance, default, env NAME, or git core.editor",
     },
 ];
 
@@ -85,9 +87,11 @@ leave time for the server's slowest work, such as a migration.
 
 `config get` prints the stored value, or nothing if unset; --show-source
 prints the value in effect (default included) and where it comes from: host,
-config, instance or default. `config list` includes defaults, and with --host
-the instance settings too. `config path` prints where config.toml and
-hosts.toml live.
+config, instance, default, `env NAME` for an environment variable that decides
+it, or git's core.editor. `config list` prints the same for every key, and with
+--host the instance settings too. `config path` prints where config.toml and
+hosts.toml live. A stored value fjo cannot use is warned about and not in
+effect.
 
 Manage aliases with `fjo alias`. Tokens are stored separately in the keyring
 or hosts.toml, not config.toml.
@@ -123,7 +127,8 @@ pub enum Cmd {
 pub struct GetArgs {
     #[arg(value_name = "KEY", value_parser = KeyParser, hide_possible_values = true)]
     pub key: Key,
-    /// Print the effective value and where it comes from (host, config, instance, default)
+    /// Print the effective value and where it comes from: host, config, instance, default, `env
+    /// NAME` or `git core.editor`
     #[arg(long)]
     pub show_source: bool,
 }
@@ -192,9 +197,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     }
 }
 
-/// Where a value came from: the `source` field of `config list`.
+/// Where a value came from: the `source` field of `config list`, printed as such.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Source {
+    /// The environment variable of this name.
+    Env(&'static str),
+    /// git's `core.editor`.
+    CoreEditor,
     /// A per-host preference override in `config.toml`.
     Host,
     /// A top-level preference in `config.toml`.
@@ -205,15 +214,24 @@ enum Source {
     Default,
 }
 
-impl Source {
-    const fn as_str(self) -> &'static str {
-        match self {
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Env(name) => return write!(f, "env {name}"),
+            Self::CoreEditor => "git core.editor",
             Self::Host => "host",
             Self::Config => "config",
             Self::Instance => "instance",
             Self::Default => "default",
-        }
+        })
     }
+}
+
+/// What can decide a preference besides `config.toml`.
+struct Around<'a> {
+    env: &'a dyn Env,
+    /// For `core.editor`, read only when nothing outranks it.
+    git: &'a dyn GitCtx,
 }
 
 /// What a `config` command reads: `config.toml`, and with `--host`, `hosts.toml` and the name of
@@ -277,7 +295,11 @@ fn get(globals: &GlobalOpts, args: &GetArgs) -> Result<()> {
     };
     let mut loaded = Loaded::of(globals)?;
     let found = match args.key {
-        Key::Pref(k) => pref_value(&loaded.config, loaded.section().map(HostKey::as_str), k),
+        Key::Pref(k) => {
+            let git = crate::runtime::work_dir_git();
+            let around = Around { env: crate::env::programs(), git: git.as_ref() };
+            pref_value(&loaded.config, loaded.section().map(HostKey::as_str), k, &around)
+        }
         Key::Instance(k) => {
             let (hosts, host) = loaded.instance(k)?;
             instance_value(hosts, &host, k)
@@ -286,7 +308,7 @@ fn get(globals: &GlobalOpts, args: &GetArgs) -> Result<()> {
     let doc = json!({
         "key": args.key.as_str(),
         "value": found.effective,
-        "source": found.source.as_str(),
+        "source": found.source.to_string(),
     });
     let human = found.human(args.show_source);
     emit.bind(&Term::detect()).one_text(&doc, |_| human)
@@ -297,8 +319,8 @@ fn get(globals: &GlobalOpts, args: &GetArgs) -> Result<()> {
 struct Found {
     /// The value stored, or `None` when the key is unset.
     stored: Option<String>,
-    /// The value in effect: the stored one, else the documented default (empty when there is
-    /// none).
+    /// The value in effect: the environment's where that decides, the stored one, else the
+    /// documented default (empty when there is none).
     effective: String,
     source: Source,
 }
@@ -310,7 +332,7 @@ impl Found {
     /// value and its source, a tab apart.
     fn human(&self, show_source: bool) -> String {
         if show_source {
-            format!("{}\t{}\n", self.effective, self.source.as_str())
+            format!("{}\t{}\n", self.effective, self.source)
         } else {
             format!("{}\n", self.stored.as_deref().unwrap_or_default())
         }
@@ -318,13 +340,10 @@ impl Found {
 }
 
 /// Preference `key` for `host`: stored, effective and source. The source comes from
-/// [`pref_source`], which `list` uses too.
-fn pref_value(config: &Config, host: Option<&str>, key: PrefKey) -> Found {
-    Found {
-        stored: config.get(host, key.as_str()),
-        effective: config.effective(host, key),
-        source: pref_source(config, host, key.as_str()),
-    }
+/// [`in_effect`], which `list` uses too.
+fn pref_value(config: &Config, host: Option<&str>, key: PrefKey, around: &Around) -> Found {
+    let (effective, source) = in_effect(config, host, key, around);
+    Found { stored: config.get(host, key.as_str()), effective, source }
 }
 
 /// Instance setting `key` of `host`. An unset one has no default value to show.
@@ -490,7 +509,9 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
         common::warn(&forgejo_core::Error::new(ignored));
     }
 
-    let mut rows = rows(config, loaded.section().map(HostKey::as_str));
+    let git = crate::runtime::work_dir_git();
+    let around = Around { env: crate::env::programs(), git: git.as_ref() };
+    let mut rows = rows(config, loaded.section().map(HostKey::as_str), &around);
     // Instance settings have no meaning without an instance, so they are listed only for one
     // that is configured; per-host preferences may be listed for any host.
     if let Some((hosts, key)) = &loaded.host
@@ -502,7 +523,7 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     window.apply_vec(&mut rows);
     let payload = Value::Array(
         rows.iter()
-            .map(|(k, v, s)| json!({ "key": k, "value": v, "source": s.as_str() }))
+            .map(|(k, v, s)| json!({ "key": k, "value": v, "source": s.to_string() }))
             .collect(),
     );
     let mut emit = emit.bind(&term);
@@ -512,7 +533,7 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     emit.value(payload, |table| {
         table.headers(["KEY", "VALUE", "SOURCE"]);
         for (k, v, s) in &rows {
-            table.row([k.as_str(), v.as_str(), s.as_str()]);
+            table.row([k.as_str(), v.as_str(), &s.to_string()]);
         }
     })
 }
@@ -522,23 +543,73 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
 /// `source` is the part `Config::list` cannot tell you and the part a user actually wants: "why is
 /// my pager `cat`?" is answered by `host`, and "why is my editor `vi` when I set it?" by
 /// `default`.
-fn rows(config: &Config, host: Option<&str>) -> Vec<(String, String, Source)> {
-    config
-        .list(host)
-        .into_iter()
-        .map(|(key, value)| (key.to_owned(), value, pref_source(config, host, key)))
+fn rows(config: &Config, host: Option<&str>, around: &Around) -> Vec<(String, String, Source)> {
+    PrefKey::ALL
+        .iter()
+        .map(|&key| {
+            let (value, source) = in_effect(config, host, key, around);
+            (key.to_string(), value, source)
+        })
         .collect()
 }
 
-/// Where preference `key`'s effective value comes from. Shared by `get` and `list`, so the two
-/// cannot disagree.
-fn pref_source(config: &Config, host: Option<&str>, key: &str) -> Source {
-    if host.is_some_and(|h| config.get(Some(h), key) != config.get(None, key)) {
-        Source::Host
-    } else if config.get(None, key).is_some() {
-        Source::Config
-    } else {
-        Source::Default
+/// Preference `key`'s value for `host` as the commands act on it, and what decided it. Shared by
+/// `get` and `list`, so the two cannot disagree. The environment is read by the code that reads
+/// it for the commands, so neither can this.
+fn in_effect(
+    config: &Config,
+    host: Option<&str>,
+    key: PrefKey,
+    around: &Around,
+) -> (String, Source) {
+    let env = around.env;
+    let (value, kept) = config.in_effect(host, key);
+    let kept = match kept {
+        Some(Kept::Host) => Source::Host,
+        Some(Kept::Global) => Source::Config,
+        None => Source::Default,
+    };
+    let from_env = match key {
+        PrefKey::Editor => EditorCmd::from_env(env, config.editor(host))
+            .resolve(around.git)
+            .ok()
+            .and_then(|e| Some((e.command().to_owned(), editor_source(e.source())?))),
+        PrefKey::Pager => crate::output::pager::from_env(env)
+            .map(|(var, pager)| (pager.unwrap_or_default(), Source::Env(var))),
+        PrefKey::Prompt => crate::env::switch_in(env, PROMPT_VAR)
+            .then(|| (Prompt::Disabled.as_str().to_owned(), Source::Env(PROMPT_VAR))),
+        PrefKey::Browser if config.browser(host).is_none() => {
+            env.get("BROWSER").map(|b| (b, Source::Env("BROWSER")))
+        }
+        PrefKey::CredentialStore => env
+            .get(STORE_VAR)
+            .and_then(|s| s.parse::<CredentialStore>().ok())
+            .map(|s| (s.as_str().to_owned(), Source::Env(STORE_VAR))),
+        // Only `auto` leaves it to the environment.
+        PrefKey::Color if config.color(host) == ColorPref::Auto => {
+            crate::output::tty::color_from(env).map(|(on, var)| {
+                let color = if on { ColorPref::Always } else { ColorPref::Never };
+                (color.as_str().to_owned(), Source::Env(var))
+            })
+        }
+        PrefKey::Browser
+        | PrefKey::Color
+        | PrefKey::GitProtocol
+        | PrefKey::HttpTimeout
+        | PrefKey::OauthClientId => None,
+    };
+    from_env.unwrap_or((value, kept))
+}
+
+/// The variable or git setting an editor came from; `None` for `config.toml`'s and the default.
+fn editor_source(source: EditorSource) -> Option<Source> {
+    match source {
+        EditorSource::FjoEditor => Some(Source::Env("FJO_EDITOR")),
+        EditorSource::GitEditor => Some(Source::Env("GIT_EDITOR")),
+        EditorSource::CoreEditor => Some(Source::CoreEditor),
+        EditorSource::Visual => Some(Source::Env("VISUAL")),
+        EditorSource::Editor => Some(Source::Env("EDITOR")),
+        EditorSource::Config | EditorSource::PlatformDefault => None,
     }
 }
 
@@ -569,7 +640,94 @@ pub(crate) fn unknown_keys(path: &std::path::Path, keys: &[String]) -> ErrorKind
 
 #[cfg(test)]
 mod tests {
+    use forgejo_core::config::MapEnv;
+    use forgejo_core::context::git::FakeGit;
+
     use super::*;
+
+    fn around<'a>(env: &'a dyn Env, git: &'a FakeGit) -> Around<'a> {
+        Around { env, git }
+    }
+
+    /// [`pref_value`] where nothing but `config.toml` decides.
+    fn stored_value(config: &Config, host: Option<&str>, key: PrefKey) -> Found {
+        pref_value(config, host, key, &around(&MapEnv::new(), &FakeGit::repo()))
+    }
+
+    /// Bug this prevents: a host's own setting reported as `config` because the top level happens
+    /// to say the same, so its owner unsets the wrong one.
+    #[test]
+    fn a_hosts_own_value_is_its_own_even_when_the_top_level_says_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::empty_at(dir.path());
+        config.set(None, "editor", "hx").unwrap();
+        config.set(Some(&HostKey::parse("git.example.org").unwrap()), "editor", "hx").unwrap();
+        let host = Some("git.example.org");
+        assert_eq!(stored_value(&config, host, PrefKey::Editor).source, Source::Host);
+        assert_eq!(stored_value(&config, None, PrefKey::Editor).source, Source::Config);
+    }
+
+    /// Bug this prevents: `config list` showing the stored pager while `PAGER` decides, for every
+    /// setting the environment has a say in, and in the order the commands read it.
+    #[test]
+    fn a_setting_the_environment_decides_says_which_variable() {
+        use PrefKey::*;
+        let env =
+            |pairs: &[(&str, &str)]| pairs.iter().fold(MapEnv::new(), |env, (k, v)| env.with(k, v));
+        type Vars = &'static [(&'static str, &'static str)];
+        let cases: &[(PrefKey, &str, Vars, &str)] = &[
+            (Editor, "hx", &[("FJO_EDITOR", "ed"), ("GIT_EDITOR", "vim")], "ed\tenv FJO_EDITOR"),
+            (Editor, "hx", &[("GIT_EDITOR", "vim"), ("VISUAL", "code")], "hx\tconfig"),
+            (Editor, "", &[("GIT_EDITOR", "vim")], "vim\tenv GIT_EDITOR"),
+            (Editor, "", &[("VISUAL", "code")], "nano\tgit core.editor"),
+            (Pager, "bat", &[("PAGER", "less"), ("FJO_PAGER", "moar")], "moar\tenv FJO_PAGER"),
+            (Pager, "bat", &[("PAGER", "less")], "less\tenv PAGER"),
+            (Pager, "bat", &[("PAGER", "")], "\tenv PAGER"),
+            (Browser, "firefox", &[("BROWSER", "w3m")], "firefox\tconfig"),
+            (Browser, "", &[("BROWSER", "w3m")], "w3m\tenv BROWSER"),
+            (
+                Prompt,
+                "enabled",
+                &[("FJO_PROMPT_DISABLED", "")],
+                "disabled\tenv FJO_PROMPT_DISABLED",
+            ),
+            (Prompt, "enabled", &[("FJO_PROMPT_DISABLED", "0")], "enabled\tconfig"),
+            (
+                CredentialStore,
+                "keyring",
+                &[("FJO_CREDENTIAL_STORE", "file")],
+                "file\tenv FJO_CREDENTIAL_STORE",
+            ),
+            (CredentialStore, "keyring", &[("FJO_CREDENTIAL_STORE", "vault")], "keyring\tconfig"),
+            (Color, "auto", &[("NO_COLOR", "1")], "never\tenv NO_COLOR"),
+            (Color, "auto", &[("CLICOLOR", "0")], "never\tenv CLICOLOR"),
+            (
+                Color,
+                "auto",
+                &[("NO_COLOR", "1"), ("CLICOLOR_FORCE", "1")],
+                "always\tenv CLICOLOR_FORCE",
+            ),
+            (Color, "always", &[("NO_COLOR", "1")], "always\tconfig"),
+        ];
+        let git = FakeGit::repo().with_config("core.editor", "nano");
+        for (key, stored, vars, want) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = Config::empty_at(dir.path());
+            if !stored.is_empty() {
+                config.set(None, key.as_str(), stored).unwrap();
+            }
+            let found = pref_value(&config, None, *key, &around(&env(vars), &git));
+            assert_eq!(found.human(true), format!("{want}\n"), "{key} with {vars:?}");
+        }
+        let config = Config::empty_at(std::path::Path::new("/nonexistent"));
+        let found = pref_value(
+            &config,
+            None,
+            Editor,
+            &around(&env(&[("VISUAL", "code")]), &FakeGit::repo()),
+        );
+        assert_eq!(found.human(true), "code\tenv VISUAL\n");
+    }
 
     /// Bug this prevents: rejecting a mistyped key without saying what the real ones are, which
     /// leaves the user guessing between `credential_store`, `credentials_store` and
@@ -604,7 +762,7 @@ mod tests {
         config.set(Some(&HostKey::parse("git.example.org").unwrap()), "pager", "cat").unwrap();
 
         let by_key = |host: Option<&str>, want: &str| -> (String, Source) {
-            rows(&config, host)
+            rows(&config, host, &around(&MapEnv::new(), &FakeGit::repo()))
                 .into_iter()
                 .find(|(k, _, _)| k == want)
                 .map(|(_, v, s)| (v, s))
@@ -680,10 +838,10 @@ mod tests {
 
         let shown = |found: Found| found.human(true);
         let host = Some("git.example.org");
-        assert_eq!(shown(pref_value(&config, host, PrefKey::Pager)), "cat\thost\n");
-        assert_eq!(shown(pref_value(&config, host, PrefKey::Editor)), "hx\tconfig\n");
-        assert_eq!(shown(pref_value(&config, None, PrefKey::Prompt)), "enabled\tdefault\n");
-        assert_eq!(shown(pref_value(&config, None, PrefKey::Pager)), "\tdefault\n");
+        assert_eq!(shown(stored_value(&config, host, PrefKey::Pager)), "cat\thost\n");
+        assert_eq!(shown(stored_value(&config, host, PrefKey::Editor)), "hx\tconfig\n");
+        assert_eq!(shown(stored_value(&config, None, PrefKey::Prompt)), "enabled\tdefault\n");
+        assert_eq!(shown(stored_value(&config, None, PrefKey::Pager)), "\tdefault\n");
         assert_eq!(shown(instance_value(&hosts, &key, InstanceKey::Insecure)), "true\tinstance\n");
         assert_eq!(shown(instance_value(&hosts, &key, InstanceKey::CaFile)), "\tdefault\n");
     }
@@ -694,19 +852,19 @@ mod tests {
     fn get_without_show_source_is_unchanged_for_unset_keys() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config::empty_at(dir.path());
-        let prompt = pref_value(&config, None, PrefKey::Prompt);
+        let prompt = stored_value(&config, None, PrefKey::Prompt);
         assert_eq!(prompt.human(false), "\n");
         assert_eq!(prompt.effective, "enabled", "--json value keeps the effective value");
         let mut config = config;
         config.set(None, "prompt", "disabled").unwrap();
-        assert_eq!(pref_value(&config, None, PrefKey::Prompt).human(false), "disabled\n");
+        assert_eq!(stored_value(&config, None, PrefKey::Prompt).human(false), "disabled\n");
     }
 
     /// Bug this prevents: `config list`'s `--json` field table drifting from the object it emits,
     /// so `--json source` rejects a field the payload has.
     #[test]
     fn the_json_row_emits_exactly_the_declared_fields() {
-        let v = json!({ "key": "editor", "value": "hx", "source": Source::Config.as_str() });
+        let v = json!({ "key": "editor", "value": "hx", "source": Source::Config.to_string() });
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         let declared: Vec<&str> = FIELDS.iter().map(|f| f.name).collect();
         assert_eq!(keys, declared);

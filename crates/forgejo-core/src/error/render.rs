@@ -2545,6 +2545,21 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 ))),
             }
         }
+        Warning { fix: WarningFix::SetPref { edit: Some(path), .. }, .. } => a.todo(
+            Line::text("correct it in, or delete it from, ")
+                .and_literal(path.display().to_string()),
+        ),
+        Warning { fix: WarningFix::SetPref { key, host, edit: None }, .. } => a
+            .todo(Line::text("set it again: ").and_cmd(command(
+                &format!("config set {key} VALUE"),
+                host.as_deref(),
+                None,
+            )))
+            .todo(Line::text("or remove it: ").and_cmd(command(
+                &format!("config unset {key}"),
+                host.as_deref(),
+                None,
+            ))),
         Warning { fix: WarningFix::SetCertFirst { host }, .. } => a
             .todo(Line::text("set the certificate first, then its key, if you want them:"))
             .todo(Line::step(1, command("config set client_cert FILE", Some(host), None)))
@@ -4604,6 +4619,7 @@ mod tests {
             UpgradeOrDelete { .. } => "UpgradeOrDelete",
             SetOrDropHeader { .. } => "SetOrDropHeader",
             SetAgain { .. } => "SetAgain",
+            SetPref { .. } => "SetPref",
             SetCertFirst { .. } => "SetCertFirst",
             NotConfigurable { .. } => "NotConfigurable",
             SetForHost { .. } => "SetForHost",
@@ -4639,6 +4655,11 @@ mod tests {
             },
             UpgradeOrDelete { path: PathBuf::from("/home/u/.config/fjo/config.toml") },
             SetAgain { key: InstanceKey::CaFile, host: "git.example.org".into() },
+            SetPref {
+                key: crate::config::PrefKey::HttpTimeout,
+                host: Some("git.example.org".into()),
+                edit: None,
+            },
             SetCertFirst { host: "git.example.org".into() },
             NotConfigurable { header: "authorization".into() },
             SetOrDropHeader {
@@ -4660,7 +4681,7 @@ mod tests {
     fn every_warning_fix_is_put_in_front_of_the_remedy_test() {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
-        assert_eq!(named.len(), 14, "a fix has no fixture in all_warning_fixes: {named:?}");
+        assert_eq!(named.len(), 15, "a fix has no fixture in all_warning_fixes: {named:?}");
     }
 
     /// Bug this prevents: a problem whose remedy is the generic `fjo --help`, which names no fix.

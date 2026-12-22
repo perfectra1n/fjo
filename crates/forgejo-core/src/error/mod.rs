@@ -704,6 +704,10 @@ pub enum WarningFix {
     /// An instance setting `hosts.toml` holds in a form fjo cannot use was dropped on load: set
     /// `key` again for `host` if it is wanted.
     SetAgain { key: crate::config::InstanceKey, host: String },
+    /// A preference `config.toml` holds in a form fjo cannot use: set `key` again, for `host` when
+    /// it is a host's own, or unset it. `edit` is the file to correct where no command reaches the
+    /// setting: a host's section whose name `--host` does not take.
+    SetPref { key: crate::config::PrefKey, host: Option<String>, edit: Option<PathBuf> },
     /// A `client_key` with no `client_cert` was dropped on load: a key is set after its
     /// certificate, so the way back is `client_cert` first, then `client_key`, for `host`.
     SetCertFirst { host: String },

@@ -882,6 +882,58 @@ fn a_setting_too_broken_to_use_can_be_unset() {
     }
 }
 
+/// Bug this prevents: a hand-edited `http_timeout = 30` or `git_protocol = "gopher"` listed as in
+/// effect while every command silently used the default.
+#[test]
+fn a_preference_fjo_cannot_use_is_said_once_and_not_listed_as_in_effect() {
+    let dir = tmp();
+    let write = || {
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "http_timeout = 30\ngit_protocol = \"https\"\n[hosts.\"h.example\"]\n\
+             git_protocol = \"gopher\"\n[hosts.\"not a host\"]\ncolor = \"blue\"\n",
+        )
+        .unwrap();
+    };
+    write();
+    let run = |args: &[&str]| {
+        let out = cmd(dir.path()).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let said = String::from_utf8_lossy(&out.stderr);
+        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        (String::from_utf8_lossy(&out.stdout).into_owned(), said)
+    };
+    let (shown, said) = run(&["config", "get", "http_timeout", "--show-source"]);
+    assert_eq!(shown, "0\tdefault\n");
+    assert_eq!(said.matches("http_timeout setting in").count(), 1, "once: {said}");
+    assert!(said.contains("fjo config unset http_timeout"), "{said}");
+    assert!(said.contains("delete it from,"), "no command reaches `not a host`: {said}");
+    // The stored value is still what bare `get` prints.
+    assert_eq!(run(&["config", "get", "http_timeout"]).0, "30\n");
+
+    let (shown, said) =
+        run(&["config", "get", "git_protocol", "--show-source", "--host", "h.example"]);
+    assert_eq!(shown, "https\tdefault\n", "the top level does not stand in for it either");
+    assert!(said.contains("fjo config unset git_protocol --host h.example"), "{said}");
+
+    run(&["config", "unset", "http_timeout"]);
+    run(&["config", "unset", "git_protocol", "--host", "h.example"]);
+    let (_, said) = run(&["config", "list"]);
+    assert_eq!(said.matches("is not applied").count(), 1, "only `not a host`'s is left: {said}");
+
+    // A command that talks to an instance says it too, once.
+    write();
+    let server = Server::start(|_| Answer::user("ada"));
+    let out = cmd(dir.path())
+        .env("FORGEJO_TOKEN", "t")
+        .args(["api", "user", "--host", &server.base])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    assert_eq!(said.matches("the http_timeout setting").count(), 1, "{said}");
+}
+
 /// Bug this prevents: a flag that means nothing alone ignored, or `--scope`, the spelling `user
 /// token create` has, refused or dropping what `--scopes` named.
 #[test]

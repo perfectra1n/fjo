@@ -28,7 +28,9 @@ use crate::types::HttpTimeout;
 pub use hosts::longest_subpath_prefix;
 pub use hosts::{HostEntry, HostFlag, HostKey, HostPart, Hosts, Login, NamedHost, Origin};
 pub use instance::Instance;
-pub use secrets::{CredStore, CredentialStore, Credentials, EnvSecrets, Grant, Slot, Token};
+pub use secrets::{
+    CredStore, CredentialStore, Credentials, EnvSecrets, Grant, STORE_VAR, Slot, Token,
+};
 pub use settings::{
     EnvVarName, HeaderKey, HeaderSpec, HeaderValueSpec, Headers, Insecure, InstanceKey,
     InstanceSettings, PemPath, SshHost,
@@ -700,8 +702,57 @@ impl Config {
     /// `key`'s **effective** value: the stored value (a per-host override first), otherwise the
     /// documented default. One row of [`Config::list`].
     pub fn effective(&self, host: Option<&str>, key: PrefKey) -> String {
+        self.in_effect(host, key).0
+    }
+
+    /// [`Config::effective`], and where that value is kept: `None` for the default. A stored
+    /// value fjo cannot use ([`Config::unusable`]) is not in effect; the default is, as the typed
+    /// getters have it.
+    pub fn in_effect(&self, host: Option<&str>, key: PrefKey) -> (String, Option<Kept>) {
         let k = key.as_str();
-        self.lookup(host, k).map(render_scalar).unwrap_or_else(|| default_for(k))
+        match self.find(host, k) {
+            Some((kept, value)) if usable(k, value).is_ok() => (render_scalar(value), Some(kept)),
+            _ => (default_for(k), None),
+        }
+    }
+
+    /// A warning for each stored preference fjo cannot use, as only a hand edit leaves one: a
+    /// value outside the key's vocabulary, or a number where a string belongs. The default is in
+    /// effect in its place. Asked for after [`Config::for_hosts`], whose sections apply to
+    /// nothing and are [`Config::ignored_sections`]' to report.
+    pub fn unusable(&self) -> Vec<ErrorKind> {
+        let sections = self.table.get("hosts").and_then(toml::Value::as_table);
+        let hosts =
+            sections.into_iter().flatten().filter(|(name, _)| !self.elsewhere.contains(name));
+        let tables = hosts.filter_map(|(name, t)| Some((Some(name.as_str()), t.as_table()?)));
+        std::iter::once((None, &self.table))
+            .chain(tables)
+            .flat_map(|(section, table)| {
+                PrefKey::ALL.iter().filter_map(move |&key| {
+                    let why = usable(key.as_str(), table.get(key.as_str())?).err()?;
+                    Some(self.not_applied(section, key, &why))
+                })
+            })
+            .collect()
+    }
+
+    fn not_applied(&self, section: Option<&str>, key: PrefKey, why: &str) -> ErrorKind {
+        let shown = section.map(crate::http::redact::typed);
+        let on = shown.as_deref().map(|s| format!(" for {s}")).unwrap_or_default();
+        // A name `--host` does not take, or one said masked, is out of a command's reach.
+        let reachable =
+            section.is_none_or(|s| shown.as_deref() == Some(s) && NamedHost::parse(s).is_ok());
+        ErrorKind::Warning {
+            problem: format!(
+                "the {key} setting{on} in {} is not applied, and the default is used: {why}",
+                self.path.display()
+            ),
+            fix: WarningFix::SetPref {
+                key,
+                host: section.filter(|_| reachable).map(str::to_owned),
+                edit: (!reachable).then(|| self.path.clone()),
+            },
+        }
     }
 
     /// Keys present in the file that this build does not recognise. The caller warns; we do
@@ -716,12 +767,13 @@ impl Config {
     }
 
     fn lookup(&self, host: Option<&str>, key: &str) -> Option<&toml::Value> {
-        if let Some(h) = host
-            && let Some(v) = self.host_sections(h).into_iter().find_map(|(_, t)| t.get(key))
-        {
-            return Some(v);
-        }
-        self.table.get(key)
+        self.find(host, key).map(|(_, value)| value)
+    }
+
+    fn find(&self, host: Option<&str>, key: &str) -> Option<(Kept, &toml::Value)> {
+        let sections = host.map(|h| self.host_sections(h)).unwrap_or_default();
+        let of_host = sections.into_iter().find_map(|(_, t)| t.get(key)).map(|v| (Kept::Host, v));
+        of_host.or_else(|| self.table.get(key).map(|v| (Kept::Global, v)))
     }
 
     /// The per-host sections for `host` (a saved host's name as saved, or a host as typed), in
@@ -868,6 +920,26 @@ impl Config {
             return 0;
         };
         names.into_iter().filter(|name| table.remove(*name).is_some()).count()
+    }
+}
+
+/// The part of `config.toml` a preference in effect is kept in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// The host's own section.
+    Host,
+    /// The top level.
+    Global,
+}
+
+/// Whether the typed getters read `value` as `key`'s, or why not.
+fn usable(key: &'static str, value: &toml::Value) -> std::result::Result<(), String> {
+    let Some(text) = value.as_str() else {
+        return Err(format!("{value} is not a quoted string"));
+    };
+    match check_value(key, text) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(crate::error::render::headline(e.kind())),
     }
 }
 

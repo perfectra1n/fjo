@@ -130,6 +130,7 @@ impl Runtime {
         let (Chosen { host, env_secrets_for }, resolved) =
             locate(globals, &mut hosts, &plain(resolver.clone()), env)?;
         config.for_hosts(&hosts);
+        warnings.extend(config.unusable().into_iter().map(Error::new));
         // Before any request, the OAuth refresh's included: it reaches the instance too.
         let conn = connection(globals, &config, hosts.get(&host))?;
 

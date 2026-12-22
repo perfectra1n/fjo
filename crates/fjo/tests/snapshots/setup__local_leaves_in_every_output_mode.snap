@@ -20,7 +20,7 @@ expansion
 -> Some(0)
 
 == fjo config list --json key,value
-[{"key":"browser","value":""},{"key":"color","value":"auto"},{"key":"credential_store","value":"keyring"},{"key":"editor","value":"hx"},{"key":"git_protocol","value":"https"},{"key":"http_timeout","value":"0"},{"key":"oauth_client_id","value":""},{"key":"pager","value":""},{"key":"prompt","value":"enabled"}]
+[{"key":"browser","value":""},{"key":"color","value":"never"},{"key":"credential_store","value":"file"},{"key":"editor","value":"hx"},{"key":"git_protocol","value":"https"},{"key":"http_timeout","value":"0"},{"key":"oauth_client_id","value":""},{"key":"pager","value":""},{"key":"prompt","value":"disabled"}]
 -> Some(0)
 
 == fjo config list --jq .[0].key
