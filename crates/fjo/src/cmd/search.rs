@@ -328,11 +328,13 @@ async fn repos(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ReposArg
         let q = query::RepoSearchQuery { page: Some(page), limit, ..q.clone() };
         Ok((api.repo().search(&q).await?.data, None))
     };
-    // The server's `mode` has no "not a fork, mirrors included" and no "not a mirror": those are
-    // left out here, reading on until the window is full.
-    let kind = args.kind;
-    let repos: Vec<Repository> = if kind.given() && kind.search_mode().is_none() {
-        window.pages_where(api.client(), fetch, &|repo| kind.matches(repo)).await?
+    // The server's `mode` has no "not a fork, mirrors included" and no "not a mirror", and a
+    // server that does not know a filter answers as if it had not been given. So every kind and
+    // visibility asked for is held to here, reading on until the window is full.
+    let (kind, visible) = (args.kind, args.visibility);
+    let repos: Vec<Repository> = if kind.given() || visible.given() {
+        let keep = |repo: &Repository| kind.matches(repo) && visible.matches(repo);
+        window.pages_where(api.client(), fetch, &keep).await?
     } else {
         window.pages(api.client(), fetch).await?.0
     };
@@ -1990,8 +1992,9 @@ mod output_contract {
             (&["--no-mirrors", "-L", "2"], "o/f1 o/f2", 2, None),
             (&["--source", "-L", "9"], "o/m1 o/s1 o/s2 o/s3", 4, None),
             (&["--source", "-L", "2", "--page", "2"], "o/s2 o/s3", 3, None),
-            (&["--fork", "-L", "2"], "o/f1 o/m1", 1, Some("mode=fork")),
-            (&["--source", "--no-mirrors", "-L", "2"], "o/f1 o/m1", 1, Some("mode=source")),
+            // This server ignores `mode`, so what it was asked to filter is filtered here too.
+            (&["--fork", "-L", "2"], "o/f1 o/f2", 2, Some("mode=fork")),
+            (&["--source", "--no-mirrors", "-L", "2"], "o/s1 o/s2", 3, Some("mode=source")),
         ] {
             let fake = Arc::new(server());
             let mut argv = vec!["search", "repos", "--jq", "map(.full_name) | join(\" \")"];
@@ -2003,6 +2006,35 @@ mod output_contract {
             assert_eq!(calls.len(), pages, "{flags:?}: {:?}", t::requests(&fake));
             let sent = calls[0].query.split('&').find(|p| p.starts_with("mode="));
             assert_eq!(sent, mode, "{flags:?}");
+        }
+    }
+
+    /// Bug this prevents: a filter the server does not know, or that `mode` leaves no room for
+    /// (`--fork --no-mirrors`), dropped without a word, so that the whole list is printed as if
+    /// it had been filtered.
+    #[test]
+    fn a_filter_the_server_does_not_apply_still_holds() {
+        let rows = r#"{"ok":true,"data":[
+            {"full_name":"o/fork","fork":true},
+            {"full_name":"o/both","fork":true,"mirror":true},
+            {"full_name":"o/secret","private":true}
+        ]}"#;
+        for (flags, names) in [
+            (&["--fork"][..], "o/fork o/both"),
+            (&["--fork", "--no-mirrors"], "o/fork"),
+            (&["--mirror"], "o/both"),
+            (&["--private"], "o/secret"),
+            (&["--public"], "o/fork o/both"),
+            (&["--visibility", "public", "--no-mirrors"], "o/fork"),
+            (&[], "o/fork o/both o/secret"),
+        ] {
+            let answer = Canned::json(200, rows);
+            let fake = Arc::new(t::on(t::transport(), "GET", "/api/v1/repos/search", answer));
+            let argv =
+                [&["search", "repos", "--jq", "map(.full_name) | join(\" \")"], flags].concat();
+            let (result, printed) = t::run_captured(&argv, fake, t::checkout);
+            result.expect("search");
+            assert_eq!(printed.trim(), names, "{flags:?}");
         }
     }
 
