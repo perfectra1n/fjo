@@ -322,10 +322,16 @@ pub(super) async fn usable_labels(
     if !names.iter().any(missing) {
         return Ok((repo, Vec::new(), None));
     }
-    let owner = &slug.owner;
-    match labels(api, &LabelScope::Org(owner.clone())).await {
-        Ok(org) => Ok((repo, org, None)),
-        Err(e) if e.is_not_found() => Ok((repo, Vec::new(), None)),
+    let (org, unread) = org_labels(api, &slug.owner).await?;
+    Ok((repo, org, unread))
+}
+
+/// The labels of the organization `owner`: none for a user, whose `/orgs/{owner}` is a 404. With
+/// a login that may not read them, none and why, which is no reason to stop.
+pub(super) async fn org_labels(api: &Api, owner: &str) -> Result<(Vec<Label>, Option<String>)> {
+    match labels(api, &LabelScope::Org(owner.to_owned())).await {
+        Ok(org) => Ok((org, None)),
+        Err(e) if e.is_not_found() => Ok((Vec::new(), None)),
         Err(e) => match e.kind() {
             ErrorKind::InsufficientScope { needed, .. } => {
                 let needs = match needed.as_slice() {
@@ -336,12 +342,12 @@ pub(super) async fn usable_labels(
                     "{owner}'s organization labels were not looked at: reading them takes a token \
                      with {needs}"
                 );
-                Ok((repo, Vec::new(), Some(unread)))
+                Ok((Vec::new(), Some(unread)))
             }
             ErrorKind::Forbidden { .. } => {
                 let unread =
                     format!("{owner}'s organization labels may not be read with this login");
-                Ok((repo, Vec::new(), Some(unread)))
+                Ok((Vec::new(), Some(unread)))
             }
             _ => Err(e),
         },

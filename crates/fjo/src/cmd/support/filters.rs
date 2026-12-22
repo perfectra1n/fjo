@@ -59,6 +59,9 @@ pub struct RepoFilters {
     milestone_ids: Vec<i64>,
     /// A label nobody could look up, and why.
     unread: Option<(String, String)>,
+    /// The repository, when it has every label itself, so that nobody looked at its
+    /// organization's ([`RepoFilters::kept`] may have to).
+    org_unread: Option<RepoSlug>,
 }
 
 impl RepoFilters {
@@ -75,6 +78,13 @@ impl RepoFilters {
         if !found.labels.is_empty() {
             let (repo, org, unread) =
                 resolve::usable_labels(api, slug, &found.labels, Matching::Exact).await?;
+            let has = |labels: &[Label], name: &String| labels.iter().any(|l| l.name == *name);
+            if let Some(name) = found.labels.iter().find(|n| has(&repo, n) && has(&org, n)) {
+                return Err(in_both(slug, name));
+            }
+            if found.labels.iter().all(|name| has(&repo, name)) {
+                found.org_unread = Some(slug.clone());
+            }
             let known: Vec<&Label> = repo.iter().chain(&org).collect();
             for name in &found.labels {
                 match (known.iter().filter(|l| l.name == *name).count(), &unread) {
@@ -145,7 +155,26 @@ impl RepoFilters {
     }
 
     /// The items of `found`, what the search `q` answered, that match, saying how many did not.
-    pub fn kept(&self, q: Option<&str>, found: Vec<Issue>) -> Result<Vec<Issue>> {
+    ///
+    /// Where the repository and its organization both have a label by one name, Forgejo lists only
+    /// what carries the two of them. An answer that could be is refused if it is: an empty one, or
+    /// one whose every item carries the name twice. That takes one request, and no other does.
+    pub async fn kept(&self, api: &Api, q: Option<&str>, found: Vec<Issue>) -> Result<Vec<Issue>> {
+        let twice = |name: &String| {
+            found.iter().all(|i| i.labels.iter().filter(|l| l.name == *name).count() > 1)
+        };
+        if let Some(slug) = self.org_unread.as_ref().filter(|_| self.labels.iter().any(twice)) {
+            let (org, unread) = resolve::org_labels(api, &slug.owner).await?;
+            let shared = self.labels.iter().find(|name| org.iter().any(|l| l.name == **name));
+            if let Some(name) = shared {
+                return Err(in_both(slug, name));
+            }
+            if let Some(why) = unread {
+                warn(&format!(
+                    "{why}. The server lists only what carries both if one has the same name"
+                ));
+            }
+        }
         let labelled =
             |i: &Issue| self.labels.iter().all(|name| i.labels.iter().any(|l| l.name == *name));
         if let Some((name, why)) = &self.unread
@@ -159,6 +188,20 @@ impl RepoFilters {
         };
         without_stale(q, found, |i| labelled(i) && in_one(i))
     }
+}
+
+/// `slug` and its organization both have a label called `name`.
+fn in_both(slug: &RepoSlug, name: &str) -> Error {
+    usage(format!(
+        "both {slug} and its organization {} have a label called {:?}, and the server lists only \
+         what carries the two of them",
+        slug.owner,
+        redact::name(name)
+    ))
+    .with_hint(
+        "rename one of them, or search the instance (`--owner`, without `-R`), which lists what \
+         carries either",
+    )
 }
 
 /// The label and milestone filters of a search across an instance.

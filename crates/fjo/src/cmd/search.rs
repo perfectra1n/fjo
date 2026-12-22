@@ -538,7 +538,7 @@ async fn issues(
                 filters::by_author(api, login, &found).await?;
             }
             let found = users.kept(api, q.q.as_deref(), found).await?;
-            named.kept(q.q.as_deref(), found)?
+            named.kept(api, q.q.as_deref(), found).await?
         }
     };
 
@@ -1349,6 +1349,68 @@ mod tests {
         assert_eq!(e.exit_code(), 2, "{e}");
         let hint = e.ctx.hint.clone().unwrap_or_default();
         assert!(hint.contains("organization labels were not looked at"), "{e}: {hint}");
+    }
+
+    /// Bug this prevents: an empty list for a label that both the repository and its organization
+    /// have, because Forgejo lists only what carries the two of them.
+    #[test]
+    fn a_label_the_repository_shares_with_its_organization_is_refused() {
+        // `carried` is how often each of the two issues listed has `b`.
+        let run = |org: Canned, carried: &[usize], labels: &str| {
+            let rows: Vec<_> = carried
+                .iter()
+                .map(|n| {
+                    let labels = vec![serde_json::json!({ "id": 1, "name": "b" }); *n];
+                    serde_json::json!({ "id": 1, "number": 1, "labels": labels })
+                })
+                .collect();
+            let rows = serde_json::Value::from(rows).to_string();
+            let settings = Canned::json(200, r#"{"max_response_items":50}"#);
+            let fake = t::on(t::transport(), "GET", "/api/v1/settings/api", settings);
+            let fake = t::on_fn(fake, "GET", "/api/v1/repos/o/r/labels", |c| {
+                t::paged(c, r#"[{"id":1,"name":"b"},{"id":2,"name":"c"}]"#)
+            });
+            let fake =
+                t::on_fn(fake, "GET", "/api/v1/repos/o/r/issues", move |c| t::paged(c, &rows));
+            let fake = t::on_fn(fake, "GET", "/api/v1/orgs/o/labels", move |c| {
+                match c.query_param("page").is_none_or(|p| p == "1") {
+                    true => org.clone(),
+                    false => Canned::json(200, "[]"),
+                }
+            });
+            let fake = Arc::new(fake);
+            let argv = ["search", "issues", "-R", "o/r", "-l", labels];
+            let listed = numbers(&argv, &fake);
+            (listed, t::calls(&fake, "GET", "/api/v1/orgs/o/labels").len())
+        };
+        let theirs = || Canned::json(200, r#"[{"id":7,"name":"b"},{"id":8,"name":"x"}]"#);
+        // Nothing carries both, all of it does, or another name had the organization read first.
+        for (carried, labels) in [(&[][..], "b"), (&[], "c,b"), (&[2, 2], "b"), (&[1], "x,b")] {
+            let e = run(theirs(), carried, labels).0.expect_err(labels);
+            assert_eq!(e.exit_code(), 2, "{e}");
+            assert!(
+                e.to_string().contains("both o/r and its organization o have a label called \"b\""),
+                "{e}"
+            );
+        }
+        let elsewhere = || Canned::json(200, r#"[{"id":8,"name":"x"}]"#);
+        let user = || Canned::json(404, r#"{"message":"no such organization"}"#);
+        for (org, carried, asked) in [
+            // An item with the name once was not held to both.
+            (theirs(), &[1, 2][..], 0),
+            (elsewhere(), &[], 1),
+            (user(), &[], 1),
+        ] {
+            let (listed, times) = run(org, carried, "b");
+            let (found, said) = listed.unwrap();
+            assert_eq!((found.len(), said.as_str()), (carried.len(), ""), "{carried:?}");
+            assert_eq!(times > 0, asked > 0, "{carried:?}");
+        }
+        // Nobody may look: an empty list is not passed off as sure.
+        let (listed, _) = run(Canned::json(403, r#"{"message":"no"}"#), &[], "b");
+        let (found, said) = listed.unwrap();
+        assert_eq!(found.len(), 0);
+        assert!(said.contains("organization labels may not be read"), "{said}");
     }
 
     /// Bug this prevents: an author Forgejo does not know, or cannot search by, skipped, and
