@@ -1227,6 +1227,28 @@ async fn an_auth_failure_stops_the_reruns_and_keeps_the_ones_before_it() {
     }
 }
 
+/// Bug this prevents: the answer to a run's first rerun lost, and only `fjo ci rerun` offered,
+/// which leaves that run alone: the job rerun is waiting, so the run has not failed any more, and
+/// its other failed jobs stay as they are.
+#[tokio::test]
+async fn a_lost_first_rerun_is_retried_in_its_own_run() {
+    for (answer, exit) in [(Canned::lost(), 6), (Canned::json(502, "{}"), 7)] {
+        let jobs = [job(11, "build", "failure"), job(12, "test", "failure")];
+        let fake =
+            on(testing::transport(), "GET", &jobs_path(6442), Canned::json(200, jobs_body(&jobs)));
+        let now = Canned::json(200, json!(jobs[0]).to_string());
+        let fake = on(fake, "GET", "/api/v1/repos/o/r/actions/jobs/11", now);
+        let fake = on(fake, "POST", "/api/v1/repos/o/r/actions/jobs/11/rerun", answer);
+        let run = run(6442, "ci.yml", "failure");
+        let reruns = rerun_failed(&testing::api(Arc::new(fake)), &slug(), &[&run], |_| {}).await;
+        let e = reruns.into_result(&resolved(None), None, None).expect_err("no answer");
+        assert_eq!(e.exit_code(), exit, "{e:?}");
+        let said =
+            forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
+        assert!(said.contains("fjo run rerun 6442") && said.contains("--failed"), "{said}");
+    }
+}
+
 // ------------------------------------------------------------------------- output contract
 
 /// Every leaf, run whole: human (piped), `--json <fields>`, `--jq`, bare `--json`, the log text,

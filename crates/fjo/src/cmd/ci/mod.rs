@@ -511,7 +511,8 @@ pub(crate) struct Reruns {
     pub reran: usize,
     /// Each job rerun, for the error of a rerun that stopped partway.
     done: Steps,
-    /// The runs left with some of their failed jobs rerun and others not.
+    /// The runs left with some of their failed jobs rerun and others not, or with one that may
+    /// have been: a rerun whose answer was lost.
     partly: Vec<i64>,
     /// Whether a run that failed was left as it was.
     untouched: bool,
@@ -561,7 +562,19 @@ impl Reruns {
             )
             .flag("--failed")
         });
-        let retry = rest.chain(self.untouched.then(|| whole.clone())).map(Into::into);
+        let retry: Vec<_> = rest.chain(self.untouched.then(|| whole.clone())).collect();
+        // For an error that is the command's own: the run it stopped in may have changed.
+        let hint = retry.first().filter(|_| !self.partly.is_empty()).map(|first| {
+            format!("one of its jobs may be rerun; `{first}` reruns those that are still failed")
+        });
+        let alone = |mut failed: Vec<(String, Error)>| {
+            let e = failed.swap_remove(0).1;
+            match hint {
+                Some(hint) => e.with_hint(hint),
+                None => e,
+            }
+        };
+        let retry = retry.into_iter().map(Into::into);
         let mut refused = self.refused;
         if let Some((run, e)) = self.stopped {
             let not_tried = e.ctx.batch.as_ref().map(|b| b.not_tried.clone()).unwrap_or_default();
@@ -570,7 +583,7 @@ impl Reruns {
             let failed = failed.map(|(run, e)| (format!("rerun {run}"), e)).collect();
             return Err(match self.done.several(failed, retry) {
                 Ok(e) => e.ending(Batch { failed: Vec::new(), not_tried }),
-                Err(mut alone) => alone.swap_remove(0).1,
+                Err(failed) => alone(failed),
             });
         }
         if refused.is_empty() {
@@ -607,6 +620,7 @@ impl Reruns {
 /// is failing on the route every other run would take.
 fn stops_the_reruns(e: &Error) -> bool {
     e.stops_a_batch()
+        || e.may_have_arrived()
         || matches!(
             e.kind(),
             ErrorKind::Forbidden { .. }
@@ -660,8 +674,8 @@ pub(crate) async fn rerun_failed(
             say(&format!("reran {} of {}", reran.join(", "), label(run)));
             reruns.reran += 1;
         }
-        if error.as_ref().is_some_and(|e| !forgejo_core::dry_run::withheld(e)) {
-            if reran.is_empty() {
+        if let Some(e) = error.as_ref().filter(|e| !forgejo_core::dry_run::withheld(e)) {
+            if reran.is_empty() && !e.may_have_arrived() {
                 reruns.untouched = true;
             } else {
                 reruns.partly.push(run.id.get());
