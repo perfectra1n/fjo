@@ -268,6 +268,30 @@ mod tests {
         assert!(out.contains("Unlocked issue #6") && out.contains("#4 (T4) is already unlocked"));
     }
 
+    /// Bug this prevents: "run the command again" said of an issue that has its comment and was not
+    /// closed, which comments on it twice.
+    #[test]
+    fn one_of_several_that_was_commented_on_is_finished_and_not_done_again() {
+        let at = "/api/v1/repos/o/r/issues";
+        let refused = Canned::json(422, r#"{"message":"no"}"#);
+        let fake = [("GET", 4), ("GET", 5)].iter().fold(t::transport(), |fake, (method, n)| {
+            let open = Canned::json(200, issue(*n, r#""state":"open""#));
+            t::on(fake, method, &format!("{at}/{n}"), open)
+        });
+        let fake = t::on(fake, "PATCH", &format!("{at}/4"), refused);
+        let closed = Canned::json(201, issue(5, r#""state":"closed""#));
+        let fake = t::on(fake, "PATCH", &format!("{at}/5"), closed);
+        let fake = [4, 5].iter().fold(fake, |fake, n| {
+            let made = Canned::json(201, r#"{"id":1}"#);
+            t::on(fake, "POST", &format!("{at}/{n}/comments"), made)
+        });
+        let argv = ["issue", "close", "4", "5", "-c", "done", "-R", "o/r"];
+        let e = t::run_captured(&argv, Arc::new(fake), t::checkout).0.expect_err("4 is open");
+        let report = &crate::exit::error_json(&e)["error"]["failed"];
+        let finish = serde_json::json!(["fjo issue close 4 --host forge.test -R o/r"]);
+        assert_eq!((&report[0]["finish"], &report[1]), (&finish, &serde_json::Value::Null));
+    }
+
     #[test]
     fn several_print_one_array_and_one_prints_its_document() {
         let run = |argv: &[&str]| {
