@@ -1,0 +1,339 @@
+//! `fjo user email` and `fjo admin user email`: the addresses of an account.
+//!
+//! Forgejo's delete routes answer `204` for an address that is not on the account, and refuse the
+//! primary one with a bare `500` on the route of your own. So `delete` looks each address up
+//! first. An address is one whatever its case, to Forgejo as here.
+//!
+//! There is no route that adds an address to somebody else's account as a second one: `admin user
+//! edit --email` makes it the primary one, and keeps the one before.
+
+use clap::{Args as ClapArgs, Subcommand};
+use forgejo_client::Api;
+use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_model::{CreateEmailOption, DeleteEmailOption, Email};
+
+use crate::args::{Refusal, YesArg};
+use crate::cmd::support::render::YesNo;
+use crate::cmd::support::resolve::{Matching, Miss, Noun, pick};
+use crate::cmd::support::targets::Plan;
+use crate::cmd::support::{self, Emit, FieldTable, Reach, usage};
+use crate::global::GlobalOpts;
+
+pub const FIELDS: FieldTable = FieldTable::Model(forgejo_client::fields::FIELDS_EMAIL);
+
+const ADDRESS: Noun = Noun {
+    one: "email address",
+    many: "email addresses",
+    called: "spelled",
+    keys: "addresses",
+    field: "email",
+};
+
+#[derive(Debug, Subcommand)]
+pub enum Cmd {
+    /// List your email addresses
+    List,
+    // Its help is on `AddArgs`: a line here would hide the longer text there.
+    Add(AddArgs),
+    /// Delete email addresses from your account; the primary one stays
+    Delete(Unwanted),
+}
+
+/// Add email addresses to your account
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Add email addresses to your account.
+
+On an instance that wants addresses confirmed, one added here starts unverified, and Forgejo sends
+no mail about it: ask for that under the account's settings on the web. Which address is the
+primary one is chosen there as well.")]
+pub struct AddArgs {
+    /// The addresses
+    #[arg(value_name = "EMAIL", required = true, value_parser = address)]
+    pub emails: Vec<String>,
+}
+
+/// Not called `DeleteArgs`: `admin user email delete` flattens it into its own, and clap wants the
+/// names of the two groups to differ.
+#[derive(Debug, ClapArgs)]
+pub struct Unwanted {
+    /// The addresses, in any case
+    #[arg(value_name = "EMAIL", required = true, value_parser = address)]
+    pub emails: Vec<String>,
+    #[command(flatten)]
+    pub yes: YesArg,
+}
+
+/// An address, as far as it can be told from a login typed in its place. Forgejo judges the rest.
+pub fn address(s: &str) -> std::result::Result<String, Refusal> {
+    match s.split_once('@') {
+        Some((name, host))
+            if !name.is_empty() && !host.is_empty() && !s.contains(char::is_whitespace) =>
+        {
+            Ok(s.to_owned())
+        }
+        _ => Err(Refusal::new("this is not an email address; give one like ada@example.org")),
+    }
+}
+
+/// Whose addresses.
+#[derive(Debug, Clone, Copy)]
+pub enum Whose<'a> {
+    Yours,
+    /// Another account's, as a site administrator.
+    Account(&'a str),
+}
+
+impl Whose<'_> {
+    async fn list(self, api: &Api) -> Result<Vec<Email>> {
+        match self {
+            Self::Yours => api.user().list_emails().await,
+            Self::Account(login) => api.admin().list_user_emails(login).await,
+        }
+    }
+
+    async fn delete_one(self, api: &Api, email: &str) -> Result<()> {
+        let body = DeleteEmailOption { emails: Some(vec![email.to_owned()]) };
+        match self {
+            Self::Yours => api.user().delete_email(&body).await,
+            Self::Account(login) => api.admin().delete_user_emails(login, &body).await,
+        }
+    }
+
+    /// "your account", "ada's account".
+    fn account(self) -> String {
+        match self {
+            Self::Yours => "your account".to_owned(),
+            Self::Account(login) => format!("{login}'s account"),
+        }
+    }
+
+    /// The refusal to delete the primary address, with what makes another one primary.
+    fn primary_stays(self, email: &str, reach: Reach<'_>) -> Error {
+        let how = match self {
+            Self::Yours => "make another one primary under your account's settings on the web \
+                            first; no API route does it"
+                .to_owned(),
+            Self::Account(login) => format!(
+                "`{}` makes NEW-EMAIL the primary one, and this one can be deleted then",
+                reach.command("admin user edit").operand(login).flag_value("--email", "NEW-EMAIL")
+            ),
+        };
+        usage(format!("{email} is the primary address of {}, which stays; {how}", self.account()))
+    }
+}
+
+pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) -> Result<()> {
+    match cmd {
+        Cmd::List => list(api, globals, emit, Whose::Yours).await,
+        Cmd::Add(a) => add(api, emit, a).await,
+        Cmd::Delete(a) => delete(api, emit, Whose::Yours, a, Reach::of(globals)).await,
+    }
+}
+
+pub async fn list(
+    api: &Api,
+    globals: &GlobalOpts,
+    emit: &mut Emit,
+    whose: Whose<'_>,
+) -> Result<()> {
+    let found = support::Window::whole(globals).of_whole(whose.list(api).await?);
+    let shown = found.counted("email addresses");
+    let yes_no = |yes| support::render::yes_no(yes, YesNo::YesBlank).to_owned();
+    emit.list(&found.items, shown, |t| {
+        t.headers(["EMAIL", "PRIMARY", "VERIFIED"]);
+        for e in &found.items {
+            t.row([e.email.clone(), yes_no(e.primary), yes_no(e.verified)]);
+        }
+    })
+}
+
+/// One request for each address: Forgejo adds those of a list one by one, and answers the first
+/// it refuses as if nothing had been added.
+async fn add(api: &Api, emit: &mut Emit, args: &AddArgs) -> Result<()> {
+    let plan =
+        Plan::resolve(&args.emails, async |e: &String| Ok(e.clone()), |e| e.to_lowercase()).await?;
+    plan.run(async |email| {
+        let body = CreateEmailOption { emails: Some(vec![email.clone()]) };
+        // The answer is every address of the account.
+        let all = api.user().add_email(&body).await?;
+        let Ok(added) = pick(&all, &email, |e| &e.email, Matching::IgnoreCase) else {
+            return Err(Error::new(ErrorKind::Decode {
+                pointer: String::new(),
+                expected: format!("{email} among the addresses of the account"),
+                body_excerpt: String::new(),
+            }));
+        };
+        emit.done(&format!("added {}", added.email));
+        if !added.verified {
+            support::warn(&format!(
+                "{} is not verified yet, and Forgejo sends no mail for an address added like \
+                 this; ask for one under your account's settings on the web",
+                added.email
+            ));
+        }
+        emit.detail(
+            support::to_value(added)?,
+            vec![
+                ("email".to_owned(), added.email.clone()),
+                ("verified".to_owned(), added.verified.to_string()),
+            ],
+        )
+    })
+    .await
+}
+
+pub async fn delete(
+    api: &Api,
+    emit: &Emit,
+    whose: Whose<'_>,
+    args: &Unwanted,
+    reach: Reach<'_>,
+) -> Result<()> {
+    let all = whose.list(api).await?;
+    let check = async |typed: &String| {
+        let found = pick(&all, typed, |e| &e.email, Matching::IgnoreCase);
+        let email = found.map_err(|miss: Miss<'_, Email>| {
+            let one = |e: &Email| e.email.clone();
+            miss.refusal(ADDRESS, typed, &whose.account(), one, |_| String::new())
+        })?;
+        match email.primary {
+            true => Err(whose.primary_stays(&email.email, reach.clone())),
+            false => Ok(email.email.clone()),
+        }
+    };
+    let plan = Plan::resolve(&args.emails, check, Clone::clone).await?;
+    plan.confirm(args.yes, |email| format!("delete {email} from {}", whose.account()))?;
+    plan.run(async |email| {
+        whose.delete_one(api, &email).await?;
+        emit.done(&format!("deleted {email} from {}", whose.account()));
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use forgejo_core::http::FakeTransport;
+    use forgejo_core::http::transport::Canned;
+    use serde_json::json;
+
+    use crate::cmd::support::testing as t;
+
+    const MINE: &str = "/api/v1/user/emails";
+    const ADAS: &str = "/api/v1/admin/users/ada/emails";
+    const ALL: &str = r#"[
+        {"email":"ada@x.test","primary":true,"verified":true},
+        {"email":"Ada@Work.test","primary":false,"verified":false},
+        {"email":"old@x.test","primary":false,"verified":true}]"#;
+
+    fn server() -> Arc<FakeTransport> {
+        let fake = [MINE, ADAS].into_iter().fold(t::transport(), |fake, at| {
+            let fake = t::on(fake, "GET", at, Canned::json(200, ALL));
+            t::on(fake, "DELETE", at, t::empty())
+        });
+        Arc::new(t::on(fake, "POST", MINE, Canned::json(201, ALL)))
+    }
+
+    /// Both groups act on their own route, in the spelling the account has.
+    #[test]
+    fn each_address_is_deleted_as_the_account_spells_it() {
+        for (group, at) in [
+            (&["user", "email", "delete"][..], MINE),
+            (&["admin", "user", "email", "delete", "ada"], ADAS),
+        ] {
+            let fake = server();
+            let argv = [group, &["ada@work.TEST", "old@x.test", "Ada@Work.test", "--yes"]].concat();
+            t::run_captured(&argv, Arc::clone(&fake), t::checkout).0.unwrap();
+            let sent: Vec<_> = t::calls(&fake, "DELETE", at).iter().map(|c| c.body_str()).collect();
+            assert_eq!(sent, [r#"{"emails":["Ada@Work.test"]}"#, r#"{"emails":["old@x.test"]}"#]);
+        }
+    }
+
+    /// Bug this prevents: Forgejo's `204` for an address that is not on the account reported as
+    /// a deletion, and its bare `500` for the primary one as a broken server. Every address is
+    /// looked at before the first is deleted.
+    #[test]
+    fn an_address_that_is_not_there_or_is_primary_deletes_nothing() {
+        for (group, at) in [
+            (&["user", "email", "delete"][..], MINE),
+            (&["admin", "user", "email", "delete", "ada"], ADAS),
+        ] {
+            for (typed, says) in [
+                ("nope@x.test", "has no email address spelled"),
+                ("ADA@x.test", "ada@x.test is the primary address"),
+            ] {
+                let fake = server();
+                for several in [&[typed][..], &["old@x.test", typed]] {
+                    let argv = [group, several, &["--yes"]].concat();
+                    let e = t::run_captured(&argv, Arc::clone(&fake), t::checkout).0.unwrap_err();
+                    assert_eq!(e.exit_code(), 2, "{e}");
+                    assert!(format!("{e:?}").contains(says), "{e:?}");
+                }
+                assert!(t::calls(&fake, "DELETE", at).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn the_refusal_for_another_account_names_the_command_that_changes_the_primary_address() {
+        let argv = ["admin", "user", "email", "delete", "ada", "ada@x.test", "--yes"];
+        let e = t::run_captured(&argv, server(), t::checkout).0.unwrap_err().to_string();
+        assert!(e.contains("fjo admin user edit ada --host forge.test --email NEW-EMAIL"), "{e}");
+        t::assert_pasteable(&e);
+    }
+
+    /// Each address is a request of its own, and one that is not verified is said, since no mail
+    /// will come.
+    #[test]
+    fn an_added_address_is_shown_as_the_account_has_it_now() {
+        let fake = server();
+        let argv = ["user", "email", "add", "ada@work.test", "old@x.test"];
+        let said =
+            t::run_both(&[&argv[..], &["--json", "email,verified"]].concat(), &fake, t::checkout);
+        said.result.unwrap();
+        let out: serde_json::Value = serde_json::from_str(&said.out).unwrap();
+        assert_eq!(
+            out,
+            json!([{"email": "Ada@Work.test", "verified": false},
+                   {"email": "old@x.test", "verified": true}])
+        );
+        assert_eq!(said.err.matches("is not verified yet").count(), 1, "{}", said.err);
+        assert_eq!(t::calls(&fake, "POST", MINE).len(), 2);
+    }
+
+    /// Bug this prevents: a success that does not have the address in it taken for one.
+    #[test]
+    fn an_answer_without_the_address_is_an_error() {
+        let argv = ["user", "email", "add", "new@x.test"];
+        assert!(t::run_captured(&argv, server(), t::checkout).0.is_err());
+    }
+
+    #[test]
+    fn what_is_no_address_is_a_usage_error() {
+        for typed in ["ada", "@x.test", "ada@", "a b@x.test", ""] {
+            for argv in [&["user", "email", "add", typed][..], &["user", "email", "delete", typed]]
+            {
+                let argv = [&["fjo"], argv].concat();
+                assert!(crate::cli::command().try_get_matches_from(&argv).is_err(), "{argv:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn both_lists_have_the_same_columns() {
+        for argv in [&["user", "email", "list"][..], &["admin", "user", "email", "list", "ada"]] {
+            let (result, out) = t::run_captured(argv, server(), t::checkout);
+            result.unwrap();
+            insta::assert_snapshot!("addresses", out);
+        }
+        let (_, out) = t::run_captured(
+            &["user", "email", "list", "--limit", "1", "--json", "email"],
+            server(),
+            t::checkout,
+        );
+        assert_eq!(out, "[{\"email\":\"ada@x.test\"}]\n");
+    }
+}

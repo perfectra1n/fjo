@@ -44,8 +44,9 @@
 //! # Keys
 //!
 //! `admin user key` manages the SSH keys of *another* account; `fjo user ssh-key` manages your
-//! own.
+//! own. `admin user email` is to `fjo user email` the same.
 
+mod email;
 mod key;
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -131,6 +132,12 @@ pub enum Cmd {
     /// `fjo user ssh-key` manages your own.
     #[command(subcommand)]
     Key(key::Cmd),
+
+    /// Email addresses of another account
+    ///
+    /// `fjo user email` manages your own, and `fjo admin email search` finds whose an address is.
+    #[command(subcommand)]
+    Email(email::Cmd),
 }
 
 #[derive(Debug, ClapArgs)]
@@ -351,6 +358,7 @@ pub fn fields(cmd: &Cmd) -> FieldTable {
         Cmd::List(_) | Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => FieldTable::Op(OP_USER),
         Cmd::Rename(_) | Cmd::Delete(_) => FieldTable::REPORTS,
         Cmd::Key(c) => key::fields(c),
+        Cmd::Email(c) => email::fields(c),
     }
 }
 
@@ -359,6 +367,7 @@ pub fn writes(cmd: &Cmd) -> bool {
         Cmd::List(_) | Cmd::View(_) => false,
         Cmd::Create(_) | Cmd::Edit(_) | Cmd::Rename(_) | Cmd::Delete(_) => true,
         Cmd::Key(c) => key::writes(c),
+        Cmd::Email(c) => email::writes(c),
     }
 }
 
@@ -378,7 +387,8 @@ pub fn check(cmd: &Cmd) -> Result<()> {
         | Cmd::Edit(_)
         | Cmd::Rename(_)
         | Cmd::Delete(_)
-        | Cmd::Key(_) => Ok(()),
+        | Cmd::Key(_)
+        | Cmd::Email(_) => Ok(()),
     }
 }
 
@@ -399,6 +409,7 @@ pub async fn run(
         Cmd::Rename(a) => rename(rt, api, emit, a, support::Reach::of(globals)).await,
         Cmd::Delete(a) => delete(api, emit, a).await,
         Cmd::Key(c) => key::run(api, globals, emit, c).await,
+        Cmd::Email(c) => email::run(api, globals, emit, c).await,
     }
 }
 

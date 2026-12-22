@@ -129,3 +129,115 @@ fn an_organization_is_renamed_and_its_checkout_is_told() {
     let _ = inst.api("DELETE", &format!("repos/{new}/r"), None);
     let _ = inst.api("DELETE", &format!("orgs/{new}"), None);
 }
+
+/// Each setting is read back from the server, and a theme it does not have is an error although
+/// Forgejo's answer to the edit repeats it.
+#[test]
+fn the_profile_changes_where_it_was_named_and_nowhere_else() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["user edit"]);
+    let user = inst.scoped_user("profile", &["write:user"]).expect("an account of its own");
+    let edit = |flags: &[&str]| inst.fjo_as(&user.token, [&["user", "edit"], flags].concat());
+    let now = || read(inst, &user.token, "user/settings");
+    let before = now();
+
+    edit(&[
+        "--full-name",
+        "Ada Lovelace",
+        "-d",
+        "Engines",
+        "--website",
+        "https://example.org/ada",
+        "--location",
+        "London",
+        "--pronouns",
+        "she/her",
+        "--language",
+        "de-DE",
+        "--theme",
+        "forgejo-dark",
+        "--diff-view",
+        "split",
+        "--hide-email",
+        "--hide-pronouns",
+        "--hide-activity",
+        "--no-repo-unit-hints",
+    ])
+    .assert_ok("user edit of everything");
+    assert_eq!(
+        now(),
+        serde_json::json!({
+            "full_name": "Ada Lovelace", "description": "Engines",
+            "website": "https://example.org/ada", "location": "London", "pronouns": "she/her",
+            "language": "de-DE", "theme": "forgejo-dark", "diff_view_style": "split",
+            "hide_email": true, "hide_pronouns": true, "hide_activity": true,
+            "enable_repo_unit_hints": false,
+        })
+    );
+
+    edit(&["--website", "", "--no-hide-email", "--theme", ""]).assert_ok("user edit that clears");
+    let cleared = now();
+    assert_eq!(cleared["website"], "");
+    assert_eq!(cleared["hide_email"], false);
+    assert_eq!(cleared["theme"], before["theme"], "an empty theme is the default one");
+    assert_eq!(cleared["full_name"], "Ada Lovelace");
+
+    edit(&["--theme", "no-such-theme", "--location", "Rome"])
+        .assert_code(1, "user edit with an unknown theme")
+        .assert_says("no-such-theme");
+    assert_eq!(now()["location"], "Rome");
+    edit(&["--website", "not a url"]).assert_code(1, "user edit with a bad website");
+}
+
+/// Adding, listing and deleting, as the account itself and as an administrator, and the three
+/// deletions Forgejo answers in a way that would mislead.
+#[test]
+fn addresses_are_added_listed_and_deleted_by_their_owner_and_by_an_administrator() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: [
+        "user email list", "user email add", "user email delete",
+        "admin user email list", "admin user email delete",
+    ]);
+    let user = inst.scoped_user("addresses", &["write:user"]).expect("an account of its own");
+    let name = &user.name;
+    let own = |words: &[&str]| inst.fjo_as(&user.token, [&["user", "email"], words].concat());
+    let listed = || {
+        let all = read(inst, &user.token, "user/emails");
+        let all = all.as_array().expect("a list").iter();
+        let mut all: Vec<String> =
+            all.map(|e| e["email"].as_str().unwrap_or_default().to_owned()).collect();
+        all.sort();
+        all
+    };
+    let primary = format!("{name}@example.invalid");
+    let [one, two, three] =
+        ["One", "two", "three"].map(|which| format!("{which}-{name}@example.invalid"));
+
+    own(&["add", &one, &two, &three]).assert_ok("user email add");
+    let mut all = vec![primary.clone(), one.clone(), two.clone(), three.clone()];
+    all.sort();
+    assert_eq!(listed(), all);
+    own(&["add", &two]).assert_code(1, "an address that is taken").assert_says("has been used");
+    let shown = own(&["list", "--json", "email,primary"]);
+    shown.assert_ok("user email list");
+    let shown = shown.json();
+    assert_eq!(shown.as_array().map(Vec::len), Some(4), "{shown}");
+
+    // Found whatever the case, as Forgejo finds it.
+    own(&["delete", &one.to_uppercase(), "--yes"]).assert_ok("user email delete");
+    assert!(!listed().contains(&one));
+    own(&["delete", &two, &one, "--yes"]).assert_code(2, "an address that is not there");
+    own(&["delete", &two, &primary, "--yes"]).assert_code(2, "the primary address");
+    assert!(listed().contains(&two), "a refused deletion deleted the address before it");
+
+    let admin = |words: &[&str]| inst.fjo([&["admin", "user", "email"], words].concat());
+    admin(&["list", name]).assert_ok("admin user email list").assert_says(&three);
+    admin(&["delete", name, &two, "--yes"]).assert_ok("admin user email delete");
+    admin(&["delete", name, &primary, "--yes"])
+        .assert_code(2, "the primary address")
+        .assert_says(&format!("fjo admin user edit {name}"));
+    // What that hint says: the new one becomes primary and the old one can go.
+    inst.fjo(["admin", "user", "edit", name, "--email", &three]).assert_ok("admin user edit");
+    admin(&["delete", name, &primary, "--yes"]).assert_ok("admin user email delete");
+    assert_eq!(listed(), [three]);
+}

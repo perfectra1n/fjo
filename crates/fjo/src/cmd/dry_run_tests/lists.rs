@@ -149,6 +149,7 @@ impl List {
 
 const ID: &str = r#"{"id":#}"#;
 const NAMED: &str = r#"{"id":#,"name":"n#"}"#;
+const EMAIL: &str = r#"{"email":"u@x#"}"#;
 const LOGIN: &str = r#"{"id":#,"login":"u#"}"#;
 const REPO: &str = r#"{"id":#,"name":"r#","full_name":"o/r#","owner":{"id":1,"login":"o"}}"#;
 const ISSUE: &str = r#"{"id":#,"number":#,"title":"t#","state":"open"}"#;
@@ -198,6 +199,9 @@ const LISTS: &[List] = &[
         .serves(Serves::Whole),
     list(&["admin", "repo", "list"], "/api/v1/repos/search", REPO).serves(Serves::Envelope("data")),
     list(&["admin", "runner", "list"], "/api/v1/admin/actions/runners", NAMED),
+    list(&["admin", "user", "email", "list", "u"], "/api/v1/admin/users/u/emails", EMAIL)
+        .key(".email")
+        .serves(Serves::Whole),
     list(&["admin", "user", "key", "list", "u"], "/api/v1/users/u/keys", ID),
     list(&["admin", "user", "list"], "/api/v1/admin/users", LOGIN),
     list(&["block", "list"], "/api/v1/user/list_blocked", r#"{"block_id":#}"#).key(".block_id"),
@@ -361,6 +365,9 @@ const LISTS: &[List] = &[
     list(&["topic", "list"], "/api/v1/repos/o/r/topics", r##""t#""##)
         .key(".[]")
         .serves(Serves::Envelope("topics")),
+    list(&["user", "email", "list"], "/api/v1/user/emails", EMAIL)
+        .key(".email")
+        .serves(Serves::Whole),
     list(&["user", "gpg-key", "list"], "/api/v1/user/gpg_keys", ID),
     list(&["user", "list"], "/api/v1/users/search", LOGIN).serves(Serves::Envelope("data")),
     list(&["user", "ssh-key", "list"], "/api/v1/user/keys", ID),

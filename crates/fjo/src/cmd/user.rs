@@ -30,7 +30,9 @@
 //! storing it is `fjo auth login`'s job, and doing it in two places would mean two places to leak
 //! from.
 
+pub(crate) mod emails;
 mod keys;
+mod profile;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
@@ -63,6 +65,11 @@ pub enum Cmd {
     View(ViewArgs),
     /// Search the instance's users
     List(ListArgs),
+    // Its help is on `profile::Args`: a line here would hide the longer text there.
+    Edit(Box<profile::Args>),
+    /// Your email addresses
+    #[command(subcommand)]
+    Email(emails::Cmd),
     /// Set or remove your avatar
     #[command(subcommand)]
     Avatar(avatar::Cmd),
@@ -244,6 +251,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         match &args.command {
             Cmd::View(a) => view(emit, &api, a).await,
             Cmd::List(a) => list(emit, globals, &api, a).await,
+            Cmd::Edit(a) => profile::edit(&api, emit, a, Reach::of(globals)).await,
+            Cmd::Email(cmd) => emails::run(&api, globals, emit, cmd).await,
             Cmd::Avatar(cmd) => {
                 let image = cmd.image()?;
                 avatar::run(&api, emit, &avatar::Of::User(globals.sudo.as_deref()), cmd, image)
@@ -300,7 +309,10 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
         Cmd::Token(TokenCmd::List(_)) => FieldTable::Op("userGetTokens"),
         Cmd::Token(TokenCmd::Create(_)) => FieldTable::Op("userCreateToken"),
         Cmd::Stars(_) => FieldTable::Op("userCurrentListStarred"),
-        Cmd::Avatar(_)
+        Cmd::Edit(_) => profile::FIELDS,
+        Cmd::Email(emails::Cmd::List | emails::Cmd::Add(_)) => emails::FIELDS,
+        Cmd::Email(emails::Cmd::Delete(_))
+        | Cmd::Avatar(_)
         | Cmd::SshKey(KeyCmd::Delete(_))
         | Cmd::GpgKey(GpgCmd::Delete(_))
         | Cmd::Token(TokenCmd::Delete(_))
