@@ -171,6 +171,26 @@ async fn a_worktree_goes_with_nothing_in_it_that_is_not_pushed() {
         stopped.there(&["checkout", "-q", "f"]);
     }
 
+    // Names that git writes in quotes, or that begin with what separates them.
+    #[cfg(unix)]
+    for name in ["q\"t", " x", "a\nb"] {
+        std::fs::write(stopped.dir.join(name), "x\n").unwrap();
+        stopped.there(&["add", "--", name]);
+        stopped.there(&["commit", "-q", "-m", "odd"]);
+        let pushed = stopped.there(&["rev-parse", "HEAD"]);
+        stopped.there(&["update-index", "--skip-worktree", "--", name]);
+        std::fs::write(stopped.dir.join(name), "mine\n").unwrap();
+        let (gone, said) = stopped.remove(&pushed);
+        assert!(!gone && stopped.dir.exists() && said.contains("not committed: "), "{said}");
+        stopped.there(&["update-index", "--no-skip-worktree", "--", name]);
+        stopped.there(&["checkout", "-q", "--", name]);
+    }
+    let pushed = stopped.there(&["rev-parse", "HEAD"]);
+    let stays = |because: &str| {
+        let (gone, said) = stopped.remove(&pushed);
+        assert!(!gone && stopped.dir.exists() && said.contains(because), "{said}");
+    };
+
     stopped.there(&["commit", "-q", "--allow-empty", "-m", "later"]);
     stays("commits that were not pushed");
     let (gone, said) = stopped.remove(&stopped.there(&["rev-parse", "HEAD"]));

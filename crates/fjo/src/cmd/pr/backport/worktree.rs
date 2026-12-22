@@ -9,6 +9,7 @@ use forgejo_core::Result;
 use forgejo_core::context::git::{BranchName, GitCtx, Operation};
 
 use super::record::Record;
+use crate::cmd::diff_view::quoted;
 use crate::cmd::support::{self, steps, usage};
 
 /// Where the backport on `branch` is made. No two branches share it: `/`, which no file name can
@@ -196,14 +197,18 @@ fn uncommitted(tree: &dyn GitCtx) -> Result<Vec<String>> {
 /// The files that git was told to look away from (`update-index --assume-unchanged` and
 /// `--skip-worktree`): nothing it says about the worktree covers them.
 fn hidden(tree: &dyn GitCtx, dir: &Path) -> Result<Vec<String>> {
-    let files = tree.stdout_of(&["ls-files", "-v"])?;
-    let is_hidden = |line: &&str| {
-        let (tag, name) = line.split_at(1);
-        // What a sparse checkout leaves out is marked too, and is not there.
-        tag.chars().all(|c| c.is_ascii_lowercase())
-            || (tag == "S" && dir.join(name.trim_start()).symlink_metadata().is_ok())
+    // Without -z git puts a name like `q"t` in quotes.
+    let files = tree.stdout_of(&["ls-files", "-v", "-z"])?;
+    let there = |name: &str| {
+        // One that is not UTF-8 was not read as it is, so whether it is there is not known.
+        name.contains(char::REPLACEMENT_CHARACTER) || dir.join(name).symlink_metadata().is_ok()
     };
-    Ok(files.lines().filter(is_hidden).map(|line| format!(" {line}")).collect())
+    let hidden =
+        files.split('\0').filter_map(|entry| entry.split_once(' ')).filter(|(tag, name)| {
+            // What a sparse checkout leaves out is marked too, and is not there.
+            tag.chars().all(|c| c.is_ascii_lowercase()) || (*tag == "S" && there(name))
+        });
+    Ok(hidden.map(|(_, name)| format!("   {}", quoted(name))).collect())
 }
 
 #[cfg(test)]
