@@ -309,6 +309,7 @@ impl std::error::Error for Error {
             | QuotaExceeded { .. }
             | Archived { .. }
             | StateConflict { .. }
+            | NotMade(_)
             | ChecksPending { .. }
             | ChecksFailed { .. }
             | RunFailed { .. }
@@ -1516,6 +1517,13 @@ pub enum ErrorKind {
         state: Option<String>,
         server_message: String,
     },
+    /// Forgejo answered a write with success, and its answer, or a look afterwards, shows that a
+    /// change asked for was not made. The message says which, and why when that is known; it is
+    /// the headline, so it has to say everything.
+    ///
+    /// Not [`ErrorKind::Usage`]: the command line was right, and a script that reads exit 2 as
+    /// "fix the invocation" would be misled. Built by [`not_made`].
+    NotMade(String),
     /// A pull request's or a commit's status checks have not finished.
     ///
     /// Deliberately not a flavour of "checks failed": nothing has failed, and the remedy is to
@@ -1958,6 +1966,7 @@ impl ErrorKind {
             | QuotaExceeded { .. }
             | Archived { .. }
             | StateConflict { .. }
+            | NotMade(_)
             | Forbidden { .. }
             | UnexpectedStatus { .. }
             | ChecksFailed { .. }
@@ -2143,6 +2152,7 @@ impl ErrorKind {
             | QuotaExceeded { .. }
             | Archived { .. }
             | StateConflict { .. }
+            | NotMade(_)
             | PaginationDidNotTerminate { .. }
             | Decode { .. }
             | Io(_)
@@ -2202,11 +2212,20 @@ impl From<std::io::Error> for Error {
 /// The credentials of a URL in the message are masked: it quotes what was typed, and a label, an
 /// asset or a package may be called anything, a URL included.
 pub fn usage(msg: impl Into<String>) -> Error {
-    let msg = msg.into();
-    Error::new(ErrorKind::Usage(match crate::http::redact::urls_in_text(&msg) {
+    Error::new(ErrorKind::Usage(without_credentials(msg.into())))
+}
+
+/// The error of a write that Forgejo answered with success and left a change out of
+/// ([`ErrorKind::NotMade`]): exit 1. Credentials in the message are masked as in [`usage`].
+pub fn not_made(msg: impl Into<String>) -> Error {
+    Error::new(ErrorKind::NotMade(without_credentials(msg.into())))
+}
+
+fn without_credentials(msg: String) -> String {
+    match crate::http::redact::urls_in_text(&msg) {
         Cow::Borrowed(_) => msg,
         Cow::Owned(masked) => masked,
-    }))
+    }
 }
 
 /// A local failure that nothing on the command line caused: the HTTP client would not build, a

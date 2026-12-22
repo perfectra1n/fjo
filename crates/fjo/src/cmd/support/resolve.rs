@@ -28,7 +28,7 @@ use futures::{StreamExt, TryStreamExt};
 
 use super::set_edit::SetEdit;
 use super::steps::Steps;
-use super::{not_found, usage};
+use super::{not_found, not_made, usage};
 use crate::args::{RevArg, StateFilter};
 
 /// How a typed name is matched against what exists. Each caller states its rule; nothing is
@@ -159,9 +159,7 @@ impl<T> Miss<'_, T> {
             // Only a lookup by the exact name leaves one behind.
             Miss::None { mut known } => {
                 known.sort_unstable();
-                let near = near(&name, &known).map_or_else(String::new, |near| {
-                    format!(" (did you mean {near}? Upper and lower case differ here)")
-                });
+                let near = did_you_mean(&name, &known);
                 usage(format!(
                     "{place} has no {} {} {name:?}{near}; it has: {}",
                     noun.one,
@@ -196,6 +194,14 @@ pub fn near(name: &str, known: &[&str]) -> Option<String> {
     near.sort_unstable();
     near.dedup();
     (!near.is_empty()).then(|| near.join(" or "))
+}
+
+/// What a lookup by the exact `name` that found nothing adds to its refusal: the names of `known`
+/// that differ only in case, or nothing.
+pub fn did_you_mean(name: &str, known: &[&str]) -> String {
+    near(name, known).map_or_else(String::new, |near| {
+        format!(" (did you mean {near}? Upper and lower case differ here)")
+    })
 }
 
 /// The way out of two items sharing a name: rename or delete one by its id, at `collection`,
@@ -1012,7 +1018,7 @@ pub fn made_at(kind: &str, name: &str, asked: &CommitSha, got: &str) -> Result<(
     }
     let mut steps = Steps::default();
     steps.done(format!("the {kind} {name} was created"));
-    let e = usage(format!("Forgejo answered that it is at {got}"));
+    let e = not_made(format!("Forgejo answered that it is at {got}"));
     Err(steps.failed(format!("have it at {asked}"), e, None))
 }
 

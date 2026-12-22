@@ -97,7 +97,7 @@ pub use value_file::{FileArg, Shape};
 pub use web::{ListPage, WebUrl, left_behind};
 
 /// A usage error: exit 2, and the message is the whole content.
-pub use forgejo_core::error::usage;
+pub use forgejo_core::error::{not_made, usage};
 
 /// All of `stdin`, as text, for a flag whose value was `-`.
 ///

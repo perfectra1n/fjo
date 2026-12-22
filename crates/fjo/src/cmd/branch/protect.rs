@@ -39,7 +39,7 @@ use crate::cmd::protection::{
 use crate::cmd::support::set_edit::{Compare, SetEdit};
 use crate::cmd::support::steps::Steps;
 use crate::cmd::support::targets::Plan;
-use crate::cmd::support::{self, Emit, resolve, usage};
+use crate::cmd::support::{self, Emit, not_made, resolve, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -612,7 +612,7 @@ impl Work<'_> {
         }
         let name = &rule.rule_name;
         let view = self.ctx.command_with("branch protection view", &[name.as_str()]);
-        let e = usage(format!("Forgejo answered with other settings: {}", otherwise.join(", ")));
+        let e = not_made(format!("Forgejo answered with other settings: {}", otherwise.join(", ")));
         Err(steps.failed(format!("give {name} the settings asked for"), e, [view.into()]))
     }
 
@@ -641,8 +641,8 @@ impl Work<'_> {
             (true, name) if name == rule.rule_name => return Ok(()),
             // It names the rule to administrators alone.
             (true, "") => return Ok(()),
-            (true, other) => usage(format!("Forgejo applies the rule {other} to {branch}")),
-            (false, _) => usage(format!("Forgejo says that {branch} is not protected")),
+            (true, other) => not_made(format!("Forgejo applies the rule {other} to {branch}")),
+            (false, _) => not_made(format!("Forgejo says that {branch} is not protected")),
         };
         let undo = self.ctx.command_with("branch unprotect", &[rule.rule_name.as_str()]);
         let e = if new { e.with_hint(format!("`{undo}` removes the new rule again")) } else { e };

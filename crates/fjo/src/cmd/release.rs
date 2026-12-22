@@ -780,7 +780,7 @@ async fn delete_tag(rt: &Runtime, cx: &Cx, tag: &str) -> Result<&'static str> {
             let mut steps = Steps::default();
             steps.done(format!("release {tag} was deleted"));
             // Of a tag that stayed, the error says how git deletes it, which `tag delete` cannot.
-            let stayed = matches!(e.kind(), forgejo_core::ErrorKind::StateConflict { .. });
+            let stayed = matches!(e.kind(), forgejo_core::ErrorKind::NotMade(_));
             let repo = cx.repo()?;
             let retry = (!stayed).then(|| steps::delete("tag delete", repo, tag));
             Err(steps.failed(format!("delete the git tag {tag}"), e, retry))

@@ -87,7 +87,7 @@ impl LabelEdit {
             rest.done(format!("label {} was added to #{this}", names(&there)));
         }
         let left_out = names(&left);
-        let e = support::usage(format!(
+        let e = support::not_made(format!(
             "Forgejo left out label {left_out} and gave no reason. See the labels of {} with \
              `{}`: it may be gone, or of one exclusive scope with another",
             at.slug,
@@ -271,7 +271,7 @@ fn is_an_organizations(label: &Label) -> bool {
 /// A label [`detach`] was asked to take off and the issue still carries: Forgejo took the
 /// identifier for another label, and answers a removal of one that is not attached with success.
 fn still_attached(slug: &RepoSlug, this: IssueIndex, label: &Label) -> Error {
-    support::usage(format!(
+    support::not_made(format!(
         "label {:?} is still attached to #{this}: another label of {slug} has that name or \
          number, and Forgejo resolves a removal to it. Rename one of the two, or remove the label \
          in a browser",

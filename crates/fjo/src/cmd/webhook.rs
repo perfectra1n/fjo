@@ -606,7 +606,7 @@ async fn edit(
         steps.done(updated);
         return Err(steps.failed(
             "clear the Authorization header",
-            support::usage(
+            support::not_made(
                 "Forgejo kept the stored header; delete and recreate the webhook without one",
             ),
             [],
@@ -696,7 +696,7 @@ fn check_applied(done: String, wanted: &BTreeSet<String>, hook: &Hook, edited: b
     let extra = has.difference(wanted).map(|e| (format!("switch off {e}"), e));
     let failed: Vec<_> = missing
         .chain(extra)
-        .map(|(step, event)| (step, support::usage(why_not_applied(event, edited))))
+        .map(|(step, event)| (step, support::not_made(why_not_applied(event, edited))))
         .collect();
     if failed.is_empty() {
         return Ok(());

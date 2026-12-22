@@ -13,15 +13,15 @@ use forgejo_core::types::RepoSlug;
 use forgejo_model::{EditRepoOption, Repository};
 
 use crate::args::MergeStyleUnit;
+use crate::cmd::support::not_made;
 use crate::cmd::support::steps::{Steps, Undone};
-use crate::cmd::support::usage;
 
 /// A new repository that was to be public and is not: with `[repository] FORCE_PRIVATE`, Forgejo
 /// makes it private without a word. The other way round does not happen.
 pub(super) fn forced_private(private: bool, made: &Repository) -> Option<Undone> {
     (!private && made.private).then(|| Undone {
         doing: "make it public".to_owned(),
-        why: usage(
+        why: not_made(
             "it is private: this instance makes every new repository so ([repository] \
              FORCE_PRIVATE), and only an administrator can change it",
         ),
@@ -60,7 +60,7 @@ pub(super) fn check(
     if kept > 0 {
         steps.done("the other settings are as asked");
     }
-    let failed = ignored.into_iter().map(|i| (i.doing, usage(i.why))).collect();
+    let failed = ignored.into_iter().map(|i| (i.doing, not_made(i.why))).collect();
     match steps.several(failed, []) {
         Ok(e) => Err(e),
         // Not reached: a step is done.

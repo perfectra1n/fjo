@@ -398,6 +398,7 @@ pub fn remedy(err: &Error) -> Remedy {
         | ErrorKind::Cancelled { .. }
         | ErrorKind::DryRunWithheld { .. }
         // The message is all there is to say.
+        | ErrorKind::NotMade(_)
         | ErrorKind::Usage(_) => return Remedy::default(),
         ErrorKind::GitFailed { redirects_off, .. } => {
             git_remedy(Advice::new(), None, *redirects_off)
@@ -762,7 +763,7 @@ pub fn headline(kind: &ErrorKind) -> String {
 
         Decode { .. } => "unexpected API response format".to_owned(),
 
-        Usage(msg) => msg.clone(),
+        NotMade(msg) | Usage(msg) => msg.clone(),
         UnknownJsonField { given, .. } => {
             // Not "--json": the same selection is made by --csv, and the message must fit both.
             format!("unknown output field: {given}")
@@ -3165,6 +3166,14 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "changing token scopes does not resolve a state conflict.",
             )),
 
+        // As with `Usage`, the message is the whole explanation. What is left is where to look.
+        NotMade(_) => a
+            .todo(Line::text(
+                "Forgejo answered with success, so whatever else was asked for is done. See what it \
+                 holds now before running the command again:",
+            ))
+            .todo(Line::step(1, api_command(ctx))),
+
         ChecksPending { repo, subject, pending } => {
             let (host, slug) = addressed(repo.as_ref(), ctx);
             let host = host.as_deref();
@@ -4179,6 +4188,7 @@ mod tests {
             Archived { .. } => "Archived",
             PaginationDidNotTerminate { .. } => "PaginationDidNotTerminate",
             StateConflict { .. } => "StateConflict",
+            NotMade(_) => "NotMade",
             ChecksPending { .. } => "ChecksPending",
             ChecksFailed { .. } => "ChecksFailed",
             RunFailed { .. } => "RunFailed",
@@ -4813,6 +4823,7 @@ mod tests {
                 expected: "invalid type: null, expected a string".into(),
                 body_excerpt: r#"[{"head":{"repo":{"owner":null}}}]"#.into(),
             },
+            NotMade("the milestone did not change".into()),
             Usage("--limit expects a positive integer".into()),
             UnknownJsonField {
                 given: "titel".into(),
