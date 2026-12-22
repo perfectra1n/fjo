@@ -74,11 +74,29 @@ impl Triad {
         self.fields.is_some() || self.filter.is_some() || self.template.is_some()
     }
 
+    /// Whether machine output selects `field`: always, unless `--json` (or `--csv`) names only
+    /// others. For a command that answers a field with requests of its own.
+    pub fn selects(&self, field: &str) -> bool {
+        self.is_explicit()
+            && self.fields.as_ref().is_none_or(|f| f.iter().any(|name| name == field))
+    }
+
     /// Render one document through the pipeline.
     pub fn render(&self, value: Value, term: &Term, out: &mut impl Write) -> Result<()> {
         self.pipeline().render(value, term, out)?;
         out.flush()?;
         Ok(())
+    }
+
+    /// Render one record of a stream through the pipeline (see [`Pipeline::render_record`]).
+    pub fn render_record(
+        &self,
+        value: Value,
+        term: &Term,
+        header: crate::output::csv::Header,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        self.pipeline().render_record(value, term, header, out)
     }
 }
 
