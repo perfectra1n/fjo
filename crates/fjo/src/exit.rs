@@ -365,6 +365,10 @@ fn warning_text(warning: &Error, color: render::Color) -> String {
         Some(hint) => advised.with_hint(hint.clone()),
         None => advised,
     };
+    let advised = match &warning.ctx.instance {
+        Some(host) => advised.on_instance(host.clone()),
+        None => advised,
+    };
     let mut text = format!("{label} {}\n", render::error_headline(warning));
     let full = render::render(&advised, color);
     let body = full.split_once('\n').map(|(_, rest)| rest).unwrap_or("");

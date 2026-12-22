@@ -38,9 +38,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
 
     let mut creds = setup.credentials(&key, env_secrets_for);
     let token = crate::runtime::read_token(&mut creds, &mut setup.hosts, &key, login.as_deref())?;
-    for kind in creds.take_warnings() {
-        common::warn(&forgejo_core::Error::new(kind));
-    }
+    common::warn_of(&mut creds, &key);
     crate::runtime::remember_store(&mut setup.hosts);
 
     let Some(token) = token else {

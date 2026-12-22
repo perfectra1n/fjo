@@ -20,7 +20,7 @@ use secrecy::{ExposeSecret, SecretString};
 use forgejo_core::web::{LoginStep, WebClient, WebCredential, login, session};
 
 use super::login::Target;
-use crate::cmd::auth::common::{Setup, warn};
+use crate::cmd::auth::common::{Setup, warn_of};
 use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 
@@ -154,8 +154,6 @@ pub(crate) fn store(setup: &mut Setup, key: &HostKey, cred: &WebCredential) -> R
     let doc = cred.to_json()?;
     setup.hosts.logged_in(key, &cred.user);
     creds.store_in(&mut setup.hosts, key, &cred.user, Slot::Web, &doc, Grant::default())?;
-    for kind in creds.take_warnings() {
-        warn(&forgejo_core::Error::new(kind));
-    }
+    warn_of(&mut creds, key);
     setup.hosts.save_if_dirty()
 }

@@ -119,9 +119,7 @@ pub(super) fn run(
         setup.hosts.set_active(key)?;
         setup.hosts.select_login(key, &me.login)?;
         setup.hosts.save_if_dirty()?;
-        for kind in creds.take_warnings() {
-            common::warn(&Error::new(kind));
-        }
+        common::warn_of(&mut creds, key);
 
         let mut out = Emit::plain(globals);
         out.line(&format!("Logged in to {key} as {}", me.login))?;

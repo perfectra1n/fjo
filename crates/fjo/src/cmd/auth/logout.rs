@@ -2,7 +2,8 @@
 
 use clap::Args as ClapArgs;
 use forgejo_core::Result;
-use forgejo_core::config::{Credentials, HostKey, Hosts, Origin};
+use forgejo_core::config::secrets::KEYRING_SERVICE;
+use forgejo_core::config::{Credentials, HostEntry, HostKey, Hosts, Origin};
 use forgejo_core::error::{ErrorKind, WarningFix};
 
 use super::common::{self, Setup};
@@ -53,6 +54,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // `forget` before `remove_login`, not after: the file store finds the token *through* the
     // login entry, so deleting the entry first would leave the token behind in `hosts.toml` —
     // a logout that leaves the secret on disk.
+    let settings = setup.hosts.get(&key).map(HostEntry::token_settings_url);
     creds.forget(&mut setup.hosts, &key, &login)?;
     let removed = setup.hosts.remove_login(&key, &login)?;
 
@@ -65,9 +67,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     }
     setup.hosts.save_if_dirty()?;
 
-    for kind in creds.take_warnings() {
-        common::warn(&forgejo_core::Error::new(kind));
-    }
+    warn_what_is_left(&mut creds, &key, &login, settings.as_deref());
 
     warn_if_token_exported();
 
@@ -83,6 +83,28 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         out.line(&format!("{key} had no other logins and was removed from hosts.toml"))?;
     }
     Ok(())
+}
+
+/// What `creds` could not remove: a keyring that does not answer keeps what it holds.
+fn warn_what_is_left(
+    creds: &mut Credentials<'_>,
+    key: &HostKey,
+    login: &str,
+    settings: Option<&str>,
+) {
+    for kind in creds.take_warnings() {
+        let kept = matches!(kind, ErrorKind::KeyringUnavailable { .. });
+        let warning = forgejo_core::Error::new(kind).on_instance(key.as_str());
+        common::warn(&if kept {
+            warning.with_hint(format!(
+                "a credential the keyring holds for {login} on {key} is still there: delete the \
+                 entry {KEYRING_SERVICE}:{login}@{key} in it, or a token at {}",
+                settings.unwrap_or_default()
+            ))
+        } else {
+            warning
+        });
+    }
 }
 
 /// A token in the environment outlives any logout: say so, since fjo keeps using it.
@@ -120,11 +142,12 @@ fn remove_bare_host(
     let question = format!("Remove {key}, which has no logins, from hosts.toml?");
     support::confirm(args.yes, support::Action::Question(&question))?;
     let mut creds = setup.credentials(key, forgejo_core::config::EnvSecrets::default());
+    let entry = setup.hosts.get(key);
+    let settings = entry.map(HostEntry::token_settings_url);
+    let login = entry.and_then(|h| h.active_login.clone()).unwrap_or_default();
     forget_bare_host(&mut creds, &mut setup.hosts, key)?;
     setup.hosts.save_if_dirty()?;
-    for kind in creds.take_warnings() {
-        common::warn(&forgejo_core::Error::new(kind));
-    }
+    warn_what_is_left(&mut creds, key, &login, settings.as_deref());
     Emit::plain(globals).line(&format!("{key} had no logins and was removed from hosts.toml"))?;
     Ok(())
 }

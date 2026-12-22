@@ -448,9 +448,7 @@ pub(super) fn store_token(
 
         // Printed after the store attempt, so a keyring that could not be reached is reported
         // together with the fallback that was used instead of it.
-        for kind in creds.take_warnings() {
-            common::warn(&forgejo_core::Error::new(kind));
-        }
+        common::warn_of(&mut creds, key);
 
         let mut out = Emit::plain(globals);
         out.line(&format!("Logged in to {key} as {}", me.login))?;

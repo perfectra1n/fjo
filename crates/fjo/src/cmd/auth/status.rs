@@ -435,9 +435,7 @@ fn plan_host(
         let mut creds = setup.credentials(key, which.env_secrets_for.clone());
         let store = creds.effective_store(&setup.hosts, key);
         let token = crate::runtime::read_token(&mut creds, &mut setup.hosts, key, login.as_deref());
-        for kind in creds.take_warnings() {
-            common::warn(&forgejo_core::Error::new(kind));
-        }
+        common::warn_of(&mut creds, key);
 
         // Deliberately read after the API token, and deliberately not network-checked; see the
         // field's comment on `Pending`.
@@ -456,9 +454,7 @@ fn plan_host(
                 forgejo_core::web::WebCredential::parse(t.expose())
                     .map(|c| (source, c.remember_expires_at.strftime("%Y-%m-%d").to_string()))
             });
-        for kind in web_creds.take_warnings() {
-            common::warn(&forgejo_core::Error::new(kind));
-        }
+        common::warn_of(&mut web_creds, key);
 
         let (source, kind, expires_at, ssh_key, check) = match token {
             Err(e) => (None, None, None, None, Err(e)),

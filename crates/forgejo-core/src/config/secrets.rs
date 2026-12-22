@@ -1009,6 +1009,8 @@ impl<'a> Credentials<'a> {
             let wrote = self.set_in(CredentialStore::Keyring, host, login, slot, token, hosts);
             match wrote {
                 Ok(source) => {
+                    // An older one in the file would be used again once the keyring is locked.
+                    self.delete_in(CredentialStore::File, host, login, slot, hosts)?;
                     hosts.set_cached_store(host, CredentialStore::Keyring);
                     hosts.save_in_passing()?;
                     return Ok(source);
@@ -1044,13 +1046,19 @@ impl<'a> Credentials<'a> {
     /// the orphaning risk that made a second keyring entry unattractive; this is the answer to
     /// it.
     pub fn forget(&mut self, hosts: &mut Hosts, host: &HostKey, login: &str) -> Result<()> {
+        // Asked once: the next slot would wait as long for the same answer.
+        let mut no_keyring = false;
         for (kind, slot) in [CredentialStore::Keyring, CredentialStore::File, CredentialStore::Env]
             .into_iter()
             .flat_map(|k| Slot::ALL.map(move |s| (k, s)))
         {
+            if no_keyring && kind == CredentialStore::Keyring {
+                continue;
+            }
             let r = self.delete_in(kind, host, login, slot, hosts);
             if let Err(e) = r {
                 if matches!(*e.kind, ErrorKind::KeyringUnavailable { .. }) {
+                    no_keyring = true;
                     self.warnings.push(*e.kind);
                 } else {
                     return Err(e);
@@ -1496,6 +1504,26 @@ mod tests {
             .with_keyring(Box::new(FakeKeyring::unavailable(KeyringCause::Denied)));
         creds.forget(&mut hosts, &key, "perf3ct").unwrap();
         assert!(hosts.get(&key).unwrap().login("perf3ct").unwrap().token.is_none());
-        assert!(!creds.warnings().is_empty());
+        assert_eq!(creds.warnings().len(), 1, "one keyring, asked once");
+    }
+
+    /// Bug this prevents: a login that moved to the keyring leaving its older token in
+    /// `hosts.toml`, for whoever reads the file, and for fjo itself once the keyring is locked.
+    #[test]
+    fn a_token_stored_in_the_keyring_leaves_none_in_the_file() {
+        let (_d, mut hosts, key) = fixture();
+        let env = MapEnv::new();
+        let old: SecretString = "old".into();
+        let mut plain = Credentials::new(&env).insecure_storage(true);
+        for slot in Slot::ALL {
+            plain.store_in(&mut hosts, &key, "perf3ct", slot, &old, Grant::default()).unwrap();
+        }
+        let mut creds = Credentials::new(&env).with_keyring(Box::new(FakeKeyring::new()));
+        let new = "new".into();
+        creds.store(&mut hosts, &key, "perf3ct", &new, Grant::default()).unwrap();
+        let text = std::fs::read_to_string(hosts.path()).unwrap();
+        assert!(!text.contains("token = "), "{text}");
+        assert!(text.contains("web_session = \"old\""), "the other credential stays: {text}");
+        assert_eq!(creds.token(&mut hosts, &key, "perf3ct").unwrap().unwrap().expose(), "new");
     }
 }

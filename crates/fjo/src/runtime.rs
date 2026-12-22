@@ -152,7 +152,8 @@ impl Runtime {
             .with_preference(config.credential_store(Some(host.as_str())))
             .with_env_secrets_for(env_secrets_for.clone());
         let token = read_token(&mut creds, &mut hosts, &host, login.as_deref())?;
-        warnings.extend(creds.take_warnings().into_iter().map(Error::new));
+        let warned = |kind| Error::new(kind).on_instance(host.as_str());
+        warnings.extend(creds.take_warnings().into_iter().map(warned));
         remember_store(&mut hosts);
         let has_session =
             env_holds_web_session(env) && env_secrets_for.web_session.as_ref() == Some(&host);
@@ -543,7 +544,7 @@ impl Runtime {
             None => creds.env_secret(&self.hosts, &self.host, Slot::Web)?,
         };
         for kind in creds.take_warnings() {
-            exit::warn(&Error::new(kind), exit::color());
+            exit::warn(&Error::new(kind).on_instance(self.host.as_str()), exit::color());
         }
         // `secret` looks but does not write; `hosts.toml` only changes here, once, regardless of
         // whether a credential was found.
@@ -587,7 +588,7 @@ impl Runtime {
         // the method that changes `hosts.toml`'s bookkeeping is the one that flushes it.
         creds.store_in(&mut self.hosts, &self.host, &login, Slot::Web, &doc, Grant::default())?;
         for kind in creds.take_warnings() {
-            exit::warn(&Error::new(kind), exit::color());
+            exit::warn(&Error::new(kind).on_instance(self.host.as_str()), exit::color());
         }
         Ok(())
     }

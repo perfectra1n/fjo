@@ -27,7 +27,7 @@ use forgejo_core::config::Slot;
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::web::{WebCredential, session};
 
-use crate::cmd::auth::common::{Setup, warn};
+use crate::cmd::auth::common::{Setup, warn_of};
 use crate::cmd::auth::web_password;
 use crate::cmd::support::{self, usage};
 use crate::global::GlobalOpts;
@@ -54,9 +54,7 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
 
     let mut creds = setup.credentials(&key, env_secrets_for);
     let found = creds.secret(&mut setup.hosts, &key, &login, Slot::Web)?;
-    for kind in creds.take_warnings() {
-        warn(&forgejo_core::Error::new(kind));
-    }
+    warn_of(&mut creds, &key);
     let cred = found
         .as_ref()
         .and_then(|t| WebCredential::parse(t.expose()))

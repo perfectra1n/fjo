@@ -581,6 +581,28 @@ fn auth_logout_removes_the_whole_oauth_session() {
     assert!(!left.contains(PLANTED_TOKEN), "{left}");
 }
 
+/// Bug this prevents: a logout on a machine without a keyring saying so once for each kind of
+/// credential, with a login command for no host, and nothing of what the keyring still has.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_logout_without_a_keyring_says_once_what_may_be_left() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    let out = cmd(dir.path())
+        .args(["auth", "logout", "--host", "localhost:1", "--yes"])
+        .env_remove("FJO_CREDENTIAL_STORE")
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+        .assert()
+        .success();
+    let said = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(said.matches("OS keyring is unavailable").count(), 1, "{said}");
+    let settings = "http://localhost:1/user/settings/applications";
+    for words in ["--host localhost:1", "delete the entry fjo:perf3ct@localhost:1", settings] {
+        assert!(said.contains(words), "{words}: {said}");
+    }
+}
+
 /// Bug this prevents: `auth logout` proceeding without confirmation in a script.
 #[test]
 fn logout_demands_yes_when_there_is_no_terminal() {
@@ -1437,7 +1459,8 @@ fn alias_delete_takes_several_names_or_all() {
     cmd(dir.path()).args(["alias", "delete", "a", "b"]).assert().success();
     assert_eq!(names(), "[{\"name\":\"c\"}]\n");
 
-    cmd(dir.path()).args(["alias", "delete", "--all"]).assert().code(2).stderr(contains("--yes"));
+    let unasked = cmd(dir.path()).args(["alias", "delete", "--all"]).assert().code(2);
+    unasked.stderr(contains("--yes")).stderr(contains("delete the alias c"));
     assert_eq!(names(), "[{\"name\":\"c\"}]\n", "nothing deleted unasked");
     cmd(dir.path()).args(["alias", "delete", "--all", "--yes"]).assert().success();
     assert_eq!(names(), "[]\n");

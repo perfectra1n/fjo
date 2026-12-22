@@ -148,9 +148,7 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
         setup.hosts.select_login(&ctx.key, &me.login)?;
         setup.hosts.save_if_dirty()?;
 
-        for kind in creds.take_warnings() {
-            common::warn(&forgejo_core::Error::new(kind));
-        }
+        common::warn_of(&mut creds, &ctx.key);
 
         let mut out = Emit::plain(ctx.globals);
         out.line(&format!("Logged in to {} as {}", ctx.key, me.login))?;

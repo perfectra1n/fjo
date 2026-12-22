@@ -340,7 +340,11 @@ fn delete(args: &DeleteArgs) -> Result<()> {
             support::note(&term, "no aliases to delete");
             return Ok(());
         }
-        support::confirm(args.yes, Action::Fragment(&format!("delete all {} aliases", all.len())))?;
+        let what = match &all[..] {
+            [one] => format!("delete the alias {one}"),
+            _ => format!("delete all {} aliases", all.len()),
+        };
+        support::confirm(args.yes, Action::Fragment(&what))?;
         all
     } else if args.names.is_empty() {
         // Checked here rather than by clap's `required_unless_present`, which would also demand

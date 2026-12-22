@@ -127,6 +127,13 @@ pub fn warn(warning: &forgejo_core::Error) {
     crate::exit::warn(warning, crate::runtime::diagnostic_color());
 }
 
+/// Report what `creds` ran into for `host`, whose name the advice then has.
+pub fn warn_of(creds: &mut Credentials<'_>, host: &HostKey) {
+    for kind in creds.take_warnings() {
+        warn(&forgejo_core::Error::new(kind).on_instance(host.as_str()));
+    }
+}
+
 // ------------------------------------------------------------------------------ token check
 
 /// A client for one host and one candidate token.
