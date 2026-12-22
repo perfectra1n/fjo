@@ -1211,6 +1211,68 @@ fn a_line_comment_is_answered_resolved_and_reopened_through_any_comment_in_its_t
     assert_eq!(unknown.code, Some(5), "an id outside the pull request:\n{}", unknown.stderr);
 }
 
+/// Forgejo records a comment's line as it was in the commit that wrote it, and shows a comment on
+/// several lines under the last. `pr threads` gives the lines of the diff, and a reply lands in
+/// the conversation.
+#[test]
+fn a_comment_on_lines_a_later_commit_moved_is_shown_where_the_diff_has_them() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr threads", "pr reply", "pr review view"], hits: ["repoCreatePullReviewComment"]);
+    let repo = TestRepo::create_initialized(inst, "pr-range");
+    let slug = repo.slug();
+    let send = |method: &str, path: &str, body: serde_json::Value| {
+        let (code, answer) = repo.api(method, path, Some(&body.to_string()));
+        assert!((200..300).contains(&code), "{method} {path}: HTTP {code}: {answer}");
+        serde_json::from_str::<serde_json::Value>(&answer).expect("JSON")
+    };
+    // `a` to `d`, and in a second commit two lines above them.
+    let made = send(
+        "POST",
+        "contents/f.txt",
+        serde_json::json!({"content": "YQpiCmMKZAo=", "new_branch": "topic", "message": "one"}),
+    );
+    send(
+        "PUT",
+        "contents/f.txt",
+        serde_json::json!({"content": "eAp5CmEKYgpjCmQK", "branch": "topic", "message": "two",
+            "sha": made["content"]["sha"]}),
+    );
+    let pr = serde_json::json!({"head": "topic", "base": "main", "title": "t"});
+    let idx = send("POST", "pulls", pr)["number"].to_string();
+    let on_c_and_d = serde_json::json!({"event": "COMMENT", "comments": [
+        {"path": "f.txt", "new_position": 5, "extra_lines_count": 1, "body": "both"}]});
+    let review = send("POST", &format!("pulls/{idx}/reviews"), on_c_and_d)["id"].to_string();
+
+    let threads = |flags: &[&str]| {
+        let argv = ["pr", "threads", &idx, "-R", &slug];
+        let run = inst.fjo(argv.iter().copied().chain(flags.iter().copied()));
+        run.assert_ok("fjo pr threads");
+        run
+    };
+    let rows = threads(&["--json", "id,position"]).json();
+    assert_eq!(rows[0]["position"], 3, "what Forgejo records: {rows}");
+    let shown = threads(&[]).stdout;
+    assert!(shown.starts_with("f.txt:5-6 "), "{shown}");
+    let view = inst.fjo(["pr", "review", "view", &idx, "--review", &review, "-R", &slug]);
+    view.assert_ok("fjo pr review view");
+    assert!(view.stdout.contains("f.txt:5-6"), "{}", view.stdout);
+
+    let root = rows[0]["id"].to_string();
+    inst.fjo(["pr", "reply", &idx, "--to", &root, "-b", "yes", "-R", &slug]).assert_ok("a reply");
+    let shown = threads(&[]).stdout;
+    assert_eq!(shown.matches("unresolved").count(), 1, "one conversation: {shown}");
+    assert!(shown.contains("yes"), "{shown}");
+    let config = Scratch::new("web-range");
+    if inst.sign_in_to_the_web(config.path()) {
+        let config_dir = config.path().to_string_lossy().into_owned();
+        let env = [("FJO_CONFIG_DIR", config_dir.as_str()), ("FJO_CREDENTIAL_STORE", "file")];
+        let files = format!("{slug}/pulls/{idx}/files");
+        let page = inst.fjo_env(&std::env::temp_dir(), &env, ["web", &files]);
+        page.assert_ok("the files page");
+        assert_eq!(page.stdout.matches(r#"class="conversation-holder""#).count(), 1);
+    }
+}
+
 /// Review requests are a set on the pull request, and Forgejo refuses to add anyone who cannot see
 /// the repository — 422, with nothing written.
 ///

@@ -26,6 +26,7 @@ use forgejo_core::types::RepoSlug;
 use forgejo_model::PullReviewComment;
 
 use super::create::{LineComment, Side};
+use crate::cmd::pr::threads;
 
 /// The header above the diff. Every line starts with `#`; [`parse`] skips the lines above the
 /// diff.
@@ -186,8 +187,8 @@ fn file_name(raw: &str) -> Option<String> {
 ///
 /// A comment is placed under its line while that line is in today's diff and reads as it did
 /// when it was commented on ([`still_reads`]), the test Forgejo's own invalidation makes. Its
-/// `commit_id` is no guide: Forgejo records the commit that last changed the line (`git blame`),
-/// not the head it was made on. Any other comment (its line changed or gone) is listed apart,
+/// `commit_id` and `position` are no guide: Forgejo records the commit that last changed the line
+/// (`git blame`) and its number there, not those of the head it was made on. Any other comment (its line changed or gone) is listed apart,
 /// as outdated, above the diff (`###` lines, skipped on parse like the rest).
 pub fn annotate(index: i64, slug: &RepoSlug, diff: &str, existing: &[PullReviewComment]) -> String {
     let mut out = format!("# Reviewing {slug}#{index}\n{HELP}");
@@ -208,14 +209,14 @@ pub fn annotate(index: i64, slug: &RepoSlug, diff: &str, existing: &[PullReviewC
         existing.iter().filter(|c| place(c).is_none()).collect();
     if !outdated.is_empty() {
         out.push_str(
-            "### Outdated: comments on lines that have changed since, not on a line below\n",
+            "### Outdated: comments on lines that have changed or moved since, not on a line below\n",
         );
         for c in outdated {
             let who = c.user.as_ref().map_or("someone", |u| u.login.as_str());
-            let line = if c.position != 0 { c.position } else { c.original_position };
+            let at = threads::location(c);
             for (n, text) in c.body.lines().enumerate() {
                 if n == 0 {
-                    out.push_str(&format!("### {who} (outdated, {}:{line}): {text}\n", c.path));
+                    out.push_str(&format!("### {who} (outdated, {at}): {text}\n"));
                 } else {
                     out.push_str(&format!("### {text}\n"));
                 }
@@ -254,19 +255,12 @@ fn still_reads(comment: &PullReviewComment, today: &str) -> bool {
     was.is_none_or(|was| text(was) == text(today))
 }
 
-/// Whether an existing comment is about this diff line: `position` is a new-side line,
-/// `original_position` (with no `position`) an old-side one.
+/// Whether an existing comment is shown under this diff line: the last of those it is on, as
+/// Forgejo's own page does.
 fn is_on(comment: &PullReviewComment, anchor: &Anchor) -> bool {
-    if comment.path != anchor.path {
-        return false;
-    }
-    let at = |n: u64| i64::try_from(n).is_ok_and(|n| n == anchor.line);
-    match (comment.position, anchor.side) {
-        (0, Side::Old) => at(comment.original_position),
-        (0, Side::New) => false,
-        (new, Side::New) => at(new),
-        (_, Side::Old) => false,
-    }
+    comment.path == anchor.path
+        && threads::lines_of(comment)
+            .is_some_and(|on| (on.side, on.last) == (anchor.side, anchor.line))
 }
 
 /// The comments added in `edited`, which [`annotate`] built from `diff` as `shown`.
@@ -582,13 +576,21 @@ diff --git a/a.txt b/a.txt
                 body: body.into(),
                 // The blamed commit, never today's head: placement does not depend on it.
                 commit_id: "blamed0".into(),
-                diff_hunk: format!("@@ -10,2 +10,2 @@\n keep one\n{hunk_end}"),
+                diff_hunk: format!(
+                    "@@ -{0},2 +{0},2 @@\n keep one\n{hunk_end}",
+                    position.saturating_sub(1)
+                ),
                 user: Some(forgejo_model::User { login: "bob".into(), ..Default::default() }),
                 ..Default::default()
             }
         };
+        // Forgejo's number is the line's in the commit that wrote it.
+        let recorded = |mut c: forgejo_model::PullReviewComment| {
+            c.position = 3;
+            c
+        };
         let existing = [
-            comment("current", "src/a.rs", 11, "+new line"),
+            recorded(comment("current", "src/a.rs", 11, "+new line")),
             comment("stale", "src/a.rs", 11, "+what it said before"),
             comment("moved away", "src/a.rs", 99, "+new line"),
             comment("other file", "src/b.rs", 11, "+new line"),

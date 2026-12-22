@@ -59,6 +59,7 @@ use forgejo_model::{CreatePullReviewComment, PullReviewComment, ReviewStateType,
 use futures::StreamExt;
 
 use super::common;
+use super::review::create::Side;
 use crate::args::{PrRef, PrSelector};
 use crate::cmd::diff_view::Look;
 use crate::cmd::support::render::Blank;
@@ -352,7 +353,9 @@ pub(crate) fn reply_to(root: &PullReviewComment, body: String) -> CreatePullRevi
         body: Some(body),
         new_position: if new_side { line(root.position) } else { None },
         old_position: if new_side { None } else { line(root.original_position) },
-        extra_lines_count: None,
+        // Forgejo shows a comment under the last line of its range, so without this a reply to a
+        // comment on several lines is a conversation of its own.
+        extra_lines_count: (root.extra_lines_count > 0).then_some(root.extra_lines_count),
     }
 }
 
@@ -443,21 +446,74 @@ pub(crate) async fn load(api: &Api, slug: &RepoSlug, index: i64) -> Result<Vec<T
     Ok(group(comments))
 }
 
-/// Group comments the way Forgejo's UI does: by review, path and line.
+/// The lines a comment is on, in the diff it was written on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Lines {
+    pub side: Side,
+    pub first: i64,
+    pub last: i64,
+}
+
+/// The lines `comment` is on; `None` for one without any.
+///
+/// Its `position` is not the line of the diff. Forgejo looks up the commit that last changed the
+/// line, and records the number the line had there (`CreateCodeCommentKnownReviewID` in
+/// `services/pull/review.go`), which is another once a commit after it added lines above. The
+/// `diff_hunk` is cut from the diff itself to end at the comment's last line, so its header gives
+/// the number. A comment stored without one leaves only the position.
+pub(crate) fn lines_of(comment: &PullReviewComment) -> Option<Lines> {
+    let (side, recorded) = match (comment.position, comment.original_position) {
+        (0, 0) => return None,
+        (0, old) => (Side::Old, old),
+        (new, _) => (Side::New, new),
+    };
+    let more = comment.extra_lines_count.max(0);
+    let recorded = || i64::try_from(recorded).ok()?.checked_add(more);
+    let last = hunk_end(&comment.diff_hunk, side).or_else(recorded)?;
+    Some(Lines { side, first: (last - more).max(1), last })
+}
+
+/// The number, on `side`, of the last line in `hunk`.
+fn hunk_end(hunk: &str, side: Side) -> Option<i64> {
+    let (header, lines) = hunk.split_once('\n')?;
+    let (old, rest) = header.strip_prefix("@@ -")?.split_once(" +")?;
+    let range = if side == Side::New { rest.split_once(' ')?.0 } else { old };
+    let (first, count) = range.split_once(',').unwrap_or((range, "1"));
+    let (first, count): (i64, i64) = (first.parse().ok()?, count.parse().ok()?);
+    let other = if side == Side::New { '-' } else { '+' };
+    let (mut here, mut marks) = (0, 0);
+    for line in lines.lines() {
+        if line.starts_with('\\') {
+            marks += 1;
+        } else if !line.starts_with(other) {
+            here += 1;
+        }
+    }
+    // Where Forgejo shortens a hunk it counts a `\ No newline at end of file` as a line, and
+    // starts the hunk one too early for it.
+    let here = if count == here + marks { count } else { here };
+    (here > 0).then_some(first + here - 1)
+}
+
+/// Group comments the way Forgejo's UI does: by review, path and the last line of the range.
 ///
 /// `position` and `original_position` together are the line: Forgejo reports a comment on the new
 /// side in the first and one on the old side in the second, so the pair distinguishes line 7 of
 /// the new file from line 7 of the old.
 pub(crate) fn group(mut comments: Vec<PullReviewComment>) -> Vec<Thread> {
     comments.sort_by_key(|c| c.id);
+    let last = |c: &PullReviewComment| {
+        let line = c.position.max(c.original_position);
+        line.saturating_add(c.extra_lines_count.try_into().unwrap_or(0))
+    };
     let mut threads: Vec<Thread> = Vec::new();
     for comment in comments {
         let same = |t: &&mut Thread| {
             let r = t.root();
             r.pull_request_review_id == comment.pull_request_review_id
                 && r.path == comment.path
-                && r.position == comment.position
-                && r.original_position == comment.original_position
+                && (r.position == 0) == (comment.position == 0)
+                && last(r) == last(&comment)
         };
         match threads.iter_mut().find(same) {
             Some(thread) => thread.comments.push(comment),
@@ -472,13 +528,17 @@ pub(crate) fn thread_of(threads: &[Thread], id: CommentId) -> Option<&Thread> {
     threads.iter().find(|t| t.comments.iter().any(|c| c.id == id.get()))
 }
 
-/// `src/lib.rs:12`, or `src/lib.rs:7 (old)` for a comment on a removed line.
+/// `src/lib.rs:12`, `src/lib.rs:12-14` for a comment on several lines, or `src/lib.rs:7 (old)` for
+/// one on a removed line.
 pub(crate) fn location(comment: &PullReviewComment) -> String {
     let path = &comment.path;
-    match (comment.position, comment.original_position) {
-        (0, 0) => path.clone(),
-        (0, old) => format!("{path}:{old} (old)"),
-        (new, _) => format!("{path}:{new}"),
+    let Some(Lines { side, first, last }) = lines_of(comment) else {
+        return path.clone();
+    };
+    let lines = if first < last { format!("{first}-{last}") } else { last.to_string() };
+    match side {
+        Side::New => format!("{path}:{lines}"),
+        Side::Old => format!("{path}:{lines} (old)"),
     }
 }
 
@@ -767,6 +827,45 @@ mod tests {
         assert_eq!(threads.len(), 2);
         assert_eq!(location(threads[0].root()), "f.txt:7");
         assert_eq!(location(threads[1].root()), "f.txt:7 (old)");
+    }
+
+    /// Bug this prevents: the line a comment had in the commit that wrote it given as its line in
+    /// the diff.
+    #[test]
+    fn a_comments_line_is_the_one_its_hunk_ends_at() {
+        let at = |new: u64, old: u64, more: i64, hunk: &str| {
+            let mut c = comment(1, 1, "f", new, old, "bob");
+            (c.extra_lines_count, c.diff_hunk) = (more, hunk.to_owned());
+            location(&c)
+        };
+        assert_eq!(at(3, 0, 0, "@@ -8,3 +10,4 @@ fn x\n a\n-b\n+c\n+d"), "f:12");
+        assert_eq!(at(3, 0, 1, "@@ -8,3 +10,4 @@\n a\n-b\n+c\n+d"), "f:11-12");
+        assert_eq!(at(0, 3, 0, "@@ -8,3 +10,4 @@\n a\n+x\n-b"), "f:9 (old)");
+        assert_eq!(at(3, 0, 0, "@@ -0,0 +1 @@\n+c"), "f:1");
+        // Shortened after a mark, which Forgejo counts: lines 10 to 12 are `b`, `c` and `d`.
+        let marked = "@@ -8,2 +9,4 @@\n-a\n\\ No newline at end of file\n+b\n+c\n+d";
+        assert_eq!(at(3, 0, 0, marked), "f:12");
+        // Without a hunk, or with one that says nothing, there is only what was recorded.
+        for hunk in ["", "@@", "@@ -1 +1", "nonsense\n+x"] {
+            assert_eq!(at(3, 0, 2, hunk), "f:3-5", "{hunk:?}");
+        }
+        assert_eq!(at(0, 0, 0, ""), "f");
+    }
+
+    /// A reply to a comment on several lines is one of its thread only with the same last line.
+    #[test]
+    fn a_reply_to_a_range_is_on_the_range() {
+        let mut root = comment(1, 1, "f", 3, 0, "bob");
+        root.extra_lines_count = 2;
+        let reply = reply_to(&root, "ok".into());
+        assert_eq!((reply.new_position, reply.extra_lines_count), (Some(3), Some(2)));
+        let elsewhere = comment(2, 1, "f", 3, 0, "ann");
+        assert_eq!(group(vec![root.clone(), elsewhere]).len(), 2);
+        let mut same = comment(3, 1, "f", 3, 0, "ann");
+        same.extra_lines_count = 2;
+        assert_eq!(group(vec![root.clone(), same]).len(), 1);
+        root.extra_lines_count = 0;
+        assert_eq!(reply_to(&root, "ok".into()).extra_lines_count, None);
     }
 
     /// Bug this prevents: resolving a reply sets a resolver on the reply and leaves the
