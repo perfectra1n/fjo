@@ -66,7 +66,7 @@ async fn detail<'a>(
         Verdict::Pending if diagnose => {
             let jobs = api.run().jobs(&slug.owner, &slug.name, run.id.get()).await?;
             if jobs.iter().any(|j| j.run_status().is_queued()) {
-                view.waiting = diagnose_waiting(api, slug, &jobs).await?;
+                view.waiting = diagnose_waiting(api, slug, &jobs).await;
             }
         }
         _ => {}

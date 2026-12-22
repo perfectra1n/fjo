@@ -793,8 +793,14 @@ mod output_contract {
     #[test]
     fn without_a_terminal_the_address_honours_output() {
         let pr = r#"{"number":5,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/5"}"#;
+        let dir = r#"[{"name":"ci.yml","path":".forgejo/workflows/ci.yml","type":"file"}]"#;
         let fake = Arc::new(t::on(
-            t::transport(),
+            t::on(
+                t::transport(),
+                "GET",
+                "/api/v1/repos/o/r/contents/.forgejo/workflows",
+                forgejo_core::http::transport::Canned::json(200, dir),
+            ),
             "GET",
             "/api/v1/repos/o/r/pulls/5",
             forgejo_core::http::transport::Canned::json(200, pr),
@@ -806,6 +812,10 @@ mod output_contract {
                 "https://forge.test/explore/code?q=fn%20main\n",
             ),
             (&["pr", "view", "5", "--web"][..], "https://forge.test/o/r/pulls/5\n"),
+            (
+                &["workflow", "view", "ci.yml", "--web"][..],
+                "https://forge.test/o/r/actions?workflow=ci.yml\n",
+            ),
         ] {
             let dir = tempfile::tempdir().expect("a temporary directory");
             let path = dir.path().join("out");

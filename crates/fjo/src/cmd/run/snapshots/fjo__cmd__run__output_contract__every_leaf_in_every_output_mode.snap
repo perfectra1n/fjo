@@ -1,5 +1,5 @@
 ---
-source: crates/fjo/src/cmd/run.rs
+source: crates/fjo/src/cmd/run/output_contract.rs
 expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
 ---
 $ fjo run list
