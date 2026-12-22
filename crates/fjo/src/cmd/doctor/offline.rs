@@ -409,8 +409,7 @@ pub fn host(local: &Local<'_>) -> Check {
     };
     let Some(tied) = &chosen.tied else { return Check::ok(CheckName::Host, detail) };
     // Which of them it is only its reader knows, so the ways to settle it are in the detail.
-    let e = Error::new(ErrorKind::RemoteOnSeveralHosts(tied.clone()));
-    Check::warning(CheckName::Host, format!("{detail}; {}", explained(&e)), None)
+    Check::warning(CheckName::Host, format!("{detail}; {}", explained(&tied.error())), None)
 }
 
 // ------------------------------------------------------------------------------- connection

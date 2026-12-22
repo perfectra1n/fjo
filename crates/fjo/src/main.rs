@@ -32,6 +32,7 @@ use forgejo_client::meta_types::lookup;
 
 fn main() -> ExitCode {
     reset_sigpipe();
+    exit::ignore_sigpipe_with(ignore_sigpipe);
     let argv: Vec<OsString> = std::env::args_os().collect();
     // A TAB in a shell running `fjo completion`'s script: one `var_os` when it is not, never a
     // command that happens to run with the variable set, and
@@ -59,9 +60,10 @@ fn main() -> ExitCode {
 #[cfg(unix)]
 fn reset_sigpipe() {
     // `signal(2)` on a constant signal number with `SIG_DFL` has no preconditions to violate;
-    // it is `unsafe` only because it is `extern "C"`. With `forget_completion_request` below,
-    // this is the binary's only `unsafe`: `lib.rs` carries `forbid(unsafe_code)` and is a
-    // separate crate root, so nothing else can follow this precedent by accident.
+    // it is `unsafe` only because it is `extern "C"`. This, `ignore_sigpipe` and
+    // `forget_completion_request` are the binary's only `unsafe`: `lib.rs` carries
+    // `forbid(unsafe_code)` and is a separate crate root, so nothing else can follow this
+    // precedent by accident.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
@@ -69,6 +71,19 @@ fn reset_sigpipe() {
 
 #[cfg(not(unix))]
 fn reset_sigpipe() {}
+
+/// Undo [`reset_sigpipe`], for a command that prints and still has a failure to report: see
+/// [`exit::outlive_closed_pipes`].
+#[cfg(unix)]
+fn ignore_sigpipe() {
+    // As in `reset_sigpipe`, with `SIG_IGN`.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
+
+#[cfg(not(unix))]
+fn ignore_sigpipe() {}
 
 /// Take `FJO_COMPLETE` out of the environment once the shell it names has been read, as clap's
 /// own engine does, so no program completion runs (git) and no `fjo` it might start answers as a

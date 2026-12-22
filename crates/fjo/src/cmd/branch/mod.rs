@@ -43,19 +43,19 @@ pub struct Args {
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// List branches
+    #[command(about = "List branches")]
     List(read::ListArgs),
-    /// Show a branch: its tip, protection and what you may do on it
+    #[command(about = "Show a branch: its tip, protection and what you may do on it")]
     View(read::ViewArgs),
-    /// Create a branch on the server
+    #[command(about = "Create a branch on the server")]
     Create(write::CreateArgs),
-    /// Rename a branch on the server
+    #[command(about = "Rename a branch on the server")]
     Rename(write::RenameArgs),
-    /// Delete branches on the server
+    #[command(about = "Delete branches on the server")]
     Delete(write::DeleteArgs),
-    /// Protect branches, or change their protection
+    #[command(about = "Protect branches, or change their protection")]
     Protect(protect::ProtectArgs),
-    /// Remove branch protection rules
+    #[command(about = "Remove branch protection rules")]
     Unprotect(protect::UnprotectArgs),
     /// Branch protection rules
     Protection(read::ProtectionArgs),

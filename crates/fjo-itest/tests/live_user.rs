@@ -607,7 +607,8 @@ fn deleting_a_token_falls_back_to_a_password_when_the_route_refuses_the_token() 
 
     // Minted out of band with Basic auth, so this test of `list` and `delete` does not also
     // depend on `create`, which `a_token_created_through_fjo_authenticates_as_its_account` drives.
-    let token_name = "doomed";
+    // The name reads as an id, which Forgejo would take it for.
+    let token_name = "2024";
     let out = Command::new("curl")
         .args(["-sS", "-w", "\n%{http_code}", "--max-time", "30"])
         .args(["-u", &format!("{name}:{password}")])

@@ -797,10 +797,10 @@ pub async fn run(rt: &Runtime, args: &Args, emit: &mut Emit) -> Result<()> {
             on.flag(if off == "releases" { "--enable-releases" } else { "--enable-wiki" })
         ));
     }
-    super::create::report(emit, &repo)?;
     let mut steps = Steps::default();
     steps.done(format!("{} was imported ({})", repo.full_name, repo.html_url));
-    steps.finish(super::applied::forced_private(private, &repo).into_iter().collect())
+    let ended = steps.finish(super::applied::forced_private(private, &repo).into_iter().collect());
+    support::print_and_end(ended, || super::create::report(emit, &repo))
 }
 
 /// The part of the new repository Forgejo switches off because only the other one was copied: of

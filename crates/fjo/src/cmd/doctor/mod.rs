@@ -87,8 +87,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         local.selected().map(|s| &s.host),
     );
     let mut emit = emit.bind(&term);
-    check::show(&mut emit, &checks)?;
-    check::verdict(&checks, online::rerun(globals, args.offline))
+    let verdict = check::verdict(&checks, online::rerun(globals, args.offline));
+    crate::cmd::support::print_and_end(verdict, || check::show(&mut emit, &checks))
 }
 
 /// What the report says about this machine rather than about a host: where this executable is,

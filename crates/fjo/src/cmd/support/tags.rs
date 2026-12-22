@@ -6,7 +6,7 @@
 
 use forgejo_client::Api;
 use forgejo_core::dry_run::shell_word;
-use forgejo_core::error::{Error, ErrorKind, NotFound, Result};
+use forgejo_core::error::{Error, NotFound, Result};
 use forgejo_core::types::RepoSlug;
 use futures::TryStreamExt;
 
@@ -145,11 +145,10 @@ impl TagNames {
 pub async fn delete(api: &Api, rt: &Runtime, slug: &RepoSlug, tag: &str) -> Result<()> {
     api.repo().delete_tag(&slug.owner, &slug.name, tag).await?;
     match api.repo().get_tag(&slug.owner, &slug.name, tag).await {
-        Ok(_) => Err(Error::new(ErrorKind::StateConflict {
-            resource: Some(format!("tag {tag}")),
-            state: None,
-            server_message: format!("Forgejo answered that it deleted {tag}, which is still there"),
-        })
+        Ok(_) => Err(super::not_made(format!(
+            "Forgejo answered that it deleted the tag {tag}, which is still there"
+        ))
+        .look_with(super::command("tag view").with_repo(slug).operand(tag))
         .with_hint(format!("{} deletes it", by_git(rt, slug, tag)))),
         Err(e) if e.answered_not_found() => Ok(()),
         Err(e) => {

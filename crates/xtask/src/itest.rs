@@ -104,6 +104,15 @@ pub fn run(root: &Path, opts: Options) -> Result<()> {
         cmd.env("FJO_ITEST_IMAGE", image);
     }
 
+    // Everything the tests and the commands they run leave in the temporary directory goes with
+    // it: a configuration directory shared by a whole test binary is dropped by nobody, and a
+    // create that is refused leaves its draft.
+    let mut tmp = tempfile::Builder::new().prefix("fjo-itest-").tempdir()?;
+    tmp.disable_cleanup(opts.keep);
+    for var in ["TMPDIR", "TMP", "TEMP"] {
+        cmd.env(var, tmp.path());
+    }
+
     let timeout = opts.timeout.unwrap_or(DEFAULT_TIMEOUT);
     let status = wait_with_timeout(cmd, timeout)?;
     if !status.success() {

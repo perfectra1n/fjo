@@ -51,21 +51,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     support::confirm(args.yes, support::Action::Question(&format!("Log {login} out of {key}?")))?;
 
     let mut creds = setup.credentials(&key, forgejo_core::config::EnvSecrets::default());
-    // `forget` before `remove_login`, not after: the file store finds the token *through* the
-    // login entry, so deleting the entry first would leave the token behind in `hosts.toml` —
-    // a logout that leaves the secret on disk.
     let settings = setup.hosts.get(&key).map(HostEntry::token_settings_url);
-    creds.forget(&mut setup.hosts, &key, &login)?;
-    let removed = setup.hosts.remove_login(&key, &login)?;
-
-    // A host with no logins left is not a host anyone is authenticated to. Keeping the shell of
-    // one means `resolve_host` can still pick it and every command then fails with an
-    // authentication error instead of `no Forgejo host is set up yet`.
-    let host_gone = setup.hosts.get(&key).is_some_and(|h| h.logins.is_empty());
-    if host_gone {
-        setup.hosts.remove_host(&key);
-    }
-    setup.hosts.save_if_dirty()?;
+    let Removed { login: removed, host: host_gone } =
+        remove(&mut creds, &mut setup.hosts, &key, &login)?;
 
     warn_what_is_left(&mut creds, &key, &login, settings.as_deref());
 
@@ -83,6 +71,42 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         out.line(&format!("{key} had no other logins and was removed from hosts.toml"))?;
     }
     Ok(())
+}
+
+/// What a logout took out of `hosts.toml`.
+struct Removed {
+    login: bool,
+    /// The host as well, which had no other login.
+    host: bool,
+}
+
+/// Removes `login` of `key`, and every credential filed for it.
+fn remove(
+    creds: &mut Credentials<'_>,
+    hosts: &mut Hosts,
+    key: &HostKey,
+    login: &str,
+) -> Result<Removed> {
+    // `forget` before `remove_login`, not after: the file store finds the token *through* the
+    // login entry, so deleting the entry first would leave the token behind in `hosts.toml` —
+    // a logout that leaves the secret on disk.
+    creds.forget(hosts, key, login)?;
+    let removed = hosts.remove_login(key, login)?;
+
+    // A host with no logins left is not a host anyone is authenticated to. Keeping the shell of
+    // one means `resolve_host` can still pick it and every command then fails with an
+    // authentication error instead of `no Forgejo host is set up yet`.
+    let host_gone = hosts.get(key).is_some_and(|h| h.logins.is_empty());
+    if host_gone {
+        hosts.remove_host(key);
+    }
+    hosts.save_if_dirty()?;
+    // Again, for a session that another fjo renewed since the first time; not a keyring that did
+    // not answer then.
+    if creds.warnings().is_empty() {
+        creds.forget_in_keyring(hosts, key, login)?;
+    }
+    Ok(Removed { login: removed, host: host_gone })
 }
 
 /// What `creds` could not remove: a keyring that does not answer keeps what it holds.
@@ -179,10 +203,66 @@ fn forget_bare_host(creds: &mut Credentials<'_>, hosts: &mut Hosts, key: &HostKe
 
 #[cfg(test)]
 mod tests {
-    use forgejo_core::config::secrets::FakeKeyring;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use forgejo_core::config::secrets::{CredStore, FakeKeyring, Token};
     use forgejo_core::config::{CredentialStore, Credentials, Hosts, MapEnv, Slot};
+    use forgejo_core::error::TokenSource;
+    use secrecy::SecretString;
 
     use super::*;
+
+    /// A keyring another fjo files `me`'s renewed session in, once, right after it was emptied.
+    struct Renewed {
+        held: Rc<RefCell<Vec<Slot>>>,
+        renewed: RefCell<bool>,
+    }
+
+    impl CredStore for Renewed {
+        fn kind(&self) -> CredentialStore {
+            CredentialStore::Keyring
+        }
+        fn get(&self, _: &HostKey, _: &str, _: Slot, _: &Hosts) -> Result<Option<Token>> {
+            Ok(None)
+        }
+        fn set(
+            &self,
+            _: &HostKey,
+            _: &str,
+            _: Slot,
+            _: &SecretString,
+            _: &mut Hosts,
+        ) -> Result<TokenSource> {
+            unreachable!("a logout files nothing")
+        }
+        fn delete(&self, _: &HostKey, _: &str, slot: Slot, _: &mut Hosts) -> Result<()> {
+            self.held.borrow_mut().retain(|s| *s != slot);
+            if !self.renewed.replace(true) {
+                self.held.borrow_mut().push(slot);
+            }
+            Ok(())
+        }
+    }
+
+    /// Bug this prevents: a session renewed by another fjo while this one logs out, filed in the
+    /// keyring between the moment it was emptied and the one `hosts.toml` was saved, and left
+    /// there.
+    #[test]
+    fn a_session_renewed_during_the_logout_is_forgotten_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut hosts = Hosts::load_at(&dir.path().join("hosts.toml")).unwrap();
+        let key = hosts.add_host("git.example.org").unwrap().name.clone();
+        hosts.add_login(&key, "me", None, vec![], Some("oauth2")).unwrap();
+        hosts.save().unwrap();
+        let held = Rc::new(RefCell::new(vec![Slot::Api]));
+        let keyring = Renewed { held: Rc::clone(&held), renewed: RefCell::default() };
+        let env = MapEnv::new();
+        let mut creds = Credentials::new(&env).with_keyring(Box::new(keyring));
+        let removed = remove(&mut creds, &mut hosts, &key, "me").unwrap();
+        assert!(removed.login && removed.host);
+        assert!(held.borrow().is_empty(), "{:?}", held.borrow());
+    }
 
     /// Bug this prevents: logging out a saved host with no login (by `--host`, as every advice to
     /// remove one says) removing its entry but leaving a token an older fjo filed under the

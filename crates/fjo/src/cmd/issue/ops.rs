@@ -179,14 +179,14 @@ async fn create(cx: &mut Cx, rt: &mut Runtime, a: &CreateArgs) -> Result<()> {
                 support::interact::delivered();
                 let shown = path.display().to_string();
                 let retry = recover(cx, &shown);
-                support::warn(&match support::arrival(&e) {
+                return Err(support::say_kept(e, |arrival| match arrival {
                     None => format!(
                         "the issue was not created; your draft is at {shown} — retry with `{retry}`"
                     ),
                     Some(arrival) => format!(
                         "the issue {arrival}. Your draft is at {shown}, and `{retry}` sends it"
                     ),
-                });
+                }));
             }
             return Err(e);
         }
@@ -213,8 +213,7 @@ async fn create(cx: &mut Cx, rt: &mut Runtime, a: &CreateArgs) -> Result<()> {
     let attached = files.attach(Host { on, comment: None }, None, &mut rest).await?;
     issue.assets.extend(attached);
     // It is there whatever failed after it, so it is printed before the error.
-    state::emit(cx, &issue, "Created")?;
-    rest.finish()
+    support::print_and_end(rest.finish(), || state::emit(cx, &issue, "Created"))
 }
 
 /// What an issue's editor buffer is: its title, then its body.
@@ -809,16 +808,18 @@ impl Edit<'_> {
         }
         if let Some(e) = moved {
             let again = |cmd| self.part_flags(cmd, &[Part::Milestone]);
-            rest.failed("change the milestone".to_owned(), e, again)?;
+            let look = cx.command("issue view").operand(&number.to_string());
+            rest.failed("change the milestone".to_owned(), e.look_with(look), again)?;
         }
         let Some(left) = left else { return Ok(()) };
         let step = format!("change the {left}");
+        let look = cx.command("issue view").operand(&number.to_string());
         if now.is_locked {
             let unlock = cx.command("issue unlock").operand(&number.to_string());
-            let e = meta::not_made_while_locked(&left, number, &unlock);
+            let e = meta::not_made_while_locked(&left, number, &unlock).look_with(look);
             rest.failed(step, e, |cmd| self.part_flags(cmd, &left.0))
         } else {
-            rest.failed_apart(&step, meta::not_made(&left, cx.repo()?), None)
+            rest.failed_apart(&step, meta::not_made(&left, cx.repo()?).look_with(look), None)
         }
     }
 }

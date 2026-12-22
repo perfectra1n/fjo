@@ -1033,6 +1033,10 @@ impl<'a> Credentials<'a> {
                     self.delete_in(CredentialStore::File, host, login, slot, hosts)?;
                     hosts.set_cached_store(host, CredentialStore::Keyring);
                     hosts.save_in_passing()?;
+                    // Filed after a logout emptied the keyring, it would be named by nothing.
+                    if hosts.logged_out_meanwhile(host, login)? {
+                        self.forget_in_keyring(hosts, host, login)?;
+                    }
                     return Ok(source);
                 }
                 // Fall through to the file store. Losing the login entirely because the
@@ -1066,26 +1070,36 @@ impl<'a> Credentials<'a> {
     /// the orphaning risk that made a second keyring entry unattractive; this is the answer to
     /// it.
     pub fn forget(&mut self, hosts: &mut Hosts, host: &HostKey, login: &str) -> Result<()> {
-        // Asked once: the next slot would wait as long for the same answer.
-        let mut no_keyring = false;
-        for (kind, slot) in [CredentialStore::Keyring, CredentialStore::File, CredentialStore::Env]
-            .into_iter()
-            .flat_map(|k| Slot::ALL.map(move |s| (k, s)))
-        {
-            if no_keyring && kind == CredentialStore::Keyring {
-                continue;
-            }
-            let r = self.delete_in(kind, host, login, slot, hosts);
-            if let Err(e) = r {
-                if matches!(*e.kind, ErrorKind::KeyringUnavailable { .. }) {
-                    no_keyring = true;
-                    self.warnings.push(*e.kind);
-                } else {
-                    return Err(e);
-                }
+        self.forget_in_keyring(hosts, host, login)?;
+        for kind in [CredentialStore::File, CredentialStore::Env] {
+            for slot in Slot::ALL {
+                self.delete_in(kind, host, login, slot, hosts)?;
             }
         }
         hosts.save_in_passing()
+    }
+
+    /// The part of [`Credentials::forget`] that is the keyring's. For a logout to call again once
+    /// `hosts.toml` is saved: until then another fjo that renews the session files it anew, and
+    /// from then on that one takes it back itself ([`Hosts::logged_out_meanwhile`]).
+    pub fn forget_in_keyring(
+        &mut self,
+        hosts: &mut Hosts,
+        host: &HostKey,
+        login: &str,
+    ) -> Result<()> {
+        for slot in Slot::ALL {
+            match self.delete_in(CredentialStore::Keyring, host, login, slot, hosts) {
+                Ok(()) => {}
+                // Asked once: the next slot would wait as long for the same answer.
+                Err(e) if matches!(*e.kind, ErrorKind::KeyringUnavailable { .. }) => {
+                    self.warnings.push(*e.kind);
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1559,6 +1573,32 @@ mod tests {
         creds.forget(&mut hosts, &key, "perf3ct").unwrap();
         assert!(hosts.get(&key).unwrap().login("perf3ct").unwrap().token.is_none());
         assert_eq!(creds.warnings().len(), 1, "one keyring, asked once");
+    }
+
+    /// Bug this prevents: a session renewed while another fjo logs the login out, filed in the
+    /// keyring once the logout has emptied it: a live refresh token that no login names, which
+    /// no later logout finds.
+    #[test]
+    fn a_session_renewed_after_a_logout_is_not_left_in_the_keyring() {
+        for (login_too, left) in [(false, false), (true, true)] {
+            let (_d, mut hosts, key) = fixture();
+            hosts.add_login(&key, "perf3ct", None, vec![], Some("oauth2")).unwrap();
+            hosts.save().unwrap();
+            let mut elsewhere = Hosts::load_at(hosts.path()).unwrap();
+            elsewhere.remove_login(&key, "perf3ct").unwrap();
+            elsewhere.save().unwrap();
+
+            let env = MapEnv::new();
+            let mut creds = Credentials::new(&env).with_keyring(Box::new(FakeKeyring::new()));
+            // A login typed here is made to be used, whatever another fjo did meanwhile.
+            if login_too {
+                hosts.logged_in(&key, "perf3ct");
+            }
+            let renewed = "renewed".into();
+            creds.store(&mut hosts, &key, "perf3ct", &renewed, Grant::OAUTH2).unwrap();
+            let kept = creds.token(&mut hosts, &key, "perf3ct").unwrap();
+            assert_eq!(kept.is_some(), left, "{login_too}");
+        }
     }
 
     /// Bug this prevents: a login that moved to the keyring leaving its older token in

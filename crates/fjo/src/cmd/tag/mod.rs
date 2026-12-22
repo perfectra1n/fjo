@@ -38,17 +38,17 @@ pub struct Args {
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// List tags
+    #[command(about = "List tags")]
     List(read::ListArgs),
-    /// Show a tag
+    #[command(about = "Show a tag")]
     View(read::ViewArgs),
-    /// Create a tag on the server
+    #[command(about = "Create a tag on the server")]
     Create(write::CreateArgs),
-    /// Delete tags on the server
+    #[command(about = "Delete tags on the server")]
     Delete(write::DeleteArgs),
-    /// Protect tags matching a pattern, or change who may create them
+    #[command(about = "Protect tags matching a pattern, or change who may create them")]
     Protect(protect::ProtectArgs),
-    /// Remove tag protection rules
+    #[command(about = "Remove tag protection rules")]
     Unprotect(protect::UnprotectArgs),
     /// Tag protection rules
     Protection(read::ProtectionArgs),

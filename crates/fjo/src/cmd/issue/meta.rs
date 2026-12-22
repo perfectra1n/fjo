@@ -869,7 +869,7 @@ fn same_set<T>(a: &[T], b: &[T], same: impl Fn(&T, &T) -> bool) -> bool {
 /// The error of an edit that Forgejo answered with success and left `what` out of, on a locked
 /// issue that `unlock` unlocks.
 pub fn not_made_while_locked(what: &LeftOut, this: IssueIndex, unlock: &Command) -> Error {
-    support::usage(format!(
+    support::not_made(format!(
         "the {what} did not change: #{this} is locked, and Forgejo ignores that part of an edit to \
          a locked issue, and answers with success, whoever asks. Unlock it first with `{unlock}`"
     ))
@@ -878,14 +878,14 @@ pub fn not_made_while_locked(what: &LeftOut, this: IssueIndex, unlock: &Command)
 /// The error of a change of milestone that finds `this` in `now`, where somebody else put it.
 pub fn moved(this: IssueIndex, now: Option<&str>) -> Error {
     let now = now.map_or("no milestone".to_owned(), |title| format!("milestone {title:?}"));
-    support::usage(format!(
+    support::not_made(format!(
         "#{this} is now in {now}: somebody else changed its milestone at the same time"
     ))
 }
 
 /// The error of an edit that Forgejo answered with success and left `what` out of.
 pub fn not_made(what: impl fmt::Display, slug: &RepoSlug) -> Error {
-    support::usage(format!(
+    support::not_made(format!(
         "the {what} did not change: Forgejo ignores that part of an edit, and answers with \
          success, for an account that cannot write to {slug}"
     ))
@@ -1245,7 +1245,7 @@ mod tests {
             let argv: Vec<&str> = ["pr", "edit", "6"].into_iter().chain(flags).collect();
             let (ran, ..) = run(&argv);
             let e = ran.expect_err("nothing changed");
-            assert_eq!(e.exit_code(), 2, "{e:?}");
+            assert_eq!(e.exit_code(), 1, "{e:?}");
             assert!(e.to_string().contains(&format!("the {what} did not change")), "{e}");
 
             let argv: Vec<&str> = argv.into_iter().chain(["--title", "N"]).collect();
@@ -1281,7 +1281,7 @@ mod tests {
             (&["--remove-assignee", "bob", "--deadline", "2026-12-31"], "assignees, due date"),
         ] {
             let e = run(flags).expect_err("nothing changed");
-            assert_eq!(e.exit_code(), 2, "{e:?}");
+            assert_eq!(e.exit_code(), 1, "{e:?}");
             let said = e.to_string();
             assert!(said.contains(&format!("the {what} did not change: #9 is locked")), "{said}");
             assert!(said.contains("with `fjo issue unlock 9 "), "{said}");

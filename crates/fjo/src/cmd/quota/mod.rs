@@ -78,7 +78,7 @@ pub struct Args {
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// Usage against the rules that apply
+    #[command(about = "Usage against the rules that apply")]
     Status(StatusArgs),
     /// Quota rules: a limit and the subjects it covers
     #[command(subcommand)]
@@ -109,9 +109,9 @@ pub enum RulesCmd {
     List(RulesListArgs),
     /// One rule (admin)
     View(NameArgs),
-    /// Create a rule (admin)
+    #[command(about = "Create a rule (admin)")]
     Create(RuleCreateArgs),
-    /// Change a rule's limit or subjects (admin)
+    #[command(about = "Change a rule's limit or subjects (admin)")]
     Edit(RuleEditArgs),
     /// Delete a rule (admin)
     Delete(DeleteNameArgs),

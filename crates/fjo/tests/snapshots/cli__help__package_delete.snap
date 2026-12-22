@@ -2,7 +2,10 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Delete a package version, or every version with --all
+Delete a package version, or with --all every version of the package. This cannot be undone.
+
+Some registries refuse to reuse deleted version numbers. Check before deleting
+if you intend to publish a replacement. Deletion reduces the owner's storage usage.
 
 Usage: fjo package delete [OPTIONS] <NAME> [VERSION]
 

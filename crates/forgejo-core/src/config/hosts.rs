@@ -1154,6 +1154,16 @@ impl Hosts {
         pairs.map(|(keep, drop)| (&keep.name, &drop.name, logout_commands(drop))).collect()
     }
 
+    /// Whether another fjo logged `login` out of `host`, saved in `hosts.toml` when this run read
+    /// it: it is no longer in the file. A host adopted from the environment never was.
+    pub fn logged_out_meanwhile(&self, host: &HostKey, login: &str) -> Result<bool> {
+        if self.get(host).is_none_or(|h| h.origin == Origin::Env) {
+            return Ok(false);
+        }
+        let now = Self::load_at(&self.path)?;
+        Ok(now.get(host).is_none_or(|h| h.login(login).is_none()))
+    }
+
     /// Whether a save failed in this run. What a command writes down in passing is not tried
     /// again then, to fail the same way.
     pub fn save_failed(&self) -> bool {

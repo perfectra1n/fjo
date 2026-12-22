@@ -51,6 +51,7 @@ use forgejo_core::error::{Error, ErrorKind, Resource};
 use forgejo_core::http::redact;
 use forgejo_core::types::RepoSlug;
 
+use crate::exit::ErrorFormat;
 use crate::output::Term;
 
 pub mod branch;
@@ -85,7 +86,7 @@ pub use editor::{
     BodyOpts, TitleBody, WHOLE_BUFFER_HELP, editor_seed, read_flagged, read_source,
     split_editor_text,
 };
-pub use emit::{Emit, FieldTable, Prepared, Shown, Sink, no_document};
+pub use emit::{Emit, FieldTable, Prepared, Shown, Sink, no_document, print_and_end};
 pub use interact::{Action, Ext, Interact, can_prompt, confirm, may_prompt, open_url};
 pub use page::{
     DEFAULT_LIMIT, Fetched, Walked, Window, banner, envelope, fetch, limit, plural_s,
@@ -97,7 +98,7 @@ pub use value_file::{FileArg, Shape};
 pub use web::{ListPage, WebUrl, left_behind};
 
 /// A usage error: exit 2, and the message is the whole content.
-pub use forgejo_core::error::usage;
+pub use forgejo_core::error::{not_made, usage};
 
 /// All of `stdin`, as text, for a flag whose value was `-`.
 ///
@@ -265,11 +266,17 @@ fn removal_words(before: forgejo_core::Result<()>, absent: &str) -> Option<Strin
     }
 }
 
-/// [`render::arrival`](forgejo_core::error::render::arrival) of `e`, on the instance this command
-/// runs against.
-pub fn arrival(e: &Error) -> Option<String> {
+/// Say on stderr where what the user wrote is kept, now that sending it failed with `e`: `say` has
+/// the words, given that the write may have arrived all the same and how to find out
+/// ([`render::arrival`](forgejo_core::error::render::arrival)), which it has to repeat. The error
+/// that comes back does not say that a second time, unless it is written as JSON: a program reads
+/// the error and not the line before it.
+pub fn say_kept(e: Error, say: impl FnOnce(Option<&str>) -> String) -> Error {
     let instance = crate::session::instance().map(String::from);
-    forgejo_core::error::render::arrival(e, instance.as_deref())
+    let arrival = forgejo_core::error::render::arrival(&e, instance.as_deref());
+    warn(&say(arrival.as_deref()));
+    let read_alone = matches!(ErrorFormat::from_env(), Ok(ErrorFormat::Json));
+    if arrival.is_some() && !read_alone { e.having_said_arrival() } else { e }
 }
 
 /// `fjo <words>` on the instance this command runs against, acting as it does: a command for a

@@ -2,7 +2,17 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Change a repository's settings
+Change repository settings.
+
+Only specified settings are changed, and one that Forgejo passes over is an
+error. Use paired flags such as --enable-issues and --disable-issues to turn
+features on or off.
+
+  fjo repo edit --description 'A thing that does things'
+  fjo repo edit --default-branch main --delete-branch-on-merge
+  fjo repo edit them/proj --visibility private --disable-wiki
+  fjo repo edit --disallow-merge-style merge --allow-merge-style squash
+  fjo repo edit --enable-projects --autodetect-manual-merge
 
 Usage: fjo repo edit [OPTIONS] [REPOSITORY]
 

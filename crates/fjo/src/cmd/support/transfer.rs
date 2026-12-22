@@ -29,6 +29,7 @@ use forgejo_core::http::{ByteStream, Part, Progress, redact};
 use forgejo_model::{Attachment, AttachmentType};
 use futures::StreamExt;
 
+use super::glob::{self, Glob};
 use super::resolve::{self, Matching, Miss, Noun, same_name_ci};
 use super::{Emit, usage};
 use crate::args::{Refusal, bytes};
@@ -154,7 +155,7 @@ pub struct Holder<'a> {
 /// may be none at all.
 ///
 /// Each pattern is a name first, looked up as every name is (ignoring case, an exact match
-/// winning), and a glob when nothing has that name. Patterns that pick nothing between them are a
+/// winning), and a [`Glob`] when nothing has that name. Patterns that pick nothing between them are a
 /// usage error, because the exit code is what a script checks.
 ///
 /// Two that would be saved to one file are refused before either is.
@@ -177,23 +178,30 @@ fn pick<'a>(
         return Ok(items.iter().collect());
     }
     let mut named: Vec<&Attachment> = Vec::new();
-    let mut globs: Vec<&str> = Vec::new();
+    let mut globs: Vec<Glob> = Vec::new();
+    // Said only when nothing is picked: with another pattern picking something, a glob that cannot
+    // be read is no more a failure than a name that is not there.
+    let mut unread = String::new();
     for pattern in patterns {
         match resolve::pick(items, pattern, |a| a.name.as_str(), Matching::IgnoreCase) {
             Ok(one) => named.push(one),
-            Err(Miss::None { .. }) => globs.push(pattern),
+            Err(Miss::None { .. }) if glob::is_glob(pattern) => match Glob::new(pattern) {
+                Ok(glob) => globs.push(glob),
+                Err(why) => unread = format!(" ({why})"),
+            },
+            Err(Miss::None { .. }) => {}
             Err(ambiguous) => return Err(holder.refuse(ambiguous, pattern)),
         }
     }
     let wanted = |a: &Attachment| {
-        named.iter().any(|n| n.id == a.id) || globs.iter().any(|g| glob_match(g, &a.name))
+        named.iter().any(|n| n.id == a.id) || globs.iter().any(|g| g.matches_name(&a.name))
     };
     let picked: Vec<&Attachment> = items.iter().filter(|a| wanted(a)).collect();
     if picked.is_empty() {
         let mut names: Vec<&str> = items.iter().map(|a| a.name.as_str()).collect();
         names.sort_unstable();
         return Err(usage(format!(
-            "no {} of {} matches {}; it has: {}",
+            "no {} of {} matches {}{unread}; it has: {}",
             holder.noun.one,
             holder.name,
             patterns.join(", "),
@@ -239,34 +247,6 @@ impl Holder<'_> {
     fn refuse(&self, miss: Miss<'_, Attachment>, name: &str) -> Error {
         miss.refusal(self.noun, name, &self.name, |a| a.id.to_string(), self.apart)
     }
-}
-
-/// `*` and `?` globbing on the name of one attachment. There is no `/` to be special about: a name
-/// is one segment, so `*` may match anything, dots included.
-fn glob_match(pattern: &str, name: &str) -> bool {
-    let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
-    // Classic two-pointer wildcard match: `star`/`mark` remember where to resume after a `*`,
-    // which keeps it linear instead of exponential on patterns like `*a*a*a*`.
-    let (mut pi, mut ni) = (0usize, 0usize);
-    let (mut star, mut mark) = (None, 0usize);
-    while ni < n.len() {
-        // The wildcard first: a `*` in the name would otherwise be matched as a plain character.
-        if pi < p.len() && p[pi] == '*' {
-            star = Some(pi);
-            mark = ni;
-            pi += 1;
-        } else if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
-            pi += 1;
-            ni += 1;
-        } else if let Some(s) = star {
-            pi = s + 1;
-            mark += 1;
-            ni = mark;
-        } else {
-            return false;
-        }
-    }
-    p[pi..].iter().all(|c| *c == '*')
 }
 
 // ------------------------------------------------------------------------- where it is saved
@@ -617,17 +597,66 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: `-p` reading `*` and `?` only, so `-p '*.{deb,rpm}'` and
+    /// `-p 'fjo-[ab].zip'` matched nothing, though `pr diff --path` reads both.
     #[test]
-    fn globs_match_the_way_a_shell_would() {
-        assert!(glob_match("*.tar.gz", "fjo-x86_64.tar.gz"));
-        assert!(glob_match("fjo-*", "fjo-x86_64.tar.gz"));
-        assert!(glob_match("*", "anything"));
-        assert!(glob_match("checksums.???", "checksums.txt"));
-        assert!(!glob_match("*.deb", "fjo.tar.gz"));
-        // Bug this prevents: a `*` in the name using up the pattern's.
-        assert!(glob_match("*x", "*ax"));
-        // The pathological pattern that makes a naive recursive matcher hang.
-        assert!(!glob_match("*a*a*a*a*a*a*b", &"a".repeat(40)));
+    fn a_pattern_is_a_name_first_and_then_a_glob_as_a_path_is() {
+        let holder = Holder { noun: ASSET, name: "v1", apart: &|id| id.to_owned() };
+        let items: Vec<Attachment> = [
+            "fjo-a.zip",
+            "fjo-c.zip",
+            "fjo.deb",
+            "fjo.rpm",
+            "report[1].pdf",
+            "x*.txt",
+            "xy.txt",
+            "a/b.iso",
+            "scan1.pdf",
+            "a{x}b.gz",
+            r"c\d.gz",
+        ]
+        .into_iter()
+        .zip(1..)
+        .map(|(name, id)| Attachment {
+            id: id.into(),
+            name: name.to_owned(),
+            ..Attachment::default()
+        })
+        .collect();
+        let pick = |patterns: &[&str]| {
+            let patterns: Vec<String> = patterns.iter().map(|&p| p.to_owned()).collect();
+            select(&holder, &items, &patterns)
+                .map(|picked| picked.iter().map(|a| a.name.clone()).collect::<Vec<_>>())
+        };
+        for (patterns, names) in [
+            (&["fjo-?.zip"][..], &["fjo-a.zip", "fjo-c.zip"][..]),
+            (&["fjo-[ab].zip"], &["fjo-a.zip"]),
+            (&["fjo-[^a].zip"], &["fjo-c.zip"]),
+            (&["*.{deb,rpm}"], &["fjo.deb", "fjo.rpm"]),
+            // A name is not a path.
+            (&["*.iso"], &["a/b.iso"]),
+            // The brackets of a name are not a class, in whatever case it is typed.
+            (&["Report[1].PDF"], &["report[1].pdf"]),
+            (&["x\\*.t?t"], &["x*.txt"]),
+            // As docs/gh-differences.md says to write them.
+            (&["*[1].pdf"], &["scan1.pdf"]),
+            (&[r"*\[1\].pdf"], &["report[1].pdf"]),
+            (&[r"a\{x\}*"], &["a{x}b.gz"]),
+            (&[r"c\\d*"], &[r"c\d.gz"]),
+            // One that cannot be read is no more a failure than one that picks nothing.
+            (&["fjo-[ab.zip", "*.deb"], &["fjo.deb"]),
+        ] {
+            assert_eq!(pick(patterns).unwrap(), names, "{patterns:?}");
+        }
+        let e = pick(&["fjo-[ab.zip", "*.exe"]).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        let said = e.to_string();
+        assert!(
+            said.contains("has a '[' with no ']'") && said.contains("it has: a/b.iso"),
+            "{said}"
+        );
+        let e = pick(&["*.exe"]).unwrap_err().to_string();
+        assert!(e.starts_with("no asset of v1 matches *.exe; it has: "), "{e}");
     }
 
     /// Bug this prevents: following an *external* attachment URL with the user's token attached.

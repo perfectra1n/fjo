@@ -1248,6 +1248,39 @@ fn checkout_repositories_on_another_host_carry_it() {
     assert!(found.contains(&format!("{}/o/r", first.name())), "{found:?}");
 }
 
+/// Remotes that rank the same and are on two saved instances leave open which one the checkout is
+/// on: completion asks neither, and says nothing, and the doctor names both and how to choose.
+#[test]
+fn remotes_on_two_instances_are_reported_and_neither_is_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = (Stub::healthy(), Stub::healthy());
+    write_hosts(dir.path(), &first, &[host_entry(&first, PLANTED), host_entry(&second, PLANTED)]);
+    let repo = checkout(dir.path(), &first);
+    let git = |args: &[&str]| {
+        let done = fjo_testenv::git()
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", dir.path().join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status();
+        assert!(done.unwrap().success(), "{args:?}");
+    };
+    git(&["remote", "rename", "origin", "one"]);
+    git(&["remote", "add", "two", &format!("{}/them/r.git", second.base)]);
+    for line in [&["fjo", "issue", "view", ""][..], &["fjo", "user", "view", "a"]] {
+        let out = tab(dir.path(), &repo, line);
+        assert!(out.status.success() && out.stderr.is_empty(), "{}", text(&out.stderr));
+    }
+    assert!(first.seen().is_empty() && second.seen().is_empty(), "{:?}", first.seen());
+    let (rows, _) = doctor(dir.path(), &repo, &[], &["--offline"]);
+    let (status, detail, fix) = row(&rows, "host");
+    assert_eq!((status.as_str(), fix.as_str()), ("warning", ""), "{rows}");
+    for said in [format!("{}/o/r", first.name()), format!("{}/them/r", second.name())] {
+        assert!(detail.contains(&said), "{detail}");
+    }
+    assert!(detail.contains("-R HOST/OWNER/NAME"), "{detail}");
+}
+
 /// Bug this prevents: an alias saved before fjo had a command of the same name (`doctor`)
 /// silently replacing the new command. The command runs, the alias is reported once with how to
 /// rename it, and completion neither expands nor offers it.

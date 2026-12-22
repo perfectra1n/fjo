@@ -221,7 +221,7 @@ pub async fn unprotect(
     let plan = Plan::resolve(
         &a.patterns,
         async |pattern: &RulePattern| {
-            let rule = protection::require(&all, RuleLookup::Pattern(pattern), &slug)?;
+            let rule = protection::require_exact(&all, RuleLookup::Pattern(pattern), &slug)?;
             Ok((rule.pattern().to_owned(), rule.key()))
         },
         |(_, id): &(String, i64)| *id,

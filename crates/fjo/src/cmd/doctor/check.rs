@@ -1,6 +1,8 @@
 //! One check's result, how a report of them is printed, and the exit code it ends in.
 
-use forgejo_core::error::{Error, ErrorKind, Result, SignFailure, TlsProblem, remedy, render};
+use forgejo_core::error::{
+    Error, ErrorKind, RemoteCandidate, Result, SignFailure, TlsProblem, remedy, render,
+};
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 
@@ -262,6 +264,11 @@ pub fn explained(err: &Error) -> String {
         ErrorKind::RemoteOnSeveralHosts(tied) => {
             let settle: Vec<String> = tied.settle.iter().map(|c| format!("`{c}`")).collect();
             format!("say which with one of {}", settle.join(", "))
+        }
+        ErrorKind::AmbiguousRemote { candidates, .. } => {
+            let of = |c: &RemoteCandidate| format!("{} is {}/{}", c.remote, c.host, c.slug);
+            let all: Vec<String> = candidates.iter().map(of).collect();
+            format!("{}; say which with -R HOST/OWNER/NAME", all.join(", "))
         }
         ErrorKind::RemoteHostUnknown { host, .. } => {
             let login = render::Command::new("auth login").with_host(host);

@@ -58,11 +58,13 @@ fn an_answer_cut_short_is_a_network_failure_everywhere() {
         assert_eq!(out.status.code(), Some(6), "{argv:?}: {said}");
         assert!(said.contains("the connection was lost partway through"), "{argv:?}: {said}");
         assert!(!said.contains("disk space"), "{argv:?}: {said}");
-        // Bug this prevents: a write told only that it can be repeated, which would do it twice.
+        // Bug this prevents: a write told only that it can be repeated, which would do it twice, or
+        // told twice that it may have been done. A `POST` is told what to check.
         let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
         let advice = "Check the result before retrying a write.";
-        assert!(said.contains(advice), "{argv:?}: {said}");
-        assert_eq!(said.contains("may have arrived"), argv.contains(&"POST"), "{argv:?}: {said}");
+        let post = argv.contains(&"POST");
+        assert_eq!(said.contains(advice), !post, "{argv:?}: {said}");
+        assert_eq!(said.contains("may have arrived: check with"), post, "{argv:?}: {said}");
         assert!(!std::path::Path::new(file).exists(), "{argv:?} left half a file");
     }
 }

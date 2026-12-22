@@ -2,7 +2,13 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Change a page's content or title
+Edit a wiki page's content or title.
+
+Renaming without a body option preserves the existing content.
+
+  fjo wiki edit Home -b 'Rewritten.'
+  fjo wiki edit Home -e
+  fjo wiki edit Home --title 'Start Here'
 
 Usage: fjo wiki edit [OPTIONS] <PAGE>
 

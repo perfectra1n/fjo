@@ -533,16 +533,21 @@ async fn create(
     emit.done(&format!("created account {}", user.login));
 
     let after = AfterCreate { admin: args.admin, prohibit_login: args.prohibit_login };
+    let mut ended = Ok(());
     if let Some(patch) = after.patch() {
-        user = send_patch(api, &args.username, patch)
-            .await
-            .map_err(|e| after.unfinished(e, &user.login, reach))?;
-        for done in after.done(&user.login) {
-            emit.done(&done);
+        match send_patch(api, &args.username, patch).await {
+            Ok(changed) => {
+                user = changed;
+                for done in after.done(&user.login) {
+                    emit.done(&done);
+                }
+            }
+            Err(e) => ended = Err(after.unfinished(e, &user.login, reach)),
         }
     }
 
-    emit.one(&user, |t| detail(t, &user))
+    // The account is there whatever failed after it.
+    support::print_and_end(ended, || emit.one(&user, |t| detail(t, &user)))
 }
 
 /// The follow-up PATCH a create needs, for what `CreateUserOption` cannot carry.
@@ -1175,7 +1180,20 @@ mod tests {
             "pw",
             "--prohibit-login",
         ];
-        let (result, _) = testing::run_captured(&argv, fake, testing::checkout);
+        let json = [&argv[..], &["--jq", ".login"]].concat();
+        let (result, printed) = testing::run_captured(&json, Arc::clone(&fake), testing::checkout);
+        result.unwrap_err();
+        assert_eq!(printed, "ada\n", "the account is there");
+        // A filter that fails on the account does not take the place of what the PATCH met.
+        let bad = [&argv[..], &["--jq", "error(\"bad\")"]].concat();
+        let said = testing::run_both(&bad, &fake, testing::checkout);
+        let e = said.result.unwrap_err();
+        assert_eq!(e.exit_code(), 7, "{e}");
+        assert!(format!("{e:?}").contains("ada CAN sign in now"), "{e:?}");
+        assert!(said.err.contains("could not print what was done: "), "{}", said.err);
+        assert!(!said.err.contains("succeeded"), "{}", said.err);
+        let (result, printed) = testing::run_captured(&argv, fake, testing::checkout);
+        assert!(printed.contains("ada"), "{printed:?}");
         let e = result.unwrap_err();
         // The exit class of what stopped it: a server error's.
         assert_eq!(e.exit_code(), 7, "{e}");
