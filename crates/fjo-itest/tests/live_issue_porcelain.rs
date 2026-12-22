@@ -188,3 +188,161 @@ fn a_timeline_longer_than_a_page_is_shown_to_its_end() {
     shown.assert_says(&format!("referenced this from #{pr}, which closes it"));
     inst.fjo(["pr", "timeline", &pr, "-R", &slug]).assert_says("pushed 1 commit");
 }
+
+/// What only the server can say: that a due date made and one edited are the same instant, that a
+/// dependency sent twice is refused, which `edit` therefore does not do, and that the pull request
+/// route does not clear a milestone.
+#[test]
+fn a_due_date_a_branch_and_dependencies_are_set_and_cleared() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["issue create", "issue edit", "issue depends list", "pr create", "pr edit"]);
+    let repo = TestRepo::create_initialized(inst, "meta");
+    let slug = repo.slug();
+    let (one, two) = (seed_issue(&repo, "one"), seed_issue(&repo, "two"));
+    let number = |run: &fjo_itest::Run| {
+        run.assert_ok("a create");
+        let url = run.stdout.lines().find(|l| l.contains("://")).expect("a URL");
+        url.rsplit('/').next().expect("a number").trim().to_owned()
+    };
+    let blockers = |n: &str| -> Vec<String> {
+        let found = read(&repo, &format!("issues/{n}/dependencies"));
+        found.as_array().expect("a list").iter().map(|i| i["number"].to_string()).collect()
+    };
+    let due = |n: &str| read(&repo, &format!("issues/{n}"))["due_date"].clone();
+
+    let made = inst.fjo([
+        "issue",
+        "create",
+        "--title",
+        "x",
+        "-b",
+        "",
+        "--deadline",
+        "2030-05-06",
+        "--ref",
+        "main",
+        "--blocked-by",
+        &one,
+        "--blocks",
+        &two,
+        "-R",
+        &slug,
+    ]);
+    let made = number(&made);
+    assert_eq!(blockers(&made), [one.as_str()]);
+    assert_eq!(blockers(&two), [made.as_str()]);
+    assert_eq!(read(&repo, &format!("issues/{made}"))["ref"], "main");
+    let created = due(&made);
+    inst.fjo(["issue", "edit", &made, "--deadline", "2030-05-06", "-R", &slug])
+        .assert_ok("issue edit --deadline");
+    assert_eq!(due(&made), created, "an edit and a create store one instant");
+
+    let index = one.parse::<i64>().expect("a number");
+    let again = json!({"index": index, "owner": repo.owner, "repo": repo.name});
+    let path = format!("issues/{made}/dependencies");
+    let (code, _) = repo.api("POST", &path, Some(&again.to_string()));
+    assert_eq!(code, 500, "a second dependency on one issue");
+    let edited = [
+        "issue",
+        "edit",
+        &made,
+        "--add-blocked-by",
+        &one,
+        "--remove-blocks",
+        &two,
+        "--add-blocked-by",
+        &two,
+        "--remove-deadline",
+        "--remove-ref",
+        "-R",
+        &slug.to_uppercase(),
+    ];
+    // Spelled in capitals: a dependency names its repository, to the letter.
+    inst.fjo(edited).assert_ok("issue edit");
+    let mut now = blockers(&made);
+    now.sort();
+    let mut both = [one.clone(), two.clone()];
+    both.sort();
+    assert_eq!(now, both);
+    assert_eq!((blockers(&two).len(), due(&made)), (0, Value::Null));
+    assert_eq!(read(&repo, &format!("issues/{made}"))["ref"], "");
+
+    sent(&repo, "POST", "milestones", &json!({"title": "1.0"}));
+    let scratch = Scratch::new("meta");
+    repo.clone_to(scratch.path());
+    commit_and_push(scratch.path(), "feature", "f.txt", "f\n", "add f");
+    let pr = inst.fjo([
+        "pr",
+        "create",
+        "-B",
+        "main",
+        "-H",
+        "feature",
+        "--title",
+        "p",
+        "-b",
+        "",
+        "-m",
+        "1.0",
+        "--deadline",
+        "2030-05-06",
+        "--blocked-by",
+        &one,
+        "-R",
+        &slug,
+    ]);
+    let pr = number(&pr);
+    assert_eq!((blockers(&pr), due(&pr)), (vec![one.clone()], created));
+    let milestone = |n: &str| read(&repo, &format!("pulls/{n}"))["milestone"].clone();
+    assert_eq!(milestone(&pr)["title"], "1.0");
+    sent(&repo, "PATCH", &format!("pulls/{pr}"), &json!({"milestone": 0}));
+    assert_eq!(milestone(&pr)["title"], "1.0", "the pull request route leaves it");
+    let cleared = [
+        "pr",
+        "edit",
+        &pr,
+        "-m",
+        "",
+        "--remove-deadline",
+        "--remove-blocked-by",
+        &one,
+        "-R",
+        &slug,
+    ];
+    inst.fjo(cleared).assert_ok("pr edit");
+    assert_eq!((milestone(&pr), due(&pr), blockers(&pr).len()), (Value::Null, Value::Null, 0));
+}
+
+/// Forgejo opens an issue for anybody who can read the repository, and leaves out what they may
+/// not set without saying so.
+#[test]
+fn what_an_outsider_may_not_set_is_said() {
+    let inst = instance_or_skip!();
+    let repo = TestRepo::create_initialized(inst, "outsider");
+    let (code, _) =
+        inst.api("PATCH", &format!("repos/{}", repo.slug()), Some(r#"{"private":false}"#));
+    assert_eq!(code, 200, "made public");
+    sent(&repo, "POST", "labels", &json!({"name": "bug", "color": "#ff0000"}));
+    let user = inst.scoped_user("outsider", &["write:issue", "read:repository", "read:user"]);
+    let user = user.expect("a user");
+    let slug = repo.slug();
+    let made = inst.fjo_as(
+        &user.token,
+        [
+            "issue",
+            "create",
+            "--title",
+            "x",
+            "-b",
+            "",
+            "-l",
+            "bug",
+            "--deadline",
+            "2030-05-06",
+            "-R",
+            &slug,
+        ],
+    );
+    made.assert_ok("issue create by somebody who cannot write");
+    made.assert_says("without its labels, due date");
+}

@@ -28,6 +28,7 @@
 
 pub mod list;
 pub mod lock;
+pub mod meta;
 pub mod ops;
 pub mod shared;
 pub mod state;
@@ -39,7 +40,7 @@ use forgejo_core::types::ids::{CommentId, IssueIndex};
 
 use crate::global::GlobalOpts;
 
-use crate::args::{EndBound, IssueKind, StateFilter, TimeBound, UserArg, YesArg};
+use crate::args::{DueDay, EndBound, IssueKind, StateFilter, TimeBound, UserArg, YesArg};
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -57,6 +58,7 @@ from issues.
   fjo issue list -s all -l bug
   fjo issue list --no-assignee --since 7d
   fjo issue create --title 'It broke' -b 'here is how' -a @me -m 1.0
+  fjo issue create --title 'Then this' --deadline 2026-12-31 --blocked-by 41
   fjo issue view 42 --comments
   fjo issue edit 42 --add-label bug --remove-assignee @me
   fjo issue close 42 43 44 -c 'duplicate of #41'
@@ -77,7 +79,7 @@ pub enum Cmd {
     Reopen(TargetsArgs),
     /// Add a comment to an issue
     Comment(CommentArgs),
-    /// Change an issue's title, body, labels, assignees or milestone
+    /// Change an issue: its text, labels, assignees, milestone, due date or dependencies
     Edit(EditArgs),
     /// Delete one or more issues permanently
     Delete(DeleteArgs),
@@ -150,6 +152,17 @@ pub struct CreateArgs {
     /// Milestone, by title
     #[arg(short = 'm', long, value_name = "TITLE")]
     pub milestone: Option<String>,
+
+    /// Due date: YYYY-MM-DD, or an RFC 3339 timestamp, of which the date is kept
+    #[arg(long, value_name = "DATE")]
+    pub deadline: Option<DueDay>,
+
+    /// Branch the issue refers to; a tag is refs/tags/NAME
+    #[arg(long = "ref", value_name = "BRANCH")]
+    pub refers_to: Option<meta::IssueRef>,
+
+    #[command(flatten)]
+    pub links: meta::LinksArg,
 
     /// Start from a repository issue template, by name or file name
     #[arg(short = 'T', value_name = "NAME")]
@@ -306,6 +319,15 @@ pub struct EditArgs {
     /// Clear the milestone
     #[arg(long, conflicts_with = "milestone")]
     pub remove_milestone: bool,
+
+    #[command(flatten)]
+    pub due: meta::DueEdit,
+
+    #[command(flatten)]
+    pub refers_to: meta::RefEdit,
+
+    #[command(flatten)]
+    pub links: meta::LinksEdit,
 }
 
 #[derive(Debug, ClapArgs)]

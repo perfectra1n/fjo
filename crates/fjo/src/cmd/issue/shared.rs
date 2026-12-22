@@ -163,6 +163,11 @@ impl Cx {
         }
     }
 
+    /// Where the steps after a write are taken.
+    pub fn at(&self) -> Result<super::meta::At<'_>> {
+        Ok(super::meta::At { api: &self.api, slug: self.repo()?, term: &self.term })
+    }
+
     pub fn trace(&self, message: &str) {
         if self.debug {
             support::warn(&format!("debug: {message}"));
@@ -187,10 +192,8 @@ pub struct IssuePatch {
     pub assignees: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub milestone: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub due_date: Option<Timestamp>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub unset_due_date: Option<bool>,
+    #[serde(flatten)]
+    pub due: Option<super::meta::Due>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r#ref: Option<String>,
 }

@@ -35,12 +35,16 @@ impl Forge {
     fn new(refused: Option<usize>) -> Self {
         let label = |id: i64, name: &str| json!({"id": id, "name": name, "color": "ff0000"});
         let state = json!({
-            "issues": {"5": issue(5, &[label(1, "bug"), label(2, "to do")])},
+            "issues": {"5": issue(5, &[label(1, "bug"), label(2, "to do")]), "6": issue(6, &[]),
+                "7": issue(7, &[]), "8": issue(8, &[])},
+            // `[a, b]`: issue a waits for issue b.
+            "waits": [["5", "8"]],
             "labels": {"o/r": [label(1, "bug"), label(2, "to do"), label(3, "new")],
                        "x/y": [label(1, "bug"), label(2, "a b"), label(3, "c")]},
             "comments": [],
             "pull": {"id": 60, "number": 6, "title": "T", "state": "open",
                 "html_url": "https://forge.test/o/r/pulls/6",
+                "milestone": {"id": 4, "title": "1.0"},
                 "head": side("fix/a"), "base": side("main")},
             "branches": ["main", "fix/a"],
             "reviewers": [],
@@ -116,10 +120,50 @@ impl Forge {
                         "assignees" => {
                             value.as_array()?.iter().map(|u| json!({"login": u})).collect()
                         }
+                        "milestone" if *value == 0 => Value::Null,
                         _ => value.clone(),
                     };
                 }
-                (201, issue.clone())
+                let issue = issue.clone();
+                if *n == "6" && sent["milestone"] == 0 {
+                    s["pull"]["milestone"] = Value::Null;
+                }
+                (201, issue)
+            }
+            ("POST", ["repos", "o", "r", "issues"]) => {
+                let mut made = issue(9, &[]);
+                made["title"] = sent["title"].clone();
+                s["issues"]["9"] = made.clone();
+                (201, made)
+            }
+            (_, ["repos", "o", "r", "issues", n, side @ ("dependencies" | "blocks")]) => {
+                let pair = |a: &str, b: &str| match *side {
+                    "dependencies" => json!([a, b]),
+                    _ => json!([b, a]),
+                };
+                let waits = s["waits"].as_array()?;
+                if method == "GET" {
+                    let issues = s["issues"].as_object()?.iter();
+                    let there = issues.filter(|(other, _)| waits.contains(&pair(n, other)));
+                    return Some((200, there.map(|(_, i)| i.clone()).collect()));
+                }
+                let pair = pair(n, &sent["index"].to_string());
+                let there = waits.contains(&pair);
+                match method {
+                    "POST" if there => {
+                        (500, json!({"message": "issue dependency does already exist"}))
+                    }
+                    "POST" => {
+                        push(&mut s["waits"], pair);
+                        // One made late is the same dependency.
+                        s["waits"].as_array_mut()?.sort_by_key(Value::to_string);
+                        (201, s["issues"][*n].clone())
+                    }
+                    _ => {
+                        take(&mut s["waits"], |w| *w == pair);
+                        (200, s["issues"][*n].clone())
+                    }
+                }
             }
             ("POST", ["repos", "o", "r", "issues", n, "comments"]) => {
                 push(&mut s["comments"], json!([n, sent["body"]]));
@@ -191,7 +235,9 @@ impl Forge {
             }
             ("GET", ["repos", "o", "r", "pulls", "6"]) => return ok(&s["pull"]),
             ("PATCH", ["repos", "o", "r", "pulls", "6"]) => {
-                s["pull"]["state"] = sent["state"].clone();
+                for (key, value) in sent.as_object()? {
+                    s["pull"][key] = value.clone();
+                }
                 (201, s["pull"].clone())
             }
             ("POST", ["repos", "o", "r", "pulls"]) => {
@@ -592,6 +638,32 @@ fn the_commands_a_partly_done_report_prints_finish_what_the_command_began() {
             ],
             clone,
         ),
+        (
+            &["issue", "create", "--title", "T", "-b", "x", "--blocked-by", "7", "--blocks", "8"],
+            clone,
+        ),
+        (
+            &[
+                "issue",
+                "edit",
+                "5",
+                "--add-label",
+                "new",
+                "--remove-label",
+                "bug",
+                "--deadline",
+                "2026-12-31",
+                "--ref",
+                "main",
+                "--remove-blocked-by",
+                "8",
+                "--add-blocks",
+                "8",
+                "--add-blocked-by",
+                "7",
+            ],
+            clone,
+        ),
         (&["issue", "pin", "5", "--position", "2"], clone),
         (&["issue", "unpin", "5", "--json", "number"], clone),
         (&["pr", "close", "6", "-c", "done", "-d"], clone),
@@ -599,6 +671,43 @@ fn the_commands_a_partly_done_report_prints_finish_what_the_command_began() {
             &[
                 "pr", "create", "-B", "main", "-H", "fix/a", "--title", "T", "-b", "", "-r", "@me",
                 "-r", "bob",
+            ],
+            clone,
+        ),
+        (
+            &[
+                "pr",
+                "create",
+                "-B",
+                "main",
+                "-H",
+                "fix/a",
+                "--title",
+                "T",
+                "-b",
+                "",
+                "-r",
+                "bob",
+                "--blocked-by",
+                "7",
+                "--blocks",
+                "8",
+            ],
+            clone,
+        ),
+        (
+            &[
+                "pr",
+                "edit",
+                "6",
+                "-m",
+                "",
+                "--deadline",
+                "2026-12-31",
+                "--add-blocked-by",
+                "7",
+                "--add-blocks",
+                "8",
             ],
             clone,
         ),

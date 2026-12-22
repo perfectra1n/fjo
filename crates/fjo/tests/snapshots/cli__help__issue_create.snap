@@ -31,6 +31,18 @@ Options:
   -m, --milestone <TITLE>
           Milestone, by title
 
+      --deadline <DATE>
+          Due date: YYYY-MM-DD, or an RFC 3339 timestamp, of which the date is kept
+
+      --ref <BRANCH>
+          Branch the issue refers to; a tag is refs/tags/NAME
+
+      --blocked-by <NUMBER>
+          It must wait for this issue or pull request. Repeatable
+
+      --blocks <NUMBER>
+          This issue or pull request must wait for it. Repeatable
+
   -T <NAME>
           Start from a repository issue template, by name or file name
 

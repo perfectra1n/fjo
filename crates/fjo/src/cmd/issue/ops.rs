@@ -19,12 +19,13 @@ use forgejo_core::types::ids::{CommentId, IssueIndex, LabelId};
 use forgejo_model::{Comment, Issue, Label};
 use futures::TryStreamExt;
 
-use crate::args::{UserArg, resolve_users};
+use crate::args::{DueDay, UserArg, resolve_users};
 use crate::cmd::support::render::Blank;
 use crate::global::GlobalOpts;
 use crate::output::escape;
 
 use super::list::list;
+use super::meta::{Asked, Change, Direction, Got, IssueRef, Link, Links, LinksArg, Rest, Written};
 use super::shared::{self, Cx, IssuePatch};
 use super::{
     Args, Cmd, CommentArgs, CreateArgs, DependsArgs, DependsCmd, EditArgs, PinArgs, TargetArgs,
@@ -83,8 +84,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Lock(a) => state::lock(cx, a).await,
             Cmd::Unlock(a) => state::unlock(cx, a).await,
             Cmd::Depends(DependsCmd::List(a)) => depends_list(cx, globals, a).await,
-            Cmd::Depends(DependsCmd::Add(a)) => depends_write(cx, a, true).await,
-            Cmd::Depends(DependsCmd::Remove(a)) => depends_write(cx, a, false).await,
+            Cmd::Depends(DependsCmd::Add(a)) => depends_write(cx, a, Change::Add).await,
+            Cmd::Depends(DependsCmd::Remove(a)) => depends_write(cx, a, Change::Remove).await,
         }
     })
 }
@@ -106,6 +107,12 @@ struct Draft {
     assignees: Vec<UserArg>,
     #[serde(default)]
     milestone: Option<String>,
+    #[serde(default)]
+    deadline: Option<DueDay>,
+    #[serde(default, rename = "ref")]
+    refers_to: Option<IssueRef>,
+    #[serde(flatten)]
+    links: LinksArg,
 }
 
 async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
@@ -121,6 +128,13 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     }
     // Looked up before the editor opens: a label that is not there must not cost the text.
     let option = create_option(cx, &draft).await?;
+    let links = Links::find(&cx.api, cx.repo()?, None, draft.links.links()?).await?;
+    let asked = Asked {
+        labels: option.labels.clone().map(|ids| ids.into_iter().map(LabelId::new).collect()),
+        milestone: option.milestone,
+        assignees: option.assignees.clone(),
+        due: option.due_date.is_some(),
+    };
     if a.editor {
         edit_draft(cx, &mut draft)?;
     }
@@ -148,6 +162,21 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         }
     };
     support::interact::delivered();
+    if let Some(left) = asked.left_out(&Got::default(), &Got::from(&issue)) {
+        support::warn(&format!(
+            "#{} was created without its {left}: Forgejo leaves them out, without an error, for \
+             an account that cannot write to the issues of {}",
+            issue.number,
+            cx.repo()?
+        ));
+    }
+
+    let mut steps = Steps::default();
+    steps.done(format!("#{} was created ({})", issue.number, issue.html_url));
+    let edit = cx.command("issue edit").operand(&issue.number.to_string());
+    let mut rest = Rest::after(steps, edit);
+    links.write(cx.at()?, issue.number, Written::Now, &mut rest).await?;
+    rest.finish()?;
     state::emit(cx, &issue, "Created")
 }
 
@@ -192,6 +221,9 @@ async fn compose(
             labels: a.label.clone(),
             assignees: a.assignee.clone(),
             milestone: a.milestone.clone(),
+            deadline: a.deadline,
+            refers_to: a.refers_to.clone(),
+            links: a.links.clone(),
             ..Draft::default()
         },
     };
@@ -221,14 +253,17 @@ async fn compose(
     Ok((draft, template))
 }
 
-/// The draft saved at `path` by a failed create, with any label, assignee or milestone flag
-/// given now taking precedence over the saved one.
+/// The draft saved at `path` by a failed create, with any flag given now taking precedence over
+/// what was saved of it.
 fn recovered(cx: &Cx, a: &CreateArgs, path: &std::path::Path) -> Result<Draft> {
     let saved: Draft = support::drafts::load(path, &cx.host, cx.repo()?)?;
     Ok(Draft {
         labels: if a.label.is_empty() { saved.labels } else { a.label.clone() },
         assignees: if a.assignee.is_empty() { saved.assignees } else { a.assignee.clone() },
         milestone: a.milestone.clone().or(saved.milestone),
+        deadline: a.deadline.or(saved.deadline),
+        refers_to: a.refers_to.clone().or(saved.refers_to),
+        links: if a.links.is_empty() { saved.links } else { a.links.clone() },
         title: saved.title,
         body: saved.body,
     })
@@ -299,6 +334,8 @@ async fn create_option(cx: &Cx, draft: &Draft) -> Result<forgejo_model::CreateIs
         assignees: Some(assignees),
         labels: Some(label_ids.into_iter().map(LabelId::get).collect()),
         milestone: milestone.map(|m| m.get()),
+        due_date: draft.deadline.map(DueDay::instant),
+        r#ref: draft.refers_to.as_ref().map(|r| r.as_str().to_owned()),
         ..forgejo_model::CreateIssueOption::default()
     })
 }
@@ -326,6 +363,10 @@ async fn open_new_issue(
         &[
             ("--label", !draft.labels.is_empty()),
             ("--assignee", !draft.assignees.is_empty()),
+            ("--deadline", draft.deadline.is_some()),
+            ("--ref", draft.refers_to.is_some()),
+            ("--blocked-by", !draft.links.blocked_by.is_empty()),
+            ("--blocks", !draft.links.blocks.is_empty()),
             ("--body", lost && a.body.is_some()),
             ("--body-file", lost && a.body_file.is_some()),
             ("--editor", lost && a.editor),
@@ -578,6 +619,8 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
     if a.editor || !assignees.is_empty() {
         current.get(cx).await?;
     }
+    let number = a.target.number;
+    let links = Links::find(&cx.api, cx.repo()?, Some(number), a.links.links()?).await?;
 
     // Everything the flags name is looked up before the text is read, so that no mistake in them
     // costs what is typed in the editor.
@@ -599,13 +642,16 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
         patch.assignees = Some(edited_assignees(cx, &assignees, &mut current).await?);
     }
 
+    patch.due = a.due.change();
+    patch.r#ref = a.refers_to.change();
+
     let labels = plan_labels(cx, a, &mut current).await?;
     edit_text(cx, a, &mut current, &mut patch).await?;
 
     let mut steps = Steps::default();
-    edit_labels(cx, a, &labels, &patch, &mut steps).await?;
+    let edit = Edit { args: a, patch: &patch, links: &links };
+    edit_labels(cx, &edit, &labels, &mut steps).await?;
 
-    let number = a.target.number;
     let issue = if patch.is_empty() {
         shared::get_issue(cx, number).await.map_err(|e| {
             let retry = cx.command("issue view").operand(&number.to_string());
@@ -613,7 +659,7 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
         })?
     } else {
         let issue = shared::patch_issue(cx, number, &patch).await.map_err(|e| {
-            let retry = steps.reports(&e).then(|| rest_of_edit(cx, a, &[], &patch).into());
+            let retry = steps.reports(&e).then(|| edit.rest(cx, &[]).into());
             steps.failed(format!("make the other changes to #{number}"), e, retry)
         })?;
         support::interact::delivered();
@@ -621,7 +667,11 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
         issue
     };
     let detached = &labels.change.remove;
-    Ok((detach_missed(cx, number, issue, detached, &mut steps).await?, labels.notes))
+    let issue = detach_missed(cx, number, issue, detached, &mut steps).await?;
+    let mut rest = Rest::after(steps, cx.command("issue edit").operand(&number.to_string()));
+    links.write(cx.at()?, number, Written::Before, &mut rest).await?;
+    rest.finish()?;
+    Ok((issue, labels.notes))
 }
 
 /// `label` coming off, as the [`Steps`] of an edit name it.
@@ -629,47 +679,60 @@ fn label_removed(label: &Label) -> String {
     format!("label {} was removed", label.name)
 }
 
-/// The command that does what is left of the edit `a` once its new labels are on: take `labels`
-/// off, and make the changes of `patch`. A body that is in no file and does not fit on the
-/// command line (it came from the editor or a pipe, or has several lines) is saved in one.
-fn rest_of_edit(cx: &Cx, a: &EditArgs, labels: &[Label], patch: &IssuePatch) -> Command {
-    let mut cmd = cx.command("issue edit").operand(&a.target.number.to_string());
-    for label in labels {
-        cmd = cmd.flag_value("--remove-label", &label.name);
-    }
-    if let Some(title) = &patch.title {
-        cmd = cmd.flag_value("--title", title);
-    }
-    if let Some(body) = &patch.body {
-        let file = a.body_file.as_deref().filter(|f| *f != "-" && !a.editor);
-        cmd = match file {
-            Some(file) => cmd.flag_value("--body-file", file),
-            None if a.body.is_some() && !a.editor && !body.contains('\n') => {
-                cmd.flag_value("--body", body)
-            }
-            None => match support::interact::save_body(body, support::Ext::Markdown) {
-                Some(saved) => {
-                    support::interact::delivered();
-                    cmd.flag_value("--body-file", &saved)
+/// An edit once everything it names is looked up, but for its labels.
+struct Edit<'a> {
+    args: &'a EditArgs,
+    patch: &'a IssuePatch,
+    links: &'a Links,
+}
+
+impl Edit<'_> {
+    /// The command that does what is left of the edit once its new labels are on: take `labels`
+    /// off, and make its other changes. A body that is in no file and does not fit on the
+    /// command line (it came from the editor or a pipe, or has several lines) is saved in one.
+    fn rest(&self, cx: &Cx, labels: &[Label]) -> Command {
+        let Self { args: a, patch, links } = *self;
+        let mut cmd = cx.command("issue edit").operand(&a.target.number.to_string());
+        for label in labels {
+            cmd = cmd.flag_value("--remove-label", &label.name);
+        }
+        if let Some(title) = &patch.title {
+            cmd = cmd.flag_value("--title", title);
+        }
+        if let Some(body) = &patch.body {
+            let file = a.body_file.as_deref().filter(|f| *f != "-" && !a.editor);
+            cmd = match file {
+                Some(file) => cmd.flag_value("--body-file", file),
+                None if a.body.is_some() && !a.editor && !body.contains('\n') => {
+                    cmd.flag_value("--body", body)
                 }
-                // Long, but whole.
-                None => cmd.flag_value("--body", body),
-            },
-        };
+                None => match support::interact::save_body(body, support::Ext::Markdown) {
+                    Some(saved) => {
+                        support::interact::delivered();
+                        cmd.flag_value("--body-file", &saved)
+                    }
+                    // Long, but whole.
+                    None => cmd.flag_value("--body", body),
+                },
+            };
+        }
+        if let Some(title) = &a.milestone {
+            cmd = cmd.flag_value("--milestone", title);
+        }
+        if a.remove_milestone {
+            cmd = cmd.flag("--remove-milestone");
+        }
+        for user in &a.add_assignee {
+            cmd = cmd.flag_value("--add-assignee", user.as_ref());
+        }
+        for user in &a.remove_assignee {
+            cmd = cmd.flag_value("--remove-assignee", user.as_ref());
+        }
+        if let Some(due) = patch.due {
+            cmd = due.flag(cmd);
+        }
+        links.flags(a.refers_to.flag(cmd))
     }
-    if let Some(title) = &a.milestone {
-        cmd = cmd.flag_value("--milestone", title);
-    }
-    if a.remove_milestone {
-        cmd = cmd.flag("--remove-milestone");
-    }
-    for user in &a.add_assignee {
-        cmd = cmd.flag_value("--add-assignee", user.as_ref());
-    }
-    for user in &a.remove_assignee {
-        cmd = cmd.flag_value("--remove-assignee", user.as_ref());
-    }
-    cmd
 }
 
 /// Refuse an `edit` that names nothing to change, or one value on both sides of a set, and
@@ -679,6 +742,10 @@ fn validate_edit(a: &EditArgs) -> Result<SetEdit<'_, UserArg>> {
     let assignees = SetEdit::new(&a.add_assignee, &a.remove_assignee);
     labels.validate("label", Compare::IgnoreCase)?;
     assignees.validate("assignee", Compare::IgnoreCase)?;
+    if a.title.as_ref().is_some_and(|t| t.trim().is_empty()) {
+        // Forgejo leaves the title alone, and answers with success.
+        return Err(support::usage("--title was given no text; an issue needs a title"));
+    }
     let nothing = a.title.is_none()
         && a.body.is_none()
         && a.body_file.is_none()
@@ -686,12 +753,15 @@ fn validate_edit(a: &EditArgs) -> Result<SetEdit<'_, UserArg>> {
         && labels.is_empty()
         && assignees.is_empty()
         && a.milestone.is_none()
-        && !a.remove_milestone;
+        && !a.remove_milestone
+        && a.due.change().is_none()
+        && a.refers_to.change().is_none()
+        && a.links.links()?.is_empty();
     if nothing {
         return Err(support::usage(
             "nothing to change; pass --title, -b/--body, -e/--editor, --add-label, \
-             --remove-label, --add-assignee, --remove-assignee, -m/--milestone or \
-             --remove-milestone",
+             --remove-label, --add-assignee, --remove-assignee, -m/--milestone, --deadline, \
+             --ref, --add-blocked-by or another flag of `issue edit --help`",
         ));
     }
     Ok(assignees)
@@ -766,15 +836,15 @@ async fn plan_labels(cx: &Cx, a: &EditArgs, current: &mut Current) -> Result<Lab
 /// Make the change of `labels` through the label endpoints. `PUT /labels` would replace the set,
 /// which is exactly the silent data loss `--add-label` exists to avoid.
 ///
-/// What goes through is recorded in `steps`; `patch` is the rest of the edit, for the command
-/// that finishes it when a removal fails.
+/// What goes through is recorded in `steps`; `edit` is for the command that finishes it when a
+/// removal fails.
 async fn edit_labels(
     cx: &Cx,
-    a: &EditArgs,
+    edit: &Edit<'_>,
     labels: &LabelEdit,
-    patch: &IssuePatch,
     steps: &mut Steps,
 ) -> Result<()> {
+    let a = edit.args;
     if !labels.change.add.is_empty() {
         shared::add_labels(cx, a.target.number, &labels.change.add).await?;
         steps.done(format!("the new labels were added to #{}", a.target.number));
@@ -782,7 +852,7 @@ async fn edit_labels(
     for (i, label) in labels.removing.iter().enumerate() {
         shared::detach_label(cx, a.target.number, label, &labels.attached).await.map_err(|e| {
             let left = &labels.removing[i..];
-            let retry = steps.reports(&e).then(|| rest_of_edit(cx, a, left, patch).into());
+            let retry = steps.reports(&e).then(|| edit.rest(cx, left).into());
             steps.failed(format!("remove label {}", label.name), e, retry)
         })?;
         steps.done(label_removed(label));
@@ -946,11 +1016,10 @@ async fn unpin(cx: &mut Cx, a: &TargetArgs) -> Result<()> {
 /// `/issues/{i}/dependencies` holds the issues that must be finished **before** `i`;
 /// `/issues/{i}/blocks` holds the ones that are waiting **on** `i`. Naming them after the
 /// endpoints would leave every reader guessing, so the flags are `--blocked-by` and `--blocks`.
-async fn depends_write(cx: &mut Cx, a: &DependsArgs, add: bool) -> Result<()> {
-    let slug = cx.repo()?.clone();
-    let (other, blocked_by) = match (a.blocked_by, a.blocks) {
-        (Some(n), None) => (n, true),
-        (None, Some(n)) => (n, false),
+async fn depends_write(cx: &mut Cx, a: &DependsArgs, change: Change) -> Result<()> {
+    let (other, direction) = match (a.blocked_by, a.blocks) {
+        (Some(n), None) => (n, Direction::BlockedBy),
+        (None, Some(n)) => (n, Direction::Blocks),
         // clap's ArgGroup makes both and neither unreachable; a panic here would be a crash on
         // a command line, so it is an error instead.
         _ => return Err(support::usage("pass exactly one of --blocked-by or --blocks")),
@@ -959,36 +1028,15 @@ async fn depends_write(cx: &mut Cx, a: &DependsArgs, add: bool) -> Result<()> {
         return Err(support::usage("an issue cannot depend on itself"));
     }
 
+    let (this, link) = (a.target.number, Link { other, direction, change });
+    let slug = cx.repo()?;
     let meta = forgejo_model::IssueMeta {
         index: other.get(),
         owner: slug.owner.clone(),
         repo: slug.name.clone(),
     };
-    let index = a.target.number.get();
-    let issue = match (add, blocked_by) {
-        (true, true) => {
-            cx.api.issue().create_issue_dependencies(&slug.owner, &slug.name, index, &meta).await?
-        }
-        (false, true) => {
-            cx.api.issue().remove_issue_dependencies(&slug.owner, &slug.name, index, &meta).await?
-        }
-        (true, false) => {
-            cx.api.issue().create_issue_blocking(&slug.owner, &slug.name, index, &meta).await?
-        }
-        (false, false) => {
-            cx.api.issue().remove_issue_blocking(&slug.owner, &slug.name, index, &meta).await?
-        }
-    };
-
-    // Spelled out per case rather than assembled from fragments: "#42 is now blocks #9" is
-    // what fragment-joining produces, and a sentence a user cannot parse is not a confirmation.
-    let this = a.target.number;
-    cx.emit.one_text(&issue, |_| match (add, blocked_by) {
-        (true, true) => format!("#{this} is now blocked by #{other}\n"),
-        (false, true) => format!("#{this} is no longer blocked by #{other}\n"),
-        (true, false) => format!("#{this} now blocks #{other}\n"),
-        (false, false) => format!("#{this} no longer blocks #{other}\n"),
-    })
+    let issue = link.send(cx.at()?, this, &meta).await?;
+    cx.emit.one_text(&issue, |_| format!("{}\n", link.done(this)))
 }
 
 async fn depends_list(cx: &mut Cx, globals: &GlobalOpts, a: &TargetArgs) -> Result<()> {
@@ -1018,10 +1066,10 @@ async fn depends_list(cx: &mut Cx, globals: &GlobalOpts, a: &TargetArgs) -> Resu
     let (blockers, blocked) = futures::join!(walk_blockers, walk_blocked);
     // One list, blockers first, so that `--limit` and `--page` count the same rows in the table
     // and in the JSON.
-    let mut rows: Vec<(Dependency, Issue)> = blockers?
+    let mut rows: Vec<(Direction, Issue)> = blockers?
         .into_iter()
-        .map(|i| (Dependency::BlockedBy, i))
-        .chain(blocked?.into_iter().map(|i| (Dependency::Blocks, i)))
+        .map(|i| (Direction::BlockedBy, i))
+        .chain(blocked?.into_iter().map(|i| (Direction::Blocks, i)))
         .collect();
     let total = rows.len() as u64;
     let window = support::Window::whole(globals);
@@ -1058,30 +1106,6 @@ async fn depends_list(cx: &mut Cx, globals: &GlobalOpts, a: &TargetArgs) -> Resu
         }
         table.banner(format!("Dependencies of #{}", a.number));
     })
-}
-
-/// Which way a dependency points from the issue asked about.
-#[derive(Debug, Clone, Copy)]
-enum Dependency {
-    BlockedBy,
-    Blocks,
-}
-
-impl Dependency {
-    /// Its value in the JSON's `dependency` field.
-    fn key(self) -> &'static str {
-        match self {
-            Self::BlockedBy => "blocked_by",
-            Self::Blocks => "blocks",
-        }
-    }
-
-    fn words(self) -> &'static str {
-        match self {
-            Self::BlockedBy => "blocked by",
-            Self::Blocks => "blocks",
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1266,6 +1290,9 @@ mod tests {
             remove_assignee: Vec::new(),
             milestone: None,
             remove_milestone: false,
+            due: Default::default(),
+            refers_to: Default::default(),
+            links: Default::default(),
         };
         edit(&mut cx, &args).await.unwrap();
 
@@ -1301,6 +1328,9 @@ mod tests {
             remove_assignee: Vec::new(),
             milestone: None,
             remove_milestone: false,
+            due: Default::default(),
+            refers_to: Default::default(),
+            links: Default::default(),
         }
     }
 
@@ -1853,13 +1883,13 @@ mod tests {
             blocked_by: Some(IssueIndex::new(7)),
             blocks: None,
         };
-        depends_write(&mut cx, &blocked_by, true).await.unwrap();
+        depends_write(&mut cx, &blocked_by, Change::Add).await.unwrap();
         let blocks = DependsArgs {
             target: TargetArgs { number: IssueIndex::new(42) },
             blocked_by: None,
             blocks: Some(IssueIndex::new(9)),
         };
-        depends_write(&mut cx, &blocks, true).await.unwrap();
+        depends_write(&mut cx, &blocks, Change::Add).await.unwrap();
 
         let calls = fake.calls();
         assert_eq!(calls[0].path, "/api/v1/repos/perf3ct/fjo/issues/42/dependencies");
@@ -1910,7 +1940,7 @@ mod tests {
             blocked_by: Some(IssueIndex::new(42)),
             blocks: None,
         };
-        assert_eq!(depends_write(&mut cx, &args, true).await.unwrap_err().exit_code(), 2);
+        assert_eq!(depends_write(&mut cx, &args, Change::Add).await.unwrap_err().exit_code(), 2);
         assert_eq!(fake.call_count(), 0, "a self-dependency is rejected before any request");
     }
 
@@ -2002,6 +2032,9 @@ mod tests {
             remove_assignee: Vec::new(),
             milestone: None,
             remove_milestone: false,
+            due: Default::default(),
+            refers_to: Default::default(),
+            links: Default::default(),
         };
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
@@ -2038,6 +2071,9 @@ mod tests {
             remove_assignee: Vec::new(),
             milestone: None,
             remove_milestone: false,
+            due: Default::default(),
+            refers_to: Default::default(),
+            links: Default::default(),
         };
         let e = edit(&mut cx, &args).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);

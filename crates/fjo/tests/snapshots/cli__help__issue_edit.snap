@@ -2,7 +2,7 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Change an issue's title, body, labels, assignees or milestone
+Change an issue: its text, labels, assignees, milestone, due date or dependencies
 
 Usage: fjo issue edit [OPTIONS] <NUMBER>
 
@@ -40,6 +40,30 @@ Options:
 
       --remove-milestone
           Clear the milestone
+
+      --deadline <DATE>
+          Set the due date: YYYY-MM-DD, or an RFC 3339 timestamp, of which the date is kept
+
+      --remove-deadline
+          Clear the due date
+
+      --ref <BRANCH>
+          Set the branch the issue refers to; a tag is refs/tags/NAME
+
+      --remove-ref
+          Clear the branch the issue refers to
+
+      --add-blocked-by <NUMBER>
+          Make it wait for this issue or pull request. Repeatable
+
+      --remove-blocked-by <NUMBER>
+          Stop it waiting for this issue or pull request. Repeatable
+
+      --add-blocks <NUMBER>
+          Make this issue or pull request wait for it. Repeatable
+
+      --remove-blocks <NUMBER>
+          Stop this issue or pull request waiting for it. Repeatable
 
   -h, --help
           Print help (see a summary with '-h')

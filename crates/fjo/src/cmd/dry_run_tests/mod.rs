@@ -539,6 +539,23 @@ fn rerunning_the_failed_jobs_previews_each_request() {
     }
 }
 
+/// No dependency waits for the answer to another, so a preview of an edit lists each.
+#[test]
+fn editing_the_dependencies_previews_each_request() {
+    let is_edit = |c: &&Case| c.argv.contains(&"--add-blocked-by");
+    let case = all_cases().into_iter().find(is_edit).expect("a case");
+    let urls: Vec<String> = run(case)
+        .withheld
+        .into_iter()
+        .filter_map(|w| match w {
+            Withheld::Request(r) => Some(r.url),
+            _ => None,
+        })
+        .collect();
+    let at = "https://forge.test/api/v1/repos/o/r/issues/4";
+    assert_eq!(urls, [format!("{at}/dependencies"), format!("{at}/blocks")]);
+}
+
 /// `webhook edit` sends back the stored Authorization header it read, because Forgejo's edit
 /// applies the field whatever it holds. The preview says the header is part of the request and
 /// keeps its value out of the report.

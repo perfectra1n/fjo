@@ -30,6 +30,9 @@ use serde_json::{Map, Value};
 use super::common;
 use super::head_branch::{Closed, HeadBranch};
 use crate::args::{PrSelector, UserArg, resolve_users};
+use crate::cmd::issue::meta::{
+    Asked, At, DueEdit, Got, Link, Links, LinksEdit, Rest, Written, not_made,
+};
 use crate::cmd::issue::{lock, timeline};
 use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::steps::Steps;
@@ -407,7 +410,8 @@ pub async fn run_comment(
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
-Edit a pull request's title, body, base branch, labels, or assignees.
+Edit a pull request: its text, base branch, labels, assignees, milestone, due date
+or dependencies.
 
 Use --add-label/--remove-label and --add-assignee/--remove-assignee to change sets.
 Use --title for titles; -t is reserved for output templates.
@@ -415,6 +419,7 @@ Use --title for titles; -t is reserved for output templates.
   fjo pr edit --title 'Teach the parser about tabs'
   fjo pr edit 42 --add-label bug --remove-label needs-triage
   fjo pr edit 42 -B main
+  fjo pr edit 42 --deadline 2026-12-31 --add-blocked-by 41
   fjo pr edit 42 -e")]
 pub struct EditArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
@@ -449,6 +454,12 @@ pub struct EditArgs {
     /// Milestone, by title. An empty value clears it
     #[arg(short = 'm', long, value_name = "TITLE")]
     pub milestone: Option<String>,
+
+    #[command(flatten)]
+    pub due: DueEdit,
+
+    #[command(flatten)]
+    pub links: LinksEdit,
 }
 
 /// `pr edit`'s label and assignee changes, each checked for a value both added and removed.
@@ -458,16 +469,21 @@ pub struct EditArgs {
 pub struct EditSets<'a> {
     labels: SetEdit<'a>,
     assignees: SetEdit<'a, UserArg>,
+    links: Vec<Link>,
 }
 
 impl<'a> EditSets<'a> {
-    /// Refuse `--add-X v --remove-X v`, for labels and for assignees.
+    /// Refuse `--add-X v --remove-X v`, for each of the sets, and an empty title, which Forgejo
+    /// ignores with a success.
     pub fn check(args: &'a EditArgs) -> Result<Self> {
         let labels = SetEdit::new(&args.add_label, &args.remove_label);
         let assignees = SetEdit::new(&args.add_assignee, &args.remove_assignee);
         labels.validate("label", Compare::IgnoreCase)?;
         assignees.validate("assignee", Compare::IgnoreCase)?;
-        Ok(Self { labels, assignees })
+        if args.title.as_ref().is_some_and(|t| t.trim().is_empty()) {
+            return Err(usage("--title was given no text; a pull request needs a title"));
+        }
+        Ok(Self { labels, assignees, links: args.links.links()? })
     }
 }
 
@@ -478,8 +494,7 @@ pub async fn run_edit(
     sets: EditSets<'_>,
     emit: &mut Emit,
 ) -> Result<()> {
-    let EditSets { labels, assignees } = sets;
-    let (updated, notes) = edit(rt, globals, args, labels, assignees).await?;
+    let (updated, notes) = edit(rt, globals, args, sets).await?;
     for line in &notes {
         support::note(rt.term(), line);
     }
@@ -498,8 +513,7 @@ async fn edit(
     rt: &Runtime,
     globals: &GlobalOpts,
     args: &EditArgs,
-    labels: SetEdit<'_>,
-    assignees: SetEdit<'_, UserArg>,
+    EditSets { labels, assignees, links }: EditSets<'_>,
 ) -> Result<(PullRequest, Vec<String>)> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
@@ -553,6 +567,7 @@ async fn edit(
     };
     let resolved = futures::join!(resolve_milestone, resolve_labels, resolve_assignees);
     let (milestone, label_ids, assignee_names) = (resolved.0?, resolved.1?, resolved.2?);
+    let links = Links::find(&api, &found.slug, Some(found.pr.number), links).await?;
 
     // Seeded with the current title and body, so `-e` opens what is there rather than a blank
     // buffer — an editor that discards the existing description is a trap, not a convenience —
@@ -581,27 +596,82 @@ async fn edit(
     }
     // Inserted in the order the serial version inserted them, so the patch body is
     // byte-identical.
-    if let Some(id) = milestone {
+    // Without a milestone there is none to clear, and Forgejo's pull request route takes 0 for
+    // "leave it", so clearing one goes through the issue route.
+    let had = found.pr.milestone.is_some();
+    let clears = milestone == Some(0) && had;
+    if let Some(id) = milestone.filter(|id| *id != 0) {
         body.insert("milestone".to_owned(), Value::from(id));
     }
-    let mut notes = Vec::new();
+    if let Some(due) = args.due.change() {
+        let (name, value) = due.property();
+        body.insert(name.to_owned(), value);
+    }
+    let (mut notes, mut label_ids_sent) = (Vec::new(), Vec::new());
     if let Some((ids, label_notes)) = label_ids {
+        label_ids_sent.clone_from(&ids);
         let ids: Vec<i64> = ids.into_iter().map(LabelId::get).collect();
         body.insert("labels".to_owned(), Value::from(ids));
         notes = label_notes;
     }
+    let names_sent = assignee_names.clone();
     if let Some(names) = assignee_names {
         body.insert("assignees".to_owned(), Value::from(names));
     }
 
-    if body.is_empty() {
+    if body.is_empty() && milestone.is_none() && links.is_empty() {
         return Err(usage(
             "no changes specified; see `fjo pr edit --help` for settings".to_owned(),
         ));
     }
 
-    let updated = patch(rt, &found.slug, found.index(), Value::Object(body)).await?;
-    support::interact::delivered();
+    let asked = Asked {
+        labels: body.get("labels").map(|_| label_ids_sent),
+        milestone: milestone.filter(|id| *id != 0),
+        assignees: names_sent,
+        // Set for whoever may edit the pull request at all.
+        due: false,
+    };
+    let (slug, number) = (&found.slug, found.pr.number);
+    let mut steps = Steps::default();
+    let before = Got::from(&found.pr);
+    let mut updated = found.pr;
+    if !body.is_empty() {
+        let others =
+            body.keys().any(|k| !["labels", "milestone", "assignees"].contains(&k.as_str()));
+        updated = patch(rt, slug, number.get(), Value::Object(body)).await?;
+        support::interact::delivered();
+        let left = asked.left_out(&before, &Got::from(&updated));
+        if left.is_none() || others {
+            steps.done(format!("#{number} was updated"));
+        }
+        if let Some(left) = left {
+            return Err(steps.failed(format!("change the {left}"), not_made(&left, slug), []));
+        }
+    }
+    let edit = support::Reach::of(globals).in_repo("pr edit", slug).operand(&number.to_string());
+    let mut rest = Rest::after(steps, edit);
+    if clears {
+        let path = format!(
+            "/repos/{}/{}/issues/{number}",
+            encode::seg(&slug.owner)?,
+            encode::seg(&slug.name)?
+        );
+        let sent = Request::patch(path).json_body(&serde_json::json!({ "milestone": 0 }))?;
+        match rt.client().json::<forgejo_model::Issue>(sent).await {
+            Ok(_) => {
+                updated.milestone = None;
+                rest.done(format!("the milestone of #{number} was cleared"));
+            }
+            Err(e) => rest.failed(format!("clear the milestone of #{number}"), e, |cmd| {
+                cmd.flag_value("--milestone", "")
+            })?,
+        }
+    }
+    links
+        .write(At { api: &api, slug, term: rt.term() }, number, Written::Before, &mut rest)
+        .await?;
+    rest.finish()?;
     Ok((updated, notes))
 }
 
@@ -702,17 +772,14 @@ mod tests {
             seam::install(seam::Seam { transport: fake, git: testing::checkout });
             let globals = GlobalOpts::default();
             let line = Line::try_parse_from(argv).expect("parses");
-            let (labels, assignees) = (
-                SetEdit::new(&line.edit.add_label, &line.edit.remove_label),
-                SetEdit::new(&line.edit.add_assignee, &line.edit.remove_assignee),
-            );
+            let sets = EditSets::check(&line.edit).expect("no contradiction");
             let tokio = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("a runtime");
             let result = tokio.block_on(async {
                 let rt = Runtime::new(&globals)?;
-                edit(&rt, &globals, &line.edit, labels, assignees).await
+                edit(&rt, &globals, &line.edit, sets).await
             });
             seam::clear();
             result
@@ -728,7 +795,8 @@ mod tests {
         run(&["edit", "7", "--remove-label", "dup", "-m", "1.0"], fake)
             .expect_err("the PATCH fails");
 
-        let fake = routes(Canned::json(200, pr));
+        let moved = r#"{"number":7,"labels":[],"milestone":{"id":5,"title":"1.0"}}"#;
+        let fake = routes(Canned::json(200, moved));
         let (updated, notes) =
             run(&["edit", "7", "--remove-label", "dup", "-m", "1.0"], fake).expect("edited");
         assert_eq!(updated.number.get(), 7);
