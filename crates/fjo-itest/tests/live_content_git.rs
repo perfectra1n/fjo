@@ -1780,6 +1780,72 @@ fn a_webhook_keeps_its_events_through_an_edit_and_an_unknown_one_is_reported() {
     assert_eq!(events(), set(&[]));
 }
 
+/// A webhook the web page set to all events. The API has no word for that setting, and any edit
+/// through it ends it for good, so `fjo` stops before one unless it is told to go on.
+#[test]
+fn a_webhook_set_to_all_events_is_not_edited_unasked() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["webhook edit"]);
+    let repo = TestRepo::create_initialized(inst, "hookall");
+    let slug = repo.slug();
+    let scratch = Scratch::new("hookall");
+    let config = scratch.join("config");
+    if !inst.sign_in_to_the_web(&config) {
+        return;
+    }
+    let config = config.to_str().expect("a UTF-8 path");
+    inst.fjo_env(
+        &std::env::temp_dir(),
+        &[("FJO_CONFIG_DIR", config), ("FJO_CREDENTIAL_STORE", "file")],
+        [
+            "web",
+            "POST",
+            &format!("{slug}/settings/hooks/forgejo/new"),
+            "-f",
+            "events=send_everything",
+            "-f",
+            "payload_url=http://example.invalid/hook",
+            "-f",
+            "http_method=POST",
+            "-f",
+            "content_type=1",
+            "-f",
+            "active=on",
+        ],
+    )
+    .assert_ok("making a webhook for all events on the web");
+
+    let hook = || -> serde_json::Value {
+        let (code, body) = repo.api("GET", "hooks", None);
+        assert_eq!(code, 200, "{body}");
+        let hooks: serde_json::Value = serde_json::from_str(&body).expect("the hooks");
+        hooks[0].clone()
+    };
+    let events = |hook: &serde_json::Value| -> BTreeSet<String> {
+        let events = hook["events"].as_array().cloned().unwrap_or_default();
+        events.iter().filter_map(|e| e.as_str().map(str::to_owned)).collect()
+    };
+    let before = hook();
+    let id = before["id"].as_u64().expect("a hook has an id").to_string();
+    assert!(events(&before).contains("package"), "{before}");
+
+    let edit = ["webhook", "edit", &id, "-R", &slug, "--url", "http://example.invalid/new"];
+    inst.fjo(edit)
+        .assert_code(2, "fjo webhook edit of a webhook set to all events")
+        .assert_says(&format!("/{slug}/settings/hooks/{id}"));
+    assert_eq!(hook(), before, "the refused edit changed the webhook");
+
+    let told = inst.fjo([&edit[..], &["--unset-all-events"]].concat());
+    told.assert_ok("fjo webhook edit --unset-all-events");
+    let after = hook();
+    assert_eq!(after["url"], "http://example.invalid/new", "{after}");
+    let lost: BTreeSet<String> = events(&before).difference(&events(&after)).cloned().collect();
+    assert!(lost.contains("package"), "Forgejo kept the setting: {after}");
+    for event in &lost {
+        assert!(told.stderr.contains(event.as_str()), "{event} is not named: {}", told.stderr);
+    }
+}
+
 // ---------------------------------------------------------------------------- deploy keys
 
 /// `fjo deploy-key` end to end, including the part the flag names invert.

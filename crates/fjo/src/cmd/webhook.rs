@@ -48,6 +48,14 @@
 //! `routers/api/v1/utils/hook.go`). The answer is therefore compared with what was asked for,
 //! and a difference is an error ([`check_applied`]).
 //!
+//! # A webhook set to "All events" loses that setting with any edit
+//!
+//! The web page can set a hook to be sent everything. The API has no word for it: such a hook reads
+//! back with every event, and `editHook` always turns the setting off and picks from the names it
+//! can change, whatever the edit was for. The events above then stop, for good, since no edit can
+//! switch one on. So `edit` refuses a hook that reads back with every event ([`sent_everything`])
+//! unless `--unset-all-events` says to go on, and says afterwards which events it switched off.
+//!
 //! # `edit` cannot change the signing secret
 //!
 //! Forgejo reads a hook's secret only when the hook is created. `editHook` reads `url`,
@@ -270,6 +278,11 @@ pub struct EditArgs {
     /// Set a configuration key; repeatable
     #[arg(short = 'f', long = "field", value_name = "KEY=VALUE")]
     pub field: Vec<String>,
+
+    /// Edit a webhook that is set to all events. Any edit through the API ends that setting, and
+    /// with it the events the API cannot switch on again: package, workflow runs and jobs
+    #[arg(long = "unset-all-events")]
+    pub unset_all_events: bool,
 
     /// Switch the hook on
     #[arg(long, conflicts_with = "inactive")]
@@ -519,6 +532,26 @@ async fn edit(
     emit: &mut Emit,
 ) -> Result<()> {
     let current = get(api, target, args.id).await?;
+    let everything = sent_everything(&current.events);
+    if everything {
+        let page = web_page(api, target, args.id)?;
+        let ends = format!(
+            "webhook {} is sent all events, and any edit through Forgejo's API ends that: it stops \
+             being sent the events the API cannot switch on again ({ONLY_ON_THE_WEB})",
+            args.id
+        );
+        if crate::session::previews_writes() {
+            support::warn(&match args.unset_all_events {
+                true => ends,
+                false => format!("{ends}; without --unset-all-events, the command stops here"),
+            });
+        } else if !args.unset_all_events {
+            return Err(support::usage(format!(
+                "{ends}. Change it on its page, {page}, which keeps the setting, or pass \
+                 --unset-all-events to edit it all the same"
+            )));
+        }
+    }
 
     if let Some(url) = &args.url {
         config.insert("url".to_owned(), url.clone());
@@ -528,7 +561,7 @@ async fn edit(
     }
     carry_slack_meta(&current, &mut config);
 
-    let wanted = edited_events(&current.events, &args.add_event, &args.remove_event);
+    let mut wanted = edited_events(&current.events, &args.add_event, &args.remove_event);
 
     let active = match (args.active, args.inactive) {
         (true, _) => true,
@@ -554,6 +587,17 @@ async fn edit(
     };
     let updated = format!("updated webhook {} on {target}", hook.id);
     emit.done(&updated);
+    if everything {
+        let lost = switched_off(&wanted, &args.add_event, &hook);
+        if !lost.is_empty() {
+            support::warn(&format!(
+                "this edit switched off {}: webhook {} is no longer sent all events",
+                lost.iter().map(String::as_str).collect::<Vec<_>>().join(", "),
+                hook.id
+            ));
+        }
+        wanted.retain(|e| !lost.contains(e));
+    }
     emit.one(&hook, |t| detail(t, &hook, Url::Redacted, instance_of(api)))?;
     if header.is_some_and(|h| h.is_empty()) && !hook.authorization_header.is_empty() {
         let mut steps = Steps::default();
@@ -663,10 +707,54 @@ fn check_applied(done: String, wanted: &BTreeSet<String>, hook: &Hook, edited: b
     }
 }
 
+/// Whether Forgejo's API sets `event` when it creates a hook and never on one that exists.
+fn only_on_create(event: &str) -> bool {
+    event == "package"
+        || ["action_run_", "workflow_run_", "workflow_job_"].iter().any(|p| event.starts_with(p))
+}
+
+/// [`only_on_create`]'s events, for a sentence.
+const ONLY_ON_THE_WEB: &str = "package, and those of action runs, workflow runs and workflow jobs";
+
+/// Whether a hook read with `events` is taken to be set to all events: it has every event an edit
+/// can set, and `package`, which none can. Not every one [`only_on_create`] names, since an older
+/// Forgejo has fewer. A hook that was given all of these one by one reads the same, and is asked
+/// about for nothing.
+fn sent_everything(events: &[String]) -> bool {
+    let has: BTreeSet<String> = lowercase(events).into_iter().collect();
+    ["create", "delete", "fork", "push", "wiki", "repository", "release", "package"]
+        .iter()
+        .chain(&ISSUES)
+        .chain(&PULLS)
+        .all(|e| has.contains(*e))
+}
+
+/// The events of `wanted` that `hook` lost with its "all events" setting, less any the edit named
+/// itself (`added`), whose absence is a failure.
+fn switched_off(wanted: &BTreeSet<String>, added: &[String], hook: &Hook) -> BTreeSet<String> {
+    let has = lowercase(&hook.events);
+    let added = lowercase(added);
+    wanted
+        .iter()
+        .filter(|e| only_on_create(e) && !has.contains(e) && !added.contains(e))
+        .cloned()
+        .collect()
+}
+
+/// The page of a webhook on the web, where all of it can be changed.
+fn web_page(api: &Api, target: &OwnerScope, id: HookId) -> Result<String> {
+    let root = support::WebUrl::from_server(api.client().web_base());
+    let page = match target {
+        OwnerScope::Repo(slug) => root.repo(slug)?.path("settings/hooks"),
+        OwnerScope::Org(org) => root.path("org").segment(org)?.path("settings/hooks"),
+        OwnerScope::Me => root.path("user/settings/hooks"),
+        OwnerScope::Global => root.path("admin/hooks"),
+    };
+    Ok(page.segment(&id.to_string())?.as_str().to_owned())
+}
+
 /// Why Forgejo left `event` as it was.
 fn why_not_applied(event: &str, edited: bool) -> &'static str {
-    let only_on_create = event == "package"
-        || ["action_run_", "workflow_run_", "workflow_job_"].iter().any(|p| event.starts_with(p));
     match event {
         "pull_request_review_approved" | "pull_request_review_rejected" => {
             "Forgejo has one switch for both; name them together as pull_request_review"
@@ -674,7 +762,7 @@ fn why_not_applied(event: &str, edited: bool) -> &'static str {
         "pull_request_comment" | "pull_request_review_comment" => {
             "Forgejo has one switch for both; name them together as pull_request_comment"
         }
-        _ if edited && only_on_create => {
+        _ if edited && only_on_create(event) => {
             "Forgejo's API does not change this event on an existing webhook; use the webhook's \
              page on the web, or delete the webhook and create it again"
         }
@@ -1064,6 +1152,7 @@ mod tests {
             authorization_header_file: None,
             secret_file: None,
             field: Vec::new(),
+            unset_all_events: false,
             active: false,
             inactive: false,
             scope: scope(None, false, false),
@@ -1561,6 +1650,62 @@ mod files_events_and_urls {
             assert!(format!("{:?}", failed[0].1).contains(why), "{:?}", failed[0].1);
             assert!(out.contains("events\tpush"), "the hook is still printed: {out}");
         }
+    }
+
+    /// What a hook set to all events is read with, and what an edit leaves of it.
+    fn everything(last: &[&str]) -> String {
+        let basic = ["create", "delete", "fork", "push", "wiki", "repository", "release"];
+        let events: Vec<&str> =
+            basic.iter().chain(&ISSUES).chain(&PULLS).chain(last).copied().collect();
+        let hook = serde_json::json!({"id": 4, "type": "forgejo", "active": true, "events": events,
+            "url": "https://ci.test/hook", "content_type": "json"});
+        hook.to_string()
+    }
+
+    /// Bug this prevents: `webhook edit --url` on a hook set to all events quietly ending the
+    /// setting, and with it the events no edit can switch on again.
+    #[test]
+    fn a_hook_sent_everything_is_edited_only_when_told_to() {
+        for (scope, api, page) in [
+            (&["-R", "o/r"][..], "repos/o/r/hooks/4", "https://forge.test/o/r/settings/hooks/4"),
+            (&["--org", "acme"], "orgs/acme/hooks/4", "/org/acme/settings/hooks/4"),
+            (&["--user"], "user/hooks/4", "/user/settings/hooks/4"),
+            (&["--global"], "admin/hooks/4", "/admin/hooks/4"),
+        ] {
+            let path = format!("/api/v1/{api}");
+            let before = everything(&["package", "workflow_run_failure"]);
+            let fake = t::on(t::transport(), "GET", &path, Canned::json(200, &before));
+            let fake = Arc::new(t::on(fake, "PATCH", &path, Canned::json(200, everything(&[]))));
+            let run = |more: &[&str]| {
+                let argv = [&["webhook", "edit", "4", "--url", "https://new.test"], scope, more];
+                t::run_captured(&argv.concat(), fake.clone(), t::checkout).0
+            };
+            for more in [&[][..], &["--remove-event", "wiki"]] {
+                let e = run(more).unwrap_err();
+                assert_eq!(e.exit_code(), 2, "{e}");
+                assert!(e.to_string().contains(page), "{e}");
+                assert!(e.to_string().contains("--unset-all-events"), "{e}");
+            }
+            assert!(sent(&fake, "PATCH").is_empty(), "an edit was sent: {scope:?}");
+            assert!(forgejo_core::dry_run::withheld(&run(&["--dry-run"]).unwrap_err()));
+
+            // Told to, it goes through, and what the setting had switched on is not a failure…
+            run(&["--unset-all-events"]).unwrap();
+            assert_eq!(sent(&fake, "PATCH").len(), 1);
+            // …except for an event the edit asked for by name.
+            let e = run(&["--unset-all-events", "--add-event", "package"]).unwrap_err();
+            assert!(format!("{e:?}").contains("switch on package"), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn the_events_an_edit_switched_off_are_named() {
+        let wanted = names(&["package", "push", "workflow_job_failure"]).into_iter().collect();
+        let hook: Hook = serde_json::from_value(serde_json::json!({"events": ["push"]})).unwrap();
+        let lost = switched_off(&wanted, &names(&["Package"]), &hook);
+        assert_eq!(lost.into_iter().collect::<Vec<_>>(), ["workflow_job_failure"]);
+        // A hook without one of them was given its events by name, and keeps them.
+        assert!(!sent_everything(&names(&["push", "package"])));
     }
 
     #[test]
