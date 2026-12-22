@@ -2,7 +2,7 @@
 //! that checks out or fast-forwards (`pr checkout`, `pr clean`, `pr backport`, `repo sync`).
 
 use forgejo_core::Result;
-use forgejo_core::context::git::{FetchSpec, GitCtx, Refspec, Rev};
+use forgejo_core::context::git::{Checkout, FetchSpec, GitCtx, Refspec, Rev};
 
 /// How many times [`fetch_ref_commit`] asks for a ref and fetches it before giving up on one
 /// that keeps moving.
@@ -136,6 +136,91 @@ pub fn refuse_amid(git: &dyn GitCtx, instead: Option<&str>) -> Result<()> {
     )))
 }
 
+/// `git checkout` of `what`. The error is git's own: [`in_the_way`] says what to do about files.
+///
+/// A `post-checkout` hook that fails makes git fail as well, once it has switched. What follows a
+/// checkout has to follow that one too, so it is a warning.
+pub fn switch(git: &dyn GitCtx, what: &Checkout) -> Result<()> {
+    let e = match git.checkout(what) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    if !matches!(e.kind(), forgejo_core::error::ErrorKind::GitFailed { .. }) || !is_on(git, what)? {
+        return Err(e);
+    }
+    hook_failed("checkout", &e);
+    Ok(())
+}
+
+/// Whether HEAD is where `what` leads.
+fn is_on(git: &dyn GitCtx, what: &Checkout) -> Result<bool> {
+    let commit = |rev: &str| -> Result<Option<String>> {
+        let out = git.try_run(&["rev-parse", "--verify", "--quiet", rev])?;
+        Ok(out.ok.then(|| out.stdout.trim().to_owned()))
+    };
+    let (branch, start) = match what {
+        Checkout::Branch(branch) => (Some(branch), None),
+        Checkout::Detach(rev) => (None, Some(rev)),
+        Checkout::NewBranch { branch, start_point, .. } => (Some(branch), start_point.as_ref()),
+    };
+    if git.current_branch()?.as_deref() != branch.map(|b| b.as_str()) {
+        return Ok(false);
+    }
+    let Some(start) = start else { return Ok(true) };
+    let at = commit("HEAD")?;
+    Ok(at.is_some() && at == commit(&format!("{}^{{commit}}", start.as_str()))?)
+}
+
+/// `made`, the answer of `git worktree add` at `path` for `what`, which a hook can fail as in
+/// [`switch`]: the worktree is there all the same.
+pub fn made_worktree(
+    git: &dyn GitCtx,
+    path: &std::path::Path,
+    what: &Checkout,
+    made: Result<()>,
+) -> Result<()> {
+    let Err(e) = made else { return Ok(()) };
+    if !matches!(e.kind(), forgejo_core::error::ErrorKind::GitFailed { .. })
+        || !has_worktree(git, path, what)?
+    {
+        return Err(e);
+    }
+    hook_failed("worktree", &e);
+    Ok(())
+}
+
+/// Whether git has a worktree at `path` that is on what it was made for.
+fn has_worktree(git: &dyn GitCtx, path: &std::path::Path, what: &Checkout) -> Result<bool> {
+    let real = |path: &std::path::Path| std::fs::canonicalize(path).ok();
+    let Some(path) = real(path) else { return Ok(false) };
+    let on = match what {
+        Checkout::Branch(branch) | Checkout::NewBranch { branch, .. } => {
+            format!("branch {}", branch.full())
+        }
+        Checkout::Detach(_) => "detached".to_owned(),
+    };
+    let list = git.stdout_of(&["worktree", "list", "--porcelain"])?;
+    Ok(list.split("\n\n").any(|worktree| {
+        let mut lines = worktree.lines();
+        let at = lines.next().and_then(|line| line.strip_prefix("worktree "));
+        at.and_then(|at| real(std::path::Path::new(at))).is_some_and(|at| at == path)
+            && lines.any(|line| line == on)
+    }))
+}
+
+/// Say that git made the `what` it reports `e` of.
+fn hook_failed(what: &str, e: &forgejo_core::Error) {
+    let said = match e.kind() {
+        forgejo_core::error::ErrorKind::GitFailed { stderr, .. } => stderr.trim(),
+        _ => "",
+    };
+    let said = if said.is_empty() { String::new() } else { format!(":\n{said}") };
+    super::warn(&format!(
+        "the {what} was made, but git reports a failure after it, as when a post-checkout hook \
+         fails{said}"
+    ));
+}
+
 /// `moved`, with git's refusal to overwrite untracked or ignored files (fjo's checkouts and
 /// fast-forwards run with `--no-overwrite-ignore`) as a usage error that names them and says
 /// what to do. `what` is git's word for the move: `checkout`, `fast-forward`. Any other
@@ -212,6 +297,7 @@ fn refused_as(paths: &[String], does: &str, which: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forgejo_core::context::git::BranchName;
 
     /// Bug this prevents: a ref force-pushed between `ls-remote` and the fetch, so the id fjo
     /// went on to merge, reset to or cherry-pick onto was one the clone never received. The
@@ -367,6 +453,42 @@ mod tests {
             assert!(said.contains(&format!("a {verb} is in progress here")), "{said}");
             at(&[verb, "--abort"]);
         }
+    }
+
+    /// Bug this prevents: a `post-checkout` hook that failed taken for a refused checkout, though
+    /// HEAD was on the branch by then: no upstream and no record of the pull request for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_checkout_whose_hook_failed_is_still_a_checkout() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, git) = two_branches();
+        let hooks = dir.path().join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("post-checkout");
+        std::fs::write(&hook, "#!/bin/sh\necho no >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let other = Checkout::Branch(BranchName::new("other").unwrap());
+        assert!(git.checkout(&other).is_err(), "git says it failed");
+        crate::cmd::support::testing::git_in(
+            dir.path(),
+            &["symbolic-ref", "HEAD", "refs/heads/main"],
+        );
+        crate::cmd::support::testing::git_in(dir.path(), &["reset", "-q", "--hard"]);
+        switch(&git, &other).expect("on the branch");
+        assert_eq!(git.current_branch().unwrap().as_deref(), Some("other"));
+        switch(&git, &Checkout::Detach(Rev::new("main").unwrap())).expect("at main");
+        assert_eq!(git.current_branch().unwrap(), None);
+
+        let tree = dir.path().join("tree");
+        let made = git.worktree_add(&tree, &BranchName::new("other").unwrap());
+        assert!(made.is_err(), "git says it failed");
+        made_worktree(&git, &tree, &other, made).expect("the worktree is there");
+        // One that was not made stays an error, as a switch that was refused does.
+        let made = git.worktree_add(&dir.path().join("two"), &BranchName::new("other").unwrap());
+        made_worktree(&git, &dir.path().join("two"), &other, made).expect_err("in use");
+        std::fs::write(dir.path().join("a"), "mine\n").unwrap();
+        switch(&git, &Checkout::Detach(Rev::new("other").unwrap())).expect_err("an edit");
     }
 
     /// Files git would remove are said as removed, not as overwritten.

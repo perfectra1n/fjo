@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
-use forgejo_core::context::git::{BranchName, GitCtx, PushSpec, Refspec, Rev};
+use forgejo_core::context::git::{BranchName, Checkout, GitCtx, PushSpec, Refspec, Rev};
 use forgejo_core::error::render::Command;
 use forgejo_core::{Error, ErrorKind, Result};
 use forgejo_model::{CreatePullRequestOption, PullRequest};
@@ -31,7 +31,7 @@ use crate::args::{PrSelector, RefName};
 use crate::cmd::support::resolve::{self, IdFallback};
 use crate::cmd::support::steps::{self, Steps};
 use crate::cmd::support::targets::Plan;
-use crate::cmd::support::tree_moves::fetch_ref_commit;
+use crate::cmd::support::tree_moves::{fetch_ref_commit, made_worktree};
 use crate::cmd::support::{self, Emit, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -280,7 +280,8 @@ impl Backport<'_> {
         let git = self.to.git;
         record.write(git)?;
         let Some(worktree) = &record.worktree else { return Ok(Picked::Nothing) };
-        git.worktree_add(worktree, &record.branch)?;
+        let made = git.worktree_add(worktree, &record.branch);
+        made_worktree(git, worktree, &Checkout::Branch(record.branch.clone()), made)?;
         let tree = (self.open)(worktree);
         // A pick commits on whatever is checked out, so be sure of what that is.
         let on = tree.current_branch()?;

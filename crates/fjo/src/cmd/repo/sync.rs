@@ -225,7 +225,7 @@ fn move_branch(git: &dyn GitCtx, remote: &str, branch: &BranchName, force: bool)
     // it track the parent, and the next `git push` go there.
     let reset =
         Checkout::new_branch(branch.clone()).from_point(Rev::new(&*tip)?).forced(true).no_track();
-    tree_moves::in_the_way(git.checkout(&reset), "checkout")?;
+    tree_moves::in_the_way(tree_moves::switch(git, &reset), "checkout")?;
     Ok(format!("Reset {branch} to {target}"))
 }
 

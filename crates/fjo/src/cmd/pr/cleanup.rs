@@ -13,7 +13,7 @@ use forgejo_model::PullRequest;
 use super::common::{self, Found};
 use super::record;
 use crate::cmd::support::steps;
-use crate::cmd::support::tree_moves::Blocked;
+use crate::cmd::support::tree_moves::{self, Blocked};
 
 /// How the local branch is looked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,7 +125,7 @@ pub fn prune(git: &dyn GitCtx, found: &Found, remote: Option<&str>, by: Match) -
                 operation.ways_out()
             ));
         }
-        if let Err(e) = git.checkout(&Checkout::Branch(onto)) {
+        if let Err(e) = tree_moves::switch(git, &Checkout::Branch(onto)) {
             if forgejo_core::dry_run::withheld(&e) {
                 return Err(e);
             }

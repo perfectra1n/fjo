@@ -110,7 +110,10 @@ fn checkout(
         // id rather than through `FETCH_HEAD`, which a dry run's fetch does not write. `--detach`
         // is for reading and testing, and leaving a branch behind after it would be litter.
         let head = fetch_head_commit(git, remote, &pull_ref, pr, &again)?;
-        tree_moves::in_the_way(git.checkout(&Checkout::Detach(Rev::new(head)?)), "checkout")?;
+        tree_moves::in_the_way(
+            tree_moves::switch(git, &Checkout::Detach(Rev::new(head)?)),
+            "checkout",
+        )?;
         support::note(rt.term(), &format!("checked out #{index} at a detached HEAD"));
         return post(rt, git, args);
     }
@@ -153,7 +156,7 @@ fn place(
 /// git can still refuse the switch (an untracked or ignored file in the way); the branch has
 /// moved by then, so the refusal says so, and how to put it back.
 fn switch_to(git: &dyn GitCtx, branch: &BranchName, before: Option<&str>) -> Result<()> {
-    tree_moves::in_the_way(git.checkout(&Checkout::Branch(branch.clone())), "checkout")
+    tree_moves::in_the_way(tree_moves::switch(git, &Checkout::Branch(branch.clone())), "checkout")
         .map_err(|e| moved_before(e, branch.as_str(), before, "the switch was refused"))
 }
 
@@ -264,17 +267,22 @@ fn into_worktree(
             "{path} is already there and not an empty directory; choose another --worktree path"
         )));
     }
+    let there = at.map_or_else(|| Path::new(path).to_owned(), |at| at.as_path().to_owned());
     if let Some(at) = git.branch_in_use(branch.as_str())? {
         let pull_ref = format!("refs/pull/{}/head", pr.number.get());
         let head = fetch_head_commit(git, remote, &pull_ref, pr, again)?;
-        git.worktree_add_detached(Path::new(path), &Rev::new(head)?)?;
+        let at_head = Rev::new(head)?;
+        let made = git.worktree_add_detached(Path::new(path), &at_head);
+        tree_moves::made_worktree(git, &there, &Checkout::Detach(at_head), made)?;
         return Ok(Placed::Detached(at));
     }
     let before = git.ref_id(&branch.full())?;
     update_branch(git, remote, pr, branch, force, again)?;
     // On the branch itself, which no worktree has: what `track` then configures is the branch
     // the new worktree is on. Refused anyway, the branch has moved: said, with how to undo it.
-    git.worktree_add(Path::new(path), branch).map_err(|e| {
+    let made = git.worktree_add(Path::new(path), branch);
+    let on = Checkout::Branch(branch.clone());
+    tree_moves::made_worktree(git, &there, &on, made).map_err(|e| {
         moved_before(e, branch.as_str(), before.as_deref(), "the worktree was made")
     })?;
     Ok(Placed::Branch)
@@ -342,7 +350,7 @@ fn update_branch(
             // `checkout -B` onto the head is the same move on a clean tree, and refuses it.
             let reset =
                 Checkout::new_branch(branch.clone()).from_point(Rev::new(head)?).forced(true);
-            return tree_moves::in_the_way(git.checkout(&reset), "checkout");
+            return tree_moves::in_the_way(tree_moves::switch(git, &reset), "checkout");
         }
         // Asked before merging, so each refusal says which of the two it is.
         if !lags {
