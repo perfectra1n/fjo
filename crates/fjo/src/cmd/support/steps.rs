@@ -115,17 +115,10 @@ pub fn git(dir: Option<&std::path::Path>, words: &[&str]) -> Carried {
     Carried::Other(format!("git {}", words.join(" ")))
 }
 
-/// `fjo api -X DELETE` of `item`, one of a repository's parts (`branches`, `tags`) that no other
-/// command deletes on its own. `None` for a name no path can hold, which no request held either.
-pub fn delete_by_api(
-    repo: &forgejo_core::types::RepoSlug,
-    part: &str,
-    item: &str,
-) -> Option<Carried> {
-    use forgejo_core::http::encode::seg;
-    let (owner, name) = (seg(&repo.owner).ok()?, seg(&repo.name).ok()?);
-    let path = format!("repos/{owner}/{name}/{part}/{}", seg(item).ok()?);
-    Some(super::command("api -X DELETE").operand(&path).into())
+/// `fjo <delete>` (`branch delete`, `tag delete`) of `item` in `repo`, which the command that failed
+/// was told to delete already, so it asks no more.
+pub fn delete(delete: &str, repo: &forgejo_core::types::RepoSlug, item: &str) -> Carried {
+    super::command(delete).operand(item).with_repo(repo).flag("--yes").into()
 }
 
 #[cfg(test)]
@@ -302,7 +295,7 @@ mod tests {
                 ],
                 &["#5 was closed"],
                 "delete branch fix/a",
-                &["fjo api -X DELETE repos/o/r/branches/fix%2Fa"],
+                &["fjo branch delete fix/a -R o/r --yes"],
             ),
             (
                 &[
@@ -345,7 +338,7 @@ mod tests {
                 ],
                 &["release v1 was deleted"],
                 "delete the git tag v1",
-                &["fjo api -X DELETE repos/o/r/tags/v1"],
+                &["fjo tag delete v1 -R o/r --yes"],
             ),
             (
                 &["release", "create", "v1", "Cargo.toml"],

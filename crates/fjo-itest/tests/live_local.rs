@@ -38,7 +38,6 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use fjo_itest::{Run, TestRepo, cover, instance_or_skip};
 
@@ -155,7 +154,7 @@ fn login(inst: &fjo_itest::Instance, cfg: &Config, token: &str) -> Run {
 /// these tests have to choose it themselves. `GIT_TERMINAL_PROMPT=0` is what turns a missing
 /// credential into a prompt failure rather than a hang.
 fn git_try(cwd: &Path, env: &[(&str, &str)], args: &[&str]) -> (bool, String) {
-    let mut cmd = Command::new("git");
+    let mut cmd = fjo_testenv::git();
     cmd.current_dir(cwd).args(args).env("GIT_TERMINAL_PROMPT", "0").env("GIT_CONFIG_NOSYSTEM", "1");
     for (k, v) in env {
         cmd.env(k, v);
@@ -1137,7 +1136,7 @@ fn upgrade_replaces_the_binary_and_keeps_the_instance_token_to_itself() {
     let download = format!("{}/dl", stub.base);
     let home = dir.join("home");
     let run = |args: &[&str]| -> Run {
-        let mut cmd = Command::new(&exe);
+        let mut cmd = fjo_testenv::command(&exe);
         cmd.args(args)
             .current_dir(&dir)
             .env_clear()

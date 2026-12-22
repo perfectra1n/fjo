@@ -325,10 +325,19 @@ pub fn run_heard(
     fake: Arc<FakeTransport>,
     git: fn() -> forgejo_core::context::git::FakeGit,
 ) -> (forgejo_core::Result<()>, String, String) {
-    let said = crate::output::capture::install_stderr();
-    let (result, printed) = run_captured(argv, fake, git);
-    crate::output::capture::release_stderr();
-    (result, printed, said.text())
+    let ((result, printed), said) =
+        crate::output::capture::said_by(|| run_captured(argv, fake, git));
+    (result, printed, said)
+}
+
+/// [`run_captured`], returning what the command said on standard error instead.
+pub fn run_said(
+    argv: &[&str],
+    fake: Arc<FakeTransport>,
+    git: fn() -> forgejo_core::context::git::FakeGit,
+) -> (forgejo_core::Result<()>, String) {
+    let (result, _, said) = run_heard(argv, fake, git);
+    (result, said)
 }
 
 /// `fjo <argv>` run twice: once as typed into a pipe, and once on a colour terminal with

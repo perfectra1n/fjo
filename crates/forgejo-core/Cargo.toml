@@ -39,6 +39,7 @@ sha2.workspace = true
 getrandom.workspace = true
 
 [dev-dependencies]
+fjo-testenv.workspace = true
 insta.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "test-util"] }

@@ -1,5 +1,5 @@
 ---
-source: crates/fjo/src/cmd/pr/checks.rs
+source: crates/fjo/src/cmd/status_checks.rs
 assertion_line: 771
 expression: human(&s)
 ---

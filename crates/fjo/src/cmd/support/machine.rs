@@ -82,11 +82,11 @@ impl Triad {
             && self.template.is_none()
     }
 
-    /// Whether machine output selects `field`: always, unless `--json` (or `--csv`) names only
-    /// others. For a command that answers a field with requests of its own.
+    /// Whether the document asked for has `field` in it. Without a field list (`--jq` or
+    /// `--template` alone) it has them all; the human view is no document.
     pub fn selects(&self, field: &str) -> bool {
         self.is_explicit()
-            && self.fields.as_ref().is_none_or(|f| f.iter().any(|name| name == field))
+            && self.fields.as_ref().is_none_or(|fields| fields.iter().any(|f| f == field))
     }
 
     /// Render one document through the pipeline.

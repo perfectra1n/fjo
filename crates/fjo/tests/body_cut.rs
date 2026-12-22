@@ -2,8 +2,6 @@
 
 use std::io::{BufRead, BufReader, Write};
 
-use assert_cmd::Command;
-
 /// A server that promises more than it sends, and closes. Its version answers whole.
 fn cutting_server() -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -40,8 +38,7 @@ fn an_answer_cut_short_is_a_network_failure_everywhere() {
         &["repo", "view", "o/r", "--json", "id"],
         &["raw", "repo", "get-raw-file", "o", "r", "README.md", "--output", file],
     ] {
-        let out = Command::cargo_bin("fjo")
-            .expect("the binary")
+        let out = fjo_testenv::command(env!("CARGO_BIN_EXE_fjo"))
             .args(argv)
             .env_clear()
             .env("PATH", "")

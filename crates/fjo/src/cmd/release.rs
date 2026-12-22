@@ -626,7 +626,7 @@ async fn delete_tag(cx: &Cx, tag: &str) -> Result<&'static str> {
         Err(e) => {
             let mut steps = Steps::default();
             steps.done(format!("release {tag} was deleted"));
-            let retry = steps::delete_by_api(cx.repo()?, "tags", tag);
+            let retry = [steps::delete("tag delete", cx.repo()?, tag)];
             Err(steps.failed(format!("delete the git tag {tag}"), e, retry))
         }
     }

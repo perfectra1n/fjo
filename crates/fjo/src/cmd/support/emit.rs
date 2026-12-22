@@ -313,7 +313,8 @@ impl Emit {
         self.triad.is_explicit()
     }
 
-    /// Whether machine output shows `field`; see [`Triad::selects`].
+    /// Whether the document asked for has `field` in it, so that what costs the server work is
+    /// asked for only when it will be printed. The human view decides for itself.
     pub fn selects(&self, field: &str) -> bool {
         self.triad.selects(field)
     }
