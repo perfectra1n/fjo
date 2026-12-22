@@ -653,6 +653,36 @@ mod tests {
         }
     }
 
+    /// The command reads the repository before it sends a pull-request setting, and sends nothing
+    /// that would leave the default merge style forbidden. Other settings cost no read.
+    #[test]
+    fn a_merge_setting_is_checked_before_it_is_sent() {
+        use crate::cmd::support::testing as t;
+        use forgejo_core::http::transport::Canned;
+        let repo = |name: &str| {
+            let current = Repository { full_name: name.into(), ..current() };
+            Canned::json(200, serde_json::to_string(&current).unwrap())
+        };
+        let run = |argv: &[&str]| {
+            let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r", repo("o/r"));
+            let fake = std::sync::Arc::new(t::on(fake, "PATCH", "/api/v1/repos/o/r", repo("o/r")));
+            let done =
+                t::run_argv(&[&["repo", "edit", "o/r"], argv].concat(), fake.clone(), t::checkout);
+            (done, t::requests(&fake))
+        };
+        let (get, patch) = ("GET /api/v1/repos/o/r", "PATCH /api/v1/repos/o/r");
+        let (refused, sent) = run(&["--disallow-merge-style", "squash"]);
+        let e = refused.expect_err("squash is the default");
+        assert_eq!((e.exit_code(), sent), (2, vec![get.to_owned()]), "{e}");
+        assert!(e.to_string().contains("squash is o/r's default merge style"), "{e}");
+        let (done, sent) = run(&["--allow-merge-style", "rebase"]);
+        done.unwrap();
+        assert_eq!(sent, [get, patch]);
+        let (done, sent) = run(&["--enable-pull-requests"]);
+        done.unwrap();
+        assert_eq!(sent, [patch]);
+    }
+
     fn checked(words: &[&str], current: &Repository) -> Result<()> {
         let a = args(words);
         let body = build(&a)?;

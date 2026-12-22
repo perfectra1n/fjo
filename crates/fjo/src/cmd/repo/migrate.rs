@@ -944,6 +944,29 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: releases or a wiki missing from the new repository without a word, off a
+    /// terminal too.
+    #[test]
+    fn what_forgejo_switched_off_is_warned_of_with_the_command_that_turns_it_on() {
+        for (items, warning) in [
+            (&["--wiki"][..], Some(("switched releases off", "--enable-releases"))),
+            (&["--releases"], Some(("switched wiki pages off", "--enable-wiki"))),
+            (&["--releases", "--wiki"], None),
+        ] {
+            let import = ["repo", "migrate", "https://h/a/b", "o/b", "--private"];
+            let argv = [&import[..], &["--service", "github"], items].concat();
+            let said = t::run_said(&argv, &fake(), t::checkout);
+            said.result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert_eq!(said.out, "https://forge.test/o/b\n");
+            let Some((off, on)) = warning else {
+                assert_eq!(said.err, "", "{argv:?}");
+                continue;
+            };
+            let fix = format!("`fjo repo edit o/b --host forge.test {on}`");
+            assert!(said.err.contains(off) && said.err.contains(&fix), "{argv:?}: {}", said.err);
+        }
+    }
+
     /// Bug this prevents: exit 0 for a repository that was to be public, on an instance that
     /// makes every new one private.
     #[test]
