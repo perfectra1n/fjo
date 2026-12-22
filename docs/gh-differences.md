@@ -23,8 +23,11 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | editor | `GH_EDITOR` → config → `GIT_EDITOR` → `VISUAL` → `EDITOR` → `nano` | `FJO_EDITOR` → config → `GIT_EDITOR` → `core.editor` → `VISUAL` → `EDITOR` → `vi` | git's own order after fjo's settings; see 10 below |
 | `--paginate` | `gh api` only | every list too | One way to say "all of it"; see 11 below |
 | `--web` in a pipe | opens a browser | prints the URL | A script has no browser; see 11 below |
-| updating what exists | `label create --force` | `--update-existing` | `--force` is a global flag; see 12 below |
-| replacing a release asset | deletes, then uploads | uploads, then deletes and renames | A failed upload leaves the old asset; see 13 below |
+| accounts, teams, keys | none | `admin user`, `team`, `user gpg-key verify` | Edits merge, the owners team is guarded, passwords come from files; see 12 below |
+| package upload | none | `fjo package upload`, generic registry only | Other registries have their own clients; see 13 below |
+| webhook URLs | none | redacted for humans, `--reveal-url` shows them | A receiver's URL is often its credential; see 13 below |
+| updating what exists | `label create --force` | `--update-existing` | `--force` is a global flag; see 14 below |
+| replacing a release asset | deletes, then uploads | uploads, then deletes and renames | A failed upload leaves the old asset; see 15 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
@@ -192,14 +195,45 @@ In `gh`, `--paginate` belongs to `gh api`, and a list is read in full by giving 
 
 `--web` opens a browser when stdout is a terminal. When it is not, there is nobody to look at one, so `fjo pr view 42 --web | cat` prints the address instead, and `--output FILE` writes it to the file. `gh` opens the browser either way.
 
-## 12. Labels: files, several at once, and no silent duplicates
+## 12. Accounts, teams and keys: what `fjo` asks and refuses
+
+`gh` has no account administration, teams or GPG verification commands. These are `fjo`'s own, and where they differ from what the API would let you do, it is on purpose:
+
+- **Verbs.** Another account's SSH keys are `fjo admin user key list|add|delete`, matching `fjo user ssh-key`.
+- **`admin user rename` asks first** (`--yes` off a terminal): the account's repositories move with it, and the confirmation says how many.
+- **Passwords from a file.** `admin user create` and `edit` take `--password-file FILE`, of which only the first line is the password, so a file written by `echo` works; `--password-file -` reads one line of stdin. `--password` still works but lands in shell history, and says so. `create` with neither asks twice on a terminal, and off one refuses, naming `--password-file`: stdin is read only when `--password-file -` asks for it.
+- **`team edit --unit` merges.** `--unit repo.code=write` changes that unit and leaves the others at their levels; `--unit repo.wiki=none` takes one away. A bare `--unit repo.code` takes `--permission`'s level, and that is all `--permission` does beside `--unit`; alone, it changes every unit the team reaches. Each unit whose level changed is printed with the old and the new one. Units are checked before anything is sent: an unknown unit, `admin` as a unit's level (it is `--permission admin`), or `write` on an external tracker or wiki (they can at most be read) is a usage error. So is `team create` without a unit or `--permission admin`, which Forgejo answers with a server error.
+- **`team edit --no-all-repositories` takes no repository away.** Forgejo only stops adding new ones to the team; `fjo` says so and names `fjo team repo remove`. That command is refused while the team still has every repository, and says when the team had no access to begin with; Forgejo answers success to both.
+- **The owners team is guarded.** Changing its permission, units, repository access or name, deleting it, and `team repo remove` on it are refused before any request, with no override: Forgejo ignores access changes to that team and finds it by name, so the alternatives are a silent no-op or an organization without owners. Its description can be edited.
+- **`org member publicize|conceal`** default to your own membership, the only one Forgejo lets you change: not even an owner of the organization or a site administrator may publicize another member. A refusal says so. A site administrator can act as the member with `--sudo`.
+- **Keys are viewed by id or by name**: `user ssh-key view` takes an id or a title, `user gpg-key view` an id or the GPG key id, matched ignoring case with an exact match winning.
+- **`user gpg-key token` and `verify`** prove a GPG key is yours in one pipe: `fjo user gpg-key token | gpg -a --default-key KEY-ID --detach-sig | fjo user gpg-key verify KEY-ID -`.
+
+## 13. Packages: generic upload only; webhooks: redacted URLs and no secret on edit
+
+`gh` has neither a package registry nor webhook commands, so these follow Forgejo:
+
+- **`fjo package upload NAME VERSION FILE…` uploads to the generic registry only.** Every other registry type has its own client (`cargo publish`, `npm publish`, `docker push`), and `fjo` does not wrap them. The generic registry is a plain HTTP `PUT` with no client of its own, so `fjo` is that client.
+  - A file cannot be changed once a version holds it. A file name the version already has (compared ignoring case, as Forgejo does) with other content is refused before anything is sent, and one with the same size and SHA-256 is skipped as already stored. Upload a new version instead, or delete the old one with `fjo package delete NAME VERSION`.
+  - Names the registry refuses are refused before any request, so an upload never stops halfway on one: a package name beyond ASCII letters, digits and `-_+.`, a file name beyond those, spaces and `=:;()[]{}~!@#$%^&`, and a leading or trailing space. So is a name or version starting with `-`, which every command `fjo` prints naming it would read as a flag.
+  - `--sudo` is refused: Forgejo reads it only on `/api/v1`, so the registry would store the file as the token's own user.
+  - Each file is one `PUT`, sent once and never retried or redirected. Only the registry's own `201 Created` counts as stored; any other answer, a login page's 200 included, is a failure, and any failure is checked against the version's listing. If one fails after others are stored, the error lists what the version now holds and the command that uploads the rest.
+  - A dry run takes each file's size from its metadata and never opens it, so a file of the same name and size already in the version is previewed as sent; the real run compares SHA-256.
+- **A package's name is matched as it is stored before a write.** `package delete`, `link` and `unlink` refuse a name that is found only in another case, since Maven keeps two such names apart and Forgejo may leave one out of a listing without a type. `--type` settles it for every other registry. The commands that read use the package found and say how it is spelled.
+- **`fjo package delete NAME --all` deletes every version**, and asks you to type `OWNER/NAME` unless `--yes` is given. Forgejo has no route for a whole package, so it is one request per version. A version that is already gone, which a new listing has to confirm, is no failure. When one cannot be deleted, the error names each version that was, and the same command run again deletes what is left.
+- **Webhook delivery URLs are redacted in human output.** A receiver's URL is often its credential, so `webhook list`, `webhook view`, and the hook printed after `create` and `edit` show a URL on any other host than the instance as `scheme://host/<redacted>`, whatever the hook's type; a URL on the instance itself loses any `user:password@` and shows a query as `?…`. `fjo webhook view ID --reveal-url` shows the URL whole. `--json` is the API's document and keeps the URL as the server sent it.
+- **`fjo webhook edit` refuses a new signing secret.** Forgejo reads a hook's secret only when the hook is created, and ignores one in an edit without a word. `webhook edit --secret-file`, and `-f secret=…` on edit, are therefore usage errors that say to delete and recreate the hook. `webhook create --secret-file FILE` reads the secret from a file, and `--authorization-header-file FILE` the header, on `edit` too (`-` reads stdin, at most one `-` per command), so they stay out of your shell history.
+- **`fjo webhook edit` asks before it ends "All events".** A webhook set to all events on the web loses that setting with any edit through Forgejo's API, and with it the events the API cannot switch on again (`package`, and those of action runs, workflow runs and workflow jobs). The API shows the setting only as every event, so a webhook given all of them by name looks the same, though it keeps them. An edit of either is refused, naming the webhook's page on the web, unless `--unset-all-events` is given; the events it switched off are then named on stderr.
+- **A webhook's events are checked after the write.** Forgejo answers success for an event it does not know, and for the few its API cannot change on an existing hook, so `fjo` compares the hook it gets back with what you asked for, and exits 1 naming each event that was left as it was. The hook itself is made or changed all the same. `issues` and `pull_request` stand for every event of their kind; `issues_only` and `pull_request_only` for the bare one.
+
+## 14. Labels: files, several at once, and no silent duplicates
 
 - **`fjo label export` and `fjo label import FILE`** write and read a label file, one label per line: `#rrggbb name ; description ; exclusive,archived`. Its first two fields are the plain-text format of Forgejo's own label templates and of `tea labels create --file`, so their files import here, and an export of labels with neither flag is a file they read. The flags field and `#` comments come from Gitea's CLI (`gt label import`); Forgejo and `tea` would read a flags field as part of the description. `gh` has `gh label clone` only. Every row is checked before the first label is written, and an error names the line, as does a name given twice. Importing the same file again changes nothing; `--update-existing` updates the labels that are there, in the fields each row sets.
 - **`--update-existing`** updates instead of leaving alone or refusing, on `label create`, `label import` and `label clone` (which called it `--overwrite`, still accepted). Without it, `label create` refuses a name the scope already has, ignoring case. Forgejo would accept the duplicate, and `fjo` addresses labels by name. `gh label create --force` updates in the same way; `--force` is a global flag in `fjo`.
 - **`fjo label list -S/--search TEXT --sort created|name --order asc|desc -w`** filter and sort after reading every label, because Forgejo's label routes have no search and cannot sort by creation. `gh label list` has the same flags.
 - **`fjo label delete a b`** takes several labels. All of them are looked up before the first is deleted.
 
-## 13. Releases: names, assets and drafts
+## 15. Releases: names, assets and drafts
 
 - **`fjo release view` and `fjo release download` without a tag** use the latest release that is neither a draft nor a prerelease, as in `gh`, and name it on stderr.
 - **`fjo release edit-asset TAG NAME --name NEW-NAME`** renames an asset. `gh` has no such command.

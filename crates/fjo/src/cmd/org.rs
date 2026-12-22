@@ -25,10 +25,10 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
-use forgejo_core::error::Result;
+use forgejo_core::error::{ErrorKind, Result};
 use forgejo_model::{CreateOrgOption, EditOrgOption, Organization, User, VisibilityMode};
 
-use crate::args::{UserArg, YesArg, known_enum};
+use crate::args::{Switch, UserArg, YesArg, known_enum};
 use crate::cmd::support;
 use crate::cmd::support::render::YesNo;
 use crate::cmd::support::usage;
@@ -67,6 +67,10 @@ pub enum MemberCmd {
     Add(MemberAddArgs),
     /// Remove a user from the organization and from every team in it
     Remove(MemberRemoveArgs),
+    /// Make a membership visible to people outside the organization
+    Publicize(VisibilityArgs),
+    /// Hide a membership from people outside the organization
+    Conceal(VisibilityArgs),
 }
 
 #[derive(Debug, ClapArgs)]
@@ -109,6 +113,9 @@ pub struct CreateArgs {
     /// Contact email
     #[arg(long, value_name = "EMAIL")]
     pub email: Option<String>,
+    /// Let repository admins add and remove teams' access to their repositories
+    #[arg(long)]
+    pub repo_admins_change_team_access: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -134,6 +141,12 @@ pub struct EditArgs {
     /// Contact email
     #[arg(long, value_name = "EMAIL")]
     pub email: Option<String>,
+    /// Let repository admins add and remove teams' access to their repositories
+    #[arg(long, overrides_with = "no_repo_admins_change_team_access")]
+    pub repo_admins_change_team_access: bool,
+    /// Only organization owners change teams' access to repositories
+    #[arg(long, overrides_with = "repo_admins_change_team_access")]
+    pub no_repo_admins_change_team_access: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -169,6 +182,17 @@ pub struct MemberAddArgs {
 }
 
 #[derive(Debug, ClapArgs)]
+pub struct VisibilityArgs {
+    /// The organization's name
+    #[arg(value_name = "ORG", value_parser = crate::args::account_name)]
+    pub org: String,
+    /// Whose membership; you when omitted. Forgejo lets nobody but the member change it, so a
+    /// site administrator adds `--sudo USER`
+    #[arg(value_name = "USER")]
+    pub user: Option<UserArg>,
+}
+
+#[derive(Debug, ClapArgs)]
 pub struct MemberRemoveArgs {
     /// The organization's name
     #[arg(value_name = "ORG", value_parser = crate::args::account_name)]
@@ -195,6 +219,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Member(MemberCmd::List(a)) => member_list(emit, globals, &api, a).await,
             Cmd::Member(MemberCmd::Add(a)) => member_add(rt, &api, a).await,
             Cmd::Member(MemberCmd::Remove(a)) => member_remove(rt, &api, a).await,
+            Cmd::Member(MemberCmd::Publicize(a)) => {
+                member_visibility(rt, &api, a, true, support::Reach::of(globals)).await
+            }
+            Cmd::Member(MemberCmd::Conceal(a)) => {
+                member_visibility(rt, &api, a, false, support::Reach::of(globals)).await
+            }
         }
     })
 }
@@ -204,9 +234,13 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
         Cmd::List(_) => FieldTable::Op("orgGetAll"),
         Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => FieldTable::Op("orgGet"),
         Cmd::Member(MemberCmd::List(_)) => FieldTable::Op("orgListMembers"),
-        Cmd::Delete(_) | Cmd::Member(MemberCmd::Add(_) | MemberCmd::Remove(_)) => {
-            FieldTable::REPORTS
-        }
+        Cmd::Delete(_)
+        | Cmd::Member(
+            MemberCmd::Add(_)
+            | MemberCmd::Remove(_)
+            | MemberCmd::Publicize(_)
+            | MemberCmd::Conceal(_),
+        ) => FieldTable::REPORTS,
     }
 }
 
@@ -273,9 +307,9 @@ async fn create(rt: &Runtime, emit: &mut Emit, api: &Api, args: &CreateArgs) -> 
         location: args.location.clone(),
         email: args.email.clone(),
         visibility: args.visibility.clone(),
-        // Forgejo's own default. Sent explicitly because the field is not an `Option` in the
-        // generated model, so "not set" and "false" are the same bytes on the wire either way.
-        repo_admin_change_team_access: Some(false),
+        // Forgejo's own default unless the flag says otherwise, sent either way so the body says
+        // what the organization will be.
+        repo_admin_change_team_access: Some(args.repo_admins_change_team_access),
     };
     let org = api.org().create(&body).await?;
     support::note(rt.term(), &format!("created {}", org.username));
@@ -307,7 +341,14 @@ fn merge_edit(args: &EditArgs, current: Organization) -> EditOrgOption {
                 .clone()
                 .unwrap_or_else(|| VisibilityMode::from(current.visibility.as_str())),
         ),
-        repo_admin_change_team_access: Some(current.repo_admin_change_team_access),
+        repo_admin_change_team_access: Some(
+            Switch::from_flags(
+                args.repo_admins_change_team_access,
+                args.no_repo_admins_change_team_access,
+            )
+            .get()
+            .unwrap_or(current.repo_admin_change_team_access),
+        ),
     }
 }
 
@@ -387,9 +428,70 @@ async fn member_remove(rt: &Runtime, api: &Api, args: &MemberRemoveArgs) -> Resu
             args.org
         )),
     )?;
+    let before = api.org().is_member(&args.org, &user).await.map(drop);
     api.org().delete_member(&args.org, &user).await?;
-    support::note(rt.term(), &format!("removed {user} from {}", args.org));
+    support::removal(
+        rt.term(),
+        before,
+        &format!("removed {user} from {}", args.org),
+        &format!("{user} is not in {}", args.org),
+    );
     Ok(())
+}
+
+/// Publicize or conceal a membership: whether people outside the organization can see it.
+///
+/// Forgejo lets only the member change it: anyone else, an owner of the organization and a site
+/// administrator included, gets `403 Cannot publicize another member`. For somebody who is not a
+/// member at all it answers 204 and changes nothing, so a success is believed only once the
+/// membership has been seen.
+async fn member_visibility(
+    rt: &Runtime,
+    api: &Api,
+    args: &VisibilityArgs,
+    public: bool,
+    reach: support::Reach<'_>,
+) -> Result<()> {
+    let user = UserArg::resolve_or_me(args.user.as_ref(), api).await?;
+    let (verb, done, sent) = if public {
+        ("publicize", "publicized", api.org().publicize_member(&args.org, &user).await)
+    } else {
+        ("conceal", "concealed", api.org().conceal_member(&args.org, &user).await)
+    };
+    sent.map_err(|e| only_the_member(e, &reach, &args.org, &user, verb))?;
+    api.org().is_member(&args.org, &user).await.map_err(|e| {
+        if e.is_not_found() {
+            usage(format!("{user} is not a member of {}, so there is nothing to {verb}", args.org))
+        } else {
+            e
+        }
+    })?;
+    support::note(rt.term(), &format!("{done} {user}'s membership of {}", args.org));
+    Ok(())
+}
+
+/// The refusal of a change to somebody else's membership, with who can make it and how. Any other
+/// error, a withheld dry-run write included, passes through unchanged.
+fn only_the_member(
+    e: forgejo_core::Error,
+    reach: &support::Reach<'_>,
+    org: &str,
+    user: &str,
+    verb: &str,
+) -> forgejo_core::Error {
+    match e.kind() {
+        ErrorKind::Forbidden { server_message } if server_message.contains("another member") => {
+            let words = format!("org member {verb}");
+            let hint = format!(
+                "only {user} can {verb} their own membership: ask them to run `{}`, or as a site \
+                 administrator run `{}`",
+                reach.for_another(&words).operand(org),
+                reach.without_sudo(&words).operand(org).flag_value("--sudo", user),
+            );
+            e.with_hint(hint)
+        }
+        _ => e,
+    }
 }
 
 #[cfg(test)]
@@ -493,14 +595,147 @@ mod tests {
             website: None,
             location: None,
             email: None,
+            repo_admins_change_team_access: false,
+            no_repo_admins_change_team_access: false,
         };
-        let body = merge_edit(&args, current);
+        let body = merge_edit(&args, current.clone());
         assert_eq!(body.description.as_deref(), Some("new"));
         assert_eq!(body.website.as_deref(), Some("https://acme.example"));
         assert_eq!(body.full_name.as_deref(), Some("Acme Corp"));
         assert_eq!(body.email.as_deref(), Some("hi@acme.example"));
         assert_eq!(body.visibility, Some(VisibilityMode::Limited));
         assert_eq!(body.repo_admin_change_team_access, Some(true));
+
+        // A toggle overrides the current value; its absence (above) keeps it.
+        let args = EditArgs { no_repo_admins_change_team_access: true, ..args };
+        assert_eq!(merge_edit(&args, current).repo_admin_change_team_access, Some(false));
+    }
+
+    /// No user means you: one `GET /user`, then the membership route under your login.
+    #[test]
+    fn publicize_defaults_to_me() {
+        use crate::cmd::support::testing as t;
+        let fake =
+            t::on(t::transport(), "GET", "/api/v1/user", Canned::json(200, r#"{"login":"ada"}"#));
+        let fake = t::on(fake, "PUT", "/api/v1/orgs/acme/public_members/ada", t::empty());
+        let fake = t::on(fake, "DELETE", "/api/v1/orgs/acme/public_members/bob", t::empty());
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/members/ada", t::empty());
+        let fake = Arc::new(t::on(fake, "GET", "/api/v1/orgs/acme/members/bob", t::empty()));
+        let (result, _) = t::run_captured(
+            &["org", "member", "publicize", "acme"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(t::calls(&fake, "PUT", "/api/v1/orgs/acme/public_members/ada").len(), 1);
+        let (result, _) = t::run_captured(
+            &["org", "member", "conceal", "acme", "bob"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(t::calls(&fake, "DELETE", "/api/v1/orgs/acme/public_members/bob").len(), 1);
+    }
+
+    /// Bug this prevents: somebody else's membership refused with a bare 403, or with the advice to
+    /// ask an owner or an administrator, whom Forgejo refuses as well.
+    #[test]
+    fn another_members_visibility_is_refused_naming_who_can_change_it() {
+        use crate::cmd::support::testing as t;
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "PUT",
+            "/api/v1/orgs/acme/public_members/bob",
+            Canned::json(403, r#"{"message":"Cannot publicize another member"}"#),
+        ));
+        let argv = ["org", "member", "publicize", "acme", "bob", "--sudo", "eve"];
+        let (result, _) = t::run_captured(&argv, fake, t::checkout);
+        let e = result.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::Forbidden { .. }), "{e}");
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("only bob can publicize their own membership"), "{hint}");
+        assert!(hint.contains("`fjo org member publicize acme --host forge.test`"), "{hint}");
+        assert!(
+            hint.contains("`fjo org member publicize acme --host forge.test --sudo bob`"),
+            "{hint}"
+        );
+        t::assert_pasteable(hint);
+    }
+
+    /// A 403 for another reason is not about who may change it: the server's words stand.
+    #[test]
+    fn another_refusal_keeps_the_servers_words_alone() {
+        use crate::cmd::support::testing as t;
+        let fake = t::on(
+            t::transport(),
+            "DELETE",
+            "/api/v1/orgs/acme/public_members/ada",
+            Canned::json(
+                403,
+                r#"{"message":"token does not have at least one of required scope"}"#,
+            ),
+        );
+        let argv = ["org", "member", "conceal", "acme", "ada"];
+        let (result, _) = t::run_captured(&argv, Arc::new(fake), t::checkout);
+        let e = result.unwrap_err();
+        assert!(e.ctx.hint.as_deref().is_none_or(|h| !h.contains("ask them")), "{e:?}");
+    }
+
+    /// Bug this prevents: `publicized ada's membership of acme` when ada is in no team there.
+    /// Forgejo answers 204 for that and changes nothing.
+    #[test]
+    fn a_membership_that_is_not_there_is_not_reported_changed() {
+        use crate::cmd::support::testing as t;
+        let fake = t::on(t::transport(), "PUT", "/api/v1/orgs/acme/public_members/ada", t::empty());
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/members/ada", Canned::json(404, r#"{}"#));
+        let argv = ["org", "member", "publicize", "acme", "ada"];
+        let (result, _) = t::run_captured(&argv, Arc::new(fake), t::checkout);
+        let e = result.unwrap_err();
+        assert!(e.to_string().contains("ada is not a member of acme"), "{e}");
+    }
+
+    /// Bug this prevents: "nothing to remove", exit 0, for a member whose membership is not public,
+    /// told to somebody who may not see it: the lookup is a 404 for them, and only the removal
+    /// itself says that they may not make it.
+    #[test]
+    fn a_removal_is_judged_by_its_own_answer() {
+        use crate::cmd::support::testing as t;
+        let path = "/api/v1/orgs/acme/members/ada";
+        let gone = || Canned::json(404, r#"{"message":"Not Found"}"#);
+        let refused = || Canned::json(403, r#"{"message":"Must be an organization owner"}"#);
+        let broken = || Canned::json(500, r#"{"message":"boom"}"#);
+        for (lookup, answer, code) in [
+            (t::empty(), t::empty(), 0),
+            (gone(), t::empty(), 0),
+            (broken(), t::empty(), 0),
+            (gone(), refused(), 1),
+            (gone(), gone(), 5),
+        ] {
+            let fake = t::on(t::transport(), "GET", path, lookup);
+            let fake = Arc::new(t::on(fake, "DELETE", path, answer));
+            let argv = ["org", "member", "remove", "acme", "ada", "--yes"];
+            let (result, _) = t::run_captured(&argv, Arc::clone(&fake), t::checkout);
+            assert_eq!(result.map_or_else(|e| e.exit_code(), |()| 0), code);
+            assert_eq!(t::calls(&fake, "DELETE", path).len(), 1);
+        }
+    }
+
+    #[test]
+    fn create_sends_the_team_access_flag() {
+        use crate::cmd::support::testing as t;
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "POST",
+            "/api/v1/orgs",
+            Canned::json(201, r#"{"username":"acme"}"#),
+        ));
+        let (result, _) = t::run_captured(
+            &["org", "create", "acme", "--repo-admins-change-team-access"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(t::body(&fake, "POST", "/api/v1/orgs")["repo_admin_change_team_access"], true);
     }
 
     /// `member add` without `--team` must explain the API's shape and list the teams, not guess.
@@ -607,6 +842,7 @@ mod output_contract {
         let fake = t::on(fake, "DELETE", "/api/v1/orgs/acme", t::empty());
         let fake = t::on(fake, "GET", "/api/v1/orgs/acme/members", t::one_page(MEMBERS));
         let fake = t::on(fake, "GET", "/api/v1/orgs/acme/public_members", t::one_page("[]"));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/members/ada", t::empty());
         let fake = t::on(fake, "DELETE", "/api/v1/orgs/acme/members/ada", t::empty());
 
         let runs: [&[&str]; 18] = [

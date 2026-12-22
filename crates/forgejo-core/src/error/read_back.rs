@@ -120,8 +120,8 @@ const WRITE_ONLY: &[(&str, Read)] = &[
     // Packages and keys.
     ("packages/{owner}/{type}/{name}/-/link/{repo_name}", Read::Nothing),
     ("packages/{owner}/{type}/{name}/-/unlink", Read::Nothing),
-    // Verifying a key changes nothing the signed-in user's record shows.
-    ("user/gpg_key_verify", Read::Nothing),
+    // The key it verifies is named in the body, and the list says which are verified.
+    ("user/gpg_key_verify", Read::At("user/gpg_keys")),
     // Federation: what another server made of an activity is not this one's to show.
     ("activitypub/actor/inbox", Read::Nothing),
     ("activitypub/actor/outbox", Read::Nothing),
@@ -273,11 +273,10 @@ mod tests {
                 Read::Nothing => {
                     // These have a readable parent that is not what they change: the template a
                     // repository is generated from, the repository a patch is committed to (on
-                    // a branch the body names), the signed-in user, and a federated actor.
+                    // a branch the body names), and a federated actor.
                     let unrelated = [
                         "repos/{}/{}/generate",
                         "repos/{}/{}/diffpatch",
-                        "user/gpg_key_verify",
                         "activitypub/actor/inbox",
                         "activitypub/actor/outbox",
                         "activitypub/repository-id/{}/inbox",

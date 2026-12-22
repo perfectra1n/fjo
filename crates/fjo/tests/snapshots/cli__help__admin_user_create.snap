@@ -4,8 +4,8 @@ expression: help
 ---
 Create an account, and optionally make it a site administrator
 
-The account can sign in immediately. Its password must be changed at first web sign-in unless
---no-must-change-password is set.
+The account can sign in immediately, unless --prohibit-login. Its password must be changed at first
+web sign-in unless --no-must-change-password is set.
 
 Usage: fjo admin user create [OPTIONS] --email <EMAIL> <USERNAME>
 
@@ -18,13 +18,20 @@ Options:
           The account's email address; Forgejo requires one and refuses duplicates
 
       --password <PASSWORD>
-          The initial password. Prompted for if omitted and you are on a terminal
+          The initial password, inline (it lands in shell history; prefer --password-file). Without
+          either, asked for twice on a terminal; off one, --password-file is required
+
+      --password-file <FILE>
+          Read the initial password from the first line of a file; `-` reads stdin
 
       --full-name <NAME>
           Display name
 
       --admin
           Make the account a site administrator
+
+      --prohibit-login
+          Close the account's sign-in, by a request sent right after the one that creates it
 
       --restricted
           Restrict the account: it can only see repositories it is explicitly given access to
