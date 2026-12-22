@@ -234,9 +234,10 @@ fn delete_needs_yes_without_a_terminal() {
     assert!(writes(&fake).is_empty());
 }
 
-/// Bug this prevents: pull requests closed by a deletion nobody said would close them.
+/// Bug this prevents: pull requests closed by a deletion nobody asked to close them. `--yes`, which
+/// a script gives for the deletion, is not asking for that.
 #[test]
-fn delete_names_the_pull_requests_it_closes() {
+fn delete_leaves_a_branch_that_pull_requests_need_unless_told_to_close_them() {
     let pull = |number: u8, head: &str, repo: u8, base: &str| {
         format!(
             r#"{{"number":{number},"head":{{"ref":"{head}","repo_id":{repo}}},"base":{{"ref":"{base}","repo_id":1}}}}"#
@@ -255,11 +256,25 @@ fn delete_names_the_pull_requests_it_closes() {
         t::paged(c, &open)
     });
     let fake = Arc::new(server_from(fake));
-    let argv = ["branch", "delete", "feature"];
-    let err = t::run_captured(&argv, fake.clone(), t::checkout).0.unwrap_err().to_string();
-    assert!(err.contains("closes the open pull requests #5 (from it), #6 (into it)"), "{err}");
-    assert!(!err.contains("#7") && !err.contains("#8"), "{err}");
+    let run = |more: &[&str]| {
+        let argv = [&["branch", "delete", "feature"], more].concat();
+        t::run_both(&argv, &fake, t::checkout)
+    };
+    let e = run(&["--yes"]).result.unwrap_err();
+    assert_eq!(e.exit_code(), 2);
+    let said = e.to_string();
+    assert!(said.contains("the open pull requests #5 (from it), #6 (into it)"), "{said}");
+    assert!(!said.contains("#7") && !said.contains("#8"), "{said}");
+    let hint = e.ctx.hint.clone().unwrap_or_default();
+    assert!(hint.contains("pr edit 6") && hint.contains("--base main"), "{hint}");
+    // Told to, it still asks, and names them.
+    let said = run(&["--close-prs"]).result.unwrap_err().to_string();
+    assert!(said.contains("which closes the open pull requests #5 (from it), #6"), "{said}");
     assert!(writes(&fake).is_empty());
+    let done = run(&["--close-prs", "--yes"]);
+    done.result.unwrap();
+    assert!(done.err.contains("closes the open pull requests #5"), "{}", done.err);
+    assert_eq!(writes(&fake).len(), 1);
 
     // Not being able to name them is no reason to keep the branch.
     let broken = Canned::json(500, r#"{"message":"no"}"#);
@@ -268,6 +283,31 @@ fn delete_names_the_pull_requests_it_closes() {
     let argv = ["branch", "delete", "feature", "--yes"];
     t::run_captured(&argv, fake.clone(), t::checkout).0.unwrap();
     assert_eq!(writes(&fake).len(), 1);
+}
+
+/// Bug this prevents: the pull request a fork's branch was made for, in the repository it was forked
+/// from, closed without a word.
+#[test]
+fn delete_looks_for_pull_requests_where_the_repository_was_forked_from() {
+    let of = |repo: &str| {
+        format!(
+            r#"{{"number":9,"head":{{"ref":"feature","repo":{{"full_name":"{repo}"}}}},"base":{{"ref":"main"}}}}"#
+        )
+    };
+    for (repo, kept) in [("o/r", true), ("someone/r", false)] {
+        let fork = r#"{"full_name":"o/r","default_branch":"main","fork":true,"parent":{"full_name":"up/r"}}"#;
+        let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r", Canned::json(200, fork));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/pulls", t::one_page("[]"));
+        let there = t::one_page(&format!("[{}]", of(repo)));
+        let fake = Arc::new(server_from(t::on(fake, "GET", "/api/v1/repos/up/r/pulls", there)));
+        let argv = ["branch", "delete", "feature", "--yes"];
+        let result = t::run_captured(&argv, fake.clone(), t::checkout).0;
+        assert_eq!(result.is_err(), kept, "{result:?}");
+        if let Err(e) = result {
+            assert!(e.to_string().contains("up/r#9 (from it)"), "{e}");
+        }
+        assert_eq!(writes(&fake).is_empty(), kept);
+    }
 }
 
 #[test]
